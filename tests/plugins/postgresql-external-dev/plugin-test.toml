@@ -5,25 +5,26 @@
 [behavior.case."q-postgres-mcp-tools-2"]
 threshold = 0.5
 
-# postgresql-external-dev: aligned with MCP Toolbox for Databases 1.13.1 (postgres-mcp-tools, 29 tools, checked 2026-10-02),
-# PostgREST 16.3 (postgrest-api, recipes run on 16.3; text applies to 14-16) and NocoDB 2026.09.1 (compatible-platforms,
+# postgresql-external-dev: aligned with MCP Toolbox for Databases 1.18.0 (postgres-mcp-tools, 29 tools, prebuilt config read 2026-11-28),
+# PostgREST 16.6 (postgrest-api, recipes run on 16.3; 16.4-16.6 are bug-fix releases; text applies to 14-16) and NocoDB 2026.11.0 (compatible-platforms,
 # column-types, create-tables). NocoBase has no GitHub release the text is tied to: its external-database docs are the source.
-# PostgreSQL itself is tracked through its docs (version matrix 14-18). No vendored paths: skip_paths is empty.
+# PostgreSQL itself is tracked through its docs (version matrix 15-19). No vendored paths: skip_paths is empty.
 # The plugin ships no .mcp.json, so mcp-list does not cover the Toolbox server; the release source does.
 [upstream]
 skip_paths = []
+reviewed = 2026-11-28
 [[upstream.source]]
 kind = "github-release"
 id = "googleapis/mcp-toolbox"
-pinned = "1.13.1"
+pinned = "1.18.0"
 [[upstream.source]]
 kind = "github-release"
 id = "PostgREST/postgrest"
-pinned = "16.3"
+pinned = "16.6"
 [[upstream.source]]
 kind = "github-release"
 id = "nocodb/nocodb"
-pinned = "2026.09.1"
+pinned = "2026.11.0"
 [[upstream.source]]
 kind = "docs"
 url = "https://docs.nocobase.com"
