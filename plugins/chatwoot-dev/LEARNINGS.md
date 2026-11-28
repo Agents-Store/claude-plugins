@@ -31,3 +31,10 @@ Accumulated fixes and discoveries for this plugin. Format:
 **Fix:** `application-api.md` has a Contact export section; `webhooks-automation` and `troubleshoot` explain the private-network refusal; `troubleshoot` has an upgrade-requirements table; `pagination-errors.md` lists the rate-limit buckets; the four bundled specs are now the v4.20.1 release files (125 / 18 / 12 / 1 operations). Source: v4.20.0 and v4.20.1 release notes, swagger, `lib/safe_fetch.rb`, `lib/webhooks/trigger.rb` and `config/initializers/rack_attack.rb` at v4.20.1 (github.com/chatwoot/chatwoot).
 **Root cause:** The refresh that aligned the plugin to v4.20.1 corrected existing facts only; the additions were proposed separately.
 **Severity:** Minor
+
+## 2026-11-28 — refresh: v4.20.2 webhook events, JSON 429, security upgrade target
+
+**Problem:** The text said the server accepts 12 webhook events and that a throttled request is a bare `429`, listed the rate-limit buckets of v4.20.1, and named v4.20.1 as the upgrade target and the latest release.
+**Fix:** `webhooks-automation` adds `article_created`, `article_updated`, `article_deleted` (v4.20.2) with the publish and autosave behaviour; `pagination-errors.md` and `troubleshoot` describe the JSON `429` with `Retry-After`, the new `POST /conversations/filter` bucket (1000 per minute, `RATE_LIMIT_CONVERSATIONS_FILTER`) and point to v4.20.2 as the target for its security fixes; the snapshot notes say v4.20.2 is newer but adds no operation (125 / 18 / 12 / 1 counted at both tags). The vendored specs stay the v4.20.1 files. Source: release notes v4.20.2, `app/models/webhook.rb` and `config/initializers/rack_attack.rb` at v4.20.1 and v4.20.2, PRs #16686, #16750, #16810 (github.com/chatwoot/chatwoot).
+**Root cause:** v4.20.2 changed server behaviour that the v4.20.1 text had checked against the code, and the allow-list, rate-limit buckets and release notes were quoted by version.
+**Severity:** Minor
