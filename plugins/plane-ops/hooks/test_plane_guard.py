@@ -13,7 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 GUARD = os.path.join(HERE, "plane_guard.py")
 HOOKS_JSON = os.path.join(HERE, "hooks.json")
 
-# Every resource tool of Plane MCP 0.3.x that has a destructive "delete" action.
+# Every resource tool of Plane MCP 0.3.7 that has a destructive "delete" action.
 DELETABLE_RESOURCES = (
     "project",
     "cycle",
@@ -41,6 +41,8 @@ DELETABLE_RESOURCES = (
     "customer_request",
     "collection",
     "template",
+    "view",
+    "dashboard",
 )
 # Resource tools whose manage_workitems action takes add_ids / remove_ids; customer takes
 # link_ids / unlink_ids instead (plane-mcp-server 0.3.x, plane_mcp/tools/customer.py).
@@ -91,12 +93,14 @@ class PlaneGuardTest(unittest.TestCase):
             "remove_projects",
             "remove_page",
             "remove_member",
+            "remove_from_project",
             "detach",
             "detach_from_workitem",
             "delete_point",
             "delete_option",
             "delete_value",
             "delete_definition",
+            "delete_widget",
         ):
             with self.subTest(action=action):
                 out = self.decision(call("mcp__my-plane-cloud__workitem", action=action, project_id="p"))
@@ -235,18 +239,20 @@ class PlaneGuardTest(unittest.TestCase):
         self.assertSilent(call("mcp__plane__cycle", action="list_workitems", cycle_id="c", remove_ids=["w"]))
 
     def test_destructive_action_list_matches_the_server(self):
-        # destructive=True actions of plane-mcp-server 0.3.x (plane_mcp/tools/*.py)
+        # destructive=True actions of plane-mcp-server 0.3.7 (plane_mcp/tools/*.py)
         server = {
             "delete",
             "remove_projects",
             "remove_page",
             "remove_member",
+            "remove_from_project",
             "detach",
             "detach_from_workitem",
             "delete_point",
             "delete_option",
             "delete_value",
             "delete_definition",
+            "delete_widget",
         }
         sys.path.insert(0, HERE)
         try:
@@ -254,6 +260,26 @@ class PlaneGuardTest(unittest.TestCase):
         finally:
             sys.path.remove(HERE)
         self.assertEqual(set(plane_guard.DESTRUCTIVE_ACTIONS), server)
+
+    def test_removing_a_person_from_a_project_asks(self):
+        out = self.decision(
+            call("mcp__plane__member", action="remove_from_project", project_id="p-1", user_id="u-4")
+        )
+        self.assertEqual(out["permissionDecision"], "ask")
+        reason = out["permissionDecisionReason"]
+        self.assertIn("member(action=remove_from_project)", reason)
+        self.assertIn("user_id=u-4", reason)
+        self.assertNotIn("the addressed Plane object", reason)
+
+    def test_deleting_a_dashboard_widget_asks(self):
+        out = self.decision(call("mcp__plane__dashboard", action="delete_widget", dashboard_id="d-1", widget_id="w-2"))
+        self.assertEqual(out["permissionDecision"], "ask")
+        self.assertNotIn("the addressed Plane object", out["permissionDecisionReason"])
+
+    def test_adding_or_changing_a_project_role_is_silent(self):
+        for action in ("add_to_project", "change_project_role", "change_workspace_role", "list_project", "me"):
+            with self.subTest(action=action):
+                self.assertSilent(call("mcp__plane__member", action=action, project_id="p", user_id="u"))
 
     def test_matcher_in_hooks_json_reaches_every_guarded_tool(self):
         with open(HOOKS_JSON, encoding="utf-8") as handle:
@@ -266,7 +292,7 @@ class PlaneGuardTest(unittest.TestCase):
                 self.assertIsNotNone(matcher.search("mcp__plane__" + tool))
                 self.assertIsNotNone(matcher.search("mcp__plugin_x_my-plane-cloud__" + tool))
         # read-only tools have no destructive action: the hook does not need to start for them
-        for read_only in ("member", "workspace", "workitem_activity", "get_pql_reference"):
+        for read_only in ("workspace", "workitem_activity", "get_pql_reference"):
             with self.subTest(read_only=read_only):
                 self.assertIsNone(matcher.search("mcp__plane__" + read_only))
         for legacy in ("delete_cycle", "remove_work_item_relation", "detach_page_from_work_item", "archive_cycle"):

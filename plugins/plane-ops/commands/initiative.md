@@ -21,7 +21,7 @@ Parse from `"$ARGUMENTS"`.
 
 1. **Bootstrap connector** — consult `connector-bootstrap`. Probe for the Plane resource tools `initiative`, `workitem` and `workspace`. Initiatives are workspace-scoped (no `project_id`). The tool needs the workspace's native initiatives feature (`workspace(action=get_features)`; enabling it with `workspace(action=update_features, initiatives=true)` needs the user's consent).
 2. **Route**:
-   - `list` → `initiative(action=list)` (returns every initiative, unpaginated). Render: name | lead | epics count | start–end | state.
+   - `list` → `initiative(action=list)` (takes `cursor` / `per_page`; Plane pages it, 20 per page by default since 0.3.7, so follow `next_cursor` until it is empty; older servers return every initiative at once). Render: name | lead | epics count | start–end | state.
    - `create` → gather name, description, dates. `initiative(action=create, name, description_html, lead, start_date, end_date, state)`. Initiatives without an explicit lead and end date drift — warn the user if either is missing. Projects are linked afterwards (`link-project`).
    - `update` → resolve by name or ID → `initiative(action=update, initiative_id, ...)`.
    - `get` → `initiative(action=retrieve, initiative_id)` + `initiative(action=list_workitems, initiative_id)` (the linked epics, cross-project) + `initiative(action=list_projects, initiative_id)`, then aggregate progress with `workitem(action=count, pql='childOf("<epic identifier>")', group_by=state__group)` per epic.
