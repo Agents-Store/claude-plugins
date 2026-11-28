@@ -1,12 +1,12 @@
-# Chatwoot: плагин выверен по релизу chatwoot 4.20.1 и официальному CLI 0.7.0 (текст на 2026-11-24).
+# Chatwoot: плагин выверен по релизу chatwoot 4.20.2 и официальному CLI 0.7.0 (текст на 2026-11-28).
 # OpenAPI-спецификации в references/openapi/ — vendored-снимок релиза v4.20.1, refresh их не правит.
 [upstream]
-reviewed = 2026-11-24
+reviewed = 2026-11-28
 skip_paths = ["skills/api-reference/references/openapi/*"]
 [[upstream.source]]
 kind = "github-release"
 id = "chatwoot/chatwoot"
-pinned = "4.20.1"
+pinned = "4.20.2"
 [[upstream.source]]
 kind = "github-release"
 id = "chatwoot/cli"

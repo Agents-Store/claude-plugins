@@ -20,8 +20,8 @@ The three Chatwoot API families plus the official CLI:
 
 The raw OpenAPI specs are bundled under
 `skills/api-reference/references/openapi/` so the agent can grep authoritative schemas. They are
-vendored from the `chatwoot/chatwoot` release tag v4.20.1 (`swagger/tag_groups/`, the latest release on
-2026-11-24): Application 125 operations, Platform 18, Client 12, CSAT page 1. Every endpoint in the
+vendored from the `chatwoot/chatwoot` release tag v4.20.1 (`swagger/tag_groups/`; v4.20.2 of 2026-11-28 is newer but
+adds no operation): Application 125 operations, Platform 18, Client 12, CSAT page 1. Every endpoint in the
 snapshot is in a release, and the per-family guides say which release added it.
 
 ## Skills
