@@ -36,6 +36,6 @@ Install via Agents Store or add manually to your Claude Code plugins.
 
 ## Prerequisites
 
-- PostgreSQL 14 to 18 (supported upstream; NocoDB recommends 14 or later). Version 13 and older are end of life. NocoBase's external connector documents 9.5 as its minimum
+- PostgreSQL 15 to 19 (supported upstream; 14 reached end of life on 2026-11-12; NocoDB recommends 14 or later). Version 13 and older are end of life. NocoBase's external connector documents 9.5 as its minimum
 - NocoDB and/or NocoBase instance for connecting the database
 - For NocoBase: a commercial license that includes the external PostgreSQL data source plugin
