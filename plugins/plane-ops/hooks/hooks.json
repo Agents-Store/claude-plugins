@@ -12,7 +12,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "mcp__.*[Pp]lane.*__(project|cycle|module|milestone|initiative|state|label|workitem|workitem_type|workitem_property|workitem_comment|workitem_link|workitem_relation|workitem_attachment|work_log|intake|page|release|release_tag|release_label|customer|customer_property|customer_request|collection|template|project_estimate)$|mcp__.*[Pp]lane.*__(delete|remove|detach|archive)_",
+        "matcher": "mcp__.*[Pp]lane.*__(project|cycle|module|milestone|initiative|state|label|workitem|workitem_type|workitem_property|workitem_comment|workitem_link|workitem_relation|workitem_attachment|work_log|intake|page|release|release_tag|release_label|customer|customer_property|customer_request|collection|template|project_estimate|member|view|dashboard)$|mcp__.*[Pp]lane.*__(delete|remove|detach|archive)_",
         "hooks": [
           {
             "type": "command",

@@ -26,7 +26,7 @@ Parse from `"$ARGUMENTS"`.
 
 1. **Bootstrap connector** — consult `connector-bootstrap`. Probe for the Plane resource tools `member`, `project`, `workitem`, `cycle`, `state` and `get_pql_reference`.
 2. **Resolve scope** — if `--project`, resolve that one `project_id` (`project(action=list)`); otherwise leave `project_id` out: `workitem(action=list)` without a project searches the whole workspace, so there is no loop over projects.
-3. **Build one PQL filter** — `assignee = currentUser()` resolves the signed-in user server-side (no `member(action=me)` call needed). Add, joined with `AND` (at most 5 conditions; `get_pql_reference` has the syntax):
+3. **Build one PQL filter** — `assignee = currentUser()` resolves the signed-in user server-side (no `member(action=me)` call needed). Add, joined with `AND` (at most 5 conditions before 0.3.7 (its PQL reference states no limit); `get_pql_reference` has the syntax):
    - default → `stateGroup IN openStates()`; `--all` drops this condition
    - `--state <group>` → `stateGroup = "started"` etc.; `--state <name>` → `state = "<state uuid>"` (`state(action=list, project_id)` resolves the name)
    - `--priority` → `priority = "urgent"|"high"|"medium"|"low"` (p0 = urgent, p1 = high, p2 = medium, p3 = low)

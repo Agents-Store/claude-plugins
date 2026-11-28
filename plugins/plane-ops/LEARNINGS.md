@@ -11,6 +11,13 @@ Accumulated fixes and discoveries for the `plane-ops` plugin. Append entries chr
 **Severity:** Critical / Major / Minor
 ```
 
+## 2026-11-28 — refresh: plane-mcp-server 0.3.7 and Plane 1.5.1
+
+**Problem:** The plugin was aligned with plane-mcp-server 0.3.3 and Plane 1.4.2. In 0.3.7 `member` gained `remove_from_project` (destructive), `view` and `dashboard` appeared with their own delete actions, so the guard stayed silent for them and its matcher never started for `member`, `view` or `dashboard`. `initiative(action=list)` became paged (`cursor`, `per_page`, `next_cursor`), while the text said it returns every initiative. The 0.3.7 PQL reference no longer states a limit of 5 conditions, while the text gave it as a fact for every server. Plane 1.5.x made intake `duplicate_to` (same project) and points estimates (numeric only) stricter and fixed the time a snoozed intake item returns.
+**Fix:** `plane_guard.py` and the `hooks.json` matcher cover `remove_from_project`, `delete_widget`, `view` and `dashboard` (tests pin the server's 0.3.7 destructive set); the initiative list is documented as paged and the epic command follows `next_cursor`; the 5-condition limit is labelled as belonging to servers before 0.3.7; the estimation and intake-triage skills carry the Plane 1.5.x facts. New features (views, dashboards, subscribers, project roles, clearing `parent`, reading description images) are left to the pull request as proposals.
+**Source:** PyPI plane-mcp-server 0.3.3 and 0.3.7 (wheel diff, 2026-11-24 release); GitHub releases makeplane/plane v1.4.3, v1.5.0, v1.5.1 (2026-11-25).
+**Severity:** Major
+
 ## 2026-10-03 — all skills, commands, agents, hooks: 2.0.0 speaks the Plane MCP resource tools natively (breaking)
 
 **Problem:** Plane MCP 0.3.0 replaced 177 per-operation tools (`list_cycles`, `create_work_item`, `add_work_items_to_cycle`, `create_epic`, ...) with 30 resource tools that take an `action` parameter (`cycle(action="list")`). The plugin still wrote every call in the old names, so on a current server the connector probe reported Plane as not connected, the destructive-action guard matched only `delete_*` and silently stopped firing, and the PreToolUse `prompt` hook could only answer ok/not-ok, so a Plane delete was either denied for good or never asked about. Epics, filtering and aggregates were done client-side because the plugin did not know PQL, `workitem(action=count, group_by=...)`, releases or `project_estimate`.

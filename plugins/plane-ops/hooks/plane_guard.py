@@ -29,12 +29,14 @@ DESTRUCTIVE_ACTIONS = frozenset(
         "remove_projects",
         "remove_page",
         "remove_member",
+        "remove_from_project",
         "detach",
         "detach_from_workitem",
         "delete_point",
         "delete_option",
         "delete_value",
         "delete_definition",
+        "delete_widget",
     }
 )
 
@@ -76,6 +78,8 @@ LOSS_BY_RESOURCE = {
     "customer_request": "the customer request",
     "collection": "the collection or its pages and members",
     "template": "the template",
+    "view": "the saved view (its work items are kept)",
+    "dashboard": "the dashboard with all of its widgets",
 }
 
 # What the non-"delete" destructive actions remove.
@@ -83,12 +87,14 @@ LOSS_BY_ACTION = {
     "remove_projects": "the project links to the initiative (the projects themselves are kept)",
     "remove_page": "the page from the collection (the page itself is kept)",
     "remove_member": "the member from the collection",
+    "remove_from_project": "the person from the project (their workspace account is kept; they lose access to its work items)",
     "detach": "the label from the release (label and release are kept)",
     "detach_from_workitem": "the page link to the work item (page and work item are kept)",
     "delete_point": "the estimate point",
     "delete_option": "the property option",
     "delete_value": "the property value on the work item",
     "delete_definition": "the relation definition (relations that use it lose their type)",
+    "delete_widget": "the dashboard widget (the dashboard itself is kept)",
 }
 
 # What a removal through manage_workitems takes the work items out of, by resource tool.
