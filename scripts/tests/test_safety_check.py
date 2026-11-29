@@ -140,6 +140,18 @@ class EnglishOnlyTest(unittest.TestCase):
         found = [(f.rule, f.line) for f in safety_check.scan_text("tests/plugins/x/plugin-test.toml", text)]
         self.assertEqual(found, [("non-english", 1)])
 
+    def test_quote_wrapped_over_two_lines_passes(self):
+        text = ('description: Use when the user asks "how does a plan\nlook", "%s\n%s", or wants examples.\n'
+                'First line: \u00ab%s\n%s.\u00bb No question about TDD.\n') % (RU, RU, RU, RU)
+        self.assertEqual(english("plugins/p/skills/s/SKILL.md", text), [])
+
+    def test_quoted_example_in_comment_passes_but_prose_comment_warns(self):
+        sh = '# a message that starts with \u00ab%s\u00bb gets the quick lane\n# %s\n' % (RU, RU)
+        self.assertEqual(english("plugins/p/hooks/h.sh", sh), [(2, "WARN")])
+        py = 'def f():\n    """Match the label `%s` and return it."""\n    return 1  # "%s" stays\n' % (RU, RU)
+        self.assertEqual(english("plugins/p/scripts/a.py", py), [])
+        self.assertEqual(english("plugins/p/scripts/b.py", 'def g():\n    "%s."\n' % RU), [(2, "WARN")])
+
     def test_corpus_fixtures_and_vendored_text_pass(self):
         self.assertEqual(english("plugins/p/skills/s/references/tests/corpus/CASES.md", RU + "\n"), [])
         self.assertEqual(english("tests/plugins/p/fixtures/in.md", RU + "\n"), [])
