@@ -1,30 +1,30 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Статус задачи двигается по вердикту аудита — и в обе стороны.
+"""A task's status moves on the audit verdict, and in both directions.
 
 Run: python3 tests/test_task_status.py
 
-Связь «кейс -> задача» читалась ровно в одну сторону: `uncovered.py` спрашивал, есть
-ли у кейса задача, чтобы не предлагать работу дважды. Обратный вопрос — актуальна ли
-ещё сама задача — не задавал никто, и оба следствия молчаливые: список работ либо
-показывает объём, которого нет, либо выглядит короче правды.
+The "case -> task" link was read in exactly one direction: `uncovered.py` asked whether
+a case has a task, so as not to propose work twice. The reverse question, whether the task itself
+is still current, nobody asked, and both consequences are silent: the work list either
+shows a volume that is not there or looks shorter than the truth.
 
-Второе опаснее, и поэтому переоткрытие проверяется здесь наравне с закрытием.
-Скрипт, умеющий только закрывать, — это храповик: список работ у него может
-исполняться, но не может расти, и первым признаком поломки станет задача, которую
-считают сделанной, а её нет в коде.
+The second is more dangerous, and that is why reopening is checked here on a par with closing.
+A script that can only close is a ratchet: its work list
+can be executed but cannot grow, and the first sign of breakage will be a task that
+is counted as done while it is not in the code.
 
-## Что здесь закреплено помимо самих переходов
+## What is pinned here besides the transitions themselves
 
-  * **Словарь статусов берётся из контракта.** Правило линтера 12.14 судит по
-    `fields.status.enum`; карта `documents.tasks.statuses` не читается ничем и несёт
-    токены (`doing`, `blocked`), которые это правило как раз отвергает. Скрипт,
-    записавший `doing`, прошёл бы молча и уронил линт на следующем прогоне.
-  * **Доказательство новее заявления.** Аудит, прогнанный ДО работы, не должен
-    переоткрывать задачу, закрытую после него: иначе скрипт спорит с человеком, у
-    которого больше сведений.
-  * **v2-файл — ошибка, а не пустой прогон.** Писателя у v2 нет; отчёт «0
-    расхождений» на непрочитанном файле неотличим от чистого прогона.
+  * **The status vocabulary comes from the contract.** Linter rule 12.14 judges by
+    `fields.status.enum`; the map `documents.tasks.statuses` is read by nothing and carries
+    tokens (`doing`, `blocked`) which that rule rejects. A script that
+    wrote `doing` would pass silently and break the lint on the next run.
+  * **Evidence is newer than the claim.** An audit run BEFORE the work must not
+    reopen a task closed after it: otherwise the script argues with a human who
+    has more information.
+  * **A v2 file is an error, not an empty run.** v2 has no writer; a report "0
+    divergences" on an unread file is indistinguishable from a clean run.
 """
 import datetime
 import io
@@ -65,7 +65,7 @@ def task_md(ident, title, status, closes, opened=OLD, finished=None, started=Non
 
 
 class Fixture(unittest.TestCase):
-    """Проект с TASKS.md и журналом, собираемый под каждый тест."""
+    """A project with TASKS.md and a ledger, assembled for each test."""
 
     def setUp(self):
         self.root = tempfile.mkdtemp()
@@ -119,8 +119,8 @@ class Closing(Fixture):
         self.assertEqual(m['now'], 'done')
 
     def test_all_cases_must_be_implemented(self):
-        # Задача закрывает два кейса; построен один. Считать её сделанной — значит
-        # объявить выполненным обещание, которое никто не проверял.
+        # The task closes two cases; one is built. To count it done would be to
+        # declare fulfilled a promise nobody checked.
         self.write_tasks(task_md('M1-T2', 'Двое', 'todo', 'K-01, K-02'))
         self.write_audit(('K-01', 'implemented', NEW))
         self.assertIsNone(self.move_for(self.run_it(), 'M1-T2'))
@@ -152,9 +152,9 @@ class Reopening(Fixture):
         self.assertEqual(self.move_for(self.run_it(), 'M1-T3')['now'], 'todo')
 
     def test_externally_blocked_does_not_reopen(self):
-        # Код закончен, мешает внешнее. Переоткрытая задача вернула бы в очередь
-        # работу, которую взявший её не сможет доделать, — ровно тот отказ, ради
-        # которого кейс, ждущий клиента, вообще не становится задачей.
+        # The code is finished, an external factor interferes. A reopened task would put back in the queue
+        # work its taker cannot finish: exactly the refusal because of
+        # which a case waiting for the client does not become a task at all.
         self.write_tasks(task_md('M1-T4', 'Ждёт счёт', 'done', 'K-01', finished=OLD))
         self.write_audit(('K-01', 'externally-blocked', NEW))
         self.assertIsNone(self.move_for(self.run_it(), 'M1-T4'))
@@ -179,8 +179,8 @@ class Freshness(Fixture):
 
 class NeverTouched(Fixture):
     def test_a_decision_is_not_a_measurement(self):
-        # cancelled/backlog — решения человека. Аудит меряет код и про решение
-        # ничего сказать не может.
+        # cancelled/backlog are human decisions. The audit measures code and can say
+        # nothing about a decision.
         self.write_tasks(task_md('M1-T1', 'Снята', 'cancelled', 'K-01'),
                          task_md('M1-T2', 'В бэклоге', 'backlog', 'K-01'))
         self.write_audit(('K-01', 'implemented', NEW))
@@ -192,8 +192,8 @@ class NeverTouched(Fixture):
 
 class WritesAreLintValid(Fixture):
     def test_every_written_status_is_in_the_contract_enum(self):
-        # Правило 12.14 судит по `fields.status.enum`. Захардкоженный где-либо
-        # `doing` прошёл бы здесь молча и уронил линт на следующем прогоне.
+        # Rule 12.14 judges by `fields.status.enum`. A `doing` hardcoded anywhere
+        # would pass here silently and break the lint on the next run.
         allowed = set(json.load(io.open(CONTRACT, encoding='utf-8'))
                       ['fields']['status']['enum'])
         for want in ts.FROM_VERDICT.values():
@@ -206,10 +206,10 @@ class WritesAreLintValid(Fixture):
         res = self.run_it(apply=True)
         self.assertTrue(res['applied'])
 
-        # Утверждается РАЗОБРАННОЕ значение, а не байты строки: писатель сам решает,
-        # брать ли ASCII-токен в обратные кавычки, и правило 12.14 судит по тому же
-        # разобранному значению. Тест на форматирование ломался бы от смены
-        # эмиттера, ничего не говоря о том, сломалось ли поведение.
+        # What is asserted is the PARSED value, not the bytes of the string: the writer itself decides
+        # whether to put an ASCII token in backticks, and rule 12.14 judges by the same
+        # parsed value. A formatting test would break on a change of emitter,
+        # saying nothing about whether the behaviour broke.
         path = os.path.join(self.ms, 'history', 'TASKS.md')
         sys.path.insert(0, os.path.join(PLUGIN_DIR, 'skills', 'documents',
                                         'references'))
@@ -234,8 +234,8 @@ class WritesAreLintValid(Fixture):
         self.assertEqual((changed[0]['was'], changed[0]['now']), ('todo', 'done'))
 
     def test_a_second_run_finds_nothing_left_to_do(self):
-        # Холостой ход: применённый переход не предлагается снова. Иначе отчёт
-        # каждый раз показывал бы одну и ту же работу как несделанную.
+        # A no-op run: an applied transition is not proposed again. Otherwise the report
+        # would show the same work as undone every time.
         self.write_tasks(task_md('M1-T1', 'Выдача', 'todo', 'K-01'))
         self.write_audit(('K-01', 'implemented', NEW))
         self.run_it(apply=True)
@@ -255,15 +255,15 @@ class LegacyFile(Fixture):
 
 
 class EveryCommandThatCountsWorkChecksTheStatuses(unittest.TestCase):
-    """Команда, называющая объём работ, обязана сперва сверить статусы.
+    """A command that names the volume of work must first reconcile the statuses.
 
-    Требование было сформулировано как «все команды», и такое обещание держится на
-    памяти ровно до первой новой команды. Проверяется поэтому не намерение, а вызов:
-    если команда печатает список работ, в её тексте есть `task_status.py`.
+    The requirement was worded as "all commands", and such a promise holds on
+    memory exactly until the first new command. So what is checked is not the intention but the call:
+    if a command prints a work list, its text contains `task_status.py`.
 
-    `update` и `reconcile` его ПРИМЕНЯЮТ (`--apply`), `check` и `plan` показывают.
-    Разница намеренная: `check` объявлен read-only в первой своей строке, и команда,
-    тихо начавшая писать, ломает единственное, что о ней знают наверняка.
+    `update` and `reconcile` APPLY it (`--apply`), `check` and `plan` only show.
+    The difference is intentional: `check` is declared read-only in its first line, and a command
+    that quietly began to write breaks the only thing known about it for certain.
     """
 
     COMMANDS = os.path.join(PLUGIN_DIR, 'commands')

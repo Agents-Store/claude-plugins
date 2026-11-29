@@ -205,24 +205,25 @@ When the schema changes it changes in all three places at once. Verify a push wi
 `gh api repos/macstacks/macstack/contents/<path>?ref=main` — a plain `curl` against the
 CDN right after a push serves the previous revision and prints an entirely false diff.
 
-## Тесты
+## Tests
 
 ```bash
 ./run-tests.sh
 ```
 
-Находит каждый `test_*.py` под `skills/` и под `tests/` и прогоняет; ненулевой код —
-есть падения. Два корня, а не один: сверка манифеста с записью в каталоге маркетплейса
-и договор линтера с хуками ничьим скиллом не являются. Списка файлов нет намеренно:
-забытый в списке файл выглядел бы как «тестов больше нет», то есть как успех.
+Finds every `test_*.py` under `skills/` and under `tests/` and runs it; a non-zero exit
+code means there are failures. Two roots, not one: the check of the manifest against its
+entry in the marketplace catalogue, and the contract between the linter and the hooks,
+belong to no skill. There is deliberately no list of files: a file forgotten in a list
+would look like "there are no more tests", that is, like success.
 
-Документы для прогона — свои, в `skills/documents/references/tests/corpus/`
-(выдуманный прокат велосипедов). `MACSTACK_FIXTURE=<путь к macstack/client>`
-направляет их на настоящий проект; перепись сущностей при этом пропускается, она
-описывает свой корпус.
+The documents used for the run are the plugin's own, in
+`skills/documents/references/tests/corpus/` (an invented bicycle-rental business).
+`MACSTACK_FIXTURE=<path to macstack/client>` points the tests at a real project instead;
+the entity census is skipped in that case, because it describes the plugin's own corpus.
 
-**Страница, содержащая скрипт, проверяется исполнением, а не чтением.** Кнопка
-«Собрать мои ответы» не работала ни в одном пакете за всю жизнь плагина: скрипт
-читал константу, которой сборщик никогда не выводил, и падал до того, как
-что-либо попадало в поле. Все проверки до того работали с текстом страницы, и ни
-одна не спросила, запустится ли скрипт.
+**A page that contains a script is tested by running it, not by reading it.** The
+"Собрать мои ответы" ("Collect my answers") button did not work in any package in the
+plugin's whole life: the script read a constant that the builder never emitted, and
+failed before anything reached the field. Every earlier check worked on the text of the
+page, and none of them asked whether the script would run.
