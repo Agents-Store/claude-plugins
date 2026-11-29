@@ -417,7 +417,8 @@ check "GH_REPO quoted"                   'GH_REPO="Agents-Store/claude-plugins" 
 EXTRA_ENV=(GH_REPO=Agents-Store/claude-plugins)
 check "GH_REPO in the hook's own env"    'gh pr merge 12 --squash' ask
 EXTRA_ENV=(GH_REPO=example-org/app)
-check "GH_REPO of another repo, in a clone" 'gh pr merge 12' allow "$W/guard-clone"
+check "hook-env GH_REPO of another repo, in a clone: the clone still counts" 'gh pr merge 12' ask "$W/guard-clone"
+check "hook-env GH_REPO of another repo, elsewhere" 'gh pr merge 12' allow "$W/other-clone"
 EXTRA_ENV=()
 check "GH_REPO of another repo wins"     'GH_REPO=example-org/app gh pr merge 12' allow "$W/guard-clone"
 check "-R of another repo, in a clone"   'gh pr merge 12 -R example-org/app' allow "$W/guard-clone"
@@ -464,6 +465,63 @@ check "GET of a remove route, no key"    'curl https://deploy.example.org/api/pr
 check "GET of a remove route, with a key" 'curl -H "x: $DEPLOY_API_KEY" https://deploy.example.org/api/project.remove' allow
 check "POST of a remove route"           'curl -X POST https://deploy.example.org/api/project.remove -d @b.json' ask
 check "data of a remove route (POST)"    'curl -d @b.json https://deploy.example.org/api/project.remove' ask
+
+echo "=== fix round 2"
+echo "--- a variable in -C or in the path still names the guard"
+check "git -C \"\$PWD\" checkout -- guard file" 'git -C "$PWD" checkout -- plugins/agent-guard-ops/hooks/guard-bash.sh' ask
+check "git -C \$REPO checkout -- guard file"    'git -C $REPO checkout -- plugins/agent-guard-ops/hooks/guard-bash.sh' ask
+check "git restore \"\$PWD/<plugin>\""         'git restore "$PWD/plugins/agent-guard-ops"' ask
+check "git rm with a variable base"            'git -C "$REPO" rm plugins/agent-guard-ops/README.md' ask
+check "mv of \"\$PWD/<plugin>\""               'mv "$PWD/plugins/agent-guard-ops" /tmp/gone' ask
+check "rm of \$REPO/<plugin>/file"              'rm $REPO/plugins/agent-guard-ops/hooks/hooks.json' ask
+check "git -C \"\$PWD\" checkout, other file"  'git -C "$PWD" checkout -- docs/x.md' allow
+check "git restore \"\$PWD/docs\""             'git restore "$PWD/docs"' allow
+check "mv of \"\$PWD/docs\""                   'mv "$PWD/docs" /tmp/docs.old' allow
+echo "--- claude plugin ... --all, a flag before the word plugin, help"
+check "disable --all with a name"              'claude plugin disable --all other-plugin@m' ask
+check "disable -a with a name"                 'claude plugin disable -a other-plugin' ask
+check "uninstall --all with a name"            'claude plugin uninstall --all other-plugin' ask
+check "a flag before the word plugin"          'claude --settings x.json plugin disable agent-guard-ops' ask
+check "a flag before plugins, uninstall"       'claude --debug plugins uninstall agent-guard-ops' ask
+check "a flag before the word, other plugin"   'claude --settings x.json plugin disable other-plugin' allow
+check "plugin disable -h"                      'claude plugin disable -h' allow
+check "plugin disable <guard> --help"          'claude plugin disable agent-guard-ops --help' allow
+check "plugin uninstall --help"                'claude plugin uninstall --help' allow
+echo "--- GH_REPO is read from the command's own assignments, never from text"
+check "--body mentions GH_REPO, in the marketplace clone" 'gh pr merge 3 --body "GH_REPO=example-org/app"' ask "$W/guard-clone"
+check "--body mentions --repo=, in the marketplace clone" 'gh pr merge 3 --body "--repo=example-org/app"' ask "$W/guard-clone"
+check "--body mentions the marketplace, elsewhere"        'gh pr merge 3 --body "GH_REPO=Agents-Store/claude-plugins"' allow "$W/other-clone"
+check "-R with a variable"                     'gh pr merge 3 -R "$TARGET"' ask
+check "GH_REPO with a variable"                'GH_REPO=$TARGET gh pr merge 3' ask
+check "cwd unknown after cd \$DIR"             'cd "$DIR" && gh pr merge 3' ask
+check "an assignment after gh is just an argument" 'gh pr merge 3 GH_REPO=example-org/app' ask "$W/guard-clone"
+check "env -i GH_REPO=<other> in a clone"      'env -i GH_REPO=example-org/app gh pr merge 3' allow "$W/guard-clone"
+check "GH_REPO=<other> and -R <marketplace>"   'GH_REPO=example-org/app gh pr merge 3 -R Agents-Store/claude-plugins' ask "$W/other-clone"
+echo "--- httpie and xh: the method word decides"
+check "http POST remove route"                 'http POST https://deploy.example.org/api/compose.delete' ask
+check "xh post remove route"                   'xh post https://deploy.example.org/api/compose.delete' ask
+check "http remove route with a data item"     'http https://deploy.example.org/api/compose.delete name=x' ask
+check "http remove route, method unknown"      'http https://deploy.example.org/api/project.remove' ask
+check "http --json PUT remove route"           'http --json PUT https://deploy.example.org/api/project.remove' ask
+check "http GET remove route"                  'http GET https://deploy.example.org/api/project.remove' allow
+check "xh get remove route"                    'xh get https://deploy.example.org/api/project.remove' allow
+check "http HEAD remove route"                 'http HEAD https://deploy.example.org/api/project.remove' allow
+check "http POST a read route"                 'http POST https://deploy.example.org/api/project.all' allow
+echo "--- find: a repository with a nested clone is a workspace only for finds that do not filter"
+mkdir -p "$W/nested/vendorclone"; git init -q "$W/nested"; git init -q "$W/nested/vendorclone"
+check "find -name -prune -exec rm, nested clone"  'find . -name node_modules -type d -prune -exec @RMRF@ {} +' allow "$W/nested"
+check "find -name -delete, nested clone"          'find . -name "*.log" -delete' allow "$W/nested"
+check "find -mindepth -maxdepth -exec rm, nested" 'find . -mindepth 1 -maxdepth 1 -exec @RMRF@ {} +' ask "$W/nested"
+check "find -type f -delete, nested clone"        'find . -type f -delete' ask "$W/nested"
+check "find -type f -delete, a plain repo"        'find . -type f -delete' ask
+check "find -name -prune -exec rm, pure workspace" 'find . -name node_modules -prune -exec @RMRF@ {} +' ask "$W"
+echo "--- scratch space and git mv"
+mkdir -p "$T/scratch-clone/plugins/agent-guard-ops/hooks"
+check "rm -rf a throwaway clone's plugins in /tmp" "@RMRF@ $T/scratch-clone/plugins" allow
+check "rm -rf a throwaway clone in /tmp"       "@RMRF@ $T/scratch-clone" allow
+check "git mv a note into plugins/"            'git mv notes.md plugins/' allow
+check "git mv a note into plugins/, -C"        'git -C docs mv notes.md ../plugins/' allow
+check "git mv the plugin away"                 'git mv plugins/agent-guard-ops /tmp/gone' ask
 
 echo "=== no userConfig: no option set, the built-in defaults still guard the host"
 CFG=off

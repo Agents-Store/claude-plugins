@@ -44,7 +44,7 @@ B=guard-bash.test.sh; M=guard-mcp.test.sh; F=guard-files.test.sh
 mutant $B guard-bash.sh "self: plugin folder is a guard path (bash)"  'r"(^|/)agent-guard-ops(/|$)|"' 'r"(^|/)nothing-here(/|$)|"'
 mutant $B guard-bash.sh "self: git checkout/restore/rm/mv of its files" 'if git_sub in ("checkout", "restore", "rm", "mv", "switch"):' 'if False:'
 mutant $B guard-bash.sh "self: gh pr merge in the marketplace"        'if words[:2] == ["pr", "merge"]:' 'if False:'
-mutant $B guard-bash.sh "self: gh pr merge in a clone of it"          'hit = hit or cwd_is_marketplace()' 'hit = hit'
+mutant $B guard-bash.sh "self: gh pr merge in a clone of it"          'state = cwd_marketplace_state()' 'state = False'
 mutant $B guard-bash.sh "self: gh api merge endpoint"                 'if m and is_marketplace(m.group(1), m.group(2)):
                 return "gh api merges' 'if False:
                 return "gh api merges'
@@ -60,10 +60,10 @@ mutant $F guard-files.sh "config: production_paths (files)"            '+ tuple(
 mutant $B guard-bash.sh "config: trusted_domains"                      'return tuple(option_hosts("trusted_domains"))' 'return ()'
 mutant $B guard-bash.sh "config: trusted_api_hosts (trust)"            'return tuple(option_hosts("trusted_api_hosts"))' 'return ()'
 mutant $B guard-bash.sh "config: DELETE on a trusted API host"        'or hl in trusted_api_hosts() or hl.endswith' 'or hl.endswith'
-mutant $B guard-bash.sh "config: Dokploy-style route on a trusted host" '        if hl in trusted_api_hosts() and method and method != "GET":
+mutant $B guard-bash.sh "config: Dokploy-style route on a trusted host" '        if hl in trusted_api_hosts() and route_changes(prog, tokens, method):
             m = re.search' '        if False:
             m = re.search'
-mutant $B guard-bash.sh "config: that route only for a request that changes something" 'if hl in trusted_api_hosts() and method and method != "GET":' 'if hl in trusted_api_hosts():'
+mutant $B guard-bash.sh "config: that route only for a request that changes something" 'return bool(method) and method != "GET"' 'return True'
 mutant $B guard-bash.sh "config: long_running_hours"                   'LONG_LIVED_SECONDS = long_running_seconds()' 'LONG_LIVED_SECONDS = 6 * 3600'
 mutant $B guard-bash.sh "config: a JSON array is read"                 'if raw[0] in "[\"":' 'if False:'
 mutant $B guard-bash.sh "config: a comma or newline list is read"      'return [x.strip() for x in re.split(r"[,\n]", raw) if x.strip()]' 'return []'
@@ -81,15 +81,34 @@ mutant $B guard-bash.sh "gh: options skipped with their values" '        if t in
             continue' '        if False:
             i += 2
             continue'
-mutant $B guard-bash.sh "gh: GH_REPO set inline or through env" 'm = GH_REPO_INLINE_RE.search(raw)' 'm = None'
-mutant $B guard-bash.sh "gh: GH_REPO of the hook environment" 'os.environ.get("GH_REPO", "")' '""'
+mutant $B guard-bash.sh "gh: GH_REPO set inline or through env" 'assigned = env_assignments(pre, "gh").get("GH_REPO", "")' 'assigned = ""'
+mutant $B guard-bash.sh "gh: GH_REPO of the hook environment" 'else os.environ.get("GH_REPO", "")' 'else ""'
 mutant $B guard-bash.sh "git: -C moves the base" 'if tok == "-C" and i + 1 < len(tokens):' 'if False:'
 mutant $B guard-bash.sh "git: --work-tree= moves the base" 'elif tok.startswith("--work-tree="):' 'elif False:'
 mutant $B guard-bash.sh "git: a folder holding the guard folder" 'GUARD_FILE_RE.search(os.path.realpath(p)) or holds_guard_folder(p))' 'GUARD_FILE_RE.search(os.path.realpath(p)))'
 mutant $B guard-bash.sh "mv/rm of the guard folder or its container" 'if prog in ("mv", "rm", "rmdir", "unlink", "shred"):' 'if False:'
 mutant $B guard-bash.sh "mv: only the sources count" '            args = args[:-1]' '            pass'
-mutant $B guard-bash.sh "find: a folder of repositories is wide" 'or folder_of_repositories(resolve(r)) or (unfiltered' 'or (unfiltered'
+mutant $B guard-bash.sh "find: a pure folder of repositories is wide whatever the filters" 'return shape_only or not is_repository(p)' 'return shape_only'
+mutant $B guard-bash.sh "find: a repository with a nested clone is judged like a repository" 'return shape_only or not is_repository(p)' 'return True'
+mutant $B guard-bash.sh "find: a repository is wide when nothing filters (type, depth)" 'return shape_only and bool(precious_dir(r))' 'return False'
 mutant $M guard-mcp.sh "mcp: push_files whose file list cannot be read" 'if tool == "push_files" and not (isinstance(args.get("files"), list) and all(' 'if False and not (isinstance(args.get("files"), list) and all('
+# fix round 2
+mutant $B guard-bash.sh "variable path: the text of the argument is matched" 'return bool(GUARD_FILE_RE.search(arg))' 'return False'
+mutant $B guard-bash.sh "plugin: --all reaches the guards" 'if sub in ("disable", "uninstall", "remove", "rm") and any(t in ("-a", "--all") for t in tokens[1:]):' 'if False:'
+mutant $B guard-bash.sh "plugin: a flag before the word plugin" 'return words[k:]' 'return words[0:] if k == 0 else []'
+mutant $B guard-bash.sh "plugin: help text passes" 'if any(t in ("-h", "--help") for t in tokens[1:]):' 'if False:'
+mutant $B guard-bash.sh "gh: a variable or a missing repo value asks" 'if repo == "?" or re.search(r"[$`(]", repo):' 'if False:'
+mutant $B guard-bash.sh "gh: the clone counts with a hook-env GH_REPO" 'if not hit and (not repo or from_env):' 'if not hit and (not repo):'
+mutant $B guard-bash.sh "gh: an unknown directory asks" 'hit = state is not False' 'hit = state is True'
+mutant $B guard-bash.sh "gh: -R is read only where an option stands" 'i += 2 if t in GH_VALUE_OPTS else 1' 'i += 1'
+mutant $B guard-bash.sh "gh: assignments only before the program" 'if program_name(t) == prog and not ASSIGNMENT_RE.match(t):' 'if False:'
+mutant $B guard-bash.sh "httpie: the method word decides (GET passes)" 'return httpie_method(tokens) not in ("GET", "HEAD")' 'return True'
+mutant $B guard-bash.sh "httpie: a POST asks" 'return httpie_method(tokens) not in ("GET", "HEAD")' 'return False'
+mutant $B guard-bash.sh "httpie: an undecided method keeps the check on" '    return "UNKNOWN"' '    return "GET"'
+mutant $B guard-bash.sh "scratch: a throwaway clone in /tmp" '    if scratch(p):
+        return False  # a throwaway clone in /tmp is meant to be removed' '    if False:
+        return False'
+mutant $B guard-bash.sh "git mv: only the sources count" 'paths = paths[:-1]  # the sources: `git mv notes.md plugins/` is everyday work' 'pass'
 # built-in defaults of the host
 mutant $B guard-bash.sh "default: a repository is precious (rm -rf)"   '    if holds_repository(p):
         return p' '    if False:
