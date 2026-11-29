@@ -1192,6 +1192,8 @@ def precious_dir(path):
         return p
     if p.endswith(("/.git", "/.git/objects", "/.git/refs")):
         return p
+    if len(parts) == 1:
+        return p  # a folder directly under /: a workspace root, a data volume, an application root; whether it exists here or not
     if holds_repository(p):
         return p
     if len(parts) >= 3 and parts[-3] == ".claude" and parts[-2] == "worktrees":

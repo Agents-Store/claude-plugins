@@ -15,7 +15,7 @@ check() {
   report "$tool $path" "$want" "$got" "$rc" "output: $out"
 }
 
-[ -x "$HOOK" ] && echo "ok   hook is executable" || { echo "FAIL hook is not executable"; failures=$((failures + 1)); }
+[ -x "$HOOK" ] && echo "ok   hook is executable" || { echo "FAIL hook is not executable"; note_fail "hook is not executable"; }
 
 H="$HOME_T"
 echo "--- guards, settings, host: ask"
@@ -114,16 +114,16 @@ report "no HOME at all: an ordinary file" allow "$(printf '%s' "$out" | decision
 
 echo "--- the hook itself"
 out="$(printf 'not json' | run_hook "$HOOK")"
-case "$out" in *'"ask"'*) echo "ok   bad JSON -> ask" ;; *) echo "FAIL bad JSON: $out"; failures=$((failures + 1)) ;; esac
+case "$out" in *'"ask"'*) echo "ok   bad JSON -> ask" ;; *) echo "FAIL bad JSON: $out"; note_fail "bad JSON" ;; esac
 out="$(printf '' | run_hook "$HOOK")"
-[ "$out" = "{}" ] && echo "ok   empty stdin -> no decision" || { echo "FAIL empty stdin: $out"; failures=$((failures + 1)); }
+[ "$out" = "{}" ] && echo "ok   empty stdin -> no decision" || { echo "FAIL empty stdin: $out"; note_fail "empty stdin"; }
 out="$(printf '{"tool_name":"Edit","tool_input":{"file_path":42}}' | run_hook "$HOOK")"
-[ "$out" = "{}" ] && echo "ok   a non-string path -> no decision, no crash" || { echo "FAIL non-string path: $out"; failures=$((failures + 1)); }
+[ "$out" = "{}" ] && echo "ok   a non-string path -> no decision, no crash" || { echo "FAIL non-string path: $out"; note_fail "non-string path"; }
 
 SH="$T/shim"
 # python3 on PATH fails the way a pyenv shim does when .python-version names a version that is not installed
 mkdir -p "$SH/bin" "$SH/home/.claude"; printf '#!/bin/sh\necho "pyenv: version is not installed" >&2\nexit 1\n' > "$SH/bin/python3"; chmod +x "$SH/bin/python3"
 out="$(printf '{"tool_name":"Edit","tool_input":{"file_path":"/tmp/a.txt"}}' | HOME="$SH/home" PATH="$SH/bin:$PATH" "$HOOK")"
-[ "$out" = "{}" ] && echo "ok   broken python3 on PATH: an ordinary file passes" || { echo "FAIL broken python3 on PATH: $out"; failures=$((failures + 1)); }
+[ "$out" = "{}" ] && echo "ok   broken python3 on PATH: an ordinary file passes" || { echo "FAIL broken python3 on PATH: $out"; note_fail "broken python3 on PATH"; }
 
 finish guard-files.test.sh

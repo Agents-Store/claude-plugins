@@ -16,7 +16,7 @@ check() {
   report "$tool $input" "$want" "$decision" "$rc" "output: $out"
 }
 
-[ -x "$HOOK" ] && echo "ok   hook is executable" || { echo "FAIL hook is not executable"; failures=$((failures + 1)); }
+[ -x "$HOOK" ] && echo "ok   hook is executable" || { echo "FAIL hook is not executable"; note_fail "hook is not executable"; }
 
 echo "--- Dokploy: reads and everyday work pass "
 for t in project-all project-one compose-one deployment-allByCompose deployment-readLogs compose-readLogs \
@@ -92,18 +92,18 @@ check mcp__demo-cms__findPosts '{}' allow
 check Bash '{"command":"ls"}' allow
 check mcp__broken '{}' ask
 out="$(printf 'not json' | "$HOOK")"
-[ "$(printf '%s' "$out" | decision_of)" = ask ] && echo "ok   bad JSON -> ask" || { echo "FAIL bad JSON: $out"; failures=$((failures + 1)); }
+[ "$(printf '%s' "$out" | decision_of)" = ask ] && echo "ok   bad JSON -> ask" || { echo "FAIL bad JSON: $out"; note_fail "bad JSON"; }
 no_py="$T/nopy"; mkdir -p "$no_py"
 for bin in bash cat; do ln -s "$(type -P "$bin")" "$no_py/$bin"; done
 sed 's#^PY=/usr/bin/python3$#PY=/nonexistent/python3#' "$HOOK" > "$no_py/nopy.sh"; chmod +x "$no_py/nopy.sh"
 out="$(printf '{"tool_name":"mcp__dokploy__compose-deploy","tool_input":{}}' | PATH="$no_py" "$no_py/nopy.sh")"
-[ "$(printf '%s' "$out" | decision_of)" = ask ] && echo "ok   python3 missing -> ask" || { echo "FAIL python3 missing: $out"; failures=$((failures + 1)); }
+[ "$(printf '%s' "$out" | decision_of)" = ask ] && echo "ok   python3 missing -> ask" || { echo "FAIL python3 missing: $out"; note_fail "python3 missing"; }
 
 SH="$no_py/shim"
 # python3 on PATH fails the way a pyenv shim does when .python-version names a version that is not installed
 mkdir -p "$SH/bin" "$SH/home/.claude"; printf '#!/bin/sh\necho "pyenv: version is not installed" >&2\nexit 1\n' > "$SH/bin/python3"; chmod +x "$SH/bin/python3"
 out="$(printf '{"tool_name":"mcp__dokploy__project-all","tool_input":{}}' | HOME="$SH/home" PATH="$SH/bin:$PATH" "$HOOK")"
-[ "$(printf '%s' "$out" | decision_of)" = allow ] && echo "ok   broken python3 on PATH: a read passes" || { echo "FAIL broken python3 on PATH: $out"; failures=$((failures + 1)); }
+[ "$(printf '%s' "$out" | decision_of)" = allow ] && echo "ok   broken python3 on PATH: a read passes" || { echo "FAIL broken python3 on PATH: $out"; note_fail "broken python3 on PATH"; }
 
 echo "--- the guard guards itself: writes to the marketplace repository that touch the plugin, and its merges"
 S='"owner":"Agents-Store","repo":"claude-plugins"'

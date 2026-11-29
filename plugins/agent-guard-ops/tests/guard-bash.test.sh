@@ -22,7 +22,7 @@ check() {
   report "$label" "$want" "$got" "$rc" "command=$cmd output: $out"
 }
 
-[ -x "$HOOK" ] && echo "ok   hook is executable" || { echo "FAIL hook is not executable"; failures=$((failures + 1)); }
+[ -x "$HOOK" ] && echo "ok   hook is executable" || { echo "FAIL hook is not executable"; note_fail "hook is not executable"; }
 
 echo "=== everyday work: no prompt"
 check "substitution"                   'X=$(git rev-parse HEAD); echo $X' allow
@@ -99,7 +99,12 @@ check "@RMRF@ a worktree"              "@RMRF@ $P/.claude/worktrees/feature-x" a
 check "@RMRF@ @OPT@/demo (built-in)"       '@RMRF@ @OPT@/example-app' ask
 check "@RMRF@ /"                       '@RMRF@ /' ask
 check "rm /etc file"                   'rm @ETC@/nginx/conf.d/x.conf' ask
-check "@RMRF@ after cd /"              'cd / && @RMRF@ projects' ask
+check "@RMRF@ after cd /"              'cd / && @RMRF@ demo-data' ask
+check "@RMRF@ a top-level folder"       '@RMRF@ /demo-data' ask
+check "@RMRF@ a top-level folder, slash" '@RMRF@ /demo-data/' ask
+check "@RMRF@ a folder inside /tmp"     '@RMRF@ /tmp/demo-data' allow
+check "@RMRF@ a folder inside @VARTMP@" '@RMRF@ @VARTMP@/demo-data' allow
+check "rm of a top-level file"          'rm -f /demo-file' allow
 check "find / -delete"                 'find / -name "*.bak" -delete' ask
 check "find /opt -exec rm"             'find /opt -name x -exec @RMRF@ {} +' ask
 check "docker volume rm"               'docker volume rm shop_pg' ask
@@ -290,26 +295,26 @@ check "ln -s inside the repo"          'ln -s ../shared/config.ts src/config.ts'
 
 echo "=== the hook itself"
 out="$(printf 'not json' | "$HOOK")"
-[ "$(printf '%s' "$out" | decision_of)" = ask ] && echo "ok   bad JSON -> ask" || { echo "FAIL bad JSON: $out"; failures=$((failures + 1)); }
+[ "$(printf '%s' "$out" | decision_of)" = ask ] && echo "ok   bad JSON -> ask" || { echo "FAIL bad JSON: $out"; note_fail "bad JSON"; }
 no_py="$T/nopy"; mkdir -p "$no_py"; for bin in bash cat dirname; do ln -s "$(type -P "$bin")" "$no_py/$bin"; done
 sed 's#^PY=@USR@/bin/python3$#PY=/nonexistent/python3#' "$HOOK" > "$T/nopy.sh"; chmod +x "$T/nopy.sh"
 out="$(printf '{"tool_name":"Bash","tool_input":{"command":"%s /"}}' "$(tok @RMRF@)" | PATH="$no_py" "$T/nopy.sh")"
-[ "$(printf '%s' "$out" | decision_of)" = ask ] && echo "ok   python3 missing -> ask" || { echo "FAIL python3 missing: $out"; failures=$((failures + 1)); }
+[ "$(printf '%s' "$out" | decision_of)" = ask ] && echo "ok   python3 missing -> ask" || { echo "FAIL python3 missing: $out"; note_fail "python3 missing"; }
 
 SH="$T/shim"
 # python3 on PATH fails the way a pyenv shim does when .python-version names a version that is not installed
 mkdir -p "$SH/bin" "$SH/home/.claude"; printf '#!/bin/sh\necho "pyenv: version is not installed" >&2\nexit 1\n' > "$SH/bin/python3"; chmod +x "$SH/bin/python3"
 out="$(printf '{"tool_name":"Bash","tool_input":{"command":"ls"}}' | HOME="$SH/home" PATH="$SH/bin:$PATH" "$HOOK")"
-[ "$(printf '%s' "$out" | decision_of)" = allow ] && echo "ok   broken python3 on PATH: ls passes" || { echo "FAIL broken python3 on PATH, ls: $out"; failures=$((failures + 1)); }
+[ "$(printf '%s' "$out" | decision_of)" = allow ] && echo "ok   broken python3 on PATH: ls passes" || { echo "FAIL broken python3 on PATH, ls: $out"; note_fail "broken python3 on PATH, ls"; }
 out="$(printf '{"tool_name":"Bash","tool_input":{"command":"%s /"}}' "$(tok @RMRF@)" | HOME="$SH/home" PATH="$SH/bin:$PATH" "$HOOK")"
-case "$out" in *"rm removes /"*) echo "ok   broken python3 on PATH: a root removal still asks for its own reason" ;; *) echo "FAIL broken python3 on PATH, rm: $out"; failures=$((failures + 1)) ;; esac
+case "$out" in *"rm removes /"*) echo "ok   broken python3 on PATH: a root removal still asks for its own reason" ;; *) echo "FAIL broken python3 on PATH, rm: $out"; note_fail "broken python3 on PATH, rm" ;; esac
 
 # the analysis fails twice (a real bug): ask, and log the exit code — never the command
 mkdir -p "$T/home/.claude"; sed 's/^sys.exit(0)$/sys.exit(3)/' "$HOOK" > "$T/broken.sh"; chmod +x "$T/broken.sh"
 out="$(printf '{"tool_name":"Bash","tool_input":{"command":"ls SECRET_IN_COMMAND"}}' | HOME="$T/home" "$T/broken.sh")"
-[ "$(printf '%s' "$out" | decision_of)" = ask ] && echo "ok   analysis fails twice -> ask" || { echo "FAIL broken analysis: $out"; failures=$((failures + 1)); }
+[ "$(printf '%s' "$out" | decision_of)" = ask ] && echo "ok   analysis fails twice -> ask" || { echo "FAIL broken analysis: $out"; note_fail "broken analysis"; }
 grep -q 'failed twice (exit 3)' "$T/home/.claude/guard-errors.log" 2>/dev/null && ! grep -q SECRET_IN_COMMAND "$T/home/.claude/guard-errors.log" \
-  && echo "ok   the failure is logged without the command" || { echo "FAIL guard-errors.log"; failures=$((failures + 1)); }
+  && echo "ok   the failure is logged without the command" || { echo "FAIL guard-errors.log"; note_fail "guard-errors.log"; }
 
 echo "=== the guard guards itself: its own files and the merge that changes them ask"
 # a clone of the plugin repository (its remote is the marketplace repository) and one of another repository
