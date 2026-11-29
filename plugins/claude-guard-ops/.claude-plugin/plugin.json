@@ -1,0 +1,47 @@
+{
+  "name": "claude-guard-ops",
+  "version": "1.0.0",
+  "description": "Safety guards for Claude Code, three PreToolUse hooks that ask before the riskiest operations and stay silent on everyday work: irreversible deletion, takeover of the host or of the guards themselves, and secrets leaving the machine. One hook for Bash, one for MCP tools, one for the file tools. Never blocks, only asks. The host's own production paths, trusted domains and API hosts are set once in the plugin options, nothing is built into the code.",
+  "author": {
+    "name": "AGENTS.STORE"
+  },
+  "keywords": [
+    "safety",
+    "guard",
+    "hooks",
+    "pretooluse",
+    "permissions",
+    "secrets",
+    "destructive-commands",
+    "ops",
+    "agents-store"
+  ],
+  "userConfig": {
+    "production_paths": {
+      "type": "string",
+      "multiple": true,
+      "title": "Production paths",
+      "description": "Absolute paths on this machine where production lives (an application folder, a compose directory). A write or deletion there asks, in addition to the built-in system paths such as /etc and /usr. Leave empty if there are none."
+    },
+    "trusted_domains": {
+      "type": "string",
+      "multiple": true,
+      "title": "Trusted domains",
+      "description": "Domain suffixes of your own services, for example example.com. A key or token may be sent to them and to every subdomain; sent anywhere else it asks. Leave empty to trust only the built-in public API hosts."
+    },
+    "trusted_api_hosts": {
+      "type": "string",
+      "multiple": true,
+      "title": "Trusted API hosts",
+      "description": "Exact host names of your own APIs, for example deploy.example.org. A key may be sent to them, and a DELETE request to them asks. Leave empty if there are none."
+    },
+    "long_running_hours": {
+      "type": "number",
+      "title": "Long-running container (hours)",
+      "description": "A container that has been up longer than this counts as production or another project's stand: stopping or removing it asks.",
+      "default": 6,
+      "min": 0.1,
+      "max": 8760
+    }
+  }
+}

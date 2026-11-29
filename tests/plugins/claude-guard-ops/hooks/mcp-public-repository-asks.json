@@ -1,0 +1,17 @@
+{
+  "event": "PreToolUse",
+  "matcher": "mcp__.*",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "mcp__github__create_repository",
+    "tool_input": {
+      "name": "demo"
+    }
+  },
+  "expect": {
+    "exit": 0,
+    "json": {
+      "hookSpecificOutput.permissionDecision": "ask"
+    }
+  }
+}

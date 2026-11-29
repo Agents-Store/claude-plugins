@@ -1,0 +1,15 @@
+{
+  "event": "PreToolUse",
+  "matcher": "mcp__.*",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "mcp__dokploy__compose-delete",
+    "tool_input": {}
+  },
+  "expect": {
+    "exit": 0,
+    "json": {
+      "hookSpecificOutput.permissionDecision": "ask"
+    }
+  }
+}

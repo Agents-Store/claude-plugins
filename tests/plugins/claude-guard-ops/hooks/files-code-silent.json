@@ -1,0 +1,17 @@
+{
+  "event": "PreToolUse",
+  "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Edit",
+    "tool_input": {
+      "file_path": "src/index.ts",
+      "old_string": "a",
+      "new_string": "b"
+    }
+  },
+  "expect": {
+    "exit": 0,
+    "stdout_contains": "{}"
+  }
+}
