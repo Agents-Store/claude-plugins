@@ -223,11 +223,11 @@ def sentence(root, today=None):
     never, old, limit = got
     parts = []
     if never:
-        parts.append('ни разу не сверяли: %s' % ', '.join(never[:5])
-                     + (' и ещё %d' % (len(never) - 5) if len(never) > 5 else ''))
+        parts.append('never reconciled: %s' % ', '.join(never[:5])
+                     + (' and %d more' % (len(never) - 5) if len(never) > 5 else ''))
     if old:
-        parts.append('не сверяли дольше %d дней: %s'
+        parts.append('not reconciled for over %d days: %s'
                      % (limit, ', '.join('%s (%d)' % kv for kv in old[:4]))
-                     + (' и ещё %d' % (len(old) - 4) if len(old) > 4 else ''))
-    return ('Документы и код: %s. Сверка — /macstack-dev:check --code; она пишет '
-            'вердикт по каждому кейсу в журнал и двигает даты.' % '; '.join(parts))
+                     + (' and %d more' % (len(old) - 4) if len(old) > 4 else ''))
+    return ('Documents and code: %s. Reconcile with /macstack-dev:check --code; it writes '
+            'a verdict per case to the journal and moves the dates.' % '; '.join(parts))

@@ -39,7 +39,7 @@ IGNORED_NAME = ('package-lock.json', 'pnpm-lock.yaml', 'yarn.lock',
 def quiet(reason=''):
     """Silence is not an error. Exit with zero and no output."""
     if os.environ.get('MACSTACK_HOOK_DEBUG'):
-        sys.stderr.write('macstack-hook: молчу (%s)\n' % (reason or 'нечего сказать'))
+        sys.stderr.write('macstack-hook: staying quiet (%s)\n' % (reason or 'nothing to say'))
     sys.exit(0)
 
 
@@ -107,21 +107,21 @@ def main():
         payload = {}
     # A repeat entry of the same hook: a second hint about the same thing is superfluous.
     if payload.get('stop_hook_active'):
-        quiet('уже сработал в этом ходе')
+        quiet('already fired this turn')
     # Once per session: a reminder repeated on every turn stops being read, and in
     # parallel sessions with a perpetually dirty tree it went out on nearly every turn.
     marker = reminded_marker(payload.get('session_id'))
     if marker and os.path.exists(marker):
-        quiet('в этой сессии уже напоминал')
+        quiet('already reminded in this session')
 
     cwd = payload.get('cwd') or os.getcwd()
     root = find_root(cwd)
     if not root:
-        quiet('папки macstack/ нет — проект не пользуется стандартом')
+        quiet('no macstack/ folder — the project does not use the standard')
 
     status = run(['git', 'status', '--porcelain'], root)
     if status is None:
-        quiet('git не отвечает или это не репозиторий')
+        quiet('git does not answer or this is not a repository')
 
     changed = []
     for line in status.splitlines():
@@ -132,27 +132,27 @@ def main():
             p = p.split(' -> ')[-1]
         changed.append(p)
     if not changed:
-        quiet('рабочее дерево чистое')
+        quiet('the working tree is clean')
 
     touched_macstack = [p for p in changed if p.startswith('macstack/')]
     if touched_macstack:
-        quiet('macstack/ уже трогали: %d' % len(touched_macstack))
+        quiet('macstack/ was already touched: %d' % len(touched_macstack))
 
     code = [p for p in changed if interesting(p)]
     if not code:
-        quiet('изменилось только то, что поведения не меняет')
+        quiet('only things that do not change behaviour have changed')
 
-    shown = ', '.join(sorted(code)[:4]) + (' и ещё %d' % (len(code) - 4) if len(code) > 4 else '')
+    shown = ', '.join(sorted(code)[:4]) + (' and %d more' % (len(code) - 4) if len(code) > 4 else '')
     msg = (
-        'Незакоммиченных изменений вне macstack/: %d (%s). Папка macstack/ не '
-        'тронута.\n'
-        'Если поведение системы изменилось — запустите /macstack-dev:update: он '
-        'сверит документы с кодом, пересоберёт generated/ и запишет для клиента, '
-        'что изменилось.\n'
-        'Если появилась сущность, маршрут, задание или роль, которых нет в '
-        'документах — /macstack-dev:check --new.\n'
-        'Если это правка, поведения не меняющая, просто скажите об этом и идите '
-        'дальше — это напоминание, а не запрет.'
+        'Uncommitted changes outside macstack/: %d (%s). The macstack/ folder has not '
+        'been touched.\n'
+        'If the behaviour of the system changed, run /macstack-dev:update: it '
+        'reconciles the documents with the code, rebuilds generated/ and records for '
+        'the client what changed.\n'
+        'If an entity, route, job or role appeared that is not in the '
+        'documents, run /macstack-dev:check --new.\n'
+        'If this is an edit that does not change behaviour, just say so and move '
+        'on — this is a reminder, not a prohibition.'
         % (len(code), shown)
     )
     # We talk about the documents falling behind ONLY here, together with a message
