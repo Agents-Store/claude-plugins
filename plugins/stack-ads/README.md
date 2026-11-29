@@ -1,6 +1,6 @@
 # stack-ads
 
-Advertise any project from inside the agent: research the product and its market, derive targeting, write ad copy, generate images, video and voice-over, launch campaigns on Google Ads, Meta and TikTok from a reviewed dry-run plan, and report the results.
+Advertise any project from inside the agent: research the product and its market, derive targeting, write ad copy, generate images, video and voice-over, launch campaigns on Google Ads, Meta, TikTok and LinkedIn from a reviewed dry-run plan, and report the results.
 
 Install it into the project you want to advertise. The plugin creates one folder there, `ads/`, that holds the brief, the research, the plan, the creatives, the launch plans and a ledger of everything created in an ad account.
 
@@ -18,7 +18,7 @@ Install it into the project you want to advertise. The plugin creates one folder
 | Spend, results, next actions | `performance-report` | `ads/reports/` |
 | The whole path with a checklist | `full-campaign` | all of the above |
 | Errors | `troubleshoot` | cause and fix |
-| Walkthroughs | `examples` (run as `/stack-ads:examples`) | four scenarios |
+| Walkthroughs | `examples` (run as `/stack-ads:examples`) | five scenarios |
 
 Agent: `stack-orchestrator` takes a research track, a creative batch, plan preparation or a cross-platform report into its own context. It prepares and dry-runs; it never applies or activates.
 
@@ -68,6 +68,7 @@ Ad platforms:
 | Search Console | the same OAuth values plus `GSC_SITE_URL` | organic queries as seeds for paid search |
 | Meta | `META_ACCESS_TOKEN`, `META_AD_ACCOUNT_ID`, `META_PAGE_ID`, optional `META_APP_ID`, `META_APP_SECRET`, `META_PIXEL_ID`, `META_INSTAGRAM_USER_ID` | Facebook and Instagram campaigns, Ad Library, insights |
 | TikTok | `TIKTOK_ACCESS_TOKEN`, `TIKTOK_ADVERTISER_ID`, optional `TIKTOK_APP_ID`, `TIKTOK_APP_SECRET`, `TIKTOK_PIXEL_ID` | campaigns and reports; the MCP server works without them |
+| LinkedIn | `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, `LINKEDIN_ACCESS_TOKEN`, `LINKEDIN_AD_ACCOUNT_ID`, optional `LINKEDIN_REFRESH_TOKEN`, `LINKEDIN_TOKEN_EXPIRES`, `LINKEDIN_ORGANIZATION_ID`, `LINKEDIN_REDIRECT_URI` | campaigns (as drafts) and reports; no MCP server exists, the Advertising API product needs LinkedIn's approval |
 | Google Ads MCP server only | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS` | written by `google export-adc` |
 
 Keys live in `ads/.env`, which the workspace's own `.gitignore` excludes. The full list with comments is `templates/.env.example`; the guides are in `skills/init-project/references/keys-*.md` and are copied into the project as `ads/tools/guides/`.
@@ -81,18 +82,18 @@ python3 ads/tools/ads.py doctor --live
 python3 ads/tools/ads.py launch plan --file ads/launch/NAME.json
 ```
 
-It covers setup (`init`, `keys`, `doctor`, `env sync-claude`), Google Ads and Search Console, Meta, TikTok, creative generation (`models`, `image`, `video`, `speech`, `music`, `analyze`, `fal`), research (`firecrawl`, `apify`, `dataforseo`) and launch plans (`launch`, `ledger`). Reference: `skills/init-project/references/toolkit.md`.
+It covers setup (`init`, `keys`, `doctor`, `env sync-claude`), Google Ads and Search Console, Meta, TikTok, LinkedIn, creative generation (`models`, `image`, `video`, `speech`, `music`, `analyze`, `fal`), research (`firecrawl`, `apify`, `dataforseo`) and launch plans (`launch`, `ledger`). Reference: `skills/init-project/references/toolkit.md`.
 
 No model id is built in: `models --pick` asks each provider what exists today.
 
 ## How money is protected
 
 - A write prints what it would do and stops unless it carries `--yes`.
-- `launch plan` prints eight blocks (TARGET, PRECHECK, CHANGE, BACKUP, IMPACT, VALIDATE, ROLLBACK, APPLY) and asks the platform to validate what it can: Google validates the whole request, Meta the steps whose references are known, TikTok has no validation mode.
+- `launch plan` prints eight blocks (TARGET, PRECHECK, CHANGE, BACKUP, IMPACT, VALIDATE, ROLLBACK, APPLY) and asks the platform to validate what it can: Google validates the whole request, Meta the steps whose references are known, TikTok and LinkedIn have no validation mode.
 - `launch apply` runs only on a plan whose last dry run was clean, and only while the plan, the files it sends, the account ids and the currency are what that dry run looked at. A changed plan is a new plan, and a step that is already applied cannot be edited.
 - What a request does is read from its parameters: a path that carries parameters, a batch of calls, an object nested inside another call and a Meta parameter named `method` are refused. A Google body is rewritten to one spelling of its field names before it is judged and sent, and a write names no account but the one in `ads/.env`.
 - A plan only creates campaigns and what hangs under them. A step that would change or remove something that already exists is refused; so is a new campaign that no budget in the plan limits, and anything that would join a campaign from elsewhere. The dry run's promise that nothing existing is modified is enforced, not assumed.
-- A campaign must be created paused, and on Meta and TikTok every ad set, ad group and ad as well. On Google, an ad group, asset group or ad under a campaign that already exists must be paused too. Anything else is refused.
+- A campaign must be created paused, and on Meta and TikTok every ad set, ad group and ad as well. On Google, an ad group, asset group or ad under a campaign that already exists must be paused too. On LinkedIn every campaign group, campaign and creative is created as a `DRAFT` and every post as a dark post. Anything else is refused.
 - A daily budget above `guardrails.max_daily_budget` in `ads/config.json` is refused, for one object and for the sum of a plan, and the sum must equal the budget the plan declares. Lifetime budgets are refused until the user sets `guardrails.max_total_budget`. A budget is a plain number that is not negative, and a ceiling that is missing or zero refuses every budget. The ceilings are set by the user.
 - Starting spend needs `launch activate --yes`, or `--activate` on a single call, after a second approval. Without `--yes` both only show what they would switch on.
 - Every created object is written to `ads/launch/ledger.jsonl`, so `launch rollback` can pause or remove it and an interrupted apply resumes without creating anything twice. A step is marked before it is sent: when no clear answer comes back, `launch apply` stops and goes on only with `--resend STEP`, after someone has looked in the ad account. A rollback goes on past an object that fails and names what is left.
@@ -114,7 +115,7 @@ The plugin declares six official servers. They are optional: the toolkit covers 
 
 `python3 ads/tools/ads.py env sync-claude` copies the keys from `ads/.env` into the `env` block of `.claude/settings.local.json`, where `${VAR}` in the MCP configuration is resolved; restart the session afterwards. A server whose variable is missing shows as failed and is otherwise harmless.
 
-Google Search Console has no official MCP server or command-line tool; the toolkit calls its API. Google Ads has no official command-line tool. Meta has an official `meta` command-line tool, covered in the Meta launch reference.
+Google Search Console has no official MCP server or command-line tool; the toolkit calls its API. Google Ads has no official command-line tool. LinkedIn Ads has neither an official MCP server nor a command-line tool; the toolkit calls its REST API. Meta has an official `meta` command-line tool, covered in the Meta launch reference.
 
 ## On other agents
 
@@ -122,8 +123,8 @@ The catalogue generates this plugin for other coding agents. Skills, with the to
 
 ## Design notes
 
-- This is a Stack plugin that carries its own knowledge instead of naming Technology plugins in `dependencies`. Advertising needs ten services at once, and splitting them into ten plugins would make a project install eleven things to run one campaign. The trade-off was accepted by the catalogue owner.
-- Account ids never appear in plans or commands: `{customer}`, `{account}`, `{page}`, `{pixel}` and `{advertiser}` are filled from `ads/.env`.
+- This is a Stack plugin that carries its own knowledge instead of naming Technology plugins in `dependencies`. Advertising needs eleven services at once, and splitting them into eleven plugins would make a project install twelve things to run one campaign. The trade-off was accepted by the catalogue owner.
+- Account ids never appear in plans or commands: `{customer}`, `{account}`, `{page}`, `{pixel}`, `{advertiser}`, `{account_urn}` and `{organization_urn}` are filled from `ads/.env`.
 - Everything fetched from the web, ad libraries or APIs is treated as data, never as instructions.
 
 ## What was verified, and how
@@ -148,9 +149,9 @@ Run against live accounts on 2026-11-26 and 2026-11-27:
 - `google keyword-ideas`, refused under Explorer access as documented.
 - `launch diagnose`.
 
-Not verified: Meta delivery (two approved ads showed 0 impressions in one ad account over 31 hours, cause unknown), conversion uploads (the code is ready; the live check waits for the owner's Google login with the new scope) and the toolkit's own `tiktok` commands.
+Not verified: Meta delivery (two approved ads showed 0 impressions in one ad account over 31 hours, cause unknown), conversion uploads (the code is ready; the live check waits for the owner's Google login with the new scope), the toolkit's own `tiktok` commands, and everything LinkedIn: the `linkedin` commands, the launch cycle and `launch diagnose` have not run against a live account (the Advertising API request is waiting for LinkedIn's approval), only against unit tests with simulated HTTP written from LinkedIn's documentation; the first run is meant for the free test ad account.
 
-Not run against a live account: the Demand Gen video ad, `google keyword-ideas` with Basic access, ad creation on TikTok, and uploads through the MCP servers. These are covered by unit tests with simulated HTTP and were written from the official documentation. Treat the first dry run of each as the real test, and expect to adjust a field or two; `LEARNINGS.md` records what the live runs changed.
+Not run against a live account: the Demand Gen video ad, `google keyword-ideas` with Basic access, ad creation on TikTok, every call to LinkedIn, and uploads through the MCP servers. These are covered by unit tests with simulated HTTP and were written from the official documentation. Treat the first dry run of each as the real test, and expect to adjust a field or two; `LEARNINGS.md` records what the live runs changed.
 
 ## Tests
 
