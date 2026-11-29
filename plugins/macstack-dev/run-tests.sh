@@ -28,7 +28,7 @@ find "$ROOT/skills" "$ROOT/tests" -name 'test_*.py' 2>/dev/null | sort > "$LIST"
 
 FOUND=$(wc -l < "$LIST" | tr -d ' ')
 if [ "$FOUND" -eq 0 ]; then
-    echo "тестов не найдено под $ROOT/skills — это ошибка, а не пустой прогон" >&2
+    echo "no tests found under $ROOT/skills — that is an error, not an empty run" >&2
     exit 1
 fi
 
@@ -41,15 +41,13 @@ done < "$LIST"
 
 printf '\n'
 if [ -s "$MARK" ]; then
-    echo "ЕСТЬ ПАДЕНИЯ — см. выше" >&2
+    echo "THERE ARE FAILURES — see above" >&2
     exit 1
 fi
-# Declension by number (Russian grammar): the word "files" changes its form with the count, and
-# a wrong form is not a typo in the output but a line read on every run; a small carelessness in it devalues the rest of the report.
-case "$FOUND" in
-    *1[1-4]) WORD=файлов ;;
-    *1)      WORD=файл ;;
-    *[2-4])  WORD=файла ;;
-    *)       WORD=файлов ;;
-esac
-echo "все тесты плагина прошли ($FOUND $WORD)"
+# Plural by number: "file" or "files", so the summary line reads correctly on every run.
+if [ "$FOUND" -eq 1 ]; then
+    WORD=file
+else
+    WORD=files
+fi
+echo "all plugin tests passed ($FOUND $WORD)"

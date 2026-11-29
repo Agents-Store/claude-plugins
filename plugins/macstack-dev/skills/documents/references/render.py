@@ -839,12 +839,7 @@ def build_full(doc_key, lang, src, body):
 
 
 # ---------------------------------------------------------------- main
-USAGE = '''Использование: render.py [КАТАЛОГ] [--check] [--date ГГГГ-ММ-ДД] [--only ИМЯ]
-
-  КАТАЛОГ   папка macstack (по умолчанию: macstack)
-  --check   не писать, а сказать, разошлись ли файлы со спекой (код 1 при расхождении)
-  --date    дата для строк журнала вместо сегодняшней
-  --only    собрать один документ: architecture | index | requirements | test-cases | readme'''
+# The usage text lives in the catalogue (i18n.py, key `render_usage`): it is tool output.
 
 
 def main():
@@ -862,13 +857,16 @@ def main():
         if a == '--check':
             i += 1; continue
         if a in ('-h', '--help'):
-            print(USAGE); return 0
+            print(msg(doc_lang(positional[0] if positional else 'macstack'),
+                      'render_usage')); return 0
         # Otherwise `--help` ended up in positional and became the PROJECT ROOT:
         # the script created a directory named `--help` and wrote five
         # documents into it. Any flag we do not know is a typo, and
         # silently taking it for a path costs more than refusing.
         if a.startswith('-'):
-            sys.stderr.write('render.py: неизвестный флаг %s\n\n%s\n' % (a, USAGE))
+            ulang = doc_lang(positional[0] if positional else 'macstack')
+            sys.stderr.write('%s\n\n%s\n' % (msg(ulang, 'render_unknown_flag', flag=a),
+                                              msg(ulang, 'render_usage')))
             return 2
         positional.append(a); i += 1
     root = positional[0] if positional else 'macstack'
