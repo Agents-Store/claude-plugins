@@ -1,7 +1,7 @@
-# n8n: плагин выверен по n8n 2.41.6 (последний стабильный релиз на дату выверки 2026-10-03; правила публикации
-# PUBLISH_FORBIDDEN из 2.39+, папки из 2.19+) и внешнему MCP n8n-mcp 2.91.0 (последний релиз на ту же дату; в тексте
-# плагина версия не названа — названы имена и параметры инструментов). Каталог шаблонов api.n8n.io версий не имеет,
-# его описывает документация. Vendored-каталогов в плагине нет, skip_paths не нужен.
+# n8n: the plugin was verified against n8n 2.41.6 (the latest stable release on the verification date 2026-10-03; the publishing rules
+# PUBLISH_FORBIDDEN from 2.39+, folders from 2.19+) and the external MCP n8n-mcp 2.91.0 (the latest release on the same date; the plugin
+# text does not name the version — it names the tool names and parameters). The api.n8n.io template catalog has no versions;
+# the documentation describes it. The plugin has no vendored directories, so skip_paths is not needed.
 [upstream]
 [[upstream.source]]
 kind = "github-release"

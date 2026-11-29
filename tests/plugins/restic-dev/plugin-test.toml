@@ -1,5 +1,5 @@
-# restic: плагин выверен по релизу restic 0.19.1 (LEARNINGS 2026-10-03: коды выхода 0.19, `forget`, `snapshots --latest`).
-# Vendored-путей нет: skip_paths пуст. Скрипт restic-backup.sh — собственный, не копия upstream.
+# restic: the plugin was verified against restic release 0.19.1 (LEARNINGS 2026-10-03: the 0.19 exit codes, `forget`, `snapshots --latest`).
+# No vendored paths: skip_paths is empty. The restic-backup.sh script is our own, not a copy of upstream.
 [upstream]
 skip_paths = []
 [[upstream.source]]

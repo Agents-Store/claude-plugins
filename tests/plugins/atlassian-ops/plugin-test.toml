@@ -1,4 +1,4 @@
-# Рецепты задают JIRA="${JIRA_ROOT}/rest/api/3" и CONF="${CONF_ROOT}/wiki/api/v2".
+# The recipes set JIRA="${JIRA_ROOT}/rest/api/3" and CONF="${CONF_ROOT}/wiki/api/v2".
 [[api]]
 spec = "skills/api-reference/references/jira-openapi-v3.json"
 base_vars = { JIRA = "/rest/api/3", JIRA_ROOT = "" }
@@ -7,8 +7,8 @@ base_vars = { JIRA = "/rest/api/3", JIRA_ROOT = "" }
 spec = "skills/api-reference/references/confluence-openapi-v2.json"
 base_vars = { CONF = "", CONF_ROOT = "" }
 
-# Atlassian Cloud — SaaS без пакета и версии: следим за документацией и changelog.
-# Плагин выверен по снимку OpenAPI-спецификаций и документации от 2026-10-03 (pinned не нужен).
+# Atlassian Cloud is a SaaS with no package and no version: we track the documentation and the changelog.
+# The plugin was verified against a snapshot of the OpenAPI specifications and the documentation dated 2026-10-03 (pinned is not needed).
 [upstream]
 [[upstream.source]]
 kind = "docs"

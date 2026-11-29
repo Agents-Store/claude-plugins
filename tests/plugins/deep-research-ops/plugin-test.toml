@@ -1,6 +1,6 @@
-# Deep research: у плагина нет своего продукта, пакета и версии — он ведёт исследование через серверы web-search-dev
-# (Exa, Firecrawl, Jina, Perplexity). Цепочки fallback и docs/tool_reference.md выверены по их списку инструментов
-# от 2026-10-03 (LEARNINGS 3.1.0). Версионных источников нет, поэтому pinned не нужен: следим за документацией провайдеров.
+# Deep research: the plugin has no product, package or version of its own — it runs research through the web-search-dev servers
+# (Exa, Firecrawl, Jina, Perplexity). The fallback chains and docs/tool_reference.md were verified against their tool list
+# dated 2026-10-03 (LEARNINGS 3.1.0). There are no version sources, so pinned is not needed: we track the providers' documentation.
 [upstream]
 [[upstream.source]]
 kind = "docs"

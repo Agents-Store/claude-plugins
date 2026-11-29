@@ -1,27 +1,27 @@
-# skills/nocobase-* — vendored из upstream NocoBase (nocobase/skills; зеркало делает scripts/sync-nocobase-skills.sh,
-# еженедельный sync его перезаписывает). Их ссылки (nocobase-workflow-manage → nocobase-ui-builder/references/recipes/
-# forms-and-actions.md) и JSON-примеры с `<ПЛЕЙСХОЛДЕРАМИ>`, комментариями и «...» чинятся только синхронизацией.
-# Свои skills плагина (auth, api-reference, cli-recipes, examples, overview) проверяются.
+# skills/nocobase-* are vendored from upstream NocoBase (nocobase/skills; the mirror is made by scripts/sync-nocobase-skills.sh,
+# and the weekly sync overwrites it). Their links (nocobase-workflow-manage → nocobase-ui-builder/references/recipes/
+# forms-and-actions.md) and the JSON examples with `<PLACEHOLDERS>`, comments and "..." are fixed only by the sync.
+# The plugin's own skills (auth, api-reference, cli-recipes, examples, overview) are checked.
 [skip]
 "skill-links" = ["skills/nocobase-*"]
 "skill-snippets" = ["skills/nocobase-*"]
-# L2: наборы срабатывания vendored skills — отдельной задачей после калибровки (spec очереди 2 §1).
+# L2: triggering sets for the vendored skills are a separate task after calibration (queue 2 spec §1).
 "eval-coverage" = ["skills/nocobase-*"]
 
-# Vendored-тесты runtime nocobase-ui-builder (node --test, 99 тестов). docs-consistency.test.js читает README.md плагина
-# (../../README.md, как README апстрима) и требует на строке nocobase-portal-manage фразу «Default dispatcher for NocoBase
-# UI authoring»; она стоит в README плагина. README ведётся вручную, поэтому переформулировка этой строки без фразы
-# ломает unit — а он блокирующий.
+# Vendored runtime tests of nocobase-ui-builder (node --test, 99 tests). docs-consistency.test.js reads the plugin's README.md
+# (../../README.md, like the upstream README) and requires the phrase "Default dispatcher for NocoBase
+# UI authoring" on the nocobase-portal-manage line; it is in the plugin's README. The README is maintained by hand, so rewording that line
+# without the phrase breaks the unit test, and it is blocking.
 [[unit]]
 name = "nocobase-ui-builder runtime"
 run = "node --test ./tests/*.test.js ../scripts/*.test.mjs"
 cwd = "plugins/nocobase-dev/skills/nocobase-ui-builder/runtime"
 needs = ["node"]
 
-# NocoBase: плагин выверен по @nocobase/cli 2.2.20 (stable-канал; README, cli-recipes, LEARNINGS 2026-10-03) и по
-# OpenAPI-снимку ядра NocoBase v2.1.0-beta.29 (references/openapi, api-reference; обновление со стенда 2.2.x в планах).
-# Двадцать skills nocobase-* зеркалятся из nocobase/skills (scripts/sync-nocobase-skills.sh) — их версию ведёт
-# еженедельный sync, refresh их не правит. Свои skills (overview, auth, cli-recipes, api-reference, examples) refresh правит.
+# NocoBase: the plugin was verified against @nocobase/cli 2.2.20 (stable channel; README, cli-recipes, LEARNINGS 2026-10-03) and against the
+# NocoBase core OpenAPI snapshot v2.1.0-beta.29 (references/openapi, api-reference; an update from a 2.2.x stand is planned).
+# The twenty nocobase-* skills are mirrored from nocobase/skills (scripts/sync-nocobase-skills.sh) — their version is driven by
+# the weekly sync, and refresh does not edit them. The own skills (overview, auth, cli-recipes, api-reference, examples) are edited by refresh.
 [upstream]
 skip_paths = ["skills/nocobase-*"]
 [[upstream.source]]

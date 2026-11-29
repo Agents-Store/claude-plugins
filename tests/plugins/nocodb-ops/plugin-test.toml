@@ -1,11 +1,11 @@
-# Self-hosted сервер: tools/list может нести данные инстанса — в снимок только имена.
+# A self-hosted server: tools/list may carry instance data — the snapshot keeps only the names.
 [mcp.nocodb]
 snapshot = "names"
 
-# NocoDB: плагин выверен по релизу NocoDB 2026.11.0 (до 2026-11-27: 2026.10.2) (LEARNINGS 2026-10: контракт MCP Community и Cloud/licensed,
-# записи пачками по 100, фильтры v3). Пакет `nocodb` в npm давно не обновляется (0.301.x) — версию ведёт только
-# GitHub-релиз. Официальный скрипт nocodb.sh живёт в nocodb/agent-skills и не вендорится.
-# Vendored-путей нет: skip_paths пуст.
+# NocoDB: the plugin was verified against NocoDB release 2026.11.0 (until 2026-11-27: 2026.10.2) (LEARNINGS 2026-10: the MCP Community and Cloud/licensed contract,
+# records in batches of 100, v3 filters). The `nocodb` npm package has not been updated for a long time (0.301.x) — the version is driven only by
+# the GitHub release. The official nocodb.sh script lives in nocodb/agent-skills and is not vendored.
+# No vendored paths: skip_paths is empty.
 [upstream]
 skip_paths = []
 reviewed = 2026-11-27

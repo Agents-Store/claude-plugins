@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# scripts/tests/session-doctor.test.sh — фикстур-тест для скилла /session-doctor
+# scripts/tests/session-doctor.test.sh — a fixture test for the /session-doctor skill
 # (.claude/skills/session-doctor/scripts/*.py).
-# Собирает одноразовый профиль Claude Code (CLAUDE_CONFIG_DIR) с транскриптом сессии,
-# субагентом, настройками и плагином; git-проект с .mcp.json; поддельный /proc с командной
-# строкой и окружением процесса claude. Проверяет помощники по отдельности, затем весь отчёт:
-# модель и effort с источником, заложенные ошибки, ни одного значения секрета, код выхода 0.
-# Без сети и без записи за пределами temp. Bash 3.2 / BSD userland.
-# Запуск: ./scripts/tests/session-doctor.test.sh
+# Builds a throwaway Claude Code profile (CLAUDE_CONFIG_DIR) with a session transcript,
+# a subagent, settings and a plugin; a git project with .mcp.json; a fake /proc with the command
+# line and the environment of the claude process. It checks the helpers one by one, then the whole report:
+# the model and effort with their source, the planted errors, not a single secret value, exit code 0.
+# No network and no writes outside temp. Bash 3.2 / BSD userland.
+# Run: ./scripts/tests/session-doctor.test.sh
 set -uo pipefail
 
 # was:
@@ -35,7 +35,7 @@ T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
 
 SID="11111111-2222-""3333-4444-555555555555"   # split: the gate matches uuid shapes in tests/
-PROJ="$T/projects/demo"                     # .../projects/<имя>/ — как родитель на сервере
+PROJ="$T/projects/demo"                     # .../projects/<name>/ — like a parent on the server
 CFG="$T/home/.claude-test"
 SLUG="$(printf '%s' "$PROJ" | sed 's/[^A-Za-z0-9]/-/g')"
 TR="$CFG/projects/$SLUG/$SID.jsonl"
@@ -46,7 +46,7 @@ SECRET_LAUNCH="ghp""_abcdefghijklmnopqrstuvwxyz0123456789"
 SECRET_TOKURL="ghp""_abcdefghijklmnopqrstuvwxyz9876"        # token inside a tracked .mcp.json URL
 SECRET_ANT="sk-""ant-api03-abcdefghijklmnopqrstuvwxyz"
 
-# ── фикстуры ────────────────────────────────────────────────────────────
+# ── fixtures ────────────────────────────────────────────────────────────
 make_project() {
   mkdir -p "$PROJ/.claude/skills/local-skill" "$PROJ/.claude/agents"
   printf '# Demo project\n' > "$PROJ/CLAUDE.md"
@@ -110,13 +110,13 @@ JSON
   cat > "$hooky/hooks/hooks.json" <<'JSON'
 { "hooks": { "SessionStart": [ { "hooks": [ { "type": "prompt", "prompt": "Say hi" } ] } ] } }
 JSON
-  # Другая живая сессия в том же checkout: её pid — этот shell, он точно жив.
+  # Another live session in the same checkout: its pid is this shell, which is certainly alive.
   printf '{"pid": %s, "sessionId": "%s", "cwd": "%s", "status": "idle"}\n' \
     "$$" "99999999-0000-""0000-0000-000000000000" "$PROJ" > "$CFG/sessions/$$.json"
-  # Сессия в git worktree внутри проекта — это отдельный checkout, её считать нельзя.
+  # A session in a git worktree inside the project is a separate checkout and must not be counted.
   printf '{"pid": %s, "sessionId": "%s", "cwd": "%s", "status": "busy"}\n' \
     "$$" "88888888-0000-""0000-0000-000000000000" "$PROJ/.claude/worktrees/wt" > "$CFG/sessions/wt.json"
-  # Устаревшая запись: pid давно занят другой программой (в make_proc это vim), её считать нельзя.
+  # A stale entry: the pid is long taken by another program (in make_proc it is vim), so it must not be counted.
   printf '{"pid": %s, "sessionId": "%s", "cwd": "%s", "status": "idle"}\n' \
     "$PPID" "77777777-0000-""0000-0000-000000000000" "$PROJ" > "$CFG/sessions/stale.json"
 }
@@ -167,7 +167,7 @@ make_profile
 make_proc
 make_transcript
 
-# Весь отчёт: чистое окружение, только то, что задаёт фикстура.
+# The whole report: a clean environment, only what the fixture sets.
 doctor() {
   env -i HOME="$T/home" PATH="$PATH" PYTHONIOENCODING=utf-8 \
     CLAUDE_CONFIG_DIR="$CFG" CLAUDE_CODE_SESSION_ID="$SID" CLAUDE_PID=4242 \
@@ -175,13 +175,13 @@ doctor() {
     python3 "$SCRIPT" --cwd "$PROJ" "$@"
 }
 
-# Один помощник: python3 -c в каталоге скриптов, без __pycache__ в репозитории.
+# One helper: python3 -c in the scripts directory, with no __pycache__ in the repository.
 py() { (cd "$SCRIPTS" && env -i HOME="$T/home" PATH="$PATH" PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1 \
   python3 -c "$1" 2>&1); }
 
 ids_of() { printf '%s' "$1" | jq -r '.findings[].id' | sort -u | tr '\n' ' '; }
 
-# redact() одного текста; текст идёт через окружение, чтобы кавычки в нём ничего не ломали.
+# redact() of one text; the text goes through the environment so that quotes in it break nothing.
 redacted() { (cd "$SCRIPTS" && env -i PATH="$PATH" PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1 CASE="$1" \
   python3 -c 'import os; from doctor_common import redact; print(redact(os.environ["CASE"]))' 2>&1); }
 
@@ -212,8 +212,8 @@ assert_eq "True False" \
 assert_eq "opus sonnet None" \
   "$(py 'from doctor_common import family; print(family("claude-opus-5-5"), family("sonnet[1m]"), family("gpt"))')" \
   "семейство модели по имени"
-# Формы секретов, которые нашло ревью: «текст|то, чего в выводе быть не должно».
-# Префиксы секретов в фикстурах разобраны на плейсхолдеры: гейт ищет формы токенов и в tests/.
+# Secret forms found by the review: "text|what must not appear in the output".
+# The secret prefixes in the fixtures are split into placeholders: the gate looks for token shapes in tests/ too.
 unplace() { local v=$1; v=${v//@SKL@/sk"_live_"}; v=${v//@AKI@/AK"IA"}; v=${v//@GLP@/glp"at-"}; v=${v//@GHP@/gh"p_"}; printf '%s' "$v"; }
 while IFS='|' read -r case secret; do
   case=$(unplace "$case"); secret=$(unplace "$secret")

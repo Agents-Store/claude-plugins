@@ -1,5 +1,5 @@
-# grammY: плагин выверен по grammY 1.46 (Bot API 10.3) и @grammyjs/types 5.0 (README, api-reference, plugins-catalog, setup, scaffold-скрипт).
-# Плагины экосистемы — menu 1.5, commands 1.4, conversations 2.x, runner 2.x. Vendored-путей нет.
+# grammY: the plugin was verified against grammY 1.46 (Bot API 10.3) and @grammyjs/types 5.0 (README, api-reference, plugins-catalog, setup, the scaffold script).
+# The ecosystem plugins are menu 1.5, commands 1.4, conversations 2.x, runner 2.x. No vendored paths.
 [upstream]
 [[upstream.source]]
 kind = "npm"

@@ -1,5 +1,5 @@
-# Directus: плагин выверен по серверу Directus 12.4.1 и @directus/sdk 26.0.0 (README, mcp-tools, sdk-patterns, docker-local-dev, LEARNINGS 2026-10-03).
-# Docker-образ directus/directus идёт теми же номерами, что релиз GitHub, отдельного источника не нужно. Vendored-путей нет.
+# Directus: the plugin was verified against Directus server 12.4.1 and @directus/sdk 26.0.0 (README, mcp-tools, sdk-patterns, docker-local-dev, LEARNINGS 2026-10-03).
+# The directus/directus Docker image uses the same numbers as the GitHub release, so a separate source is not needed. No vendored paths.
 [upstream]
 [[upstream.source]]
 kind = "github-release"

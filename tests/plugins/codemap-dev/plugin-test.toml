@@ -1,9 +1,9 @@
-# playwright: tools/list без запуска браузера. drawio — публичный http, снимается ночью (start по умолчанию — server).
+# playwright: tools/list without launching a browser. drawio is a public http server, snapshotted at night (start defaults to server).
 [mcp.playwright]
 start = "ci"
 
-# Playwright MCP — npm-пакет, плагин закреплён на 0.0.86 (.mcp.json, README, LEARNINGS 2026-11-27).
-# drawio-mcp — размещённый HTTP-сервер без пакета, релизов и тегов: следим только за документацией.
+# Playwright MCP is an npm package, and the plugin is pinned to 0.0.86 (.mcp.json, README, LEARNINGS 2026-11-27).
+# drawio-mcp is a hosted HTTP server with no package, releases or tags: we track only the documentation.
 [upstream]
 reviewed = 2026-11-27
 [[upstream.source]]

@@ -1,16 +1,16 @@
-# start = server (было ci): снимок снят с реальным env, и слова из описаний, совпавшие со значениями env,
-# записаны как ${ИМЯ}; CI без env получает исходный текст — WARN «изменились описания». Сравнение — ночью.
+# start = server (was ci): the snapshot was taken with the real env, and description words that matched env values
+# are recorded as ${NAME}; CI without the env gets the original text — a WARN about changed descriptions (the tool prints it in Russian). The comparison runs at night.
 [mcp.trigger-dev]
 start = "server"
 env = { TRIGGER_ACCESS_TOKEN = "dummy", TRIGGER_API_URL = "https://trigger.example.com" }
 
-# start = server (было ci): снимок снят с реальным env, и слова из описаний, совпавшие со значениями env,
-# записаны как ${ИМЯ}; CI без env получает исходный текст — WARN «изменились описания». Сравнение — ночью.
+# start = server (was ci): the snapshot was taken with the real env, and description words that matched env values
+# are recorded as ${NAME}; CI without the env gets the original text — a WARN about changed descriptions (the tool prints it in Russian). The comparison runs at night.
 [mcp.n8n-mcp-external]
 start = "server"
 env = { N8N_API_URL = "https://n8n.example.com", N8N_API_KEY = "dummy" }
 
-# Self-hosted серверы: tools/list может нести имена баз и таблиц инстанса — в снимок только имена.
+# Self-hosted servers: tools/list may carry the names of the instance's databases and tables — the snapshot keeps only the names.
 [mcp.n8n-native-mcp]
 snapshot = "names"
 
@@ -23,11 +23,11 @@ snapshot = "names"
 [mcp.nocobase-dev]
 snapshot = "names"
 
-# Стек описывает архитектуру и версий продуктов в тексте не называет (LEARNINGS 2026-10-03, вариант A). С refresh
-# 2026-11-27 выверен по релизам сервисов напрямую — его технологические плагины (n8n-dev, nocodb-ops, nocobase-dev,
-# postgresql-external-dev, trigger-dev) могут быть выверены по более старым: n8n-mcp и trigger.dev — серверы из
-# .mcp.json, остальное — сервисы, которые они соединяют.
-# Vendored-путей нет.
+# The stack describes architecture and does not name product versions in its text (LEARNINGS 2026-10-03, variant A). With the refresh
+# of 2026-11-27 it was verified directly against the services' releases — its technology plugins (n8n-dev, nocodb-ops, nocobase-dev,
+# postgresql-external-dev, trigger-dev) may have been verified against older ones: n8n-mcp and trigger.dev are servers from
+# .mcp.json, and the rest are the services they connect.
+# No vendored paths.
 [upstream]
 reviewed = 2026-11-27
 [[upstream.source]]

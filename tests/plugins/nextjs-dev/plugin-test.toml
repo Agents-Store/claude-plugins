@@ -1,9 +1,9 @@
-# 2026-10-04 owner accepted: testing-patterns — справочный skill (503 строки), грузится по требованию; skill-budget — advisory.
+# 2026-10-04 owner accepted: testing-patterns is a reference skill (503 lines), loaded on demand; skill-budget is advisory.
 [skip]
 "skill-budget" = ["skills/testing-patterns/SKILL.md"]
 
-# Next.js: плагин выверен по next 16.4.6 (README, setup, security-patterns, cache-components, LEARNINGS 2026-11-24; ноябрьский security-релиз).
-# Vendored-путей нет: skip_paths не нужен. next-devtools-mcp сверяет mcp-list, здесь он не перечисляется.
+# Next.js: the plugin was verified against next 16.4.6 (README, setup, security-patterns, cache-components, LEARNINGS 2026-11-24; the November security release).
+# No vendored paths: skip_paths is not needed. next-devtools-mcp is checked by mcp-list and is not listed here.
 [upstream]
 reviewed = 2026-11-24
 [[upstream.source]]

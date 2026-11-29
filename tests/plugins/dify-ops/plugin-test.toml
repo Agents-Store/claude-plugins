@@ -1,5 +1,5 @@
-# Dify self-hosted: плагин выверен по релизу 1.20.0 (раскладка docker/ с envs/**/*.defaults, Compose >= 2.35.0, Weaviate-gate на 1.17.1).
-# Образы и compose-файл едут в одном релизе langgenius/dify, поэтому отдельный docker-источник не нужен.
+# Dify self-hosted: the plugin was verified against release 1.20.0 (the docker/ layout with envs/**/*.defaults, Compose >= 2.35.0, the Weaviate gate at 1.17.1).
+# The images and the compose file ship in one langgenius/dify release, so a separate docker source is not needed.
 [upstream]
 reviewed = 2026-11-24
 [[upstream.source]]

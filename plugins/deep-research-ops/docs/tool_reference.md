@@ -1,8 +1,8 @@
 # Tool Reference — Deep Research Plugin
 
-Справочник инструментов, организованных по capabilities. Плагин сам тулов не владеет — они приходят из серверов плагина `web-search-dev` (Exa, Firecrawl, Jina, Perplexity), поэтому полный список тулов и параметров смотрите там: skill `mcp-patterns`, `references/*-tools.md`. Здесь — только то, что нужно research-workflow. Для fallback-цепочек см. CONNECTORS.md.
+A reference of tools organized by capability. The plugin does not own any tools: they come from the servers of the `web-search-dev` plugin (Exa, Firecrawl, Jina, Perplexity), so see the full list of tools and parameters there: skill `mcp-patterns`, `references/*-tools.md`. This file covers only what the research workflow needs. For fallback chains, see CONNECTORS.md.
 
-Имена ниже — голые. При установке через `web-search-dev` они регистрируются как `mcp__plugin_web-search-dev_<server>__<tool>`, где `<server>` — `jina`, `exa`, `firecrawl` или `perplexity`.
+The names below are bare. When installed through `web-search-dev`, they are registered as `mcp__plugin_web-search-dev_<server>__<tool>`, where `<server>` is `jina`, `exa`, `firecrawl` or `perplexity`.
 
 ---
 
@@ -19,16 +19,16 @@
 ```
 web_search_exa({ query: "blog post comparing RAG frameworks", numResults: 10 })
 ```
-Params: `query` (required), `numResults`. Схема строгая — других параметров нет. Категория задаётся внутри строки запроса: `category:company ...` или `category:people ...`. Фильтры по доменам и датам — только в opt-in `web_search_advanced_exa`.
+Params: `query` (required), `numResults`. The schema is strict: there are no other parameters. The category is set inside the query string: `category:company ...` or `category:people ...`. Domain and date filters exist only in the opt-in `web_search_advanced_exa`.
 
 ### perplexity_search
 ```
 perplexity_search({ query: "AI code assistant market size", max_results: 10, search_recency_filter: "month" })
 ```
-Params: `query` (required), `max_results` (1-20), `max_tokens_per_page`, `country`, `search_recency_filter` (`hour`/`day`/`week`/`month`/`year`), `search_domain_filter` (префикс `-` исключает домен), `search_type` (`web`/`fast`). Возвращает ранжированные результаты без AI-синтеза.
+Params: `query` (required), `max_results` (1-20), `max_tokens_per_page`, `country`, `search_recency_filter` (`hour`/`day`/`week`/`month`/`year`), `search_domain_filter` (a `-` prefix excludes a domain), `search_type` (`web`/`fast`). Returns ranked results without AI synthesis.
 
 ### Perplexity AI answers — `~~answer`
-Для ответа с цитатами вместо списка ссылок (`perplexity_search` выше возвращает только ссылки):
+For an answer with citations instead of a list of links (`perplexity_search` above returns links only):
 
 | Tool | Agent API preset | Use for |
 |------|------------------|---------|
@@ -39,19 +39,19 @@ Params: `query` (required), `max_results` (1-20), `max_tokens_per_page`, `countr
 ```
 perplexity_ask({ messages: [{ role: "user", content: "What is the market size for AI code assistants?" }] })
 ```
-Params: `messages` — массив `{role, content}` (**не** `query`). У `ask` и `reason` ещё `search_recency_filter`, `search_domain_filter`, `search_context_size` (`low`/`medium`/`high`); у `research` только `messages`.
+Params: `messages` — an array of `{role, content}` (**not** `query`). `ask` and `reason` also take `search_recency_filter`, `search_domain_filter` and `search_context_size` (`low`/`medium`/`high`); `research` takes only `messages`.
 
 ### search_web (Jina)
 ```
 search_web({ query: "...", num: 10, tbs: "qdr:m" })
 ```
-Params: `query` (string или массив до 5), `num` (1-100, default 30), `gl`, `hl`, `location`, `tbs`
+Params: `query` (a string or an array of up to 5), `num` (1-100, default 30), `gl`, `hl`, `location`, `tbs`
 
 ### firecrawl_search
 ```
 firecrawl_search({ query: "...", limit: 5, sources: ["web"] })
 ```
-Params: `query` (required), `limit`, `sources` (`web`/`news`/`images`/`alexandria`), `categories` (`research`/`pdf`/`developer`), `includeDomains`/`excludeDomains`, `tbs`, `location`, `scrapeOptions`. Параметров `lang` и `country` нет.
+Params: `query` (required), `limit`, `sources` (`web`/`news`/`images`/`alexandria`), `categories` (`research`/`pdf`/`developer`), `includeDomains`/`excludeDomains`, `tbs`, `location`, `scrapeOptions`. There are no `lang` or `country` parameters.
 
 ---
 
@@ -67,9 +67,9 @@ Params: `query` (required), `limit`, `sources` (`web`/`news`/`images`/`alexandri
 ```
 read_url({ url: "https://example.com/article" })
 ```
-Params: `url` (string или массив до 5), `question`, `topk` (1-50, default 1), `chunk_size` (слов, default 100), `ocr`, `page`, `withAllImages`, `withAllLinks`
+Params: `url` (a string or an array of up to 5), `question`, `topk` (1-50, default 1), `chunk_size` (in words, default 100), `ocr`, `page`, `withAllImages`, `withAllLinks`
 
-**Дешёвый режим** — только пассажи, отвечающие на вопрос, вместо всей страницы:
+**Cheap mode** — only the passages that answer the question, instead of the whole page:
 ```
 read_url({ url: ["https://example.com/a", "https://example.com/b"], question: "What does it cost?", topk: 3 })
 ```
@@ -78,9 +78,9 @@ read_url({ url: ["https://example.com/a", "https://example.com/b"], question: "W
 ```
 firecrawl_scrape({ url: "...", formats: ["markdown"], onlyMainContent: true, waitFor: 5000 })
 ```
-Params: `url` (required), `formats` (только строки: `markdown`, `html`, `rawHtml`, `screenshot`, `links`, `summary`, `json`, `query`, ...), `jsonOptions`, `queryOptions`, `onlyMainContent`, `waitFor`, `actions`, `proxy`, `parsers`, `maxAge`
+Params: `url` (required), `formats` (strings only: `markdown`, `html`, `rawHtml`, `screenshot`, `links`, `summary`, `json`, `query`, ...), `jsonOptions`, `queryOptions`, `onlyMainContent`, `waitFor`, `actions`, `proxy`, `parsers`, `maxAge`
 
-Точечный вопрос к странице:
+A targeted question to a page:
 ```
 firecrawl_scrape({ url: "...", formats: ["query"], queryOptions: { prompt: "What is the rate limit?", mode: "directQuote" } })
 ```
@@ -89,7 +89,7 @@ firecrawl_scrape({ url: "...", formats: ["query"], queryOptions: { prompt: "What
 ```
 web_fetch_exa({ urls: ["https://example.com/article"], maxCharacters: 20000 })
 ```
-Params: `urls` (required), `maxCharacters` (default 3000 — страница режется до 3000 символов, если не передать)
+Params: `urls` (required), `maxCharacters` (default 3000 — the page is cut to 3000 characters unless you pass it)
 
 ---
 
@@ -97,12 +97,12 @@ Params: `urls` (required), `maxCharacters` (default 3000 — страница р
 
 | Tool | Provider | Best for |
 |------|----------|----------|
-| `search_web` | Jina | До 5 запросов одним вызовом |
+| `search_web` | Jina | Up to 5 queries in one call |
 
 ```
 search_web({ query: ["RAG frameworks comparison", "vector database benchmarks", "embedding models"], num: 10 })
 ```
-Массив в `query` выполняется параллельно за один вызов. Если Jina недоступен — по одному вызову `web_search_exa`, затем `perplexity_search` на каждый запрос.
+An array in `query` runs in parallel in a single call. If Jina is unavailable, make one `web_search_exa` call per query, then `perplexity_search` for each query.
 
 ---
 
@@ -110,13 +110,13 @@ search_web({ query: ["RAG frameworks comparison", "vector database benchmarks", 
 
 | Tool | Provider | Best for |
 |------|----------|----------|
-| `read_url` | Jina | До 5 URL одним вызовом |
-| `web_fetch_exa` | Exa | Несколько URL одним вызовом (`urls`); по умолчанию режет страницу до 3000 символов — передавайте `maxCharacters: 20000` |
+| `read_url` | Jina | Up to 5 URLs in one call |
+| `web_fetch_exa` | Exa | Several URLs in one call (`urls`); cuts a page to 3000 characters by default — pass `maxCharacters: 20000` |
 
 ```
 read_url({ url: ["https://example.com/1", "https://example.com/2"], question: "...", topk: 3 })
 ```
-Если оба недоступны — по одному вызову `firecrawl_scrape` на URL. `question` понимает только `read_url`; фолбэки возвращают страницы целиком (или `firecrawl_scrape` с `formats: ["query"]` на каждый URL).
+If both are unavailable, make one `firecrawl_scrape` call per URL. Only `read_url` understands `question`; the fallbacks return whole pages (or `firecrawl_scrape` with `formats: ["query"]` for each URL).
 
 ---
 
@@ -124,8 +124,8 @@ read_url({ url: ["https://example.com/1", "https://example.com/2"], question: ".
 
 | Tool | Provider | Best for |
 |------|----------|----------|
-| `firecrawl_crawl` | Firecrawl | Full site crawl with depth control; ждёт завершения и возвращает данные |
-| `firecrawl_check_crawl_status` | Firecrawl | Подхватить crawl, запущенный ранее или оборванный |
+| `firecrawl_crawl` | Firecrawl | Full site crawl with depth control; waits for completion and returns the data |
+| `firecrawl_check_crawl_status` | Firecrawl | Pick up a crawl that was started earlier or interrupted |
 | `firecrawl_map` | Firecrawl | Get site URL map (lighter than crawl) |
 
 ### firecrawl_crawl
@@ -153,7 +153,7 @@ firecrawl_map({ url: "...", search: "API reference", limit: 100 })
 | `firecrawl_scrape` (`formats: ["json"]`) | Firecrawl | LLM extraction with JSON schema, one URL per call |
 | `firecrawl_agent` + `firecrawl_agent_status` | Firecrawl | Unknown URLs, data spread across several sites |
 
-Отдельного extract-тула больше нет: структурированные данные берутся через `firecrawl_scrape` с `formats: ["json"]`.
+There is no separate extract tool any more: structured data is taken through `firecrawl_scrape` with `formats: ["json"]`.
 
 ### firecrawl_scrape with JSON
 ```
@@ -163,13 +163,13 @@ firecrawl_scrape({
   jsonOptions: { prompt: "Extract pricing plans", schema: { type: "object", properties: { plans: { type: "array", items: { type: "object" } } } } }
 })
 ```
-Один вызов — один URL; для нескольких URL повторите вызов.
+One call handles one URL; for several URLs, repeat the call.
 
 ### firecrawl_agent
 ```
 firecrawl_agent({ prompt: "Find the top 5 headless CMS with starting price", schema: {...}, effort: "medium", maxCredits: 500 })
 ```
-Params: `prompt` (required), `urls`, `schema`, `effort` (`low`/`medium`/`high`), `maxCredits`, `threadId`. Возвращает id задачи — читайте `firecrawl_agent_status({ id })` каждые 15-30 секунд до `completed` или `failed` (обычно 1-3 минуты).
+Params: `prompt` (required), `urls`, `schema`, `effort` (`low`/`medium`/`high`), `maxCredits`, `threadId`. Returns a job id — poll `firecrawl_agent_status({ id })` every 15-30 seconds until `completed` or `failed` (usually 1-3 minutes).
 
 ---
 
@@ -177,10 +177,10 @@ Params: `prompt` (required), `urls`, `schema`, `effort` (`low`/`medium`/`high`),
 
 | Tool | Provider | Best for |
 |------|----------|----------|
-| `firecrawl_research_search_papers` | Firecrawl | PubMed, bioRxiv, medRxiv, arXiv — метаданные и аннотации |
-| `firecrawl_research_read_paper` | Firecrawl | Пассажи полного текста одной статьи под вопрос |
-| `firecrawl_research_related_papers` | Firecrawl | Граф цитирований: похожие, цитирующие, цитируемые |
-| `firecrawl_research_inspect_paper` | Firecrawl | Канонические метаданные одной статьи |
+| `firecrawl_research_search_papers` | Firecrawl | PubMed, bioRxiv, medRxiv, arXiv — metadata and abstracts |
+| `firecrawl_research_read_paper` | Firecrawl | Full-text passages of one paper that answer a question |
+| `firecrawl_research_related_papers` | Firecrawl | Citation graph: similar, citing and cited papers |
+| `firecrawl_research_inspect_paper` | Firecrawl | Canonical metadata of one paper |
 | `search_arxiv` | Jina | arXiv preprints (CS, physics, math) |
 | `search_ssrn` | Jina | Social sciences, economics, law |
 
@@ -197,7 +197,7 @@ Params: `search_papers` — `query`, `k`, `authors`, `categories`, `from`, `to`;
 search_arxiv({ query: ["...", "..."], num: 20 })
 search_ssrn({ query: "...", num: 20 })
 ```
-Params: `query` (string или массив до 5), `num`, `tbs`
+Params: `query` (a string or an array of up to 5), `num`, `tbs`
 
 ---
 
@@ -205,22 +205,22 @@ Params: `query` (string или массив до 5), `num`, `tbs`
 
 | Tool | Provider | Best for |
 |------|----------|----------|
-| `firecrawl_developer_search` | Firecrawl | Репозитории, GitHub issues, merged PR, README, документация |
-| `web_search_advanced_exa` | Exa (opt-in) | Поиск с `includeDomains: ["github.com", "stackoverflow.com"]` |
+| `firecrawl_developer_search` | Firecrawl | Repositories, GitHub issues, merged PRs, READMEs, documentation |
+| `web_search_advanced_exa` | Exa (opt-in) | Search with `includeDomains: ["github.com", "stackoverflow.com"]` |
 
-Отдельного code-search тула у Exa нет.
+Exa has no separate code-search tool.
 
 ### firecrawl_developer_search
 ```
 firecrawl_developer_search({ query: "React server components hydration mismatch", k: 10 })
 ```
-Params: `query` (required), `k` (1-100, default 10), `skills` (`"only"` — искать только по agent-skill файлам)
+Params: `query` (required), `k` (1-100, default 10), `skills` (`"only"` — search only agent-skill files)
 
 ### web_search_advanced_exa
 ```
 web_search_advanced_exa({ query: "authentication middleware", includeDomains: ["github.com"], numResults: 15 })
 ```
-Включается через `ENABLED_TOOLS` на локальном сервере или параметр `tools` на hosted-сервере — см. `web-search-dev`. Если не включён — следующий шаг цепочки.
+Enabled through `ENABLED_TOOLS` on a local server or the `tools` parameter on a hosted server — see `web-search-dev`. If it is not enabled, go to the next step of the chain.
 
 ---
 
@@ -228,11 +228,11 @@ web_search_advanced_exa({ query: "authentication middleware", includeDomains: ["
 
 | Tool | Provider | Notes |
 |------|----------|-------|
-| `agent_run` | Exa | Нужен API key или OAuth; на локальном сервере opt-in. `query` или `runId` (продолжить), `outputSchema`, `effort` |
-| `firecrawl_agent` + `firecrawl_agent_status` | Firecrawl | См. выше; ограничивайте `maxCredits` |
-| `perplexity_research` | Perplexity | Только `messages`; медленный, самый дорогой тул Perplexity |
+| `agent_run` | Exa | Needs an API key or OAuth; opt-in on a local server. `query` or `runId` (to continue), `outputSchema`, `effort` |
+| `firecrawl_agent` + `firecrawl_agent_status` | Firecrawl | See above; limit `maxCredits` |
+| `perplexity_research` | Perplexity | Takes only `messages`; slow, the most expensive Perplexity tool |
 
-Тяжёлые вызовы идут минутами и тратят кредиты: только для depth `deep`, как дополнительный проход, и результат сверяется со страницами, прочитанными обычной цепочкой.
+Heavy calls run for minutes and spend credits: use them only for depth `deep`, as an additional pass, and check the result against the pages read through the regular chain.
 
 ---
 
@@ -245,7 +245,7 @@ web_search_advanced_exa({ query: "authentication middleware", includeDomains: ["
 | `sort_by_relevance` | Rank docs by relevance | `query`, `documents`, `top_n` |
 | `deduplicate_strings` | Remove near-duplicate text | `strings`, `k` |
 
-Расширение запросов и классификация текста — шаги самой модели, отдельных тулов нет.
+Query expansion and text classification are steps the model performs itself; there are no separate tools.
 
 ### Document & Media (Jina)
 
@@ -261,10 +261,10 @@ web_search_advanced_exa({ query: "authentication middleware", includeDomains: ["
 
 | Tool | Purpose | Key Params |
 |------|---------|------------|
-| `firecrawl_interact` | Drive a live browser session | `url` или `scrapeId`; `prompt` или `code` |
+| `firecrawl_interact` | Drive a live browser session | `url` or `scrapeId`; `prompt` or `code` |
 | `firecrawl_interact_stop` | Close the session | `scrapeId` |
 
-Действует на реальном сайте: отправка форм имеет побочные эффекты. Сессию всегда закрывайте.
+It acts on a real site: submitting forms has side effects. Always close the session.
 
 ### System (Jina)
 

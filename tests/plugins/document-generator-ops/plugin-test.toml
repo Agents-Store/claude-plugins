@@ -1,5 +1,5 @@
-# Генератор документов: плагин выверен по lock-файлу scripts-пакета (LEARNINGS 2026-10-03, версия 3.1.0).
-# pandoc и Typst — системные утилиты конвертации, не пакеты: сверяются через cli-flags, не здесь.
+# Document generator: the plugin was verified against the scripts package's lock file (LEARNINGS 2026-10-03, version 3.1.0).
+# pandoc and Typst are system conversion utilities, not packages: they are checked through cli-flags, not here.
 [upstream]
 [[upstream.source]]
 kind = "npm"

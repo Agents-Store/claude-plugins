@@ -6,8 +6,8 @@ run = "python3 -W error::ResourceWarning -m unittest discover -s . -p 'test_*.py
 cwd = "tests/plugins/vaultwarden-dev"
 needs = ["python3"]
 
-# Vaultwarden: плагин выверен по серверу 1.37.4 и bw 2026.9.1 (README, version-matrix, setup, admin-panel, LEARNINGS 2026-10-07).
-# Библиотеки и MCP из sdk-patterns / mcp-patterns — версии из их таблиц. Vendored-путей нет: skip_paths не нужен.
+# Vaultwarden: the plugin was verified against server 1.37.4 and bw 2026.9.1 (README, version-matrix, setup, admin-panel, LEARNINGS 2026-10-07).
+# The libraries and MCP from sdk-patterns / mcp-patterns use the versions from their tables. No vendored paths: skip_paths is not needed.
 [upstream]
 [[upstream.source]]
 kind = "github-release"

@@ -1,11 +1,11 @@
-# Снимок --help официального релиза. Версию поднимать вместе с пересъёмкой снимка.
+# A snapshot of --help of the official release. Raise the version together with re-taking the snapshot.
 [cli.infisical]
 version = "0.43.138"
 commands = ["login", "run", "export", "init", "scan", "agent", "vault", "token", "user",
             "secrets", "secrets get", "secrets set", "secrets delete", "secrets folders", "dynamic-secrets", "profile", "profile create"]
 
-# Infisical CLI: плагин выверен по CLI 0.43.138 (--help релизного бинаря и docs, текст на 2026-10-03).
-# Vendored-содержимого нет — skip_paths не нужен. MCP-сервера у плагина нет; CLI сверяет cli-flags.
+# Infisical CLI: the plugin was verified against CLI 0.43.138 (--help of the release binary and the docs, text as of 2026-10-03).
+# There is no vendored content, so skip_paths is not needed. The plugin has no MCP server; cli-flags checks the CLI.
 [upstream]
 [[upstream.source]]
 kind = "github-release"

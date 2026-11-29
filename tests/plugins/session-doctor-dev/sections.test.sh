@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# tests/plugins/session-doctor-dev/sections.test.sh — тесты новых разделов session-doctor-dev
-# (doctor_events и далее). Свой фикстурный профиль Claude Code: транскрипт main + субагент.
-# Поддельные токены собираются конкатенацией в рантайме — ни одного литерала-секрета в файле.
-# Без сети, без записи за пределами temp. Запуск: bash tests/plugins/session-doctor-dev/sections.test.sh
+# tests/plugins/session-doctor-dev/sections.test.sh — tests of the new sections of session-doctor-dev
+# (doctor_events and later). Its own fixture Claude Code profile: the main transcript + a subagent.
+# Fake tokens are assembled by concatenation at runtime — there is not a single secret literal in the file.
+# No network, no writes outside temp. Run: bash tests/plugins/session-doctor-dev/sections.test.sh
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -59,7 +59,7 @@ LKEXP="ex9""$(printf 'y%.0s' {1..12})"               # export MY_SECRET_THING va
 LKOLD="ol9""$(printf 'z%.0s' {1..12})"               # password in an Edit old_string
 LKBODY="bd9""$(printf 'q%.0s' {1..12})"              # api_key in a curl -d body
 
-# ── фикстуры ────────────────────────────────────────────────────────────
+# ── fixtures ────────────────────────────────────────────────────────────
 make_events_fixture() {
   mkdir -p "$PROJ" "$CFG/projects/$SLUG/$SID/subagents"
   cat > "$TR" <<JSONL
@@ -91,7 +91,7 @@ JSONL
   printf '{"agentType":"reviewer","description":"Review"}\n' > "$sub.meta.json"
 }
 
-# Профиль, где нераспознанных записей больше половины: 3 из 4.
+# A profile where more than half of the entries are unrecognized: 3 of 4.
 make_garbage_fixture() {
   cat > "$TR2" <<JSONL
 {"type":"user","sessionId":"$SID2","cwd":"$PROJ","timestamp":"2026-10-04T10:00:00.000Z","message":{"role":"user","content":"hi"}}
@@ -101,7 +101,7 @@ make_garbage_fixture() {
 JSONL
 }
 
-# Профиль навыков: slash пользователя, Skill модели, Skill субагента, встроенные команды, цитата.
+# A skills profile: a user slash command, a model Skill, a subagent Skill, built-in commands, a quotation.
 make_skills_fixture() {
   mkdir -p "$CFG/projects/$SLUG/$SID3/subagents"
   cat > "$TR3" <<JSONL
@@ -135,7 +135,7 @@ JSONL
   printf '{"agentType":"reviewer","description":"Review"}\n' > "$sub.meta.json"
 }
 
-# Профиль HTTP: curl с кодом и без, WebFetch 404/err, MCP 401, цепочка с git/npm, curl-ошибка, gh, python, api_error с ретраями.
+# An HTTP profile: curl with and without a code, WebFetch 404/err, MCP 401, a chain with git/npm, a curl error, gh, python, api_error with retries.
 make_http_fixture() {
   cat > "$TR4" <<JSONL
 {"type":"user","sessionId":"$SID4","cwd":"$PROJ","timestamp":"2026-10-04T12:00:00.000Z","message":{"role":"user","content":"go"}}
@@ -172,7 +172,7 @@ make_http_fixture() {
 JSONL
 }
 
-# Профиль токенов: 401, 200, $VAR из settings env, $VAR без значения, WebFetch с секретом в query.
+# A tokens profile: 401, 200, $VAR from settings env, $VAR without a value, WebFetch with a secret in the query.
 make_tokens_fixture() {
   printf '{"env":{"CMS_TOKEN":"%s","SHORT_TOKEN":"abc123"}}\n' "$TOKVAR" > "$CFG/settings.json"
   cat > "$TR5" <<JSONL
@@ -196,8 +196,8 @@ make_tokens_fixture() {
 JSONL
 }
 
-# Профиль утечек (final review): Telegram-токен в URL, секреты в Write/Edit/export/-d, длинная цепочка
-# keyword-ов, MCP-успех с "error": null. Все значения собраны конкатенацией в рантайме.
+# A leaks profile (final review): a Telegram token in a URL, secrets in Write/Edit/export/-d, a long chain
+# of keywords, an MCP success with "error": null. All values are assembled by concatenation at runtime.
 make_leak_fixture() {
   TOKTG="$TOKTG" LKPW="$LKPW" LKEXP="$LKEXP" LKOLD="$LKOLD" LKBODY="$LKBODY" \
   LKCHAIN="$(python3 -c "print('my-token-'*889)")" \
@@ -467,7 +467,7 @@ assert_eq "yes" "$(py "
 import time, doctor_common as c
 t = time.time(); c.redact(('my-token-' * 889)[:4000]); print('yes' if time.time() - t < 3 else 'no')")" "redact() на потолке 4000 символов быстрый"
 
-# ── SKILL.md: контракт отчёта (Task 8) ──────────────────────────────────────
+# ── SKILL.md: the report contract (Task 8) ──────────────────────────────────────
 SKILLMD="$SCRIPTS/../SKILL.md"
 S="$(cat "$SKILLMD")"
 SHEAD="$(sed -n '1,8p' "$SKILLMD")"

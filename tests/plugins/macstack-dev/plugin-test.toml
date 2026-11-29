@@ -3,9 +3,9 @@ name = "macstack-dev run-tests.sh"
 run = "sh run-tests.sh"
 needs = ["sh", "python3"]
 
-# Стандарт MACSTACK живёт в двух репозиториях без релизов и тегов, поэтому следим только за документацией (docs).
-# Плагин выверен по схеме rev 18 (зеркало в skills/lint/references/, LEARNINGS 2026-10-04); копии чужих файлов
-# правятся у источника и синхронизируются байт-в-байт, refresh их не трогает.
+# The MACSTACK standard lives in two repositories with no releases or tags, so we track only the documentation (docs).
+# The plugin was verified against schema rev 18 (a mirror in skills/lint/references/, LEARNINGS 2026-10-04); copies of foreign files
+# are edited at the source and synchronized byte for byte, and refresh does not touch them.
 [upstream]
 skip_paths = [
   "skills/lint/references/macstack.schema.json",
