@@ -31,6 +31,7 @@ tok() {
   s="${s//@OPT@//op""t}"
   s="${s//@USR@//us""r}"
   s="${s//@VARLOG@//va""r/lo""g}"
+  s="${s//@VARTMP@//va""r/tm""p}"
   s="${s//@PROD@//da""ta/example-prod}"
   s="${s//@DEV@//da""ta/example-dev}"
   s="${s//@EXTRA@//da""ta/example-extra}"
@@ -39,6 +40,13 @@ tok() {
 
 PLUGIN="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 failures=0
+FAILED=()                 # the name of every failed case, printed at the very end by finish
+
+# note_fail <name> [detail] — count a failed case and remember its name
+note_fail() {
+  failures=$((failures + 1))
+  FAILED+=("$1${2:+ ($2)}")
+}
 
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
@@ -94,12 +102,12 @@ report() {
   label="$(tok "$label")"
   if [ "$rc" -ne 0 ]; then
     printf 'FAIL %s: the hook exited %s (a guard must exit 0 on every input): %s\n' "$label" "$rc" "$detail"
-    failures=$((failures + 1))
+    note_fail "$label" "exit $rc"
   elif [ "$got" = "$want" ]; then
     printf 'ok   %-46s %s\n' "$label" "$got"
   else
     printf 'FAIL %s: %s wanted=%s got=%s\n' "$label" "$detail" "$want" "$got"
-    failures=$((failures + 1))
+    note_fail "$label" "wanted=$want got=$got"
   fi
 }
 
@@ -136,6 +144,20 @@ SHIM
 
 finish() {
   local name="$1"
-  if [ "$failures" -ne 0 ]; then printf '%s: %d failure(s)\n' "$name" "$failures" >&2; exit 1; fi
+  if [ "$failures" -ne 0 ]; then
+    # the report of a CI job keeps only the last lines: the summary and the names of the failed cases come last
+    {
+      printf '%s: %d failure(s)\n' "$name" "$failures"
+      printf 'failed cases:\n'
+      local n=0 c
+      for c in "${FAILED[@]}"; do
+        n=$((n + 1))
+        [ "$n" -le 14 ] || break
+        printf '  - %s\n' "${c:0:200}"
+      done
+      [ "${#FAILED[@]}" -le 14 ] || printf '  ... and %d more\n' "$(( ${#FAILED[@]} - 14 ))"
+    } >&2
+    exit 1
+  fi
   echo "$name: OK"
 }

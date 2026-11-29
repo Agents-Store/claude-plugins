@@ -110,6 +110,9 @@ mutant $B guard-bash.sh "scratch: a throwaway clone in /tmp" '    if scratch(p):
         return False'
 mutant $B guard-bash.sh "git mv: only the sources count" 'paths = paths[:-1]  # the sources: `git mv notes.md plugins/` is everyday work' 'pass'
 # built-in defaults of the host
+mutant $B guard-bash.sh "default: a top-level folder is precious (rm -rf)" '    if len(parts) == 1:
+        return p' '    if False:
+        return p'
 mutant $B guard-bash.sh "default: a repository is precious (rm -rf)"   '    if holds_repository(p):
         return p' '    if False:
         return p'
