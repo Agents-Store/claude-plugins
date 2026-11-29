@@ -1,10 +1,10 @@
-# Self-hosted сервер: tools/list может нести данные инстанса — в снимок только имена.
+# A self-hosted server: tools/list may carry instance data — the snapshot keeps only the names.
 [mcp.directus]
 snapshot = "names"
 
-# Стек описывает архитектуру и выверен по тем же версиям, что его технологические плагины directus-dev и nextjs-dev:
-# Directus 12.4.1 (LEARNINGS 2026-10-03, ограничение Core-tier), @directus/sdk 26 (init-project, README), next 16.3.8
-# (init-project, deployment, README: next@^16.3.8). Vendored-путей нет; сервер directus из .mcp.json сверяет mcp-list.
+# The stack describes architecture and was verified against the same versions as its technology plugins directus-dev and nextjs-dev:
+# Directus 12.4.1 (LEARNINGS 2026-10-03, the Core-tier limitation), @directus/sdk 26 (init-project, README), next 16.3.8
+# (init-project, deployment, README: next@^16.3.8). No vendored paths; the directus server from .mcp.json is checked by mcp-list.
 [upstream]
 [[upstream.source]]
 kind = "github-release"

@@ -1,5 +1,5 @@
-# Flask: плагин выверен по Flask 3.1 (README, setup, app-patterns, api-reference, LEARNINGS 2026-10-03), расширения — по последним релизам на PyPI.
-# Flask 3.2 в плагине описан как ещё не вышедший (app-patterns, «Upgrade watch list»). Vendored-путей нет.
+# Flask: the plugin was verified against Flask 3.1 (README, setup, app-patterns, api-reference, LEARNINGS 2026-10-03); the extensions against the latest releases on PyPI.
+# The plugin describes Flask 3.2 as not yet released (app-patterns, "Upgrade watch list"). No vendored paths.
 [upstream]
 [[upstream.source]]
 kind = "pypi"

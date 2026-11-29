@@ -3,8 +3,8 @@
 # The plugin clearly helps on them (bare model scores far lower); the floor keeps the nightly quiet without lowering the
 # plugin-wide threshold. q-feedback-11 (0.20 in both runs after two rounds) was dropped from the set (controller ruling R58).
 
-# Следим за Claude Code: плагин описывает его конвенции (skills, .mcp.json, settings.json, AGENTS.md, CLAUDE.md, marketplace).
-# Версия 2.1.288 — та, против которой выверен README (LEARNINGS 2026-10-03). Vendored-путей нет.
+# We track Claude Code: the plugin describes its conventions (skills, .mcp.json, settings.json, AGENTS.md, CLAUDE.md, marketplace).
+# Version 2.1.288 is the one the README was verified against (LEARNINGS 2026-10-03). No vendored paths.
 [upstream]
 [[upstream.source]]
 kind = "npm"

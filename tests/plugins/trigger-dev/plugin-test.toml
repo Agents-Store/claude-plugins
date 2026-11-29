@@ -1,7 +1,7 @@
-# trigger.dev: плагин выверен по Trigger.dev 4.7.2 (LEARNINGS 2026-10-03: проход свежести, 41 MCP-инструмент
-# снят с живых схем и исходников CLI; в тексте плагина 4.7.2 — старшая названная версия сервера).
-# Источники — CLI `trigger.dev` и SDK `@trigger.dev/sdk` (версии у них общие) и релизы монорепозитория.
-# Vendored-путей нет: skip_paths пуст.
+# trigger.dev: the plugin was verified against Trigger.dev 4.7.2 (LEARNINGS 2026-10-03: the freshness pass, 41 MCP tools
+# taken from the live schemas and the CLI sources; in the plugin text 4.7.2 is the highest named server version).
+# The sources are the `trigger.dev` CLI and the `@trigger.dev/sdk` SDK (they share versions) and the monorepo releases.
+# No vendored paths: skip_paths is empty.
 [upstream]
 skip_paths = []
 [[upstream.source]]

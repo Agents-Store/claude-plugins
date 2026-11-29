@@ -1,10 +1,10 @@
-# OAuth (вход через браузер): наш клиент токен не получает. Снимок — очередь 4 (дрейф).
+# OAuth (browser sign-in): our client does not get a token. The snapshot belongs to queue 4 (drift).
 [mcp.teleshop]
 start = "never"
 
-# Teleshop — облачный сервис: у MCP-сервера нет npm/PyPI-пакета и публичных релизов, версии нет. Плагин выверен
-# по публичной странице MCP (в ней и в тексте плагина — 50 инструментов, 2026-11-14). Источник один — docs;
-# pinned не задан, пока сервис не публикует номер версии. Вендоренных путей нет: skip_paths не нужен.
+# Teleshop is a cloud service: its MCP server has no npm/PyPI package and no public releases, so there is no version. The plugin was verified
+# against the public MCP page (it and the plugin text both say 50 tools, 2026-11-14). There is one source — docs;
+# pinned is not set while the service does not publish a version number. There are no vendored paths: skip_paths is not needed.
 [upstream]
 [[upstream.source]]
 kind = "docs"

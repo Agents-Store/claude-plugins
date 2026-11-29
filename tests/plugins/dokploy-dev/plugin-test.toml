@@ -2,12 +2,12 @@
 start = "ci"
 env = { DOKPLOY_URL = "https://dokploy.example.com", DOKPLOY_API_KEY = "dummy" }
 
-# 2026-10-04 owner accepted: справочный skill грузится по требованию, разбивать его не нужно; skill-budget — advisory.
+# 2026-10-04 owner accepted: the reference skill is loaded on demand and does not need splitting; skill-budget is advisory.
 [skip]
 "skill-budget" = ["skills/mcp-patterns/SKILL.md"]
 
-# Dokploy: плагин выверен по Dokploy 0.30.7 (OpenAPI, 604 операции) и @dokploy/mcp / @dokploy/cli 0.30.7 (текст на 2026-10-03).
-# Vendored-содержимого нет: индексы в skills/api-reference/references сгенерированы из OpenAPI, но правятся refresh — skip_paths не нужен.
+# Dokploy: the plugin was verified against Dokploy 0.30.7 (OpenAPI, 604 operations) and @dokploy/mcp / @dokploy/cli 0.30.7 (text as of 2026-10-03).
+# There is no vendored content: the indexes in skills/api-reference/references are generated from OpenAPI but edited by refresh, so skip_paths is not needed.
 [upstream]
 [[upstream.source]]
 kind = "github-release"

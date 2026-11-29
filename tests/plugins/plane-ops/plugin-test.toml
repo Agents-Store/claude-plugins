@@ -1,5 +1,5 @@
-# PreToolUse-hook решает, какие вызовы Plane MCP спрашивают подтверждение,
-# поэтому его таблица разрушительных действий тестируется как код.
+# The PreToolUse hook decides which Plane MCP calls ask for confirmation,
+# so its table of destructive actions is tested as code.
 [[unit]]
 name = "plane-ops hook unittest"
 run = "python3 -W error::ResourceWarning -m unittest discover -s . -v"
@@ -40,10 +40,10 @@ threshold = 0.5
 [behavior.case."q-work-items-4"]
 threshold = 0.5
 
-# Plane: плагин выверен по официальному серверу plane-mcp-server 0.3.7 (выверка 2026-11-28 по разнице 0.3.3 → 0.3.7;
-# первичная выверка 2026-10-03: 1061 вызов сверен с декларациями ACTIONS) и по ядру Plane 1.5.1
-# (релиз 2026-11-25; в тексте плагина версия ядра названа только в заметках о 1.5.x). Пакет npm @makeplane/plane-mcp-server
-# устарел и плагином не советуется — не источник. Vendored-путей нет: skip_paths пуст.
+# Plane: the plugin was verified against the official server plane-mcp-server 0.3.7 (verified on 2026-11-28 against the 0.3.3 → 0.3.7 difference;
+# the initial verification on 2026-10-03: 1061 calls checked against the ACTIONS declarations) and against Plane core 1.5.1
+# (released 2026-11-25; the plugin text names the core version only in the notes on 1.5.x). The npm package @makeplane/plane-mcp-server
+# is outdated and the plugin does not recommend it — not a source. No vendored paths: skip_paths is empty.
 [upstream]
 skip_paths = []
 reviewed = 2026-11-28

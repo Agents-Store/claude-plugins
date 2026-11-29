@@ -1,8 +1,8 @@
 [mcp.shadcn]
 start = "ci"
 
-# shadcn/ui: плагин выверен по shadcn CLI 4.23.0 (README, setup, mcp-tools, troubleshoot, LEARNINGS 2026-11-24).
-# Vendored-путей нет: skip_paths не нужен. Официальный shadcn MCP (npx shadcn@latest mcp) сверяет mcp-list, здесь он не перечисляется.
+# shadcn/ui: the plugin was verified against shadcn CLI 4.23.0 (README, setup, mcp-tools, troubleshoot, LEARNINGS 2026-11-24).
+# No vendored paths: skip_paths is not needed. The official shadcn MCP (npx shadcn@latest mcp) is checked by mcp-list and is not listed here.
 [upstream]
 reviewed = 2026-11-24
 [[upstream.source]]

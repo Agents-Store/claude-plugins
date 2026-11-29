@@ -1,21 +1,21 @@
-# Шаги бывшей задачи `tests` из .github/workflows/scrub.yml — теперь [[unit]] (spec §5).
+# The steps of the former `tests` job from .github/workflows/scrub.yml — now [[unit]] (spec §5).
 
-# Каталог находок — контракт с четырьмя потребителями; код и каталог расходятся молча.
+# The findings catalog is a contract with four consumers; the code and the catalog drift apart silently.
 [[unit]]
 name = "openclaw-ops findings catalog"
 run = "python3 scripts/catalog-check.py"
 cwd = "plugins/openclaw-ops"
 needs = ["python3"]
 
-# Только стандартная библиотека: скрипты работают на сервере оператора.
+# Standard library only: the scripts run on the operator's server.
 [[unit]]
 name = "openclaw-ops unittest"
 run = "python3 -m unittest discover -s tests -t tests -v"
 cwd = "plugins/openclaw-ops"
 needs = ["python3"]
 
-# 2026-10-04 owner accepted: всегда-загружаемая часть ~4769 токенов принимается как есть (skill-budget — advisory);
-# потолок поднят чуть выше текущего значения, чтобы ночной прогон сообщал только о росте.
+# 2026-10-04 owner accepted: the always-loaded part of ~4769 tokens is accepted as it is (skill-budget is advisory);
+# the ceiling is set slightly above the current value so that the nightly run reports only growth.
 [budget]
 always_on_tokens = 4800
 
@@ -26,9 +26,9 @@ always_on_tokens = 4800
 [behavior.case."q-docs-research-5"]
 threshold = 0.5
 
-# OpenClaw: плагин выверен по релизу 2026.11.10 (stable на 2026-11-27: heartbeat как automation-задача, офлайн-команды memory и
-# models auth, мост 2026.9.5 в versions.py без изменений; LEARNINGS 2026-11-27). Vendored-путей нет. npm-пакет и docs.openclaw.ai —
-# основные источники; релизы GitHub идут тем же потоком.
+# OpenClaw: the plugin was verified against release 2026.11.10 (stable on 2026-11-27: heartbeat as an automation task, offline memory and
+# models auth commands, the 2026.9.5 bridge in versions.py unchanged; LEARNINGS 2026-11-27). No vendored paths. The npm package and docs.openclaw.ai are
+# the main sources; GitHub releases follow the same stream.
 [upstream]
 reviewed = 2026-11-27
 [[upstream.source]]

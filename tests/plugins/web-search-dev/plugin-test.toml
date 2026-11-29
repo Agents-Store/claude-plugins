@@ -1,9 +1,9 @@
-# Ключи фиктивные: в CI проверяется только, что сервер стартует и отдаёт свой список. jina — http, ночью.
-# start = server (было ci): снимок снят с реальным env, и слова из описаний, совпавшие со значениями env,
-# записаны как ${ИМЯ}; CI без env получает исходный текст — WARN «изменились описания». Сравнение — ночью.
-# Upstream: плагин выверен 2026-11-27 (refresh, LEARNINGS 2026-11) по SDK firecrawl 4.56, exa-js 2.29, @perplexity-ai/perplexity_ai 0.45.
-# MCP-серверы (firecrawl-mcp, exa-mcp-server, context7-mcp, perplexity) здесь не перечисляются: их сверяет mcp-list.
-# Vendored-путей нет: skip_paths не нужен.
+# The keys are dummy: CI checks only that the server starts and returns its own list. jina is http, checked at night.
+# start = server (was ci): the snapshot was taken with the real env, and description words that matched env values
+# are recorded as ${NAME}; CI without the env gets the original text — a WARN about changed descriptions (the tool prints it in Russian). The comparison runs at night.
+# Upstream: the plugin was verified on 2026-11-27 (refresh, LEARNINGS 2026-11) against the SDKs firecrawl 4.56, exa-js 2.29, @perplexity-ai/perplexity_ai 0.45.
+# The MCP servers (firecrawl-mcp, exa-mcp-server, context7-mcp, perplexity) are not listed here: mcp-list checks them.
+# No vendored paths: skip_paths is not needed.
 [upstream]
 reviewed = 2026-11-27
 [[upstream.source]]

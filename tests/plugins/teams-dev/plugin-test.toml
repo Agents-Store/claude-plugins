@@ -7,11 +7,11 @@
 "skill-snippets" = ["skills/teams-sdk-*/*"]
 "skill-links" = ["skills/teams-sdk-*/*"]
 
-# L2: vendored teams-sdk skill; наборы срабатывания — отдельной задачей после калибровки.
+# L2: the vendored teams-sdk skill; triggering sets are a separate task after calibration.
 "eval-coverage" = ["skills/teams-sdk-*/*"]
 
-# Teams SDK 2.1.0 и Teams Developer CLI 3.0.3: плагин выверен по опубликованным пакетам (LEARNINGS 2026-10-03).
-# Vendored — skills/teams-sdk-* (официальный skill microsoft/teams-sdk, синхронизируется скриптом).
+# Teams SDK 2.1.0 and Teams Developer CLI 3.0.3: the plugin was verified against the published packages (LEARNINGS 2026-10-03).
+# Vendored — skills/teams-sdk-* (the official microsoft/teams-sdk skill, synchronized by a script).
 [upstream]
 skip_paths = ["skills/teams-sdk-*/*"]
 [[upstream.source]]

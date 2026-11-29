@@ -1,8 +1,8 @@
-# OAuth (вход через браузер): наш клиент токен не получает. Снимок — очередь 4 (дрейф).
+# OAuth (browser sign-in): our client does not get a token. The snapshot belongs to queue 4 (drift).
 [mcp.sendpulse]
 start = "never"
 
-# Плагин работает только через MCP-сервер SendPulse (SDK и пакетов нет), версии продукта нет — сверяются только страницы документации.
+# The plugin works only through the SendPulse MCP server (no SDK or packages) and the product has no version, so only the documentation pages are checked.
 [upstream]
 [[upstream.source]]
 kind = "docs"

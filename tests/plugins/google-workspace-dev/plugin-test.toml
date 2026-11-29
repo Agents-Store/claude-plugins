@@ -1,15 +1,15 @@
-# gws-*, persona-*, recipe-* и SKILLS_INDEX.md — зеркало googleworkspace/cli, его перезаписывает
-# еженедельный sync (см. LEARNINGS.md плагина). Руками их не правят: ссылки upstream
-# (SKILLS_INDEX.md пишет `../skills/…` вместо `skills/…`, gws-chat ссылается на /chat/api/…) чинятся только апстримом.
+# gws-*, persona-*, recipe-* and SKILLS_INDEX.md are a mirror of googleworkspace/cli, overwritten by
+# the weekly sync (see the plugin's LEARNINGS.md). Do not edit them by hand: the upstream links
+# (SKILLS_INDEX.md writes `../skills/…` instead of `skills/…`, gws-chat links to /chat/api/…) are fixed only upstream.
 [skip]
 "skill-links" = ["SKILLS_INDEX.md", "skills/gws-*", "skills/persona-*", "skills/recipe-*"]
 "skill-snippets" = ["skills/gws-*", "skills/persona-*", "skills/recipe-*"]
 
-# L2: наборы срабатывания vendored skills — отдельной задачей после калибровки (spec очереди 2 §1).
+# L2: triggering sets for the vendored skills are a separate task after calibration (queue 2 spec §1).
 "eval-coverage" = ["skills/gws-*", "skills/persona-*", "skills/recipe-*"]
 
-# Плагин выверен по googleworkspace/cli 0.22.5 (npm и релиз GitHub, 2026-10-03): vendored-скиллы — зеркало тега v0.22.5.
-# Зеркалятся еженедельной синхронизацией, поэтому refresh их не правит (skip_paths); свои — google-workspace-setup и examples.
+# The plugin was verified against googleworkspace/cli 0.22.5 (npm and GitHub release, 2026-10-03): the vendored skills mirror tag v0.22.5.
+# They are mirrored by the weekly sync, so refresh does not edit them (skip_paths); the plugin's own are google-workspace-setup and examples.
 [upstream]
 skip_paths = ["skills/gws-*/*", "skills/persona-*/*", "skills/recipe-*/*", "SKILLS_INDEX.md", "LICENSE"]
 [[upstream.source]]
