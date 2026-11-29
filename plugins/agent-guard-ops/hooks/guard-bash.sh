@@ -804,6 +804,7 @@ def check_segment(raw_segment, depth=0):
             exc, raw_segment
         )
     via_xargs = any(program_name(t) == "xargs" for t in tokens[:-1])
+    raw_tokens = tokens  # with the wrappers and the NAME=value prefix still on: check_self reads GH_REPO from them
     try:
         tokens = strip_wrappers(tokens)
     except Unsafe as exc:
@@ -1047,7 +1048,7 @@ def check_segment(raw_segment, depth=0):
 
     # rm is judged by WHAT it removes (check_rm), not by its flags — rm -rf node_modules is everyday work.
 
-    reason = check_self(tokens, raw_segment)
+    reason = check_self(tokens, raw_segment, raw_tokens)
     if reason:
         return reason
 
@@ -1450,6 +1451,29 @@ NETWORK_SENDERS = ("curl", "wget", "http", "https", "xh", "nc", "ncat", "netcat"
                    "rsync", "telnet")
 
 
+HTTP_METHOD_WORDS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE")
+HTTPIE_DATA_ITEM_RE = re.compile(r"^[^=:@\s][^=\s]*(=|:=|=@|:=@|@)[^=]|^[^=:@\s][^=\s]*(=|:=)$")
+
+
+def route_changes(prog, tokens, method):
+    """True when a request to a Dokploy-style route may change something: a curl or wget call with a method that is not
+    GET; an httpie or xh call unless it clearly is a GET or HEAD."""
+    if prog in ("http", "https", "xh"):
+        return httpie_method(tokens) not in ("GET", "HEAD")
+    return bool(method) and method != "GET"
+
+
+def httpie_method(tokens):
+    """The method of an httpie / xh call: the method word when there is one (`http POST url`), POST when a data item
+    (`k=v`, `k:=json`, `k@file`) is there, otherwise UNKNOWN, because stdin may be piped in (an implicit POST)."""
+    positional = [t for t in tokens[1:] if not t.startswith("-")]
+    if positional and positional[0].upper() in HTTP_METHOD_WORDS:
+        return positional[0].upper()
+    if any(HTTPIE_DATA_ITEM_RE.match(t) and "://" not in t and "==" not in t for t in positional):
+        return "POST"
+    return "UNKNOWN"
+
+
 def check_http(prog, tokens, raw):
     hosts = url_hosts(tokens[1:])
     remote = [h for h in hosts if not host_is_local(h)]
@@ -1482,7 +1506,7 @@ def check_http(prog, tokens, raw):
             return "{} {} on Cloudflare changes DNS, zone security or access rules: {!r}".format(prog, method, raw)
         if method == "DELETE" and (hl in INFRA_API_HOSTS or hl in trusted_api_hosts() or hl.endswith(".r2.cloudflarestorage.com")):
             return "{} DELETE on {} removes infrastructure (DNS, repos, secrets, deploys…): {!r}".format(prog, h, raw)
-        if hl in trusted_api_hosts() and method and method != "GET":
+        if hl in trusted_api_hosts() and route_changes(prog, tokens, method):
             m = re.search(r"/api/(?:trpc/)?([A-Za-z]+)\.([A-Za-z]+)", raw)
             if m and dokploy_dangerous(m.group(1), m.group(2)):
                 return "{} calls Dokploy {}.{} — {}: {!r}".format(prog, m.group(1), m.group(2), DOKPLOY_WHY, raw)
@@ -1772,7 +1796,8 @@ def gh_api_method(args):
 
 
 GH_VALUE_OPTS = ("-R", "--repo", "--hostname", "-q", "--jq", "-t", "--template", "-H", "--header", "-X", "--method",
-                 "-f", "-F", "--field", "--raw-field", "--input", "--cache", "-p", "--preview")
+                 "-f", "-F", "--field", "--raw-field", "--input", "--cache", "-p", "--preview",
+                 "-b", "--body", "--body-file", "--title", "--subject", "-A", "--author-email", "--match-head-commit")
 
 
 def gh_words(args):
@@ -1869,7 +1894,6 @@ def option_value(args, long_name, short=None):
 
 
 GUARD_NAME = "agent-guard-ops"
-GH_REPO_INLINE_RE = re.compile(r"""(?:^|[\s;&|(])GH_REPO=("[^"]*"|'[^']*'|[^\s;&|)]*)""")
 
 
 def join_path(base, path):
@@ -1883,6 +1907,8 @@ def join_path(base, path):
 
 def holds_guard_folder(p):
     """An existing folder that has the guard folder as a child or grandchild (`plugins`, a repository's plugins...)."""
+    if scratch(p):
+        return False  # a throwaway clone in /tmp is meant to be removed
     try:
         if not os.path.isdir(p):
             return False
@@ -1902,6 +1928,15 @@ def holds_guard_folder(p):
 def guard_path(p):
     """The path is the guard folder, inside it, or an existing folder that contains it."""
     return bool(p) and bool(GUARD_FILE_RE.search(p) or GUARD_FILE_RE.search(os.path.realpath(p)) or holds_guard_folder(p))
+
+
+def arg_guard(base, arg):
+    """True when a path argument names the guard. A path with a variable in it cannot be resolved: the text of the
+    argument is matched instead (`"$PWD/plugins/agent-guard-ops"`), and so is a path read from an unknown base."""
+    p = join_path(base, arg)
+    if p is None:
+        return bool(GUARD_FILE_RE.search(arg))
+    return guard_path(p)
 
 
 def git_scope(tokens):
@@ -1929,6 +1964,8 @@ def git_scope(tokens):
 
 
 def claude_words(args):
+    """The words of a `claude plugin ...` command line from the word plugin on; options (with the value of the few that
+    take one) are skipped, whatever comes before the word (`claude --settings x.json plugin disable ...`)."""
     words, i = [], 0
     while i < len(args):
         t = args[i]
@@ -1938,18 +1975,57 @@ def claude_words(args):
         if not t.startswith("-"):
             words.append(t)
         i += 1
-    return words
+    for k, w in enumerate(words):
+        if w in ("plugin", "plugins"):
+            return words[k:]
+    return []
 
 
-def check_self(tokens, raw):
+def env_assignments(pre, prog):
+    """NAME=value words that stand before the program (`GH_REPO=o/r gh ...`, `env -i GH_REPO=o/r gh ...`)."""
+    out = {}
+    for t in pre:
+        if program_name(t) == prog and not ASSIGNMENT_RE.match(t):
+            break
+        if ASSIGNMENT_RE.match(t):
+            k, _, v = t.partition("=")
+            out[k] = v
+    return out
+
+
+def gh_repo_option(args):
+    """The -R / --repo value of a gh command line, read only where an option stands (not inside another option's
+    value); "" when there is none."""
+    i = 0
+    while i < len(args):
+        t = args[i]
+        if t in ("-R", "--repo"):
+            return args[i + 1] if i + 1 < len(args) else "?"
+        if t.startswith("--repo="):
+            return t.split("=", 1)[1]
+        if t.startswith("-R") and len(t) > 2 and not t.startswith("--"):
+            return t[2:]
+        i += 2 if t in GH_VALUE_OPTS else 1
+    return ""
+
+
+def cwd_marketplace_state():
+    """True / False, or None when the directory a command runs in is not known (after `cd $VAR`, on a remote host)."""
+    if CWD == "?" or REMOTE:
+        return None
+    return cwd_is_marketplace()
+
+
+def check_self(tokens, raw, pre=()):
     prog = program_name(tokens[0]) if tokens else ""
     if prog == "git":
         git_sub, git_args, base = git_scope(tokens)
         if git_sub in ("checkout", "restore", "rm", "mv", "switch"):
-            for a in git_args:
-                if a.startswith("-"):
-                    continue
-                if guard_path(join_path(base, a)):
+            paths = [a for a in git_args if not a.startswith("-")]
+            if git_sub == "mv":
+                paths = paths[:-1]  # the sources: `git mv notes.md plugins/` is everyday work
+            for a in paths:
+                if arg_guard(base, a):
                     return "git {} rewrites {}, a file of the guards themselves or a folder holding them: {!r}".format(git_sub, a, raw)
         return None
     if prog in ("mv", "rm", "rmdir", "unlink", "shred"):
@@ -1957,16 +2033,21 @@ def check_self(tokens, raw):
         args = [t for t in tokens[1:] if not t.startswith("-")]
         if prog == "mv" and not any(t in ("-t", "--target-directory") or t.startswith("--target-directory=") for t in tokens[1:]):
             args = args[:-1]
+        base = CWD if CWD and CWD != "?" else (os.getcwd() if CWD != "?" else None)
         for a in args:
-            if guard_path(join_path(CWD if CWD and CWD != "?" else (os.getcwd() if CWD != "?" else None), a)):
+            if arg_guard(base, a):
                 return "{} moves or removes {}, a file of the guards themselves or a folder holding them: {!r}".format(prog, a, raw)
         return None
     if prog == "claude":
+        if any(t in ("-h", "--help") for t in tokens[1:]):
+            return None  # help text changes nothing
         words = claude_words(tokens[1:])
         if words[:1] in (["plugin"], ["plugins"]) and len(words) > 1:
             sub, names = words[1], words[2:]
             if sub == "marketplace" and names[:1] in (["remove"], ["rm"]):
                 return "claude plugin marketplace {} removes the marketplace the guards come from: {!r}".format(names[0], raw)
+            if sub in ("disable", "uninstall", "remove", "rm") and any(t in ("-a", "--all") for t in tokens[1:]):
+                return "claude plugin {} --all reaches the guards too: {!r}".format(sub, raw)
             if sub in ("disable", "uninstall", "remove", "rm", "configure") and (not names or any(GUARD_NAME in n for n in names)):
                 return "claude plugin {} would switch the guards off or rewrite their options: {!r}".format(sub, raw)
         return None
@@ -1974,18 +2055,23 @@ def check_self(tokens, raw):
         args = tokens[1:]
         words = gh_words(args)
         if words[:2] == ["pr", "merge"]:
-            repo = option_value(args, "repo", "-R")
-            if repo is None:
-                m = GH_REPO_INLINE_RE.search(raw)
-                repo = m.group(1).strip("\"'") if m else os.environ.get("GH_REPO", "")
-                repo = repo or None
+            # the repository gh acts on: -R / --repo, else GH_REPO set for this command (NAME=value before gh, or an env
+            # wrapper), else GH_REPO of the hook's own environment (the command may change it, so the clone it runs in
+            # still counts), else the clone it runs in. What cannot be read asks.
+            flag = gh_repo_option(args)
+            assigned = env_assignments(pre, "gh").get("GH_REPO", "")
+            from_env = "" if (flag or assigned) else os.environ.get("GH_REPO", "")
+            repo = flag or assigned or from_env
             hit = any(names_marketplace(w) for w in words[2:])
-            if repo is not None:
+            if repo == "?" or re.search(r"[$`(]", repo):
+                hit = True  # a variable or a missing value: the repository cannot be told
+            elif repo:
                 hit = hit or names_marketplace(repo)
-            else:
-                hit = hit or cwd_is_marketplace()
+            if not hit and (not repo or from_env):
+                state = cwd_marketplace_state()
+                hit = state is not False
             if hit:
-                return "gh pr merge in the marketplace repository: a merge there can change the guards: {!r}".format(raw)
+                return "gh pr merge in the marketplace repository, or in one that cannot be told: a merge there can change the guards: {!r}".format(raw)
         if words[:1] == ["api"] and gh_api_method(args) not in ("GET", "HEAD"):
             m = MERGE_PATH_RE.search(raw)
             if m and is_marketplace(m.group(1), m.group(2)):
@@ -2200,6 +2286,25 @@ def needrestart_lists_only(raw, prog):
     return mode == "l" or bool(suspend)
 
 
+FIND_SHAPE_OPTS = ("-delete", "-depth", "-xdev", "-mount", "-print", "-print0", "-mindepth", "-maxdepth", "-type")
+
+
+def find_options(tokens):
+    """The find options of a command line, without what a -exec / -ok command line carries (`rm -rf {}` is not one)."""
+    out, i = [], 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t in ("-exec", "-execdir", "-ok", "-okdir"):
+            out.append(t)
+            i += 1
+            while i < len(tokens) and tokens[i] not in (";", "+"):
+                i += 1
+        elif t.startswith("-") and not t.startswith("--") or t in ("(", ")", "!"):
+            out.append(t)
+        i += 1
+    return [t for t in out if t not in ("(", ")", "!")]
+
+
 def check_find(tokens, raw, depth):
     """find -delete / -exec rm under a system path or the root; other -exec commands are checked like any command."""
     roots = []
@@ -2207,13 +2312,21 @@ def check_find(tokens, raw, depth):
         if t.startswith("-") or t in ("(", ")", "!"):
             break
         roots.append(t)
-    # with no test at all (`find X -delete`) find removes everything under X, like rm -rf X
-    unfiltered = not any(t.startswith("-") and t not in ("-delete", "-depth", "-xdev", "-mount", "-exec", "-execdir",
-                                                         "-ok", "-okdir", "-print", "-print0") for t in tokens[1:])
-    # a folder OF repositories is wide whatever the filters say (`-mindepth 1 -maxdepth 1 -exec rm -rf {} +` removes every
-    # repository in it); a single repository only when nothing filters (`find . -name node_modules -exec rm ...` is fine)
-    wide = [r for r in roots or ["."] if system_path(r) or resolve(r) in ("/", "/" + "home") + tuple(HOMES)
-            or folder_of_repositories(resolve(r)) or (unfiltered and precious_dir(r))]
+    # with no test at all, or only tests of the shape (`-type`, `-mindepth`, `-maxdepth`), find removes everything under
+    # X, like rm -rf X; a name filter (`-name node_modules -prune -exec rm -rf {} +`) narrows it.
+    shape_only = all(t in FIND_SHAPE_OPTS or t in ("-exec", "-execdir", "-ok", "-okdir") for t in find_options(tokens))
+
+    def wide_root(r):
+        p = resolve(r)
+        if system_path(r) or p in ("/", "/" + "home") + tuple(HOMES):
+            return True
+        if p is not None and folder_of_repositories(p):
+            # a pure folder of repositories is wide whatever the filters; a repository that merely has a nested clone
+            # is judged like any repository
+            return shape_only or not is_repository(p)
+        return shape_only and bool(precious_dir(r))
+
+    wide = [r for r in roots or ["."] if wide_root(r)]
     for i, t in enumerate(tokens):
         if t == "-delete" and wide:
             return "find {} -delete removes files under a system or top-level path: {!r}".format(wide[0], raw)

@@ -60,9 +60,11 @@ EXTRA_ENV=()              # more variables for the hook, e.g. EXTRA_ENV=(CLAUDE_
 OPT_VARS=(CLAUDE_PLUGIN_OPTION_PRODUCTION_PATHS CLAUDE_PLUGIN_OPTION_TRUSTED_DOMAINS
           CLAUDE_PLUGIN_OPTION_TRUSTED_API_HOSTS CLAUDE_PLUGIN_OPTION_LONG_RUNNING_HOURS)
 
-# run_hook <hook> — stdin is passed through; the environment follows $CFG.
+# run_hook <hook> — stdin is passed through; the environment follows $CFG. The hook runs from $P, the way a session
+# runs from its project, so $PWD in a command means that folder and not the folder the test is started from.
 run_hook() {
   local hook="$1"
+  cd "$P" || return 1
   if [ "$CFG" = on ]; then
     env HOME="$HOME_T" \
       CLAUDE_PLUGIN_OPTION_PRODUCTION_PATHS="$CFG_PRODUCTION_PATHS" \
