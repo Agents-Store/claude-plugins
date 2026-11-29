@@ -1,5 +1,5 @@
 #!@USR@/bin/env bash
-# claude-guard-ops: hooks/guard-files.sh. Edit/Write of guards, settings and host files asks; code, docs, memory and
+# agent-guard-ops: hooks/guard-files.sh. Edit/Write of guards, settings and host files asks; code, docs, memory and
 # scratch pass. Host values come in as CLAUDE_PLUGIN_OPTION_* (common.sh). No network, writes nothing outside a temp dir.
 # GUARD_HOOK overrides the hook path (a mutant run). Run: bash tests/guard-files.test.sh
 set -uo pipefail
@@ -50,21 +50,23 @@ check Edit  "$P/.claude/skills/remember/SKILL.md" allow
 check Edit  "$P/.claude/settings.json.example" allow
 
 echo "--- the guard guards itself: files of the plugin, in any copy of the repository and in the plugin cache"
-G=plugins/claude-guard-ops
+G=plugins/agent-guard-ops
 check Edit  "$P/$G/hooks/guard-bash.sh" ask
 check Write "$P/$G/hooks/hooks.json" ask
 check MultiEdit "$T/other-clone/$G/README.md" ask
 check Write "$T/other-clone/$G/tests/guard-bash.test.sh" ask
-check Edit  "$H/.claude/plugins/cache/agents-store/claude-guard-ops/1.0.0/hooks/guard-bash.sh" ask
-check Edit  "$T/cfg/plugins/cache/m/claude-guard-ops/1.0.0/hooks/hooks.json" ask
+check Edit  "$H/.claude/plugins/cache/agents-store/agent-guard-ops/1.0.0/hooks/guard-bash.sh" ask
+check Edit  "$T/cfg/plugins/cache/m/agent-guard-ops/1.0.0/hooks/hooks.json" ask
 check Write "$T/cfg/plugins/marketplaces/agents-store/$G/hooks/guard-mcp.sh" ask
 check NotebookEdit "$P/$G/skills/examples/x.ipynb" ask
 echo "--- twins that stay silent"
 check Edit  "$P/plugins/superpowers-ops/README.md" allow
 check Write "$P/plugins/superpowers-ops/hooks/hooks.json" allow
-check Write "$P/docs/claude-guard-ops-notes.md" allow
-check Edit  "$P/plugins/claude-guard-ops-extra/README.md" allow
+check Write "$P/docs/agent-guard-ops-notes.md" allow
+check Edit  "$P/plugins/agent-guard-ops-extra/README.md" allow
 check Edit  "$T/cfg/plugins/cache/m/superpowers-ops/1.0.0/hooks/hooks.json" allow
+check Edit  "$P/plugins/claude-guard-ops/hooks/guard-bash.sh" allow
+check Write "$T/cfg/plugins/cache/m/claude-guard-ops/1.0.0/hooks/hooks.json" allow
 CFG=off
 check Edit  "$P/$G/hooks/guard-files.sh" ask
 CFG=on

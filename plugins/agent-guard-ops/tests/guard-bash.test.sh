@@ -1,5 +1,5 @@
 #!@USR@/bin/env bash
-# claude-guard-ops: hooks/guard-bash.sh. Everyday work passes without a prompt; only the riskiest operations ask:
+# agent-guard-ops: hooks/guard-bash.sh. Everyday work passes without a prompt; only the riskiest operations ask:
 # irreversible deletion, takeover of the host or the guards, secrets leaving the machine. The hook is fed a PreToolUse
 # payload the way Claude Code sends it; "allow" below is this test's shorthand for `{}` (no decision from the hook,
 # the permission rules and the auto-mode classifier still judge). Host values come in as CLAUDE_PLUGIN_OPTION_* (see
@@ -318,7 +318,7 @@ for d in guard-clone ssh-clone other-clone; do git init -q "$W/$d"; done
 git -C "$W/guard-clone" remote add origin https://github.com/Agents-Store/claude-plugins.git
 git -C "$W/ssh-clone" remote add origin git@github.com:agents-store/claude-plugins.git
 git -C "$W/other-clone" remote add origin https://github.com/example-org/app.git
-G=plugins/claude-guard-ops
+G=plugins/agent-guard-ops
 check "sed -i on a guard file"          "sed -i 's/a/b/' $G/hooks/guard-bash.sh" ask
 check "redirect into a guard file"      "echo x > $G/hooks/guard-files.sh" ask
 check "append to its hooks.json"        "echo x >> $P/$G/hooks/hooks.json" ask
@@ -327,8 +327,8 @@ check "cp over a guard file"            "cp /tmp/x $G/hooks/guard-bash.sh" ask
 check "tee into a guard file"           "tee $G/hooks/hooks.json" ask
 check "rm a guard file"                 "rm -f $G/hooks/guard-bash.sh" ask
 check "write through cd"                "cd $G && echo x > hooks/guard-bash.sh" ask
-check "write into the plugin cache"     "echo x > ~/.claude/plugins/cache/agents-store/claude-guard-ops/1.0.0/hooks/guard-bash.sh" ask
-check "a cache outside the home"        "echo x > $T/cfg/plugins/cache/m/claude-guard-ops/1.0.0/hooks/hooks.json" ask
+check "write into the plugin cache"     "echo x > ~/.claude/plugins/cache/agents-store/agent-guard-ops/1.0.0/hooks/guard-bash.sh" ask
+check "a cache outside the home"        "echo x > $T/cfg/plugins/cache/m/agent-guard-ops/1.0.0/hooks/hooks.json" ask
 check "git checkout -- a guard file"    "git checkout -- $G/hooks/guard-bash.sh" ask
 check "git checkout <ref> -- the plugin" "git checkout origin/main -- $G" ask
 check "git restore the hooks folder"    "git restore $G/hooks" ask
@@ -356,7 +356,7 @@ check "run the plugin's own tests"      "bash $G/tests/guard-bash.test.sh" allow
 check "edit another plugin"             "sed -i 's/a/b/' plugins/superpowers-ops/README.md" allow
 check "write another plugin"            "echo x > plugins/superpowers-ops/hooks/hooks.json" allow
 check "git checkout another plugin"     "git checkout -- plugins/superpowers-ops/README.md" allow
-check "a file named like the plugin"    "echo x > docs/claude-guard-ops-notes.md" allow
+check "a file named like the plugin"    "echo x > docs/agent-guard-ops-notes.md" allow
 check "gh pr merge in another repo (-R)" "gh pr merge 3 -R example-org/app --squash" allow
 check "gh pr merge in another clone"    "gh pr merge 3 --squash" allow "$W/other-clone"
 check "gh pr merge, repo unknown"       "gh pr merge 3 --squash" allow
@@ -365,6 +365,8 @@ check "gh pr create in the marketplace" "gh pr create -R Agents-Store/claude-plu
 check "gh api GET of a pull request"    "gh api repos/Agents-Store/claude-plugins/pulls/12 -q .state" allow
 check "gh api merge in another repo"    "gh api -X PUT repos/example-org/app/pulls/12/merge" allow
 check "gh api graphql query"            "gh api graphql -f query='query { viewer { login } }'" allow
+check "the retired name is not special"   "sed -i 's/a/b/' plugins/claude-guard-ops/hooks/guard-bash.sh" allow
+check "its merge is not special either" "gh pr merge 12 -R Agents-Store/claude-guard-ops" allow
 CFG=off
 check "no userConfig: a guard file asks" "sed -i 's/a/b/' $G/hooks/guard-bash.sh" ask
 check "no userConfig: the merge asks"   "gh pr merge 12 -R Agents-Store/claude-plugins" ask

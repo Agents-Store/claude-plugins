@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
-# guard-files.sh: PreToolUse guard for Edit / Write / MultiEdit / NotebookEdit (claude-guard-ops plugin).
+# guard-files.sh: PreToolUse guard for Edit / Write / MultiEdit / NotebookEdit (agent-guard-ops plugin).
 #
 # The Bash guard asks before a shell command writes into the guards, the settings or the host; this hook asks the same
 # for Claude's own file tools, so neither door can switch the guards off quietly (a prompt-injected instruction, say,
 # "add this hook" or "allow everything"). It asks before writing:
 #
-#   - the plugin's own files (any folder named claude-guard-ops: a copy of its repository, the plugin cache);
+#   - the plugin's own files (any folder named agent-guard-ops: a copy of its repository, the plugin cache);
 #   - a project's .claude/settings.json, .claude/settings.local.json, .claude/hooks/..., claude-security-guidance*.md;
 #   - Claude Code's user configuration: ~/.claude/settings*.json, ~/.claude/plugins/..., ~/.claude/hooks/...,
 #     ~/.claude/CLAUDE.md, ~/.claude.json;
@@ -122,7 +122,7 @@ PROTECTED = (
 # The plugin's own files are guarded too: in any copy of its repository, in the plugin cache, wherever a folder is
 # named after the plugin (the plugin switching itself off is the first thing a prompt injection would try).
 GUARD_FILE_RE = re.compile(r"(^|/)\.claude/(settings\.json|settings\.local\.json|hooks/.*|claude-security-guidance(\.local)?\.md)$|"
-                           r"(^|/)claude-guard-ops(/|$)|"
+                           r"(^|/)agent-guard-ops(/|$)|"
                            r"(^|/)\.mcp\.json$|(^|/)\.git/hooks(/|$)|(^|/)\.git/config$|"
                            r"(^|/)\.git/?$|(^|/)\.claude(/hooks)?/?$")
 

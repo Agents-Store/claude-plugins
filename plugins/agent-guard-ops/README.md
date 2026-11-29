@@ -1,4 +1,4 @@
-# claude-guard-ops
+# agent-guard-ops
 
 Safety guards for Claude Code, shipped as three `PreToolUse` hooks. They **ask** before the riskiest operations and say nothing about everyday work, so a prompt always means something and is not approved out of habit.
 
@@ -11,7 +11,7 @@ The hooks never deny: the decision is `ask`, the user can always approve. A hook
 | **Irreversible deletion** | recursive removal of a repository or of a folder of repositories, a home directory, a system or production path, Claude's memory; `find ... -delete` under such a path; Docker volumes and every `prune`; `compose down -v`; `DROP` and `TRUNCATE`; force push, branch deletion, `reset --hard`, `clean -f`, a whole-tree `checkout .`; stopping or removing a container that has been up longer than `long_running_hours`; Dokploy, GitHub, Infisical, Cloudflare and Directus deletions | `rm -rf node_modules`, `dist`, a path in `/tmp`, one file's checkout, fresh test containers |
 | **Takeover of the host or of the guards** | writes into the system directories, `~/.ssh`, `~/.config`, Claude Code's settings, plugins and hooks, a project's `.claude/settings*.json` and `.claude/hooks/`, `.mcp.json`, git hooks, and every path in `production_paths`; the plugin's own files; a pipe of a download into a shell; privileged or `docker.sock` containers; crontab, users, firewall; stopping docker, ssh, nginx; `apt` without `NEEDRESTART_MODE=l`; making a repository public; collaborators, deploy keys, branch protection | code, docs, rules, memory, scratch files |
 | **Secrets leaving the machine** | a secrets file (`.env*` except `.env.example`, `settings.local.json`, `.mcp.json`, SSH keys, `*.pem`, credentials) sent by curl, wget, scp, rsync or gist; a variable named `...KEY`, `...TOKEN`, `...SECRET`, `...PASSWORD` sent to a host that is not its own service; `env`, `printenv` or `cat .env` piped into a sender; a raw `nc` to another machine; Google Drive `share_file`; a new GitHub repository that is not private | a key sent to a trusted host, writes to localhost |
-| **The guards themselves** | an edit or write of any file under a folder named `claude-guard-ops` (a copy of the Agents Store repository, the plugin cache), a write there through the GitHub MCP, and the merge of a pull request in `Agents-Store/claude-plugins` (a merge cannot be tied to the plugin without the network, so every merge there asks) | any other plugin's files, reading the guard files |
+| **The guards themselves** | an edit or write of any file under a folder named `agent-guard-ops` (a copy of the Agents Store repository, the plugin cache), a write there through the GitHub MCP, and the merge of a pull request in `Agents-Store/claude-plugins` (a merge cannot be tied to the plugin without the network, so every merge there asks) | any other plugin's files, reading the guard files |
 
 Commands the guard cannot fully read (`$(...)`, heredocs, `eval`) are **not** asked: the permission rules and the auto-mode classifier judge them. A guard that asks on every substitution gets approved blindly.
 
@@ -45,7 +45,7 @@ Example for a machine with one application folder and its own domain:
 ```json
 {
   "pluginConfigs": {
-    "claude-guard-ops@agents-store": {
+    "agent-guard-ops@agents-store": {
       "options": {
         "production_paths": ["/srv/<app>", "/srv/<app-db>"],
         "trusted_domains": ["example.com"],
@@ -77,5 +77,5 @@ bash tests/guard-files.test.sh
 
 ```bash
 claude plugin marketplace add Agents-Store/claude-plugins
-claude plugin install claude-guard-ops@agents-store
+claude plugin install agent-guard-ops@agents-store
 ```

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared helpers of the claude-guard-ops suites. Sourced, never run.
+# Shared helpers of the agent-guard-ops suites. Sourced, never run.
 #
 # Everything a suite touches lives in one mktemp -d ($T): a fake HOME, a fake workspace with decoy git repositories,
 # a `docker` shim on PATH. The hooks are fed a PreToolUse JSON on stdin and only their JSON answer is read; no command

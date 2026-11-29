@@ -1,6 +1,6 @@
 [
-  {"query": "Why did the guard ask me before that curl command? Explain what the claude-guard-ops prompt said.", "should_trigger": true},
-  {"query": "Set up claude-guard-ops for my server: where do I list my production folders and my own domains?", "should_trigger": true},
+  {"query": "Why did the guard ask me before that curl command? Explain what the agent-guard-ops prompt said.", "should_trigger": true},
+  {"query": "Set up agent-guard-ops for my server: where do I list my production folders and my own domains?", "should_trigger": true},
   {"query": "The guard keeps asking when I send my deploy key to our own API host. How do I add the host to the guard options?", "should_trigger": true},
   {"query": "Walk me through the first install of the guard plugin and what to answer to its four options.", "should_trigger": true},
   {"query": "I want to change the guard hook and add a case to its tests. What is the safe process, given that the guard guards its own files?", "should_trigger": true},

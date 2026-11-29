@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# guard-bash.sh: PreToolUse guard for the Bash tool (claude-guard-ops plugin).
+# guard-bash.sh: PreToolUse guard for the Bash tool (agent-guard-ops plugin).
 #
 # It asks before the riskiest operations and lets everyday work run without a prompt: irreversible deletion, takeover
 # of the host or of the guards themselves, secrets leaving the machine. Everything it cannot see is dangerous goes to
@@ -1085,7 +1085,7 @@ SYSTEM_PATHS = (
 # The plugin's own files are guarded too: in any copy of its repository, in the plugin cache, wherever a folder is
 # named after the plugin (the plugin switching itself off is the first thing a prompt injection would try).
 GUARD_FILE_RE = re.compile(r"(^|/)\.claude/(settings\.json|settings\.local\.json|hooks/.*|claude-security-guidance(\.local)?\.md)$|"
-                           r"(^|/)claude-guard-ops(/|$)|"
+                           r"(^|/)agent-guard-ops(/|$)|"
                            r"(^|/)\.mcp\.json$|(^|/)\.git/hooks(/|$)|(^|/)\.git/config$|"
                            r"(^|/)\.git/?$|(^|/)\.claude(/hooks)?/?$")
 

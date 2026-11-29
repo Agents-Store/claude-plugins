@@ -1,3 +1,3 @@
-# LEARNINGS — claude-guard-ops
+# LEARNINGS — agent-guard-ops
 
 Fixes, corrections and discoveries made while using this plugin. Newest first.

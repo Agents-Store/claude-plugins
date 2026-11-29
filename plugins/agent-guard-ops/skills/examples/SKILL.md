@@ -1,9 +1,9 @@
 ---
 name: examples
-description: This skill should be used when the user asks "why did the guard ask me", "what does claude-guard-ops protect", "set up the guard for my server", "add my domain or production folder to the guard", "the guard asks about my own API", "how do I approve or change a guard", or wants an end-to-end walkthrough of the guard hooks and their options.
+description: This skill should be used when the user asks "why did the guard ask me", "what does agent-guard-ops protect", "set up the guard for my server", "add my domain or production folder to the guard", "the guard asks about my own API", "how do I approve or change a guard", or wants an end-to-end walkthrough of the guard hooks and their options.
 ---
 
-# claude-guard-ops Scenario Walkthroughs
+# agent-guard-ops Scenario Walkthroughs
 
 The plugin has three `PreToolUse` hooks (Bash, MCP tools, file tools) and four options. Each scenario lists the exact steps and the check at the end. Pick the closest one and adapt the names.
 

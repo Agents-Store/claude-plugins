@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# claude-guard-ops: hooks/guard-mcp.sh, exercised the way Claude Code's PreToolUse dispatcher does: a hook-event JSON on
+# agent-guard-ops: hooks/guard-mcp.sh, exercised the way Claude Code's PreToolUse dispatcher does: a hook-event JSON on
 # stdin, the decision read from the JSON on stdout. "allow" is this test's shorthand for `{}` (no decision from the
 # hook). No network, writes nothing outside a temp dir. GUARD_HOOK overrides the hook path (a mutant run).
 # Run: bash tests/guard-mcp.test.sh
@@ -107,11 +107,11 @@ out="$(printf '{"tool_name":"mcp__dokploy__project-all","tool_input":{}}' | HOME
 
 echo "--- the guard guards itself: writes to the marketplace repository that touch the plugin, and its merges"
 S='"owner":"Agents-Store","repo":"claude-plugins"'
-check mcp__github__create_or_update_file "{$S,\"branch\":\"b\",\"path\":\"plugins/claude-guard-ops/hooks/guard-bash.sh\"}" ask
-check mcp__github__delete_file "{$S,\"branch\":\"b\",\"path\":\"plugins/claude-guard-ops/hooks/hooks.json\"}" ask
-check mcp__github__push_files "{$S,\"branch\":\"b\",\"files\":[{\"path\":\"plugins/superpowers-ops/README.md\"},{\"path\":\"plugins/claude-guard-ops/tests/x.sh\"}]}" ask
-check mcp__github__create_or_update_file '{"owner":"agents-store","repo":"Claude-Plugins","path":"plugins/claude-guard-ops/README.md"}' ask
-check mcp__plugin_github_github__push_files "{$S,\"files\":[{\"path\":\"plugins/claude-guard-ops/hooks/guard-mcp.sh\"}]}" ask
+check mcp__github__create_or_update_file "{$S,\"branch\":\"b\",\"path\":\"plugins/agent-guard-ops/hooks/guard-bash.sh\"}" ask
+check mcp__github__delete_file "{$S,\"branch\":\"b\",\"path\":\"plugins/agent-guard-ops/hooks/hooks.json\"}" ask
+check mcp__github__push_files "{$S,\"branch\":\"b\",\"files\":[{\"path\":\"plugins/superpowers-ops/README.md\"},{\"path\":\"plugins/agent-guard-ops/tests/x.sh\"}]}" ask
+check mcp__github__create_or_update_file '{"owner":"agents-store","repo":"Claude-Plugins","path":"plugins/agent-guard-ops/README.md"}' ask
+check mcp__plugin_github_github__push_files "{$S,\"files\":[{\"path\":\"plugins/agent-guard-ops/hooks/guard-mcp.sh\"}]}" ask
 check mcp__github__merge_pull_request "{$S,\"pullNumber\":5}" ask
 check mcp__github__merge_pull_request '{"owner":"agents-store","repo":"claude-plugins","pullNumber":5,"merge_method":"squash"}' ask
 check mcp__plugin_github_github__merge_pull_request "{$S,\"pullNumber\":5}" ask
@@ -119,12 +119,13 @@ echo "--- twins that stay silent"
 check mcp__github__create_or_update_file "{$S,\"path\":\"plugins/superpowers-ops/README.md\"}" allow
 check mcp__github__push_files "{$S,\"files\":[{\"path\":\"plugins/superpowers-ops/hooks/hooks.json\"},{\"path\":\"README.md\"}]}" allow
 check mcp__github__delete_file "{$S,\"path\":\"plugins/stack-ads/README.md\"}" allow
-check mcp__github__create_or_update_file '{"owner":"example-org","repo":"app","path":"plugins/claude-guard-ops/README.md"}' allow
-check mcp__github__push_files '{"owner":"example-org","repo":"app","files":[{"path":"plugins/claude-guard-ops/x"}]}' allow
+check mcp__github__create_or_update_file '{"owner":"example-org","repo":"app","path":"plugins/agent-guard-ops/README.md"}' allow
+check mcp__github__push_files '{"owner":"example-org","repo":"app","files":[{"path":"plugins/agent-guard-ops/x"}]}' allow
 check mcp__github__merge_pull_request '{"owner":"example-org","repo":"app","pullNumber":5}' allow
 check mcp__github__pull_request_read "{$S,\"pullNumber\":5}" allow
 check mcp__github__create_or_update_file "{$S}" allow
 check mcp__github__push_files "{$S,\"files\":\"not a list\"}" allow
+check mcp__github__create_or_update_file "{$S,\"path\":\"plugins/claude-guard-ops/hooks/guard-bash.sh\"}" allow
 CFG=off
 check mcp__github__merge_pull_request "{$S,\"pullNumber\":5}" ask
 CFG=on

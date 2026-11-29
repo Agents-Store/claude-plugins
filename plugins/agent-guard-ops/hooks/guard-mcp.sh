@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# guard-mcp.sh: PreToolUse guard for MCP tools (matcher `mcp__.*`), claude-guard-ops plugin.
+# guard-mcp.sh: PreToolUse guard for MCP tools (matcher `mcp__.*`), agent-guard-ops plugin.
 #
 # Every dangerous operation asks first: `ask`, never a hard deny, so the user can always approve. Only the riskiest
 # ones ask (deletion, takeover, data leaving), so that hundreds of everyday calls run without a prompt. Deploys,
@@ -106,7 +106,7 @@ def dokploy(tool, args):
 # The guard guards itself: a write into the plugin's folder in the marketplace repository it is published from, and
 # every merge in that repository (whether a pull request touches the plugin cannot be told without the network).
 MARKETPLACE_REPO = ("agents-store", "claude-plugins")
-SELF_PATH_RE = re.compile(r"(^|/)claude-guard-ops(/|$)")
+SELF_PATH_RE = re.compile(r"(^|/)agent-guard-ops(/|$)")
 SELF_WRITE_TOOLS = ("create_or_update_file", "push_files", "delete_file")
 
 

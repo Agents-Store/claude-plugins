@@ -5,7 +5,7 @@
     "hook_event_name": "PreToolUse",
     "tool_name": "Edit",
     "tool_input": {
-      "file_path": "plugins/claude-guard-ops/hooks/hooks.json",
+      "file_path": "plugins/agent-guard-ops/hooks/hooks.json",
       "old_string": "a",
       "new_string": "b"
     }

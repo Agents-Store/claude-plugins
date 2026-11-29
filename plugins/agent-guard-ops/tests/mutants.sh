@@ -41,7 +41,7 @@ PY
 
 B=guard-bash.test.sh; M=guard-mcp.test.sh; F=guard-files.test.sh
 # the plugin guards itself
-mutant $B guard-bash.sh "self: plugin folder is a guard path (bash)"  'r"(^|/)claude-guard-ops(/|$)|"' 'r"(^|/)nothing-here(/|$)|"'
+mutant $B guard-bash.sh "self: plugin folder is a guard path (bash)"  'r"(^|/)agent-guard-ops(/|$)|"' 'r"(^|/)nothing-here(/|$)|"'
 mutant $B guard-bash.sh "self: git checkout/restore/rm/mv of its files" 'if git_sub in ("checkout", "restore", "rm", "mv", "switch"):' 'if False:'
 mutant $B guard-bash.sh "self: gh pr merge in the marketplace"        'if words[:2] == ["pr", "merge"]:' 'if False:'
 mutant $B guard-bash.sh "self: gh pr merge in a clone of it"          'hit = any(names_marketplace(w) for w in words[2:]) or cwd_is_marketplace()' 'hit = any(names_marketplace(w) for w in words[2:])'
@@ -50,7 +50,7 @@ mutant $B guard-bash.sh "self: gh api merge endpoint"                 'if m and 
                 return "gh api merges'
 mutant $B guard-bash.sh "self: graphql merge mutation"                'if re.search(r"\b(mergePullRequest|enablePullRequestAutoMerge)\b", raw):' 'if False:'
 mutant $B guard-bash.sh "self: curl merge endpoint"                   'method = curl_writes(tokens) if prog == "curl" else wget_writes(tokens) if prog == "wget" else "PUT"' 'method = None'
-mutant $F guard-files.sh "self: plugin folder is a guard path (files)" 'r"(^|/)claude-guard-ops(/|$)|"' 'r"(^|/)nothing-here(/|$)|"'
+mutant $F guard-files.sh "self: plugin folder is a guard path (files)" 'r"(^|/)agent-guard-ops(/|$)|"' 'r"(^|/)nothing-here(/|$)|"'
 mutant $M guard-mcp.sh "self: merge in the marketplace (MCP)"          'if tool == "merge_pull_request":' 'if False:'
 mutant $M guard-mcp.sh "self: write of its files (MCP)"                'if tool in SELF_WRITE_TOOLS and any(SELF_PATH_RE.search(p) for p in written_paths(args)):' 'if False:'
 mutant $M guard-mcp.sh "self: push_files file list (MCP)"              'paths.extend(f["path"] for f in files if isinstance(f, dict) and isinstance(f.get("path"), str))' 'pass'
