@@ -47,6 +47,11 @@ class BashCommands(unittest.TestCase):
         "http POST https://graph.facebook.com/v27.0/act_1/campaigns name=x",
         "python3 -c \"import requests; requests.post('https://graph.facebook.com/v27.0/act_1/campaigns', data={})\"",
         "node -e \"fetch('https://business-api.tiktok.com/open_api/v1.3/campaign/create/', {method: 'POST'})\"",
+        # LinkedIn, by curl and through the toolkit
+        "curl -X POST https://api.linkedin.com/rest/adAccounts/1/adCampaigns -H 'X-RestLi-Method: PARTIAL_UPDATE' -d @c.json",
+        "curl -s -d @body.json https://api.linkedin.com/rest/adAccounts/1/creatives",
+        "python3 ads/tools/ads.py linkedin patch adAccounts/1/adCampaigns/2 --data @p.json --yes --activate",
+        "python3 ads/tools/ads.py linkedin delete adAccounts/1/adCampaigns/2 --yes",
         # the Meta command-line tool
         "meta -o json ads campaign create --name Q4",
         "meta ads campaign update 123 --status ACTIVE",
@@ -112,6 +117,9 @@ class BashCommands(unittest.TestCase):
         "python3 ads/tools/ads.py image --prompt 'yes we can --yes' --aspect 1:1",
         "python3 ads/tools/ads.py google mutate --file ops.json",
         "curl -s https://graph.facebook.com/v27.0/me",
+        "curl -s -H 'Authorization: Bearer x' -H 'LinkedIn-Version: 202611' https://api.linkedin.com/rest/adAccounts/1",
+        "python3 ads/tools/ads.py linkedin post adAccounts/{account}/adCampaigns --data @c.json",
+        "python3 ads/tools/ads.py linkedin get adAccounts/{account}",
         "curl -sG https://graph.facebook.com/v27.0/act_1/insights --data-urlencode 'fields=spend'",
         "curl -X POST https://googleads.googleapis.com/v26/customers/1/googleAds:search -d '{\"query\": \"SELECT campaign.id FROM campaign\"}'",
         "curl -X POST https://example.com/api/items -d name=x",
