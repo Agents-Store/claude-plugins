@@ -94,6 +94,12 @@ class Plans(unittest.TestCase):
                             guards.meta_request("POST", args["path"], args.get("params") or {}, DEFAULT_CONFIG, plan=True)
                         elif step["do"] == "tiktok.post":
                             guards.tiktok_request(args["path"], args.get("body") or {}, DEFAULT_CONFIG, plan=True)
+                        elif step["do"] == "linkedin.post":
+                            guards.linkedin_request("POST", args["path"], args.get("body") or {}, DEFAULT_CONFIG, plan=True)
+                        elif step["do"] in launch.UPLOADS:
+                            pass
+                        else:
+                            self.fail("%s: step %s uses %s, which this test does not judge" % (path.name, step["id"], step["do"]))
                     if plan.get("budget", {}).get("daily") is not None:
                         self.assertLessEqual(plan["budget"]["daily"], DEFAULT_CONFIG["guardrails"]["max_daily_budget"], path.name)
                     # what the steps carry equals what the plan declares, in the currency the plan names

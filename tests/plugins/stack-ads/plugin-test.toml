@@ -41,7 +41,7 @@ needs = ["python3"]
 timeout = 300
 
 # Upstream. The plugin was written on 2026-11-14 against Google Ads API v26, Meta Marketing API v27.0,
-# TikTok Marketing API v1.3, Firecrawl v2, Apify v2, DataForSEO v3, the OpenAI Images API, the Gemini
+# TikTok Marketing API v1.3, LinkedIn Marketing API 202611 (added 2026-11-29), Firecrawl v2, Apify v2, DataForSEO v3, the OpenAI Images API, the Gemini
 # Interactions API and the fal.ai queue API. google-ads-mcp never starts in a test (see above), so it is
 # watched here; google-ads (the Python client) is the earliest public signal of a new Google Ads API version,
 # meta-ads is the official Meta command-line tool that the Meta launch reference documents.
@@ -71,6 +71,9 @@ url = "https://developers.facebook.com/docs/marketing-api/marketing-api-changelo
 [[upstream.source]]
 kind = "docs"
 url = "https://business-api.tiktok.com/portal/docs/whats-new/v1.3"
+[[upstream.source]]
+kind = "docs"
+url = "https://learn.microsoft.com/en-us/linkedin/marketing/versioning"
 [[upstream.source]]
 kind = "docs"
 url = "https://developers.openai.com/api/docs/deprecations"

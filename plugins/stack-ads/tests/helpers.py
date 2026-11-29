@@ -17,6 +17,9 @@ FAKE_ENV = {
     "GOOGLE_ADS_REFRESH_TOKEN": "refresh-token-example", "GOOGLE_ADS_CUSTOMER_ID": "123-456-7890",
     "META_ACCESS_TOKEN": "meta-token-example", "META_AD_ACCOUNT_ID": "111222333", "META_PAGE_ID": "444555666",
     "TIKTOK_ACCESS_TOKEN": "tiktok-token-example", "TIKTOK_ADVERTISER_ID": "777888999",
+    "LINKEDIN_CLIENT_ID": "linkedin-client-example", "LINKEDIN_CLIENT_SECRET": "linkedin-secret-example",
+    "LINKEDIN_ACCESS_TOKEN": "linkedin-token-example", "LINKEDIN_AD_ACCOUNT_ID": "555666777",
+    "LINKEDIN_ORGANIZATION_ID": "888999000",
 }
 
 
