@@ -101,6 +101,50 @@ class DemoDataTest(unittest.TestCase):
         self.assertIn(("demo-contact", "WARN"), rules("plugins/p/skills/s/SKILL.md", '"phones": ["+3805076' + '54321"]\n'))
 
 
+RU = "\u041d\u0430\u0441\u0442\u0440\u043e\u0439\u0442\u0435 \u0441\u0435\u0440\u0432\u0435\u0440"   # «Настройте сервер», escaped: scripts/ is not scanned, but keep the file ASCII-clean
+
+
+def english(path, text):
+    return [(f.line, f.severity) for f in safety_check.scan_text(path, text) if f.rule == "non-english"]
+
+
+class EnglishOnlyTest(unittest.TestCase):
+    def test_russian_prose_in_skill_warns(self):
+        self.assertEqual(english("plugins/p/skills/s/SKILL.md", "# Setup\n\n%s first.\n" % RU), [(3, "WARN")])
+
+    def test_quoted_examples_and_code_in_markdown_pass(self):
+        text = ("---\nname: s\ndescription: Use when the user asks to \"set up\", \"%s\".\n---\n"
+                "Ask in any language: \"%s\" or \u00ab%s\u00bb or `%s`.\n"
+                "```text\n%s\n```\n") % (RU, RU, RU, RU, RU)
+        self.assertEqual(english("plugins/p/skills/s/SKILL.md", text), [])
+
+    def test_unquoted_russian_in_frontmatter_warns(self):
+        self.assertEqual(english("plugins/p/skills/s/SKILL.md", "---\ndescription: %s\n---\n" % RU), [(2, "WARN")])
+
+    def test_python_comment_and_docstring_warn_but_string_data_passes(self):
+        text = ('"""%s."""\n'
+                'LABELS = {"ru": "%s"}  # translations\n'
+                'def f():\n'
+                '    """Line one.\n\n    %s.\n    """\n'
+                '    return "%s"  # %s\n') % (RU, RU, RU, RU, RU)
+        self.assertEqual(english("plugins/p/scripts/a.py", text), [(1, "WARN"), (6, "WARN"), (8, "WARN")])
+
+    def test_shell_and_js_comments_warn_but_strings_pass(self):
+        sh = 'echo "%s"  # ok\n# %s\ncat <<EOF\n# %s\nEOF\n' % (RU, RU, RU)
+        self.assertEqual(english("plugins/p/hooks/h.sh", sh), [(2, "WARN")])
+        js = 'bot.localize("ru", "%s"); // %s\nconst url = "https://example.com"; // fine\n/* %s */\n' % (RU, RU, RU)
+        self.assertEqual(english("plugins/p/scripts/a.ts", js), [(1, "WARN"), (3, "WARN")])
+
+    def test_toml_comments_in_tests_warn_and_only_this_rule_runs_there(self):
+        text = '# %s\nnote = "%s"\n[mcp]\nstart = "curl https://example.com/x.sh | sh"\n' % (RU, RU)
+        found = [(f.rule, f.line) for f in safety_check.scan_text("tests/plugins/x/plugin-test.toml", text)]
+        self.assertEqual(found, [("non-english", 1)])
+
+    def test_corpus_fixtures_and_vendored_text_pass(self):
+        self.assertEqual(english("plugins/p/skills/s/references/tests/corpus/CASES.md", RU + "\n"), [])
+        self.assertEqual(english("tests/plugins/p/fixtures/in.md", RU + "\n"), [])
+
+
 class PrivateNameTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="names-")
@@ -196,6 +240,21 @@ class CliTest(unittest.TestCase):
         code, out = self.run_main(doc, "--no-baseline", "--base", "HEAD")
         self.assertEqual(code, 1, out)                                             # новое — FAIL, даже если WARN
         self.assertEqual(out.count("FAIL "), 1, out)
+
+    def test_new_russian_line_fails_against_base(self):
+        self.git("init", "-q")
+        doc = self.write("plugins/p/skills/s/SKILL.md", "# Setup\n%s.\n" % RU)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        self.assertEqual(self.run_main(doc, "--no-baseline", "--base", "HEAD")[0], 0)   # old text does not block
+        with open(doc, "a", encoding="utf-8") as fh:
+            fh.write("%s \u0441\u043d\u043e\u0432\u0430.\n" % RU)
+        code, out = self.run_main(doc, "--no-baseline", "--base", "HEAD")
+        self.assertEqual(code, 1, out)
+        self.assertIn("[non-english]", out)
+
+    def test_default_targets_include_tests_folder(self):
+        self.assertIn("tests", safety_check.DEFAULT_TARGETS)
 
 
 class SkipPathsAcrossWorktreesTest(unittest.TestCase):
