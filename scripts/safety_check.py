@@ -140,8 +140,13 @@ CODE_TRICKS = (("remote-exec", RE_REMOTE_EXEC), ("decode-exec", RE_DECODE_EXEC),
                ("reverse-shell", RE_REVERSE_SHELL), ("destroy", RE_DESTROY))
 
 
-def _unquoted(line):
-    return RE_QUOTED.sub(" ", line)
+def _unquoted(text):
+    """The text with quoted spans blanked out; newlines inside a span survive, so line numbers stay put."""
+    return RE_QUOTED.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+
+
+def _foreign(text):
+    return bool(RE_CYRILLIC.search(_unquoted(text)))
 
 
 def _comment_start(line, marker):
@@ -165,18 +170,32 @@ def _comment_start(line, marker):
 
 
 def _markdown_lines(lines):
+    """Prose lines with Cyrillic outside quotes. Quotes are matched per paragraph, so a quoted example that wraps onto
+    the next line is still an example; a blank line, a fence or the frontmatter delimiter ends a paragraph."""
     fenced = False
     front = bool(lines) and lines[0].strip() == "---"
+    block = []
+
+    def flush():
+        joined = _unquoted("\n".join(line for _, line in block)).split("\n")
+        hits = [no for (no, _), rest in zip(block, joined) if RE_CYRILLIC.search(rest)]
+        block.clear()
+        return hits
+
     for no, line in enumerate(lines, 1):
         stripped = line.strip()
+        boundary = not stripped or stripped.startswith(("```", "~~~")) or (front and no > 1 and stripped == "---")
+        if boundary or fenced:
+            yield from flush()
         if front and no > 1 and stripped == "---":
             front = False
             continue
         if not front and stripped.startswith(("```", "~~~")):
             fenced = not fenced
             continue
-        if not fenced and RE_CYRILLIC.search(_unquoted(line)):
-            yield no
+        if not fenced and stripped and not (no == 1 and front):
+            block.append((no, line))
+    yield from flush()
 
 
 def _python_lines(text):
@@ -186,17 +205,19 @@ def _python_lines(text):
         tokens = list(tokenize.generate_tokens(iter(text.splitlines(keepends=True)).__next__))
     except (tokenize.TokenError, SyntaxError, IndentationError):
         return sorted(no for no, line in enumerate(text.splitlines(), 1)
-                      if _comment_start(line, "#") >= 0 and RE_CYRILLIC.search(line[_comment_start(line, "#"):]))
+                      if _comment_start(line, "#") >= 0 and _foreign(line[_comment_start(line, "#"):]))
     significant = [t for t in tokens if t.type not in (tokenize.NL, tokenize.COMMENT)]
     following = {id(t): significant[i + 1].type if i + 1 < len(significant) else tokenize.ENDMARKER
                  for i, t in enumerate(significant)}
     for tok in tokens:
-        if tok.type == tokenize.COMMENT and RE_CYRILLIC.search(tok.string):
+        if tok.type == tokenize.COMMENT and _foreign(tok.string):
             found.add(tok.start[0])
         elif tok.type == tokenize.STRING and prev in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT,
                                                       tokenize.ENCODING) \
                 and following.get(id(tok)) in (tokenize.NEWLINE, tokenize.ENDMARKER):
-            for offset, part in enumerate(tok.string.split("\n")):    # a docstring or a bare string statement
+            body = tok.string.lstrip("rRbBuUfF")
+            body = body[3:-3] if body[:3] in ('"""', "\'\'\'") else body[1:-1]
+            for offset, part in enumerate(_unquoted(body).split("\n")):    # a docstring or a bare string statement
                 if RE_CYRILLIC.search(part):
                     found.add(tok.start[0] + offset)
         if tok.type not in (tokenize.NL, tokenize.COMMENT):
@@ -212,7 +233,7 @@ def _hash_lines(lines, heredocs):
                 until = ""
             continue
         at = _comment_start(line, "#")
-        if at >= 0 and RE_CYRILLIC.search(line[at:]):
+        if at >= 0 and _foreign(line[at:]):
             yield no
         m = RE_HEREDOC.search(line[:at] if at >= 0 else line) if heredocs else None
         if m:
@@ -227,7 +248,7 @@ def _slash_lines(lines):
         while rest:
             if block:
                 end = rest.find("*/")
-                hit = hit or bool(RE_CYRILLIC.search(rest if end < 0 else rest[:end]))
+                hit = hit or _foreign(rest if end < 0 else rest[:end])
                 if end < 0:
                     rest = ""
                 else:
@@ -238,7 +259,7 @@ def _slash_lines(lines):
             if at_line < 0 and at_block < 0:
                 break
             if at_block < 0 or 0 <= at_line < at_block:
-                hit = hit or bool(RE_CYRILLIC.search(rest[at_line:]))
+                hit = hit or _foreign(rest[at_line:])
                 break
             block, rest = True, rest[at_block + 2:]
         if hit:
