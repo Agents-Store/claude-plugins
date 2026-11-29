@@ -127,6 +127,9 @@ def github(tool, args):
     if (owner, repo) == MARKETPLACE_REPO:
         if tool == "merge_pull_request":
             return "GitHub merge_pull_request in the marketplace repository — a merge there can change the guards themselves"
+        if tool == "push_files" and not (isinstance(args.get("files"), list) and all(
+                isinstance(f, dict) and isinstance(f.get("path"), str) for f in args["files"])):
+            return "GitHub push_files in the marketplace repository with a file list that cannot be read — it may write the guards themselves"
         if tool in SELF_WRITE_TOOLS and any(SELF_PATH_RE.search(p) for p in written_paths(args)):
             return "GitHub {} writes a file of the guards themselves in the marketplace repository".format(tool)
     return None

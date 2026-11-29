@@ -23,13 +23,13 @@ Commands the guard cannot fully read (`$(...)`, heredocs, `eval`) are **not** as
 | MCP tools | `mcp__.*` | `hooks/guard-mcp.sh` |
 | File tools | `Edit\|Write\|MultiEdit\|NotebookEdit` | `hooks/guard-files.sh` |
 
-They need `bash` and `python3`. Python is started by its full system path first (a pyenv shim in a folder whose `.python-version` is not installed would exit 1 and make the guard ask about everything); `PATH` is only the fallback.
+They need `bash`, `git` (for the merge check) and `python3` 3.7 or newer (the hooks use `subprocess.run(capture_output=..., text=...)`). Python is started by its full system path first (a pyenv shim in a folder whose `.python-version` is not installed would exit 1 and make the guard ask about everything); `PATH` is only the fallback.
 
 The MCP guard covers Dokploy (deletion, exposure, takeover), GitHub (a repository that is not private, the guards' own files), Directus and Plane deletions, Google Drive sharing and trashing, Cloudflare and Sentry deletions. Read-only tools of every other server are untouched.
 
 ## Options
 
-The hooks hold no host name, no domain and no path of any machine. What belongs to one machine is an option of the plugin, asked once when the plugin is enabled (`/plugin`, or `/config`) and stored in the user's settings under `pluginConfigs`. Claude Code exports each option to the hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`. Project and local settings cannot set them, so a cloned repository cannot widen the guard.
+The hooks hold no host name, no domain and no path of any machine. What belongs to one machine is an option of the plugin, asked once in the dialog that appears when the plugin is enabled (list options are not shown in the `/config` panel; to see or change them later use `claude plugin configure agent-guard-ops`, which saves values from stdin with `--values-stdin`) and stored in the user's settings under `pluginConfigs`. Claude Code exports each option to the hooks as `CLAUDE_PLUGIN_OPTION_<KEY>`. Project and local settings cannot set them, so a cloned repository cannot widen the guard.
 
 | Option | Type | Default | Meaning |
 |---|---|---|---|
@@ -45,7 +45,7 @@ Example for a machine with one application folder and its own domain:
 ```json
 {
   "pluginConfigs": {
-    "agent-guard-ops@agents-store": {
+    "agent-guard-ops@agents-store-claude-plugins": {
       "options": {
         "production_paths": ["/srv/<app>", "/srv/<app-db>"],
         "trusted_domains": ["example.com"],
@@ -57,7 +57,7 @@ Example for a machine with one application folder and its own domain:
 }
 ```
 
-The settings file itself is a guarded path: a change of `~/.claude/settings.json` through Claude's tools asks.
+The settings file itself is a guarded path: a write to `~/.claude/settings.json` (or to `$CLAUDE_CONFIG_DIR/settings.json` when that variable moves Claude's configuration), by the file tools or by a shell command, asks. So do `claude plugin disable`, `uninstall`, `remove` and `configure` for this plugin (or with no plugin name), and `claude plugin marketplace remove`: one command each would otherwise switch the guards off or rewrite their options.
 
 ## Limits
 
@@ -77,5 +77,5 @@ bash tests/guard-files.test.sh
 
 ```bash
 claude plugin marketplace add Agents-Store/claude-plugins
-claude plugin install agent-guard-ops@agents-store
+claude plugin install agent-guard-ops@agents-store-claude-plugins
 ```

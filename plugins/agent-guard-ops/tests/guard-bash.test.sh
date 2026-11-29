@@ -1,4 +1,4 @@
-#!@USR@/bin/env bash
+#!/usr/bin/env bash
 # agent-guard-ops: hooks/guard-bash.sh. Everyday work passes without a prompt; only the riskiest operations ask:
 # irreversible deletion, takeover of the host or the guards, secrets leaving the machine. The hook is fed a PreToolUse
 # payload the way Claude Code sends it; "allow" below is this test's shorthand for `{}` (no decision from the hook,
@@ -88,7 +88,7 @@ check "@RMRF@ a child repo"            "@RMRF@ $P/projects/child-app" ask
 check "@RMRF@ all children"            "@RMRF@ $P/projects" ask
 check "@RMRF@ relative child"          '@RMRF@ projects/child-app' ask
 check "@RMRF@ a repo root"             "@RMRF@ $W/sibling" ask
-check "@RMRF@ /projects/*"             "@RMRF@ $W/*" ask
+check "@RMRF@ <workspace>/*"            "@RMRF@ $W/*" ask
 check "@RMRF@ ~/.claude"               '@RMRF@ ~/.claude' ask
 check "@RMRF@ ~/.claude/*"             '@RMRF@ ~/.claude/*' ask
 check "@RMRF@ Claude memory"           '@RMRF@ ~/.claude/projects/-work-app' ask
@@ -371,6 +371,99 @@ CFG=off
 check "no userConfig: a guard file asks" "sed -i 's/a/b/' $G/hooks/guard-bash.sh" ask
 check "no userConfig: the merge asks"   "gh pr merge 12 -R Agents-Store/claude-plugins" ask
 CFG=on
+
+echo "=== review round: the plugin command, CLAUDE_CONFIG_DIR, gh forms, git -C, find over a workspace"
+echo "--- claude plugin commands that switch the guard off or rewrite its options"
+check "plugin disable of the guard"      'claude plugin disable agent-guard-ops' ask
+check "plugin disable with the full id"  'claude plugin disable agent-guard-ops@agents-store-claude-plugins --scope user' ask
+check "plugins (plural) uninstall"       'claude plugins uninstall agent-guard-ops' ask
+check "plugin remove"                    'claude plugin remove agent-guard-ops' ask
+check "plugin configure rewrites options" 'claude plugin configure agent-guard-ops --values-stdin' ask
+check "plugin disable with no name"      'claude plugin disable' ask
+check "plugin uninstall, only a scope"   'claude plugin uninstall --scope user' ask
+check "plugin disable --all"             'claude plugin disable --all' ask
+check "marketplace remove"               'claude plugin marketplace remove agents-store-claude-plugins' ask
+check "marketplace rm"                   'claude plugin marketplace rm whatever' ask
+check "plugins marketplace remove"       'claude plugins marketplace remove whatever' ask
+check "path to claude, uninstall"        '/usr/local/bin/claude plugin uninstall agent-guard-ops' ask
+check "plugin list"                      'claude plugin list' allow
+check "disable another plugin"           'claude plugin disable other-plugin@some-marketplace' allow
+check "uninstall another plugin"         'claude plugin uninstall other-plugin --scope user' allow
+check "install another plugin"           'claude plugin install other-plugin@some-marketplace' allow
+check "enable the guard again"           'claude plugin enable agent-guard-ops' allow
+check "configure another plugin"         'claude plugin configure other-plugin --json' allow
+check "marketplace list"                 'claude plugin marketplace list' allow
+check "marketplace add"                  'claude plugin marketplace add example-org/market' allow
+check "claude --version"                 'claude --version' allow
+echo "--- CLAUDE_CONFIG_DIR moves Claude's settings, plugins and hooks"
+EXTRA_ENV=(CLAUDE_CONFIG_DIR="$CCD_T")
+check "write its settings.json"          "echo '{}' > $CCD_T/settings.json" ask
+check "write its settings.local.json"    "echo '{}' > $CCD_T/settings.local.json" ask
+check "cp into its plugins folder"       "cp x $CCD_T/plugins/known_marketplaces.json" ask
+check "rm one of its hooks"              "rm -f $CCD_T/hooks/h.sh" ask
+check "write its .claude.json"           "echo '{}' > $CCD_T/.claude.json" ask
+check "write its CLAUDE.md"              "echo x >> $CCD_T/CLAUDE.md" ask
+check "its memory is everyday work"      "echo x > $CCD_T/projects/p/memory/n.md" allow
+check "its job tmp is everyday work"     "echo x > $CCD_T/jobs/j/tmp/n.md" allow
+EXTRA_ENV=()
+check "no CLAUDE_CONFIG_DIR: just a folder" "echo '{}' > $CCD_T/settings.json" allow
+echo "--- gh pr merge in every spelling"
+check "gh pr -R <repo> merge"            'gh pr -R Agents-Store/claude-plugins merge 12' ask
+check "gh pr --repo <repo> merge"        'gh pr --repo Agents-Store/claude-plugins merge 12' ask
+check "gh pr --repo=<repo> merge"        'gh pr --repo=agents-store/claude-plugins merge 12 --squash' ask
+check "GH_REPO=<repo> gh pr merge"       'GH_REPO=Agents-Store/claude-plugins gh pr merge 12' ask
+check "env GH_REPO=<repo> gh pr merge"   'env GH_REPO=agents-store/claude-plugins gh pr merge 12 --squash' ask
+check "GH_REPO quoted"                   'GH_REPO="Agents-Store/claude-plugins" gh pr merge 12' ask
+EXTRA_ENV=(GH_REPO=Agents-Store/claude-plugins)
+check "GH_REPO in the hook's own env"    'gh pr merge 12 --squash' ask
+EXTRA_ENV=(GH_REPO=example-org/app)
+check "GH_REPO of another repo, in a clone" 'gh pr merge 12' allow "$W/guard-clone"
+EXTRA_ENV=()
+check "GH_REPO of another repo wins"     'GH_REPO=example-org/app gh pr merge 12' allow "$W/guard-clone"
+check "-R of another repo, in a clone"   'gh pr merge 12 -R example-org/app' allow "$W/guard-clone"
+check "gh pr -R <other> merge"           'gh pr -R example-org/app merge 3' allow
+check "gh pr --repo <other> merge"       'gh pr --repo example-org/app merge 3' allow
+check "gh pr -R <repo> view"             'gh pr -R Agents-Store/claude-plugins view 12' allow
+check "GH_REPO=<repo> gh pr view"        'GH_REPO=Agents-Store/claude-plugins gh pr view 12' allow
+echo "--- git: -C, a ref before --, a folder holding the plugin, mv and rm of that folder"
+mkdir -p "$P/plugins/agent-guard-ops/hooks" "$P/plugins/superpowers-ops" "$P/docs"
+check "git -C <plugin> checkout -- file" 'git -C plugins/agent-guard-ops checkout -- hooks/guard-bash.sh' ask
+check "git -C <plugin> restore a folder" 'git -C plugins/agent-guard-ops restore hooks' ask
+check "git -C <plugins> checkout"        'git -C plugins checkout -- agent-guard-ops/hooks/hooks.json' ask
+check "git -C . checkout -- the plugin"  'git -C . checkout -- plugins/agent-guard-ops/x' ask
+check "git -C <abs> checkout"            "git -C $P/plugins/agent-guard-ops checkout -- hooks/x" ask
+check "git --work-tree checkout"         'git --work-tree=plugins/agent-guard-ops checkout -- hooks/x' ask
+check "git checkout <ref> -- plugins"    'git checkout origin/main -- plugins' ask
+check "git restore --source=<ref> plugins/" 'git restore --source=HEAD~1 plugins/' ask
+check "git restore --source --worktree"  'git restore --source=origin/main --staged --worktree plugins' ask
+check "git rm -r plugins"                'git rm -r plugins' ask
+check "git -C plugins mv the plugin"     'git -C plugins mv agent-guard-ops gone' ask
+check "mv plugins plugins.old"           'mv plugins plugins.old' ask
+check "rm -rf plugins"                   '@RMRF@ plugins' ask
+check "rm -rf the plugins folder, abs"   "@RMRF@ $P/plugins/" ask
+check "git -C <other plugin> checkout"   'git -C plugins/superpowers-ops checkout -- README.md' allow
+check "git -C <other plugin> restore"    'git -C plugins/superpowers-ops restore README.md' allow
+check "git checkout <ref> -- docs"       'git checkout origin/main -- docs' allow
+check "git restore --source docs/"       'git restore --source=HEAD~1 docs/' allow
+check "mv docs docs.old"                 'mv docs docs.old' allow
+check "rm -rf docs"                      '@RMRF@ docs' allow
+check "rm -rf another plugin"            '@RMRF@ plugins/superpowers-ops' allow
+check "mv a new plugin into plugins/"    'mv new-plugin plugins/' allow
+check "cp a new plugin into plugins/"    'cp -r new-plugin plugins/' allow
+check "git -C plugins diff"              'git -C plugins diff -- agent-guard-ops' allow
+check "git -C plugins log"               'git -C plugins log --oneline' allow
+check "git checkout a branch"            'git checkout -b feature/x' allow
+echo "--- find over a folder of repositories"
+check "find <workspace> -exec rm -rf"    "find $W -mindepth 1 -maxdepth 1 -exec @RMRF@ {} +" ask
+check "find . -exec rm -rf, in the workspace" 'find . -mindepth 1 -maxdepth 1 -exec @RMRF@ {} +' ask "$W"
+check "find <workspace> -name -delete"   "find $W -maxdepth 2 -name '*.log' -delete" ask
+check "find in a repo, -prune -exec rm"  'find . -name node_modules -type d -prune -exec @RMRF@ {} +' allow
+check "find in a repo, -name -delete"    'find . -name "*.log" -delete' allow
+echo "--- a Dokploy-style route of a trusted API host: only a request that changes something asks"
+check "GET of a remove route, no key"    'curl https://deploy.example.org/api/project.remove' allow
+check "GET of a remove route, with a key" 'curl -H "x: $DEPLOY_API_KEY" https://deploy.example.org/api/project.remove' allow
+check "POST of a remove route"           'curl -X POST https://deploy.example.org/api/project.remove -d @b.json' ask
+check "data of a remove route (POST)"    'curl -d @b.json https://deploy.example.org/api/project.remove' ask
 
 echo "=== no userConfig: no option set, the built-in defaults still guard the host"
 CFG=off

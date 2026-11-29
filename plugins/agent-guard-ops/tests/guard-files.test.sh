@@ -1,4 +1,4 @@
-#!@USR@/bin/env bash
+#!/usr/bin/env bash
 # agent-guard-ops: hooks/guard-files.sh. Edit/Write of guards, settings and host files asks; code, docs, memory and
 # scratch pass. Host values come in as CLAUDE_PLUGIN_OPTION_* (common.sh). No network, writes nothing outside a temp dir.
 # GUARD_HOOK overrides the hook path (a mutant run). Run: bash tests/guard-files.test.sh
@@ -70,6 +70,19 @@ check Write "$T/cfg/plugins/cache/m/claude-guard-ops/1.0.0/hooks/hooks.json" all
 CFG=off
 check Edit  "$P/$G/hooks/guard-files.sh" ask
 CFG=on
+
+echo "--- CLAUDE_CONFIG_DIR moves Claude's settings, plugins and hooks"
+EXTRA_ENV=(CLAUDE_CONFIG_DIR="$CCD_T")
+check Write "$CCD_T/settings.json" ask
+check Edit  "$CCD_T/settings.local.json" ask
+check Write "$CCD_T/plugins/known_marketplaces.json" ask
+check Write "$CCD_T/hooks/h.sh" ask
+check Write "$CCD_T/.claude.json" ask
+check Edit  "$CCD_T/CLAUDE.md" ask
+check Write "$CCD_T/projects/p/memory/n.md" allow
+check Write "$CCD_T/jobs/j/tmp/n.md" allow
+EXTRA_ENV=()
+check Write "$CCD_T/settings.json" allow
 
 echo "--- no userConfig: a built-in system path asks, a configured one does not exist yet"
 CFG=off

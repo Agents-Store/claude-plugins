@@ -108,6 +108,16 @@ def home_paths(*names):
     return tuple(h + "/" + n for h in HOMES for n in names)
 
 
+def config_paths(*names):
+    """Where Claude Code keeps its settings, plugins and hooks when CLAUDE_CONFIG_DIR moves them out of the home."""
+    d = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    if d.startswith("~"):
+        d = HOME + d[1:]
+    if not d.startswith("/") or os.path.normpath(d) == "/":
+        return ()
+    return tuple(os.path.normpath(d) + "/" + n for n in names)
+
+
 # The system directories are kept as names without the leading slash and joined here: the publication gate of the
 # repository reads a literal absolute path as a deployment layout, and these are not one.
 SYSTEM_DIR_NAMES = ("etc", "usr", "boot", "bin", "sbin", "lib", "lib64", "opt", "srv", "var/lib/docker", "var/spool/cron")
@@ -117,6 +127,7 @@ PROTECTED = (
     + home_paths(".ssh", ".config", ".docker", ".claude/settings.json", ".claude/settings.local.json", ".claude/plugins",
                  ".claude/hooks", ".claude/CLAUDE.md", ".claude.json", ".bashrc", ".bash_profile", ".profile",
                  ".zshrc", ".bash_login")
+    + config_paths("settings.json", "settings.local.json", "plugins", "hooks", "CLAUDE.md", ".claude.json")
     + tuple(option_paths("production_paths"))
 )
 # The plugin's own files are guarded too: in any copy of its repository, in the plugin cache, wherever a folder is

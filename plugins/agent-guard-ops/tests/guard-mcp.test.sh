@@ -124,8 +124,14 @@ check mcp__github__push_files '{"owner":"example-org","repo":"app","files":[{"pa
 check mcp__github__merge_pull_request '{"owner":"example-org","repo":"app","pullNumber":5}' allow
 check mcp__github__pull_request_read "{$S,\"pullNumber\":5}" allow
 check mcp__github__create_or_update_file "{$S}" allow
-check mcp__github__push_files "{$S,\"files\":\"not a list\"}" allow
+check mcp__github__push_files '{"owner":"example-org","repo":"app","files":"not a list"}' allow
 check mcp__github__create_or_update_file "{$S,\"path\":\"plugins/claude-guard-ops/hooks/guard-bash.sh\"}" allow
+echo "--- push_files whose file list cannot be read asks in the marketplace repository"
+check mcp__github__push_files "{$S,\"files\":\"not a list\"}" ask
+check mcp__github__push_files "{$S}" ask
+check mcp__github__push_files "{$S,\"files\":[\"plugins/agent-guard-ops/x\"]}" ask
+check mcp__github__push_files "{$S,\"files\":[{\"content\":\"x\"}]}" ask
+check mcp__github__push_files "{$S,\"files\":[]}" allow
 CFG=off
 check mcp__github__merge_pull_request "{$S,\"pullNumber\":5}" ask
 CFG=on
