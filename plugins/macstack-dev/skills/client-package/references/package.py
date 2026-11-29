@@ -787,6 +787,7 @@ def read_answers(root, src, date=None):
         raise SystemExit(msg(lang, 'pkg_no_answers'))
     pkg = (data.get('package') or '') if isinstance(data, dict) else ''
     when = date or (data.get('date') if isinstance(data, dict) else None) or _today(root)
+    words = STR.get(lang, STR['en'])      # the verdict word, in the project's language
     rows_ = []
     for a in answers:
         ident = (a.get('id') or '').strip()
@@ -797,13 +798,10 @@ def read_answers(root, src, date=None):
         if not v and not note:
             continue
         rows_.append({'date': when, 'doc': 'client/', 'item': ident, 'kind': 'comment',
-                      'verdict': v or '', 'why': note or _VERDICT_WORD.get(v, v or ''),
+                      'verdict': v or '', 'why': note or words.get(v, v or ''),
                       'source': 'handoff:%s' % (data.get('handoff') or pkg or 'unknown'),
                       'by': 'client'})
     return rows_
-
-
-_VERDICT_WORD = {'ok': 'верно', 'no': 'не так', 'q': 'вопрос'}
 
 
 # What is printed after the build. Separate from STR, because STR is the text
