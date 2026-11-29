@@ -10,6 +10,9 @@ scrub pass asks «does this leak our deployment?», this one asks «would this h
   references, README, CLAUDE.md)             the code tricks inside documentation (an official installer)    → WARN
   examples, everywhere                       demo-contact: a mailbox off the demo and vendor domains, a phone
                                              outside the reserved fictional ranges                           → WARN
+  prose, comments and notes, plugins/ and    non-english: Cyrillic outside an example — quotes, inline code,
+  tests/ (tests/ gets only this rule)        fenced blocks, string literals, corpus/ and fixtures/ are
+                                             examples; vendored text is skipped                              → WARN
   anything, when the owner's list exists     private-name: a name from the owner's private list, a file kept
   (~/.config/agents-store/private-names.txt  outside every repository (AGENTS_STORE_PRIVATE_NAMES overrides
                                              the path; CI has none and stays silent)                         → FAIL
@@ -32,6 +35,7 @@ import os
 import re
 import subprocess
 import sys
+import tokenize
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -39,7 +43,7 @@ import scrub_check  # noqa: E402 — one file walker, one baseline matcher, one 
 
 REPO_ROOT = scrub_check.REPO_ROOT
 DEFAULT_BASELINE = os.path.join(REPO_ROOT, "scripts", "safety-allow.txt")
-DEFAULT_TARGETS = ("plugins",)
+DEFAULT_TARGETS = ("plugins", "tests")          # tests/ gets only non-english
 FAIL, WARN = "FAIL", "WARN"
 
 CODE_SUFFIXES = (".sh", ".bash", ".zsh", ".py", ".js", ".mjs", ".cjs", ".ts", ".rb", ".ps1", ".pl")
@@ -109,6 +113,14 @@ DEMO_DOMAINS = ("example.com", "example.org", "example.net", ".example", ".test"
 RE_PHONE = re.compile(r"(?<![\w.])\+\d[\d\s().-]{8,}\d(?![\w])")
 FICTIONAL_PHONES = (re.compile(r"^1(?:\d{3})?55501\d\d$"), re.compile(r"^447700900\d{3}$"), re.compile(r"^44207946\d{4}$"))
 
+# English only: instructions, comments and notes are English; another language lives only in an example.
+RE_CYRILLIC = re.compile("[\u0400-\u04ff]")
+RE_QUOTED = re.compile(r"``[^`]*``|`[^`]*`|\"[^\"]*\"|\u201c[^\u201d]*\u201d|\u00ab[^\u00bb]*\u00bb|\u201e[^\u201c\u201d]*[\u201c\u201d]|'[^']*'")
+RE_HEREDOC = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+EXAMPLE_DIRS = ("corpus", "fixtures")
+HASH_COMMENT_SUFFIXES = (".sh", ".bash", ".zsh", ".rb", ".ps1", ".pl", ".toml")
+SLASH_COMMENT_SUFFIXES = (".js", ".mjs", ".cjs", ".ts")
+
 MESSAGES = {
     "remote-exec": "downloaded content goes straight into a shell — pin a version, download, verify, then run",
     "decode-exec": "decoded data is executed — hidden payloads have no place in a plugin",
@@ -121,9 +133,133 @@ MESSAGES = {
     "prompt-injection": "tells the model to drop its instructions or to hide something from the user",
     "demo-contact": "a real-looking mailbox or phone — examples use example.com addresses and 555-01xx numbers",
     "private-name": "a name from the owner's private list — examples use demo companies, people and projects",
+    "non-english": "not English outside an example — instructions, comments and notes are English; another language "
+                   "only in a quoted example or a translation",
 }
 CODE_TRICKS = (("remote-exec", RE_REMOTE_EXEC), ("decode-exec", RE_DECODE_EXEC),
                ("reverse-shell", RE_REVERSE_SHELL), ("destroy", RE_DESTROY))
+
+
+def _unquoted(line):
+    return RE_QUOTED.sub(" ", line)
+
+
+def _comment_start(line, marker):
+    """Column where a comment begins (outside quotes), or -1. marker is "#" or "//"."""
+    quote = ""
+    i = 0
+    while i < len(line):
+        c = line[i]
+        if quote:
+            if c == "\\":
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+        elif c in "'\"`":
+            quote = c
+        elif line.startswith(marker, i) and (marker != "#" or i == 0 or line[i - 1].isspace()):
+            return i
+        i += 1
+    return -1
+
+
+def _markdown_lines(lines):
+    fenced = False
+    front = bool(lines) and lines[0].strip() == "---"
+    for no, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if front and no > 1 and stripped == "---":
+            front = False
+            continue
+        if not front and stripped.startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if not fenced and RE_CYRILLIC.search(_unquoted(line)):
+            yield no
+
+
+def _python_lines(text):
+    found = set()
+    prev = tokenize.NEWLINE
+    try:
+        tokens = list(tokenize.generate_tokens(iter(text.splitlines(keepends=True)).__next__))
+    except (tokenize.TokenError, SyntaxError, IndentationError):
+        return sorted(no for no, line in enumerate(text.splitlines(), 1)
+                      if _comment_start(line, "#") >= 0 and RE_CYRILLIC.search(line[_comment_start(line, "#"):]))
+    significant = [t for t in tokens if t.type not in (tokenize.NL, tokenize.COMMENT)]
+    following = {id(t): significant[i + 1].type if i + 1 < len(significant) else tokenize.ENDMARKER
+                 for i, t in enumerate(significant)}
+    for tok in tokens:
+        if tok.type == tokenize.COMMENT and RE_CYRILLIC.search(tok.string):
+            found.add(tok.start[0])
+        elif tok.type == tokenize.STRING and prev in (tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT,
+                                                      tokenize.ENCODING) \
+                and following.get(id(tok)) in (tokenize.NEWLINE, tokenize.ENDMARKER):
+            for offset, part in enumerate(tok.string.split("\n")):    # a docstring or a bare string statement
+                if RE_CYRILLIC.search(part):
+                    found.add(tok.start[0] + offset)
+        if tok.type not in (tokenize.NL, tokenize.COMMENT):
+            prev = tok.type
+    return sorted(found)
+
+
+def _hash_lines(lines, heredocs):
+    until = ""
+    for no, line in enumerate(lines, 1):
+        if until:
+            if line.strip() == until:
+                until = ""
+            continue
+        at = _comment_start(line, "#")
+        if at >= 0 and RE_CYRILLIC.search(line[at:]):
+            yield no
+        m = RE_HEREDOC.search(line[:at] if at >= 0 else line) if heredocs else None
+        if m:
+            until = m.group(1)
+
+
+def _slash_lines(lines):
+    block = False
+    for no, line in enumerate(lines, 1):
+        rest = line
+        hit = False
+        while rest:
+            if block:
+                end = rest.find("*/")
+                hit = hit or bool(RE_CYRILLIC.search(rest if end < 0 else rest[:end]))
+                if end < 0:
+                    rest = ""
+                else:
+                    block, rest = False, rest[end + 2:]
+                continue
+            at_line = _comment_start(rest, "//")
+            at_block = _comment_start(rest, "/*")
+            if at_line < 0 and at_block < 0:
+                break
+            if at_block < 0 or 0 <= at_line < at_block:
+                hit = hit or bool(RE_CYRILLIC.search(rest[at_line:]))
+                break
+            block, rest = True, rest[at_block + 2:]
+        if hit:
+            yield no
+
+
+def foreign_lines(rel_path, text):
+    """Line numbers where Cyrillic stands outside an example: prose of a .md, a comment or docstring of code, a TOML
+    comment. Quotes, inline code, fenced blocks, string literals and corpus/ or fixtures/ folders are examples."""
+    if not RE_CYRILLIC.search(text) or any(p in EXAMPLE_DIRS for p in rel_path.split("/")[:-1]):
+        return []
+    lines = text.splitlines()
+    if rel_path.endswith(".md"):
+        return list(_markdown_lines(lines))
+    if rel_path.endswith(".py"):
+        return _python_lines(text)
+    if rel_path.endswith(HASH_COMMENT_SUFFIXES):
+        return list(_hash_lines(lines, heredocs=not rel_path.endswith(".toml")))
+    if rel_path.endswith(SLASH_COMMENT_SUFFIXES):
+        return list(_slash_lines(lines))
+    return []
 
 
 def file_kind(rel_path):
@@ -229,7 +365,13 @@ def scan_text(rel_path, text, root=None, names_ok=True, inner=None):
         out.append(scrub_check.Finding(rel_path, lineno, rule, severity, scrub_check.redact(line), MESSAGES[rule]))
 
     doc = kind == "instruction"
-    for lineno, line in enumerate(text.splitlines(), 1):
+    lines = text.splitlines()
+    if not vendored:
+        for lineno in foreign_lines(inner or rel_path, text):
+            add(lineno, "non-english", WARN, lines[lineno - 1])
+    if (inner or rel_path).split("/")[0] == "tests":                 # tests/ carries fixtures: only the language rule
+        return out
+    for lineno, line in enumerate(lines, 1):
         if names is not None and names.search(line):
             add(lineno, "private-name", FAIL, line)
         if kind == "data":
@@ -325,7 +467,8 @@ def main(argv=None):
     files, seen = [], set()
     for target in args.targets or [os.path.join(REPO_ROOT, t) for t in DEFAULT_TARGETS]:
         for f in scrub_check.tracked_files(target):
-            if f not in seen and file_kind(f) and (file_kind(f) != "data" or private_names() is not None):
+            if f not in seen and file_kind(f) and (file_kind(f) != "data" or f.endswith(".toml")
+                                                   or private_names() is not None):
                 seen.add(f)
                 files.append(f)
 

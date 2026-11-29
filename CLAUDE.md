@@ -197,7 +197,7 @@ Four things the rules deliberately do NOT depend on, each of which was once a wa
   carved out by file extension. `__pycache__` is likewise no longer skipped as a directory (and
   `.gitignore` keeps it out of the tree in the first place).
 - **The language of the surrounding prose.** `INFRA_CONTEXT` carries Russian infrastructure stems
-  as well as English ones — the LEARNINGS.md files here are Russian — and, more importantly, the
+  as well as English ones — older LEARNINGS.md entries were written in Russian — and, more importantly, the
   rule no longer rests on prose at all: inside `plugins/` a non-allow-listed host that something is
   being **configured with** (`NAME=`, `URL:`, `HOST=`) fails on that fact alone, whatever the
   sentence around it says.
@@ -251,6 +251,13 @@ vendor's own domains, docs and community links, the AGENTS.STORE brand, and vend
 Pass 4 warns on real-looking mailboxes and phones (`demo-contact`; a new one fails on a pull request) and, where the
 owner's private list exists (`~/.config/agents-store/private-names.txt`, outside the repositories, never committed),
 fails on any name from it (`private-name`). Names in prose are still the author's and the reviewer's job.
+
+**English only.** Everything in `plugins/` and `tests/` is written in English: instructions, references, README,
+LEARNINGS, code comments and docstrings, notes in data files, comments in `plugin-test.toml`. Another language appears
+only as an example: a quoted phrase, a trigger phrase a user might type, a translation table, a string the code parses,
+a test document under `corpus/` or `fixtures/`, a prompt in `evals/triggers.json`. Pass 4 warns on Cyrillic outside
+such an example (`non-english`; quotes, inline code, fenced blocks and string literals count as examples) and, on a
+pull request, fails on a new line of it. `tests/` gets only this rule from pass 4.
 
 **Strict scope.** A plugin that drops a `.scrub-strict` marker file in its root also gets: no host
 that is not a vendor, upstream or example host; no absolute path that upstream does not document or
