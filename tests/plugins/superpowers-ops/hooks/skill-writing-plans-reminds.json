@@ -1,0 +1,7 @@
+{
+  "event": "PostToolUse",
+  "matcher": "Skill",
+  "stdin": {"hook_event_name": "PostToolUse", "tool_name": "Skill", "tool_input": {"skill": "superpowers:writing-plans"}},
+  "expect": {"exit": 0, "json": {"hookSpecificOutput.hookEventName": "PostToolUse"},
+             "stdout_contains": "Do not ask the user about TDD"}
+}

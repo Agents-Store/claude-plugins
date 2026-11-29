@@ -1,0 +1,6 @@
+{
+  "event": "PostToolUse",
+  "matcher": "Skill",
+  "stdin": {"hook_event_name": "PostToolUse", "tool_name": "Skill", "tool_input": {"skill": "superpowers:brainstorming"}},
+  "expect": {"exit": 0, "stdout_empty": true}
+}

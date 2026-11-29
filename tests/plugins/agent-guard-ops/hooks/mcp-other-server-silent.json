@@ -1,0 +1,13 @@
+{
+  "event": "PreToolUse",
+  "matcher": "mcp__.*",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "mcp__demo-cms__findPosts",
+    "tool_input": {}
+  },
+  "expect": {
+    "exit": 0,
+    "stdout_contains": "{}"
+  }
+}

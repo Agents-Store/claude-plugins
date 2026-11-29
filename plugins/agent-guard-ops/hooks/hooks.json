@@ -1,0 +1,40 @@
+{
+  "description": "Asks before irreversible deletion, takeover of the host or of the guards, and secrets leaving the machine: one hook for Bash, one for MCP tools, one for the Edit, Write, MultiEdit and NotebookEdit file tools.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/guard-bash.sh\"",
+            "timeout": 15,
+            "statusMessage": "Checking the command for deletion, takeover and leaks"
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/guard-mcp.sh\"",
+            "timeout": 15,
+            "statusMessage": "Checking the tool call for deletion and takeover"
+          }
+        ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/guard-files.sh\"",
+            "timeout": 15,
+            "statusMessage": "Checking the file against the guards and system paths"
+          }
+        ]
+      }
+    ]
+  }
+}

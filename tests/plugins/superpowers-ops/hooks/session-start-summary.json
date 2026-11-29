@@ -1,0 +1,7 @@
+{
+  "event": "SessionStart",
+  "matcher": "startup|resume|clear|compact",
+  "stdin": {"hook_event_name": "SessionStart", "source": "startup"},
+  "expect": {"exit": 0, "json": {"hookSpecificOutput.hookEventName": "SessionStart"},
+             "stdout_contains": "Development process (plugin superpowers-ops)"}
+}

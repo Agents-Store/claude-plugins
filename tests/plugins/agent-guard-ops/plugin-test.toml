@@ -1,0 +1,23 @@
+# agent-guard-ops: three PreToolUse guards (Bash, MCP tools, file tools). Their decisions are code, so each suite runs
+# as a unit test; the hook fixtures next to this file check the wiring in hooks.json (matcher, command, JSON answer)
+# with no option set, the way a fresh install behaves.
+[[unit]]
+name = "agent-guard-ops Bash guard"
+run = "bash tests/guard-bash.test.sh"
+cwd = "plugins/agent-guard-ops"
+needs = ["bash", "python3", "git"]
+timeout = 900
+
+[[unit]]
+name = "agent-guard-ops MCP guard"
+run = "bash tests/guard-mcp.test.sh"
+cwd = "plugins/agent-guard-ops"
+needs = ["bash", "python3"]
+timeout = 300
+
+[[unit]]
+name = "agent-guard-ops file guard"
+run = "bash tests/guard-files.test.sh"
+cwd = "plugins/agent-guard-ops"
+needs = ["bash", "python3"]
+timeout = 300
