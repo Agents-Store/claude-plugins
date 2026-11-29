@@ -1,11 +1,12 @@
-# restic: the plugin was verified against restic release 0.19.1 (LEARNINGS 2026-10-03: the 0.19 exit codes, `forget`, `snapshots --latest`).
+# restic: the plugin was verified against restic release 0.20.0 (LEARNINGS 2026-11-29: the restore security fixes; 2026-10-03: the 0.19 exit codes, `forget`, `snapshots --latest`).
 # No vendored paths: skip_paths is empty. The restic-backup.sh script is our own, not a copy of upstream.
 [upstream]
+reviewed = 2026-11-29
 skip_paths = []
 [[upstream.source]]
 kind = "github-release"
 id = "restic/restic"
-pinned = "0.19.1"
+pinned = "0.20.0"
 [[upstream.source]]
 kind = "docs"
 url = "https://restic.readthedocs.io/en/stable/"
