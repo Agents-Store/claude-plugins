@@ -1,48 +1,48 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Манифест плагина и его запись в каталоге маркетплейса говорят одно и то же.
+"""The plugin manifest and its entry in the marketplace catalog say the same thing.
 
 Run: python3 tests/test_manifest.py
 
-Номер версии записан ДВАЖДЫ: в `.claude-plugin/plugin.json` самого плагина и в
-записи этого плагина в корневом `.claude-plugin/marketplace.json`. Ничто их не
-сверяет, и это измерено, а не предположено:
+The version number is written TWICE: in the plugin's own `.claude-plugin/plugin.json` and in
+this plugin's entry in the root `.claude-plugin/marketplace.json`. Nothing
+reconciles them, and this is measured, not assumed:
 
-  * `claude plugin validate .` на плагине с расхождением 1.0.0 против 2.0.0
-    отвечает «Validation passed» — молча, и с `--strict` тоже;
-  * `claude plugin tag --help` обещает «validating that plugin.json and any
-    enclosing marketplace entry agree», но читает только `plugin.json` и о
-    расхождении не сообщает;
-  * схема по адресу из `$schema` каталога отдаёт 404.
+  * `claude plugin validate .` on a plugin with a 1.0.0 against 2.0.0 mismatch
+    answers "Validation passed", silently, and with `--strict` too;
+  * `claude plugin tag --help` promises "validating that plugin.json and any
+    enclosing marketplace entry agree", but reads only `plugin.json` and does not
+    report a mismatch;
+  * the schema at the address from the catalog's `$schema` returns 404.
 
-Правило при этом записано в процессе ТРИЖДЫ — `plugin-creator:improve` шаг 6
-(«Both versions MUST be identical»), его же шаг 8 и чек-лист
-`plugin-creator:validate` (там даже заготовлен текст ошибки). И всё равно на
-2026-08-29 из 51 плагина репозитория разошлись три: `document-generator`,
-`nocobase`, `plane-ops` — во всех трёх каталог отстал от плагина. Правило,
-адресованное модели, срабатывает только когда кто-то вызовет скилл; этот файл
-срабатывает всегда.
+The rule is meanwhile written down in the process THREE times: `plugin-creator:improve` step 6
+("Both versions MUST be identical"), its step 8 and the checklist of
+`plugin-creator:validate` (which even has the error text prepared). And still on
+2026-08-29, of the repository's 51 plugins three had diverged: `document-generator`,
+`nocobase`, `plane-ops`; in all three the catalog fell behind the plugin. A rule
+addressed to a model fires only when someone invokes the skill; this file
+fires always.
 
-## Почему сверка, а не отказ от дубля
+## Why a reconciliation and not dropping the duplicate
 
-Документация Claude Code противоречит сама себе. `plugin-marketplaces.md` даёт
-«Version Resolution Order: 1) marketplace entry, 2) plugin.json» — и следующей
-строкой пишет «Avoid setting `version` in both places; `plugin.json` takes
-precedence». Официальный каталог голосует за второе: `version` несут 14 записей
-из 291.
+Claude Code's documentation contradicts itself. `plugin-marketplaces.md` gives
+"Version Resolution Order: 1) marketplace entry, 2) plugin.json" and in the next
+line writes "Avoid setting `version` in both places; `plugin.json` takes
+precedence". The official catalog votes for the second: 14 entries
+out of 291 carry `version`.
 
-Пока противоречие не разрешено, РАВЕНСТВО — единственное состояние, при котором
-любое из двух прочтений даёт один ответ. Убрать дубль из каталога было бы
-элегантнее и ближе к совету документации, но это ставка на одно из двух
-несогласованных утверждений, а равенство ставкой не является.
+While the contradiction is unresolved, EQUALITY is the only state in which
+either reading gives one answer. Removing the duplicate from the catalog would be
+more elegant and closer to the documentation's advice, but that is a bet on one of two
+inconsistent statements, and equality is not a bet.
 
-## Область
+## Scope
 
-Проверяется ТОЛЬКО запись этого плагина. Прогон принадлежит `macstack-dev`, и
-краснеть из-за чужой версии он не должен — это чужая работа в чужом каталоге.
-Каталог ищется вверх по дереву, а не по фиксированному «два уровня»: установленный
-плагин лежит не там, где исходник, и отсутствие каталога — не провал, а другой
-способ существования плагина.
+ONLY this plugin's entry is checked. The run belongs to `macstack-dev`, and
+it must not go red because of someone else's version: that is someone else's work in someone else's catalog.
+The catalog is searched for up the tree, not at a fixed "two levels": an installed
+plugin does not lie where the source does, and the absence of a catalog is not a failure but another
+way for a plugin to exist.
 """
 import io
 import json
@@ -61,11 +61,11 @@ def _load(path):
 
 
 def find_marketplace_entry(name, start):
-    """Ближайший вверх по дереву каталог, в котором ЕСТЬ запись этого плагина.
+    """The nearest catalog up the tree that HAS an entry for this plugin.
 
-    Возвращает `(путь, запись)` либо `(None, None)`. Найденный, но не содержащий
-    нас каталог не останавливает подъём: репозиторий плагинов может лежать
-    внутри другого маркетплейса.
+    Returns `(path, entry)` or `(None, None)`. A catalog that was found but does not contain
+    us does not stop the climb: a repository of plugins may lie
+    inside another marketplace.
     """
     path = start
     while True:
@@ -91,8 +91,8 @@ class Manifest(unittest.TestCase):
         self.plugin = _load(MANIFEST)
 
     def test_name_and_version_are_present(self):
-        # `version` в схеме необязателен, но этот плагин им пользуется, и
-        # молчаливое исчезновение поля обесценило бы сверку ниже.
+        # `version` is optional in the schema, but this plugin uses it, and
+        # the silent disappearance of the field would devalue the reconciliation below.
         self.assertIn('name', self.plugin)
         self.assertIn('version', self.plugin,
                       'plugin.json потерял version — сверять станет нечего')
@@ -113,9 +113,9 @@ class Manifest(unittest.TestCase):
             % (MANIFEST, self.plugin['version'], path, entry['version']))
 
     def test_name_matches_the_marketplace_entry(self):
-        # Имя — ключ, по которому запись вообще находится, поэтому расхождение
-        # имени выглядит как отсутствие записи. Утверждение существует, чтобы
-        # пропуск выше нельзя было принять за успех.
+        # The name is the key by which the entry is found at all, so a name
+        # mismatch looks like a missing entry. The assertion exists so that the skip
+        # above cannot be taken for success.
         name = self.plugin['name']
         path, entry = find_marketplace_entry(name, PLUGIN_DIR)
         if entry is None:

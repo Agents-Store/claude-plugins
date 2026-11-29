@@ -1,36 +1,36 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Линтер и хуки меряют свежесть документов ОДНИМ кодом.
+"""The linter and the hooks measure document freshness with ONE piece of code.
 
 Run: python3 tests/test_freshness.py
 
-Правило 12.17 и оба хука отвечают на один вопрос — сколько дней назад документ
-сверяли с кодом и не вышел ли он за срок. Ответов было три, и две копии успели
-разойтись; обе поломки нашлись валидацией 2026-08-29 и обе были молчаливыми:
+Rule 12.17 and both hooks answer one question: how many days ago a document was
+last checked against the code and whether it has outlived its budget. There were three answers, and two copies had
+drifted apart; both breakages were found by the validation of 2026-08-29 and both were silent:
 
-  * `freshness_days` схема описывает ВНУТРИ `docRef`, то есть на документ. И
-    правило, и хук читали единственное верхнеуровневое `docs.freshness_days`,
-    которого в схеме не было вовсе. Настройка, которую обещает документация, не
-    делала ничего; работала недокументированная. Файл говорит «девяносто дней»,
-    линтер меряет тридцатью, и никто из двоих про другого не упоминает.
+  * the schema describes `freshness_days` INSIDE `docRef`, that is, per document. Both
+    the rule and the hook read the single top-level `docs.freshness_days`,
+    which the schema did not have at all. The setting the documentation promises did
+    nothing; an undocumented one worked. The file says "ninety days",
+    the linter measures thirty, and neither mentions the other.
 
-  * дату последней сверки линтер поднимал по журналу И по `archive/reviews/` —
-    для проектов, отревьюенных до переезда вердиктов в журнал. Хук читал только
-    журнал. На таком проекте линтер молчал, а хук на старте сессии заявлял «ни
-    разу не сверяли»: инструменты спорили о свежести, и разбираться пошли бы в
-    документы проекта, а не в код плагина.
+  * the date of the last check was advanced by the linter from the ledger AND from `archive/reviews/`,
+    for projects reviewed before the verdicts moved into the ledger. The hook read only
+    the ledger. On such a project the linter was silent, while the hook at session start said "never
+    reconciled": the tools disagreed about freshness, and people would have gone to dig in
+    the project's documents, not in the plugin's code.
 
-Оба дефекта живут в зазоре между двумя реализациями, поэтому проверяется не
-поведение каждой, а то, что реализация ОДНА. Тест на «обе считают одинаково»
-пришлось бы дописывать под каждый новый случай, и он бы отстал.
+Both defects live in the gap between two implementations, so what is checked is not
+the behaviour of each but that the implementation is ONE. A test for "both count the same"
+would have to be extended for every new case, and it would fall behind.
 
-## Почему здесь же перепись правил
+## Why the rule census is here too
 
-`_load_rule_modules` ловит любое исключение импорта, пишет строку в stderr и
-идёт дальше. Правила из непрогрузившегося модуля просто не регистрируются, а
-линтер отвечает «чисто» — то есть ошибка импорта выглядит как здоровый проект.
-Перекрёстный импорт `rules_hygiene` → `hooks/` сделал этот путь достижимым,
-поэтому число правил теперь утверждается, а не подразумевается.
+`_load_rule_modules` catches any import exception, writes a line to stderr and
+moves on. The rules of a module that failed to load are simply not registered, and the
+linter answers "clean": an import error looks like a healthy project.
+The cross import `rules_hygiene` -> `hooks/` made this path reachable,
+so the number of rules is now asserted, not implied.
 """
 import datetime
 import io
@@ -60,7 +60,7 @@ def _load(path):
 
 
 class OneOwner(unittest.TestCase):
-    """Считает один модуль, зовут из обоих мест."""
+    """Counted by one module, called from both places."""
 
     def test_lint_delegates_the_audit_date_to_the_hook_module(self):
         sys.path.insert(0, LINT)
@@ -83,7 +83,7 @@ class OneOwner(unittest.TestCase):
 
 
 class Budget(unittest.TestCase):
-    """Срок годности: свой → общий → 30."""
+    """Shelf life: own -> shared -> 30."""
 
     def test_per_document_value_wins(self):
         self.assertEqual(mf.budget({'freshness_days': 60}, {'freshness_days': 7}), 7)
@@ -95,9 +95,9 @@ class Budget(unittest.TestCase):
         self.assertEqual(mf.budget({}, {}), mf.DEFAULT_DAYS)
 
     def test_junk_is_not_a_budget(self):
-        # `true` наследует int и прошло бы как срок в один день; строка «thirty»
-        # однажды убила правило целиком. Спецификация, не прошедшая проверку
-        # схемы, всё равно доходит до этого кода.
+        # `true` inherits int and would pass as a budget of one day; the string "thirty"
+        # once killed the whole rule. A specification that did not pass schema
+        # validation still reaches this code all the same.
         for junk in ('thirty', True, 0, -5, None, [], {}):
             self.assertEqual(mf.budget({'freshness_days': junk}, {}), mf.DEFAULT_DAYS,
                              'значение %r принято за срок' % (junk,))
@@ -114,7 +114,7 @@ class Budget(unittest.TestCase):
 
 
 class ArchivedAuditStillCounts(unittest.TestCase):
-    """Вердикт, лежащий в archive/reviews/, поднимает часы и для хука тоже."""
+    """A verdict lying in archive/reviews/ advances the clock for the hook too."""
 
     def setUp(self):
         self.root = tempfile.mkdtemp()
@@ -141,8 +141,8 @@ class ArchivedAuditStillCounts(unittest.TestCase):
                          'скажет «ни разу не сверяли», пока линтер молчит')
 
     def test_the_lift_makes_a_stale_document_fresh(self):
-        # Документ помечен сверенным год назад, но проект целиком отревьюен
-        # вчера — вердикт двигает часы всем документам сразу.
+        # The document is marked reconciled a year ago, but the project as a whole was reviewed
+        # yesterday: a verdict moves the clock for all documents at once.
         today = datetime.date(2026, 8, 29)
         self._write_spec('2025-08-01')
         self.assertIsNotNone(mf.survey(self.root, today),
@@ -153,8 +153,8 @@ class ArchivedAuditStillCounts(unittest.TestCase):
                           'вердикт вчерашним числом не поднял часы')
 
     def test_a_broken_ledger_line_does_not_cost_the_whole_journal(self):
-        # Журнал append-only и дописывается на живом проекте: оборванная
-        # последняя строка — обычное дело, а не повод забыть всё остальное.
+        # The ledger is append-only and is appended to on a live project: a truncated
+        # last line is routine, not a reason to forget everything else.
         led = os.path.join(self.ms, 'history', 'ledger.jsonl')
         with io.open(led, 'w', encoding='utf-8') as fh:
             fh.write(u'{"kind":"audit","date":"2026-08-25"}\n')
@@ -163,7 +163,7 @@ class ArchivedAuditStillCounts(unittest.TestCase):
 
 
 class SchemaDocumentsWhatIsRead(unittest.TestCase):
-    """Читаемое поле описано, описанное поле читается."""
+    """A readable field is described, a described field is read."""
 
     def setUp(self):
         self.schema = _load(SCHEMA)
@@ -185,13 +185,13 @@ class SchemaDocumentsWhatIsRead(unittest.TestCase):
 
 
 class SessionStartSources(unittest.TestCase):
-    """Фраза о свежести возвращается после каждого события, которое её стирает.
+    """The freshness sentence returns after every event that erases it.
 
-    Компакция выбрасывает начало разговора, а с Claude Code 2.1.214 форкнутая
-    сессия сообщает источник `fork` вместо `resume`, так что матчер
-    `startup|resume|clear` оставлял обе ситуации без фразы. Источники `compact` и
-    `fork` перечислены в документации Claude Code
-    (https://code.claude.com/docs/en/hooks, раздел SessionStart).
+    Compaction throws away the start of the conversation, and since Claude Code 2.1.214 a forked
+    session reports the source `fork` instead of `resume`, so the matcher
+    `startup|resume|clear` left both situations without the sentence. The sources `compact` and
+    `fork` are listed in the Claude Code documentation
+    (https://code.claude.com/docs/en/hooks, the SessionStart section).
     """
 
     SOURCES = ('startup', 'resume', 'clear', 'compact', 'fork')
@@ -207,9 +207,9 @@ class SessionStartSources(unittest.TestCase):
                           'события фраза о свежести документов пропадает' % source)
 
     def test_rerunning_on_any_source_says_the_same_and_changes_nothing(self):
-        # Повторный запуск безопасен только пока хук читает и не пишет, и
-        # отвечает одно и то же независимо от `source`: именно это позволяет
-        # звать его на compact и fork без файла состояния и счётчика.
+        # A repeated run is safe only while the hook reads and does not write, and
+        # answers the same thing regardless of `source`: that is what allows
+        # calling it on compact and fork without a state file or a counter.
         root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         os.makedirs(os.path.join(root, 'macstack'))
