@@ -350,7 +350,7 @@
       "name": "project-template-dev",
       "source": "./plugins/project-template-dev",
       "description": "Manage project template hierarchy with unified improvement workflow. Route fixes to plugins or parent templates automatically, quick-capture ideas, unified end-of-session reviews covering both plugins and templates.",
-      "version": "2.2.11",
+      "version": "2.2.12",
       "author": {
         "name": "AGENTS.STORE"
       },
@@ -1077,7 +1077,7 @@
       "name": "superpowers-ops",
       "source": "./plugins/superpowers-ops",
       "description": "A development process on top of the superpowers plugin: TDD chosen by the kind of work without asking, reviews by size and risk, a re-review only after a Critical finding, the tests of what changed while working and the whole run once at the end, a quick lane for small edits, and a code-reviewer agent on `opus`. Adds a short summary of the rules to every session and reminds the rules right after a superpowers skill loads.",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "author": {
         "name": "AGENTS.STORE"
       },

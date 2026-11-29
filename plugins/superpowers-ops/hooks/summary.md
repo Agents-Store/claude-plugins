@@ -38,7 +38,7 @@ A project's own testing, review or process rule wins over this summary. Full rul
 - While working run only the tests of what changed (the suite of the code, of its callers, the one you added). A
   subagent brief says «no full run».
 - The whole run happens once, at the end of the whole work, before the pull request or the push.
-- A change to docs, comments or rule text needs no test run.
+- A change to docs, comments or rule text needs only the suites that read those files, or none.
 
 ## Quick lane
 
