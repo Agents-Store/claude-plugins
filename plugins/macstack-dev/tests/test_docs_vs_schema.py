@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Документация плагина говорит о схеме то, что в схеме есть.
+"""The plugin's documentation says about the schema what the schema has.
 
 Run: python3 tests/test_docs_vs_schema.py
 
-Скиллы, README и агент называют поля спецификации по путям: `workflows[].source`,
-`roles[].isolation`, `lifecycle.next_steps[]`. Схема меняется (rev 14–18), а тексты
-остаются, и расхождение никому не видно: документ читается гладко и описывает поле,
-которого нет. Измерено на волне 2: три скилла и README описывали `triggers[].source`
-как поле спецификации — в схеме его нет, `source` существует только как пункт самого
-документа AUTOMATION.md, выводимый из `type`; `sync` советовал сверять код с
-`workflows[].location`, когда путь к коду называется `workflows[].source` (rev 15);
-`planning` ссылался на `lifecycle.tasks[]`, которого нет вовсе (есть
-`lifecycle.next_steps[]` и `lifecycle.milestones[]`); `technical` (rev 14) был описан
-только для сущностей, хотя схема даёт его ещё `software[]` и `workflows[]`.
+Skills, README and the agent name the specification fields by paths: `workflows[].source`,
+`roles[].isolation`, `lifecycle.next_steps[]`. The schema changes (rev 14-18), while the texts
+stay, and the divergence is visible to nobody: the document reads smoothly and describes a field
+that does not exist. Measured in wave 2: three skills and the README described `triggers[].source`
+as a specification field; the schema does not have it, `source` exists only as an item of the
+AUTOMATION.md document itself, derived from `type`; `sync` advised checking the code against
+`workflows[].location`, when the path to the code is called `workflows[].source` (rev 15);
+`planning` referred to `lifecycle.tasks[]`, which does not exist at all (there are
+`lifecycle.next_steps[]` and `lifecycle.milestones[]`); `technical` (rev 14) was described
+only for entities, although the schema also gives it to `software[]` and `workflows[]`.
 
-Две проверки:
+Two checks:
 
-  * ОБЩАЯ: каждый путь вида `a.b[].c` в обратных кавычках, начинающийся с верхнеуровневого
-    раздела схемы, существует в схеме. История (`LEARNINGS.md`) и сама схема не
-    проверяются; исключения названы поимённо и с причиной.
-  * ТОЧЕЧНЫЕ: места, где ошибка уже была, — чтобы она не вернулась словами, которых
-    общая проверка не поймает (`source` без пути вокруг него).
+  * GENERAL: every path of the form `a.b[].c` in backticks that starts with a top-level
+    schema section exists in the schema. The history (`LEARNINGS.md`) and the schema itself are not
+    checked; the exceptions are named one by one and with a reason.
+  * POINT checks: the places where the error already occurred, so that it does not return in words
+    the general check will not catch (`source` without a path around it).
 """
 import io
 import json
@@ -35,7 +35,7 @@ SKILLS = os.path.join(PLUGIN, 'skills')
 SCHEMA = json.load(io.open(os.path.join(SKILLS, 'lint', 'references',
                                         'macstack.schema.json'), encoding='utf-8'))
 
-# Путь, который текст называет намеренно, хотя в схеме его нет.
+# A path the text names deliberately although the schema does not have it.
 ALLOWED = {
     'processes[].sla': 'feedback/SKILL.md: пример предложения расширить схему — поле гипотетическое',
 }
@@ -47,12 +47,12 @@ def read(*parts):
 
 
 def flat(*parts):
-    """Текст с пробельными пробегами, сведёнными к одному пробелу: фраза, перенесённая
-    на другую строку, остаётся той же фразой."""
+    """The text with whitespace runs collapsed to one space: a phrase that was wrapped
+    onto another line stays the same phrase."""
     return re.sub(r'\s+', ' ', read(*parts))
 
 
-# ---------------------------------------------------------------- схема как дерево
+# ---------------------------------------------------------------- the schema as a tree
 def _deref(node):
     for _ in range(10):
         if isinstance(node, dict) and '$ref' in node:
@@ -127,7 +127,7 @@ class EveryCitedPathExists(unittest.TestCase):
         self.assertEqual(bad, [], 'путь, которого нет в схеме:\n' + '\n'.join(sorted(set(bad))))
 
     def test_the_resolver_knows_a_missing_path_from_a_present_one(self):
-        # Без этого «всё нашлось» могло бы значить «ничего не проверялось».
+        # Without this "everything was found" could mean "nothing was checked".
         self.assertTrue(resolves('workflows[].source'))
         self.assertTrue(resolves('lifecycle.next_steps[].status'))
         self.assertTrue(resolves('roles[].isolation'))
@@ -137,7 +137,7 @@ class EveryCitedPathExists(unittest.TestCase):
 
 class TheSpotsThatWereWrong(unittest.TestCase):
     def test_triggers_have_no_source_in_the_spec(self):
-        # опорный факт, на котором стоят остальные три проверки
+        # the anchor fact on which the other three checks stand
         trig = SCHEMA['properties']['triggers']['items']['properties']
         self.assertNotIn('source', trig)
 
@@ -151,8 +151,8 @@ class TheSpotsThatWereWrong(unittest.TestCase):
         self.assertNotIn('workflows[].location', text)
 
     def test_no_text_describes_a_trigger_source_as_a_spec_field(self):
-        # В README и documents/SKILL.md `source` законно назван: это пункт документа.
-        # Сказано ли это — вот что проверяется.
+        # In the README and documents/SKILL.md `source` is legitimately named: it is an item of the document.
+        # Whether that is said is what is checked.
         for rel in (('README.md',), ('skills', 'documents', 'SKILL.md')):
             text = flat(*rel)
             i = text.index('its `source`')

@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Генератор: тесты на shell видны покрытию, а сущности при нескольких master не
-несут незаявленного поля.
+"""Generator: shell tests are visible to coverage, and entities under several masters
+carry no undeclared field.
 
 Run: python3 tests/test_render_coverage.py
 
-Два дефекта, найденные на живом проекте, чьи тесты — наборы на bash:
+Two defects found on a live project whose tests are bash suites:
 
-  * **Покрытие не видело shell.** `scan_tests` читал только файлы с расширениями
-    JS/TS/Python/Ruby. Сценарный тест, написанный на bash или bats, не мог доказать
-    кейс в принципе — 12.11 называл «не покрыт» каждый кейс проекта, сколько бы
-    тестов там ни было. Название теста в shell — первая строка-аргумент вызова
-    (`ok "C-04 …"`, `expect_fail "C-04 …"`) или `@test "…"` у bats.
-  * **`master` в ARCHITECTURE.md.** При нескольких master сущности сгруппированы
-    под заголовком `**master:** …`, и каждая ещё раз несла `- **master:**`. Метка не
-    заявлена в doc-contracts.json, и 12.31 ругался на каждую сущность — на
-    сгенерированный файл, который человек поправить не может.
+  * **Coverage did not see shell.** `scan_tests` read only files with the extensions
+    JS/TS/Python/Ruby. A scenario test written in bash or bats could not prove
+    a case at all: 12.11 called every case of the project "not covered", however many
+    tests there were. A test's name in shell is the first string argument of the call
+    (`ok "C-04 …"`, `expect_fail "C-04 …"`) or `@test "…"` in bats.
+  * **`master` in ARCHITECTURE.md.** With several masters the entities are grouped
+    under a `**master:** …` heading, and each one carried `- **master:**` again. The label is not
+    declared in doc-contracts.json, and 12.31 complained about every entity, in a
+    generated file that a person cannot fix.
 """
 import os
 import shutil

@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Работа закончилась, код изменился, папка macstack/ — нет. Сказать об этом.
+"""Work has ended, the code changed, the macstack/ folder did not. Say so.
 
-Почему хук, а не правило линтера. Правила у этого плагина есть и они хорошие, но
-все они срабатывают, когда кто-то САМ наберёт `/macstack-dev:check`. А не набирает
-их ровно тот, кто торопится, — то есть тот, чьи документы и расходятся с кодом.
-Проверка, которую надо не забыть запустить, ловит только дисциплинированных.
+Why a hook and not a linter rule. This plugin has rules and they are good, but
+they all fire when someone TYPES `/macstack-dev:check` themselves. And the one
+who does not type it is exactly the one in a hurry, that is, the one whose
+documents drift from the code. A check you must remember to run catches only the
+disciplined.
 
-Мягко и намеренно. Возвращает `additionalContext`: агент получает обратную связь,
-ход не прерывается, ничего не блокируется. Жёсткий вариант — не дать закоммитить —
-надёжнее ровно до первой мелкой правки, после которой его начинают обходить, и
-тогда он не ловит уже никого.
+Soft and on purpose. It returns `additionalContext`: the agent gets feedback,
+the turn is not interrupted, nothing is blocked. The hard variant, refusing to
+let you commit, is reliable only until the first small edit, after which people
+start working around it, and then it catches no one.
 
-Молчит всегда, когда не уверен: нет git, нет папки, нечего сравнивать. Хук,
-который говорит невпопад, обучает себя игнорировать — и тогда он не сработает
-в тот единственный раз, когда был нужен.
+It stays silent whenever it is unsure: no git, no folder, nothing to compare. A
+hook that speaks out of turn teaches people to ignore it, and then it does not
+fire the one time it was needed.
 """
 import json
 import os
@@ -26,9 +27,9 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import macstack_freshness                                       # noqa: E402
 
-# Изменения, которые не меняют поведение системы и потому не повод трогать
-# документы. Список короткий намеренно: чем он длиннее, тем больше настоящих
-# правок пройдёт мимо.
+# Changes that do not alter the system's behaviour and are therefore no reason to
+# touch the documents. The list is short on purpose: the longer it is, the more
+# real edits slip past.
 IGNORED_SUFFIX = ('.lock', '.log', '.snap')
 IGNORED_PREFIX = ('.env', '.claude/', '.github/', 'node_modules/')
 IGNORED_NAME = ('package-lock.json', 'pnpm-lock.yaml', 'yarn.lock',
@@ -36,14 +37,14 @@ IGNORED_NAME = ('package-lock.json', 'pnpm-lock.yaml', 'yarn.lock',
 
 
 def quiet(reason=''):
-    """Тишина — не ошибка. Выходим с нулём и без вывода."""
+    """Silence is not an error. Exit with zero and no output."""
     if os.environ.get('MACSTACK_HOOK_DEBUG'):
         sys.stderr.write('macstack-hook: молчу (%s)\n' % (reason or 'нечего сказать'))
     sys.exit(0)
 
 
 def reminded_marker(session_id):
-    """Файл-отметка «в этой сессии уже напоминал». Без id сессии отметки нет."""
+    """Marker file for "already reminded in this session". Without a session id there is no marker."""
     if not session_id or not re.match(r'^[A-Za-z0-9_-]+$', session_id):
         return None
     base = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
@@ -51,7 +52,7 @@ def reminded_marker(session_id):
 
 
 def mark_reminded(marker):
-    """Ставит отметку и убирает отметки старше двух недель. Любая ошибка — молча."""
+    """Set the marker and remove markers older than two weeks. Any error is silent."""
     try:
         d = os.path.dirname(marker)
         os.makedirs(d, exist_ok=True)
@@ -77,7 +78,7 @@ def run(args, cwd):
 
 
 def find_root(start):
-    """Ближайший каталог вверх, в котором есть macstack/macstack.json."""
+    """The nearest directory upward that contains macstack/macstack.json."""
     d = os.path.abspath(start)
     while True:
         if os.path.exists(os.path.join(d, 'macstack', 'macstack.json')):
@@ -104,11 +105,11 @@ def main():
         payload = json.load(sys.stdin) if not sys.stdin.isatty() else {}
     except (ValueError, OSError):
         payload = {}
-    # Повторный заход того же хука — вторая подсказка про то же самое лишняя.
+    # A repeat entry of the same hook: a second hint about the same thing is superfluous.
     if payload.get('stop_hook_active'):
         quiet('уже сработал в этом ходе')
-    # Раз за сессию: напоминание, повторённое на каждом ходу, перестают читать, и в
-    # параллельных сессиях с вечно грязным деревом оно шло почти на каждом ходу.
+    # Once per session: a reminder repeated on every turn stops being read, and in
+    # parallel sessions with a perpetually dirty tree it went out on nearly every turn.
     marker = reminded_marker(payload.get('session_id'))
     if marker and os.path.exists(marker):
         quiet('в этой сессии уже напоминал')
@@ -127,7 +128,7 @@ def main():
         if len(line) < 4:
             continue
         p = line[3:].strip().strip('"')
-        if ' -> ' in p:                       # переименование
+        if ' -> ' in p:                       # a rename
             p = p.split(' -> ')[-1]
         changed.append(p)
     if not changed:
@@ -154,9 +155,10 @@ def main():
         'дальше — это напоминание, а не запрет.'
         % (len(code), shown)
     )
-    # Про отставание документов говорим ТОЛЬКО здесь, вместе с уже заслуженным
-    # сообщением. Отдельная фраза об этом на каждом ходу была бы шумом, который
-    # всегда одинаков, — а такой шум учит не читать и остальное.
+    # We talk about the documents falling behind ONLY here, together with a message
+    # that has already been earned. A separate sentence about it on every turn would
+    # be noise that is always the same, and such noise teaches people not to read
+    # the rest either.
     stale_line = None
     try:
         stale_line = macstack_freshness.sentence(root)

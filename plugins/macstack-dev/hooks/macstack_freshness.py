@@ -1,26 +1,26 @@
 # -*- coding: utf-8 -*-
-"""Насколько документы отстали от кода. Одна реализация на оба хука И на линтер.
+"""How far the documents have fallen behind the code. One implementation for both hooks AND the linter.
 
-Правило 12.17 и оба хука спрашивают одно и то же: сколько дней назад документ в
-последний раз сверяли с кодом и не вышел ли он за свой срок. Три ответа на один
-вопрос считались тремя разными кусками кода, и две копии успели разойтись:
+Rule 12.17 and both hooks ask the same thing: how many days ago the documents were
+last checked against the code, and whether they have outlived their budget. Three
+answers to one question were counted as three separate pieces of code, and two of the copies drifted apart:
 
-  * порог. Схема описывает `freshness_days` ВНУТРИ `docRef`, то есть на документ
-    (`docs.files.<key>.freshness_days`), а линтер и хук читали единственное
-    верхнеуровневое `docs.freshness_days`, которого в схеме нет. Настройка,
-    которую документация обещает, не делала ничего; работала недокументированная.
-    Теперь `budget()` читает обе: сначала документ, потом общее, потом 30.
+  * the threshold. The schema describes `freshness_days` INSIDE `docRef`, that is,
+    per document (`docs.files.<key>.freshness_days`), while the linter and the hook
+    read the single top-level `docs.freshness_days`, which the schema does not have.
+    The setting the documentation promises did nothing; an undocumented one worked.
+    Now `budget()` reads both: the document first, then the shared one, then 30.
 
-  * дата аудита. Линтер поднимал часы по журналу И по `archive/reviews/` — для
-    проектов, отревьюенных до переезда вердиктов в журнал. Хук читал только
-    журнал. На таком проекте линтер молчал, а хук на старте сессии заявлял «ни
-    разу не сверяли» — то самое расхождение, ради предотвращения которого этот
-    модуль и написан, случившееся внутри него самого.
+  * the audit date. The linter advanced the clock from the ledger AND from `archive/reviews/`,
+    for projects reviewed before the verdicts moved into the ledger. The hook read
+    only the ledger. On such a project the linter stayed silent while the hook at session start said
+    "never reconciled", which is exactly the divergence this module
+    was written to prevent, happening inside the module itself.
 
-Отсюда правило: считает здесь, зовут отсюда. `rules_hygiene.py` импортирует этот
-файл (путь ему кладёт `lint_folder.py`, ровно как уже кладёт `documents/references`).
-Расхождение теперь невозможно не потому, что за ним следят, а потому, что копии
-больше нет.
+Hence the rule: the counting happens here, callers come here. `rules_hygiene.py` imports this
+file (`lint_folder.py` puts the path on sys.path, exactly as it already does for `documents/references`).
+The divergence is now impossible not because someone watches for it but because the copy
+no longer exists.
 """
 import datetime
 import io
@@ -29,9 +29,9 @@ import os
 import re
 
 DEFAULT_DAYS = 30
-# Контракт документов — тот же файл, который читает линтер. Список
-# сгенерированных здесь НЕ дублируется: копия разошлась бы молча, и первым
-# признаком стало бы то, что хук считает шесть документов, а правило пять.
+# The documents contract: the same file the linter reads. The list of
+# generated documents is NOT duplicated here: a copy would drift silently, and the first
+# sign would be the hook counting six documents while the rule counts five.
 _CONTRACT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                          '..', 'skills', 'documents', 'references',
                          'doc-contracts.json')
@@ -48,12 +48,12 @@ def _load(path):
 
 
 def _date(value):
-    """Дата или None. Всё, что не строка ГГГГ-ММ-ДД, — не дата.
+    """A date or None. Anything that is not a YYYY-MM-DD string is not a date.
 
-    Значение приходит из файла, который мог не пройти проверку схемы: `reviewed:
-    20260101` без кавычек читается как число и однажды убил правило 12.17 целиком.
-    Хук, упавший на плохом значении, молчит — и выглядит точно как хук, которому
-    нечего сказать.
+    The value comes from a file that may not have passed schema validation: `reviewed:
+    20260101` without quotes reads as a number and once killed rule 12.17 entirely.
+    A hook that crashed on a bad value stays silent, and looks exactly like a hook
+    with nothing to say.
     """
     try:
         return datetime.date(*[int(x) for x in str(value).split('-')])
@@ -68,19 +68,19 @@ def _generated_keys():
 
 
 def _positive_int(value):
-    """Целое больше нуля или None. `True` — не число: bool наследует int, и
-    `freshness_days: true` иначе прошло бы как срок в один день."""
+    """An integer above zero or None. `True` is not a number: bool inherits from int, and
+    `freshness_days: true` would otherwise pass as a budget of one day."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
     return value
 
 
 def budget(docs, entry=None):
-    """Срок годности документа в днях: свой → общий → 30.
+    """A document's shelf life in days: its own, then the shared one, then 30.
 
-    Схема описывает `freshness_days` на документ, и это осмысленно: бизнес-логика
-    живёт дольше пользовательских кейсов, и один общий срок даёт либо шум, либо
-    ложное спокойствие. Общее значение остаётся как умолчание для папки.
+    The schema describes `freshness_days` per document, and that makes sense: business logic
+    lives longer than user cases, and one shared budget gives either noise or
+    false calm. The shared value remains as the default for the folder.
     """
     docs = docs if isinstance(docs, dict) else {}
     if isinstance(entry, dict):
@@ -91,12 +91,12 @@ def budget(docs, entry=None):
 
 
 def bad_budget_values(docs):
-    """Значения `freshness_days`, которые заданы, но числом-сроком не являются —
-    [(где, значение)]. Правило 12.17 сообщает о них; хук молча берёт умолчание.
+    """The `freshness_days` values that are set but are not a budget number:
+    [(where, value)]. Rule 12.17 reports them; the hook quietly takes the default.
 
-    Отдельной функцией потому, что «плохое значение» и «нет значения» — разные
-    события: второе нормально, первое означает, что человек хотел задать срок и
-    промахнулся, а срок при этом молча стал равен тридцати.
+    A separate function because "a bad value" and "no value" are different
+    events: the second is normal, the first means the person wanted to set a budget and
+    missed, and the budget meanwhile quietly became thirty.
     """
     docs = docs if isinstance(docs, dict) else {}
     out = []
@@ -114,19 +114,19 @@ def bad_budget_values(docs):
 
 
 def last_audit(macstack_dir):
-    """День последней сверки документов с кодом, или None.
+    """The day the documents were last checked against the code, or None.
 
-    Смысл ОДИН на всю папку («считается сверкой»), а не по документу: проект
-    ревьюят целиком, и вердикт двигает часы всем документам разом.
+    The meaning is ONE for the whole folder ("counts as a check"), not per document: the project
+    is reviewed as a whole, and a verdict moves the clock for all documents at once.
 
-    Читается из `history/ledger.jsonl`, строки `kind: audit`. Раньше читалось из
-    `history/reviews/<дата>-*-conformance.md`; когда вердикты стали строками
-    журнала, папка уехала в `archive/`, и чтение стало возвращать None на каждом
-    проекте — подъём часов молча перестал работать. Поэтому `reviews/` и
-    `archive/reviews/` читаются до сих пор: без них документы проекта,
-    отревьюенного до переезда, выглядят несверенными ни разу.
+    It is read from `history/ledger.jsonl`, rows of `kind: audit`. It used to be read from
+    `history/reviews/<date>-*-conformance.md`; when the verdicts became ledger
+    rows, the folder moved to `archive/`, and the read began returning None on every
+    project, so the clock quietly stopped advancing. That is why `reviews/` and
+    `archive/reviews/` are still read: without them the documents of a project
+    reviewed before the move look as if they were never reconciled.
 
-    Аргумент — папка macstack/, не корень проекта.
+    The argument is the macstack/ folder, not the project root.
     """
     best = None
     led = os.path.join(macstack_dir, 'history', 'ledger.jsonl')
@@ -140,9 +140,9 @@ def last_audit(macstack_dir):
                     try:
                         row = json.loads(line)
                     except ValueError:
-                        # Одна битая строка не должна стоить всего журнала: он
-                        # append-only и дописывается на живом проекте, так что
-                        # оборванная последняя строка — обычное дело, а не поломка.
+                        # One broken line must not cost the whole ledger: it is
+                        # append-only and is appended to on a live project, so a
+                        # truncated last line is routine, not a breakage.
                         continue
                     if not isinstance(row, dict) or row.get('kind') != 'audit':
                         continue
@@ -170,11 +170,11 @@ def last_audit(macstack_dir):
 
 
 def survey(root, today=None):
-    """(никогда_не_сверяли, [(имя, дней)], порог) — или None, если мерить нечем.
+    """(never_reconciled, [(name, days)], threshold), or None when there is nothing to measure with.
 
-    `root` — корень ПРОЕКТА; папка спецификации ищется в нём как `macstack/`.
-    Порог в ответе — общий по папке: фраза для человека одна на все документы, а
-    свой срок каждого учтён при отборе тех, кто в неё попал.
+    `root` is the PROJECT root; the specification folder is looked up in it as `macstack/`.
+    The threshold in the answer is the folder-wide one: the human-facing sentence is one for all documents, and
+    each document's own budget was already applied when choosing which of them got into it.
     """
     macstack_dir = os.path.join(root, 'macstack')
     spec = _load(os.path.join(macstack_dir, 'macstack.json'))
@@ -194,15 +194,15 @@ def survey(root, today=None):
         entry = files[key]
         if not isinstance(entry, dict):
             continue
-        # Сгенерированный документ с кодом не сверяют — его пересобирают, и за
-        # это отвечает правило 12.18. Требовать с него дату «когда сверяли»
-        # значит требовать проверку, которой для него не существует.
+        # A generated document is not reconciled with the code: it is rebuilt, and rule 12.18
+        # is responsible for that. Demanding a "last reconciled" date from it
+        # means demanding a check that does not exist for it.
         if key in generated:
             continue
         d = _date(entry.get('reviewed'))
         if d is None:
-            # Прочерк — это не «свежий», это «не сверяли ни разу», и это хуже,
-            # чем устаревший: устаревший хотя бы был верен когда-то.
+            # A dash is not "fresh", it is "never reconciled", and that is worse
+            # than stale: a stale document was at least correct once.
             never.append(key)
             continue
         if lift and lift > d:
@@ -216,7 +216,7 @@ def survey(root, today=None):
 
 
 def sentence(root, today=None):
-    """Одна фраза для человека, или None, когда говорить не о чем."""
+    """One sentence for a human, or None when there is nothing to say."""
     got = survey(root, today)
     if not got:
         return None

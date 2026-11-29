@@ -1,29 +1,29 @@
 #!/bin/sh
-# Все тесты плагина, одной командой.
+# All the plugin's tests, in one command.
 #
-# Прогон существует потому, что тестов было два и НИГДЕ не было сказано, что они
-# есть. Проверка, которую никто не запускает, ничем не отличается от её
-# отсутствия — и оба дефекта, найденные 2026-08-27, прожили ровно столько,
-# сколько прожило это молчание.
+# The run exists because there were two tests and NOWHERE did it say that they
+# existed. A check nobody runs is no different from its
+# absence, and both defects found on 2026-08-27 lived exactly as long
+# as this silence did.
 #
-# Файлы ищутся, а не перечисляются: список пришлось бы дописывать, а забытый
-# файл выглядел бы как «тестов больше нет», то есть как успех.
+# Files are searched for, not listed: a list would have to be extended, and a forgotten
+# file would look like "there are no more tests", that is, like success.
 #
-# Три вещи здесь сделаны нарочно, и каждая — по разу уже сломавшись:
-#   /bin/sh без bashism — `mapfile` есть только в bash 4+, а macOS поставляет 3.2;
-#   чтение путей построчно, а не `for f in $(find …)` — путь к плагину содержит
-#     пробел, и подстановка разбивала его на два несуществующих файла;
-#   счётчик падений через файл-метку — `while` в конвейере идёт в подоболочке,
-#     и присвоенная там переменная наружу не возвращается: прогон рапортовал бы
-#     успех при упавших тестах.
+# Three things here are done on purpose, and each already broke once:
+#   /bin/sh without bashisms: `mapfile` exists only in bash 4+, and macOS ships 3.2;
+#   reading paths line by line, not `for f in $(find …)`: the path to the plugin contains
+#     a space, and the substitution split it into two non-existent files;
+#   a failure counter through a marker file: a `while` in a pipeline runs in a subshell,
+#     and a variable assigned there does not come back out: the run would report
+#     success with failed tests.
 set -u
 ROOT=$(cd "$(dirname "$0")" && pwd)
 LIST=$(mktemp)
 MARK=$(mktemp)
 trap 'rm -f "$LIST" "$MARK"' EXIT
-# Ищутся и тесты скиллов, и тесты плагина как целого: сверка манифеста с
-# записью в каталоге маркетплейса ничьим скиллом не является. `-maxdepth`
-# нет намеренно — глубина каталогов у скиллов разная.
+# Both the skills' tests and the plugin's tests as a whole are searched for: reconciling the manifest with
+# the marketplace catalog entry belongs to no skill. There is no `-maxdepth`
+# on purpose: the directory depth differs between skills.
 find "$ROOT/skills" "$ROOT/tests" -name 'test_*.py' 2>/dev/null | sort > "$LIST"
 
 FOUND=$(wc -l < "$LIST" | tr -d ' ')
@@ -34,8 +34,8 @@ fi
 
 while IFS= read -r f; do
     printf '\n=== %s\n' "$(basename "$f")"
-    # Каждый файл запускается из своего каталога: они кладут в sys.path соседние
-    # модули относительно себя.
+    # Each file is run from its own directory: they put neighbouring modules on
+    # sys.path relative to themselves.
     ( cd "$(dirname "$(dirname "$f")")" && python3 -W ignore "$f" ) || echo x >> "$MARK"
 done < "$LIST"
 
@@ -44,8 +44,8 @@ if [ -s "$MARK" ]; then
     echo "ЕСТЬ ПАДЕНИЯ — см. выше" >&2
     exit 1
 fi
-# Склонение по числу: «5 файла» — это не опечатка в выводе, это строка, которую
-# читают каждый прогон, и мелкая небрежность в ней обесценивает остальной отчёт.
+# Declension by number (Russian grammar): the word "files" changes its form with the count, and
+# a wrong form is not a typo in the output but a line read on every run; a small carelessness in it devalues the rest of the report.
 case "$FOUND" in
     *1[1-4]) WORD=файлов ;;
     *1)      WORD=файл ;;
