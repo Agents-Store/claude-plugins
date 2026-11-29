@@ -1,0 +1,6 @@
+{
+  "event": "UserPromptSubmit",
+  "stdin": {"hook_event_name": "UserPromptSubmit", "prompt": "быстро: поправь опечатку в README"},
+  "expect": {"exit": 0, "json": {"hookSpecificOutput.hookEventName": "UserPromptSubmit"},
+             "stdout_contains": "the quick lane of the skill superpowers-ops:dev-process applies"}
+}

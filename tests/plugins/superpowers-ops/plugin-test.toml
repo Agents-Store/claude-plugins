@@ -1,0 +1,23 @@
+# superpowers-ops: no MCP and no CLI snapshots. The three hooks are code, so each has its own suite
+# (fixtures, a "summary length" check, the silence cases) and each suite can be run against a mutant copy of its hook
+# through REMINDER_HOOK, QUICK_HOOK or SESSION_HOOK.
+[[unit]]
+name = "superpowers-ops session-start summary"
+run = "bash tests/session-start.test.sh"
+cwd = "plugins/superpowers-ops"
+needs = ["bash", "jq"]
+timeout = 120
+
+[[unit]]
+name = "superpowers-ops skill-reminder hook"
+run = "bash tests/skill-reminder.test.sh"
+cwd = "plugins/superpowers-ops"
+needs = ["bash", "jq"]
+timeout = 120
+
+[[unit]]
+name = "superpowers-ops quick-prefix hook"
+run = "bash tests/quick-prefix.test.sh"
+cwd = "plugins/superpowers-ops"
+needs = ["bash", "jq"]
+timeout = 120

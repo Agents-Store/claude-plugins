@@ -1071,6 +1071,26 @@
       "category": "development"
     },
     {
+      "name": "superpowers-ops",
+      "source": "./plugins/superpowers-ops",
+      "description": "A development process on top of the superpowers plugin: TDD chosen by the kind of work without asking, reviews by size and risk, a re-review only after a Critical finding, the tests of what changed while working and the whole run once at the end, a quick lane for small edits, and a code-reviewer agent on `opus`. Adds a short summary of the rules to every session and reminds the rules right after a superpowers skill loads.",
+      "version": "1.0.0",
+      "author": {
+        "name": "AGENTS.STORE"
+      },
+      "keywords": [
+        "superpowers",
+        "process",
+        "tdd",
+        "code-review",
+        "testing",
+        "quick-lane",
+        "workflow",
+        "agents-store"
+      ],
+      "category": "development"
+    },
+    {
       "name": "vaultwarden-dev",
       "source": "./plugins/vaultwarden-dev",
       "description": "Vaultwarden dev plugin for Agents Store. Script and integrate a self-hosted Vaultwarden (Bitwarden-compatible) server: what the client API can and cannot do under end-to-end encryption, the identity token flows, organization member management, the /admin panel API, the Bitwarden CLI (bw, bw serve), python-vaultwarden and Terraform, client/server version compatibility, troubleshooting, and a guard hook that asks before a command prints decrypted secrets into the chat. File-based knowledge, no MCP, no stored credentials.",
