@@ -46,7 +46,8 @@ A project's own testing, review or process rule wins over this summary. Full rul
   brainstorming, plan, worktree, tracker item and subagent review.
 - Not quick: a deploy or a push to the main branch, env or secrets, guards, permissions or settings, CI, migrations,
   a write to an external system, anything risky.
-- First line «Быстрая правка: <what changes>», the TDD mode named without asking; commit by path, no push.
+- First line «Быстрая правка: <что меняю>» or its equivalent in the user's language («Quick edit: …»), the TDD mode
+  named without asking; commit by path, no push.
 - A third file or a design choice appears: stop, say so in one line, take the normal process.
 - The user picks it with `/superpowers-ops:quick` or a message starting «быстро:» or «швидко:».
 
@@ -54,3 +55,9 @@ A project's own testing, review or process rule wins over this summary. Full rul
 
 Simple and mechanical work (implementation from a detailed plan, reading, running tests): `sonnet`. Judgement (review,
 design, hard debugging): `opus`.
+
+- Pass no `model` to a subagent. One without a model of its own runs on the session's model; to give every such agent
+  `sonnet`, set `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` in the settings `env`.
+- A model in an agent's definition (`opus` of `code-reviewer`) still wins, while `CLAUDE_CODE_SUBAGENT_MODEL_FORCE`
+  is unset. Do not set FORCE: it silently moves every review to the forced model.
+- A project's own agent files: `model: sonnet` by default, `opus` for any agent that reviews or designs.

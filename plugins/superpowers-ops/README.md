@@ -29,7 +29,9 @@ A project's own testing or review rule always wins over this plugin.
 
 ## Prerequisites
 
-- The `superpowers` plugin from `claude-plugins-official` (declared as a dependency).
+- The `superpowers` plugin from the `claude-plugins-official` marketplace. It is declared as a dependency, and this
+  marketplace allows it in `allowCrossMarketplaceDependenciesOn`, so installing `superpowers-ops` installs it too.
+  If the dependency is missing, install `superpowers@claude-plugins-official` first.
 - `jq` for the hooks; without it they stay silent and never block.
 
 ## Install

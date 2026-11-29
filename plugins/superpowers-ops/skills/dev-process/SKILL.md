@@ -79,7 +79,8 @@ Where a superpowers prompt says «run the full suite» (the implementer before i
   Risk wins over size: a small risky edit takes the normal process.
 - **Re-review only after a Critical finding** (the reviewer's grade or your own re-grade, either is enough), at most
   one per task and one after the final review. Check every other fix yourself: read its diff and the output of its
-  tests. This replaces a fix loop of five rounds.
+  tests. This replaces the five-round fix loop of `superpowers:subagent-driven-development`; in
+  `superpowers:executing-plans` it allows one re-review after a Critical finding.
 - **A Critical finding still open, or new, after the re-review:** fix it yourself in the main session, with a test that
   reproduces it. If it still fails, stop and ask the user. Work with an open Critical finding is never done.
 - **Every review runs as the `superpowers-ops:code-reviewer` agent** (model `opus` by its definition), with the prompt of
@@ -98,8 +99,8 @@ A small, fully specified change skips the ceremony and keeps its safety floor.
 - it touches none of these: a deploy or a push to the main branch, env or secrets, a guard hook, permissions or
   settings, a CI workflow, a database migration, a write to an external system.
 
-**Who chooses:** the agent, by the list above; its first line says so: «Быстрая правка: <what changes>» (in the
-language of the user). The user, by `/superpowers-ops:quick <what to do>` or a message that starts with «быстро:» or
+**Who chooses:** the agent, by the list above; its first line says so: «Быстрая правка: <что меняю>» or its
+equivalent in the user's language (for example «Quick edit: <what changes>»). The user, by `/superpowers-ops:quick <what to do>` or a message that starts with «быстро:» or
 «швидко:». The user's «полный процесс» («full process») turns it off. A request that hits the exclusion list stays in
 the normal process even when the user asked for the quick lane: say in one line which exclusion and go on normally,
 unless the user insists.
@@ -141,10 +142,14 @@ so it gets `opus`. Design and hard debugging stay in the main session. Work from
 
 - Do not go below `sonnet`: the cheapest models regularly take two to three times more steps on multi-step work and
   cost more in total. The number of turns costs more than the price of a token.
-- **Do not pass `model` in the Agent call.** The agent file of `code-reviewer` already says `model: opus`, and a plain
-  session default covers the rest. A global setting that forces one model on every subagent
-  (`CLAUDE_CODE_SUBAGENT_MODEL_FORCE`) overrides the model named in an agent's definition, and then every review
-  silently runs on the forced model: do not set it.
+- **Do not pass `model` in the Agent call.** A subagent with no model of its own runs on the session's model. To give
+  every such agent `sonnet`, set `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` in the `env` block of the settings. A model named
+  in an agent's own definition (the `opus` of `code-reviewer`) still wins over that variable, **as long as
+  `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is unset**. With FORCE set, the forced model overrides the one in an agent's
+  definition and every review silently runs on it: do not set it. Without the variable, subagents run on the
+  session's model.
+- **A project's own agent files** (`.claude/agents/*.md`) set `model:` in their frontmatter: `sonnet` by default, and
+  `opus` for any agent whose job is review or design. With `inherit` an agent takes the session's model.
 - The bar for the result does not move with the model: tests must be able to fail, access stays where the project
   keeps it. If a `sonnet` subagent returns work that does not hold the bar, take the task into the main session
   instead of lowering the bar.

@@ -13,7 +13,8 @@ $ARGUMENTS
 
 1. Check the request against «A change is quick when all of these hold» in that skill. If it hits an exclusion, say
    which one in one line and go on with the normal process instead.
-2. First line, in the user's language: «Быстрая правка: <что меняю>». If the edit has code, do not ask about TDD: add
+2. First line: «Быстрая правка: <что меняю>» or its equivalent in the user's language (for example «Quick edit: <what
+   changes>»). If the edit has code, do not ask about TDD: add
    «С TDD» or «Без TDD» with the reason, chosen by `superpowers-ops:dev-process` → TDD by kind of work. Text or
    settings only: no mode.
 3. With «С TDD», write the failing test first and watch it fail. Make the change. No brainstorming, no plan, no
