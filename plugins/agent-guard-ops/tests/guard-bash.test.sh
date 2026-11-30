@@ -76,6 +76,15 @@ check "scp a normal file"              'scp dist.tar.gz root@192.0.2.4:/tmp/' al
 check "env | grep"                     'env | grep PATH' allow
 check "systemctl status"               'systemctl status docker' allow
 check "systemctl restart own unit"     'systemctl restart my-worker' allow
+check "nginx -t of the host's config"  'nginx -t' allow
+check "nginx -T, -V"                   'nginx -T 2>&1 | head; nginx -V' allow
+check "nginx -s reload"                'sudo nginx -s reload' allow
+check "nginx -sreopen glued signal"    'nginx -sreopen' allow
+check "nginx -e error log"             'nginx -e /tmp/x.log -t' allow
+check "nginx -e glued, c/p/g in value" 'nginx -e/tmp/pp.log -t' allow
+check "docker exec: container's nginx" 'docker exec web nginx -t -c /tmp/c/n.conf && docker exec web nginx -s stop' allow
+check "compose exec: container's nginx" 'docker compose exec web nginx -s quit' allow
+check "nginx -t inside a container"    'docker run --rm -v "$PWD:/tmp/c:ro" nginx:stable nginx -t -c /tmp/c/n.conf' allow
 check "apt-get update"                 'apt-get update' allow
 check "apt install, needrestart lists" 'NEEDRESTART_MODE=l apt-get install -y jq' allow
 check "write in the repo"              'echo x > out.txt' allow
@@ -164,6 +173,17 @@ check "iptables insert"                'iptables -I INPUT -p tcp --dport 22 -j A
 check "systemctl stop docker"          'systemctl stop docker' ask
 check "systemctl restart docker"       'systemctl restart docker' ask
 check "systemctl disable"              'systemctl disable nginx' ask
+check "nginx -t -c a test config"      'nginx -t -c /tmp/ngxt/n.conf 2>&1 | tail -3' ask
+check "nginx -c, started"              '(nginx -c /tmp/ngxt/n.conf; sleep 1; nginx -c /tmp/ngxt/n.conf -s stop)' ask
+check "nginx -tc bundled"              'nginx -tc /tmp/n.conf' ask
+check "nginx -c glued value"           '/usr/bin/nginx -c/tmp/n.conf' ask
+check "nginx -p prefix"                'sudo nginx -p /tmp/ngx -t' ask
+check "nginx -g directives"            'nginx -g "daemon off;"' ask
+check "openresty -c"                   'openresty -t -c /tmp/n.conf' ask
+check "angie -g"                       'angie -g "daemon off;"' ask
+check "remote: nginx -c via ssh"       "ssh root@192.0.2.4 'nginx -t -c /tmp/n.conf'" ask
+check "nginx -s stop"                  'sudo nginx -s stop' ask
+check "nginx -squit glued"             'nginx -squit' ask
 check "reboot"                         'reboot' ask
 check "apt-get install plain"          'apt-get install -y jq' ask
 check "apt -o override"                'NEEDRESTART_MODE=l apt-get -o APT::Get::Simulate=false install jq' ask

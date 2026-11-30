@@ -1619,6 +1619,7 @@ LONG_LIVED_SECONDS = long_running_seconds()
 
 
 REMOTE = False  # set while a command for another server (ssh host '…') is checked: its containers are not ours to inspect
+IN_CONTAINER = False  # set while the command of a `docker exec` is checked: the host's own services are not there
 
 
 def long_lived(refs):
@@ -1706,6 +1707,7 @@ def exec_inner(rest):
 
 
 def check_docker(tokens, raw, depth):
+    global IN_CONTAINER
     d_args = docker_args(tokens)
     if not d_args:
         return None
@@ -1721,7 +1723,12 @@ def check_docker(tokens, raw, depth):
     if sub_args and sub_args[0] == "exec" and depth < 3:
         inner = exec_inner(sub_args[1:])
         if inner:
-            reason = check_segment(shlex.join(inner), depth + 1)
+            saved = IN_CONTAINER
+            IN_CONTAINER = True
+            try:
+                reason = check_segment(shlex.join(inner), depth + 1)
+            finally:
+                IN_CONTAINER = saved
             if reason:
                 return "inside the container — " + reason
     if is_compose:
@@ -2254,6 +2261,30 @@ SYSTEMCTL_ASK = ("stop", "kill", "disable", "mask", "isolate", "poweroff", "rebo
 CRITICAL_UNITS_RE = re.compile(r"^(docker|containerd|ssh|sshd|nginx|caddy|traefik|systemd-.*|networking|fail2ban|ufw|"
                                r"cron|ollama)(\.service|\.socket)?$")
 
+# nginx and its builds: run as root with a configuration other than the host's own (-c file, -p prefix, -g directives),
+# even a `-t` test chowns the compiled-in temp folders (client_body_temp_path, proxy_temp_path, …) to that configuration's `user`,
+# `nobody` when it names none, so the host's nginx can no longer buffer a response and cuts large files short. And
+# `-s stop|quit` stops the host's nginx the way `systemctl stop nginx` does.
+NGINX_PROGRAMS = ("nginx", "openresty", "angie")
+
+
+def nginx_risk(args):
+    """What in nginx's options asks: "-c", "-p" or "-g" (a configuration of its own), "-s stop" or "-s quit" (the
+    host's nginx stops), else None. nginx reads its options letter by letter and a value is the rest of the word or
+    the next word: `-tc file`, `-c/tmp/n.conf`, `-t -c file` and `-squit` are all read."""
+    for i, a in enumerate(args):
+        if not a.startswith("-") or a.startswith("--") or len(a) < 2:
+            continue
+        for k, ch in enumerate(a[1:], 1):
+            if ch in "cpg":
+                return "-" + ch
+            if ch in "se":
+                value = a[k + 1:] or (args[i + 1] if i + 1 < len(args) else "")
+                if ch == "s" and value in ("stop", "quit"):
+                    return "-s " + value
+                break
+    return None
+
 APT_READS = ("list", "show", "search", "policy", "depends", "rdepends", "madison", "changelog", "showsrc", "help",
              "update", "download", "source", "check", "why", "why-not", "versions")
 APT_CHANGES = ("install", "remove", "purge", "upgrade", "full-upgrade", "dist-upgrade", "safe-upgrade", "autoremove",
@@ -2482,6 +2513,16 @@ def check_infra(tokens, raw, depth):
                                                      and any(CRITICAL_UNITS_RE.match(u) for u in words[1:]))):
             return "systemctl {} stops or changes a service of this shared host: {!r}".format(" ".join(words[:2]), raw)
         return None
+    if prog in NGINX_PROGRAMS and not IN_CONTAINER:   # a container's nginx has its own temp folders
+        risk = nginx_risk(tokens[1:])
+        if risk and risk.startswith("-s"):
+            return "{} {} stops the nginx of this shared host and every site behind it: {!r}".format(prog, risk, raw)
+        if risk:
+            return ("{} {} runs nginx with a configuration of its own: started as root, even with -t, it hands the temp "
+                    "folders of this host's nginx to that configuration's user (nobody when it names none), and the "
+                    "host's sites stop serving large files. Test a config in a throwaway container instead "
+                    "(docker run --rm -v \"$PWD:/tmp/c:ro\" nginx:stable nginx -t -c /tmp/c/n.conf): {!r}".format(
+                        prog, risk, raw))
     if prog == "service" and len(tokens) > 2 and tokens[2] in ("stop", "restart", "reload", "force-reload"):
         return "service {} {} on this shared host: {!r}".format(tokens[1], tokens[2], raw)
     if prog in ("reboot", "shutdown", "poweroff", "halt") or (prog in ("init", "telinit") and len(tokens) > 1 and tokens[1] in ("0", "6")):

@@ -118,6 +118,14 @@ mutant $B guard-bash.sh "default: a repository is precious (rm -rf)"   '    if h
         return p'
 mutant $B guard-bash.sh "default: the home is derived from \$HOME"     'candidates = [os.environ.get("HOME")]' 'candidates = []'
 mutant $B guard-bash.sh "default: system directories"                  'slash(*SYSTEM_DIR_NAMES)' '()'
+mutant $B guard-bash.sh "nginx: the check is on"                        'risk = nginx_risk(tokens[1:])' 'risk = None'
+mutant $B guard-bash.sh "nginx: letters are read one by one (-tc)"      'for k, ch in enumerate(a[1:], 1):' 'for k, ch in enumerate(a[1:2], 1):'
+mutant $B guard-bash.sh "nginx: a value letter ends the word (-sreopen)" '                    return "-s " + value
+                break' '                    return "-s " + value'
+mutant $B guard-bash.sh "nginx: a glued value is read (-squit)"         'value = a[k + 1:] or (args[i + 1]' 'value = "" or (args[i + 1]'
+mutant $B guard-bash.sh "nginx: -s stop asks"                           'if ch == "s" and value in ("stop", "quit"):' 'if False:'
+mutant $B guard-bash.sh "nginx: -e takes a value (-e/tmp/pp.log)"   'if ch in "se":' 'if ch in "s":'
+mutant $B guard-bash.sh "nginx: silent inside docker exec"              'if prog in NGINX_PROGRAMS and not IN_CONTAINER:' 'if prog in NGINX_PROGRAMS:'
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 ! cat "$D"/*.verdict | grep -q '^\(SURVIVED\|BAD\)'
