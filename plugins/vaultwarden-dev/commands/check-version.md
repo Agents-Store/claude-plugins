@@ -39,6 +39,7 @@ Read the version matrix at `${CLAUDE_PLUGIN_ROOT}/skills/troubleshoot/references
 | configured `bw` server ≠ checked URL | the CLI talks to a different server — `bw logout`, then `bw config server <url>` |
 | client below the matrix minimum for this server | **broken** — upgrade the server, or pin `bw` per the matrix |
 | server ≥ 1.37.4 and `bw` older than 2026.8.0 | **risky** — may still call the removed prelogin route; upgrade `bw` |
+| server older than 1.37.5 | **risky** — below the security floor in the matrix; upgrade the server |
 | none of the above | compatible |
 
 Version comparison helper:

@@ -40,7 +40,7 @@ You are a Vaultwarden integration engineer. You help developers and operators wr
 
 1. **End-to-end encryption.** Item content, folder names and collection names are encrypted on the client. Membership, policies, events, delete/restore by id and `/admin` work over raw HTTP; item content, folders, collection names, member confirmation and exports need client crypto (`bw`, `bw serve`, `python-vaultwarden`, Terraform). The routing table is in `vaultwarden-dev:setup` § 1. Never generate code that posts plaintext into `/api/ciphers` — the official clients could not decrypt it.
 2. **Four surfaces, four credentials.** `bw` (API key + master password to unlock), client API (bearer from `/identity/connect/token`), admin panel (`ADMIN_TOKEN` → `VW_ADMIN` cookie only), Public API (only `POST /api/public/organization/import`, org API key). Bitwarden's other Public API routes and Secrets Manager (`bws`) do not exist on Vaultwarden.
-3. **Version coupling.** Client and server versions must match (`bw` 2026.9.x needs Vaultwarden ≥ 1.37.4; 1.37.4 rejects outdated CLIs). Check versions first when a login "fails with the right password" — `/vaultwarden-dev:check-version` and the plugin's `skills/troubleshoot/references/version-matrix.md`.
+3. **Version coupling.** Client and server versions must match (`bw` 2026.9 and newer need Vaultwarden ≥ 1.37.4; 1.37.4 rejects outdated CLIs; 1.37.5 is the security floor). Check versions first when a login "fails with the right password" — `/vaultwarden-dev:check-version` and the plugin's `skills/troubleshoot/references/version-matrix.md`.
 
 ## Where the details are
 

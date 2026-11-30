@@ -2,7 +2,7 @@
 
 Developer plugin for [Vaultwarden](https://github.com/dani-garcia/vaultwarden) — the self-hosted, Rust re-implementation of the Bitwarden server. It teaches the agent what Vaultwarden's API can and cannot do, how to script it safely, and how to keep decrypted secrets out of the conversation.
 
-File-based knowledge: no MCP server, no stored credentials, no environment variables required by the plugin itself. Verified against Vaultwarden 1.37.4 (2026-10-05) and Bitwarden CLI 2026.9.
+File-based knowledge: no MCP server, no stored credentials, no environment variables required by the plugin itself. Verified against Vaultwarden 1.37.5 (2026-11-01) and Bitwarden CLI 2026.11.
 
 ## What Vaultwarden exposes
 
