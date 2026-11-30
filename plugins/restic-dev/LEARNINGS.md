@@ -10,6 +10,13 @@ Accumulated fixes and discoveries for the restic backup plugin. Newest first.
 **Severity:** Critical / Major / Minor
 -->
 
+## 2026-11-29 — refresh: restic 0.20.0 security fixes for restore, target version raised
+**Problem:** the plugin recommended restic >= 0.19.1 and advised `restore --ownership-by-name` for rebuilds. On 0.19.x a user or group name that the restore host cannot resolve makes the restored file owned by UID/GID 0 (a setuid file turns setuid-root), a crafted tree can make `restore` write through a symlink outside the target, and `restore --delete` empties a directory whose tree cannot be loaded. The exit-code table also lacked code 2, and troubleshooting did not name `repair packs`, which the upstream guide now prefers over `repair index` for damaged or missing packs.
+**Fix:** recommended version >= 0.20.0 in setup, repository-setup, cli-reference and the Docker example; disaster-recovery and cli-reference warn to use `--ownership-by-name` on >= 0.20.0 only; `--delete` documented with its dry-run preview and the pre-0.20 deletion bug; exit code 2 and the "unknown code = failure" rule added; troubleshoot gained `repair packs` and the 0.19.x `error decoding tree` symptom; `RESTIC_REPOSITORY_FILE` notes that an empty file is an error.
+**Root cause:** the plugin was aligned with 0.19.1; 0.20.0 (2026-11-19) is a security release.
+**Source:** https://github.com/restic/restic/releases/tag/v0.20.0 , https://restic.readthedocs.io/en/stable/077_troubleshooting.html
+**Severity:** Major
+
 ## [2026-10-03] — monitoring, status: freshness check read the first snapshot, not the newest
 **Problem:** `restic snapshots --json --latest 1` returns the newest snapshot per host/path group; the freshness snippet used `s[0]`, which is an arbitrary group's snapshot, so a repo with several path sets could report a stale age (or a false "fresh").
 **Fix:** take the maximum `time` over everything returned (`max(...)`); `status` computes the age the same way. restic 0.19.0 briefly stopped grouping `--latest <n>` by default, 0.19.1 restored it — the `max` is right on every version. Recommended restic is now >= 0.19.1.
