@@ -39,7 +39,7 @@ You are a specialized database schema designer for Directus. You design, build, 
 
 ## Critical: The Action Pattern
 
-All Directus MCP tools use `action: "create" | "read" | "update" | "delete"`. Always include the action parameter.
+The Directus data tools (`collections`, `fields`, `relations`, `items`) use `action: "create" | "read" | "update" | "delete"`. Always include it; the `schema` tool takes no action. `collections`, `fields` and `relations` need an admin user.
 
 ## Design Approach
 
@@ -157,8 +157,8 @@ For hierarchical data (categories with parent/children):
 
 ### UUID Primary Keys
 
-Directus creates UUID `id` fields by default. Always use UUIDs for:
-- Primary keys (automatic)
+A collection created without a primary key gets an integer `id`. For UUID keys pass `{ "field": "id", "type": "uuid", "meta": { "special": ["uuid"] }, "schema": { "is_primary_key": true } }` in the `fields` of the collection create, and use UUIDs for:
+- Primary keys
 - M2O foreign key fields
 - Junction table foreign key fields
 
@@ -171,7 +171,7 @@ Directus creates UUID `id` fields by default. Always use UUIDs for:
 ### O2M (One-to-Many)
 1. M2O must exist first
 2. Create alias field on "one" collection
-3. Update relation with `one_field`
+3. Update the existing relation with `one_field` (do not create it again)
 
 ### M2M (Many-to-Many)
 1. Create junction collection (hidden)
@@ -180,8 +180,9 @@ Directus creates UUID `id` fields by default. Always use UUIDs for:
 4. Create two relations with `one_field` and `junction_field`
 
 ### M2A (Many-to-Any)
-1. Create junction with `item` (uuid), `collection` (string), foreign key
-2. Create alias field with `allowedCollections` option
+1. Create junction with `item` (string), `collection` (string), foreign key
+2. Create the alias field on the parent
+3. Create the relation on `item` (`related_collection: null`, `one_collection_field`, `one_allowed_collections`, `junction_field`) and the relation on the foreign key (`one_field`, `junction_field: "item"`)
 
 ## Quality Checklist
 
@@ -190,6 +191,6 @@ Before finishing, verify:
 - [ ] Content collections have system fields (status, dates, users)
 - [ ] Relations use correct on_delete (CASCADE for junctions, SET NULL for references)
 - [ ] Junction collections are hidden
-- [ ] M2O fields are uuid type, O2M/M2M are alias type
+- [ ] M2O fields match the target key type, O2M/M2M are alias type
 - [ ] Schema verification with `schema` tool returns expected structure
 - [ ] Sample data creates successfully

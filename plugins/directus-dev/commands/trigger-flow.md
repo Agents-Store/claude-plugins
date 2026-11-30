@@ -22,9 +22,9 @@ Follow the `flow-automation` skill (`${CLAUDE_PLUGIN_ROOT}/skills/flow-automatio
    - If multiple matches, ask user to clarify
 
 2. **Read flow definition:**
-   - Call `flows` tool with `action: "read"` and `key: "<flow-uuid>"`
-   - Check trigger type (must be manual or webhook for programmatic triggering)
-   - Check if `requireSelection` is set (if yes, `--keys` is required)
+   - Call `flows` tool with `action: "read"` and `query: { "filter": { "id": { "_eq": "<flow-uuid>" } } }` (`read` takes no `key`)
+   - Check the trigger type: the `trigger-flow` tool runs only `manual` flows (a `webhook` flow is called over HTTP at `/flows/trigger/<id>`)
+   - `--keys` is required unless the flow sets `requireSelection: false`
    - Show flow details to user before triggering
 
 3. **Trigger the flow:**
