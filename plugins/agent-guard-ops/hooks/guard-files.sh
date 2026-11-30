@@ -27,17 +27,27 @@ ask_json() {
   printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"%s"}}\n' "$escaped"
 }
 
-# The system Python by its full path, not whatever `python3` means in this directory: it can be a pyenv shim, and a
-# project whose .python-version names a version that is not installed makes the shim exit 1, so the guard failed and
-# asked on every command there. PATH is only the fallback.
+# The interpreter. The system Python by its full path first, not whatever `python3` means in this directory: it can be
+# a pyenv shim, and a project whose .python-version names a version that is not installed makes the shim exit 1, so the
+# guard failed and asked on every command there. Without it (Windows, where Claude Code runs hooks with Git Bash), the
+# first `python3` or `python` on PATH that really starts Python 3.7+: on Windows `python3` is often the Microsoft Store
+# alias, which only prints an install hint and fails, while the real interpreter answers to `python`.
 PY=/usr/bin/python3
-[ -x "$PY" ] || PY="$(command -v python3 2>/dev/null || true)"
+if [ ! -x "$PY" ]; then
+  PY=""
+  for name in python3 python; do
+    cand="$(command -v "$name" 2>/dev/null)" || continue
+    if "$cand" -I -c 'import sys; sys.exit(sys.version_info < (3, 7))' >/dev/null 2>&1; then PY="$cand"; break; fi
+  done
+fi
 if [ -z "$PY" ]; then
-  ask_json "guard-files.sh: python3 is not on PATH, so this write could not be checked — approve manually."
+  ask_json "guard-files.sh: no Python 3.7+ on PATH (python3 or python), so this write could not be checked — approve manually."
   exit 0
 fi
 
-py_script="$(cat <<'PYEOF'
+# The check itself. Bash only skips over it (`:` reads the heredoc and runs nothing); the interpreter reads it out of
+# this file (run_check below), so the program never travels on a command line, which Windows caps at 32,767 characters.
+: <<'PYEOF'
 import json
 import os
 import re
@@ -179,19 +189,29 @@ except Exception as exc:
                                  "permissionDecisionReason": "guard-files.sh: internal error ({})".format(exc)}})
 sys.exit(0)
 PYEOF
-)"
 
-py_out="$("$PY" -I -c "$py_script" <<<"$input" 2>/dev/null)"
+# run_check <interpreter>: the short bootstrap reads the check out of this file (the lines between the heredoc start
+# above and PYEOF), anew on every run, and executes it on the payload. -I: no current directory on sys.path, PYTHON*
+# variables ignored — a planted json.py cannot run inside this hook.
+GUARD_BOOT='import sys
+def _guard_analysis(path):
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    start = lines.index(": <<" + chr(39) + "PYEOF" + chr(39)) + 1
+    return "\n".join(lines[start:lines.index("PYEOF", start)]) + "\n"
+exec(compile(_guard_analysis(sys.argv[1]), sys.argv[1], "exec"))'
+run_check() { "$1" -I -c "$GUARD_BOOT" "${BASH_SOURCE[0]}" <<<"$input" 2>/dev/null; }
+
+py_out="$(run_check "$PY")"
 py_status=$?
 
-# A failure is almost always this file being rewritten while it ran: read the check again from disk, retry once.
+# A failure is almost always this file being rewritten while it ran: the bootstrap reads the check from disk anew, so
+# retry once, with PATH's python3 when the first try was the system one.
 if [ "$py_status" -ne 0 ] || [ -z "$py_out" ]; then
-  fresh="$(sed -n "/^py_script=\"\$(cat <<'PYEOF'\$/,/^PYEOF\$/p" "${BASH_SOURCE[0]}" 2>/dev/null | sed '1d;$d')"
-  if [ -n "$fresh" ]; then
-    other="$(command -v python3 2>/dev/null || true)"  # the second try also uses the other interpreter
-    py_out="$("${other:-$PY}" -I -c "$fresh" <<<"$input" 2>/dev/null)"
-    py_status=$?
-  fi
+  other="$PY"
+  [ "$PY" != /usr/bin/python3 ] || other="$(command -v python3 2>/dev/null || echo "$PY")"
+  py_out="$(run_check "$other")"
+  py_status=$?
 fi
 
 # Still failing after a fresh read: a real bug in the guard. Logged (exit code only — never the command or the
