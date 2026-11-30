@@ -21,3 +21,10 @@ run = "bash tests/guard-files.test.sh"
 cwd = "plugins/agent-guard-ops"
 needs = ["bash", "python3"]
 timeout = 300
+
+[[unit]]
+name = "agent-guard-ops on a Windows host"
+run = "bash tests/guard-windows.test.sh"
+cwd = "plugins/agent-guard-ops"
+needs = ["bash", "python3", "git"]
+timeout = 300

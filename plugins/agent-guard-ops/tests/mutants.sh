@@ -118,6 +118,13 @@ mutant $B guard-bash.sh "default: a repository is precious (rm -rf)"   '    if h
         return p'
 mutant $B guard-bash.sh "default: the home is derived from \$HOME"     'candidates = [os.environ.get("HOME")]' 'candidates = []'
 mutant $B guard-bash.sh "default: system directories"                  'slash(*SYSTEM_DIR_NAMES)' '()'
+# Windows hosts: no system Python, the Microsoft Store alias as python3, the cap on the length of a command line
+Wn=guard-windows.test.sh
+for h in guard-bash.sh guard-files.sh guard-mcp.sh; do
+  mutant $Wn $h "windows: python after a failing python3 ($h)" 'for name in python3 python; do' 'for name in python3; do'
+  mutant $Wn $h "windows: a candidate must really start Python ($h)" '>/dev/null 2>&1; then PY="$cand"; break; fi' '>/dev/null 2>&1 || true; then PY="$cand"; break; fi'
+  mutant $Wn $h "windows: the analysis stays off the command line ($h)" '-c "$GUARD_BOOT" "${BASH_SOURCE[0]}"' '-c "$GUARD_BOOT$(printf "%40000s" "")" "${BASH_SOURCE[0]}"'
+done
 wait
 for v in $(seq 1 "$n"); do cat "$D/$v.verdict"; done
 ! cat "$D"/*.verdict | grep -q '^\(SURVIVED\|BAD\)'

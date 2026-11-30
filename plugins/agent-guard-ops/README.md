@@ -23,7 +23,7 @@ Commands the guard cannot fully read (`$(...)`, heredocs, `eval`) are **not** as
 | MCP tools | `mcp__.*` | `hooks/guard-mcp.sh` |
 | File tools | `Edit\|Write\|MultiEdit\|NotebookEdit` | `hooks/guard-files.sh` |
 
-They need `bash`, `git` (for the merge check) and `python3` 3.7 or newer (the hooks use `subprocess.run(capture_output=..., text=...)`). Python is started by its full system path first (a pyenv shim in a folder whose `.python-version` is not installed would exit 1 and make the guard ask about everything); `PATH` is only the fallback.
+They need `bash`, `git` (for the merge check) and `python3` 3.7 or newer (the hooks use `subprocess.run(capture_output=..., text=...)`). Python is started by its full system path first (a pyenv shim in a folder whose `.python-version` is not installed would exit 1 and make the guard ask about everything); `PATH` is only the fallback, where the first `python3` or `python` that really starts Python 3.7+ is taken. That fallback is what Windows uses: Claude Code runs the hooks with Git Bash there, there is no system Python by a fixed path, and `python3` is often the Microsoft Store alias, which only prints an install hint. The interpreter reads each hook's analysis out of the hook file itself instead of receiving it on the command line, which Windows caps at 32,767 characters.
 
 The MCP guard covers Dokploy (deletion, exposure, takeover), GitHub (a repository that is not private, the guards' own files), Directus and Plane deletions, Google Drive sharing and trashing, Cloudflare and Sentry deletions. Read-only tools of every other server are untouched.
 
@@ -65,12 +65,13 @@ This is a tripwire for the agent's own commands, not a sandbox. Not modelled: wh
 
 ## Tests
 
-`tests/` holds three shell suites, one per hook, that feed each hook a PreToolUse payload on stdin and read only its JSON answer. No command of a test runs, nothing is written outside a temporary directory, there is no network. `GUARD_HOOK=<copy of a hook>` points a suite at a mutant copy of the hook.
+`tests/` holds three shell suites, one per hook, that feed each hook a PreToolUse payload on stdin and read only its JSON answer, and a fourth that runs all three the way a Windows host does (no system Python, the Microsoft Store alias as `python3`, the cap on the length of a command line). No command of a test runs, nothing is written outside a temporary directory, there is no network. `GUARD_HOOK=<copy of a hook>` points a suite at a mutant copy of the hook.
 
 ```bash
 bash tests/guard-bash.test.sh
 bash tests/guard-mcp.test.sh
 bash tests/guard-files.test.sh
+bash tests/guard-windows.test.sh
 ```
 
 ## Installation
