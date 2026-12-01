@@ -71,6 +71,7 @@ This is a tripwire for the agent's own commands, not a sandbox. Not modelled: wh
 bash tests/guard-bash.test.sh
 bash tests/guard-mcp.test.sh
 bash tests/guard-files.test.sh
+bash tests/old-bash.test.sh   # every hook under bash 3.2, the /bin/bash of macOS (skips where /bin/bash is newer)
 ```
 
 ## Installation
