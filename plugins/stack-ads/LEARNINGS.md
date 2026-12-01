@@ -307,3 +307,10 @@
 **Root cause:** The report and the audit were tested against simulated responses that returned `pivotValues` whatever was asked.
 **Severity:** Major
 
+## 2026-12-01 — launch-campaign: a paragraph split the LinkedIn objectives table
+
+**Problem:** In 1.1.2 the note on the `WEBSITE_VISIT` spelling was pasted after the second row of the objectives table in `linkedin-ads.md`; the last three rows then rendered as stray text under a paragraph.
+**Fix:** The note moved below the table. `tests/test_docs.py` checks that every table row in the plugin's Markdown either follows another row or starts a table with its separator line.
+**Root cause:** The edit was made by string replacement on one table row, and no check looked at table structure.
+**Severity:** Minor
+

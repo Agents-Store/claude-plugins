@@ -153,6 +153,28 @@ class Plans(unittest.TestCase):
         self.assertGreaterEqual(found, 4)
 
 
+class Tables(unittest.TestCase):
+    """A paragraph pasted between two rows split the LinkedIn objectives table into a table and stray rows (1.1.3)."""
+
+    SEPARATOR = re.compile(r"^\|(\s*:?-+:?\s*\|)+\s*$")
+
+    def test_every_table_starts_with_a_header_and_a_separator(self):
+        broken = []
+        for path in sorted(PLUGIN.rglob("*.md")):
+            lines = path.read_text(encoding="utf-8").split("\n")
+            fenced = False
+            for number, line in enumerate(lines):
+                if line.lstrip().startswith("```"):
+                    fenced = not fenced
+                if fenced or not line.startswith("|"):
+                    continue
+                previous = lines[number - 1] if number else ""
+                following = lines[number + 1] if number + 1 < len(lines) else ""
+                if not previous.startswith("|") and not self.SEPARATOR.match(following):
+                    broken.append("%s:%d" % (path.relative_to(PLUGIN), number + 1))
+        self.assertEqual(broken, [], "table rows without a header above them")
+
+
 class Frontmatter(unittest.TestCase):
     """Ten of the eleven generated targets get SKILL.md as written, and their agents read the frontmatter with a
     strict YAML parser. Claude Code is lenient, so nothing else catches a value that only it can read."""
