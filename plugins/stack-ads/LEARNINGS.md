@@ -314,3 +314,10 @@
 **Root cause:** The edit was made by string replacement on one table row, and no check looked at table structure.
 **Severity:** Minor
 
+## 2026-12-02 — launch-campaign: a TikTok balance of 0 that was not empty; LinkedIn removal said "deleted"
+
+**Problem:** `launch diagnose` failed a TikTok plan on "balance is 0 GBP" while the ad account could spend 200 GBP: it spends from a shared Payment Portfolio of its Business Center, and `advertiser/info` reports 0 for such an account. The TikTok MCP server's `advertiser_balance_get` showed the money; the toolkit's own token is refused on `advertiser/balance/get/` (40001). Separately, `launch rollback --remove` printed "would delete" and "deleted" for LinkedIn objects that it archived: a campaign that has run cannot be deleted, and the group, campaign and creative of a finished campaign took `ARCHIVED`.
+**Fix:** On a 0 balance the audit asks the owning Business Center (`advertiser/balance/get/`); with an answer it reports the available amount and the portfolio type, without one it warns and names the payment page instead of failing. LinkedIn removal reports "archived" or "deleted" per object, from what `remove` did. `keys-tiktok.md` and `linkedin-ads.md` say both, with tests for each.
+**Root cause:** The balance check trusted one field written for accounts with their own balance; the removal log used one word for two actions.
+**Severity:** Minor
+
