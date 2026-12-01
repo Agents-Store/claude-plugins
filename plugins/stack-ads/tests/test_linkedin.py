@@ -125,6 +125,16 @@ class CreatesAreDrafts(unittest.TestCase):
         with self.assertRaises(Refused):
             check("POST", "posts", post_body(adContext=context))
 
+    def test_a_lifetime_budget_below_the_bid_is_refused(self):
+        """Activation failed with "totalBudget ... cannot be lower than 70.0" for a 10 USD total and a 70 USD bid (2026-12-01)."""
+        path = "adAccounts/{account}/adCampaigns"
+        config = {"guardrails": {"max_daily_budget": 50, "max_total_budget": 100}, "project": {"currency": "USD"}}
+        with self.assertRaises(Refused) as caught:
+            guards.linkedin_request("POST", path, campaign_body(totalBudget=budget("10.00"), unitCost=budget("70.00")), config)
+        self.assertIn("unitCost", caught.exception.hint)
+        made = guards.linkedin_request("POST", path, campaign_body(totalBudget=budget("10.00"), unitCost=budget("10.00")), config)
+        self.assertEqual(made["creates"], "campaign")
+
     def test_a_post_is_a_dark_post(self):
         self.assertEqual(check("POST", "posts", post_body())["creates"], "post")
         for distribution in ({"feedDistribution": "MAIN_FEED"}, {}, None):
@@ -566,7 +576,8 @@ class Reports(unittest.TestCase):
         url = fake.http.calls[0][1]
         for fragment in ("adAnalytics?q=analytics", "pivot=CAMPAIGN", "timeGranularity=ALL",
                          "dateRange=(start:(year:2026,month:11,day:1),end:(year:2026,month:11,day:28))",
-                         "accounts=List(urn%3Ali%3AsponsoredAccount%3A" + ACCOUNT + ")", "fields=impressions,clicks,costInLocalCurrency"):
+                         "accounts=List(urn%3Ali%3AsponsoredAccount%3A" + ACCOUNT + ")",
+                         "fields=impressions,clicks,costInLocalCurrency,pivotValues,dateRange"):
             self.assertIn(fragment, url)
         self.assertEqual(rows, [{"pivot": "urn:li:sponsoredCampaign:601", "id": "601", "start": "2026-11-01", "end": "2026-11-28",
                                  "impressions": 1200, "clicks": 31, "costInLocalCurrency": "42.17"}])
@@ -584,6 +595,15 @@ class Reports(unittest.TestCase):
             with self.assertRaises(Refused):
                 linkedin.report(ws.ctx, "2026-11-01", "2026-11-28", "CAMPAIGN", None, "DAILYISH")
         self.assertEqual(fake.http.calls, [])
+
+    def test_the_campaign_id_and_the_dates_are_always_asked_for(self):
+        """Without pivotValues the rows came back without an id, and launch diagnose read 974 impressions as 0 (2026-12-01)."""
+        fake = Fake(analytics=self.ROWS)
+        with helpers.Workspace() as ws, mock.patch.object(linkedin, "request", fake.http):
+            linkedin.report(ws.ctx, "2026-11-01", "2026-11-28", "CAMPAIGN", "impressions,pivotValues")
+            linkedin.report(ws.ctx, "2026-11-01", "2026-11-28")
+        self.assertIn("fields=impressions,pivotValues,dateRange", fake.http.calls[0][1])
+        self.assertTrue(fake.http.calls[1][1].endswith(",pivotValues,dateRange"))
 
     def test_a_row_without_a_pivot_keeps_its_numbers(self):
         fake = Fake(analytics=[{"impressions": 5, "dateRange": {"start": {"year": 2026, "month": 11, "day": 1}}}])
