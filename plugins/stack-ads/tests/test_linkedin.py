@@ -1009,7 +1009,14 @@ class Launch(unittest.TestCase):
                                                   ("501", {"status": "PAUSED"})])
             self.assertEqual(len(launch.entities(ws.ctx, "li-b2b")), 5)
             fake.http.calls.clear()
-            launch.rollback(ws.ctx, path, remove=True, yes=True)
+            preview = launch.rollback(ws.ctx, path, remove=True)
+            self.assertIn("would archive creative", preview)
+            self.assertNotIn("would delete", preview)
+            fake.http.calls.clear()
+            log = launch.rollback(ws.ctx, path, remove=True, yes=True)
+            # the log said "deleted" for objects LinkedIn archived (2026-12-01)
+            self.assertIn("archived campaign 601", log)
+            self.assertNotIn("deleted", log)
             # switched on once: nothing is a draft any more, so each one is archived, children first
             self.assertEqual(patches(fake.http), [(CREATIVE_PATH, {"intendedStatus": "ARCHIVED"}), ("601", {"status": "ARCHIVED"}),
                                                   ("501", {"status": "ARCHIVED"})])
@@ -1025,7 +1032,7 @@ class Launch(unittest.TestCase):
             fake.http.calls.clear()
             self.assertIn("would delete", launch.rollback(ws.ctx, path, remove=True))
             self.assertEqual([c for c in fake.http.calls if c[0] != "GET"], [])
-            launch.rollback(ws.ctx, path, remove=True, yes=True)
+            self.assertIn("deleted campaign 601", launch.rollback(ws.ctx, path, remove=True, yes=True))
             self.assertEqual([c[1].rsplit("/", 1)[-1] for c in fake.http.calls if c[0] == "DELETE"], [CREATIVE_PATH, "601", "501"])
             self.assertEqual(launch.entities(ws.ctx, "li-b2b"), [])
 

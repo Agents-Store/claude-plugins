@@ -565,9 +565,11 @@ def tiktok_world(**over):
 
 def tiktok_handler(world):
     def handler(method, url, kwargs):
-        route = url.split("v1.3/")[1]
+        route = url.split("v1.3/")[1].split("?")[0]
         key = {"advertiser/info/": "advertiser", "campaign/get/": "campaign", "adgroup/get/": "adgroup", "ad/get/": "ad",
-               "ad/review_info/": "review", "report/integrated/get/": "report"}[route]
+               "ad/review_info/": "review", "report/integrated/get/": "report", "advertiser/balance/get/": "bc_balance"}[route]
+        if world.get(key) is None:
+            return {"code": 40001, "message": "advertiser does not grant you /advertiser/balance/get/:GET permission"}
         return {"code": 0, "data": world[key]}
 
     return handler
@@ -618,10 +620,26 @@ class TikTokDiagnose(unittest.TestCase):
         ad = self.with_ad(operation_status="DISABLE", secondary_status="AD_STATUS_DISABLE")
         self.assertEqual(one(self.run_tiktok(tiktok_world(ad=ad)), "status", "ad")["state"], "fail")
 
-    def test_an_advertiser_without_balance_fails(self):
-        advertiser = {"list": [{"name": "Example Advertiser", "status": "STATUS_ENABLE", "balance": 0, "currency": "USD"}]}
-        balance = one(self.run_tiktok(tiktok_world(advertiser=advertiser)), "balance", "account")
-        self.assertEqual(balance["state"], "fail")
+    EMPTY = {"list": [{"name": "Example Advertiser", "status": "STATUS_ENABLE", "balance": 0, "currency": "GBP",
+                       "owner_bc_id": "7000000000000000001"}]}
+
+    def portfolio(self, valid):
+        return {"advertiser_account_list": [{"advertiser_id": "777888999", "valid_account_balance": valid,
+                                             "payment_portfolio_type": "SHARED", "currency": "GBP"}]}
+
+    def test_a_zero_balance_is_read_again_through_the_business_center(self):
+        """advertiser/info said 0 while 200 GBP sat in a shared Payment Portfolio (2026-12-02)."""
+        balance = one(self.run_tiktok(tiktok_world(advertiser=self.EMPTY, bc_balance=self.portfolio(200))), "balance", "account")
+        self.assertEqual(balance["state"], "ok")
+        self.assertIn("200", balance["detail"])
+        self.assertIn("shared", balance["detail"])
+        empty = one(self.run_tiktok(tiktok_world(advertiser=self.EMPTY, bc_balance=self.portfolio(0))), "balance", "account")
+        self.assertEqual(empty["state"], "fail")
+
+    def test_a_zero_balance_that_cannot_be_read_further_only_warns(self):
+        balance = one(self.run_tiktok(tiktok_world(advertiser=self.EMPTY, bc_balance=None)), "balance", "account")
+        self.assertEqual(balance["state"], "warn")
+        self.assertIn("account/payment?aadvid=777888999", balance["next"])
 
     def test_an_advertiser_that_is_not_enabled_fails(self):
         advertiser = {"list": [{"name": "Example Advertiser", "status": "STATUS_LIMIT", "balance": 50, "currency": "USD"}]}
