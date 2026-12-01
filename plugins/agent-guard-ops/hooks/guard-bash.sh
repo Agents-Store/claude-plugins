@@ -93,7 +93,10 @@ fi
 # a variable first) rather than fed via stdin, so stdin stays free for the
 # `<<<"$input"` herestring below — the script needs BOTH a multi-line program
 # and runtime input, and a process has only one stdin.
-py_script="$(cat <<'PYEOF'
+# `read`, not `$(cat <<'PYEOF' … )`: bash 3.2 (the /bin/bash of macOS) parses a heredoc inside `$(…)` as shell text,
+# so the Python below was a syntax error there, and bash exits 2 on it, which Claude Code takes as a block of
+# every call. `read` stops at the end of the heredoc with status 1, hence `|| true`.
+IFS= read -r -d '' py_script <<'PYEOF' || true
 import ipaddress
 import json
 import os
@@ -2688,7 +2691,6 @@ except Exception as exc:  # last-resort fail-safe: never a silent allow
     ask("guard-bash.sh: internal error ({}); approve manually.".format(exc))
 sys.exit(0)
 PYEOF
-)"
 
 # `-I` (isolated mode): no script directory and no current directory on sys.path, and PYTHON* variables
 # and user site-packages are ignored. Without it `-c` puts the CURRENT directory first on sys.path, so a
@@ -2701,7 +2703,7 @@ py_status=$?
 # read the analysis again from disk and retry once. Before this, such a race turned every safe
 # command of every session into a prompt.
 if [ "$py_status" -ne 0 ] || [ -z "$py_out" ]; then
-  fresh="$(sed -n "/^py_script=\"\$(cat <<'PYEOF'\$/,/^PYEOF\$/p" "${BASH_SOURCE[0]}" 2>/dev/null | sed '1d;$d')"
+  fresh="$(sed -n "/^IFS= read -r -d '' py_script <<'PYEOF' || true\$/,/^PYEOF\$/p" "${BASH_SOURCE[0]}" 2>/dev/null | sed '1d;$d')"
   if [ -n "$fresh" ]; then
     other="$(command -v python3 2>/dev/null || true)"  # the second try also uses the other interpreter
     py_out="$("${other:-$PY}" -I -c "$fresh" <<<"$input" 2>/dev/null)"

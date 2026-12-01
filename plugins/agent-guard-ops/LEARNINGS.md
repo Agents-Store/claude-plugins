@@ -2,6 +2,21 @@
 
 Fixes, corrections and discoveries made while using this plugin. Newest first.
 
+## 2026-12-01 — hooks: the Bash and MCP guards blocked every call on macOS /bin/bash 3.2
+
+**Problem:** On a Mac without a newer bash on PATH, Claude Code runs a hook as `bash <hook>` with bash 3.2. There
+`guard-bash.sh` and `guard-mcp.sh` did not even parse: bash exited 2 on a syntax error, Claude Code took exit 2 as a
+block, and every Bash call (and every MCP call) of the session stopped with a hook error. `guard-files.sh` parsed only
+by luck of its quotes.
+**Fix:** the Python of each hook is read with `IFS= read -r -d '' py_script <<'PYEOF' || true` instead of
+`py_script="$(cat <<'PYEOF' … )"`, and the fresh re-read after a failure looks for the new line.
+`tests/old-bash.test.sh` runs every hook under bash 3.2 (skips where `/bin/bash` is newer; `OLD_BASH` points it at
+one); the whole `guard-bash` suite was also run with the hooks under bash 3.2, with the same results as under bash 5.
+**Root cause:** bash before 4.0 parses a heredoc inside `$(…)` as part of the substitution's shell text, so quotes and
+parentheses of the Python (`(?<!<)` in guard-bash, `(^|/)` in guard-mcp) end the substitution early. Bash 4+ reads
+the heredoc first.
+**Severity:** Critical
+
 ## 2026-11-30 — guard-bash: nginx run with a configuration of its own, and `nginx -s stop`
 
 **Problem:** An agent on a shared host checked a site config by running the host's nginx binary as root with a test

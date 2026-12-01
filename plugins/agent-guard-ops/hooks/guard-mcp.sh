@@ -42,7 +42,10 @@ if [ -z "$PY" ]; then
   exit 0
 fi
 
-py_script="$(cat <<'PYEOF'
+# `read`, not `$(cat <<'PYEOF' … )`: bash 3.2 (the /bin/bash of macOS) parses a heredoc inside `$(…)` as shell text,
+# so the Python below was a syntax error there, and bash exits 2 on it, which Claude Code takes as a block of
+# every call. `read` stops at the end of the heredoc with status 1, hence `|| true`.
+IFS= read -r -d '' py_script <<'PYEOF' || true
 import json
 import re
 import sys
@@ -235,7 +238,6 @@ except Exception as exc:  # never a silent allow
     ask("guard-mcp.sh: internal error ({}); approve manually.".format(exc))
 sys.exit(0)
 PYEOF
-)"
 
 # -I: no current directory on sys.path, PYTHON* variables ignored — a planted json.py cannot run inside this hook.
 py_out="$("$PY" -I -c "$py_script" <<<"$input" 2>/dev/null)"
@@ -243,7 +245,7 @@ py_status=$?
 
 # A failure is almost always this file being rewritten while it ran: read the check again from disk, retry once.
 if [ "$py_status" -ne 0 ] || [ -z "$py_out" ]; then
-  fresh="$(sed -n "/^py_script=\"\$(cat <<'PYEOF'\$/,/^PYEOF\$/p" "${BASH_SOURCE[0]}" 2>/dev/null | sed '1d;$d')"
+  fresh="$(sed -n "/^IFS= read -r -d '' py_script <<'PYEOF' || true\$/,/^PYEOF\$/p" "${BASH_SOURCE[0]}" 2>/dev/null | sed '1d;$d')"
   if [ -n "$fresh" ]; then
     other="$(command -v python3 2>/dev/null || true)"  # the second try also uses the other interpreter
     py_out="$("${other:-$PY}" -I -c "$fresh" <<<"$input" 2>/dev/null)"
