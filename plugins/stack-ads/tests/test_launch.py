@@ -435,6 +435,45 @@ class TikTokLaunch(unittest.TestCase):
             self.assertEqual(sent, [("ad/status/update/", "DISABLE"), ("adgroup/status/update/", "DISABLE"),
                                     ("campaign/status/update/", "DISABLE")])
 
+    def test_status_reads_the_campaign_the_ad_group_and_the_ad(self):
+        """launch status read only the TikTok campaign; the ad group and the ad came back bare (live 2026-12-01)."""
+        plan = {"name": "tt-status", "platform": "tiktok", "budget": {"daily": 30, "currency": "USD"}, "steps": [
+            {"id": "campaign", "do": "tiktok.post", "with": {"path": "campaign/create/", "body": {
+                "campaign_name": "T", "objective_type": "TRAFFIC", "budget_mode": "BUDGET_MODE_INFINITE",
+                "operation_status": "DISABLE"}}},
+            {"id": "adgroup", "do": "tiktok.post", "with": {"path": "adgroup/create/", "body": {
+                "campaign_id": "{{campaign.campaign_id}}", "adgroup_name": "G", "budget_mode": "BUDGET_MODE_DAY",
+                "budget": 30, "operation_status": "DISABLE"}}},
+            {"id": "ad", "do": "tiktok.post", "with": {"path": "ad/create/", "body": {
+                "adgroup_id": "{{adgroup.adgroup_id}}", "creatives": [{"ad_name": "A", "operation_status": "DISABLE"}]}}}]}
+        created = {"campaign/create/": {"campaign_id": "900"}, "adgroup/create/": {"adgroup_id": "901"},
+                   "ad/create/": {"ad_ids": ["902"]}}
+        read = {"campaign/get/": {"campaign_id": "900", "campaign_name": "T", "operation_status": "DISABLE",
+                                  "secondary_status": "CAMPAIGN_STATUS_DISABLE"},
+                "adgroup/get/": {"adgroup_id": "901", "adgroup_name": "G", "operation_status": "DISABLE",
+                                 "secondary_status": "ADGROUP_STATUS_CAMPAIGN_DISABLE"},
+                "ad/get/": {"ad_id": "902", "ad_name": "A", "operation_status": "DISABLE",
+                            "secondary_status": "AD_STATUS_CAMPAIGN_DISABLE"}}
+
+        def handler(method, url, kwargs):
+            path = url.split("v1.3/")[1].split("?")[0]
+            if method == "GET":
+                if path in read:
+                    return {"code": 0, "data": {"list": [read[path]]}}
+                return {"code": 0, "data": {"list": [{"name": "Adv", "currency": "USD", "status": "STATUS_ENABLE"}]}}
+            return {"code": 0, "data": created.get(path, {})}
+
+        with helpers.Workspace() as ws:
+            path = ws.write_plan(plan)
+            with mock.patch.object(tiktok, "request", helpers.FakeHttp(handler)):
+                planned(ws, path)
+                launch.apply(ws.ctx, path, yes=True)
+                rows = launch.status(ws.ctx, path)
+        got = [(r["type"], r["id"], r.get("name"), r.get("status"), r.get("secondary_status")) for r in rows]
+        self.assertEqual(got, [("campaign", "900", "T", "DISABLE", "CAMPAIGN_STATUS_DISABLE"),
+                               ("adgroup", "901", "G", "DISABLE", "ADGROUP_STATUS_CAMPAIGN_DISABLE"),
+                               ("ad", "902", "A", "DISABLE", "AD_STATUS_CAMPAIGN_DISABLE")])
+
     def test_smart_plus_is_switched_through_its_own_endpoints(self):
         plan = {"name": "tt-smart", "platform": "tiktok", "budget": {"daily": 30, "currency": "USD"}, "steps": [
             {"id": "campaign", "do": "tiktok.post", "with": {"path": "smart_plus/campaign/create/", "body": {

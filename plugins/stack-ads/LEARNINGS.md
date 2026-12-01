@@ -286,3 +286,10 @@
 **Root cause:** The fakes were written from the documentation, not from the live answers, and the alarm assumed the audit runs while the plan is still on.
 **Severity:** Major
 
+## 2026-12-01 — launch-campaign: the TikTok toolkit and the conversion upload ran live
+
+**Problem:** Until now the toolkit's own `tiktok` commands, the TikTok upload and ad steps and `google upload-conversions` had run only against simulated HTTP. On the first live TikTok run `launch status` returned the campaign with its name and status, and the ad group and the ad bare: it read only the campaign.
+**Fix:** With the owner's yes, the sample plan of `tiktok-ads.md` ran on a production ad account: both uploads, campaign, ad group and a video ad posted by a Business Center TikTok account (`BC_AUTH_TT`), all disabled, then status, diagnose and removal. `launch status` now reads TikTok ad groups and ads (`adgroup/get`, `ad/get`), with a test. `tiktok-ads.md` marks the `BC_AUTH_TT` push of an uploaded video as verified for the manual flow. A conversion upload without `--yes` was accepted by Google. `keys-google.md` Step 9 says which Google login to use: the first token came from the Cloud project's login and every Google Ads call answered `NOT_ADS_USER`.
+**Root cause:** The status reader was written for the campaign only, and the step that would have exposed it had never run against a live account.
+**Severity:** Minor
+
