@@ -293,3 +293,10 @@
 **Root cause:** The status reader was written for the campaign only, and the step that would have exposed it had never run against a live account.
 **Severity:** Minor
 
+## 2026-12-01 — launch-campaign: LinkedIn ran live on the test ad account
+
+**Problem:** The LinkedIn code and references were written from the documentation before the Advertising API was approved. On the first live run: the sample plan's `objectiveType` `WEBSITE_VISITS` was refused (422 "is not an enum symbol"; the API takes `WEBSITE_VISIT`, `VIDEO_VIEW`, as LinkedIn's combinations page writes them while its campaigns field table does not); `adContext.dscAdType` in the post body was refused as a read-only field; the documented look-up `facet=urn:li:adTargetingFacet:jobFunctions` answered 400 until the colons were written as `%3A`; the app's own test ad account answered 403 until it was added to the app like any other account; the sign-in failed while the registered redirect URL and `LINKEDIN_REDIRECT_URI` differed by a trailing `/`.
+**Fix:** With the owner's yes the sample plan ran on the test ad account: plan, apply (all drafts), status, diagnose, removal. `linkedin-ads.md`, the scenario, the audiences and media-plan references carry the right spellings, the `%3A` look-ups and the post body without `dscAdType`; the guard rails refuse `WEBSITE_VISITS`, `VIDEO_VIEWS` and `dscAdType` before the call, since LinkedIn has no validate mode and a refused step leaves the plan half applied. `keys-linkedin.md` adds the test account to step 7, the exact redirect match and the two errors; the 403 hint names the test account. Confirmed points lost their UNCONFIRMED mark: a refresh token for a Development-tier app, `adAccounts?q=search`, the Page id from the ad account's `reference`, the `urn:li:share` id of a dark post.
+**Root cause:** LinkedIn's field table for campaigns and its post example disagree with the API; nothing could be run before the approval.
+**Severity:** Major
+
