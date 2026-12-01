@@ -300,3 +300,10 @@
 **Root cause:** LinkedIn's field table for campaigns and its post example disagree with the API; nothing could be run before the approval.
 **Severity:** Major
 
+## 2026-12-01 — performance-report: LinkedIn delivery read as 0 impressions
+
+**Problem:** On the first real LinkedIn campaign (one image ad, 10 USD in total) `launch diagnose` reported "0 impressions" while `linkedin report` with `pivotValues` in `--fields` showed 974. adAnalytics returns only the fields it is asked for; the audit asked for metrics only, so its rows had no campaign id and none matched the plan. The same run showed that LinkedIn creates a campaign whose `totalBudget` is lower than its `unitCost` and refuses to switch it on ("cannot be lower than 70.0"), after the campaign group was already on.
+**Fix:** `linkedin report` always adds `pivotValues` and `dateRange` to the fields, with a test; the live audit then read 1,069 impressions. The guard rails refuse a `totalBudget` below the bid at plan time. `linkedin-ads.md` carries the `adBudgetPricing` call that answered, the minimum daily budget seen, the budget-below-bid rule and the post headline fields.
+**Root cause:** The report and the audit were tested against simulated responses that returned `pivotValues` whatever was asked.
+**Severity:** Major
+
