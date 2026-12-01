@@ -149,9 +149,15 @@ Run against live accounts on 2026-11-26 and 2026-11-27:
 - `google keyword-ideas`, refused under Explorer access as documented.
 - `launch diagnose`.
 
-Not verified: Meta delivery (two approved ads showed 0 impressions in one ad account over 31 hours, cause unknown), conversion uploads (the code is ready; the live check waits for the owner's Google login with the new scope), the toolkit's own `tiktok` commands, and everything LinkedIn: the `linkedin` commands, the launch cycle and `launch diagnose` have not run against a live account (the Advertising API request is waiting for LinkedIn's approval), only against unit tests with simulated HTTP written from LinkedIn's documentation; the first run is meant for the free test ad account.
+Run against live accounts from 2026-11-29 to 2026-12-01:
 
-Not run against a live account: the Demand Gen video ad, `google keyword-ideas` with Basic access, ad creation on TikTok, every call to LinkedIn, and uploads through the MCP servers. These are covered by unit tests with simulated HTTP and were written from the official documentation. Treat the first dry run of each as the real test, and expect to adjust a field or two; `LEARNINGS.md` records what the live runs changed.
+- `google keyword-ideas` with Basic access.
+- `google upload-conversions` without `--yes`: Google checked a row with a real click id and an order id and accepted it; nothing was recorded.
+- The toolkit's `tiktok` commands and the whole TikTok launch cycle: `launch plan`, `launch apply` (video and cover uploads, campaign, ad group, a video ad posted by a Business Center TikTok account, all disabled), `launch status`, `launch diagnose`, `launch rollback --remove`.
+
+Not verified: Meta delivery (two approved ads showed 0 impressions in one ad account over 31 hours, cause unknown), a conversion upload that Google records (`--yes`; only the check without it ran), and everything LinkedIn: the `linkedin` commands, the launch cycle and `launch diagnose` have not run against a live account (the Advertising API request is waiting for LinkedIn's approval), only against unit tests with simulated HTTP written from LinkedIn's documentation; the first run is meant for the free test ad account.
+
+Not run against a live account: the Demand Gen video ad, TikTok Smart+ and the Spark Ads authorization-code route through the toolkit, every call to LinkedIn, and uploads through the MCP servers. These are covered by unit tests with simulated HTTP and were written from the official documentation. Treat the first dry run of each as the real test, and expect to adjust a field or two; `LEARNINGS.md` records what the live runs changed.
 
 ## Tests
 
