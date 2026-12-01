@@ -154,10 +154,11 @@ Run against live accounts from 2026-11-29 to 2026-12-01:
 - `google keyword-ideas` with Basic access.
 - `google upload-conversions` without `--yes`: Google checked a row with a real click id and an order id and accepted it; nothing was recorded.
 - The toolkit's `tiktok` commands and the whole TikTok launch cycle: `launch plan`, `launch apply` (video and cover uploads, campaign, ad group, a video ad posted by a Business Center TikTok account, all disabled), `launch status`, `launch diagnose`, `launch rollback --remove`.
+- LinkedIn through the toolkit, on the free test ad account: `linkedin login` (with a refresh token), `linkedin create-test-account`, the look-ups, and the launch cycle of the sample plan: `launch plan`, `launch apply` (image upload, campaign group, campaign, dark post, creative, all drafts), `launch status`, `launch diagnose`, `launch rollback --remove`. Two values taken from LinkedIn's documentation were refused by the API; the plan and the guard rails carry the fix.
 
-Not verified: Meta delivery (two approved ads showed 0 impressions in one ad account over 31 hours, cause unknown), a conversion upload that Google records (`--yes`; only the check without it ran), and everything LinkedIn: the `linkedin` commands, the launch cycle and `launch diagnose` have not run against a live account (the Advertising API request is waiting for LinkedIn's approval), only against unit tests with simulated HTTP written from LinkedIn's documentation; the first run is meant for the free test ad account.
+Not verified: Meta delivery (two approved ads showed 0 impressions in one ad account over 31 hours, cause unknown), a conversion upload that Google records (`--yes`; only the check without it ran), and on LinkedIn the switch-on (`launch activate`), archiving a campaign that is no longer a draft, `linkedin report` and delivery on a real ad account.
 
-Not run against a live account: the Demand Gen video ad, TikTok Smart+ and the Spark Ads authorization-code route through the toolkit, every call to LinkedIn, and uploads through the MCP servers. These are covered by unit tests with simulated HTTP and were written from the official documentation. Treat the first dry run of each as the real test, and expect to adjust a field or two; `LEARNINGS.md` records what the live runs changed.
+Not run against a live account: the Demand Gen video ad, TikTok Smart+ and the Spark Ads authorization-code route through the toolkit, and uploads through the MCP servers. These are covered by unit tests with simulated HTTP and were written from the official documentation. Treat the first dry run of each as the real test, and expect to adjust a field or two; `LEARNINGS.md` records what the live runs changed.
 
 ## Tests
 

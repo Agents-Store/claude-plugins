@@ -49,7 +49,7 @@ def campaign_body(**over):
 
 def post_body(**over):
     body = {"author": "urn:li:organization:" + ORG,
-            "adContext": {"dscAdAccount": "urn:li:sponsoredAccount:" + ACCOUNT, "dscAdType": "STANDARD", "dscStatus": "ACTIVE"},
+            "adContext": {"dscAdAccount": "urn:li:sponsoredAccount:" + ACCOUNT, "dscStatus": "ACTIVE"},
             "commentary": "Example copy", "visibility": "PUBLIC", "distribution": {"feedDistribution": "NONE"},
             "lifecycleState": "PUBLISHED", "isReshareDisabledByAuthor": True}
     body.update(over)
@@ -112,6 +112,18 @@ class CreatesAreDrafts(unittest.TestCase):
     def test_a_status_nested_in_the_body_counts_as_well(self):
         with self.assertRaises(Refused):
             check("POST", "adAccounts/{account}/creatives", creative_body(content={"reference": POST, "status": "ACTIVE"}))
+
+    def test_values_linkedin_refused_live_are_refused_before_the_call(self):
+        """WEBSITE_VISITS and dscAdType were refused with 422 on the test ad account (2026-12-01)."""
+        path = "adAccounts/{account}/adCampaigns"
+        self.assertEqual(check("POST", path, campaign_body(objectiveType="WEBSITE_VISIT"))["creates"], "campaign")
+        for wrong, right in (("WEBSITE_VISITS", "WEBSITE_VISIT"), ("VIDEO_VIEWS", "VIDEO_VIEW")):
+            with self.assertRaises(Refused) as caught:
+                check("POST", path, campaign_body(objectiveType=wrong))
+            self.assertIn(right, caught.exception.hint)
+        context = {"dscAdAccount": "urn:li:sponsoredAccount:" + ACCOUNT, "dscAdType": "STANDARD", "dscStatus": "ACTIVE"}
+        with self.assertRaises(Refused):
+            check("POST", "posts", post_body(adContext=context))
 
     def test_a_post_is_a_dark_post(self):
         self.assertEqual(check("POST", "posts", post_body())["creates"], "post")
@@ -788,7 +800,7 @@ def li_plan(ws, **over):
             {"id": "campaign", "do": "linkedin.post", "with": {"path": "adAccounts/{account}/adCampaigns", "body": campaign_body(
                 account="{account_urn}", campaignGroup="urn:li:sponsoredCampaignGroup:{{group.id}}")}},
             {"id": "post", "do": "linkedin.post", "with": {"path": "posts", "body": post_body(
-                author="{organization_urn}", adContext={"dscAdAccount": "{account_urn}", "dscAdType": "STANDARD", "dscStatus": "ACTIVE"},
+                author="{organization_urn}", adContext={"dscAdAccount": "{account_urn}", "dscStatus": "ACTIVE"},
                 content={"media": {"id": "{{image.image}}"}})}},
             {"id": "creative", "do": "linkedin.post", "with": {"path": "adAccounts/{account}/creatives", "body": {
                 "campaign": "urn:li:sponsoredCampaign:{{campaign.id}}", "content": {"reference": "{{post.id}}"},
