@@ -10,14 +10,15 @@ timeout = 300
 always_on_tokens = 3000
 
 [upstream]
+reviewed = 2026-12-01
 [[upstream.source]]
 kind = "npm"
 id = "@anthropic-ai/claude-code"
-pinned = "2.1.289"
+pinned = "2.1.333"
 [[upstream.source]]
 kind = "github-release"
 id = "anthropics/claude-code"
-pinned = "2.1.289"
+pinned = "2.1.333"
 [[upstream.source]]
 kind = "docs"
 url = "https://code.claude.com/docs"
