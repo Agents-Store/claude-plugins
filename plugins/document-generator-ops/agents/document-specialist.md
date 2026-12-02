@@ -145,7 +145,7 @@ To add a new logo, follow the **user-preferences** skill logo collection flow.
 | `scripts/generate_docx.js` | DOCX (proposals, reports, contracts) | docx 9.x or pandoc |
 | `scripts/generate_pdf.js` | PDF (invoices, contracts, acts, proposals, reports) | playwright / pdfkit |
 | `scripts/generate_pptx.js` | PPTX (presentations) | pptxgenjs 4.x |
-| `scripts/read_pdf.js` | Extracts text from PDF | pdf-parse 1.1.4 (cannot read PDFs made by `engine: "pdfkit"` — "bad XRef entry"; Playwright PDFs are fine) |
+| `scripts/read_pdf.js` | Extracts text from PDF | pdf-parse 2.x (reads PDFs from both engines, Playwright and pdfkit) |
 | `scripts/convert.sh` | Format conversion | pandoc |
 | `scripts/check_deps.js` | Dependency checker | Node.js |
 | `scripts/docx_to_pdf.js` | DOCX -> PDF conversion | pandoc + playwright |

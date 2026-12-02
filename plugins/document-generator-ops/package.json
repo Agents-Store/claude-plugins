@@ -4,13 +4,13 @@
   "private": true,
   "description": "Scripts for the document-generator Claude Code plugin",
   "dependencies": {
-    "docx": "^9.8.1",
-    "pdf-parse": "~1.1.4",
-    "pdfkit": "^0.20.2",
-    "playwright": "^1.63.0",
+    "docx": "^9.16.2",
+    "pdf-parse": "^2.4.5",
+    "pdfkit": "^0.21.0",
+    "playwright": "^1.65.2",
     "pptxgenjs": "^4.0.1"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.16.0 <21 || >=22.3.0"
   }
 }
