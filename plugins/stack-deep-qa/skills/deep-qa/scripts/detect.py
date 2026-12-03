@@ -80,6 +80,8 @@ COMPOSE_NAMES = {"docker-compose.yml", "docker-compose.yaml", "compose.yml", "co
 PY_WORD_FILES = ("pyproject.toml", "Pipfile", "setup.cfg", "setup.py")
 GRADLE_FILES = ("build.gradle", "build.gradle.kts")
 SPEC_EXTS = (".json", ".yaml", ".yml")
+NATIVE_MOBILE = {"native-android", "native-ios"}
+CROSS_PLATFORM_MOBILE = {"expo", "react-native", "flutter", "capacitor"}
 NOT_SPEC_NAMES = {"package.json", "package-lock.json", "composer.json", "app.json", "app.config.json"}
 
 _ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}")
@@ -240,9 +242,27 @@ class _Collector:
                 return value
         return None
 
+    def _fold_native(self) -> Dict[Tuple[str, str, str], Dict[str, Any]]:
+        """Entries with each native mobile folder merged into the cross-platform app that contains it."""
+        entries = {k: {"evidence": set(v["evidence"]), "ids": dict(v["ids"])} for k, v in self.entries.items()}
+        for (surface, framework, path), e in sorted(self.entries.items()):
+            if framework not in NATIVE_MOBILE:
+                continue
+            hosts = [k for k in entries if k[0] == surface and k[1] in CROSS_PLATFORM_MOBILE
+                     and (k[2] == "." or path == k[2] or path.startswith(k[2] + "/"))]
+            if not hosts:
+                continue
+            host = max(hosts, key=lambda k: len(k[2]) if k[2] != "." else 0)
+            entries[host]["evidence"].update(e["evidence"])
+            for key, value in e["ids"].items():
+                entries[host]["ids"].setdefault(key, value)
+            del entries[(surface, framework, path)]
+        return entries
+
     def result(self) -> List[Dict[str, Any]]:
         out = []
-        for (surface, framework, path), e in sorted(self.entries.items(), key=lambda kv: (kv[0][2], kv[0][0], kv[0][1])):
+        entries = self._fold_native()
+        for (surface, framework, path), e in sorted(entries.items(), key=lambda kv: (kv[0][2], kv[0][0], kv[0][1])):
             ids = dict(e["ids"])
             if surface in ("android", "ios") and surface not in ids:
                 found = self._lookup(self.android_ids if surface == "android" else self.ios_ids, path)

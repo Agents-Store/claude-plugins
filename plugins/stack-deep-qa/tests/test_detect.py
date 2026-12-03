@@ -114,18 +114,51 @@ class Frameworks(unittest.TestCase):
                          ("cli", "clap", "tool"), ("mcp", "mcp-rust", "tool")} <= got)
         self.assertNotIn("telegram", {s["surface"] for s in r["surfaces"]})
 
-    def test_native_android_and_flutter(self):
+    def test_native_android_with_its_own_id(self):
         r = detect(make_project(self, {
             "android/app/build.gradle.kts": 'plugins { id("com.android.application") }\n'
-                                            'android { defaultConfig { applicationId = "com.example.native" } }\n',
-            "pubspec.yaml": "name: demo\nflutter:\n  sdk: flutter\n"}))
-        got = triples(r)
-        self.assertIn(("android", "native-android", "android/app"), got)
-        self.assertIn(("android", "flutter", "."), got)
-        self.assertIn(("ios", "flutter", "."), got)
-        self.assertEqual(entry(r, "android", "native-android")["ids"], {"android": "com.example.native"})
-        self.assertEqual(entry(r, "android", "flutter")["ids"], {"android": "com.example.native"})
-        self.assertEqual(entry(r, "ios", "flutter")["ids"], {})
+                                            'android { defaultConfig { applicationId = "com.example.native" } }\n'}))
+        self.assertEqual(triples(r), {("android", "native-android", "android/app")})
+        self.assertEqual(entry(r, "android")["ids"], {"android": "com.example.native"})
+
+    def test_flutter_folds_its_native_folders(self):  # R45
+        r = detect(make_project(self, {
+            "pubspec.yaml": "name: demo\nflutter:\n  sdk: flutter\n",
+            "android/app/build.gradle": "apply plugin: 'com.android.application'\n"
+                                        "defaultConfig {\n applicationId \"com.example.flutter\"\n}\n",
+            "ios/Runner.xcodeproj/project.pbxproj": "X = {\n PRODUCT_BUNDLE_IDENTIFIER = com.example.flutter;\n};\n"}))
+        self.assertEqual(triples(r), {("android", "flutter", "."), ("ios", "flutter", ".")})
+        self.assertEqual(entry(r, "android")["ids"], {"android": "com.example.flutter"})
+        self.assertEqual(entry(r, "ios")["ids"], {"ios": "com.example.flutter"})
+        self.assertIn("android/app/build.gradle", {e["file"] for e in entry(r, "android")["evidence"]})
+        self.assertIn("ios/Runner.xcodeproj", {e["file"] for e in entry(r, "ios")["evidence"]})
+
+    def test_react_native_folds_its_native_folder(self):  # R45
+        r = detect(make_project(self, {
+            "apps/mobile/package.json": '{"dependencies": {"react-native": "0.76"}}',
+            "apps/mobile/android/app/build.gradle": "apply plugin: 'com.android.application'\n"}))
+        self.assertEqual([(s["framework"], s["path"]) for s in r["surfaces"] if s["surface"] == "android"],
+                         [("react-native", "apps/mobile")])
+
+    def test_a_native_app_outside_the_cross_platform_app_stays_separate(self):  # R45
+        r = detect(make_project(self, {
+            "apps/mobile/package.json": '{"dependencies": {"react-native": "0.76"}}',
+            "native/app/build.gradle": "apply plugin: 'com.android.application'\n"}))
+        self.assertEqual({(s["framework"], s["path"]) for s in r["surfaces"] if s["surface"] == "android"},
+                         {("react-native", "apps/mobile"), ("native-android", "native/app")})
+
+    def test_the_draft_has_one_target_per_platform_for_a_flutter_project(self):  # R45
+        root = make_project(self, {
+            "pubspec.yaml": "name: demo\nflutter:\n  sdk: flutter\n",
+            "android/app/build.gradle": "apply plugin: 'com.android.application'\n"
+                                        "defaultConfig {\n applicationId \"com.example.flutter\"\n}\n",
+            "ios/Runner.xcodeproj/project.pbxproj": "X = {\n PRODUCT_BUNDLE_IDENTIFIER = com.example.flutter;\n};\n"})
+        r = run_py(DETECT_PY, "--root", str(root), "--draft", cwd=root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        draft = (root / ".deep-qa/scope.draft.yml").read_text()
+        self.assertIn("android-app", draft)
+        self.assertNotIn("android-app-2", draft)
+        self.assertNotIn("ios-app-2", draft)
 
     def test_groovy_gradle_and_native_ios(self):
         r = detect(make_project(self, {
