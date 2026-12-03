@@ -69,12 +69,19 @@ class Proof:
         if not isinstance(data["ok"], bool):
             raise ValueError("ok must be true or false")
         checked = data["checked_at"]
-        if isinstance(checked, bool) or not isinstance(checked, (int, float)) or not math.isfinite(checked):
+        if isinstance(checked, bool) or not isinstance(checked, (int, float)):
+            raise ValueError("checked_at must be a finite number")
+        try:
+            checked = float(checked)
+            finite = math.isfinite(checked)
+        except OverflowError:              # an integer too large for a float
+            finite = False
+        if not finite:
             raise ValueError("checked_at must be a finite number")
         for name in ("target_id", "method", "match", "token_sha256", "detail"):
             if not isinstance(data[name], str):
                 raise ValueError("%s must be a string" % name)
-        return cls(data["target_id"], data["method"], data["ok"], float(checked), data["match"],
+        return cls(data["target_id"], data["method"], data["ok"], checked, data["match"],
                    data["token_sha256"], data["detail"])
 
 

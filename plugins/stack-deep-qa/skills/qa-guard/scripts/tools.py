@@ -5,6 +5,10 @@
 are not unwrapped: a command line handed to `bash -c` is the shell's business and the guard
 treats the shell itself as the tool (see `SHELLS`). `TOOL_MIN_CLASS` is the table of attack
 tools; a tool that is not in it needs no class here (`required_class` returns None).
+
+A command that runs a command string `tool_of` cannot read (a container command that is a shell,
+`npx -c`, an `env -S` string that does not parse, a wrapper chain past the unwrap cap) is reported
+as a shell, so the guard refuses it as a shell wrapper instead of waving it through.
 """
 from __future__ import annotations
 
@@ -34,6 +38,7 @@ _ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 _PYTHON_RE = re.compile(r"(python[0-9.]*|pythonw|py)")
 _VERSION_SPLIT_RE = re.compile(r"[=<>!~\[;@ ].*", re.DOTALL)
 _MAX_UNWRAP = 32
+_UNREADABLE = "sh"     # reported when the real command is hidden in a string we cannot read
 
 # wrapper -> (options that take a value, number of positional words to skip before the command)
 _WRAPPERS = {
@@ -149,12 +154,19 @@ def _docker(words: List[str], i: int) -> str:
     for candidate in candidates:
         if candidate in TOOL_MIN_CLASS:
             return candidate  # type: ignore[return-value]
+    for candidate in candidates:
+        if candidate in SHELLS:               # the container runs a command string we cannot read
+            return candidate  # type: ignore[return-value]
     last = image.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0].lower()
     return ZAP_IMAGE_ALIASES.get(last, last)
 
 
 def tool_of(argv: Sequence[str]) -> Optional[str]:
-    """Lower-case basename of the program that `argv` really runs, or None for an empty command."""
+    """Lower-case basename of the program that `argv` really runs.
+
+    None only when `argv` has no command word (empty, or nothing but `NAME=value` words). A command
+    string that cannot be read gives a shell name (see the module docstring), never None.
+    """
     words = [str(w) for w in argv]
     i = 0
     for _ in range(_MAX_UNWRAP):
@@ -169,7 +181,7 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
                 try:
                     words = words[:i] + shlex.split(words[i + 2]) + words[i + 3:]
                 except ValueError:
-                    return name
+                    return _UNREADABLE
                 continue
             j = _skip_options(words, i + 1, value_opts)
             if name == "command" and any(w in ("-v", "-V") for w in words[i + 1:j]):
@@ -180,9 +192,10 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
             i = j
             continue
         if name in ("npx", "bunx"):
-            if any(w in ("-c", "--call") for w in words[i + 1:]):
-                return name
             j = _skip_options(words, i + 1, _NPX_VALUE)
+            if any(w == "-c" or w.startswith("--call") or (w.startswith("-c") and not w.startswith("--"))
+                   for w in words[i + 1:j]):          # options of npx itself, not of the tool it runs
+                return _UNREADABLE
             return _package_tool(words[j]) if j < len(words) else name
         if name in ("pnpm", "yarn"):
             if i + 1 < len(words) and (words[i + 1] == "dlx" or (name == "pnpm" and words[i + 1] == "exec")):
@@ -200,7 +213,7 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
         if name in ("docker", "podman"):
             return _docker(words, i)
         return name
-    return None
+    return _UNREADABLE                       # a wrapper chain longer than the cap
 
 
 def required_class(argv: Sequence[str]) -> Optional[str]:

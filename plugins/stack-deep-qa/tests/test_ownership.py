@@ -153,7 +153,8 @@ class OwnershipProof(unittest.TestCase):
         p = check(staging, fetch=lambda u: b"deep-qa-example-token", clock=lambda: 1000)
         self.assertEqual(Proof.from_json(json.loads(json.dumps(p.to_json()))), p)
         for bad in [None, [], {}, dict(p.to_json(), ok="yes"), dict(p.to_json(), checked_at=True),
-                    dict(p.to_json(), checked_at=float("nan")), dict(p.to_json(), match=3)]:
+                    dict(p.to_json(), checked_at=float("nan")), dict(p.to_json(), match=3),
+                    dict(p.to_json(), checked_at=10 ** 400)]:
             with self.assertRaises(ValueError, msg=repr(bad)):
                 Proof.from_json(bad)
 
@@ -281,6 +282,16 @@ class ProofCache(unittest.TestCase):
         data["broken"] = dict(data["good"], ok="yes", target_id="broken")
         p.write_text(json.dumps(data))
         self.assertEqual(list(load_proofs(p)), ["good"])
+
+    def test_an_integer_too_large_for_a_float_is_a_bad_entry_not_a_crash(self):
+        p = self.path()
+        save_proof(p, self.proof("good"))
+        data = json.loads(p.read_text())
+        data["huge"] = dict(data["good"], target_id="huge", checked_at=10 ** 400)
+        p.write_text(json.dumps(data))
+        self.assertEqual(list(load_proofs(p)), ["good"])
+        save_proof(p, self.proof("later"))                    # read-modify-write survives it
+        self.assertEqual(sorted(load_proofs(p)), ["good", "later"])
 
     def test_hostile_target_id_is_refused(self):
         p = self.path()

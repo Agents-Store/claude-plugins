@@ -100,6 +100,25 @@ class Bucket(unittest.TestCase):
             state = json.loads((self.d / "prod.json").read_text())
             self.assertEqual(set(state), {"tokens", "updated", "blocked_until"})
 
+    def test_integers_too_large_for_a_float_are_malformed_state_not_a_crash(self):
+        self.d.mkdir(parents=True)
+        huge = "9" * 400
+        for field in ("tokens", "updated", "blocked_until"):
+            fields = {"tokens": 3, "updated": 0, "blocked_until": 0}
+            raw = json.dumps(fields).replace('"%s": 0' % field, '"%s": %s' % (field, huge)).replace(
+                '"%s": 3' % field, '"%s": %s' % (field, huge))
+            self.assertIn(huge, raw)
+            (self.d / "prod.json").write_text(raw)
+            self.c.t = 0.0
+            self.assertAlmostEqual(self.take(), 0.5, places=2, msg=field)    # restarted empty
+            (self.d / "prod.json").write_text(raw)
+            self.assertEqual(backoff(self.d, "prod", 5, clock=self.c.clock), self.c.t + 5)
+        for bad in (10 ** 400, float("nan")):
+            with self.assertRaises(ValueError):
+                backoff(self.d, "prod", bad, clock=self.c.clock)
+            with self.assertRaises(ValueError):
+                self.take(rps=bad)
+
     def test_a_directory_in_place_of_the_state_does_not_crash_the_read(self):
         self.d.mkdir(parents=True)
         (self.d / "prod.json").mkdir()

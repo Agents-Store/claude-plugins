@@ -64,7 +64,9 @@ class Tools(unittest.TestCase):
             ("bunx", "--bun", "nuclei@1.2.3"): "nuclei",
             ("npx", "--package", "foo", "sqlmap"): "sqlmap",
             ("npx", "-y", "@scope/dalfox@2"): "dalfox",
-            ("npx", "-c", "nuclei -u x"): "npx",
+            ("npx", "-c", "nuclei -u x"): "sh",
+            ("npx", "--call=nuclei -u x"): "sh",
+            ("npx", "nuclei", "-c", "config.yaml"): "nuclei",
             ("pnpm", "dlx", "sqlmap"): "sqlmap",
             ("pnpm", "install"): "pnpm",
             ("yarn", "dlx", "ffuf"): "ffuf",
@@ -81,6 +83,27 @@ class Tools(unittest.TestCase):
         }
         for argv, tool in cases.items():
             self.assertEqual(tool_of(list(argv)), tool, argv)
+
+    def test_a_command_string_it_cannot_read_is_reported_as_a_shell(self):
+        def nuclei_after(count):
+            return ["nohup"] * count + ["nuclei", "-u", "x"]
+        self.assertEqual(tool_of(nuclei_after(5)), "nuclei")
+        for argv in [nuclei_after(40),
+                     ["docker", "run", "alpine", "sh", "-c", "nuclei -u x"],
+                     ["docker", "run", "--entrypoint", "sh", "img", "-c", "nuclei -u x"],
+                     ["docker", "run", "--entrypoint=sh", "img", "-c", "nuclei -u x"],
+                     ["docker", "run", "img", "env", "A=1", "sh", "-c", "nuclei -u x"],
+                     ["docker", "run", "img", "bash", "-c", "nuclei -u x"],
+                     ["npx", "-c", "nuclei -u x"],
+                     ["env", "-S", "nuclei 'unterminated"]]:
+            self.assertIn(tool_of(argv), SHELLS, argv)
+        self.assertEqual(tool_of(nuclei_after(40)), "sh")
+        self.assertEqual(tool_of(["docker", "run", "alpine", "sh", "-c", "nuclei -u x"]), "sh")
+        self.assertEqual(tool_of(["docker", "run", "--entrypoint", "sh", "img", "-c", "nuclei -u x"]), "sh")
+        self.assertEqual(tool_of(["npx", "-c", "nuclei -u x"]), "sh")
+        self.assertEqual(tool_of(["env", "-S", "nuclei 'unterminated"]), "sh")
+        # a table tool in the container command is still reported as that tool
+        self.assertEqual(tool_of(["docker", "run", "img", "sqlmap", "-u", "x"]), "sqlmap")
 
     def test_tool_of_has_nothing_for_an_empty_command(self):
         self.assertIsNone(tool_of([]))
@@ -99,7 +122,8 @@ class Tools(unittest.TestCase):
             ("docker", "run", "--rm", "zaproxy/zap-stable", "zap.sh", "-daemon"): "zap.sh",
             ("docker", "run", "--rm", "zaproxy/zap-weekly"): "zap.sh",
             ("docker", "run", "--rm", "zaproxy/zap-bare"): "zap.sh",
-            ("docker", "run", "--rm", "alpine", "sh", "-c", "x"): "alpine",
+            ("docker", "run", "--rm", "alpine", "sh", "-c", "x"): "sh",
+            ("docker", "run", "alpine", "echo", "hi"): "alpine",
             ("docker", "run", "--rm"): "docker",
             ("docker", "ps"): "docker",
             ("docker",): "docker",
