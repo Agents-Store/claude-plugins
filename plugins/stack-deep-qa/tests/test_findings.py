@@ -1,0 +1,310 @@
+from __future__ import annotations
+
+import json
+import subprocess
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
+import ledger
+from findings import FindingError, STATIC_ORACLES, add, is_confirmed, load, normalize
+from state import new_run
+
+FINDINGS_PY = DEEPQA / "findings.py"
+
+BUG = {"title": "Checkout throws on an empty cart", "surface": "web", "kind": "bug", "severity": "high",
+       "confidence": "high", "oracle": "pageerror", "oracle_level": 1, "route": "/checkout",
+       "signature": "TypeError: cart.items is undefined", "flow": "checkout",
+       "reproductions": {"passed": 2, "attempts": 3}, "evidence": ["evidence/trace.zip"]}
+SEC = {"title": "Reflected XSS in search", "surface": "security", "kind": "security", "severity": "high",
+       "confidence": "high", "oracle": "dast", "oracle_level": 1, "route": "/search", "signature": "xss-reflected-q",
+       "cwe": "CWE-79", "location": {"uri": "https://staging.example.test/search", "parameter": "q"},
+       "reproductions": {"passed": 3, "attempts": 3}, "evidence": ["evidence/xss-request.txt"]}
+
+
+def problems(raw):
+    try:
+        normalize(raw)
+    except FindingError as exc:
+        return exc.problems
+    return []
+
+
+def fp(root, *args, **kw):
+    return run_py(FINDINGS_PY, "--root", str(root), *args, cwd=root, **kw)
+
+
+class Identity(unittest.TestCase):
+    def test_fingerprint_is_stable_and_ignores_prose(self):
+        a, b = normalize(BUG), normalize({**BUG, "title": "Other words", "steps": ["x"]})
+        self.assertEqual(a["id"], b["id"])
+        self.assertRegex(a["id"], r"^DQ-[0-9a-f]{8}$")
+        self.assertRegex(a["fingerprint"], r"^[0-9a-f]{16}$")
+        self.assertEqual(a["schema"], "deep-qa/finding@1")
+        self.assertEqual(a["status"], "new")
+        self.assertEqual(a["dedup_key"], a["fingerprint"])           # not a security finding
+        self.assertNotEqual(a["id"], normalize({**BUG, "route": "/cart"})["id"])
+
+    def test_security_dedup_key_uses_cwe_url_and_parameter(self):
+        x = normalize({**SEC, "location": {"uri": "https://Staging.example.test/search?b=2&a=1#f", "parameter": "q"}})
+        y = normalize({**SEC, "location": {"uri": "https://staging.example.test/search?a=1&b=2", "parameter": "q"}})
+        self.assertEqual(x["dedup_key"], y["dedup_key"])
+        other = normalize({**SEC, "location": {"uri": "https://staging.example.test/search", "parameter": "page"}})
+        self.assertNotEqual(x["dedup_key"], other["dedup_key"])
+        self.assertNotEqual(x["dedup_key"], x["fingerprint"])
+
+    def test_dedup_key_falls_back_to_file_line_then_route(self):                 # R51
+        base = {k: v for k, v in SEC.items() if k not in ("location", "evidence")}
+        base.update(oracle="sast", reproductions={"passed": 1, "attempts": 1})
+        a = normalize({**base, "location": {"file": "src/a.py", "line": 3}})
+        b = normalize({**base, "location": {"file": "src/a.py", "line": 4}})
+        c = normalize(base)
+        d = normalize({**base, "route": "/other"})
+        self.assertEqual(len({a["dedup_key"], b["dedup_key"], c["dedup_key"], d["dedup_key"]}), 4)
+        self.assertEqual(c["dedup_key"], normalize({**base, "signature": "different"})["dedup_key"])
+
+
+class Rules(unittest.TestCase):
+    def test_level_three_oracles_are_observations_only(self):
+        with self.assertRaisesRegex(FindingError, "observation"):
+            normalize({**BUG, "oracle_level": 3})
+        self.assertEqual(normalize({**BUG, "oracle_level": 3, "kind": "observation"})["kind"], "observation")
+
+    def test_dynamic_security_findings_need_evidence(self):
+        with self.assertRaisesRegex(FindingError, "no exploit, no report"):
+            normalize({**SEC, "evidence": []})
+        with self.assertRaisesRegex(FindingError, "no exploit, no report"):
+            normalize({k: v for k, v in SEC.items() if k != "evidence"})
+        for oracle in sorted(STATIC_ORACLES):
+            normalize({**SEC, "oracle": oracle, "evidence": []})
+
+    def test_confirmation_needs_two_of_three_for_dynamic_and_one_for_static(self):
+        self.assertFalse(is_confirmed(normalize({**BUG, "reproductions": {"passed": 1, "attempts": 3}})))
+        self.assertTrue(is_confirmed(normalize({**BUG, "reproductions": {"passed": 2, "attempts": 3}})))
+        self.assertTrue(is_confirmed(normalize({**SEC, "oracle": "sast", "evidence": [],
+                                                "reproductions": {"passed": 1, "attempts": 1}})))
+        self.assertFalse(is_confirmed(normalize({**BUG, "status": "muted"})))
+        self.assertFalse(is_confirmed(normalize({**BUG, "kind": "observation"})))
+
+    def test_reproductions_are_consistent(self):
+        for bad in ({"passed": 4, "attempts": 3}, {"passed": 0, "attempts": 0}, {"passed": -1, "attempts": 3},
+                    {"passed": True, "attempts": 3}, {"passed": 1}, {"passed": 1, "attempts": 3, "extra": 1}):
+            with self.subTest(bad=bad):
+                self.assertTrue(problems({**BUG, "reproductions": bad}))
+
+    def test_evidence_paths_stay_inside_the_run(self):                                # Review Focus 5
+        for bad in ["../../outside.txt", "/tmp/outside.txt", "evidence/../../x", "trace.zip", "evidence/",
+                    "evidence/a/../b", "evidence\\x.txt", "evidence//x", "evidence/x\ny", "C:/x", "evidence/a b.png"]:
+            with self.subTest(path=bad):
+                with self.assertRaises(FindingError):
+                    normalize({**BUG, "evidence": [bad]})
+        self.assertEqual(normalize({**BUG, "evidence": ["evidence/shots/a-1.png"]})["evidence"],
+                         ["evidence/shots/a-1.png"])
+
+    def test_every_problem_is_collected_before_raising(self):                         # R50
+        found = problems({**BUG, "severity": "huge", "confidence": "sure", "oracle_level": True, "title": "a\nb"})
+        self.assertGreaterEqual(len(found), 4)
+
+    def test_required_fields_and_enums(self):
+        for key in ("title", "surface", "kind", "severity", "confidence", "oracle", "oracle_level", "route",
+                    "signature", "reproductions"):
+            with self.subTest(missing=key):
+                self.assertTrue(problems({k: v for k, v in BUG.items() if k != key}))
+        for key, bad in (("surface", "desktop"), ("kind", "feature"), ("severity", "urgent"), ("confidence", "sure"),
+                         ("status", "open"), ("oracle", "Has Space"), ("oracle_level", 4), ("oracle_level", "1"),
+                         ("flow", "a/b"), ("cwe", "CWE-0"), ("cwe", "79"), ("title", "x" * 201), ("title", "  "),
+                         ("route", "")):
+            with self.subTest(key=key, bad=bad):
+                self.assertTrue(problems({**BUG, key: bad}))
+
+    def test_unknown_fields_are_typos(self):
+        self.assertTrue(problems({**BUG, "severty": "low"}))
+
+    def test_computed_fields_must_match_the_finding(self):
+        good = normalize(BUG)
+        self.assertEqual(normalize(good), good)
+        for key in ("schema", "fingerprint", "id", "dedup_key"):
+            with self.subTest(key=key):
+                found = problems({**good, key: "x"})
+                self.assertTrue(any(key in p and "does not match" in p for p in found), found)
+
+    def test_types_are_strict(self):
+        for key, bad in (("steps", "one"), ("steps", [1]), ("evidence", "evidence/a"), ("env", ["x"]),
+                         ("env", {"colour": "red"}), ("env", {"seed": 1.5}), ("env", {"seed": True}),
+                         ("location", ["x"]), ("location", {"host": "x"}), ("location", {"line": True}),
+                         ("location", {"line": 0}), ("location", {"line": "3"}), ("expected", 3)):
+            with self.subTest(key=key, bad=bad):
+                self.assertTrue(problems({**BUG, key: bad}))
+        ok = normalize({**BUG, "env": {"commit": "abc", "seed": 7}, "steps": ["open"], "expected": "a", "actual": "b"})
+        self.assertEqual(ok["env"], {"commit": "abc", "seed": 7})
+
+    def test_location_uri_and_file(self):
+        for bad in ("https://user:pw@staging.example.test/x", "https://staging.example.test@evil.example.test/x",
+                    "ftp://staging.example.test/x", "/relative/path", "https://", "https://staging.example.test:abc/x",
+                    "https://staging.example.test/a b"):
+            with self.subTest(uri=bad):
+                self.assertTrue(problems({**SEC, "location": {"uri": bad}}))
+        for bad in ("/tmp/x.py", "../x.py", "src/../x.py", "src\\x.py", ""):
+            with self.subTest(file=bad):
+                self.assertTrue(problems({**SEC, "location": {"file": bad}}))
+        for ok in ("http://192.0.2.7/x", "wss://staging.example.test/socket", "https://[2001:db8::1]/x"):
+            with self.subTest(uri=ok):
+                self.assertEqual(problems({**SEC, "location": {"uri": ok}}), [])
+
+    def test_a_route_carrying_a_credential_is_refused(self):                          # Review Focus 4
+        self.assertTrue(problems({**BUG, "route": "https://admin:s3cret@staging.example.test/checkout"}))
+        self.assertEqual(problems({**BUG, "route": "https://staging.example.test/checkout"}), [])
+
+    def test_a_credential_url_never_reaches_the_file(self):                           # Review Focus 4
+        run = _run_dir(self)
+        with self.assertRaises(FindingError):
+            add(run, {**SEC, "location": {"uri": "https://admin:s3cret@staging.example.test/x"}})
+        self.assertFalse((run / "findings.jsonl").exists())
+
+
+def _run_dir(test):
+    root = make_project(test, {})
+    return root / ".deep-qa" / "runs" / new_run(root, "quick")
+
+
+class Storage(unittest.TestCase):
+    def test_add_deduplicates_by_fingerprint(self):
+        run = _run_dir(self)
+        first = add(run, BUG)
+        self.assertTrue(first[1])
+        second = add(run, {**BUG, "title": "Reworded"})
+        self.assertFalse(second[1])
+        self.assertEqual(second[0]["id"], first[0]["id"])
+        self.assertEqual(second[0]["title"], BUG["title"])                       # the stored one is returned
+        self.assertEqual(len((run / "findings.jsonl").read_text().splitlines()), 1)
+
+    def test_add_writes_one_ledger_entry_per_new_finding(self):                    # R48
+        run = _run_dir(self)
+        f = add(run, BUG)[0]
+        add(run, BUG)
+        added = [e for e in ledger.read(run / "ledger.jsonl") if e["event"] == "finding.added"]
+        self.assertEqual(len(added), 1)
+        self.assertEqual((added[0]["surface"], added[0]["detail"]),
+                         ("web", {"id": f["id"], "kind": "bug", "severity": "high"}))
+        self.assertTrue(ledger.verify(run / "ledger.jsonl").ok)
+
+    def test_lines_are_canonical_json(self):
+        run = _run_dir(self)
+        f = add(run, BUG)[0]
+        line = (run / "findings.jsonl").read_text().rstrip("\n")
+        self.assertEqual(line, json.dumps(f, sort_keys=True, separators=(",", ":")))
+
+    def test_add_refuses_a_directory_outside_the_run_layout(self):                 # R48
+        root = make_project(self, {})
+        for rel in ("elsewhere", ".deep-qa/runs/not-a-run-id", ".deep-qa/cache/20260101-000000-abcd"):
+            (root / rel).mkdir(parents=True)
+            with self.subTest(rel=rel):
+                with self.assertRaises(ValueError):
+                    add(root / rel, BUG)
+                self.assertFalse((root / rel / "findings.jsonl").exists())
+
+    def test_a_guard_failure_raises_and_the_line_stays(self):                      # R48
+        run = _run_dir(self)
+        failed = subprocess.CompletedProcess([], 5, "", "cannot write the ledger")
+        with mock.patch.object(subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "5"):
+                add(run, BUG)
+        self.assertEqual(len(load(run)), 1)
+
+    def test_load_reads_back_and_names_the_bad_line(self):
+        run = _run_dir(self)
+        self.assertEqual(load(run), [])
+        add(run, BUG)
+        add(run, SEC)
+        self.assertEqual([f["kind"] for f in load(run)], ["bug", "security"])
+        with open(str(run / "findings.jsonl"), "a") as f:
+            f.write("not json\n")
+        with self.assertRaisesRegex(ValueError, "line 3"):
+            load(run)
+
+    def test_an_edited_stored_line_is_caught(self):
+        run = _run_dir(self)
+        f = add(run, BUG)[0]
+        edited = dict(f, severity="low")                                            # fingerprint still matches; fine
+        (run / "findings.jsonl").write_text(json.dumps(edited) + "\n")
+        self.assertEqual(load(run)[0]["severity"], "low")
+        (run / "findings.jsonl").write_text(json.dumps(dict(f, route="/cart")) + "\n")
+        with self.assertRaisesRegex(ValueError, "line 1"):
+            load(run)
+
+
+class Cli(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.rid = new_run(self.root, "quick")
+        self.run = self.root / ".deep-qa" / "runs" / self.rid
+
+    def test_cli_add_and_validate(self):
+        r = fp(self.root, "add", "--run", self.rid, "--json", json.dumps(BUG))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual((sorted(out), out["created"], out["id"]), (["created", "id"], True, normalize(BUG)["id"]))
+        again = json.loads(fp(self.root, "add", "--run", self.rid, "--json", json.dumps(BUG)).stdout)
+        self.assertFalse(again["created"])
+        v = fp(self.root, "validate", "--run", self.rid)
+        self.assertEqual((v.returncode, json.loads(v.stdout)), (0, {"findings": 1}))
+        with open(str(self.run / "findings.jsonl"), "a") as f:
+            f.write("{broken\n")
+        v = fp(self.root, "validate", "--run", self.rid)
+        self.assertEqual(v.returncode, 5)
+        self.assertIn("line 2", v.stderr)
+
+    def test_validate_without_a_file_is_zero_findings(self):
+        v = fp(self.root, "validate", "--run", self.rid)
+        self.assertEqual((v.returncode, json.loads(v.stdout)), (0, {"findings": 0}))
+
+    def test_add_from_a_file(self):
+        path = self.root / "f.json"
+        path.write_text(json.dumps(SEC), encoding="utf-8")
+        r = fp(self.root, "add", "--run", self.rid, "--file", str(path))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_bad_input_is_exit_2(self):                                              # R49
+        big = self.root / "big.json"
+        big.write_text(" " * (1024 * 1024 + 1) + "{}", encoding="utf-8")
+        binary = self.root / "bin.json"
+        binary.write_bytes(b"\xff\xfe{}")
+        cases = (("--json", "not json"), ("--json", "[1]"), ("--json", '"x"'), ("--json", "null"),
+                 ("--file", str(self.root / "missing.json")), ("--file", str(big)), ("--file", str(binary)),
+                 ("--file", str(self.root)))
+        for flag, value in cases:
+            with self.subTest(flag=flag, value=value[-20:]):
+                r = fp(self.root, "add", "--run", self.rid, flag, value)
+                self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(fp(self.root, "add", "--run", self.rid).returncode, 2)
+        self.assertFalse((self.run / "findings.jsonl").exists())
+
+    def test_an_invalid_finding_is_exit_5_with_one_problem_per_line(self):          # R49
+        r = fp(self.root, "add", "--run", self.rid, "--json", json.dumps({**BUG, "severity": "huge", "kind": "x"}))
+        self.assertEqual(r.returncode, 5)
+        self.assertGreaterEqual(len([ln for ln in r.stderr.splitlines() if ln.strip()]), 2)
+        self.assertFalse((self.run / "findings.jsonl").exists())
+
+    def test_list_filters_by_status(self):
+        for raw in (BUG, {**SEC, "status": "known"}):
+            self.assertEqual(fp(self.root, "add", "--run", self.rid, "--json", json.dumps(raw)).returncode, 0)
+        everything = json.loads(fp(self.root, "list", "--run", self.rid).stdout)
+        self.assertEqual(len(everything), 2)
+        known = json.loads(fp(self.root, "list", "--run", self.rid, "--status", "known").stdout)
+        self.assertEqual([f["kind"] for f in known], ["security"])
+        self.assertEqual(fp(self.root, "list", "--run", self.rid, "--status", "open").returncode, 2)
+
+    def test_hostile_identifiers_and_roots_are_refused_first(self):                 # R4/R33, Review Focus 5
+        before = sorted(str(p) for p in self.root.rglob("*"))
+        for value in ("../../x", "..", "", "20260101-000000-abcd", self.rid + "\n", self.rid[:-4] + "ABCD",
+                      "/tmp/outside.txt", self.rid + "/../" + self.rid):
+            for cmd in (("add", "--json", json.dumps(BUG)), ("validate",), ("list",)):
+                with self.subTest(run=value, cmd=cmd[0]):
+                    r = fp(self.root, cmd[0], "--run", value, *cmd[1:])
+                    self.assertEqual(r.returncode, 2, r.stderr)
+        r = run_py(FINDINGS_PY, "--root", str(self.root / "nowhere"), "validate", "--run", self.rid, cwd=self.root)
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(sorted(str(p) for p in self.root.rglob("*")), before)
+
+
+if __name__ == "__main__":
+    unittest.main()

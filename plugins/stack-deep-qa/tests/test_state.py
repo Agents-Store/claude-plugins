@@ -349,7 +349,7 @@ class Hostile(unittest.TestCase):
         root = make_project(self, {})
         rid = new_run(root, "quick")
         before = sorted(str(p) for p in root.rglob("*"))
-        bad = ("../../x", "..", "", "20260101-000000-abcd", rid + "\n", rid.upper(), "/tmp/outside.txt",
+        bad = ("../../x", "..", "", "20260101-000000-abcd", rid + "\n", rid[:-4] + "ABCD", "/tmp/outside.txt",
                rid + "/../" + rid)
         commands = (("plan", "show"), ("plan", "add", "--surface", "api", "--title", "t"),
                     ("plan", "set", "--task", "t01", "--status", "done"), ("budget",), ("end-run",))
