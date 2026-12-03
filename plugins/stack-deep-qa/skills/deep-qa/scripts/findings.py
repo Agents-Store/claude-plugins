@@ -54,25 +54,28 @@ GUARD_TIMEOUT_S = 60
 
 CWE_RE = re.compile(r"CWE-[1-9][0-9]{0,5}")
 EVIDENCE_RE = re.compile(r"evidence/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
-CREDENTIAL_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s?#]*@")
+CREDENTIAL_URL_RE = re.compile(r"(?<![A-Za-z0-9+.-])[A-Za-z0-9+.-]+://[^/\s?#]*@")
 DRIVE_RE = re.compile(r"[A-Za-z]:")
 
 
 # ---------------------------------------------------------------- masking
 
+# Every pattern here is linear on hostile text of up to MAX_INPUT_BYTES: it starts only where a run of its
+# characters starts, and a failed scan consumes what it scanned. Pair names are found by `_STEM_RUN_RE`
+# (a run of name characters that holds a sensitive stem), never by a pattern that scans before the stem.
 _SENSITIVE = qa_guard._SENSITIVE
-_VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"'}\]]+)"""
-_FLAG_VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|\S+)"""
-_NAME = r"[\w.-]*%s[\w.-]*" % _SENSITIVE
-_QUOTED_NAME = r"""(?:"[^"\n]*%s[^"\n]*"|'[^'\n]*%s[^'\n]*')""" % (_SENSITIVE, _SENSITIVE)
+# One shell word: quoted segments and bare characters, so a value glued to other text is masked whole.
+_FLAG_VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|\S)+"""
 # Header flags carry `Name: value` text that the pair shapes already cover.
 _LONG_FLAGS = "|".join(re.escape(f) for f in sorted(qa_guard.SECRET_FLAGS_LONG - {"--header"}))
 _SHORT_FLAGS = "|".join(re.escape(f) for f in sorted(qa_guard.SECRET_FLAGS_SHORT - {"-H"}))
 _LONG_FLAG_RE = re.compile(r"(?<![\w-])(%s)([ \t]+|=)(%s)" % (_LONG_FLAGS, _FLAG_VALUE), re.IGNORECASE)
-_SHORT_FLAG_RE = re.compile(r"(?<![\w-])(%s)([ \t]*=?[ \t]*)(%s)" % (_SHORT_FLAGS, _FLAG_VALUE))
-_QUOTED_PAIR_RE = re.compile(r"(%s)([ \t]*[:=][ \t]*)(%s)" % (_QUOTED_NAME, _VALUE), re.IGNORECASE)
-_COLON_PAIR_RE = re.compile(r"(%s)([ \t]*:[ \t]*)([^\r\n\"']+)" % _NAME, re.IGNORECASE)
-_ASSIGN_PAIR_RE = re.compile(r"(%s)([ \t]*=[ \t]*)(%s)" % (_NAME, _VALUE), re.IGNORECASE)
+_SHORT_FLAG_RE = re.compile(r"(?<![\w-])(%s)((?:[ \t]*)(?:=[ \t]*)?)(%s)" % (_SHORT_FLAGS, _FLAG_VALUE))
+_STEM_RUN_RE = re.compile(r"(?<![\w.-])(?=[\w.-]*?%s)[\w.-]+" % _SENSITIVE, re.IGNORECASE)
+_AFTER_NAME_RE = re.compile(r"""(["']?)[ \t]*([:=])[ \t]*""")
+_QUOTED_VALUE_RES = {'"': re.compile(r'"(?:[^"\\\n]|\\.)*"'), "'": re.compile(r"'(?:[^'\\\n]|\\.)*'")}
+_TOKEN_RE = re.compile(r"""[^\s,;&"'}\]]+""")
+_EOL_RE = re.compile(r"[\r\n]")
 MASK = "***"
 KEPT_VALUES = ("true", "false", "null")
 
@@ -81,28 +84,71 @@ def _kept(value: str) -> bool:
     return value.strip().strip("\"'").lower() in KEPT_VALUES
 
 
-def _mask_pair(m: "re.Match[str]") -> str:
-    value = m.group(3)
-    if _kept(value):
-        return m.group(0)
-    quote = value[0] if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0] else ""
-    return m.group(1) + m.group(2) + quote + MASK + quote
-
-
 def _mask_flag(m: "re.Match[str]") -> str:
     return m.group(0) if _kept(m.group(3)) else m.group(1) + m.group(2) + MASK
 
 
+def _eol(text: str, start: int) -> int:
+    m = _EOL_RE.search(text, start)
+    return m.start() if m else len(text)
+
+
+def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str) -> Optional[Tuple[int, str]]:
+    """`(end, replacement)` for the value that starts at `j` after a secret name, or None when there is none.
+
+    A quoted value keeps its quotes and loses its content; an object or array value, an unclosed quote and
+    an unquoted `Name: value` header value are masked to the end of the line (or to the quote that wraps the
+    header, as in `-H 'Cookie: ...'`); any other value is one token."""
+    if j >= len(text) or text[j] in "\r\n":
+        return None
+    ch = text[j]
+    if ch in "\"'":
+        closed = _QUOTED_VALUE_RES[ch].match(text, j)
+        if closed is not None:
+            return closed.end(), ch + MASK + ch
+        return _eol(text, j), ch + MASK
+    if ch in "{[":
+        return _eol(text, j), MASK
+    if sep == ":" and not quoted_name:
+        end = text.find(wrapper, j) if wrapper else -1
+        if end < 0:
+            return _eol(text, j), MASK
+        stop = _EOL_RE.search(text, j, end)
+        return (stop.start() if stop else end), MASK
+    token = _TOKEN_RE.match(text, j)
+    return (token.end(), MASK) if token else None
+
+
+def _mask_pairs(text: str) -> str:
+    """Mask the value after every secret-named `NAME=value`, `NAME: value` and `"name": "value"`."""
+    out: List[str] = []
+    pos = 0
+    for m in _STEM_RUN_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        after = _AFTER_NAME_RE.match(text, m.end())
+        if after is None:
+            continue
+        wrapper = text[m.start() - 1] if m.start() > 0 and text[m.start() - 1] in "\"'" else ""
+        found = _value_span(text, after.end(), after.group(2), after.group(1) != "", wrapper)
+        if found is None or _kept(text[after.end():found[0]]):
+            continue
+        out.append(text[pos:after.end()])
+        out.append(found[1])
+        pos = found[0]
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def mask_text(text: str) -> str:
     """`text` with every credential value replaced by `***`: URL userinfo, `Bearer`/`Basic` credentials,
-    secret-named query values, `NAME=value`, `NAME: value` and `"name": "value"` pairs with a secret-sounding
-    name, and the value after a secret flag. `true`, `false` and `null` are kept. Masking twice changes nothing."""
+    secret-named query values, the value after a secret flag, and the value (quoted, a token, an object or
+    array, or a whole header line) after a secret-sounding name in `NAME=value`, `NAME: value` and
+    `"name": "value"`. `true`, `false` and `null` are kept. Masking twice changes nothing."""
     text = qa_guard.redact_text(text)
     text = _LONG_FLAG_RE.sub(_mask_flag, text)
     text = _SHORT_FLAG_RE.sub(_mask_flag, text)
-    text = _QUOTED_PAIR_RE.sub(_mask_pair, text)
-    text = _COLON_PAIR_RE.sub(_mask_pair, text)
-    return _ASSIGN_PAIR_RE.sub(_mask_pair, text)
+    return _mask_pairs(text)
 
 
 def _masked(raw: Mapping) -> Dict[str, Any]:

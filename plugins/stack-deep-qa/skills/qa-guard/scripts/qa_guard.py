@@ -51,8 +51,11 @@ _SENSITIVE = r"(?:token|secret|passw|key|auth|cookie|session)"
 _NAME_RE = re.compile(_SENSITIVE, re.IGNORECASE)
 _ASSIGN_RE = re.compile(r"(-{0,2}[A-Za-z_][A-Za-z0-9_.-]*)=(.*)", re.DOTALL)
 _SCHEME_AUTH_RE = re.compile(r"\b(Bearer|Basic)(\s+)[^\s\"',;]+", re.IGNORECASE)
-_USERINFO_RE = re.compile(r"([a-z][a-z0-9+.-]*://)[^/?#\s@]*@", re.IGNORECASE)
-_QUERY_RE = re.compile(r"([?&;][^=&#\s]*%s[^=&#\s]*=)[^&#\s]*" % _SENSITIVE, re.IGNORECASE)
+# `redact_text` also runs on agent-written text of up to a megabyte, so every pattern below starts only
+# where a run of its characters starts and scans each run once (linear time on hostile input).
+_USERINFO_RE = re.compile(r"(?<![a-z0-9+.-])([a-z0-9+.-]+://)[^/?#\s@]*@", re.IGNORECASE)
+_QUERY_NAME_RE = re.compile(r"(?<![^=&#\s])(?=[^=&#\s]*?%s)([^=&#\s]*)=" % _SENSITIVE, re.IGNORECASE)
+_QUERY_VALUE_RE = re.compile(r"[^&#\s]*")
 
 _URL_START_RE = re.compile(r"(?:https?|wss?)://", re.IGNORECASE)
 _IP4_PORT_RE = re.compile(r"([0-9]{1,3}(?:\.[0-9]{1,3}){3}):[0-9]{1,5}")
@@ -78,11 +81,35 @@ class Exit(Exception):
 
 # ---------------------------------------------------------------- redaction
 
+def _redact_query(text: str) -> str:
+    """Hide the value of every `?name=value`, `&name=value` or `;name=value` whose name holds a sensitive stem."""
+    out: List[str] = []
+    pos = 0
+    for m in _QUERY_NAME_RE.finditer(text):
+        if m.start() < pos:
+            continue
+        run = m.group(1)
+        if m.start() > 0 and text[m.start() - 1] == "&":
+            tail = run
+        else:
+            cuts = [i for i in (run.find("?"), run.find(";")) if i >= 0]
+            if not cuts:
+                continue
+            tail = run[min(cuts) + 1:]
+        if _NAME_RE.search(tail) is None:
+            continue
+        out.append(text[pos:m.end()])
+        out.append("***")
+        pos = _QUERY_VALUE_RE.match(text, m.end()).end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def redact_text(text: str) -> str:
     """Hide URL userinfo, `Bearer`/`Basic` credentials and secret-named query values in one string."""
     text = _USERINFO_RE.sub(r"\1***@", text)
     text = _SCHEME_AUTH_RE.sub(r"\1\2***", text)
-    return _QUERY_RE.sub(r"\1***", text)
+    return _redact_query(text)
 
 
 def _is_secret_flag(word: str) -> bool:

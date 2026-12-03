@@ -7,7 +7,10 @@ from unittest import mock
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
 import ledger
 import random
+import re
+import time
 
+import qa_guard
 from findings import FindingError, STATIC_ORACLES, add, is_confirmed, load, mask_text, normalize
 from state import new_run
 
@@ -258,7 +261,7 @@ class Masking(unittest.TestCase):                                               
 
     def test_masking_is_a_fixed_point_on_random_text(self):
         parts = ["token", "=", ":", " ", "-u", "-b", "--password", "--token", "Bearer", "Basic", "***", "x", "a:b",
-                 "key", "?", "&", "'", '"', "true", "null", "Cookie", "auth", "\n", ",", ";", "https://", "@", "/"]
+                 "key", "?", "&", "'", '"', "true", "null", "Cookie", "auth", "\n", ",", ";", "https://", "@", "/", "{", "[", "\\\\", "Authorization", "password", "-H", "\'"]
         rng = random.Random(71)
         for _ in range(3000):
             raw = "".join(rng.choice(parts) for _ in range(rng.randint(1, 10)))
@@ -292,6 +295,109 @@ class Masking(unittest.TestCase):                                               
         r = fp(root, "add", "--run", rid, "--json", json.dumps(raw))
         self.assertEqual((r.returncode, json.loads(r.stdout)["created"]), (0, False))
         self.assertNotIn(PLANTED, r.stdout + r.stderr)
+
+
+QUOTED_FORMS = (                                              # (input, expected after masking)
+    ('password: "%s"' % PLANTED, 'password: "***"'),
+    ('password:"%s"' % PLANTED, 'password:"***"'),
+    ("secret: '%s'" % PLANTED, "secret: '***'"),
+    ('PASSWORD="%s x"' % PLANTED, 'PASSWORD="***"'),
+    ('Cookie: "sid=%s"' % PLANTED, 'Cookie: "***"'),
+    ('{"password": "a\\"%s"}' % PLANTED, '{"password": "***"}'),
+    ('{"token": {"a": "%s"}}' % PLANTED, '{"token": ***'),
+    ('token: ["%s", "x"]' % PLANTED, "token: ***"),
+    ('Authorization: Digest username="jane", response="%s"' % PLANTED, "Authorization: ***"),
+    ('Proxy-Authorization: Digest response="%s"' % PLANTED, "Proxy-Authorization: ***"),
+    ("curl -H 'Authorization: Digest response=\"%s\"' -H 'Accept: text/html'" % PLANTED,
+     "curl -H 'Authorization: ***' -H 'Accept: text/html'"),
+    ('password: "%s' % PLANTED, 'password: "***'),
+)
+MIB = 1 << 20
+HOSTILE_RUNS = {                                              # about 1 MiB each: the runs a quadratic pattern chokes on
+    "name characters, no stem": "a" * MIB,
+    "dots and dashes": "a-" * (MIB // 2),
+    "semicolons": ";" * MIB,
+    "ampersands": "&" * MIB,
+    "question marks": "?" * MIB,
+    "scheme starts": "a://" * (MIB // 4),
+    "repeated token=": "token=" * (MIB // 6),
+    "repeated password:": "password:" * (MIB // 9),
+    "base64-like blob": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo+/" * (MIB // 38),
+    "one long line": "word " * (MIB // 5),
+    "many short lines": "x: y\n" * (MIB // 5),
+}
+SMALL_HOSTILE_RUNS = {                                        # a quadratic pattern needs minutes even at this size
+    "scheme run": "a" * (1 << 17) + "://",
+    "stems back to back": "token" * (1 << 15),
+    "repeated quoted pairs": "token: '" * (1 << 14),
+    "repeated flags": "--user " * (1 << 14),
+    "short flag then spaces": "-b" + " " * (1 << 17),
+    "bearer then spaces": "Bearer" + " " * (1 << 17),
+    "unclosed quotes": 'password: "' + "x " * (1 << 16),
+    "attached quotes": "-b'" * (1 << 15),
+    "wrapped headers": "-H 'Cookie: " * (1 << 14),
+}
+
+
+class QuotedValues(unittest.TestCase):                                               # R72
+    def test_every_quoted_form_is_masked(self):
+        for raw, expected in QUOTED_FORMS:
+            with self.subTest(raw=raw):
+                self.assertEqual(mask_text(raw), expected)
+                self.assertNotIn(PLANTED, mask_text(raw))
+
+    def test_quoted_forms_are_masked_in_every_free_text_field_and_are_a_fixed_point(self):
+        for raw, _ in QUOTED_FORMS:
+            once = mask_text(raw)
+            self.assertEqual(mask_text(once), once, raw)
+            for build in (lambda v: {"title": v}, lambda v: {"actual": v}, lambda v: {"steps": [v]},
+                          lambda v: {"env": {"commit": v}}, lambda v: {"route": v}):
+                f = normalize({**BUG, **build(raw)})
+                self.assertNotIn(PLANTED, json.dumps(f), raw)
+                self.assertEqual(normalize(f), f)
+
+    def test_quoted_keeps_true_false_and_null(self):
+        for raw in ('password: "true"', "token: 'null'", '"auth": "false"', "auth: FALSE"):
+            with self.subTest(raw=raw):
+                self.assertEqual(mask_text(raw), raw)
+
+    def test_text_around_a_header_in_quotes_survives(self):
+        self.assertEqual(mask_text("run curl -H 'Cookie: sid=%s' -H 'X-Trace: 7' now" % PLANTED),
+                         "run curl -H 'Cookie: ***' -H 'X-Trace: 7' now")
+
+
+class Linear(unittest.TestCase):                                                     # R72
+    def test_every_masking_pattern_is_linear_on_hostile_runs(self):
+        started = time.perf_counter()
+        slowest = ("", 0.0)
+        for name, text in list(HOSTILE_RUNS.items()) + list(SMALL_HOSTILE_RUNS.items()):
+            t0 = time.perf_counter()
+            mask_text(text)
+            took = time.perf_counter() - t0
+            slowest = max(slowest, (name, took), key=lambda x: x[1])
+        total = time.perf_counter() - started
+        self.assertLess(total, 5.0, "slowest run: %s %.2fs" % slowest)
+
+    def test_normalize_is_linear_on_a_hostile_route_and_title(self):
+        started = time.perf_counter()
+        for text in ("a" * MIB, "a://" * (MIB // 4), "a" * MIB + "://x"):
+            try:
+                normalize({**BUG, "route": text})
+            except FindingError:
+                pass
+        self.assertLess(time.perf_counter() - started, 5.0)
+
+    def test_the_guard_patterns_mask_what_they_masked_before(self):
+        corpus = ("1http://jane:%s@h.example.test/a" % PLANTED, "x://u@h", "see https://a:b@h.example.test now",
+                  "?token?x=%s" % PLANTED, "?a=1?token=%s" % PLANTED, "x;token=%s&y=1" % PLANTED,
+                  "https://h.example.test/p?x=1&api_key=%s#frag" % PLANTED, "a=b&session=%s" % PLANTED,
+                  "a=token=%s" % PLANTED, "&auth=", "?;&=&?", "Bearer %s tail" % PLANTED, "Basic x,y")
+        old_user = re.compile(r"([a-z][a-z0-9+.-]*://)[^/?#\s@]*@", re.IGNORECASE)
+        old_query = re.compile(r"([?&;][^=&#\s]*%s[^=&#\s]*=)[^&#\s]*" % qa_guard._SENSITIVE, re.IGNORECASE)
+        for raw in corpus:
+            expected = old_query.sub(r"\1***", qa_guard._SCHEME_AUTH_RE.sub(r"\1\2***", old_user.sub(r"\1***@", raw)))
+            with self.subTest(raw=raw):
+                self.assertEqual(qa_guard.redact_text(raw), expected)
 
 
 class Storage(unittest.TestCase):

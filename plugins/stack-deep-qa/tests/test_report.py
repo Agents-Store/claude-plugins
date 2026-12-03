@@ -266,6 +266,21 @@ class Secrets(unittest.TestCase):                                               
         self.assertIn("password=***", (run / "junit/deep-qa.xml").read_text(encoding="utf-8"))
 
 
+class QuotedSecrets(unittest.TestCase):                                             # R72
+    def test_no_quoted_form_reaches_any_output(self):
+        from test_findings import PLANTED, QUOTED_FORMS
+        found = []
+        for i, (form, _) in enumerate(QUOTED_FORMS):
+            found.append({**BUG, "signature": "quoted-%d" % i, "title": "Leak %d %s" % (i, form),
+                          "actual": form, "steps": [form]})
+            found.append({**SEC, "signature": "quoted-sec-%d" % i, "title": "Sec %d %s" % (i, form)})
+        root, rid, run = make_run(self, findings=found)
+        r = rp(root, "build", "--run", rid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in ("findings.jsonl", "report.md", "findings.sarif", "junit/deep-qa.xml"):
+            self.assertNotIn(PLANTED, (run / name).read_text(encoding="utf-8"), name)
+
+
 class Junit(unittest.TestCase):
     def test_junit_has_one_case_per_task(self):
         root, rid, run = make_run(self)
