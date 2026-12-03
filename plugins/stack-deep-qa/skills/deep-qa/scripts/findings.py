@@ -23,7 +23,7 @@ import re
 import subprocess
 import unicodedata
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 _HERE = str(Path(__file__).resolve().parent)
@@ -74,6 +74,8 @@ _SHORT_FLAG_RE = re.compile(r"(?<![\w-])(%s)((?:[ \t]*)(?:=[ \t]*)?)(%s)" % (_SH
 _STEM_RUN_RE = re.compile(r"(?<![\w.-])(?=[\w.-]*?%s)[\w.-]+" % _SENSITIVE, re.IGNORECASE)
 _AFTER_NAME_RE = re.compile(r"""(["']?)[ \t]*([:=])[ \t]*""")
 _QUOTED_VALUE_RES = {'"': re.compile(r'"(?:[^"\\\n]|\\.)*"'), "'": re.compile(r"'(?:[^'\\\n]|\\.)*'")}
+# The text of a header up to the quote that wraps it: an escaped character never ends it, a line break does.
+_WRAPPED_RES = {q: re.compile(r"(?:[^%s\\\r\n]|\\[^\r\n])*" % q) for q in "\"'"}
 _TOKEN_RE = re.compile(r"""[^\s,;&"'}\]]+""")
 _EOL_RE = re.compile(r"[\r\n]")
 MASK = "***"
@@ -110,11 +112,7 @@ def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str) ->
     if ch in "{[":
         return _eol(text, j), MASK
     if sep == ":" and not quoted_name:
-        end = text.find(wrapper, j) if wrapper else -1
-        if end < 0:
-            return _eol(text, j), MASK
-        stop = _EOL_RE.search(text, j, end)
-        return (stop.start() if stop else end), MASK
+        return (_WRAPPED_RES[wrapper].match(text, j).end() if wrapper else _eol(text, j)), MASK
     token = _TOKEN_RE.match(text, j)
     return (token.end(), MASK) if token else None
 
@@ -140,15 +138,34 @@ def _mask_pairs(text: str) -> str:
     return "".join(out)
 
 
-def mask_text(text: str) -> str:
-    """`text` with every credential value replaced by `***`: URL userinfo, `Bearer`/`Basic` credentials,
-    secret-named query values, the value after a secret flag, and the value (quoted, a token, an object or
-    array, or a whole header line) after a secret-sounding name in `NAME=value`, `NAME: value` and
-    `"name": "value"`. `true`, `false` and `null` are kept. Masking twice changes nothing."""
+MAX_PASSES = 6
+
+
+def _stable(step: "Callable[[str], str]", text: str) -> str:
+    """Re-run `step` until it changes nothing, so the result is a fixed point of `step` and of whatever wraps
+    it; each pass is linear, and a text that has not settled after MAX_PASSES becomes the mask alone."""
+    for _ in range(MAX_PASSES):
+        following = step(text)
+        if following == text:
+            return text
+        text = following
+    return MASK
+
+
+def _mask_once(text: str) -> str:
     text = qa_guard.redact_text(text)
     text = _LONG_FLAG_RE.sub(_mask_flag, text)
     text = _SHORT_FLAG_RE.sub(_mask_flag, text)
     return _mask_pairs(text)
+
+
+def mask_text(text: str) -> str:
+    """`text` with every credential value replaced by `***`: URL userinfo, `Bearer`/`Basic` credentials,
+    secret-named query values, the value after a secret flag, and the value (quoted, a token, an object or
+    array, or a whole header line) after a secret-sounding name in `NAME=value`, `NAME: value` and
+    `"name": "value"`. `true`, `false` and `null` are kept. The result is a fixed point:
+    `mask_text(mask_text(x)) == mask_text(x)`."""
+    return _stable(_mask_once, text)
 
 
 def _masked(raw: Mapping) -> Dict[str, Any]:
@@ -162,7 +179,7 @@ def _masked(raw: Mapping) -> Dict[str, Any]:
     if isinstance(out.get("env"), dict):
         out["env"] = {k: mask_text(v) if isinstance(v, str) else v for k, v in out["env"].items()}
     if isinstance(out.get("location"), dict) and isinstance(out["location"].get("uri"), str):
-        out["location"] = dict(out["location"], uri=qa_guard.redact_text(out["location"]["uri"]))
+        out["location"] = dict(out["location"], uri=_stable(qa_guard.redact_text, out["location"]["uri"]))
     return out
 
 

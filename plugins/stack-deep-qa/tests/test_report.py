@@ -268,9 +268,9 @@ class Secrets(unittest.TestCase):                                               
 
 class QuotedSecrets(unittest.TestCase):                                             # R72
     def test_no_quoted_form_reaches_any_output(self):
-        from test_findings import PLANTED, QUOTED_FORMS
+        from test_findings import PLANTED, QUOTED_FORMS, WRAPPED_FORMS
         found = []
-        for i, (form, _) in enumerate(QUOTED_FORMS):
+        for i, (form, _) in enumerate(QUOTED_FORMS + WRAPPED_FORMS):
             found.append({**BUG, "signature": "quoted-%d" % i, "title": "Leak %d %s" % (i, form),
                           "actual": form, "steps": [form]})
             found.append({**SEC, "signature": "quoted-sec-%d" % i, "title": "Sec %d %s" % (i, form)})

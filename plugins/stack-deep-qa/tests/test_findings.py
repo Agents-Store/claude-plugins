@@ -10,6 +10,7 @@ import random
 import re
 import time
 
+import findings as findings_module
 import qa_guard
 from findings import FindingError, STATIC_ORACLES, add, is_confirmed, load, mask_text, normalize
 from state import new_run
@@ -337,6 +338,90 @@ SMALL_HOSTILE_RUNS = {                                        # a quadratic patt
     "attached quotes": "-b'" * (1 << 15),
     "wrapped headers": "-H 'Cookie: " * (1 << 14),
 }
+
+
+WRAPPED_FORMS = (                                              # (input, expected after masking)
+    ('curl -H "Authorization: Digest username=\\"x\\", response=\\"%s\\"" https://staging.example.test' % PLANTED,
+     'curl -H "Authorization: ***" https://staging.example.test'),
+    ('curl -H "Cookie: sid=\\"%s\\"; a=b" now' % PLANTED, 'curl -H "Cookie: ***" now'),
+    ("curl -H 'Authorization: Digest username=\\'x\\', response=\\'%s\\'' https://staging.example.test" % PLANTED,
+     "curl -H 'Authorization: ***' https://staging.example.test"),
+    ("curl -H 'Cookie: sid=\\'%s\\'; a=b' now" % PLANTED, "curl -H 'Cookie: ***' now"),
+)
+HOSTILE_ALPHABET = ("#", "{", "}", "[", "]", "?", "&", ";", "=", ":", '"', "'", "\\", " ", "\t", "\n", "\r\n",
+                    "Authorization", "Cookie", "-H", "--password", "token", "secret", "passw", "key", "auth",
+                    "session", "x", "true", "null", "***", "Bearer", "Basic", "://", "@", "/", "-u", "-b", ",",
+                    "a", "0")
+FIXED_POINT_ITERATIONS = 150000
+
+
+class FixedPoint(unittest.TestCase):                                                  # R73
+    def test_the_known_counterexample_is_stable(self):
+        for raw in ("?token=#}", "?token=#]", "&key=#}", "x?auth=#}"):
+            once = mask_text(raw)
+            self.assertEqual(mask_text(once), once, raw)
+            self.assertNotIn("=#", once)
+
+    def test_masking_is_a_fixed_point_over_the_hostile_alphabet(self):
+        rng = random.Random(73)
+        for _ in range(FIXED_POINT_ITERATIONS):
+            raw = "".join(rng.choice(HOSTILE_ALPHABET) for _ in range(rng.randint(1, 12)))
+            once = mask_text(raw)
+            if mask_text(once) != once:
+                self.fail("not a fixed point: %r -> %r -> %r" % (raw, once, mask_text(once)))
+
+    def test_one_pass_settles_within_a_few_re_runs_so_the_fallback_is_never_needed(self):
+        rng = random.Random(74)
+        for _ in range(20000):
+            raw = "".join(rng.choice(HOSTILE_ALPHABET) for _ in range(rng.randint(1, 12)))
+            cur = raw
+            for _ in range(4):
+                nxt = findings_module._mask_once(cur)
+                if nxt == cur:
+                    break
+                cur = nxt
+            else:
+                self.fail("no convergence in 4 passes: %r" % raw)
+
+    def test_normalize_is_idempotent_on_findings_built_from_hostile_text(self):
+        rng = random.Random(75)
+        made = 0
+        for _ in range(4000):
+            raw = "".join(rng.choice(HOSTILE_ALPHABET) for _ in range(rng.randint(1, 12)))
+            try:
+                f = normalize({**BUG, "title": "t " + raw.replace("\n", " ").replace("\r", " "), "actual": raw,
+                               "steps": [raw], "env": {"commit": raw}, "route": "/r " + raw.replace("\n", " ")})
+            except FindingError:
+                continue
+            made += 1
+            self.assertEqual(normalize(f), f, raw)
+        self.assertGreater(made, 1000)
+
+    def test_a_finding_with_the_counterexample_survives_validate(self):
+        root = make_project(self, {})
+        rid = new_run(root, "quick")
+        add(root / ".deep-qa" / "runs" / rid, {**BUG, "actual": "GET /x?token=#}", "location": {
+            "uri": "https://staging.example.test/x?token=#}"}})
+        v = fp(root, "validate", "--run", rid)
+        self.assertEqual((v.returncode, json.loads(v.stdout)), (0, {"findings": 1}))
+
+
+class WrappedHeaders(unittest.TestCase):                                              # R73 A
+    def test_escaped_quotes_inside_a_wrapped_header_are_masked(self):
+        for raw, expected in WRAPPED_FORMS:
+            with self.subTest(raw=raw):
+                self.assertEqual(mask_text(raw), expected)
+                self.assertEqual(mask_text(expected), expected)
+
+    def test_wrapped_forms_in_every_free_text_field(self):
+        for raw, _ in WRAPPED_FORMS:
+            for build in (lambda v: {"title": v}, lambda v: {"actual": v}, lambda v: {"steps": [v]}):
+                f = normalize({**BUG, **build(raw)})
+                self.assertNotIn(PLANTED, json.dumps(f), raw)
+                self.assertEqual(normalize(f), f)
+
+    def test_text_after_the_wrapper_survives(self):
+        self.assertEqual(mask_text("-H 'Cookie: a\\'b' -H 'Accept: x'"), "-H 'Cookie: ***' -H 'Accept: x'")
 
 
 class QuotedValues(unittest.TestCase):                                               # R72
