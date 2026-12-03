@@ -1,0 +1,350 @@
+from __future__ import annotations
+
+import hashlib
+import unittest
+
+from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
+import paths
+from scope import ScopeError, decide, draft_text, is_third_party, match_targets, parse_scope, public_view
+
+SCOPE = """version: 1
+project: acme-shop
+capability_level: L0
+lease_budget_eur: 0
+targets:
+  - id: local
+    kind: host
+    match: localhost
+    env: local
+    classes: [observe, mutate, active-scan, exploit]
+  - id: staging
+    kind: url
+    match: https://staging.example.test/api
+    env: staging
+    classes: [observe, mutate, active-scan]
+    ownership: {method: well-known, token: deep-qa-example-token}
+  - id: prod
+    kind: host
+    match: shop.example.test
+    env: production
+    classes: [observe, mutate]
+    rate: {rps: 1, burst: 2}
+  - id: lab
+    kind: cidr
+    match: 192.0.2.0/24
+    env: staging
+    classes: [observe]
+  - id: app
+    kind: app
+    match: com.example.shop
+    env: local
+    classes: [observe, mutate]
+third_party:
+  - https://cdn.example.test
+roles:
+  - name: admin
+    username: ${DEEP_QA_ADMIN_USER}
+    secret: ${DEEP_QA_ADMIN_PASSWORD}
+"""
+def ids(s, t): return [x.id for x in match_targets(s, t)]
+def dec(s, t, c, owned=False, approved=False):
+    return decide(s, t, c, ownership_ok=lambda x: owned, approval_ok=lambda x, k: approved)
+
+class Matching(unittest.TestCase):
+    def setUp(self): self.s = parse_scope(SCOPE, {})
+    def test_url_target_matches_scheme_host_port_and_path_prefix(self):
+        self.assertEqual(ids(self.s, "https://staging.example.test/api/orders?id=1"), ["staging"])
+        self.assertEqual(ids(self.s, "https://STAGING.example.test./api"), ["staging"])
+        self.assertEqual(ids(self.s, "https://staging.example.test:443/api"), ["staging"])
+        for miss in ["https://staging.example.test/apix", "http://staging.example.test/api",
+                     "https://staging.example.test:8443/api"]:
+            self.assertEqual(ids(self.s, miss), [], miss)
+    def test_userinfo_and_lookalike_hosts_do_not_match(self):         # Review Focus 1
+        for t in ["https://staging.example.test@evil.example.test/api",
+                  "https://evil.example.test/?u=https://staging.example.test/api",
+                  "https://staging.example.test.evil.example.test/api", "https://xshop.example.test/"]:
+            self.assertEqual((dec(self.s, t, "observe").verdict, dec(self.s, t, "observe").reason),
+                             ("deny", "out-of-scope"), t)
+        for t in ["https://shop.example.test\\@evil.example.test/", "https://shop.example.test /", "https://"]:
+            self.assertEqual(dec(self.s, t, "observe").reason, "target-unparseable", t)
+    def test_host_wildcard_matches_subdomains_only(self):
+        s = parse_scope(SCOPE.replace("match: shop.example.test", "match: \"*.example.test\""), {})
+        self.assertIn("prod", ids(s, "https://a.b.example.test/"))
+        self.assertNotIn("prod", ids(s, "https://example.test/"))
+    def test_cidr_matches_ip_literals_only(self):
+        self.assertEqual(ids(self.s, "http://192.0.2.10/"), ["lab"])
+        self.assertEqual(ids(self.s, "http://198.51.100.1/"), [])
+        s6 = parse_scope(SCOPE.replace("192.0.2.0/24", "2001:db8::/32"), {})
+        self.assertEqual(ids(s6, "http://[2001:db8::1]/"), ["lab"])
+    def test_non_network_kinds_match_exactly(self):
+        self.assertEqual(ids(self.s, "app:com.example.shop"), ["app"])
+        self.assertEqual(ids(self.s, "app:com.example.shop.evil"), [])
+
+class MatchingHardening(unittest.TestCase):
+    """Ways a client could reach a host the scope does not name (Review Focus 1)."""
+    def setUp(self): self.s = parse_scope(SCOPE, {})
+    def test_alternative_ip_spellings_never_match_a_hostname_or_are_unparseable(self):
+        for t in ["http://3221225994/", "http://0xc000020a/", "http://0300.0.2.10/", "http://192.0.2.010/"]:
+            self.assertEqual(dec(self.s, t, "observe").reason, "target-unparseable", t)
+    def test_ipv4_mapped_ipv6_is_judged_as_the_ipv4_address(self):
+        self.assertEqual(ids(self.s, "http://[::ffff:192.0.2.10]/"), ["lab"])
+        self.assertEqual(ids(self.s, "http://[::ffff:198.51.100.1]/"), [])
+    def test_dot_segments_and_encoded_separators_in_the_path_are_unparseable(self):
+        for t in ["https://staging.example.test/api/../admin", "https://staging.example.test/api/%2e%2e/x",
+                  "https://staging.example.test/api%2Fx", "https://staging.example.test/./api"]:
+            self.assertEqual(dec(self.s, t, "observe").reason, "target-unparseable", t)
+    def test_host_and_percent_tricks_are_unparseable(self):
+        for t in ["https://shop.example.test%2eevil.test/", "https://sh op.example.test/", "ftp://shop.example.test/",
+                  "file:///tmp/outside.txt", "https://shop.example.test:99999/", "https://shop.example.test:0/",
+                  "https://shop.example.test/ x", "", "app:", "https://[::1/"]:
+            self.assertEqual(dec(self.s, t, "observe").reason, "target-unparseable", repr(t))
+    def test_bare_hosts_and_ports(self):
+        self.assertEqual(ids(self.s, "localhost"), ["local"])
+        self.assertEqual(ids(self.s, "LOCALHOST:3000"), ["local"])
+        self.assertEqual(ids(self.s, "shop.example.test"), ["prod"])
+        for t in ["evil@shop.example.test", "shop.example.test/x", "shop.example.test:abc"]:
+            self.assertEqual(dec(self.s, t, "observe").reason, "target-unparseable", t)
+    def test_bot_matches_case_insensitively(self):
+        s = parse_scope(SCOPE.replace("id: app\n    kind: app\n    match: com.example.shop",
+                                      "id: app\n    kind: bot\n    match: \"@Acme_Bot\""), {})
+        self.assertEqual(ids(s, "bot:@acme_bot"), ["app"])
+        self.assertEqual(ids(s, "app:@acme_bot"), [])
+    def test_third_party_origin_is_scheme_host_and_port(self):
+        self.assertTrue(is_third_party(self.s, "https://cdn.example.test/a/b.js"))
+        for t in ["http://cdn.example.test/", "https://cdn.example.test:8443/", "https://evil.example.test/",
+                  "https://cdn.example.test@evil.example.test/"]:
+            self.assertFalse(is_third_party(self.s, t), t)
+
+class Decisions(unittest.TestCase):
+    def setUp(self): self.s = parse_scope(SCOPE, {})
+    def test_matrix(self):
+        rows = [("https://staging.example.test/api", "observe", {}, "allow", "allowed"),
+                ("http://localhost/", "exploit", {}, "deny", "capability-level"),
+                ("http://localhost/", "active-scan", {}, "allow", "allowed"),
+                ("https://staging.example.test/api", "active-scan", {}, "deny", "ownership-unproven"),
+                ("https://staging.example.test/api", "active-scan", {"owned": True}, "allow", "allowed"),
+                ("https://staging.example.test/api", "exploit", {"owned": True}, "deny", "class-not-allowed"),
+                ("https://shop.example.test/", "observe", {}, "allow", "allowed"),
+                ("https://shop.example.test/", "mutate", {}, "ask", "approval-required"),
+                ("https://shop.example.test/", "mutate", {"approved": True}, "allow", "allowed"),
+                ("https://shop.example.test/", "active-scan", {"owned": True, "approved": True}, "deny", "class-not-allowed"),
+                ("https://cdn.example.test/lib.js", "observe", {}, "allow", "third-party-observe"),
+                ("https://cdn.example.test/lib.js", "mutate", {}, "deny", "third-party-observe-only"),
+                ("https://other.example.test/", "observe", {}, "deny", "out-of-scope"),
+                ("http://localhost/", "fly", {}, "deny", "unknown-class")]
+        for target, cls, kw, verdict, reason in rows:
+            d = dec(self.s, target, cls, **kw)
+            self.assertEqual((d.verdict, d.reason), (verdict, reason), (target, cls, kw))
+    def test_exploit_needs_level_l2_and_ownership_off_local(self):
+        s = parse_scope(SCOPE.replace("capability_level: L0", "capability_level: L2")
+                        .replace("classes: [observe, mutate, active-scan]\n    ownership",
+                                 "classes: [observe, mutate, active-scan, exploit]\n    ownership"), {})
+        self.assertEqual(dec(s, "https://staging.example.test/api", "exploit").reason, "ownership-unproven")
+        self.assertEqual(dec(s, "https://staging.example.test/api", "exploit", owned=True).verdict, "allow")
+    def test_exploit_is_never_allowed_on_production(self):
+        s = parse_scope(SCOPE.replace("capability_level: L0", "capability_level: L2")
+                        .replace("classes: [observe, mutate]\n    rate", "classes: [observe, exploit]\n    rate"), {})
+        d = dec(s, "https://shop.example.test/", "exploit", owned=True, approved=True)
+        self.assertEqual((d.verdict, d.reason), ("deny", "exploit-on-production"))
+    def test_production_active_scan_needs_explicit_class_ownership_and_approval(self):
+        s = parse_scope(SCOPE.replace("classes: [observe, mutate]\n    rate", "classes: [observe, active-scan]\n    rate"), {})
+        self.assertEqual(dec(s, "https://shop.example.test/", "active-scan").reason, "ownership-unproven")
+        self.assertEqual(dec(s, "https://shop.example.test/", "active-scan", owned=True).verdict, "ask")
+        self.assertEqual(dec(s, "https://shop.example.test/", "active-scan", owned=True, approved=True).verdict, "allow")
+    def test_load_is_never_allowed_on_production_and_always_needs_approval(self):
+        s = parse_scope(SCOPE.replace("classes: [observe]", "classes: [observe, load]")
+                        .replace("classes: [observe, mutate]\n    rate", "classes: [observe, load]\n    rate"), {})
+        self.assertEqual(dec(s, "http://192.0.2.10/", "load").verdict, "ask")
+        self.assertEqual(dec(s, "http://192.0.2.10/", "load", approved=True).verdict, "allow")
+        self.assertEqual(dec(s, "https://shop.example.test/", "load", approved=True).reason, "load-on-production")
+    def test_overlapping_targets_take_the_stricter_verdict(self):
+        s = parse_scope(SCOPE.replace("third_party:", "  - id: wide\n    kind: host\n    match: \"*.example.test\"\n"
+                                      "    env: staging\n    classes: [observe, mutate]\nthird_party:"), {})
+        self.assertEqual(dec(s, "https://shop.example.test/", "mutate").verdict, "ask")
+    def test_no_scope_denies_everything(self):
+        self.assertEqual(dec(None, "http://localhost/", "observe").reason, "scope-missing")
+    def test_decision_names_the_target_and_serialises(self):
+        d = dec(self.s, "https://shop.example.test/", "mutate")
+        self.assertEqual(d.to_json(), {"verdict": "ask", "reason": "approval-required",
+                                       "target_id": "prod", "env": "production"})
+        self.assertEqual(dec(self.s, "https://other.example.test/", "observe").to_json(),
+                         {"verdict": "deny", "reason": "out-of-scope", "target_id": None, "env": None})
+    def test_a_failing_ownership_or_approval_callback_counts_as_not_proven(self):
+        def boom(*a): raise RuntimeError("callback failed")
+        d = decide(self.s, "https://staging.example.test/api", "active-scan", ownership_ok=boom, approval_ok=boom)
+        self.assertEqual(d.reason, "ownership-unproven")
+        d = decide(self.s, "https://shop.example.test/", "mutate", ownership_ok=boom, approval_ok=boom)
+        self.assertEqual(d.verdict, "ask")
+
+class Validation(unittest.TestCase):
+    def test_structural_errors_raise_scope_error(self):
+        for text in [SCOPE.replace("version: 1", "version: 2"), "version: 1\nproject: x\n", "- a\n", "a: [1, [2]]\n"]:
+            with self.subTest(text=text[:20]), self.assertRaises(ScopeError):
+                parse_scope(text, {})
+    def test_more_structural_errors(self):
+        for text in ["", "version: true\ntargets: [x]\n", SCOPE + "extra: 1\n",
+                     SCOPE.replace("capability_level: L0", "capability_level: L9"),
+                     SCOPE.replace("lease_budget_eur: 0", "lease_budget_eur: -1"),
+                     SCOPE.replace("project: acme-shop", "project: 12"),
+                     SCOPE.replace("third_party:\n  - https://cdn.example.test", "third_party: nope"),
+                     SCOPE.replace("name: admin", "nick: admin"),
+                     SCOPE.replace("username: ${DEEP_QA_ADMIN_USER}", "username: \"${A} and more\""),
+                     "version: 1\ntargets: []\n", "version: 1\ntargets: 3\n"]:
+            with self.subTest(text=text[:40]), self.assertRaises(ScopeError):
+                parse_scope(text, {})
+    def test_yaml_errors_are_reraised_with_the_line(self):
+        with self.assertRaisesRegex(ScopeError, "line 2"):
+            parse_scope("version: 1\ntargets: &anchor []\n", {})
+    def test_bad_target_is_dropped_with_a_reason_and_the_rest_stays(self):     # Review Focus 2
+        s = parse_scope(SCOPE.replace("env: local\n    classes: [observe, mutate, active-scan, exploit]",
+                                      "env: prod\n    classes: [observe, mutate, active-scan, exploit]"), {})
+        self.assertNotIn("local", [t.id for t in s.targets])
+        self.assertIn("staging", [t.id for t in s.targets])
+        self.assertTrue(any("local" in e and "env" in e for e in s.errors))
+    def test_other_per_target_problems_drop_only_that_target(self):
+        cases = {
+            "id: lab": "id: Lab_1", "kind: cidr": "kind: subnet", "192.0.2.0/24": "192.0.2.0/33",
+            "rate: {rps: 1, burst: 2}": "rate: {rps: 0, burst: 2}",
+            "token: deep-qa-example-token": "token: short",
+            "method: well-known": "method: carrier-pigeon",
+        }
+        for old, new in cases.items():
+            with self.subTest(new=new):
+                s = parse_scope(SCOPE.replace(old, new), {})
+                self.assertEqual(len(s.targets), 4, s.errors)
+                self.assertEqual(len(s.errors), 1, s.errors)
+                self.assertTrue(s.errors[0].startswith("targets["), s.errors)
+    def test_malformed_matches_are_dropped_per_kind(self):
+        bad = [("host", "http://shop.example.test"), ("host", "shop.example.test:80"), ("host", "*.*.example.test"),
+               ("host", "*"), ("url", "shop.example.test"), ("url", "ftp://shop.example.test/"),
+               ("url", "https://user:pw@shop.example.test/"), ("url", "https://shop.example.test/a?x=1"),
+               ("url", "https://shop.example.test/a/../b"), ("cidr", "shop.example.test"), ("bot", "acme_bot"),
+               ("app", "com example"), ("mcp", "a b"), ("cli", " ")]
+        for kind, match in bad:
+            with self.subTest(kind=kind, match=match):
+                text = SCOPE.replace("id: app\n    kind: app\n    match: com.example.shop",
+                                     "id: app\n    kind: %s\n    match: \"%s\"" % (kind, match))
+                s = parse_scope(text, {})
+                self.assertNotIn("app", [t.id for t in s.targets])
+                self.assertTrue(any("malformed match" in e for e in s.errors), s.errors)
+    def test_yes_and_on_are_not_booleans_so_they_fail_as_classes(self):       # Review Focus 2
+        s = parse_scope(SCOPE.replace("classes: [observe]", "classes: [observe, on]"), {})
+        self.assertTrue(any("unknown class 'on'" in e for e in s.errors))
+    def test_credentials_must_be_variable_references(self):                  # Review Focus 2
+        with self.assertRaisesRegex(ScopeError, r"roles\[0\]\.secret must be a \$\{VAR\} reference"):
+            parse_scope(SCOPE.replace("${DEEP_QA_ADMIN_PASSWORD}", "hunter2"), {})
+    def test_match_variables_resolve_from_the_environment(self):
+        text = SCOPE.replace("match: https://staging.example.test/api", "match: ${DEEP_QA_STAGING_URL}")
+        s = parse_scope(text, {"DEEP_QA_STAGING_URL": "https://staging.example.test/api"})
+        self.assertEqual(ids(s, "https://staging.example.test/api/x"), ["staging"])
+        s2 = parse_scope(text, {})
+        self.assertTrue(any("DEEP_QA_STAGING_URL is not set" in e for e in s2.errors))
+        s3 = parse_scope(text, {"DEEP_QA_STAGING_URL": "${OTHER}"})
+        self.assertTrue(any("malformed" in e for e in s3.errors))
+    def test_bad_third_party_origin_is_dropped_with_a_reason(self):
+        s = parse_scope(SCOPE.replace("  - https://cdn.example.test",
+                                      "  - https://cdn.example.test\n  - ftp://x.example.test\n  - https://y.example.test/p"), {})
+        self.assertEqual(s.third_party, ("https://cdn.example.test",))
+        self.assertTrue(any(e.startswith("third_party[1]:") for e in s.errors), s.errors)
+        self.assertTrue(any(e.startswith("third_party[2]:") for e in s.errors), s.errors)
+    def test_duplicate_target_ids_and_sha256(self):
+        with self.assertRaises(ScopeError):
+            parse_scope(SCOPE.replace("id: lab", "id: app"), {})
+        self.assertEqual(parse_scope(SCOPE, {}).sha256, hashlib.sha256(SCOPE.encode()).hexdigest())
+    def test_defaults_and_normalised_fields(self):
+        s = parse_scope(SCOPE, {})
+        self.assertEqual((s.version, s.project, s.capability_level, s.lease_budget_eur), (1, "acme-shop", "L0", 0.0))
+        by = {t.id: t for t in s.targets}
+        self.assertEqual((by["local"].rate.rps, by["local"].rate.burst), (2.0, 5))
+        self.assertEqual((by["prod"].rate.rps, by["prod"].rate.burst), (1.0, 2))
+        self.assertEqual(by["staging"].ownership.method, "well-known")
+        self.assertIsNone(by["local"].ownership)
+        self.assertEqual(by["lab"].classes, ("observe",))
+        minimal = parse_scope("version: 1\ntargets:\n  - id: a\n    kind: host\n    match: localhost\n    env: local\n    classes: [observe]\n", {})
+        self.assertEqual((minimal.project, minimal.capability_level, minimal.third_party, minimal.roles), ("", "L0", (), ()))
+    def test_public_view_keeps_role_values_as_references(self):
+        view = public_view(parse_scope(SCOPE, {}))
+        self.assertEqual(view["roles"], [{"name": "admin", "username": "${DEEP_QA_ADMIN_USER}",
+                                          "secret": "${DEEP_QA_ADMIN_PASSWORD}"}])
+        self.assertEqual(view["sha256"], hashlib.sha256(SCOPE.encode()).hexdigest())
+        self.assertEqual(view["errors"], [])
+        self.assertEqual(view["targets"][2]["rate"], {"rps": 1.0, "burst": 2})
+        self.assertEqual(view["targets"][0]["classes"], ["observe", "mutate", "active-scan", "exploit"])
+
+class LoadScope(unittest.TestCase):
+    def test_absent_file_is_none_and_present_file_parses(self):
+        from scope import load_scope
+        root = make_project(self, {".deep-qa/scope.yml": SCOPE})
+        self.assertIsNone(load_scope(root / ".deep-qa/missing.yml", {}))
+        s = load_scope(paths.scope_file(root), {})
+        self.assertEqual(s.sha256, hashlib.sha256(SCOPE.encode()).hexdigest())
+    def test_unreadable_text_fails_closed(self):
+        from scope import load_scope
+        root = make_project(self, {})
+        (root / ".deep-qa").mkdir()
+        (root / ".deep-qa/scope.yml").write_bytes(b"version: 1\n\xff\xfe\n")
+        with self.assertRaises(ScopeError):
+            load_scope(paths.scope_file(root), {})
+
+class Draft(unittest.TestCase):
+    def test_draft_parses_back_without_exploit_and_with_l0(self):
+        surfaces = {"schema": "deep-qa/surfaces@1", "surfaces": [
+            {"surface": "web", "framework": "nextjs", "path": "."},
+            {"surface": "android", "framework": "expo", "path": "apps/mobile", "ids": {"android": "com.example.shop"}},
+            {"surface": "telegram", "framework": "grammy", "path": "bot"}]}
+        text = draft_text(surfaces)
+        self.assertTrue(text.startswith("# Draft scope"))
+        s = parse_scope(text, {})
+        self.assertEqual(s.capability_level, "L0")
+        self.assertIn(("host", "localhost", "local"), [(t.kind, t.match, t.env) for t in s.targets])
+        self.assertIn(("app", "com.example.shop"), [(t.kind, t.match) for t in s.targets])
+        self.assertTrue(all("exploit" not in t.classes for t in s.targets))
+        self.assertTrue(any("DEEP_QA_BOT_USERNAME is not set" in e for e in s.errors))
+    def test_draft_uses_the_project_name_and_placeholders_and_never_production(self):
+        text = draft_text({"project": "acme-shop", "surfaces": [
+            {"surface": "ios", "path": "."}, {"surface": "android", "path": "."}, {"surface": "cli", "path": "."},
+            {"surface": "api", "path": "."}]})
+        s = parse_scope(text, {"DEEP_QA_APP_ID": "com.example.shop", "DEEP_QA_CLI_NAME": "acme"})
+        self.assertEqual(s.errors, ())
+        self.assertEqual(s.project, "acme-shop")
+        by = {t.id: t for t in s.targets}
+        self.assertEqual(len(by), len(s.targets))
+        self.assertEqual({t.kind for t in s.targets}, {"host", "app", "cli"})
+        self.assertEqual(sum(1 for t in s.targets if t.kind == "app"), 2)
+        self.assertTrue(all(t.env == "local" for t in s.targets))
+        self.assertEqual(draft_text({"surfaces": []}).count("project: my-project"), 1)
+    def test_draft_header_documents_classes_envs_and_roles(self):
+        head = draft_text({"surfaces": []}).split("version:")[0]
+        for word in ["observe", "mutate", "active-scan", "exploit", "load", "local", "staging", "production",
+                     ".deep-qa/scope.yml", "${DEEP_QA_"]:
+            self.assertIn(word, head)
+
+class Paths(unittest.TestCase):
+    def test_locations_and_run_ids(self):
+        root = make_project(self, {})
+        self.assertEqual(paths.scope_file(root), root / ".deep-qa" / "scope.yml")
+        self.assertEqual(paths.draft_file(root), root / ".deep-qa" / "scope.draft.yml")
+        for fn, name in [(paths.approvals_dir, "approvals"), (paths.cache_dir, "cache"), (paths.runs_dir, "runs")]:
+            self.assertEqual(fn(root), root / ".deep-qa" / name)
+        self.assertEqual(paths.state_dir(root), root / paths.STATE_DIR)
+        rid = paths.new_run_id(0, rand=lambda n: b"\xab\xcd"[:n])
+        self.assertEqual(rid, "19700101-000000-abcd")
+        self.assertRegex(paths.new_run_id(1798934400.0), paths.RUN_ID_RE)
+        self.assertEqual(paths.run_dir(root, rid), root / ".deep-qa" / "runs" / rid)
+    def test_hostile_run_ids_are_refused(self):                                # Review Focus 5
+        root = make_project(self, {})
+        for bad in ["../../x", "20260101-000000-abcd/..", "20260101-000000-abcd\n", "20260101-000000-ABCD",
+                    "٢٠٢٦٠١٠١-000000-abcd", "", "..", "/tmp/outside"]:
+            with self.subTest(run_id=bad), self.assertRaises(ValueError):
+                paths.run_dir(root, bad)
+    def test_id_patterns(self):
+        for ok in ["a", "staging-1", "0abc"]:
+            self.assertTrue(paths.ID_RE.fullmatch(ok), ok)
+        for bad in ["", "-a", "A", "a/b", "a" * 64, "a b"]:
+            self.assertFalse(paths.ID_RE.fullmatch(bad), bad)
+        self.assertTrue(paths.FLOW_RE.fullmatch("login.v2_a-b"))
+        self.assertFalse(paths.FLOW_RE.fullmatch("../x"))
+        self.assertEqual(paths.SURFACES, ("web", "android", "ios", "api", "mcp", "cli", "telegram", "security"))
+
+if __name__ == "__main__":
+    unittest.main()
