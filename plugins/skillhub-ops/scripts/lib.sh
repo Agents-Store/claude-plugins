@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034,SC2088
+# Shared helpers of the skillhub-ops scripts. Sourced, never run on its own.
+# Nothing here prints a token: every line shown to the user goes through sh_mask.
+
+SH_ENTRY_RE='^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9._-]*$'
+SH_VERSION_RE='^[0-9A-Za-z][0-9A-Za-z._-]*$'
+SH_SKILL_NAME_RE='^[a-z0-9][a-z0-9._-]{0,63}$'
+SH_SHELF_RE='^[a-z0-9][a-z0-9_-]*$'
+
+sh_die() { # sh_die CODE MESSAGE...
+  local code="$1"; shift
+  printf 'error: %s\n' "$*" | sh_mask >&2
+  exit "$code"
+}
+
+# Hide registry tokens (sk_...) and credentials inside URLs (//user:pass@host).
+sh_mask() {
+  # No condition on the character before sk_ (a token glued to a letter or to %3D must still be hidden);
+  # the 12-character minimum keeps short words such as task_queue_id readable.
+  sed -E -e 's/sk_[A-Za-z0-9_-]{12,}/sk_***/g' -e 's#(://)[^/@[:space:]]+@#\1***@#g'
+}
+
+sh_say() { printf '%s\n' "$*" | sh_mask; }
+
+# One block of the mutation plan: sh_block NAME LINE...
+sh_block() {
+  local name="$1"; shift
+  printf '\n%s\n' "$name"
+  local l
+  for l in "$@"; do printf '  %s\n' "$l" | sh_mask; done
+}
+
+sh_need() { command -v "$1" >/dev/null 2>&1 || sh_die 1 "$1 is required but not on PATH"; }
+
+sh_config_file() { printf '%s' "${SKILLHUB_CONFIG:-$HOME/.config/agents-store/skillhub.json}"; }
+
+sh_expand_home() { # a leading ~ becomes $HOME
+  case "$1" in
+    "~") printf '%s' "$HOME" ;;
+    "~/"*) printf '%s/%s' "$HOME" "${1#"~/"}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# Loads CFG_REGISTRY, CFG_SKILLS_REPO, CFG_CHECKOUT from the machine config.
+sh_load_config() {
+  local f; f="$(sh_config_file)"
+  CFG_REGISTRY=""; CFG_SKILLS_REPO=""; CFG_CHECKOUT=""
+  [ -f "$f" ] || return 0
+  sh_need jq
+  jq -e 'type == "object"' "$f" >/dev/null 2>&1 || sh_die 1 "config $f is not a JSON object"
+  CFG_REGISTRY="$(jq -r '.registry // ""' "$f")"
+  CFG_SKILLS_REPO="$(jq -r '.skillsRepo // ""' "$f")"
+  CFG_CHECKOUT="$(sh_expand_home "$(jq -r '.checkout // ""' "$f")")"
+}
+
+# The CLI as an argv array in SH_CLI. AGENTS_STORE_CLI replaces the binary (tests).
+sh_cli_init() {
+  SH_CLI=("${AGENTS_STORE_CLI:-agents-store}")
+  # The machine config decides the registry, even when the environment names another one.
+  if [ -n "${CFG_REGISTRY:-}" ]; then export AGENTS_STORE_REGISTRY="$CFG_REGISTRY"; fi
+}
+
+sh_cli_present() { command -v "${AGENTS_STORE_CLI:-agents-store}" >/dev/null 2>&1; }
+
+# Run the CLI with no stdin, output masked, exit status kept. Output goes to $SH_OUT.
+sh_cli_run() {
+  local rc=0
+  SH_OUT="$("${SH_CLI[@]}" "$@" </dev/null 2>&1)" || rc=$?
+  SH_OUT="$(printf '%s' "$SH_OUT" | sh_mask)"
+  return "$rc"
+}
+
+# Validates one list entry; sets E_COORD, E_SLUG, E_VERSION (empty = follow latest).
+sh_parse_entry() {
+  local entry="$1"
+  E_COORD="${entry%%@*}"; E_VERSION=""
+  case "$entry" in *@*) E_VERSION="${entry#*@}" ;; esac
+  [[ "$E_COORD" =~ $SH_ENTRY_RE ]] || return 1
+  if [[ "$entry" == *@* ]]; then [[ "$E_VERSION" =~ $SH_VERSION_RE ]] || return 1; fi
+  E_SLUG="${E_COORD#*/}"
+  return 0
+}
+
+# Prints the entries of PROJECT/.agents-store-skills.json, one per line.
+sh_list_entries() { # sh_list_entries FILE
+  jq -er '.skills | if type == "array" then .[] | if type == "string" then . else "<not-a-string>" end else error("skills is not an array") end' "$1"
+}
+
+sh_abs_dir() { (cd "$1" 2>/dev/null && pwd) || return 1; }
+
+# Shell-quoted words for a printed command line (every path goes through this).
+sh_q() { printf '%q ' "$@" | sed 's/ $//'; }
+
+# whoami against the configured registry (explicit flag, whatever the environment says).
+sh_whoami() {
+  if [ -n "${CFG_REGISTRY:-}" ]; then sh_cli_run whoami --registry "$CFG_REGISTRY"; else sh_cli_run whoami; fi
+}
+
+# Do the files of an installed skill still match the hashes in its marker? 0 = unchanged.
+# Same rule as the CLI: sha256 of every regular file except .skillhub/metadata.json, keyed by relative path.
+# A marker without a "files" map cannot prove anything: it counts as changed.
+sh_skill_unchanged() { # sh_skill_unchanged DIR
+  local dir="$1" marker="$1/.skillhub/metadata.json" want have
+  want="$(jq -c '.files // empty' "$marker" 2>/dev/null)" || return 1
+  [ -n "$want" ] || return 1
+  have="$(cd "$dir" && find . -type f ! -path ./.skillhub/metadata.json -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum 2>/dev/null \
+    | jq -R -s 'split("\n") | map(select(length > 0) | capture("^(?<h>[0-9a-f]{64})  \\./(?<p>.*)$")) | map({(.p): .h}) | add // {}')" || return 1
+  jq -en --argjson a "$want" --argjson b "$have" '$a == $b' >/dev/null 2>&1
+}
+
+# Is NS/SLUG installed at DIR according to this machine's inventory (~/.skillhub/inventory.json)? 0 = yes.
+sh_in_inventory() { # sh_in_inventory NS SLUG DIR
+  local inv="$HOME/.skillhub/inventory.json" d want
+  [ -f "$inv" ] || return 1
+  want="$(realpath -m -- "$3")"
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    [ "$(realpath -m -- "$d")" = "$want" ] && return 0
+  done < <(jq -r --arg ns "$1" --arg s "$2" '.items[]? | select(.namespace == $ns and .slug == $s) | .targets[]?.installDir' "$inv" 2>/dev/null)
+  return 1
+}

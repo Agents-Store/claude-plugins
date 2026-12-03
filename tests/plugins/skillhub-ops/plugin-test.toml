@@ -1,0 +1,42 @@
+# skillhub-ops: four bash scripts around the agents-store CLI. Their behaviour is code, so each suite is a unit test.
+# The suites use local bare git repositories and a fake CLI (AGENTS_STORE_CLI): no network, no registry.
+[[unit]]
+name = "skillhub-ops publish"
+run = "bash tests/plugins/skillhub-ops/publish.test.sh"
+cwd = "."                      # relative to the repository root
+needs = ["bash", "git", "jq", "tar"]
+timeout = 300
+
+[[unit]]
+name = "skillhub-ops sync"
+run = "bash tests/plugins/skillhub-ops/sync.test.sh"
+cwd = "."
+needs = ["bash", "jq"]
+timeout = 300
+
+[[unit]]
+name = "skillhub-ops add"
+run = "bash tests/plugins/skillhub-ops/add.test.sh"
+cwd = "."
+needs = ["bash", "jq"]
+timeout = 300
+
+[[unit]]
+name = "skillhub-ops setup"
+run = "bash tests/plugins/skillhub-ops/setup.test.sh"
+cwd = "."
+needs = ["bash", "jq"]
+timeout = 300
+
+[[unit]]
+name = "skillhub-ops status"
+run = "bash tests/plugins/skillhub-ops/status.test.sh"
+cwd = "."
+needs = ["bash", "jq"]
+timeout = 300
+
+[upstream]
+[[upstream.source]]
+kind = "npm"
+id = "agents-store"
+pinned = "0.2.0"

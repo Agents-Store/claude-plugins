@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# A fake agents-store CLI that behaves like the real 0.2.0 where the plugin depends on it:
+#   skill add <coord> ...    installs into ./.claude/skills/<slug>, writes the marker with per-file hashes and the
+#                            machine inventory ($HOME/.skillhub/inventory.json); an existing folder fails with
+#                            "already installed" unless --force, and --force needs a marker of the same skill
+#   skill update <coord> ... works only for skills in the inventory ("not installed" otherwise); refuses a folder whose
+#                            files differ from the marker with "local changes detected" unless --force; --check only reports
+#   skill remove <coord>     drops the inventory entry and the folder
+#   whoami                   prints a fixed identity
+# Every call is logged to $FAKE_LOG. FAKE_LEAK_TOKEN=1 prints a token-looking string; FAKE_LATEST is the "latest" version.
+{
+  printf 'cwd=%s argv=' "$PWD"
+  printf '%s|' "$@"
+  printf ' stdin_bytes=%s registry=%s\n' "$(cat 2>/dev/null | wc -c)" "${AGENTS_STORE_REGISTRY:-}"
+} >>"${FAKE_LOG:?}"
+[ -z "${FAKE_LEAK_TOKEN:-}" ] || echo "using key sk_live_abcDEF123-xyz"
+
+INV="$HOME/.skillhub/inventory.json"
+LATEST="${FAKE_LATEST:-2.0.0}"
+has_flag() { local f="$1"; shift; local a; for a in "$@"; do [ "$a" = "$f" ] && return 0; done; return 1; }
+opt_value() { local f="$1"; shift; local prev=""; local a; for a in "$@"; do [ "$prev" = "$f" ] && { printf '%s' "$a"; return; }; prev="$a"; done; }
+files_json() { # path -> sha256 of every file but .skillhub/metadata.json, like the real CLI
+  (cd "$1" && find . -type f ! -path ./.skillhub/metadata.json -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum \
+    | jq -R -s 'split("\n") | map(select(length > 0) | capture("^(?<h>[0-9a-f]{64})  \\./(?<p>.*)$")) | map({(.p): .h}) | add // {}')
+}
+inv_read() { [ -f "$INV" ] && cat "$INV" || echo '{"items":[]}'; }
+inv_add() { # ns slug version dir
+  mkdir -p "$(dirname "$INV")"
+  inv_read | jq --arg ns "$1" --arg s "$2" --arg v "$3" --arg d "$4" \
+    '.items = ([.items[] | select(.namespace != $ns or .slug != $s)] + [{registry:"https://skills.example.com",namespace:$ns,slug:$s,version:$v,targets:[{agent:"claude-code",installDir:$d}]}])' >"$INV.tmp" && mv "$INV.tmp" "$INV"
+}
+inv_has() { inv_read | jq -e --arg ns "$1" --arg s "$2" '.items[] | select(.namespace == $ns and .slug == $s)' >/dev/null; }
+install_into() { # coord version dir
+  local ns="${1%/*}" slug="${1#*/}" ver="$2" dir="$3"
+  rm -rf "$dir"; mkdir -p "$dir/.skillhub"
+  printf -- '---\nname: %s\ndescription: fake\n---\ninstalled %s %s\n' "$slug" "$1" "$ver" >"$dir/SKILL.md"
+  jq -n --arg ns "$ns" --arg s "$slug" --arg v "$ver" --argjson f "$(files_json "$dir")" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{schemaVersion:1,registry:"https://skills.example.com",namespace:$ns,slug:$s,version:$v,files:$f,source:"skillhub",agent:"claude-code",installedAt:$t}' >"$dir/.skillhub/metadata.json"
+  inv_add "$ns" "$slug" "$ver" "$dir"
+}
+fail() { echo "error: $*" >&2; exit 1; }
+
+case "${1:-} ${2:-}" in
+  "skill add")
+    coord="$3"; slug="${coord#*/}"; ns="${coord%/*}"; dir="$PWD/.claude/skills/$slug"
+    ver="$(opt_value --version "$@")"; ver="${ver:-$LATEST}"
+    if [ -e "$dir" ]; then
+      has_flag --force "$@" || fail "skill already installed at $dir (pass --force to replace a same-source installation)"
+      [ -f "$dir/.skillhub/metadata.json" ] || fail "cannot verify Agents Store ownership of $dir"
+      [ "$(jq -r '.namespace + "/" + .slug' "$dir/.skillhub/metadata.json")" = "$coord" ] || fail "source conflict at $dir"
+    fi
+    install_into "$coord" "$ver" "$dir"; echo "ok $coord $ver" ;;
+  "skill update")
+    coord="$3"; slug="${coord#*/}"; ns="${coord%/*}"
+    inv_has "$ns" "$slug" || fail "skill \"$coord\" is not installed"
+    root="$(opt_value --dir "$@")"; dir="$root/$slug"
+    cur="$(jq -r .version "$dir/.skillhub/metadata.json")"
+    if has_flag --check "$@"; then
+      if [ "$cur" = "$LATEST" ]; then echo "$coord is up to date ($cur)"; else echo "$coord: update available $cur -> $LATEST"; fi
+      exit 0
+    fi
+    if ! has_flag --force "$@" && [ "$(files_json "$dir")" != "$(jq -c .files "$dir/.skillhub/metadata.json" | jq .)" ]; then
+      fail "local changes detected at $dir"
+    fi
+    install_into "$coord" "$LATEST" "$dir"; echo "ok $coord $LATEST" ;;
+  "skill remove")
+    coord="$3"; slug="${coord#*/}"; ns="${coord%/*}"
+    inv_read | jq --arg ns "$ns" --arg s "$slug" '.items |= map(select(.namespace != $ns or .slug != $s))' >"$INV.tmp" && mv "$INV.tmp" "$INV"
+    echo "removed $coord" ;;
+  "whoami "*) echo "Jane Doe <jane@example.com>" ;;
+  "skill list") echo "(list)" ;;
+esac
+exit 0

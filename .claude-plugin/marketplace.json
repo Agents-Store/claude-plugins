@@ -1164,6 +1164,27 @@
         "agents-store"
       ],
       "category": "operations"
+    },
+    {
+      "name": "skillhub-ops",
+      "source": "./plugins/skillhub-ops",
+      "description": "Operate a SkillHub skills registry with the agents-store CLI: publish a skill from any project folder through the skills repository, keep every project in sync with the library, add a library skill to a project, give a person a read-only key, and check what is installed and what can be updated.",
+      "version": "1.0.0",
+      "author": {
+        "name": "AGENTS.STORE"
+      },
+      "keywords": [
+        "skillhub",
+        "skills",
+        "registry",
+        "agents-store",
+        "shelf",
+        "publish",
+        "sync",
+        "library",
+        "ops"
+      ],
+      "category": "operations"
     }
   ]
 }
