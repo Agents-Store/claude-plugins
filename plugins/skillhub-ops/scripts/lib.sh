@@ -180,3 +180,143 @@ in the library's allowed-signers list. To publish from this machine:
   3. give the public line that skillhub-setup.sh prints to the library administrator, so the key is added to the allowed-signers list
 TXT
 }
+
+# ---- the preview: what an update changes ---------------------------------------------------------------------------------------
+# Text that came from a downloaded skill is data, never a terminal command: control characters (the escape character
+# above all) are removed, long lines are cut, and anything shaped like a token is masked.
+sh_clean_text() { LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C cut -b1-300 | sh_mask; }
+
+sh_marker_version() { jq -r '.version // "?"' "$1/.skillhub/metadata.json" 2>/dev/null || echo "?"; }
+
+# Which key a CLI call would use, decided the way the CLI decides it (the registry from the environment or the CLI's own
+# config, the token from the matching environment variable, else the stored login), without printing any of it.
+# Sets PV_REG, PV_TOKEN (an environment token, may be empty) and PV_SRC (env | stored). Returns 1 when there is no key.
+sh_preview_auth() {
+  PV_REG=""; PV_TOKEN=""; PV_SRC=""
+  local reg="" tok="" cfg="$HOME/.skillhub/config.json" cred="$HOME/.skillhub/credentials.json"
+  if [ -n "${AGENTS_STORE_REGISTRY:-}" ]; then reg="$AGENTS_STORE_REGISTRY"; tok="${AGENTS_STORE_TOKEN:-}"
+  elif [ -n "${SKILLHUB_REGISTRY:-}" ]; then reg="$SKILLHUB_REGISTRY"; tok="${SKILLHUB_TOKEN:-}"
+  else
+    [ ! -f "$cfg" ] || reg="$(jq -r '.registry // ""' "$cfg" 2>/dev/null || true)"
+    reg="${reg:-https://skills.agents.store}"; tok="${AGENTS_STORE_TOKEN:-}"
+  fi
+  while [ "${reg%/}" != "$reg" ]; do reg="${reg%/}"; done
+  PV_REG="$reg"
+  if [ -n "$tok" ]; then PV_TOKEN="$tok"; PV_SRC="env"; return 0; fi
+  if [ -f "$cred" ] && jq -e --arg r "$reg" '.tokens[$r] | strings | length > 0' "$cred" >/dev/null 2>&1; then PV_SRC=stored; return 0; fi
+  return 1
+}
+
+# sh_preview_home DIR: a throwaway HOME for the CLI, so its inventory (HOME/.skillhub/inventory.json) is never this
+# machine's. A stored login is copied in as the token of the one registry in use, nothing else; DIR is removed by the caller.
+sh_preview_home() {
+  local h="$1" cred="$HOME/.skillhub/credentials.json"
+  mkdir -p "$h/.skillhub" && chmod 700 "$h" "$h/.skillhub" || return 1
+  if [ "$PV_SRC" = stored ]; then
+    ( umask 077; jq --arg r "$PV_REG" '{tokens: {($r): .tokens[$r]}}' "$cred" >"$h/.skillhub/credentials.json" ) || return 1
+  fi
+}
+
+# sh_preview_cli HOME STAGE ARGS...: run the CLI in STAGE with the throwaway HOME; the key travels in the environment of that
+# one process only (never in an argument). Output (cleaned) in $SH_OUT, status returned.
+sh_preview_cli() {
+  local h="$1" stage="$2" rc=0; shift 2
+  SH_OUT="$(
+    cd "$stage" || exit 1
+    export HOME="$h" AGENTS_STORE_REGISTRY="$PV_REG"
+    unset SKILLHUB_REGISTRY SKILLHUB_TOKEN AGENTS_STORE_TOKEN
+    [ -z "$PV_TOKEN" ] || export AGENTS_STORE_TOKEN="$PV_TOKEN"
+    exec "${SH_CLI[@]}" "$@" </dev/null 2>&1
+  )" || rc=$?
+  SH_OUT="$(printf '%s' "$SH_OUT" | sh_clean_text)"
+  return "$rc"
+}
+
+# sh_tree_list DIR: the regular files and symlinks of a skill folder, NUL-separated, sorted; the CLI marker folder
+# .skillhub is ignored.
+sh_tree_list() {
+  [ -d "$1" ] || return 0
+  (cd "$1" && find . \( -type f -o -type l \) ! -path './.skillhub/*' -print0 | LC_ALL=C sort -z)
+}
+
+# sh_tree_same A B: 0 when two entries are the same (a symlink only equals a symlink with the same target).
+sh_tree_same() {
+  if [ -L "$1" ] || [ -L "$2" ]; then
+    [ -L "$1" ] && [ -L "$2" ] && [ "$(readlink "$1")" = "$(readlink "$2")" ]
+    return
+  fi
+  cmp -s "$1" "$2"
+}
+
+# sh_tree_report OLD NEW INDENT LABEL: what NEW changes against OLD (OLD may be an absent folder = a new skill), as lines
+# on stdout: the version, the files added / removed / changed, and a unified diff of the changed and added text files,
+# capped at SKILLHUB_DIFF_LINES lines (default 200). Symlinks and binary files are named, never read or shown.
+# SH_SCRATCH must name a private folder.
+sh_tree_report() {
+  local old="$1" new="$2" ind="$3" label="$4" cap="${SKILLHUB_DIFF_LINES:-200}" f rel n kind pad note total
+  local -a olds=() news=() added=() removed=() changed=()
+  local -A in_old=() in_new=() note_of=()
+  [[ "$cap" =~ ^[0-9]+$ ]] || cap=200
+  mapfile -d '' -t olds < <(sh_tree_list "$old")
+  mapfile -d '' -t news < <(sh_tree_list "$new")
+  for f in "${olds[@]}"; do in_old[$f]=1; done
+  for f in "${news[@]}"; do in_new[$f]=1; done
+  for f in "${olds[@]}"; do [ -n "${in_new[$f]:-}" ] || removed+=("$f"); done
+  for f in "${news[@]}"; do
+    if [ -z "${in_old[$f]:-}" ]; then added+=("$f"); elif ! sh_tree_same "$old/$f" "$new/$f"; then changed+=("$f"); fi
+  done
+
+  local oldv="" newv; newv="$(sh_marker_version "$new")"
+  [ ! -f "$old/.skillhub/metadata.json" ] || oldv="$(sh_marker_version "$old")"
+  if [ -n "$oldv" ]; then printf '%sversion: %s -> %s (%s)\n' "$ind" "$oldv" "$newv" "$label" | sh_clean_text
+  elif [ -d "$old" ]; then printf '%sversion: %s (%s)\n' "$ind" "$newv" "$label" | sh_clean_text
+  else printf '%sversion: %s (new, %s)\n' "$ind" "$newv" "$label" | sh_clean_text; fi
+  if [ $((${#added[@]} + ${#removed[@]} + ${#changed[@]})) -eq 0 ]; then
+    printf '%sno file differs from the installed copy\n' "$ind"; return 0
+  fi
+
+  # The diff goes through a scratch file so a huge skill never sits in a shell variable. A symlink is never read (it could
+  # point at any file of this machine); a binary file is only named.
+  local d="$SH_SCRATCH/diff.txt" out; : >"$d"
+  for f in "${changed[@]}"; do
+    rel="${f#./}"
+    if [ -L "$old/$f" ] || [ -L "$new/$f" ]; then note_of[$f]="symlink"; continue; fi
+    out="$(diff -u --label "a/$rel" --label "b/$rel" "$old/$f" "$new/$f" 2>/dev/null | head -n 1)"
+    if [[ "$out" == "Binary files "* ]]; then note_of[$f]="binary"; continue; fi
+    diff -u --label "a/$rel" --label "b/$rel" "$old/$f" "$new/$f" >>"$d" 2>/dev/null || true
+  done
+  for f in "${added[@]}"; do
+    rel="${f#./}"
+    if [ -L "$new/$f" ]; then note_of[$f]="symlink"; continue; fi
+    out="$(diff -u --label /dev/null --label "b/$rel" /dev/null "$new/$f" 2>/dev/null | head -n 1)"
+    if [[ "$out" == "Binary files "* ]]; then note_of[$f]="binary"; continue; fi
+    diff -u --label /dev/null --label "b/$rel" /dev/null "$new/$f" >>"$d" 2>/dev/null || true
+  done
+
+  printf '%sfiles: %d added, %d removed, %d changed\n' "$ind" "${#added[@]}" "${#removed[@]}" "${#changed[@]}"
+  for kind in added removed changed; do
+    local -a list=()
+    case "$kind" in added) list=("${added[@]}") ;; removed) list=("${removed[@]}") ;; changed) list=("${changed[@]}") ;; esac
+    n=0
+    for f in "${list[@]}"; do
+      n=$((n + 1))
+      if [ "$n" -gt 40 ]; then printf '%s  … %d more %s files\n' "$ind" $((${#list[@]} - 40)) "$kind"; break; fi
+      pad="$kind:"; while [ "${#pad}" -lt 8 ]; do pad="$pad "; done
+      note=""
+      case "${note_of[$f]:-}" in
+        symlink) [ -L "$new/$f" ] && note=" (symlink to $(readlink "$new/$f"), not followed)" || note=" (symlink, not followed)" ;;
+        binary) note=" (binary, no diff shown)" ;;
+      esac
+      [ "$kind" != removed ] || note=""
+      printf '%s  %s %s%s\n' "$ind" "$pad" "${f#./}" "$note" | sh_clean_text
+    done
+  done
+
+  total="$(wc -l <"$d" | tr -d ' ')"
+  if [ "$total" -gt 0 ]; then
+    printf '%sdiff of the changed and added text files:\n' "$ind"
+    head -n "$cap" "$d" | sh_clean_text | sed "s/^/$ind  /"
+    [ "$total" -le "$cap" ] || printf '%s  … %d more lines\n' "$ind" $((total - cap))
+  fi
+  rm -f "$d"
+}

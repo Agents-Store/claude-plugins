@@ -1,6 +1,6 @@
 ---
-description: Set up this machine for a SkillHub registry - check node, npm and the agents-store CLI, write the machine config, explain how to store a key, and run whoami
-argument-hint: "[--registry URL] [--skills-repo URL] [--checkout PATH] [--yes]"
+description: Set up this machine for a SkillHub registry - check node, npm and the agents-store CLI, write the machine config, report the signing key of the publish, explain how to store a key, and run whoami
+argument-hint: "[--registry URL] [--skills-repo URL] [--checkout PATH] [--signing-key PATH] [--yes]"
 allowed-tools: ["Bash", "Read", "Skill"]
 ---
 
@@ -15,8 +15,8 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/skillhub-setup.sh $ARGUMENTS
 The script prints the eight blocks of the plan; show them to the user as they are:
 
 - `TARGET` - the config file, the registry, the skills repository and the local checkout.
-- `PRECHECK` - node, npm, the CLI and the existing config.
-- `CHANGE` - the CLI install (only when it is missing) and the config write.
+- `PRECHECK` - node, npm, the CLI, the existing config and the signing key (present with its fingerprint, missing, or not configured).
+- `CHANGE` - the CLI install (only when it is missing) and the config write (registry, skillsRepo, checkout and, when set, signingKey).
 - `BACKUP` - the old config is copied to `skillhub.json.bak.<timestamp>` first.
 - `IMPACT` - the config file on this machine; with `--yes` the CLI is installed globally with npm when it is missing; the registry is contacted only after `--yes`.
 - `VALIDATE` - `agents-store whoami --registry <registry>`, read-only, run only after `--yes` wrote the config.
@@ -28,6 +28,16 @@ To apply after the user's yes:
 ```bash
 ${CLAUDE_PLUGIN_ROOT}/scripts/skillhub-setup.sh $ARGUMENTS --yes
 ```
+
+## The signing key
+
+The library publishes only commits signed with an SSH key from its allowed-signers list. The script never creates a key; it reports the one in `signingKey` of the config (or given with `--signing-key PATH`, which `--yes` writes into the config; an existing `signingKey` is kept when the config is rewritten). When the key is present it prints the public line for the library administrator:
+
+```
+<label> namespaces="git" <public key>
+```
+
+When it is missing or not configured it prints how to create one (`ssh-keygen -t ed25519 -f <path> -C <label>`), where to put it and why. Show this to the user and let them run `ssh-keygen` themselves; a passphrase-protected key must be held by ssh-agent and configured by its `.pub` file.
 
 ## Rules
 

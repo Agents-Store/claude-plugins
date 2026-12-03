@@ -208,4 +208,186 @@ run_rollback "$RB" >/dev/null 2>&1
 assert_eq "the executed rollback restored the old version" "1.2.0" "$(version_of beta)"
 check "the rollback left the project's other files alone" test -f "$P/.claude/skills/own/extra.txt"
 
+# ===================================== the preview: what an update changes ======================================================
+# A dry run with a key downloads every added or updated skill into a private temporary folder and shows what it changes.
+export FAKE_PAYLOADS="$T_TMP/payloads"
+mk_payload() { # mk_payload COORD VERSION : an empty "registry" folder for that version; prints its path
+  local d="$FAKE_PAYLOADS/${1%/*}__${1#*/}/$2"; rm -rf "$d"; mkdir -p "$d"; printf '%s' "$d"
+}
+tree_hash() { # every name, type, mode, size, mtime and content of a folder, as one digest
+  (cd "$1" && { find . -printf '%p %y %m %s %T@\n' | LC_ALL=C sort; find . -type f -exec sha256sum {} + | LC_ALL=C sort; }) | sha256sum | cut -d' ' -f1
+}
+KEY_ENV=sk_live_envtoken1234567; KEY_STORED=sk_live_storedtoken7654321
+DECOY="$T_TMP/decoy-secret.txt"; printf 'the content of a local file that must never be shown\n' >"$DECOY"
+
+d="$(mk_payload demo/alpha 1.0.0)"; mkdir -p "$d/references" "$d/assets"
+printf -- '---\nname: alpha\ndescription: demo\n---\nold line\nkeep line\n' >"$d/SKILL.md"
+printf 'gone\n' >"$d/references/old.md"; printf 'same\n' >"$d/references/keep.md"; printf '\000\001\002' >"$d/assets/logo.bin"
+d="$(mk_payload demo/alpha 2.0.0)"; mkdir -p "$d/references" "$d/assets"
+printf -- '---\nname: alpha\ndescription: demo\n---\nnew line\nkeep line\n' >"$d/SKILL.md"
+printf 'brand new file\n' >"$d/references/new.md"; printf 'same\n' >"$d/references/keep.md"; printf '\000\011\002' >"$d/assets/logo.bin"
+ln -s "$DECOY" "$d/link"
+printf 'escape \033[31mred\033[0m text\n' >"$d/references/ansi.md"
+d="$(mk_payload demo/fresh 2.0.0)"; mkdir -p "$d/scripts"
+printf -- '---\nname: fresh\ndescription: demo\n---\nhello\n' >"$d/SKILL.md"; printf '#!/bin/sh\necho hi\n' >"$d/scripts/run.sh"
+
+preview_project() { # a project with alpha installed at 1.0.0 (follows latest = 2.0.0) and a new skill fresh
+  new_project "$1" demo/alpha demo/fresh
+  fake_install demo/alpha 1.0.0
+}
+
+# -- with an env key: files and diff, and nothing is touched --------------------------------------------------------------
+preview_project pv1
+export AGENTS_STORE_REGISTRY=https://skills.example.com AGENTS_STORE_TOKEN="$KEY_ENV"
+proj_before="$(tree_hash "$P")"; home_before="$(tree_hash "$HOME/.skillhub")"; inv_before="$(sha256sum <"$HOME/.skillhub/inventory.json")"
+: >"$FAKE_LOG"
+run "$SYNC" --dir "$P"
+unset AGENTS_STORE_REGISTRY AGENTS_STORE_TOKEN
+assert_eq "the dry run with a key exits 0" 0 "$RC"
+assert_contains "shows the version that would be installed" "$OUT" "version: 1.0.0 -> 2.0.0"
+assert_contains "a new skill shows its version" "$OUT" "version: 2.0.0 (new"
+assert_contains "lists an added file" "$OUT" "added:   references/new.md"
+assert_contains "lists a removed file" "$OUT" "removed: references/old.md"
+assert_contains "lists a changed file" "$OUT" "changed: SKILL.md"
+assert_contains "a binary file is named, not shown" "$OUT" "changed: assets/logo.bin (binary, no diff shown)"
+assert_contains "shows the unified diff of a changed text file" "$OUT" "-old line"
+assert_contains "the diff shows the added line" "$OUT" "+new line"
+assert_contains "the diff names the file" "$OUT" "+++ b/SKILL.md"
+assert_contains "the diff of an added text file is shown" "$OUT" "+brand new file"
+assert_contains "a new skill lists its files" "$OUT" "added:   scripts/run.sh"
+assert_not_contains "the unchanged file is not listed" "$OUT" "references/keep.md"
+assert_not_contains "the CLI marker folder is ignored" "$OUT" ".skillhub"
+assert_not_contains "a symlink is not followed" "$OUT" "the content of a local file"
+assert_contains "a symlink is named with its target" "$OUT" "link (symlink to $DECOY, not followed)"
+assert_not_contains "the key is never printed" "$OUT" "$KEY_ENV"
+assert_eq "no escape character reaches the terminal" 0 "$(printf '%s' "$OUT" | grep -c "$(printf '\033')")"
+assert_contains "text of a file with an escape sequence is shown without it" "$OUT" "escape [31mred[0m text"
+assert_eq "the project folder is byte-identical afterwards" "$proj_before" "$(tree_hash "$P")"
+assert_eq "this machine's CLI state is byte-identical afterwards" "$home_before" "$(tree_hash "$HOME/.skillhub")"
+assert_eq "the real inventory file is byte-identical" "$inv_before" "$(sha256sum <"$HOME/.skillhub/inventory.json")"
+assert_eq "no temporary folder is left" "" "$(ls -A "$TMPDIR")"
+assert_contains "the plan still has its CHANGE actions" "$OUT" "update: demo/alpha"
+assert_contains "the plan says the dry run contacts the registry" "$OUT" "downloads each added or updated skill into a private temporary folder"
+assert_contains "the CLI downloaded into a folder outside the project" "$(log)" "cwd=$TMPDIR/"
+assert_not_contains "the CLI never ran inside the project in a dry run" "$(log)" "cwd=$P "
+assert_not_contains "the CLI ran with a throwaway HOME" "$(log)" "home=$HOME "
+assert_contains "the throwaway HOME is under the private temporary folder" "$(log)" "home=$TMPDIR/"
+assert_contains "the key reached the CLI through the environment" "$(log)" "auth=env"
+assert_not_contains "no key on a command line" "$(log)" "$KEY_ENV"
+assert_not_contains "the preview never asks for an update, only a download" "$(log)" "skill|update|"
+
+# -- the stored login: only what is needed is copied, and removed --------------------------------------------------------------------
+preview_project pv2
+mkdir -p "$HOME/.skillhub"
+printf '{"tokens": {"https://skills.example.com": "%s", "https://other.example.com": "sk_live_otherregistry999"}}\n' "$KEY_STORED" >"$HOME/.skillhub/credentials.json"
+chmod 600 "$HOME/.skillhub/credentials.json"
+proj_before="$(tree_hash "$P")"; home_before="$(tree_hash "$HOME/.skillhub")"; : >"$FAKE_LOG"
+run "$SYNC" --dir "$P"
+assert_eq "the dry run with the stored login exits 0" 0 "$RC"
+assert_contains "the stored login gives a preview" "$OUT" "version: 1.0.0 -> 2.0.0"
+assert_contains "the CLI used the stored login" "$(log)" "auth=stored"
+assert_contains "only the token of the registry in use was copied" "$(log)" "creds=1"
+assert_not_contains "the stored key is never printed" "$OUT" "$KEY_STORED"
+assert_not_contains "the key of another registry is never printed" "$OUT" "otherregistry"
+assert_eq "the stored login and the inventory are untouched" "$home_before" "$(tree_hash "$HOME/.skillhub")"
+assert_eq "the project is untouched (stored login)" "$proj_before" "$(tree_hash "$P")"
+assert_eq "the copied credentials are gone" "" "$(ls -A "$TMPDIR")"
+
+# -- no key: one line and today's plan -----------------------------------------------------------------------------------------
+preview_project pv3
+: >"$FAKE_LOG"
+run "$SYNC" --dir "$P"
+assert_eq "no key: the dry run exits 0" 0 "$RC"
+assert_contains "no key: the preview line says it needs a key" "$OUT" "preview: skipped, it needs a key"
+assert_eq "no key: the CLI is not called" "" "$(log)"
+assert_contains "no key: today's plan is printed" "$OUT" "update: demo/alpha"
+assert_contains "no key: the plan says it is a dry run" "$OUT" "dry run: nothing was installed or updated"
+assert_not_contains "no key: no preview lines" "$OUT" "version: 1.0.0 -> 2.0.0"
+run "$SYNC" --dir "$P" --no-preview
+assert_not_contains "--no-preview without a key stays quiet about keys" "$OUT" "needs a key"
+
+# -- --no-preview and the entries that are not installed --------------------------------------------------------------------------
+preview_project pv4
+export AGENTS_STORE_REGISTRY=https://skills.example.com AGENTS_STORE_TOKEN="$KEY_ENV"
+: >"$FAKE_LOG"
+run "$SYNC" --dir "$P" --no-preview
+assert_eq "--no-preview: the CLI is not called" "" "$(log)"
+assert_contains "--no-preview: the plan says so" "$OUT" "preview: switched off"
+edit_skill alpha
+: >"$FAKE_LOG"
+run "$SYNC" --dir "$P" --force
+unset AGENTS_STORE_REGISTRY AGENTS_STORE_TOKEN
+assert_contains "--force on an edited skill: the preview compares with the edited copy" "$OUT" "changed: SKILL.md"
+preview_project pv5
+edit_skill alpha; forget_inventory
+mkdir -p "$HOME/.skillhub"; printf '{"tokens": {"https://skills.example.com": "%s"}}\n' "$KEY_STORED" >"$HOME/.skillhub/credentials.json"
+: >"$FAKE_LOG"
+run "$SYNC" --dir "$P"
+assert_eq "a blocked skill is not downloaded" 1 "$(grep -c 'demo/fresh' "$FAKE_LOG")"
+assert_not_contains "a blocked skill has no preview" "$OUT" "version: 1.0.0 -> 2.0.0"
+
+# -- the diff is capped ----------------------------------------------------------------------------------------------------------------
+preview_project pv6
+mkdir -p "$HOME/.skillhub"; printf '{"tokens": {"https://skills.example.com": "%s"}}\n' "$KEY_STORED" >"$HOME/.skillhub/credentials.json"
+d="$(mk_payload demo/fresh 2.0.0)"; mkdir -p "$d"; printf -- '---\nname: fresh\ndescription: demo\n---\n' >"$d/SKILL.md"
+for n in $(seq 1 60); do printf 'line %s of a long file\n' "$n"; done >"$d/long.md"
+SKILLHUB_DIFF_LINES=10 run "$SYNC" --dir "$P"
+check "a long diff is cut with a count of the rest" bash -c "printf '%s\n' \"\$1\" | grep -Eq '… [0-9]+ more lines'" _ "$OUT"
+assert_not_contains "lines past the cap are not shown" "$OUT" "line 60 of a long file"
+run "$SYNC" --dir "$P"
+assert_contains "the default cap shows a 60-line file" "$OUT" "line 60 of a long file"
+assert_not_contains "the default cap needs no cut note" "$OUT" "more lines"
+d="$(mk_payload demo/fresh 2.0.0)"; mkdir -p "$d/scripts"
+printf -- '---\nname: fresh\ndescription: demo\n---\nhello\n' >"$d/SKILL.md"; printf '#!/bin/sh\necho hi\n' >"$d/scripts/run.sh"
+
+# -- a failed download is reported and does not stop the plan -----------------------------------------------------------------------
+preview_project pv7
+mkdir -p "$HOME/.skillhub"; printf '{"tokens": {"https://skills.example.com": "%s"}}\n' "$KEY_STORED" >"$HOME/.skillhub/credentials.json"
+FAKE_FAIL_COORD=demo/alpha run "$SYNC" --dir "$P"
+assert_eq "a failed preview download: the dry run still exits 0" 0 "$RC"
+assert_contains "a failed preview download is named" "$OUT" "preview unavailable"
+assert_contains "the other entry is still previewed" "$OUT" "added:   scripts/run.sh"
+assert_eq "a failed preview leaves no temporary folder" "" "$(ls -A "$TMPDIR")"
+
+# -- a conflict still decides the exit code ---------------------------------------------------------------------------------------------
+preview_project pv8
+mkdir -p "$HOME/.skillhub"; printf '{"tokens": {"https://skills.example.com": "%s"}}\n' "$KEY_STORED" >"$HOME/.skillhub/credentials.json"
+mkdir -p "$P/.claude/skills/own"; printf 'mine\n' >"$P/.claude/skills/own/SKILL.md"
+jq '.skills += ["demo/own"]' "$P/.agents-store-skills.json" >"$P/l.json" && mv "$P/l.json" "$P/.agents-store-skills.json"
+run "$SYNC" --dir "$P"
+assert_eq "with a preview a conflict still exits 1" 1 "$RC"
+assert_contains "with a preview the conflict is still reported" "$OUT" "conflict: demo/own"
+
+# -- --yes: the run's output is the record of what changed -----------------------------------------------------------------------------
+preview_project yes1
+: >"$FAKE_LOG"
+run "$SYNC" --dir "$P" --yes
+assert_eq "--yes exits 0" 0 "$RC"
+assert_contains "--yes prints the version change" "$OUT" "version: 1.0.0 -> 2.0.0 (installed)"
+assert_contains "--yes lists the added file" "$OUT" "added:   references/new.md"
+assert_contains "--yes lists the removed file" "$OUT" "removed: references/old.md"
+assert_contains "--yes lists the changed file" "$OUT" "changed: SKILL.md"
+assert_contains "--yes shows the diff of what was installed" "$OUT" "+new line"
+assert_contains "--yes names a new skill's files" "$OUT" "added:   scripts/run.sh"
+assert_contains "--yes installed the new content" "$(cat "$P/.claude/skills/alpha/SKILL.md")" "new line"
+assert_eq "--yes makes the real calls only (no download for a preview)" 2 "$(grep -c 'skill|' "$FAKE_LOG")"
+assert_contains "--yes runs the CLI with the real HOME" "$(log)" "home=$HOME "
+assert_eq "--yes leaves no temporary folder" "" "$(ls -A "$TMPDIR")"
+run "$SYNC" --dir "$P" --yes
+assert_contains "a second --yes: an installed skill at the latest has no change to show" "$OUT" "no file differs"
+
+# -- the temporary folder is private and removed on a signal -----------------------------------------------------------------------------
+preview_project sig
+mkdir -p "$HOME/.skillhub"; printf '{"tokens": {"https://skills.example.com": "%s"}}\n' "$KEY_STORED" >"$HOME/.skillhub/credentials.json"
+: >"$FAKE_LOG"
+FAKE_SLEEP=30 setsid "$SYNC" --dir "$P" >"$T_TMP/sig.out" 2>&1 &
+sig_pid=$!
+for _ in $(seq 1 100); do grep -q 'skill|add|' "$FAKE_LOG" 2>/dev/null && break; sleep 0.1; done
+mode="$(stat -c %a "$TMPDIR"/tmp.* 2>/dev/null | head -n 1)"
+assert_eq "the temporary folder is mode 700" 700 "$mode"
+kill -TERM -- "-$sig_pid" 2>/dev/null
+wait "$sig_pid" 2>/dev/null
+assert_eq "a terminated run leaves no temporary folder" "" "$(ls -A "$TMPDIR")"
+check "the stub died with the run" bash -c "! kill -0 -- -$sig_pid 2>/dev/null"
+
 t_summary
