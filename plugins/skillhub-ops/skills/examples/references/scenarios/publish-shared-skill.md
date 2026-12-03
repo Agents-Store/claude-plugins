@@ -46,7 +46,7 @@ After the push the script prints the real rollback line:
 
    ```
    ROLLBACK
-     git -C ~/skills-repo revert --no-edit 9be41d07c2aa && git -C ~/skills-repo push origin HEAD:main
+     git -C ~/skills-repo -c gpg.format=ssh -c user.signingkey=~/.config/agents-store/skills-signing-key revert -S --no-edit 9be41d07c2aa && git -C ~/skills-repo push origin HEAD:main
    ```
 
 If Alex changes his mind, that line reverts the commit; the server then publishes the reverted content as a newer version. The version that already reached the registry stays there: it is removed only with `agents-store skill remove library/release-notes --remote`.

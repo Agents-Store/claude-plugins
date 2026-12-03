@@ -21,6 +21,10 @@ new_env() { # a fresh origin, config and skill source; sets ORIGIN CHECKOUT SRC
   printf '{"registry":"x","namespace":"library","slug":"demo-skill","version":"1.0.0"}\n' >"$SRC/.skillhub/metadata.json"
   printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s", "signingKey": "%s"}\n' "$ORIGIN" "$CHECKOUT" "$SIGN_KEY" >"$SKILLHUB_CONFIG"
 }
+signed_ok() { # signed_ok REV : verifies a commit of origin against an allowed-signers list built from $SIGN_KEY.pub
+  printf 'jane namespaces="git" %s\n' "$(pub_line "$SIGN_KEY.pub")" >"$T_TMP/allowed_signers"
+  git --git-dir="$ORIGIN" -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$T_TMP/allowed_signers" verify-commit "$1"
+}
 origin_head() { git --git-dir="$ORIGIN" rev-parse main; }
 origin_has() { git --git-dir="$ORIGIN" cat-file -e "main:$1" 2>/dev/null; }
 
@@ -44,7 +48,7 @@ check "origin has the references" origin_has skills/library/demo-skill/reference
 check ".skillhub is not published" bash -c "! git --git-dir='$ORIGIN' cat-file -e 'main:skills/library/demo-skill/.skillhub/metadata.json'"
 assert_eq "default commit message" "feat(skills): library/demo-skill" "$(git --git-dir="$ORIGIN" log -1 --format=%s main)"
 assert_contains "mentions the delay of the registry" "$OUT" "within a few minutes"
-assert_contains "prints a runnable rollback" "$OUT" "revert --no-edit"
+assert_contains "prints a runnable rollback" "$OUT" "revert -S --no-edit"
 run "$PUB" "$SRC" --yes
 assert_contains "a second identical publish is a no-op" "$OUT" "nothing to publish"
 printf 'more\n' >>"$SRC/references/notes.md"
@@ -250,6 +254,9 @@ assert_contains "the registry copy: the removal command" "$OUT" "agents-store sk
 check "origin has the skill before the rollback" origin_has skills/library/demo-skill/SKILL.md
 run_rollback "$RB" >/dev/null 2>&1
 check "the executed rollback removed it from origin" bash -c "! git --git-dir='$ORIGIN' cat-file -e 'main:skills/library/demo-skill/SKILL.md'"
+assert_contains "the printed rollback signs the revert with the same key" "$RB" "gpg.format=ssh"
+assert_contains "the printed rollback names the signing key" "$RB" "$SIGN_KEY"
+check "the revert commit made by the printed rollback is signed and verifies" bash -c "$(declare -f signed_ok pub_line); ORIGIN='$ORIGIN'; SIGN_KEY='$SIGN_KEY'; T_TMP='$T_TMP'; signed_ok main"
 new_env rbdry
 run "$PUB" "$SRC"
 assert_not_contains "a dry run prints no placeholder rollback" "$OUT" "<commit-sha>"
@@ -273,10 +280,6 @@ run "$PUB" "$SRC"
 assert_contains "dry-run wording tells the checkout was cloned or pulled locally" "$OUT" "cloned or pulled locally"
 
 # ===================================== signed commits (the library publishes only signed commits) ======================
-signed_ok() { # signed_ok REV : verifies a commit of origin against an allowed-signers list built from $SIGN_KEY.pub
-  printf 'jane namespaces="git" %s\n' "$(pub_line "$SIGN_KEY.pub")" >"$T_TMP/allowed_signers"
-  git --git-dir="$ORIGIN" -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$T_TMP/allowed_signers" verify-commit "$1"
-}
 signing_refusal_ok() { # the refusal tells how to create a key, where to put it and why
   assert_contains "$1: says the library publishes only signed commits" "$OUT" "only signed commits"
   assert_contains "$1: shows how to create a key" "$OUT" "ssh-keygen -t ed25519 -f"
@@ -386,5 +389,162 @@ assert_eq "signed publish with a rejected push: exit 0" 0 "$RC"
 assert_contains "signed publish with a rejected push: rebased once" "$OUT" "rebasing once"
 check "the rebased tip is still signed and verifies" signed_ok main
 check "the other commit is kept" origin_has other/file.txt
+
+# ===================================== review fixes (second round) ======================================================
+
+# -- I1: a temporary folder that cannot be made stops the script; nothing is written at the root, in the cwd or in TMPDIR -------------
+new_env notmp
+"$PUB" "$SRC" >/dev/null 2>&1                                      # a dry run clones the checkout
+mkdir -p "$T_TMP/decoy-cwd" "$T_TMP/mktemp-fails"
+printf '#!/usr/bin/env bash\nexit 1\n' >"$T_TMP/mktemp-fails/mktemp"; chmod +x "$T_TMP/mktemp-fails/mktemp"
+before="$(origin_head)"
+HERE_DIR="$PWD"; cd "$T_TMP/decoy-cwd" || exit 1
+PATH="$T_TMP/mktemp-fails:$PATH" run_rootsafe "$PUB" "$SRC" --yes
+cd "$HERE_DIR" || exit 1
+assert_eq "no temporary folder, --yes: exit 1" 1 "$RC"
+assert_contains "no temporary folder, --yes: says so" "$OUT" "no temporary folder"
+assert_eq "no temporary folder: nothing was written into the working folder" "" "$(ls -A "$T_TMP/decoy-cwd")"
+assert_eq "no temporary folder: nothing pushed" "$before" "$(origin_head)"
+cd "$T_TMP/decoy-cwd" || exit 1
+PATH="$T_TMP/mktemp-fails:$PATH" run_rootsafe "$PUB" "$SRC"
+cd "$HERE_DIR" || exit 1
+assert_eq "no temporary folder, dry run: exit 1" 1 "$RC"
+assert_contains "no temporary folder, dry run: says so" "$OUT" "no temporary folder"
+for f in /new /tree /index /allowed_signers; do check "nothing was created at $f" test ! -e "$f"; done
+assert_eq "a clean checkout is left behind" "" "$(git -C "$CHECKOUT" status --porcelain)"
+
+# -- I2: the printed rollback is signed (see the rollback test above) -------------------------------------------------------------------
+
+# -- relative signingKey is refused; the git version is checked; a missing ssh-keygen is a plan line ---------------------------------------
+new_env rel
+printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s", "signingKey": "keys/relative"}\n' "$ORIGIN" "$CHECKOUT" >"$SKILLHUB_CONFIG"
+run "$PUB" "$SRC" --yes
+assert_eq "relative signingKey: --yes exits 1" 1 "$RC"
+assert_contains "relative signingKey: the message asks for an absolute path or ~/" "$OUT" "start with ~/"
+check "relative signingKey: nothing was cloned" test ! -e "$CHECKOUT"
+run "$PUB" "$SRC"
+assert_eq "relative signingKey: the dry run exits 0" 0 "$RC"
+assert_contains "relative signingKey: the plan says why --yes will refuse" "$OUT" "absolute path"
+
+REAL_GIT="$(command -v git)"
+mkdir -p "$T_TMP/gitshim"
+fake_git_version() { # fake_git_version TEXT : a git that reports TEXT for --version and is the real one otherwise
+  printf '#!/usr/bin/env bash\n[ "${1:-}" = --version ] && { echo "%s"; exit 0; }\nexec "%s" "$@"\n' "$1" "$REAL_GIT" >"$T_TMP/gitshim/git"; chmod +x "$T_TMP/gitshim/git"
+}
+new_env oldgit
+fake_git_version "git version 2.33.1"
+PATH="$T_TMP/gitshim:$PATH" run "$PUB" "$SRC" --yes
+assert_eq "git older than 2.34: --yes exits 1" 1 "$RC"
+check "git older than 2.34: nothing was cloned" test ! -e "$CHECKOUT"
+PATH="$T_TMP/gitshim:$PATH" run "$PUB" "$SRC"
+assert_eq "git older than 2.34: the dry run exits 0" 0 "$RC"
+assert_contains "git older than 2.34: the plan says --yes will refuse" "$OUT" "--yes will refuse"
+assert_contains "git older than 2.34: names the needed version" "$OUT" "2.34"
+new_env oddgit
+fake_git_version "git version unknown-build"
+PATH="$T_TMP/gitshim:$PATH" run "$PUB" "$SRC" --yes
+assert_eq "an unreadable git version: --yes exits 1" 1 "$RC"
+assert_contains "an unreadable git version: says so" "$OUT" "cannot read the git version"
+check "an unreadable git version: nothing was cloned" test ! -e "$CHECKOUT"
+rm -f "$T_TMP/gitshim/git"
+fake_git_version "git version 2.50.1 (Apple Git-155)"
+new_env applegit
+PATH="$T_TMP/gitshim:$PATH" run "$PUB" "$SRC"
+assert_not_contains "a vendor suffix after the version is fine" "$OUT" "--yes will refuse"
+rm -f "$T_TMP/gitshim/git"
+
+# no ssh-keygen on PATH: reported in the plan, --yes refuses
+mkdir -p "$T_TMP/nokeygen"
+for c in bash env git jq tar awk sed grep cat head tail find sort mktemp mkdir cp rm mv date tr cut wc dirname basename realpath ls chmod readlink diff cmp xargs sha256sum stat tee sleep uniq printf true false ln touch; do
+  b="$(command -v "$c" 2>/dev/null)" && [ -x "$b" ] && ln -sf "$b" "$T_TMP/nokeygen/$c"
+done
+new_env nokeygen
+PATH="$T_TMP/nokeygen" run "$PUB" "$SRC" --yes
+assert_eq "no ssh-keygen: --yes exits 1" 1 "$RC"
+check "no ssh-keygen: nothing was cloned" test ! -e "$CHECKOUT"
+PATH="$T_TMP/nokeygen" run "$PUB" "$SRC"
+assert_eq "no ssh-keygen: the dry run still works (exit 0)" 0 "$RC"
+assert_contains "no ssh-keygen: the plan says so" "$OUT" "ssh-keygen"
+assert_contains "no ssh-keygen: the plan says --yes will refuse" "$OUT" "--yes will refuse"
+
+# -- the signature is verified again after the rebase: a wrong second signature pushes nothing --------------------------------------------
+cat >"$T_TMP/shim/ssh-keygen-second" <<SHIM
+#!/usr/bin/env bash
+# Signs correctly the first time git asks and with another key afterwards.
+args=("\$@"); sign=0
+for a in "\$@"; do [ "\$a" = sign ] && sign=1; done
+if [ "\$sign" -eq 1 ]; then
+  n=\$(cat "$T_TMP/second.count" 2>/dev/null || echo 0); echo \$((n + 1)) >"$T_TMP/second.count"
+  if [ "\$n" -ge 1 ]; then for i in "\${!args[@]}"; do [ "\${args[\$i]}" = -f ] && args[\$((i + 1))]="$KEYS/other-signer"; done; fi
+fi
+exec "$REAL_KEYGEN" "\${args[@]}"
+SHIM
+mkdir -p "$T_TMP/shim2"; cp "$T_TMP/shim/ssh-keygen-second" "$T_TMP/shim2/ssh-keygen"; chmod +x "$T_TMP/shim2/ssh-keygen"
+new_env rebasebad
+"$PUB" "$SRC" >/dev/null 2>&1
+race_hook rebasebad "other/file.txt"
+rm -f "$T_TMP/second.count"
+PATH="$T_TMP/shim2:$PATH" run "$PUB" "$SRC" --yes
+assert_eq "a wrong signature after the rebase: exit 1" 1 "$RC"
+assert_contains "a wrong signature after the rebase: says it does not verify" "$OUT" "does not verify"
+assert_eq "a wrong signature after the rebase: origin keeps only the other commit" "feat: someone else" "$(git --git-dir="$ORIGIN" log -1 --format=%s main)"
+check "a wrong signature after the rebase: our skill was not pushed" bash -c "! git --git-dir='$ORIGIN' cat-file -e 'main:skills/library/demo-skill/SKILL.md'"
+
+# -- a refused push after signing points at the allowed-signers list -----------------------------------------------------------------------
+new_env refused
+"$PUB" "$SRC" >/dev/null 2>&1
+printf '#!/usr/bin/env bash\necho "remote: commit is not signed by an allowed key" >&2\nexit 1\n' >"$CHECKOUT/.git/hooks/pre-push"; chmod +x "$CHECKOUT/.git/hooks/pre-push"
+run "$PUB" "$SRC" --yes
+assert_eq "a refused push: exit 1" 1 "$RC"
+assert_contains "a refused push: the hint names the allowed-signers list" "$OUT" "allowed-signers"
+assert_contains "a refused push: the hint shows the key fingerprint" "$OUT" "$(key_fpr "$SIGN_KEY.pub")"
+
+# -- a locked key without an agent fails fast and leaves a clean checkout -------------------------------------------------------------------
+cp "$KEYS/locked" "$KEYS/locked2"; ssh-keygen -y -P secret-passphrase -f "$KEYS/locked" >"$KEYS/locked2.pub" 2>/dev/null
+new_env locked
+printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s", "signingKey": "%s"}\n' "$ORIGIN" "$CHECKOUT" "$KEYS/locked2" >"$SKILLHUB_CONFIG"
+"$PUB" "$SRC" >/dev/null 2>&1
+before="$(origin_head)"
+run timeout 60 setsid "$PUB" "$SRC" --yes
+assert_eq "a locked key without an agent: exit 1 (no hang)" 1 "$RC"
+assert_contains "a locked key without an agent: a clear message" "$OUT" "signed git commit failed"
+assert_eq "a locked key: nothing pushed" "$before" "$(origin_head)"
+assert_eq "a locked key: the checkout is clean" "" "$(git -C "$CHECKOUT" status --porcelain)"
+assert_eq "a locked key: the checkout is at origin" "$before" "$(git -C "$CHECKOUT" rev-parse HEAD)"
+
+# -- a signal during signing restores the checkout --------------------------------------------------------------------------------------------
+mkdir -p "$T_TMP/shim3"
+cat >"$T_TMP/shim3/ssh-keygen" <<SHIM
+#!/usr/bin/env bash
+for a in "\$@"; do [ "\$a" = sign ] && { echo started >"$T_TMP/signing.started"; sleep 30; exit 1; }; done
+exec "$REAL_KEYGEN" "\$@"
+SHIM
+chmod +x "$T_TMP/shim3/ssh-keygen"
+new_env sigterm
+"$PUB" "$SRC" >/dev/null 2>&1
+before="$(origin_head)"; rm -f "$T_TMP/signing.started"
+PATH="$T_TMP/shim3:$PATH" setsid "$PUB" "$SRC" --yes >"$T_TMP/sigterm.out" 2>&1 &
+sp=$!
+for _ in $(seq 1 100); do [ -e "$T_TMP/signing.started" ] && break; sleep 0.1; done
+kill -TERM -- "-$sp" 2>/dev/null
+wait "$sp" 2>/dev/null
+assert_eq "a signal during signing: the checkout is clean" "" "$(git -C "$CHECKOUT" status --porcelain)"
+assert_eq "a signal during signing: the checkout is at origin" "$before" "$(git -C "$CHECKOUT" rev-parse HEAD)"
+check "a signal during signing: the copied skill is gone from the checkout" test ! -e "$CHECKOUT/skills/library/demo-skill"
+assert_eq "a signal during signing: no temporary folder is left" "" "$(ls -A "$TMPDIR")"
+check "the stub died with the run" bash -c "! kill -0 -- -$sp 2>/dev/null"
+
+# -- a public key file plus ssh-agent signs --------------------------------------------------------------------------------------------------
+if command -v ssh-agent >/dev/null 2>&1 && command -v ssh-add >/dev/null 2>&1; then
+  eval "$(ssh-agent -s -a "$T_TMP/agent.sock")" >/dev/null
+  T_AGENT_PID="$SSH_AGENT_PID"
+  ssh-add -q "$SIGN_KEY" 2>/dev/null
+  new_env agent
+  printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s", "signingKey": "%s"}\n' "$ORIGIN" "$CHECKOUT" "$SIGN_KEY.pub" >"$SKILLHUB_CONFIG"
+  run "$PUB" "$SRC" --yes
+  assert_eq "a .pub signingKey with ssh-agent: exit 0" 0 "$RC"
+  check "a .pub signingKey with ssh-agent: the commit verifies" signed_ok main
+  kill "$SSH_AGENT_PID" 2>/dev/null; T_AGENT_PID=""; unset SSH_AGENT_PID SSH_AUTH_SOCK
+fi
 
 t_summary

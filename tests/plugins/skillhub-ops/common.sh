@@ -12,7 +12,10 @@ T_TMP="$(mktemp -d)"
 # Every temporary folder of a script under test lands here, so a test can prove that nothing is left behind.
 export TMPDIR="$T_TMP/tmp"; mkdir -p "$TMPDIR"
 trap 't_cleanup' EXIT
-t_cleanup() { rm -rf "$T_TMP"; }
+t_cleanup() {
+  [ -z "${T_AGENT_PID:-}" ] || kill "$T_AGENT_PID" 2>/dev/null   # an ssh-agent this test started, by its PID
+  rm -rf "$T_TMP"
+}
 
 # Isolated environment: own HOME, own git config, fixed identity, a fake CLI.
 export HOME="$T_TMP/home"; mkdir -p "$HOME"
@@ -57,3 +60,18 @@ run() { RC=0; OUT="$("$@" 2>&1)" || RC=$?; }
 rollback_line() { printf '%s\n' "$1" | awk '/^ROLLBACK$/ { getline; sub(/^  /, ""); print; exit }'; }
 # Execute a printed ROLLBACK line in a subshell (it is a plain shell command line by contract).
 run_rollback() { bash -c "$1"; }
+
+# Run a command with the root of the file system read-only (only the test's own folder stays writable). A script under test
+# that builds a path from an empty variable would write into "/" as root; here that fails with an error instead of leaving
+# files behind. Same $RC / $OUT as run. Without the privilege to make a mount namespace the command runs as it is.
+run_rootsafe() {
+  RC=0
+  if unshare -m true 2>/dev/null; then
+    OUT="$(unshare -m bash -c 'd="$1"; shift
+      mount --make-rprivate / && mount --bind / / && mount -o remount,ro,bind / \
+        && mount --bind "$d" "$d" && mount -o remount,rw,bind "$d" || exit 99
+      exec "$@"' _ "$T_TMP" "$@" 2>&1)" || RC=$?
+  else
+    OUT="$("$@" 2>&1)" || RC=$?
+  fi
+}

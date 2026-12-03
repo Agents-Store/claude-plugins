@@ -20,7 +20,7 @@ The plan has eight blocks; show them as they are:
 - `BACKUP` - the git history of the skills repository keeps the previous state, but the folder is replaced wholesale by your copy: git does not stop you from overwriting a newer change.
 - `IMPACT` - members of the shelf see the new version after the server timer ran; projects that follow the latest version get it on their next sync, pinned ones keep theirs.
 - `VALIDATE` - after a few minutes, `agents-store skill search <name>`, then `/skillhub-ops:status` in a project.
-- `ROLLBACK` - after `--yes` the script prints the one runnable line with the real hash: `git -C <checkout> revert --no-edit <sha> && git -C <checkout> push origin HEAD:main`. A version that already reached the registry stays there; remove it with `agents-store skill remove <shelf>/<skill> --remote`.
+- `ROLLBACK` - after `--yes` the script prints the one runnable line with the real hash: `git -C <checkout> -c gpg.format=ssh -c user.signingkey=<key> revert -S --no-edit <sha> && git -C <checkout> push origin HEAD:main`. The revert is signed with the same key, because the server publishes only signed commits; an unsigned revert would be refused. A version that already reached the registry stays there; remove it with `agents-store skill remove <shelf>/<skill> --remote`.
 - `APPLY` - the same command with `--yes`.
 
 To apply after the user's yes:
@@ -33,7 +33,7 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/skillhub-publish.sh $ARGUMENTS --yes
 
 The commit is made with `git -c gpg.format=ssh -c user.signingkey=<key> commit -S`, and before anything is pushed the script verifies the new commit's signature against the public half of that key (an allowed-signers file made in a private temporary folder). If it does not verify, the local commit is undone and nothing is pushed. A rebase after a rejected push signs and verifies the rewritten commit again.
 
-`signingKey` is an optional field of the machine config (`~/.config/agents-store/skillhub.json`): the path of an SSH private key file, or of a public key file whose private half ssh-agent holds (use this for a key with a passphrase). `~` is expanded. Without a usable key a dry run still works and its plan says `--yes` will refuse; `--yes` refuses before it clones, commits or pushes anything, and prints how to create a key:
+`signingKey` is an optional field of the machine config (`~/.config/agents-store/skillhub.json`): the path of an SSH private key file, or of a public key file whose private half ssh-agent holds (use this for a key with a passphrase). `~` is expanded; any other path must be absolute (a relative one is refused: it would mean a different file in each folder). Without a usable key a dry run still works and its plan says `--yes` will refuse; `--yes` refuses before it clones, commits or pushes anything, and prints how to create a key:
 
 ```bash
 ssh-keygen -t ed25519 -f ~/.config/agents-store/skills-signing-key -C <label>
@@ -48,7 +48,8 @@ Then the public line that `/skillhub-ops:setup` prints (`<label> namespaces="git
 - `1` with "rebase was aborted" - someone changed the same skill. Tell the user the one reset command the script printed, then re-run.
 - `1` with "replacing someone's newer change" - the folder was committed by someone after your copy was installed. Show the user the last commit and the diff, and let them decide; `--overwrite-newer` replaces it on purpose.
 - `1` with "look like secrets" - a `.env`, key or `node_modules` file is in the folder. Remove it; `--allow-files` only when the user says it is meant to be published.
-- `1` with "refused: no signingKey" (or "signingKey points to ... which does not exist") - no usable signing key. Show the user the printed steps; do not create a key for them.
+- `1` with "refused: no signingKey", "signingKey points to ... which does not exist", "is not an absolute path", "ssh-keygen is not installed" or "cannot read the git version" - no usable signing setup. Show the user the printed steps; do not create a key for them.
+- `1` after a signed commit with "allowed-signers" in the hint - the server refused the push; its allowed-signers list must hold the key (the fingerprint is printed). A locked key without ssh-agent fails at once instead of waiting for a passphrase, and an interrupt (Ctrl-C, SIGTERM) puts the checkout back to where it was.
 - `1` with "does not verify" - the commit was signed by something other than the configured key (for example ssh-agent offered another one). The local commit was undone; nothing was pushed. Check that `signingKey` is the key the library knows.
 - `1` with "ahead of origin/main", "origin differs" or "upstream" - the cache checkout is not in a clean state; the script prints the one recovery line.
 - A rejected push is rebased once automatically; a second failure prints the recovery line and exits 1.
