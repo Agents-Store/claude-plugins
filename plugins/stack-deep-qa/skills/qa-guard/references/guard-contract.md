@@ -1,0 +1,141 @@
+# Guard contract
+
+Global option: `--root DIR` (default: the current directory) goes before the subcommand. `.deep-qa/`
+lives under it. Every `--run` must be a generated run id (`YYYYMMDD-HHMMSS-xxxx`) of a run directory
+that exists under `.deep-qa/runs/`; only the run-state script creates runs. `--target-id` matches
+`[a-z0-9][a-z0-9-]{0,62}`, `--flow` matches `[a-z0-9][a-z0-9._-]{0,62}`, `--surface` is one of `web`,
+`android`, `ios`, `api`, `mcp`, `cli`, `telegram`, `security`. A bad value exits 2 before any file or
+directory is created.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | ok, allow, proven, intact |
+| 2 | usage: a malformed or unknown argument, an unknown run, a refused `--out` |
+| 3 | ask: a human must approve |
+| 4 | deny, not proven, unknown target id |
+| 5 | integrity: invalid or missing scope where one is required, a broken or unwritable ledger |
+| 124 | the wrapped tool ran out of time (`--timeout`) and its process group was stopped |
+| 125 | `run` refused to start the tool |
+| 126, 127 | the tool was found but is not executable; not found (the ledger's `action.end` has an `error`) |
+
+## Commands
+
+| Command | Result |
+|---|---|
+| `scope validate` | JSON `status` (`ok`, `missing`, `invalid`) and `errors`; 0, or 5 |
+| `scope show` | the normalised scope as JSON; 5 when missing or invalid |
+| `scope draft --surfaces FILE [--out PATH]` | writes the draft, default `.deep-qa/scope.draft.yml`; `--out` resolves against the current directory and is refused (2) when it resolves to `scope.yml` or into `approvals/`, `runs/` or `cache/` |
+| `check --target T --class C [--run R] [--flow F] [--surface S]` | the decision as JSON; with `--run` also an `action.check` entry |
+| `run --target T --class C --run R --surface S [--flow F] [--timeout SEC] -- CMD...` | see below |
+| `approve grant --run R --target-id T --class C --flow F --answer TEXT [--ttl-minutes N]` | records an approval; 4 for an unknown target id, 5 for a missing or invalid scope |
+| `approve list [--run R]` | approvals as JSON |
+| `ownership verify --target-id T [--run R]` | the proof as JSON (it holds the token's sha256, never the token); local targets print `not needed` |
+| `backoff --run R --target-id T (--seconds N or --retry-after V or --flood-wait TEXT)` | blocks the target's bucket; an unparseable value exits 2 |
+| `ledger append --run R --event E [--surface S] [--model M] [--tokens N] [--usd X] [--eur X] [--count N] [--detail JSON]` | adds an agent event; needs no scope |
+| `ledger verify --run R` | JSON `ok`, `entries`, `bad_seq`, `message`; 0 or 5 |
+| `doctor` | JSON `deep-qa/guard-doctor@1`; writes nothing under the root |
+
+A decision is `{"verdict": "allow|ask|deny", "reason": ..., "target_id": ..., "env": ...}`. `check` exits
+0, 3 or 4 by verdict.
+
+### run
+
+`run` refuses to start the command, exits 125, prints the refusal as one line of JSON on stderr and
+writes an `action.refused` entry, when:
+
+- the class is unknown (`unknown-class`);
+- the command is a shell or runs a command string the guard cannot read (`shell-wrapper`);
+- the tool needs a higher class than declared (`class-too-low`; the refusal names `required_class`);
+- the decision is not allow (its own reason, `verdict` ask or deny);
+- the command line holds a URL (`http`, `https`, `ws`, `wss`) or an IP literal, as a whole argument or
+  after an `=`, that scope does not allow for the declared class (`argv-out-of-scope`; the refusal
+  names `argument`, redacted, and `argument_reason`);
+- the rate limit would make it wait longer than five minutes (`rate-limited`).
+
+Otherwise it takes a token from the target's bucket (`third-party` at the default rate for a
+third-party origin; files in `.deep-qa/runs/<run>/buckets/`), writes `action.start`, runs the command
+without a shell in its own process group with `DO_NOT_TRACK=1` added to the environment, passes
+stdout, stderr and stdin through, and writes `action.end`. The exit code is the tool's. A tool that
+is killed by a signal gives 128 plus the signal. A ledger that cannot be written stops the command
+before it starts (exit 5).
+
+Residual risk: bare host names, network ranges and target lists inside files named by an argument are
+not seen. The argv check is a net, not a sandbox.
+
+## Reason codes
+
+| Code | Verdict | Meaning |
+|---|---|---|
+| `allowed` | allow | a target covers the action |
+| `third-party-observe` | allow | `observe` on a declared third-party origin |
+| `scope-missing` | deny | there is no `scope.yml` |
+| `scope-invalid` | deny | `scope.yml` has errors |
+| `unknown-class` | deny | not `observe`, `mutate`, `active-scan`, `exploit` or `load` |
+| `target-unparseable` | deny | the target string cannot be judged |
+| `out-of-scope` | deny | no target and no third-party origin covers it |
+| `third-party-observe-only` | deny | a third-party origin allows `observe` only |
+| `class-not-allowed` | deny | the target does not list the class |
+| `load-on-production` | deny | `load` never runs on production |
+| `exploit-on-production` | deny | `exploit` never runs on production |
+| `ownership-unproven` | deny | no valid ownership proof for a non-local target |
+| `capability-level` | deny | `exploit` needs `capability_level: L2` |
+| `approval-required` | ask | a human must approve this flow on this target |
+| `class-too-low` | deny | `run`: the tool needs a higher class |
+| `shell-wrapper` | deny | `run`: the command hides what it runs |
+| `argv-out-of-scope` | deny | `run`: a URL or IP in the command is not allowed |
+| `rate-limited` | deny | `run`: no token within the wait limit |
+
+## Ledger
+
+`.deep-qa/runs/<run>/ledger.jsonl`, one JSON object per line. Every entry has `seq`, `ts`, `event`,
+`prev` and `hash`; the hash covers the previous hash and the entry, so editing or dropping an entry in
+the middle is found by `ledger verify`. Cutting entries off the end is not.
+
+| Event | Written by | Main fields |
+|---|---|---|
+| `action.check` | `check --run` | `verdict`, `reason`, `target` (redacted), `target_id`, `class`, `flow`, `surface` |
+| `action.start` | `run` | `tool`, `argv` (redacted), `class`, `target`, `target_id`, `flow`, `approval`, `surface` |
+| `action.end` | `run` | `start_seq`, `exit_code`, `duration_s`, `timed_out`, `error` |
+| `action.refused` | `run` | `reason`, `class`, `target`, `tool`, `argv`, `flow`, `surface`, refusal details |
+| `approval.granted` | `approve grant` | `approval`, `target_id`, `class`, `flow`, `answer`, `expires_at`, `scope_sha256` |
+| `ownership.verified`, `ownership.failed` | `ownership verify --run` | `target_id`, `method`, `token_sha256`, `detail` |
+| `backoff` | `backoff` | `target_id`, `seconds`, `source`, `blocked_until` |
+
+The agent adds only these through `ledger append`: `run.start`, `run.end`, `model.stage`, `actions`,
+`blocked_by_policy`, `budget.stop`, `finding.added`, `test.generated`, `lease.created`,
+`lease.deleted`, `note`. The optional fields are stored when given: `surface`, `model`, `tokens` and
+`count` (non-negative integers), `usd` and `eur` (finite, not negative), `detail` (a JSON object).
+The guard's own events are refused by `ledger append`.
+
+## Approval files
+
+`.deep-qa/approvals/apr-<8 hex>.json` holds `id`, `run_id`, `target_id`, `action_class`, `flow`,
+`answer`, `granted_at`, `expires_at` and `scope_sha256`. An approval applies to exactly that run,
+target, class, flow and scope hash. The default lifetime is 120 minutes, at most 24 hours. Editing
+`scope.yml` ends every approval.
+
+## Redaction
+
+Nothing below reaches the ledger, a refusal or any output:
+
+- the value after `-H`, `--header`, `-u`, `--user`, `--password`, `--pass`, `--token`, `--api-key`,
+  `--secret`, `--cookie`, `-b`, and the value of the same flags written `--flag=value`;
+- the value of `NAME=value` when NAME contains `token`, `secret`, `passw`, `key`, `auth`, `cookie` or
+  `session`, in any case;
+- the credential after `Bearer` or `Basic`, and secret-named query parameters of a URL;
+- URL userinfo: `https://***@host`.
+
+The scope check sees the real command line; only what is written or printed is redacted.
+
+## Doctor
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/qa_guard.py" doctor
+```
+
+The JSON holds `schema` (`deep-qa/guard-doctor@1`), `python`, `scope` (`status` `ok`, `missing` or
+`invalid`, `errors`), `runs` (each run's `ledger` state: `intact`, `absent` or `broken`), `dns_tool`
+(`dig`, `nslookup` or `none`) and `lock_selftest`. A missing scope exits 0; an invalid scope or a
+broken ledger exits 5.
