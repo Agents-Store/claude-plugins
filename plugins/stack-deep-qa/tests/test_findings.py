@@ -6,7 +6,9 @@ from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
 import ledger
-from findings import FindingError, STATIC_ORACLES, add, is_confirmed, load, normalize
+import random
+
+from findings import FindingError, STATIC_ORACLES, add, is_confirmed, load, mask_text, normalize
 from state import new_run
 
 FINDINGS_PY = DEEPQA / "findings.py"
@@ -164,6 +166,132 @@ class Rules(unittest.TestCase):
 def _run_dir(test):
     root = make_project(test, {})
     return root / ".deep-qa" / "runs" / new_run(root, "quick")
+
+
+PLANTED = "hunter2-example"
+SHAPES = (                                                    # (input, expected after masking)
+    ("see https://jane:%s@staging.example.test/x" % PLANTED, "see https://***@staging.example.test/x"),
+    ("Authorization: Bearer %s" % PLANTED, "Authorization: ***"),
+    ("sent Bearer %s today" % PLANTED, "sent Bearer *** today"),
+    ("header Basic %s end" % PLANTED, "header Basic *** end"),
+    ("GET /x?token=%s&page=2" % PLANTED, "GET /x?token=***&page=2"),
+    ("GET /x?page=2&api_key=%s" % PLANTED, "GET /x?page=2&api_key=***"),
+    ("API_KEY=%s" % PLANTED, "API_KEY=***"),
+    ("set SESSION_ID='%s' now" % PLANTED, "set SESSION_ID='***' now"),
+    ("password: %s" % PLANTED, "password: ***"),
+    ('{"password": "%s", "page": 2}' % PLANTED, '{"password": "***", "page": 2}'),
+    ("{'token':'%s'}" % PLANTED, "{'token':'***'}"),
+    ("X-Api-Key: %s" % PLANTED, "X-Api-Key: ***"),
+    ("Cookie: sid=%s; theme=dark" % PLANTED, "Cookie: ***"),
+    ("curl --password %s https://staging.example.test" % PLANTED, "curl --password *** https://staging.example.test"),
+    ("curl --token=%s" % PLANTED, "curl --token=***"),
+    ("curl -u jane:%s https://staging.example.test" % PLANTED, "curl -u *** https://staging.example.test"),
+    ("curl -ujane:%s" % PLANTED, "curl -u***"),
+    ("curl -b %s" % PLANTED, "curl -b ***"),
+    ("curl --cookie 'sid=%s' -X GET" % PLANTED, "curl --cookie *** -X GET"),
+    ("curl -H 'Authorization: Bearer %s' -H 'Accept: text/html'" % PLANTED, "curl -H 'Authorization: ***' -H 'Accept: text/html'"),
+)
+KEPT = ('{"authenticated": true}', "auth: false", "session=null", "TOKEN=TRUE", "Authenticated: True", "password: null")
+CORPUS = tuple(i for i, _ in SHAPES) + KEPT + (
+    "", "***", "Bearer ***", "token=***", "a: b", "Cookie: a=b; c=d", "-u", "--password", "--password=", "KEY=",
+    'password: "x y"', "'token': 'abc'", "-b -b -b", "-u -u x", "Authorization: Basic Basic", "X-Api-Key:",
+    "--token --token x", "https://***@h.example.test", "https://a:b@c:d@h.example.test", "token: token: x",
+    "key=key=key", "auth=Bearer abc", "session: a\nb", "-H 'Cookie: a=b' --user=x", "password=\"a b\"",
+)
+
+
+class Masking(unittest.TestCase):                                                  # R71, Review Focus 4
+    def test_every_shape_is_masked(self):
+        for raw, expected in SHAPES:
+            with self.subTest(raw=raw):
+                self.assertEqual(mask_text(raw), expected)
+                self.assertNotIn(PLANTED, mask_text(raw))
+
+    def test_every_free_text_field_is_masked(self):
+        fields = {
+            "title": lambda v: {"title": v}, "signature": lambda v: {"signature": v},
+            "route": lambda v: {"route": v}, "expected": lambda v: {"expected": v},
+            "actual": lambda v: {"actual": v}, "rule_id": lambda v: {"rule_id": v},
+            "steps": lambda v: {"steps": ["open the page", v]}, "env": lambda v: {"env": {"commit": v}},
+        }
+        for name, build in fields.items():
+            for raw, expected in SHAPES:
+                if name == "route" and "://" in raw:
+                    continue                                      # userinfo in a route is refused, not masked
+                with self.subTest(field=name, raw=raw[:30]):
+                    f = normalize({**BUG, **build(raw)})
+                    value = f[name]
+                    value = value[-1] if name == "steps" else value["commit"] if name == "env" else value
+                    self.assertEqual(value, expected)
+                    self.assertNotIn(PLANTED, json.dumps(f))
+
+    def test_the_query_of_location_uri_is_masked_and_userinfo_is_still_refused(self):
+        f = normalize({**SEC, "location": {"uri": "https://staging.example.test/s?q=1&access_token=%s" % PLANTED,
+                                           "parameter": "q"}})
+        self.assertEqual(f["location"]["uri"], "https://staging.example.test/s?q=1&access_token=***")
+        self.assertTrue(problems({**SEC, "location": {"uri": "https://jane:%s@staging.example.test/" % PLANTED}}))
+        self.assertTrue(problems({**BUG, "route": "https://jane:%s@staging.example.test/" % PLANTED}))
+
+    def test_validated_shapes_are_not_masked(self):
+        f = normalize({**SEC, "location": {"uri": "https://staging.example.test/s", "parameter": "session-token",
+                                           "method": "GET"}})
+        self.assertEqual((f["location"]["parameter"], f["location"]["method"]), ("session-token", "GET"))
+        self.assertEqual(normalize({**BUG, "flow": "auth-flow"})["flow"], "auth-flow")
+
+    def test_true_false_and_null_are_kept(self):
+        for raw in KEPT:
+            with self.subTest(raw=raw):
+                self.assertEqual(mask_text(raw), raw)
+        self.assertEqual(normalize({**BUG, "actual": '{"authenticated": true}'})["actual"], '{"authenticated": true}')
+
+    def test_plain_text_is_left_alone(self):
+        for raw in ("Checkout throws on an empty cart", "TypeError: cart.items is undefined", "GET /search?q=1&page=2",
+                    "click -H but nothing else", "Timeout: 30s", "status: 500"):
+            with self.subTest(raw=raw):
+                self.assertEqual(mask_text(raw), raw)
+
+    def test_masking_is_a_fixed_point(self):
+        for raw in CORPUS:
+            with self.subTest(raw=raw):
+                once = mask_text(raw)
+                self.assertEqual(mask_text(once), once)
+
+    def test_masking_is_a_fixed_point_on_random_text(self):
+        parts = ["token", "=", ":", " ", "-u", "-b", "--password", "--token", "Bearer", "Basic", "***", "x", "a:b",
+                 "key", "?", "&", "'", '"', "true", "null", "Cookie", "auth", "\n", ",", ";", "https://", "@", "/"]
+        rng = random.Random(71)
+        for _ in range(3000):
+            raw = "".join(rng.choice(parts) for _ in range(rng.randint(1, 10)))
+            once = mask_text(raw)
+            self.assertEqual(mask_text(once), once, raw)
+
+    def test_normalize_is_idempotent_and_keeps_the_identity_of_the_masked_text(self):
+        raw = {**BUG, "title": "Login fails: password=%s" % PLANTED, "steps": ["curl --token %s" % PLANTED],
+               "actual": "Authorization: Bearer %s" % PLANTED, "env": {"commit": "token=%s" % PLANTED}}
+        once = normalize(raw)
+        self.assertEqual(normalize(once), once)
+        self.assertEqual(once["title"], "Login fails: password=***")
+        again = normalize({**raw, "title": "Login fails: password=other-example"})
+        self.assertEqual(once["id"], again["id"])                         # the same masked finding
+
+    def test_add_and_validate_keep_no_secret_on_disk(self):
+        root = make_project(self, {})
+        rid = new_run(root, "quick")
+        run = root / ".deep-qa" / "runs" / rid
+        raw = {**BUG, "title": "Login fails with password=%s" % PLANTED,
+               "steps": ["curl -u jane:%s https://staging.example.test/login" % PLANTED],
+               "actual": '{"token": "%s", "authenticated": true}' % PLANTED}
+        f, created = add(run, raw)
+        self.assertTrue(created)
+        self.assertNotIn(PLANTED, (run / "findings.jsonl").read_text())
+        self.assertNotIn(PLANTED, (run / "ledger.jsonl").read_text())
+        v = fp(root, "validate", "--run", rid)
+        self.assertEqual((v.returncode, json.loads(v.stdout)), (0, {"findings": 1}))
+        self.assertEqual(load(run)[0], f)
+        self.assertNotIn(PLANTED, json.dumps(load(run)))
+        r = fp(root, "add", "--run", rid, "--json", json.dumps(raw))
+        self.assertEqual((r.returncode, json.loads(r.stdout)["created"]), (0, False))
+        self.assertNotIn(PLANTED, r.stdout + r.stderr)
 
 
 class Storage(unittest.TestCase):

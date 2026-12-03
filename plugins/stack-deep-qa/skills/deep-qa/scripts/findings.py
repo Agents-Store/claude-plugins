@@ -2,7 +2,11 @@
 
 A finding is one JSON object per line in `<run>/findings.jsonl`. `normalize` is strict: it checks every
 field, computes the identity (`fingerprint`, `id`, `dedup_key`) and refuses what could leak out of the run
-(an evidence path outside `evidence/`, a URL that carries credentials). Exit codes: 0 ok, 2 bad input,
+(an evidence path outside `evidence/`, a URL that carries credentials). Free text is masked, not refused:
+every credential value in `title`, `signature`, `route`, `expected`, `actual`, `rule_id`, each step, each
+`env` value and the query of `location.uri` becomes `***` before the finding is checked or identified, so
+nothing unmasked reaches `findings.jsonl`, the report, the SARIF or the JUnit. The shapes and names come from
+the guard (`qa_guard.redact_text`, its sensitive-name stems and secret flags); masking is a fixed point. Exit codes: 0 ok, 2 bad input,
 5 invalid finding or unreadable or unwritable state.
 """
 from __future__ import annotations
@@ -28,6 +32,7 @@ if _HERE not in sys.path:
 
 from common import guard_argv, paths  # noqa: E402
 from locking import locked  # noqa: E402
+import qa_guard  # noqa: E402  (its redaction definitions are reused here, never copied)
 
 SCHEMA = "deep-qa/finding@1"
 KINDS = ("bug", "security", "observation")
@@ -51,6 +56,68 @@ CWE_RE = re.compile(r"CWE-[1-9][0-9]{0,5}")
 EVIDENCE_RE = re.compile(r"evidence/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
 CREDENTIAL_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s?#]*@")
 DRIVE_RE = re.compile(r"[A-Za-z]:")
+
+
+# ---------------------------------------------------------------- masking
+
+_SENSITIVE = qa_guard._SENSITIVE
+_VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|[^\s,;&"'}\]]+)"""
+_FLAG_VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|\S+)"""
+_NAME = r"[\w.-]*%s[\w.-]*" % _SENSITIVE
+_QUOTED_NAME = r"""(?:"[^"\n]*%s[^"\n]*"|'[^'\n]*%s[^'\n]*')""" % (_SENSITIVE, _SENSITIVE)
+# Header flags carry `Name: value` text that the pair shapes already cover.
+_LONG_FLAGS = "|".join(re.escape(f) for f in sorted(qa_guard.SECRET_FLAGS_LONG - {"--header"}))
+_SHORT_FLAGS = "|".join(re.escape(f) for f in sorted(qa_guard.SECRET_FLAGS_SHORT - {"-H"}))
+_LONG_FLAG_RE = re.compile(r"(?<![\w-])(%s)([ \t]+|=)(%s)" % (_LONG_FLAGS, _FLAG_VALUE), re.IGNORECASE)
+_SHORT_FLAG_RE = re.compile(r"(?<![\w-])(%s)([ \t]*=?[ \t]*)(%s)" % (_SHORT_FLAGS, _FLAG_VALUE))
+_QUOTED_PAIR_RE = re.compile(r"(%s)([ \t]*[:=][ \t]*)(%s)" % (_QUOTED_NAME, _VALUE), re.IGNORECASE)
+_COLON_PAIR_RE = re.compile(r"(%s)([ \t]*:[ \t]*)([^\r\n\"']+)" % _NAME, re.IGNORECASE)
+_ASSIGN_PAIR_RE = re.compile(r"(%s)([ \t]*=[ \t]*)(%s)" % (_NAME, _VALUE), re.IGNORECASE)
+MASK = "***"
+KEPT_VALUES = ("true", "false", "null")
+
+
+def _kept(value: str) -> bool:
+    return value.strip().strip("\"'").lower() in KEPT_VALUES
+
+
+def _mask_pair(m: "re.Match[str]") -> str:
+    value = m.group(3)
+    if _kept(value):
+        return m.group(0)
+    quote = value[0] if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0] else ""
+    return m.group(1) + m.group(2) + quote + MASK + quote
+
+
+def _mask_flag(m: "re.Match[str]") -> str:
+    return m.group(0) if _kept(m.group(3)) else m.group(1) + m.group(2) + MASK
+
+
+def mask_text(text: str) -> str:
+    """`text` with every credential value replaced by `***`: URL userinfo, `Bearer`/`Basic` credentials,
+    secret-named query values, `NAME=value`, `NAME: value` and `"name": "value"` pairs with a secret-sounding
+    name, and the value after a secret flag. `true`, `false` and `null` are kept. Masking twice changes nothing."""
+    text = qa_guard.redact_text(text)
+    text = _LONG_FLAG_RE.sub(_mask_flag, text)
+    text = _SHORT_FLAG_RE.sub(_mask_flag, text)
+    text = _QUOTED_PAIR_RE.sub(_mask_pair, text)
+    text = _COLON_PAIR_RE.sub(_mask_pair, text)
+    return _ASSIGN_PAIR_RE.sub(_mask_pair, text)
+
+
+def _masked(raw: Mapping) -> Dict[str, Any]:
+    """A copy of `raw` with the free-text fields masked; values of the wrong type are left for validation."""
+    out: Dict[str, Any] = dict(raw)
+    for key in ("title", "signature", "route", "expected", "actual", "rule_id"):
+        if isinstance(out.get(key), str):
+            out[key] = mask_text(out[key])
+    if isinstance(out.get("steps"), list):
+        out["steps"] = [mask_text(s) if isinstance(s, str) else s for s in out["steps"]]
+    if isinstance(out.get("env"), dict):
+        out["env"] = {k: mask_text(v) if isinstance(v, str) else v for k, v in out["env"].items()}
+    if isinstance(out.get("location"), dict) and isinstance(out["location"].get("uri"), str):
+        out["location"] = dict(out["location"], uri=qa_guard.redact_text(out["location"]["uri"]))
+    return out
 
 
 class FindingError(ValueError):
@@ -198,6 +265,7 @@ def normalize(raw: Mapping) -> dict:
     """The finding with its computed fields; FindingError lists every problem found."""
     if not isinstance(raw, Mapping):
         raise FindingError(["a finding must be an object"])
+    raw = _masked(raw)
     problems: List[str] = []
     for key in raw:
         if key not in FIELDS and key not in COMPUTED:

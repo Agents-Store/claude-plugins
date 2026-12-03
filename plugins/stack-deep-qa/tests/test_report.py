@@ -247,6 +247,25 @@ class Untrusted(unittest.TestCase):
         ET.fromstring(junit_xml(plan, []))
 
 
+class Secrets(unittest.TestCase):                                                   # R71, Review Focus 4
+    def test_no_planted_secret_reaches_any_output(self):
+        planted = "hunter2-example"
+        leaky = {**BUG, "title": "Login fails with password=%s" % planted,
+                 "steps": ["curl -u jane:%s https://staging.example.test/login" % planted],
+                 "actual": "Authorization: Bearer %s" % planted,
+                 "location": {"uri": "https://staging.example.test/login?token=%s" % planted}}
+        sec = {**SEC, "title": "Token leak api_key=%s" % planted, "signature": "leak-" + planted[:6],
+               "location": {"uri": "https://staging.example.test/s?access_token=%s" % planted, "parameter": "q"}}
+        root, rid, run = make_run(self, findings=(leaky, sec))
+        r = rp(root, "build", "--run", rid)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for name in ("report.md", "findings.sarif", "junit/deep-qa.xml", "findings.jsonl", "ledger.jsonl"):
+            self.assertNotIn(planted, (run / name).read_text(encoding="utf-8"), name)
+        self.assertIn("password=***", (run / "report.md").read_text(encoding="utf-8"))
+        self.assertIn("api_key=***", (run / "findings.sarif").read_text(encoding="utf-8"))
+        self.assertIn("password=***", (run / "junit/deep-qa.xml").read_text(encoding="utf-8"))
+
+
 class Junit(unittest.TestCase):
     def test_junit_has_one_case_per_task(self):
         root, rid, run = make_run(self)
