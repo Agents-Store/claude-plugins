@@ -33,7 +33,7 @@ class Ledger(unittest.TestCase):
         body = {k: v for k, v in entry.items() if k != "hash"}
         self.assertEqual(entry["hash"], entry_hash(GENESIS, entry))
         self.assertEqual(entry["hash"], entry_hash(GENESIS, body))
-        self.assertEqual(canonical({"b": 1, "a": "é"}), '{"a":"é","b":1}')
+        self.assertEqual(canonical({"b": 1, "a": "\u00e9"}), '{"a":"\u00e9","b":1}')
 
     def test_any_edit_breaks_the_chain_at_that_entry(self):
         # rewrite line 2's detail
@@ -114,10 +114,10 @@ class Ledger(unittest.TestCase):
 
     def test_text_that_looks_like_line_breaks_stays_on_one_line(self):
         p = self.path()
-        append(p, "note", {"detail": "a b\nc"})
-        append(p, "note", {"detail": "é"})
+        append(p, "note", {"detail": "a\u2028b\nc"})
+        append(p, "note", {"detail": "\u00e9"})
         self.assertEqual(len(read(p)), 2)
-        self.assertEqual(read(p)[0]["detail"], "a b\nc")
+        self.assertEqual(read(p)[0]["detail"], "a\u2028b\nc")
         self.assertTrue(verify(p).ok)
 
     def test_read_names_the_line_it_cannot_parse(self):
@@ -126,6 +126,25 @@ class Ledger(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             read(p)
         self.assertIn("3", str(cm.exception))
+
+    def test_deeply_nested_lines_fail_closed_not_with_a_traceback(self):
+        deep = b"[" * 30000
+        p = self.make(3)
+        lines = p.read_bytes().split(b"\n")
+        lines[1] = deep
+        p.write_bytes(b"\n".join(lines))
+        r = verify(p)
+        self.assertIs(r.ok, False)
+        self.assertEqual(r.bad_seq, 2)
+        with self.assertRaises(ValueError):
+            read(p)
+        p = self.make(2)
+        p.write_bytes(p.read_bytes() + deep + b"\n")
+        with self.assertRaises(ValueError):
+            append(p, "note", {})
+        with self.assertRaises(ValueError):
+            read(p)
+        self.assertIs(verify(p).ok, False)
 
 
 class Locking(unittest.TestCase):

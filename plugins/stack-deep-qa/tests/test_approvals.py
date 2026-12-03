@@ -80,6 +80,22 @@ class Approvals(unittest.TestCase):
         (d / "apr-88888888.json").write_text(json.dumps({**good, "id": "apr-88888888", "run_id": "../../x"}))
         self.assertEqual(list_all(d), [a])
 
+    def test_deeply_nested_file_is_skipped(self):
+        d = self.d()
+        a = grant(d, answer="yes", **self.KW)
+        (d / "apr-99999999.json").write_text("[" * 30000)
+        self.assertEqual(list_all(d), [a])
+        self.assertEqual(find_valid(d, **self.KW), a)
+
+    def test_grant_refuses_an_answer_find_valid_could_not_read_back(self):
+        d = self.d()
+        with self.assertRaises(ValueError):
+            grant(d, answer="\u0434" * 12000, **self.KW)
+        self.assertFalse(d.exists() and list(d.iterdir()))
+        # a long but fitting answer in the same script still round-trips
+        a = grant(d, answer="\u0434" * 2000, **self.KW)
+        self.assertEqual(find_valid(d, **self.KW), a)
+
     def test_list_all_is_ordered_by_grant_time_then_id(self):
         d = self.d()
         late = grant(d, answer="b", clock=lambda: 2000, **self.KW)

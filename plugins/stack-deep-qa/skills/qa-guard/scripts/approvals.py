@@ -83,7 +83,7 @@ def _load(path: Path) -> Optional[Approval]:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_FILE_BYTES:
             return None
         obj = json.loads(path.read_bytes().decode("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     approval = _from_obj(obj)
     return approval if approval is not None and approval.id == path.stem else None
@@ -120,6 +120,10 @@ def grant(approvals_dir: Path, *, run_id: str, target_id: str, action_class: str
     ttl_minutes = min(ttl_minutes, MAX_TTL_MINUTES)
     now = int(clock())
     directory = Path(approvals_dir)
+    if len(json.dumps(Approval("apr-00000000", run_id, target_id, action_class, flow, answer,
+                               _fmt(now), _fmt(now + ttl_minutes * 60), scope_sha256).to_json(),
+                      sort_keys=True)) > MAX_FILE_BYTES:
+        raise ValueError("answer is too long: the approval would not fit in %d bytes" % MAX_FILE_BYTES)
     directory.mkdir(parents=True, exist_ok=True)
     while True:
         candidate = Approval("apr-" + os.urandom(4).hex(), run_id, target_id, action_class, flow, answer,

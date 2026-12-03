@@ -31,6 +31,14 @@ def entry_hash(prev: str, entry: Mapping[str, object]) -> str:
     return hashlib.sha256((prev + "\n" + canonical(body)).encode("utf-8")).hexdigest()
 
 
+def _loads(raw: bytes) -> object:
+    """Parse one line; ValueError for anything that is not JSON (deep nesting included)."""
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        raise ValueError("line does not parse") from None
+
+
 def _is_seq(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -60,8 +68,8 @@ def _tail(f) -> "tuple[int, str]":
     if f.read(1) != b"\n":
         raise ValueError("ledger ends with an incomplete line; not appending")
     try:
-        last = json.loads(_last_line(f, size).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+        last = _loads(_last_line(f, size))
+    except ValueError:
         raise ValueError("ledger's last line does not parse; not appending") from None
     if not isinstance(last, dict) or not _is_seq(last.get("seq")) or not isinstance(last.get("hash"), str):
         raise ValueError("ledger's last line is not a ledger entry; not appending")
@@ -110,8 +118,8 @@ def read(path: Path) -> List[dict]:
     entries: List[dict] = []
     for number, raw in enumerate(_lines(path.read_bytes()), 1):
         try:
-            obj = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+            obj = _loads(raw)
+        except ValueError:
             raise ValueError("ledger line %d does not parse" % number) from None
         if not isinstance(obj, dict):
             raise ValueError("ledger line %d is not an object" % number)
@@ -144,8 +152,8 @@ def verify(path: Path) -> VerifyResult:
         if number == len(lines) and not complete:
             return bad(None, "incomplete last line")
         try:
-            entry = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+            entry = _loads(raw)
+        except ValueError:
             return bad(None, "line does not parse")
         if not isinstance(entry, dict):
             return bad(None, "line is not an object")
