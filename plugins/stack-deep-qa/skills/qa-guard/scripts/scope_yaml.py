@@ -279,7 +279,10 @@ class _Parser(object):
             return self.parse_seq(line.indent)
         if _split_key(line.text, line.no) is not None:
             return self.parse_map(line.indent)
-        _parse_value(line.text, line.no)  # raises the specific error for an indicator
+        value = _parse_value(line.text, line.no)  # raises the specific error for an indicator
+        if not nested and line.text[0] in "[{":
+            self.i += 1  # a one-line flow collection may be the whole document (`{}`, `[]`)
+            return value
         if nested:
             raise YamlSubsetError("a plain scalar on its own line is not supported", line.no)
         raise YamlSubsetError("expected 'key: value' or '- item'", line.no)

@@ -46,3 +46,16 @@ class Dumps(unittest.TestCase):
         text = dumps({"a": "true", "b": "1", "c": "on", "d": "", "e": "${X}", "f": "yes"})
         self.assertEqual(loads(text), {"a": "true", "b": "1", "c": "on", "d": "", "e": "${X}", "f": "yes"})
         self.assertIn('c: "on"', text)
+
+    def test_an_empty_top_level_round_trips(self):
+        for data in ({}, []):
+            with self.subTest(data=data):
+                self.assertEqual(loads(dumps(data)), data)
+
+class TopLevelFlow(unittest.TestCase):
+    def test_a_top_level_flow_collection_must_be_the_whole_document(self):
+        self.assertEqual(loads("{}\n"), {})
+        self.assertEqual(loads("[]\n"), [])
+        with self.assertRaises(YamlSubsetError) as caught:
+            loads("{}\na: 1\n")
+        self.assertEqual(caught.exception.line, 2)
