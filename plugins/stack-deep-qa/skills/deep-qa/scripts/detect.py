@@ -1,0 +1,570 @@
+"""Find which surfaces a project has (web, android, ios, api, mcp, cli, telegram) and draft a scope from them.
+
+Read-only: the walk uses `os.scandir`, never follows a symlink, skips dependency and build folders, and
+stops at `MAX_FILES` files. `--write` saves `.deep-qa/cache/surfaces.json`; `--draft` also asks the guard
+to write `.deep-qa/scope.draft.yml`. Nothing here writes `scope.yml`; the human reviews the draft and saves it.
+Exit codes: 0 ok, 2 bad argument or a guard refusal that exits 2, 5 state or guard could not run; any other
+guard exit code is passed through.
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import json
+import os
+import re
+import stat
+import subprocess
+from collections import deque
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from common import guard_argv, paths, write_json_atomic  # noqa: E402
+from state import init_state  # noqa: E402
+
+SKIP_DIRS = {".git", "node_modules", ".next", "dist", "build", "out", ".venv", "venv", "__pycache__", "vendor",
+             "Pods", ".gradle", "target", ".deep-qa", ".expo", ".turbo", "coverage"}
+MAX_FILES = 5000
+MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+SNIFF_BYTES = 2048
+MAX_EVIDENCE = 20
+GUARD_TIMEOUT_S = 60
+SCHEMA = "deep-qa/surfaces@1"
+
+NPM_DEP_KEYS = ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies")
+WEB_META_PKGS = {"next", "nuxt", "@sveltejs/kit", "@remix-run/react", "astro", "@angular/core"}
+
+# ecosystem tables: package name -> [(surface, framework)]
+NPM_SIGNALS: Dict[str, List[Tuple[str, str]]] = {
+    "next": [("web", "nextjs")], "nuxt": [("web", "nuxt")], "@sveltejs/kit": [("web", "sveltekit")],
+    "@remix-run/react": [("web", "remix")], "astro": [("web", "astro")], "@angular/core": [("web", "angular")],
+    "payload": [("web", "payload"), ("api", "payload")], "directus": [("web", "directus"), ("api", "directus")],
+    "express": [("api", "express")], "@nestjs/core": [("api", "nestjs")], "fastify": [("api", "fastify")],
+    "hono": [("api", "hono")],
+    "graphql": [("api", "graphql")], "@apollo/server": [("api", "graphql")], "graphql-yoga": [("api", "graphql")],
+    "@grpc/grpc-js": [("api", "grpc")],
+    "@modelcontextprotocol/sdk": [("mcp", "mcp-ts")],
+    "grammy": [("telegram", "grammy")], "telegraf": [("telegram", "telegraf")],
+    "node-telegram-bot-api": [("telegram", "node-telegram-bot-api")],
+    "@telegram-apps/sdk": [("telegram", "mini-app")], "@twa-dev/sdk": [("telegram", "mini-app")],
+    "@tma.js/sdk": [("telegram", "mini-app")],
+}
+PY_SIGNALS: Dict[str, List[Tuple[str, str]]] = {
+    "django": [("web", "django")], "fastapi": [("api", "fastapi")], "flask": [("api", "flask")],
+    "djangorestframework": [("api", "drf")],
+    "strawberry-graphql": [("api", "graphql")], "graphene": [("api", "graphql")], "ariadne": [("api", "graphql")],
+    "grpcio": [("api", "grpc")],
+    "mcp": [("mcp", "mcp-python")], "fastmcp": [("mcp", "mcp-python")],
+    "click": [("cli", "click")], "typer": [("cli", "typer")],
+    "aiogram": [("telegram", "aiogram")], "python-telegram-bot": [("telegram", "python-telegram-bot")],
+    "pytelegrambotapi": [("telegram", "pytelegrambotapi")],
+}
+GO_SIGNALS: Dict[str, List[Tuple[str, str]]] = {
+    "github.com/gin-gonic/gin": [("api", "go-http")], "github.com/labstack/echo": [("api", "go-http")],
+    "github.com/gofiber/fiber": [("api", "go-http")],
+    "github.com/mark3labs/mcp-go": [("mcp", "mcp-go")], "github.com/modelcontextprotocol/go-sdk": [("mcp", "mcp-go")],
+    "github.com/spf13/cobra": [("cli", "cobra")],
+}
+CARGO_SIGNALS: Dict[str, List[Tuple[str, str]]] = {"rmcp": [("mcp", "mcp-rust")], "clap": [("cli", "clap")]}
+COMPOSER_SIGNALS: Dict[str, List[Tuple[str, str]]] = {"laravel/framework": [("web", "laravel")]}
+GEM_SIGNALS: Dict[str, List[Tuple[str, str]]] = {"rails": [("web", "rails")]}
+
+COMPOSE_NAMES = {"docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml"}
+PY_WORD_FILES = ("pyproject.toml", "Pipfile", "setup.cfg", "setup.py")
+GRADLE_FILES = ("build.gradle", "build.gradle.kts")
+SPEC_EXTS = (".json", ".yaml", ".yml")
+NOT_SPEC_NAMES = {"package.json", "package-lock.json", "composer.json", "app.json", "app.config.json"}
+
+_ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}")
+_SPEC_NAME_RE = re.compile(r"(?:openapi|swagger)\.(?:json|ya?ml)")
+_SPEC_BODY_RE = re.compile(r'^(?:openapi|swagger)[ \t]*:|"openapi"[ \t]*:', re.MULTILINE)
+_FLUTTER_RE = re.compile(r"^[ \t]+sdk:[ \t]*[\"']?flutter[\"']?[ \t]*(?:#.*)?$", re.MULTILINE)
+_GRADLE_ID_RE = re.compile(r"""applicationId[ \t]*=?[ \t]*["']([^"'\r\n]+)["']""")
+_PBX_ID_RE = re.compile(r'PRODUCT_BUNDLE_IDENTIFIER[ \t]*=[ \t]*"?([^;"\r\n]+?)"?[ \t]*;')
+_GO_REQ_RE = re.compile(r"^[ \t]*(?:require[ \t]+)?(\S+)[ \t]+v\d", re.MULTILINE)
+_GEM_RE = re.compile(r"""^[ \t]*gem[ \t]+["']([^"']+)["']""", re.MULTILINE)
+_TOML_HEADER_RE = re.compile(r"""^[ \t]*\[[ \t]*([A-Za-z0-9_.\-"' ]+?)[ \t]*\][ \t]*(?:#.*)?$""")
+_TOML_KEY_RE = re.compile(r"""^[ \t]*["']?([A-Za-z0-9_.\-]+)["']?[ \t]*=""")
+_REQ_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._\-]*[A-Za-z0-9])?")
+_CONSOLE_RE = re.compile(r"console_scripts.*?([A-Za-z0-9_.\-]+)[ \t]*=[ \t]*[\w.]+:[\w.]+", re.DOTALL)
+_NAME_CHARS = "a-z0-9_.\\-"
+
+
+def _norm(name: str) -> str:
+    """PEP 503 name: lower case, runs of `-`, `_` and `.` collapsed to one `-`."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _word_pattern(name: str) -> "re.Pattern[str]":
+    body = "[-_.]+".join(re.escape(p) for p in name.split("-"))
+    return re.compile("(?<![%s])%s(?![%s])" % (_NAME_CHARS, body, _NAME_CHARS))
+
+
+PY_WORDS = {name: _word_pattern(name) for name in PY_SIGNALS}
+
+
+def _valid_id(value: object) -> Optional[str]:
+    if isinstance(value, str) and _ID_RE.fullmatch(value):
+        return value
+    return None
+
+
+def _read_text(path: str, limit: int = MAX_MANIFEST_BYTES) -> Optional[str]:
+    """The text of a regular file of at most `limit` bytes, else None (never follows a symlink)."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read(limit + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(raw) > limit:
+        return None
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+
+
+def _read_head(path: str) -> Optional[str]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return os.read(fd, SNIFF_BYTES).decode("utf-8", errors="ignore")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _json_object(text: Optional[str]) -> Optional[dict]:
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _join(rel: str, name: str) -> str:
+    return rel + "/" + name if rel else name
+
+
+def _toml_sections(text: str) -> Dict[str, List[str]]:
+    sections: Dict[str, List[str]] = {}
+    current: Optional[str] = None
+    for line in text.splitlines():
+        m = _TOML_HEADER_RE.match(line)
+        if m:
+            current = m.group(1).replace('"', "").replace("'", "").replace(" ", "")
+            sections.setdefault(current, [])
+        elif current is not None:
+            sections[current].append(line)
+    return sections
+
+
+def _toml_keys(lines: List[str]) -> List[str]:
+    keys = []
+    for line in lines:
+        m = _TOML_KEY_RE.match(line)
+        if m:
+            keys.append(m.group(1))
+    return keys
+
+
+def _requirement_names(text: str) -> Set[str]:
+    names: Set[str] = set()
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(("#", "-")):
+            continue
+        m = _REQ_NAME_RE.match(line)
+        if not m:
+            continue
+        rest = line[m.end():].lstrip()
+        if rest and rest[0] not in "[=<>!~;,(@#":
+            continue
+        names.add(_norm(m.group(0)))
+    return names
+
+
+def _script_name(pyproject: Optional[str], other: Sequence[str]) -> Optional[str]:
+    if pyproject:
+        keys = _toml_keys(_toml_sections(pyproject).get("project.scripts", []))
+        if keys:
+            return _valid_id(keys[0])
+    for text in other:
+        m = _CONSOLE_RE.search(text)
+        if m:
+            return _valid_id(m.group(1))
+    return None
+
+
+class _Collector:
+    def __init__(self) -> None:
+        self.entries: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self.compose: List[str] = []
+        self.android_ids: List[Tuple[str, str]] = []
+        self.ios_ids: List[Tuple[str, str]] = []
+
+    def add(self, surface: str, framework: str, rel: str, file: str, signal: str,
+            ids: Optional[Dict[str, str]] = None) -> None:
+        entry = self.entries.setdefault((surface, framework, rel or "."), {"evidence": set(), "ids": {}})
+        entry["evidence"].add((file, signal))
+        if ids:
+            entry["ids"].update(ids)
+
+    def _lookup(self, found: List[Tuple[str, str]], path: str) -> Optional[str]:
+        for d, value in sorted(found):
+            if path == "." or d == path or d.startswith(path + "/"):
+                return value
+        return None
+
+    def result(self) -> List[Dict[str, Any]]:
+        out = []
+        for (surface, framework, path), e in sorted(self.entries.items(), key=lambda kv: (kv[0][2], kv[0][0], kv[0][1])):
+            ids = dict(e["ids"])
+            if surface in ("android", "ios") and surface not in ids:
+                found = self._lookup(self.android_ids if surface == "android" else self.ios_ids, path)
+                if found:
+                    ids[surface] = found
+            evidence = [{"file": f, "signal": s} for f, s in sorted(e["evidence"])][:MAX_EVIDENCE]
+            out.append({"surface": surface, "framework": framework, "path": path, "evidence": evidence, "ids": ids})
+        return out
+
+
+def _table(c: _Collector, table: Dict[str, List[Tuple[str, str]]], names: Set[str], rel: str, file: str,
+           prefix: str, ids_for: Optional[Dict[str, Dict[str, str]]] = None) -> None:
+    for name, targets in table.items():
+        if name in names:
+            for surface, framework in targets:
+                ids = (ids_for or {}).get(surface)
+                c.add(surface, framework, rel, file, "%s:%s" % (prefix, name), ids)
+
+
+def _package_json(c: _Collector, rel: str, base: str, data: dict, texts: Dict[str, Optional[str]]) -> None:
+    file = _join(rel, "package.json")
+    deps: Set[str] = set()
+    for key in NPM_DEP_KEYS:
+        value = data.get(key)
+        if isinstance(value, dict):
+            deps.update(k for k in value if isinstance(k, str))
+    _table(c, NPM_SIGNALS, deps, rel, file, "npm")
+
+    mobile = False
+    if "expo" in deps:
+        mobile = True
+        ids: Dict[str, Dict[str, str]] = {}
+        for name in ("app.json", "app.config.json"):
+            expo = (_json_object(texts.get(name)) or {}).get("expo")
+            if not isinstance(expo, dict):
+                continue
+            for surface, section, key in (("android", "android", "package"), ("ios", "ios", "bundleIdentifier")):
+                inner = expo.get(section)
+                value = _valid_id(inner.get(key)) if isinstance(inner, dict) else None
+                if value and surface not in ids:
+                    ids[surface] = {surface: value}
+        for surface in ("android", "ios"):
+            c.add(surface, "expo", rel, file, "npm:expo", ids.get(surface))
+    elif "react-native" in deps:
+        mobile = True
+        for surface in ("android", "ios"):
+            c.add(surface, "react-native", rel, file, "npm:react-native")
+    if "@capacitor/core" in deps:
+        for surface, pkg in (("android", "@capacitor/android"), ("ios", "@capacitor/ios")):
+            if pkg in deps:
+                mobile = True
+                c.add(surface, "capacitor", rel, file, "npm:%s" % pkg)
+
+    web_meta = bool(deps & WEB_META_PKGS)
+    if not web_meta and not mobile:
+        for pkg, framework in (("vue", "vue"), ("react-dom", "react")):
+            if pkg in deps:
+                c.add("web", framework, rel, file, "npm:%s" % pkg)
+
+    bin_value = data.get("bin")
+    cli_name: Optional[str] = None
+    has_bin = False
+    if isinstance(bin_value, dict) and bin_value:
+        has_bin = True
+        first = next(iter(bin_value))
+        cli_name = _valid_id(first)
+    elif isinstance(bin_value, str) and bin_value:
+        has_bin = True
+        name = data.get("name")
+        if isinstance(name, str):
+            cli_name = _valid_id(name.rsplit("/", 1)[-1])
+    if has_bin:
+        c.add("cli", "node-bin", rel, file, "package.json:bin", {"cli": cli_name} if cli_name else None)
+
+
+def _gradle(c: _Collector, rel: str, name: str, text: str) -> None:
+    file = _join(rel, name)
+    m = _GRADLE_ID_RE.search(text)
+    app_id = _valid_id(m.group(1)) if m and "$" not in m.group(1) else None
+    if app_id:
+        c.android_ids.append((rel or ".", app_id))
+    if "com.android.application" in text:
+        c.add("android", "native-android", rel, file, "gradle:com.android.application")
+
+
+def _pbxproj(c: _Collector, rel: str, text: str) -> None:
+    for m in _PBX_ID_RE.finditer(text):
+        if "$(" in m.group(1):
+            continue
+        value = _valid_id(m.group(1).strip())
+        if value:
+            c.ios_ids.append((rel or ".", value))
+            return
+
+
+def _python(c: _Collector, rel: str, texts: Dict[str, Optional[str]]) -> None:
+    others = [texts[n] or "" for n in ("setup.cfg", "setup.py") if texts.get(n)]
+    script = _script_name(texts.get("pyproject.toml"), others)
+    scripts_file = None
+    if script or any("console_scripts" in t for t in others) or "[project.scripts]" in (texts.get("pyproject.toml") or ""):
+        for n in ("pyproject.toml", "setup.cfg", "setup.py"):
+            t = texts.get(n)
+            if t and ("[project.scripts]" in t or "console_scripts" in t):
+                scripts_file = n
+                break
+    if scripts_file:
+        c.add("cli", "python-scripts", rel, _join(rel, scripts_file), "py:scripts", {"cli": script} if script else None)
+    ids_for = {"cli": {"cli": script}} if script else None
+    for name, text in sorted(texts.items()):
+        if not text:
+            continue
+        file = _join(rel, name)
+        if name.startswith("requirements") and name.endswith(".txt"):
+            found = _requirement_names(text)
+        elif name in PY_WORD_FILES:
+            lowered = text.lower()
+            found = {pkg for pkg, pat in PY_WORDS.items() if pat.search(lowered)}
+        else:
+            continue
+        _table(c, PY_SIGNALS, found, rel, file, "py", ids_for)
+
+
+def _go(c: _Collector, rel: str, text: str) -> None:
+    modules = [m.group(1) for m in _GO_REQ_RE.finditer(text)]
+    for name, targets in GO_SIGNALS.items():
+        if any(mod == name or mod.startswith(name + "/") for mod in modules):
+            for surface, framework in targets:
+                c.add(surface, framework, rel, _join(rel, "go.mod"), "go:%s" % name)
+
+
+def _cargo(c: _Collector, rel: str, text: str) -> None:
+    names: Set[str] = set()
+    for header, lines in _toml_sections(text).items():
+        if header == "dependencies":
+            names.update(k.split(".", 1)[0] for k in _toml_keys(lines))
+        elif header.startswith("dependencies."):
+            names.add(header.split(".", 1)[1])
+    _table(c, CARGO_SIGNALS, names, rel, _join(rel, "Cargo.toml"), "cargo")
+
+
+def _scan(root: str, max_depth: int) -> Tuple[_Collector, bool]:
+    c = _Collector()
+    truncated = False
+    files_seen = 0
+    dirs_seen = 0
+    queue = deque([("", 0)])
+    while queue:
+        rel, depth = queue.popleft()
+        if dirs_seen >= MAX_FILES:
+            truncated = True
+            break
+        dirs_seen += 1
+        base = os.path.join(root, *rel.split("/")) if rel else root
+        try:
+            with os.scandir(base) as it:
+                entries = []
+                for entry in it:
+                    if len(entries) >= MAX_FILES:
+                        truncated = True
+                        break
+                    entries.append(entry)
+        except OSError:
+            continue
+        entries.sort(key=lambda e: e.name)
+        names: Dict[str, "os.DirEntry[str]"] = {}
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name in SKIP_DIRS:
+                        continue
+                    if entry.name.endswith(".xcodeproj"):
+                        c.add("ios", "native-ios", rel, _join(rel, entry.name), "xcodeproj")
+                        text = _read_text(os.path.join(base, entry.name, "project.pbxproj"))
+                        if text:
+                            _pbxproj(c, rel, text)
+                    elif depth < max_depth:
+                        queue.append((_join(rel, entry.name), depth + 1))
+                elif entry.is_file(follow_symlinks=False):
+                    if files_seen >= MAX_FILES:
+                        truncated = True
+                        break
+                    files_seen += 1
+                    names[entry.name] = entry
+            except OSError:
+                continue
+        _analyze_dir(c, rel, base, names)
+        if truncated and files_seen >= MAX_FILES:
+            break
+    return c, truncated
+
+
+def _analyze_dir(c: _Collector, rel: str, base: str, names: Dict[str, "os.DirEntry[str]"]) -> None:
+    texts: Dict[str, Optional[str]] = {}
+
+    def text(name: str) -> Optional[str]:
+        if name not in texts:
+            texts[name] = _read_text(os.path.join(base, name))
+        return texts[name]
+
+    for name in sorted(names):
+        lower = name.lower()
+        file = _join(rel, name)
+        if name in COMPOSE_NAMES:
+            c.compose.append(file)
+        if _SPEC_NAME_RE.fullmatch(lower):
+            c.add("api", "openapi", rel, file, "file:openapi")
+        elif lower.endswith(SPEC_EXTS) and name not in NOT_SPEC_NAMES:
+            try:
+                small = names[name].stat(follow_symlinks=False).st_size <= MAX_MANIFEST_BYTES
+            except OSError:
+                small = False
+            head = _read_head(os.path.join(base, name)) if small else None
+            if head and _SPEC_BODY_RE.search(head):
+                c.add("api", "openapi", rel, file, "file:openapi")
+        if lower.endswith(".graphql"):
+            c.add("api", "graphql", rel, file, "file:graphql")
+        if lower.endswith(".proto"):
+            c.add("api", "grpc", rel, file, "file:proto")
+
+    if "package.json" in names:
+        data = _json_object(text("package.json"))
+        if data is not None:
+            for aux in ("app.json", "app.config.json"):
+                if aux in names:
+                    text(aux)
+            _package_json(c, rel, base, data, texts)
+    if "composer.json" in names:
+        data = _json_object(text("composer.json"))
+        require = data.get("require") if data else None
+        if isinstance(require, dict):
+            _table(c, COMPOSER_SIGNALS, {k for k in require if isinstance(k, str)}, rel, _join(rel, "composer.json"),
+                   "composer")
+    if "Gemfile" in names and text("Gemfile"):
+        _table(c, GEM_SIGNALS, set(_GEM_RE.findall(texts["Gemfile"] or "")), rel, _join(rel, "Gemfile"), "gem")
+    if "go.mod" in names and text("go.mod"):
+        _go(c, rel, texts["go.mod"] or "")
+    if "Cargo.toml" in names and text("Cargo.toml"):
+        _cargo(c, rel, texts["Cargo.toml"] or "")
+    for name in sorted(names):
+        if (name.startswith("requirements") and name.endswith(".txt")) or name in PY_WORD_FILES:
+            text(name)
+    if any(texts.get(n) for n in texts if n.startswith("requirements") or n in PY_WORD_FILES):
+        _python(c, rel, {n: t for n, t in texts.items() if n.startswith("requirements") or n in PY_WORD_FILES})
+    if "pubspec.yaml" in names:
+        body = text("pubspec.yaml")
+        if body and _FLUTTER_RE.search(body):
+            for surface in ("android", "ios"):
+                c.add(surface, "flutter", rel, _join(rel, "pubspec.yaml"), "pubspec:sdk-flutter")
+    for name in GRADLE_FILES:
+        if name in names and text(name):
+            _gradle(c, rel, name, texts[name] or "")
+    if "Podfile" in names:
+        c.add("ios", "native-ios", rel, _join(rel, "Podfile"), "Podfile")
+
+
+def detect(root: Path, max_depth: int = 4) -> dict:
+    """The surfaces found under `root`, as the `deep-qa/surfaces@1` document (all paths relative)."""
+    c, truncated = _scan(os.fspath(root), max_depth)
+    return {"schema": SCHEMA, "root": ".", "truncated": truncated, "surfaces": c.result(),
+            "compose": sorted(set(c.compose))}
+
+
+# ---------------------------------------------------------------- CLI
+
+def _depth(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a non-negative integer") from None
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer")
+    return number
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="detect.py", description="find the surfaces of a project and draft a scope")
+    parser.add_argument("--root", help="project under test (default: the current directory)")
+    parser.add_argument("--max-depth", type=_depth, default=4, help="folder depth to scan (default 4)")
+    parser.add_argument("--write", action="store_true", help="save .deep-qa/cache/surfaces.json")
+    parser.add_argument("--draft", action="store_true",
+                        help="implies --write; ask the guard to write .deep-qa/scope.draft.yml")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(None if argv is None else list(argv))
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
+    root = Path(args.root) if args.root else Path.cwd()
+    if not root.is_dir():
+        sys.stderr.write("detect: --root is not a directory\n")
+        return 2
+    result = detect(root, args.max_depth)
+    cache_file: Optional[Path] = None
+    if args.write or args.draft:
+        try:
+            init_state(root)
+            cache_file = paths.cache_dir(root) / "surfaces.json"
+            write_json_atomic(cache_file, result)
+        except OSError as exc:
+            sys.stderr.write("detect: cannot write state: %s\n" % type(exc).__name__)
+            return 5
+    sys.stdout.write(json.dumps(result, indent=2) + "\n")
+    sys.stdout.flush()
+    if args.draft and cache_file is not None:
+        argv_guard = guard_argv("--root", str(root), "scope", "draft", "--surfaces", str(cache_file))
+        try:
+            done = subprocess.run(argv_guard, capture_output=True, text=True, timeout=GUARD_TIMEOUT_S)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            sys.stderr.write("detect: guard did not run: %s\n" % type(exc).__name__)
+            return 5
+        if done.stderr:
+            sys.stderr.write(done.stderr)
+        if done.returncode == 0 and done.stdout:
+            sys.stderr.write(done.stdout)
+        return done.returncode
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
