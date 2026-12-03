@@ -16,7 +16,9 @@ sh_die() { # sh_die CODE MESSAGE...
 
 # Hide registry tokens (sk_...) and credentials inside URLs (//user:pass@host).
 sh_mask() {
-  sed -E -e 's/(^|[^A-Za-z0-9_])sk_[A-Za-z0-9_-]+/\1sk_***/g' -e 's#(://)[^/@[:space:]]+@#\1***@#g'
+  # No condition on the character before sk_ (a token glued to a letter or to %3D must still be hidden);
+  # the 12-character minimum keeps short words such as task_queue_id readable.
+  sed -E -e 's/sk_[A-Za-z0-9_-]{12,}/sk_***/g' -e 's#(://)[^/@[:space:]]+@#\1***@#g'
 }
 
 sh_say() { printf '%s\n' "$*" | sh_mask; }

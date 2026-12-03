@@ -168,7 +168,9 @@ run "$SYNC" --dir "$P" --yes
 unset FAKE_LEAK_TOKEN
 assert_not_contains "a token is masked on success too" "$OUT" "sk_live_abcDEF123-xyz"
 echo "task_queue_id and risk_level stay as they are" | bash -c ". '$SCRIPTS/lib.sh'; sh_mask" >"$T_TMP/m.out"
-assert_eq "the mask is anchored: words that merely contain sk_ are not touched" "task_queue_id and risk_level stay as they are" "$(cat "$T_TMP/m.out")"
+assert_eq "the mask leaves short words that merely contain sk_ alone" "task_queue_id and risk_level stay as they are" "$(cat "$T_TMP/m.out")"
+printf '%s\n' "url?t%3Dsk_live_abcDEF123-xyz" "x_sk_live_abcDEF123-xyz" "TOKEN=sk_live_abcDEF123-xyz" | bash -c ". '$SCRIPTS/lib.sh'; sh_mask" >"$T_TMP/m2.out"
+assert_not_contains "a token glued to a letter, an underscore or %3D is masked too" "$(cat "$T_TMP/m2.out")" "abcDEF123"
 
 # -- library skills that are not listed are reported only -----------------------------------------------------------------
 new_project unl demo/alpha
