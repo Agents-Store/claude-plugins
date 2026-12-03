@@ -35,6 +35,8 @@ MAX_FILES = 5000
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 SNIFF_BYTES = 2048
 MAX_EVIDENCE = 20
+MAX_LINE = 4096
+CONSOLE_WINDOW = 4096
 GUARD_TIMEOUT_S = 60
 SCHEMA = "deep-qa/surfaces@1"
 
@@ -86,16 +88,18 @@ NOT_SPEC_NAMES = {"package.json", "package-lock.json", "composer.json", "app.jso
 
 _ID_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.\-]{0,127}")
 _SPEC_NAME_RE = re.compile(r"(?:openapi|swagger)\.(?:json|ya?ml)")
+# Hostile manifests must not make a regex backtrack for minutes: every pattern below is applied to one line
+# at a time (`_lines` cuts a line at MAX_LINE) and has no nested or lazy quantifier over a repeated class.
 _SPEC_BODY_RE = re.compile(r'^(?:openapi|swagger)[ \t]*:|"openapi"[ \t]*:', re.MULTILINE)
-_FLUTTER_RE = re.compile(r"^[ \t]+sdk:[ \t]*[\"']?flutter[\"']?[ \t]*(?:#.*)?$", re.MULTILINE)
-_GRADLE_ID_RE = re.compile(r"""applicationId[ \t]*=?[ \t]*["']([^"'\r\n]+)["']""")
-_PBX_ID_RE = re.compile(r'PRODUCT_BUNDLE_IDENTIFIER[ \t]*=[ \t]*"?([^;"\r\n]+?)"?[ \t]*;')
-_GO_REQ_RE = re.compile(r"^[ \t]*(?:require[ \t]+)?(\S+)[ \t]+v\d", re.MULTILINE)
-_GEM_RE = re.compile(r"""^[ \t]*gem[ \t]+["']([^"']+)["']""", re.MULTILINE)
-_TOML_HEADER_RE = re.compile(r"""^[ \t]*\[[ \t]*([A-Za-z0-9_.\-"' ]+?)[ \t]*\][ \t]*(?:#.*)?$""")
+_FLUTTER_RE = re.compile(r"[ \t]+sdk:[ \t]*[\"']?flutter[\"']?[ \t]*(?:#.*)?")
+_GRADLE_ID_RE = re.compile(r"""applicationId[ \t=]{0,16}["']([^"'\r\n]{1,128})["']""")
+_PBX_ID_RE = re.compile(r'PRODUCT_BUNDLE_IDENTIFIER[ \t]{0,16}=[ \t]{0,16}"?([^;"\s]{1,128})"?[ \t]{0,16};')
+_GO_REQ_RE = re.compile(r"[ \t]*(?:require[ \t]+)?(\S+)[ \t]+v\d")
+_GEM_RE = re.compile(r"""[ \t]*gem[ \t]+["']([^"']+)["']""")
+_TOML_HEADER_NAME_RE = re.compile(r"""[A-Za-z0-9_.\-"' ]+""")
 _TOML_KEY_RE = re.compile(r"""^[ \t]*["']?([A-Za-z0-9_.\-]+)["']?[ \t]*=""")
 _REQ_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._\-]*[A-Za-z0-9])?")
-_CONSOLE_RE = re.compile(r"console_scripts.*?([A-Za-z0-9_.\-]+)[ \t]*=[ \t]*[\w.]+:[\w.]+", re.DOTALL)
+_CONSOLE_RE = re.compile(r"([A-Za-z0-9_.\-]{1,128})[ \t]{0,16}=[ \t]{0,16}[\w.]{1,256}:[\w.]+")
 _NAME_CHARS = "a-z0-9_.\\-"
 
 
@@ -172,13 +176,29 @@ def _join(rel: str, name: str) -> str:
     return rel + "/" + name if rel else name
 
 
+def _lines(text: str) -> List[str]:
+    """The lines of `text`, each cut at MAX_LINE characters."""
+    return [line[:MAX_LINE] for line in text.splitlines()]
+
+
+def _toml_header(line: str) -> Optional[str]:
+    """The section name of a `[section]` line (a trailing comment is allowed), else None."""
+    s = line.split("#", 1)[0].strip()
+    if len(s) < 3 or s[0] != "[" or s[-1] != "]" or s[1] == "[":
+        return None
+    name = s[1:-1].strip()
+    if not _TOML_HEADER_NAME_RE.fullmatch(name):
+        return None
+    return name.replace('"', "").replace("'", "").replace(" ", "")
+
+
 def _toml_sections(text: str) -> Dict[str, List[str]]:
     sections: Dict[str, List[str]] = {}
     current: Optional[str] = None
-    for line in text.splitlines():
-        m = _TOML_HEADER_RE.match(line)
-        if m:
-            current = m.group(1).replace('"', "").replace("'", "").replace(" ", "")
+    for line in _lines(text):
+        header = _toml_header(line)
+        if header is not None:
+            current = header
             sections.setdefault(current, [])
         elif current is not None:
             sections[current].append(line)
@@ -196,7 +216,7 @@ def _toml_keys(lines: List[str]) -> List[str]:
 
 def _requirement_names(text: str) -> Set[str]:
     names: Set[str] = set()
-    for line in text.splitlines():
+    for line in _lines(text):
         line = line.strip()
         if not line or line.startswith(("#", "-")):
             continue
@@ -216,9 +236,15 @@ def _script_name(pyproject: Optional[str], other: Sequence[str]) -> Optional[str
         if keys:
             return _valid_id(keys[0])
     for text in other:
-        m = _CONSOLE_RE.search(text)
-        if m:
-            return _valid_id(m.group(1))
+        start = text.find("console_scripts")
+        for _ in range(5):
+            if start < 0:
+                break
+            window = text[start + len("console_scripts"):start + len("console_scripts") + CONSOLE_WINDOW]
+            m = _CONSOLE_RE.search(window)
+            if m:
+                return _valid_id(m.group(1))
+            start = text.find("console_scripts", start + 1)
     return None
 
 
@@ -340,7 +366,11 @@ def _package_json(c: _Collector, rel: str, base: str, data: dict, texts: Dict[st
 
 def _gradle(c: _Collector, rel: str, name: str, text: str) -> None:
     file = _join(rel, name)
-    m = _GRADLE_ID_RE.search(text)
+    m = None
+    for line in _lines(text):
+        m = _GRADLE_ID_RE.search(line)
+        if m:
+            break
     app_id = _valid_id(m.group(1)) if m and "$" not in m.group(1) else None
     if app_id:
         c.android_ids.append((rel or ".", app_id))
@@ -349,13 +379,14 @@ def _gradle(c: _Collector, rel: str, name: str, text: str) -> None:
 
 
 def _pbxproj(c: _Collector, rel: str, text: str) -> None:
-    for m in _PBX_ID_RE.finditer(text):
-        if "$(" in m.group(1):
-            continue
-        value = _valid_id(m.group(1).strip())
-        if value:
-            c.ios_ids.append((rel or ".", value))
-            return
+    for line in _lines(text):
+        for m in _PBX_ID_RE.finditer(line):
+            if "$(" in m.group(1):
+                continue
+            value = _valid_id(m.group(1))
+            if value:
+                c.ios_ids.append((rel or ".", value))
+                return
 
 
 def _python(c: _Collector, rel: str, texts: Dict[str, Optional[str]]) -> None:
@@ -386,7 +417,7 @@ def _python(c: _Collector, rel: str, texts: Dict[str, Optional[str]]) -> None:
 
 
 def _go(c: _Collector, rel: str, text: str) -> None:
-    modules = [m.group(1) for m in _GO_REQ_RE.finditer(text)]
+    modules = [m.group(1) for m in (_GO_REQ_RE.match(line) for line in _lines(text)) if m]
     for name, targets in GO_SIGNALS.items():
         if any(mod == name or mod.startswith(name + "/") for mod in modules):
             for surface, framework in targets:
@@ -498,7 +529,7 @@ def _analyze_dir(c: _Collector, rel: str, base: str, names: Dict[str, "os.DirEnt
             _table(c, COMPOSER_SIGNALS, {k for k in require if isinstance(k, str)}, rel, _join(rel, "composer.json"),
                    "composer")
     if "Gemfile" in names and text("Gemfile"):
-        _table(c, GEM_SIGNALS, set(_GEM_RE.findall(texts["Gemfile"] or "")), rel, _join(rel, "Gemfile"), "gem")
+        _table(c, GEM_SIGNALS, {m.group(1) for m in (_GEM_RE.match(line) for line in _lines(texts["Gemfile"] or "")) if m}, rel, _join(rel, "Gemfile"), "gem")
     if "go.mod" in names and text("go.mod"):
         _go(c, rel, texts["go.mod"] or "")
     if "Cargo.toml" in names and text("Cargo.toml"):
@@ -510,7 +541,7 @@ def _analyze_dir(c: _Collector, rel: str, base: str, names: Dict[str, "os.DirEnt
         _python(c, rel, {n: t for n, t in texts.items() if n.startswith("requirements") or n in PY_WORD_FILES})
     if "pubspec.yaml" in names:
         body = text("pubspec.yaml")
-        if body and _FLUTTER_RE.search(body):
+        if body and any(_FLUTTER_RE.fullmatch(line) for line in _lines(body)):
             for surface in ("android", "ios"):
                 c.add(surface, "flutter", rel, _join(rel, "pubspec.yaml"), "pubspec:sdk-flutter")
     for name in GRADLE_FILES:

@@ -361,6 +361,54 @@ class HostileManifests(unittest.TestCase):
         self.assertEqual(entry(r, "cli", "node-bin")["ids"], {})
 
 
+class HostileLines(unittest.TestCase):
+    """R38: a manifest just under the size cap with one hostile line must finish quickly (no regex backtracking)."""
+
+    N = 2 * 1024 * 1024 - 64
+
+    def hostile_cases(self):
+        n = self.N
+        return {
+            "pyproject.toml header": ("pyproject.toml", "[" + " " * n + "x"),
+            "pyproject.toml many headers": ("pyproject.toml", "[ [ [ x\n" * (n // 8)),
+            "Cargo.toml header": ("Cargo.toml", "[" + " " * n + "x"),
+            "setup.py console_scripts": ("setup.py", "console_scripts" + "a" * n),
+            "setup.cfg console_scripts": ("setup.cfg", "console_scripts" + " " * n),
+            "build.gradle applicationId": ("build.gradle", "applicationId" + " " * n + "x"),
+            "build.gradle many ids": ("build.gradle", "applicationId '" * (n // 15)),
+            "pbxproj spaces": ("x.xcodeproj/project.pbxproj", "PRODUCT_BUNDLE_IDENTIFIER = " + " " * n + "x"),
+            "pbxproj repeated": ("x.xcodeproj/project.pbxproj", "PRODUCT_BUNDLE_IDENTIFIER=" * (n // 26)),
+            "Gemfile": ("Gemfile", "gem '" + "a" * n),
+            "go.mod": ("go.mod", "require" + " " * n + "x"),
+            "requirements.txt": ("requirements.txt", "a" + "-" * n),
+            "pyproject.toml words": ("pyproject.toml", "python" + "-" * n + "x"),
+            "pubspec.yaml": ("pubspec.yaml", " sdk:" + " " * n + "x"),
+            "openapi json": ("spec.json", '"openapi"' + " " * n),
+        }
+
+    def test_a_long_hostile_line_is_skipped_quickly(self):
+        total = time.monotonic()
+        for name, (rel, body) in self.hostile_cases().items():
+            with self.subTest(name):
+                root = make_project(self, {rel: body})
+                t0 = time.monotonic()
+                result = detect(root)
+                self.assertLess(time.monotonic() - t0, 5, name)
+                self.assertFalse([s for s in result["surfaces"] if s["ids"]], name)
+        self.assertLess(time.monotonic() - total, 30)
+
+    def test_a_long_junk_line_does_not_hide_the_real_entries(self):
+        junk = "x" * 10000 + "\n"
+        r = detect(make_project(self, {
+            "pyproject.toml": junk + '[project.scripts]\n' + junk + 'acme-cli = "acme.main:run"\n',
+            "app/build.gradle": junk + "apply plugin: 'com.android.application'\n" + junk
+                                + "applicationId \"com.example.junk\"\n",
+            "Cargo.toml": "[ " + "x" * 10000 + " ]\n[dependencies]\nclap = \"4\"\n"}))
+        self.assertEqual(entry(r, "cli", "python-scripts")["ids"], {"cli": "acme-cli"})
+        self.assertEqual(entry(r, "android", "native-android")["ids"], {"android": "com.example.junk"})
+        self.assertIn(("cli", "clap", "."), triples(r))
+
+
 class Cli(unittest.TestCase):
     def test_cli_writes_cache_and_draft_but_never_scope(self):
         root = make_project(self, {"package.json": '{"dependencies": {"next": "15"}}'})
