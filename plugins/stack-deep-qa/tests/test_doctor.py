@@ -1,0 +1,383 @@
+from __future__ import annotations
+
+import json
+import sys
+
+from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
+import doctor
+from doctor import Host, capabilities, render_text, run_checks, run_cmd
+
+DOCTOR_PY = DEEPQA / "doctor.py"
+GUARD_JSON = json.dumps({"schema": "deep-qa/guard-doctor@1", "python": "3.12", "scope": {"status": "missing", "errors": []},
+                         "runs": [], "dns_tool": "none", "lock_selftest": "ok"})
+ALL_TOOLS = ("python3", "node", "java", "docker", "git", "ssh")
+
+
+def make_which(present=ALL_TOOLS):
+    return lambda name: ("fake-bin-" + name) if name in present else None
+
+
+def make_runner(node="v24.1.0", java='openjdk version "17.0.2" 2022-01-18', python="Python 3.12.0", docker=(0, "27.0.1\n"),
+                ssh=(0, ""), guard=(0, GUARD_JSON), calls=None):
+    """A runner that answers by command name; every call is recorded in `calls`."""
+    def runner(argv):
+        if calls is not None:
+            calls.append(list(argv))
+        if "qa_guard.py" in " ".join(argv[:3]):
+            return guard
+        return {"node": (0, node + "\n"), "java": (0, java + "\n"), "python3": (0, python + "\n"),
+                "docker": docker, "ssh": ssh}.get(argv[0], (127, ""))
+    return runner
+
+
+def host(kvm="rw", disk=100.0, mem=16.0, system="Linux"):
+    return Host(system, kvm, disk, mem)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.skills = make_project(self, {})
+
+    def run_doctor(self, environ=None, **kw):
+        kw.setdefault("which", make_which())
+        kw.setdefault("runner", make_runner())
+        kw.setdefault("host", host())
+        kw.setdefault("skills_dir", self.skills)
+        return run_checks(self.root, {} if environ is None else environ, **kw)
+
+    def status(self, check_id, environ=None, **kw):
+        return self.run_doctor(environ, **kw)["checks"][check_id]["status"]
+
+    def check(self, check_id, version, **kw):
+        runner = make_runner(**{check_id: version})
+        return self.status(check_id, runner=runner, **kw)
+
+    def caps(self, all_tools, kvm, environ=None, **kw):
+        present = ALL_TOOLS if all_tools else ("git",)
+        return self.run_doctor(environ or {}, which=make_which(present), host=host("rw" if kvm else "absent"), **kw)["capabilities"]
+
+
+class Versions(Base):
+    def test_versions_are_parsed_and_judged(self):
+        self.assertEqual(self.check("node", "v24.1.0"), "ok")
+        self.assertEqual(self.check("node", "v20.11.1"), "warn")
+        self.assertEqual(self.check("node", "v18.19.0"), "missing")
+        self.assertEqual(self.check("java", 'openjdk version "17.0.2" 2022-01-18'), "ok")
+        self.assertEqual(self.check("java", 'openjdk version "11.0.1"'), "warn")
+
+    def test_java_one_dot_x_means_major_x(self):
+        r = self.run_doctor(runner=make_runner(java='java version "1.8.0_292"'))
+        self.assertEqual(r["checks"]["java"]["status"], "warn")
+        self.assertIn("8", r["checks"]["java"]["detail"])
+        self.assertEqual(self.check("java", 'openjdk version "21"'), "ok")
+
+    def test_tools_python_wants_311(self):
+        self.assertEqual(self.status("tools_python", runner=make_runner(python="Python 3.12.1")), "ok")
+        r = self.run_doctor(runner=make_runner(python="Python 3.9.18"))["checks"]["tools_python"]
+        self.assertEqual(r["status"], "warn")
+        self.assertIn("3.11+", r["detail"])
+        self.assertEqual(self.run_doctor(which=make_which(()))["checks"]["tools_python"]["status"], "missing")
+
+    def test_running_python_floor(self):
+        c = self.run_doctor()["checks"]["python"]
+        self.assertEqual(c["status"], "ok" if sys.version_info >= (3, 9) else "fail")
+
+    def test_a_tool_that_is_not_on_path_is_missing(self):
+        checks = self.run_doctor(which=make_which(("python3",)))["checks"]
+        self.assertEqual([checks[k]["status"] for k in ("node", "java", "docker", "git")], ["missing"] * 4)
+
+    def test_unparsable_version_is_a_warning_with_a_fixed_phrase(self):
+        c = self.run_doctor(runner=make_runner(node="garbage output"))["checks"]["node"]
+        self.assertEqual(c["status"], "warn")
+        self.assertNotIn("garbage", c["detail"])
+
+
+class Docker(Base):
+    def test_engine_answers(self):
+        self.assertEqual(self.status("docker"), "ok")
+
+    def test_engine_unreachable_is_a_warning_not_missing(self):
+        c = self.run_doctor(runner=make_runner(docker=(1, "Cannot connect to the Docker daemon")))["checks"]["docker"]
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("engine unreachable", c["detail"])
+
+    def test_remote_engine_is_named_and_still_checked(self):
+        calls = []
+        c = self.run_doctor({"DOCKER_HOST": "ssh://sentinel-engine.example.test"}, runner=make_runner(calls=calls))["checks"]["docker"]
+        self.assertEqual(c["status"], "ok")
+        self.assertIn("remote engine", c["detail"])
+        self.assertTrue(any(a[:2] == ["docker", "version"] for a in calls))
+
+    def test_docker_command_line(self):
+        calls = []
+        self.run_doctor(runner=make_runner(calls=calls))
+        self.assertIn(["docker", "version", "--format", "{{.Server.Version}}"], calls)
+
+
+class HostChecks(Base):
+    def test_kvm_states(self):
+        self.assertEqual(self.status("kvm", host=host("rw")), "ok")
+        self.assertEqual(self.status("kvm", host=host("no-access")), "warn")
+        self.assertEqual(self.status("kvm", host=host("absent")), "missing")
+        self.assertEqual(self.status("kvm", host=host("n/a", system="Darwin")), "n/a")
+
+    def test_disk_thresholds(self):
+        self.assertEqual([self.status("disk", host=host(disk=d)) for d in (30.0, 29.9, 10.0, 9.9)], ["ok", "warn", "warn", "fail"])
+
+    def test_memory_thresholds(self):
+        self.assertEqual([self.status("memory", host=host(mem=m)) for m in (8.0, 7.9, 4.0, 3.9)], ["ok", "warn", "warn", "fail"])
+        self.assertEqual(self.status("memory", host=Host("Darwin", "n/a", 100.0, None)), "n/a")
+
+    def test_host_detect_reports_this_machine(self):
+        h = Host.detect(self.root)
+        self.assertIn(h.kvm, ("rw", "no-access", "absent", "n/a"))
+        self.assertGreater(h.disk_free_gb, 0)
+        self.assertTrue(h.mem_available_gb is None or h.mem_available_gb > 0)
+
+    def test_state_check_never_creates_the_state_folder(self):
+        c = self.run_doctor()["checks"]["state"]
+        self.assertEqual(c["status"], "ok")
+        self.assertEqual(list(self.root.iterdir()), [])
+
+
+class Remote(Base):
+    def test_ssh_values_are_only_tested_for_presence_without_probe(self):
+        calls = []
+        r = self.run_doctor({"DEEP_QA_MAC_SSH": "jane@mac.example.test"}, runner=make_runner(calls=calls))["checks"]
+        self.assertEqual((r["mac_ssh"]["status"], r["kvm_ssh"]["status"]), ("ok", "missing"))
+        self.assertFalse([a for a in calls if a[0] == "ssh"])
+
+    def test_probe_runs_ssh_with_a_double_dash_before_the_value(self):
+        calls = []
+        env = {"DEEP_QA_MAC_SSH": "-oProxyCommand=sentinel"}
+        r = self.run_doctor(env, runner=make_runner(calls=calls), probe=True)["checks"]["mac_ssh"]
+        self.assertEqual(r["status"], "ok")
+        self.assertIn(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", "-oProxyCommand=sentinel", "true"], calls)
+
+    def test_probe_failure_reports_only_the_exit_status(self):
+        r = self.run_doctor({"DEEP_QA_KVM_SSH": "host.example.test"}, runner=make_runner(ssh=(255, "ssh: host.example.test refused")),
+                            probe=True)["checks"]["kvm_ssh"]
+        self.assertEqual(r["status"], "fail")
+        self.assertIn("255", r["detail"])
+        self.assertNotIn("example.test", r["detail"])
+
+    def test_scaleway_needs_both_keys(self):
+        self.assertEqual(self.status("scaleway", {"SCW_ACCESS_KEY": "a", "SCW_SECRET_KEY": "b"}), "ok")
+        c = self.run_doctor({"SCW_ACCESS_KEY": "a"})["checks"]["scaleway"]
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("SCW_SECRET_KEY", c["detail"])
+        self.assertEqual(self.status("scaleway", {}), "missing")
+
+    def test_empty_values_count_as_unset(self):
+        self.assertEqual(self.status("mac_ssh", {"DEEP_QA_MAC_SSH": "  "}), "missing")
+
+
+class Guard(Base):
+    def test_guard_ok_and_its_json_is_passed_through(self):
+        r = self.run_doctor()
+        self.assertEqual(r["checks"]["guard"]["status"], "ok")
+        self.assertEqual(r["guard"]["schema"], "deep-qa/guard-doctor@1")
+
+    def test_guard_failure_with_valid_json_keeps_the_json(self):
+        r = self.run_doctor(runner=make_runner(guard=(5, GUARD_JSON)))
+        self.assertEqual(r["checks"]["guard"]["status"], "fail")
+        self.assertEqual(r["guard"]["schema"], "deep-qa/guard-doctor@1")
+
+    def test_guard_without_json_gives_null(self):
+        r = self.run_doctor(runner=make_runner(guard=(2, "Traceback: boom")))
+        self.assertEqual((r["checks"]["guard"]["status"], r["guard"]), ("fail", None))
+
+    def test_guard_command_line_uses_the_guard(self):
+        calls = []
+        self.run_doctor(runner=make_runner(calls=calls))
+        self.assertIn(doctor.guard_argv("--root", str(self.root), "doctor"), calls)
+
+
+class Leases(Base):
+    def write(self, text):
+        d = self.root / ".deep-qa"
+        d.mkdir()
+        (d / "leases.json").write_text(text)
+
+    def test_no_file_is_ok(self):
+        self.assertEqual(self.status("leases"), "ok")
+
+    def test_forgotten_leases_are_reported(self):
+        self.write(json.dumps([{"id": "lease-1", "provider": "scaleway", "deleted_at": None},
+                               {"id": "lease-2", "deleted_at": "2026-12-01T00:00:00Z"}]))
+        c = self.run_doctor()["checks"]["leases"]
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("lease-1", c["detail"])
+        self.assertNotIn("lease-2", c["detail"])
+
+    def test_all_deleted_is_ok(self):
+        self.write(json.dumps([{"id": "lease-2", "deleted_at": "2026-12-01T00:00:00Z"}]))
+        self.assertEqual(self.status("leases"), "ok")
+
+    def test_malformed_file_warns(self):
+        for text in ("{not json", json.dumps({"id": "x"}), json.dumps(["x"])):
+            self.write(text)
+            c = self.run_doctor()["checks"]["leases"]
+            self.assertEqual(c["status"], "warn")
+            self.assertIn("provider console", c["detail"])
+            (self.root / ".deep-qa/leases.json").unlink()
+            (self.root / ".deep-qa").rmdir()
+
+    def test_hostile_lease_ids_are_not_echoed(self):
+        self.write(json.dumps([{"id": "../../sentinel x\nline", "deleted_at": None}]))
+        c = self.run_doctor()["checks"]["leases"]
+        self.assertEqual(c["status"], "warn")
+        self.assertNotIn("sentinel", c["detail"])
+
+
+class Capabilities(Base):
+    def test_capabilities_follow_the_rules(self):
+        caps = self.caps(all_tools=True, kvm=True)
+        self.assertEqual((caps["web"]["status"], caps["android"]["backends"], caps["ios"]["backends"]), ("ok", ["local-kvm"], ["static"]))
+        caps = self.caps(all_tools=True, kvm=False, environ={"DEEP_QA_KVM_SSH": "x", "DEEP_QA_MAC_SSH": "y"})
+        self.assertEqual((caps["android"]["backends"], caps["ios"]["backends"]), (["remote-kvm"], ["static", "mac-ssh"]))
+        caps = self.caps(all_tools=False, kvm=False)
+        self.assertEqual(caps["android"]["status"], "unavailable")
+        self.assertIn("KVM", caps["android"]["reason"])
+
+    def test_scaleway_adds_lease_backends(self):
+        caps = self.caps(True, False, {"SCW_ACCESS_KEY": "a", "SCW_SECRET_KEY": "b"})
+        self.assertEqual(caps["android"]["backends"], ["remote-kvm (lease)"])
+        self.assertEqual(caps["ios"]["backends"], ["static", "mac-ssh (lease)"])
+        self.assertEqual((caps["android"]["status"], caps["ios"]["status"]), ("ok", "ok"))
+
+    def test_ios_is_static_only_without_a_mac(self):
+        ios = self.caps(True, True)["ios"]
+        self.assertEqual((ios["status"], ios["backends"]), ("limited", ["static"]))
+        self.assertIn("static analysis only", ios["reason"])
+
+    def test_android_local_needs_java_and_disk(self):
+        caps = self.caps(True, True, runner=make_runner(java='openjdk version "11.0.1"'))
+        self.assertEqual(caps["android"]["status"], "unavailable")
+        self.assertIn("Java", caps["android"]["reason"])
+        caps = self.run_doctor(host=host(disk=12.0))["capabilities"]
+        self.assertEqual(caps["android"]["status"], "unavailable")
+        self.assertIn("disk", caps["android"]["reason"])
+
+    def test_a_failed_probe_removes_the_remote_backend(self):
+        caps = self.run_doctor({"DEEP_QA_KVM_SSH": "x"}, host=host("absent"), runner=make_runner(ssh=(255, "")), probe=True)["capabilities"]
+        self.assertEqual(caps["android"]["backends"], [])
+        self.assertEqual(caps["android"]["status"], "unavailable")
+
+    def test_web_api_mcp_follow_their_named_checks(self):
+        caps = self.caps(True, True)
+        self.assertEqual([caps[s]["status"] for s in ("web", "api", "mcp")], ["ok"] * 3)
+        caps = self.run_doctor(runner=make_runner(node="v22.1.0", python="Python 3.9.1"))["capabilities"]
+        self.assertEqual([caps[s]["status"] for s in ("web", "api", "mcp")], ["limited"] * 3)
+        self.assertIn("node", caps["web"]["reason"])
+        caps = self.run_doctor(runner=make_runner(node="v22.1.0"))["capabilities"]
+        self.assertEqual((caps["web"]["status"], caps["api"]["status"], caps["mcp"]["status"]), ("limited", "ok", "ok"))
+        self.assertIn("tools_python", caps["api"]["reason"])
+        caps = self.caps(False, False)
+        self.assertEqual([caps[s]["status"] for s in ("web", "api", "mcp")], ["unavailable"] * 3)
+
+    def test_cli_security_telegram(self):
+        caps = self.caps(True, True)
+        self.assertEqual((caps["cli"]["status"], caps["security"]["status"], caps["telegram"]["status"]), ("ok", "ok", "limited"))
+        self.assertIn("plan 5", caps["telegram"]["reason"])
+        caps = self.caps(False, False)
+        self.assertEqual((caps["cli"]["status"], caps["security"]["status"], caps["telegram"]["status"]),
+                         ("limited", "unavailable", "unavailable"))
+        self.assertIn("no Docker", caps["cli"]["reason"])
+
+    def test_backends_only_for_mobile_surfaces(self):
+        caps = self.caps(True, True)
+        self.assertEqual([s for s, c in caps.items() if c["backends"]], ["android", "ios"])
+        self.assertEqual(sorted(caps), ["android", "api", "cli", "ios", "mcp", "security", "telegram", "web"])
+
+    def test_skill_installed_flags(self):
+        (self.skills / "web-qa").mkdir()
+        (self.skills / "web-qa/SKILL.md").write_text("---\nname: web-qa\n---\n")
+        (self.skills / "mobile-qa").mkdir()
+        caps = self.run_doctor()["capabilities"]
+        self.assertEqual((caps["web"]["skill_installed"], caps["api"]["skill_installed"], caps["android"]["skill_installed"]),
+                         (True, False, False))
+        (self.skills / "mobile-qa/SKILL.md").write_text("---\nname: mobile-qa\n---\n")
+        caps = capabilities(self.run_doctor()["checks"], {}, self.skills)
+        self.assertEqual((caps["android"]["skill_installed"], caps["ios"]["skill_installed"]), (True, True))
+
+    def test_the_real_plugin_has_no_surface_skill_yet(self):
+        caps = run_checks(self.root, {}, which=make_which(), runner=make_runner(), host=host())["capabilities"]
+        self.assertEqual([c["skill_installed"] for c in caps.values()], [False] * 8)
+
+
+class Secrets(Base):
+    ENV = {"DEEP_QA_MAC_SSH": "jane@mac-sentinel.example.test", "DEEP_QA_KVM_SSH": "kvm-sentinel.example.test",
+           "SCW_SECRET_KEY": "sentinel-secret", "SCW_ACCESS_KEY": "sentinel-access",
+           "DOCKER_HOST": "ssh://sentinel-engine.example.test"}
+
+    def test_environment_values_are_never_printed(self):              # Review Focus 4
+        echo = " ".join(self.ENV.values())
+        runner = make_runner(docker=(1, "cannot connect to " + echo), ssh=(255, "ssh failed " + echo), node="v24.0.0 " + echo,
+                             java="garbage " + echo, python="Python 3.12.0 " + echo, guard=(2, "boom " + echo))
+        for probe in (False, True):
+            result = self.run_doctor(self.ENV, runner=runner, probe=probe)
+            for text in (json.dumps(result), render_text(result)):
+                for value in self.ENV.values():
+                    self.assertNotIn(value, text)
+                self.assertNotIn("sentinel", text)
+
+    def test_doctor_json_is_free_of_values_too(self):
+        r = run_py(DOCTOR_PY, "--root", str(self.root), "--save", cwd=self.root, env=self.ENV)
+        saved = (self.root / ".deep-qa/cache/doctor.json").read_text()
+        for text in (r.stdout, r.stderr, saved):
+            self.assertNotIn("sentinel", text)
+
+
+class RunCmd(unittest.TestCase):
+    def test_not_found_is_127(self):
+        self.assertEqual(run_cmd(["definitely-not-a-command-deepqa"]), (127, ""))
+
+    def test_timeout_is_124(self):
+        self.assertEqual(run_cmd([sys.executable, "-B", "-c", "import time; time.sleep(5)"], timeout=0.3), (124, ""))
+
+    def test_other_os_errors_are_126(self):
+        tmp = make_project(self, {"plain.txt": "x"})
+        self.assertEqual(run_cmd([str(tmp / "plain.txt")]), (126, ""))
+
+    def test_stdout_and_stderr_are_joined_and_stdin_is_closed(self):
+        code = "import sys; print('out'); sys.stderr.write('err\\n'); print(repr(sys.stdin.read()))"
+        rc, text = run_cmd([sys.executable, "-B", "-c", code])
+        self.assertEqual(rc, 0)
+        self.assertIn("out", text)
+        self.assertIn("err", text)
+        self.assertIn("''", text)
+
+
+class Cli(unittest.TestCase):
+    def test_cli_text_and_json(self):
+        root = make_project(self, {})
+        r = run_py(DOCTOR_PY, "--root", str(root), "--format", "json", "--save", cwd=root)
+        self.assertEqual((r.returncode, json.loads(r.stdout)["schema"]), (0, "deep-qa/doctor@1"))
+        self.assertTrue((root / ".deep-qa/cache/doctor.json").is_file())
+        self.assertTrue((root / ".deep-qa/.gitignore").is_file())
+        self.assertIn("web", run_py(DOCTOR_PY, "--root", str(root), "--format", "text", cwd=root).stdout)
+
+    def test_without_save_nothing_is_written(self):
+        root = make_project(self, {})
+        for fmt in ("json", "text"):
+            r = run_py(DOCTOR_PY, "--root", str(root), "--format", fmt, cwd=root)
+            self.assertEqual(r.returncode, 0)
+        self.assertEqual(list(root.iterdir()), [])
+
+    def test_bad_root_is_exit_2(self):
+        root = make_project(self, {})
+        r = run_py(DOCTOR_PY, "--root", str(root / "missing"), cwd=root)
+        self.assertEqual(r.returncode, 2)
+
+    def test_text_names_every_check_and_surface(self):
+        text = render_text(run_checks(make_project(self, {}), {}, which=make_which(), runner=make_runner(), host=host(),
+                                      skills_dir=make_project(self, {})))
+        for word in ("python", "tools_python", "node", "java", "docker", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "scaleway",
+                     "git", "state", "guard", "leases", "web", "android", "ios", "api", "mcp", "cli", "telegram", "security"):
+            self.assertIn(word, text)
+
+
+if __name__ == "__main__":
+    unittest.main()
