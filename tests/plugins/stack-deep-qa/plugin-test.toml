@@ -1,0 +1,22 @@
+# stack-deep-qa: stdlib scripts inside its skills, one PreToolUse guard hook, no MCP servers in v1.
+[budget]
+always_on_tokens = 3000
+
+# The plugin's own tests: guard, state, detection, doctor, report, hook, docs contract.
+# -B keeps bytecode out of the plugin tree.
+[[unit]]
+name = "stack-deep-qa unittest"
+run = "python3 -B -m unittest discover -s tests"
+cwd = "plugins/stack-deep-qa"
+needs = ["python3"]
+timeout = 300
+
+# Formats the skeleton writes and the hook contract it relies on.
+[upstream]
+reviewed = 2026-12-03
+[[upstream.source]]
+kind = "docs"
+url = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html"
+[[upstream.source]]
+kind = "docs"
+url = "https://code.claude.com/docs/en/hooks"
