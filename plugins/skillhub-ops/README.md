@@ -58,7 +58,7 @@ Writers are a dry run until `--yes` and print the eight-block plan (`TARGET`, `P
 }
 ```
 
-`signingKey` (optional, needed to publish) is the path of an SSH private key file, or of a public key file whose private half ssh-agent holds. `~` is expanded. The plugin never creates, copies or prints the key.
+`signingKey` (optional, needed to publish) is the path of an SSH private key file, or of a public key file whose private half ssh-agent holds. `~` is expanded and any other path must be absolute. The plugin never creates, copies or prints the key.
 
 ## Environment
 
@@ -74,7 +74,7 @@ The registry comes from the config and is always passed to the CLI, even when `A
 ## Safety
 
 - Commits are signed. `--yes` of the publish refuses without a usable `signingKey`, signs with `git -c gpg.format=ssh ... commit -S`, verifies the signature against the key's public half before the push, and undoes the local commit when it does not verify. Anyone who can merely push to the skills repository cannot get code published: the library takes only commits signed by a key in its allowed-signers list.
-- The sync shows what an update changes: with a key, the dry run downloads each added or updated skill into a private temporary folder (mode 700, never into the project, removed on every way out; the CLI runs with a throwaway `HOME` so this machine's inventory is untouched) and prints the files added, removed and changed with a capped diff; `--yes` prints the same for what it installed. Symlinks and binary files are only named, control characters in downloaded text are stripped. `--no-preview` keeps the dry run offline.
+- The sync shows what an update changes: with a key, the dry run downloads each added or updated skill into a private temporary folder (mode 700, never into the project, removed on every way out; the CLI runs with a throwaway `HOME` so this machine's inventory is untouched) and prints the files added, removed and changed with a capped diff; `--yes` prints the same for what it installed. Symlinks, binary files and files over 256 KB are only named (the big ones with size and sha256), file names are shown escaped, control, C1 and bidi characters in downloaded text are stripped, and a marker that is a symlink is never read. The diff is capped, so it can hide later files: the file lists, and the list of executable and `scripts/` files, are complete, the diff is not. `--no-preview` keeps the dry run offline.
 - Every writer is a dry run first; `--yes` applies. The printed ROLLBACK is one runnable line with quoted paths.
 - The client-name guard stops a skill for the shared shelf that names a client shelf (exit 3). It is a text check (whole words, text files), not a security boundary. Secret-looking files (`.env*`, keys, `node_modules/`) stop the publish unless `--allow-files`.
 - Git keeps the history of the skills repository, but it does not stop a publish from overwriting a newer change: the PRECHECK shows the last commit on the folder, and replacing a commit newer than your copy needs `--overwrite-newer`.

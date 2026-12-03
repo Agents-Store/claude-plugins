@@ -62,7 +62,7 @@ Every writer is a dry run first: it prints the plan (`TARGET`, `PRECHECK`, `CHAN
 
 ## Security notes
 
-- A skill is instructions the agent follows, and a sync can change them. The sync dry run previews every update (version, files, diff) in a private temporary folder, never in the project and without touching this machine's CLI inventory; the `--yes` run prints the same for what it installed. Show the user that preview and let them read it before the yes.
+- A skill is instructions the agent follows, and a sync can change them. The sync dry run previews every update (version, files, diff) in a private temporary folder, never in the project and without touching this machine's CLI inventory; the `--yes` run prints the same for what it installed. Show the user that preview; the diff is capped and can hide later files (the lists of files, executables and scripts are complete), so for anything that matters have them read the downloaded files too, before the yes.
 - The signing key is the publish's proof of origin. It is created by the user with `ssh-keygen`, never by these scripts; the private half is never printed, copied or put into a project. The public line (`<label> namespaces="git" <public key>`) is what the library administrator adds to the allowed-signers list.
 - A key never goes into a command argument of these scripts (the registry is always `https://`, because the key is sent to it), a chat message, a commit or a project file. Scripts mask anything shaped like `sk_...` and credentials inside URLs in what they print.
 - Install a skill only from a shelf you trust: a skill is instructions your agent follows. Read a new skill's `SKILL.md` before the first sync into a project.

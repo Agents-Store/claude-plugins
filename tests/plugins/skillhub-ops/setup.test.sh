@@ -105,4 +105,13 @@ assert_eq "a signing key path with a space is refused" 2 "$RC"
 run "$SETUP" --signing-key "$SIGN_KEY.pub"
 assert_contains "a public key file gives the line too" "$OUT" "$EXPECTED_LINE"
 
+# -- review fixes: a temporary file that cannot be made stops the setup before the config is replaced ---------------------------------------
+mkdir -p "$T_TMP/mktemp-fails"; printf '#!/usr/bin/env bash\nexit 1\n' >"$T_TMP/mktemp-fails/mktemp"; chmod +x "$T_TMP/mktemp-fails/mktemp"
+rm -f "$SKILLHUB_CONFIG"
+PATH="$T_TMP/mktemp-fails:$PATH" run_rootsafe "$SETUP" --registry https://skills.example.com --yes
+assert_eq "no temporary file: exit 1" 1 "$RC"
+assert_contains "no temporary file: says so" "$OUT" "could not make a temporary file"
+assert_not_contains "no temporary file: no false success line" "$OUT" "config written"
+check "no temporary file: no config was written" test ! -e "$SKILLHUB_CONFIG"
+
 t_summary

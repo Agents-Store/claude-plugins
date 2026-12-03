@@ -119,10 +119,12 @@ if [ "$YES" -eq 1 ]; then
   fi
   mkdir -p "$(dirname "$CFG_FILE")"
   [ ! -f "$CFG_FILE" ] || cp -p -- "$CFG_FILE" "$BACKUP"
-  tmp="$(mktemp "$CFG_FILE.XXXXXX")"
-  jq -n --arg r "$REGISTRY" --arg s "$SKILLS_REPO" --arg c "$CHECKOUT_RAW" --arg k "$SIGNING_RAW" \
-    '{registry: $r, skillsRepo: $s, checkout: $c} + (if $k == "" then {} else {signingKey: $k} end)' >"$tmp"
-  mv "$tmp" "$CFG_FILE"
+  tmp="$(mktemp "$CFG_FILE.XXXXXX")" && [ -n "$tmp" ] && [ -f "$tmp" ] || sh_die 1 "could not make a temporary file next to $CFG_FILE; the config was not changed"
+  if ! jq -n --arg r "$REGISTRY" --arg s "$SKILLS_REPO" --arg c "$CHECKOUT_RAW" --arg k "$SIGNING_RAW" \
+    '{registry: $r, skillsRepo: $s, checkout: $c} + (if $k == "" then {} else {signingKey: $k} end)' >"$tmp" || ! mv -- "$tmp" "$CFG_FILE"; then
+    rm -f -- "$tmp"
+    sh_die 1 "could not write $CFG_FILE; the config was not changed"
+  fi
   echo; echo "config written: $CFG_FILE"
 else
   echo; echo "dry run: nothing was installed or written. Re-run with --yes to apply."

@@ -28,17 +28,22 @@ done
 
 sh_need jq
 # One private scratch folder (mode 700) for the preview and the before-and-after snapshots; it is removed on every way out.
-WORK=""
-cleanup() { [ -z "$WORK" ] || rm -rf -- "$WORK"; }
+WORK=""; PVHOME=""
+cleanup() { [ -z "$WORK" ] || rm -rf -- "$WORK"; [ -z "$PVHOME" ] || rm -rf -- "$PVHOME"; }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-make_work() {
+make_work() { # a failed mktemp leaves WORK empty and returns 1: no path is ever built from an empty WORK
   [ -n "$WORK" ] && return 0
-  WORK="$(mktemp -d)" || return 1
+  WORK="$(mktemp -d)" && [ -n "$WORK" ] && [ -d "$WORK" ] || { WORK=""; return 1; }
   # shellcheck disable=SC2034  # SH_SCRATCH is read by sh_tree_report in lib.sh
-  chmod 700 "$WORK" && mkdir -p "$WORK/scratch" && SH_SCRATCH="$WORK/scratch"
+  chmod 700 "$WORK" && mkdir -p "${WORK:?}/scratch" && SH_SCRATCH="$WORK/scratch"
+}
+make_pvhome() { # the throwaway HOME of the preview CLI: its own private folder, not a child of the stage folders
+  [ -n "$PVHOME" ] && return 0
+  PVHOME="$(mktemp -d)" && [ -n "$PVHOME" ] && [ -d "$PVHOME" ] || { PVHOME=""; return 1; }
+  chmod 700 "$PVHOME" && sh_preview_home "$PVHOME"
 }
 PROJECT="$(sh_abs_dir "$DIR")" || sh_die 1 "project directory not found: $DIR"
 LIST="$PROJECT/.agents-store-skills.json"
@@ -85,7 +90,7 @@ fi
 declare -a ACTIONS=() NOTES=() USE_FORCE=()
 CONFLICTS=0; BLOCKED=0
 declare -a NEW_DIRS=() REPLACED_DIRS=()
-marker_field() { jq -r --arg k "$2" '.[$k] // ""' "$1/.skillhub/metadata.json" 2>/dev/null; }
+marker_field() { sh_marker_jq "$1" -r --arg k "$2" '.[$k] // ""'; }
 for i in "${!COORDS[@]}"; do
   coord="${COORDS[$i]}"; ver="${VERSIONS[$i]}"; slug="${SLUGS[$i]}"; dir="$SKILLS_DIR/$slug"
   USE_FORCE[i]=0
@@ -93,13 +98,17 @@ for i in "${!COORDS[@]}"; do
     ACTIONS[i]="add"; NOTES[i]="new"; NEW_DIRS+=("$dir")
     continue
   fi
-  if [ ! -f "$dir/.skillhub/metadata.json" ]; then
+  if [ ! -e "$dir/.skillhub/metadata.json" ] && [ ! -L "$dir/.skillhub/metadata.json" ] && [ ! -L "$dir/.skillhub" ]; then
     ACTIONS[i]="conflict"; NOTES[i]="$dir has no .skillhub/metadata.json: it is this project's own skill, never touched"
     CONFLICTS=$((CONFLICTS + 1)); continue
   fi
-  ns="$(marker_field "$dir" namespace)"; sl="$(marker_field "$dir" slug)"; cur="$(marker_field "$dir" version)"
+  if ! sh_marker_ok "$dir"; then
+    ACTIONS[i]="conflict"; NOTES[i]="$dir has a .skillhub marker that is not trusted ($(sh_marker_problem "$dir")): treated as this project's own skill, never touched"
+    CONFLICTS=$((CONFLICTS + 1)); continue
+  fi
+  ns="$(marker_field "$dir" namespace)"; sl="$(marker_field "$dir" slug)"; cur="$(sh_marker_version "$dir")"
   if [ "$ns/$sl" != "$coord" ]; then
-    ACTIONS[i]="conflict"; NOTES[i]="$dir was installed from ${ns:-?}/${sl:-?}, not $coord"
+    ACTIONS[i]="conflict"; NOTES[i]="$dir was installed from $(sh_qname "${ns:-?}")/$(sh_qname "${sl:-?}"), not $coord"
     CONFLICTS=$((CONFLICTS + 1)); continue
   fi
   if [ -n "$ver" ] && [ "$ver" = "$cur" ]; then
@@ -154,8 +163,8 @@ build_argv() {
 declare -a UNLISTED=()
 if [ -z "$ONLY" ] && [ -d "$SKILLS_DIR" ]; then
   for d in "$SKILLS_DIR"/*/; do
-    [ -f "${d}.skillhub/metadata.json" ] || continue
-    c="$(jq -r '(.namespace // "") + "/" + (.slug // "")' "${d}.skillhub/metadata.json" 2>/dev/null)"
+    sh_marker_ok "${d%/}" || continue
+    c="$(sh_qname "$(sh_marker_jq "${d%/}" -r '(.namespace // "") + "/" + (.slug // "")')")"
     found=0
     for listed in "${COORDS[@]}"; do [ "$listed" = "$c" ] && found=1; done
     [ "$found" -eq 1 ] || UNLISTED+=("$c")
@@ -178,17 +187,17 @@ if [ "$YES" -eq 0 ] && [ "$HAS_INSTALL" -eq 1 ]; then
     PREVIEW_NOTE="preview: skipped, the agents-store CLI is missing (run skillhub-setup.sh); the plan shows what the list says, not what the new versions contain"
   elif ! sh_preview_auth; then
     PREVIEW_NOTE="preview: skipped, it needs a key (store one with: agents-store auth set <key>, or set AGENTS_STORE_REGISTRY and AGENTS_STORE_TOKEN); the plan shows what the list says, not what the new versions contain"
-  elif ! make_work || ! sh_preview_home "$WORK/home"; then
+  elif ! make_work || ! make_pvhome; then
     PREVIEW_NOTE="preview: skipped, no private temporary folder could be made"
   else
     PREVIEW_ACTIVE=1
     PREVIEW_NOTE="preview: downloads each added or updated skill into a private temporary folder (mode 700, removed at exit), never into the project; the CLI runs with a throwaway HOME, so this machine's inventory is not touched; the $PV_SRC key is used"
     for i in "${!COORDS[@]}"; do
       case "${ACTIONS[$i]}" in add|update) ;; *) continue ;; esac
-      stage="$WORK/stage/$i"; mkdir -p "$stage"
+      stage="${WORK:?}/stage/$i"; mkdir -p "$stage"
       pargs=(skill add "${COORDS[$i]}" --scope project --agent claude-code)
       [ -z "${VERSIONS[$i]}" ] || pargs+=(--version "${VERSIONS[$i]}")
-      if sh_preview_cli "$WORK/home" "$stage" "${pargs[@]}"; then
+      if sh_preview_cli "${PVHOME:?}" "$stage" "${pargs[@]}"; then
         if [ -d "$stage/.claude/skills/${SLUGS[$i]}" ]; then
           PREVIEW_TEXT[i]="$(sh_tree_report "$SKILLS_DIR/${SLUGS[$i]}" "$stage/.claude/skills/${SLUGS[$i]}" "    " "would be installed")"
         else
@@ -268,11 +277,11 @@ for i in "${!COORDS[@]}"; do
   rc=0
   # The folder as it is now, kept in the scratch folder, so what the run changes can be shown afterwards.
   SNAP=""
-  if make_work && [ -n "$WORK" ] && mkdir -p "$WORK/prev"; then
+  if make_work && [ -n "$WORK" ] && mkdir -p "${WORK:?}/prev"; then
     if [ -d "$SKILLS_DIR/${SLUGS[$i]}" ]; then
-      cp -a -- "$SKILLS_DIR/${SLUGS[$i]}" "$WORK/prev/$i" && SNAP="$WORK/prev/$i"
+      cp -a -- "$SKILLS_DIR/${SLUGS[$i]}" "${WORK:?}/prev/$i" && SNAP="$WORK/prev/$i"
     else
-      mkdir -p "$WORK/prev/$i.absent" && SNAP="$WORK/prev/$i.absent"
+      mkdir -p "${WORK:?}/prev/$i.absent" && SNAP="$WORK/prev/$i.absent"
     fi
   fi
   if [ "${ACTIONS[$i]}" = add ]; then
@@ -285,7 +294,7 @@ for i in "${!COORDS[@]}"; do
   if [ "$rc" -eq 0 ]; then
     sh_say "done     $coord: ${NOTES[$i]}"
     if [ -n "$SNAP" ] && [ -d "$SKILLS_DIR/${SLUGS[$i]}" ]; then
-      case "$SNAP" in *.absent) NOLD="$WORK/none" ;; *) NOLD="$SNAP" ;; esac
+      case "$SNAP" in *.absent) NOLD="${WORK:?}/none" ;; *) NOLD="$SNAP" ;; esac
       sh_tree_report "$NOLD" "$SKILLS_DIR/${SLUGS[$i]}" "           " "installed"
     else
       echo "           (no before-and-after summary: the previous folder could not be snapshotted)"

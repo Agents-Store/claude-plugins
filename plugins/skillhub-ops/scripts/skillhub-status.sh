@@ -50,11 +50,11 @@ if [ -f "$LIST" ]; then
         sh_say "$E_COORD  [$pin]  not installed (run skillhub-sync.sh)"
         continue
       fi
-      if [ ! -f "$dir/.skillhub/metadata.json" ]; then
-        sh_say "$E_COORD  [$pin]  CONFLICT: $dir is the project's own skill (no marker); the sync never touches it"
+      if ! sh_marker_ok "$dir"; then
+        sh_say "$E_COORD  [$pin]  CONFLICT: $dir is the project's own skill (no usable marker$([ -z "$(sh_marker_problem "$dir")" ] || printf ': %s' "$(sh_marker_problem "$dir")")); the sync never touches it"
         continue
       fi
-      cur="$(jq -r '.version // "?"' "$dir/.skillhub/metadata.json" 2>/dev/null)"
+      cur="$(sh_marker_version "$dir")"
       EDIT_NOTE=""
       sh_skill_unchanged "$dir" || EDIT_NOTE=" [LOCAL CHANGES: publish them or sync with --force]"
       if [ -n "$E_VERSION" ]; then
@@ -93,11 +93,11 @@ echo; echo "== library skills installed but not listed"
 n=0
 if [ -d "$SKILLS_DIR" ]; then
   for d in "$SKILLS_DIR"/*/; do
-    [ -f "${d}.skillhub/metadata.json" ] || continue
-    c="$(jq -r '(.namespace // "") + "/" + (.slug // "")' "${d}.skillhub/metadata.json" 2>/dev/null)"
+    sh_marker_ok "${d%/}" || continue
+    c="$(sh_qname "$(sh_marker_jq "${d%/}" -r '(.namespace // "") + "/" + (.slug // "")')")"
     found=0
     for listed in "${COORDS[@]}"; do [ "$listed" = "$c" ] && found=1; done
-    if [ "$found" -eq 0 ]; then sh_say "$c  (version $(jq -r '.version // "?"' "${d}.skillhub/metadata.json"))"; n=$((n + 1)); fi
+    if [ "$found" -eq 0 ]; then sh_say "$c  (version $(sh_marker_version "${d%/}"))"; n=$((n + 1)); fi
   done
 fi
 [ "$n" -gt 0 ] || echo "none"

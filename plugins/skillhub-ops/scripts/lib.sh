@@ -99,12 +99,45 @@ sh_whoami() {
   if [ -n "${CFG_REGISTRY:-}" ]; then sh_cli_run whoami --registry "$CFG_REGISTRY"; else sh_cli_run whoami; fi
 }
 
+# ---- the marker of an installed skill (.skillhub/metadata.json) ----------------------------------------------------------------
+# A downloaded skill (or a cloned project) can put anything at that path: a symlink to /dev/zero would hang a reader, a symlink
+# to another JSON file would make its content pass for the marker, a huge file would be fed to jq. So the marker is read only
+# when .skillhub is a real folder and the marker a real file under 256 KB; otherwise it counts as unusable.
+SH_MARKER_MAX=262144
+sh_marker_problem() { # sh_marker_problem DIR : why the marker of DIR is not read ("" when it is fine or simply absent)
+  local d="$1" m="$1/.skillhub/metadata.json" size
+  if [ -L "$d/.skillhub" ]; then echo "the marker folder is a symlink"; return 0; fi
+  if [ -L "$m" ]; then echo "the marker is a symlink"; return 0; fi
+  [ -e "$m" ] || return 0
+  if [ ! -f "$m" ]; then echo "the marker is not a regular file"; return 0; fi
+  size="$(wc -c <"$m" 2>/dev/null | tr -d ' ')"
+  if [ "${size:-0}" -gt "$SH_MARKER_MAX" ]; then echo "the marker is over 256 KB"; fi
+  return 0
+}
+sh_marker_ok() { # 0 when DIR has a marker that may be read
+  [ -f "$1/.skillhub/metadata.json" ] && [ -z "$(sh_marker_problem "$1")" ]
+}
+sh_marker_jq() { # sh_marker_jq DIR JQARGS... : jq over the marker of DIR, size-capped; fails when it may not be read
+  local d="$1"; shift
+  sh_marker_ok "$d" || return 1
+  head -c "$SH_MARKER_MAX" "$d/.skillhub/metadata.json" | jq "$@" 2>/dev/null
+}
+# The version of the marker, only when it looks like a version; "?" otherwise (a newline or any text must not pass for one).
+sh_marker_version() {
+  local v
+  v="$(sh_marker_jq "$1" -r '.version // "?"')" || { echo "?"; return 0; }
+  if [[ "$v" =~ $SH_VERSION_RE ]]; then printf '%s\n' "$v"; else echo "?"; fi
+}
+# A name from a download (file name, symlink target, marker field) for one line of output: every byte outside printable ASCII
+# is written as an escape, so it cannot start a new line, move the cursor or reorder the text.
+sh_qname() { local LC_ALL=C; printf '%q' "$1"; }
+
 # Do the files of an installed skill still match the hashes in its marker? 0 = unchanged.
 # Same rule as the CLI: sha256 of every regular file except .skillhub/metadata.json, keyed by relative path.
 # A marker without a "files" map cannot prove anything: it counts as changed.
 sh_skill_unchanged() { # sh_skill_unchanged DIR
-  local dir="$1" marker="$1/.skillhub/metadata.json" want have
-  want="$(jq -c '.files // empty' "$marker" 2>/dev/null)" || return 1
+  local dir="$1" want have
+  want="$(sh_marker_jq "$dir" -c '.files // empty')" || return 1
   [ -n "$want" ] || return 1
   have="$(cd "$dir" && find . -type f ! -path ./.skillhub/metadata.json -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum 2>/dev/null \
     | jq -R -s 'split("\n") | map(select(length > 0) | capture("^(?<h>[0-9a-f]{64})  \\./(?<p>.*)$")) | map({(.p): .h}) | add // {}')" || return 1
@@ -184,9 +217,13 @@ TXT
 # ---- the preview: what an update changes ---------------------------------------------------------------------------------------
 # Text that came from a downloaded skill is data, never a terminal command: control characters (the escape character
 # above all) are removed, long lines are cut, and anything shaped like a token is masked.
-sh_clean_text() { LC_ALL=C tr -d '\000-\010\013-\037\177' | LC_ALL=C cut -b1-300 | sh_mask; }
-
-sh_marker_version() { jq -r '.version // "?"' "$1/.skillhub/metadata.json" 2>/dev/null || echo "?"; }
+sh_clean_text() {
+  # Control characters (C0, DEL), the C1 controls (U+0080-U+009F, which include the 8-bit CSI), the bidi controls
+  # (U+061C, U+200E-U+200F, U+202A-U+202E, U+2066-U+2069) are removed as UTF-8 byte sequences; then lines are cut and masked.
+  LC_ALL=C tr -d '\000-\010\013-\037\177' \
+    | LC_ALL=C sed -E -e 's/\xC2[\x80-\x9F]//g' -e 's/\xD8\x9C//g' -e 's/\xE2\x80[\x8E\x8F\xAA-\xAE]//g' -e 's/\xE2\x81[\xA6-\xA9]//g' \
+    | LC_ALL=C cut -b1-300 | sh_mask
+}
 
 # Which key a CLI call would use, decided the way the CLI decides it (the registry from the environment or the CLI's own
 # config, the token from the matching environment variable, else the stored login), without printing any of it.
@@ -211,6 +248,7 @@ sh_preview_auth() {
 # machine's. A stored login is copied in as the token of the one registry in use, nothing else; DIR is removed by the caller.
 sh_preview_home() {
   local h="$1" cred="$HOME/.skillhub/credentials.json"
+  [ -n "$h" ] && [ -d "$h" ] || return 1
   mkdir -p "$h/.skillhub" && chmod 700 "$h" "$h/.skillhub" || return 1
   if [ "$PV_SRC" = stored ]; then
     ( umask 077; jq --arg r "$PV_REG" '{tokens: {($r): .tokens[$r]}}' "$cred" >"$h/.skillhub/credentials.json" ) || return 1
@@ -233,10 +271,10 @@ sh_preview_cli() {
 }
 
 # sh_tree_list DIR: the regular files and symlinks of a skill folder, NUL-separated, sorted; the CLI marker folder
-# .skillhub is ignored.
+# .skillhub is ignored, except that a symlink anywhere in it is listed (a marker must never be one).
 sh_tree_list() {
   [ -d "$1" ] || return 0
-  (cd "$1" && find . \( -type f -o -type l \) ! -path './.skillhub/*' -print0 | LC_ALL=C sort -z)
+  (cd "$1" && find . \( \( \( -type f -o -type l \) ! -path './.skillhub/*' \) -o \( -type l -path './.skillhub/*' \) \) -print0 | LC_ALL=C sort -z)
 }
 
 # sh_tree_same A B: 0 when two entries are the same (a symlink only equals a symlink with the same target).
@@ -248,15 +286,43 @@ sh_tree_same() {
   cmp -s "$1" "$2"
 }
 
+# A file over this size is never diffed: it is named with its size and sha256.
+SH_DIFF_FILE_MAX=262144
+
+# _sh_diff_one OLDFILE NEWFILE REL KEY: appends the unified diff of one file to "$d" and records, in the caller's note_of / dend,
+# why a file has no diff (symlink, binary, too big, timeout) or the line of "$d" where its diff ends. A symlink is never read (it
+# could point at any file of this machine). The diff runs in the C locale (its "Binary files" notice is English-only otherwise)
+# and under a time limit. Names in the labels are escaped.
+_sh_diff_one() {
+  local of="$1" nf="$2" rel="$3" key="$4" qrel osz nsz first rc=0
+  local -a tmo=(); command -v timeout >/dev/null 2>&1 && tmo=(timeout 10)
+  qrel="$(sh_qname "$rel")"
+  if [ -L "$nf" ] || { [ "$of" != /dev/null ] && [ -L "$of" ]; }; then note_of[$key]="symlink"; return 0; fi
+  nsz="$(wc -c <"$nf" 2>/dev/null | tr -d ' ')"; osz=0
+  [ "$of" = /dev/null ] || osz="$(wc -c <"$of" 2>/dev/null | tr -d ' ')"
+  if [ "${nsz:-0}" -gt "$SH_DIFF_FILE_MAX" ] || [ "${osz:-0}" -gt "$SH_DIFF_FILE_MAX" ]; then
+    note_of[$key]="big:${nsz:-0}:$(sha256sum <"$nf" 2>/dev/null | cut -d' ' -f1)"; return 0
+  fi
+  first="$(LC_ALL=C "${tmo[@]}" diff -u --label "a/$qrel" --label "b/$qrel" "$of" "$nf" 2>/dev/null | head -n 1)"
+  if [[ "$first" == "Binary files "* ]]; then note_of[$key]="binary"; return 0; fi
+  LC_ALL=C "${tmo[@]}" diff -u --label "a/$qrel" --label "b/$qrel" "$of" "$nf" >>"$d" 2>/dev/null || rc=$?
+  [ "$rc" -le 1 ] || note_of[$key]="difftimeout"
+  dend[$key]="$(wc -l <"$d" | tr -d ' ')"
+}
+
 # sh_tree_report OLD NEW INDENT LABEL: what NEW changes against OLD (OLD may be an absent folder = a new skill), as lines
-# on stdout: the version, the files added / removed / changed, and a unified diff of the changed and added text files,
-# capped at SKILLHUB_DIFF_LINES lines (default 200). Symlinks and binary files are named, never read or shown.
+# on stdout: the version, the files added / removed / changed, the executable and script files by name, and a unified diff of
+# the changed and added text files, capped at SKILLHUB_DIFF_LINES lines (default 200). Symlinks, binary files and files over
+# 256 KB are named, never read or shown. Every name is written escaped (sh_qname): a name from a download cannot forge a line.
 # SH_SCRATCH must name a private folder.
 sh_tree_report() {
-  local old="$1" new="$2" ind="$3" label="$4" cap="${SKILLHUB_DIFF_LINES:-200}" f rel n kind pad note total
-  local -a olds=() news=() added=() removed=() changed=()
-  local -A in_old=() in_new=() note_of=()
+  local old="$1" new="$2" ind="$3" label="$4" cap="${SKILLHUB_DIFF_LINES:-200}" f rel n kind pad note total qn target
+  local -a olds=() news=() added=() removed=() changed=() special=()
+  local -A in_old=() in_new=() note_of=() dend=()
   [[ "$cap" =~ ^[0-9]+$ ]] || cap=200
+  if [ -z "${SH_SCRATCH:-}" ] || [ ! -d "$SH_SCRATCH" ]; then
+    printf '%spreview unavailable: no private scratch folder\n' "$ind"; return 1
+  fi
   mapfile -d '' -t olds < <(sh_tree_list "$old")
   mapfile -d '' -t news < <(sh_tree_list "$new")
   for f in "${olds[@]}"; do in_old[$f]=1; done
@@ -266,32 +332,20 @@ sh_tree_report() {
     if [ -z "${in_old[$f]:-}" ]; then added+=("$f"); elif ! sh_tree_same "$old/$f" "$new/$f"; then changed+=("$f"); fi
   done
 
-  local oldv="" newv; newv="$(sh_marker_version "$new")"
-  [ ! -f "$old/.skillhub/metadata.json" ] || oldv="$(sh_marker_version "$old")"
-  if [ -n "$oldv" ]; then printf '%sversion: %s -> %s (%s)\n' "$ind" "$oldv" "$newv" "$label" | sh_clean_text
-  elif [ -d "$old" ]; then printf '%sversion: %s (%s)\n' "$ind" "$newv" "$label" | sh_clean_text
-  else printf '%sversion: %s (new, %s)\n' "$ind" "$newv" "$label" | sh_clean_text; fi
+  local oldv="" newv mprob vnote=""; newv="$(sh_marker_version "$new")"
+  mprob="$(sh_marker_problem "$new")"; [ -z "$mprob" ] || vnote=" [marker not read: $mprob]"
+  if [ -e "$old/.skillhub/metadata.json" ] || [ -L "$old/.skillhub/metadata.json" ] || [ -L "$old/.skillhub" ]; then oldv="$(sh_marker_version "$old")"; fi
+  if [ -n "$oldv" ]; then printf '%sversion: %s -> %s%s (%s)\n' "$ind" "$oldv" "$newv" "$vnote" "$label" | sh_clean_text
+  elif [ -d "$old" ]; then printf '%sversion: %s%s (%s)\n' "$ind" "$newv" "$vnote" "$label" | sh_clean_text
+  else printf '%sversion: %s%s (new, %s)\n' "$ind" "$newv" "$vnote" "$label" | sh_clean_text; fi
   if [ $((${#added[@]} + ${#removed[@]} + ${#changed[@]})) -eq 0 ]; then
     printf '%sno file differs from the installed copy\n' "$ind"; return 0
   fi
 
-  # The diff goes through a scratch file so a huge skill never sits in a shell variable. A symlink is never read (it could
-  # point at any file of this machine); a binary file is only named.
-  local d="$SH_SCRATCH/diff.txt" out; : >"$d"
-  for f in "${changed[@]}"; do
-    rel="${f#./}"
-    if [ -L "$old/$f" ] || [ -L "$new/$f" ]; then note_of[$f]="symlink"; continue; fi
-    out="$(diff -u --label "a/$rel" --label "b/$rel" "$old/$f" "$new/$f" 2>/dev/null | head -n 1)"
-    if [[ "$out" == "Binary files "* ]]; then note_of[$f]="binary"; continue; fi
-    diff -u --label "a/$rel" --label "b/$rel" "$old/$f" "$new/$f" >>"$d" 2>/dev/null || true
-  done
-  for f in "${added[@]}"; do
-    rel="${f#./}"
-    if [ -L "$new/$f" ]; then note_of[$f]="symlink"; continue; fi
-    out="$(diff -u --label /dev/null --label "b/$rel" /dev/null "$new/$f" 2>/dev/null | head -n 1)"
-    if [[ "$out" == "Binary files "* ]]; then note_of[$f]="binary"; continue; fi
-    diff -u --label /dev/null --label "b/$rel" /dev/null "$new/$f" >>"$d" 2>/dev/null || true
-  done
+  # The diff goes through a scratch file so a huge skill never sits in a shell variable.
+  local d="$SH_SCRATCH/diff.txt"; : >"$d"
+  for f in "${changed[@]}"; do _sh_diff_one "$old/$f" "$new/$f" "${f#./}" "$f"; done
+  for f in "${added[@]}"; do _sh_diff_one /dev/null "$new/$f" "${f#./}" "$f"; done
 
   printf '%sfiles: %d added, %d removed, %d changed\n' "$ind" "${#added[@]}" "${#removed[@]}" "${#changed[@]}"
   for kind in added removed changed; do
@@ -304,13 +358,44 @@ sh_tree_report() {
       pad="$kind:"; while [ "${#pad}" -lt 8 ]; do pad="$pad "; done
       note=""
       case "${note_of[$f]:-}" in
-        symlink) [ -L "$new/$f" ] && note=" (symlink to $(readlink "$new/$f"), not followed)" || note=" (symlink, not followed)" ;;
+        symlink) if [ -L "$new/$f" ]; then target="$(readlink "$new/$f")"; note=" (symlink to $(sh_qname "$target"), not followed)"; else note=" (symlink, not followed)"; fi ;;
         binary) note=" (binary, no diff shown)" ;;
+        big:*) IFS=: read -r _ n_size n_sha <<<"${note_of[$f]}"; note=" (over 256 KB: $n_size bytes, sha256 $n_sha; no diff shown)" ;;
+        difftimeout) note=" (the diff took too long, not shown)" ;;
       esac
       [ "$kind" != removed ] || note=""
-      printf '%s  %s %s%s\n' "$ind" "$pad" "${f#./}" "$note" | sh_clean_text
+      printf '%s  %s %s%s\n' "$ind" "$pad" "$(sh_qname "${f#./}")" "$note" | sh_clean_text
     done
   done
+
+  # Executable files and everything under scripts/ are what runs on a machine: always named, whatever the caps cut.
+  for kind in changed added; do
+    local -a list=()
+    case "$kind" in added) list=("${added[@]}") ;; changed) list=("${changed[@]}") ;; esac
+    for f in "${list[@]}"; do
+      rel="${f#./}"; note=""
+      if [ ! -L "$new/$f" ] && [ -x "$new/$f" ]; then note="executable"; fi
+      case "$rel" in scripts/*) note="${note:+$note }script" ;; esac
+      [ -n "$note" ] || continue
+      case "${note_of[$f]:-}" in
+        symlink) note="$note, symlink not followed" ;;
+        binary) note="$note, binary, no diff shown" ;;
+        big:*) note="$note, over 256 KB, no diff shown" ;;
+        difftimeout) note="$note, diff took too long" ;;
+        *) if [ "${dend[$f]:-0}" -gt "$cap" ]; then note="$note, diff cut by the cap"; else note="$note, diff shown"; fi ;;
+      esac
+      special+=("$kind, $note: $(sh_qname "$rel")")
+    done
+  done
+  if [ "${#special[@]}" -gt 0 ]; then
+    printf '%sexecutable or script files (always named, whatever the diff cap cuts):\n' "$ind"
+    n=0
+    for f in "${special[@]}"; do
+      n=$((n + 1))
+      if [ "$n" -gt 100 ]; then printf '%s  … %d more\n' "$ind" $((${#special[@]} - 100)); break; fi
+      printf '%s  %s\n' "$ind" "$f" | sh_clean_text
+    done
+  fi
 
   total="$(wc -l <"$d" | tr -d ' ')"
   if [ "$total" -gt 0 ]; then
@@ -318,5 +403,5 @@ sh_tree_report() {
     head -n "$cap" "$d" | sh_clean_text | sed "s/^/$ind  /"
     [ "$total" -le "$cap" ] || printf '%s  … %d more lines\n' "$ind" $((total - cap))
   fi
-  rm -f "$d"
+  rm -f -- "$d"
 }

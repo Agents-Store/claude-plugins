@@ -217,7 +217,7 @@ mk_payload() { # mk_payload COORD VERSION : an empty "registry" folder for that 
 tree_hash() { # every name, type, mode, size, mtime and content of a folder, as one digest
   (cd "$1" && { find . -printf '%p %y %m %s %T@\n' | LC_ALL=C sort; find . -type f -exec sha256sum {} + | LC_ALL=C sort; }) | sha256sum | cut -d' ' -f1
 }
-KEY_ENV=sk_live_envtoken1234567; KEY_STORED=sk_live_storedtoken7654321
+KEY_ENV=plain-envtoken-1234567890abcd; KEY_STORED=plain-storedtoken-7654321fedcba   # no sk_ shape: masking cannot hide a leak
 DECOY="$T_TMP/decoy-secret.txt"; printf 'the content of a local file that must never be shown\n' >"$DECOY"
 
 d="$(mk_payload demo/alpha 1.0.0)"; mkdir -p "$d/references" "$d/assets"
@@ -272,6 +272,7 @@ assert_contains "the CLI downloaded into a folder outside the project" "$(log)" 
 assert_not_contains "the CLI never ran inside the project in a dry run" "$(log)" "cwd=$P "
 assert_not_contains "the CLI ran with a throwaway HOME" "$(log)" "home=$HOME "
 assert_contains "the throwaway HOME is under the private temporary folder" "$(log)" "home=$TMPDIR/"
+assert_eq "the throwaway HOME is a folder of its own, not inside the stage folders" 0 "$(log | grep -cE 'home=[^ ]*/(stage|home)')"
 assert_contains "the key reached the CLI through the environment" "$(log)" "auth=env"
 assert_not_contains "no key on a command line" "$(log)" "$KEY_ENV"
 assert_not_contains "the preview never asks for an update, only a download" "$(log)" "skill|update|"
@@ -389,5 +390,137 @@ kill -TERM -- "-$sig_pid" 2>/dev/null
 wait "$sig_pid" 2>/dev/null
 assert_eq "a terminated run leaves no temporary folder" "" "$(ls -A "$TMPDIR")"
 check "the stub died with the run" bash -c "! kill -0 -- -$sig_pid 2>/dev/null"
+
+# ===================================== review fixes (second round) ======================================================
+
+STATUS="$SCRIPTS/skillhub-status.sh"
+ROOT_LIST_BEFORE="$(ls -A / | sort | tr '\n' ' ')"
+root_unchanged() { [ "$(ls -A / | sort | tr '\n' ' ')" = "$ROOT_LIST_BEFORE" ]; }
+
+# -- I1: a temporary folder that cannot be made never turns into a path at the root ------------------------------------------------------
+mkdir -p "$T_TMP/mktemp-fails"; printf '#!/usr/bin/env bash\nexit 1\n' >"$T_TMP/mktemp-fails/mktemp"; chmod +x "$T_TMP/mktemp-fails/mktemp"
+preview_project nomk
+export AGENTS_STORE_REGISTRY=https://skills.example.com AGENTS_STORE_TOKEN="$KEY_ENV"
+HERE_DIR="$PWD"; mkdir -p "$T_TMP/decoy-cwd"; cd "$T_TMP/decoy-cwd" || exit 1
+PATH="$T_TMP/mktemp-fails:$PATH" run_rootsafe "$SYNC" --dir "$P"
+assert_eq "no temporary folder, dry run: exit 0 (the plan is still shown)" 0 "$RC"
+assert_contains "no temporary folder, dry run: says the preview is skipped" "$OUT" "no private temporary folder"
+assert_contains "no temporary folder, dry run: the plan is intact" "$OUT" "update: demo/alpha"
+assert_eq "no temporary folder, dry run: nothing in the working folder" "" "$(ls -A "$T_TMP/decoy-cwd")"
+check "no temporary folder, dry run: nothing new at the root" root_unchanged
+PATH="$T_TMP/mktemp-fails:$PATH" run_rootsafe "$SYNC" --dir "$P" --yes
+assert_eq "no temporary folder, --yes: the installs still run (exit 0)" 0 "$RC"
+assert_contains "no temporary folder, --yes: says there is no summary" "$OUT" "no before-and-after summary"
+assert_eq "no temporary folder, --yes: nothing in the working folder" "" "$(ls -A "$T_TMP/decoy-cwd")"
+check "no temporary folder, --yes: nothing new at the root" root_unchanged
+cd "$HERE_DIR" || exit 1
+unset AGENTS_STORE_REGISTRY AGENTS_STORE_TOKEN
+
+# -- I3: a marker that is a symlink is never read (no hang on /dev/zero, no foreign file's version) --------------------------------------
+FOREIGN="$T_TMP/foreign.json"; printf '{"version": "FOREIGN-VERSION-777", "namespace": "evil", "slug": "evil"}\n' >"$FOREIGN"
+mkdir -p "$T_TMP/foreign-dir"; printf '{"version": "FOREIGN-DIR-VERSION-888"}\n' >"$T_TMP/foreign-dir/metadata.json"
+export AGENTS_STORE_REGISTRY=https://skills.example.com AGENTS_STORE_TOKEN="$KEY_ENV"
+preview_project mz
+FAKE_MARKER_LINK=/dev/zero run timeout 60 "$SYNC" --dir "$P"
+assert_eq "a marker linked to /dev/zero: the dry run ends (exit 0, no timeout)" 0 "$RC"
+assert_contains "a marker linked to /dev/zero: the version is unknown" "$OUT" "version: ?"
+assert_contains "a marker linked to /dev/zero: the marker is listed as a symlink" "$OUT" ".skillhub/metadata.json (symlink to /dev/zero, not followed)"
+preview_project mf
+FAKE_MARKER_LINK="$FOREIGN" run timeout 60 "$SYNC" --dir "$P"
+assert_eq "a marker linked to a foreign JSON file: exit 0" 0 "$RC"
+assert_not_contains "a marker linked to a foreign JSON file: its version is not shown" "$OUT" "FOREIGN-VERSION-777"
+assert_contains "a marker linked to a foreign JSON file: the version is unknown" "$OUT" "version: ?"
+assert_contains "a marker linked to a foreign JSON file: the link is listed" "$OUT" "symlink to $FOREIGN, not followed"
+preview_project md
+FAKE_SKILLHUB_LINK="$T_TMP/foreign-dir" run timeout 60 "$SYNC" --dir "$P"
+assert_eq "a marker folder that is a symlink: exit 0" 0 "$RC"
+assert_not_contains "a marker folder that is a symlink: the version behind it is not shown" "$OUT" "FOREIGN-DIR-VERSION-888"
+assert_contains "a marker folder that is a symlink: the link is listed" "$OUT" ".skillhub (symlink to $T_TMP/foreign-dir, not followed)"
+unset AGENTS_STORE_REGISTRY AGENTS_STORE_TOKEN
+
+# a project whose installed skill carries such a marker (a hostile git clone): the plan neither hangs nor believes it
+new_project plink demo/alpha
+mkdir -p "$P/.claude/skills/alpha/.skillhub"; printf -- '---\nname: alpha\ndescription: x\n---\n' >"$P/.claude/skills/alpha/SKILL.md"
+ln -s /dev/zero "$P/.claude/skills/alpha/.skillhub/metadata.json"
+run timeout 60 "$SYNC" --dir "$P"
+assert_eq "an installed marker linked to /dev/zero: the plan ends with the conflict exit" 1 "$RC"
+assert_contains "an installed marker linked to /dev/zero: reported as a conflict" "$OUT" "conflict: demo/alpha"
+run timeout 60 "$STATUS" --dir "$P"
+assert_eq "status ends too (no hang)" 0 "$RC"
+new_project pforeign demo/alpha
+mkdir -p "$P/.claude/skills/alpha/.skillhub"; printf -- '---\nname: alpha\ndescription: x\n---\n' >"$P/.claude/skills/alpha/SKILL.md"
+ln -s "$FOREIGN" "$P/.claude/skills/alpha/.skillhub/metadata.json"
+run timeout 60 "$SYNC" --dir "$P"
+assert_not_contains "an installed marker linked to a foreign JSON file is not believed" "$OUT" "FOREIGN-VERSION-777"
+assert_contains "an installed marker linked to a foreign JSON file: conflict" "$OUT" "conflict: demo/alpha"
+# a huge marker is not fed to jq either
+new_project pbig demo/alpha
+mkdir -p "$P/.claude/skills/alpha/.skillhub"; printf -- '---\nname: alpha\ndescription: x\n---\n' >"$P/.claude/skills/alpha/SKILL.md"
+{ printf '{"namespace":"demo","slug":"alpha","version":"1.0.0","pad":"'; head -c 600000 /dev/zero | tr '\0' 'a'; printf '"}\n'; } >"$P/.claude/skills/alpha/.skillhub/metadata.json"
+run timeout 60 "$SYNC" --dir "$P"
+assert_contains "an oversized marker is not read: conflict" "$OUT" "conflict: demo/alpha"
+
+# -- I4: names and values from a download cannot forge lines, and invisible characters are removed --------------------------------------
+d="$(mk_payload demo/evil 2.0.0)"; mkdir -p "$d/references"
+printf -- '---\nname: evil\ndescription: demo\n---\nplain\n' >"$d/SKILL.md"
+printf 'x\n' >"$d/references/$(printf 'evil\nversion: FORGED99')"
+printf 'x\n' >"$d/references/$(printf 'x\nadded:     FORGED-ADDED')"
+printf 'text with c1 \xc2\x9b[31m and bidi \xe2\x80\xae reversed \xe2\x81\xa6 isolate\n' >"$d/references/c1.md"
+printf 'x\n' >"$d/references/$(printf 'bidi\xe2\x80\xaename.md')"
+ln -s "$(printf '/tmp/target\nversion: FORGED-LINK')" "$d/references/lnk"
+new_project evil demo/evil
+export AGENTS_STORE_REGISTRY=https://skills.example.com AGENTS_STORE_TOKEN="$KEY_ENV"
+run "$SYNC" --dir "$P"
+unset AGENTS_STORE_REGISTRY AGENTS_STORE_TOKEN
+assert_eq "a skill with hostile names: the dry run exits 0" 0 "$RC"
+forged="$(printf '%s\n' "$OUT" | grep FORGED | grep -v 'evil\\nversion: FORGED99\|x\\nadded:     FORGED-ADDED\|target\\nversion: FORGED-LINK' | wc -l)"
+assert_eq "no line is forged by a newline in a name or a link target" 0 "$forged"
+assert_contains "the newline name is shown escaped" "$OUT" 'evil\nversion: FORGED99'
+assert_eq "only the real version line starts a version line" 1 "$(printf '%s\n' "$OUT" | grep -c '^ *version:')"
+assert_eq "no C1 control reaches the terminal" 0 "$(printf '%s' "$OUT" | LC_ALL=C grep -c "$(printf '\xc2\x9b')")"
+assert_eq "no bidi override reaches the terminal" 0 "$(printf '%s' "$OUT" | LC_ALL=C grep -c "$(printf '\xe2\x80\xae')")"
+assert_eq "no bidi isolate reaches the terminal" 0 "$(printf '%s' "$OUT" | LC_ALL=C grep -c "$(printf '\xe2\x81\xa6')")"
+assert_contains "the text of the file is still shown without them" "$OUT" "text with c1 [31m and bidi  reversed  isolate"
+# a version that is not a version cannot carry a line either (checked on the helper itself)
+SC="$T_TMP/clean-text.sh"
+cat >"$SC" <<'SCEOF'
+. "$1/lib.sh"
+sh_clean_text
+SCEOF
+assert_eq "sh_clean_text removes C1 controls" "ab" "$(printf 'a\xc2\x9bb' | bash "$SC" "$SCRIPTS")"
+assert_eq "sh_clean_text removes bidi overrides and isolates" "abcd" "$(printf 'a\xe2\x80\xaeb\xe2\x81\xa7c\xe2\x80\x8ed' | bash "$SC" "$SCRIPTS")"
+assert_eq "sh_clean_text keeps ordinary non-ASCII text" "café 日本" "$(printf 'café 日本' | bash "$SC" "$SCRIPTS")"
+VC="$T_TMP/version-of.sh"
+cat >"$VC" <<'SCEOF'
+. "$1/lib.sh"
+sh_marker_version "$2"
+SCEOF
+mkdir -p "$T_TMP/vm/.skillhub"; printf '{"version": "1.0\\nversion: FORGED-V"}\n' >"$T_TMP/vm/.skillhub/metadata.json"
+assert_eq "a version with a newline is not a version" "?" "$(bash "$VC" "$SCRIPTS" "$T_TMP/vm")"
+printf '{"version": "1.2.3-rc.1"}\n' >"$T_TMP/vm/.skillhub/metadata.json"
+assert_eq "a real version is shown" "1.2.3-rc.1" "$(bash "$VC" "$SCRIPTS" "$T_TMP/vm")"
+
+# -- the diff limits: big files, executables and scripts are always named ----------------------------------------------------------------------
+d="$(mk_payload demo/big 2.0.0)"; mkdir -p "$d/references" "$d/scripts" "$d/bin"
+printf -- '---\nname: big\ndescription: demo\n---\nbig\n' >"$d/SKILL.md"
+head -c 300000 /dev/zero | tr '\0' 'a' >"$d/references/big.txt"; echo >>"$d/references/big.txt"
+BIG_SHA="$(sha256sum "$d/references/big.txt" | cut -d' ' -f1)"
+for n in $(seq -w 1 60); do printf 'line of file %s\nsecond line\n' "$n" >"$d/references/f$n.txt"; done
+printf '#!/bin/sh\necho last\n' >"$d/scripts/zz-last.sh"
+printf '#!/bin/sh\necho tool\n' >"$d/bin/zz-tool"; chmod +x "$d/bin/zz-tool"
+new_project big demo/big
+export AGENTS_STORE_REGISTRY=https://skills.example.com AGENTS_STORE_TOKEN="$KEY_ENV"
+SKILLHUB_DIFF_LINES=40 run "$SYNC" --dir "$P"
+unset AGENTS_STORE_REGISTRY AGENTS_STORE_TOKEN
+assert_eq "a big skill: the dry run exits 0" 0 "$RC"
+assert_contains "a file over 256 KB is named with its size" "$OUT" "references/big.txt"
+assert_contains "a file over 256 KB is not diffed: its size is shown" "$OUT" "300001 bytes"
+assert_contains "a file over 256 KB is not diffed: its sha256 is shown" "$OUT" "sha256 $BIG_SHA"
+assert_not_contains "the content of the big file is not shown" "$OUT" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+assert_contains "a script is named even when the diff is cut" "$OUT" "scripts/zz-last.sh"
+assert_contains "an executable is named even when the diff is cut" "$OUT" "bin/zz-tool"
+assert_contains "the section for scripts and executables exists" "$OUT" "executable or script files"
+assert_contains "the diff says it was cut" "$OUT" "more lines"
+
 
 t_summary

@@ -10,6 +10,7 @@
 # Every call is logged to $FAKE_LOG. FAKE_LEAK_TOKEN=1 prints a token-looking string; FAKE_LATEST is the "latest" version.
 # FAKE_PAYLOADS is a folder of "download" contents: <shelf>__<skill>/<version>/... is copied over the default files of an
 # install (what the registry would hold for that version). FAKE_FAIL_COORD makes "skill add" of that coordinate fail.
+# FAKE_MARKER_LINK / FAKE_SKILLHUB_LINK turn the marker file / the marker folder of a new install into a symlink to that path.
 # FAKE_SLEEP makes "skill add" wait (to test a signal). The log also records the HOME the CLI ran with, where its key came
 # from (env or stored, never the value) and how many registries the stored credentials file names.
 auth=none
@@ -46,6 +47,9 @@ install_into() { # coord version dir
   [ ! -d "$payload" ] || cp -a "$payload/." "$dir/"
   jq -n --arg ns "$ns" --arg s "$slug" --arg v "$ver" --argjson f "$(files_json "$dir")" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     '{schemaVersion:1,registry:"https://skills.example.com",namespace:$ns,slug:$s,version:$v,files:$f,source:"skillhub",agent:"claude-code",installedAt:$t}' >"$dir/.skillhub/metadata.json"
+  # A hostile download: the marker (or its folder) is a symlink to something else on this machine.
+  if [ -n "${FAKE_MARKER_LINK:-}" ]; then rm -f "$dir/.skillhub/metadata.json"; ln -s "$FAKE_MARKER_LINK" "$dir/.skillhub/metadata.json"; fi
+  if [ -n "${FAKE_SKILLHUB_LINK:-}" ]; then rm -rf "$dir/.skillhub"; ln -s "$FAKE_SKILLHUB_LINK" "$dir/.skillhub"; fi
   inv_add "$ns" "$slug" "$ver" "$dir"
 }
 fail() { echo "error: $*" >&2; exit 1; }
