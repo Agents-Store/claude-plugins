@@ -17,10 +17,10 @@ The script prints the eight blocks of the plan; show them to the user as they ar
 - `TARGET` - the config file, the registry, the skills repository and the local checkout.
 - `PRECHECK` - node, npm, the CLI and the existing config.
 - `CHANGE` - the CLI install (only when it is missing) and the config write.
-- `BACKUP` - the old config is copied to `skillhub.json.bak` first.
-- `IMPACT` - this machine only; no registry or git remote is touched.
-- `VALIDATE` - `agents-store whoami`, read-only.
-- `ROLLBACK` - runnable: `mv <config>.bak <config>` (or `rm <config>` if there was none before).
+- `BACKUP` - the old config is copied to `skillhub.json.bak.<timestamp>` first.
+- `IMPACT` - the config file on this machine; with `--yes` the CLI is installed globally with npm when it is missing; the registry is contacted only after `--yes`.
+- `VALIDATE` - `agents-store whoami --registry <registry>`, read-only, run only after `--yes` wrote the config.
+- `ROLLBACK` - one runnable line: `mv -- <config>.bak.<timestamp> <config>`, or `rm -- <config>` when there was no config before. A CLI installed by the run is removed separately with `npm uninstall -g agents-store`.
 - `APPLY` - the same command with `--yes`.
 
 To apply after the user's yes:
@@ -31,5 +31,6 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/skillhub-setup.sh $ARGUMENTS --yes
 
 ## Rules
 
-- Never ask the user to paste a key into the chat and never pass one to the script. The key is stored by the user with `agents-store auth set <key>` in their own terminal; it is issued at `<registry>/dashboard/tokens`.
+- Never ask the user to paste a key into the chat and never pass one to the script. The key is stored by the user with `agents-store auth set <key> --registry <registry>` in their own terminal; it is issued at `<registry>/dashboard/tokens`. Do not suggest `agents-store login`: in 0.2.0 its browser device flow can hang when no token is stored.
 - A failed `whoami` right after setup only means that no key is stored yet.
+- Only an `https://` registry is accepted: the key is sent to it.

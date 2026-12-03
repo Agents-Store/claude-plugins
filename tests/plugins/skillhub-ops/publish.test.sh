@@ -133,4 +133,143 @@ printf '{"registry": "https://skills.example.com", "skillsRepo": "file://user:sk
 run "$PUB" "$SRC"
 assert_not_contains "a token inside the repository URL is masked" "$OUT" "sk_live_secret99"
 
+# ===================================== review fixes =====================================================
+
+last_rollback_line() { printf '%s\n' "$1" | awk '/^ROLLBACK$/ { getline; sub(/^  /, ""); l = $0 } END { print l }'; }
+
+# -- I1: the checkout must not be ahead of origin; the upstream must be origin/main ------------------------------
+new_env ahead
+"$PUB" "$SRC" >/dev/null 2>&1
+printf 'x\n' >"$CHECKOUT/stray.txt"; git -C "$CHECKOUT" add -A; git -C "$CHECKOUT" commit -q -m "local only"
+before="$(origin_head)"
+run "$PUB" "$SRC" --yes
+assert_eq "checkout ahead of origin: exit 1" 1 "$RC"
+assert_contains "checkout ahead: says ahead" "$OUT" "ahead"
+assert_contains "checkout ahead: one-line recovery" "$OUT" "reset --hard origin/main"
+assert_eq "checkout ahead: nothing pushed" "$before" "$(origin_head)"
+new_env upstream
+"$PUB" "$SRC" >/dev/null 2>&1
+git -C "$CHECKOUT" remote add other "$ORIGIN"; git -C "$CHECKOUT" fetch -q other; git -C "$CHECKOUT" branch -q -u other/main
+run "$PUB" "$SRC" --yes
+assert_eq "upstream is not origin/main: exit 1" 1 "$RC"
+assert_contains "upstream is not origin/main: says so" "$OUT" "origin/main"
+git -C "$CHECKOUT" branch -q --unset-upstream
+run "$PUB" "$SRC" --yes
+assert_eq "no upstream: exit 1" 1 "$RC"
+new_env pushref
+"$PUB" "$SRC" >/dev/null 2>&1
+printf '#!/usr/bin/env bash\ncat >"%s"\nexit 0\n' "$T_TMP/pushref.stdin" >"$CHECKOUT/.git/hooks/pre-push"; chmod +x "$CHECKOUT/.git/hooks/pre-push"
+run "$PUB" "$SRC" --yes
+assert_contains "the push sends HEAD to refs/heads/main" "$(cat "$T_TMP/pushref.stdin")" "HEAD "
+assert_contains "the push targets refs/heads/main" "$(cat "$T_TMP/pushref.stdin")" " refs/heads/main "
+new_env pushfail
+"$PUB" "$SRC" >/dev/null 2>&1
+printf '#!/usr/bin/env bash\nexit 1\n' >"$CHECKOUT/.git/hooks/pre-push"; chmod +x "$CHECKOUT/.git/hooks/pre-push"
+run "$PUB" "$SRC" --yes
+assert_eq "a push that fails twice: exit 1" 1 "$RC"
+assert_contains "a push that fails twice: the same recovery as the rebase path" "$OUT" "reset --hard origin/main"
+rm -f "$CHECKOUT/.git/hooks/pre-push"
+run "$PUB" "$SRC" --yes
+assert_eq "afterwards the ahead checkout is refused, never silently reused" 1 "$RC"
+assert_contains "afterwards: says ahead" "$OUT" "ahead"
+
+# -- I2: the checkout must come from the configured repository ---------------------------------------------------------
+new_env remote
+"$PUB" "$SRC" >/dev/null 2>&1
+git init -q --bare "$T_TMP/remote/other.git"
+printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s"}\n' "$T_TMP/remote/other.git" "$CHECKOUT" >"$SKILLHUB_CONFIG"
+run "$PUB" "$SRC" --yes
+assert_eq "origin differs from skillsRepo: exit 1" 1 "$RC"
+assert_contains "origin differs: prints the checkout's origin" "$OUT" "$ORIGIN"
+assert_contains "origin differs: prints the configured repository" "$OUT" "other.git"
+
+# -- I7: the file names, the sensitive files ----------------------------------------------------------------------------------
+new_env names
+run "$PUB" "$SRC"
+assert_contains "CHANGE lists an added file by name" "$OUT" "skills/library/demo-skill/SKILL.md"
+check "CHANGE marks it as added (A)" bash -c "printf '%s\n' \"\$1\" | grep -Eq '^ +A[[:space:]]+skills/library/demo-skill/SKILL.md'" _ "$OUT"
+run "$PUB" "$SRC" --yes
+printf 'more\n' >>"$SRC/references/notes.md"; rm "$SRC/SKILL.md.tmp" 2>/dev/null
+printf '#!/bin/sh\n' >"$SRC/run.sh"
+run "$PUB" "$SRC" --yes
+chmod +x "$SRC/run.sh"; rm "$SRC/references/notes.md"
+run "$PUB" "$SRC"
+check "CHANGE marks a changed mode" bash -c "printf '%s\n' \"\$1\" | grep -q 'mode change 100644 => 100755'" _ "$OUT"
+check "CHANGE marks a removed file (D)" bash -c "printf '%s\n' \"\$1\" | grep -Eq '^ +D[[:space:]]+skills/library/demo-skill/references/notes.md'" _ "$OUT"
+check "the dry run left the checkout tree untouched" bash -c "[ -f '$CHECKOUT/skills/library/demo-skill/references/notes.md' ] && [ -z \"\$(git -C '$CHECKOUT' status --porcelain)\" ]"
+for f in .env .env.local keys/server.pem deploy.key id_rsa id_rsa.pub id_ed25519 cert.p12 node_modules/x/index.js .DS_Store; do
+  new_env sens
+  mkdir -p "$(dirname "$SRC/$f")"; printf 'secret\n' >"$SRC/$f"
+  run "$PUB" "$SRC" --yes
+  assert_eq "sensitive file $f: exit 1" 1 "$RC"
+  assert_contains "sensitive file $f: named" "$OUT" "$f"
+done
+new_env sens2
+printf 'EXAMPLE=1\n' >"$SRC/.env.example"; printf 'secret\n' >"$SRC/.env"
+run "$PUB" "$SRC"
+assert_eq ".env is refused even in a dry run" 1 "$RC"
+run "$PUB" "$SRC" --yes --allow-files
+assert_eq "--allow-files publishes them" 0 "$RC"
+new_env sens3
+printf 'EXAMPLE=1\n' >"$SRC/.env.example"
+run "$PUB" "$SRC" --yes
+assert_eq ".env.example is not sensitive" 0 "$RC"
+
+# -- I8: the last commit on the folder, and replacing someone's newer change ----------------------------------------------------------
+new_env newer
+GIT_COMMITTER_DATE="2026-06-01T12:00:00Z" GIT_AUTHOR_DATE="2026-06-01T12:00:00Z" run "$PUB" "$SRC" --yes --message "feat(skills): library/demo-skill v2 by Jane"
+printf '{"registry":"x","namespace":"library","slug":"demo-skill","version":"1.0.0","installedAt":"2026-01-01T00:00:00Z"}\n' >"$SRC/.skillhub/metadata.json"
+printf 'my local edit\n' >>"$SRC/SKILL.md"
+before="$(origin_head)"
+run "$PUB" "$SRC"
+assert_eq "newer change: the dry run exits 0" 0 "$RC"
+assert_contains "PRECHECK shows the last commit subject" "$OUT" "feat(skills): library/demo-skill v2 by Jane"
+assert_contains "PRECHECK shows the last commit author" "$OUT" "Jane Doe"
+assert_contains "newer change: loud warning" "$OUT" "you are replacing someone's newer change"
+run "$PUB" "$SRC" --yes
+assert_eq "newer change: --yes alone is refused" 1 "$RC"
+assert_contains "newer change: names the flag" "$OUT" "--overwrite-newer"
+assert_eq "newer change: nothing pushed" "$before" "$(origin_head)"
+run "$PUB" "$SRC" --yes --overwrite-newer
+assert_eq "newer change: --yes --overwrite-newer proceeds" 0 "$RC"
+new_env notnewer
+GIT_COMMITTER_DATE="2026-06-01T12:00:00Z" run "$PUB" "$SRC" --yes
+printf '{"registry":"x","namespace":"library","slug":"demo-skill","version":"1.0.0","installedAt":"2099-01-01T00:00:00Z"}\n' >"$SRC/.skillhub/metadata.json"
+printf 'my local edit\n' >>"$SRC/SKILL.md"
+run "$PUB" "$SRC" --yes
+assert_eq "installed after the last commit: no refusal" 0 "$RC"
+assert_not_contains "installed after the last commit: no warning" "$OUT" "newer change"
+
+# -- the printed ROLLBACK line after --yes undoes the commit ----------------------------------------------------------------------------
+new_env rb
+run "$PUB" "$SRC" --yes
+RB="$(last_rollback_line "$OUT")"
+assert_contains "rollback is a revert and a push of HEAD:main" "$RB" "push origin HEAD:main"
+assert_contains "the registry copy stays: said plainly" "$OUT" "stays in the registry"
+assert_contains "the registry copy: the removal command" "$OUT" "agents-store skill remove library/demo-skill --remote"
+check "origin has the skill before the rollback" origin_has skills/library/demo-skill/SKILL.md
+run_rollback "$RB" >/dev/null 2>&1
+check "the executed rollback removed it from origin" bash -c "! git --git-dir='$ORIGIN' cat-file -e 'main:skills/library/demo-skill/SKILL.md'"
+new_env rbdry
+run "$PUB" "$SRC"
+assert_not_contains "a dry run prints no placeholder rollback" "$OUT" "<commit-sha>"
+
+# -- minor fixes -------------------------------------------------------------------------------------------------------------------------------
+new_env crlf
+sed -i 's/$/\r/' "$SRC/SKILL.md"
+run "$PUB" "$SRC" --yes
+assert_eq "CRLF frontmatter is accepted" 0 "$RC"
+new_env quoted
+mkdir -p "$T_TMP/quoted/with space"; cp -a "$SRC" "$T_TMP/quoted/with space/demo-skill"
+run "$PUB" "$T_TMP/quoted/with space/demo-skill"
+assert_contains "the APPLY line is shell-quoted" "$OUT" 'with\ space'
+new_env meta
+printf '{"examples": []}\n' >"$SRC/.skillhub/examples.json"
+run "$PUB" "$SRC" --yes
+check "only .skillhub/metadata.json is excluded (examples.json is published)" origin_has skills/library/demo-skill/.skillhub/examples.json
+check "metadata.json is not published" bash -c "! git --git-dir='$ORIGIN' cat-file -e 'main:skills/library/demo-skill/.skillhub/metadata.json'"
+new_env wording
+run "$PUB" "$SRC"
+assert_contains "dry-run wording tells the checkout was cloned or pulled locally" "$OUT" "cloned or pulled locally"
+
 t_summary

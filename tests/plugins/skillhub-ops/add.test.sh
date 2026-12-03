@@ -27,7 +27,8 @@ run "$ADD" other/mid@1.5.0 --dir "$P" --yes
 assert_eq "a new version of the same skill replaces the old entry" '["demo/alpha","demo/zeta","other/mid@1.5.0"]' "$(list)"
 run "$ADD" other/mid --dir "$P" --yes
 assert_eq "unpinning replaces the pinned entry" '["demo/alpha","demo/zeta","other/mid"]' "$(list)"
-check "the previous list is kept as .bak" test -f "$P/.agents-store-skills.json.bak"
+check "the previous list is kept in a timestamped backup" bash -c "ls '$P'/.agents-store-skills.json.bak.* >/dev/null 2>&1"
+assert_contains "the plan names the backup in the rollback line" "$(rollback_line "$OUT")" ".agents-store-skills.json.bak."
 
 new_project keep
 printf '{"note": "keep me", "skills": ["demo/b"]}\n' >"$P/.agents-store-skills.json"
@@ -46,5 +47,46 @@ printf 'not json' >"$P/.agents-store-skills.json"
 run "$ADD" demo/a --dir "$P" --yes
 assert_eq "an invalid list file is refused" 1 "$RC"
 assert_eq "an invalid list file is left alone" "not json" "$(cat "$P/.agents-store-skills.json")"
+
+# -- the printed ROLLBACK line restores the list --------------------------------------------------------------
+new_project rb
+printf '{"skills": ["demo/b"]}\n' >"$P/.agents-store-skills.json"
+run "$ADD" demo/a --dir "$P" --yes
+RB="$(rollback_line "$OUT")"
+assert_eq "the list now has both" '["demo/a","demo/b"]' "$(list)"
+run_rollback "$RB" >/dev/null 2>&1
+assert_eq "the executed rollback restored the old list" '["demo/b"]' "$(list)"
+new_project rbnew
+run "$ADD" demo/a --dir "$P" --yes
+run_rollback "$(rollback_line "$OUT")" >/dev/null 2>&1
+check "for a new list the rollback removes the file" test ! -e "$P/.agents-store-skills.json"
+new_project rbdry
+run "$ADD" demo/a --dir "$P"
+check "the dry run prints a runnable rollback line" test -n "$(rollback_line "$OUT")"
+
+# -- only the new entry is synced -----------------------------------------------------------------------------------------
+new_project only
+printf '{"skills": ["demo/b"]}\n' >"$P/.agents-store-skills.json"
+: >"$FAKE_LOG"
+run "$ADD" demo/a --dir "$P" --yes
+assert_contains "the new entry is synced" "$(cat "$FAKE_LOG")" "demo/a"
+assert_not_contains "the other entries are not touched" "$(cat "$FAKE_LOG")" "demo/b"
+assert_contains "the plan says so" "$OUT" "only this entry"
+
+# -- validation of the existing list ----------------------------------------------------------------------------------------
+new_project nonstr
+printf '{"skills": ["demo/b", 7, null]}\n' >"$P/.agents-store-skills.json"
+run "$ADD" demo/a --dir "$P" --yes
+assert_eq "non-string entries in the list: refused" 1 "$RC"
+assert_eq "non-string entries in the list: file untouched" '["demo/b",7,null]' "$(list)"
+new_project badold
+printf '{"skills": ["demo/b", "Not Valid"]}\n' >"$P/.agents-store-skills.json"
+run "$ADD" demo/a --dir "$P" --yes
+assert_eq "an invalid old entry: refused" 1 "$RC"
+new_project sameslug
+printf '{"skills": ["demo/alpha"]}\n' >"$P/.agents-store-skills.json"
+run "$ADD" other/alpha --dir "$P" --yes
+assert_eq "the same skill folder from another shelf: refused" 1 "$RC"
+assert_eq "the same skill folder from another shelf: list untouched" '["demo/alpha"]' "$(list)"
 
 t_summary

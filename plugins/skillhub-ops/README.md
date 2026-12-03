@@ -13,7 +13,7 @@ Operations (`-ops`), Level 1 - scripts, commands and knowledge, no MCP server, n
 | Concept | Meaning |
 |---|---|
 | Shelf | A registry namespace with its own member list: one shared shelf, one shelf per client |
-| Key | An API token (`sk_...`) issued at `<registry>/dashboard/tokens`, stored with `agents-store auth set <key>`; carries its account's rights and can be read-only |
+| Key | An API token (`sk_...`) issued at `<registry>/dashboard/tokens`, stored with `agents-store auth set <key> --registry <registry>`; carries its account's rights and can be read-only |
 | Visibility | Skills are published `namespace-only`: shelf members see them, anonymous visitors get 403 |
 | Version | Every publish is a new version; a project follows the latest or pins `@<version>` |
 | Skills repository | A private git repository with `shelves.json` and `skills/<shelf>/<skill>/`. A server timer publishes every change on its `main` to the registry, so **publishing = git push** |
@@ -23,7 +23,7 @@ Operations (`-ops`), Level 1 - scripts, commands and knowledge, no MCP server, n
 | Command | Description |
 |---|---|
 | `/skillhub-ops:setup [--registry URL] [--skills-repo URL] [--checkout PATH] [--yes]` | Check node, npm and the CLI, write the machine config, explain how to store a key, run `whoami` |
-| `/skillhub-ops:publish <skill-dir> [--shelf NAME] [--message TEXT] [--yes] [--allow-client-names]` | Copy a skill into the skills repository checkout, commit, push |
+| `/skillhub-ops:publish <skill-dir> [--shelf NAME] [--message TEXT] [--yes] [--allow-client-names] [--allow-files] [--overwrite-newer]` | Copy a skill into the skills repository checkout, commit, push |
 | `/skillhub-ops:sync [--dir PROJECT] [--force] [--yes]` | Install and update the skills a project lists in `.agents-store-skills.json` |
 | `/skillhub-ops:add <shelf>/<skill>[@version] [--dir PROJECT] [--yes]` | Add an entry to the list (sorted, unique) and run the sync |
 | `/skillhub-ops:status [--dir PROJECT]` | Read-only: config, `whoami`, installed versions, updates, local changes, unlisted skills |
@@ -39,9 +39,9 @@ Writers are a dry run until `--yes` and print the eight-block plan (`TARGET`, `P
 
 ## Prerequisites
 
-- Node.js and npm (for `npm install -g agents-store`; `/skillhub-ops:setup` does it with `--yes`)
+- Node.js and npm (for `npm install -g agents-store@^0.2.0`; `/skillhub-ops:setup` does it with `--yes`)
 - `git` and `jq`
-- A key for the registry, stored by you with `agents-store auth set <key>`; the plugin never takes a key as an argument
+- A key for the registry, stored by you with `agents-store auth set <key> --registry <registry>`; the plugin never takes a key as an argument
 - For publishing: write access to the skills repository
 
 ## Machine config
@@ -56,13 +56,25 @@ Writers are a dry run until `--yes` and print the eight-block plan (`TARGET`, `P
 }
 ```
 
+## Environment
+
+| Variable | Use |
+|---|---|
+| `SKILLHUB_CONFIG` | Path of the machine config instead of `~/.config/agents-store/skillhub.json` |
+| `AGENTS_STORE_TOKEN` | A key for one run, read by the CLI itself; never printed |
+| `AGENTS_STORE_CLI` | Name of the CLI binary instead of `agents-store`; this is the hook the tests use to put a fake CLI in its place |
+
+The registry comes from the config and is always passed to the CLI, even when `AGENTS_STORE_REGISTRY` is set in the environment. It must be an `https://` URL.
+
 ## Safety
 
-- Every writer is a dry run first; `--yes` applies.
-- The client-name guard stops a skill for the shared shelf that names a client shelf (exit 3).
-- A skill folder without the CLI marker `.skillhub/metadata.json` is the project's own and is never touched.
+- Every writer is a dry run first; `--yes` applies. The printed ROLLBACK is one runnable line with quoted paths.
+- The client-name guard stops a skill for the shared shelf that names a client shelf (exit 3). It is a text check (whole words, text files), not a security boundary. Secret-looking files (`.env*`, keys, `node_modules/`) stop the publish unless `--allow-files`.
+- Git keeps the history of the skills repository, but it does not stop a publish from overwriting a newer change: the PRECHECK shows the last commit on the folder, and replacing a commit newer than your copy needs `--overwrite-newer`.
+- The sync replaces an installed folder only when its files still match the hashes in its marker; an edited one is blocked unless `--force`. A folder without the CLI marker `.skillhub/metadata.json` is the project's own and is never touched.
 - `--force` is never added unless the user passes it.
 - The CLI runs with no stdin; anything shaped like `sk_...` and credentials inside URLs are masked in all output.
+- A version that already reached the registry stays there after a revert; remove it with `agents-store skill remove <shelf>/<skill> --remote`.
 
 ## Tests
 

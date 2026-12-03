@@ -12,7 +12,7 @@
 }
 ```
 
-`registry` is passed to the CLI as `AGENTS_STORE_REGISTRY` unless that variable is already set. The key is never stored here: it belongs to `agents-store auth set` (or the `AGENTS_STORE_TOKEN` variable).
+`registry` (an `https://` URL: the key is sent to it) is passed to the CLI as `AGENTS_STORE_REGISTRY` and decides which registry every call talks to, even when the environment names another one. The key is never stored here: it belongs to `agents-store auth set <key> --registry <registry>` (or the `AGENTS_STORE_TOKEN` variable).
 
 ## Project list
 

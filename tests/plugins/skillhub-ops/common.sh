@@ -43,3 +43,8 @@ t_summary() {
 }
 # Run a command, keep stdout+stderr in $OUT and the status in $RC.
 run() { RC=0; OUT="$("$@" 2>&1)" || RC=$?; }
+
+# The one runnable line under the ROLLBACK header of a printed plan (the line right after the header).
+rollback_line() { printf '%s\n' "$1" | awk '/^ROLLBACK$/ { getline; sub(/^  /, ""); print; exit }'; }
+# Execute a printed ROLLBACK line in a subshell (it is a plain shell command line by contract).
+run_rollback() { bash -c "$1"; }

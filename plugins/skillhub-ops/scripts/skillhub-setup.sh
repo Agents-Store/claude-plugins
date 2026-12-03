@@ -23,7 +23,7 @@ done
 case "$REGISTRY_ARG$REPO_ARG$CHECKOUT_ARG" in *sk_[A-Za-z0-9]*) sh_die 2 "that looks like a key; never pass a key to this script" ;; esac
 
 if [ -n "$REGISTRY_ARG" ]; then
-  [[ "$REGISTRY_ARG" =~ ^https?://[^[:space:]]+$ ]] || sh_die 2 "--registry must be an http(s) URL"
+  [[ "$REGISTRY_ARG" =~ ^https://[^[:space:]]+$ ]] || sh_die 2 "--registry must be an https:// URL: the key is sent to it"
 fi
 if [ -n "$REPO_ARG" ]; then
   [[ "$REPO_ARG" =~ ^[^[:space:]-][^[:space:]]*$ ]] || sh_die 2 "--skills-repo must be a git URL or path without spaces"
@@ -37,6 +37,9 @@ CFG_FILE="$(sh_config_file)"
 sh_load_config
 REGISTRY="${REGISTRY_ARG:-${CFG_REGISTRY:-https://skills.agents.store}}"
 SKILLS_REPO="${REPO_ARG:-$CFG_SKILLS_REPO}"
+[[ "$REGISTRY" =~ ^https://[^[:space:]]+$ ]] || sh_die 2 "the registry '$REGISTRY' is not an https:// URL: the key is sent to it; fix it with --registry"
+TS="$(date +%Y%m%dT%H%M%S)-$$"
+BACKUP="$CFG_FILE.bak.$TS"
 CHECKOUT_RAW="${CHECKOUT_ARG:-}"
 if [ -z "$CHECKOUT_RAW" ]; then
   if [ -f "$CFG_FILE" ]; then CHECKOUT_RAW="$(jq -r '.checkout // ""' "$CFG_FILE")"; fi
@@ -58,24 +61,40 @@ sh_block PRECHECK \
   "node: $NODE_V" "npm: $NPM_V" "agents-store CLI: $CLI_STATE" \
   "config file: $([ -f "$CFG_FILE" ] && echo present || echo absent)"
 CHANGE_LINES=()
-[ "$CLI_STATE" = missing ] && CHANGE_LINES+=("install the CLI: npm install -g agents-store")
+[ "$CLI_STATE" = missing ] && CHANGE_LINES+=("install the CLI with: npm install -g agents-store@^0.2.0")
 CHANGE_LINES+=("write the config file with registry, skillsRepo and checkout")
 sh_block CHANGE "${CHANGE_LINES[@]}"
-sh_block BACKUP "the previous config is copied to ${CFG_FILE}.bak before it is replaced" "no key is read or written by this script"
-sh_block IMPACT "this machine only: the other scripts of the plugin read this config" "no registry or git remote is touched"
-sh_block VALIDATE "agents-store whoami (read-only) runs at the end"
-sh_block ROLLBACK "mv ${CFG_FILE}.bak ${CFG_FILE}   (if the config did not exist before: rm ${CFG_FILE})"
-sh_block APPLY "skillhub-setup.sh${REGISTRY_ARG:+ --registry $REGISTRY_ARG}${REPO_ARG:+ --skills-repo $REPO_ARG}${CHECKOUT_ARG:+ --checkout $CHECKOUT_ARG} --yes"
+if [ -f "$CFG_FILE" ]; then
+  sh_block BACKUP "the previous config is copied to $BACKUP before it is replaced" "no key is read or written by this script"
+else
+  sh_block BACKUP "no config exists yet, nothing to back up" "no key is read or written by this script"
+fi
+IMPACT_LINES=("this machine: writes the config file that the other scripts of the plugin read")
+[ "$CLI_STATE" != missing ] || IMPACT_LINES+=("with --yes the CLI is installed globally with npm: this changes this machine's global node packages")
+IMPACT_LINES+=("the registry is contacted only after --yes: whoami sends the stored key to $REGISTRY" "no git remote is touched")
+sh_block IMPACT "${IMPACT_LINES[@]}"
+sh_block VALIDATE "agents-store whoami --registry $REGISTRY runs at the end of --yes (read-only)"
+if [ -f "$CFG_FILE" ]; then
+  sh_block ROLLBACK "mv -- $(sh_q "$BACKUP" "$CFG_FILE")"
+else
+  sh_block ROLLBACK "rm -- $(sh_q "$CFG_FILE")"
+fi
+APPLY_LINE="skillhub-setup.sh"
+[ -z "$REGISTRY_ARG" ] || APPLY_LINE="$APPLY_LINE --registry $(sh_q "$REGISTRY_ARG")"
+[ -z "$REPO_ARG" ] || APPLY_LINE="$APPLY_LINE --skills-repo $(sh_q "$REPO_ARG")"
+[ -z "$CHECKOUT_ARG" ] || APPLY_LINE="$APPLY_LINE --checkout $(sh_q "$CHECKOUT_ARG")"
+sh_block APPLY "$APPLY_LINE --yes"
+[ "$CLI_STATE" != missing ] || printf '\nnpm: if this run installs the CLI, remove it separately with: npm uninstall -g agents-store\n'
 
 if [ "$YES" -eq 1 ]; then
   if [ "$CLI_STATE" = missing ]; then
     command -v npm >/dev/null 2>&1 || sh_die 1 "npm is missing; install Node.js first, then re-run"
     echo; echo "installing agents-store ..."
-    npm install -g agents-store </dev/null 2>&1 | sh_mask || sh_die 1 "npm install -g agents-store failed"
+    npm install -g "agents-store@^0.2.0" </dev/null 2>&1 | sh_mask || sh_die 1 "npm install -g agents-store failed"
     CLI_STATE=present
   fi
   mkdir -p "$(dirname "$CFG_FILE")"
-  [ -f "$CFG_FILE" ] && cp -p "$CFG_FILE" "$CFG_FILE.bak"
+  [ ! -f "$CFG_FILE" ] || cp -p -- "$CFG_FILE" "$BACKUP"
   tmp="$(mktemp "$CFG_FILE.XXXXXX")"
   jq -n --arg r "$REGISTRY" --arg s "$SKILLS_REPO" --arg c "$CHECKOUT_RAW" \
     '{registry: $r, skillsRepo: $s, checkout: $c}' >"$tmp"
@@ -85,15 +104,13 @@ else
   echo; echo "dry run: nothing was installed or written. Re-run with --yes to apply."
 fi
 
-cat <<'MSG'
+echo
+echo "Store your key (it is never passed to this script):"
+echo "  1. open $REGISTRY/dashboard/tokens and create a key (read-only is enough to install skills)"
+echo "  2. run: agents-store auth set <key> --registry $REGISTRY"
 
-Store your key (it is never passed to this script):
-  1. open <registry>/dashboard/tokens and create a key (read-only is enough to install skills)
-  2. run: agents-store auth set <key>
-MSG
-
-if [ "$CLI_STATE" = present ]; then
+if [ "$YES" -eq 1 ] && [ "$CLI_STATE" = present ]; then
   CFG_REGISTRY="$REGISTRY"; sh_cli_init
-  echo; echo "agents-store whoami (read-only):"
-  if sh_cli_run whoami; then sh_say "$SH_OUT"; else sh_say "$SH_OUT"; echo "whoami failed: no valid key is stored yet (see above)."; fi
+  echo; echo "agents-store whoami --registry $REGISTRY (read-only):"
+  if sh_whoami; then sh_say "$SH_OUT"; else sh_say "$SH_OUT"; echo "whoami failed: no valid key is stored yet (see above)."; fi
 fi

@@ -17,10 +17,10 @@ The plan has eight blocks; show them as they are:
 - `TARGET` - the project, the list file and the entry.
 - `PRECHECK` - the entry format and whether the list file exists.
 - `CHANGE` - the list as it will be after the change.
-- `BACKUP` - the old list is kept as `.agents-store-skills.json.bak`.
-- `IMPACT` - the project follows (or pins) the skill; the sync then installs it into `.claude/skills`.
+- `BACKUP` - the old list is copied to `.agents-store-skills.json.bak.<timestamp>`.
+- `IMPACT` - the project follows (or pins) the skill; the sync then runs for only this entry (`--only`) and installs it into `.claude/skills`; other entries are not touched.
 - `VALIDATE` - `/skillhub-ops:status` for the project.
-- `ROLLBACK` - runnable: `mv <list>.bak <list>` (or `rm <list>` when the file is new); remove the installed folder with `rm -r <project>/.claude/skills/<skill>` only if the user wants it gone.
+- `ROLLBACK` - one runnable line: `mv -- <list>.bak.<timestamp> <list>`, or `rm -- <list>` when the file is new. The sync that follows prints its own rollback line for the folder it installs.
 - `APPLY` - the same command with `--yes`.
 
 To apply after the user's yes:

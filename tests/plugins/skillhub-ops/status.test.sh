@@ -24,5 +24,23 @@ assert_not_contains "the key is never printed" "$OUT" "topsecret999"
 assert_not_contains "credentials in the repository URL are masked" "$OUT" "pw123"
 assert_eq "read-only: the project is unchanged" "$before" "$(find "$P" -type f | sort | xargs cat | md5sum)"
 unset AGENTS_STORE_TOKEN
+assert_contains "whoami asks the configured registry" "$(cat "$FAKE_LOG")" "argv=whoami|--registry|https://skills.example.com| "
+
+# -- pinned entries are labelled, not checked for "updates" -------------------------------------------------------------
+P="$T_TMP/pin-project"; mkdir -p "$P/.claude/skills"; rm -rf "$HOME/.skillhub"
+(cd "$P" && "$AGENTS_STORE_CLI" skill add demo/pa --scope project --agent claude-code --version 1.2.0 >/dev/null \
+  && "$AGENTS_STORE_CLI" skill add demo/pb --scope project --agent claude-code --version 1.0.0 >/dev/null)
+printf '{"skills": ["demo/pa@1.2.0", "demo/pb@2.0.0"]}\n' >"$P/.agents-store-skills.json"
+: >"$FAKE_LOG"
+run "$STATUS" --dir "$P"
+assert_contains "pinned and in sync: labelled" "$OUT" "demo/pa  [pinned to 1.2.0"
+assert_contains "pinned and in sync: says it is pinned" "$OUT" "pinned to 1.2.0, installed 1.2.0 (as pinned)"
+assert_contains "pinned and different: says what the sync will do" "$OUT" "pinned to 2.0.0, installed 1.0.0 (the sync will move it to the pin)"
+assert_not_contains "no update check is run for a pinned entry" "$(cat "$FAKE_LOG")" "demo/pa|"
+assert_not_contains "no update-available wording for pinned entries" "$OUT" "update available"
+assert_not_contains "an unedited skill shows no local-changes note" "$OUT" "LOCAL CHANGES"
+printf 'edit\n' >>"$P/.claude/skills/pa/SKILL.md"
+run "$STATUS" --dir "$P"
+assert_contains "an edited skill is flagged (hash comparison)" "$OUT" "demo/pa  [pinned to 1.2.0, installed 1.2.0 (as pinned)] [LOCAL CHANGES"
 
 t_summary

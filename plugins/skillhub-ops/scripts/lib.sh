@@ -16,7 +16,7 @@ sh_die() { # sh_die CODE MESSAGE...
 
 # Hide registry tokens (sk_...) and credentials inside URLs (//user:pass@host).
 sh_mask() {
-  sed -E -e 's/sk_[A-Za-z0-9_-]+/sk_***/g' -e 's#(://)[^/@[:space:]]+@#\1***@#g'
+  sed -E -e 's/(^|[^A-Za-z0-9_])sk_[A-Za-z0-9_-]+/\1sk_***/g' -e 's#(://)[^/@[:space:]]+@#\1***@#g'
 }
 
 sh_say() { printf '%s\n' "$*" | sh_mask; }
@@ -56,9 +56,8 @@ sh_load_config() {
 # The CLI as an argv array in SH_CLI. AGENTS_STORE_CLI replaces the binary (tests).
 sh_cli_init() {
   SH_CLI=("${AGENTS_STORE_CLI:-agents-store}")
-  if [ -z "${AGENTS_STORE_REGISTRY:-}" ] && [ -n "${CFG_REGISTRY:-}" ]; then
-    export AGENTS_STORE_REGISTRY="$CFG_REGISTRY"
-  fi
+  # The machine config decides the registry, even when the environment names another one.
+  if [ -n "${CFG_REGISTRY:-}" ]; then export AGENTS_STORE_REGISTRY="$CFG_REGISTRY"; fi
 }
 
 sh_cli_present() { command -v "${AGENTS_STORE_CLI:-agents-store}" >/dev/null 2>&1; }
@@ -88,3 +87,35 @@ sh_list_entries() { # sh_list_entries FILE
 }
 
 sh_abs_dir() { (cd "$1" 2>/dev/null && pwd) || return 1; }
+
+# Shell-quoted words for a printed command line (every path goes through this).
+sh_q() { printf '%q ' "$@" | sed 's/ $//'; }
+
+# whoami against the configured registry (explicit flag, whatever the environment says).
+sh_whoami() {
+  if [ -n "${CFG_REGISTRY:-}" ]; then sh_cli_run whoami --registry "$CFG_REGISTRY"; else sh_cli_run whoami; fi
+}
+
+# Do the files of an installed skill still match the hashes in its marker? 0 = unchanged.
+# Same rule as the CLI: sha256 of every regular file except .skillhub/metadata.json, keyed by relative path.
+# A marker without a "files" map cannot prove anything: it counts as changed.
+sh_skill_unchanged() { # sh_skill_unchanged DIR
+  local dir="$1" marker="$1/.skillhub/metadata.json" want have
+  want="$(jq -c '.files // empty' "$marker" 2>/dev/null)" || return 1
+  [ -n "$want" ] || return 1
+  have="$(cd "$dir" && find . -type f ! -path ./.skillhub/metadata.json -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum 2>/dev/null \
+    | jq -R -s 'split("\n") | map(select(length > 0) | capture("^(?<h>[0-9a-f]{64})  \\./(?<p>.*)$")) | map({(.p): .h}) | add // {}')" || return 1
+  jq -en --argjson a "$want" --argjson b "$have" '$a == $b' >/dev/null 2>&1
+}
+
+# Is NS/SLUG installed at DIR according to this machine's inventory (~/.skillhub/inventory.json)? 0 = yes.
+sh_in_inventory() { # sh_in_inventory NS SLUG DIR
+  local inv="$HOME/.skillhub/inventory.json" d want
+  [ -f "$inv" ] || return 1
+  want="$(realpath -m -- "$3")"
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    [ "$(realpath -m -- "$d")" = "$want" ] && return 0
+  done < <(jq -r --arg ns "$1" --arg s "$2" '.items[]? | select(.namespace == $ns and .slug == $s) | .targets[]?.installDir' "$inv" 2>/dev/null)
+  return 1
+}

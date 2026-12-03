@@ -31,7 +31,7 @@ if [ -n "${AGENTS_STORE_TOKEN:-}" ]; then echo "key:                set in AGENT
 
 echo; echo "== who am I"
 if sh_cli_present; then
-  if sh_cli_run whoami; then sh_say "$SH_OUT"; else sh_say "$SH_OUT"; echo "whoami failed: store a key with 'agents-store auth set <key>'"; fi
+  if sh_whoami; then sh_say "$SH_OUT"; else sh_say "$SH_OUT"; echo "whoami failed: store a key with 'agents-store auth set <key>'"; fi
 else
   echo "the agents-store CLI is missing; run skillhub-setup.sh"
 fi
@@ -55,6 +55,18 @@ if [ -f "$LIST" ]; then
         continue
       fi
       cur="$(jq -r '.version // "?"' "$dir/.skillhub/metadata.json" 2>/dev/null)"
+      EDIT_NOTE=""
+      sh_skill_unchanged "$dir" || EDIT_NOTE=" [LOCAL CHANGES: publish them or sync with --force]"
+      if [ -n "$E_VERSION" ]; then
+        # A pinned entry never follows the registry: say where it stands against its pin, do not look for updates.
+        if [ "$cur" = "$E_VERSION" ]; then
+          line="$E_COORD  [pinned to $E_VERSION, installed $cur (as pinned)]"
+        else
+          line="$E_COORD  [pinned to $E_VERSION, installed $cur (the sync will move it to the pin)]"
+        fi
+        sh_say "$line$EDIT_NOTE"
+        continue
+      fi
       line="$E_COORD  [$pin]  installed $cur"
       if sh_cli_present; then
         if sh_cli_run skill update "$E_COORD" --agent claude-code --dir "$SKILLS_DIR" --check; then
@@ -66,10 +78,8 @@ if [ -f "$LIST" ]; then
         else
           line="$line, update check failed: $(printf '%s' "$SH_OUT" | head -n 2 | tr '\n' ' ')"
         fi
-        if printf '%s' "$SH_OUT" | grep -qi 'local changes'; then
-          line="$line [LOCAL CHANGES: publish them or sync with --force]"
-        fi
       fi
+      line="$line$EDIT_NOTE"
       sh_say "$line"
     done <<<"$ENTRIES"
   else

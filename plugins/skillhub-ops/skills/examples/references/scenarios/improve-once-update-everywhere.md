@@ -26,6 +26,6 @@
    /skillhub-ops:add library/release-notes@1.1.0 --dir demo-shop
    ```
 
-   The entry is replaced (not duplicated), the list stays sorted, and the sync runs `skill add library/release-notes --scope project --agent claude-code --version 1.1.0` - without `--force`.
+   The entry is replaced (not duplicated), the list stays sorted, and the sync runs for only this entry. The installed folder is unchanged (its files still match the hashes in its marker), so the call is `skill add library/release-notes --scope project --agent claude-code --version 1.1.0 --force`; `--force` is needed because `skill add` refuses an existing folder, and it is safe only because nothing was edited. If someone had edited the folder, the sync would say "local changes — publish them or re-run with --force" and call nothing.
 
 4. Commit the changed `.agents-store-skills.json` and `.claude/skills/release-notes/` in each project.
