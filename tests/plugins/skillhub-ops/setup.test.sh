@@ -64,4 +64,45 @@ run_rollback "$RB" >/dev/null 2>&1
 assert_eq "the executed rollback restored the previous config" "git@example.com:acme/one.git" "$(jq -r .skillsRepo "$SKILLHUB_CONFIG")"
 case "$RB" in *"<"*|*"("*) bad "the rollback line has no placeholder or parenthetical" "$RB" ;; *) ok "the rollback line has no placeholder or parenthetical" ;; esac
 
+# ===================================== the signing key ================================================================
+# The library publishes only signed commits: setup reports the key and prints the line for the administrator; it never creates a key.
+EXPECTED_LINE="jane-laptop namespaces=\"git\" $(pub_line "$SIGN_KEY.pub")"
+rm -f "$SKILLHUB_CONFIG"
+before_keys="$(ls -A "$KEYS" | tr '\n' ' ')"
+run "$SETUP" --registry https://skills.example.com --signing-key "$SIGN_KEY"
+assert_eq "dry run with a signing key exits 0" 0 "$RC"
+assert_contains "reports the key as present" "$OUT" "signing key: $SIGN_KEY (present)"
+assert_contains "reports the fingerprint" "$OUT" "$(key_fpr "$SIGN_KEY.pub")"
+assert_contains "prints the allowed-signers line for the administrator" "$OUT" "$EXPECTED_LINE"
+assert_not_contains "never prints private key material" "$OUT" "PRIVATE KEY"
+check "a dry run does not write the key into the config" test ! -e "$SKILLHUB_CONFIG"
+run "$SETUP" --registry https://skills.example.com --signing-key "$SIGN_KEY" --yes
+assert_eq "--yes with --signing-key exits 0" 0 "$RC"
+assert_eq "the config holds signingKey" "$SIGN_KEY" "$(jq -r .signingKey "$SKILLHUB_CONFIG")"
+run "$SETUP" --registry https://skills.example.com --yes
+assert_eq "re-running without --signing-key keeps the key" "$SIGN_KEY" "$(jq -r .signingKey "$SKILLHUB_CONFIG")"
+assert_contains "the key from the config is reported" "$OUT" "signing key: $SIGN_KEY (present)"
+assert_contains "the line is printed from the config too" "$OUT" "$EXPECTED_LINE"
+assert_eq "setup created no key file" "$before_keys" "$(ls -A "$KEYS" | tr '\n' ' ')"
+
+printf '{"registry": "https://skills.example.com", "skillsRepo": "", "checkout": "", "signingKey": "%s"}\n' "$KEYS/not-created" >"$SKILLHUB_CONFIG"
+run "$SETUP"
+assert_eq "a missing key file is a report, not a failure" 0 "$RC"
+assert_contains "reports the key as missing" "$OUT" "signing key: $KEYS/not-created (missing)"
+assert_contains "says how to create it" "$OUT" "ssh-keygen -t ed25519 -f"
+assert_not_contains "no allowed-signers line without a key" "$OUT" 'namespaces="git"'
+check "setup did not create the missing key" test ! -e "$KEYS/not-created"
+
+printf '{"registry": "https://skills.example.com", "skillsRepo": "", "checkout": ""}\n' >"$SKILLHUB_CONFIG"
+run "$SETUP"
+assert_contains "no signingKey: reported as not configured" "$OUT" "signing key: not configured"
+assert_contains "no signingKey: says the library publishes only signed commits" "$OUT" "only signed commits"
+assert_contains "no signingKey: how to put it into the config" "$OUT" "--signing-key"
+run "$SETUP" --signing-key "bad key path"
+assert_eq "a signing key path with a space is refused" 2 "$RC"
+
+# a public key file (the private half is held by ssh-agent) is accepted and gives the same line
+run "$SETUP" --signing-key "$SIGN_KEY.pub"
+assert_contains "a public key file gives the line too" "$OUT" "$EXPECTED_LINE"
+
 t_summary

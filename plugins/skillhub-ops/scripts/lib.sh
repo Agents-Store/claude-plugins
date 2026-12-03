@@ -43,16 +43,17 @@ sh_expand_home() { # a leading ~ becomes $HOME
   esac
 }
 
-# Loads CFG_REGISTRY, CFG_SKILLS_REPO, CFG_CHECKOUT from the machine config.
+# Loads CFG_REGISTRY, CFG_SKILLS_REPO, CFG_CHECKOUT, CFG_SIGNING_KEY from the machine config.
 sh_load_config() {
   local f; f="$(sh_config_file)"
-  CFG_REGISTRY=""; CFG_SKILLS_REPO=""; CFG_CHECKOUT=""
+  CFG_REGISTRY=""; CFG_SKILLS_REPO=""; CFG_CHECKOUT=""; CFG_SIGNING_KEY=""
   [ -f "$f" ] || return 0
   sh_need jq
   jq -e 'type == "object"' "$f" >/dev/null 2>&1 || sh_die 1 "config $f is not a JSON object"
   CFG_REGISTRY="$(jq -r '.registry // ""' "$f")"
   CFG_SKILLS_REPO="$(jq -r '.skillsRepo // ""' "$f")"
   CFG_CHECKOUT="$(sh_expand_home "$(jq -r '.checkout // ""' "$f")")"
+  CFG_SIGNING_KEY="$(sh_expand_home "$(jq -r '.signingKey // ""' "$f")")"
 }
 
 # The CLI as an argv array in SH_CLI. AGENTS_STORE_CLI replaces the binary (tests).
@@ -120,4 +121,62 @@ sh_in_inventory() { # sh_in_inventory NS SLUG DIR
     [ "$(realpath -m -- "$d")" = "$want" ] && return 0
   done < <(jq -r --arg ns "$1" --arg s "$2" '.items[]? | select(.namespace == $ns and .slug == $s) | .targets[]?.installDir' "$inv" 2>/dev/null)
   return 1
+}
+
+# ---- the signing key ---------------------------------------------------------------------------------------------------
+# The skills library publishes only commits signed (SSH signature) by a key in its allowed-signers list, so the publish
+# signs its commit with the key named by "signingKey" in the machine config: a private key file, or a public key file
+# whose private half is held by ssh-agent. Nothing here creates, copies or prints a private key.
+
+# sh_signing_key_info KEY: sets SK_STATE (unset | missing | unreadable | ok) and, when ok, SK_PUB ("<type> <base64>"),
+# SK_LABEL (the first word of the key comment, or <label>) and SK_FPR (SHA256:...).
+sh_signing_key_info() {
+  local key="${1:-}" line="" pub_re type b64 comment
+  SK_STATE="unset"; SK_PUB=""; SK_LABEL="<label>"; SK_FPR=""
+  [ -n "$key" ] || return 1
+  SK_STATE="missing"
+  [ -f "$key" ] || return 1
+  SK_STATE="unreadable"
+  sh_need ssh-keygen
+  pub_re='^(ssh-[a-z0-9-]+|ecdsa-sha2-[a-z0-9]+|sk-ssh-[a-z0-9@.-]+|sk-ecdsa-[a-z0-9@.-]+)[[:space:]]+[A-Za-z0-9+/=]+'
+  IFS= read -r line <"$key" 2>/dev/null || true
+  if ! [[ "$line" =~ $pub_re ]]; then
+    # A private key: derive the public half (an empty passphrase makes a locked key fail at once instead of prompting).
+    line="$(ssh-keygen -y -P '' -f "$key" </dev/null 2>/dev/null)" || line=""
+    if ! [[ "$line" =~ $pub_re ]] && [ -f "$key.pub" ]; then IFS= read -r line <"$key.pub" 2>/dev/null || true; fi
+    [[ "$line" =~ $pub_re ]] || return 1
+  fi
+  read -r type b64 comment <<<"$line"
+  SK_PUB="$type $b64"
+  comment="${comment%% *}"
+  [ -z "$comment" ] || SK_LABEL="$comment"
+  SK_FPR="$(ssh-keygen -l -f /dev/stdin <<<"$SK_PUB" 2>/dev/null | awk '{print $2}')"
+  [ -n "$SK_FPR" ] || return 1
+  SK_STATE="ok"
+  return 0
+}
+
+# The line the library administrator adds to the allowed-signers list.
+sh_allowed_signers_line() { printf '%s namespaces="git" %s' "$SK_LABEL" "$SK_PUB"; }
+
+# Why the key cannot be used, as one line for the plan or the refusal.
+sh_signing_key_problem() { # sh_signing_key_problem KEY
+  case "$SK_STATE" in
+    unset) echo "no signingKey is set in $(sh_config_file)" ;;
+    missing) echo "signingKey points to $1, which does not exist" ;;
+    unreadable) echo "signingKey $1 is not a usable SSH key (a locked private key needs its public half next to it as $1.pub)" ;;
+    *) echo "the signing key is usable" ;;
+  esac
+}
+
+# What to tell a person who has no usable signing key: what to create, where to put it, why.
+sh_signing_key_howto() {
+  cat <<TXT
+The skills library publishes only signed commits: its server publishes a commit only when it is signed with an SSH key that is
+in the library's allowed-signers list. To publish from this machine:
+  1. create a key:  ssh-keygen -t ed25519 -f ~/.config/agents-store/skills-signing-key -C <label>
+  2. put its path into $(sh_config_file) as "signingKey": "~/.config/agents-store/skills-signing-key"
+     (or run: skillhub-setup.sh --signing-key ~/.config/agents-store/skills-signing-key --yes)
+  3. give the public line that skillhub-setup.sh prints to the library administrator, so the key is added to the allowed-signers list
+TXT
 }

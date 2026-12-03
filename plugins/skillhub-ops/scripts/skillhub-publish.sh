@@ -4,6 +4,8 @@
 # Publishes a skill by git: the folder is copied into skills/<shelf>/<name>/ of the skills repository
 # checkout, committed and pushed. A server timer publishes every change on main to the registry, so
 # publishing = git push. Dry run unless --yes (the checkout itself is cloned or pulled locally either way).
+# The library publishes only commits signed with an SSH key from its allowed-signers list: with --yes the commit is signed
+# with "signingKey" of the machine config and its signature is verified before anything is pushed.
 # Exit codes: 0 ok, 1 error or conflict, 2 usage, 3 the skill text names a client shelf.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,6 +35,24 @@ sh_load_config
 [ -n "$CFG_SKILLS_REPO" ] && [ -n "$CFG_CHECKOUT" ] \
   || sh_die 1 "skillsRepo and checkout are not set in $(sh_config_file); run skillhub-setup.sh --skills-repo <git-url> --checkout <path> --yes"
 CHECKOUT="$CFG_CHECKOUT"
+
+# --- the signing key: --yes without a usable one refuses before anything is touched ----------------------------------------------
+sh_signing_key_info "$CFG_SIGNING_KEY"
+SIGN_PROBLEM=""
+[ "$SK_STATE" = ok ] || SIGN_PROBLEM="$(sh_signing_key_problem "$CFG_SIGNING_KEY")"
+GIT_VER="$(git --version | sed -E 's/^[^0-9]*([0-9]+)\.([0-9]+).*/\1 \2/')"
+read -r GIT_MAJOR GIT_MINOR <<<"$GIT_VER"
+if [ -z "$SIGN_PROBLEM" ] && { [ "${GIT_MAJOR:-0}" -lt 2 ] || { [ "${GIT_MAJOR:-0}" -eq 2 ] && [ "${GIT_MINOR:-0}" -lt 34 ]; }; }; then
+  SIGN_PROBLEM="git 2.34 or newer is needed to sign with an SSH key (this is $(git --version))"
+fi
+if [ "$YES" -eq 1 ] && [ -n "$SIGN_PROBLEM" ]; then
+  {
+    echo "refused: $SIGN_PROBLEM."
+    sh_signing_key_howto
+    echo "Nothing was cloned, committed or pushed."
+  } | sh_mask >&2
+  exit 1
+fi
 recovery() { printf 'git -C %s reset --hard origin/main' "$(sh_q "$CHECKOUT")"; }
 
 # --- validate the skill --------------------------------------------------------------------------
@@ -187,6 +207,11 @@ COMMIT_MSG="${MESSAGE:-feat(skills): $SHELF/$NAME}"
 sh_block TARGET "skill: $NAME" "shelf: $SHELF" "source: $SRC" "skills repository: $CFG_SKILLS_REPO" "checkout: $CHECKOUT (main at $HEAD_BEFORE)" "registry: ${CFG_REGISTRY:-default of the CLI}"
 PRE2=("SKILL.md has name and description; name matches $SH_SKILL_NAME_RE; no symlinks; no secret-looking files" "${PRE[@]}"
   "last commit on $DEST_REL: $LAST_INFO" "$MARKER_INFO")
+if [ -z "$SIGN_PROBLEM" ]; then
+  PRE2+=("signing key: $CFG_SIGNING_KEY ($SK_FPR): the commit will be SSH-signed and the signature verified against this key before the push")
+else
+  PRE2+=("signing key: $SIGN_PROBLEM: --yes will refuse, the library publishes only signed commits")
+fi
 [ "$NEWER" -eq 0 ] || PRE2+=("WARNING: you are replacing someone's newer change: that commit is newer than the copy you started from; --yes needs --overwrite-newer")
 sh_block PRECHECK "${PRE2[@]}"
 if [ "$HAS_CHANGES" -eq 0 ]; then
@@ -196,11 +221,12 @@ else
   while IFS= read -r l; do [ -z "$l" ] || CH+=("$l"); done <<<"$NAMESTAT"
   while IFS= read -r l; do [ -z "$l" ] || CH+=("$l"); done <<<"$SUMMARY"
   CH+=("commit message: $COMMIT_MSG")
+  if [ -z "$SIGN_PROBLEM" ]; then CH+=("signature: SSH, key $SK_FPR"); else CH+=("signature: none possible, $SIGN_PROBLEM"); fi
   sh_block CHANGE "${CH[@]}"
 fi
 sh_block BACKUP "git history of the skills repository keeps the previous state: main is at $HEAD_BEFORE" \
   "git does not protect against overwriting: the folder is replaced by your copy, so a change someone else committed after you installed it is replaced too; PRECHECK shows the last commit on it"
-sh_block IMPACT "after the push the registry gets the new version from the server within a few minutes" \
+sh_block IMPACT "after the push the registry gets the new version from the server within a few minutes, and only when the commit is signed with a key from the library's allowed-signers list (skillhub-setup.sh prints the line to give its administrator)" \
   "members of '$SHELF' see it; visibility stays namespace-only (anonymous visitors get 403)" \
   "projects that follow the latest version get it on their next sync; pinned projects keep theirs" \
   "a version that reached the registry stays in the registry even if the commit is reverted: remove it with agents-store skill remove $SHELF/$NAME --remote"
@@ -244,11 +270,29 @@ if git -C "$CHECKOUT" diff --cached --quiet; then
   exit 0
 fi
 echo; git -C "$CHECKOUT" diff --cached --stat | sh_mask
-if ! OUT="$(git -C "$CHECKOUT" commit -q -m "$COMMIT_MSG" 2>&1)"; then
+PRE_SHA="$(git -C "$CHECKOUT" rev-parse HEAD)"
+SIGN_CFG=(-c gpg.format=ssh -c "user.signingkey=$CFG_SIGNING_KEY" -c commit.gpgsign=true)
+if ! OUT="$(git -C "$CHECKOUT" "${SIGN_CFG[@]}" commit -S -q -m "$COMMIT_MSG" 2>&1)"; then
   restore_checkout
-  sh_die 1 "git commit failed (the checkout was restored): $OUT"
+  sh_die 1 "the signed git commit failed (the checkout was restored; a locked private key must be held by ssh-agent, with its .pub file as signingKey): $OUT"
 fi
 SHA="$(git -C "$CHECKOUT" rev-parse HEAD)"
+
+# The signature is checked against the public half of the configured key before anything leaves the machine.
+ALLOWED="$WORK/allowed_signers"
+printf 'signer namespaces="git" %s\n' "$SK_PUB" >"$ALLOWED"
+verify_signature() { # verify_signature REV; the reason of a failure is in $VERIFY_OUT
+  VERIFY_OUT="$(git -C "$CHECKOUT" -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$ALLOWED" verify-commit "$1" 2>&1)"
+}
+if ! verify_signature "$SHA"; then
+  git -C "$CHECKOUT" reset -q --soft "$PRE_SHA" >/dev/null 2>&1
+  restore_checkout
+  {
+    echo "error: the signature of the new commit does not verify against the public half of $CFG_SIGNING_KEY ($SK_FPR)."
+    echo "The local commit was undone and nothing was pushed. git said: $(printf '%s' "$VERIFY_OUT" | tail -n 2 | tr '\n' ' ')"
+  } | sh_mask >&2
+  exit 1
+fi
 
 push_failed() {
   {
@@ -261,16 +305,18 @@ push_failed() {
 }
 if ! OUT="$(git -C "$CHECKOUT" push origin HEAD:main 2>&1)"; then
   echo "push rejected; rebasing once onto the remote main ..."
-  if ! OUT="$(git -C "$CHECKOUT" pull --rebase origin main 2>&1)"; then
+  # The rebase writes the commit again: it is signed again, and checked again, before the second push.
+  if ! OUT="$(git -C "$CHECKOUT" "${SIGN_CFG[@]}" pull --rebase origin main 2>&1)"; then
     git -C "$CHECKOUT" rebase --abort >/dev/null 2>&1 || true
     push_failed "the rebase was aborted (conflict or unreachable remote): $(printf '%s' "$OUT" | tail -n 3)"
   fi
   SHA="$(git -C "$CHECKOUT" rev-parse HEAD)"
+  verify_signature "$SHA" || push_failed "the signature of the rebased commit does not verify ($(printf '%s' "$VERIFY_OUT" | tail -n 1))"
   if ! OUT="$(git -C "$CHECKOUT" push origin HEAD:main 2>&1)"; then
     push_failed "the push failed again after the rebase: $(printf '%s' "$OUT" | tail -n 3)"
   fi
 fi
-echo "published: $SHELF/$NAME in commit ${SHA:0:12}"
+echo "published: $SHELF/$NAME in commit ${SHA:0:12} (signed, key $SK_FPR)"
 echo "The registry gets the new version from the server within a few minutes."
 sh_block ROLLBACK "git -C $(sh_q "$CHECKOUT") revert --no-edit ${SHA:0:12} && git -C $(sh_q "$CHECKOUT") push origin HEAD:main"
 echo

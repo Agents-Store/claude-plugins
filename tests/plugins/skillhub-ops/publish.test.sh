@@ -19,7 +19,7 @@ new_env() { # a fresh origin, config and skill source; sets ORIGIN CHECKOUT SRC
   printf -- '---\nname: demo-skill\ndescription: A demo skill that greets Example Inc.\n---\n\n# Demo\nHello.\n' >"$SRC/SKILL.md"
   printf 'reference text\n' >"$SRC/references/notes.md"
   printf '{"registry":"x","namespace":"library","slug":"demo-skill","version":"1.0.0"}\n' >"$SRC/.skillhub/metadata.json"
-  printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s"}\n' "$ORIGIN" "$CHECKOUT" >"$SKILLHUB_CONFIG"
+  printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s", "signingKey": "%s"}\n' "$ORIGIN" "$CHECKOUT" "$SIGN_KEY" >"$SKILLHUB_CONFIG"
 }
 origin_head() { git --git-dir="$ORIGIN" rev-parse main; }
 origin_has() { git --git-dir="$ORIGIN" cat-file -e "main:$1" 2>/dev/null; }
@@ -177,7 +177,7 @@ assert_contains "afterwards: says ahead" "$OUT" "ahead"
 new_env remote
 "$PUB" "$SRC" >/dev/null 2>&1
 git init -q --bare "$T_TMP/remote/other.git"
-printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s"}\n' "$T_TMP/remote/other.git" "$CHECKOUT" >"$SKILLHUB_CONFIG"
+printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s", "signingKey": "%s"}\n' "$T_TMP/remote/other.git" "$CHECKOUT" "$SIGN_KEY" >"$SKILLHUB_CONFIG"
 run "$PUB" "$SRC" --yes
 assert_eq "origin differs from skillsRepo: exit 1" 1 "$RC"
 assert_contains "origin differs: prints the checkout's origin" "$OUT" "$ORIGIN"
@@ -271,5 +271,120 @@ check "metadata.json is not published" bash -c "! git --git-dir='$ORIGIN' cat-fi
 new_env wording
 run "$PUB" "$SRC"
 assert_contains "dry-run wording tells the checkout was cloned or pulled locally" "$OUT" "cloned or pulled locally"
+
+# ===================================== signed commits (the library publishes only signed commits) ======================
+signed_ok() { # signed_ok REV : verifies a commit of origin against an allowed-signers list built from $SIGN_KEY.pub
+  printf 'jane namespaces="git" %s\n' "$(pub_line "$SIGN_KEY.pub")" >"$T_TMP/allowed_signers"
+  git --git-dir="$ORIGIN" -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$T_TMP/allowed_signers" verify-commit "$1"
+}
+signing_refusal_ok() { # the refusal tells how to create a key, where to put it and why
+  assert_contains "$1: says the library publishes only signed commits" "$OUT" "only signed commits"
+  assert_contains "$1: shows how to create a key" "$OUT" "ssh-keygen -t ed25519 -f"
+  assert_contains "$1: shows the config field" "$OUT" "signingKey"
+}
+
+# -- a signed commit is pushed and verifies ------------------------------------------------------------------------------
+new_env sign
+run "$PUB" "$SRC" --yes
+assert_eq "signed publish exits 0" 0 "$RC"
+check "the pushed commit carries an SSH signature" bash -c "git --git-dir='$ORIGIN' cat-file commit main | grep -q '^gpgsig -----BEGIN SSH SIGNATURE-----'"
+check "the pushed commit verifies against the public half of the key" signed_ok main
+assert_contains "the output names the key fingerprint" "$OUT" "$(key_fpr "$SIGN_KEY.pub")"
+assert_contains "the output says the commit is signed" "$OUT" "signed"
+make_key other-signer mallory
+printf 'mallory namespaces="git" %s\n' "$(pub_line "$KEYS/other-signer.pub")" >"$T_TMP/allowed_other"
+check "a list without the key does not accept the commit" bash -c "! git --git-dir='$ORIGIN' -c gpg.format=ssh -c gpg.ssh.allowedSignersFile='$T_TMP/allowed_other' verify-commit main"
+check "the temporary allowed-signers file is gone" bash -c "[ -z \"\$(ls -A '$TMPDIR')\" ]"
+
+# -- the dry run says what will happen -----------------------------------------------------------------------------------
+new_env signdry
+run "$PUB" "$SRC"
+assert_eq "dry run with a key exits 0" 0 "$RC"
+assert_contains "the plan names the key fingerprint" "$OUT" "$(key_fpr "$SIGN_KEY.pub")"
+assert_contains "the plan says the commit will be signed" "$OUT" "will be SSH-signed"
+assert_not_contains "the plan never prints the private key" "$OUT" "PRIVATE KEY"
+new_env signdry2
+printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s"}\n' "$ORIGIN" "$CHECKOUT" >"$SKILLHUB_CONFIG"
+run "$PUB" "$SRC"
+assert_eq "dry run without a key still works (exit 0)" 0 "$RC"
+assert_contains "dry run without a key: the plan says --yes will refuse" "$OUT" "--yes will refuse"
+for b in TARGET PRECHECK CHANGE BACKUP IMPACT VALIDATE ROLLBACK APPLY; do assert_contains "dry run without a key still prints $b" "$OUT" "$b"; done
+
+# -- no key: --yes refuses before touching anything ----------------------------------------------------------------------------
+new_env nokey
+printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s"}\n' "$ORIGIN" "$CHECKOUT" >"$SKILLHUB_CONFIG"
+before="$(origin_head)"
+run "$PUB" "$SRC" --yes
+assert_eq "no signingKey: --yes exits 1" 1 "$RC"
+signing_refusal_ok "no signingKey"
+assert_eq "no signingKey: nothing pushed" "$before" "$(origin_head)"
+check "no signingKey: the checkout was not even cloned" test ! -e "$CHECKOUT"
+new_env nokey2
+printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s", "signingKey": "%s"}\n' "$ORIGIN" "$CHECKOUT" "$KEYS/not-created" >"$SKILLHUB_CONFIG"
+before="$(origin_head)"
+run "$PUB" "$SRC" --yes
+assert_eq "signingKey names a missing file: --yes exits 1" 1 "$RC"
+signing_refusal_ok "missing key file"
+assert_contains "missing key file: names the path" "$OUT" "$KEYS/not-created"
+assert_eq "missing key file: nothing pushed" "$before" "$(origin_head)"
+check "missing key file: the checkout was not cloned" test ! -e "$CHECKOUT"
+check "the script never creates the key itself" test ! -e "$KEYS/not-created"
+new_env nokey3
+printf 'this is not a key\n' >"$KEYS/garbage"
+printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s", "signingKey": "%s"}\n' "$ORIGIN" "$CHECKOUT" "$KEYS/garbage" >"$SKILLHUB_CONFIG"
+run "$PUB" "$SRC" --yes
+assert_eq "a file that is not a key: --yes exits 1" 1 "$RC"
+check "a file that is not a key: nothing was touched" test ! -e "$CHECKOUT"
+ssh-keygen -q -t ed25519 -N 'secret-passphrase' -C locked -f "$KEYS/locked" </dev/null >/dev/null 2>&1; rm -f "$KEYS/locked.pub"
+new_env nokey4
+printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s", "signingKey": "%s"}\n' "$ORIGIN" "$CHECKOUT" "$KEYS/locked" >"$SKILLHUB_CONFIG"
+run "$PUB" "$SRC" --yes
+assert_eq "a locked private key without its .pub: --yes exits 1" 1 "$RC"
+assert_contains "a locked private key: says the public half is needed" "$OUT" ".pub"
+
+# -- ~ in signingKey is expanded --------------------------------------------------------------------------------------------------
+new_env tilde
+mkdir -p "$HOME/keys"; cp "$SIGN_KEY" "$HOME/keys/signer"; cp "$SIGN_KEY.pub" "$HOME/keys/signer.pub"; chmod 600 "$HOME/keys/signer"
+printf '{"registry": "https://skills.example.com", "skillsRepo": "%s", "checkout": "%s", "signingKey": "~/keys/signer"}\n' "$ORIGIN" "$CHECKOUT" >"$SKILLHUB_CONFIG"
+run "$PUB" "$SRC" --yes
+assert_eq "signingKey with ~ works" 0 "$RC"
+check "signingKey with ~: the commit verifies" signed_ok main
+
+# -- a signature that does not verify: the local commit is undone, nothing is pushed ---------------------------------------------
+REAL_KEYGEN="$(command -v ssh-keygen)"
+mkdir -p "$T_TMP/shim"
+cat >"$T_TMP/shim/ssh-keygen" <<SHIM
+#!/usr/bin/env bash
+# Signs with another key whenever git asks for a signature: the commit is signed, but not by the configured key.
+args=("\$@"); sign=0
+for a in "\$@"; do [ "\$a" = sign ] && sign=1; done
+if [ "\$sign" -eq 1 ]; then for i in "\${!args[@]}"; do [ "\${args[\$i]}" = -f ] && args[\$((i + 1))]="$KEYS/other-signer"; done; fi
+exec "$REAL_KEYGEN" "\${args[@]}"
+SHIM
+chmod +x "$T_TMP/shim/ssh-keygen"
+new_env badsig
+"$PUB" "$SRC" >/dev/null 2>&1                          # dry run: clones the checkout
+before="$(origin_head)"
+PATH="$T_TMP/shim:$PATH" run "$PUB" "$SRC" --yes
+assert_eq "a signature that does not verify: exit 1" 1 "$RC"
+assert_contains "the message says the signature does not verify" "$OUT" "does not verify"
+assert_contains "the message says the commit was undone" "$OUT" "undone"
+assert_eq "a bad signature: nothing pushed" "$before" "$(origin_head)"
+assert_eq "a bad signature: the checkout is back at origin" "$before" "$(git -C "$CHECKOUT" rev-parse HEAD)"
+assert_eq "a bad signature: the checkout is clean" "" "$(git -C "$CHECKOUT" status --porcelain)"
+check "a bad signature: the copied skill is gone from the checkout" test ! -e "$CHECKOUT/skills/library/demo-skill"
+run "$PUB" "$SRC" --yes
+assert_eq "afterwards a correct run publishes (the checkout was left reusable)" 0 "$RC"
+check "afterwards the commit verifies" signed_ok main
+
+# -- a rebase after a rejected push keeps the commit signed -------------------------------------------------------------------------
+new_env signrace
+"$PUB" "$SRC" >/dev/null 2>&1
+race_hook signrace "other/file.txt"
+run "$PUB" "$SRC" --yes
+assert_eq "signed publish with a rejected push: exit 0" 0 "$RC"
+assert_contains "signed publish with a rejected push: rebased once" "$OUT" "rebasing once"
+check "the rebased tip is still signed and verifies" signed_ok main
+check "the other commit is kept" origin_has other/file.txt
 
 t_summary

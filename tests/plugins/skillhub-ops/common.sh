@@ -9,6 +9,8 @@ SCRIPTS="${SKILLHUB_SCRIPTS:-$REPO_ROOT/plugins/skillhub-ops/scripts}"
 
 T_PASS=0; T_FAIL=0
 T_TMP="$(mktemp -d)"
+# Every temporary folder of a script under test lands here, so a test can prove that nothing is left behind.
+export TMPDIR="$T_TMP/tmp"; mkdir -p "$TMPDIR"
 trap 't_cleanup' EXIT
 t_cleanup() { rm -rf "$T_TMP"; }
 
@@ -23,6 +25,13 @@ export SKILLHUB_CONFIG="$T_TMP/skillhub.json"
 export AGENTS_STORE_CLI="$T_HERE/fake-agents-store"
 export FAKE_LOG="$T_TMP/cli.log"
 unset AGENTS_STORE_REGISTRY AGENTS_STORE_TOKEN
+
+# Real ssh-keygen, throw-away keys in the test's own folder: make_key NAME LABEL -> $KEYS/NAME and NAME.pub.
+KEYS="$T_TMP/keys"; mkdir -p "$KEYS"
+make_key() { ssh-keygen -q -t ed25519 -N '' -C "$2" -f "$KEYS/$1" </dev/null >/dev/null 2>&1; }
+key_fpr() { ssh-keygen -l -f "$1" | awk '{print $2}'; }   # key_fpr KEY.pub -> SHA256:...
+pub_line() { cut -d' ' -f1,2 "$1"; }                         # the public key without its comment
+SIGN_KEY="$KEYS/library-signer"; make_key library-signer jane-laptop
 
 ok() { T_PASS=$((T_PASS + 1)); printf 'ok   %s\n' "$1"; }
 bad() { T_FAIL=$((T_FAIL + 1)); printf 'FAIL %s\n' "$1"; [ -z "${2:-}" ] || printf '     %s\n' "$2"; }
