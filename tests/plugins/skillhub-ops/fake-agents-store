@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# A fake agents-store CLI for the tests. It logs every call and writes the CLI marker on `skill add`.
+# FAKE_LOCAL_CHANGES=<slug>  : `skill update|add` of that slug fails with a local-changes error
+# FAKE_LEAK_TOKEN=1          : prints a token-looking string, to prove the scripts mask it
+{
+  printf 'cwd=%s argv=' "$PWD"
+  printf '%s|' "$@"
+  printf ' stdin_bytes=%s registry=%s\n' "$(cat 2>/dev/null | wc -c)" "${AGENTS_STORE_REGISTRY:-}"
+} >>"${FAKE_LOG:?}"
+[ -z "${FAKE_LEAK_TOKEN:-}" ] || echo "using key sk_live_abcDEF123-xyz"
+cmd="${1:-} ${2:-}"
+case "$cmd" in
+  "skill add"|"skill update")
+    coord="$3"; slug="${coord#*/}"
+    if [ -n "${FAKE_LOCAL_CHANGES:-}" ] && [ "$slug" = "$FAKE_LOCAL_CHANGES" ]; then
+      echo "error: local changes detected at $PWD/.claude/skills/$slug" >&2
+      exit 1
+    fi
+    if [ "$1 $2" = "skill add" ]; then
+      ver=1.0.0
+      prev=""; for a in "$@"; do [ "$prev" = "--version" ] && ver="$a"; prev="$a"; done
+      d="$PWD/.claude/skills/$slug/.skillhub"; mkdir -p "$d"
+      printf '{"registry":"https://skills.example.com","namespace":"%s","slug":"%s","version":"%s"}\n' "${coord%/*}" "$slug" "$ver" >"$d/metadata.json"
+    fi
+    echo "ok $coord"
+    ;;
+  "skill list"|"whoami "|"whoami") echo "Jane Doe <jane@example.com>" ;;
+esac
+exit 0
