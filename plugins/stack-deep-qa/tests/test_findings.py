@@ -650,5 +650,124 @@ class Cli(unittest.TestCase):
         self.assertEqual(sorted(str(p) for p in self.root.rglob("*")), before)
 
 
+CANDIDATE = {"id": "API-1a2b3c4d", "title": "Order list answers 500", "surface": "api", "kind": "bug", "severity": "high",
+             "oracle": "http-5xx", "route": "GET /orders", "signature": "not_a_server_error",
+             "actual": "status 500, body said password: hunter2-example", "seed": 4, "role": "alice",
+             "invocation": {"tool": "schemathesis", "service": "web", "port": 3000, "spec": "openapi.json"},
+             "location": {"method": "GET", "uri": "http://shop.example.test/orders"}}
+STATIC = {"id": "SEC-0123abcd", "title": "Shell call fed by user input", "surface": "security", "kind": "security",
+          "severity": "high", "oracle": "sast", "route": "app/jobs.py", "signature": "py-shell:app/jobs.py:12",
+          "rule_id": "py-shell", "cwe": "CWE-78", "location": {"file": "app/jobs.py", "line": 12}}
+
+
+class FromCandidateAttempts(unittest.TestCase):
+    def test_given_attempts_are_stored_exactly(self):
+        cand = {**CANDIDATE, "reproductions": {"passed": 1, "attempts": 5}}
+        raw = findings_module.from_candidate(cand, confidence="high", oracle_level=1, reproductions=2, attempts=3)
+        self.assertEqual(raw["reproductions"], {"passed": 2, "attempts": 3})
+        self.assertEqual(findings_module.from_candidate(cand, confidence="high", oracle_level=1,
+                                                        reproductions=2)["reproductions"], {"passed": 2, "attempts": 5})
+
+    def test_attempts_below_the_reproductions_or_below_one_are_refused(self):
+        for reproductions, attempts in ((2, 1), (0, 0), (0, -1), (1, True), (1, "3"), (1, 1.5)):
+            with self.subTest(reproductions=reproductions, attempts=attempts):
+                with self.assertRaises(FindingError):
+                    findings_module.from_candidate(CANDIDATE, confidence="high", oracle_level=1,
+                                                   reproductions=reproductions, attempts=attempts)
+
+
+class CandidateSource(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.rid = new_run(self.root, "quick")
+        self.run = self.root / ".deep-qa" / "runs" / self.rid
+        (self.run / "candidates").mkdir()
+
+    def write(self, name, *candidates):
+        (self.run / "candidates" / name).write_text(json.dumps({"candidates": list(candidates), "skipped": 0}),
+                                                    encoding="utf-8")
+
+    def add(self, cid, *extra):
+        args = ("--reproductions", "2", "--attempts", "3", "--confidence", "high", "--oracle-level", "1")
+        return fp(self.root, "add", "--run", self.rid, "--candidate", cid, *(extra or args))
+
+    def stored(self):
+        return json.loads(fp(self.root, "list", "--run", self.rid).stdout)
+
+    def test_an_api_candidate_is_stored_without_its_bookkeeping_and_with_the_real_numbers(self):
+        self.write("api-schemathesis.json", CANDIDATE)
+        r = self.add("API-1a2b3c4d")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(json.loads(r.stdout)["created"])
+        (found,) = self.stored()
+        for dropped in ("invocation", "seed", "role"):
+            self.assertNotIn(dropped, found)
+        self.assertNotIn("hunter2-example", json.dumps(found))
+        self.assertIn("***", found["actual"])
+        self.assertEqual(found["reproductions"], {"passed": 2, "attempts": 3})
+        self.assertEqual((found["confidence"], found["oracle_level"], found["surface"]), ("high", 1, "api"))
+        self.assertNotIn("hunter2-example", (self.run / "findings.jsonl").read_text(encoding="utf-8"))
+        self.assertFalse(json.loads(self.add("API-1a2b3c4d").stdout)["created"])
+
+    def test_a_static_candidate_is_found_by_its_id_too(self):
+        self.write("security-static.json", STATIC)
+        r = self.add("SEC-0123abcd", "--reproductions", "1", "--attempts", "1", "--confidence", "medium",
+                     "--oracle-level", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.stored()[0]["cwe"], "CWE-78")
+
+    def test_an_unknown_and_a_duplicated_id_exit_2_and_store_nothing(self):
+        self.write("api-schemathesis.json", CANDIDATE)
+        self.assertEqual(self.add("API-ffffffff").returncode, 2)
+        self.write("api-cats.json", CANDIDATE)
+        r = self.add("API-1a2b3c4d")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse((self.run / "findings.jsonl").exists())
+
+    def test_an_id_that_is_not_a_candidate_id_exits_2(self):
+        self.write("api-schemathesis.json", CANDIDATE)
+        for cid in ("DQ-1a2b3c4d", "API-1A2B3C4D", "API-1a2b3c4", "../x", ""):
+            with self.subTest(cid=cid):
+                self.assertEqual(self.add(cid).returncode, 2)
+
+    def test_the_four_options_go_with_the_candidate_and_only_with_it(self):
+        self.write("api-schemathesis.json", CANDIDATE)
+        full = ["--reproductions", "2", "--attempts", "3", "--confidence", "high", "--oracle-level", "1"]
+        for index in range(0, len(full), 2):                       # each one missing in turn
+            with self.subTest(missing=full[index]):
+                partial = full[:index] + full[index + 2:]
+                self.assertEqual(self.add("API-1a2b3c4d", *partial).returncode, 2)
+        for flag, value in (("--reproductions", "2"), ("--attempts", "3"), ("--confidence", "high"),
+                            ("--oracle-level", "1")):
+            for source in (("--json", json.dumps(BUG)), ("--file", str(self.root / "f.json"))):
+                with self.subTest(flag=flag, source=source[0]):
+                    r = fp(self.root, "add", "--run", self.rid, *source, flag, value)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse((self.run / "findings.jsonl").exists())
+
+    def test_attempts_below_the_reproductions_are_refused(self):
+        self.write("api-schemathesis.json", CANDIDATE)
+        r = self.add("API-1a2b3c4d", "--reproductions", "3", "--attempts", "2", "--confidence", "high",
+                     "--oracle-level", "1")
+        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assertFalse((self.run / "findings.jsonl").exists())
+
+    def test_a_linked_or_oversized_candidates_file_is_not_read(self):
+        outside = self.root / "outside.json"
+        outside.write_text(json.dumps({"candidates": [CANDIDATE]}), encoding="utf-8")
+        (self.run / "candidates" / "api-schemathesis.json").symlink_to(outside)
+        self.assertEqual(self.add("API-1a2b3c4d").returncode, 2)
+        (self.run / "candidates" / "api-schemathesis.json").unlink()
+        (self.run / "candidates" / "api-cats.json").write_text('{"candidates": ' + "[" * 70 + "]" * 70 + "}",
+                                                               encoding="utf-8")
+        self.assertEqual(self.add("API-1a2b3c4d").returncode, 2)
+
+    def test_a_web_candidate_is_stored_with_json_and_its_own_reproductions(self):
+        web = {**BUG, "reproductions": {"passed": 3, "attempts": 3}}
+        r = fp(self.root, "add", "--run", self.rid, "--json", json.dumps(web))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.stored()[0]["reproductions"], {"passed": 3, "attempts": 3})
+
+
 if __name__ == "__main__":
     unittest.main()

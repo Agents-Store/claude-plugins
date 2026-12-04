@@ -93,8 +93,14 @@ from the project root: a `cats` candidate replays as `cats ... --paths <its path
 ## Candidates
 
 `api_results.py candidates` writes `.deep-qa/runs/<run>/candidates/api-<tool>.json` with `candidates`, `skipped`, `files`
-and `over_limit`. A candidate is not a finding until it is stored. After a replay reproduces it, `findings.from_candidate`
-builds the finding and `findings.py add` stores it. Say in the report what is in `skipped` (lines or files that could not
+and `over_limit`. A candidate is not a finding until it is stored. After a replay reproduces it, `findings.py add --candidate`
+builds the finding with `findings.from_candidate` and stores it, with the real numbers of the replays:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/findings.py" --root "$ROOT" add --run "$RUN" --candidate "$ID" --reproductions 2 --attempts 3 --confidence high --oracle-level 1
+```
+
+All four options are required with `--candidate` and refused without it. Say in the report what is in `skipped` (lines or files that could not
 be read: a scan that did not report is not a pass) and `over_limit` (candidates beyond 500).
 
 | Oracle | Comes from | Kind | Severity |

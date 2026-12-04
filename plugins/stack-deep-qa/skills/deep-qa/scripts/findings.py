@@ -30,7 +30,7 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from common import guard_argv, paths  # noqa: E402
+from common import guard_argv, paths, read_bounded_json  # noqa: E402
 from locking import locked  # noqa: E402
 # the masker is shared with the guard (it lives in the guard's folder) and is never copied here
 from masking import MASK, _mask_once, _stable, mask_text, redact_text  # noqa: E402,F401
@@ -52,6 +52,9 @@ URI_SCHEMES = ("http", "https", "ws", "wss")
 MAX_TITLE = 200
 MAX_INPUT_BYTES = 1024 * 1024
 GUARD_TIMEOUT_S = 60
+CANDIDATES_BYTES = 32 * 1024 * 1024
+CANDIDATES_DEPTH = 64
+CANDIDATE_ID_RE = re.compile(r"(?:API|SEC)-[0-9a-f]{8}", re.ASCII)
 
 CWE_RE = re.compile(r"CWE-[1-9][0-9]{0,5}")
 EVIDENCE_RE = re.compile(r"evidence/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
@@ -287,14 +290,17 @@ CANDIDATE_FIELDS = ("title", "surface", "kind", "severity", "oracle", "route", "
                     "rule_id", "flow", "steps", "evidence", "env", "cwe", "location")
 
 
-def from_candidate(candidate: Mapping, *, confidence: str, oracle_level: object, reproductions: int) -> dict:
+def from_candidate(candidate: Mapping, *, confidence: str, oracle_level: object, reproductions: int,
+                   attempts: Optional[int] = None) -> dict:
     """The fields `normalize` accepts, taken from a candidate that an importer wrote (`api_results.py`,
     `static_import.py`): only `CANDIDATE_FIELDS` are kept, so `id`, `invocation`, `seed`, `role`, `source` and every
     other bookkeeping key are dropped, and `location` keeps its known keys only. `confidence` and `oracle_level` are
     the caller's verdict (a digit string such as "1" is read as the integer); `reproductions` is the number of
-    replays that reproduced the bug, and `attempts` is that number or the attempts the candidate recorded, whichever
-    is larger (at least 1). Every free text is masked, so a candidate that somehow held a credential does not carry
-    it into the finding. FindingError when `candidate` is not an object or `reproductions` is not a count."""
+    replays that reproduced the bug. `attempts`, when given, is the number of replays that ran and is stored exactly
+    (FindingError when it is not an integer, is below 1 or is below `reproductions`); when absent it is
+    `reproductions` or the attempts the candidate recorded, whichever is larger (at least 1). Every free text is
+    masked, so a candidate that somehow held a credential does not carry it into the finding. FindingError when
+    `candidate` is not an object or `reproductions` is not a count."""
     if not isinstance(candidate, Mapping):
         raise FindingError(["a candidate must be an object"])
     if not _is_int(reproductions) or reproductions < 0:
@@ -302,13 +308,16 @@ def from_candidate(candidate: Mapping, *, confidence: str, oracle_level: object,
     raw: Dict[str, Any] = {key: candidate[key] for key in CANDIDATE_FIELDS if key in candidate}
     if isinstance(raw.get("location"), Mapping):
         raw["location"] = {key: value for key, value in raw["location"].items() if key in LOCATION_KEYS}
-    earlier = candidate.get("reproductions")
-    attempts = earlier.get("attempts") if isinstance(earlier, Mapping) else None
+    if attempts is None:
+        earlier = candidate.get("reproductions")
+        recorded = earlier.get("attempts") if isinstance(earlier, Mapping) else None
+        attempts = max(reproductions, recorded if _is_int(recorded) else 1, 1)
+    elif not _is_int(attempts) or attempts < max(reproductions, 1):
+        raise FindingError(["attempts must be a count of at least 1 and at least the reproductions"])
     level = int(oracle_level) if isinstance(oracle_level, str) and oracle_level.isascii() and oracle_level.isdigit() \
         else oracle_level
     raw.update(confidence=confidence, oracle_level=level,
-               reproductions={"passed": reproductions,
-                              "attempts": max(reproductions, attempts if _is_int(attempts) else 1, 1)})
+               reproductions={"passed": reproductions, "attempts": attempts})
     return _masked(raw)
 
 
@@ -420,6 +429,42 @@ def add(run_dir: Path, raw: Mapping) -> Tuple[dict, bool]:
     return finding, True
 
 
+def find_candidate(run_dir: Path, wanted: str) -> dict:
+    """The one candidate with id `wanted` in the regular `*.json` files of `<run>/candidates/` (each `{"candidates":
+    [...]}`; a link is not read). ValueError when the id is malformed, no candidate or more than one has it, or a
+    candidate file cannot be read as bounded UTF-8 JSON."""
+    if not isinstance(wanted, str) or CANDIDATE_ID_RE.fullmatch(wanted) is None:
+        raise ValueError("a candidate id is API- or SEC- and 8 lowercase hex digits")
+    folder = Path(run_dir) / "candidates"
+    names: List[str] = []
+    try:
+        with os.scandir(str(folder)) as entries:
+            for entry in entries:
+                try:
+                    plain = entry.name.endswith(".json") and entry.is_file(follow_symlinks=False) \
+                        and not entry.is_symlink()
+                except OSError:
+                    plain = False
+                if plain:
+                    names.append(entry.name)
+    except OSError:
+        raise ValueError("no candidates/ folder in the run") from None
+    matches: List[dict] = []
+    for name in sorted(names):
+        try:
+            document = read_bounded_json(folder / name, CANDIDATES_BYTES, CANDIDATES_DEPTH)
+        except (ValueError, OSError, RecursionError):
+            raise ValueError("candidates/%s cannot be read" % name) from None
+        items = document.get("candidates") if isinstance(document, dict) else None
+        if isinstance(items, list):
+            matches += [c for c in items if isinstance(c, dict) and c.get("id") == wanted]
+    if not matches:
+        raise ValueError("no candidate %s in candidates/*.json" % wanted)
+    if len(matches) > 1:
+        raise ValueError("%d candidates carry the id %s" % (len(matches), wanted))
+    return matches[0]
+
+
 # ---------------------------------------------------------------- CLI
 
 class Exit(Exception):
@@ -467,9 +512,32 @@ def _read_object(args: argparse.Namespace) -> Mapping:
     return obj
 
 
+VERDICT_OPTIONS = ("reproductions", "attempts", "confidence", "oracle_level")
+
+
+def _candidate_finding(args: argparse.Namespace, run: Path) -> Mapping:
+    """The finding for `--candidate`: the candidate through `from_candidate`, with the caller's verdict."""
+    missing = [name for name in VERDICT_OPTIONS if getattr(args, name) is None]
+    if missing:
+        raise Exit(2, "--candidate needs --%s" % ", --".join(name.replace("_", "-") for name in missing))
+    try:
+        candidate = find_candidate(run, args.candidate)
+    except ValueError as exc:
+        raise Exit(2, str(exc))
+    return from_candidate(candidate, confidence=args.confidence, oracle_level=args.oracle_level,
+                          reproductions=args.reproductions, attempts=args.attempts)
+
+
 def cmd_add(args: argparse.Namespace) -> int:
     _, run = resolve_run(args)
-    finding, created = add(run, _read_object(args))
+    if args.candidate is not None:
+        raw = _candidate_finding(args, run)
+    else:
+        stray = [name for name in VERDICT_OPTIONS if getattr(args, name) is not None]
+        if stray:
+            raise Exit(2, "--%s goes with --candidate only" % stray[0].replace("_", "-"))
+        raw = _read_object(args)
+    finding, created = add(run, raw)
     emit({"id": finding["id"], "created": created})
     return 0
 
@@ -497,6 +565,12 @@ def build_parser() -> argparse.ArgumentParser:
     source = p.add_mutually_exclusive_group(required=True)
     source.add_argument("--json", help="the finding as one JSON object")
     source.add_argument("--file", help="a file holding the finding as one JSON object")
+    source.add_argument("--candidate", metavar="ID",
+                        help="an API- or SEC- candidate of the run's candidates/*.json, stored as a finding")
+    p.add_argument("--reproductions", type=int, metavar="N", help="with --candidate: replays that reproduced it")
+    p.add_argument("--attempts", type=int, metavar="M", help="with --candidate: replays that ran")
+    p.add_argument("--confidence", metavar="LEVEL", help="with --candidate: %s" % ", ".join(CONFIDENCES))
+    p.add_argument("--oracle-level", metavar="N", help="with --candidate: 1, 2 or 3")
     p.set_defaults(func=cmd_add)
     p = sub.add_parser("validate", help="check every stored finding; exit 5 names the first bad line")
     p.add_argument("--run", required=True)
