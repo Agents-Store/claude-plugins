@@ -53,7 +53,8 @@ assert and gives no candidate; read the run log for it. The candidate records `s
 `HTTP *` and an `[Asserts]` section (`status < 500`; `status >= 400` without credentials; `status >= 400` with
 `Authorization: Bearer {{token}}`), and nothing else: the host is `{{base_url}}`, only the path and query of the original request
 are kept, no body is kept, and the credential is `{{token}}`. A `bola` replay prints `"roles"`: run the file once per peer with
-`--role`. For `hurl-assert` the replay is the checked input itself, so captures that earlier entries made still happen.
+`--role`. A POST, PUT or PATCH candidate with a Schemathesis invocation and a seed is not replayed as a Hurl file (no body is kept): it gets
+the seeded `schemathesis` command instead. For `hurl-assert` the replay is the checked input itself, so captures that earlier entries made still happen.
 
 ## Fixture
 

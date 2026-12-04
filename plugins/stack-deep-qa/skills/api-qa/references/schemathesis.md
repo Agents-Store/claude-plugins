@@ -86,3 +86,9 @@ one candidate. The JSON and JUnit reports are not read: the NDJSON holds the sam
 serializer writes it (sources: `reporting/ndjson.py`, `engine/recorder.py`, `core/failures.py` at the tag). Two choices differ
 from a real run: ids are short placeholders, and request headers are unsanitized (`Bearer x`) so that the masking tests have a
 credential to find.
+
+## Replays
+
+A replay of a Schemathesis candidate passes `--operation 'METHOD /path'`, `--seed` and `--checks` with the candidate's own check
+(`not_a_server_error`, `ignored_auth`, `object_level_authorization`, ...), plus `--peers` for `bola`. POST, PUT and PATCH candidates of
+`http-5xx`, `ignored-auth` and `bola` use this command instead of a body-less Hurl file.

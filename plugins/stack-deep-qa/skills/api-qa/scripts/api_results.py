@@ -20,10 +20,14 @@ checked input that ran). `findings.from_candidate` turns a candidate into a find
 auth, CATS authentication bypass and security headers) carries `evidence`: the masked check, case, request and response
 (header names only) in `evidence/api/<tool>/<sig16>.json` of the run.
 
-`replay` turns a candidate into the cheapest repeat of it: a Hurl file `runs/<run>/api/replay/<id>.hurl` for `http-5xx`,
-`ignored-auth`, `bola` and `hurl-assert` (`{"hurl": path}`, plus `"roles"` for `bola`), else the `api_cmd.py schemathesis`
-command line that re-runs the operation (`{"argv": [...]}`). A replay file names the base URL as `{{base_url}}` and the
-credential as `{{token}}`; it never holds a value, and every file passes `api_cmd.check_hurl` before it is written.
+`replay` turns a candidate into the cheapest repeat that can reproduce it. A Hurl file `runs/<run>/api/replay/<id>.hurl` for
+`http-5xx`, `ignored-auth`, `bola` and `hurl-assert` (`{"hurl": path}`, plus `"roles"` for `bola`); a replay file names the
+base URL as `{{base_url}}` and the credential as `{{token}}`, never holds a value, and passes `api_cmd.check_hurl` before it
+is written. Otherwise an `api_cmd.py` command line (`{"argv": [...]}`): a `cats` candidate (oracle `cats` or
+`invocation.tool` `cats`) replays as `cats ... --paths <its path>`, since only CATS has its fuzzers; an `http-5xx`,
+`ignored-auth` or `bola` candidate on POST, PUT or PATCH that has a Schemathesis invocation and a seed replays as the seeded
+`schemathesis` command (a Hurl file would carry no body), with `--peers` from `invocation.peers` for `bola`; every other
+oracle replays as `schemathesis`. Every `schemathesis` command passes `--checks` with the candidate's own check name.
 
 Everything read here is untrusted: tool output and candidate files are bounded in size, nesting, line length and number
 of results, strict UTF-8, read only from regular files that are not symlinks, and every text passes `masking.mask_text`.
@@ -92,6 +96,9 @@ LIMITS = {"ndjson_bytes": 64 * 1024 * 1024, "line_bytes": 1024 * 1024, "depth": 
           "folder_entries": 20000, "checks_per_case": 50}
 HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 HURL_ORACLES = ("http-5xx", "ignored-auth", "bola", "hurl-assert")
+BODY_ORACLES = ("http-5xx", "ignored-auth", "bola")
+BODY_METHODS = ("POST", "PUT", "PATCH")
+CHECK_NAMES = {oracle: check for check, oracle in CHECK_ORACLES.items()}
 FAILED = ("failure", "failed")
 SEVERITY_RANK = {name: n for n, name in enumerate(findings.SEVERITIES)}
 TOOLS = ("schemathesis", "cats", "hurl")
@@ -106,6 +113,7 @@ _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
 _ROLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", re.ASCII)
 _CATS_FILE = re.compile(r"Test[A-Za-z0-9_-]{0,60}\.json", re.ASCII)
 _NDJSON_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}\.ndjson", re.ASCII)
+_CATS_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+;=:@%/{}-]{0,300}", re.ASCII)
 _URL_TARGET = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@%/?-]{0,2000}", re.ASCII)
 _FILE_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 
@@ -807,14 +815,13 @@ def _hurl_original(candidate: Dict[str, Any], run_dir: Path) -> str:
         raise ValueError("the Hurl input is not UTF-8") from None
 
 
-def _replay_argv(candidate: Dict[str, Any], run_id: str) -> dict:
+def _invocation_args(candidate: Dict[str, Any], run_id: str, command: str, *, file_only: bool) -> List[str]:
+    """`api_cmd.py <command> --run --service --port (--spec | --spec-path) [--role]`, every value validated.
+
+    `file_only`: the command takes a spec file only (`cats`), so `spec_path` is refused."""
     invocation = _dict(candidate.get("invocation"))
     if not invocation:
         raise ValueError("the candidate carries no invocation to repeat")
-    route = _need_text(candidate.get("route"), "route", 300)
-    found = _LABEL.fullmatch(route)
-    if found is None or found.group(1) not in HTTP_METHODS or not found.group(2).isascii():
-        raise ValueError("route is not 'METHOD /path'")
     service = invocation.get("service")
     if not isinstance(service, str) or _NAME.fullmatch(service) is None:
         raise ValueError("invocation.service is not a service name")
@@ -826,7 +833,9 @@ def _replay_argv(candidate: Dict[str, Any], run_id: str) -> dict:
     has_spec, has_path = "spec" in invocation, "spec_path" in invocation
     if has_spec == has_path:
         raise ValueError("invocation names either spec or spec_path")
-    argv = [sys.executable, "-B", str(_HERE / "api_cmd.py"), "schemathesis", "--run", run_id, "--service", service,
+    if file_only and has_path:
+        raise ValueError("this command takes a spec file, not a served spec path")
+    argv = [sys.executable, "-B", str(_HERE / "api_cmd.py"), command, "--run", run_id, "--service", service,
             "--port", str(port)]
     if has_spec:
         argv += ["--spec", _need_text(invocation["spec"], "invocation.spec")]
@@ -840,7 +849,41 @@ def _replay_argv(candidate: Dict[str, Any], run_id: str) -> dict:
         if not isinstance(role, str) or _ROLE.fullmatch(role) is None:
             raise ValueError("invocation.role is not a role name")
         argv += ["--role", role]
-    argv += ["--operation", route]
+    return argv
+
+
+def _route_parts(candidate: Dict[str, Any]) -> Tuple[str, str, str]:
+    """`(route, method, path)` of a candidate's `METHOD /path` route."""
+    route = _need_text(candidate.get("route"), "route", 300)
+    found = _LABEL.fullmatch(route)
+    if found is None or found.group(1) not in HTTP_METHODS or not found.group(2).isascii():
+        raise ValueError("route is not 'METHOD /path'")
+    return route, found.group(1), found.group(2)
+
+
+def _replay_cats(candidate: Dict[str, Any], run_id: str) -> dict:
+    """The CATS run for the candidate's own contract path: Schemathesis has no CATS fuzzer, so only CATS can repeat it."""
+    _, _, path = _route_parts(candidate)
+    if _CATS_PATH.fullmatch(path) is None:
+        raise ValueError("the route path holds a character the CATS --paths list does not carry (or a comma)")
+    argv = _invocation_args(candidate, run_id, "cats", file_only=True)
+    return {"argv": argv + ["--paths", path]}
+
+
+def _replay_argv(candidate: Dict[str, Any], run_id: str) -> dict:
+    """The seeded Schemathesis run that repeats the operation, limited to the candidate's own check."""
+    check = CHECK_NAMES.get(candidate.get("oracle"))
+    if check is None:
+        raise ValueError("no Schemathesis check repeats this oracle")
+    route, _, _ = _route_parts(candidate)
+    argv = _invocation_args(candidate, run_id, "schemathesis", file_only=False)
+    argv += ["--operation", route, "--checks", check]
+    if candidate["oracle"] == "bola":
+        peers = _dict(candidate.get("invocation")).get("peers")
+        if (not isinstance(peers, list) or not peers or any(not isinstance(r, str) or _ROLE.fullmatch(r) is None
+                                                          for r in peers)):
+            raise ValueError("a bola replay needs the peer roles: invocation.peers")
+        argv += ["--peers", ",".join(dict.fromkeys(peers))]
     seed = candidate.get("seed")
     if seed is not None:
         if _int(seed) is None or not 0 <= seed < 2 ** 63:
@@ -849,8 +892,26 @@ def _replay_argv(candidate: Dict[str, Any], run_id: str) -> dict:
     return {"argv": argv}
 
 
+def _is_cats(candidate: Dict[str, Any]) -> bool:
+    return candidate.get("oracle") == "cats" or _dict(candidate.get("invocation")).get("tool") == "cats"
+
+
+def _needs_the_body(candidate: Dict[str, Any]) -> bool:
+    """A body-less Hurl file cannot repeat this one: POST, PUT or PATCH with a Schemathesis invocation and a seed."""
+    invocation = _dict(candidate.get("invocation"))
+    if not invocation or invocation.get("tool") not in (None, "schemathesis") or candidate.get("seed") is None:
+        return False
+    location = _dict(candidate.get("location"))
+    method = location.get("method")
+    if method is None:
+        found = _LABEL.fullmatch(candidate["route"]) if isinstance(candidate.get("route"), str) else None
+        method = found.group(1) if found else None
+    return method in BODY_METHODS
+
+
 def replay(candidate: dict, *, run_dir: Path) -> dict:
-    """The repeat of a candidate: `{"hurl": path}` (and `"roles"` for `bola`), or `{"argv": [...]}`.
+    """The repeat of a candidate: `{"hurl": path}` (and `"roles"` for `bola`), or `{"argv": [...]}` (`cats`, or
+    `schemathesis` with `--checks`; see the module text for which candidate gets which).
 
     ValueError, nothing written, for a candidate that is not a mapping, an id that is not `API-` and 8 lowercase hex
     digits, a method outside `HTTP_METHODS`, a path or query that holds a control character, white space, a brace or
@@ -868,7 +929,9 @@ def replay(candidate: dict, *, run_dir: Path) -> dict:
     run_dir = Path(run_dir)
     if paths.RUN_ID_RE.fullmatch(run_dir.name) is None:
         raise ValueError("not a deep-qa run folder")
-    if oracle in HURL_ORACLES:
+    if _is_cats(candidate):
+        return _replay_cats(candidate, run_dir.name)
+    if oracle in HURL_ORACLES and not (oracle in BODY_ORACLES and _needs_the_body(candidate)):
         return _replay_hurl(candidate, cid, run_dir)
     return _replay_argv(candidate, run_dir.name)
 

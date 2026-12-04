@@ -349,13 +349,116 @@ class Replays(Base):
         self.assertNotIn("--seed", argv)
 
     def test_the_command_line_parses_with_the_real_parser(self):
-        cand = self.cand(oracle="cats", seed=7, invocation={"service": "web", "port": 3000, "spec": "docs/openapi.json",
-                                                           "role": "bob"})
+        cand = self.cand(oracle="schema-violation", seed=7,
+                         invocation={"service": "web", "port": 3000, "spec": "docs/openapi.json", "role": "bob"})
         argv = api_results.replay(cand, run_dir=self.run_dir)["argv"]
         self.assertEqual(argv[:2], [sys.executable, "-B"])
         args = api_cmd.build_parser().parse_args(argv[3:])
-        self.assertEqual((args.command, args.run, args.service, args.port, args.spec, args.role, args.seed, args.operation),
-                         ("schemathesis", RUN, "web", 3000, "docs/openapi.json", "bob", 7, ["GET /orders/{id}"]))
+        self.assertEqual((args.command, args.run, args.service, args.port, args.spec, args.role, args.seed, args.operation,
+                          args.checks),
+                         ("schemathesis", RUN, "web", 3000, "docs/openapi.json", "bob", 7, ["GET /orders/{id}"],
+                          "response_schema_conformance"))
+
+    # ---- T11-c1: replays that can reproduce
+
+    ST = {"tool": "schemathesis", "service": "web", "port": 3000, "spec": "docs/openapi.json", "role": "bob"}
+    CATS = {"tool": "cats", "service": "web", "port": 3000, "spec": "docs/openapi.json", "role": "bob"}
+
+    def parsed(self, out):
+        return api_cmd.build_parser().parse_args(out["argv"][3:])
+
+    def test_a_cats_candidate_replays_as_the_cats_command_for_its_own_path(self):
+        cand = self.cand(oracle="cats", route="GET /orders/{id}", rule_id="CheckSecurityHeadersFuzzer", seed=7,
+                         invocation=self.CATS)
+        out = api_results.replay(cand, run_dir=self.run_dir)
+        self.assertEqual(set(out), {"argv"})
+        self.assertTrue(out["argv"][2].endswith("api_cmd.py") and out["argv"][3] == "cats")
+        args = self.parsed(out)
+        self.assertEqual((args.command, args.run, args.service, args.port, args.spec, args.role, args.paths),
+                         ("cats", RUN, "web", 3000, "docs/openapi.json", "bob", "/orders/{id}"))
+        for flag in ("--operation", "--seed", "--checks", "--peers", "--spec-path"):
+            self.assertNotIn(flag, out["argv"])
+        no_role = dict(self.CATS)
+        del no_role["role"]
+        self.assertNotIn("--role", api_results.replay(dict(cand, invocation=no_role), run_dir=self.run_dir)["argv"])
+
+    def test_a_cats_candidate_is_recognised_by_its_invocation_tool_too(self):
+        cand = self.cand(oracle="http-5xx", invocation=self.CATS)
+        self.assertEqual(self.parsed(api_results.replay(cand, run_dir=self.run_dir)).command, "cats")
+
+    def test_a_cats_replay_refuses_what_the_cats_command_cannot_take(self):
+        base = self.cand(oracle="cats", invocation=self.CATS)
+        for patch in ({"service": "-x"}, {"port": 0}, {"spec": "-x"}, {"spec": ["a.json"]}, {"spec": None},
+                      {"role": "-x"}, {"role": ["a"]}, {"spec_path": "/openapi.json"}):
+            with self.assertRaises(ValueError, msg=str(patch)):
+                api_results.replay(dict(base, invocation=dict(self.CATS, **patch)), run_dir=self.run_dir)
+        no_spec = {k: v for k, v in self.CATS.items() if k != "spec"}
+        for invocation in (dict(no_spec, spec_path="/openapi.json"), {}, None):       # cats takes a file, never a served path
+            with self.assertRaises(ValueError, msg=str(invocation)):
+                api_results.replay(dict(base, invocation=invocation), run_dir=self.run_dir)
+        for route in ("GET /orders,items", "GET /a b", "GET /a\nb", "GET orders", "-x /a", ["GET /a"]):
+            with self.assertRaises(ValueError, msg=str(route)):
+                api_results.replay(dict(base, route=route), run_dir=self.run_dir)
+        with self.assertRaises(ValueError):
+            api_results.replay(dict(base, route="GET /a%s" % ("b" * 400)), run_dir=self.run_dir)
+
+    def test_a_body_carrying_candidate_with_a_seed_replays_as_the_seeded_schemathesis_command(self):
+        checks = {"http-5xx": "not_a_server_error", "ignored-auth": "ignored_auth", "bola": "object_level_authorization"}
+        for method in ("POST", "PUT", "PATCH"):
+            for oracle, check in checks.items():
+                invocation = dict(self.ST, peers=["alice", "bob"]) if oracle == "bola" else self.ST
+                cand = self.cand(oracle=oracle, route="%s /orders/{id}" % method, seed=42, invocation=invocation,
+                                 location={"method": method, "uri": "http://h.example.test/orders/7"})
+                out = api_results.replay(cand, run_dir=self.run_dir)
+                self.assertEqual(set(out), {"argv"}, msg=(method, oracle))
+                args = self.parsed(out)
+                self.assertEqual((args.command, args.operation, args.seed, args.checks),
+                                 ("schemathesis", ["%s /orders/{id}" % method], 42, check), msg=(method, oracle))
+                self.assertEqual(args.peers, "alice,bob" if oracle == "bola" else None)
+        self.assertFalse((self.run_dir / "api/replay").exists())
+
+    def test_without_a_seed_or_an_invocation_or_a_body_the_hurl_file_stays(self):
+        post = dict(route="POST /orders", location={"method": "POST", "uri": "http://h.example.test/orders"})
+        out = api_results.replay(self.cand(invocation=self.ST, **post), run_dir=self.run_dir)             # no seed
+        self.assertEqual(set(out), {"hurl"})
+        out = api_results.replay(self.cand(seed=3, **post), run_dir=self.run_dir)                          # no invocation
+        self.assertEqual(set(out), {"hurl"})
+        out = api_results.replay(self.cand(oracle="bola", invocation=dict(self.ST, peers=["a", "b"]), **post),
+                                 run_dir=self.run_dir)
+        self.assertEqual((set(out), out["roles"]), ({"hurl", "roles"}, ["a", "b"]))
+        for method in ("GET", "HEAD", "DELETE", "OPTIONS"):                                                # no body: Hurl keeps it
+            cand = self.cand(route="%s /orders/{id}" % method, seed=3, invocation=self.ST,
+                             location={"method": method, "uri": "http://h.example.test/orders/7"})
+            self.assertEqual(set(api_results.replay(cand, run_dir=self.run_dir)), {"hurl"}, msg=method)
+
+    def test_a_body_carrying_bola_replay_needs_peers_and_refuses_bad_values(self):
+        base = self.cand(oracle="bola", route="POST /orders", seed=1, invocation=dict(self.ST, peers=["alice", "bob"]),
+                         location={"method": "POST", "uri": "http://h.example.test/orders"})
+        for peers in ([], ["-x", "bob"], ["a,b", "c"], [["a"], "b"], "alice,bob", ["a" * 70, "b"], ["a b", "c"]):
+            with self.assertRaises(ValueError, msg=str(peers)):
+                api_results.replay(dict(base, invocation=dict(self.ST, peers=peers)), run_dir=self.run_dir)
+        with self.assertRaises(ValueError):
+            api_results.replay(dict(base, invocation=self.ST), run_dir=self.run_dir)
+        for bad in (dict(self.ST, service="-x"), dict(self.ST, port=0), dict(self.ST, spec="-x")):
+            with self.assertRaises(ValueError, msg=str(bad)):       # an invalid invocation never falls back to a body-less file
+                api_results.replay(dict(base, invocation=dict(bad, peers=["a", "b"])), run_dir=self.run_dir)
+        with self.assertRaises(ValueError):
+            api_results.replay(dict(base, seed="1"), run_dir=self.run_dir)
+        self.assertFalse((self.run_dir / "api/replay").exists())
+
+    def test_every_schemathesis_argv_replay_passes_its_own_check(self):
+        for oracle, check in (("status-code", "status_code_conformance"), ("schema-violation", "response_schema_conformance"),
+                              ("negative-data-accepted", "negative_data_rejection"), ("use-after-free", "use_after_free"),
+                              ("http-5xx", "not_a_server_error")):
+            route = "POST /orders" if oracle == "http-5xx" else "GET /orders/{id}"
+            cand = self.cand(oracle=oracle, route=route, seed=5, invocation=self.ST,
+                             location={"method": route.split()[0], "uri": "http://h.example.test/orders/7"})
+            argv = api_results.replay(cand, run_dir=self.run_dir)["argv"]
+            self.assertEqual(argv[argv.index("--checks") + 1], check, msg=oracle)
+            self.assertEqual(self.parsed({"argv": argv}).checks, check)
+        for oracle in ("unknown-oracle", "cats-thing", "hurl-x"):       # no Schemathesis check can repeat these
+            with self.assertRaises(ValueError, msg=oracle):
+                api_results.replay(self.cand(oracle=oracle, invocation=self.ST), run_dir=self.run_dir)
 
     def test_a_failed_hurl_assert_is_repeated_from_its_checked_input(self):
         d = self.run_dir / "api/hurl/1"

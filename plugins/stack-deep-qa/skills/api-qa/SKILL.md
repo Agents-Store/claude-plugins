@@ -84,8 +84,11 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_results.py" --root "$ROOT" replay --run
 ```
 
 A Hurl replay prints `{"hurl": path}` (and `"roles"` for `bola`: run the file once per role with
-`api_cmd.py hurl --file <path> --role <role>`). Any other oracle prints `{"argv": [...]}`: the `api_cmd.py schemathesis`
-command line that re-runs the operation with the same seed; run it from the project root.
+`api_cmd.py hurl --file <path> --role <role>`). Any other replay prints `{"argv": [...]}`, an `api_cmd.py` command line to run
+from the project root: a `cats` candidate replays as `cats ... --paths <its path>` (only CATS has its fuzzers); an `http-5xx`,
+`ignored-auth` or `bola` candidate on POST, PUT or PATCH with a Schemathesis invocation and a seed replays as the seeded
+`schemathesis` command (with `--peers` for `bola`), because a Hurl file keeps no body; all other oracles replay as
+`schemathesis`. Every `schemathesis` replay passes `--checks` with the candidate's own check.
 
 ## Candidates
 

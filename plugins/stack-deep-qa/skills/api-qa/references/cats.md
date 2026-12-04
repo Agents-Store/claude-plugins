@@ -67,3 +67,9 @@ only (a symlink or a special file under that name is skipped and counted). Each 
 `tests/fixtures/cats/Test12.json` (an error) and `Test13.json` (a success) have the field set and the pretty-printed layout of
 `TestCaseExporter.writeJsonTestCase` (`serializeNulls`, header pairs as `{key, value}`), trimmed. Sources: the three model classes
 and `report/TestCaseExporter.java` at the tag.
+
+## Replays
+
+A `cats` candidate replays as `api_cmd.py cats ... --spec <file> [--role] --paths <its path>` from its own invocation:
+Schemathesis has no CATS fuzzer check, so it could never reproduce one. The path must not hold a comma, `--paths` is a
+comma-separated list, and the run needs `spec` (a file), not `spec_path`.
