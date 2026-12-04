@@ -98,13 +98,21 @@ class Codify(unittest.TestCase):
         self.assertIn("log -1 --stat", result["commands"][0])
         self.assertIn("worktree remove", result["commands"][1])
 
-    def test_the_ledger_note_counts_files_and_lists_destinations(self):
+    def test_the_ledger_gets_one_entry_per_test_file_with_its_path(self):
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0)
-        call = next(c for c in self.calls if "test.generated" in c)
-        self.assertEqual(call[call.index("--count") + 1], "4")
-        detail = json.loads(call[call.index("--detail") + 1])
-        self.assertEqual(detail["branch"], "deep-qa/" + RUN)
-        self.assertEqual(sorted(detail["files"]), self.committed())
+        notes = [c for c in self.calls if "test.generated" in c]
+        entries = sorted((c[c.index("--surface") + 1], json.loads(c[c.index("--detail") + 1])) for c in notes)
+        self.assertEqual(entries, [("api", {"path": "tests/hurl/deep-qa/orders.hurl", "branch": "deep-qa/" + RUN}),
+                                   ("web", {"path": "tests/e2e/deep-qa/specs/checkout.spec.ts",
+                                            "branch": "deep-qa/" + RUN})])      # not the fixture, not the policy
+        for c in notes:
+            self.assertNotIn("--count", c)
+
+    def test_the_shipped_assets_hold_no_secret_shaped_text(self):
+        import masking
+        for name in ("deep-qa-fixture.ts", "policy.ts"):
+            text = (ASSETS / name).read_text()
+            self.assertEqual(masking.mask_text_keep_refs(text), text, name)
 
     def test_a_failed_ledger_note_is_exit_1_and_leaves_the_branch(self):
         self.assertEqual(self.main("write", "--run", RUN, "--yes", guard_code=1), 1)
@@ -166,7 +174,7 @@ class Codify(unittest.TestCase):
         self.assertIn("specs/checkout.spec.ts", self.err)
         self.assertNotIn("example-not-a-token", self.err + self.out)
 
-    def test_the_shipped_policy_passes_but_an_edited_one_with_a_secret_does_not(self):
+    def test_a_policy_with_a_secret_is_refused(self):
         policy = self.run_dir / "web/project/policy.ts"
         policy.write_text(policy.read_text() + "const headers = { Authorization: 'Bearer example-not-a-token' };\n")
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)

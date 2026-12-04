@@ -45,12 +45,13 @@ Every check runs before the first git change; any failure exits 4 and names the 
 3. No destination is in `HEAD`, and no folder on the way to it is a file there: an existing file is never overwritten.
 4. Every source is a regular file inside the run folder (no link on the way), at most 1 MiB, strict UTF-8, and holds
    no secret value: `${VAR}` and `{{name}}` references are fine, a literal next to one is not. The fixture and the
-   policy module pass when they are byte-for-byte the files the plugin ships.
+   policy module meet the same check as every other file.
 5. The fixture holds `export const REQUIRE_POLICY = true` exactly once.
 
 Then it runs `git worktree add -b deep-qa/<run> .deep-qa/codify/<run> HEAD`, copies the files, runs `git add` and
-`git commit` there (your hooks and signing run as usual), and logs `test.generated` with the number of files and
-`{branch, files}`. A failure after the worktree exists (a hook, no git identity, the ledger) exits 1 and leaves the
+`git commit` there (your hooks and signing run as usual), and logs one `test.generated` ledger entry per codified
+test file, each spec (`--surface web`) and each Hurl file (`--surface api`), with `detail` `{path, branch}`; the
+fixture and the policy module get no entry. The report lists them under the generated tests. A failure after the worktree exists (a hook, no git identity, the ledger) exits 1 and leaves the
 worktree and the branch for you to look at.
 
 Exit codes: 0 done, 1 git or the ledger failed after the checks, 2 usage, 3 needs `--yes`, 4 refused or nothing

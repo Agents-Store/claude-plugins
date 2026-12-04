@@ -36,8 +36,8 @@ export function parseOrigin(url: string): Parsed | null {
   }
   const rest = url.slice(found[0].length);
   if (!rest.startsWith('//')) return null;
-  const authority = rest.slice(2).split(/[/?#]/, 1)[0];
-  const hostPort = authority.slice(authority.lastIndexOf('@') + 1);
+  const netloc = rest.slice(2).split(/[/?#]/, 1)[0];
+  const hostPort = netloc.slice(netloc.lastIndexOf('@') + 1);
   let host: string;
   let portText: string;
   if (hostPort.startsWith('[')) {

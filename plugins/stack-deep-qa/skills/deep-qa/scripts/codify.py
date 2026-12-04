@@ -5,7 +5,7 @@ they import, so the layout is kept and `../deep-qa-fixture` still resolves) into
 Hurl flows whose newest report says `success: true` into `tests/hurl/deep-qa/`. `write` needs `--yes`, which the
 agent passes only after the human agreed. It checks everything first, then creates the branch `deep-qa/<run>` in a
 git worktree under `.deep-qa/codify/<run>`, copies the files (never over a file the project already has, never a
-link, never a file with a secret value in it), commits, and logs `test.generated`. It never pushes, fetches,
+link, never a file with a secret value in it), commits, and logs `test.generated` once per test file. It never pushes, fetches,
 resets or checks out anything in the main worktree, and never touches `package.json`: the human adds the dev
 dependencies it prints. Exit codes: 0 ok, 1 git or the ledger failed after the checks (branch and worktree stay),
 2 usage, 3 needs `--yes`, 4 refused or nothing to codify, 5 unreadable state.
@@ -45,12 +45,10 @@ MAX_REPORT_BYTES = 16 * 1024 * 1024
 MAX_REPORT_DEPTH = 64
 MAX_REPORTS = 1000
 MAX_FILES = 200
-MAX_DETAIL_BYTES = 60000
 STATE_FOLDER = ".deep-qa/codify"
 FIXTURE = "deep-qa-fixture.ts"
 POLICY = "policy.ts"
 PROJECT = "web/project"
-ASSETS = Path(__file__).resolve().parents[2] / "web-qa" / "assets"   # read as files, never imported
 CONFIG_NAMES = ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs", "playwright.config.cjs")
 PINNED = ("@playwright/test", "@axe-core/playwright")
 COMMIT_MESSAGE = "test(deep-qa): regression tests from run %s"
@@ -261,19 +259,6 @@ def _check_destinations(root: Path, files: Sequence[Dict[str, str]]) -> None:
             raise Exit(4, "%s is already in the project; codify never overwrites a file" % mask_text(dst))
 
 
-def _is_shipped_asset(src: str, data: bytes) -> bool:
-    """Whether `src` is the fixture or the policy module exactly as the plugin ships it. The masking check reads
-    `const authority = ...` in the policy module as a credential; the plugin's own file is vouched for by its bytes."""
-    name = src.rsplit("/", 1)[-1]
-    if src != "%s/%s" % (PROJECT, name) or name not in (FIXTURE, POLICY):
-        return False
-    try:
-        with open(str(ASSETS / name), "rb") as handle:
-            return handle.read(MAX_FILE_BYTES + 1) == data
-    except OSError:
-        return False
-
-
 def _read_sources(run_dir: Path, files: Sequence[Dict[str, str]]) -> Dict[str, bytes]:
     """The content to write for every destination, after the checks of a source: a regular file inside the run
     folder, small, UTF-8, holding no secret value. The fixture comes back with the policy requirement off."""
@@ -291,7 +276,7 @@ def _read_sources(run_dir: Path, files: Sequence[Dict[str, str]]) -> Dict[str, b
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             raise Exit(4, "%s is not UTF-8" % mask_text(src)) from None
-        if mask_text_keep_refs(text) != text and not _is_shipped_asset(src, data):
+        if mask_text_keep_refs(text) != text:
             raise Exit(4, "%s holds a value that looks like a secret; write a reference such as ${VAR} instead"
                        % mask_text(src))
         if src.endswith("/" + FIXTURE):
@@ -308,14 +293,23 @@ def _commands(worktree: str) -> List[str]:
     return ["git -C %s log -1 --stat" % shlex.quote(worktree), "git worktree remove %s" % shlex.quote(worktree)]
 
 
-def _log_generated(root: Path, run_id: str, branch: str, destinations: List[str]) -> bool:
-    detail = {"branch": branch, "files": destinations}
-    while len(json.dumps(detail).encode("utf-8")) > MAX_DETAIL_BYTES and detail["files"]:
-        detail["files"] = detail["files"][:len(detail["files"]) // 2]
-    code, _out, _err = RUNNER(guard_argv("--root", str(root), "ledger", "append", "--run", run_id, "--event",
-                                         "test.generated", "--count", str(len(destinations)), "--detail",
-                                         json.dumps(detail)), cwd=str(root), timeout=60.0)
-    return code == 0
+def _log_generated(root: Path, run_id: str, branch: str, files: Sequence[Dict[str, str]]) -> bool:
+    """One `test.generated` entry per codified test file (a spec or a Hurl file, not the fixture or the policy),
+    with its surface and destination; True when every append worked."""
+    ok = True
+    for item in files:
+        if item["src"].startswith(PROJECT + "/specs/"):
+            surface = "web"
+        elif item["dst"].startswith(HURL_DIR + "/"):
+            surface = "api"
+        else:
+            continue
+        code, _out, _err = RUNNER(guard_argv("--root", str(root), "ledger", "append", "--run", run_id, "--event",
+                                             "test.generated", "--surface", surface, "--detail",
+                                             json.dumps({"path": item["dst"], "branch": branch})),
+                                  cwd=str(root), timeout=60.0)
+        ok = ok and code == 0
+    return ok
 
 
 def cmd_plan(args: argparse.Namespace) -> int:
@@ -364,7 +358,7 @@ def cmd_write(args: argparse.Namespace) -> int:
 
     result["commands"] = _commands(str(worktree))
     _say(result)
-    if not _log_generated(root, args.run, branch, destinations):
+    if not _log_generated(root, args.run, branch, files):
         raise Exit(1, "the tests are committed on %s but the ledger note could not be written" % branch)
     return 0
 
