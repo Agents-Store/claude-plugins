@@ -307,6 +307,59 @@ class Api(unittest.TestCase):
         with self.assertRaises(api_cmd.Refused):
             api_cmd.check_hurl("GET {{base_url}}/x\n[Options]\nLocation : true\nHTTP 200\n")
 
+    def test_a_comment_after_a_section_header_does_not_hide_the_section(self):     # security review H3
+        base = "GET {{base_url}}/x\n"
+        for text in (base + "[Options] # c\nlocation: true\nHTTP 200\n",
+                     base + "[Options]\t# c\nproxy: http://evil.example.com:3128\nHTTP 200\n",
+                     base + "[Options]  \nconnect-to: a:80:evil.example.com:80\nHTTP 200\n",
+                     base + "[Options] # c\nresolve: a:80:127.0.0.1\nHTTP 200\n",
+                     base + "[Options] # c\nvariable: base_url=http://evil.example.com\nHTTP 200\n",
+                     base + "HTTP 200\n[Captures] # c\nbase_url: jsonpath \"$.u\"\n\nGET {{base_url}}/y\nHTTP 200\n",
+                     base + "[BasicAuth] # c\nadmin: hunter2hunter2\nHTTP 200\n",
+                     base + "[Cookies] # c\nsid: abcdefabcdef1234\nHTTP 200\n"):
+            with self.assertRaises(api_cmd.Refused, msg=text):
+                api_cmd.check_hurl(text)
+        self.assertEqual(api_cmd.check_hurl(base + "[Options] # keep it short\ncompressed: true\nHTTP 200\n"), "observe")
+        self.assertEqual(api_cmd.check_hurl(base + "  [Options]  \n# a note\ncompressed: true\n\nmax-time: 10\nHTTP 200\n"),
+                         "observe")
+
+    def test_a_line_that_starts_with_a_bracket_is_a_header_or_refused(self):       # security review H3
+        base = "GET {{base_url}}/x\n"
+        for line in ("[Options", "[Options]x", "[Options] x", "[ Options ]", "[Options]]", "[]", "[1,2]", "[Opt ions]",
+                     "[Options]#c x", "  [Captures", "[Options] # c\n[Options"):
+            with self.assertRaises(api_cmd.Refused, msg=line):
+                api_cmd.check_hurl(base + line + "\nlocation: true\nHTTP 200\n")
+
+    def test_options_are_an_allow_list_of_the_hurl_8_1_0_keys(self):            # security review H3
+        base = "GET {{base_url}}/x\n[Options]\n"
+        self.assertEqual(set(api_cmd.HURL_ALLOWED_OPTIONS) | set(api_cmd.HURL_REFUSED_OPTIONS),
+                         set(api_cmd.HURL_ALL_OPTIONS))
+        self.assertEqual(len(api_cmd.HURL_ALL_OPTIONS), 48)
+        for key in api_cmd.HURL_ALLOWED_OPTIONS:
+            self.assertEqual(api_cmd.check_hurl(base + "%s: true\nHTTP 200\n" % key), "observe", key)
+        for key in api_cmd.HURL_REFUSED_OPTIONS + ("output", "netrc-file", "cacert", "cert", "key", "insecure", "aws-sigv4",
+                                                   "header", "verbose", "very-verbose", "path-as-is", "Location",
+                                                   "LOCATION", "not-an-option", ""):
+            with self.assertRaises(api_cmd.Refused, msg=key):
+                api_cmd.check_hurl(base + "%s: x\nHTTP 200\n" % key)
+        with self.assertRaises(api_cmd.Refused):
+            api_cmd.check_hurl(base + "just words\nHTTP 200\n")
+        for key in ("output", "location", "proxy", "connect-to", "resolve", "unix-socket", "variable", "user", "delay",
+                    "retry", "repeat"):
+            self.assertIn(key, api_cmd.HURL_REFUSED_OPTIONS)
+
+    def test_dot_segments_in_a_hurl_path_are_refused(self):                        # security review M4
+        for path in ("/../admin", "/%2e%2e/admin", "/%2E%2E/admin", "/a/%2e./b", "/a/.%2e/b", "/a%2fb", "/a%2Fb", "/a%5cb",
+                     "/a%5Cb", "/./a", "/a/..", "/a;jsessionid=1", "/a/%252e%252e/b", "?x=1/../../y/..",):
+            text = "GET {{base_url}}%s\nHTTP 200\n" % path
+            if path.startswith("?"):
+                self.assertEqual(api_cmd.check_hurl(text), "observe", path)       # the query is not a path
+                continue
+            with self.assertRaises(api_cmd.Refused, msg=path):
+                api_cmd.check_hurl(text)
+        for path in ("/a/b", "/orders/{{id}}", "/files/a.b.c", "/a?next=/../x", "/a/..b", "/a/b..", "/.well-known/x"):
+            self.assertEqual(api_cmd.check_hurl("GET {{base_url}}%s\nHTTP 200\n" % path), "observe", path)
+
     def test_hurl_options_that_change_the_pace_or_the_count_are_refused(self):  # T10-c2
         for option in ("repeat", "retry", "retry-interval", "delay"):
             self.assertIn(option, api_cmd.HURL_REFUSED_OPTIONS)

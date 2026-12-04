@@ -3,8 +3,8 @@
 `schemathesis` and `cats` run only against the run's local Compose sandbox in this version: `--service` and `--port`
 must name a port in `runs/<run>/env.json`, the container joins the run's forwarder (`container:qa-<run>-fwd`) and
 reaches the app on the same loopback URL as the host. Staging and production come with plan 3 (exit 4). `hurl`
-checks every file before it runs (`check_hurl`): a request may only address `{{base_url}}`, an `[Options]` key that
-redirects traffic, a redefinition of `base_url` and a method outside `HURL_METHODS` are refused, and the class of
+checks every file before it runs (`check_hurl`): a request may only address `{{base_url}}`, an `[Options]` key outside
+`HURL_ALLOWED_OPTIONS`, a redefinition of `base_url` and a method outside `HURL_METHODS` are refused, and the class of
 the guard call follows the methods. The checked bytes are copied into the run folder and that copy is mounted.
 `har2openapi` touches no network: it runs mitmproxy2swagger in two passes and never passes `-e`, `--examples` or
 `--headers`, which would copy bodies and headers that may hold tokens.
@@ -45,6 +45,7 @@ from provision import Mount  # noqa: E402
 import qa_guard  # noqa: E402
 import sandbox  # noqa: E402
 from scope import DEFAULT_RATE, TargetError, match_targets  # noqa: E402
+import targets  # noqa: E402
 from secret_file import private_file  # noqa: E402
 
 # Every fuzzer of `cats list --fuzzers` at 15.6.0 whose name holds `VeryLarge`, or `Large` with `Headers`, `Values`
@@ -55,8 +56,22 @@ PAYLOAD_BOMB_FUZZERS: Tuple[str, ...] = (
     "VeryLargeUnicodeStringsInFields", "VeryLargeUnicodeStringsInHeaders")
 HURL_METHODS = ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE")
 HURL_OBSERVE_METHODS = ("GET", "HEAD", "OPTIONS")
-HURL_REFUSED_OPTIONS = ("location", "location-trusted", "proxy", "unix-socket", "connect-to", "resolve",
-                        "repeat", "retry", "retry-interval", "delay", "user")
+# Every key the `[Options]` section of Hurl 8.1.0 accepts (`packages/hurl_core/src/parser/option.rs` at the tag, the match on
+# the option name), and the ones that cannot send traffic anywhere but the target or write a file. Every other key is refused:
+# a redirect (`location`), a new destination (`proxy`, `connect-to`, `resolve`, `unix-socket`), a new base (`variable`), a file
+# written or read (`output`, `cacert`, `cert`, `key`, `netrc*`), a credential or header in the file (`user`, `header`, `aws-sigv4`),
+# the pace or count (`delay`, `repeat`, `retry*`), a log that prints headers (`verbose*`), a weaker TLS check (`insecure`).
+HURL_ALL_OPTIONS = (
+    "aws-sigv4", "cacert", "cert", "compressed", "connect-to", "connect-timeout", "delay", "digest", "fail-with-body",
+    "insecure", "header", "http1.0", "http1.1", "http2-prior-knowledge", "http2", "http3", "ipv4", "ipv6", "key",
+    "limit-rate", "location", "location-trusted", "max-redirs", "max-time", "negotiate", "netrc", "netrc-file",
+    "netrc-optional", "no-header", "no-jsonpath-coercion", "ntlm", "output", "path-as-is", "pinnedpubkey", "proxy",
+    "repeat", "resolve", "retry", "retry-interval", "skip", "tls-max", "tls-min", "unix-socket", "user", "variable",
+    "verbose", "verbosity", "very-verbose")
+HURL_ALLOWED_OPTIONS = (
+    "compressed", "connect-timeout", "fail-with-body", "http1.0", "http1.1", "http2", "http2-prior-knowledge", "http3",
+    "ipv4", "ipv6", "limit-rate", "max-redirs", "max-time", "no-header", "no-jsonpath-coercion", "skip", "tls-max", "tls-min")
+HURL_REFUSED_OPTIONS = tuple(key for key in HURL_ALL_OPTIONS if key not in HURL_ALLOWED_OPTIONS)
 SANDBOX_ONLY = "active scans run in the local sandbox in this version; staging and production come with plan 3"
 PHASES = ("examples", "coverage", "fuzzing", "stateful")
 # `qa_guard.py run` refuses with 125 only, and its executor adds 124, 126 and 127; every other code is the tool's own
@@ -89,7 +104,7 @@ _REQUEST_PATH_RE = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]{0,300}", re.AS
 _BASE_VAR_RE = re.compile(r"\{\{[ \t]*base_url[ \t]*\}\}")
 _REQUEST_LINE_RE = re.compile(r"[ \t]*([A-Z]+)[ \t]+(\S.*)")
 _RESPONSE_LINE_RE = re.compile(r"[ \t]*HTTP(?:/[0-9.]+)?(?:[ \t]+(?:\*|[0-9]+))?[ \t]*(?:#.*)?")
-_SECTION_LINE_RE = re.compile(r"[ \t]*\[([A-Za-z]+)\][ \t]*")
+_SECTION_LINE_RE = re.compile(r"[ \t]*\[([A-Za-z0-9]+)\][ \t]*(?:#.*)?")      # Hurl: `[Name]`, blanks, an optional comment
 _OPTION_LINE_RE = re.compile(r"[ \t]*([A-Za-z0-9._-]+)[ \t]*:(.*)")
 _REFERENCES_ONLY_RE = re.compile(r"\{\{[ \t]*[A-Za-z_][A-Za-z0-9_.-]*[ \t]*\}\}(?::\{\{[ \t]*[A-Za-z_][A-Za-z0-9_.-]*[ \t]*\}\})?")
 _CAPTURE_BASE_RE = re.compile(r"[ \t]*base_url[ \t]*:")
@@ -122,7 +137,8 @@ def check_hurl(text: str) -> str:
     The file is read line by line, as Hurl reads it (a line ends at a line feed). A request line is a method, white
     space and a URL: the method must be in `HURL_METHODS` and the URL must be `{{base_url}}` followed by `/`, `?` or
     the end of the URL, so no absolute URL, scheme-relative URL, other variable or user-info host can reach a
-    request. An `[Options]` key in `HURL_REFUSED_OPTIONS` or `variable`, a capture named `base_url`, a line that
+    request. A section header is `[Name]`, blanks and an optional `#` comment, as in Hurl; any other line that starts
+    with `[` is refused. An `[Options]` key outside `HURL_ALLOWED_OPTIONS`, a capture named `base_url`, a line that
     starts with `--` and a literal credential in a request header, `[BasicAuth]` or `[Cookies]` (every value there is a `{{name}}` reference, as the masker cannot tell a session id from a locale) are
     refused. The class is `mutate` when any method is not GET, HEAD or OPTIONS."""
     if not isinstance(text, str) or len(text) > MAX_HURL_BYTES:
@@ -154,13 +170,16 @@ def check_hurl(text: str) -> str:
             headers = False
         elif _SECTION_LINE_RE.fullmatch(line) is not None:
             section, headers = _SECTION_LINE_RE.fullmatch(line).group(1).lower(), False
+        elif line.lstrip().startswith("["):                      # a malformed header would hide the lines under it
+            raise Refused("%s: a line that starts with '[' is a section header: %s" % (where, plain_text(line.strip(), 60)))
         elif section == "options":
+            if line.lstrip().startswith("#"):
+                continue
             option = _OPTION_LINE_RE.fullmatch(line)
-            key = option.group(1).lower() if option else ""
-            if key in HURL_REFUSED_OPTIONS:
-                raise Refused("%s: the option %s is not allowed" % (where, key))
-            if key == "variable":
-                raise Refused("%s: an [Options] variable could redefine base_url" % where)
+            key = option.group(1) if option else ""
+            if key not in HURL_ALLOWED_OPTIONS:                  # Hurl keys are case-sensitive: `Location` is no key
+                raise Refused("%s: the option %s is not allowed in [Options]; allowed: %s"
+                              % (where, plain_text(key or line.strip(), 40), ", ".join(HURL_ALLOWED_OPTIONS)))
         elif section == "captures" and _CAPTURE_BASE_RE.match(line):
             raise Refused("%s: a capture may not be named base_url" % where)
         elif section in ("basicauth", "cookies"):
@@ -193,6 +212,10 @@ def _check_hurl_url(rest: str, where: str) -> None:
         raise Refused("%s: {{base_url}} is followed by '/', '?' or nothing" % where)
     if "@" in tail.split("/", 1)[0]:
         raise Refused("%s: a request URL carries user-info" % where)
+    try:
+        targets.check_path(re.split(r"[?#]", tail, 1)[0])          # the scope's own rule: no dot segment, encoded separator or `;`
+    except TargetError as exc:
+        raise Refused("%s: the request path %s" % (where, exc))
 
 
 # ---------------------------------------------------------------- the sandbox, roles and the scope

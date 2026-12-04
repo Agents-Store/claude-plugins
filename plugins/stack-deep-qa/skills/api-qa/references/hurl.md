@@ -18,8 +18,16 @@ file may live outside the project: it is checked and copied to `runs/<run>/api/h
 - A response line is `HTTP`, optionally with a version, and a status or `*`.
 - A request header value is a `{{name}}` reference (`Authorization: Bearer {{token}}`), never a literal credential.
   `[BasicAuth]` and `[Cookies]` lines are a literal name, a colon and a reference.
-- `[Options]` keys `location`, `location-trusted`, `proxy`, `unix-socket`, `connect-to`, `resolve`, `variable`, `repeat`, `retry`,
-  `retry-interval`, `delay` and `user` are refused, and so is a capture named `base_url` and a line that starts with `--`.
+- A section header is `[Name]`, optional blanks and an optional `# comment`, as Hurl reads it. Any other line that starts with `[`
+  (an unclosed or padded header, a one-line JSON array) is refused, so no header can hide the lines under it.
+- `[Options]` is an allow-list of the keys Hurl 8.1.0 accepts that cannot send traffic elsewhere or write a file (the match on the
+  option name in `packages/hurl_core/src/parser/option.rs` at the tag lists 48 keys): `compressed`, `connect-timeout`,
+  `fail-with-body`, `http1.0`, `http1.1`, `http2`, `http2-prior-knowledge`, `http3`, `ipv4`, `ipv6`, `limit-rate`, `max-redirs`,
+  `max-time`, `no-header`, `no-jsonpath-coercion`, `skip`, `tls-max`, `tls-min`. The other 30 are refused, among them `location`,
+  `location-trusted`, `proxy`, `connect-to`, `resolve`, `unix-socket`, `variable`, `output`, `user`, `header`, `cacert`, `cert`, `key`,
+  `netrc*`, `insecure`, `verbose*`, `repeat`, `retry*` and `delay`. A capture named `base_url` is refused too, and so is a line that
+  starts with `--`.
+- The path after `{{base_url}}` follows the scope's path rule: no `.` or `..` segment, no `%2e`, `%2f`, `%5c` or `%25`, no `;`.
 - A refused file ends the command with exit 4 before anything runs.
 
 ## Every flag `api_cmd.py` passes
