@@ -13,8 +13,7 @@ as a shell, so the guard refuses it as a shell wrapper instead of waving it thro
 from __future__ import annotations
 
 import re
-import shlex
-from typing import Dict, FrozenSet, List, Optional, Sequence
+from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 CLASS_RANK = {"observe": 0, "mutate": 1, "active-scan": 2, "exploit": 3}
 
@@ -59,6 +58,8 @@ _WRAPPERS = {
 
 # package runners -> options that take a value
 _NPX_VALUE = frozenset(("-p", "--package"))
+_NPX_CALL = _NPX_VALUE | frozenset(("-c", "--call"))      # `-c STRING` runs STRING in a shell
+_ENV_SPLIT = frozenset(("-S", "--split-string"))
 _PIPX_VALUE = frozenset(("--spec", "--python", "--pip-args", "--index-url"))
 _UVX_VALUE = frozenset(("--from", "--with", "-p", "--python", "--index", "--default-index", "--index-url",
                         "--extra-index-url", "--with-requirements", "--env-file", "--directory", "--project"))
@@ -80,16 +81,118 @@ def _base(word: str) -> str:
     return name[:-4] if name.endswith(".exe") else name
 
 
-def _skip_options(words: List[str], i: int, value_opts: FrozenSet[str]) -> int:
-    """Index after the leading options of `words[i:]`; options in `value_opts` take the next word."""
+def _scan_options(words: List[str], i: int, value_opts: FrozenSet[str]) -> Tuple[int, List[Tuple[str, Optional[str], int, int]]]:
+    """Walk the leading options of `words[i:]`; return the index after them and every option met.
+
+    A long option (`--user qa`, `--user=qa`) takes the next word when it is listed in `value_opts` and
+    has no `=`. A short-option cluster (`-nu qa`, `-uqa`, `-yc`) takes the next word when its last letter
+    takes a value, and nothing more when a value-taking letter is followed by the value itself. Each
+    option comes back as `(name, value, first word index, index after its words)`; `value` is None when
+    the command line ends before it. Linear in the number of words and letters.
+    """
+    found: List[Tuple[str, Optional[str], int, int]] = []
     while i < len(words):
         word = words[i]
         if word == "--":
-            return i + 1
+            return i + 1, found
         if not word.startswith("-") or word == "-":
-            return i
-        i += 2 if word in value_opts else 1
-    return i
+            return i, found
+        if word.startswith("--"):
+            name, eq, value = word.partition("=")
+            if eq:
+                found.append((name, value, i, i + 1))
+                i += 1
+            elif name in value_opts:
+                found.append((name, words[i + 1] if i + 1 < len(words) else None, i, i + 2))
+                i += 2
+            else:
+                found.append((name, None, i, i + 1))
+                i += 1
+            continue
+        for k in range(1, len(word)):
+            letter = "-" + word[k]
+            if letter not in value_opts:
+                continue
+            if k + 1 < len(word):                         # `-uqa`: the value is attached
+                found.append((letter, word[k + 1:], i, i + 1))
+                i += 1
+            else:                                         # `-nu qa`: the value is the next word
+                found.append((letter, words[i + 1] if i + 1 < len(words) else None, i, i + 2))
+                i += 2
+            break
+        else:
+            i += 1
+    return i, found
+
+
+def _skip_options(words: List[str], i: int, value_opts: FrozenSet[str]) -> int:
+    """Index after the leading options of `words[i:]`; see `_scan_options`."""
+    return _scan_options(words, i, value_opts)[0]
+
+
+_WORD_SPECIAL_RE = re.compile(r"[\s'\"\\]")
+_DQUOTE_SPECIAL_RE = re.compile(r"[\"\\]")
+
+
+def _split_words(text: str) -> List[str]:
+    """Split `text` into words the way a POSIX shell does (quotes and backslashes, no operators).
+
+    Raises ValueError for an unclosed quote or a trailing backslash. Unlike `shlex.split`, which
+    appends to one string character by character and so takes quadratic time on a long word, this
+    jumps from one special character to the next and is linear.
+    """
+    words: List[str] = []
+    parts: List[str] = []
+    started = False
+    i, n = 0, len(text)
+    while i < n:
+        match = _WORD_SPECIAL_RE.search(text, i)
+        if match is None:
+            parts.append(text[i:])
+            started = True
+            break
+        k = match.start()
+        if k > i:
+            parts.append(text[i:k])
+            started = True
+        char = text[k]
+        if char == "'":
+            end = text.find("'", k + 1)
+            if end < 0:
+                raise ValueError("no closing quotation")
+            parts.append(text[k + 1:end])
+            started = True
+            i = end + 1
+        elif char == '"':
+            i = k + 1
+            while True:
+                special = _DQUOTE_SPECIAL_RE.search(text, i)
+                if special is None:
+                    raise ValueError("no closing quotation")
+                parts.append(text[i:special.start()])
+                started = True
+                if text[special.start()] == '"':
+                    i = special.end()
+                    break
+                if special.end() >= n:
+                    raise ValueError("no escaped character")
+                escaped = text[special.end()]
+                parts.append(escaped if escaped in '"\\$`' else "\\" + escaped)
+                i = special.end() + 1
+        elif char == "\\":
+            if k + 1 >= n:
+                raise ValueError("no escaped character")
+            parts.append(text[k + 1])
+            started = True
+            i = k + 2
+        else:                                           # white space ends a word
+            if started:
+                words.append("".join(parts))
+                parts, started = [], False
+            i = k + 1
+    if started:
+        words.append("".join(parts))
+    return words
 
 
 def _package_tool(spec: str) -> str:
@@ -129,18 +232,10 @@ def _docker(words: List[str], i: int) -> str:
         return name
     j += 1
     entrypoint = None
-    while j < len(words):
-        word = words[j]
-        if word == "--":
-            j += 1
-            break
-        if not word.startswith("-") or word == "-":
-            break
-        if word == "--entrypoint" and j + 1 < len(words):
-            entrypoint = words[j + 1]
-        elif word.startswith("--entrypoint="):
-            entrypoint = word.split("=", 1)[1]
-        j += 2 if word in _DOCKER_VALUE else 1
+    j, options = _scan_options(words, j, _DOCKER_VALUE)
+    for option, value, _first, _after in options:
+        if option == "--entrypoint" and value:
+            entrypoint = value
     if j >= len(words):
         return name
     image = words[j]
@@ -177,13 +272,18 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
         name = _base(words[i])
         if name in _WRAPPERS:
             value_opts, positional = _WRAPPERS[name]
-            if name == "env" and i + 1 < len(words) and words[i + 1] in ("-S", "--split-string") and i + 2 < len(words):
-                try:
-                    words = words[:i] + shlex.split(words[i + 2]) + words[i + 3:]
-                except ValueError:
-                    return _UNREADABLE
-                continue
-            j = _skip_options(words, i + 1, value_opts)
+            if name == "env":
+                j, options = _scan_options(words, i + 1, value_opts | _ENV_SPLIT)
+                split = [o for o in options if o[0] in _ENV_SPLIT and o[1] is not None]
+                if split:                      # `env -S STRING`, `-SSTRING`, `--split-string=STRING`, `-iS STRING`
+                    _name, string, first, after = split[0]
+                    try:
+                        words = words[:first] + _split_words(string) + words[after:]
+                    except ValueError:
+                        return _UNREADABLE
+                    continue
+            else:
+                j = _skip_options(words, i + 1, value_opts)
             if name == "command" and any(w in ("-v", "-V") for w in words[i + 1:j]):
                 return name
             j += positional
@@ -192,9 +292,8 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
             i = j
             continue
         if name in ("npx", "bunx"):
-            j = _skip_options(words, i + 1, _NPX_VALUE)
-            if any(w == "-c" or w.startswith("--call") or (w.startswith("-c") and not w.startswith("--"))
-                   for w in words[i + 1:j]):          # options of npx itself, not of the tool it runs
+            j, options = _scan_options(words, i + 1, _NPX_CALL)
+            if any(o[0] in ("-c", "--call") for o in options):    # options of npx itself, not of the tool it runs
                 return _UNREADABLE
             return _package_tool(words[j]) if j < len(words) else name
         if name in ("pnpm", "yarn"):

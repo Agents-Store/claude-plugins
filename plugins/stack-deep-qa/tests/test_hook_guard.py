@@ -1,0 +1,320 @@
+"""The PreToolUse guard hook: what it denies, what it asks about, what it lets through."""
+from __future__ import annotations
+
+import json
+import shlex
+import subprocess
+import sys
+import time
+
+from helpers import *  # noqa: F401,F403  (puts the guard scripts and the hook on sys.path)
+import guard
+import tools
+from test_tools import CLUSTER_FORMS, DOCKER_FORMS, MORE_WRAPPERS
+
+FIXTURES = REPO / "tests/plugins/stack-deep-qa/hooks"
+DENY_MESSAGE = "stack-deep-qa: run {} through qa_guard.py run, so scope, rate limit and ledger apply."
+SCOPE_MESSAGE = "stack-deep-qa: this changes the QA scope or an approval; only the human confirms it."
+UNREADABLE_MESSAGE = "stack-deep-qa: could not read this command; confirm it does not run a scanner around the guard."
+CPU_LIMIT = 20.0      # seconds of process time per hostile command; a linear pass needs a small part of it
+
+
+def decision(command: str):
+    out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
+    return out and out["hookSpecificOutput"]["permissionDecision"]
+
+
+def write_decision(tool_name: str, **tool_input):
+    out = guard.decide({"tool_name": tool_name, "tool_input": tool_input})
+    return out and out["hookSpecificOutput"]["permissionDecision"]
+
+
+class HookGuard(unittest.TestCase):
+    def test_attack_tools_match_the_guard_table(self):
+        self.assertEqual(set(guard.ATTACK_TOOLS), set(tools.TOOL_MIN_CLASS))
+        self.assertEqual(guard.ZAP_IMAGES, frozenset({"zaproxy", "zap-stable", "zap-weekly", "zap-bare"}))
+        self.assertEqual(set(guard.ZAP_IMAGES), set(tools.ZAP_IMAGE_ALIASES))
+
+    def test_the_thirty_fixtures_are_there(self):
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 30)
+
+    def test_every_fixture_decision_also_holds_in_process(self):
+        for path in sorted(FIXTURES.glob("*.json")):
+            case = json.loads(path.read_text())
+            out = guard.decide(case["stdin"])
+            want = case["expect"].get("json", {}).get("hookSpecificOutput.permissionDecision")
+            self.assertEqual(out and out["hookSpecificOutput"]["permissionDecision"], want, path.name)
+
+    def test_hooks_json_is_the_decided_wiring(self):
+        data = json.loads((PLUGIN / "hooks/hooks.json").read_text())
+        entry, = data["hooks"]["PreToolUse"]
+        self.assertEqual(entry["matcher"], "Bash|Write|Edit|MultiEdit|NotebookEdit")
+        hook, = entry["hooks"]
+        self.assertEqual(hook["type"], "command")
+        self.assertEqual(hook["command"], 'python3 "${CLAUDE_PLUGIN_ROOT}/hooks/guard.py"')
+        self.assertEqual(hook["timeout"], 10)
+
+    def test_bad_stdin_fails_open(self):
+        r = subprocess.run([sys.executable, "-B", str(HOOKS / "guard.py")], input="{not json", text=True,
+                           capture_output=True)
+        self.assertEqual((r.returncode, r.stdout), (0, "")); self.assertIn("could not read", r.stderr)
+        for odd in ("", "[]", "null", '{"tool_name": "Bash", "tool_input": "x"}', '{"tool_name": 3}'):
+            r = subprocess.run([sys.executable, "-B", str(HOOKS / "guard.py")], input=odd, text=True,
+                               capture_output=True)
+            self.assertEqual((r.returncode, r.stdout), (0, ""), odd)
+
+    def test_the_hook_prints_one_json_object_for_a_decision(self):
+        event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "nuclei -u x"}}
+        r = subprocess.run([sys.executable, "-B", str(HOOKS / "guard.py")], input=json.dumps(event), text=True,
+                           capture_output=True)
+        self.assertEqual(r.returncode, 0)
+        out = json.loads(r.stdout)
+        self.assertEqual(out, {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                                      "permissionDecisionReason": DENY_MESSAGE.format("nuclei")}})
+
+    def test_messages(self):
+        reason = lambda out: out["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertEqual(reason(guard.decide({"tool_name": "Bash", "tool_input": {"command": "sqlmap -u x"}})),
+                         DENY_MESSAGE.format("sqlmap"))
+        self.assertEqual(reason(guard.decide({"tool_name": "Bash", "tool_input": {"command": "rm -rf .deep-qa"}})),
+                         SCOPE_MESSAGE)
+        self.assertEqual(reason(guard.decide({"tool_name": "Write", "tool_input": {"file_path": ".deep-qa/scope.yml"}})),
+                         SCOPE_MESSAGE)
+        self.assertEqual(reason(guard.decide({"tool_name": "Bash", "tool_input": {"command": "nuclei 'x"}})),
+                         UNREADABLE_MESSAGE)
+
+    def test_unparseable_command_with_a_tool_name_asks(self):
+        out = guard.decide({"tool_name": "Bash", "tool_input": {"command": "nuclei -u 'https://staging.example.test"}})
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertIsNone(decision("echo 'unterminated"))
+        self.assertIsNone(decision("echo trailing\\"))
+        self.assertEqual(decision("echo \"unterminated nuclei"), "ask")
+
+    def test_a_tool_name_as_an_argument_is_not_a_call(self):
+        for command in ("grep -n nuclei README.md", 'echo "run nuclei later"', "cat nuclei.yaml", "ls nmap-results",
+                        "git log --grep=sqlmap", "man nmap", "which nuclei", "command -v nuclei",
+                        "docker run --rm alpine echo nuclei", "docker build -t nuclei .", "docker pull projectdiscovery/nuclei",
+                        "npm test", "python3 -c 'print(1)'", "echo a#; echo b", "# nuclei -u x"):
+            self.assertIsNone(decision(command), command)
+
+    def test_direct_calls_are_denied(self):
+        for command in ("nuclei -u x", "/tmp/bin/NUCLEI.exe -u x", "FOO=1 BAR='a b' nmap x", "sudo -nu qa nmap x",
+                        "sudo -uqa nmap x", "timeout -k5 60 nuclei", "nice -n 5 env A=1 ffuf", "nohup sqlmap -u x &",
+                        "uvx --from schemathesis st run x", "npx -y @scope/dalfox@2", "pipx run schemathesis run x",
+                        "python3 -m schemathesis.cli run x", "python3 ./bin/zap-baseline.py -t x",
+                        "docker run --rm projectdiscovery/nuclei:v3 -u x", "podman create ghcr.io/zaproxy/zap-stable",
+                        "docker run img sqlmap -u x", "docker run --entrypoint sqlmap img", "docker run -itv v:/w img nmap",
+                        "echo hi; nuclei -u x", "echo hi && nuclei", "echo hi || nuclei", "echo hi | nuclei", "echo hi &\nnuclei",
+                        "echo hi\nnuclei -u x", "(nuclei -u x)", "echo $(nuclei -u x)", "echo `nuclei -u x`",
+                        'echo "$(nuclei -u x)"', 'echo "a `nuclei -u x` b"', "n\"uc\"lei -u x", "\\nuclei -u x", "$'nuclei' -u x",
+                        "echo a & nuclei", "cat x |& nuclei", "echo $(echo $(nuclei))",
+                        "if true; then nuclei -u x; fi", "{ nuclei -u x; }", "for i in 1 2; do nuclei $i; done",
+                        "while true; do nmap x; done", "! nuclei -u x", "echo a | while read l; do sqlmap $l; done"):
+            self.assertEqual(decision(command), "deny", command)
+        self.assertIsNone(decision("echo '$(nuclei -u x)'"))
+        self.assertIsNone(decision("echo '`nuclei -u x`'"))
+
+    def test_command_strings_are_read_R56(self):
+        for command in ('bash -c "nuclei -u x"', "sh -c 'nuclei -u x'", "zsh -c nuclei", "dash -c 'echo a; nuclei'",
+                        "bash -lc 'nuclei -u x'", "bash -o pipefail -c 'nuclei -u x'", "sudo bash -c 'nuclei'",
+                        'bash -c "sudo bash -c \'nuclei -u x\'"',
+                        'env -S "nuclei -u x"', "env -Snuclei", "env --split-string nuclei -u x",
+                        "env --split-string='nuclei -u x'", "env -iS 'A=1 nuclei'", "env -u HOME -S 'nmap x'",
+                        "npx -c 'nuclei -u x'", "npx --call 'nuclei -u x'", "npx --call=nuclei", "npx -yc 'nuclei -u x'",
+                        "bunx -c nuclei",
+                        'docker run alpine sh -c "nuclei -u x"', "docker run --entrypoint sh img -c 'nuclei -u x'",
+                        "docker run --entrypoint=bash img -c nuclei", "podman run img env A=1 sh -c 'nuclei'",
+                        "ssh host nuclei -u x", "ssh -p 2222 203.0.113.10 nuclei", "ssh -vp 2222 host nuclei",
+                        "ssh -o StrictHostKeyChecking=no -i key host 'nuclei -u x'", "ssh host -t nuclei", "ssh -l qa host nmap"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ("ssh host", "ssh -p 2222 host ls", "ssh -p 2222 host", "env -S 'echo hi'", "npx -c 'echo hi'",
+                        'bash -c "echo nuclei"', "bash script.sh -c nuclei", "bash -c", "docker run alpine sh -c 'echo hi'"):
+            self.assertIsNone(decision(command), command)
+
+    def test_a_string_it_cannot_read_asks_only_when_it_names_a_scanner(self):
+        for command in ("env -S \"nuclei 'unterminated\"", "bash -c \"nuclei 'x\"", "ssh host \"nuclei 'x\"",
+                        "npx -c \"nuclei 'x\"", "docker run alpine sh -c \"nuclei 'x\""):
+            self.assertEqual(decision(command), "ask", command)
+        for command in ("env -S \"echo 'unterminated\"", "bash -c \"echo 'x\"", "ssh host \"echo 'x\""):
+            self.assertIsNone(decision(command), command)
+        self.assertEqual(decision("nohup " * 40 + "nuclei -u x"), "ask")
+        self.assertIsNone(decision("nohup " * 40 + "echo hi"))
+        self.assertEqual(decision("nohup " * 5 + "nuclei -u x"), "deny")
+
+    def test_the_guards_own_commands_pass(self):
+        guard_py = '"$G/qa_guard.py"'
+        for command in (f"python3 {guard_py} run --target https://staging.example.test --class active-scan --run r --surface api -- nuclei -u x",
+                        "python3 qa_guard.py --root . run --target x --class active-scan -- docker run --rm zaproxy/zap-stable zap.sh",
+                        "python3 -B /tmp/p/qa_guard.py --root=. run --target x -- sqlmap -u x",
+                        "sudo python3 qa_guard.py run --target x --class exploit -- sqlmap -u x",
+                        "env A=1 python3.11 qa_guard.py run --target x --class load -- k6 run t.js",
+                        "python3 qa_guard.py check --target x --class observe", "python3 qa_guard.py scope show"):
+            self.assertIsNone(decision(command), command)
+        for command in ("python3 qa_guard.py scope show && nuclei -u x", "python3 qa_guard.py check -- nuclei -u x; nmap x",
+                        "python3 qa_guard.py run --target x -- nuclei; nmap x", "python3 qa_guard.py run x\nsqlmap x",
+                        "python3 qa_guard.py run --target x -- nuclei && nuclei -u y"):
+            self.assertEqual(decision(command), "deny", command)
+
+    def test_guarded_state_asks(self):
+        for command in ("printf x > .deep-qa/scope.yml", "echo x >> .deep-qa/approvals/apr-1.json", "echo x>.deep-qa/scope.yml",
+                        "cat a >| .deep-qa/scope.yml", "echo x &> .deep-qa/scope.yml", "cat .deep-qa/scope.yml > .deep-qa/scope.yml",
+                        "echo x | tee .deep-qa/scope.yml", "mv a .deep-qa/scope.yml", "cp a ./.deep-qa/scope.yml",
+                        "rm .deep-qa/scope.yml", "rm -rf .deep-qa", "rm -rf .deep-qa/", "mv .deep-qa old", "rm -rf ./.deep-qa",
+                        "rm -r .deep-qa/runs", "rm .deep-qa/runs/r1/ledger.jsonl", "sed -i s/a/b/ .deep-qa/scope.yml",
+                        "git checkout -- .deep-qa/scope.yml", "git rm .deep-qa/approvals/apr-1.json", "touch .deep-qa/approvals/x",
+                        "echo x > .deep-qa//" + "approvals/x", "echo x > .deep-qa/./scope.yml", "echo x > a/../.deep-qa/scope.yml",
+                        "echo x > .deep-qa/runs/../scope.yml", "echo x > .deep-qa/runs/r/ledger.jsonl",
+                        'python3 -c "open(\'.deep-qa/scope.yml\', \'a\').write(\'x\')"', "perl -pi -e 1 .deep-qa/scope.yml",
+                        "find .deep-qa -delete", "git diff --output=.deep-qa/scope.yml", "cat x > '.deep-qa/scope.yml'",
+                        "cd proj && echo x > proj/.deep-qa/scope.yml", "echo x > /tmp/p/.deep-qa/approvals/a",
+                        "python3 qa_guard.py approve grant --run r --target-id t --class mutate --flow f --answer yes",
+                        "sudo python3 /tmp/x/qa_guard.py --root . approve grant --run r", "echo y | python3 qa_guard.py approve grant",
+                        "printf 'x > .deep-qa/scope.yml", "echo x > .deep-qa/scope.yml &&"):
+            self.assertEqual(decision(command), "ask", command)
+
+    def test_reading_guarded_state_and_nearby_files_is_silent(self):
+        for command in ("cat .deep-qa/scope.yml", "ls .deep-qa/approvals", "head -n 3 .deep-qa/runs/r/ledger.jsonl",
+                        "grep -r nuclei .deep-qa", "sudo cat .deep-qa/scope.yml", "diff a .deep-qa/scope.yml",
+                        "git diff .deep-qa/scope.yml", "git -C proj log -- .deep-qa/scope.yml", "git status .deep-qa",
+                        "wc -l .deep-qa/scope.yml; ls .deep-qa", "cat .deep-qa/scope.yml | grep x",
+                        "cat .deep-qa/scope.draft.yml > .deep-qa/scope.draft.yml.bak", "echo x > .deep-qa/findings/f-1.json",
+                        "echo x > .deep-qa-old/scope.yml", "echo x > my.deep-qa/scope.yml", "mkdir -p .deep-qa/findings",
+                        "echo x > .deep-qa/approvals-notes.md", "echo x > .deep-qa/scope.yml.bak", "git commit -m 'protect .deep-qa'",
+                        "python3 qa_guard.py ledger append --run r --event e", "python3 qa_guard.py check --target x --class observe",
+                        "echo $(cat .deep-qa/scope.yml)", "stat .deep-qa/scope.yml", "echo x 2> /dev/null", "cat a 2>&1 | head"):
+            self.assertIsNone(decision(command), command)
+
+    def test_write_tools(self):
+        for tool_name, key in (("Write", "file_path"), ("Edit", "file_path"), ("MultiEdit", "file_path"),
+                               ("NotebookEdit", "notebook_path")):
+            for path in (".deep-qa/scope.yml", "./.deep-qa/scope.yml", "a/../.deep-qa/scope.yml",
+                         "/tmp/p/.deep-qa/approvals/apr-1.json", ".deep-qa/runs/r/ledger.jsonl", ".deep-qa//scope.yml",
+                         ".deep-qa/approvals", ".deep-qa", ".deep-qa/", ".deep-qa/runs", "x/.deep-qa/scope.yml"):
+                self.assertEqual(write_decision(tool_name, **{key: path}), "ask", (tool_name, path))
+            for path in (".deep-qa/scope.draft.yml", "src/app.py", ".deep-qa/findings/f.json", ".deep-qa/runs/r/state.json",
+                         ".deep-qa-old/scope.yml", "my.deep-qa/scope.yml", ".deep-qa/runs/r/ledger.jsonl.bak", "", "scope.yml"):
+                self.assertIsNone(write_decision(tool_name, **{key: path}), (tool_name, path))
+        self.assertIsNone(write_decision("Write"))
+        self.assertIsNone(write_decision("Write", file_path=3))
+        self.assertIsNone(write_decision("Read", file_path=".deep-qa/scope.yml"))
+        self.assertIsNone(guard.decide({"tool_name": "Bash"}))
+        self.assertIsNone(guard.decide({"tool_name": "Bash", "tool_input": {"command": 3}}))
+        self.assertIsNone(guard.decide({}))
+
+    def test_path_is_guarded(self):
+        self.assertTrue(guard.path_is_guarded(".deep-qa/scope.yml"))
+        self.assertTrue(guard.path_is_guarded("a/b/../../.deep-qa/runs/r/ledger.jsonl"))
+        self.assertFalse(guard.path_is_guarded(".deep-qa/scope.draft.yml"))
+        self.assertFalse(guard.path_is_guarded(".deep-qa/../scope.yml"))
+
+    def test_segments(self):
+        self.assertEqual(guard.segments("a b; c && d || e | f & g\nh (i)"),
+                         [["a", "b"], ["c"], ["d"], ["e"], ["f"], ["g"], ["h"], ["i"]])
+        self.assertEqual(guard.segments("echo 'a;b' \"c|d\" e\\;f"), [["echo", "a;b", "c|d", "e;f"]])
+        self.assertEqual(guard.segments("`echo a`"), [["echo", "a"]])
+        self.assertEqual(guard.segments("x > y"), [["x", ">", "y"]])
+        self.assertEqual(guard.segments("bash -c 'echo a; echo b'"),
+                         [["bash", "-c", "echo a; echo b"], ["echo", "a"], ["echo", "b"]])
+        self.assertEqual(guard.segments("ssh -p 22 host ls -l"), [["ssh", "-p", "22", "host", "ls", "-l"], ["ls", "-l"]])
+        self.assertEqual(guard.segments("echo 'x"), [])
+        self.assertEqual(guard.segments(""), [])
+        self.assertEqual(guard.segments("a # b ; c"), [["a", "#", "b"], ["c"]])
+
+    def test_direct_attack_names_the_tool(self):
+        self.assertEqual(guard.direct_attack("sudo -u qa sqlmap -u x"), "sqlmap")
+        self.assertEqual(guard.direct_attack("docker run --rm ghcr.io/zaproxy/zaproxy:stable zap-full-scan.py"), "zaproxy")
+        self.assertEqual(guard.direct_attack("docker run --rm ghcr.io/zaproxy/zaproxy:stable"), "zaproxy")
+        self.assertIsNone(guard.direct_attack("grep nuclei x"))
+
+    def test_touches_guarded_state(self):
+        self.assertTrue(guard.touches_guarded_state("rm .deep-qa/scope.yml"))
+        self.assertTrue(guard.touches_guarded_state("python3 qa_guard.py approve grant --run r"))
+        self.assertFalse(guard.touches_guarded_state("cat .deep-qa/scope.yml"))
+        self.assertFalse(guard.touches_guarded_state("ls"))
+
+    # --- parity with tools.tool_of (R59) -------------------------------------------------------
+
+    def test_the_hook_and_the_guard_agree_on_every_wrapper_form(self):
+        forms = {}
+        for data in (MORE_WRAPPERS, DOCKER_FORMS, CLUSTER_FORMS):
+            forms.update(data)
+        self.assertGreater(len(forms), 70)
+        for argv in forms:
+            argv = list(argv)
+            command = shlex.join(argv)
+            tool = tools.tool_of(argv)
+            found = guard.direct_attack(command)
+            if tools.required_class(argv) is not None:
+                self.assertIsNotNone(found, argv)
+            if tool not in tools.TOOL_MIN_CLASS and tool not in tools.SHELLS:
+                self.assertIsNone(found, (argv, tool, found))
+            if tool in tools.TOOL_MIN_CLASS:
+                self.assertIsNotNone(found, argv)
+
+    # --- linear time on hostile input (R76) -------------------------------------------------------
+
+    def test_hostile_commands_are_read_in_linear_time(self):
+        size = 1 << 20
+        cases = {
+            "name run": "a" * size,
+            "name run before a tool": "x" * size + " nuclei -u y",
+            "path run": "/" * size + "nuclei",
+            "semicolons": ";" * size,
+            "separated semicolons": "; " * (size // 2),
+            "ampersands": "&" * size,
+            "pipes": "| " * (size // 2),
+            "newlines": "\n" * size,
+            "unclosed single quote": "echo '" + "a" * size,
+            "unclosed double quote with escapes": 'echo "' + "\\" * size,
+            "unclosed double quote with substitutions": 'echo "' + "$(" * (size // 2),
+            "dollar paren nesting": "$(" * (size // 2),
+            "backtick nesting": "`" * size,
+            "quoted backticks": '"`" ' * (size // 4),
+            "quoted substitutions": '"$(a)" ' * (size // 7),
+            "escaped substitutions": '"\\$(a)" ' * (size // 8),
+            "ansi quotes": "$'a\\'b' " * (size // 8),
+            "many quoted words": "'a' " * (size // 4),
+            "many empty words": '"" ' * (size // 3),
+            "escapes": "\\a" * (size // 2),
+            "assignments": "A=1 " * (size // 4) + "nuclei",
+            "one long assignment": "A=" + "b" * size + " nuclei",
+            "many short wrappers": "nohup " * (size // 6) + "nuclei",
+            "wrappers with options": "sudo -n " * (size // 8) + "nuclei",
+            "wrapper options": "sudo " + "-n " * (size // 3) + "nuclei",
+            "one long cluster": "sudo -" + "n" * size + " nuclei",
+            "env split strings": "env -S 'env -S ' " * (size // 17),
+            "docker chain": "docker run --entrypoint a img " * (size // 30),
+            "docker options": "docker run " + "-it " * (size // 4) + "img nuclei",
+            "ssh chain": "ssh h " * (size // 6),
+            "ssh options": "ssh " + "-v " * (size // 3) + "h nuclei",
+            "shell c chain": "bash -c " * (size // 8),
+            "nested shell strings": "bash -c 'bash -c \\'bash -c " * (size // 28),
+            "npx options": "npx " + "-y " * (size // 3) + "nuclei",
+            "python options": "python3 " + "-B " * (size // 3) + "x.py",
+            "guard runs": "python3 qa_guard.py run -- nuclei; " * (size // 35),
+            "guarded mentions": ".deep-qa/scope.yml " * (size // 19),
+            "guarded folder mentions": ".deep-qa" * (size // 8),
+            "guarded paths": "x > .deep-qa/../" * (size // 16),
+            "attack words in text": "echo 'unclosed " + "nuclei " * (size // 7),
+            "redirects": "> " * (size // 2),
+        }
+        slowest = (0.0, "")
+        for name, command in cases.items():
+            start = time.process_time()
+            guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
+            elapsed = time.process_time() - start
+            slowest = max(slowest, (elapsed, name))
+            self.assertLess(elapsed, CPU_LIMIT, name)
+        self.assertLess(slowest[0], CPU_LIMIT, slowest)
+
+    def test_a_hostile_path_is_read_in_linear_time(self):
+        size = 1 << 20
+        for path in (".deep-qa/" * (size // 9), "/" * size, "../" * (size // 3) + ".deep-qa/scope.yml", "a" * size,
+                     ".deep-qa" * (size // 8), "./" * (size // 2)):
+            start = time.process_time()
+            guard.decide({"tool_name": "Write", "tool_input": {"file_path": path}})
+            self.assertLess(time.process_time() - start, CPU_LIMIT)
+
+
+if __name__ == "__main__":
+    unittest.main()

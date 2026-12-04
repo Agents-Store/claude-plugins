@@ -16,6 +16,100 @@ BRIEF_TABLE = {
 }
 
 
+MORE_WRAPPERS = {
+    ("A=1", "B=two words", "nuclei"): "nuclei",
+    ("env", "-u", "HOME", "-C", "work", "nmap", "x"): "nmap",
+    ("env", "-i", "--", "nmap"): "nmap",
+    ("env", "-S", "nuclei -u x"): "nuclei",
+    ("sudo", "-n", "-g", "qa", "-h", "box", "ffuf"): "ffuf",
+    ("sudo", "--user=qa", "ffuf"): "ffuf",
+    ("sudo", "--user", "qa", "ffuf"): "ffuf",
+    ("doas", "-u", "qa", "nikto"): "nikto",
+    ("nice", "-n", "10", "nuclei"): "nuclei",
+    ("nice", "-10", "nuclei"): "nuclei",
+    ("nohup", "nuclei"): "nuclei",
+    ("timeout", "-k", "5", "-s", "KILL", "60", "nuclei"): "nuclei",
+    ("timeout", "--signal=KILL", "60", "nuclei"): "nuclei",
+    ("timeout", "--foreground", "1m", "nuclei"): "nuclei",
+    ("time", "-p", "sqlmap"): "sqlmap",
+    ("stdbuf", "-oL", "-e", "0", "nuclei"): "nuclei",
+    ("ionice", "-c", "3", "nmap"): "nmap",
+    ("exec", "-a", "x", "nuclei"): "nuclei",
+    ("command", "nuclei"): "nuclei",
+    ("command", "-v", "nuclei"): "command",
+    ("nice", "env", "A=1", "sudo", "timeout", "9", "nohup", "./bin/nuclei"): "nuclei",
+    ("bunx", "--bun", "nuclei@1.2.3"): "nuclei",
+    ("npx", "--package", "foo", "sqlmap"): "sqlmap",
+    ("npx", "-y", "@scope/dalfox@2"): "dalfox",
+    ("npx", "-c", "nuclei -u x"): "sh",
+    ("npx", "--call=nuclei -u x"): "sh",
+    ("npx", "nuclei", "-c", "config.yaml"): "nuclei",
+    ("pnpm", "dlx", "sqlmap"): "sqlmap",
+    ("pnpm", "install"): "pnpm",
+    ("yarn", "dlx", "ffuf"): "ffuf",
+    ("pipx", "run", "--spec", "schemathesis==4", "st", "run"): "st",
+    ("uvx", "--from", "schemathesis", "st"): "st",
+    ("uv", "tool", "run", "nikto==1"): "nikto",
+    ("python3", "-B", "-W", "ignore", "-m", "schemathesis.cli", "run"): "schemathesis",
+    ("python3.11", "./bin/zap-baseline.py", "-t", "x"): "zap-baseline.py",
+    ("python3", "-c", "print(1)"): "python3",
+    ("python3",): "python3",
+    ("./bin/NUCLEI.exe", "-u", "x"): "nuclei",
+    ("sudo",): "sudo",
+    ("timeout",): "timeout",
+}
+
+DOCKER_FORMS = {
+    ("docker", "run", "-e", "A=1", "-v", "vol:work", "--name", "x", "img", "sqlmap"): "sqlmap",
+    ("podman", "create", "--rm", "img", "nuclei"): "nuclei",
+    ("docker", "container", "run", "--rm", "projectdiscovery/nuclei:v3"): "nuclei",
+    ("docker", "-H", "tcp://scan.example.test", "run", "projectdiscovery/nuclei"): "nuclei",
+    ("docker", "run", "--entrypoint", "sqlmap", "img", "-u", "x"): "sqlmap",
+    ("docker", "run", "--entrypoint=sqlmap", "img", "-u", "x"): "sqlmap",
+    ("docker", "run", "--env=A=1", "-it", "registry.example.test/team/nuclei:v3@sha256:" + "0" * 64): "nuclei",
+    ("docker", "run", "img", "timeout", "5", "nuclei", "-u", "x"): "nuclei",
+    ("docker", "run", "--rm", "zaproxy/zap-stable", "zap.sh", "-daemon"): "zap.sh",
+    ("docker", "run", "--rm", "zaproxy/zap-weekly"): "zap.sh",
+    ("docker", "run", "--rm", "zaproxy/zap-bare"): "zap.sh",
+    ("docker", "run", "--rm", "alpine", "sh", "-c", "x"): "sh",
+    ("docker", "run", "alpine", "echo", "hi"): "alpine",
+    ("docker", "run", "--rm"): "docker",
+    ("docker", "ps"): "docker",
+    ("docker",): "docker",
+}
+
+# Short-option clusters and attached forms (R57): the guard and the hook must agree on these.
+CLUSTER_FORMS = {
+    ("sudo", "-nu", "qa", "nmap", "x"): "nmap",
+    ("sudo", "-uqa", "nmap", "x"): "nmap",
+    ("sudo", "-nuqa", "nmap", "x"): "nmap",
+    ("sudo", "-nE", "-u", "qa", "nmap"): "nmap",
+    ("doas", "-nu", "qa", "nikto"): "nikto",
+    ("timeout", "-k5", "60", "nuclei"): "nuclei",
+    ("timeout", "-sKILL", "-k", "5", "60", "nuclei"): "nuclei",
+    ("nice", "-n10", "nuclei"): "nuclei",
+    ("env", "-iu", "HOME", "nmap", "x"): "nmap",
+    ("env", "-uHOME", "nmap", "x"): "nmap",
+    ("env", "--split-string=nuclei -u x"): "nuclei",
+    ("env", "--split-string", "nuclei -u x"): "nuclei",
+    ("env", "-Snuclei -u x"): "nuclei",
+    ("env", "-i", "-S", "nuclei -u x"): "nuclei",
+    ("env", "-iS", "nuclei -u x"): "nuclei",
+    ("env", "-u", "HOME", "-S", "A=1 nmap x"): "nmap",
+    ("env", "-S", "nice -n 5", "nuclei"): "nuclei",
+    ("env", "-S"): "env",
+    ("env", "-Snuclei 'unterminated"): "sh",
+    ("npx", "-yc", "nuclei -u x"): "sh",
+    ("npx", "-y", "-c", "nuclei -u x"): "sh",
+    ("npx", "-yp", "foo", "sqlmap"): "sqlmap",
+    ("npx", "-pfoo", "sqlmap"): "sqlmap",
+    ("docker", "run", "-itv", "vol:/w", "img", "sqlmap"): "sqlmap",
+    ("docker", "run", "-uroot", "img", "nuclei"): "nuclei",
+    ("docker", "run", "-itu", "root", "--rm", "projectdiscovery/nuclei:v3"): "nuclei",
+    ("docker", "-lDEBUG", "run", "projectdiscovery/nuclei"): "nuclei",
+}
+
+
 class Tools(unittest.TestCase):
     def test_the_table_is_exactly_the_decided_rows(self):
         self.assertEqual(TOOL_MIN_CLASS, BRIEF_TABLE)
@@ -39,50 +133,23 @@ class Tools(unittest.TestCase):
             self.assertEqual(tool_of(list(argv)), tool, argv)
 
     def test_more_wrappers(self):
-        cases = {
-            ("A=1", "B=two words", "nuclei"): "nuclei",
-            ("env", "-u", "HOME", "-C", "work", "nmap", "x"): "nmap",
-            ("env", "-i", "--", "nmap"): "nmap",
-            ("env", "-S", "nuclei -u x"): "nuclei",
-            ("sudo", "-n", "-g", "qa", "-h", "box", "ffuf"): "ffuf",
-            ("sudo", "--user=qa", "ffuf"): "ffuf",
-            ("sudo", "--user", "qa", "ffuf"): "ffuf",
-            ("doas", "-u", "qa", "nikto"): "nikto",
-            ("nice", "-n", "10", "nuclei"): "nuclei",
-            ("nice", "-10", "nuclei"): "nuclei",
-            ("nohup", "nuclei"): "nuclei",
-            ("timeout", "-k", "5", "-s", "KILL", "60", "nuclei"): "nuclei",
-            ("timeout", "--signal=KILL", "60", "nuclei"): "nuclei",
-            ("timeout", "--foreground", "1m", "nuclei"): "nuclei",
-            ("time", "-p", "sqlmap"): "sqlmap",
-            ("stdbuf", "-oL", "-e", "0", "nuclei"): "nuclei",
-            ("ionice", "-c", "3", "nmap"): "nmap",
-            ("exec", "-a", "x", "nuclei"): "nuclei",
-            ("command", "nuclei"): "nuclei",
-            ("command", "-v", "nuclei"): "command",
-            ("nice", "env", "A=1", "sudo", "timeout", "9", "nohup", "./bin/nuclei"): "nuclei",
-            ("bunx", "--bun", "nuclei@1.2.3"): "nuclei",
-            ("npx", "--package", "foo", "sqlmap"): "sqlmap",
-            ("npx", "-y", "@scope/dalfox@2"): "dalfox",
-            ("npx", "-c", "nuclei -u x"): "sh",
-            ("npx", "--call=nuclei -u x"): "sh",
-            ("npx", "nuclei", "-c", "config.yaml"): "nuclei",
-            ("pnpm", "dlx", "sqlmap"): "sqlmap",
-            ("pnpm", "install"): "pnpm",
-            ("yarn", "dlx", "ffuf"): "ffuf",
-            ("pipx", "run", "--spec", "schemathesis==4", "st", "run"): "st",
-            ("uvx", "--from", "schemathesis", "st"): "st",
-            ("uv", "tool", "run", "nikto==1"): "nikto",
-            ("python3", "-B", "-W", "ignore", "-m", "schemathesis.cli", "run"): "schemathesis",
-            ("python3.11", "./bin/zap-baseline.py", "-t", "x"): "zap-baseline.py",
-            ("python3", "-c", "print(1)"): "python3",
-            ("python3",): "python3",
-            ("./bin/NUCLEI.exe", "-u", "x"): "nuclei",
-            ("sudo",): "sudo",
-            ("timeout",): "timeout",
-        }
-        for argv, tool in cases.items():
+        for argv, tool in MORE_WRAPPERS.items():
             self.assertEqual(tool_of(list(argv)), tool, argv)
+
+    def test_short_option_clusters_and_attached_forms(self):
+        for argv, tool in CLUSTER_FORMS.items():
+            self.assertEqual(tool_of(list(argv)), tool, argv)
+
+    def test_a_hostile_argv_is_read_in_linear_time(self):
+        import time
+        size = 1 << 20
+        for argv in (["A=" + "b" * size, "nuclei"], ["sudo", "-" + "n" * size, "nuclei"],
+                     ["nohup"] * (size // 8) + ["nuclei"], ["sudo"] + ["-n"] * (size // 4) + ["nuclei"],
+                     ["env", "-S", "a " * (size // 2)], ["env", "-S", "a" * size], ["env", "-S", "'" + "a" * size],
+                     ["env", "-S", '"' + "\\" * size], ["env", "-S", "\\a" * (size // 2)], ["env"] + ["-S", "x"] * (size // 8),["docker", "run"] + ["-it"] * (size // 4) + ["img", "x"]):
+            start = time.process_time()
+            tool_of(argv)
+            self.assertLess(time.process_time() - start, 5.0)
 
     def test_a_command_string_it_cannot_read_is_reported_as_a_shell(self):
         def nuclei_after(count):
@@ -110,25 +177,7 @@ class Tools(unittest.TestCase):
         self.assertIsNone(tool_of(["A=1"]))
 
     def test_docker_forms(self):
-        cases = {
-            ("docker", "run", "-e", "A=1", "-v", "vol:work", "--name", "x", "img", "sqlmap"): "sqlmap",
-            ("podman", "create", "--rm", "img", "nuclei"): "nuclei",
-            ("docker", "container", "run", "--rm", "projectdiscovery/nuclei:v3"): "nuclei",
-            ("docker", "-H", "tcp://scan.example.test", "run", "projectdiscovery/nuclei"): "nuclei",
-            ("docker", "run", "--entrypoint", "sqlmap", "img", "-u", "x"): "sqlmap",
-            ("docker", "run", "--entrypoint=sqlmap", "img", "-u", "x"): "sqlmap",
-            ("docker", "run", "--env=A=1", "-it", "registry.example.test/team/nuclei:v3@sha256:" + "0" * 64): "nuclei",
-            ("docker", "run", "img", "timeout", "5", "nuclei", "-u", "x"): "nuclei",
-            ("docker", "run", "--rm", "zaproxy/zap-stable", "zap.sh", "-daemon"): "zap.sh",
-            ("docker", "run", "--rm", "zaproxy/zap-weekly"): "zap.sh",
-            ("docker", "run", "--rm", "zaproxy/zap-bare"): "zap.sh",
-            ("docker", "run", "--rm", "alpine", "sh", "-c", "x"): "sh",
-            ("docker", "run", "alpine", "echo", "hi"): "alpine",
-            ("docker", "run", "--rm"): "docker",
-            ("docker", "ps"): "docker",
-            ("docker",): "docker",
-        }
-        for argv, tool in cases.items():
+        for argv, tool in DOCKER_FORMS.items():
             self.assertEqual(tool_of(list(argv)), tool, argv)
 
     def test_required_class_table(self):
