@@ -1,0 +1,251 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from helpers import *  # noqa: F401,F403
+import origins
+
+VIEW = {"targets": [
+            {"id": "local", "kind": "host", "match": "localhost", "env": "local", "classes": ["observe", "mutate"]},
+            {"id": "prod", "kind": "url", "match": "https://shop.example.test/", "env": "production", "classes": ["observe"]},
+            {"id": "wide", "kind": "host", "match": "*.example.test", "env": "staging", "classes": ["observe"]},
+            {"id": "lab", "kind": "cidr", "match": "10.0.0.0/24", "env": "local", "classes": ["observe"]},
+            {"id": "app", "kind": "app", "match": "com.example.shop", "env": "local", "classes": ["observe"]}],
+        "third_party": ["https://cdn.example.test"]}
+POLICY = origins.build(VIEW)
+ASSETS = WEBQA.parent / "assets"
+WEB_FIXTURES = PLUGIN / "tests/fixtures/web"
+
+
+def node_can_strip_types():
+    node = shutil.which("node")
+    if not node:
+        return None, "node is not installed"
+    major, minor = (int(x) for x in subprocess.run([node, "-p", "process.versions.node"], capture_output=True,
+                                                 text=True).stdout.split(".")[:2])
+    if (major, minor) < (22, 6):
+        return None, "node cannot strip types"
+    return node, ""
+
+
+class Policy(unittest.TestCase):
+    def test_policy_lists_scope_origins_and_third_parties(self):
+        self.assertIn({"scheme": "*", "host": "localhost", "port": "*"}, POLICY["targets"])
+        self.assertIn({"scheme": "https", "host": "shop.example.test", "port": 443}, POLICY["targets"])
+        self.assertEqual(POLICY["third_party"], [{"scheme": "https", "host": "cdn.example.test", "port": 443}])
+        self.assertEqual(POLICY["service_workers"], "block")
+
+    def test_wildcard_hosts_and_cidrs_are_not_expanded(self):
+        self.assertEqual(sorted(s["target"] for s in POLICY["skipped"]), ["lab", "wide"])
+        self.assertFalse(origins.allowed(POLICY, "https://a.example.test/"))
+        self.assertFalse(origins.allowed(POLICY, "http://10.0.0.5/"))
+
+    def test_allowed_matches_scheme_host_and_port(self):
+        rows = [("https://shop.example.test/cart", True), ("https://SHOP.example.test./cart", True),
+                ("http://shop.example.test/", False), ("https://shop.example.test:8443/", False),
+                ("wss://shop.example.test/live", True), ("ws://shop.example.test/live", False),
+                ("http://localhost:%d/" % 3000, True), ("https://localhost/", True),
+                ("https://shop.example.test.evil.example.com/", False), ("https://evil.example.com/?u=shop.example.test", False),
+                ("data:text/plain,hi", True), ("blob:https://shop.example.test/x", True), ("about:blank", True),
+                ("file:///tmp/outside.txt", False), ("javascript:void(0)", False), ("not a url", False)]
+        for url, want in rows:
+            self.assertIs(origins.allowed(POLICY, url), want, url)
+
+    def test_urls_a_browser_could_read_differently_are_refused(self):
+        rows = ["https://evil.example.com\\@shop.example.test/", "https://shop.example.test\t.evil.example.com/",
+                "https://shop.example.test%2eevil.example.com/", "https://shop.example.test:80:81/",
+                "https://shop.example.test:0/", "https://Kop.example.test/", "https://[::1/",
+                "https:shop.example.test", "https://user@evil.example.com:443@evil.example.org/"]
+        for url in rows:
+            self.assertFalse(origins.allowed(POLICY, url), url)
+        self.assertTrue(origins.allowed(POLICY, "https://user:pw@shop.example.test/"))
+
+    def test_third_party_origins_allow_only_reads(self):
+        self.assertTrue(origins.allowed(POLICY, "https://cdn.example.test/lib.js", "GET"))
+        self.assertFalse(origins.allowed(POLICY, "https://cdn.example.test/collect", "POST"))
+
+    def test_resolver_rule_maps_every_other_host_to_nothing(self):          # Review Focus 1
+        self.assertEqual(POLICY["host_resolver_rules"],
+                         "MAP * ~NOTFOUND, EXCLUDE cdn.example.test, EXCLUDE localhost, EXCLUDE shop.example.test")
+
+    def test_ip_hosts_need_no_resolver_exclusion(self):
+        view = {"targets": [{"id": "ip", "kind": "host", "match": "192.0.2.7", "env": "local", "classes": ["observe"]},
+                            {"id": "v6", "kind": "url", "match": "http://[2001:db8::1]:8080/", "env": "local",
+                             "classes": ["observe"]}], "third_party": []}
+        policy = origins.build(view)
+        self.assertEqual(policy["host_resolver_rules"], "MAP * ~NOTFOUND")
+        self.assertTrue(origins.allowed(policy, "http://192.0.2.7:9000/"))
+        self.assertTrue(origins.allowed(policy, "http://[2001:db8::1]:8080/x"))
+        self.assertFalse(origins.allowed(policy, "http://[2001:db8::1]:8081/x"))
+
+    def test_non_ascii_hosts_are_skipped(self):
+        view = {"targets": [{"id": "idn", "kind": "host", "match": "bücher.example.test", "env": "local",
+                             "classes": ["observe"]}], "third_party": []}
+        policy = origins.build(view)
+        self.assertEqual(policy["targets"], [])
+        self.assertEqual([s["target"] for s in policy["skipped"]], ["idn"])
+
+    def test_cli_config_carries_the_resolver_rule_and_allowed_origins(self):
+        cfg = origins.cli_config(POLICY)
+        self.assertIn("--host-resolver-rules=" + POLICY["host_resolver_rules"], cfg["browser"]["launchOptions"]["args"])
+        self.assertEqual(cfg["browser"]["contextOptions"]["serviceWorkers"], "block")
+        self.assertTrue(cfg["browser"]["isolated"])
+        self.assertNotIn("executablePath", cfg["browser"]["launchOptions"])
+        self.assertEqual(sorted(cfg["network"]["allowedOrigins"]),
+                         ["http://localhost:*", "https://cdn.example.test", "https://localhost:*", "https://shop.example.test"])
+
+    def test_cli_config_points_at_the_provisioned_chromium(self):               # Ruling T8-d1
+        cfg = origins.cli_config(POLICY, executable_path="/tmp/chromium/chrome")
+        self.assertEqual(cfg["browser"]["launchOptions"]["executablePath"], "/tmp/chromium/chrome")
+
+    def test_find_chromium_needs_exactly_one_build(self):
+        tools = make_project(self, {"playwright-chromium/1.65.2/chromium-1200/chrome-linux64/chrome": ""})
+        env = {"DEEP_QA_TOOLS_DIR": str(tools)}
+        found = origins.find_chromium(env)
+        self.assertEqual(found, tools / "playwright-chromium/1.65.2/chromium-1200/chrome-linux64/chrome")
+        other = tools / "playwright-chromium/1.65.2/chromium-1300/chrome-linux64"
+        other.mkdir(parents=True)
+        (other / "chrome").write_text("")
+        self.assertIsNone(origins.find_chromium(env))
+        self.assertIsNone(origins.find_chromium({"DEEP_QA_TOOLS_DIR": str(tools / "nowhere")}))
+
+    def test_policy_blocks_websockets_and_service_workers(self):              # Review Focus 1
+        fixture = (ASSETS / "deep-qa-fixture.ts").read_text()
+        for needle in ("routeWebSocket", "serviceWorkers: 'block'", "abort('blockedbyclient')",
+                       "export const REQUIRE_POLICY = true", "content: 'omit'"):
+            self.assertIn(needle, fixture)
+        self.assertFalse(origins.allowed(POLICY, "wss://evil.example.com/socket"))
+
+    def test_policy_parity_with_node(self):
+        node, why = node_can_strip_types()
+        if not node:
+            self.skipTest(why)
+        urls = ["https://shop.example.test/a", "http://shop.example.test/", "about:blank",
+                "https://cdn.example.test/x", "wss://shop.example.test/s"]
+        out = subprocess.run([node, "--experimental-strip-types", str(PLUGIN / "tests/fixtures/web/policy-parity.mjs")],
+                             input=json.dumps({"policy": POLICY, "urls": urls}), capture_output=True, text=True, timeout=60)
+        self.assertEqual(json.loads(out.stdout), [origins.allowed(POLICY, u) for u in urls], out.stderr)
+
+    def test_policy_parity_with_node_on_hostile_urls(self):
+        node, why = node_can_strip_types()
+        if not node:
+            self.skipTest(why)
+        urls = ["https://evil.example.com\\@shop.example.test/", "https://SHOP.example.test./x", "https://shop.example.test:0/",
+                "https://shop.example.test:443/x", "http://localhost:%d/" % 3000, "https://Kop.example.test/",
+                "https://user:pw@shop.example.test/", "javascript:void(0)", "file:///tmp/x", "data:text/plain,a b",
+                "ws://localhost:%d/s" % 3000, "https://[::1]/", "https://shop.example.test:80:81/", "https:shop.example.test"]
+        out = subprocess.run([node, "--experimental-strip-types", str(WEB_FIXTURES / "policy-parity.mjs")],
+                             input=json.dumps({"policy": POLICY, "urls": urls}), capture_output=True, text=True, timeout=60)
+        self.assertEqual(json.loads(out.stdout), [origins.allowed(POLICY, u) for u in urls], out.stderr)
+
+
+STUB_PLAYWRIGHT = """const test = {
+  extend(fixtures) { return Object.assign(Object.create(test), { fixtures }); },
+  info() { return globalThis.__deepQaInfo; },
+};
+export { test };
+export const expect = () => ({});
+"""
+STUB_AXE = """export class AxeBuilder {
+  constructor(options) { this.options = options; }
+  withTags(tags) { globalThis.__axeTags = tags; return this; }
+  async analyze() { return globalThis.__axe(); }
+}
+"""
+
+
+class FixtureBehaviour(unittest.TestCase):
+    """The fixture's handlers, run by Node against stub Playwright objects (Review Focus 1)."""
+
+    def setUp(self):
+        self.node, why = node_can_strip_types()
+        if not self.node:
+            self.skipTest(why)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        for name in ("deep-qa-fixture.ts", "policy.ts"):
+            shutil.copyfile(str(ASSETS / name), str(self.dir / name))
+        (self.dir / "package.json").write_text('{"type": "module"}')
+        for package, source in (("@playwright/test", STUB_PLAYWRIGHT), ("@axe-core/playwright", STUB_AXE)):
+            folder = self.dir / "node_modules" / package
+            folder.mkdir(parents=True)
+            (folder / "package.json").write_text(json.dumps({"name": package, "type": "module", "main": "index.js"}))
+            (folder / "index.js").write_text(source)
+        (self.dir / "policy.json").write_text(json.dumps(POLICY))
+
+    def drive(self, policy_file=True, **extra):
+        env = {k: v for k, v in os.environ.items() if k != "DEEP_QA_POLICY"}
+        if policy_file:
+            env["DEEP_QA_POLICY"] = str(self.dir / "policy.json")
+        payload = {"requests": [["https://shop.example.test/cart", "GET"], ["https://evil.example.com/x", "GET"],
+                                ["https://cdn.example.test/lib.js", "GET"], ["https://cdn.example.test/collect", "POST"]],
+                   "sockets": ["wss://shop.example.test/live", "wss://evil.example.com/s"]}
+        payload.update(extra)
+        done = subprocess.run([self.node, "--experimental-strip-types", "--no-warnings",
+                               str(WEB_FIXTURES / "fixture-behaviour.mjs"), str(self.dir)],
+                              input=json.dumps(payload), capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout)
+
+    def test_route_handler_continues_scope_requests_and_aborts_the_rest(self):
+        out = self.drive()
+        self.assertNotIn("error", out)
+        calls = {(r["url"], r["method"]): r["calls"] for r in out["requests"]}
+        self.assertEqual(calls[("https://shop.example.test/cart", "GET")], ["continue"])
+        self.assertEqual(calls[("https://evil.example.com/x", "GET")], ["abort:blockedbyclient"])
+        self.assertEqual(calls[("https://cdn.example.test/lib.js", "GET")], ["continue"])
+        self.assertEqual(calls[("https://cdn.example.test/collect", "POST")], ["abort:blockedbyclient"])
+
+    def test_websocket_handler_closes_sockets_outside_the_scope(self):
+        out = self.drive()
+        calls = {s["url"]: s["calls"] for s in out["sockets"]}
+        self.assertEqual(calls["wss://shop.example.test/live"], ["connect"])
+        self.assertEqual(calls["wss://evil.example.com/s"], ["close:1008:deep-qa policy"])
+
+    def test_every_request_is_routed_and_service_workers_are_blocked(self):
+        out = self.drive()
+        self.assertEqual(out["patterns"], {"route": ["/.*/"], "websocket": ["/.*/"]})
+        self.assertEqual(out["contextOptions"]["serviceWorkers"], "block")
+        self.assertEqual(out["contextOptions"]["recordHar"], {"path": "out/network.har", "content": "omit"})
+        self.assertIsNone(out["contextOptions"]["viewport"])            # the configured options are kept
+
+    def test_oracles_and_blocked_requests_are_attached(self):
+        out = self.drive()
+        attached = [a for a in out["attachments"] if a["name"] == "deep-qa-oracles"]
+        self.assertEqual(len(attached), 1)
+        body = json.loads(attached[0]["body"])
+        self.assertEqual(attached[0]["contentType"], "application/json")
+        self.assertEqual(body["blocked"], [{"origin": "https://evil.example.com", "method": "GET"},
+                                           {"origin": "https://cdn.example.test", "method": "POST"},
+                                           {"origin": "wss://evil.example.com", "method": "WEBSOCKET"}])
+        self.assertEqual(body["oracles"], [
+            {"oracle": "pageerror", "message": "boom"},
+            {"oracle": "http-5xx", "method": "POST", "path": "/api/cart", "status": 503},
+            {"oracle": "request-failed", "method": "GET", "origin": "https://redirect.example.net", "path": "/y",
+             "error": "net::ERR_NAME_NOT_RESOLVED"}])
+        self.assertEqual(out["hookedContextPages"], "function")
+
+    def test_a_missing_policy_fails_the_test(self):
+        out = self.drive(policy_file=False)
+        self.assertEqual(out["error"], "DEEP_QA_POLICY is not set: run specs through pw_project.py test")
+
+    def test_the_axe_canary_and_the_attachment(self):
+        out = self.drive(axe=["ok", "throws", "no-passes", "empty"])
+        by_mode = {a["mode"]: a for a in out["axe"]}
+        self.assertEqual(by_mode["ok"]["attached"], ["deep-qa-axe"])
+        for mode in ("throws", "no-passes", "empty"):
+            self.assertTrue(by_mode[mode]["error"].startswith("axe canary failed"), by_mode[mode])
+        self.assertEqual(out["axeTags"], ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
+        axe = [a for a in out["attachments"] if a["name"] == "deep-qa-axe"]
+        self.assertEqual(len(axe), 1)
+        self.assertNotIn("SECRET-HTML", axe[0]["body"])
+        violation = json.loads(axe[0]["body"])["violations"][0]
+        self.assertEqual(violation["nodes"], [{"target": ["#a"], "failureSummary": "Fix it"}])
+        self.assertEqual((violation["id"], violation["impact"], violation["helpUrl"]),
+                         ("color-contrast", "serious", "https://axe.example.test/c"))
