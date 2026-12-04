@@ -154,6 +154,11 @@ class _Fd(str):
     __slots__ = ()
 
 
+class _Piped(list):
+    """A segment of words that stands right after a `|` (a pipe, not `||`): its standard input is the pipe."""
+    __slots__ = ()
+
+
 class _Budget(Exception):
     """The work budget for one command is spent."""
 
@@ -362,6 +367,8 @@ def _split(text: str, budget: List[int], comments: bool = True
                     boundary = True
             else:
                 end_segment()
+                if "|" in operator and "||" not in operator:                # `a | b`: b reads the pipe
+                    current = _Piped()
                 if operator[-1] in "<>":                                   # `a;>out k6`: the redirection opens the next command
                     current.append(operator[len(operator.rstrip("<>")):])
             if heredoc:
@@ -995,6 +1002,16 @@ def _reads_stdin(words: List[str]) -> bool:
     return option_s or j >= len(rest)
 
 
+def _reads_script_from_stdin(peel: _Peel) -> bool:
+    """Whether a segment is a shell, or `python`, that takes its program from standard input."""
+    if peel.name in _SHELLS:
+        return _reads_stdin(peel.words)
+    if peel.name is not None and _PYTHON_RE.fullmatch(peel.name):
+        return peel.script_args is None and not any(word.startswith("-c") and not word.startswith("--")
+                                                    for word in peel.words[1:])
+    return False
+
+
 def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
     """Read `command`. With `net`, a text the tokenizer stops on (an unclosed quote, group or trailing backslash) is
     also read line by line like a heredoc text body, comments ignored: a line that starts with a scanner asks (ruling T4-r6)."""
@@ -1034,6 +1051,23 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                     queue.append(("words", child, depth + 1))
                 for string in peel.strings:
                     queue.append(("text", string, depth + 1))
+            for words in found:                                # a here-string is a body that follows its `<<<`
+                for index in range(len(words) - 1):
+                    if words[index] == "<<<" and isinstance(words[index + 1], str):
+                        owner_peel = peeled.get(id(words))
+                        if owner_peel is not None and _reads_script_from_stdin(owner_peel):
+                            bodies.append((words[index + 1], words))
+            chain_scanner = chain_consent = False              # what the pipeline to the left of a `|` names (linear: one pass)
+            for words in found:                                # a stdin-reading shell or python at the end of a pipe
+                if not isinstance(words, _Piped):
+                    chain_scanner = chain_consent = False
+                elif _reads_script_from_stdin(peeled[id(words)]):
+                    result.scanner_line = result.scanner_line or chain_scanner
+                    result.consent_line = result.consent_line or chain_consent
+                for word in words:
+                    chain_scanner = chain_scanner or _mentions_scanner(word)
+                    chain_consent = chain_consent or any(
+                        _base(piece) in CONSENT for piece in _NAMES_SPLIT_RE.split(word) if piece)
             for body, owner in bodies:                        # a shell reads its script from its heredoc; others get text
                 owner_peel = peeled.get(id(owner))
                 if owner_peel is not None and owner_peel.name in _SHELLS and _reads_stdin(owner_peel.words):

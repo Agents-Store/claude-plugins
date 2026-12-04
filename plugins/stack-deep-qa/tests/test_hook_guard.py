@@ -101,6 +101,21 @@ class HookGuard(unittest.TestCase):
         self.assertIsNone(decision("python3 --check-hash-based-pycs always provision.py status"))
         self.assertEqual(tools.tool_of(["python3", "--check-hash-based-pycs", "always", "sstimap.py"]), "sstimap.py")
 
+    def test_a_shell_that_reads_a_here_string_or_a_pipe_is_read(self):             # security review M2
+        for command in ("bash <<< 'nuclei -u http://x'", "sh <<<'sqlmap -u x'", "sudo bash <<< \"ffuf -u x\"",
+                        "bash -s <<< 'nmap x'"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ("echo 'nuclei -u x' | bash", "printf 'nuclei -u x' | sh", "echo 'st run x' | tee /tmp/a | bash",
+                        "python3 <<< 'import os; os.system(\"nuclei\")'", "echo 'os.system(\"nuclei\")' | python3 -"):
+            self.assertEqual(decision(command), "ask", command)
+        for command in ("echo 'python3 provision.py install --tool a --yes' | bash",
+                        "bash <<< 'python3 codify.py write --yes'"):
+            self.assertEqual(decision(command), "ask", command)
+        for command in ("echo hello | bash", "echo nuclei | cat", "echo nuclei | bash script.sh", "bash <<< 'echo hi'",
+                        "grep k <<< 'nuclei'", "read x <<< nuclei", "echo nuclei; bash", "echo nuclei || bash",
+                        "cat /tmp/list.txt | bash -s; echo done"):
+            self.assertIsNone(decision(command), command)
+
     def test_the_fixture_count_is_pinned(self):
         self.assertEqual(len(list(FIXTURES.glob("*.json"))), 41)
 
@@ -433,6 +448,8 @@ class HookGuard(unittest.TestCase):
             "guarded paths": "x > .deep-qa/../" * (size // 16),
             "attack words in text": "echo 'unclosed " + "nuclei " * (size // 7),
             "redirects": "> " * (size // 2),
+            "pipes into shells": "echo nuclei " + "| bash " * (size // 7),
+            "here-strings": "bash <<< x " * (size // 11) + "; bash <<< nuclei",
         }
         slowest = (0.0, "")
         for name, command in cases.items():
