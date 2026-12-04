@@ -1,0 +1,379 @@
+from __future__ import annotations
+
+import copy
+import hashlib
+import io
+import json
+import os
+import re
+import tarfile
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403
+import provision
+import tools
+
+LOCK = provision.load_lock()
+PINNED = {"web-node": "1.65.2", "ast-grep": "0.51.3", "mitmproxy2swagger": "0.15.0", "schemathesis": "4.34.4",
+          "noir": "1.5.0", "osv-scanner": "2.7.1", "syft": "1.57.2", "trivy": "0.69.3", "zizmor": "1.33.1",
+          "betterleaks": "1.10.1", "trufflehog": "3.100.1", "hurl": "8.1.0", "opengrep": "2.1.0", "cats": "15.6.0"}
+NEW_SCRIPTS = ("provision", "sandbox", "forwarder", "totp", "secret_file", "app_model", "flows", "codify", "origins",
+               "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import")
+RUN = "20261204-101500-a1b2"
+
+
+def pulled(ref):
+    """A runner that behaves like a docker daemon that has the image after `docker pull`."""
+    calls = []
+
+    def runner(argv, **kw):
+        calls.append(list(argv))
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return 0, json.dumps([ref]), ""
+        return 0, "", ""
+    return runner, calls
+
+
+class Lock(unittest.TestCase):
+    def test_every_entry_is_complete_and_pinned(self):
+        self.assertEqual(LOCK["schema"], "deep-qa/tools-lock@1")
+        for name, version in PINNED.items():
+            self.assertEqual(LOCK["tools"][name]["version"], version, name)
+        for name, e in LOCK["tools"].items():
+            for key in ("version", "source", "license", "surfaces", "class", "prerelease", "upstream"):
+                self.assertIn(key, e, (name, key))
+            if e["source"] == "docker":
+                self.assertRegex(e["digest"], r"^sha256:[0-9a-f]{64}$", name)
+            if e["source"] == "release":
+                for key in ("linux-x86_64", "linux-aarch64"):
+                    self.assertRegex(e["assets"][key]["sha256"], r"^[0-9a-f]{64}$", (name, key))
+                    self.assertTrue(e["assets"][key]["url"].startswith("https://github.com/"), name)
+
+    def test_npm_lockfiles_match_the_pins(self):
+        web = json.loads((provision.ASSETS / "npm/web-node/package-lock.json").read_text())
+        for pkg in ("@playwright/test", "@axe-core/playwright", "@playwright/cli"):
+            self.assertEqual(web["packages"]["node_modules/" + pkg]["version"], LOCK["tools"]["web-node"]["packages"][pkg])
+        grep = json.loads((provision.ASSETS / "npm/ast-grep/package-lock.json").read_text())
+        self.assertEqual(grep["packages"]["node_modules/@ast-grep/cli"]["version"], "0.51.3")
+        for key, rel in LOCK["tools"]["ast-grep"]["bins"]["ast-grep"].items():
+            self.assertIn(rel.rsplit("/", 1)[0], grep["packages"], key)
+
+    def test_python_requirements_are_hash_pinned(self):
+        text = (provision.ASSETS / "pypi/mitmproxy2swagger.txt").read_text()
+        self.assertIn("mitmproxy2swagger==0.15.0", text)
+        for block in re.split(r"\n(?=\S)", text.strip()):
+            if re.match(r"^[A-Za-z0-9._-]+==", block):
+                self.assertIn("--hash=sha256:", block, block.split(" ", 1)[0])
+
+    def test_scanner_classes_match_the_guard_table(self):
+        for name, e in LOCK["tools"].items():
+            if name in tools.TOOL_MIN_CLASS:
+                self.assertEqual(e["class"], tools.TOOL_MIN_CLASS[name], name)
+        self.assertEqual(LOCK["tools"]["schemathesis"]["class"], "active-scan")
+        self.assertEqual(LOCK["tools"]["cats"]["class"], "active-scan")
+
+    def test_copyleft_tools_are_processes_only(self):
+        for name, e in LOCK["tools"].items():
+            if any(word in e["license"] for word in provision.COPYLEFT):
+                self.assertIn(e["source"], ("docker", "release"), name)
+        committed = [p for p in provision.ASSETS.rglob("*") if p.is_file()]
+        self.assertFalse([p for p in committed if p.suffix in (".so", ".jar", ".bin", ".exe")])
+
+    def test_no_mutable_tag_is_ever_referenced(self):
+        for name, e in LOCK["tools"].items():
+            if e["source"] == "docker":
+                self.assertRegex(provision.image_ref(name, LOCK), r"@sha256:[0-9a-f]{64}$", name)
+                self.assertNotEqual(e["tag"], "latest", name)
+
+    def test_a_lock_that_disagrees_with_the_guard_table_is_refused(self):
+        bad = copy.deepcopy(LOCK)
+        bad["tools"]["cats"]["class"] = None
+        path = make_project(self, {"lock.json": json.dumps(bad)}) / "lock.json"
+        with self.assertRaises(provision.IntegrityError):
+            provision.load_lock(path)
+
+
+class Install(unittest.TestCase):
+    def setUp(self):
+        self.tools_dir = make_project(self, {})
+        self.env = {"DEEP_QA_TOOLS_DIR": str(self.tools_dir)}
+        for stream in ("stdout", "stderr"):                                  # keep the test output pristine
+            patcher = mock.patch("sys." + stream, io.StringIO())
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_install_needs_yes(self):
+        calls = []
+        with mock.patch.object(provision, "RUNNER", lambda argv, **kw: calls.append(argv) or (0, "", "")):
+            self.assertEqual(provision.main(["install", "--tool", "hurl"], environ=self.env), 3)
+        self.assertEqual(calls, [])
+        self.assertEqual(provision.main(["install", "--tool", "opengrep"], environ=self.env), 3)
+        self.assertEqual([p for p in self.tools_dir.rglob("*")], [])
+
+    def test_unknown_tool_is_a_usage_error(self):
+        self.assertEqual(provision.main(["install", "--tool", "nope", "--yes"], environ=self.env), 2)
+
+    def test_docker_install_pulls_by_digest(self):
+        ref = provision.image_ref("hurl", LOCK)
+        runner, calls = pulled(ref)
+        with mock.patch.object(provision, "RUNNER", runner):
+            self.assertEqual(provision.main(["install", "--tool", "hurl", "--yes"], environ=self.env), 0)
+        self.assertIn(["docker", "pull", ref], calls)
+        marker = json.loads((provision.install_dir("hurl", LOCK, self.env) / ".installed.json").read_text())
+        self.assertEqual((marker["name"], marker["version"], marker["digest"]), ("hurl", "8.1.0", LOCK["tools"]["hurl"]["digest"]))
+
+    def test_docker_install_exits_5_when_the_digest_is_not_listed(self):
+        runner, calls = pulled("example.invalid/other@sha256:" + "0" * 64)
+        with mock.patch.object(provision, "RUNNER", runner):
+            self.assertEqual(provision.main(["install", "--tool", "hurl", "--yes"], environ=self.env), 5)
+
+    def test_docker_install_exits_4_when_the_pull_fails(self):
+        with mock.patch.object(provision, "RUNNER", lambda argv, **kw: (1, "", "no daemon")):
+            self.assertEqual(provision.main(["install", "--tool", "hurl", "--yes"], environ=self.env), 4)
+
+    def test_checksum_mismatch_deletes_the_file(self):
+        def fake_download(url, dest, limit):
+            dest.write_bytes(b"not the pinned bytes")
+        with mock.patch.object(provision, "DOWNLOAD", fake_download):
+            self.assertEqual(provision.main(["install", "--tool", "opengrep", "--yes"], environ=self.env), 5)
+        self.assertEqual([p for p in self.tools_dir.rglob("*") if p.is_file()], [])
+
+    def test_a_failed_download_leaves_nothing(self):
+        def broken(url, dest, limit):
+            dest.write_bytes(b"half")
+            raise OSError("connection reset")
+        with mock.patch.object(provision, "DOWNLOAD", broken):
+            self.assertEqual(provision.main(["install", "--tool", "opengrep", "--yes"], environ=self.env), 4)
+        self.assertEqual([p for p in self.tools_dir.rglob("*") if p.is_file()], [])
+
+    def _lock_with(self, name, payloads):
+        lock = copy.deepcopy(LOCK)
+        for key, data in payloads.items():
+            lock["tools"][name]["assets"][key]["sha256"] = hashlib.sha256(data).hexdigest()
+        return lock
+
+    def test_release_install_verifies_marks_and_exposes_the_binary(self):
+        data = b"#!/bin/sh\n"
+        lock = self._lock_with("opengrep", {provision.platform_key(): data})
+        seen = []
+
+        def fake_download(url, dest, limit):
+            seen.append((url, limit))
+            dest.write_bytes(data)
+        with mock.patch.object(provision, "DOWNLOAD", fake_download), \
+                mock.patch.object(provision, "load_lock", lambda *a, **k: lock):
+            self.assertEqual(provision.main(["install", "--tool", "opengrep", "--yes"], environ=self.env), 0)
+            self.assertEqual(provision.main(["which", "--tool", "opengrep"], environ=self.env), 0)
+        self.assertEqual(seen[0][1], provision.MAX_DOWNLOAD_BYTES)
+        self.assertTrue(seen[0][0].startswith("https://"))
+        binary = provision.release_path("opengrep", lock, self.env)
+        self.assertEqual(binary.read_bytes(), data)
+        self.assertEqual(os.stat(binary).st_mode & 0o777, 0o755)
+        marker = json.loads((binary.parent / ".installed.json").read_text())
+        self.assertEqual(marker["sha256"], hashlib.sha256(data).hexdigest())
+        rows = {r["name"]: r for r in provision.status(lock, self.env, lambda argv, **kw: (1, "", ""))}
+        self.assertTrue(rows["opengrep"]["installed"])
+
+    def test_archive_release_is_extracted_safely(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            info = tarfile.TarInfo("cats")
+            info.size, info.mode = 5, 0o644
+            tar.addfile(info, io.BytesIO(b"bytes"))
+        data = buf.getvalue()
+        lock = self._lock_with("cats", {provision.platform_key(): data})
+
+        def fake_download(url, dest, limit):
+            dest.write_bytes(data)
+        with mock.patch.object(provision, "DOWNLOAD", fake_download), \
+                mock.patch.object(provision, "load_lock", lambda *a, **k: lock):
+            self.assertEqual(provision.main(["install", "--tool", "cats", "--yes"], environ=self.env), 0)
+        binary = provision.release_path("cats", lock, self.env)
+        self.assertEqual(binary.read_bytes(), b"bytes")
+        self.assertEqual(os.stat(binary).st_mode & 0o777, 0o755)
+
+    def test_archive_traversal_is_refused(self):
+        for member in ("../escape", "/tmp/outside.txt", "link"):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                info = tarfile.TarInfo(member)
+                if member == "link":
+                    info.type, info.linkname = tarfile.SYMTYPE, "/tmp/outside.txt"
+                tar.addfile(info, io.BytesIO(b""))
+            with self.assertRaises(provision.IntegrityError, msg=member):
+                provision.safe_extract(buf.getvalue(), self.tools_dir / "x")
+
+    def test_archive_devices_fifos_and_hard_links_are_refused(self):
+        for kind in (tarfile.CHRTYPE, tarfile.BLKTYPE, tarfile.FIFOTYPE, tarfile.LNKTYPE):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                info = tarfile.TarInfo("member")
+                info.type = kind
+                if kind == tarfile.LNKTYPE:
+                    info.linkname = "other"
+                tar.addfile(info)
+            with self.assertRaises(provision.IntegrityError, msg=repr(kind)):
+                provision.safe_extract(buf.getvalue(), self.tools_dir / "y")
+
+    def test_a_download_is_https_only(self):
+        with self.assertRaises(ValueError):
+            provision.download("http://example.com/tool", self.tools_dir / "f", 10)
+
+    def test_npm_install_uses_ci_without_scripts_and_checks_versions(self):
+        calls = []
+
+        def runner(argv, *, env=None, cwd=None, timeout=600.0):
+            calls.append((list(argv), env, cwd))
+            for pkg, version in LOCK["tools"]["web-node"]["packages"].items():
+                target = Path(cwd) / "node_modules" / pkg
+                target.mkdir(parents=True, exist_ok=True)
+                (target / "package.json").write_text(json.dumps({"name": pkg, "version": version}))
+            return 0, "", ""
+        with mock.patch.object(provision, "RUNNER", runner):
+            self.assertEqual(provision.main(["install", "--tool", "web-node", "--yes"], environ=self.env), 0)
+        argv, env, cwd = calls[0]
+        self.assertEqual(argv[:2], ["npm", "ci"])
+        self.assertIn("--ignore-scripts", argv)
+        self.assertEqual(env["DO_NOT_TRACK"], "1")
+        self.assertEqual(Path(cwd), provision.install_dir("web-node", LOCK, self.env))
+        self.assertTrue((Path(cwd) / "package-lock.json").is_file())
+        rows = {r["name"]: r for r in provision.status(LOCK, self.env, lambda argv, **kw: (1, "", ""))}
+        self.assertTrue(rows["web-node"]["installed"])
+
+    def test_npm_version_mismatch_exits_5(self):
+        def runner(argv, *, env=None, cwd=None, timeout=600.0):
+            target = Path(cwd) / "node_modules/@ast-grep/cli"
+            target.mkdir(parents=True)
+            (target / "package.json").write_text(json.dumps({"version": "9.9.9"}))
+            return 0, "", ""
+        with mock.patch.object(provision, "RUNNER", runner):
+            self.assertEqual(provision.main(["install", "--tool", "ast-grep", "--yes"], environ=self.env), 5)
+
+    def test_the_browser_needs_web_node_first(self):
+        calls = []
+        with mock.patch.object(provision, "RUNNER", lambda argv, **kw: calls.append(argv) or (0, "", "")):
+            self.assertEqual(provision.main(["install", "--tool", "playwright-chromium", "--yes"], environ=self.env), 4)
+        self.assertEqual(calls, [])
+
+    def test_pypi_install_without_uv_exits_4(self):
+        env = dict(self.env, PATH=str(self.tools_dir))
+        self.assertEqual(provision.main(["install", "--tool", "mitmproxy2swagger", "--yes"], environ=env), 4)
+
+    def test_status_reports_missing_and_mismatched_versions(self):
+        rows = {r["name"]: r for r in provision.status(LOCK, self.env, lambda argv, **kw: (1, "", ""))}
+        self.assertFalse(rows["opengrep"]["installed"])
+        d = provision.install_dir("opengrep", LOCK, self.env)
+        d.mkdir(parents=True)
+        (d / ".installed.json").write_text(json.dumps({"name": "opengrep", "version": "2.0.0"}))
+        rows = {r["name"]: r for r in provision.status(LOCK, self.env, lambda argv, **kw: (1, "", ""))}
+        self.assertIn("version", rows["opengrep"]["detail"])
+
+    def test_status_reads_docker_images_through_the_runner(self):
+        runner, calls = pulled(provision.image_ref("hurl", LOCK))
+        rows = {r["name"]: r for r in provision.status(LOCK, self.env, runner)}
+        self.assertTrue(rows["hurl"]["installed"])
+        self.assertFalse(rows["noir"]["installed"])
+
+    def test_status_cli_filters_by_surface_and_prints_json(self):
+        out = io.StringIO()
+        with mock.patch.object(provision, "RUNNER", lambda argv, **kw: (1, "", "")), \
+                mock.patch("sys.stdout", out):
+            self.assertEqual(provision.main(["status", "--surface", "security", "--json"], environ=self.env), 0)
+        names = {r["name"] for r in json.loads(out.getvalue())["tools"]}
+        self.assertIn("opengrep", names)
+        self.assertNotIn("web-node", names)
+        self.assertEqual(provision.main(["status", "--surface", "nowhere"], environ=self.env), 2)
+
+    def test_which_exits_4_when_missing(self):
+        self.assertEqual(provision.main(["which", "--tool", "opengrep"], environ=self.env), 4)
+        self.assertEqual(provision.main(["which", "--tool", "web-node", "--bin", "playwright"], environ=self.env), 4)
+        with self.assertRaises(provision.NotInstalled):
+            provision.bin_path("ast-grep", "ast-grep", LOCK, self.env)
+
+    def test_tools_dir_follows_the_environment(self):
+        self.assertEqual(provision.tools_dir({"DEEP_QA_TOOLS_DIR": "/tmp/dq"}), Path("/tmp/dq"))
+        self.assertEqual(provision.tools_dir({"XDG_CACHE_HOME": "/tmp/xdg"}), Path("/tmp/xdg/deep-qa/tools"))
+        self.assertEqual(provision.tools_dir({"HOME": "/tmp/h"}), Path("/tmp/h/.cache/deep-qa/tools"))
+        self.assertEqual(provision.install_dir("syft", LOCK, {"DEEP_QA_TOOLS_DIR": "/tmp/dq"}),
+                         Path("/tmp/dq/syft/1.57.2"))
+
+
+class Hardening(unittest.TestCase):
+    def test_docker_argv_is_hardened(self):
+        argv = provision.docker_argv("noir", ["noir", "scan", "/src"], lock=LOCK,
+                                     mounts=[provision.Mount(Path("/tmp/src"), "/src", "ro")], env_names=["DQ_AUTH"])
+        joined = " ".join(argv)
+        for part in ("--network none", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges",
+                     "-e DO_NOT_TRACK=1", "-e DQ_AUTH", "/tmp/src:/src:ro", provision.image_ref("noir", LOCK),
+                     "--pull never", "--rm", "--pids-limit 512", "--memory 4g"):
+            self.assertIn(part, joined)
+        self.assertNotIn("DQ_AUTH=", joined)
+        self.assertEqual(argv[-3:], ["noir", "scan", "/src"])
+        for bad in (dict(network="host"), dict(mounts=[provision.Mount(Path("/tmp/docker.sock"), "/s", "ro")]),
+                    dict(env_names=["A=b"]), dict(mounts=[provision.Mount(Path("/"), "/s", "ro")]),
+                    dict(mounts=[provision.Mount(Path("/tmp/x"), "/s", "rwx")]), dict(env_names=["lower"])):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                provision.docker_argv("noir", [], lock=LOCK, **bad)
+        with self.assertRaises(ValueError):                                  # a scanner never gets a network
+            provision.docker_argv("schemathesis", [], lock=LOCK, network="bridge")
+        self.assertIn("--network bridge", " ".join(provision.docker_argv("hurl", [], lock=LOCK, network="bridge")))
+
+    def test_bridge_is_for_hurl_and_the_database_updates_only(self):
+        self.assertEqual(provision.BRIDGE_OK, frozenset({"hurl", "trivy", "osv-scanner"}))
+        for name in LOCK["tools"]:
+            if LOCK["tools"][name]["source"] != "docker":
+                continue
+            if name in provision.BRIDGE_OK:
+                provision.docker_argv(name, [], lock=LOCK, network="bridge")
+            else:
+                with self.assertRaises(ValueError, msg=name):
+                    provision.docker_argv(name, [], lock=LOCK, network="bridge")
+
+    def test_only_docker_entries_run_in_a_container(self):
+        with self.assertRaises(ValueError):
+            provision.docker_argv("opengrep", [], lock=LOCK)
+        with self.assertRaises(ValueError):
+            provision.docker_argv("nope", [], lock=LOCK)
+
+    def test_a_run_network_and_a_named_detached_forwarder_are_accepted(self):
+        fwd = "qa-%s-fwd" % RUN
+        argv = provision.docker_argv("python-slim", ["forwarder.py"], lock=LOCK, network="qa-%s_qa_scan" % RUN,
+                                     name=fwd, detach=True, labels={"deep-qa.run": RUN})
+        joined = " ".join(argv)
+        for part in ("--network qa-%s_qa_scan" % RUN, "--name " + fwd, "--label deep-qa.run=" + RUN, "--read-only",
+                     "--cap-drop ALL"):
+            self.assertIn(part, joined)
+        self.assertEqual(argv[:4], ["docker", "run", "--rm", "-d"])
+        shared = provision.docker_argv("schemathesis", [], lock=LOCK, network="container:" + fwd)
+        self.assertIn("--network container:" + fwd, " ".join(shared))
+        self.assertNotIn("-d", provision.docker_argv("hurl", [], lock=LOCK)[:5])
+
+    def test_other_networks_names_and_labels_are_refused(self):
+        refused = (dict(network="qa-%s_other" % RUN), dict(network="qa-nope_qa_scan"), dict(network="container:other"),
+                   dict(network="container:qa-%s-fwd; rm" % RUN), dict(network="qa-%s_qa_scan " % RUN),
+                   dict(network="container:qa-20261204-101500-A1B2-fwd"), dict(network="host"),
+                   dict(name="forwarder"), dict(name="qa-nope-fwd"), dict(name="qa-%s-fwd2" % RUN),
+                   dict(labels={"deep-qa.run": "a b"}), dict(labels={"Bad Key": "x"}), dict(workdir="rel"),
+                   dict(workdir="/a:b"))
+        for bad in refused:
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                provision.docker_argv("noir", [], lock=LOCK, **bad)
+
+    def test_the_run_pattern_follows_the_guard(self):
+        import paths
+        self.assertTrue(paths.RUN_ID_RE.fullmatch(RUN))
+
+    def test_workdir_and_entrypoint_pass_through(self):
+        argv = provision.docker_argv("debian-slim", ["-c"], lock=LOCK, workdir="/src", entrypoint="/tools/ast-grep")
+        joined = " ".join(argv)
+        self.assertIn("--workdir /src", joined)
+        self.assertIn("--entrypoint /tools/ast-grep", joined)
+
+    def test_no_shell_true_and_no_sh_c(self):
+        for name in NEW_SCRIPTS:
+            script = next(PLUGIN.glob("skills/*/scripts/%s.py" % name), None)
+            if script is None:
+                continue                                                     # a later task writes it
+            text = script.read_text()
+            self.assertNotIn("shell=True", text, name)
+            self.assertNotRegex(text, r"[\"'](ba|z|da)?sh[\"']\s*,\s*[\"']-c[\"']", name)

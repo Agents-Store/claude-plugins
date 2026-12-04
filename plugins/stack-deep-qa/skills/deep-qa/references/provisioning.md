@@ -1,0 +1,113 @@
+# Provisioning: the pinned tools
+
+Every external engine of the web, API and static-security surfaces is listed once in `skills/deep-qa/tools.lock.json`.
+`scripts/provision.py` is the only script that installs, verifies or locates them. A version, digest or checksum
+appears in the lock file and nowhere else.
+
+## Commands
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" status --surface security
+python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" install --tool opengrep
+python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" install --tool opengrep --yes
+python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" which --tool web-node --bin playwright
+```
+
+- `install` without `--yes` prints the sources it would fetch and exits 3. Pass `--yes` only after the human agreed.
+- `which` exits 4 when the tool is not installed; its other exit codes are the plugin-wide ones (2 usage, 5 integrity).
+- Installs land in `DEEP_QA_TOOLS_DIR` (default `$XDG_CACHE_HOME/deep-qa/tools`, else `~/.cache/deep-qa/tools`) as
+  `<tools dir>/<name>/<version>`, never in the plugin or the project. Each holds `.installed.json`.
+- Telemetry is off: `DO_NOT_TRACK=1` in every tool's environment. An installer sees only an allow-list of the
+  caller's environment (path, home, cache, proxy and certificate variables), never a credential.
+
+## What each tool is for
+
+| Tool | Source | Pin | Licence | Used for |
+|---|---|---|---|---|
+| `web-node` | npm lockfile | Playwright Test 1.65.2, axe-core Playwright 4.14.1, Playwright CLI 0.1.25 (pre-release) | Apache-2.0, MPL-2.0 | browser exploration, specs, accessibility checks |
+| `playwright-chromium` | Playwright | the Chromium build of Playwright 1.65.2 | Apache-2.0 | the browser itself; needs `web-node` |
+| `ast-grep` | npm lockfile | 0.51.3 | MIT | structural code search for the app model; runs in `debian-slim`, never on the host |
+| `mitmproxy2swagger` | uv, hashed requirements | 0.15.0 on Python 3.12 | MIT | an OpenAPI draft from a HAR capture |
+| `schemathesis` | image digest | 4.34.4 | MIT | property-based API testing, class `active-scan` |
+| `noir` | image digest | 1.5.0 | MIT | endpoint discovery from source |
+| `osv-scanner` | image digest | 2.7.1 | Apache-2.0 | known-vulnerable dependencies |
+| `syft` | image digest | 1.57.2 | Apache-2.0 | software bill of materials |
+| `trivy` | image digest | 0.69.3 | Apache-2.0 | dependency, image and configuration scan |
+| `zizmor` | image digest | 1.33.1 | MIT | GitHub Actions workflow audit |
+| `betterleaks` | image digest | 1.10.1 | MIT | secrets in the working tree and history |
+| `trufflehog` | image digest | 3.100.1 | AGPL-3.0 | secrets in a source tree |
+| `hurl` | image digest | 8.1.0 | Apache-2.0 | scripted HTTP checks |
+| `yq` | image digest | 4.54.3 | MIT | reading and writing YAML |
+| `python-slim` | image digest | `python:3.12-slim` | PSF-2.0 | runs the loopback forwarder |
+| `debian-slim` | image digest | `debian:trixie-slim` | mixed, DFSG-free | runs release binaries and ast-grep |
+| `opengrep` | release binary, sha256 | 2.1.0 | LGPL-2.1 | static rules |
+| `cats` | release archive, sha256 | 15.6.0 | Apache-2.0 | API fuzzing, class `active-scan` |
+
+AGPL, GPL and LGPL tools (TruffleHog, Opengrep) run only as downloaded processes or images. Nothing of theirs is
+committed to the plugin, and the committed asset folders hold lockfiles and a requirements file only.
+
+## How each source is installed and checked
+
+- npm: the asset folder is copied to the install folder and `npm ci --no-audit --no-fund --ignore-scripts` runs
+  there. A lock entry with `npm_scripts: true` would drop `--ignore-scripts`; none does. Afterwards each package's
+  installed `package.json` version must equal the pin, or the install is discarded and exits 5.
+- Playwright browser: `playwright install chromium` with `PLAYWRIGHT_BROWSERS_PATH` set to the entry's own install
+  folder. The pinned Playwright decides which Chromium build that is.
+- Python: `uv venv --python 3.12`, then `uv pip install --require-hashes --no-deps -r <requirements>`; the installed
+  version is read back. Without uv the install exits 4.
+- Image: `docker pull <image>@<index digest>`, then `docker image inspect` must list that digest in `RepoDigests`
+  (exit 5 otherwise). `docker run` always uses `--pull never`, so a missing image fails instead of fetching.
+- Release binary: HTTPS only, at most 300 MiB, sha256 compared with the pin. On a mismatch the download and its
+  folder are deleted and the install exits 5. Archives go through `safe_extract`, which refuses absolute names,
+  `..`, links, devices, FIFOs and repeated members.
+
+## How a container runs
+
+`docker_argv` is the one place that builds a `docker run` command: `--rm --pull never`, a network from the short
+list below, `--read-only --cap-drop ALL --security-opt no-new-privileges`, `--pids-limit 512 --memory 4g`, a
+`noexec` tmpfs at `/tmp`, the caller's own `--user`, and `-e DO_NOT_TRACK=1`. Environment variables go by name only
+(`-e NAME`), so a value never appears in a command line. A mount source may not be the root folder or a Docker
+socket. The network is one of:
+
+- `none`, the default and the only choice of every static scanner;
+- `bridge`, only for `hurl` against a remote target and for the `update-db` runs of `trivy` and `osv-scanner`;
+- `container:qa-<run id>-fwd`, to share the loopback forwarder of a run's sandbox;
+- `qa-<run id>_qa_scan`, the internal network of that run's Compose project, used to start the forwarder.
+
+A container name is only ever `qa-<run id>-fwd`. Anything else raises `ValueError`.
+
+## Rulings recorded with the pins
+
+- Trivy stays on 0.69.3. The March 2026 supply-chain advisory (GHSA-69fq-xp46-6x23, CVE-2026-33634) names these as
+  compromised: the Trivy 0.69.4 release on every channel (GHCR, Docker Hub, ECR Public, deb, rpm), 19 March 2026,
+  about three hours; the Docker Hub images 0.69.5 and 0.69.6, 22 to 23 March 2026; `trivy-action` 0.0.1 to 0.34.2
+  and `setup-trivy` 0.2.0 to 0.2.6. Aqua lists 0.69.3 and earlier as not affected, and says an image referenced by
+  digest was not touched. 0.69.3 is the last clean release and the owner chose it; it is pinned by index digest, and
+  no 0.69.4, 0.69.5 or 0.69.6 may ever be written into the lock. The digest was read from GHCR, Docker Hub and ECR
+  Public in December 2026 and the three agree. The advisory publishes no digest to compare with.
+- Betterleaks stays on 1.x. The 2.0 line exists only as release candidates; 1.10.1 is the newest stable release.
+- A mutable tag is never used. Every image is `name@sha256:<index digest>`; the `tag` field is a label for people.
+  The digest is the multi-platform index digest from `docker buildx imagetools inspect <image>:<tag>`, read without
+  pulling, and each listed index offers linux/amd64 and linux/arm64.
+- `yq` was "the latest stable 4.x at build time": 4.54.3, whose tag `4` and tag `4.54.3` resolve to the same digest.
+- `python-slim` and `debian-slim` are labelled by tag but pinned by digest like the rest; they move only by refresh.
+- Opengrep and CATS publish no checksum file. Each of the four Linux assets was downloaded once, hashed, and recorded
+  (`sha256_source: "recorded"`); the hashes equal the digests GitHub shows for the release assets.
+- ast-grep's package has a `postinstall` script, so `npm_scripts` stays `false`. Its executable is the binary inside
+  the platform package (`@ast-grep/cli-linux-x64-gnu`, `@ast-grep/cli-linux-arm64-gnu`); the lock's `bins` names the
+  path per platform. It runs inside `debian-slim` with no network and is never run on the host.
+- `@playwright/cli` 0.1.25 is a pre-release line (`prerelease: true` on `web-node`); it depends on a Playwright
+  1.66 alpha that npm installs beside the pinned 1.65.2 runner. The lockfile fixes both.
+- The install layout is `<tools dir>/<name>/<version>`, so two versions never share a folder.
+- `web-node` records its `packages` map in the lock so the version check needs no extra file.
+
+## Refreshing a pin
+
+1. Look up the new release: npm or PyPI metadata, the project's release page.
+2. For an image: `docker buildx imagetools inspect <image>:<tag>`; copy the index digest. Never `pull` to find it.
+3. For a release binary: download it once into an empty folder, hash it, compare with the digest GitHub shows.
+4. For npm: change the exact version in the asset `package.json` and run
+   `npm install --package-lock-only --save-exact --ignore-scripts` there; commit both files, no `node_modules`.
+5. For Python: edit the pin in a scratch `requirements.in` and run
+   `uv pip compile --python-version 3.12 --generate-hashes --universal --no-header`; commit the output.
+6. Edit `tools.lock.json`, and the table above; run the plugin tests. Never add a Trivy version the advisory names.
