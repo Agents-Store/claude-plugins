@@ -431,7 +431,13 @@ def _quote(value: str) -> str:
     return "".join(out)
 
 
+class ForcedQuotes(str):
+    """A string that `dumps` always writes in double quotes, whatever its characters."""
+
+
 def _needs_quotes(value: str, flow: bool) -> bool:
+    if isinstance(value, ForcedQuotes):
+        return True
     if value == "" or value != value.strip():
         return True
     if value[0] in _LEADING_INDICATORS or value.endswith(":"):

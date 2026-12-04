@@ -71,6 +71,14 @@ class Matching(unittest.TestCase):
         s = parse_scope(SCOPE.replace("match: shop.example.test", "match: \"*.example.test\""), {})
         self.assertIn("prod", ids(s, "https://a.b.example.test/"))
         self.assertNotIn("prod", ids(s, "https://example.test/"))
+    def test_a_wildcard_suffix_is_normalised_like_a_host(self):                   # ledger 95
+        for match in ("*.Example.Test", "*.example.test.", "*.EXAMPLE.test"):
+            s = parse_scope(SCOPE.replace("match: shop.example.test", "match: \"%s\"" % match), {})
+            self.assertIn("prod", ids(s, "https://a.example.test/"), match)
+            self.assertIn("prod", ids(s, "https://A.Example.Test./"), match)
+            self.assertNotIn("prod", ids(s, "https://example.test/"), match)
+            self.assertNotIn("prod", ids(s, "https://aexample.test/"), match)
+            self.assertEqual([t.match for t in s.targets if t.id == "prod"], ["*.example.test"], match)
     def test_cidr_matches_ip_literals_only(self):
         self.assertEqual(ids(self.s, "http://192.0.2.10/"), ["lab"])
         self.assertEqual(ids(self.s, "http://198.51.100.1/"), [])
@@ -91,7 +99,9 @@ class MatchingHardening(unittest.TestCase):
         self.assertEqual(ids(self.s, "http://[::ffff:198.51.100.1]/"), [])
     def test_dot_segments_and_encoded_separators_in_the_path_are_unparseable(self):
         for t in ["https://staging.example.test/api/../admin", "https://staging.example.test/api/%2e%2e/x",
-                  "https://staging.example.test/api%2Fx", "https://staging.example.test/./api"]:
+                  "https://staging.example.test/api%2Fx", "https://staging.example.test/./api",
+                  "https://staging.example.test/api/..;/admin", "https://staging.example.test/api/%252e%252e/admin",
+                  "https://staging.example.test/api/x;y", "https://staging.example.test/api/a%25b"]:
             self.assertEqual(dec(self.s, t, "observe").reason, "target-unparseable", t)
     def test_host_and_percent_tricks_are_unparseable(self):
         for t in ["https://shop.example.test%2eevil.test/", "https://sh op.example.test/", "ftp://shop.example.test/",

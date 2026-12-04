@@ -174,6 +174,47 @@ class Check(GuardCase):
         self.assertEqual(self.guard("scope", "draft", "--surfaces", str(self.root / "missing.json")).returncode, 2)
 
 
+    def test_scope_draft_out_stays_inside_the_state_folder_and_never_overwrites(self):      # I2
+        surfaces = self.root / "s.json"
+        surfaces.write_text('{"surfaces": []}')
+        victim = self.root / "victim.txt"
+        victim.write_text("keep")
+        outside = self.root.parent / "victim_outside.txt"
+        self.addCleanup(lambda: outside.exists() and outside.unlink())     # a failing run must not leave it behind
+        self.assertFalse(outside.exists())
+        for out in ("../victim_outside.txt", str(victim), "victim.txt", "draft.yml", ".deep-qa/draft.txt",
+                    ".deep-qa/../draft.yml", ".deep-qa/scope.yml"):
+            r = self.guard("scope", "draft", "--surfaces", str(surfaces), "--out", out)
+            self.assertEqual(r.returncode, 2, out)
+        self.assertEqual(victim.read_text(), "keep")
+        self.assertFalse(outside.exists())
+        self.assertFalse((self.root / "draft.yml").exists())
+        ok = self.guard("scope", "draft", "--surfaces", str(surfaces), "--out", ".deep-qa/my-draft.yml")
+        self.assertEqual(ok.returncode, 0)
+        self.assertTrue((self.root / ".deep-qa/my-draft.yml").is_file())
+        again = self.guard("scope", "draft", "--surfaces", str(surfaces), "--out", ".deep-qa/my-draft.yml")
+        self.assertEqual(again.returncode, 2)
+        self.assertIn("exists", again.stderr)
+        for _ in range(2):                      # the default draft is the guard's own file: written again, never elsewhere
+            self.assertEqual(self.guard("scope", "draft", "--surfaces", str(surfaces)).returncode, 0)
+        (self.root / ".deep-qa/scope.draft.yml").unlink()
+        (self.root / ".deep-qa/scope.draft.yml").symlink_to(victim)             # a link out of the state folder
+        self.assertEqual(self.guard("scope", "draft", "--surfaces", str(surfaces)).returncode, 2)
+        self.assertEqual(victim.read_text(), "keep")
+        sub = self.guard("scope", "draft", "--surfaces", str(surfaces), "--out", ".deep-qa/drafts/a.yml")
+        self.assertEqual(sub.returncode, 0)
+
+    def test_a_draft_quotes_the_project_value(self):                                 # I2
+        surfaces = self.root / "s.json"
+        surfaces.write_text(json.dumps({"project": "$(echo pwned)", "surfaces": []}))
+        self.assertEqual(self.guard("scope", "draft", "--surfaces", str(surfaces)).returncode, 0)
+        text = (self.root / ".deep-qa/scope.draft.yml").read_text()
+        line = [l for l in text.splitlines() if l.startswith("project:")][0]
+        self.assertEqual(line, 'project: "$(echo pwned)"')
+        import scope_yaml
+        self.assertEqual(scope_yaml.loads(text)["project"], "$(echo pwned)")
+
+
 class Run(GuardCase):
     def test_run_executes_only_when_allowed_and_logs_both_ends(self):
         r = self.guard("run", "--target", "http://localhost/", *OBSERVE,

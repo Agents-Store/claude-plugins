@@ -1,8 +1,8 @@
 # scope.yml
 
 The human writes `.deep-qa/scope.yml`. The guard reads it on every decision and never writes it.
-An agent may propose a draft with `scope draft`, which writes `.deep-qa/scope.draft.yml`; the human
-reviews it and saves it as `scope.yml`. Until that file exists, every decision is `scope-missing`.
+An agent may propose a draft with `scope draft`, which writes `.deep-qa/scope.draft.yml` (or a new
+`.yml` file inside `.deep-qa/` given by `--out`); the human reviews it and saves it as `scope.yml`. Until that file exists, every decision is `scope-missing`.
 
 The file is a strict subset of YAML: block mappings and lists, flow lists such as `[observe, mutate]`
 and one-line flow mappings such as `{rps: 1, burst: 2}`, plain or quoted scalars, comments. Tabs,
@@ -86,7 +86,7 @@ A target has these keys, and no others:
 The guard judges the host a client would really reach. A target string is normalised first: host
 in lower case, a trailing dot dropped, IDNA converted, IPv4-mapped IPv6 unwrapped. It is refused
 (`target-unparseable`) when it holds a backslash, whitespace or a control character, a path with
-dot segments or encoded separators, or a numeric host that is not a plain IP address. Userinfo
+dot segments, encoded separators, a `;` or an encoded percent sign (`%25`), or a numeric host that is not a plain IP address. Userinfo
 (`https://good.example.test@evil.example.test`) is ignored when choosing the host.
 
 - `url`: scheme, host and effective port must equal the match; the path must equal the match path or

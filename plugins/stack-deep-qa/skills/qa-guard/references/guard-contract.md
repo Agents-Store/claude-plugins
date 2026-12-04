@@ -26,7 +26,7 @@ directory is created.
 |---|---|
 | `scope validate` | JSON `status` (`ok`, `missing`, `invalid`) and `errors`; 0, or 5 |
 | `scope show` | the normalised scope as JSON; 5 when missing or invalid |
-| `scope draft --surfaces FILE [--out PATH]` | writes the draft, default `.deep-qa/scope.draft.yml`; `--out` resolves against the current directory and is refused (2) when it resolves to `scope.yml` or into `approvals/`, `runs/` or `cache/` |
+| `scope draft --surfaces FILE [--out PATH]` | writes the draft, default `.deep-qa/scope.draft.yml` (rewritten on each call); `--out` resolves against the current directory and is refused (2) unless it resolves to a new `.yml` file inside `.deep-qa/`: never `scope.yml`, never into `approvals/`, `runs/` or `cache/`, never an existing file |
 | `check --target T --class C [--run R] [--flow F] [--surface S]` | the decision as JSON; with `--run` also an `action.check` entry |
 | `run --target T --class C --run R --surface S [--flow F] [--timeout SEC] -- CMD...` | see below |
 | `approve grant --run R --target-id T --class C --flow F --answer TEXT [--ttl-minutes N]` | records an approval; 4 for an unknown target id, 5 for a missing or invalid scope |

@@ -320,14 +320,24 @@ def cmd_scope_draft(args: argparse.Namespace) -> int:
     out_path = Path(args.out) if args.out else paths.draft_file(root)
     resolved = Path(os.path.realpath(str(out_path)))
     protected = Path(os.path.realpath(str(paths.scope_file(root))))
+    state = Path(os.path.realpath(str(paths.state_dir(root))))
     inside_state = [Path(os.path.realpath(str(d))) for d in
                     (paths.approvals_dir(root), paths.runs_dir(root), paths.cache_dir(root))]
     same_file = resolved.exists() and protected.exists() and os.path.samefile(str(resolved), str(protected))
     if resolved == protected or same_file or any(d == resolved or d in resolved.parents for d in inside_state):
         raise Exit(2, "a draft is never written to scope.yml or into approvals, runs or cache; "
                       "the human reviews it and saves scope.yml")
-    resolved.parent.mkdir(parents=True, exist_ok=True)
-    resolved.write_text(draft_text(surfaces), encoding="utf-8")
+    if state not in resolved.parents or resolved.suffix != ".yml":
+        raise Exit(2, "a draft is a .yml file inside the project's .deep-qa folder")
+    try:
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        # an explicit --out never replaces a file; the default draft is the guard's own file and is rewritten
+        with open(str(resolved), "x" if args.out else "w", encoding="utf-8") as fh:
+            fh.write(draft_text(surfaces))
+    except FileExistsError:
+        raise Exit(2, "the draft file exists; choose another --out or remove it")
+    except OSError as exc:
+        raise Exit(2, "cannot write the draft: %s" % (exc.strerror or type(exc).__name__))
     emit({"draft": str(resolved)})
     return 0
 

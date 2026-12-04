@@ -19,7 +19,7 @@ when the current directory is not that project.
 | Command | What it does | Exit |
 |---|---|---|
 | `scope validate` / `scope show` | check `scope.yml`; print it normalised | 0 ok, 5 invalid or missing |
-| `scope draft --surfaces FILE` | write `.deep-qa/scope.draft.yml` for the human to review | 0, 2 |
+| `scope draft --surfaces FILE` | write `.deep-qa/scope.draft.yml` (or a new `.yml` under `.deep-qa/` with `--out`) for the human to review | 0, 2 |
 | `check` | decide one action, print the decision | 0 allow, 3 ask, 4 deny |
 | `run` | check, take a rate-limit token, run a command, log both ends | the command's code; 124 timeout, 125 refused, 126, 127 |
 | `approve grant` / `approve list` | record or list the human's approvals | 0, 2, 4, 5 |

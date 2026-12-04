@@ -149,8 +149,9 @@ def _norm_host(host: str) -> Tuple[str, Any]:
 def _check_path(path: str) -> None:
     for seg in path.split("/"):
         low = seg.lower()
-        if seg in (".", "..") or "%2e" in low or "%2f" in low or "%5c" in low:
-            raise TargetError("dot segments and encoded separators are not allowed in a path")
+        if seg in (".", "..") or "%2e" in low or "%2f" in low or "%5c" in low or "%25" in low or ";" in seg:
+            raise TargetError("dot segments, encoded separators, `;` and encoded percent signs are not allowed "
+                              "in a path")
 
 
 def _parse_url(text: str, scheme: str) -> _Parsed:
@@ -435,6 +436,8 @@ def _parse_target_entry(raw: Any, environ: Mapping[str, str]) -> Tuple[Optional[
     if problems:
         return None, problems
     assert isinstance(tid, str) and isinstance(kind, str) and isinstance(env, str)
+    if kind == "host" and resolved.startswith("*."):
+        resolved = "*." + _norm_host(resolved[2:])[0]          # matched against normalised hosts
     return Target(tid, kind, resolved, env, tuple(classes), rate, ownership), []
 
 
@@ -627,6 +630,9 @@ def _plain_id(value: Any) -> Optional[str]:
     return None
 
 
+_PLAIN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
 def draft_text(surfaces: dict) -> str:
     """A conservative scope draft for the detected surfaces: level L0, local targets only,
     never `exploit`, never `production`."""
@@ -657,6 +663,9 @@ def draft_text(surfaces: dict) -> str:
         elif surface == "cli":
             add("cli", "cli", _plain_id(ids.get("cli")) or _plain_id(e.get("bin")) or "${DEEP_QA_CLI_NAME}",
                 ["observe", "mutate"])
-    doc = {"version": 1, "project": project if isinstance(project, str) and project else "my-project",
+    name = project if isinstance(project, str) and project else "my-project"
+    if _PLAIN_NAME_RE.fullmatch(name) is None:
+        name = scope_yaml.ForcedQuotes(name)                 # anything but a plain name is written in quotes
+    doc = {"version": 1, "project": name,
            "capability_level": "L0", "lease_budget_eur": 0, "third_party": [], "roles": [], "targets": targets}
     return _DRAFT_HEADER + "\n" + scope_yaml.dumps(doc)
