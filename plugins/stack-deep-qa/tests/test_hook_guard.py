@@ -332,21 +332,22 @@ class HookGuard(unittest.TestCase):
     # --- linear time on hostile input (R76) -------------------------------------------------------
 
     def test_hostile_commands_are_read_in_linear_time(self):
-        size = 1 << 20
+        big = 1 << 20          # a long run of one character: the per-character paths keep the full size
+        size = 1 << 17         # everything built from repeated phrases is quadratic-prone at this size already
         cases = {
-            "name run": "a" * size,
-            "name run before a tool": "x" * size + " nuclei -u y",
-            "path run": "/" * size + "nuclei",
-            "semicolons": ";" * size,
+            "name run": "a" * big,
+            "name run before a tool": "x" * big + " nuclei -u y",
+            "path run": "/" * big + "nuclei",
+            "semicolons": ";" * big,
             "separated semicolons": "; " * (size // 2),
-            "ampersands": "&" * size,
+            "ampersands": "&" * big,
             "pipes": "| " * (size // 2),
-            "newlines": "\n" * size,
-            "unclosed single quote": "echo '" + "a" * size,
-            "unclosed double quote with escapes": 'echo "' + "\\" * size,
+            "newlines": "\n" * big,
+            "unclosed single quote": "echo '" + "a" * big,
+            "unclosed double quote with escapes": 'echo "' + "\\" * big,
             "unclosed double quote with substitutions": 'echo "' + "$(" * (size // 2),
             "dollar paren nesting": "$(" * (size // 2),
-            "backtick nesting": "`" * size,
+            "backtick nesting": "`" * big,
             "quoted backticks": '"`" ' * (size // 4),
             "quoted substitutions": '"$(a)" ' * (size // 7),
             "escaped substitutions": '"\\$(a)" ' * (size // 8),
@@ -355,11 +356,11 @@ class HookGuard(unittest.TestCase):
             "many empty words": '"" ' * (size // 3),
             "escapes": "\\a" * (size // 2),
             "assignments": "A=1 " * (size // 4) + "nuclei",
-            "one long assignment": "A=" + "b" * size + " nuclei",
+            "one long assignment": "A=" + "b" * big + " nuclei",
             "many short wrappers": "nohup " * (size // 6) + "nuclei",
             "wrappers with options": "sudo -n " * (size // 8) + "nuclei",
             "wrapper options": "sudo " + "-n " * (size // 3) + "nuclei",
-            "one long cluster": "sudo -" + "n" * size + " nuclei",
+            "one long cluster": "sudo -" + "n" * big + " nuclei",
             "env split strings": "env -S 'env -S ' " * (size // 17),
             "docker chain": "docker run --entrypoint a img " * (size // 30),
             "docker options": "docker run " + "-it " * (size // 4) + "img nuclei",

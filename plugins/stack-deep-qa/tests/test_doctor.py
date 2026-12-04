@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
 import doctor
@@ -305,9 +306,20 @@ class Capabilities(Base):
         caps = capabilities(self.run_doctor()["checks"], {}, self.skills)
         self.assertEqual((caps["android"]["skill_installed"], caps["ios"]["skill_installed"]), (True, True))
 
-    def test_the_real_plugin_has_no_surface_skill_yet(self):
-        caps = run_checks(self.root, {}, which=make_which(), runner=make_runner(), host=host())["capabilities"]
+    def test_a_skills_folder_without_surface_skills_reports_none(self):          # I9: a temporary folder, not the real one
+        (self.skills / "deep-qa").mkdir()
+        (self.skills / "deep-qa/SKILL.md").write_text("---\nname: deep-qa\n---\n")
+        caps = self.run_doctor()["capabilities"]
         self.assertEqual([c["skill_installed"] for c in caps.values()], [False] * 8)
+
+    def test_the_real_skills_folder_holds_the_plugin_skills_the_doctor_can_see(self):      # I9
+        # Plan 2 adds surface skills to this folder, so the real folder is checked for what plan 1 ships only:
+        # `deep-qa` is there, and the doctor's lookup finds `deep-qa` and `qa-guard` in it.
+        self.assertTrue((doctor.DEFAULT_SKILLS_DIR / "deep-qa" / "SKILL.md").is_file())
+        with mock.patch.dict(doctor.SKILL_OF, {"web": "deep-qa", "api": "qa-guard"}):
+            caps = run_checks(self.root, {}, which=make_which(), runner=make_runner(), host=host())["capabilities"]
+        self.assertTrue(caps["web"]["skill_installed"])
+        self.assertTrue(caps["api"]["skill_installed"])
 
 
 class Secrets(Base):
