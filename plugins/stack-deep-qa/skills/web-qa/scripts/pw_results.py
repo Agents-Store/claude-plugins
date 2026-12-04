@@ -7,7 +7,7 @@ attempt) and returns `{candidates, heal, blocked, skipped, refused_paths, other}
   `expect` (`assertion`, high), the fixture's `deep-qa-oracles` (`pageerror` medium, `http-5xx` high,
   `request-failed` low) and `deep-qa-axe` violations (critical/high, serious/medium, moderate/low, minor/info).
   `reproductions` is `{"passed": reports in which the signature appears, "attempts": reports read}`.
-- `heal`: failures of a locator (a locator timeout, a strict-mode violation, an `expect` that found no element) with the
+- `heal`: failures to find an element outside an `expect` (a locator timeout, a strict-mode violation) with the
   spec file and line; the healer works on these, they are never candidates.
 - `blocked`: the browser requests the origin policy blocked, as `{origin, method}`.
 - `skipped`: the reports that were not read (too big, not UTF-8 JSON, nested too deep, too many tests, wrong shape).
@@ -284,8 +284,6 @@ def _classify(message: str) -> Tuple[str, str]:
     if "strict mode violation" in message:
         return "heal", "strict-mode"
     if _EXPECT.search(first):
-        if "Received:" not in message and "element(s) not found" in message:
-            return "heal", "element-not-found"
         return "assertion", ""
     if _ACTION_TIMEOUT.search(message) and _WAITING_FOR.search(message):
         return "heal", "locator-timeout"

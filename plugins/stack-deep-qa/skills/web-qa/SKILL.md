@@ -54,7 +54,8 @@ every approval.
    [flows-and-specs](references/flows-and-specs.md).
 4. **Write one spec per flow** in `project/specs/<flow>.spec.ts`.
 5. **Run** it with `pw_project.py test`: up to three attempts through the guard at the flow's class.
-6. **Read the results** with `pw_results.py candidates`: candidates, items to heal, blocked requests.
+6. **Read the results** with `pw_results.py candidates`: candidates, items to heal (a locator timeout outside an
+   `expect`, a strict-mode violation), blocked requests. A failed `expect` is always a candidate, never a heal item.
    See [oracles](references/oracles.md).
 7. **Heal** a spec whose locator broke, with `heal_check.py` as the judge. See [healing](references/healing.md).
 8. **Hand the candidates** to the verifier. A bug counts only after it reproduced; the deep-qa rules for findings apply.

@@ -4,6 +4,7 @@ Use this only when playwright-cli cannot be used (it is not installed and the hu
 cannot start under the guard) and the human already has a Playwright MCP server configured in their agent. deep-qa
 neither installs nor pins it and adds no MCP server of its own; the tool names come from the user's server, so look them
 up there. The flags below come from the README of `@playwright/mcp` (checked against 0.0.86).
+`<version>` below is the version the user chose for their own server; deep-qa does not install or pin it.
 
 ## How to start it
 
@@ -11,7 +12,7 @@ The human starts the server with the scope's origins. Take them from `runs/<run>
 (`network.allowedOrigins`) and join them with `;`:
 
 ```
-npx @playwright/mcp@0.0.86 --headless --isolated --block-service-workers --allowed-origins "https://shop.example.test:443;https://pay.example.test:443"
+npx @playwright/mcp@<version> --headless --isolated --block-service-workers --allowed-origins "https://shop.example.test:443;https://pay.example.test:443"
 ```
 
 - `--headless`: no window. `--isolated`: the profile stays in memory, nothing is saved to disk.

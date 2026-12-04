@@ -242,7 +242,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--flow", required=True)
     p.add_argument("--status", required=True)
     p.add_argument("--result")
-    p.add_argument("--spec", help="a path relative to the run folder")
+    p.add_argument("--spec", help="a path relative to runs/<run>/web/project/, e.g. specs/<flow>.spec.ts")
     p.set_defaults(func=cmd_set)
 
     p = sub.add_parser("show", help="print one flow")

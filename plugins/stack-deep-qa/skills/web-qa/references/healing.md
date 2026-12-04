@@ -1,8 +1,8 @@
 # Healing a spec
 
 A spec can fail because the app changed under it: a button was renamed, a field moved, a page needs a moment more. That is
-a `heal` item of `pw_results.py candidates` (a locator timeout, a strict-mode violation, an `expect` that found no
-element), with the spec file and line. Healing fixes the spec's way of finding things and nothing else.
+a `heal` item of `pw_results.py candidates` (a locator timeout outside an `expect`, or a strict-mode violation), with the spec
+file and line. A failed `expect` is a bug candidate, not a heal item, even when its element was not found. Healing fixes the spec's way of finding things and nothing else.
 
 ## What `heal_check.py` accepts
 

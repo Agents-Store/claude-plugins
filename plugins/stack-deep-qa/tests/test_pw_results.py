@@ -67,16 +67,29 @@ class Results(unittest.TestCase):
         self.assertIn("Receipt", heal["message"])
         self.assertFalse(any("timeout" in c["signature"].lower() for c in out["candidates"]))
 
-    def test_a_strict_mode_violation_and_a_missing_element_go_to_heal(self):
+    def test_a_strict_mode_violation_goes_to_heal_anywhere(self):
         doc = self.fail_doc()
         for index, message in ((0, "Error: locator.click: Error: strict mode violation: getByRole('button') resolved to 2 elements"),
-                               (1, "Error: expect(locator).toBeVisible() failed\n\nLocator: locator('#x')\nExpected: visible\n"
-                                   "Timeout: 5000ms\nError: element(s) not found\n")):
+                               (1, "Error: expect(locator).toBeVisible() failed\n\nLocator: getByRole('button')\n"
+                                   "Error: strict mode violation: getByRole('button') resolved to 2 elements\n")):
             result = doc["suites"][0]["specs"][index]["tests"][0]["results"][0]
             result["errors"] = [dict(result["errors"][0], message=message)]
         out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
-        self.assertEqual(sorted(h["reason"] for h in out["heal"]), ["element-not-found", "strict-mode"])
+        self.assertEqual([h["reason"] for h in out["heal"]], ["strict-mode", "strict-mode"])
         self.assertNotIn("assertion", [c["oracle"] for c in out["candidates"]])
+
+    def test_an_expect_that_found_no_element_is_an_assertion_never_a_heal(self):
+        doc = self.fail_doc()
+        message = ("Error: expect(locator).toBeVisible() failed\n\nLocator: locator('#x')\nExpected: visible\n"
+                   "Timeout: 5000ms\nError: element(s) not found\n")
+        for index in (0, 1):
+            result = doc["suites"][0]["specs"][index]["tests"][0]["results"][0]
+            result["errors"] = [dict(result["errors"][0], message=message)]
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        self.assertEqual(out["heal"], [])
+        assertions = [c for c in out["candidates"] if c["oracle"] == "assertion"]
+        self.assertEqual(len(assertions), 2)
+        self.assertIn("Expected: visible", assertions[0]["signature"])
 
     def test_other_failures_are_listed_not_dropped(self):
         doc = self.fail_doc()

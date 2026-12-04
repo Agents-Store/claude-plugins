@@ -30,11 +30,11 @@ value has a different one. `route` is the page path found in the error, else the
 
 ## What does not become a candidate
 
-- **Heal items.** A locator timeout (`locator.click: Timeout ... waiting for getByRole(...)`), a strict-mode violation (a
-  locator that matched several elements) and an `expect` that found no element at all (`element(s) not found`) say that
-  the spec cannot find its element. They go to `heal` with the spec file and line from `errorLocation`. If the element is
-  really gone from the app, healing cannot fix it: look at the page, and when the app lost the element, record that as a
-  candidate by hand.
+- **Heal items.** A locator timeout outside an `expect` (`locator.click: Timeout ... waiting for getByRole(...)`) and a
+  strict-mode violation (a locator that matched several elements, anywhere) say that the spec cannot find its element.
+  They go to `heal` with the spec file and line from `errorLocation`. A failed `expect` is never a heal item, even when
+  its element was not found (`element(s) not found`): that is an `assertion` candidate, because the healer must keep
+  every `expect` as it is. The verifier dismisses it when the locator inside the `expect` was simply stale.
 - **Blocked requests.** `blocked` lists `{origin, method}` for what the policy stopped (`WEBSOCKET` for a socket). A page
   that calls a third party the scope does not list is not a bug of the app; tell the human, who may list the origin.
 - **`other`.** A test timeout without a locator, a navigation timeout, `axe canary failed`, a refused API call. The first
