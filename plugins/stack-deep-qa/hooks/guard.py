@@ -3,7 +3,8 @@
 
 It denies a scanner that is started outside the guard (`qa_guard.py run ... -- <tool>` is the only
 sanctioned way) and asks the human before a change to the QA scope, an approval, a run's ledger or the cached ownership
-proof.
+proof, before a `--yes` that installs, downloads or writes into the project, and before a browser driver that is
+started outside the guard in a project under test.
 It reads command text only. It is a defence against the agent's own mistakes and against injected
 instructions, not a sandbox: a command built at run time (a variable, a script written to disk,
 `xargs`, `eval`) is not seen.
@@ -18,6 +19,7 @@ non-zero and prints either one JSON object or nothing.
 from __future__ import annotations
 
 import json
+import os.path
 import posixpath
 import re
 import sys
@@ -44,6 +46,14 @@ DENY_MESSAGE = "stack-deep-qa: run {} through qa_guard.py run, so scope, rate li
 SCOPE_MESSAGE = "stack-deep-qa: this changes the QA scope or an approval; only the human confirms it."
 UNREADABLE_MESSAGE = ("stack-deep-qa: could not read this command; confirm it does not run a scanner "
                       "around the guard.")
+CONSENT_MESSAGE = ("stack-deep-qa: --yes is the human's consent to install, download or write into the project; "
+                   "the human confirms it.")
+DRIVER_MESSAGE = "stack-deep-qa: drive the browser through qa_guard.py run, so scope, rate limit and ledger apply."
+
+# script basename -> the subcommand whose `--yes` is the human's consent (the three commands the skills document)
+CONSENT: Dict[str, str] = {"provision.py": "install", "static_scan.py": "update-db", "codify.py": "write"}
+_DRIVER_PROGRAM = "playwright-cli"
+_DRIVER_PACKAGE_RE = re.compile(r"@playwright/cli(@[^/]*)?", re.IGNORECASE)
 
 _MAX_UNWRAP = 32
 _STATE_DIR = ".deep-qa"
@@ -105,6 +115,8 @@ _DQUOTE_RE = re.compile(r"[\"\\]")
 _BLANKS_RE = re.compile(r"[ \t\r\f\v]+")
 _OPERATORS_RE = re.compile(r"[;&|()<>`\n]+")
 _AMP_REDIRECT_RE = re.compile(r"&(?=>)|(?<=[<>])&")      # the `&` of `&>`, `&>>`, `>&`, `<&`
+_CLOBBER_RE = re.compile(r"(?<=>)\|")                    # the `|` of `>|`
+_FD_RE = re.compile(r"[0-9]+|\{[A-Za-z_][A-Za-z0-9_]*\}")  # the descriptor in front of a redirection: `2>`, `{fd}>`
 _UNQUOTED_RE = re.compile(r"[^ \t\r\f\v\n;&|()<>`'\"\\]+")
 _SUBST_RE = re.compile(r"\$\(|`")
 _ANSI_QUOTE_RE = re.compile(r"['\\]")
@@ -116,7 +128,12 @@ _TAIL_LIMIT = 512
 
 
 class _Syntax(Exception):
-    """A command string with an unclosed quote or a trailing backslash."""
+    """A string given to `env -S` with an unclosed quote or a trailing backslash."""
+
+
+class _Fd(str):
+    """A descriptor number or `{name}` that stood right before a redirection operator, quotes and blanks excluded."""
+    __slots__ = ()
 
 
 class _Budget(Exception):
@@ -175,7 +192,7 @@ def _read_bodies(text: str, start: int, pending: List[Tuple[str, bool, bool, Lis
 
 
 def _split(text: str, budget: List[int], comments: bool = True
-           ) -> Tuple[List[List[str]], List[str], List[Tuple[str, List[str]]], bool]:
+           ) -> Tuple[List[List[str]], List[str], List[Tuple[str, List[str]]], bool, Optional[str]]:
     """Split a command string into segments of words, the way a POSIX shell reads it.
 
     A segment ends at `;`, `&`, `|`, `(`, `)`, a backtick or a newline (a run of such characters is one
@@ -193,7 +210,10 @@ def _split(text: str, budget: List[int], comments: bool = True
     closer of `$(`, `$((`, `<(`, `>(` or a backtick pair, or after a `(` that follows a word, it is a word part.
     The fourth return value says that the text is not well formed: a group (`(`, `$(`, a backtick) was left open,
     or a `)` closed nothing and no `case` came before it. With `comments` False a `#` is never a comment.
-    Raises _Syntax on an unclosed quote or a trailing backslash.
+    A quote left open stops the reader: the segments and bodies it finished before that keep their place in the
+    return values, and the fifth return value is the text it did not read, from the start of the segment it was in
+    (None when it read to the end). A backslash at the very end of the text is a word of its own, as in bash.
+    A word of digits (or `{name}`) that stands right before a redirection operator is an `_Fd`.
     Linear: every step consumes at least one character and looks at each character a bounded
     number of times.
     """
@@ -218,11 +238,15 @@ def _split(text: str, budget: List[int], comments: bool = True
     seen_case = False                     # a `case` word came before: a `)` that closes nothing is a pattern
     stray = False                         # a `)` closed nothing and no `case` came before it
     ticks = 0                             # open backtick pairs on `stack`
+    halted = False                        # a quote was left open: the rest of the text is not read
+    seg_start = 0                         # where the segment being read begins (the last separator seen)
 
-    def end_word() -> None:
+    def end_word(before_redirect: bool = False) -> None:
         nonlocal parts, started, arm, quoted, seen_case
         word = "".join(parts)
         seen_case = seen_case or word == "case"
+        if before_redirect and not quoted and _FD_RE.fullmatch(word):
+            word = _Fd(word)
         parts, started = [], False
         current.append(word)
         if arm is not None:
@@ -231,10 +255,11 @@ def _split(text: str, budget: List[int], comments: bool = True
         quoted = False
 
     def end_segment() -> None:
-        nonlocal current, placed
+        nonlocal current, placed, seg_start
         if current and not placed and current != [_HOLE]:
             segments.append(current)
         current, placed = [], False
+        seg_start = pos
 
     while pos < size:
         char = text[pos]
@@ -245,7 +270,7 @@ def _split(text: str, budget: List[int], comments: bool = True
             boundary = True
         elif char in ";&|()<>`\n":
             if started:
-                end_word()
+                end_word(char in "<>")
             arm = None                                       # `<<` without a word after it names no delimiter
             end = _OPERATORS_RE.match(text, pos).end()       # type: ignore[union-attr]
             operator = text[pos:end]
@@ -257,6 +282,7 @@ def _split(text: str, budget: List[int], comments: bool = True
                 end = _read_bodies(text, cut, pending, bodies, extras)
                 boundary = True
             operator = _AMP_REDIRECT_RE.sub("", operator)    # `2>&1`, `&>`: redirections, not the `&` operator
+            operator = _CLOBBER_RE.sub("", operator)         # `>|`: a redirection, not a pipe
             heredoc = (not body_follows and not arithmetic and operator.endswith("<<")
                        and not operator.endswith("<<<"))
             if not operator.strip("<>"):
@@ -318,6 +344,8 @@ def _split(text: str, budget: List[int], comments: bool = True
                     boundary = True
             else:
                 end_segment()
+                if operator[-1] in "<>":                                   # `a;>out k6`: the redirection opens the next command
+                    current.append(operator[len(operator.rstrip("<>")):])
             if heredoc:
                 arm = False
                 if end < size and text[end] == "-":                         # `<<-`: leading tabs of the body do not count
@@ -332,10 +360,13 @@ def _split(text: str, budget: List[int], comments: bool = True
                 while True:
                     match = _ANSI_QUOTE_RE.search(text, i)
                     if match is None:
-                        raise _Syntax()
+                        halted = True
+                        break
                     if text[match.start()] == "'":
                         break
                     i = match.start() + 2
+                if halted:
+                    break
                 parts.append(text[pos + 1:match.start()])
                 pos = match.end()
                 ansi = False
@@ -343,7 +374,8 @@ def _split(text: str, budget: List[int], comments: bool = True
             else:
                 end = text.find("'", pos + 1)
                 if end < 0:
-                    raise _Syntax()
+                    halted = True
+                    break
                 parts.append(text[pos + 1:end])
                 pos = end + 1
             started = quoted = True
@@ -354,19 +386,23 @@ def _split(text: str, budget: List[int], comments: bool = True
             while True:
                 match = _DQUOTE_RE.search(text, i)
                 if match is None:
-                    raise _Syntax()
+                    halted = True
+                    break
                 k = match.start()
                 buffer.append(text[i:k])
                 if text[k] == '"':
                     break
                 if k + 1 >= size:
-                    raise _Syntax()
+                    halted = True
+                    break
                 escaped = text[k + 1]
                 if escaped in '"\\$`':
                     buffer.append(escaped)
                 elif escaped != "\n":
                     buffer.append("\\" + escaped)
                 i = k + 2
+            if halted:
+                break
             inner = text[pos + 1:k]
             if "$(" in inner or "`" in inner:
                 for found in _SUBST_RE.finditer(inner):
@@ -378,9 +414,10 @@ def _split(text: str, budget: List[int], comments: bool = True
             pos = k + 1
         elif char == "\\":
             boundary = False
-            if pos + 1 >= size:
-                raise _Syntax()
-            if text[pos + 1] != "\n":                         # a backslash before a newline joins the lines
+            if pos + 1 >= size:                               # a lone backslash at the very end is a literal word
+                parts.append("\\")
+                started = quoted = True
+            elif text[pos + 1] != "\n":                       # a backslash before a newline joins the lines
                 parts.append(text[pos + 1])
                 started = quoted = True
             pos += 2
@@ -401,10 +438,12 @@ def _split(text: str, budget: List[int], comments: bool = True
                 ansi = text[pos] == "'"
             parts.append(chunk)
             started = True
+    if halted:                                           # the segment in progress is unread text, not a segment
+        return segments, extras, bodies, True, text[seg_start:]
     if started:
         end_word()
     end_segment()
-    return segments, extras, bodies, bool(stack) or stray
+    return segments, extras, bodies, bool(stack) or stray, None
 
 
 def _split_words(text: str) -> List[str]:
@@ -562,9 +601,42 @@ def _shell_string(words: List[str], i: int) -> Optional[str]:
     return words[j] if run_string and j < len(words) else None
 
 
+def _is_redirect(word: str) -> bool:
+    """Whether a word is the operator of a redirection (`>`, `>>`, `<`, `<<`, `<<<`, `<>`); its target is the next word."""
+    return bool(word) and not word.strip("<>")
+
+
+def _redirect_end(words: List[str], i: int, loose: bool) -> int:
+    """The index after the redirection that starts at `words[i]` (its operator, or its descriptor number and operator,
+    and the target), or `i` when none does. The tokenizer marks a descriptor that touched its operator (`2>`); with
+    `loose` a bare number before an operator counts too (at a command position it can only be one)."""
+    size = len(words)
+    if i >= size:
+        return i
+    if _is_redirect(words[i]):
+        return min(i + 2, size)
+    if i + 1 < size and _is_redirect(words[i + 1]) and (isinstance(words[i], _Fd) or (loose and _FD_RE.fullmatch(words[i]))):
+        return min(i + 3, size)
+    return i
+
+
+def _drop_redirects(words: List[str]) -> List[str]:
+    """`words` without the redirections the tokenizer marked (bash does not pass them to the command)."""
+    kept: List[str] = []
+    i = 0
+    while i < len(words):
+        k = _redirect_end(words, i, False)
+        if k == i:
+            kept.append(words[i])
+            i += 1
+        else:
+            i = k
+    return kept
+
+
 class _Peel:
     """What one segment really runs, after the wrappers."""
-    __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args")
+    __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args")
 
     def __init__(self) -> None:
         self.name: Optional[str] = None            # lower-case basename of the program that runs
@@ -574,17 +646,29 @@ class _Peel:
         self.strings: List[str] = []               # command strings to read: `-c STRING`, ssh, `env -S`...
         self.unreadable: Optional[str] = None      # text of a command the hook could not unpack
         self.guard_args: Optional[List[str]] = None  # words after `qa_guard.py` when python runs it
+        self.script_args: Optional[List[str]] = None  # words after the script when python runs one
 
 
 def _peel(words: List[str], budget: List[int]) -> _Peel:
-    """Look through assignments, keywords and wrappers to the program a segment runs (mirrors `tools.tool_of`)."""
+    """Look through assignments, keywords, redirections and wrappers to the program a segment runs (mirrors `tools.tool_of`).
+
+    A redirection before the command word (`2>&1 k6`, `>out nuclei`, `<<<x st`) is skipped with its target; after it, the
+    redirections are dropped from the words, since bash does not hand them to the program.
+    """
     p = _Peel()
     i = 0
     for _ in range(_MAX_UNWRAP):
-        while i < len(words) and (_is_assign(words[i]) or words[i] in _KEYWORDS):
-            i += 1
+        while i < len(words):
+            if _is_assign(words[i]) or words[i] in _KEYWORDS:
+                i += 1
+                continue
+            after = _redirect_end(words, i, True)
+            if after == i:
+                break
+            i = after
         if i >= len(words):
             return p
+        words = words[:i + 1] + _drop_redirects(words[i + 1:])
         name = _base(words[i])
         if name in _WRAPPERS:
             value_opts, positional = _WRAPPERS[name]
@@ -650,8 +734,10 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
         elif _PYTHON_RE.fullmatch(name):
             program, script = _python(words, i)
             p.name = program
-            if script is not None and _base(words[script]) == "qa_guard.py":
-                p.guard_args = words[script + 1:]
+            if script is not None:
+                p.script_args = words[script + 1:]
+                if _base(words[script]) == "qa_guard.py":
+                    p.guard_args = words[script + 1:]
         elif name in ("docker", "podman"):
             _container(words, i, p)
         elif name in _SHELLS:
@@ -764,12 +850,45 @@ class _Scan:
         self.segments: List[List[str]] = []
         self.peels: List[_Peel] = []
         self.unreadable: List[str] = []
-        self.scanner_line = False            # a heredoc text body has a line that starts with a scanner
+        self.scanner_line = False            # text that is not run (a heredoc body, what the reader could not finish) names a scanner
+        self.consent_line = False            # a heredoc text body has a line that is a consent command
 
 
 def _scanner_word(word: str) -> bool:
     name = _base(word)
     return name in ATTACK_TOOLS or name in ZAP_IMAGES
+
+
+def _mentions_scanner(text: str) -> bool:
+    """Whether a scanner name (an ambiguous one too) stands anywhere in `text`."""
+    return any(_scanner_word(word) for word in _NAMES_SPLIT_RE.split(text) if word)
+
+
+def _consent_command(p: _Peel) -> bool:
+    """Whether a segment is `python SCRIPT [--root DIR] SUBCOMMAND ...` with `--yes` as a word of its own.
+
+    SCRIPT is a key of `CONSENT` and SUBCOMMAND is its value (ruling T15-d2): the first word after the script once
+    its `--root VALUE` or `--root=VALUE` is skipped. `--yes` counts as one whole argument after quote removal.
+    """
+    if p.name is None or p.script_args is None or p.name not in CONSENT:
+        return False
+    args = p.script_args
+    k = 0
+    while k < len(args) and (args[k] == "--root" or args[k].startswith("--root=")):
+        k += 2 if args[k] == "--root" else 1
+    return k < len(args) and args[k] == CONSENT[p.name] and "--yes" in args[k + 1:]
+
+
+def _body_has_consent_line(body: str, budget: List[int]) -> bool:
+    """Whether a line of a heredoc text body is a consent command (the scanner rule's reading of a body that is not run)."""
+    _charge(budget, len(body))
+    if not any(_base(word) in CONSENT for word in _NAMES_SPLIT_RE.split(body) if word):
+        return False
+    for line in body.split("\n"):
+        if any(_base(word) in CONSENT for word in _NAMES_SPLIT_RE.split(line) if word):
+            if any(_consent_command(peel) for peel in _scan(line, False).peels):
+                return True
+    return False
 
 
 def _body_has_scanner_line(body: str, budget: List[int], blind: bool = False) -> bool:
@@ -845,17 +964,15 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                 result.unreadable.append(payload if isinstance(payload, str) else " ".join(payload))  # type: ignore[arg-type]
                 continue
             if kind == "text":
-                try:
-                    found, extras, bodies, unclosed = _split(payload, budget, not blind)   # type: ignore[arg-type]
-                except _Syntax:
+                found, extras, bodies, unclosed, rest = _split(payload, budget, not blind)   # type: ignore[arg-type]
+                if rest is not None or (unclosed and net):    # bash refuses such a text: what it would run is unknown
                     result.unreadable.append(payload)         # type: ignore[arg-type]
-                    if net and not result.scanner_line and _body_has_scanner_line(payload, budget, True):   # type: ignore[arg-type]
-                        result.scanner_line = True
-                    continue
-                if unclosed and net:                          # bash refuses such a text: what it would run is unknown
-                    result.unreadable.append(payload)         # type: ignore[arg-type]
-                    if not result.scanner_line and _body_has_scanner_line(payload, budget, True):   # type: ignore[arg-type]
-                        result.scanner_line = True
+                    if net and not result.scanner_line:
+                        # the segments read before the stop keep their decision (below); the text left unread asks on
+                        # any scanner name in it, and every line of the whole text that starts with one asks
+                        unread = payload if rest is None else rest
+                        if _mentions_scanner(unread) or _body_has_scanner_line(payload, budget, True):   # type: ignore[arg-type]
+                            result.scanner_line = True
                 for extra in extras:
                     queue.append(("text", extra, depth + 1))
             else:
@@ -881,6 +998,8 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                     result.unreadable.append(body)            # not run, but read for scanner names
                     if not result.scanner_line and _body_has_scanner_line(body, budget):
                         result.scanner_line = True
+                    if not result.consent_line and _body_has_consent_line(body, budget):
+                        result.consent_line = True
     except _Budget:
         result.unreadable.append(command)
     return result
@@ -1030,6 +1149,19 @@ def _names_a_scanner(text: str) -> bool:
                for name in (_base(word) for word in _NAMES_SPLIT_RE.split(text) if word))
 
 
+def _runs_driver(p: _Peel) -> bool:
+    """Whether a segment starts `playwright-cli`, directly or as `npx|pnpm dlx|bunx [-y] playwright-cli|@playwright/cli`."""
+    if p.name == _DRIVER_PROGRAM:
+        return True
+    return bool(p.words) and _DRIVER_PACKAGE_RE.fullmatch(p.words[0]) is not None
+
+
+def _project_under_test(event: Dict[str, object]) -> bool:
+    """Whether the hook's working directory holds a `.deep-qa` folder (no `cwd`, or an unreadable one, says no)."""
+    cwd = event.get("cwd")
+    return isinstance(cwd, str) and bool(cwd) and os.path.isdir(os.path.join(cwd, _STATE_DIR))
+
+
 # --- the hook ---------------------------------------------------------------------------------------
 
 
@@ -1058,6 +1190,10 @@ def decide(event: object) -> Optional[Dict[str, object]]:
             return _output("ask", SCOPE_MESSAGE)
         if scan.scanner_line or any(_names_a_scanner(text) for text in scan.unreadable):
             return _output("ask", UNREADABLE_MESSAGE)
+        if scan.consent_line or any(_consent_command(peel) for peel in scan.peels):
+            return _output("ask", CONSENT_MESSAGE)
+        if any(_runs_driver(peel) and not _guard_run(peel) for peel in scan.peels) and _project_under_test(event):
+            return _output("ask", DRIVER_MESSAGE)
         return None
     if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         for key in ("file_path", "notebook_path"):
