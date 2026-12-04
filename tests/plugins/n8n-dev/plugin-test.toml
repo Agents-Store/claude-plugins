@@ -31,12 +31,14 @@ always_on_tokens = 3600
                    "skills/n8n-node-configuration/*", "skills/n8n-self-hosting/*", "skills/n8n-subworkflows/*",
                    "skills/n8n-validation-expert/*", "skills/n8n-workflow-patterns/*", "skills/using-n8n-mcp-skills/*"]
 
-# n8n: the plugin was verified against n8n 2.41.6 (the public OpenAPI in api-reference was built from tag n8n@2.41.6, 2026-10-02),
-# the external MCP n8n-mcp (2.91.0 — the latest release on the verification date 2026-10-03; the plugin text does not name the version)
-# and @n8n/cli 0.20.0 (as stated in cli-recipes). The fifteen vendored skills (czlonkowski/n8n-skills v1.35.0) are mirrored by
-# scripts/sync-n8n-skills.sh and are unavailable to refresh; they are not registered as a source — their version is driven by the weekly sync.
-# The six own skills (n8n-native-mcp, api-reference, cli-recipes, setup, troubleshoot, examples) are edited by refresh.
+# n8n: the plugin was verified against n8n 3.4.2 (the public OpenAPI in api-reference was built from tag n8n@3.4.2, 2026-12-02; the line
+# n8n 2.50.x carries the same features, 3.x adds the 3.0 removals), the external MCP n8n-mcp (2.104.2, the latest release on the review date
+# 2026-12-02; the plugin text does not name the version) and @n8n/cli 1.4.1 (as stated in cli-recipes). The fifteen vendored skills
+# (czlonkowski/n8n-skills v1.35.0) are mirrored by scripts/sync-n8n-skills.sh and are unavailable to refresh; they are not registered as a
+# source — their version is driven by the weekly sync. The six own skills (n8n-native-mcp, api-reference, cli-recipes, setup, troubleshoot,
+# examples) are edited by refresh.
 [upstream]
+reviewed = 2026-12-02
 skip_paths = ["skills/n8n-agents/*", "skills/n8n-binary-and-data/*", "skills/n8n-code-javascript/*",
               "skills/n8n-code-python/*", "skills/n8n-code-tool/*", "skills/n8n-error-handling/*",
               "skills/n8n-expression-syntax/*", "skills/n8n-mcp-tools-expert/*", "skills/n8n-multi-instance/*",
@@ -45,15 +47,15 @@ skip_paths = ["skills/n8n-agents/*", "skills/n8n-binary-and-data/*", "skills/n8n
 [[upstream.source]]
 kind = "github-release"
 id = "n8n-io/n8n"
-pinned = "2.41.6"
+pinned = "3.4.2"
 [[upstream.source]]
 kind = "npm"
 id = "n8n-mcp"
-pinned = "2.91.0"
+pinned = "2.104.2"
 [[upstream.source]]
 kind = "npm"
 id = "@n8n/cli"
-pinned = "0.20.0"
+pinned = "1.4.1"
 [[upstream.source]]
 kind = "docs"
 url = "https://docs.n8n.io"
