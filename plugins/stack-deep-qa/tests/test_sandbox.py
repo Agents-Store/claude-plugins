@@ -111,6 +111,32 @@ class Sandbox(unittest.TestCase):
         self.assertIn("default: {}", text)
         self.assertIn('deep-qa.run: "%s"' % RUN, text)
 
+    def test_udp_only_service_loses_its_original_binding(self):
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["dns"] = {"image": "example/dns", "networks": {"default": None},
+                                  "ports": [{"target": 53, "published": "53", "protocol": "udp"}]}
+        self.up(FakeDocker(config=json.dumps(cfg)))
+        block = self.override().split("  dns:\n")[1].split("networks:\n  qa_scan")[0]
+        self.assertIn("ports: !override []", block)
+        self.assertNotIn("53", block.replace("qa_scan", ""))
+
+    def test_mixed_tcp_and_udp_service_keeps_only_the_loopback_tcp_port(self):
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["web"]["ports"].append({"target": 5353, "published": "5353", "protocol": "udp"})
+        self.up(FakeDocker(config=json.dumps(cfg)))
+        text = self.override()
+        self.assertIn('"%s::%d"' % ("127.0.0.1", 3000), text)
+        self.assertNotIn("5353", text)
+        self.assertNotIn("udp", text)
+        self.assertEqual(self.env_json()["services"]["web"], {"3000": 49153})
+
+    def test_service_without_ports_gets_no_ports_key(self):
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["db"] = {"image": "example/db", "networks": {"default": None}}
+        self.up(FakeDocker(config=json.dumps(cfg)))
+        block = self.override().split("  db:\n")[1].split("networks:\n  qa_scan")[0]
+        self.assertNotIn("ports", block)
+
     def test_service_with_network_mode_gets_no_scan_network(self):
         cfg = json.loads(CONFIG_OK)
         cfg["services"]["web"]["network_mode"] = "service:other"
@@ -348,7 +374,7 @@ class Sandbox(unittest.TestCase):
         rc, _, _ = self.run_cmd(fake, "reset", "--run", RUN)
         self.assertEqual(rc, 0)
         self.assertIn('"%s:%d:3000"' % ("127.0.0.1", 49153), self.override())
-        self.assertNotIn('"127.0.0.1::3000"', self.override())
+        self.assertNotIn('"%s::%d"' % ("127.0.0.1", 3000), self.override())
         replays = [c[-1] for c in fake.calls if " exec " in " ".join(c)]
         self.assertEqual(replays, ["./seed.sh", "./second.sh"])
         words = [" ".join(c) for c in fake.calls]

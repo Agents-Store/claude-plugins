@@ -284,7 +284,9 @@ def _override_text(run_id: str, config: Mapping[str, Any], pinned: Mapping[str, 
         lines.append("    labels:")
         lines.append("      %s: %s" % (LABEL, json.dumps(run_id)))
         targets = _tcp_targets(service)
-        if targets:
+        if "ports" in service and not targets:
+            lines.append("    ports: !override []")      # nothing TCP is left to publish; drop the project's own list
+        elif targets:
             lines.append("    ports: !override")
             for target in targets:
                 recorded = (pinned.get(name) or {}).get(str(target))

@@ -49,7 +49,7 @@ services:
     labels:
       deep-qa.run: "<run>"
     ports: !override
-      - "127.0.0.1::3000"
+      - "127.0.0.1::<target port>"
     networks:
       default: {}
       qa_scan: {}
@@ -61,11 +61,18 @@ networks:
 - `container_name: !reset null` drops a fixed container name, so two runs (or the developer's own stack) never
   collide on a name. Compose names everything after the project, `qa-<run id>`.
 - `ports: !override` replaces the project's list instead of appending to it, so the original `0.0.0.0:8080` binding
-  disappears. Each TCP target port is published on `127.0.0.1` with a host port Docker picks. UDP ports are not
-  published.
+  disappears. Each TCP target port is published on `127.0.0.1` with a host port Docker picks. Every service whose
+  configuration has a `ports` key gets this line; a service with no TCP port left (UDP or SCTP only) gets
+  `ports: !override []`, so none of its own bindings survives. UDP and SCTP ports are not published at all. A
+  service with no `ports` key gets none.
 - `labels` marks the containers as this run's; `status` and `down` rely on it.
 - `qa_scan` is an `internal` network: nothing on it reaches the outside. Every service joins it next to the
   networks it already had (a service with `network_mode` cannot join networks and is skipped).
+
+`up --wait` waits until every service is running or healthy. A one-shot service that exits (a migration or seed
+job) is accepted only when another service depends on it with `condition: service_completed_successfully`;
+otherwise Compose treats the exit as a failure, `up` fails and the sandbox tears everything down (exit 4). Give such
+a job that dependency in the project's Compose file.
 
 ## Ports and the forwarder
 
