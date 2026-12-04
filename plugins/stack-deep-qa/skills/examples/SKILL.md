@@ -10,8 +10,8 @@ run ids such as `20261203-120000-abcd`). Outputs are abbreviated and paths are r
 
 - [First run](references/scenarios/first-run.md): Acme Corp's shop (a Next.js site, an Expo app and a grammY
   Telegram bot in one repository) from `state.py init` to the report: detection, the draft scope, the human
-  saving it, the capability check on a machine without KVM, a run whose surface tasks are skipped, and the
-  coverage table of the report.
+  saving it, the capability check on a machine without Docker or KVM, a run whose surface tasks are skipped
+  with their reasons, and the coverage table of the report.
 - [Production approval](references/scenarios/production-approval.md): a data-changing flow on
   `https://shop.example.test` that the guard refuses until the human approves it: the `check` that exits 3,
   the question to the human, their own words recorded with `approve grant`, the guarded `run`, the ledger

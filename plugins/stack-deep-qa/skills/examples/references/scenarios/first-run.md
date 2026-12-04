@@ -78,6 +78,8 @@ $ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" scope validate
 
 ## 3. What this machine can test
 
+This laptop has Node 24 and Git, but no Docker, no `uv` and no pinned tool yet:
+
 ```console
 $ python3 "${CLAUDE_SKILL_DIR}/scripts/doctor.py" --save --format text
 Checks
@@ -85,8 +87,8 @@ Checks
   tools_python  ok       python3 3.12
   node          ok       node 24
   java          missing  java not found
-  docker        ok       engine 29.8.2
-  compose       ok       compose 2.40.3
+  docker        missing  docker not found
+  compose       missing  docker not found
   uv            warn     uv not found, the Python scanners and Schemathesis need it
   tools         warn     18 of 18 provisioned tools not installed: web-node, playwright-chromium, ast-grep, mitmproxy2swagger, schemathesis, noir, osv-scanner, syft, trivy, zizmor and 8 more (provision.py install)
   kvm           missing  KVM not present
@@ -101,19 +103,24 @@ Checks
   leases        ok       no leases recorded
 
 Capabilities
-  web       ok           [-] node: node 24 (skill not installed)
+  web       ok           [-] node: node 24 (skill installed)
   android   unavailable  [-] no emulator backend: local needs KVM, Java 17+; or set DEEP_QA_KVM_SSH or the Scaleway keys (skill not installed)
   ios       limited      [static] iOS: static analysis only (skill not installed)
-  api       ok           [-] node: node 24 (skill not installed)
+  api       ok           [-] node: node 24 (skill installed)
   mcp       ok           [-] node: node 24 (skill not installed)
-  cli       ok           [-] docker available (skill not installed)
+  cli       limited      [-] no Docker (skill not installed)
   telegram  limited      [-] offline level only until plan 5 (skill not installed)
-  security  ok           [-] docker available (skill not installed)
+  security  unavailable  [-] docker: engine needed for the scanners (skill installed)
 ```
 
-The agent tells the human: "Android cannot run here (no KVM and no Java), iOS can only be analysed
-statically because there is no Mac, and no surface skill is installed in this version, so nothing will be
-tested live. I will not install an Android SDK or emulator images without your yes."
+The web, API and static security skills are part of this version; the mobile, bot, MCP and CLI skills are not.
+The agent tells the human: "The web surface needs the project's Compose app running in a sandbox, and the code
+scanners run in containers, so both need Docker, which is not installed here. Android cannot run (no KVM and no
+Java), iOS could only be analysed statically, and the bot has no skill in this version. The pinned tools
+(`web-node`, `playwright-chromium` and the rest) are not installed either; I will download them only after your
+yes, and I will not install an Android SDK or emulator images at all without it."
+
+The human answers that Docker is not going to be installed today, so nothing is downloaded.
 
 ## 4. The run
 
@@ -121,7 +128,7 @@ tested live. I will not install an Android SDK or emulator images without your y
 $ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" new-run --mode standard
 {
   "run_id": "20261203-120000-abcd",
-  "dir": ".deep-qa/runs/20261203-120000-abcd"
+  "dir": "/tmp/acme-shop/.deep-qa/runs/20261203-120000-abcd"
 }
 ```
 
@@ -144,19 +151,26 @@ $ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger append --
 }
 ```
 
-No surface skill is installed, so every task is set to skipped with the same reason:
+Nothing can run on this machine, so each task is set to skipped with its own reason. The web and security
+surfaces have skills but lack Docker; the other three have no skill in this version:
 
 ```console
-$ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task t01 --status skipped --reason "no surface skill in this version"
+$ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task t01 --status skipped --reason "no Docker engine: the sandbox needs one"
 {
   "id": "t01",
   "surface": "web",
   "title": "Check the web surface",
   "status": "skipped",
-  "reason": "no surface skill in this version",
+  "reason": "no Docker engine: the sandbox needs one",
   "updated_at": "2026-12-03T12:00:30Z"
 }
+$ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task t02 --status skipped --reason "no surface skill in this version"
+$ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task t05 --status skipped --reason "docker: engine needed for the scanners"
 ```
+
+Tasks `t03` and `t04` are set like `t02`. The run never reaches the scope confirmation, the sandbox or the
+agents: those steps start once the doctor has no blocker for a surface. For the whole sequence on a machine
+that has Docker, see [web-and-api-run](web-and-api-run.md).
 
 ## 5. The report
 
@@ -182,20 +196,35 @@ Confirmed: none. Observations: 0. Checked: none. Not done: web, android, ios, te
 
 | Surface | Detected | Capability | Status | Reason |
 |---|---|---|---|---|
-| web | yes | ok | skipped | no surface skill in this version |
+| web | yes | ok | skipped | no Docker engine: the sandbox needs one |
 | android | yes | unavailable | skipped | no surface skill in this version |
 | ios | yes | limited | skipped | no surface skill in this version |
 | api | no | ok | not run | not detected |
 | mcp | no | ok | not run | not detected |
-| cli | no | ok | not run | not detected |
+| cli | no | limited | not run | not detected |
 | telegram | yes | limited | skipped | no surface skill in this version |
-| security | yes | ok | skipped | no surface skill in this version |
+| security | yes | unavailable | skipped | docker: engine needed for the scanners |
+
+- dynamic security: not in this version (plan 3)
+
+## Flows
+
+none
+
+## Blocked origins
+
+none
+
+## Static scanners
+
+none
 ```
 
 The coverage table is the point of this run: nothing was tested, and the report says so surface by
-surface instead of showing an empty list of findings. The agent writes a verdict such as "Nothing was
-tested in this version: the web, mobile, bot and security skills arrive in later releases. Detection and the
-scope are in place." Then it checks the ledger and closes the run:
+surface, with the reason each time, instead of showing an empty list of findings. The agent writes a verdict
+such as "Nothing was tested: this machine has no Docker, which the web sandbox and the code scanners need, and the
+mobile and bot skills are not in this version. Detection and the scope are in place; install Docker and run
+again." Then it checks the ledger and closes the run:
 
 ```console
 $ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger verify --run "$RUN"
