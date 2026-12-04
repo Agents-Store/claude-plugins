@@ -93,8 +93,8 @@ The plugin defends against two things: mistakes of the model, and instructions i
 Read these before trusting a run.
 
 - An agent can still start `docker run` or a script outside the guard. Only network limits (arriving in plan 3) and test accounts without extra rights close that.
-- The hook is a second layer. It fails open when its own input is unreadable, and it does not exist on OpenCode, OpenClaw, Kimi, Devin, Pi and Hermes (see the table below).
-- On an agent without the hook, nothing tells a human approval from one the agent wrote itself. The ledger keeps the human's own words so that a reviewer can check them afterwards.
+- The hook is a second layer, and it fails open when its own input is unreadable. It runs on Claude Code. On Cursor, Codex, Gemini CLI, Antigravity and Agent Plugins the converted tree carries it, but whether it fires there is unverified until plan 6, so count those agents as having no hook. On OpenCode, OpenClaw, Kimi, Devin, Pi and Hermes it is dropped (see the table below).
+- On an agent where the hook does not run, nothing tells a human approval from one the agent wrote itself. The ledger keeps the human's own words so that a reviewer can check them afterwards.
 - The hook reads command text only. A write reached through `cd` or a shell variable is not seen, and neither is a command assembled at run time.
 - `run` checks the URLs and IP literals on the wrapped command line. It does not see bare host names, network ranges or target lists inside files that an argument names.
 - The hash chain shows an edited or removed entry in the middle of a ledger. It does not show a cut-off tail.
@@ -124,6 +124,6 @@ The plugin is written once for Claude Code and converted for eleven targets by `
 | Part | Claude Code | Cursor | Codex | Gemini CLI | Antigravity | OpenCode | Agent Plugins | OpenClaw | Kimi | Devin | Pi | Hermes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|
 | Skills and scripts | yes (source) | yes | yes | yes | yes | yes (`.opencode/skills/`) | yes | yes | yes | yes | yes | yes |
-| `PreToolUse` hook | yes | yes | yes (run `/hooks` once to trust it) | yes | yes (hook schema unverified) | no, dropped | yes (relocated, used only by clients that read the namespace) | no, dropped | no, dropped | no, dropped | no, dropped | no, dropped |
+| `PreToolUse` hook | yes | carried, unverified | carried, unverified (run `/hooks` once to trust it) | carried, unverified | carried, unverified (hook schema unverified) | no, dropped | carried, unverified (relocated, used only by clients that read the namespace) | no, dropped | no, dropped | no, dropped | no, dropped | no, dropped |
 
-`yes` for the hook means the converted tree carries the hook command. It does not mean the decision was tested there: checking `deny` and `ask` on Cursor, Codex, Gemini CLI and Agent Plugins is part of plan 6. GitHub Copilot CLI reads the Claude marketplace as it is and was not part of this check. On the targets that drop the hook, the rules in the `qa-guard` skill and the scope are the only barrier.
+`carried, unverified` for the hook means the converted tree carries the hook command and nothing more. The converted hook keeps Claude Code's matcher (`Bash|Write|Edit|MultiEdit|NotebookEdit`) and the guard reads Claude Code's event fields, so an agent whose tools carry other names may never call it, and nothing on this branch tested it outside Claude Code. Checking `deny` and `ask` on Cursor, Codex, Gemini CLI and Agent Plugins is part of plan 6. GitHub Copilot CLI reads the Claude marketplace as it is and was not part of this check. On every target where the hook does not run, the rules in the `qa-guard` skill and the scope are the only barrier.
