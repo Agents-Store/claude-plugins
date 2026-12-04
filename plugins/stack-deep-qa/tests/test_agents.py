@@ -1,6 +1,7 @@
 """The three subagents the orchestrator dispatches: explorer, verifier and triager."""
 from __future__ import annotations
 
+import json
 import re
 
 from helpers import *  # noqa: F401,F403
@@ -105,6 +106,21 @@ class Agents(unittest.TestCase):
                        "--candidate", "--reproductions", "--attempts", "--attempts 3", "notes"):
             self.assertIn(needle, text, needle)
         self.assertNotIn("static_import.py", text)
+
+    def test_the_verifier_stores_below_the_bar_and_leaves_unreplayed_candidates_as_candidates(self):
+        text = body_of("verifier")
+        self.assertIn("below the bar included", text)
+        self.assertNotIn("never store a candidate that did not reach the bar", text)
+        self.assertIn("unconfirmed", text)
+        self.assertIn("stays a candidate", text)
+        self.assertIn("not stored", text)
+        example = re.search(r'^\{"stored": .*$', text, re.M)
+        document = json.loads(example.group(0))
+        stored = {entry["candidate"]: entry for entry in document["stored"]}
+        self.assertEqual(len(stored), 2)
+        for cid in document["unconfirmed"]:
+            self.assertLess(stored[cid]["passed"], 2)
+        self.assertTrue(all(entry["candidate"] not in stored for entry in document["blocked"]))
 
     def test_the_triager_never_replays_and_cannot_write(self):
         text = body_of("triager")
