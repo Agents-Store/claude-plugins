@@ -550,6 +550,42 @@ class Readers(unittest.TestCase):
         self.assertEqual(guard.segments("a |#c\nb >#c\nd"), [["a"], ["b", ">"], ["d"]])
         self.assertEqual(guard.segments("#c\nb"), [["b"]])
 
+    def test_a_hash_after_a_subshell_is_a_comment(self):                         # ruling T4-r6 (a)
+        shapes = ("(echo a)#'\n@", "(echo a)# it's\n@", "(echo a)#\\\n@", "((1))#'\n@", "echo a | (cat)#'\n@",
+                  "case a in a)#'\n@\n;; esac", "(echo a)#\"\n@", "(echo a)#`\n@", "echo a; (cat)#'\n@",
+                  "if (cat)#'\n@\nthen :; fi", "((1))#\\\n@")
+        for shape in shapes:
+            for scanner in ("k6 run x", "st run x", "nuclei -u x"):
+                self.assertEqual(decision(shape.replace("@", scanner)), "deny", (shape, scanner))
+        # the closers of `$(`, `$((`, `<(`, `>(` and a backtick pair end no word: the `#` after them is literal
+        for shape in ("echo $(date)#x; @", "echo $((1))#x; @", "echo <(date)#x; @", "echo >(date)#x; @", "echo `date`#x; @",
+                      "echo (a)#b; @", "x=(a b)#c; @"):
+            for scanner in ("k6 run x", "st run x", "nuclei -u x"):
+                self.assertEqual(decision(shape.replace("@", scanner)), "deny", (shape, scanner))
+        for scanner in ("k6 run x", "st run x", "nuclei -u x"):                    # after an opener the reader does not tell: ask at worst
+            self.assertIn(decision("(#'\n%s\n)" % scanner), ("ask", "deny"), scanner)
+            self.assertIn(decision("echo `(a)#`; " + scanner), ("ask", "deny"), scanner)     # a comment in backticks ends at the backtick
+            self.assertIn(decision("echo `$(#`# ; " + scanner), ("ask", "deny"), scanner)
+        self.assertEqual(guard.segments("(echo a)#'\nb"), [["echo", "a"], ["b"]])
+        self.assertEqual(guard.segments("case a in a)#c\nb"), [["case", "a", "in", "a"], ["b"]])
+
+    def test_text_the_reader_cannot_finish_asks_when_a_line_starts_with_a_scanner(self):   # ruling T4-r6 (b)
+        for shape in ("echo 'x\n@", "echo \"x\n@", "echo $'x\n@", "echo x\\\n@\"",
+                      "echo 'x\n  sudo @", "echo 'x\nenv A=1 timeout 5 @"):
+            for scanner, wanted in (("k6 run x", ("ask",)), ("st run x", ("ask",)), ("nuclei -u x", ("ask", "deny"))):
+                command = shape.replace("@", scanner)
+                self.assertIn(decision(command), wanted, command)
+        self.assertEqual(decision("echo 'x\nk6 run x"), "ask")
+        self.assertEqual(decision("echo \"x\nst run x"), "ask")
+        self.assertEqual(decision("echo x\\"), None)
+        for shape in ("echo $(echo x\n@", "echo `echo x\n@", "(echo x\n@", "echo $((1\n@"):    # a group left open: bash refuses it
+            for scanner in ("k6 run x", "st run x", "nuclei -u x"):
+                self.assertIn(decision(shape.replace("@", scanner)), ("ask", "deny"), (shape, scanner))
+        self.assertEqual(decision("k6 run x\necho 'x"), "ask")
+        self.assertEqual(decision("echo 'a\nrun k6 here"), None)                  # an ambiguous name that does not start a line
+        self.assertEqual(decision("echo it\\'s fine"), None)
+        self.assertEqual(decision("echo 'x\nthe cats sleep"), None)
+
     def test_every_body_line_that_starts_with_a_scanner_asks(self):
         self.assertEqual(decision("cat <<EOF\nnotes\n  \tk6 run x\nEOF"), "ask")
         self.assertEqual(decision("cat <<'EOF'\nnotes\nsudo st run x\nEOF"), "ask")
@@ -571,7 +607,13 @@ class Readers(unittest.TestCase):
                         "cat <<'E'\n" + "k6 run 'x\n" * (size // 11), "cat <<E\n$(x)\n" + "k6 run x\n" * (size // 9),
                         "$(a)#" * (size // 5) + "; k6", "`a`#" * (size // 4), "$((1))#" * (size // 7), "\"a\"#" * (size // 4),
                         "<(a)#" * (size // 5), "a;#" * (size // 3), "a #" * (size // 3) + "\nk6", "${#x}#" * (size // 6),
-                        "cat <<'E'\n" + "echo k6\n" * (size // 8), "cat <<'E'\n" + "echo st 'x\n" * (size // 11)):
+                        "cat <<'E'\n" + "echo k6\n" * (size // 8), "cat <<'E'\n" + "echo st 'x\n" * (size // 11),
+                        "(a)#'\n" * (size // 6) + "k6", "((1))#'\n" * (size // 8) + "k6", "case a in a)#'\n" * (size // 14),
+                        "echo 'x\n" + "k6 run x\n" * (size // 9), "echo $(x\n" + "st run x\n" * (size // 9),
+                        "(a)#`\n" * (size // 6), "((" * (size // 2) + "#'\nk6", "a)#'\n" * (size // 5),
+                        "echo '" + "k6 run 'x\n" * (size // 11), "x\n" * size + "echo '",
+                        "(" * size + "\n#" * size, "`" + "(" * size + "\n#" * size, "`(a)#`" * (size // 6),
+                        "a)#" * (size // 3), ")" * size + "#'\nk6", "(a)#\n" * (size // 5) + "k6 run 'x"):
             start = time.process_time()
             guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
             self.assertLess(time.process_time() - start, CPU_LIMIT)

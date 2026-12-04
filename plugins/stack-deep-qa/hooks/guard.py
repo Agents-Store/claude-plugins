@@ -110,6 +110,7 @@ _SUBST_RE = re.compile(r"\$\(|`")
 _ANSI_QUOTE_RE = re.compile(r"['\\]")
 _NAMES_SPLIT_RE = re.compile(r"[\s;&|()<>`'\"$=\\,:{}\[\]]+")
 _EMBEDDED_RE = re.compile(r"(?<![\w.-])\.deep-qa(?=/)")      # matched on lower-cased text
+_SUBSHELL_LEADERS = _KEYWORDS | {"time"}                  # a `(` right after these opens a subshell, not an argument
 _TAIL_RE = re.compile(r"[^\s'\"`,;()\[\]{}<>|&]*")
 _TAIL_LIMIT = 512
 
@@ -173,7 +174,8 @@ def _read_bodies(text: str, start: int, pending: List[Tuple[str, bool, bool, Lis
     return pos
 
 
-def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], List[Tuple[str, List[str]]]]:
+def _split(text: str, budget: List[int], comments: bool = True
+           ) -> Tuple[List[List[str]], List[str], List[Tuple[str, List[str]]], bool]:
     """Split a command string into segments of words, the way a POSIX shell reads it.
 
     A segment ends at `;`, `&`, `|`, `(`, `)`, a backtick or a newline (a run of such characters is one
@@ -187,6 +189,10 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
     here-string; `<<` inside `((` is a shift) puts the text from the next line to its delimiter line in the
     third return value, with the segment that holds its `<<`: the body is text, not commands, except that an
     unquoted delimiter lets the shell run its substitutions (a body that holds one joins `extras`, whole).
+    A `#` after the `)` that closes a subshell, a `((...))` command or a `case` pattern starts a comment; after the
+    closer of `$(`, `$((`, `<(`, `>(` or a backtick pair, or after a `(` that follows a word, it is a word part.
+    The fourth return value says that the text is not well formed: a group (`(`, `$(`, a backtick) was left open,
+    or a `)` closed nothing and no `case` came before it. With `comments` False a `#` is never a comment.
     Raises _Syntax on an unclosed quote or a trailing backslash.
     Linear: every step consumes at least one character and looks at each character a bounded
     number of times.
@@ -205,13 +211,18 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
     arithmetic = 0                        # open `((` : a `<<` there is a shift
     boundary = True                       # a new word certainly starts here (a `#` is then a comment)
     arm: Optional[bool] = None            # set after `<<`: the next word is a delimiter (True: `<<-`)
-    stack: List[Tuple[str, Optional[List[str]], bool]] = []   # open `(`, `((`, `$(` and backtick: kind, outer, placed
+    stack: List[Tuple[str, Optional[List[str]], bool, bool]] = []   # open `(`, `((`, `$(` and backtick: kind, outer, placed,
+    #                                                                 joins (the word goes on after its closer: `$(`, `<(`, `>(`, a `(` after a word)
     pos, size = 0, len(text)
     ansi = False
+    seen_case = False                     # a `case` word came before: a `)` that closes nothing is a pattern
+    stray = False                         # a `)` closed nothing and no `case` came before it
+    ticks = 0                             # open backtick pairs on `stack`
 
     def end_word() -> None:
-        nonlocal parts, started, arm, quoted
+        nonlocal parts, started, arm, quoted, seen_case
         word = "".join(parts)
+        seen_case = seen_case or word == "case"
         parts, started = [], False
         current.append(word)
         if arm is not None:
@@ -238,7 +249,7 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
             arm = None                                       # `<<` without a word after it names no delimiter
             end = _OPERATORS_RE.match(text, pos).end()       # type: ignore[union-attr]
             operator = text[pos:end]
-            boundary = operator[-1] in ";&|<>\n"             # not after `(`, `)` or a backtick: the word may go on
+            boundary = operator[-1] in ";&|<>\n"             # a run with a parenthesis or a backtick decides below
             body_follows = bool(pending) and "\n" in operator
             if body_follows:                                 # the line ends: the heredoc bodies follow it
                 cut = pos + operator.index("\n") + 1
@@ -252,44 +263,57 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
                 current.append(operator)
             elif "(" in operator or ")" in operator or "`" in operator:
                 dollar = pos > 0 and text[pos - 1] == "$"
+                after_word = bool(current) and not all(word in _SUBSHELL_LEADERS for word in current)
                 for index, symbol in enumerate(operator):
                     if symbol == "(":
                         if index == 0 and dollar and current:               # `$(`: the words around it are one command
                             if not placed:
                                 segments.append(current)
-                            stack.append(("(", current, True))
+                            stack.append(("(", current, True, True))
                             current, placed = [], False
+                            boundary = False                                # after an opener the reader does not tell: `#` is literal
                         elif index and operator[index - 1] == "(":          # `((`: arithmetic, `<<` is a shift
                             end_segment()
-                            stack.append(("((", None, False))
+                            stack.append(("((", None, False, False))
                             arithmetic += 1
-                        else:
+                            boundary = False
+                        else:                                               # a subshell, `<(`, `>(`, or a `(` after a word
+                            joins = after_word if index == 0 else operator[index - 1] in "<>"
                             end_segment()
-                            stack.append(("(", None, False))
+                            stack.append(("(", None, False, joins))
+                            boundary = False
                     elif symbol == ")":
                         end_segment()
-                        if stack and stack[-1][0] in ("(", "(("):
-                            kind, outer, outer_placed = stack.pop()
+                        boundary = True                                     # a subshell, `((...))` or a `case` pattern ends here:
+                        stray = stray or not (stack and stack[-1][0] in ("(", "((") or seen_case)
+                        if stack and stack[-1][0] in ("(", "(("):           # the next word starts, `#` begins a comment
+                            kind, outer, outer_placed, joins = stack.pop()
                             arithmetic -= kind == "(("
+                            boundary = not joins                            # the closer of `$(`, `$((`, `<(`, `>(`: the word goes on
                             if outer is not None:
                                 current, placed = outer, outer_placed
                     elif symbol == "`":
                         if stack and stack[-1][0] == "`":
                             end_segment()
-                            _kind, outer, outer_placed = stack.pop()
+                            _kind, outer, outer_placed, _joins = stack.pop()
+                            ticks -= 1
                             current, placed = outer or [], outer_placed       # type: ignore[assignment]
                         else:
+                            ticks += 1
                             if current:
                                 if not placed:
                                     segments.append(current)
-                                stack.append(("`", current, True))
+                                stack.append(("`", current, True, True))
                             else:
-                                stack.append(("`", [_HOLE], False))
+                                stack.append(("`", [_HOLE], False, True))
                             current, placed = [], False
+                        boundary = False                                    # a backtick pair is a word part: `#` after it is literal
                     elif symbol in ";&|\n":
                         end_segment()
+                        boundary = True
                 if operator[-1] in "<>":                                   # `$(x)>file`: the redirection stays
                     current.append(operator[len(operator.rstrip("<>")):])
+                    boundary = True
             else:
                 end_segment()
             if heredoc:
@@ -358,9 +382,13 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
                 parts.append(text[pos + 1])
                 started = quoted = True
             pos += 2
-        elif char == "#" and boundary:                       # a word that starts with `#`: a comment to the end of the line
+        elif char == "#" and boundary and comments:                    # a word that starts with `#`: a comment to the end of the line
             end = text.find("\n", pos)
-            pos = size if end < 0 else end
+            end = size if end < 0 else end
+            if ticks:                                        # inside backticks a comment ends at the closing backtick
+                tick = text.find("`", pos, end)
+                end = end if tick < 0 else tick
+            pos = end
         else:
             boundary = False
             match = _UNQUOTED_RE.match(text, pos)
@@ -374,7 +402,7 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
     if started:
         end_word()
     end_segment()
-    return segments, extras, bodies
+    return segments, extras, bodies, bool(stack) or stray
 
 
 def _split_words(text: str) -> List[str]:
@@ -742,11 +770,12 @@ def _scanner_word(word: str) -> bool:
     return name in ATTACK_TOOLS or name in ZAP_IMAGES
 
 
-def _body_has_scanner_line(body: str, budget: List[int]) -> bool:
+def _body_has_scanner_line(body: str, budget: List[int], blind: bool = False) -> bool:
     """Whether a line of a heredoc text body starts, after the usual wrappers, with a scanner (ambiguous names too).
 
     Misreading a `<<` as a heredoc can only turn the lines after it into such a body, so those lines still ask.
-    A line with an open quote is read word by word. Linear: each line is read once.
+    A line with an open quote is read word by word. With `blind`, a `#` is no comment in any line (text the reader could
+    not finish). Linear: each line is read once.
     """
     _charge(budget, len(body))
     if not any(_scanner_word(word) for word in _NAMES_SPLIT_RE.split(body) if word):
@@ -754,7 +783,7 @@ def _body_has_scanner_line(body: str, budget: List[int]) -> bool:
     for line in body.split("\n"):
         if not any(_scanner_word(word) for word in _NAMES_SPLIT_RE.split(line) if word):
             continue
-        scan = _scan(line)
+        scan = _scan(line, False, blind)
         if _direct_attack(scan) is not None:
             return True
         if scan.unreadable:
@@ -801,7 +830,9 @@ def _reads_stdin(words: List[str]) -> bool:
     return option_s or j >= len(rest)
 
 
-def _scan(command: str) -> _Scan:
+def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
+    """Read `command`. With `net`, a text the tokenizer stops on (an unclosed quote, group or trailing backslash) is
+    also read line by line like a heredoc text body, comments ignored: a line that starts with a scanner asks (ruling T4-r6)."""
     result = _Scan()
     budget = [4 * len(command) + 4096]
     queue: Deque[Tuple[str, object, int]] = deque([("text", command, 0)])
@@ -813,10 +844,16 @@ def _scan(command: str) -> _Scan:
                 continue
             if kind == "text":
                 try:
-                    found, extras, bodies = _split(payload, budget)   # type: ignore[arg-type]
+                    found, extras, bodies, unclosed = _split(payload, budget, not blind)   # type: ignore[arg-type]
                 except _Syntax:
                     result.unreadable.append(payload)         # type: ignore[arg-type]
+                    if net and not result.scanner_line and _body_has_scanner_line(payload, budget, True):   # type: ignore[arg-type]
+                        result.scanner_line = True
                     continue
+                if unclosed and net:                          # bash refuses such a text: what it would run is unknown
+                    result.unreadable.append(payload)         # type: ignore[arg-type]
+                    if not result.scanner_line and _body_has_scanner_line(payload, budget, True):   # type: ignore[arg-type]
+                        result.scanner_line = True
                 for extra in extras:
                     queue.append(("text", extra, depth + 1))
             else:
