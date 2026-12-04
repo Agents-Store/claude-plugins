@@ -223,7 +223,51 @@ class Untrusted(unittest.TestCase):
         self.assertNotIn("<script", md)
         self.assertNotIn("<b>", md)
         self.assertNotIn("\n## Injected", md)
-        self.assertIn(r"x ## Injected \| &lt;i&gt;", md)
+        # `#` is escaped too since the final review (I5): a heading marker cannot start a line either way
+        self.assertIn(r"x \#\# Injected \| &lt;i&gt;", md)
+
+    def test_markdown_links_and_images_in_a_title_are_defused(self):                # I5
+        title = "![x](https://evil.example.test/p?d=S) [a](javascript:alert(1)) *b* _c_ `d` ~e~ # f \\g"
+        root, rid, run = make_run(self, findings=({**BUG, "title": title},))
+        plan = json.loads((run / "plan.json").read_text())
+        plan["tasks"][1]["reason"] = title
+        (run / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        build(root, rid)
+        md = (run / "report.md").read_text(encoding="utf-8")
+        hits = [line for line in md.splitlines() if "evil.example.test" in line]
+        self.assertEqual(len(hits), 2)
+        escaped = r"\!\[x\]\(https://evil.example.test/p?d=S\) \[a\]\(javascript:alert\(1\)\) \*b\* \_c\_ \`d\` \~e\~ \# f \\g"
+        for line in hits:
+            cell = line.split(" | ")[3] if line.startswith("| DQ-") else line.split(" | ")[-1]
+            self.assertEqual(cell.rstrip(" |"), escaped, line)
+            self.assertNotIn("![", cell)
+            self.assertNotIn("](", cell)
+            self.assertIsNone(re.search(r"(?<!\\)\[", cell))
+
+    def test_invisible_and_bidi_characters_are_removed(self):                       # ledger 222/223
+        root, rid, run = make_run(self, findings=({**BUG, "title": "safe\u202e\u200b\u2066text\ufeff!"},))
+        plan = json.loads((run / "plan.json").read_text())
+        plan["tasks"][1]["reason"] = "a\u202eb\u200bc\u2060d\x85e\x9ff\u2028g\ufffeh\uffffi\ud800j\r\n\tk"
+        (run / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        build(root, rid)
+        md = (run / "report.md").read_text(encoding="utf-8")
+        for char in "\u202e\u200b\u2066\u2060\x85\x9f\u2028\ufeff\ufffe\uffff":
+            self.assertNotIn(char, md, hex(ord(char)))
+        self.assertIn(r"safetext\!", md)
+        self.assertIn("| abcdefghij k |", md)                          # CR, LF and tab runs become one space
+        junit = (run / "junit/deep-qa.xml").read_text(encoding="utf-8")
+        for char in "\u202e\u200b\u2060":
+            self.assertNotIn(char, junit)
+
+    def test_the_escape_set_is_named_in_the_module_docstring(self):                 # I5
+        import report
+        for char in "\\[]()!*_`#~|<>":
+            self.assertIn(char, report.__doc__, char)
+            self.assertEqual(report._md("a" + char + "b").count("a"), 1)
+        self.assertEqual(report._md("a_b*c#d~e|f<g>h\\i"), r"a\_b\*c\#d\~e\|f&lt;g&gt;h\\i")
+        source = Path(report.__file__).read_text(encoding="utf-8")
+        for char in ("\ufffe", "\uffff", "\u2028", "\u2029"):
+            self.assertNotIn(char, source, "raw %s in report.py" % hex(ord(char)))
 
     def test_long_text_is_cut_with_an_ellipsis(self):
         root, rid, run = make_run(self)
@@ -261,7 +305,8 @@ class Secrets(unittest.TestCase):                                               
         self.assertEqual(r.returncode, 0, r.stderr)
         for name in ("report.md", "findings.sarif", "junit/deep-qa.xml", "findings.jsonl", "ledger.jsonl"):
             self.assertNotIn(planted, (run / name).read_text(encoding="utf-8"), name)
-        self.assertIn("password=***", (run / "report.md").read_text(encoding="utf-8"))
+        # the report escapes Markdown (I5), so the mask shows as `\*\*\*` there; SARIF and JUnit keep it as it is
+        self.assertIn(r"password=\*\*\*", (run / "report.md").read_text(encoding="utf-8"))
         self.assertIn("api_key=***", (run / "findings.sarif").read_text(encoding="utf-8"))
         self.assertIn("password=***", (run / "junit/deep-qa.xml").read_text(encoding="utf-8"))
 

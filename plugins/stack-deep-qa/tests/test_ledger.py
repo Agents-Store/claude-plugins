@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
 import locking
@@ -100,6 +101,47 @@ class Ledger(unittest.TestCase):
         r = verify(p)
         self.assertEqual((r.ok, r.entries), (True, 100), r.message)
         self.assertEqual(sorted(x["seq"] for x in read(p)), list(range(1, 101)))
+
+    def test_read_and_verify_wait_for_the_lock_an_append_holds(self):             # ledger 106/172, R84
+        import threading
+        p = self.make(2)
+        for call in (read, verify):
+            done = threading.Event()
+            result = []
+
+            def reader():
+                result.append(call(p))
+                done.set()
+            with locking.locked(p):
+                thread = threading.Thread(target=reader, daemon=True)
+                thread.start()
+                self.assertFalse(done.wait(0.4), call.__name__ + " did not wait for the lock")
+            self.assertTrue(done.wait(10), call.__name__ + " never finished")
+            thread.join(5)
+        self.assertEqual(len(read(p)), 2)
+
+    def test_a_reader_never_sees_a_partial_entry_while_writers_append(self):    # ledger 106/172, R84
+        p = self.path()
+        code = ("import ledger,sys,pathlib; pad = 'x' * 65536; "
+                "[ledger.append(pathlib.Path(sys.argv[1]), 'note', {'w': int(sys.argv[2]), 'pad': pad}) "
+                "for _ in range(200)]")
+        env = dict(os.environ, PYTHONPATH=str(GUARD))
+        procs = [subprocess.Popen([sys.executable, "-B", "-c", code, str(p), str(n)], env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for n in range(2)]
+        reads = 0
+        deadline = time.monotonic() + 100
+        while any(proc.poll() is None for proc in procs) and time.monotonic() < deadline:
+            entries = read(p)                                    # every read parses: ValueError on a partial line
+            result = verify(p)
+            self.assertTrue(result.ok, result.message)
+            self.assertEqual([e["seq"] for e in entries], list(range(1, len(entries) + 1)))
+            reads += 1
+        for proc in procs:
+            out, err = proc.communicate(timeout=60)
+            self.assertEqual(proc.returncode, 0, err.decode())
+        self.assertGreater(reads, 0)
+        final = verify(p)
+        self.assertEqual((final.ok, final.entries), (True, 400), final.message)
 
     def test_timestamps_are_utc_iso_seconds(self):
         p = self.path()

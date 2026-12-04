@@ -4,7 +4,9 @@ One JSON object per line. Each entry carries `seq`, `ts`, `event`, the caller's 
 `prev` (the previous entry's hash, `GENESIS` for the first) and `hash`, the SHA-256 of
 `prev + "\\n" + canonical(entry without "hash")`. Editing or removing an entry in the middle
 breaks the chain at that point. Cutting entries off the end cannot be seen from the file alone.
-Appends run under a file lock, so parallel writers produce one chain.
+Appends, `read` and `verify` take the same file lock, so parallel writers produce one chain and a reader
+never sees an entry that is half written. The lock is not re-entrant: a caller that already holds it
+(`with locked(path)`) uses `read_unlocked` and `verify_unlocked`.
 """
 from __future__ import annotations
 
@@ -110,8 +112,8 @@ def _lines(data: bytes) -> List[bytes]:
     return parts
 
 
-def read(path: Path) -> List[dict]:
-    """All entries in order; ValueError names the first line that is not a JSON object."""
+def read_unlocked(path: Path) -> List[dict]:
+    """`read` for a caller that already holds the ledger's lock."""
     path = Path(path)
     if not path.exists():
         return []
@@ -127,6 +129,15 @@ def read(path: Path) -> List[dict]:
     return entries
 
 
+def read(path: Path) -> List[dict]:
+    """All entries in order, under the ledger's lock; ValueError names the first line that is not a JSON object."""
+    path = Path(path)
+    if not path.exists():                     # nothing to lock, and a read creates no file
+        return []
+    with locked(path):
+        return read_unlocked(path)
+
+
 @dataclass(frozen=True)
 class VerifyResult:
     ok: bool
@@ -135,8 +146,8 @@ class VerifyResult:
     message: str
 
 
-def verify(path: Path) -> VerifyResult:
-    """Walk the chain; the first broken entry decides the result."""
+def verify_unlocked(path: Path) -> VerifyResult:
+    """`verify` for a caller that already holds the ledger's lock."""
     path = Path(path)
     if not path.exists():
         return VerifyResult(True, 0, None, "no ledger")
@@ -166,3 +177,12 @@ def verify(path: Path) -> VerifyResult:
             return bad(seq, "hash does not match the content")
         prev_seq, prev_hash = seq, entry["hash"]
     return VerifyResult(True, len(lines), None, "chain intact")
+
+
+def verify(path: Path) -> VerifyResult:
+    """Walk the chain under the ledger's lock; the first broken entry decides the result."""
+    path = Path(path)
+    if not path.exists():
+        return VerifyResult(True, 0, None, "no ledger")
+    with locked(path):
+        return verify_unlocked(path)

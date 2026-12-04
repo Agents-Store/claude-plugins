@@ -1,8 +1,12 @@
 """The run report: `report.md`, `findings.sarif` and JUnit XML, built from the run folder.
 
-Everything printed from a finding, a task reason, the doctor cache or the ledger is untrusted text:
-it is flattened to one line, escaped for Markdown and cut to 200 characters. The only free text the
-script does not write is the verdict, which the agent adds in the user's language under the marker.
+Everything printed from a finding, a task reason, the doctor cache or the ledger is untrusted text. It
+is flattened to one line: runs of CR, LF and tab become one space, then every character of the Unicode
+categories Cc, Cf, Cs, Zl and Zp (controls, bidi and zero-width marks, surrogates, line and paragraph
+separators) is removed, and the text is cut to 200 characters. In a Markdown line it is escaped as
+well: a backslash is put before each of `\\ [ ] ( ) ! * _ ` # ~ |`, and `<` and `>` become `&lt;`
+and `&gt;`, so no link, image, emphasis, heading or HTML tag can come out of it. The only free text
+the script does not write is the verdict, which the agent adds in the user's language under the marker.
 Exit codes: 0 ok, 2 bad input, 5 invalid findings, unreadable or unwritable state, or a broken ledger
 (the three files are still written in that case).
 """
@@ -18,6 +22,7 @@ import math
 import os
 import re
 import tempfile
+import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
@@ -36,7 +41,11 @@ from findings import Exit, SEVERITIES, emit, is_confirmed, resolve_run  # noqa: 
 TOOL_VERSION = "0.1.0"
 MAX_CELL = 200
 VERDICT_MARKER = "<!-- verdict: written by the agent in the user's language -->"
-UNSAFE_RE = re.compile("[\x00-\x1f\x7f  \ud800-\udfff￾￿]+")
+# C0 and C1 controls, U+2028, U+2029, lone surrogates and the noncharacters U+FFFE and U+FFFF (XML cannot carry them)
+UNSAFE_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]+")
+_BREAKS_RE = re.compile(r"[\r\n\t]+")
+_MARKDOWN_RE = re.compile(r"([\\\[\]()!*_`#~|])")
+_STRIPPED_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
 
 HEADINGS: Dict[str, Dict[str, str]] = {
     "en": {
@@ -83,14 +92,19 @@ HEADINGS: Dict[str, Dict[str, str]] = {
 # ---------------------------------------------------------------- untrusted text
 
 def _flat(value: object, limit: int = MAX_CELL) -> str:
-    """One line of at most `limit` characters; control characters and line breaks become single spaces."""
-    text = UNSAFE_RE.sub(" ", value if isinstance(value, str) else "").strip()
+    """One line of at most `limit` characters, without any character of the categories Cc, Cf, Cs, Zl, Zp."""
+    text = UNSAFE_RE.sub("", _BREAKS_RE.sub(" ", value if isinstance(value, str) else ""))
+    if not text.isascii():
+        text = "".join(c for c in text if unicodedata.category(c) not in _STRIPPED_CATEGORIES)
+    text = text.strip()
     return text if len(text) <= limit else text[:limit - 3] + "..."
 
 
 def _md(value: object) -> str:
-    """`_flat` text that is safe inside a Markdown table cell or line: no raw pipes or angle brackets."""
-    return _flat(value).replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
+    """`_flat` text that is safe inside a Markdown table cell or line.
+
+    A backslash is put before each of `\\ [ ] ( ) ! * _ ` # ~ |`; `<` becomes `&lt;` and `>` becomes `&gt;`."""
+    return _MARKDOWN_RE.sub(r"\\\1", _flat(value)).replace("<", "&lt;").replace(">", "&gt;")
 
 
 # ---------------------------------------------------------------- inputs
