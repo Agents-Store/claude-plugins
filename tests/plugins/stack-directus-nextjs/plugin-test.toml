@@ -2,22 +2,23 @@
 [mcp.directus]
 snapshot = "names"
 
-# The stack describes architecture and was verified against the same versions as its technology plugins directus-dev and nextjs-dev:
-# Directus 12.4.1 (LEARNINGS 2026-10-03, the Core-tier limitation), @directus/sdk 26 (init-project, README), next 16.3.8
-# (init-project, deployment, README: next@^16.3.8). No vendored paths; the directus server from .mcp.json is checked by mcp-list.
+# The stack describes architecture and follows the same products as its technology plugins directus-dev and nextjs-dev:
+# Directus 12.7.0, @directus/sdk 27 and next 16.5.0 with the 16.4.5 security floor (README, init-project, deployment).
+# No vendored paths; the directus server from .mcp.json is checked by mcp-list.
 [upstream]
+reviewed = 2026-12-04
 [[upstream.source]]
 kind = "github-release"
 id = "directus/directus"
-pinned = "12.4.1"
+pinned = "12.7.0"
 [[upstream.source]]
 kind = "npm"
 id = "@directus/sdk"
-pinned = "26.0.0"
+pinned = "27.2.0"
 [[upstream.source]]
 kind = "npm"
 id = "next"
-pinned = "16.3.8"
+pinned = "16.5.0"
 [[upstream.source]]
 kind = "docs"
 url = "https://directus.io/docs"

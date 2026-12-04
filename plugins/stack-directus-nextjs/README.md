@@ -34,9 +34,9 @@ Declared in `plugin.json` and installed together with the stack. They hold the t
 
 ## Prerequisites
 
-- Directus 12 (MCP needs 11.12 or later and is switched on in Settings → AI)
-- Next.js 16, `next@^16.3.8`
-- Node.js 22 or later (`@directus/sdk` 26 requires it)
+- Directus 12, current 12.7.0 (MCP is switched on in Settings → AI). Releases before 12.5.0 have published security advisories
+- Next.js 16, `next@^16.4.5` or later (current 16.5.0); earlier versions have security advisories
+- Node.js 22 or later for the app (`@directus/sdk` 27 requires it). Directus itself needs Node 26 from 12.6.0 if you run it outside its Docker image
 - Docker, for a local Directus
 
 ## Installation
@@ -55,7 +55,7 @@ This plugin's `.mcp.json` connects Claude to Directus. Tools are named `mcp__plu
 |--------|-----------|---------|
 | `directus` | HTTP | `${NEXT_PUBLIC_DIRECTUS_URL}/mcp` with `Bearer ${DIRECTUS_ADMIN_TOKEN}` |
 
-MCP acts with the permissions of the token's user, so a token of a dedicated user with a narrow policy also narrows what the model can change.
+MCP acts with the permissions of the token's user, so a token of a dedicated user with a narrow policy also narrows what the model can change. The `collections`, `fields`, `relations`, `flows` and `operations` tools are admin only: with such a token they answer `You must be an admin to access this tool`, while `schema` and `items` follow the user's policy. Change the data model and Flows in Studio, or through MCP with an administrator token on a local instance only.
 
 ## Environment Variables
 
