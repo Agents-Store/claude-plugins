@@ -174,6 +174,8 @@ def node_id(surface: str, kind: str, *, method: Optional[str] = None, path: str,
     if len(route) > MAX_PATH or any(ord(c) < 32 or ord(c) == 127 for c in route):
         raise ValueError("a path is at most %d printable characters" % MAX_PATH)
     if kind == "operation":
+        if method is not None and not isinstance(method, str):
+            raise ValueError("a method is text")
         verb = (method or "").upper()
         if verb not in OPERATION_METHODS:
             raise ValueError("an operation has a method: %s" % ", ".join(OPERATION_METHODS))
@@ -409,7 +411,12 @@ def noir_nodes(data: object) -> Batch:
             file, line = code_paths[0].get("path"), code_paths[0].get("line")
             if isinstance(file, str) and file:
                 where = (file[5:] if file.startswith("/src/") else file) + (":%d" % line if isinstance(line, int) else "")
-        batch.add("operation", "api", _url_path(url), method=method, source="static", where=where)
+        try:
+            route = _url_path(url)
+        except ValueError:                      # a URL that cannot be parsed is one skipped entry, not a lost import
+            batch.skip()
+            continue
+        batch.add("operation", "api", route, method=method, source="static", where=where)
     return batch
 
 
@@ -732,7 +739,7 @@ def cmd_import_openapi(args: argparse.Namespace) -> int:
             data = yaml_to_json(path)
         except ValueError as exc:
             raise Exit(2, str(exc))
-        except (provision.NotInstalled, provision.IntegrityError) as exc:
+        except provision.NotInstalled as exc:      # an IntegrityError (a bad lock file) is exit 5, as everywhere
             raise Exit(4, str(exc))
     else:
         data = _read_input(args.file)

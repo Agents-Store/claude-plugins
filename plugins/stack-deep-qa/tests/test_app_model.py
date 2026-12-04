@@ -58,6 +58,19 @@ class Model(unittest.TestCase):
         r = self.cli("import-noir", str(hostile))
         self.assertEqual((r.returncode, json.loads(r.stdout)["skipped"]), (0, 3))
 
+    def test_an_entry_with_an_unparseable_url_is_skipped_not_fatal(self):
+        bad = self.root / "bad-url.json"
+        bad.write_text('[{"url": "http://[bad", "method": "GET"}, {"url": "/a", "method": "GET"}]')
+        r = self.cli("import-noir", str(bad))
+        self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"added": 1, "updated": 0, "skipped": 1}), r.stderr)
+        self.assertEqual(list(self.nodes()), ["api:GET:/a"])
+
+    def test_a_node_with_a_method_that_is_not_text_exits_two(self):
+        for method in (5, ["GET"], {"a": 1}):
+            r = self.cli("add", "--node", json.dumps({"kind": "operation", "surface": "api", "path": "/a", "method": method}))
+            self.assertEqual(r.returncode, 2, method)
+            self.assertNotIn("Traceback", r.stderr)
+
     def test_openapi_import_reads_paths_and_methods(self):
         self.cli("import-openapi", str(FIX / "openapi/shop.json"))
         ids = set(self.nodes())
@@ -217,6 +230,29 @@ class Har(unittest.TestCase):
             self.assertEqual(r.returncode, 4, r.stderr)
             self.assertFalse((self.root / ".deep-qa/app-model.json").exists())
 
+    def test_html_documents_are_pages_and_everything_else_is_an_operation(self):
+        def entry(method, path, mime):
+            return {"startedDateTime": "2026-12-04T10:00:00Z",
+                    "request": {"method": method, "url": "https://shop.example.test" + path},
+                    "response": {"status": 200, "content": {"mimeType": mime}}}
+        har = self.root / "mixed.har"
+        har.write_text(json.dumps({"log": {"entries": [
+            entry("GET", "/docs", "text/html; charset=utf-8"), entry("POST", "/form", "text/html"),
+            entry("GET", "/api/items", "application/json"), entry("GET", "/bare", "")]}}))
+        r = self.cli("import-har", str(har), "--run", RUN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(app_model.load(self.root)["nodes"]),
+                         ["api:GET:/api/items", "api:GET:/bare", "api:POST:/form", "web:/docs"])
+
+    def test_a_look_alike_host_is_not_in_scope(self):
+        har = self.root / "alike.har"
+        har.write_text(json.dumps({"log": {"entries": [
+            {"request": {"method": "GET", "url": "https://shop.example.test.other.example/a"}, "response": {}},
+            {"request": {"method": "GET", "url": "https://shop.example.test@other.example/b"}, "response": {}},
+            {"request": {"method": "GET", "url": "http://[bad"}, "response": {}}]}}))
+        r = self.cli("import-har", str(har), "--run", RUN)
+        self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"added": 0, "updated": 0, "skipped": 3}), r.stderr)
+
     def test_the_run_must_exist(self):
         r = self.cli("import-har", str(FIX / "har/session.har"), "--run", "20261204-101500-beef")
         self.assertEqual(r.returncode, 2)
@@ -237,6 +273,20 @@ class Coverage(unittest.TestCase):
         self.assertEqual([n["id"] for n in out["uncovered"]], ["web:/login", "web:/admin", "web:/about", "web:/docs"])
         self.assertEqual((out["total"], out["covered"]), (5, 1))
         self.assertEqual(run_py(APP, "--root", str(root), "coverage", "--run", "20261204-101500-beef", cwd=root).returncode, 2)
+
+
+class DamagedFlows(unittest.TestCase):
+    def test_coverage_of_a_damaged_flows_file_is_exit_five(self):
+        root = make_project(self, {".deep-qa/.gitignore": "*\n"})
+        run_dir = root / ".deep-qa/runs" / RUN
+        run_dir.mkdir(parents=True)
+        run_py(APP, "--root", str(root), "add", "--node", json.dumps({"kind": "page", "surface": "web", "path": "/a"}), cwd=root)
+        (run_dir / "flows.json").write_text(json.dumps({"schema": "deep-qa/flows@1", "flows": [
+            {"id": "f1", "surface": "web", "role": "guest", "risk": [], "class": "observe", "title": "t", "status": "planned",
+             "steps": [{"action": "open"}]}]}))
+        r = run_py(APP, "--root", str(root), "coverage", "--run", RUN, cwd=root)
+        self.assertEqual(r.returncode, 5)
+        self.assertNotIn("Traceback", r.stderr)
 
 
 class FakeDocker:
@@ -362,6 +412,14 @@ class OpenapiYaml(unittest.TestCase):
         with mock.patch.object(app_model, "RUNNER", lambda argv, **k: (1, "", "")), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(app_model.main(["--root", str(root), "import-openapi", str(root / "spec.yaml")]), 4)
+
+    def test_a_bad_lock_file_is_exit_five_not_four(self):
+        root = make_project(self, {".deep-qa/.gitignore": "*\n", "spec.yaml": "openapi: 3.0.3\n"})
+
+        def broken(*args, **kwargs):
+            raise provision.IntegrityError("tools.lock.json is damaged")
+        with mock.patch.object(provision, "load_lock", broken), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(app_model.main(["--root", str(root), "import-openapi", str(root / "spec.yaml")]), 5)
 
 
 if __name__ == "__main__":

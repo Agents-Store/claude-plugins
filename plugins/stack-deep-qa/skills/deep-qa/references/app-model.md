@@ -57,6 +57,10 @@ Every importer reads at most 16 MiB of strict UTF-8 JSON, nested at most 64 leve
 | `import-har FILE --run RUN` | a HAR 1.2 file; only entries whose URL a target of `scope.yml` covers; HTML documents are pages, other requests operations, static assets are skipped | none |
 | `add --node JSON` | one node, or `add --edge JSON` for one edge | none |
 
+`import-har` turns an HTML document GET (response type `text/html`) into a `web` page node, so that a page seen in
+traffic merges with the same page found in the source; every other entry (any other method or response type) becomes an
+`api` operation node. Both are source `dynamic`, with `seen` set to the entry's start time.
+
 `import-har` needs a valid `scope.yml`: without one it imports nothing and exits 4. A third-party call is never
 imported, and the match is the guard's own target matching, not a comparison of origins.
 

@@ -80,6 +80,23 @@ class Flows(unittest.TestCase):
         self.assertEqual(self.cli("show", "--run", RUN, "--flow", "zz").returncode, 2)
         self.assertEqual([f["id"] for f in json.loads(self.cli("list", "--run", RUN, "--status", "failed", "--json").stdout)], ["f1"])
 
+    def test_a_damaged_flows_file_is_exit_five_not_a_traceback(self):
+        good = dict(flow(1, []), status="planned")
+        damaged = [{k: v for k, v in good.items() if k != "class"}, {k: v for k, v in good.items() if k != "title"},
+                   dict(good, steps=[{"action": "open", "data": None}]), dict(good, steps=["x"]), dict(good, surface="nope"),
+                   dict(good, risk=["fame"])]
+        path = self.root / ".deep-qa/runs" / RUN / "flows.json"
+        for bad in damaged:
+            path.write_text(json.dumps({"schema": flows.SCHEMA, "flows": [bad]}))
+            for args in (("list", "--run", RUN), ("list", "--run", RUN, "--json"), ("show", "--run", RUN, "--flow", "f1"),
+                         ("set", "--run", RUN, "--flow", "f1", "--status", "passed"), ("add", "--run", RUN, "--flow",
+                                                                                      json.dumps(flow(2, [])))):
+                r = self.cli(*args)
+                self.assertEqual(r.returncode, 5, (bad, args, r.stderr))
+                self.assertNotIn("Traceback", r.stderr)
+        path.write_text(json.dumps({"schema": flows.SCHEMA, "flows": [good]}))
+        self.assertEqual(self.cli("list", "--run", RUN).returncode, 0)
+
     def test_parallel_flow_updates_keep_every_flow(self):                       # Review Focus 5
         for i in range(6):
             self.cli("add", "--run", RUN, "--flow", json.dumps(flow(i, [])))

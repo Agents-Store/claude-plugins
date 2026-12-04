@@ -44,6 +44,18 @@ def flows_file(run_dir: Path) -> Path:
     return Path(run_dir) / FLOWS_FILE
 
 
+def _well_formed(flow: object) -> bool:
+    """Whether a stored flow has every field the commands read; `_check_flow` checks the values of a new one."""
+    if not isinstance(flow, dict):
+        return False
+    steps = flow.get("steps")
+    return (isinstance(flow.get("id"), str) and flow.get("surface") in paths.SURFACES and flow.get("class") in CLASSES
+            and isinstance(flow.get("role"), str) and isinstance(flow.get("title"), str)
+            and isinstance(flow.get("risk"), list) and all(r in RISKS for r in flow["risk"])
+            and flow.get("status") in STATUSES and isinstance(steps, list)
+            and all(isinstance(s, dict) and isinstance(s.get("node"), str) for s in steps))
+
+
 def load(run_dir: Path) -> dict:
     """The run's flows document; an empty one when there is none; ValueError when the file is not one."""
     data = read_json(flows_file(run_dir), None)
@@ -52,8 +64,7 @@ def load(run_dir: Path) -> dict:
     if not isinstance(data, dict) or data.get("schema") != SCHEMA or not isinstance(data.get("flows"), list):
         raise ValueError("flows.json is not %s" % SCHEMA)
     for flow in data["flows"]:
-        if (not isinstance(flow, dict) or not isinstance(flow.get("id"), str) or not isinstance(flow.get("steps"), list)
-                or not isinstance(flow.get("risk"), list) or flow.get("status") not in STATUSES):
+        if not _well_formed(flow):
             raise ValueError("flows.json holds a flow that is not valid")
     return data
 
