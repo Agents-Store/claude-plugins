@@ -163,12 +163,16 @@ def check_hurl(text: str) -> str:
                 raise Refused("%s: an [Options] variable could redefine base_url" % where)
         elif section == "captures" and _CAPTURE_BASE_RE.match(line):
             raise Refused("%s: a capture may not be named base_url" % where)
-        elif section in ("basicauth", "cookies") and _OPTION_LINE_RE.fullmatch(line):
-            entry = _OPTION_LINE_RE.fullmatch(line)
-            value = entry.group(2).strip()
-            plain = "%s: %s" % (entry.group(1), value)                  # `sid : x` is `sid: x` to Hurl, not to the masker
-            if _REFERENCES_ONLY_RE.fullmatch(value) is None or mask_text_keep_refs(plain) != plain:
-                raise Refused("%s: a [%s] entry holds a literal credential: use {{token}}"
+        elif section in ("basicauth", "cookies"):
+            if line.lstrip().startswith("#"):
+                continue
+            entry = _OPTION_LINE_RE.fullmatch(line)                    # a literal name, a colon, a value
+            value = entry.group(2).strip() if entry else ""
+            plain = "%s: %s" % (entry.group(1), value) if entry else ""  # `sid : x` is `sid: x` to Hurl, not to the masker
+            if section == "cookies" and ":" in value:                  # only [BasicAuth] takes {{user}}:{{password}}
+                entry = None
+            if entry is None or _REFERENCES_ONLY_RE.fullmatch(value) is None or mask_text_keep_refs(plain) != plain:
+                raise Refused("%s: every line of [%s] is a literal name and a {{reference}}: use {{token}}"
                               % (where, "BasicAuth" if section == "basicauth" else "Cookies"))
         elif headers and _HEADER_LINE_RE.match(line):
             if mask_text_keep_refs(line) != line:

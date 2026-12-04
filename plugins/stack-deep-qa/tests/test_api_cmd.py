@@ -330,6 +330,22 @@ class Api(unittest.TestCase):
             self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\n[%s]\n%s\nHTTP 200\n" % (section, line)),
                              "observe", line)
 
+    def test_hurl_credential_sections_take_only_a_literal_name_and_a_reference(self):   # review Minor, T10-r2
+        for section, line in (("Cookies", "{{n}}: abcdef0123456789"), ("Cookies", "{{n}}: {{v}}"),
+                              ("Cookies", "a{{n}}: {{v}}"), ("Cookies", "a: {{u}}:{{p}}"), ("Cookies", "session"), ("Cookies", "session abcdef0123456789"),
+                              ("Cookies", "session=abcdef0123456789"), ("Cookies", ": {{v}}"), ("Cookies", "se ssion: {{v}}"),
+                              ("Cookies", "session: {{v}} abcdef0123456789"), ("Cookies", "session: {{v}}; other=abcdef01"),
+                              ("Cookies", "\"session\": {{v}}"), ("BasicAuth", "{{n}}: {{p}}"), ("BasicAuth", "bob"),
+                              ("BasicAuth", "bob {{p}}"), ("BasicAuth", "bob: {{u}}:abcdef0123456789"),
+                              ("BasicAuth", "bob: {{u}}::{{p}}"), ("BasicAuth", "bob: {{u}} {{p}}")):
+            with self.assertRaises(api_cmd.Refused, msg=(section, line)):
+                api_cmd.check_hurl("GET {{base_url}}/x\n[%s]\n%s\nHTTP 200\n" % (section, line))
+        for section, line in (("Cookies", "session : {{v}}"), ("Cookies", "# a comment"), ("Cookies", "  sid-1.x_y: {{v}}"),
+                              ("BasicAuth", "bob: {{u}}:{{p}}")):
+            self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\n[%s]\n%s\nHTTP 200\n" % (section, line)),
+                             "observe", (section, line))
+        self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\n[Cookies]\n# c\n\na: {{v}}\nHTTP 200\n"), "observe")
+
     def test_hurl_cannot_redefine_the_base_or_use_other_methods(self):        # ruling M09
         for text in ("GET {{base_url}}/x\n[Options]\nvariable: base_url=http://evil.example.com\nHTTP 200\n",
                      "GET {{base_url}}/x\nHTTP 200\n[Captures]\nbase_url: header \"Location\"\n",
