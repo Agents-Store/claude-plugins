@@ -88,7 +88,7 @@ model joins the exploration only where the deterministic walk no longer adds any
 
 `report.py build` writes `report.md`, `findings.sarif` and `junit/deep-qa.xml`. The agent adds the verdict
 in the user's language. The report holds the verdict, the coverage table (checked, or skipped with the
-reason, and the line that dynamic security is not in this version), the flows by status, the origins the
+reason, and the lines that dynamic security is not in this version and that an IP-literal redirect is a residual risk), the flows by status, the origins the
 browser policy blocked, one row per static scanner, findings by severity with evidence, unconfirmed findings,
 observations, generated tests, the cost and the cost per confirmed bug, and the policy counts (refusals, denied
 checks, ledger state).

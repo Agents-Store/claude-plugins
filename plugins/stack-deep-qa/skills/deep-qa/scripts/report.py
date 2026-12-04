@@ -76,6 +76,7 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "th_results": "Results", "th_seconds": "Seconds", "flows_unreadable": "flows.json is unreadable",
         "scan_ran": "ran, exit", "scan_skipped": "skipped",
         "dynamic_skipped": "dynamic security: not in this version (plan 3)",
+        "redirect_risk": "residual risk, IP-literal redirect: the guard reads command lines, not responses, so only the browser's host-resolver rule and the sandbox network stop a redirect from an allowed host to an IP literal",
     },
     "ru": {
         "title": "Отчёт глубокого QA", "coverage": "Покрытие", "findings": "Находки",
@@ -101,6 +102,7 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "th_results": "Результатов", "th_seconds": "Секунд", "flows_unreadable": "flows.json не читается",
         "scan_ran": "выполнен, код", "scan_skipped": "пропущен",
         "dynamic_skipped": "динамическая проверка безопасности: нет в этой версии (план 3)",
+        "redirect_risk": "остаточный риск, редирект на IP-адрес: охрана читает командные строки, а не ответы, поэтому редирект с разрешённого хоста на IP-адрес останавливают только правило разрешения имён браузера и сеть песочницы",
     },
 }
 
@@ -311,7 +313,7 @@ def _render(run_id: str, rows: List[Dict[str, str]], found: List[dict], entries:
     for r in rows:
         out.append("| %s | %s | %s | %s | %s |" % (r["surface"], r["detected"], r["capability"],
                                                    text["st_" + r["status"]], _md(r["reason"])))
-    out += ["", "- " + text["dynamic_skipped"]]
+    out += ["", "- " + text["dynamic_skipped"], "- " + text["redirect_risk"]]
 
     counts_by_status = _flow_counts(run) if run is not None else {}
     out += ["", "## " + text["flows"], ""]

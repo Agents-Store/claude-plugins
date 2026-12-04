@@ -203,6 +203,7 @@ The tables the three new sections add to `report.md`, after the coverage table a
 
 ```markdown
 - dynamic security: not in this version (plan 3)
+- residual risk, IP-literal redirect: the guard reads command lines, not responses, so only the browser's host-resolver rule and the sandbox network stop a redirect from an allowed host to an IP literal
 
 ## Flows
 

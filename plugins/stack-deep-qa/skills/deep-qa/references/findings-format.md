@@ -176,7 +176,7 @@ ledger. It stops without writing when a stored finding is invalid, and writes th
 
 **report.md.** The verdict marker, a one-line summary, the coverage table (every surface: detected,
 capability, status, and the reason when it was not checked) with the line that dynamic security is not in this
-version, the flows by status, the blocked origins (at most 50, from `candidates/web-*.json`), one row per
+version and the line naming the IP-literal redirect as a residual risk, the flows by status, the blocked origins (at most 50, from `candidates/web-*.json`), one row per
 static scanner (from the ledger notes), confirmed findings by severity with evidence links, unconfirmed
 findings, observations, generated tests, the cost and the policy counts. Text from
 findings is flattened to one line, escaped and cut to 200 characters.

@@ -91,6 +91,16 @@ class FlowsBlockedAndScanners(unittest.TestCase):
                        "dynamic security: not in this version (plan 3)"):
             self.assertIn(needle, text)
 
+    def test_the_report_names_the_ip_literal_redirect_in_both_languages(self):   # Review Focus 1
+        root, rid, run = make_run(self)
+        english = render_run(root, rid, run)
+        self.assertIn("residual risk, IP-literal redirect", english)
+        self.assertLess(english.index("dynamic security: not in this version"), english.index("IP-literal redirect"))
+        self.assertLess(english.index("IP-literal redirect"), english.index("## Flows"))
+        russian = render_run(root, rid, run, lang="ru")
+        self.assertIn("остаточный риск, редирект на IP-адрес", russian)
+        self.assertNotIn("IP-literal redirect", russian)
+
     def test_empty_sections_say_none_and_a_broken_flows_file_does_not_stop_the_report(self):
         root, rid, run = make_run(self)
         text = render_run(root, rid, run)

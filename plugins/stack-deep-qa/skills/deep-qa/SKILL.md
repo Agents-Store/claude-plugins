@@ -237,7 +237,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/report.py" build --run "$RUN" --lang en
 Use `--lang ru` for a Russian report; any other value falls back to English. This writes `report.md`,
 `findings.sarif` and `junit/deep-qa.xml` into the run folder. Besides coverage and findings, the report counts
 the flows by status, lists the origins the browser policy blocked and one row per static scanner (a skipped
-scanner is not a pass), and says that dynamic security is not in this version. Replace the verdict marker (an HTML comment
+scanner is not a pass), and says that dynamic security is not in this version and that an IP-literal redirect is a residual risk. Replace the verdict marker (an HTML comment
 at the top of `report.md`) with a short verdict in the user's language. Then check the ledger, take the
 sandbox down (step 11 of [Run](#run)) and close the run:
 
