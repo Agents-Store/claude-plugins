@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import os
+import re
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
@@ -223,6 +224,45 @@ class Scan(unittest.TestCase):
         r = run_py(SECQA / "static_scan.py", "--root", str(bare), "plan", "--run", RUN, cwd=bare, env=self.environ)
         applies = [p["tool"] for p in json.loads(r.stdout)["scanners"] if p["applies"]]
         self.assertEqual(applies, ["opengrep", "betterleaks", "trufflehog"])
+
+    def plan(self, runner):
+        out = io.StringIO()
+        with mock.patch.object(static_scan, "RUNNER", runner), contextlib.redirect_stdout(out):
+            self.assertEqual(static_scan.main(["--root", str(self.root), "plan", "--run", RUN]), 0)
+        return {p["tool"]: p for p in json.loads(out.getvalue())["scanners"]}
+
+    def test_plan_names_everything_that_is_still_missing(self):                # ruling T12-r1
+        plan = self.plan(lambda argv, **kw: (1, "", "no such image"))
+        install = "provision.py install --tool %s"
+        self.assertEqual(plan["opengrep"]["missing"], [install % "opengrep", install % "debian-slim"])
+        self.assertEqual(plan["osv-scanner"]["missing"], [install % "osv-scanner", "static_scan.py update-db --tool osv-scanner"])
+        self.assertEqual(plan["trivy"]["missing"], [install % "trivy", "static_scan.py update-db --tool trivy"])
+        for tool in ("syft", "zizmor", "betterleaks", "trufflehog"):
+            self.assertEqual(plan[tool]["missing"], [install % tool], tool)
+
+    def test_plan_has_nothing_missing_when_everything_is_there(self):
+        for tool in ("trivy-db/db/trivy.db", "osv-db/x/all.zip"):
+            path = self.tools / tool
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"x")
+        with mock.patch.object(provision, "release_path", lambda *a, **kw: self.tools / "opengrep"):
+            plan = self.plan(lambda argv, **kw: (0, "", ""))
+        self.assertEqual({t: p["missing"] for t, p in plan.items()}, {t: [] for t in static_scan.SCANNERS})
+
+    def test_a_skipped_opengrep_names_the_binary_and_the_image(self):
+        with mock.patch.object(static_scan, "RUNNER", lambda argv, **kw: (1, "", "")):
+            call(["--root", str(self.root), "run", "--run", RUN, "--tool", "opengrep"])
+        (note,) = [n for n in self.notes() if n["scanner"] == "opengrep"]
+        self.assertIn("provision.py install --tool opengrep", note["skipped"])
+        self.assertIn("provision.py install --tool debian-slim", note["skipped"])
+
+    def test_skill_step_two_installs_everything_the_scans_need(self):
+        text = (SECQA.parent / "SKILL.md").read_text()
+        installed = set(re.findall(r"provision\.py\" install --tool ([a-z0-9-]+) --yes", text))
+        needed = {"debian-slim" if name == "opengrep" else name for name in static_scan.SCANNERS} | {"opengrep"}
+        self.assertEqual(installed, needed)
+        order = [m.group(0) for m in re.finditer(r"install --tool osv-scanner|update-db --tool osv-scanner", text)]
+        self.assertEqual(order, ["install --tool osv-scanner", "update-db --tool osv-scanner"])   # the image comes first
 
     def test_unknown_tool_and_missing_run_are_usage_errors(self):
         self.assertEqual(call(["--root", str(self.root), "run", "--run", RUN, "--tool", "semgrep"]), 2)

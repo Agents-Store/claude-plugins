@@ -36,18 +36,27 @@ The examples write the run id as `"$RUN"` and the project root as `"$ROOT"`. One
 
 ## Order of work
 
-1. **Plan.** See which scanners apply: OSV-Scanner, Syft and Trivy need a lockfile, zizmor needs workflow files.
+1. **Plan.** See which scanners apply and what each still needs (`missing`): OSV-Scanner, Syft and Trivy need a lockfile,
+   zizmor needs workflow files.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/static_scan.py" --root "$ROOT" plan --run "$RUN"
 ```
 
-2. **Install** each scanner that applies, after the human agreed. Then download the two vulnerability databases, after
-   the human agreed to that too (the databases come from the internet; the scans never touch it):
+2. **Install** what `plan` lists under `missing` for each scanner that applies, after the human agreed. Opengrep is a
+   binary that runs in the `debian-slim` image, so it needs both; the others are images named like the tool. Download the
+   two vulnerability databases last, after the human agreed to that too (they come from the internet; the scans never
+   touch it, and each download needs its tool's image first):
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool opengrep --yes
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool debian-slim --yes
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool osv-scanner --yes
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool syft --yes
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool trivy --yes
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool zizmor --yes
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool betterleaks --yes
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool trufflehog --yes
 python3 "${CLAUDE_SKILL_DIR}/scripts/static_scan.py" --root "$ROOT" update-db --tool trivy --yes
 python3 "${CLAUDE_SKILL_DIR}/scripts/static_scan.py" --root "$ROOT" update-db --tool osv-scanner --yes
 ```

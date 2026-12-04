@@ -367,23 +367,35 @@ def _note(root: Path, run_id: str, detail: Mapping[str, object]) -> None:
         raise Stop(5, "the guard refused the ledger note (exit %d): %s" % (done.returncode, done.stderr.strip()[-200:]))
 
 
-def _unavailable(name: str, root: Path, lock: dict, environ: Mapping[str, str]) -> Optional[str]:
-    """Why a scanner cannot run now, or None."""
+def _missing(name: str, root: Path, lock: dict, environ: Mapping[str, str]) -> List[Tuple[str, str]]:
+    """Everything a scanner still needs before it can run, as `(kind, tool)`: `install` of a lock entry (Opengrep needs
+    its own binary and the `debian-slim` image it runs in) or `update-db` of a database. Empty when it can run."""
+    needs: List[Tuple[str, str]] = []
     if name == "opengrep":
         try:
             provision.release_path("opengrep", lock, environ)
         except (provision.NotInstalled, provision.IntegrityError):
-            return "opengrep is not installed: run provision.py install --tool opengrep (the human must agree)"
-        if not _rule_files():
-            return "no Opengrep rule is installed under assets/opengrep"
-        image = "debian-slim"
-    else:
-        image = name
+            needs.append(("install", "opengrep"))
+    image = _image_tool(name)
     if not _image_present(root, image, lock, environ):
-        return "the %s image is missing: run provision.py install --tool %s (the human must agree)" % (image, image)
+        needs.append(("install", image))
     if name in DB_DIR and not _database_ready(name, environ):
-        return "no vulnerability database: run static_scan.py update-db --tool %s (the human must agree)" % name
-    return None
+        needs.append(("update-db", name))
+    return needs
+
+
+def _command(kind: str, tool: str) -> str:
+    return ("provision.py install --tool %s" if kind == "install" else "static_scan.py update-db --tool %s") % tool
+
+
+def _unavailable(name: str, root: Path, lock: dict, environ: Mapping[str, str]) -> Optional[str]:
+    """Why a scanner cannot run now, or None."""
+    if name == "opengrep" and not _rule_files():
+        return "no Opengrep rule is installed under assets/opengrep"
+    needs = _missing(name, root, lock, environ)
+    if not needs:
+        return None
+    return "%s needs: %s (the human must agree to each)" % (name, "; ".join(_command(k, t) for k, t in needs))
 
 
 def _fresh_folder(dest: Path) -> None:
@@ -447,10 +459,15 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
 
 def cmd_plan(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     _need_run(root, args.run)
+    lock = _lock()
     rows = []
     for name in SCANNERS:
         fits, why = applies(name, root)
-        rows.append({"tool": name, "applies": fits, "why": why})
+        row: Dict[str, object] = {"tool": name, "applies": fits, "why": why}
+        if fits:
+            # what is still missing, in the order to do it: an image before the database download that uses it
+            row["missing"] = [_command(k, t) for k, t in _missing(name, root, lock, environ)]
+        rows.append(row)
     sys.stdout.write(json.dumps({"run": args.run, "scanners": rows}) + "\n")
     return 0
 
@@ -490,7 +507,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="static_scan.py", description="Static security scanners in containers.")
     parser.add_argument("--root", help="project under test (default: the current directory)")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
-    p = sub.add_parser("plan", help="which scanners apply to this project", allow_abbrev=False)
+    p = sub.add_parser("plan", help="which scanners apply, and what each still needs installed", allow_abbrev=False)
     p.add_argument("--run", required=True)
     p.set_defaults(func=cmd_plan)
     p = sub.add_parser("update-db", help="download the Trivy or OSV-Scanner vulnerability database (needs --yes)",
