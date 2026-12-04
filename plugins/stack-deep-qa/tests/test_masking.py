@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 
 from helpers import *  # noqa: F401,F403
-from masking import mask_text, plain_text
+from masking import mask_text, mask_text_keep_refs, plain_text
 
 
 class ObjectValues(unittest.TestCase):                                         # triage 238
@@ -32,6 +32,43 @@ class ObjectValues(unittest.TestCase):                                         #
         self.assertEqual(out, "secret: ***")
         for text in ('auth: [1, {"x": "y"}] z', 'password = {"a": [1, 2]}\nok'):
             self.assertEqual(mask_text(mask_text(text)), mask_text(text))
+
+
+class KeepReferences(unittest.TestCase):                                       # Ruling F05
+    def test_a_value_that_is_one_reference_stays_visible(self):
+        for text in ('"password": "${VAR}"', "password=${VAR}", "password: ${VAR}", "password={{pw}}",
+                     "api_key='${KEY}'", "Authorization: Bearer ${TOKEN}", "Authorization: Bearer {{token}}",
+                     '"Authorization": "Token ${TOKEN}"', "-H 'Authorization: Bearer ${TOKEN}'", "--token ${TOKEN}",
+                     "https://example.test/x?token=${TOKEN}&a=1", "https://${USER_NAME}:${PASSWORD}@db.example.test/x",
+                     "cookie: ${COOKIE}"):
+            self.assertEqual(mask_text_keep_refs(text), text, text)
+            self.assertNotEqual(mask_text(text), text, text)                   # mask_text still masks every one
+
+    def test_a_literal_next_to_a_reference_is_masked(self):
+        self.assertEqual(mask_text_keep_refs('{"password": "${A}", "token": "literal-1"}'),
+                         '{"password": "${A}", "token": "***"}')
+        self.assertEqual(mask_text_keep_refs("password=${A} token=literal2"), "password=${A} token=***")
+        self.assertEqual(mask_text_keep_refs("Bearer ${T} Bearer literal3"), "Bearer ${T} Bearer ***")
+        self.assertEqual(mask_text_keep_refs("https://u:p@db.example.test"), "https://***@db.example.test")
+
+    def test_a_reference_mixed_with_other_text_is_a_secret(self):
+        for text in ("password=${A}tail", "password=prefix${A}", "password: {{pw}} literal4", "password: ${A} literal4",
+                     "cookie: ${C}; session=literal5", "Authorization: Bearer ${T}x"):
+            masked = mask_text_keep_refs(text)
+            self.assertNotEqual(masked, text, text)
+            self.assertNotIn("literal", masked)
+            self.assertNotIn("tail", masked)
+
+    def test_plain_text_is_untouched_and_the_result_is_a_fixed_point(self):
+        self.assertEqual(mask_text_keep_refs("open the ${PAGE} and click"), "open the ${PAGE} and click")
+        for text in ('{"password": "${A}", "token": "x1"}', "password=${A}tail", "a: ${B}\nsecret: {{c}} d", "token: ${"):
+            once = mask_text_keep_refs(text)
+            self.assertEqual(mask_text_keep_refs(once), once, text)
+
+    def test_hostile_text_stays_linear(self):
+        start = time.process_time()
+        mask_text_keep_refs("password=" + "${" * 100000 + "\n" + "secret: " + "{{" * 100000)
+        self.assertLess(time.process_time() - start, 5.0)
 
 
 class PlainText(unittest.TestCase):

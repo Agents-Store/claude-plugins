@@ -18,6 +18,7 @@ from typing import List
 
 GUARD_SCRIPTS = Path(__file__).resolve().parents[2] / "qa-guard" / "scripts"
 MAX_JSON_BYTES = 16 * 1024 * 1024
+MAX_JSON_DEPTH = 64
 
 if not GUARD_SCRIPTS.is_dir():
     sys.stderr.write("qa-guard skill missing next to deep-qa: install the whole plugin\n")
@@ -68,3 +69,54 @@ def read_json(path: Path, default: object) -> object:
         return default
     except (ValueError, RecursionError):
         raise ValueError("%s is not valid JSON" % path.name) from None
+
+
+def _refuse_constant(name: str) -> object:
+    raise ValueError("%s is not valid JSON" % name)
+
+
+def loads_bounded(text: str, max_depth: int = MAX_JSON_DEPTH) -> object:
+    """Parse JSON text that came from a tool or a target: brackets nested deeper than `max_depth` are refused
+    before `json.loads` runs (one pass over the text, brackets inside strings do not count), and `NaN` and
+    `Infinity` are refused. ValueError for anything else that is not JSON."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError("JSON nested deeper than %d levels" % max_depth)
+        elif char in "]}":
+            depth -= 1
+    try:
+        return json.loads(text, parse_constant=_refuse_constant)
+    except RecursionError:
+        raise ValueError("JSON nested too deeply") from None
+
+
+def read_bounded_json(path: Path, max_bytes: int = MAX_JSON_BYTES, max_depth: int = MAX_JSON_DEPTH) -> object:
+    """The parsed JSON file at `path`: at most `max_bytes` of strict UTF-8, nested at most `max_depth` levels.
+    ValueError when it is larger, not UTF-8, too deep or not JSON; OSError when it cannot be read."""
+    path = Path(path)
+    with open(str(path), "rb") as handle:
+        data = handle.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError("%s is larger than %d bytes" % (path.name, max_bytes))
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("%s is not UTF-8" % path.name) from None
+    try:
+        return loads_bounded(text, max_depth)
+    except ValueError as exc:
+        raise ValueError("%s: %s" % (path.name, exc)) from None

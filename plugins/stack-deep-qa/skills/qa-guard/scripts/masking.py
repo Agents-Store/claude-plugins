@@ -21,7 +21,13 @@ SECRET_FLAGS_LONG = frozenset(("--header", "--user", "--password", "--pass", "--
                                "--secret", "--cookie"))
 _SENSITIVE = r"(?:token|secret|passw|key|auth|cookie|session)"
 _NAME_RE = re.compile(_SENSITIVE, re.IGNORECASE)
-_SCHEME_AUTH_RE = re.compile(r"\b(Bearer|Basic)(\s+)[^\s\"',;]+", re.IGNORECASE)
+_SCHEME_AUTH_RE = re.compile(r"\b(Bearer|Basic)(\s+)([^\s\"',;]+)", re.IGNORECASE)
+# A reference to a value that lives elsewhere: `${NAME}` (environment) or `{{name}}` (template). Only
+# `mask_text_keep_refs` leaves one visible, and only when it is the whole value.
+_REF = r"(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[A-Za-z_][A-Za-z0-9_.-]*\}\})"
+_REF_RE = re.compile(_REF)
+_REF_USERINFO_RE = re.compile(r"%s(?::%s)?" % (_REF, _REF))
+_REF_VALUE_RE = re.compile(r"(?:(?:bearer|basic|token|digest)[ \t]+)?%s" % _REF, re.IGNORECASE)
 # `redact_text` also runs on agent-written text of up to a megabyte, so every pattern below starts only
 # where a run of its characters starts and scans each run once (linear time on hostile input).
 _USERINFO_RE = re.compile(r"(?<![a-z0-9+.-])([a-z0-9+.-]+://)[^/?#\s@]*@", re.IGNORECASE)
@@ -52,7 +58,7 @@ def plain_text(value: object, limit: int = MAX_PLAIN_CHARS) -> str:
     return "".join(out) + ("...[cut]" if cut else "")
 
 
-def _redact_query(text: str) -> str:
+def _redact_query(text: str, refs: bool = False) -> str:
     """Hide the value of every `?name=value`, `&name=value` or `;name=value` whose name holds a sensitive stem."""
     out: List[str] = []
     pos = 0
@@ -69,18 +75,42 @@ def _redact_query(text: str) -> str:
             tail = run[min(cuts) + 1:]
         if _NAME_RE.search(tail) is None:
             continue
+        value_end = _QUERY_VALUE_RE.match(text, m.end()).end()
         out.append(text[pos:m.end()])
-        out.append("***")
-        pos = _QUERY_VALUE_RE.match(text, m.end()).end()
+        out.append(text[m.end():value_end] if refs and _is_ref_value(text[m.end():value_end]) else "***")
+        pos = value_end
     out.append(text[pos:])
     return "".join(out)
 
 
+def _is_ref_value(value: str) -> bool:
+    """Whether `value` (quotes around it are ignored) is exactly one reference, with an optional scheme word."""
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1].strip()
+    return _REF_VALUE_RE.fullmatch(value) is not None
+
+
+def _redact(text: str, refs: bool) -> str:
+    def userinfo(m: "re.Match[str]") -> str:
+        whole = m.group(0)
+        if refs and _REF_USERINFO_RE.fullmatch(whole[len(m.group(1)):-1]):
+            return whole
+        return m.group(1) + "***@"
+
+    def scheme(m: "re.Match[str]") -> str:
+        if refs and _REF_RE.fullmatch(m.group(3)):
+            return m.group(0)
+        return m.group(1) + m.group(2) + "***"
+
+    text = _USERINFO_RE.sub(userinfo, text)
+    text = _SCHEME_AUTH_RE.sub(scheme, text)
+    return _redact_query(text, refs)
+
+
 def redact_text(text: str) -> str:
     """Hide URL userinfo, `Bearer`/`Basic` credentials and secret-named query values in one string."""
-    text = _USERINFO_RE.sub(r"\1***@", text)
-    text = _SCHEME_AUTH_RE.sub(r"\1\2***", text)
-    return _redact_query(text)
+    return _redact(text, False)
 
 
 # Every pattern here is linear on hostile text of up to MAX_INPUT_BYTES: it starts only where a run of its
@@ -108,8 +138,10 @@ def _kept(value: str) -> bool:
     return value.strip().strip("\"'").lower() in KEPT_VALUES
 
 
-def _mask_flag(m: "re.Match[str]") -> str:
-    return m.group(0) if _kept(m.group(3)) else m.group(1) + m.group(2) + MASK
+def _mask_flag(m: "re.Match[str]", refs: bool = False) -> str:
+    if _kept(m.group(3)) or (refs and _is_ref_value(m.group(3))):
+        return m.group(0)
+    return m.group(1) + m.group(2) + MASK
 
 
 def _eol(text: str, start: int) -> int:
@@ -141,7 +173,7 @@ def _bracket_end(text: str, j: int) -> int:
 
 
 def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str,
-                header: bool = False) -> Optional[Tuple[int, str]]:
+                header: bool = False, refs: bool = False) -> Optional[Tuple[int, str]]:
     """`(end, replacement)` for the value that starts at `j` after a secret name, or None when there is none.
 
     A quoted value keeps its quotes and loses its content; an object or array value is masked to its matching
@@ -153,6 +185,14 @@ def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str,
     if j >= len(text) or text[j] in "\r\n":
         return None
     ch = text[j]
+    if refs and _REF_RE.match(text, j):
+        # a value that starts with a reference never takes the object-or-token path: a header value runs to the
+        # end of the line, any other value to the end of its word, so text glued to the reference is part of it
+        if (sep == ":" or header) and not quoted_name:
+            return (_WRAPPED_RES[wrapper].match(text, j).end() if wrapper else _eol(text, j)), MASK
+        end = _REF_RE.match(text, j).end()
+        tail = _TOKEN_RE.match(text, end)
+        return (tail.end() if tail else end), MASK
     if ch in "\"'":
         closed = _QUOTED_VALUE_RES[ch].match(text, j)
         if closed is not None:
@@ -166,7 +206,7 @@ def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str,
     return (token.end(), MASK) if token else None
 
 
-def _mask_pairs(text: str) -> str:
+def _mask_pairs(text: str, refs: bool = False) -> str:
     """Mask the value after every secret-named `NAME=value`, `NAME: value` and `"name": "value"`."""
     out: List[str] = []
     pos = 0
@@ -178,8 +218,10 @@ def _mask_pairs(text: str) -> str:
             continue
         wrapper = text[m.start() - 1] if m.start() > 0 and text[m.start() - 1] in "\"'" else ""
         found = _value_span(text, after.end(), after.group(2), after.group(1) != "", wrapper,
-                            m.group(0).lower().endswith("authorization"))
+                            m.group(0).lower().endswith("authorization"), refs)
         if found is None or _kept(text[after.end():found[0]]):
+            continue
+        if refs and _is_ref_value(text[after.end():found[0]]):
             continue
         out.append(text[pos:after.end()])
         out.append(found[1])
@@ -202,11 +244,11 @@ def _stable(step: "Callable[[str], str]", text: str) -> str:
     return MASK
 
 
-def _mask_once(text: str) -> str:
-    text = redact_text(text)
-    text = _LONG_FLAG_RE.sub(_mask_flag, text)
-    text = _SHORT_FLAG_RE.sub(_mask_flag, text)
-    return _mask_pairs(text)
+def _mask_once(text: str, refs: bool = False) -> str:
+    text = _redact(text, refs)
+    text = _LONG_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
+    text = _SHORT_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
+    return _mask_pairs(text, refs)
 
 
 def mask_text(text: str) -> str:
@@ -216,3 +258,16 @@ def mask_text(text: str) -> str:
     `"name": "value"`. `true`, `false` and `null` are kept. The result is a fixed point:
     `mask_text(mask_text(x)) == mask_text(x)`."""
     return _stable(_mask_once, text)
+
+
+def _mask_once_keep_refs(text: str) -> str:
+    return _mask_once(text, True)
+
+
+def mask_text_keep_refs(text: str) -> str:
+    """Like `mask_text`, except that a sensitive value that is exactly one `${NAME}` or `{{name}}` reference stays
+    visible: quoted or not, alone or after `Bearer`, `Basic`, `Token` or `Digest`, as a secret flag's value, a
+    query value, or URL userinfo made of references. A value that holds a reference and anything else is a secret
+    and is masked whole. `mask_text_keep_refs(text) == text` therefore reads "this text holds no secret value":
+    credentials in configuration are references, never values. The result is a fixed point."""
+    return _stable(_mask_once_keep_refs, text)

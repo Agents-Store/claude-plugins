@@ -9,9 +9,11 @@ import unittest
 from typing import Iterator, List, Optional, Tuple
 
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
+import app_model
 import detect
 import doctor
 import findings
+import flows
 import qa_guard
 import report
 import state
@@ -24,6 +26,8 @@ PARSERS = {
     "doctor.py": doctor.build_parser,
     "findings.py": findings.build_parser,
     "report.py": report.build_parser,
+    "app_model.py": app_model.build_parser,
+    "flows.py": flows.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_SCRIPT = re.compile(r"\b(%s)\b" % "|".join(re.escape(name) for name in PARSERS))
