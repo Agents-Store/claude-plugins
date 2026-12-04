@@ -12,6 +12,7 @@ from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on
 import api_cmd
 import api_results
 import app_model
+import codify
 import detect
 import doctor
 import findings
@@ -40,6 +41,7 @@ PARSERS = {
     "report.py": report.build_parser,
     "app_model.py": app_model.build_parser,
     "flows.py": flows.build_parser,
+    "codify.py": codify.build_parser,
     "origins.py": origins.build_parser,
     "pw_project.py": pw_project.build_parser,
     "pw_results.py": pw_results.build_parser,

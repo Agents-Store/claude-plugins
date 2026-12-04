@@ -1,0 +1,410 @@
+"""Regression tests from a run: the flows that passed become the project's own tests, on a local branch.
+
+`plan` lists what would be copied: the Playwright specs of passed web flows (with the fixture and the policy file
+they import, so the layout is kept and `../deep-qa-fixture` still resolves) into `<test dir>/deep-qa/`, and the
+Hurl flows whose newest report says `success: true` into `tests/hurl/deep-qa/`. `write` needs `--yes`, which the
+agent passes only after the human agreed. It checks everything first, then creates the branch `deep-qa/<run>` in a
+git worktree under `.deep-qa/codify/<run>`, copies the files (never over a file the project already has, never a
+link, never a file with a secret value in it), commits, and logs `test.generated`. It never pushes, fetches,
+resets or checks out anything in the main worktree, and never touches `package.json`: the human adds the dev
+dependencies it prints. Exit codes: 0 ok, 1 git or the ledger failed after the checks (branch and worktree stay),
+2 usage, 3 needs `--yes`, 4 refused or nothing to codify, 5 unreadable state.
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import json
+import os
+import re
+import shlex
+import stat
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import app_model  # noqa: E402
+import flows  # noqa: E402
+import provision  # noqa: E402
+from app_model import Exit  # noqa: E402
+from common import guard_argv, paths, read_bounded_json  # noqa: E402
+from masking import mask_text, mask_text_keep_refs  # noqa: E402
+
+BRANCH_PREFIX = "deep-qa/"
+HURL_DIR = "tests/hurl/deep-qa"
+DEFAULT_TEST_DIR = "e2e"
+MAX_FILE_BYTES = 1048576
+MAX_CONFIG_BYTES = 256 * 1024
+MAX_REPORT_BYTES = 16 * 1024 * 1024
+MAX_REPORT_DEPTH = 64
+MAX_REPORTS = 1000
+MAX_FILES = 200
+MAX_DETAIL_BYTES = 60000
+STATE_FOLDER = ".deep-qa/codify"
+FIXTURE = "deep-qa-fixture.ts"
+POLICY = "policy.ts"
+PROJECT = "web/project"
+ASSETS = Path(__file__).resolve().parents[2] / "web-qa" / "assets"   # read as files, never imported
+CONFIG_NAMES = ("playwright.config.ts", "playwright.config.js", "playwright.config.mjs", "playwright.config.cjs")
+PINNED = ("@playwright/test", "@axe-core/playwright")
+COMMIT_MESSAGE = "test(deep-qa): regression tests from run %s"
+
+RUNNER = provision.RUNNER          # patchable, as in sandbox.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
+
+_TEST_DIR_RE = re.compile(r"testDir\s*:\s*['\"]([^'\"]+)['\"]")
+_HURL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,94}\.hurl", re.ASCII)
+_REQUIRE_TRUE = "export const REQUIRE_POLICY = true"
+_REQUIRE_FALSE = "export const REQUIRE_POLICY = false"
+
+
+# ---------------------------------------------------------------- small helpers
+
+def _say(obj: object) -> None:
+    sys.stdout.write(json.dumps(obj, indent=2) + "\n")
+
+
+def _git(root: Path, *args: str, timeout: float = 120.0) -> Tuple[int, str, str]:
+    return RUNNER(["git", *args], cwd=str(root), timeout=timeout)
+
+
+def _brief(text: str) -> str:
+    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    return mask_text(first)[:300]
+
+
+def _regular(base: Path, rel: str) -> Optional[Path]:
+    """`base/rel` when `base`, every folder on the way and the file itself are real (no link), else None."""
+    try:
+        if not stat.S_ISDIR(os.lstat(str(base)).st_mode):
+            return None
+        current = Path(base)
+        parts = rel.split("/")
+        for index, part in enumerate(parts):
+            current = current / part
+            mode = os.lstat(str(current)).st_mode
+            if stat.S_ISLNK(mode):
+                return None
+            if not (stat.S_ISREG(mode) if index == len(parts) - 1 else stat.S_ISDIR(mode)):
+                return None
+    except OSError:
+        return None
+    return current
+
+
+def _listing(folder: Path) -> Optional[List[str]]:
+    """The names in a real folder, sorted; None when it is missing, a link, or unreadable."""
+    try:
+        if not stat.S_ISDIR(os.lstat(str(folder)).st_mode):
+            return None
+        return sorted(os.listdir(str(folder)))
+    except OSError:
+        return None
+
+
+# ---------------------------------------------------------------- the plan
+
+def test_dir(root: Path) -> str:
+    """The project's Playwright test folder, relative to `root`: `testDir` of the first config file, else `e2e`.
+    An absolute value, one with `..`, `.` or empty parts, or one that is odd in any other way gives the default."""
+    for name in CONFIG_NAMES:
+        config = Path(root) / name
+        if not config.is_file():
+            continue
+        try:
+            with open(str(config), "rb") as handle:
+                text = handle.read(MAX_CONFIG_BYTES).decode("utf-8", errors="replace")
+        except OSError:
+            return DEFAULT_TEST_DIR
+        match = _TEST_DIR_RE.search(text)
+        if match is None:
+            return DEFAULT_TEST_DIR
+        value = match.group(1)
+        while value.startswith("./"):
+            value = value[2:]
+        value = value.rstrip("/")
+        if (not value or len(value) > 200 or value.startswith("/") or "\\" in value or ":" in value
+                or any(ord(c) < 32 or ord(c) == 127 for c in value)
+                or any(part in ("", ".", "..") or part.lower() == ".git" for part in value.split("/"))):
+            return DEFAULT_TEST_DIR
+        return value
+    return DEFAULT_TEST_DIR
+
+
+def _passed_hurl(run_dir: Path, names: Sequence[str]) -> Tuple[Set[str], int]:
+    """The flow files whose newest report names them with `success: true`, and how many folders or files were
+    unusable. Reports are consulted newest first (the highest integer folder). A newest report that cannot be
+    read stops the search: it might have named the flow, so an older pass must not decide for it."""
+    skipped = 0
+    folders = _listing(run_dir / "api" / "hurl") or []
+    numbered = sorted((n for n in folders if re.fullmatch(r"[0-9]{1,9}", n)), key=int, reverse=True)
+    skipped += len(folders) - len(numbered)
+    wanted = set(names)
+    decided: Dict[str, bool] = {}
+    for count, number in enumerate(numbered):
+        report = _regular(run_dir, "api/hurl/%s/report.json" % number)
+        document: object = None
+        if report is not None and count < MAX_REPORTS:
+            try:
+                document = read_bounded_json(report, MAX_REPORT_BYTES, MAX_REPORT_DEPTH)
+            except (ValueError, OSError, RecursionError):
+                document = None
+        if not isinstance(document, list):
+            skipped += 1
+            break
+        seen: Dict[str, bool] = {}
+        for element in document[:MAX_REPORTS]:
+            if not isinstance(element, dict) or not isinstance(element.get("filename"), str):
+                continue
+            name = element["filename"].replace("\\", "/").rsplit("/", 1)[-1]
+            if name in wanted and name not in decided:
+                seen[name] = seen.get(name, True) and element.get("success") is True
+        decided.update(seen)
+    return {name for name, ok in decided.items() if ok}, skipped
+
+
+def plan(root: Path, run_id: str) -> dict:
+    """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped}`. `src` is
+    relative to the run folder, `dst` to the project root. Raises Exit(2) for a run that does not exist."""
+    root = Path(root)
+    run_dir = app_model.need_run(root, run_id)
+    try:
+        document = flows.load(run_dir)
+    except ValueError as exc:
+        raise Exit(5, str(exc))
+    base = test_dir(root) + "/deep-qa"
+    files: List[Dict[str, str]] = []
+    taken: Set[str] = set()
+
+    def add(src: str, dst: str) -> None:
+        if dst not in taken:
+            taken.add(dst)
+            files.append({"src": src, "dst": dst})
+
+    specs = sorted({f["spec"] for f in document["flows"] if f["surface"] == "web" and f["status"] == "passed"
+                    and isinstance(f.get("spec"), str) and f["spec"].startswith("specs/")})
+    for spec in specs:
+        add("%s/%s" % (PROJECT, spec), "%s/%s" % (base, spec))
+    if specs:
+        for name in (FIXTURE, POLICY):
+            add("%s/%s" % (PROJECT, name), "%s/%s" % (base, name))
+
+    skipped = 0
+    listed = _listing(run_dir / "api" / "flows") or []
+    names = []
+    for name in listed:
+        if not name.endswith(".hurl"):
+            continue
+        if _HURL_NAME_RE.fullmatch(name) is None or _regular(run_dir, "api/flows/" + name) is None:
+            skipped += 1
+            continue
+        names.append(name)
+    passed, bad = _passed_hurl(run_dir, names)
+    skipped += bad
+    for name in names:
+        if name in passed:
+            add("api/flows/" + name, "%s/%s" % (HURL_DIR, name))
+
+    pins: Dict[str, str] = {}
+    if specs:
+        try:
+            packages = provision.load_lock()["tools"]["web-node"]["packages"]
+            pins = {name: packages[name] for name in PINNED}
+        except (provision.IntegrityError, KeyError, TypeError) as exc:
+            raise Exit(5, "tools.lock.json has no pins for %s (%s)" % (", ".join(PINNED), type(exc).__name__))
+    branch = BRANCH_PREFIX + run_id
+    return {"branch": branch, "worktree": str(root / STATE_FOLDER / run_id), "files": files,
+            "dev_dependencies": pins, "skipped": skipped}
+
+
+# ---------------------------------------------------------------- the checks of `write`
+
+def _tracked(root: Path) -> Tuple[Set[str], Set[str]]:
+    """Every path in HEAD, and every folder that holds one."""
+    code, out, err = _git(root, "ls-tree", "-r", "-z", "--name-only", "HEAD")
+    if code != 0:
+        raise Exit(4, "cannot list HEAD: %s" % _brief(err))
+    names = {n for n in out.split("\0") if n}
+    folders: Set[str] = set()
+    for name in names:
+        parts = name.split("/")
+        for i in range(1, len(parts)):
+            folders.add("/".join(parts[:i]))
+    return names, folders
+
+
+def _check_repository(root: Path, branch: str, worktree: Path) -> None:
+    code, out, _err = _git(root, "rev-parse", "--show-toplevel")
+    if code != 0 or os.path.realpath(out.strip()) != os.path.realpath(str(root)):
+        raise Exit(4, "the project root must be the top level of a git repository")
+    code, _out, _err = _git(root, "rev-parse", "--verify", "--quiet", "HEAD")
+    if code != 0:
+        raise Exit(4, "the repository has no commit yet: commit once, then codify")
+    code, _out, _err = _git(root, "rev-parse", "--verify", "--quiet", "refs/heads/" + branch)
+    if code == 0:
+        raise Exit(4, "the branch %s exists; remove it or use another run" % branch)
+    if os.path.lexists(str(worktree)):
+        raise Exit(4, "%s exists; remove it first" % STATE_FOLDER + "/" + worktree.name)
+
+
+def _check_destinations(root: Path, files: Sequence[Dict[str, str]]) -> None:
+    names, folders = _tracked(root)
+    for item in files:
+        dst = item["dst"]
+        parts = dst.split("/")
+        if dst in names or dst in folders or any("/".join(parts[:i]) in names for i in range(1, len(parts))):
+            raise Exit(4, "%s is already in the project; codify never overwrites a file" % mask_text(dst))
+
+
+def _is_shipped_asset(src: str, data: bytes) -> bool:
+    """Whether `src` is the fixture or the policy module exactly as the plugin ships it. The masking check reads
+    `const authority = ...` in the policy module as a credential; the plugin's own file is vouched for by its bytes."""
+    name = src.rsplit("/", 1)[-1]
+    if src != "%s/%s" % (PROJECT, name) or name not in (FIXTURE, POLICY):
+        return False
+    try:
+        with open(str(ASSETS / name), "rb") as handle:
+            return handle.read(MAX_FILE_BYTES + 1) == data
+    except OSError:
+        return False
+
+
+def _read_sources(run_dir: Path, files: Sequence[Dict[str, str]]) -> Dict[str, bytes]:
+    """The content to write for every destination, after the checks of a source: a regular file inside the run
+    folder, small, UTF-8, holding no secret value. The fixture comes back with the policy requirement off."""
+    out: Dict[str, bytes] = {}
+    for item in files:
+        src = item["src"]
+        path = _regular(run_dir, src)
+        if path is None:
+            raise Exit(4, "%s is missing, or is a link or not a regular file" % mask_text(src))
+        with open(str(path), "rb") as handle:
+            data = handle.read(MAX_FILE_BYTES + 1)
+        if len(data) > MAX_FILE_BYTES:
+            raise Exit(4, "%s is larger than %d bytes" % (mask_text(src), MAX_FILE_BYTES))
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Exit(4, "%s is not UTF-8" % mask_text(src)) from None
+        if mask_text_keep_refs(text) != text and not _is_shipped_asset(src, data):
+            raise Exit(4, "%s holds a value that looks like a secret; write a reference such as ${VAR} instead"
+                       % mask_text(src))
+        if src.endswith("/" + FIXTURE):
+            if text.count(_REQUIRE_TRUE) != 1:
+                raise Exit(4, "%s must hold '%s' exactly once" % (mask_text(src), _REQUIRE_TRUE))
+            text = text.replace(_REQUIRE_TRUE, _REQUIRE_FALSE)
+        out[item["dst"]] = text.encode("utf-8")
+    return out
+
+
+# ---------------------------------------------------------------- commands
+
+def _commands(worktree: str) -> List[str]:
+    return ["git -C %s log -1 --stat" % shlex.quote(worktree), "git worktree remove %s" % shlex.quote(worktree)]
+
+
+def _log_generated(root: Path, run_id: str, branch: str, destinations: List[str]) -> bool:
+    detail = {"branch": branch, "files": destinations}
+    while len(json.dumps(detail).encode("utf-8")) > MAX_DETAIL_BYTES and detail["files"]:
+        detail["files"] = detail["files"][:len(detail["files"]) // 2]
+    code, _out, _err = RUNNER(guard_argv("--root", str(root), "ledger", "append", "--run", run_id, "--event",
+                                         "test.generated", "--count", str(len(destinations)), "--detail",
+                                         json.dumps(detail)), cwd=str(root), timeout=60.0)
+    return code == 0
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    _say(plan(app_model._root(args), args.run))
+    return 0
+
+
+def cmd_write(args: argparse.Namespace) -> int:
+    root = app_model._root(args)
+    result = plan(root, args.run)
+    files = result["files"]
+    branch, worktree = result["branch"], Path(result["worktree"])
+    if not files:
+        raise Exit(4, "no passed web flow with a spec and no passed Hurl flow: nothing to codify")
+    if len(files) > MAX_FILES:
+        raise Exit(4, "%d files is more than the %d codify copies at once" % (len(files), MAX_FILES))
+    if not args.yes:
+        _say(dict(result, needs="--yes"))
+        raise Exit(3, "write needs --yes, after the human agreed: it creates branch %s in a worktree and commits %d "
+                      "files: %s" % (branch, len(files), ", ".join(f["dst"] for f in files)))
+
+    run_dir = app_model.need_run(root, args.run)
+    _check_repository(root, branch, worktree)
+    _check_destinations(root, files)
+    content = _read_sources(run_dir, files)
+
+    code, _out, err = _git(root, "worktree", "add", "-b", branch, str(worktree), "HEAD")
+    if code != 0:
+        raise Exit(1, "git worktree add failed: %s" % _brief(err))
+    left = "the worktree %s and the branch %s are left for you" % (worktree, branch)
+    destinations = [f["dst"] for f in files]
+    try:
+        for dst in destinations:
+            target = worktree / dst
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with open(str(target), "xb") as handle:
+                handle.write(content[dst])
+    except OSError as exc:
+        raise Exit(1, "cannot write %s (%s); %s" % (mask_text(dst), type(exc).__name__, left))
+    code, _out, err = _git(worktree, "add", "--", *destinations)
+    if code != 0:
+        raise Exit(1, "git add failed: %s; %s" % (_brief(err), left))
+    code, _out, err = _git(worktree, "commit", "-m", COMMIT_MESSAGE % args.run)
+    if code != 0:
+        raise Exit(1, "git commit failed: %s; %s" % (_brief(err), left))
+
+    result["commands"] = _commands(str(worktree))
+    _say(result)
+    if not _log_generated(root, args.run, branch, destinations):
+        raise Exit(1, "the tests are committed on %s but the ledger note could not be written" % branch)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="codify.py", description="Passed flows as the project's own tests, "
+                                     "on a local branch in a worktree. Never pushes.")
+    parser.add_argument("--root", help="project under test (default: the current directory)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("plan", help="list the files that would be copied, and the dev dependencies to add")
+    p.add_argument("--run", required=True)
+    p.set_defaults(func=cmd_plan)
+
+    p = sub.add_parser("write", help="create branch deep-qa/<run> in a worktree under .deep-qa/codify and commit")
+    p.add_argument("--run", required=True)
+    p.add_argument("--yes", action="store_true", help="the human agreed to the branch and the files")
+    p.set_defaults(func=cmd_write)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(None if argv is None else list(argv))
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
+    try:
+        return int(args.func(args))
+    except Exit as exc:
+        if exc.message:
+            sys.stderr.write("codify: %s\n" % mask_text(exc.message)[:2000])
+        return exc.code
+    except (paths.StateDirError, ValueError) as exc:
+        sys.stderr.write("codify: %s\n" % mask_text(str(exc))[:500])
+        return 5
+    except OSError as exc:
+        sys.stderr.write("codify: cannot read state: %s\n" % type(exc).__name__)
+        return 5
+
+
+if __name__ == "__main__":
+    sys.exit(main())
