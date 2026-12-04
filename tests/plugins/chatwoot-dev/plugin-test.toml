@@ -1,12 +1,12 @@
-# Chatwoot: the plugin was verified against chatwoot release 4.20.2 and the official CLI 0.7.0 (text as of 2026-11-28).
+# Chatwoot: the plugin was verified against chatwoot release 4.20.3 and the official CLI 0.7.0 (text as of 2026-12-02).
 # The OpenAPI specifications in references/openapi/ are a vendored snapshot of release v4.20.1; refresh does not edit them.
 [upstream]
-reviewed = 2026-11-28
+reviewed = 2026-12-02
 skip_paths = ["skills/api-reference/references/openapi/*"]
 [[upstream.source]]
 kind = "github-release"
 id = "chatwoot/chatwoot"
-pinned = "4.20.2"
+pinned = "4.20.3"
 [[upstream.source]]
 kind = "github-release"
 id = "chatwoot/cli"
