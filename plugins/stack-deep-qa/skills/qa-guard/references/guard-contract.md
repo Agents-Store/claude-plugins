@@ -51,6 +51,9 @@ writes an `action.refused` entry, when:
   words `approve` `grant` or `scope` `confirm` one after the other, in any program (`guard-recursion`): an
   approval or a scope confirmation is given by the human's own call, never from inside a wrapped command;
 - the command is a shell or runs a command string the guard cannot read (`shell-wrapper`);
+- the command is `playwright-cli` with `run-code` or a `--filename` option (`driver-code`): they run a function or a script file in the
+  driver's Node process, where `fetch` and `require` exist, so the browser's route list, WebSocket handler and resolver rule do not
+  govern what they send;
 - the tool needs a higher class than declared (`class-too-low`; the refusal names `required_class`);
 - the decision is not allow (its own reason, `verdict` ask or deny);
 - the command line names a URL or an IP literal that scope does not allow for the declared class
@@ -94,6 +97,7 @@ net, not a sandbox.
 | `class-too-low` | deny | `run`: the tool needs a higher class |
 | `shell-wrapper` | deny | `run`: the command hides what it runs |
 | `guard-recursion` | deny | `run`: the command runs the guard or grants an approval |
+| `driver-code` | deny | `run`: `playwright-cli run-code` or a `--filename` option (Node-side code, outside the browser policy) |
 | `argv-out-of-scope` | deny | `run`: a URL or IP in the command is not allowed |
 | `rate-limited` | deny | `run`: no token within the wait limit |
 

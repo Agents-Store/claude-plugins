@@ -480,6 +480,26 @@ def required_class(argv: Sequence[str]) -> Optional[str]:
     return max(found, key=lambda c: CLASS_RANK.get(c, -1))
 
 
+_DRIVER_PROGRAM = "playwright-cli"
+_DRIVER_PACKAGE_RE = re.compile(r"@playwright/cli(@[^/]*)?", re.IGNORECASE)
+
+
+def driver_code_word(argv: Sequence[str]) -> Optional[str]:
+    """`run-code` or a `--filename` option (`--filename`, `--filename=FILE`) given to `playwright-cli`, else None.
+
+    Those run a function or a script file in the driver's Node process, where `fetch` and `require` exist, so the browser's route
+    list, WebSocket handler and resolver rule do not govern what they send. The driver is any word whose basename is
+    `playwright-cli` or the package `@playwright/cli`; the words after it are looked at. Linear.
+    """
+    words = [str(w) for w in argv]
+    for index, word in enumerate(words):
+        if _base(word) == _DRIVER_PROGRAM or _DRIVER_PACKAGE_RE.fullmatch(word):
+            for later in words[index + 1:]:
+                if later == "run-code" or later == "--filename" or later.startswith("--filename="):
+                    return later
+    return None
+
+
 def class_covers(declared: str, required: str) -> bool:
     """Whether a declared class permits an action of class `required`; `load` stands alone."""
     if declared == "load" or required == "load":

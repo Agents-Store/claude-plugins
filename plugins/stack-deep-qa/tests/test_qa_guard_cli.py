@@ -287,6 +287,16 @@ class Run(GuardCase):
             body = json.loads(r.stderr)
             self.assertEqual((r.returncode, body["reason"], body["required_class"]), (125, "class-too-low", need), tail)
 
+    def test_run_refuses_the_driver_commands_that_run_node_side_code(self):     # security review M3
+        for tail in (("playwright-cli", "-s=qa-web", "run-code", "async page => 1"),
+                     ("playwright-cli", "-s=qa-web", "screenshot", "--filename=a.png"),
+                     ("npx", "@playwright/cli", "run-code", "--filename=job.js")):
+            for cls in ("observe", "mutate"):
+                r = self.run_tool("http://localhost/", *tail, cls=cls)
+                body = json.loads(r.stderr)
+                self.assertEqual((r.returncode, body["reason"]), (125, "driver-code"), tail)
+                self.assertEqual(ledger.read(self.ledger_path)[-1]["reason"], "driver-code")
+
     def test_run_refuses_su_script_and_flock_command_strings_as_shells(self):    # plan 2, task 4
         for tail in (("su", "-c", "nmap http://localhost/", "jane"), ("script", "-c", "nmap http://localhost/", "/tmp/o"),
                      ("flock", "/tmp/l", "-c", "nmap http://localhost/")):
@@ -889,7 +899,7 @@ class Docs(unittest.TestCase):
                      "target-unparseable", "out-of-scope", "third-party-observe-only", "class-not-allowed",
                      "load-on-production", "production-needs-named-host", "ownership-unproven", "capability-level",
                      "approval-required", "scope-unconfirmed", "class-too-low", "shell-wrapper", "guard-recursion",
-                     "argv-out-of-scope", "rate-limited"]:
+                     "driver-code", "argv-out-of-scope", "rate-limited"]:
             self.assertIn("`%s`" % code, contract, code)
         for event in qa_guard.AGENT_EVENTS + qa_guard.GUARD_EVENTS:
             self.assertIn("`%s`" % event, contract, event)

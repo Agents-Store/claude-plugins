@@ -31,7 +31,7 @@ snapshot after the page changed.
 | the page as a tree | `snapshot`, `snapshot --depth=4`, `snapshot e34` (one element) | observe |
 | search a big page | `find "Add to cart"`, `find --regex "..."` | observe |
 | a locator for an element | `generate-locator e12` | observe |
-| a picture | `screenshot`, `screenshot --filename=checkout.png` | observe |
+| a picture | `screenshot` (no `--filename`: the guard refuses it) | observe |
 | console and network | `console`, `requests`, `request 7` | observe |
 | tabs | `tab-list` | observe |
 
@@ -48,7 +48,7 @@ is on):
 - `observe`: reading, and navigation by URL or history (`open`, `goto`, `go-back`, `go-forward`, `reload`, `tab-new`
   with a URL), and a `click` on an element the snapshot shows as a same-origin link.
 - `mutate`: any other interaction (`click`, `dblclick`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `upload`,
-  `drag`, `dialog-accept`, `dialog-dismiss`) and everything that runs code in the page (`eval`, `run-code`, `route`).
+  `drag`, `dialog-accept`, `dialog-dismiss`) and everything that runs code in the page (`eval`, `route`). `run-code` and every `--filename` option run code in the driver's Node process, outside the browser policy: the guard refuses them (`driver-code`).
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" --root "$ROOT" run --target "$BASE" --class observe --run "$RUN" --surface web -- "$PWCLI" -s=qa-web goto "$BASE/pricing"
@@ -71,7 +71,7 @@ extend the scope, never reword the class. A `mutate` on production asks for an a
 
 ## Evidence
 
-Screenshots (`--filename=...`) and snapshots stay in `.deep-qa/runs/<run>/web/`. A finding refers to evidence copied to
+Screenshots and snapshots stay in `.deep-qa/runs/<run>/web/`. A finding refers to evidence copied to
 `evidence/web/<flow>/...` of the run, which `pw_results.py` does for the screenshots of failed specs (it copies no trace, video or HAR). HAR files
 and anything else the browser records can hold test-account data; they never leave `.deep-qa/`.
 

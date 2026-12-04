@@ -72,6 +72,22 @@ class Project(ProjectCase):
         self.assertTrue(env["PLAYWRIGHT_BROWSERS_PATH"].startswith(str(self.tools)))
         self.assertTrue(env["PLAYWRIGHT_JSON_OUTPUT_FILE"].endswith("results/checkout-1.json"))
 
+    def test_the_spec_filter_is_the_exact_path_anchored(self):                    # security review M3
+        import re
+        self.write_flow("observe")
+        self.assertEqual(self.main("test", "--run", RUN, "--flow", "checkout", "--attempts", "1"), 0)
+        argv, _env = self.calls[0]
+        after = argv[argv.index("--") + 1:]
+        pattern = after[after.index("test") + 1]
+        self.assertEqual(pattern, r"(^|/)specs/checkout\.spec\.ts$")
+        regex = re.compile(pattern, re.I)
+        self.assertTrue(regex.search("/tmp/run/web/project/specs/checkout.spec.ts"))
+        self.assertTrue(regex.search("specs/checkout.spec.ts"))
+        for other in ("/tmp/run/web/project/specs/checkout.spec.tsx", "/tmp/run/web/project/specs/checkout-spec.ts",
+                      "/tmp/run/web/project/specs/xcheckout.spec.ts", "/tmp/run/web/project/specs/a/checkout.spec.ts",
+                      "/tmp/run/web/project/other/specs/checkout.spec.ts.bak"):
+            self.assertFalse(regex.search(other), other)
+
     def test_the_attempts_are_printed_and_a_report_is_named_when_it_exists(self):
         self.write_flow("observe")
         report = self.root / ".deep-qa/runs" / RUN / "web/project/results/checkout-2.json"
@@ -202,7 +218,7 @@ REFUSED_MODULES = [
     ("non-literal import(", "const w = await import(name);", "specs"),
 ]
 for _family in ("http", "https", "http2", "net", "tls", "dgram", "dns", "child_process", "worker_threads", "cluster",
-                "vm", "inspector"):
+                "vm", "inspector", "module", "process", "v8"):
     for _spelling in (_family, "node:" + _family, _family + "/promises", "node:" + _family + "/promises"):
         REFUSED_MODULES.append(("import of '%s'" % _spelling, "import x from '%s';" % _spelling, "specs"))
 REFUSED_GLOBALS = [
@@ -246,6 +262,48 @@ class SpecModules(unittest.TestCase):
                 found = pw_project.refused_token(code)
                 self.assertIsNotNone(found, code)
                 self.assertIn(token, found)
+
+
+class NodeSide(unittest.TestCase):                                              # security review M3
+    ESCAPES = [
+        ("process", "await process.getBuiltinModule('node:http').get('http://x.example.test/');"),
+        ("process", "const p = process; p.binding('tcp_wrap');"),
+        ("process", "globalThis.process.binding('tcp_wrap');"),
+        ("process", "const g = globalThis['process'];"),
+        ("Function", "new Function('return process')().mainModule.require('http');"),
+        ("process", "process.env.A; process.mainModule.require('http');"),
+        ("createRequire", "import { createRequire } from 'node:path'; createRequire(import.meta.url)('child_process');"),
+        ("import.meta", "const u = import.meta.url;"),
+        ("import.meta", "const u = import . meta . url;"),
+        ("module", "const m = module.constructor._load('http');"),
+        ("eval", "(0, eval)('req' + 'uire(\"child_process\")');"),
+        ("eval", "const e = eval; e('1');"),
+        ("Function", "new Function('return 1')();"),
+        ("Function", "const F = Function; F('return 1')();"),
+        ("getBuiltinModule", "const g = x.getBuiltinModule; g('node:http');"),
+        ("binding", "x.binding('tcp_wrap');"),
+        ("['eval']", "globalThis['eval']('1');"),
+        ("['Function']", "globalThis['Function']('1');"),
+        ("['getBuiltinModule']", "x['getBuiltinModule']('node:http');"),
+        ("['binding']", "x['binding']('tcp_wrap');"),
+        ("['process']", "const p = globalThis['process'];"),
+        ("['createRequire']", "m['createRequire'](u);"),
+    ]
+
+    def test_each_node_side_escape_is_named(self):
+        for token, code in self.ESCAPES:
+            with self.subTest(code=code):
+                found = pw_project.refused_token(code)
+                self.assertIsNotNone(found, code)
+                self.assertIn(token, found)
+
+    def test_reading_the_environment_is_allowed(self):
+        for code in ("const email = process.env.QA_BUYER_EMAIL!;", "const s = process.env[secretVar];",
+                     "await page.getByLabel('Password').fill(process.env.QA_BUYER_PASSWORD!);",
+                     "const e = process . env . X;", "const note = 'process eval Function binding module';\n// process eval\n",
+                     "const myProcess = 1; const evaluate = 2; const Functional = 3; const bindings = 4; const modules = 5;",
+                     "await page.evaluate(() => 1); await locator.evaluateAll((n) => n.length);"):
+            self.assertIsNone(pw_project.refused_token(code), code)
 
 
 class SpecRefusal(ProjectCase):

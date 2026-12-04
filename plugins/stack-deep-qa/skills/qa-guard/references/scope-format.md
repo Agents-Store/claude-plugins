@@ -119,7 +119,7 @@ When several targets match, the strictest verdict wins (deny over ask over allow
       unless a valid approval covers this run, target, class and flow
    7. otherwise allow `allowed`
 
-`run` adds checks before and after the decision: `shell-wrapper`, `class-too-low`,
+`run` adds checks before and after the decision: `shell-wrapper`, `driver-code`, `class-too-low`,
 `argv-out-of-scope` and `rate-limited`. All reason codes are listed in `guard-contract.md`.
 
 ## Drafting and checking

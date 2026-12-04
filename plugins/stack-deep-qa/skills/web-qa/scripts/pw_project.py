@@ -9,7 +9,9 @@ policy: it takes `request`, `browser` or `playwright` from the test arguments, o
 `newContext(`, `launch(`, `launchPersistentContext(` or `connectOverCDP(`; it imports anything but the deep-qa
 fixture, a helper inside `specs/` or a Node builtin that cannot reach the network (`@playwright/test` included;
 `import type` is allowed), loads a module with a non-literal `require(` or `import(`, or calls Node's global `fetch`,
-`XMLHttpRequest` or `new WebSocket(` outside the first argument of `page.evaluate` and its relatives. The scan
+`XMLHttpRequest` or `new WebSocket(` outside the first argument of `page.evaluate` and its relatives, or names `process`
+(other than `process.env`), `module`, `eval`, `Function`, `getBuiltinModule`, `binding`, `createRequire` or `import.meta`. The spec
+filter given to Playwright is the exact path, anchored. The scan
 skips comments and string text; it is a small scanner, not a parser. When the guard asks for an approval or refuses to start the spec, the loop stops and that exit code (3, 4 or 125) is
 returned. Other exit codes: 2 usage, 4 a tool is not installed or the base URL is outside the scope, 5 bad state.
 """
@@ -161,8 +163,14 @@ def _spec_path(flow: dict) -> str:
 
 _REGEX_AFTER = re.compile(r"(?:[(,=:\[!&|?{};]|\b(?:return|typeof|case|in|of|delete|void|throw|new|else|do))$")
 _NAMES_BANNED = ("request", "browser", "playwright")
-_KEYS_BANNED = ("request", "browser", "newContext", "launch", "launchPersistentContext", "connectOverCDP")
+_KEYS_BANNED = ("request", "browser", "newContext", "launch", "launchPersistentContext", "connectOverCDP",
+                "process", "module", "eval", "Function", "getBuiltinModule", "binding", "createRequire")
 _CALLS_BANNED = ("newContext", "launch", "launchPersistentContext", "connectOverCDP")
+# Node-side ways to a network or a process that the browser policy does not see (security review M3): the `process` global
+# (except reading `process.env`), `module`, `eval`, `Function`, `getBuiltinModule`, `binding`, `createRequire` and `import.meta`
+_NODE_ESCAPE_NAMES = ("module", "eval", "Function", "getBuiltinModule", "binding", "createRequire")
+_PROCESS_NOT_ENV = re.compile(r"\bprocess\b(?!\s*\.\s*env\b)")
+_IMPORT_META = re.compile(r"\bimport\s*\.\s*meta\b")
 _PATTERN_ARGS = re.compile(r"[(,]\s*\{([^{}]*)\}\s*[):=,]")
 _PATTERN_ASSIGNED = re.compile(r"\{([^{}]*)\}\s*=(?![=>])")
 
@@ -263,7 +271,7 @@ _NODE_GLOBALS = ((re.compile(r"(?<![\w$.])fetch\s*\("), "fetch("),
                  (re.compile(r"\bnew\s+WebSocket\s*\("), "new WebSocket("))
 FIXTURE_MODULES = ("deep-qa-fixture", "deep-qa-fixture.ts", "deep-qa-fixture.js")
 NODE_NETWORK = frozenset(("http", "https", "http2", "net", "tls", "dgram", "dns", "child_process", "worker_threads",
-                          "cluster", "vm", "inspector"))
+                          "cluster", "vm", "inspector", "module", "process", "v8"))
 NODE_BUILTINS = frozenset((
     "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram",
     "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net",
@@ -369,7 +377,17 @@ def refused_token(text: str, directory: str = "specs") -> Optional[str]:
                 name = re.split(r"[:=]", part.strip().lstrip("."))[0].strip()
                 if name in _NAMES_BANNED:
                     return "destructured %s" % name
-    return _module_token(scan, code, directory) or _node_global_token(code)
+    return _node_escape_token(code) or _module_token(scan, code, directory) or _node_global_token(code)
+
+
+def _node_escape_token(code: str) -> Optional[str]:
+    """A name through which Node-side code reaches the network or a process, or None: `process` unless it is
+    `process.env`, `import.meta` and `_NODE_ESCAPE_NAMES`. The scan reads code, not strings or comments."""
+    found = [(m.start(), "process") for m in _PROCESS_NOT_ENV.finditer(code)]
+    found += [(m.start(), "import.meta") for m in _IMPORT_META.finditer(code)]
+    for name in _NODE_ESCAPE_NAMES:
+        found += [(m.start(), name) for m in re.finditer(r"(?<![\w$])%s(?![\w$])" % name, code)]
+    return min(found)[1] if found else None
 
 
 def _scan_files(project: Path, spec: str) -> List[Path]:
@@ -391,6 +409,12 @@ def check_spec(project: Path, spec: str) -> None:
         if token is not None:
             raise Refused("%s reaches around the browser policy (%s): import test and expect from the deep-qa "
                           "fixture (deep-qa-fixture.ts) and drive the app through the page" % (relative, token))
+
+
+def _spec_filter(spec: str) -> str:
+    """The test-file filter Playwright takes for `spec`: it reads the argument as a regular expression and tests it
+    against each file's path, so the bare path would also match `a.spec.tsx` for `a.spec.ts`. Anchored at both ends."""
+    return "(^|/)%s$" % re.escape(spec)
 
 
 def _save_log(path: Path, out: str, err: str) -> None:
@@ -443,7 +467,7 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         env.update({"DEEP_QA_POLICY": str(policy_file), "DEEP_QA_BASE_URL": base,
                     "PLAYWRIGHT_BROWSERS_PATH": str(browsers), "PLAYWRIGHT_JSON_OUTPUT_FILE": str(report)})
         argv = guard_argv("--root", str(root), "run", "--target", base, "--class", cls, "--run", args.run,
-                          "--flow", args.flow, "--surface", "web", "--", str(install / NODE_BIN), "test", spec,
+                          "--flow", args.flow, "--surface", "web", "--", str(install / NODE_BIN), "test", _spec_filter(spec),
                           "--config", str(project / "playwright.config.ts"))
         status, out, err = RUNNER(argv, env=env, cwd=str(project), timeout=ATTEMPT_TIMEOUT)
         log = project / "results" / ("%s-%d.log" % (args.flow, n))

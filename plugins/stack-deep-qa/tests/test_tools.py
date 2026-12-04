@@ -242,6 +242,23 @@ class Tools(unittest.TestCase):
         self.assertFalse(class_covers("exploit", "bogus"))
 
 
+class DriverCode(unittest.TestCase):                                            # security review M3
+    def test_the_commands_that_run_node_side_code_are_named(self):
+        for argv in (["playwright-cli", "run-code", "async page => 1"], ["/x/node_modules/.bin/playwright-cli", "-s=qa", "run-code", "x"],
+                     ["playwright-cli", "-s=qa-web", "screenshot", "--filename=a.png"],
+                     ["playwright-cli", "screenshot", "--filename", "a.png"],
+                     ["playwright-cli", "--config=c.json", "run-code", "--filename=job.js"],
+                     ["npx", "-y", "@playwright/cli", "run-code", "x"], ["npx", "@playwright/cli@0.1.8", "run-code", "x"],
+                     ["PLAYWRIGHT-CLI.exe", "run-code", "x"], ["env", "A=1", "playwright-cli", "run-code", "x"]):
+            self.assertIsNotNone(tools.driver_code_word(argv), argv)
+        self.assertEqual(tools.driver_code_word(["playwright-cli", "run-code", "x"]), "run-code")
+        self.assertEqual(tools.driver_code_word(["playwright-cli", "shot", "--filename=a.png"]), "--filename=a.png")
+        for argv in (["playwright-cli", "snapshot", "--depth=4"], ["playwright-cli", "eval", "() => 1"],
+                     ["playwright-cli", "click", "e12"], ["echo", "run-code"], ["ls", "--filename"], ["nuclei", "--filename", "x"],
+                     ["playwright-cli"], []):
+            self.assertIsNone(tools.driver_code_word(argv), argv)
+
+
 class Names(unittest.TestCase):                                                 # triage 271, 281/M3
     def test_ordinary_words_do_not_raise_the_class(self):
         # an ambiguous name inside a longer string is prose; as a whole argv word it counts (security review H1)

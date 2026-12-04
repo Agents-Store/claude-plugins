@@ -374,6 +374,8 @@ def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Opti
         return {"verdict": "deny", "reason": "guard-recursion", "tool": tool}, None
     if tool in tools.SHELLS:
         return {"verdict": "deny", "reason": "shell-wrapper", "tool": tool}, None
+    if tools.driver_code_word(cmd) is not None:       # Node-side code of the browser driver is outside the browser policy
+        return {"verdict": "deny", "reason": "driver-code", "tool": tool}, None
     needed = tools.required_class(cmd)
     if needed is not None and not tools.class_covers(cls, needed):
         return {"verdict": "deny", "reason": "class-too-low", "tool": tool, "required_class": needed}, None

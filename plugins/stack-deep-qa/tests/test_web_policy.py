@@ -126,6 +126,16 @@ class Policy(unittest.TestCase):
         self.assertIsNone(origins.find_chromium(env))
         self.assertIsNone(origins.find_chromium({"DEEP_QA_TOOLS_DIR": str(tools / "nowhere")}))
 
+    def test_the_web_skill_forbids_run_code_and_filename(self):                 # security review M3
+        text = (PLUGIN / "skills/web-qa/SKILL.md").read_text()
+        never = text[text.index("When unsure, use `mutate`."):text.index("**No credential on a command line.**")]
+        self.assertIn("`run-code`", never)
+        self.assertIn("`--filename`", never)
+        self.assertIn("driver-code", never)
+        table = text[text.index("| Class | Commands |"):text.index("When unsure, use `mutate`.")]
+        self.assertNotIn("run-code", table)
+
+
     def test_the_spec_project_config_pins_the_policy_and_keeps_no_trace(self):  # ledger T8, security review H4
         config = (ASSETS / "playwright.config.ts").read_text()
         for needle in ("'--host-resolver-rules=' + policy.host_resolver_rules", "process.env.DEEP_QA_POLICY",
