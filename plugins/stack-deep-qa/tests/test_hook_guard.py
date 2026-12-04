@@ -423,8 +423,18 @@ class Readers(unittest.TestCase):
         self.assertIsNone(decision("flock /tmp/l echo done"))
         self.assertIsNone(decision("find . -name x -exec echo {} \\;"))
 
+    def test_heredoc_fed_to_a_shell_is_read_as_commands(self):
+        self.assertEqual(decision("bash <<'EOF'\nnuclei -u https://shop.example.test\nEOF"), "deny")
+        self.assertEqual(decision("bash <<EOF\nk6 run x\nEOF"), "deny")
+        self.assertEqual(decision("bash <<EOF\nst run x\nEOF"), "deny")
+        self.assertEqual(decision("sudo -n sh -s -- a <<'EOF'\nst run x\nEOF"), "deny")
+        self.assertEqual(decision("env A=1 bash <<-EOF\n\tk6 run x\n\tEOF"), "deny")
+        self.assertIsNone(decision("bash <<EOF\necho the cats sleep\nEOF"))
+        self.assertIsNone(decision("bash script.sh <<EOF\nk6 run x\nEOF"))            # the body is the script's input
+        self.assertIsNone(decision("bash -c 'cat' <<EOF\nk6 run x\nEOF"))             # and here the input of cat
+        self.assertIsNone(decision("cat <<EOF | grep x\nk6 run x\nEOF"))
+
     def test_heredoc_body_naming_a_scanner_asks(self):
-        self.assertEqual(decision("bash <<'EOF'\nnuclei -u https://shop.example.test\nEOF"), "ask")
         self.assertEqual(decision("cat <<-EOF > run.sh\n\tsqlmap -u x\n\tEOF\necho done"), "ask")
         self.assertEqual(decision('cat <<"EOF"\nnmap x\nEOF'), "ask")
         self.assertEqual(decision("cat <<A <<B\nfirst\nA\nsqlmap x\nB"), "ask")
@@ -462,11 +472,32 @@ class Readers(unittest.TestCase):
         self.assertEqual(decision("echo $(nuclei -u y)"), "deny")
         self.assertEqual(decision("cat $(date)>.deep-qa/scope.yml"), "ask")
 
+    def test_an_arithmetic_shift_is_not_a_heredoc(self):
+        for scanner in ("k6 run x", "nuclei -u x"):
+            self.assertEqual(decision("echo $((1<<3))\n" + scanner), "deny", scanner)
+            self.assertEqual(decision("(( x = 1<<3 ))\n" + scanner), "deny", scanner)
+            self.assertEqual(decision("echo $(( (1<<3) + 1 ))\n" + scanner), "deny", scanner)
+        self.assertEqual(guard.segments("echo $((1<<3))\nls"), [["echo", "$"], ["1", "<<", "3"], ["ls"]])
+        self.assertEqual(decision("cat <<EOF\nk6 notes\nEOF"), None)                  # a real heredoc still is one
+
+    def test_an_unquoted_heredoc_body_runs_its_substitutions(self):
+        for scanner in ("k6 run x", "nuclei -u x"):
+            self.assertEqual(decision("cat <<EOF\n$(" + scanner + ")\nEOF"), "deny", scanner)
+            self.assertEqual(decision("cat <<EOF\nreport: `" + scanner + "`\nEOF"), "deny", scanner)
+            self.assertEqual(decision('cat <<"EOF"\n$(' + scanner + ")\nEOF"), "ask" if "nuclei" in scanner else None)
+        self.assertEqual(decision("cat <<'EOF'\n$(nuclei -u x)\nEOF"), "ask")           # quoted: text, never run
+        self.assertEqual(decision("cat <<\\EOF\n$(nuclei -u x)\nEOF"), "ask")
+        self.assertIsNone(decision("cat <<EOF\n$(date) done\nk6 notes\nEOF"))        # only the substitution is run
+        self.assertIsNone(decision("cat <<EOF\n\\$(k6 run x)\nEOF"))                  # an escaped one is text
+        self.assertEqual(decision("cat <<EOF\n$(date $(k6 run x))\nEOF"), "deny")
+
     def test_hostile_heredocs_and_substitutions_are_read_in_linear_time(self):
         size = 1 << 17
         for command in ("cat <<E\n" * (size // 8), "cat <<E\n" + "x\n" * size, "<<E " * (size // 4) + "\n" + "x\n" * 1000,
                         "$(" * (size // 2) + ")" * (size // 2), "$(a) b " * (size // 7), "`a` b " * (size // 6),
-                        ")" * (1 << 20), "(" * (1 << 20), "cat <<E\n" + "E\n" * (size // 2)):
+                        ")" * (1 << 20), "(" * (1 << 20), "cat <<E\n" + "E\n" * (size // 2),
+                        "bash <<E\n" + "$(a " * (size // 4), "bash <<E\n" + "`a` " * (size // 4),
+                        "cat <<E\n" + "$(" * (size // 2), "$((" * (size // 3) + "<<E\n" * 100):
             start = time.process_time()
             guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
             self.assertLess(time.process_time() - start, CPU_LIMIT)

@@ -141,32 +141,73 @@ def _is_assign(word: str) -> bool:
     return eq > 0 and _NAME_RE.fullmatch(word, 0, eq) is not None
 
 
-def _read_bodies(text: str, start: int, pending: List[Tuple[str, bool]], bodies: List[str]) -> int:
+_PARENS_RE = re.compile(r"[()]")
+
+
+def _substitutions(body: str) -> List[str]:
+    """The `$(...)` and backtick substitutions of an unquoted heredoc body, each from its opener to its closer.
+
+    The shell runs them. A backslash before the opener makes it text. Linear: the search goes on after each one.
+    """
+    found: List[str] = []
+    pos, size = 0, len(body)
+    while True:
+        match = _SUBST_RE.search(body, pos)
+        if match is None:
+            return found
+        if match.start() and body[match.start() - 1] == "\\":
+            pos = match.end()
+            continue
+        stop = size
+        if match.group() == "`":
+            close = body.find("`", match.end())
+            if close >= 0:
+                stop = close + 1
+        else:
+            depth, i = 1, match.end()
+            while depth:
+                paren = _PARENS_RE.search(body, i)
+                if paren is None:
+                    break
+                depth += 1 if paren.group() == "(" else -1
+                i = paren.end()
+                if depth == 0:
+                    stop = i
+        found.append(body[match.start():stop])
+        pos = stop
+
+
+def _read_bodies(text: str, start: int, pending: List[Tuple[str, bool, bool, List[str]]],
+                 bodies: List[Tuple[str, List[str]]], extras: List[str]) -> int:
     """Read the heredoc bodies that begin at `start`, in order; return the index after the last one.
 
     A body runs to the first line equal to its delimiter (leading tabs stripped for `<<-`), or to the end
-    of the text when no line is. Linear: every line is looked at once.
+    of the text when no line is. Each body is kept with the segment of its `<<`. The substitutions of a body
+    whose delimiter was not quoted are added to `extras`: the shell runs those. Linear: every line is looked at once.
     """
     pos, size = start, len(text)
-    for word, strip in pending:
+    for word, strip, quoted, segment in pending:
         first = pos
         while True:
             newline = text.find("\n", pos)
             line = text[pos:size if newline < 0 else newline]
             if (line.lstrip("\t") if strip else line) == word:
-                bodies.append(text[first:pos])
+                body = text[first:pos]
                 pos = size if newline < 0 else newline + 1
                 break
             if newline < 0:
-                bodies.append(text[first:])
+                body = text[first:]
                 pos = size
                 break
             pos = newline + 1
+        bodies.append((body, segment))
+        if not quoted:
+            extras.extend(_substitutions(body))
     pending.clear()
     return pos
 
 
-def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], List[str]]:
+def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], List[Tuple[str, List[str]]]]:
     """Split a command string into segments of words, the way a POSIX shell reads it.
 
     A segment ends at `;`, `&`, `|`, `(`, `)`, a backtick or a newline (a run of such characters is one
@@ -175,34 +216,39 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
     backtick pair are one command: `echo $(date) st` is the segments `echo $ st` and `date`.
     A `$(` or a backtick inside double quotes starts a command of its own: the second return value lists those
     commands, each opened by its `$(` or backtick. A heredoc (`<<WORD`, `<<-WORD`, quoted or not; `<<<` is a
-    here-string) puts the text from the next line to its delimiter line in the third return value: the body is
-    text, not commands. No comment handling: `a#b; c` runs `c`. Raises _Syntax on an unclosed quote or a
-    trailing backslash.
+    here-string; `<<` inside `((` is a shift) puts the text from the next line to its delimiter line in the
+    third return value, with the segment that holds its `<<`: the body is text, not commands, except that an
+    unquoted delimiter lets the shell run its substitutions (they join `extras`). No comment handling:
+    `a#b; c` runs `c`. Raises _Syntax on an unclosed quote or a trailing backslash.
     Linear: every step consumes at least one character and looks at each character a bounded
     number of times.
     """
     _charge(budget, len(text))
     segments: List[List[str]] = []
     extras: List[str] = []
-    bodies: List[str] = []
+    bodies: List[Tuple[str, List[str]]] = []
     current: List[str] = []
     placed = False                       # `current` is already in `segments` (a command that goes on after `$(...)`)
     parts: List[str] = []
     started = False
-    pending: List[Tuple[str, bool]] = []  # heredocs whose body starts at the next line: (delimiter, strips tabs)
+    pending: List[Tuple[str, bool, bool, List[str]]] = []   # heredocs whose body starts at the next line:
+    #                                                         (delimiter, strips tabs, quoted, segment of its `<<`)
+    quoted = False                        # the word being read has a quote or a backslash in it
+    arithmetic = 0                        # open `((` : a `<<` there is a shift
     arm: Optional[bool] = None            # set after `<<`: the next word is a delimiter (True: `<<-`)
-    stack: List[Tuple[str, Optional[List[str]], bool]] = []   # open `(`, `$(` and backtick: kind, outer segment, placed
+    stack: List[Tuple[str, Optional[List[str]], bool]] = []   # open `(`, `((`, `$(` and backtick: kind, outer, placed
     pos, size = 0, len(text)
     ansi = False
 
     def end_word() -> None:
-        nonlocal parts, started, arm
+        nonlocal parts, started, arm, quoted
         word = "".join(parts)
         parts, started = [], False
-        if arm is not None:
-            pending.append((word, arm))
-            arm = None
         current.append(word)
+        if arm is not None:
+            pending.append((word, arm, quoted, current))
+            arm = None
+        quoted = False
 
     def end_segment() -> None:
         nonlocal current, placed
@@ -222,11 +268,11 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
             arm = None                                       # `<<` without a word after it names no delimiter
             end = _OPERATORS_RE.match(text, pos).end()       # type: ignore[union-attr]
             operator = text[pos:end]
-            heredoc = operator.endswith("<<") and not operator.endswith("<<<")
+            heredoc = operator.endswith("<<") and not operator.endswith("<<<") and not arithmetic
             if pending and "\n" in operator:                # the line ends: the heredoc bodies follow it
                 cut = pos + operator.index("\n") + 1
                 operator = text[pos:cut]
-                end = _read_bodies(text, cut, pending, bodies)
+                end = _read_bodies(text, cut, pending, bodies, extras)
                 heredoc = False
             if not operator.strip("<>"):
                 current.append(operator)
@@ -239,13 +285,18 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
                                 segments.append(current)
                             stack.append(("(", current, True))
                             current, placed = [], False
+                        elif index and operator[index - 1] == "(":          # `((`: arithmetic, `<<` is a shift
+                            end_segment()
+                            stack.append(("((", None, False))
+                            arithmetic += 1
                         else:
                             end_segment()
                             stack.append(("(", None, False))
                     elif symbol == ")":
                         end_segment()
-                        if stack and stack[-1][0] == "(":
-                            _kind, outer, outer_placed = stack.pop()
+                        if stack and stack[-1][0] in ("(", "(("):
+                            kind, outer, outer_placed = stack.pop()
+                            arithmetic -= kind == "(("
                             if outer is not None:
                                 current, placed = outer, outer_placed
                     elif symbol == "`":
@@ -286,13 +337,14 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
                 parts.append(text[pos + 1:match.start()])
                 pos = match.end()
                 ansi = False
+                quoted = True
             else:
                 end = text.find("'", pos + 1)
                 if end < 0:
                     raise _Syntax()
                 parts.append(text[pos + 1:end])
                 pos = end + 1
-            started = True
+            started = quoted = True
         elif char == '"':
             i = pos + 1
             buffer: List[str] = []
@@ -319,14 +371,14 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
                         extras.append(inner[found.start():])
                         break
             parts.append("".join(buffer))
-            started = True
+            started = quoted = True
             pos = k + 1
         elif char == "\\":
             if pos + 1 >= size:
                 raise _Syntax()
             if text[pos + 1] != "\n":                         # a backslash before a newline joins the lines
                 parts.append(text[pos + 1])
-                started = True
+                started = quoted = True
             pos += 2
         else:
             match = _UNQUOTED_RE.match(text, pos)
@@ -702,6 +754,39 @@ class _Scan:
         self.unreadable: List[str] = []
 
 
+def _reads_stdin(words: List[str]) -> bool:
+    """Whether the shell `words[0]` reads its script from standard input: no `-c`, and no script file unless `-s`."""
+    rest: List[str] = []
+    skip = False
+    for word in words[1:]:                                  # a redirection and its target are not arguments
+        if skip:
+            skip = False
+        elif word and word.strip("<>") == "":
+            skip = True
+        else:
+            rest.append(word)
+    j = 0
+    option_s = False
+    while j < len(rest):
+        word = rest[j]
+        if word == "--":
+            j += 1
+            break
+        if len(word) < 2 or word[0] not in "-+":
+            break
+        if word in _SHELL_VALUE:
+            j += 2
+            continue
+        if word[0] == "-" and not word.startswith("--"):
+            if "c" in word[1:]:
+                return False
+            option_s = option_s or "s" in word[1:]
+            if word[-1] in "oO":
+                j += 1
+        j += 1
+    return option_s or j >= len(rest)
+
+
 def _scan(command: str) -> _Scan:
     result = _Scan()
     budget = [4 * len(command) + 4096]
@@ -720,12 +805,13 @@ def _scan(command: str) -> _Scan:
                     continue
                 for extra in extras:
                     queue.append(("text", extra, depth + 1))
-                result.unreadable.extend(bodies)              # heredoc text: not run, but read for scanner names
             else:
-                found = [payload]                             # type: ignore[list-item]
+                found, bodies = [payload], []                 # type: ignore[list-item]
+            peeled: Dict[int, _Peel] = {}
             for words in found:
                 _charge(budget, len(words) + 1)
                 peel = _peel(words, budget)
+                peeled[id(words)] = peel
                 result.segments.append(words)
                 result.peels.append(peel)
                 if peel.unreadable is not None:
@@ -734,6 +820,12 @@ def _scan(command: str) -> _Scan:
                     queue.append(("words", child, depth + 1))
                 for string in peel.strings:
                     queue.append(("text", string, depth + 1))
+            for body, owner in bodies:                        # a shell reads its script from its heredoc; others get text
+                owner_peel = peeled.get(id(owner))
+                if owner_peel is not None and owner_peel.name in _SHELLS and _reads_stdin(owner_peel.words):
+                    queue.append(("text", body, depth + 1))
+                else:
+                    result.unreadable.append(body)            # not run, but read for scanner names
     except _Budget:
         result.unreadable.append(command)
     return result
