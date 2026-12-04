@@ -204,13 +204,23 @@ def resume(root: Path) -> Optional[str]:
         run = runs / run_id
         if not _plan_path(run).exists():
             continue
-        if _unfinished(load_plan(run)):
+        try:
+            plan = load_plan(run)
+        except ValueError as exc:                # a broken plan must not hide the older runs behind it
+            sys.stderr.write("state: skipping run %s: %s\n" % (run_id, exc))
+            continue
+        if _unfinished(plan):
             return run_id
     return None
 
 
 def end_run(root: Path, run_id: str) -> None:
-    """Mark the run ended and add `run.end`; does nothing when it already ended."""
+    """Mark the run ended and add `run.end`; does nothing when it already ended.
+
+    `ended_at` is set under the plan lock, so a second caller sees it and returns; the guard call
+    runs after the lock is released. When the guard refuses, the mark is taken back (if it is still
+    ours) and the run stays open.
+    """
     run = paths.run_dir(root, run_id)
     if not run.is_dir():
         raise InputError("no such run")
@@ -223,9 +233,18 @@ def end_run(root: Path, run_id: str) -> None:
         for task in plan["tasks"]:
             status = task.get("status") if isinstance(task, dict) else None
             counts[str(status)] = counts.get(str(status), 0) + 1
-        _guard_append(Path(root), run_id, "run.end", {"tasks": counts})
-        plan["ended_at"] = now_iso()
+        ended_at = now_iso()
+        plan["ended_at"] = ended_at
         write_json_atomic(path, plan)
+    try:
+        _guard_append(Path(root), run_id, "run.end", {"tasks": counts})
+    except RuntimeError:
+        with locked(path):
+            plan = load_plan(run)
+            if plan.get("ended_at") == ended_at:
+                del plan["ended_at"]
+                write_json_atomic(path, plan)
+        raise
 
 
 # ---------------------------------------------------------------- budget
@@ -279,7 +298,7 @@ class Exit(Exception):
 
 
 def _root(args: argparse.Namespace) -> Path:
-    root = Path(args.root) if args.root else Path.cwd()
+    root = Path(os.path.abspath(args.root)) if args.root else Path.cwd()
     if not root.is_dir():
         raise Exit(2, "--root is not a directory")
     return root

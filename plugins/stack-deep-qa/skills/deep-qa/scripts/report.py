@@ -31,15 +31,21 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from common import paths, read_json, write_json_atomic  # noqa: E402
+from common import paths, read_bounded_json, read_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
+import flows  # noqa: E402
 import ledger  # noqa: E402
+from masking import mask_text  # noqa: E402
 import sarif  # noqa: E402
 import state  # noqa: E402
 from findings import Exit, SEVERITIES, emit, is_confirmed, resolve_run  # noqa: E402
 
 TOOL_VERSION = "0.1.0"
 MAX_CELL = 200
+MAX_BLOCKED = 50                        # blocked origins listed
+MAX_CANDIDATE_FILES = 200
+MAX_CANDIDATE_BYTES = 32 * 1024 * 1024  # as api-qa reads candidates
+MAX_CANDIDATE_DEPTH = 64
 VERDICT_MARKER = "<!-- verdict: written by the agent in the user's language -->"
 # C0 and C1 controls, U+2028, U+2029, lone surrogates and the noncharacters U+FFFE and U+FFFF (XML cannot carry them)
 UNSAFE_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]+")
@@ -65,6 +71,11 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "cost_per_bug": "Cost per confirmed bug", "na": "n/a",
         "policy_blocked": "Blocked by policy", "policy_refused": "Refused actions", "policy_denied": "Denied checks",
         "ledger": "Ledger", "ledger_intact": "intact", "ledger_broken": "broken at entry",
+        "flows": "Flows", "blocked_origins": "Blocked origins", "scanners": "Static scanners",
+        "th_count": "Flows", "th_origin": "Origin", "th_method": "Method", "th_scanner": "Scanner",
+        "th_results": "Results", "th_seconds": "Seconds", "flows_unreadable": "flows.json is unreadable",
+        "scan_ran": "ran, exit", "scan_skipped": "skipped",
+        "dynamic_skipped": "dynamic security: not in this version (plan 3)",
     },
     "ru": {
         "title": "Отчёт глубокого QA", "coverage": "Покрытие", "findings": "Находки",
@@ -85,6 +96,11 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "policy_blocked": "Заблокировано политикой", "policy_refused": "Отклонённые действия",
         "policy_denied": "Отклонённые проверки",
         "ledger": "Журнал", "ledger_intact": "цел", "ledger_broken": "нарушен на записи",
+        "flows": "Потоки", "blocked_origins": "Заблокированные источники", "scanners": "Статические сканеры",
+        "th_count": "Потоков", "th_origin": "Источник", "th_method": "Метод", "th_scanner": "Сканер",
+        "th_results": "Результатов", "th_seconds": "Секунд", "flows_unreadable": "flows.json не читается",
+        "scan_ran": "выполнен, код", "scan_skipped": "пропущен",
+        "dynamic_skipped": "динамическая проверка безопасности: нет в этой версии (план 3)",
     },
 }
 
@@ -201,6 +217,63 @@ def _coverage(root: Path, plan: Mapping, entries: List[dict], text: Mapping[str,
     return rows
 
 
+# ---------------------------------------------------------------- flows, blocked origins, scanners
+
+def _flow_counts(run: Path) -> Optional[Dict[str, int]]:
+    """Flows by status; None when flows.json is not a flows document."""
+    try:
+        doc = flows.load(run)
+    except (ValueError, OSError):
+        return None
+    counts: Dict[str, int] = {}
+    for flow in doc["flows"]:
+        counts[flow["status"]] = counts.get(flow["status"], 0) + 1
+    return {status: counts[status] for status in flows.STATUSES if status in counts}
+
+
+def _blocked_origins(run: Path) -> List[Tuple[str, str]]:
+    """The (origin, method) pairs the browser requests were blocked on, from `candidates/web-*.json`.
+
+    Files that are links, too large, too deep or not JSON are left out; the pairs are masked, sorted,
+    de-duplicated and cut to MAX_BLOCKED."""
+    folder = run / "candidates"
+    if not folder.is_dir() or folder.is_symlink():
+        return []
+    found = set()
+    for path in sorted(folder.glob("web-*.json"))[:MAX_CANDIDATE_FILES]:
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            doc = read_bounded_json(path, MAX_CANDIDATE_BYTES, MAX_CANDIDATE_DEPTH)
+        except (ValueError, OSError):
+            continue
+        listed = doc.get("blocked") if isinstance(doc, dict) else None
+        for item in listed if isinstance(listed, list) else []:
+            if isinstance(item, dict) and isinstance(item.get("origin"), str):
+                method = item.get("method")
+                found.add((mask_text(item["origin"]), mask_text(method) if isinstance(method, str) else ""))
+    return sorted(found)[:MAX_BLOCKED]
+
+
+def _scanner_rows(entries: List[dict], text: Mapping[str, str]) -> List[Tuple[str, str, str, str]]:
+    """One row per ledger `note` that names a scanner: name, outcome, results, seconds."""
+    rows = []
+    for e in entries:
+        detail = e.get("detail")
+        if e.get("event") != "note" or not isinstance(detail, dict) or not isinstance(detail.get("scanner"), str):
+            continue
+        if "skipped" in detail:
+            rows.append((detail["scanner"], "%s: %s" % (text["scan_skipped"], detail["skipped"]), "-", "-"))
+            continue
+        outcome = "%s %s" % (text["scan_ran"], detail.get("exit"))
+        rows.append((detail["scanner"], outcome, str(detail.get("results", "-")), str(detail.get("seconds", "-"))))
+    return rows
+
+
+def _scan_cell(value: object) -> str:
+    return _md(value if isinstance(value, str) else str(value))
+
+
 # ---------------------------------------------------------------- Markdown
 
 def _severity_key(f: Mapping) -> Tuple[int, str]:
@@ -217,7 +290,7 @@ def _line(f: Mapping) -> str:
 
 
 def _render(run_id: str, rows: List[Dict[str, str]], found: List[dict], entries: List[dict],
-            verified: "ledger.VerifyResult", text: Mapping[str, str]) -> str:
+            verified: "ledger.VerifyResult", text: Mapping[str, str], run: Optional[Path] = None) -> str:
     confirmed = sorted((f for f in found if is_confirmed(f)), key=_severity_key)
     unconfirmed = [f for f in found if f["kind"] in ("bug", "security") and f["status"] != "muted"
                    and not is_confirmed(f)]
@@ -238,6 +311,34 @@ def _render(run_id: str, rows: List[Dict[str, str]], found: List[dict], entries:
     for r in rows:
         out.append("| %s | %s | %s | %s | %s |" % (r["surface"], r["detected"], r["capability"],
                                                    text["st_" + r["status"]], _md(r["reason"])))
+    out += ["", "- " + text["dynamic_skipped"]]
+
+    counts_by_status = _flow_counts(run) if run is not None else {}
+    out += ["", "## " + text["flows"], ""]
+    if counts_by_status is None:
+        out.append(text["flows_unreadable"])
+    elif counts_by_status:
+        out += ["| %s | %s |" % (text["th_status"], text["th_count"]), "|---|---|"]
+        out += ["| %s | %d |" % (_md(status), n) for status, n in counts_by_status.items()]
+    else:
+        out.append(none)
+
+    blocked = _blocked_origins(run) if run is not None else []
+    out += ["", "## " + text["blocked_origins"], ""]
+    if blocked:
+        out += ["| %s | %s |" % (text["th_origin"], text["th_method"]), "|---|---|"]
+        out += ["| %s | %s |" % (_md(origin), _md(method)) for origin, method in blocked]
+    else:
+        out.append(none)
+
+    scanners = _scanner_rows(entries, text)
+    out += ["", "## " + text["scanners"], ""]
+    if scanners:
+        out += ["| %s | %s | %s | %s |" % tuple(text["th_" + k] for k in ("scanner", "status", "results", "seconds")),
+                "|---|---|---|---|"]
+        out += ["| %s |" % " | ".join(_scan_cell(c) for c in row) for row in scanners]
+    else:
+        out.append(none)
 
     out += ["", "## " + text["findings"], ""]
     if confirmed:
@@ -348,7 +449,7 @@ def _build(root: Path, run_id: str, lang: str) -> Tuple[Dict[str, str], "ledger.
     ledger_path = run / "ledger.jsonl"
     verified = ledger.verify(ledger_path)
     entries = _good_entries(ledger_path, verified)
-    report = _render(run_id, _coverage(root, plan, entries, text), found, entries, verified, text)
+    report = _render(run_id, _coverage(root, plan, entries, text), found, entries, verified, text, run)
     document = sarif.findings_to_sarif(found, tool_version=TOOL_VERSION)
     junit = junit_xml(plan, found)
 

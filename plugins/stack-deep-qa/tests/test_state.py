@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import re
 import shutil
@@ -10,6 +11,7 @@ from unittest import mock
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
 import common
 import ledger
+import locking
 import state
 from state import (MODES, SURFACE_LIMITS, budget, end_run, init_state, load_plan, new_run, plan_add, plan_set,
                    resume)
@@ -245,6 +247,24 @@ class Resume(unittest.TestCase):
         end_run(root, rid)
         self.assertIsNone(resume(root))
 
+    def test_resume_skips_a_corrupt_plan(self):                                     # triage 174
+        root = make_project(self, {})
+        old = new_run(root, "quick", clock=lambda: 1_800_000_000.0)
+        new = new_run(root, "quick", clock=lambda: 1_800_000_100.0)
+        state._plan_path(root / ".deep-qa/runs" / new).write_text("{not json")
+        with mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            self.assertEqual(resume(root), old)
+        self.assertIn(new, err.getvalue())
+        r = sp(root, "resume")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, old))
+        self.assertIn(new, r.stderr)
+
+    def test_new_run_prints_an_absolute_dir(self):                                  # triage 175
+        root = make_project(self, {})
+        r = run_py(STATE_PY, "--root", ".", "new-run", "--mode", "quick", cwd=root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(Path(json.loads(r.stdout)["dir"]).is_absolute())
+
     def test_resume_ignores_folders_that_are_not_runs(self):
         root = make_project(self, {})
         init_state(root)
@@ -285,6 +305,35 @@ class EndRun(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 end_run(root, rid)
         self.assertNotIn("ended_at", load_plan(root / ".deep-qa/runs" / rid))
+
+
+    def test_end_run_logs_once_and_outside_the_plan_lock(self):                     # triage 173
+        root = make_project(self, {})
+        run = new_run(root, "quick")
+        seen = []
+
+        def append(root_, run_id, event, detail):
+            with locking.locked(state._plan_path(root / ".deep-qa/runs" / run_id), timeout_s=0.5):
+                seen.append(event)                                                  # times out if end_run holds it
+        with mock.patch.object(state, "_guard_append", append):
+            end_run(root, run)
+            end_run(root, run)
+        self.assertEqual(seen.count("run.end"), 1)
+
+    def test_a_refused_run_end_takes_the_mark_back_and_a_retry_ends_the_run(self):  # F08
+        root = make_project(self, {})
+        rid = new_run(root, "quick")
+        run = root / ".deep-qa/runs" / rid
+
+        def refuse(*_a):
+            raise RuntimeError("guard refused")
+        with mock.patch.object(state, "_guard_append", refuse):
+            with self.assertRaises(RuntimeError):
+                end_run(root, rid)
+        self.assertNotIn("ended_at", load_plan(run))
+        end_run(root, rid)
+        self.assertIn("ended_at", load_plan(run))
+        self.assertEqual([e["event"] for e in ledger.read(run / "ledger.jsonl")], ["run.start", "run.end"])
 
 
 class Budget(unittest.TestCase):

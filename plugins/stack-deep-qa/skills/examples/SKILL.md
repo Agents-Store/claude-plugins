@@ -5,8 +5,8 @@ description: "Worked examples of deep QA runs with stack-deep-qa, from detection
 
 # examples
 
-Two scenarios for the `deep-qa` skill and its guard, with demo data only (`Acme Corp`, `*.example.test`,
-run id `20261203-120000-abcd`). Outputs are abbreviated and paths are relative to the project.
+Three scenarios for the `deep-qa` skill and its guard, with demo data only (`Acme Corp`, `*.example.test`,
+run ids such as `20261203-120000-abcd`). Outputs are abbreviated and paths are relative to the project.
 
 - [First run](references/scenarios/first-run.md): Acme Corp's shop (a Next.js site, an Expo app and a grammY
   Telegram bot in one repository) from `state.py init` to the report: detection, the draft scope, the human
@@ -16,6 +16,10 @@ run id `20261203-120000-abcd`). Outputs are abbreviated and paths are relative t
   `https://shop.example.test` that the guard refuses until the human approves it: the `check` that exits 3,
   the question to the human, their own words recorded with `approve grant`, the guarded `run`, the ledger
   entries, and why editing the scope voids the approval.
+
+- [Web and API run](references/scenarios/web-and-api-run.md): the same shop run end to end in its local sandbox:
+  doctor, the scope the human confirms, the sandbox, the web and API explorers, static security, verification of
+  a finding, the regression tests the human agrees to, and the report's flows, blocked origins and scanner tables.
 
 To run the real thing, use [deep-qa](../deep-qa/SKILL.md); to look up a guard command, use
 [qa-guard](../qa-guard/SKILL.md).

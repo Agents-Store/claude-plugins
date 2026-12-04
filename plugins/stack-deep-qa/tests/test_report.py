@@ -56,8 +56,76 @@ def make_run(test, findings=(BUG, UNCONFIRMED, OBSERVATION), cache=True):
     return root, rid, run
 
 
+def ledger_note(run, detail):
+    ledger.append(run / "ledger.jsonl", "note", {"detail": detail})
+
+
+def render_run(root, rid, run, lang="en"):
+    build(root, rid, lang=lang)
+    return (run / "report.md").read_text(encoding="utf-8")
+
+
+def flow(flow_id, status):
+    return {"id": flow_id, "surface": "web", "role": "user", "risk": [], "class": "observe", "title": flow_id,
+            "steps": [], "status": status, "result": None, "spec": None}
+
+
 def rp(root, *args):
     return run_py(REPORT_PY, "--root", str(root), *args, cwd=root)
+
+
+class FlowsBlockedAndScanners(unittest.TestCase):
+    def test_flows_blocked_origins_and_static_scanners(self):
+        root, rid, run = make_run(self)
+        (run / "flows.json").write_text(json.dumps({"schema": "deep-qa/flows@1", "flows": [
+            flow("a", "passed"), flow("b", "failed"), flow("c", "blocked")]}))
+        (run / "candidates").mkdir(exist_ok=True)
+        (run / "candidates/web-a.json").write_text(json.dumps(
+            {"blocked": [{"origin": "https://tracker.example.com", "method": "POST"}]}))
+        ledger_note(run, {"scanner": "opengrep", "exit": 0, "results": 3, "seconds": 12})
+        ledger_note(run, {"scanner": "trufflehog", "skipped": "image not pulled"})
+        text = render_run(root, rid, run)
+        for needle in ("## Flows", "| passed | 1 |", "| failed | 1 |", "| blocked | 1 |", "## Blocked origins",
+                       "https://tracker.example.com", "| POST |", "## Static scanners", "| opengrep | ran, exit 0 | 3 | 12 |",
+                       "| trufflehog | skipped: image not pulled | - | - |",
+                       "dynamic security: not in this version (plan 3)"):
+            self.assertIn(needle, text)
+
+    def test_empty_sections_say_none_and_a_broken_flows_file_does_not_stop_the_report(self):
+        root, rid, run = make_run(self)
+        text = render_run(root, rid, run)
+        for heading in ("Flows", "Blocked origins", "Static scanners"):
+            self.assertRegex(text, r"## %s\n\nnone\n" % heading)
+        (run / "flows.json").write_text("{not json")
+        self.assertIn("flows.json is unreadable", render_run(root, rid, run))
+
+    def test_blocked_origins_are_masked_merged_capped_and_never_read_through_a_link(self):
+        root, rid, run = make_run(self)
+        (run / "candidates").mkdir(exist_ok=True)
+        many = [{"origin": "https://h%03d.example.com" % i, "method": "GET"} for i in range(60)]
+        (run / "candidates/web-a.json").write_text(json.dumps({"blocked": many}))
+        (run / "candidates/web-b.json").write_text(json.dumps({"blocked": many[:3] + [
+            {"origin": "https://u.example.com/?token=abcdef0123456789abcdef", "method": "GET"}]}))
+        outside = make_project(self, {"out.json": json.dumps({"blocked": [{"origin": "https://linked.example.com", "method": "GET"}]})})
+        (run / "candidates/web-c.json").symlink_to(outside / "out.json")
+        (run / "candidates/web-d.json").write_text("{not json")
+        section = render_run(root, rid, run).split("## Blocked origins")[1].split("## Static scanners")[0]
+        self.assertEqual(section.count("example.com"), 50)
+        self.assertNotIn("linked.example.com", section)
+        self.assertNotIn("abcdef0123456789abcdef", section)
+
+    def test_russian_headings_for_the_new_sections(self):
+        root, rid, run = make_run(self)
+        text = render_run(root, rid, run, "ru")
+        for needle in ("## Потоки", "## Заблокированные источники", "## Статические сканеры", "план 3"):
+            self.assertIn(needle, text)
+
+    def test_untrusted_scanner_text_is_escaped(self):
+        root, rid, run = make_run(self)
+        ledger_note(run, {"scanner": "x|y", "skipped": "<b>[a](http://x)</b>"})
+        text = render_run(root, rid, run)
+        self.assertNotIn("<b>", text)
+        self.assertNotIn("[a](http", text)
 
 
 class Content(unittest.TestCase):

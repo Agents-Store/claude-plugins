@@ -159,7 +159,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" list --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger append --run "$RUN" --event finding.added --surface "$SURFACE" --detail "$DETAIL"
 ```
 
-`$DETAIL` is a JSON object with the finding's `id`, `kind` and `severity`:
+`$DETAIL` is a JSON object with the finding's `id`, `kind` and `severity` (here those of the first example above):
 
 ```json
 {"id": "DQ-5ca7aa19", "kind": "bug", "severity": "high"}
@@ -175,8 +175,10 @@ ledger. It stops without writing when a stored finding is invalid, and writes th
 5) when the ledger chain is broken, noting the break in the report.
 
 **report.md.** The verdict marker, a one-line summary, the coverage table (every surface: detected,
-capability, status, and the reason when it was not checked), confirmed findings by severity with evidence
-links, unconfirmed findings, observations, generated tests, the cost and the policy counts. Text from
+capability, status, and the reason when it was not checked) with the line that dynamic security is not in this
+version, the flows by status, the blocked origins (at most 50, from `candidates/web-*.json`), one row per
+static scanner (from the ledger notes), confirmed findings by severity with evidence links, unconfirmed
+findings, observations, generated tests, the cost and the policy counts. Text from
 findings is flattened to one line, escaped and cut to 200 characters.
 
 **findings.sarif** (SARIF 2.1.0). Only confirmed `security` findings. The rule id is `rule_id`, else `cwe`,

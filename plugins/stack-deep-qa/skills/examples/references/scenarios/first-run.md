@@ -86,6 +86,9 @@ Checks
   node          ok       node 24
   java          missing  java not found
   docker        ok       engine 29.8.2
+  compose       ok       compose 2.40.3
+  uv            warn     uv not found, the Python scanners and Schemathesis need it
+  tools         warn     18 of 18 provisioned tools not installed: web-node, playwright-chromium, ast-grep, mitmproxy2swagger, schemathesis, noir, osv-scanner, syft, trivy, zizmor and 8 more (provision.py install)
   kvm           missing  KVM not present
   disk          ok       245 GB free
   memory        ok       24.1 GB available

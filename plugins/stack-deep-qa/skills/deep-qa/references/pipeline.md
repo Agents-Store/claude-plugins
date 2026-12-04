@@ -21,9 +21,11 @@ read the code or run locally without network (steps 1 and the static part of 4) 
 | 9. Top-up | coverage, ledger | new flows | plan 2; plan 6 calibrates the limits |
 | 10. Report | plan, findings, ledger, caches | `report.md`, `findings.sarif`, `junit/deep-qa.xml` | plan 1 (`report.py`) |
 
-In this version (plan 1) the surface skills are not installed. A run therefore does steps 1, 2 and 10,
-plus the capability check, and marks every other surface `skipped` with the reason
-`no surface skill in this version`.
+This version delivers the web, API and static security surfaces, so a run does every step above for them. The
+other surfaces (Android, iOS, MCP, CLI, Telegram) are marked `skipped` with the reason
+`no surface skill in this version`, and dynamic security scanning is listed in the report as not in this version.
+The capability check comes first: `doctor.py` runs the guard's own `doctor` under a fixed 10 second timeout like
+every command it starts, so a stuck guard shows as a failed check instead of a hang.
 
 ## 1. Detect surfaces
 
@@ -40,9 +42,10 @@ The plugin drafts `scope.yml` from the surfaces found; the human edits it and sa
 
 ## 3. Environment
 
-An ephemeral Docker Compose project for the target, or the URL the human gave. Never a shared dev
-database or a production database. Sessions and databases are reset between flows. Ports are published
-as `127.0.0.1::PORT` and the run removes only what it created.
+An ephemeral Docker Compose project for the target (`sandbox.py up --run "$RUN"`; `ports` prints where each
+service answers, `reset` rebuilds it between attempts and `down` removes it), or the URL the human gave. Never a
+shared dev database or a production database. Sessions and databases are reset between flows. Ports are
+published as `127.0.0.1::PORT` and the run removes only what it created.
 
 ## 4. App model
 
@@ -85,5 +88,7 @@ model joins the exploration only where the deterministic walk no longer adds any
 
 `report.py build` writes `report.md`, `findings.sarif` and `junit/deep-qa.xml`. The agent adds the verdict
 in the user's language. The report holds the verdict, the coverage table (checked, or skipped with the
-reason), findings by severity with evidence, unconfirmed findings, observations, generated tests, the cost
-and the cost per confirmed bug, and the policy counts (refusals, denied checks, ledger state).
+reason, and the line that dynamic security is not in this version), the flows by status, the origins the
+browser policy blocked, one row per static scanner, findings by severity with evidence, unconfirmed findings,
+observations, generated tests, the cost and the cost per confirmed bug, and the policy counts (refusals, denied
+checks, ledger state).

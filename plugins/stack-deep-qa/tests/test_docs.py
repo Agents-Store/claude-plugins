@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import re
 import shlex
 import unittest
@@ -30,6 +31,7 @@ import state
 import static_import
 import static_scan
 import totp
+from findings import COMPUTED, normalize
 from scope_yaml import loads as subset_loads
 
 PARSERS = {
@@ -56,6 +58,7 @@ PARSERS = {
     "static_import.py": static_import.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
+RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_SCRIPT = re.compile(r"\b(%s)\b" % "|".join(re.escape(name) for name in PARSERS))
 RE_RUN_VARIABLE = re.compile(r"\$\{?RUN\}?")
 RUN_ID = "20261203-120000-abcd"
@@ -170,6 +173,33 @@ def documented_commands() -> Iterator[Tuple[str, int, str]]:
                     yield str(path.relative_to(PLUGIN)), number, line
 
 
+def console_lines() -> Iterator[Tuple[str, str]]:
+    """Every `$ ` command line of every console fence, with its backslash continuations joined."""
+    for path in markdown_files():
+        for fence in RE_CONSOLE.finditer(path.read_text(encoding="utf-8")):
+            for line in logical_lines(fence.group(1)):
+                if line.startswith("$ "):
+                    yield str(path.relative_to(PLUGIN)), line[2:].strip()
+
+
+def parses(line: str) -> bool:
+    """True when the documented command line is accepted by the parser of the script it names."""
+    try:
+        parsed = parse_arguments(line)
+    except (AssertionError, ValueError):
+        return False
+    if parsed is None:
+        return False
+    name, rest = parsed
+    sink = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(sink), contextlib.redirect_stdout(sink):
+            PARSERS[name]().parse_args(rest)
+    except SystemExit as exc:
+        return exc.code in (0, None)
+    return True
+
+
 class DocumentedCommands(unittest.TestCase):
     def test_every_documented_command_parses_with_the_real_parser(self):
         failures, count = [], 0
@@ -195,6 +225,25 @@ class DocumentedCommands(unittest.TestCase):
             count += 1
         self.assertEqual(failures, [], "\n" + "\n".join(failures))
         self.assertGreaterEqual(count, 15)
+
+    def test_console_fences_parse(self):                                          # triage 258
+        count = 0
+        for path, line in console_lines():
+            self.assertTrue(parses(line), (path, line))
+            count += 1
+        self.assertGreaterEqual(count, 10)
+
+    def test_findings_format_example_id_matches_normalize(self):                  # triage 262
+        doc = (DEEPQA.parent / "references/findings-format.md").read_text(encoding="utf-8")
+        examples = [json.loads(m.group(1)) for m in re.finditer(r"```json\n(\{.*?\})\n```", doc, re.S)]
+        findings_shown = [e for e in examples if "title" in e]
+        self.assertGreaterEqual(len(findings_shown), 2)
+        ids = {normalize({k: v for k, v in e.items() if k not in COMPUTED})["id"] for e in findings_shown}
+        stored = [e for e in examples if "title" not in e and "id" in e]          # the `finding.added` detail
+        self.assertEqual(len(stored), 1)
+        self.assertIn(stored[0]["id"], ids)
+        self.assertEqual(stored[0]["id"], normalize({k: v for k, v in findings_shown[0].items()
+                                                     if k not in COMPUTED})["id"])
 
 
 if __name__ == "__main__":

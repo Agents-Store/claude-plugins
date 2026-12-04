@@ -28,6 +28,8 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
+import provision  # noqa: E402
+from sandbox import MIN_COMPOSE  # noqa: E402
 from state import init_state  # noqa: E402
 
 SCHEMA = "deep-qa/doctor@1"
@@ -42,8 +44,9 @@ ENV_MAC, ENV_KVM, ENV_DOCKER = "DEEP_QA_MAC_SSH", "DEEP_QA_KVM_SSH", "DOCKER_HOS
 ENV_SCW = ("SCW_ACCESS_KEY", "SCW_SECRET_KEY")
 SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": "api-qa", "mcp": "mcp-qa",
             "cli": "cli-qa", "telegram": "telegram-qa", "security": "security-qa"}
-CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh",
-             "scaleway", "git", "state", "guard", "leases")
+MAX_MISSING_TOOLS = 10
+CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "kvm", "disk", "memory",
+             "mac_ssh", "kvm_ssh", "scaleway", "git", "state", "guard", "leases")
 RANK = {"ok": 2, "warn": 1}
 
 Runner = Callable[[List[str]], Tuple[int, str]]
@@ -139,12 +142,11 @@ def _node_check(which: Callable[[str], Optional[str]], runner: Runner) -> Check:
     ver = _version(out, r"v?(\d+)\.(\d+)")
     if code != 0 or ver is None:
         return _check("warn", "node version not recognized")
-    major = ver[0]
-    if major >= 24:
-        return _check("ok", "node %d" % major)
-    if major >= 20:
-        return _check("warn", "node %d, 24+ preferred" % major)
-    return _check("missing", "node %d is too old, 20+ needed" % major)
+    if ver >= (22, 12):
+        return _check("ok", "node %d.%d, 24 recommended" % ver if ver[0] < 24 else "node %d" % ver[0])
+    if ver[0] >= 20:
+        return _check("warn", "node %d.%d, 22.12+ needed, 24 recommended" % ver)
+    return _check("missing", "node %d is too old, 20+ needed" % ver[0])
 
 
 def _java_check(which: Callable[[str], Optional[str]], runner: Runner) -> Check:
@@ -169,6 +171,43 @@ def _docker_check(which: Callable[[str], Optional[str]], runner: Runner, environ
     if re.fullmatch(r"\d+(\.\d+){0,3}", version):
         return _check("ok", "engine %s%s" % (version, remote))
     return _check("ok", "engine answers" + remote)
+
+
+def _compose_check(which: Callable[[str], Optional[str]], runner: Runner) -> Check:
+    if which("docker") is None:
+        return _check("missing", "docker not found")
+    need = ".".join(str(part) for part in MIN_COMPOSE)
+    code, out = runner(["docker", "compose", "version", "--short"])
+    found = re.search(r"v?(\d+)\.(\d+)\.(\d+)", out)
+    if code != 0 or found is None:
+        return _check("warn", "docker compose not available, %s+ needed for the sandbox" % need)
+    version = tuple(int(part) for part in found.groups())
+    detail = "compose %s" % ".".join(str(part) for part in version)
+    return _check("ok", detail) if version >= MIN_COMPOSE else _check("warn", "%s, %s+ needed for the sandbox" % (detail, need))
+
+
+def _uv_check(which: Callable[[str], Optional[str]]) -> Check:
+    if which("uv") is not None:
+        return _check("ok", "uv found")
+    return _check("warn", "uv not found, the Python scanners and Schemathesis need it")
+
+
+def _tools_check(environ: Mapping[str, str], runner: Runner) -> Check:
+    """The pinned tools `provision.py install` provides; the doctor installs nothing."""
+    def provision_runner(argv: List[str], timeout: float = 10.0) -> Tuple[int, str, str]:
+        code, out = runner(argv)                        # run_cmd's own fixed timeout applies
+        return code, out, ""
+    try:
+        rows = provision.status(provision.load_lock(), environ, provision_runner)
+    except (provision.IntegrityError, ValueError, OSError, KeyError):
+        return _check("warn", "the tools lock could not be read")
+    missing = [row["name"] for row in rows if not row.get("installed")]
+    if not missing:
+        return _check("ok", "all %d provisioned tools installed" % len(rows))
+    shown = ", ".join(missing[:MAX_MISSING_TOOLS])
+    more = " and %d more" % (len(missing) - MAX_MISSING_TOOLS) if len(missing) > MAX_MISSING_TOOLS else ""
+    return _check("warn", "%d of %d provisioned tools not installed: %s%s (provision.py install)"
+                  % (len(missing), len(rows), shown, more))
 
 
 def _kvm_check(host: Host) -> Check:
@@ -271,6 +310,9 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "node": _node_check(which, runner),
         "java": _java_check(which, runner),
         "docker": _docker_check(which, runner, environ),
+        "compose": _compose_check(which, runner),
+        "uv": _uv_check(which),
+        "tools": _tools_check(environ, runner),
         "kvm": _kvm_check(host),
         "disk": _disk_check(host),
         "memory": _memory_check(host),

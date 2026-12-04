@@ -11,7 +11,7 @@ from doctor import Host, capabilities, render_text, run_checks, run_cmd
 DOCTOR_PY = DEEPQA / "doctor.py"
 GUARD_JSON = json.dumps({"schema": "deep-qa/guard-doctor@1", "python": "3.12", "scope": {"status": "missing", "errors": []},
                          "runs": [], "dns_tool": "none", "lock_selftest": "ok"})
-ALL_TOOLS = ("python3", "node", "java", "docker", "git", "ssh")
+ALL_TOOLS = ("python3", "node", "java", "docker", "git", "ssh", "uv")
 
 
 def make_which(present=ALL_TOOLS):
@@ -19,13 +19,15 @@ def make_which(present=ALL_TOOLS):
 
 
 def make_runner(node="v24.1.0", java='openjdk version "17.0.2" 2022-01-18', python="Python 3.12.0", docker=(0, "27.0.1\n"),
-                ssh=(0, ""), guard=(0, GUARD_JSON), calls=None):
+                ssh=(0, ""), guard=(0, GUARD_JSON), compose="2.30.0", calls=None, **_ignored):
     """A runner that answers by command name; every call is recorded in `calls`."""
     def runner(argv):
         if calls is not None:
             calls.append(list(argv))
         if "qa_guard.py" in " ".join(argv[:3]):
             return guard
+        if argv[:2] == ["docker", "compose"]:
+            return 0, compose + "\n"
         return {"node": (0, node + "\n"), "java": (0, java + "\n"), "python3": (0, python + "\n"),
                 "docker": docker, "ssh": ssh}.get(argv[0], (127, ""))
     return runner
@@ -51,8 +53,14 @@ class Base(unittest.TestCase):
         return self.run_doctor(environ, **kw)["checks"][check_id]["status"]
 
     def check(self, check_id, version, **kw):
+        if check_id == "uv":                                     # uv has no version: None drops it from `which`
+            kw["which"] = make_which(tuple(t for t in ALL_TOOLS if t != "uv" or version is not None))
+            return self.status(check_id, **kw)
         runner = make_runner(**{check_id: version})
         return self.status(check_id, runner=runner, **kw)
+
+    def run_all(self, **kw):
+        return self.run_doctor(**kw)["checks"]
 
     def caps(self, all_tools, kvm, environ=None, **kw):
         present = ALL_TOOLS if all_tools else ("git",)
@@ -62,6 +70,8 @@ class Base(unittest.TestCase):
 class Versions(Base):
     def test_versions_are_parsed_and_judged(self):
         self.assertEqual(self.check("node", "v24.1.0"), "ok")
+        self.assertEqual(self.check("node", "v22.12.0"), "ok")
+        self.assertEqual(self.check("node", "v22.11.0"), "warn")
         self.assertEqual(self.check("node", "v20.11.1"), "warn")
         self.assertEqual(self.check("node", "v18.19.0"), "missing")
         self.assertEqual(self.check("java", 'openjdk version "17.0.2" 2022-01-18'), "ok")
@@ -92,6 +102,54 @@ class Versions(Base):
         c = self.run_doctor(runner=make_runner(node="garbage output"))["checks"]["node"]
         self.assertEqual(c["status"], "warn")
         self.assertNotIn("garbage", c["detail"])
+
+
+class ComposeUvAndTools(Base):
+    def test_compose_uv_node_and_tools(self):
+        self.assertEqual(self.check("compose", "2.24.3"), "warn")
+        self.assertEqual(self.check("compose", "2.24.4"), "ok")
+        self.assertEqual(self.check("compose", "v2.29.1-desktop.1"), "ok")
+        self.assertEqual(self.check("node", "v22.11.0"), "warn")
+        self.assertEqual(self.check("node", "v22.12.0"), "ok")
+        self.assertEqual(self.check("uv", None), "warn")                        # uv missing
+        self.assertEqual(self.check("uv", "found"), "ok")
+        rows = [{"name": "hurl", "installed": False}, {"name": "web-node", "installed": True}]
+        with mock.patch.object(doctor.provision, "status", lambda *a, **k: rows):
+            check = self.run_all()["tools"]
+        self.assertEqual(check["status"], "warn")
+        self.assertIn("hurl", check["detail"])
+        self.assertNotIn("web-node", check["detail"])
+
+    def test_check_ids_name_every_check(self):
+        self.assertEqual(tuple(self.run_all()), doctor.CHECK_IDS)
+        self.assertTrue({"compose", "uv", "tools"} <= set(doctor.CHECK_IDS))
+
+    def test_node_detail_recommends_24_below_it(self):
+        self.assertIn("24", self.run_doctor(runner=make_runner(node="v22.12.0"))["checks"]["node"]["detail"])
+
+    def test_compose_command_and_a_missing_docker(self):
+        calls = []
+        self.run_doctor(runner=make_runner(calls=calls))
+        self.assertIn(["docker", "compose", "version", "--short"], calls)
+        self.assertEqual(self.run_all(which=make_which(("python3",)))["compose"]["status"], "missing")
+        self.assertEqual(self.status("compose", runner=make_runner(compose="garbage")), "warn")
+
+    def test_uv_detail_names_what_needs_it(self):
+        c = self.run_doctor(which=make_which(tuple(t for t in ALL_TOOLS if t != "uv")))["checks"]["uv"]
+        self.assertIn("Schemathesis", c["detail"])
+
+    def test_tools_ok_when_every_row_is_installed_and_an_unreadable_lock_warns(self):
+        rows = [{"name": "hurl", "installed": True}]
+        with mock.patch.object(doctor.provision, "status", lambda *a, **k: rows):
+            self.assertEqual(self.run_all()["tools"]["status"], "ok")
+        broken = mock.Mock(side_effect=doctor.provision.IntegrityError("bad"))
+        with mock.patch.object(doctor.provision, "load_lock", broken):
+            self.assertEqual(self.run_all()["tools"]["status"], "warn")
+
+    def test_tools_use_the_doctor_runner_not_a_new_subprocess(self):
+        calls = []
+        self.run_doctor(runner=make_runner(calls=calls))
+        self.assertTrue([c for c in calls if c[:3] == ["docker", "image", "inspect"]])
 
 
 class Docker(Base):
@@ -389,8 +447,8 @@ class Cli(unittest.TestCase):
     def test_text_names_every_check_and_surface(self):
         text = render_text(run_checks(make_project(self, {}), {}, which=make_which(), runner=make_runner(), host=host(),
                                       skills_dir=make_project(self, {})))
-        for word in ("python", "tools_python", "node", "java", "docker", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "scaleway",
-                     "git", "state", "guard", "leases", "web", "android", "ios", "api", "mcp", "cli", "telegram", "security"):
+        for word in ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "kvm", "disk", "memory",
+                     "mac_ssh", "kvm_ssh", "scaleway", "git", "state", "guard", "leases", "web", "android", "ios", "api", "mcp", "cli", "telegram", "security"):
             self.assertIn(word, text)
 
 
