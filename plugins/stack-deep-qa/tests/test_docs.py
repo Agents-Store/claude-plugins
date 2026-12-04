@@ -1,0 +1,165 @@
+"""The documentation is part of the product: every skill's frontmatter is strict YAML and every command it shows exists."""
+from __future__ import annotations
+
+import contextlib
+import io
+import re
+import shlex
+import unittest
+from typing import Iterator, List, Optional, Tuple
+
+from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
+import detect
+import doctor
+import findings
+import qa_guard
+import report
+import state
+from scope_yaml import loads as subset_loads
+
+PARSERS = {
+    "qa_guard.py": qa_guard.build_parser,
+    "state.py": state.build_parser,
+    "detect.py": detect.build_parser,
+    "doctor.py": doctor.build_parser,
+    "findings.py": findings.build_parser,
+    "report.py": report.build_parser,
+}
+RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
+RE_SCRIPT = re.compile(r"\b(%s)\b" % "|".join(re.escape(name) for name in PARSERS))
+RE_RUN_VARIABLE = re.compile(r"\$\{?RUN\}?")
+RUN_ID = "20261203-120000-abcd"
+OPERATORS = ("|", ">", ">>", "&&", "||", ";")
+
+
+def frontmatter_block(path):
+    match = re.match(r"---\n(.*?)\n---\n", path.read_text(encoding="utf-8"), re.S)
+    return match.group(1) if match else None
+
+
+def yaml_or_subset(path):
+    """The parsed frontmatter: PyYAML when it is installed, else the plugin's own subset parser."""
+    block = frontmatter_block(path)
+    if block is None:
+        raise AssertionError("%s has no frontmatter" % path)
+    try:
+        import yaml
+    except ImportError:
+        return subset_loads(block)
+    return yaml.safe_load(block)
+
+
+class Frontmatter(unittest.TestCase):
+    """Ten of the eleven targets copy SKILL.md as written and read it with strict YAML parsers."""
+
+    FILES = sorted(PLUGIN.glob("skills/*/SKILL.md"))
+
+    def test_plain_values_carry_nothing_a_strict_yaml_parser_trips_over(self):
+        self.assertEqual(len(self.FILES), 3)
+        problems = []
+        for path in self.FILES:
+            block = frontmatter_block(path)
+            self.assertIsNotNone(block, "%s has no frontmatter" % path.name)
+            for line in block.split("\n"):
+                pair = re.match(r"([A-Za-z][\w-]*):[ \t]+(.*)$", line)        # a top-level "key: value" line
+                if not pair or pair.group(2)[:1] in "\"'|>[{":                # quoted, block and flow values are safe
+                    continue
+                value = pair.group(2)
+                if ": " in value or " #" in value or value.endswith(":") or value[:1] in "@`*&!%?-":
+                    problems.append("%s: %s holds ': ', ' #' or a leading special character: reword or quote it"
+                                    % (path.relative_to(PLUGIN), pair.group(1)))
+        self.assertEqual(problems, [], "\n" + "\n".join(problems))
+
+    def test_frontmatter_parses_with_a_real_yaml_parser_when_one_is_installed(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is not installed; the rule above covers the known hazards")
+        for path in self.FILES:
+            data = yaml.safe_load(frontmatter_block(path))
+            self.assertIsInstance(data.get("description"), str, path.name)
+            self.assertEqual(data.get("name"), path.parent.name, path.name)
+
+    def test_descriptions_are_short_and_quote_three_triggers(self):
+        for path in self.FILES:
+            d = yaml_or_subset(path)["description"]
+            self.assertLess(len(d), 300, path)
+            self.assertGreaterEqual(d.count("'") // 2, 3, path)
+
+    def test_skill_bodies_stay_under_500_lines_and_avoid_the_plugin_root(self):
+        for path in self.FILES:
+            text = path.read_text(encoding="utf-8")
+            self.assertLess(text.count("\n"), 500, path)
+            self.assertNotIn("CLAUDE_PLUGIN_ROOT", text, path)
+
+
+def markdown_files() -> List:
+    return sorted(PLUGIN.glob("skills/*/SKILL.md")) + sorted(PLUGIN.glob("skills/*/references/**/*.md"))
+
+
+def logical_lines(fence: str) -> Iterator[str]:
+    """The lines of a fence with backslash continuations joined."""
+    for line in fence.replace("\\\n", " ").split("\n"):
+        line = line.strip()
+        if line:
+            yield line
+
+
+def parse_arguments(line: str) -> Optional[Tuple[str, List[str]]]:
+    """`(script name, arguments after the script path)` of one documented command line."""
+    tokens = shlex.split(line)
+    if not tokens or tokens[0] != "python3":
+        raise AssertionError("a documented command starts with `python3 `: %s" % line)
+    for index, token in enumerate(tokens):
+        name = token.replace("\\", "/").rsplit("/", 1)[-1]
+        if name in PARSERS:
+            break
+    else:
+        return None
+    rest: List[str] = []
+    for token in tokens[index + 1:]:
+        if token in OPERATORS:
+            break
+        rest.append(RUN_ID if RE_RUN_VARIABLE.fullmatch(token) else ("x" if "$" in token else token))
+    return name, rest
+
+
+def documented_commands() -> Iterator[Tuple[str, int, str]]:
+    for path in markdown_files():
+        text = path.read_text(encoding="utf-8")
+        for fence in RE_FENCE.finditer(text):
+            number = text.count("\n", 0, fence.start(1)) + 1
+            for line in logical_lines(fence.group(1)):
+                if RE_SCRIPT.search(line):
+                    yield str(path.relative_to(PLUGIN)), number, line
+
+
+class DocumentedCommands(unittest.TestCase):
+    def test_every_documented_command_parses_with_the_real_parser(self):
+        failures, count = [], 0
+        for where, number, line in documented_commands():
+            try:
+                parsed = parse_arguments(line)
+            except (AssertionError, ValueError) as exc:
+                failures.append("%s:%d %s -> %s" % (where, number, line, exc))
+                continue
+            if parsed is None:
+                failures.append("%s:%d no known script on the line: %s" % (where, number, line))
+                continue
+            name, rest = parsed
+            sink = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(sink), contextlib.redirect_stdout(sink):
+                    PARSERS[name]().parse_args(rest)
+            except SystemExit as exc:
+                if exc.code not in (0, None):
+                    last = sink.getvalue().strip().splitlines()[-1:] or ["rejected"]
+                    failures.append("%s:%d %s -> %s" % (where, number, line, last[0]))
+                    continue
+            count += 1
+        self.assertEqual(failures, [], "\n" + "\n".join(failures))
+        self.assertGreaterEqual(count, 15)
+
+
+if __name__ == "__main__":
+    unittest.main()

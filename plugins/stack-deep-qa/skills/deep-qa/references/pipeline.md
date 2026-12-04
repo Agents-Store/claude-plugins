@@ -1,0 +1,89 @@
+# The pipeline of a run
+
+Ten steps, in order. Steps 3 to 9 repeat per surface and belong to the surface skills; the
+orchestrator ([SKILL.md](../SKILL.md)) owns steps 1, 2 and 10 and keeps the plan, the ledger and the
+budget around all of them. "Plan" below is the delivery plan of the plugin (the series in the design
+spec, section 13), not a run plan.
+
+A step may need the network only through the guard. Until `.deep-qa/scope.yml` exists, only steps that
+read the code or run locally without network (steps 1 and the static part of 4) may run.
+
+| Step | Reads | Writes | Delivered by |
+|---|---|---|---|
+| 1. Detect surfaces | manifests, dependency files, compose files | `cache/surfaces.json` | plan 1 (`detect.py`) |
+| 2. Scope | `cache/surfaces.json` | `scope.draft.yml`, then `scope.yml` by the human | plan 1 (draft, guard) |
+| 3. Environment | `scope.yml` | nothing in the project; an ephemeral test environment | plan 2 (local compose project or the URL the human gives); plan 3 adds remote Docker hosts and leased machines |
+| 4. App model | code, schemas, the live interface | `app-model.json` | plan 2 (schema); later plans add surfaces |
+| 5. Flows | `app-model.json`, `scope.yml` roles | flows in the plan and in the model | plan 2 for web and API; plan 4 mobile; plan 5 MCP, CLI, Telegram |
+| 6. Execution | flows, `scope.yml` | `evidence/`, ledger entries, `junit/` | the surface skills, same plans as step 5 |
+| 7. Verification | evidence of a candidate finding | `findings.jsonl` | plan 1 (format and rules); plan 2 (verifier agent) |
+| 8. Codification | confirmed flows and bugs | regression tests in a branch of the project | plan 2 |
+| 9. Top-up | coverage, ledger | new flows | plan 2; plan 6 calibrates the limits |
+| 10. Report | plan, findings, ledger, caches | `report.md`, `findings.sarif`, `junit/deep-qa.xml` | plan 1 (`report.py`) |
+
+In this version (plan 1) the surface skills are not installed. A run therefore does steps 1, 2 and 10,
+plus the capability check, and marks every other surface `skipped` with the reason
+`no surface skill in this version`.
+
+## 1. Detect surfaces
+
+`detect.py` reads manifests and dependency files (npm, Python, Gradle, Podfile, compose files and the
+like) and names the surfaces: web framework, mobile framework (Expo, React Native, Flutter, native),
+OpenAPI, GraphQL or gRPC, MCP SDK, CLI parser, Telegram framework (grammY, aiogram, telegraf,
+python-telegram-bot), compose file. It never follows a symlink and skips dependency and build folders.
+`--write` saves the result as `.deep-qa/cache/surfaces.json`; `--draft` implies it.
+
+## 2. Scope
+
+The plugin drafts `scope.yml` from the surfaces found; the human edits it and saves it. Nothing above
+`observe` runs without a saved scope, and only the human edits it. A scope edit ends every approval.
+
+## 3. Environment
+
+An ephemeral Docker Compose project for the target, or the URL the human gave. Never a shared dev
+database or a production database. Sessions and databases are reset between flows. Ports are published
+as `127.0.0.1::PORT` and the run removes only what it created.
+
+## 4. App model
+
+A static skeleton (routes and endpoints, roles and permissions, entities from schemas and migrations,
+the CLI command tree, MCP tools) reconciled with the live interface (UI crawl, screen hierarchy dumps,
+`tools/list`, recursive `--help`, bot commands). Every node is marked `static`, `dynamic` or `both`.
+The schema of `app-model.json` is defined by plan 2.
+
+## 5. Flows
+
+Entity life cycles by role, paths by role, cross-surface chains (created in the web, seen in the bot and
+the API), negative and boundary variants. Every flow step refers to a node of the app model. Priority
+follows risk: authorization, payments, data changes, admin.
+
+## 6. Execution
+
+The surface skills run the flows under the roles in `scope.yml`. Every action above `observe` goes
+through `qa_guard.py run`; actions outside it (browser, device, bot) are counted with
+`ledger append --event actions`. Evidence goes under `evidence/` of the run.
+
+## 7. Verification
+
+A finding is accepted after it reproduces from a clean state at least 2 times out of 3 and after an
+independent look at its evidence. Static-tool findings count at 1. See [findings-format](findings-format.md).
+Where subagents exist, a separate verifier without access to the explorer's reasoning does the second
+look; elsewhere the same agent re-reads the evidence in a second pass.
+
+## 8. Codification
+
+Confirmed flows and bugs become regression tests in the native places of the project's tools, on a
+separate branch, and only after asking the human. Each one is logged as a `test.generated` ledger entry whose `detail` holds its `path`, and listed in the
+report.
+
+## 9. Top-up
+
+Coverage by flow and by code, where it can be measured. New flows go where coverage stops growing. The
+model joins the exploration only where the deterministic walk no longer adds anything.
+
+## 10. Report
+
+`report.py build` writes `report.md`, `findings.sarif` and `junit/deep-qa.xml`. The agent adds the verdict
+in the user's language. The report holds the verdict, the coverage table (checked, or skipped with the
+reason), findings by severity with evidence, unconfirmed findings, observations, generated tests, the cost
+and the cost per confirmed bug, and the policy counts (refusals, denied checks, ledger state).
