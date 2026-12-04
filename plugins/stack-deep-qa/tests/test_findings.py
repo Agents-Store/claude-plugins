@@ -305,7 +305,7 @@ QUOTED_FORMS = (                                              # (input, expected
     ('PASSWORD="%s x"' % PLANTED, 'PASSWORD="***"'),
     ('Cookie: "sid=%s"' % PLANTED, 'Cookie: "***"'),
     ('{"password": "a\\"%s"}' % PLANTED, '{"password": "***"}'),
-    ('{"token": {"a": "%s"}}' % PLANTED, '{"token": ***'),
+    ('{"token": {"a": "%s"}}' % PLANTED, '{"token": ***}'),   # the object closes where its own bracket does (triage 238)
     ('token: ["%s", "x"]' % PLANTED, "token: ***"),
     ('Authorization: Digest username="jane", response="%s"' % PLANTED, "Authorization: ***"),
     ('Proxy-Authorization: Digest response="%s"' % PLANTED, "Proxy-Authorization: ***"),

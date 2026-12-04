@@ -280,6 +280,19 @@ class Run(GuardCase):
             r = self.run_tool("http://localhost/", sys.executable, "-c", "pass", fine)
             self.assertEqual(r.returncode, 0, fine)
 
+    def test_floor_division_in_inline_code_is_not_a_target(self):              # residual 1
+        r = self.run_tool("http://localhost/", sys.executable, "-c", "print(7 // 2)")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "3"), r.stderr)
+
+    def test_scheme_relative_host_after_equals_is_judged(self):                # residual 1
+        self.assertEqual(self.run_tool("http://localhost/", "true", "--next=//evil.example.test/x").returncode, 125)
+        self.assertEqual(self.run_tool("http://localhost/", "true", "--sep=//").returncode, 0)
+        self.assertEqual(self.run_tool("http://localhost/", "true", "a=b//c").returncode, 0)
+
+    def test_draft_out_help_names_the_real_rule(self):                         # residual 2
+        out = self.guard("scope", "draft", "--help").stdout
+        self.assertIn("a new .yml file inside the project's .deep-qa folder", " ".join(out.split()))
+
     def test_the_refused_argument_is_named_redacted(self):
         r = self.run_tool("http://localhost/", sys.executable, "-c", "pass", "https://jane:pw-secret@other.example.test/")
         body = json.loads(r.stderr)

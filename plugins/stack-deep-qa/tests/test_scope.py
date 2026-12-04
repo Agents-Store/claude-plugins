@@ -243,6 +243,11 @@ class Validation(unittest.TestCase):
     def test_credentials_must_be_variable_references(self):                  # Review Focus 2
         with self.assertRaisesRegex(ScopeError, r"roles\[0\]\.secret must be a \$\{VAR\} reference"):
             parse_scope(SCOPE.replace("${DEEP_QA_ADMIN_PASSWORD}", "hunter2"), {})
+    def test_role_value_with_a_trailing_newline_is_refused(self):              # triage 97
+        text = SCOPE.replace("secret: ${DEEP_QA_ADMIN_PASSWORD}", 'secret: "${DEEP_QA_ADMIN_PASSWORD}\\n"')
+        with self.assertRaises(ScopeError) as cm:
+            parse_scope(text, {})
+        self.assertIn("must be a ${VAR} reference", str(cm.exception))
     def test_match_variables_resolve_from_the_environment(self):
         text = SCOPE.replace("match: https://staging.example.test/api", "match: ${DEEP_QA_STAGING_URL}")
         s = parse_scope(text, {"DEEP_QA_STAGING_URL": "https://staging.example.test/api"})

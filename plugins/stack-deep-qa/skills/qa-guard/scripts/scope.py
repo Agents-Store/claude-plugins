@@ -8,30 +8,38 @@ action class against the scope, and takes the strictest verdict when several tar
 from __future__ import annotations
 
 import hashlib
-import ipaddress
-import math
 import re
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
-from urllib.parse import urlsplit
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import paths
 import scope_yaml
+import targets as _targets
+from targets import (CLASSES, DEFAULT_RATE, ENVS, KINDS, LEVELS, Ownership, Parsed, Rate, Target,  # noqa: F401
+                     TargetError)
 
-CLASSES = ("observe", "mutate", "active-scan", "exploit", "load")
-ENVS = ("local", "staging", "production")
-KINDS = ("url", "host", "cidr", "app", "bot", "mcp", "cli")
-LEVELS = ("L0", "L1", "L2")
+# The moved names keep their old private spellings here, so the code below reads as before.
+_SCHEMES = _targets._SCHEMES
+_Parsed = _targets.Parsed
+_reject_chars = _targets.reject_chars
+_norm_host = _targets.norm_host
+_check_path = _targets.check_path
+_parse_url = _targets.parse_url
+_parse_bare = _targets.parse_bare
+_parse_target = _targets.parse_target
+_effective_port = _targets.effective_port
+_same_origin = _targets.same_origin
+_scope_parse = _targets.scope_parse
+_target_matches = _targets.target_matches
+_is_number = _targets.is_number
+_validate_match = _targets.validate_match
+_is_ip = _targets.is_ip
+_parse_rate = _targets.parse_rate
+_parse_ownership = _targets.parse_ownership
 
-_SCHEMES = ("http", "https", "ws", "wss")
-_DEFAULT_PORTS = {"http": 80, "ws": 80, "https": 443, "wss": 443}
-_PREFIXES = ("app", "bot", "mcp", "cli")
 _VAR_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 _VAR_ONLY_RE = re.compile(r"^\$\{[A-Z_][A-Z0-9_]*\}$")
-_HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9_-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9_-]*[a-z0-9])?)*$")
-_NUMERIC_LABEL_RE = re.compile(r"^(0x[0-9a-f]*|[0-9]+)$")
 _TARGET_KEYS = frozenset(("id", "kind", "match", "env", "classes", "rate", "ownership"))
 _TOP_KEYS = frozenset(("version", "project", "capability_level", "lease_budget_eur", "targets",
                        "third_party", "roles"))
@@ -40,33 +48,6 @@ _RANK = {"allow": 0, "ask": 1, "deny": 2}
 
 class ScopeError(ValueError):
     """The scope file is structurally invalid; nothing in it can be trusted."""
-
-
-class TargetError(ValueError):
-    """A target string cannot be judged (unparseable or ambiguous)."""
-
-
-@dataclass(frozen=True)
-class Rate:
-    rps: float
-    burst: int
-
-
-@dataclass(frozen=True)
-class Ownership:
-    method: str
-    token: str
-
-
-@dataclass(frozen=True)
-class Target:
-    id: str
-    kind: str
-    match: str
-    env: str
-    classes: Tuple[str, ...]
-    rate: Rate
-    ownership: Optional[Ownership]
 
 
 @dataclass(frozen=True)
@@ -94,171 +75,7 @@ class Decision:
                 "target_id": self.target_id, "env": self.env}
 
 
-DEFAULT_RATE = Rate(2.0, 5)
-
-
-# ---------------------------------------------------------------- target strings
-
-class _Parsed(NamedTuple):
-    kind: str                      # "net" or one of _PREFIXES
-    scheme: Optional[str]          # net only; None for a bare host
-    host: str                      # net: normalised host; otherwise unused
-    ip: Any                        # net: ipaddress object when the host is an IP literal, else None
-    port: Optional[int]
-    path: str
-    value: str                     # prefix kinds: the text after `app:` etc.
-    extra: bool                    # net: the URL carried a query or a fragment
-
-
-def _reject_chars(text: str) -> None:
-    for ch in text:
-        if ch == "\\" or ch.isspace() or unicodedata.category(ch).startswith("C"):
-            raise TargetError("whitespace, control characters and backslashes are not allowed")
-
-
-def _norm_host(host: str) -> Tuple[str, Any]:
-    """Normalise a host as a client would reach it: (host text, ip object or None)."""
-    text = host
-    if text.startswith("[") and text.endswith("]"):
-        text = text[1:-1]
-    try:
-        ip = ipaddress.ip_address(text)
-    except ValueError:
-        ip = None
-    if ip is not None:
-        if ip.version == 6 and ip.ipv4_mapped is not None:
-            ip = ip.ipv4_mapped
-        return str(ip), ip
-    text = text.lower()
-    if text.endswith("."):
-        text = text[:-1]
-    if not text:
-        raise TargetError("empty host")
-    try:
-        text = text.encode("idna").decode("ascii")
-    except UnicodeError:
-        raise TargetError("invalid host name")
-    text = text.lower()
-    if not _HOST_RE.match(text):
-        raise TargetError("invalid host name")
-    if _NUMERIC_LABEL_RE.match(text.rsplit(".", 1)[-1]):
-        raise TargetError("ambiguous numeric host")
-    return text, None
-
-
-def _check_path(path: str) -> None:
-    for seg in path.split("/"):
-        low = seg.lower()
-        if seg in (".", "..") or "%2e" in low or "%2f" in low or "%5c" in low or "%25" in low or ";" in seg:
-            raise TargetError("dot segments, encoded separators, `;` and encoded percent signs are not allowed "
-                              "in a path")
-
-
-def _parse_url(text: str, scheme: str) -> _Parsed:
-    try:
-        parts = urlsplit(text)
-        port = parts.port
-        hostname = parts.hostname
-    except ValueError:
-        raise TargetError("malformed URL")
-    if parts.scheme != scheme or not parts.netloc or not hostname:
-        raise TargetError("malformed URL")
-    if port == 0:
-        raise TargetError("invalid port")
-    host, ip = _norm_host(hostname)
-    _check_path(parts.path)
-    return _Parsed("net", scheme, host, ip, port, parts.path, "", bool(parts.query or parts.fragment))
-
-
-def _parse_bare(text: str) -> _Parsed:
-    try:
-        ip = ipaddress.ip_address(text)
-    except ValueError:
-        ip = None
-    if ip is not None:
-        host, ipobj = _norm_host(text)
-        return _Parsed("net", None, host, ipobj, None, "", "", False)
-    if any(c in text for c in "/?#@"):
-        raise TargetError("a bare host cannot carry a path, userinfo, query or fragment")
-    try:
-        parts = urlsplit("//" + text)
-        port = parts.port
-        hostname = parts.hostname
-    except ValueError:
-        raise TargetError("malformed host")
-    if not hostname or port == 0:
-        raise TargetError("malformed host")
-    host, ipobj = _norm_host(hostname)
-    return _Parsed("net", None, host, ipobj, port, "", "", False)
-
-
-def _parse_target(target: str) -> _Parsed:
-    if not isinstance(target, str) or target == "":
-        raise TargetError("empty target")
-    _reject_chars(target)
-    if "://" in target:
-        scheme = target.split("://", 1)[0].lower()
-        if scheme not in _SCHEMES:
-            raise TargetError("unsupported scheme")
-        return _parse_url(target, scheme)
-    for prefix in _PREFIXES:
-        if target.startswith(prefix + ":"):
-            value = target[len(prefix) + 1:]
-            if value == "":
-                raise TargetError("empty identifier")
-            return _Parsed(prefix, None, "", None, None, "", value, False)
-    return _parse_bare(target)
-
-
-def _effective_port(p: _Parsed) -> Optional[int]:
-    if p.port is not None:
-        return p.port
-    return _DEFAULT_PORTS.get(p.scheme or "")
-
-
-def _same_origin(a: _Parsed, b: _Parsed) -> bool:
-    return (a.kind == "net" and b.kind == "net" and a.scheme is not None and a.scheme == b.scheme
-            and a.host == b.host and _effective_port(a) == _effective_port(b))
-
-
 # ---------------------------------------------------------------- scope matching
-
-def _scope_parse(match: str) -> Optional[_Parsed]:
-    try:
-        return _parse_target(match)
-    except TargetError:
-        return None   # cannot happen for a validated match; fail closed anyway
-
-
-def _target_matches(t: Target, p: _Parsed) -> bool:
-    if t.kind == "url":
-        s = _scope_parse(t.match)
-        if s is None or not _same_origin(s, p):
-            return False
-        base = s.path.rstrip("/")
-        return base == "" or p.path == base or p.path.startswith(base + "/")
-    if t.kind == "host":
-        if p.kind != "net":
-            return False
-        if t.match.startswith("*."):
-            suffix = t.match[1:]
-            return len(p.host) > len(suffix) and p.host.endswith(suffix) and p.ip is None
-        s = _scope_parse(t.match)
-        return s is not None and s.host == p.host
-    if t.kind == "cidr":
-        if p.kind != "net" or p.ip is None:
-            return False
-        try:
-            net = ipaddress.ip_network(t.match, strict=False)
-        except ValueError:
-            return False
-        return p.ip.version == net.version and p.ip in net
-    if p.kind != t.kind:
-        return False
-    if t.kind == "bot":
-        return p.value.lower() == t.match.lower()
-    return p.value == t.match
-
 
 def match_targets(scope: Scope, target: str) -> List[Target]:
     """Every scope target that covers `target`, in file order. Raises TargetError."""
@@ -337,50 +154,6 @@ def decide(scope: Optional[Scope], target: str, action_class: str, *,
 
 # ---------------------------------------------------------------- parsing the scope file
 
-def _is_number(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-
-
-def _validate_match(kind: str, match: str) -> Optional[str]:
-    """None when `match` suits `kind`, else the problem."""
-    if match == "":
-        return "empty"
-    try:
-        _reject_chars(match)
-        if kind == "url":
-            if "://" not in match:
-                return "not a full URL"
-            scheme = match.split("://", 1)[0].lower()
-            if scheme not in _SCHEMES:
-                return "scheme must be one of http, https, ws, wss"
-            if "@" in match.split("://", 1)[1].split("/", 1)[0]:
-                return "credentials do not belong in a URL"
-            if _parse_url(match, scheme).extra:
-                return "a query or fragment is not part of a scope match"
-        elif kind == "host":
-            if match.startswith("*."):
-                _norm_host(match[2:])
-                if _is_ip(match[2:]):
-                    return "a wildcard needs a host name suffix"
-            else:
-                _norm_host(match)
-        elif kind == "cidr":
-            ipaddress.ip_network(match, strict=False)
-        elif kind == "bot":
-            if not match.startswith("@") or len(match) < 2:
-                return "a bot name starts with @"
-    except (TargetError, ValueError) as exc:
-        return str(exc) or "invalid"
-    return None
-
-
-def _is_ip(text: str) -> bool:
-    try:
-        ipaddress.ip_address(text.strip("[]"))
-    except ValueError:
-        return False
-    return True
-
 
 def _resolve_vars(text: str, environ: Mapping[str, str], problems: List[str]) -> str:
     def sub(m: "re.Match[str]") -> str:
@@ -441,39 +214,6 @@ def _parse_target_entry(raw: Any, environ: Mapping[str, str]) -> Tuple[Optional[
     return Target(tid, kind, resolved, env, tuple(classes), rate, ownership), []
 
 
-def _parse_rate(raw: Any, problems: List[str]) -> Rate:
-    if raw is None:
-        return DEFAULT_RATE
-    if not isinstance(raw, dict) or any(k not in ("rps", "burst") for k in raw):
-        problems.append("rate must be a mapping of rps and burst")
-        return DEFAULT_RATE
-    rps = raw.get("rps", DEFAULT_RATE.rps)
-    burst = raw.get("burst", DEFAULT_RATE.burst)
-    if not _is_number(rps) or rps <= 0:
-        problems.append("rate.rps must be a positive number")
-        return DEFAULT_RATE
-    if isinstance(burst, bool) or not isinstance(burst, int) or burst < 1:
-        problems.append("rate.burst must be a positive integer")
-        return DEFAULT_RATE
-    return Rate(float(rps), burst)
-
-
-def _parse_ownership(raw: Any, problems: List[str]) -> Optional[Ownership]:
-    if raw is None:
-        return None
-    if not isinstance(raw, dict) or set(raw) != {"method", "token"}:
-        problems.append("ownership must be a mapping of method and token")
-        return None
-    method, token = raw["method"], raw["token"]
-    if method not in ("well-known", "dns"):
-        problems.append("ownership.method must be well-known or dns")
-        return None
-    if not isinstance(token, str) or len(token) < 8:
-        problems.append("ownership.token must be a string of at least 8 characters")
-        return None
-    return Ownership(method, token)
-
-
 def _parse_third_party(raw: Any, errors: List[str]) -> Tuple[str, ...]:
     if raw is None:
         return ()
@@ -516,7 +256,7 @@ def _parse_roles(raw: Any) -> Tuple[dict, ...]:
         if not isinstance(name, str) or not name:
             raise ScopeError("roles[%d].name is required" % i)
         for key, value in role.items():
-            if key != "name" and not (isinstance(value, str) and _VAR_ONLY_RE.match(value)):
+            if key != "name" and not (isinstance(value, str) and _VAR_ONLY_RE.fullmatch(value)):
                 raise ScopeError("roles[%d].%s must be a ${VAR} reference, never a literal value" % (i, key))
         roles.append(dict(role))
     return tuple(roles)

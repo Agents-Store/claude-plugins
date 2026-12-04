@@ -93,12 +93,36 @@ def _eol(text: str, start: int) -> int:
     return m.start() if m else len(text)
 
 
+def _bracket_end(text: str, j: int) -> int:
+    """The index just past the bracket that closes the `{` or `[` at `j`, or the end of the text when it never
+    closes. One forward pass: it counts `{`/`[` against `}`/`]` and skips double- and single-quoted strings
+    (a backslash escapes the next character), so a bracket inside a string closes nothing."""
+    depth = 0
+    i = j
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if c in "\"'":
+            i += 1
+            while i < n and text[i] != c:
+                i += 2 if text[i] == "\\" else 1
+        elif c in "{[":
+            depth += 1
+        elif c in "}]":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
 def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str,
                 header: bool = False) -> Optional[Tuple[int, str]]:
     """`(end, replacement)` for the value that starts at `j` after a secret name, or None when there is none.
 
-    A quoted value keeps its quotes and loses its content; an object or array value, an unclosed quote and
-    an unquoted `Name: value` header value are masked to the end of the line (or to the quote that wraps the
+    A quoted value keeps its quotes and loses its content; an object or array value is masked to its matching
+    close bracket, across lines, or to the end of the text when it never closes; an unclosed quote and an
+    unquoted `Name: value` header value are masked to the end of the line (or to the quote that wraps the
     header, as in `-H 'Cookie: ...'`); any other value is one token. `header` is true for an `Authorization`
     name (`Proxy-Authorization` too): its value is a scheme followed by parameters, so it is masked to the end
     like a `Name: value` header, whichever separator (`:` or `=`) follows the name."""
@@ -111,7 +135,7 @@ def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str,
             return closed.end(), ch + MASK + ch
         return _eol(text, j), ch + MASK
     if ch in "{[":
-        return _eol(text, j), MASK
+        return _bracket_end(text, j), MASK
     if (sep == ":" or header) and not quoted_name:
         return (_WRAPPED_RES[wrapper].match(text, j).end() if wrapper else _eol(text, j)), MASK
     token = _TOKEN_RE.match(text, j)

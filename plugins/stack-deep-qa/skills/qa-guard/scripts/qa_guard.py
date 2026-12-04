@@ -13,14 +13,11 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
-import ipaddress
 import json
 import math
 import os
 import re
 import shutil
-import signal
-import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -32,25 +29,31 @@ if _HERE not in sys.path:
 
 import approvals  # noqa: E402
 import bucket  # noqa: E402
+import cmdline  # noqa: E402
+import execute as _execute_module  # noqa: E402
 import ledger  # noqa: E402
 import ownership  # noqa: E402
 import paths  # noqa: E402
 import tools  # noqa: E402
+from cmdline import redact_argv  # noqa: E402,F401  (public: findings and the tests read it from here)
 from locking import LockTimeout, locked  # noqa: E402
 # the masker lives in its own module so that deep-qa can share it without importing this one's CLI
 from masking import (  # noqa: E402,F401  (re-exported: findings and the tests read them from here)
     SECRET_FLAGS_LONG, SECRET_FLAGS_SHORT, _NAME_RE, _SCHEME_AUTH_RE, _SENSITIVE, mask_text, redact_text)
 from scope import CLASSES, DEFAULT_RATE, Decision, Scope, ScopeError, Target, decide, draft_text, load_scope, public_view  # noqa: E402
 
+# The command-line and process code moved out; the guard keeps the old private names.
+_candidates = cmdline.candidates
+_argv_targets = cmdline.argv_targets
+_is_ip_literal = cmdline.is_ip_literal
+_guard_recursion = cmdline.guard_recursion
+_execute = _execute_module.execute
+
 AGENT_EVENTS = ("run.start", "run.end", "model.stage", "actions", "blocked_by_policy", "budget.stop",
                 "finding.added", "test.generated", "lease.created", "lease.deleted", "note")
 GUARD_EVENTS = ("action.check", "action.start", "action.end", "action.refused", "approval.granted",
                 "ownership.verified", "ownership.failed", "backoff")
 
-_ASSIGN_RE = re.compile(r"(-{0,2}[A-Za-z_][A-Za-z0-9_.-]*)=(.*)", re.DOTALL)
-_URL_START_RE = re.compile(r"(?:https?|wss?)://", re.IGNORECASE)
-_IP4_PORT_RE = re.compile(r"([0-9]{1,3}(?:\.[0-9]{1,3}){3}):[0-9]{1,5}")
-_IP6_PORT_RE = re.compile(r"\[([0-9A-Fa-f:.]+)\]:[0-9]{1,5}")
 _UINT_RE = re.compile(r"[0-9]{1,15}", re.ASCII)
 
 VERDICT_EXIT = {"allow": 0, "ask": 3, "deny": 4}
@@ -58,7 +61,6 @@ MAX_TARGET_CHARS = 2048
 MAX_DETAIL_BYTES = 65536
 MAX_SECONDS = 10 ** 9
 MAX_SURFACES_BYTES = 1048576
-KILL_GRACE_S = 3.0
 
 
 class Exit(Exception):
@@ -68,54 +70,6 @@ class Exit(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
-
-
-# ---------------------------------------------------------------- redaction
-
-# A long flag whose name holds one of these stems takes a secret, whatever the tool: the rule is by name, not a list.
-_FLAG_STEM_RE = re.compile(r"token|secret|passw|key|auth|cookie|session|bearer", re.IGNORECASE)
-_USER_FLAGS = frozenset(("--user", "--proxy-user"))
-_CURL_SHORT = frozenset(("-U",))                       # curl's `--proxy-user`; short flags are tool-specific
-
-
-def _secret_long_flag(name: str) -> bool:
-    """Whether the long flag `--name` (without a value) takes a credential."""
-    low = name.lower()
-    return low in SECRET_FLAGS_LONG or low in _USER_FLAGS or _FLAG_STEM_RE.search(low) is not None
-
-
-def redact_argv(argv: Sequence[str]) -> List[str]:
-    """A copy of `argv` that is safe to write down.
-
-    Hidden: the value of a credential flag (the next word, or the text after `=`), that is `-H`, `-u`, `-b`,
-    `-U` for curl, `--user`, `--proxy-user` and every long flag whose name holds a sensitive stem (token,
-    secret, passw, key, auth, cookie, session, bearer); a secret-named `NAME=value`; the word after a bare
-    `Bearer` or `Basic`. Every other argument goes through the text masker (`masking.mask_text`): URL userinfo,
-    `Bearer`/`Basic` credentials, secret-named query values, and the values of secret-sounding names in
-    `NAME=value`, `NAME: value` and `"name": "value"` pairs such as a JSON body."""
-    args = [str(raw) for raw in argv]
-    short = SECRET_FLAGS_SHORT | _CURL_SHORT if tools.tool_of(args) == "curl" else SECRET_FLAGS_SHORT
-    shown: List[str] = []
-    hide_next = False
-    for arg in args:
-        if hide_next:
-            shown.append("***")
-            hide_next = False
-        elif (arg in short or (arg.startswith("--") and "=" not in arg and _secret_long_flag(arg))
-              or arg.lower() in ("bearer", "basic")):
-            shown.append(arg)
-            hide_next = True
-        else:
-            if len(arg) > 2 and arg[:2] in short and arg[2] not in "-=":
-                arg = arg[:2] + "***"            # `-uUSER:PASS`, `-HAuthorization: ...`
-            m = _ASSIGN_RE.fullmatch(arg)
-            if m is not None:
-                name = m.group(1)
-                if (name in short or (name.startswith("--") and _secret_long_flag(name))
-                        or _NAME_RE.search(name)):
-                    arg = name + "=***"
-            shown.append(mask_text(arg))
-    return shown
 
 
 # ---------------------------------------------------------------- argument validation
@@ -340,89 +294,6 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- run
 
-def _is_ip_literal(text: str) -> bool:
-    match = _IP4_PORT_RE.fullmatch(text) or _IP6_PORT_RE.fullmatch(text)
-    if match is not None:
-        core = match.group(1)
-    elif text.startswith("[") and text.endswith("]"):
-        core = text[1:-1]
-    else:
-        core = text
-    try:
-        ipaddress.ip_address(core)
-    except ValueError:
-        return False
-    return True
-
-
-_CHUNK_SPLIT_RE = re.compile(r"""[\s'",]+""")
-_EQUALS_SLASHES_RE = re.compile(r"=//")
-_IP_LITERAL_CHARS = 64          # an IP literal with a port is shorter than this
-
-
-def _candidates(arg: str) -> List[str]:
-    """The URLs an argument names, each cut at the next one.
-
-    A URL starts at every `http://`, `https://`, `ws://` or `wss://` (any case) anywhere in the argument, and a
-    scheme-relative `//host` starts at the beginning of the argument or right after an `=`. It runs to the next
-    white space, quote or comma, or to where the next URL starts, so each character is read once: every pattern
-    starts with a literal and the pieces never overlap (linear time on a hostile argument).
-    """
-    found: List[str] = []
-    for chunk in _CHUNK_SPLIT_RE.split(arg):
-        if not chunk:
-            continue
-        starts = {m.start() for m in _URL_START_RE.finditer(chunk)}
-        starts.update(m.start() + 1 for m in _EQUALS_SLASHES_RE.finditer(chunk))
-        if chunk.startswith("//"):
-            starts.add(0)
-        ordered = sorted(starts)
-        for k, start in enumerate(ordered):
-            found.append(chunk[start:ordered[k + 1] if k + 1 < len(ordered) else len(chunk)])
-    return found
-
-
-def _argv_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
-    """Every URL or IP literal the command line names, with the index of the argument that holds it.
-
-    URLs: see `_candidates`. IP literals: a whole argument, or the text after an `=`; only the last 64
-    characters of an argument can hold one, so the check never slices per `=`."""
-    found: List[Tuple[int, str]] = []
-    seen = set()
-
-    def add(index: int, piece: str) -> None:
-        if piece and piece not in seen:
-            seen.add(piece)
-            found.append((index, piece))
-
-    for index, arg in enumerate(cmd):
-        for candidate in _candidates(arg):
-            add(index, candidate)
-        tail = arg[-_IP_LITERAL_CHARS:]
-        if len(arg) <= _IP_LITERAL_CHARS and _is_ip_literal(arg):
-            add(index, arg)
-        for position, char in enumerate(tail):
-            if char == "=" and _is_ip_literal(tail[position + 1:]):
-                add(index, tail[position + 1:])
-    return found
-
-
-def _guard_recursion(cmd: Sequence[str]) -> bool:
-    """Whether the wrapped command runs the guard itself or grants an approval.
-
-    True when a word, or a white-space-separated word inside an argument, has the basename `qa_guard.py`, or
-    when the words `approve` `grant` follow each other. The second rule also catches a renamed copy of the
-    guard. A wrapped guard call could write an approval the human never gave. Linear.
-    """
-    pieces = [w for arg in cmd for w in arg.split()]
-    if any(tools._base(w) == "qa_guard.py" for w in list(cmd) + pieces):
-        return True
-    for words in (list(cmd), pieces):
-        if any(a == "approve" and b == "grant" for a, b in zip(words, words[1:])):
-            return True
-    return False
-
-
 def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Optional[Dict[str, Any]], Optional[Decision]]:
     """`(refusal, None)` when the command may not start, else `(None, the allowing decision)`."""
     if cls not in CLASSES:
@@ -444,67 +315,6 @@ def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Opti
             return {"verdict": "deny", "reason": "argv-out-of-scope", "argument": redact_text(candidate),
                     "argument_index": index, "argument_reason": inner.reason}, None
     return None, decision
-
-
-def _kill_group(proc: "subprocess.Popen[bytes]") -> None:
-    """Stop the tool and everything it started: TERM, a short grace, then KILL."""
-    posix = os.name == "posix"
-    try:
-        if posix:
-            os.killpg(proc.pid, signal.SIGTERM)
-        else:  # pragma: no cover - Windows
-            proc.terminate()
-        proc.wait(timeout=KILL_GRACE_S)
-    except subprocess.TimeoutExpired:
-        pass
-    except (ProcessLookupError, PermissionError):
-        pass
-    try:
-        if posix:
-            os.killpg(proc.pid, signal.SIGKILL)
-        else:  # pragma: no cover - Windows
-            proc.kill()
-    except (ProcessLookupError, PermissionError):
-        pass
-    proc.wait()
-
-
-def _on_sigterm(signum: int, frame: Any) -> None:
-    raise KeyboardInterrupt
-
-
-def _execute(cmd: Sequence[str], timeout: Optional[float]) -> Tuple[int, Dict[str, Any]]:
-    """Run `cmd` without a shell, in its own process group, with the caller's streams.
-
-    Returns the exit code (GNU `timeout` conventions) and extra fields for `action.end`."""
-    env = dict(os.environ)
-    env["DO_NOT_TRACK"] = "1"
-    options: Dict[str, Any] = {"start_new_session": True} if os.name == "posix" else {}
-    try:
-        proc = subprocess.Popen(list(cmd), env=env, **options)
-    except (FileNotFoundError, NotADirectoryError):
-        return 127, {"error": "command not found"}
-    except PermissionError:
-        return 126, {"error": "command not executable"}
-    except (OSError, ValueError) as exc:
-        return 126, {"error": "cannot execute: %s" % (getattr(exc, "strerror", None) or type(exc).__name__)}
-    try:
-        previous = signal.signal(signal.SIGTERM, _on_sigterm)
-    except ValueError:                       # not the main thread
-        previous = None
-    try:
-        try:
-            code = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc)
-            return 124, {"timed_out": True}
-        except KeyboardInterrupt:
-            _kill_group(proc)
-            return 130, {"error": "interrupted"}
-    finally:
-        if previous is not None:
-            signal.signal(signal.SIGTERM, previous)
-    return (code if code >= 0 else 128 - code), {}
 
 
 def _refuse(run_dir: Path, base: Dict[str, Any], payload: Dict[str, Any]) -> int:
@@ -780,7 +590,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub(scope_sub, "show", cmd_scope_show, "print the normalised scope as JSON")
     p = sub(scope_sub, "draft", cmd_scope_draft, "write a draft scope from detected surfaces")
     p.add_argument("--surfaces", required=True, help="JSON file of detected surfaces")
-    p.add_argument("--out", help="draft path (default .deep-qa/scope.draft.yml); never scope.yml")
+    p.add_argument("--out", help="a new .yml file inside the project's .deep-qa folder, outside approvals, runs and "
+                   "cache (default .deep-qa/scope.draft.yml, rewritten each time); never scope.yml")
 
     p = sub(top, "check", cmd_check, "decide whether an action may run: exit 0 allow, 3 ask, 4 deny")
     p.add_argument("--target", required=True)
