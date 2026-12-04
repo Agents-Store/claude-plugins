@@ -151,11 +151,20 @@ class Decisions(unittest.TestCase):
                                  "classes: [observe, mutate, active-scan, exploit]\n    ownership"), {})
         self.assertEqual(dec(s, "https://staging.example.test/api", "exploit").reason, "ownership-unproven")
         self.assertEqual(dec(s, "https://staging.example.test/api", "exploit", owned=True).verdict, "allow")
-    def test_exploit_is_never_allowed_on_production(self):
+    def test_exploit_on_a_named_production_host_needs_proof_level_and_approval(self):    # R86
         s = parse_scope(SCOPE.replace("capability_level: L0", "capability_level: L2")
                         .replace("classes: [observe, mutate]\n    rate", "classes: [observe, exploit]\n    rate"), {})
-        d = dec(s, "https://shop.example.test/", "exploit", owned=True, approved=True)
-        self.assertEqual((d.verdict, d.reason), ("deny", "exploit-on-production"))
+        self.assertEqual(dec(s, "https://shop.example.test/", "exploit").reason, "ownership-unproven")
+        d = dec(s, "https://shop.example.test/", "exploit", owned=True)
+        self.assertEqual((d.verdict, d.reason), ("ask", "approval-required"))
+        self.assertEqual(dec(s, "https://shop.example.test/", "exploit", owned=True, approved=True).verdict, "allow")
+    def test_production_scans_need_a_named_host(self):
+        s = parse_scope(SCOPE.replace("match: shop.example.test", 'match: "*.example.test"')
+                        .replace("classes: [observe, mutate]\n    rate", "classes: [observe, mutate, active-scan]\n    rate"), {})
+        d = dec(s, "https://a.example.test/", "active-scan", owned=True, approved=True)
+        self.assertEqual((d.verdict, d.reason), ("deny", "production-needs-named-host"))
+        self.assertEqual(dec(s, "https://a.example.test/", "mutate").reason, "approval-required")
+        self.assertEqual(dec(s, "https://a.example.test/", "observe").verdict, "allow")
     def test_production_active_scan_needs_explicit_class_ownership_and_approval(self):
         s = parse_scope(SCOPE.replace("classes: [observe, mutate]\n    rate", "classes: [observe, active-scan]\n    rate"), {})
         self.assertEqual(dec(s, "https://shop.example.test/", "active-scan").reason, "ownership-unproven")
@@ -211,6 +220,10 @@ class Validation(unittest.TestCase):
         self.assertNotIn("local", [t.id for t in s.targets])
         self.assertIn("staging", [t.id for t in s.targets])
         self.assertTrue(any("local" in e and "env" in e for e in s.errors))
+    def test_env_local_on_a_public_address_invalidates_the_scope(self):
+        s = parse_scope(SCOPE.replace("match: localhost", "match: shop.example.com"), {})
+        self.assertTrue(any("local" in e for e in s.errors), s.errors)
+        self.assertNotIn("local", [t.id for t in s.targets])
     def test_other_per_target_problems_drop_only_that_target(self):
         cases = {
             "id: lab": "id: Lab_1", "kind: cidr": "kind: subnet", "192.0.2.0/24": "192.0.2.0/33",

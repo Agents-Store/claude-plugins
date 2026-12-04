@@ -111,13 +111,14 @@ def _decide_one(scope: Scope, t: Target, cls: str, ownership_ok: Callable[[Targe
         return make("deny", "class-not-allowed")
     if cls == "load" and t.env == "production":
         return make("deny", "load-on-production")
-    if cls == "exploit" and t.env == "production":
-        return make("deny", "exploit-on-production")
+    if (cls in ("active-scan", "exploit") and t.env == "production"
+            and not (t.kind == "url" or (t.kind == "host" and "*" not in t.match))):
+        return make("deny", "production-needs-named-host")
     if cls in ("active-scan", "exploit") and t.env != "local" and not _check(ownership_ok, t):
         return make("deny", "ownership-unproven")
     if cls == "exploit" and scope.capability_level != "L2":
         return make("deny", "capability-level")
-    if ((cls in ("mutate", "active-scan") and t.env == "production") or cls == "load"):
+    if ((cls in ("mutate", "active-scan", "exploit") and t.env == "production") or cls == "load"):
         if _check(approval_ok, t, cls):
             return make("allow", "allowed")
         return make("ask", "approval-required")
@@ -204,6 +205,9 @@ def _parse_target_entry(raw: Any, environ: Mapping[str, str]) -> Tuple[Optional[
             issue = _validate_match(kind, resolved)
             if issue is not None:
                 problems.append("malformed match (%s)" % issue)
+    if (env == "local" and kind in KINDS and resolved and not problems
+            and not _targets.is_local_match(kind, resolved)):
+        problems.append("env local needs a loopback, private or reserved-name address")
     rate = _parse_rate(raw.get("rate"), problems)
     ownership = _parse_ownership(raw.get("ownership"), problems)
     if problems:
@@ -351,8 +355,9 @@ _DRAFT_HEADER = """# Draft scope - generated from the detected surfaces. A human
 #   observe      read only
 #   mutate       change state of the system under test
 #   active-scan  send probing traffic
-#   exploit      prove a vulnerability (needs capability_level L2; never on production)
+#   exploit      prove a vulnerability (needs capability_level L2)
 #   load         generate load (always needs approval; never on production)
+# exploit on production needs a named host, proof of ownership, level L2 and the human's approval of each action.
 # env: local, staging or production
 # capability_level: L0 (default), L1 or L2
 #

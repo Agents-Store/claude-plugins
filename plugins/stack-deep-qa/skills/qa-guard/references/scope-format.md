@@ -76,7 +76,7 @@ A target has these keys, and no others:
 | `id` | lower-case letters, digits and `-`, at most 63 characters, starting with a letter or digit |
 | `kind` | `url`, `host`, `cidr`, `app`, `bot`, `mcp` or `cli` |
 | `match` | what the target covers; may contain `${VAR}`, resolved from the environment (an unset variable drops the target) |
-| `env` | `local`, `staging` or `production` |
+| `env` | `local`, `staging` or `production`; `local` is read from the address: a loopback, private (RFC 1918, link-local, unique-local) or reserved-name (`.test`, `.example`, `.invalid`, `.localhost`, `.local`, `.internal`, `.home.arpa`) match, or a prefix kind, otherwise the target is dropped and the scope is invalid |
 | `classes` | non-empty list of the classes the target allows |
 | `rate` | optional `{rps, burst}`: tokens per second and bucket size; default `2` and `5` |
 | `ownership` | optional `{method, token}`; method `well-known` or `dns`, token at least 8 characters |
@@ -110,12 +110,13 @@ When several targets match, the strictest verdict wins (deny over ask over allow
 5. For each matching target:
    1. the class is not in its `classes`: deny `class-not-allowed`
    2. `load` on production: deny `load-on-production`
-   3. `exploit` on production: deny `exploit-on-production`
+   3. `active-scan` or `exploit` on a production target that is not a `url` and not a `host` without
+      `*`: deny `production-needs-named-host`
    4. `active-scan` or `exploit` on a non-local target without a valid ownership proof: deny
       `ownership-unproven`
    5. `exploit` while `capability_level` is not `L2`: deny `capability-level`
-   6. `mutate` or `active-scan` on production, and every `load`: ask `approval-required` unless a
-      valid approval covers this run, target, class and flow
+   6. `mutate`, `active-scan` or `exploit` on production, and every `load`: ask `approval-required`
+      unless a valid approval covers this run, target, class and flow
    7. otherwise allow `allowed`
 
 `run` adds checks before and after the decision: `shell-wrapper`, `class-too-low`,

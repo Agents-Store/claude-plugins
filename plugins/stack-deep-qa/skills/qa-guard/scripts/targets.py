@@ -53,6 +53,13 @@ class Target:
     ownership: Optional[Ownership]
 
 
+# `local` is read from the address, never from the declared env: these ranges and reserved names are the
+# only addresses a scope may call local. `ipaddress.is_private` is not used: it also covers RFC 5737 and 100.64/10.
+LOCAL_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+    "::1/128", "fc00::/7", "fe80::/10"))
+LOCAL_SUFFIXES = (".test", ".example", ".invalid", ".localhost", ".local", ".internal", ".home.arpa")
+
 DEFAULT_RATE = Rate(2.0, 5)
 MAX_RPS = 1000.0
 MAX_BURST = 10000
@@ -217,6 +224,42 @@ def target_matches(t: Target, p: Parsed) -> bool:
     if t.kind == "bot":
         return p.value.lower() == t.match.lower()
     return p.value == t.match
+
+
+# ---------------------------------------------------------------- is a match local?
+
+def _ip_is_local(ip: Any) -> bool:
+    return any(ip.version == n.version and ip in n for n in LOCAL_NETWORKS)
+
+
+def _name_is_local(name: str) -> bool:
+    name = name.lower()
+    return name == "localhost" or any(name.endswith(suffix) for suffix in LOCAL_SUFFIXES)
+
+
+def is_local_match(kind: str, match: str) -> bool:
+    """True when the scope `match` of this kind lies on a loopback, private or reserved-name address.
+
+    Read after `${VAR}` resolution. A prefix kind (app, bot, mcp, cli) has no network address and is local.
+    A wildcard host is judged by its suffix; a single label such as `intranet` is not local.
+    """
+    if kind in _PREFIXES:
+        return True
+    try:
+        if kind == "cidr":
+            net = ipaddress.ip_network(match, strict=False)
+            return any(net.version == n.version and net.subnet_of(n) for n in LOCAL_NETWORKS)
+        if kind == "url":
+            parsed = parse_target(match)
+            return _ip_is_local(parsed.ip) if parsed.ip is not None else _name_is_local(parsed.host)
+        if kind == "host":
+            if match.startswith("*."):
+                return _name_is_local("." + norm_host(match[2:])[0])
+            host, ip = norm_host(match)
+            return _ip_is_local(ip) if ip is not None else _name_is_local(host)
+    except (TargetError, ValueError):
+        return False
+    return False
 
 
 # ---------------------------------------------------------------- reading the per-target fields

@@ -2,7 +2,7 @@
 
 An approval is bound to one run, one target, one action class, one flow and one scope hash:
 change any of them (or edit `scope.yml`) and the approval no longer applies. It expires after
-a TTL, capped at 24 hours. Files that are not complete, well-formed approvals are skipped.
+a TTL, capped at 24 hours when it is granted and again when it is used. Files that are not complete, well-formed approvals are skipped.
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from scope import CLASSES
 
 DEFAULT_TTL_MINUTES = 120
 MAX_TTL_MINUTES = 1440
+FUTURE_SKEW_S = 300
 APPROVAL_ID_RE = re.compile(r"^apr-[0-9a-f]{8}$", re.ASCII)
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", re.ASCII)
@@ -162,6 +163,9 @@ def find_valid(approvals_dir: Path, *, run_id: str, target_id: str, action_class
         if (a.run_id, a.target_id, a.action_class, a.flow, a.scope_sha256) != \
                 (run_id, target_id, action_class, flow, scope_sha256):
             continue
-        if now < _epoch(a.expires_at):
+        granted, expires = _epoch(a.granted_at), _epoch(a.expires_at)
+        if expires - granted > MAX_TTL_MINUTES * 60 or granted > now + FUTURE_SKEW_S:
+            continue                        # a hand-edited file: the cap and the clock hold at use, not only at grant
+        if now < expires:
             return a
     return None

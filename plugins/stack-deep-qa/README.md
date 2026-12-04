@@ -79,10 +79,12 @@ The plugin defends against two things: mistakes of the model, and instructions i
 |---|---|---|
 | `observe` | walking as a user, reading, passive scanning | any target in scope, with a rate limit; a declared third-party origin is observe-only |
 | `mutate` | creating, changing and deleting data with test accounts | `local` and `staging`; on `production` only with the human's approval of each flow |
-| `active-scan` | ZAP active scan, Nuclei, negative fuzzing | `local` and `staging`; off `local` it needs the ownership proof; `production` only if the human lists it for that target, then with approval and proof |
-| `exploit` | confirming tools and the deep AI security pass | `local` and `staging` only, at capability level `L2`; off `local` it needs the ownership proof; never on `production` |
+| `active-scan` | ZAP active scan, Nuclei, negative fuzzing | `local` and `staging`; off `local` it needs the ownership proof; `production` only if the human lists it for that target and names its host, then with approval and proof |
+| `exploit` | confirming tools and the deep AI security pass | `local` and `staging`, at capability level `L2`; off `local` it needs the ownership proof; on `production` only on a named host, with the proof, level `L2` and the human's approval of each action |
 | `load` | `k6`, `slowhttptest`, `siege`, `vegeta`, `locust` and `wrk` | never by itself: the human must list it for a target and every use needs approval; never on `production` |
 
+- **`local` is read from the address, never from the declared env.** A target marked `local` whose match is not a loopback, private or reserved-name address is dropped and the scope is invalid.
+- **Exploit on production** is possible only on a named host, with proof of ownership, level `L2` and an approval per action. `active-scan` on production needs a named host too.
 - **Ownership proof.** `active-scan` and `exploit` against a target that is not local need proof that the human controls it: a token from `scope.yml` served at `/.well-known/deep-qa.txt` on the origin or published as a DNS TXT record (host names only, not IP addresses). A proof is cached for a day and is bound to the target, its match and its token.
 - **Approvals.** On `ask` the agent asks the human in chat, then records the human's own words with `approve grant`. An approval covers one flow on one target for a limited time and ends when `scope.yml` changes.
 - **The ledger.** Every guarded step, refusal, approval and model stage is an entry in a hash chain. Wrapped command lines are redacted before they are stored, and credentials are named by their variable, never by value. `ledger verify` checks the chain; it detects accidental and naive edits, not an actor who can rewrite the file and recompute every hash.

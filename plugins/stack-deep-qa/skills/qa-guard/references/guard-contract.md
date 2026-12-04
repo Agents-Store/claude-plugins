@@ -85,7 +85,7 @@ net, not a sandbox.
 | `third-party-observe-only` | deny | a third-party origin allows `observe` only |
 | `class-not-allowed` | deny | the target does not list the class |
 | `load-on-production` | deny | `load` never runs on production |
-| `exploit-on-production` | deny | `exploit` never runs on production |
+| `production-needs-named-host` | deny | `active-scan` or `exploit` on production needs a `url` target or a `host` target without `*` |
 | `ownership-unproven` | deny | no valid ownership proof for a non-local target |
 | `capability-level` | deny | `exploit` needs `capability_level: L2` |
 | `approval-required` | ask | a human must approve this flow on this target |

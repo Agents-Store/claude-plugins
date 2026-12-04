@@ -35,3 +35,21 @@ class Split(unittest.TestCase):
         targets.parse_rate({"rps": 1000.5, "burst": 1}, problems)
         targets.parse_rate({"rps": 1, "burst": 10001}, problems)
         self.assertEqual(problems, ["rate.rps must be at most 1000", "rate.burst must be at most 10000"])
+
+
+class Local(unittest.TestCase):                                                 # security review: local from the address
+    def test_local_is_derived_from_the_address(self):
+        rows = [("host", "localhost", True), ("host", "app.localhost", True), ("host", "*.localhost", True),
+                ("host", "127.0.0.1", True), ("host", "10.1.2.3", True), ("host", "172.16.0.5", True),
+                ("host", "192.168.1.10", True), ("host", "169.254.1.1", True), ("host", "::1", True),
+                ("host", "fd00::1", True), ("host", "fe80::1", True), ("host", "::ffff:127.0.0.1", True),
+                ("host", "api.example.test", True), ("host", "shop.internal", True), ("host", "box.home.arpa", True),
+                ("url", "http://localhost/", True), ("cidr", "10.0.0.0/8", True), ("cidr", "192.168.0.0/24", True),
+                ("cidr", "10.0.0.0/7", False), ("host", "192.0.2.10", False), ("host", "100.64.0.1", False),
+                ("host", "0.0.0.0", False), ("host", "2001:db8::1", False), ("host", "intranet", False),
+                ("host", "shop.example.com", False), ("host", "*.example.com", False),
+                ("url", "https://shop.example.com/", False), ("cidr", "192.0.2.0/24", False)]
+        for kind, match, local in rows:
+            self.assertIs(targets.is_local_match(kind, match), local, (kind, match))
+        for kind in ("app", "bot", "mcp", "cli"):
+            self.assertTrue(targets.is_local_match(kind, "com.example.shop"))

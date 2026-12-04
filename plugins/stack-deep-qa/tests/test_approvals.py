@@ -4,6 +4,7 @@ import json
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
+import approvals
 from approvals import Approval, find_valid, grant, list_all
 
 
@@ -143,6 +144,31 @@ class Approvals(unittest.TestCase):
         with self.assertRaises(Exception):
             a.flow = "other"  # type: ignore[misc]
         self.assertIsInstance(a, Approval)
+
+
+T0 = 1_796_000_000.0
+BOUND = dict(run_id="20261204-101500-abcd", target_id="prod", action_class="mutate", flow="checkout",
+             scope_sha256="a" * 64)
+
+
+class TtlAtUse(unittest.TestCase):                                              # security review: TTL cap at use
+    def setUp(self):
+        self.d = make_project(self, {}) / "approvals"
+        self.d.mkdir()
+
+    def _rewrite(self, a, **fields):
+        path = self.d / (a.id + ".json")
+        path.write_text(json.dumps({**json.loads(path.read_text()), **fields}))
+
+    def test_approval_with_a_span_over_the_cap_is_ignored(self):
+        a = grant(self.d, answer="yes, change prices", clock=lambda: T0, **BOUND)
+        self._rewrite(a, expires_at=approvals._fmt(int(T0) + approvals.MAX_TTL_MINUTES * 60 + 60))
+        self.assertIsNone(find_valid(self.d, clock=lambda: T0 + 60, **BOUND))
+
+    def test_approval_granted_in_the_future_is_ignored(self):
+        grant(self.d, answer="yes, change prices", clock=lambda: T0 + 3600, **BOUND)
+        self.assertIsNone(find_valid(self.d, clock=lambda: T0, **BOUND))
+        self.assertIsNotNone(find_valid(self.d, clock=lambda: T0 + 3600 - 299, **BOUND))
 
 
 if __name__ == "__main__":

@@ -143,6 +143,11 @@ class Check(GuardCase):
         self.assertTrue(json.loads(r.stdout)["errors"])
         self.assertEqual(self.guard("check", "--target", "http://localhost/", "--class", "observe").returncode, 4)
 
+    def test_env_local_on_a_public_address_makes_the_scope_invalid(self):
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE.replace("match: localhost", "match: shop.example.com"))
+        r = self.guard("check", "--target", "http://localhost/", "--class", "observe")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["reason"]), (4, "scope-invalid"))
+
     def test_scope_validate_ok_and_show(self):
         r = self.guard("scope", "validate")
         self.assertEqual((r.returncode, json.loads(r.stdout)["status"]), (0, "ok"))
@@ -714,7 +719,7 @@ class Docs(unittest.TestCase):
         contract = (SKILL / "references/guard-contract.md").read_text(encoding="utf-8")
         for code in ["allowed", "third-party-observe", "scope-missing", "scope-invalid", "unknown-class",
                      "target-unparseable", "out-of-scope", "third-party-observe-only", "class-not-allowed",
-                     "load-on-production", "exploit-on-production", "ownership-unproven", "capability-level",
+                     "load-on-production", "production-needs-named-host", "ownership-unproven", "capability-level",
                      "approval-required", "class-too-low", "shell-wrapper", "guard-recursion", "argv-out-of-scope",
                      "rate-limited"]:
             self.assertIn("`%s`" % code, contract, code)
