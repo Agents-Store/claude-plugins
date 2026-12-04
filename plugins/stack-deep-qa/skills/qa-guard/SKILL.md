@@ -97,8 +97,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/qa_guard.py" ownership verify --target-id "
 
 ## What the guard cannot see
 
-`run` reads every URL and IP address on the command line, but not host names that stand alone,
-network ranges, or target lists inside files. Do not hide a target in those. In Claude Code a
+`run` reads the URLs on the command line (`http://`, `https://`, `ws://` or `wss://` anywhere in an
+argument, and a `//host` at the start of an argument or after `=`) and the IP addresses that are a
+whole argument or follow an `=`. It does not read host names that stand alone, network ranges, target
+lists inside files, or a URL a tool builds from separate arguments. Do not hide a target in those. In Claude Code a
 `PreToolUse` hook of this plugin reads the command text of each shell call, including the command
 strings inside `bash -c`, `ssh` and containers. It denies a scanner started outside the guard. It asks
 the human before any change to `scope.yml`, an approval, a run's ledger or the cached ownership proof

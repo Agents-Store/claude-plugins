@@ -268,6 +268,18 @@ class Run(GuardCase):
                            "https://cdn.example.test/app.js")
         self.assertEqual(ok.returncode, 0)
 
+    def test_glued_and_scheme_relative_urls_are_found(self):             # I4, M1, R82
+        for aimed in ["-uhttp://evil.example.test", "//evil.example.test/x", " http://evil.example.test",
+                      "-u=//evil.example.test/x", "HTTPS://evil.example.test/", "a,http://evil.example.test",
+                      "--data={'u':'http://evil.example.test/'}", "x=y=wss://evil.example.test/s",
+                      "http://localhost/ok?next=//evil.example.test/", "http://localhost/ok/http://evil.example.test/"]:
+            r = self.run_tool("http://localhost/", sys.executable, "-c", "pass", aimed)
+            self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "argv-out-of-scope"), aimed)
+        for fine in ["-uhttp://localhost/x", "--url=http://localhost/a", "see:http://localhost/b,http://localhost/c",
+                     "plain/text//with//slashes", "a=b", "100%"]:
+            r = self.run_tool("http://localhost/", sys.executable, "-c", "pass", fine)
+            self.assertEqual(r.returncode, 0, fine)
+
     def test_the_refused_argument_is_named_redacted(self):
         r = self.run_tool("http://localhost/", sys.executable, "-c", "pass", "https://jane:pw-secret@other.example.test/")
         body = json.loads(r.stderr)
@@ -325,6 +337,25 @@ class Run(GuardCase):
             self.assertNotIn(secret, text)
         self.assertIn("***", text)
         self.assertIn("action.start", text)
+
+    def test_run_keeps_more_secrets_out_of_the_ledger(self):             # I6, R83
+        self.run_tool("http://localhost/", sys.executable, "-c", "pass", "--client-secret", "v1-secret", "--auth", "u2-secret",
+                      "--proxy-user", "u3:p3-secret", "--oauth2-bearer", "tok4-secret", "-d", '{"password":"x5-secret"}')
+        self.run_tool("http://localhost/", "curl", "-u", "user6:pass6-secret", "-U", "user7:pass7-secret", "--version")
+        text = self.ledger_path.read_text()
+        for secret in ["v1-secret", "u2-secret", "p3-secret", "tok4-secret", "x5-secret", "pass6-secret", "pass7-secret"]:
+            self.assertNotIn(secret, text)
+        self.assertGreaterEqual(text.count("action.start"), 2)
+
+    def test_argv_targets_and_redaction_are_linear_on_hostile_arguments(self):    # M1, R82
+        size = 1 << 20
+        shapes = ["=" * size, "a" * size, "http://" * (size // 7), "=//" * (size // 3), "a,b " * (size // 4),
+                  " " * size, "-u=" * (size // 3), "[::1]:1=" * (size // 8), "/" * size, "x=http://localhost/ " * (size // 20)]
+        for shape in shapes:
+            start = time.process_time()
+            qa_guard._argv_targets(["tool", shape])
+            qa_guard.redact_argv(["curl", "-U", shape, "--secret=" + shape[:1000], shape])
+            self.assertLess(time.process_time() - start, 20.0, shape[:12])
 
     def test_third_party_observe_uses_the_shared_bucket(self):
         r = self.run_tool("https://cdn.example.test/app.js", sys.executable, "-c", "pass")
@@ -562,8 +593,10 @@ class Redaction(unittest.TestCase):
     def test_assignments_bearer_basic_and_userinfo(self):
         self.assertEqual(qa_guard.redact_argv(["API_KEY=zzz", "SESSION_ID=1", "PATH=/bin", "--x-token=t"]),
                          ["API_KEY=***", "SESSION_ID=***", "PATH=/bin", "--x-token=***"])
+        # a header-like argument now goes through the text masker, which hides the whole value of an `Auth...:` header
         self.assertEqual(qa_guard.redact_argv(["Authorization: Bearer abc", "Basic dXNlcjpwdw=="]),
-                         ["Authorization: Bearer ***", "Basic ***"])
+                         ["Authorization: ***", "Basic ***"])
+        self.assertEqual(qa_guard.redact_argv(["X-Note: Bearer abc"]), ["X-Note: Bearer ***"])
         self.assertEqual(qa_guard.redact_argv(["Bearer", "abc"]), ["Bearer", "***"])
         self.assertEqual(qa_guard.redact_argv(["https://jane:pw@host.example.test/a", "wss://tok@h.example.test"]),
                          ["https://***@host.example.test/a", "wss://***@h.example.test"])
@@ -573,6 +606,39 @@ class Redaction(unittest.TestCase):
 
     def test_a_trailing_secret_flag_is_harmless(self):
         self.assertEqual(qa_guard.redact_argv(["tool", "--password"]), ["tool", "--password"])
+
+
+class RedactionByName(unittest.TestCase):                           # I6, R83
+    def test_a_long_flag_whose_name_holds_a_sensitive_stem_hides_its_value(self):
+        for flag in ["--client-secret", "--auth", "--oauth2-bearer", "--x-api-key", "--Session-Cookie", "--proxy-user",
+                     "--user", "--refresh-token", "--passwd", "--AUTH-TOKEN", "--keyfile", "--sessionid"]:
+            self.assertEqual(qa_guard.redact_argv(["tool", flag, "v1", "next"]), ["tool", flag, "***", "next"], flag)
+            self.assertEqual(qa_guard.redact_argv([flag + "=v1"]), [flag + "=***"], flag)
+        for flag in ["--verbose", "--output", "--target", "--timeout", "-v", "--rate-limit"]:
+            self.assertEqual(qa_guard.redact_argv(["tool", flag, "v1"]), ["tool", flag, "v1"], flag)
+
+    def test_curl_hides_the_value_of_a_short_u_and_proxy_user(self):
+        self.assertEqual(qa_guard.redact_argv(["curl", "-U", "u:p", "-u", "a:b", "-vs", "x"]),
+                         ["curl", "-U", "***", "-u", "***", "-vs", "x"])
+        self.assertEqual(qa_guard.redact_argv(["env", "A=1", "curl", "-Uu:p"]), ["env", "A=1", "curl", "-U***"])
+        self.assertEqual(qa_guard.redact_argv(["/usr/bin/curl", "-U", "u:p"]), ["/usr/bin/curl", "-U", "***"])
+        self.assertEqual(qa_guard.redact_argv(["tool", "-U", "plain"]), ["tool", "-U", "plain"])
+
+    def test_every_other_argument_goes_through_the_text_masker(self):
+        self.assertEqual(qa_guard.redact_argv(["curl", "-d", '{"password":"x4","name":"jane"}']),
+                         ["curl", "-d", '{"password":"***","name":"jane"}'])
+        self.assertEqual(qa_guard.redact_argv(["tool", "client_secret: abc def"]), ["tool", "client_secret: ***"])
+        self.assertEqual(qa_guard.redact_argv(["tool", "a 'session': 's1' b"]), ["tool", "a 'session': '***' b"])
+        self.assertEqual(qa_guard.redact_argv(["tool", "plain text", "https://h.example.test/p"]),
+                         ["tool", "plain text", "https://h.example.test/p"])
+
+    def test_the_masker_is_the_one_findings_uses(self):
+        import findings
+        import masking
+        self.assertIs(findings.mask_text, masking.mask_text)
+        self.assertIs(qa_guard.redact_text, masking.redact_text)
+        imported = set(re.findall(r"^(?:from|import) ([a-z_]+)", Path(masking.__file__).read_text(encoding="utf-8"), re.M))
+        self.assertEqual(imported, {"__future__", "re", "typing"})            # the guard never imports deep-qa
 
 
 def doc_commands(path):

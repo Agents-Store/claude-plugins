@@ -37,6 +37,9 @@ import ownership  # noqa: E402
 import paths  # noqa: E402
 import tools  # noqa: E402
 from locking import LockTimeout, locked  # noqa: E402
+# the masker lives in its own module so that deep-qa can share it without importing this one's CLI
+from masking import (  # noqa: E402,F401  (re-exported: findings and the tests read them from here)
+    SECRET_FLAGS_LONG, SECRET_FLAGS_SHORT, _NAME_RE, _SCHEME_AUTH_RE, _SENSITIVE, mask_text, redact_text)
 from scope import CLASSES, DEFAULT_RATE, Decision, Scope, ScopeError, Target, decide, draft_text, load_scope, public_view  # noqa: E402
 
 AGENT_EVENTS = ("run.start", "run.end", "model.stage", "actions", "blocked_by_policy", "budget.stop",
@@ -44,19 +47,7 @@ AGENT_EVENTS = ("run.start", "run.end", "model.stage", "actions", "blocked_by_po
 GUARD_EVENTS = ("action.check", "action.start", "action.end", "action.refused", "approval.granted",
                 "ownership.verified", "ownership.failed", "backoff")
 
-SECRET_FLAGS_SHORT = frozenset(("-H", "-u", "-b"))
-SECRET_FLAGS_LONG = frozenset(("--header", "--user", "--password", "--pass", "--token", "--api-key",
-                               "--secret", "--cookie"))
-_SENSITIVE = r"(?:token|secret|passw|key|auth|cookie|session)"
-_NAME_RE = re.compile(_SENSITIVE, re.IGNORECASE)
 _ASSIGN_RE = re.compile(r"(-{0,2}[A-Za-z_][A-Za-z0-9_.-]*)=(.*)", re.DOTALL)
-_SCHEME_AUTH_RE = re.compile(r"\b(Bearer|Basic)(\s+)[^\s\"',;]+", re.IGNORECASE)
-# `redact_text` also runs on agent-written text of up to a megabyte, so every pattern below starts only
-# where a run of its characters starts and scans each run once (linear time on hostile input).
-_USERINFO_RE = re.compile(r"(?<![a-z0-9+.-])([a-z0-9+.-]+://)[^/?#\s@]*@", re.IGNORECASE)
-_QUERY_NAME_RE = re.compile(r"(?<![^=&#\s])(?=[^=&#\s]*?%s)([^=&#\s]*)=" % _SENSITIVE, re.IGNORECASE)
-_QUERY_VALUE_RE = re.compile(r"[^&#\s]*")
-
 _URL_START_RE = re.compile(r"(?:https?|wss?)://", re.IGNORECASE)
 _IP4_PORT_RE = re.compile(r"([0-9]{1,3}(?:\.[0-9]{1,3}){3}):[0-9]{1,5}")
 _IP6_PORT_RE = re.compile(r"\[([0-9A-Fa-f:.]+)\]:[0-9]{1,5}")
@@ -81,61 +72,49 @@ class Exit(Exception):
 
 # ---------------------------------------------------------------- redaction
 
-def _redact_query(text: str) -> str:
-    """Hide the value of every `?name=value`, `&name=value` or `;name=value` whose name holds a sensitive stem."""
-    out: List[str] = []
-    pos = 0
-    for m in _QUERY_NAME_RE.finditer(text):
-        if m.start() < pos:
-            continue
-        run = m.group(1)
-        if m.start() > 0 and text[m.start() - 1] == "&":
-            tail = run
-        else:
-            cuts = [i for i in (run.find("?"), run.find(";")) if i >= 0]
-            if not cuts:
-                continue
-            tail = run[min(cuts) + 1:]
-        if _NAME_RE.search(tail) is None:
-            continue
-        out.append(text[pos:m.end()])
-        out.append("***")
-        pos = _QUERY_VALUE_RE.match(text, m.end()).end()
-    out.append(text[pos:])
-    return "".join(out)
+# A long flag whose name holds one of these stems takes a secret, whatever the tool: the rule is by name, not a list.
+_FLAG_STEM_RE = re.compile(r"token|secret|passw|key|auth|cookie|session|bearer", re.IGNORECASE)
+_USER_FLAGS = frozenset(("--user", "--proxy-user"))
+_CURL_SHORT = frozenset(("-U",))                       # curl's `--proxy-user`; short flags are tool-specific
 
 
-def redact_text(text: str) -> str:
-    """Hide URL userinfo, `Bearer`/`Basic` credentials and secret-named query values in one string."""
-    text = _USERINFO_RE.sub(r"\1***@", text)
-    text = _SCHEME_AUTH_RE.sub(r"\1\2***", text)
-    return _redact_query(text)
-
-
-def _is_secret_flag(word: str) -> bool:
-    return word in SECRET_FLAGS_SHORT or word.lower() in SECRET_FLAGS_LONG
+def _secret_long_flag(name: str) -> bool:
+    """Whether the long flag `--name` (without a value) takes a credential."""
+    low = name.lower()
+    return low in SECRET_FLAGS_LONG or low in _USER_FLAGS or _FLAG_STEM_RE.search(low) is not None
 
 
 def redact_argv(argv: Sequence[str]) -> List[str]:
-    """A copy of `argv` that is safe to write down: no value of a credential flag, no secret-named
-    `NAME=value`, no `Bearer`/`Basic` credential, no URL userinfo."""
+    """A copy of `argv` that is safe to write down.
+
+    Hidden: the value of a credential flag (the next word, or the text after `=`), that is `-H`, `-u`, `-b`,
+    `-U` for curl, `--user`, `--proxy-user` and every long flag whose name holds a sensitive stem (token,
+    secret, passw, key, auth, cookie, session, bearer); a secret-named `NAME=value`; the word after a bare
+    `Bearer` or `Basic`. Every other argument goes through the text masker (`masking.mask_text`): URL userinfo,
+    `Bearer`/`Basic` credentials, secret-named query values, and the values of secret-sounding names in
+    `NAME=value`, `NAME: value` and `"name": "value"` pairs such as a JSON body."""
+    args = [str(raw) for raw in argv]
+    short = SECRET_FLAGS_SHORT | _CURL_SHORT if tools.tool_of(args) == "curl" else SECRET_FLAGS_SHORT
     shown: List[str] = []
     hide_next = False
-    for raw in argv:
-        arg = str(raw)
+    for arg in args:
         if hide_next:
             shown.append("***")
             hide_next = False
-        elif _is_secret_flag(arg) or arg.lower() in ("bearer", "basic"):
+        elif (arg in short or (arg.startswith("--") and "=" not in arg and _secret_long_flag(arg))
+              or arg.lower() in ("bearer", "basic")):
             shown.append(arg)
             hide_next = True
         else:
-            if len(arg) > 2 and arg[:2] in SECRET_FLAGS_SHORT and arg[2] not in "-=":
+            if len(arg) > 2 and arg[:2] in short and arg[2] not in "-=":
                 arg = arg[:2] + "***"            # `-uUSER:PASS`, `-HAuthorization: ...`
             m = _ASSIGN_RE.fullmatch(arg)
-            if m is not None and (_is_secret_flag(m.group(1)) or _NAME_RE.search(m.group(1))):
-                arg = m.group(1) + "=***"
-            shown.append(redact_text(arg))
+            if m is not None:
+                name = m.group(1)
+                if (name in short or (name.startswith("--") and _secret_long_flag(name))
+                        or _NAME_RE.search(name)):
+                    arg = name + "=***"
+            shown.append(mask_text(arg))
     return shown
 
 
@@ -376,14 +355,55 @@ def _is_ip_literal(text: str) -> bool:
     return True
 
 
+_CHUNK_SPLIT_RE = re.compile(r"""[\s'",]+""")
+_EQUALS_SLASHES_RE = re.compile(r"=//")
+_IP_LITERAL_CHARS = 64          # an IP literal with a port is shorter than this
+
+
+def _candidates(arg: str) -> List[str]:
+    """The URLs an argument names, each cut at the next one.
+
+    A URL starts at every `http://`, `https://`, `ws://` or `wss://` (any case) anywhere in the argument, and a
+    scheme-relative `//host` starts at the beginning of the argument or right after an `=`. It runs to the next
+    white space, quote or comma, or to where the next URL starts, so each character is read once: every pattern
+    starts with a literal and the pieces never overlap (linear time on a hostile argument).
+    """
+    found: List[str] = []
+    for chunk in _CHUNK_SPLIT_RE.split(arg):
+        if not chunk:
+            continue
+        starts = {m.start() for m in _URL_START_RE.finditer(chunk)}
+        starts.update(m.start() + 1 for m in _EQUALS_SLASHES_RE.finditer(chunk))
+        if chunk.startswith("//"):
+            starts.add(0)
+        ordered = sorted(starts)
+        for k, start in enumerate(ordered):
+            found.append(chunk[start:ordered[k + 1] if k + 1 < len(ordered) else len(chunk)])
+    return found
+
+
 def _argv_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
-    """Every URL or IP literal the command line names: a whole argument or the text after any `=`."""
+    """Every URL or IP literal the command line names, with the index of the argument that holds it.
+
+    URLs: see `_candidates`. IP literals: a whole argument, or the text after an `=`; only the last 64
+    characters of an argument can hold one, so the check never slices per `=`."""
     found: List[Tuple[int, str]] = []
+    seen = set()
+
+    def add(index: int, piece: str) -> None:
+        if piece and piece not in seen:
+            seen.add(piece)
+            found.append((index, piece))
+
     for index, arg in enumerate(cmd):
-        pieces = [arg] + [arg[i + 1:] for i, ch in enumerate(arg) if ch == "="]
-        for piece in pieces:
-            if piece and (_URL_START_RE.match(piece) or _is_ip_literal(piece)):
-                found.append((index, piece))
+        for candidate in _candidates(arg):
+            add(index, candidate)
+        tail = arg[-_IP_LITERAL_CHARS:]
+        if len(arg) <= _IP_LITERAL_CHARS and _is_ip_literal(arg):
+            add(index, arg)
+        for position, char in enumerate(tail):
+            if char == "=" and _is_ip_literal(tail[position + 1:]):
+                add(index, tail[position + 1:])
     return found
 
 

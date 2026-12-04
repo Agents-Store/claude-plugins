@@ -52,9 +52,12 @@ writes an `action.refused` entry, when:
 - the command is a shell or runs a command string the guard cannot read (`shell-wrapper`);
 - the tool needs a higher class than declared (`class-too-low`; the refusal names `required_class`);
 - the decision is not allow (its own reason, `verdict` ask or deny);
-- the command line holds a URL (`http`, `https`, `ws`, `wss`) or an IP literal, as a whole argument or
-  after an `=`, that scope does not allow for the declared class (`argv-out-of-scope`; the refusal
-  names `argument`, redacted, and `argument_reason`);
+- the command line names a URL or an IP literal that scope does not allow for the declared class
+  (`argv-out-of-scope`; the refusal names `argument`, redacted, and `argument_reason`). A URL starts at
+  `http://`, `https://`, `ws://` or `wss://`, in any case, anywhere in an argument (`-uhttp://host` too);
+  a scheme-relative `//host` counts at the start of an argument or right after an `=`. It runs to the
+  next white space, quote or comma, or to where the next URL starts, and a candidate that does not
+  parse is refused. An IP literal, with or without a port, counts as a whole argument or after an `=`;
 - the rate limit would make it wait longer than five minutes (`rate-limited`).
 
 Otherwise it takes a token from the target's bucket (`third-party` at the default rate for a
@@ -64,8 +67,9 @@ stdout, stderr and stdin through, and writes `action.end`. The exit code is the 
 is killed by a signal gives 128 plus the signal. A ledger that cannot be written stops the command
 before it starts (exit 5).
 
-Residual risk: bare host names, network ranges and target lists inside files named by an argument are
-not seen. The argv check is a net, not a sandbox.
+Residual risk: bare host names, network ranges, target lists inside files named by an argument, and a URL
+that a tool assembles from separate arguments (host and path apart) are not seen. The argv check is a
+net, not a sandbox.
 
 ## Reason codes
 
@@ -124,12 +128,15 @@ target, class, flow and scope hash. The default lifetime is 120 minutes, at most
 
 Nothing below reaches the ledger, a refusal or any output:
 
-- the value after `-H`, `--header`, `-u`, `--user`, `--password`, `--pass`, `--token`, `--api-key`,
-  `--secret`, `--cookie`, `-b`, and the value of the same flags written `--flag=value`;
-- the value of `NAME=value` when NAME contains `token`, `secret`, `passw`, `key`, `auth`, `cookie` or
-  `session`, in any case;
-- the credential after `Bearer` or `Basic`, and secret-named query parameters of a URL;
-- URL userinfo: `https://***@host`.
+- the value of a credential flag, the next word or the text after `=`: `-H`, `-u`, `-b`, `--header`,
+  `--user`, `--proxy-user`, `-U` when the tool is `curl`, and every long flag whose name holds one of
+  the stems `token`, `secret`, `passw`, `key`, `auth`, `cookie`, `session` or `bearer`, in any case.
+  The rule is by name stem, not a list of flags, so `--client-secret` and `--oauth2-bearer` are covered;
+- the value of `NAME=value` when NAME contains one of those stems (except `bearer`);
+- in every other argument, what the text masker of the guard hides: the credential after `Bearer` or
+  `Basic`, secret-named query parameters of a URL, URL userinfo (`https://***@host`), and the value
+  after a secret-sounding name in `NAME=value`, `NAME: value` and `"name": "value"` pairs, such as a
+  JSON body (`{"password":"***"}`). `true`, `false` and `null` stay.
 
 The scope check sees the real command line; only what is written or printed is redacted.
 
