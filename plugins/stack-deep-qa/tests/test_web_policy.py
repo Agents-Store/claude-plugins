@@ -126,6 +126,16 @@ class Policy(unittest.TestCase):
         self.assertIsNone(origins.find_chromium(env))
         self.assertIsNone(origins.find_chromium({"DEEP_QA_TOOLS_DIR": str(tools / "nowhere")}))
 
+    def test_the_spec_project_config_pins_the_policy_and_keeps_no_trace(self):  # ledger T8, security review H4
+        config = (ASSETS / "playwright.config.ts").read_text()
+        for needle in ("'--host-resolver-rules=' + policy.host_resolver_rules", "process.env.DEEP_QA_POLICY",
+                       "serviceWorkers: 'block'", "trace: 'off'", "video: 'off'", "screenshot: 'only-on-failure'",
+                       "DEEP_QA_POLICY is not set", "retries: 0", "workers: 1"):
+            self.assertIn(needle, config)
+        for forbidden in ("retain-on-failure", "trace: 'on'", "on-first-retry", "video: 'on'", "retain-on-first-failure",
+                          "storageState"):
+            self.assertNotIn(forbidden, config)
+
     def test_policy_blocks_websockets_and_service_workers(self):              # Review Focus 1
         fixture = (ASSETS / "deep-qa-fixture.ts").read_text()
         for needle in ("routeWebSocket", "serviceWorkers: 'block'", "abort('blockedbyclient')",

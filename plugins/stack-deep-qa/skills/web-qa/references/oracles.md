@@ -44,10 +44,12 @@ value has a different one. `route` is the page path found in the error, else the
 
 ## Evidence
 
-Attachments with a `path` (traces, screenshots, video) are copied to `evidence/web/<flow>/<id>/` of the run when the file is
+Attachments with a `path` are copied only when they are screenshots (`.png`, `.jpg`, `.jpeg`); a trace or a video holds the typed passwords
+and the request headers, so the spec project records neither (`trace` and `video` are `off` in `assets/playwright.config.ts`) and no other
+file type is ever copied. A screenshot is copied to `evidence/web/<flow>/<id>/` of the run when the file is
 a regular file inside `web/project/`, reached without a symlink, and at most 100 MiB. Any other path (outside the project,
 a symlink, too big) is not read and is counted in `refused_paths`; a nonzero count means a report named a file it should
 not have, which is worth a look. Candidates list the copies as `evidence/web/...` paths, up to 12 per candidate. A security
-finding needs evidence; a web bug is stronger with the trace.
+finding needs evidence; a web bug is stronger with the screenshot. Masking evidence by the value of a role's secret is not done yet.
 
 Everything that goes into a candidate passes `masking.mask_text`, and a secret in an error message appears as `***`.

@@ -111,7 +111,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/pw_project.py" --root "$ROOT" test --run "$
 
 `test` refuses (exit 2) a spec that breaks the rules above, then runs the spec up to `--attempts` times (at most 10)
 through `qa_guard.py run` at the flow's class, with `DEEP_QA_POLICY`, `DEEP_QA_BASE_URL` and the JSON report path in the
-environment. Reports are `project/results/<flow>-<n>.json` and logs `<flow>-<n>.log`; traces and screenshots of failures
+environment. Reports are `project/results/<flow>-<n>.json` and logs `<flow>-<n>.log`; screenshots of failures
 are in `project/test-results/`. It exits 0 when the attempts ran, whatever their result; 3, 4 and 125 come from the guard
 and stop the loop (3: it asks for an approval, 4: denied, 125: it did not start); 4 is also a missing tool, a base URL
 outside the scope or a failed `sandbox.py reset`; 5 is bad state. When the run has a sandbox, a flow above `observe` is

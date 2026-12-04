@@ -72,8 +72,8 @@ extend the scope, never reword the class. A `mutate` on production asks for an a
 ## Evidence
 
 Screenshots (`--filename=...`) and snapshots stay in `.deep-qa/runs/<run>/web/`. A finding refers to evidence copied to
-`evidence/web/<flow>/...` of the run, which `pw_results.py` does for the traces and screenshots of failed specs. Traces
-and HAR files can hold test-account data; they never leave `.deep-qa/`.
+`evidence/web/<flow>/...` of the run, which `pw_results.py` does for the screenshots of failed specs (it copies no trace, video or HAR). HAR files
+and anything else the browser records can hold test-account data; they never leave `.deep-qa/`.
 
 ## Budget
 

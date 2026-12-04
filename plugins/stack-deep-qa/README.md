@@ -112,7 +112,7 @@ All state is files under `.deep-qa/` in the project under test. Nothing is writt
     ├── plan.json            tasks, statuses, token budget
     ├── ledger.jsonl         append-only, hash-chained
     ├── findings.jsonl       one finding per line
-    ├── evidence/            traces, screenshots, response bodies
+    ├── evidence/            screenshots, response bodies (no traces or videos)
     ├── report.md            the report
     ├── findings.sarif       confirmed security findings
     └── junit/deep-qa.xml    one test suite per surface

@@ -14,7 +14,9 @@ export default defineConfig({
   reporter: [['list'], ['json']],
   use: {
     baseURL: process.env.DEEP_QA_BASE_URL,
-    trace: 'retain-on-failure',
+    // no trace and no video: they hold typed values and request headers, and nothing outside the project folder may keep them
+    trace: 'off',
+    video: 'off',
     screenshot: 'only-on-failure',
     serviceWorkers: 'block',
     // Chromium answers every host name that the scope does not list with "not found", redirect hops included

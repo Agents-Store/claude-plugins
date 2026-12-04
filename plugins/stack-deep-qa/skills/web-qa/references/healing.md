@@ -60,7 +60,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/heal_check.py" --before "$PROJECT/heal/$FLO
 
 When `heal_check.py` refuses, or the healed spec still fails the same way, do not edit the assertion or the expected value
 to make it pass. Restore the original spec. Look at what the app does: if the page no longer offers what the flow needs
-(the button is gone, the status text changed), that is a finding candidate for the verifier, with the trace of the failing
+(the button is gone, the status text changed), that is a finding candidate for the verifier, with the screenshot of the failing
 run as evidence. State plainly that the test is right and the app is wrong, or that the flow needs a human decision. A
 spec that was healed stays in the run's `web/project/specs/` and is not copied into the user's project; regression tests go
 into the project only on a separate branch and after the human agreed.

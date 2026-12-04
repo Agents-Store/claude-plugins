@@ -17,7 +17,8 @@ attempt) and returns `{candidates, heal, blocked, skipped, refused_paths, other}
   did not validate, so that nothing disappears silently.
 
 Reports are tool output and so untrusted: bounded size, strict UTF-8, bounded nesting, bounded test count; every text
-goes through `masking.mask_text`. Evidence files (traces, screenshots) are copied from the project folder to
+goes through `masking.mask_text`. Evidence files (screenshots only: `.png`, `.jpg`, `.jpeg`; a trace or a video holds the typed
+passwords and the request headers, so no other attachment is ever copied) are copied from the project folder to
 `evidence/web/<flow>/<signature>/` of the run and nowhere else. Exit codes: 0 ok, 2 usage, 5 no report could be read.
 """
 from __future__ import annotations
@@ -51,6 +52,7 @@ BODY_BYTES = 1048576
 MAX_ENTRIES = 1000
 MAX_CANDIDATES = 1000
 MAX_EVIDENCE = 12
+EVIDENCE_SUFFIXES = (".png", ".jpg", ".jpeg")      # a trace or a video holds typed values and request headers: never evidence
 SIGNATURE_CHARS = 200
 TITLE_CHARS = 120
 TEXT_CHARS = 300
@@ -344,7 +346,7 @@ class _Collector:
                 oracles = _attachment_json(self.project, attachment, self.refused) or oracles
             elif name == AXE_ATTACHMENT:
                 axe = _attachment_json(self.project, attachment, self.refused) or axe
-            elif isinstance(attachment.get("path"), str):
+            elif isinstance(attachment.get("path"), str) and attachment["path"].lower().endswith(EVIDENCE_SUFFIXES):
                 verdict, path = _file_in_project(self.project, attachment["path"])
                 if verdict == "refused":
                     self.refused.add(attachment["path"])

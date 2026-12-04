@@ -21,6 +21,7 @@ class Results(unittest.TestCase):
         self.run_dir = self.root / ".deep-qa/runs" / RUN
         (self.run_dir / "web/project/test-results").mkdir(parents=True)
         (self.run_dir / "web/project/test-results/trace.zip").write_bytes(b"PK")
+        (self.run_dir / "web/project/test-results/shot.png").write_bytes(b"png")
 
     def report(self, name, text=None):
         path = self.run_dir / "web/project/results" / name
@@ -154,11 +155,11 @@ class Results(unittest.TestCase):
     def test_attachment_paths_outside_the_project_are_refused(self):          # Review Focus 2
         doc = self.fail_doc()
         res = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]
-        res["attachments"] = [{"name": "trace", "contentType": "application/zip", "path": "/tmp/outside.txt"},
-                              {"name": "trace", "contentType": "application/zip",
-                               "path": str(self.run_dir / "web/project/../../../../escape.zip")},
-                              {"name": "trace", "contentType": "application/zip",
-                               "path": str(self.run_dir / "web/project/test-results/trace.zip")}]
+        res["attachments"] = [{"name": "shot", "contentType": "image/png", "path": "/tmp/outside.png"},
+                              {"name": "shot", "contentType": "image/png",
+                               "path": str(self.run_dir / "web/project/../../../../escape.png")},
+                              {"name": "shot", "contentType": "image/png",
+                               "path": str(self.run_dir / "web/project/test-results/shot.png")}]
         out = pw_results.candidates([self.report("a.json", json.dumps(doc)), self.report("b.json", json.dumps(doc))],
                                     run_dir=self.run_dir, flow="checkout")
         self.assertEqual(out["refused_paths"], 2)
@@ -183,12 +184,29 @@ class Results(unittest.TestCase):
             self.assertEqual((self.run_dir / e).read_bytes(), b"png")
         self.assertFalse(list((self.run_dir / "evidence").rglob("link.png")))
 
-    def test_an_oversize_attachment_is_refused(self):
+    def test_only_images_are_copied_as_evidence(self):                          # security review H4
         project = self.run_dir / "web/project"
-        (project / "test-results/big.zip").write_bytes(b"x" * 20)
+        names = {"trace.zip": "application/zip", "video.webm": "video/webm", "net.har": "application/json",
+                 "notes.txt": "text/plain", "page.html": "text/html", "noext": "application/octet-stream",
+                 "a.zip.png.zip": "image/png", "shot.PNG": "image/png", "photo.jpg": "image/jpeg",
+                 "photo2.jpeg": "image/jpeg", "anim.gif": "image/gif"}
+        for name in names:
+            (project / "test-results" / name).write_bytes(b"data")
         doc = self.fail_doc()
         doc["suites"][0]["specs"][0]["tests"][0]["results"][0]["attachments"] = [
-            {"name": "trace", "contentType": "application/zip", "path": str(project / "test-results/big.zip")}]
+            {"name": name, "contentType": kind, "path": str(project / "test-results" / name)} for name, kind in names.items()]
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        copied = {e.rsplit("/", 1)[1] for c in out["candidates"] for e in c.get("evidence", [])}
+        self.assertEqual(copied, {"shot.PNG", "photo.jpg", "photo2.jpeg"})
+        self.assertEqual({p.name for p in (self.run_dir / "evidence").rglob("*") if p.is_file()}, copied)
+        self.assertEqual(out["refused_paths"], 0)
+
+    def test_an_oversize_attachment_is_refused(self):
+        project = self.run_dir / "web/project"
+        (project / "test-results/big.png").write_bytes(b"x" * 20)
+        doc = self.fail_doc()
+        doc["suites"][0]["specs"][0]["tests"][0]["results"][0]["attachments"] = [
+            {"name": "shot", "contentType": "image/png", "path": str(project / "test-results/big.png")}]
         saved = dict(pw_results.LIMITS)
         self.addCleanup(lambda: pw_results.LIMITS.update(saved))
         pw_results.LIMITS["copy_bytes"] = 10
