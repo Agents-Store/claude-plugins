@@ -40,12 +40,25 @@ try {
   const routes = [];
   const sockets = [];
   const listeners = {};
+  const apiRequest = () => ({
+    tracing: { chunks: 1 }, dispose: async () => 'disposed',
+    get: async () => 'real-get', _innerFetch: async () => 'real-fetch',
+  });
   const context = {
+    request: apiRequest(),
     route: async (pattern, handler) => routes.push({ pattern: String(pattern), handler }),
     routeWebSocket: async (pattern, handler) => sockets.push({ pattern: String(pattern), handler }),
     on: (event, handler) => { listeners['context:' + event] = handler; },
   };
   const ctx = await setup(fixtures.context, { context, _deepQa: state.value });
+  const outcome = async (fn) => { try { return { ok: String(await fn()) }; } catch (error) { return { error: String(error.message) }; } };
+  out.contextRequest = {
+    get: await outcome(() => context.request.get('x')),
+    fetch: await outcome(() => context.request._innerFetch({})),
+    tracing: context.request.tracing.chunks,
+    dispose: await outcome(() => context.request.dispose()),
+  };
+  out.requestFixture = await outcome(async () => (await setup(fixtures.request, { request: { tag: 'base' }, _deepQa: state.value })).value.tag);
   out.patterns = { route: routes.map((r) => r.pattern), websocket: sockets.map((s) => s.pattern) };
 
   out.requests = [];
@@ -67,7 +80,7 @@ try {
     out.sockets.push({ url, calls });
   }
 
-  const page = { on: (event, handler) => { listeners[event] = handler; } };
+  const page = { request: apiRequest(), on: (event, handler) => { listeners[event] = handler; } };
   const pg = await setup(fixtures.page, { page, context, _deepQa: state.value, baseURL: 'https://shop.example.test' });
   const response = (url, status, method = 'GET') => ({ url: () => url, status: () => status, request: () => ({ method: () => method }) });
   const failed = (url, errorText, method = 'GET') => ({ url: () => url, method: () => method, failure: () => ({ errorText }) });
@@ -79,6 +92,10 @@ try {
   listeners.requestfailed(failed('https://evil.example.com/x', 'net::ERR_BLOCKED_BY_CLIENT'));
   listeners.requestfailed(failed('https://redirect.example.net/y', 'net::ERR_NAME_NOT_RESOLVED'));
   out.hookedContextPages = typeof listeners['context:page'];
+  out.pageRequest = { get: await outcome(() => page.request.get('x')), tracing: page.request.tracing.chunks };
+  const popup = { request: apiRequest(), on: () => {} };
+  listeners['context:page'](popup);
+  out.popupRequest = await outcome(() => popup.request.get('x'));
 
   await pg.teardown();
   await ctx.teardown();

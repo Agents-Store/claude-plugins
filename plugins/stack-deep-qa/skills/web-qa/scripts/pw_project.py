@@ -3,7 +3,11 @@
 `init` writes the browser policy, copies the fixture, the policy module and the config from `assets/` and links
 `node_modules` to the provisioned `web-node` install. `test` runs one flow's spec through the guard at the
 flow's class, up to N attempts; a flow above observe gets `sandbox.py reset` between attempts. It prints
-`{"attempts": [{"n", "exit", "report", "log"}]}` and exits 0 when the attempts ran, whatever their result. When the
+`{"attempts": [{"n", "exit", "report", "log"}]}` and exits 0 when the attempts ran, whatever their result. Before it
+runs anything it refuses (exit 2) a spec, or a helper under `specs/`, whose code reaches around the browser
+policy: it takes `request`, `browser` or `playwright` from the test arguments, or uses `.request`, `.browser()`,
+`newContext(`, `launch(`, `launchPersistentContext(` or `connectOverCDP(`. The scan skips comments and string
+text; it is a small scanner, not a parser. When the
 guard asks for an approval or refuses to start the spec, the loop stops and that exit code (3, 4 or 125) is
 returned. Other exit codes: 2 usage, 4 a tool is not installed or the base URL is outside the scope, 5 bad state.
 """
@@ -16,9 +20,10 @@ sys.dont_write_bytecode = True
 import argparse
 import json
 import os
+import re
 import shutil
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Sequence
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 _HERE = Path(__file__).resolve().parent
 for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
@@ -39,6 +44,8 @@ DEFAULT_ATTEMPTS = 3
 MAX_ATTEMPTS = 10
 ATTEMPT_TIMEOUT = 1800.0
 MAX_LOG_BYTES = 262144
+MAX_SPEC_BYTES = 2097152
+SOURCE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
 GUARD_CODES = (3, 4, 125)
 NODE_TOOL, BROWSER_TOOL = "web-node", "playwright-chromium"
 NODE_BIN = Path("node_modules") / ".bin" / "playwright"
@@ -147,6 +154,135 @@ def _spec_path(flow: dict) -> str:
     return spec
 
 
+# ---------------------------------------------------------------- the spec scan
+
+_REGEX_AFTER = re.compile(r"(?:[(,=:\[!&|?{};]|\b(?:return|typeof|case|in|of|delete|void|throw|new|else|do))$")
+_NAMES_BANNED = ("request", "browser", "playwright")
+_KEYS_BANNED = ("request", "browser", "newContext", "launch", "launchPersistentContext", "connectOverCDP")
+_CALLS_BANNED = ("newContext", "launch", "launchPersistentContext", "connectOverCDP")
+_PATTERN_ARGS = re.compile(r"[(,]\s*\{([^{}]*)\}\s*[):=,]")
+_PATTERN_ASSIGNED = re.compile(r"\{([^{}]*)\}\s*=(?![=>])")
+
+
+class _Code:
+    """The code of a TypeScript or JavaScript file with comments and string text blanked out; template
+    expressions (`${...}`) stay code. `keys` holds string literals written as `[...]` property keys."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.out: List[str] = []
+        self.keys: List[str] = []
+        self.end = self.run(0, False)
+
+    def tail(self) -> str:
+        return "".join(self.out[-24:]).rstrip()
+
+    def run(self, i: int, in_expression: bool) -> int:
+        text, n, depth = self.text, len(self.text), 0
+        while i < n:
+            c, nxt = text[i], text[i + 1:i + 2]
+            if c == "/" and nxt == "/":
+                i = text.find("\n", i)
+                i = n if i < 0 else i
+                self.out.append(" ")
+            elif c == "/" and nxt == "*":
+                i = text.find("*/", i + 2)
+                i = n if i < 0 else i + 2
+                self.out.append(" ")
+            elif c in "'\"":
+                j = i + 1
+                while j < n and text[j] != c and text[j] != "\n":
+                    j += 2 if text[j] == "\\" else 1
+                if self.tail().endswith("["):
+                    self.keys.append(text[i + 1:j])
+                self.out.append(" ")
+                i = j + 1
+            elif c == "`":
+                i = self.template(i + 1)
+            elif c == "/" and (not self.tail() or _REGEX_AFTER.search(self.tail())):
+                j, in_class = i + 1, False
+                while j < n and text[j] != "\n" and (in_class or text[j] != "/"):
+                    if text[j] == "\\":
+                        j += 1
+                    elif text[j] == "[":
+                        in_class = True
+                    elif text[j] == "]":
+                        in_class = False
+                    j += 1
+                self.out.append(" ")
+                i = j + 1
+            else:
+                if in_expression and c == "}" and depth == 0:
+                    return i + 1
+                depth += 1 if c == "{" else -1 if c == "}" else 0
+                self.out.append(c)
+                i += 1
+        return n
+
+    def template(self, i: int) -> int:
+        text, n, start = self.text, len(self.text), i
+        plain = True
+        while i < n and text[i] != "`":
+            if text[i] == "\\":
+                i += 2
+            elif text[i] == "$" and text[i + 1:i + 2] == "{":
+                plain = False
+                self.out.append(" ( ")
+                i = self.run(i + 2, True)
+                self.out.append(" ) ")
+            else:
+                i += 1
+        if plain and self.tail().endswith("["):
+            self.keys.append(text[start:i])
+        self.out.append(" ")
+        return i + 1
+
+
+def refused_token(text: str) -> Optional[str]:
+    """The first way `text` reaches around the browser policy, or None. Not a parser: it reads code with
+    comments and string text skipped, so a name built at run time (`page['req' + 'uest']`) is not seen; the
+    run-time denial in the fixture and the Chromium resolver rule are the other layers."""
+    scan = _Code(text)
+    code = "".join(scan.out)
+    for key in scan.keys:
+        if key in _KEYS_BANNED:
+            return "[%r]" % key
+    if re.search(r"\.\s*request\b(?!\s*\()", code):
+        return ".request"            # the APIRequestContext property; `route.request()` and `response.request()` are calls
+    if re.search(r"\.\s*browser\s*\(", code):
+        return ".browser()"
+    for name in _CALLS_BANNED:
+        if re.search(r"\b%s\s*\(" % name, code):
+            return "%s(" % name
+    for pattern in (_PATTERN_ARGS, _PATTERN_ASSIGNED):
+        for found in pattern.finditer(code):
+            for part in found.group(1).split(","):
+                name = re.split(r"[:=]", part.strip().lstrip("."))[0].strip()
+                if name in _NAMES_BANNED:
+                    return "destructured %s" % name
+    return None
+
+
+def _scan_files(project: Path, spec: str) -> List[Path]:
+    """The spec and the helpers beside it: every source file under specs/ that is not another flow's spec."""
+    chosen = [project / spec]
+    for path in sorted((project / "specs").rglob("*")):
+        if path.is_file() and path.suffix in SOURCE_SUFFIXES and ".spec." not in path.name and path not in chosen:
+            chosen.append(path)
+    return [p for p in chosen if p.is_file()]
+
+
+def check_spec(project: Path, spec: str) -> None:
+    """Refuse (Refused, code 2) when the spec or a helper reaches around the browser policy."""
+    for path in _scan_files(project, spec):
+        if path.stat().st_size > MAX_SPEC_BYTES:
+            raise Refused("%s is larger than %d bytes" % (path.name, MAX_SPEC_BYTES))
+        token = refused_token(path.read_bytes().decode("utf-8", "replace"))
+        if token is not None:
+            raise Refused("%s reaches around the browser policy (%s): use the page and context fixtures from "
+                          "deep-qa-fixture.ts and drive the app through the page" % (path.relative_to(project), token))
+
+
 def _save_log(path: Path, out: str, err: str) -> None:
     text = mask_text("%s\n%s" % (out, err))
     path.write_bytes(text.encode("utf-8", "replace")[:MAX_LOG_BYTES])
@@ -169,6 +305,7 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
     spec = _spec_path(flow)
     if not (project / spec).is_file():
         _warn("warning: %s does not exist yet" % spec)
+    check_spec(project, spec)
     install = _node_install(environ)
     browsers = _browsers_path(environ)
     if not browsers.is_dir():

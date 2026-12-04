@@ -11,7 +11,7 @@ import pw_project
 RUN = "20261204-101500-abcd"
 
 
-class Project(unittest.TestCase):
+class ProjectCase(unittest.TestCase):
     def setUp(self):
         self.root = make_project(self, {".deep-qa/scope.yml": (PLUGIN / "tests/fixtures/web/scope.yml").read_text()})
         (self.root / ".deep-qa/runs" / RUN).mkdir(parents=True)
@@ -29,6 +29,16 @@ class Project(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return pw_project.main(["--root", str(self.root), *args])
 
+    def write_flow(self, cls):
+        self.main("init", "--run", RUN, "--base", "http://localhost:%d" % 3000)
+        flows = {"schema": "deep-qa/flows@1", "flows": [{"id": "checkout", "surface": "web", "role": "guest", "risk": [],
+                 "class": cls, "title": "t", "steps": [], "status": "planned", "result": None,
+                 "spec": "specs/checkout.spec.ts"}]}
+        (self.root / ".deep-qa/runs" / RUN / "flows.json").write_text(json.dumps(flows))
+        self.calls.clear()
+
+
+class Project(ProjectCase):
     def test_init_writes_config_fixture_and_links_modules(self):
         self.assertEqual(self.main("init", "--run", RUN, "--base", "http://localhost:%d" % 3000), 0)
         proj = self.root / ".deep-qa/runs" / RUN / "web/project"
@@ -45,14 +55,6 @@ class Project(unittest.TestCase):
     def test_init_needs_the_web_node_install(self):
         self.env["DEEP_QA_TOOLS_DIR"] = str(self.tools / "nowhere")
         self.assertEqual(self.main("init", "--run", RUN, "--base", "http://localhost:%d" % 3000), 4)
-
-    def write_flow(self, cls):
-        self.main("init", "--run", RUN, "--base", "http://localhost:%d" % 3000)
-        flows = {"schema": "deep-qa/flows@1", "flows": [{"id": "checkout", "surface": "web", "role": "guest", "risk": [],
-                 "class": cls, "title": "t", "steps": [], "status": "planned", "result": None,
-                 "spec": "specs/checkout.spec.ts"}]}
-        (self.root / ".deep-qa/runs" / RUN / "flows.json").write_text(json.dumps(flows))
-        self.calls.clear()
 
     def test_test_command_runs_through_the_guard_with_the_policy(self):
         self.write_flow("observe")
@@ -118,3 +120,89 @@ class Project(unittest.TestCase):
         doc["flows"][0]["spec"] = "specs/../../escape.ts"
         path.write_text(json.dumps(doc))
         self.assertEqual(self.main("test", "--run", RUN, "--flow", "checkout"), 2)
+
+
+NORMAL_SPEC = """import { test, expect, checkA11y } from '../deep-qa-fixture.ts';
+// page.request and browser.newContext( in a comment are not code
+test('checkout', async ({ page, context }) => {
+  await page.route('**/api/*', (route) => route.fulfill({ body: route.request().method() }));
+  page.on('response', (response) => response.request().url());
+  const note = 'launch( and .request in a string, ' + `${page.url()} newContext( in a template`;
+  await page.goto('/');
+  await expect(page.getByText(/it's "fine"/)).toBeVisible();
+  await checkA11y(page);
+});
+"""
+REFUSED = [
+    ("destructured request", "test('a', async ({ page, request }) => { await request.get('/'); });"),
+    ("destructured request", "test('a', async ({ request: api }) => {});"),
+    ("destructured browser", "test.beforeAll(async ({ browser }) => {});"),
+    ("destructured playwright", "test('a', async ({ playwright }) => {});"),
+    ("destructured request", "const { request } = fixtures;"),
+    (".request", "await page.request.get('/');"),
+    (".request", "await context.request.post('/');"),
+    (".request", "await page?.request.get('/');"),
+    (".request", "const r = `${page.request}`;"),
+    (".browser()", "const b = context.browser();"),
+    ("newContext(", "const c = await b.newContext();"),
+    ("launch(", "const b = await chromium.launch();"),
+    ("launchPersistentContext(", "await chromium.launchPersistentContext('d');"),
+    ("connectOverCDP(", "await chromium.connectOverCDP('ws://localhost');"),
+    ("['request']", "await page['request'].get('/');"),
+    (".request", "const s = 'it\\'s'; page.request.get('/');"),
+    (".request", "const re = /[\"']/; page.request.get('/');"),
+]
+
+
+class SpecScan(unittest.TestCase):
+    def test_normal_spec_is_not_refused(self):
+        self.assertIsNone(pw_project.refused_token(NORMAL_SPEC))
+
+    def test_each_way_around_the_policy_is_named(self):
+        for token, code in REFUSED:
+            with self.subTest(code=code):
+                found = pw_project.refused_token(code)
+                self.assertIsNotNone(found, code)
+                self.assertIn(token, found)
+
+
+class SpecRefusal(ProjectCase):
+    def put(self, name, text):
+        path = self.root / ".deep-qa/runs" / RUN / "web/project/specs" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def run_test(self):
+        err = io.StringIO()
+        with mock.patch.object(pw_project, "RUNNER", self.fake), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "1"])
+        return code, err.getvalue()
+
+    def test_a_normal_spec_runs(self):
+        self.write_flow("observe")
+        self.put("checkout.spec.ts", NORMAL_SPEC)
+        code, _err = self.run_test()
+        self.assertEqual((code, len(self.calls)), (0, 1))
+
+    def test_each_refused_spec_exits_2_before_anything_runs(self):
+        self.write_flow("observe")
+        for token, code_text in REFUSED:
+            with self.subTest(code=code_text):
+                self.put("checkout.spec.ts", code_text)
+                code, err = self.run_test()
+                self.assertEqual(code, 2)
+                self.assertEqual(self.calls, [])
+                self.assertIn(token, err)
+                self.assertIn("specs/checkout.spec.ts", err)
+
+    def test_a_helper_is_scanned_but_another_flows_spec_is_not(self):
+        self.write_flow("observe")
+        self.put("checkout.spec.ts", NORMAL_SPEC)
+        self.put("other.spec.ts", "await page.request.get('/');")
+        self.assertEqual(self.run_test()[0], 0)
+        self.put("helpers/login.ts", "export const b = (x: any) => x.newContext();")
+        code, err = self.run_test()
+        self.assertEqual(code, 2)
+        self.assertIn("specs/helpers/login.ts", err)
+        self.assertIn("newContext(", err)

@@ -5,7 +5,10 @@
 // oracles: page errors, 5xx responses and failed requests. Everything is attached to the test as
 // `deep-qa-oracles`; axe results are attached as `deep-qa-axe`. Erasable TypeScript only.
 //
-// Use the `context` and `page` fixtures. A context made by hand with browser.newContext() is not routed.
+// Use the `context` and `page` fixtures only. A context made by hand (browser.newContext(), a manual launch) is not
+// routed, and API requests (the `request` fixture, page.request, context.request, route.fetch) never pass through
+// the routes: with a policy they are refused here at run time, and pw_project.py test refuses a spec that reaches
+// for them before it runs anything.
 import { test as base, expect } from '@playwright/test';
 import type { Page, Route, WebSocketRoute } from '@playwright/test';
 import { AxeBuilder } from '@axe-core/playwright';
@@ -19,6 +22,10 @@ export const REQUIRE_POLICY = true;
 const MAX_ENTRIES = 1000;
 const MAX_TEXT = 400;
 const BLOCKED_BY_US = /blocked_?by_?client/i;
+const API_METHODS = ['get', 'post', 'put', 'patch', 'delete', 'head', 'fetch', '_innerFetch', 'storageState'];
+const API_DENIED =
+  'deep-qa: API requests (the request fixture, page.request, context.request, route.fetch) are not allowed: ' +
+  'they bypass the browser origin policy. Drive the app through the page.';
 const AXE_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
 
 type Entry = Record<string, unknown>;
@@ -46,6 +53,25 @@ function pathOf(url: string): string {
   } catch {
     return 'invalid';
   }
+}
+
+// Replaces owner.request (a page's or a context's APIRequestContext) with a proxy whose request methods throw;
+// what Playwright itself reads from it (tracing, dispose) passes through.
+function denyApiRequests(owner: any): void {
+  const original = owner.request;
+  if (!original) return;
+  const guard = new Proxy(original, {
+    get(target, prop) {
+      if (typeof prop === 'string' && API_METHODS.includes(prop)) {
+        return () => {
+          throw new Error(API_DENIED);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  Object.defineProperty(owner, 'request', { value: guard, configurable: true, writable: true });
 }
 
 function loadPolicy(): Policy | null {
@@ -82,9 +108,15 @@ export const test = base.extend<{ _deepQa: State }>({
     });
   },
 
+  request: async ({ request, _deepQa }, use) => {
+    if (_deepQa.policy) throw new Error(API_DENIED);
+    await use(request);
+  },
+
   context: async ({ context, _deepQa }, use) => {
     const { policy, blocked } = _deepQa;
     if (policy) {
+      denyApiRequests(context);
       await context.route(/.*/, async (route: Route) => {
         const request = route.request();
         if (allowed(policy, request.url(), request.method())) {
@@ -115,6 +147,7 @@ export const test = base.extend<{ _deepQa: State }>({
     const hook = (target: Page): void => {
       if (hooked.has(target)) return;
       hooked.add(target);
+      if (policy) denyApiRequests(target);
       target.on('pageerror', (error: unknown) => {
         push(oracles, { oracle: 'pageerror', message: clip((error as Error)?.message ?? error) });
       });

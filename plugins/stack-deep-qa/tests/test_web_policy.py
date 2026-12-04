@@ -231,6 +231,28 @@ class FixtureBehaviour(unittest.TestCase):
              "error": "net::ERR_NAME_NOT_RESOLVED"}])
         self.assertEqual(out["hookedContextPages"], "function")
 
+    def test_api_requests_are_refused_at_run_time(self):                        # Ruling T8-c1
+        out = self.drive()
+        denied = "deep-qa: API requests (the request fixture, page.request, context.request, route.fetch) are not allowed"
+        for outcome in (out["contextRequest"]["get"], out["contextRequest"]["fetch"], out["pageRequest"]["get"],
+                        out["popupRequest"], out["requestFixture"]):
+            self.assertTrue(outcome["error"].startswith(denied), outcome)
+        # what Playwright itself reads from them still works
+        self.assertEqual(out["contextRequest"]["tracing"], 1)
+        self.assertEqual(out["contextRequest"]["dispose"], {"ok": "disposed"})
+        self.assertEqual(out["pageRequest"]["tracing"], 1)
+
+    def test_without_a_policy_nothing_is_enforced_and_request_is_the_base_fixture(self):
+        text = (ASSETS / "deep-qa-fixture.ts").read_text()
+        self.assertIn("export const REQUIRE_POLICY = true", text)
+        (self.dir / "deep-qa-fixture.ts").write_text(text.replace("REQUIRE_POLICY = true", "REQUIRE_POLICY = false"))
+        out = self.drive(policy_file=False, requests=[], sockets=[])
+        self.assertNotIn("error", out)
+        self.assertEqual(out["patterns"], {"route": [], "websocket": []})
+        self.assertEqual(out["requestFixture"], {"ok": "base"})
+        self.assertEqual(out["contextRequest"]["get"], {"ok": "real-get"})
+        self.assertEqual(out["pageRequest"]["get"], {"ok": "real-get"})
+
     def test_a_missing_policy_fails_the_test(self):
         out = self.drive(policy_file=False)
         self.assertEqual(out["error"], "DEEP_QA_POLICY is not set: run specs through pw_project.py test")
