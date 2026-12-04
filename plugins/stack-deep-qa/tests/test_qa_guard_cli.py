@@ -268,6 +268,25 @@ class Run(GuardCase):
         r = self.run_tool("http://localhost/", "setsid", "sqlmap", "http://localhost/", cls="active-scan")
         self.assertEqual((r.returncode, json.loads(r.stderr)["required_class"]), (125, "exploit"))
 
+    def test_run_refuses_a_class_bypass_behind_a_launcher(self):                # security review H1
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        marker = self.root / "ran"
+        stub = bin_dir / "hydra"
+        stub.write_text("#!/bin/sh\ntouch %s\n" % marker)
+        stub.chmod(0o755)
+        env = {"PATH": "%s%s%s" % (bin_dir, os.pathsep, os.environ["PATH"])}
+        r = self.guard("run", "--target", "http://localhost/", *OBSERVE, "--", "taskset", "1", "hydra", "-l", "admin",
+                       env=env)
+        self.assertEqual((r.returncode, json.loads(r.stderr)["required_class"]), (125, "exploit"))
+        self.assertFalse(marker.exists())
+        for tail, need in ((("numactl", "--cpunodebind=0", "k6", "run", "x.js"), "load"),
+                           (("uv", "run", "--with", "x", "st", "run", "x"), "active-scan"),
+                           (("unknown-wrapper", "hydra", "x"), "exploit")):
+            r = self.run_tool("http://localhost/", *tail)
+            body = json.loads(r.stderr)
+            self.assertEqual((r.returncode, body["reason"], body["required_class"]), (125, "class-too-low", need), tail)
+
     def test_run_refuses_su_script_and_flock_command_strings_as_shells(self):    # plan 2, task 4
         for tail in (("su", "-c", "nmap http://localhost/", "jane"), ("script", "-c", "nmap http://localhost/", "/tmp/o"),
                      ("flock", "/tmp/l", "-c", "nmap http://localhost/")):

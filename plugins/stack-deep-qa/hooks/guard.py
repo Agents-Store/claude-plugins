@@ -86,6 +86,19 @@ _WRAPPERS: Dict[str, Tuple[FrozenSet[str], int]] = {
     "busybox": (frozenset(), 0),
     "strace": (frozenset(("-o", "-e", "-p", "-s", "-u", "-E", "-a", "-b", "-I", "-O", "-P", "-S", "-X")), 0),
     "chroot": (frozenset(("--userspec", "--groups")), 1),
+    # launchers (security review H1): each runs the command that follows its own options and positional words
+    "taskset": (frozenset(), 1),
+    "chrt": (frozenset(("-T", "-P", "-D", "--sched-runtime", "--sched-period", "--sched-deadline")), 1),
+    "numactl": (frozenset(("-C", "--physcpubind", "-N", "--cpunodebind", "-m", "--membind", "-i", "--interleave",
+                           "-p", "--preferred", "-w", "--weighted-interleave", "-S", "--shm", "-s", "--shmmap")), 0),
+    "unbuffer": (frozenset(), 0),
+    "setpriv": (frozenset(("--reuid", "--regid", "--ruid", "--rgid", "--euid", "--egid", "--groups", "--inh-caps",
+                           "--ambient-caps", "--bounding-set", "--securebits", "--pdeathsig", "--selinux-label",
+                           "--apparmor-profile", "--landlock-access", "--seccomp-filter", "--reset-env-var")), 0),
+    "cpulimit": (frozenset(("-l", "--limit", "-p", "--pid", "-e", "--exe", "-P", "--path")), 0),
+    "nsenter": (frozenset(("-t", "--target", "-S", "--setuid", "-G", "--setgid")), 0),
+    "unshare": (frozenset(("--propagation", "-S", "--setuid", "-G", "--setgid", "--map-user", "--map-group",
+                           "--map-users", "--map-groups", "--monotonic", "--boottime", "-R", "--root", "-w", "--wd")), 0),
 }
 _NPX_VALUE = frozenset(("-p", "--package"))
 _NPX_CALL = _NPX_VALUE | frozenset(("-c", "--call"))
@@ -96,7 +109,12 @@ _HOLE = "\x00"          # stands for the command a substitution produced, in the
 _PIPX_VALUE = frozenset(("--spec", "--python", "--pip-args", "--index-url"))
 _UVX_VALUE = frozenset(("--from", "--with", "-p", "--python", "--index", "--default-index", "--index-url",
                         "--extra-index-url", "--with-requirements", "--env-file", "--directory", "--project"))
-_PYTHON_VALUE = frozenset(("-W", "-X"))
+_UV_RUN_VALUE = frozenset((
+    "--with", "--with-editable", "--with-requirements", "--extra", "--group", "--no-group", "--only-group",
+    "-p", "--python", "--project", "--directory", "--env-file", "--package", "--index", "--default-index",
+    "--index-url", "--extra-index-url", "-f", "--find-links", "--config-file", "--from", "--cache-dir"))
+_POETRY_VALUE = frozenset(("-C", "--directory", "-P", "--project"))
+_PYTHON_VALUE = frozenset(("-W", "-X", "--check-hash-based-pycs"))
 _DOCKER_VALUE = frozenset((
     "-e", "-v", "-p", "-w", "-u", "--name", "--network", "--entrypoint", "--env-file", "--mount", "--platform",
     "--workdir", "--user", "--volume", "--publish",
@@ -649,6 +667,21 @@ class _Peel:
         self.script_args: Optional[List[str]] = None  # words after the script when python runs one
 
 
+def _uv_run_command(words: List[str], i: int) -> Optional[int]:
+    """Index of the command word of `uv [options] run [options] COMMAND ...` (`words[i]` is `uv`), or None."""
+    j = _scan_options(words, i + 1, _UV_RUN_VALUE)[0]
+    if j < len(words) and words[j] == "run":
+        k = _scan_options(words, j + 1, _UV_RUN_VALUE)[0]
+        return k if k < len(words) else None
+    return None
+
+
+def _poetry_run_command(words: List[str], i: int) -> Optional[int]:
+    """Index of the command word of `poetry [options] run COMMAND ...`, or None."""
+    j = _scan_options(words, i + 1, _POETRY_VALUE)[0]
+    return j + 1 if j + 1 < len(words) and words[j] == "run" else None
+
+
 def _peel(words: List[str], budget: List[int]) -> _Peel:
     """Look through assignments, keywords, redirections and wrappers to the program a segment runs (mirrors `tools.tool_of`).
 
@@ -711,6 +744,8 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
             continue
         p.words = words[i:]
         p.name = name
+        if name in CONSENT:                                     # a consent script run as a program (`uv run provision.py ...`)
+            p.script_args = words[i + 1:]
         if name in ("npx", "bunx"):
             j, options = _scan_options(words, i + 1, _NPX_CALL)
             calls = [o[1] for o in options if o[0] in ("-c", "--call") and o[1] is not None]
@@ -727,6 +762,15 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
             j, _options = _scan_options(words, i + 2, _PIPX_VALUE)
             if j < len(words):
                 p.name, p.words = _package_tool(words[j]), words[j:]
+                p.script_args = words[j + 1:]                   # `pipx run provision.py install --yes` is a script run
+                if _base(words[j]) == "qa_guard.py":
+                    p.guard_args = words[j + 1:]
+        elif name == "uv" and _uv_run_command(words, i) is not None:      # `uv run [options] COMMAND ...`
+            i = _uv_run_command(words, i)  # type: ignore[assignment]
+            continue
+        elif name == "poetry" and _poetry_run_command(words, i) is not None:   # `poetry run COMMAND ...`
+            i = _poetry_run_command(words, i)  # type: ignore[assignment]
+            continue
         elif name == "uvx" or (name == "uv" and words[i + 1:i + 3] == ["tool", "run"]):
             j, _options = _scan_options(words, i + (1 if name == "uvx" else 3), _UVX_VALUE)
             if j < len(words):

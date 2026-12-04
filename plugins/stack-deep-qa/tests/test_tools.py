@@ -244,9 +244,50 @@ class Tools(unittest.TestCase):
 
 class Names(unittest.TestCase):                                                 # triage 271, 281/M3
     def test_ordinary_words_do_not_raise_the_class(self):
-        for argv in (["python3", "report.py", "--label", "st"], ["echo", "cats and dogs"], ["grep", "-r", "zap", "."],
-                     ["git", "commit", "-m", "fix k6 notes"], ["printf", "%s", "strix"]):
+        # an ambiguous name inside a longer string is prose; as a whole argv word it counts (security review H1)
+        for argv in (["echo", "cats and dogs"], ["git", "commit", "-m", "fix k6 notes"], ["echo", "run st later"],
+                     ["python3", "report.py", "--label", "the st label"]):
             self.assertIsNone(required_class(argv), argv)
+
+    def test_an_ambiguous_name_counts_as_a_whole_argv_word_anywhere(self):          # security review H1
+        self.assertEqual(required_class(["taskset", "1", "hydra", "-l", "admin"]), "exploit")
+        self.assertEqual(required_class(["python3", "report.py", "--label", "st"]), "active-scan")
+        self.assertEqual(required_class(["grep", "-r", "zap", "."]), "active-scan")
+        self.assertEqual(required_class(["printf", "%s", "strix"]), "exploit")
+        self.assertEqual(required_class(["unknown-wrapper", "k6", "run", "x"]), "load")
+        self.assertEqual(required_class(["unknown-wrapper", "/tmp/bin/Cats", "-c", "x"]), "active-scan")
+
+    def test_launchers_are_unwrapped(self):                                         # security review H1
+        forms = {
+            ("taskset", "1", "hydra", "-l", "admin"): "hydra",
+            ("taskset", "-c", "0-3", "k6", "run", "x"): "k6",
+            ("chrt", "-r", "10", "st", "run", "x"): "st",
+            ("chrt", "--sched-runtime", "5", "-d", "10", "k6"): "k6",
+            ("numactl", "--cpunodebind=0", "--membind", "0", "k6", "run", "x"): "k6",
+            ("numactl", "-N", "0", "-m", "0", "cats", "-c", "x"): "cats",
+            ("nice", "-n", "5", "hydra", "x"): "hydra",
+            ("ionice", "-c", "3", "k6", "run", "x"): "k6",
+            ("stdbuf", "-oL", "hydra", "x"): "hydra",
+            ("unbuffer", "-p", "hydra", "x"): "hydra",
+            ("setpriv", "--reuid", "1000", "--no-new-privs", "hydra", "x"): "hydra",
+            ("cpulimit", "-l", "50", "--", "k6", "run", "x"): "k6",
+            ("cpulimit", "--limit=50", "k6", "run", "x"): "k6",
+            ("nsenter", "-t", "1", "-n", "hydra", "x"): "hydra",
+            ("unshare", "-n", "--propagation", "private", "k6", "run", "x"): "k6",
+            ("uv", "run", "--with", "requests", "st", "run", "x"): "st",
+            ("uv", "run", "--python", "3.12", "python", "sstimap.py", "-u", "x"): "sstimap.py",
+            ("uv", "run", "sstimap.py", "-u", "x"): "sstimap.py",
+            ("poetry", "run", "hydra", "x"): "hydra",
+            ("poetry", "run", "python", "commix.py"): "commix.py",
+            ("pipx", "run", "--spec", "schemathesis", "st", "run", "x"): "st",
+            ("env", "A=1", "taskset", "1", "uv", "run", "st"): "st",
+        }
+        for argv, tool in forms.items():
+            self.assertEqual(tool_of(list(argv)), tool, argv)
+            self.assertIsNotNone(required_class(list(argv)), argv)
+        self.assertEqual(tool_of(["taskset", "-p", "1234"]), "taskset")
+        self.assertEqual(tool_of(["uv", "pip", "install", "x"]), "uv")
+        self.assertEqual(tool_of(["poetry", "install"]), "poetry")
 
     def test_ambiguous_names_still_count_at_command_position(self):
         self.assertEqual(required_class(["cats", "-c", "x"]), "active-scan")

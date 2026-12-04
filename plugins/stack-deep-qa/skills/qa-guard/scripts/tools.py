@@ -5,8 +5,9 @@
 are not unwrapped: a command line handed to `bash -c` is the shell's business and the guard
 treats the shell itself as the tool (see `SHELLS`). `TOOL_MIN_CLASS` is the table of attack
 tools; `required_class` is the strictest class of any table tool named on the command line, and None
-when none is named. A short name that is also an ordinary word (`AMBIGUOUS_NAMES`) counts only where a
-command starts (`command_names`).
+when none is named. A short name that is also an ordinary word (`AMBIGUOUS_NAMES`) counts where a command
+starts (`command_names`) and as a whole argv word anywhere (a launcher this module does not know hides the command);
+only inside a longer string is it prose.
 
 A command that runs a command string `tool_of` cannot read (a container command that is a shell,
 `npx -c`, an `env -S` string that does not parse, a wrapper chain past the unwrap cap) is reported
@@ -68,6 +69,19 @@ _WRAPPERS = {
     "busybox": (frozenset(), 0),
     "strace": (frozenset(("-o", "-e", "-p", "-s", "-u", "-E", "-a", "-b", "-I", "-O", "-P", "-S", "-X")), 0),
     "chroot": (frozenset(("--userspec", "--groups")), 1),
+    # launchers (security review H1): each runs the command that follows its own options and positional words
+    "taskset": (frozenset(), 1),
+    "chrt": (frozenset(("-T", "-P", "-D", "--sched-runtime", "--sched-period", "--sched-deadline")), 1),
+    "numactl": (frozenset(("-C", "--physcpubind", "-N", "--cpunodebind", "-m", "--membind", "-i", "--interleave",
+                           "-p", "--preferred", "-w", "--weighted-interleave", "-S", "--shm", "-s", "--shmmap")), 0),
+    "unbuffer": (frozenset(), 0),
+    "setpriv": (frozenset(("--reuid", "--regid", "--ruid", "--rgid", "--euid", "--egid", "--groups", "--inh-caps",
+                           "--ambient-caps", "--bounding-set", "--securebits", "--pdeathsig", "--selinux-label",
+                           "--apparmor-profile", "--landlock-access", "--seccomp-filter", "--reset-env-var")), 0),
+    "cpulimit": (frozenset(("-l", "--limit", "-p", "--pid", "-e", "--exe", "-P", "--path")), 0),
+    "nsenter": (frozenset(("-t", "--target", "-S", "--setuid", "-G", "--setgid")), 0),
+    "unshare": (frozenset(("--propagation", "-S", "--setuid", "-G", "--setgid", "--map-user", "--map-group",
+                           "--map-users", "--map-groups", "--monotonic", "--boottime", "-R", "--root", "-w", "--wd")), 0),
 }
 
 # package runners -> options that take a value
@@ -79,7 +93,12 @@ _EXEC_FLAGS = frozenset(("-exec", "-execdir", "-ok", "-okdir"))      # `find` ru
 _PIPX_VALUE = frozenset(("--spec", "--python", "--pip-args", "--index-url"))
 _UVX_VALUE = frozenset(("--from", "--with", "-p", "--python", "--index", "--default-index", "--index-url",
                         "--extra-index-url", "--with-requirements", "--env-file", "--directory", "--project"))
-_PYTHON_VALUE = frozenset(("-W", "-X"))
+_UV_RUN_VALUE = frozenset((
+    "--with", "--with-editable", "--with-requirements", "--extra", "--group", "--no-group", "--only-group",
+    "-p", "--python", "--project", "--directory", "--env-file", "--package", "--index", "--default-index",
+    "--index-url", "--extra-index-url", "-f", "--find-links", "--config-file", "--from", "--cache-dir"))
+_POETRY_VALUE = frozenset(("-C", "--directory", "-P", "--project"))
+_PYTHON_VALUE = frozenset(("-W", "-X", "--check-hash-based-pycs"))
 
 _DOCKER_VALUE = frozenset((
     "-e", "-v", "-p", "-w", "-u", "--name", "--network", "--entrypoint", "--env-file", "--mount", "--platform",
@@ -360,6 +379,19 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
         if name == "pipx" and i + 1 < len(words) and words[i + 1] == "run":
             j = _skip_options(words, i + 2, _PIPX_VALUE)
             return _package_tool(words[j]) if j < len(words) else name
+        if name == "uv" and i + 1 < len(words):                  # `uv run [options] COMMAND ...` runs COMMAND
+            j = _skip_options(words, i + 1, _UV_RUN_VALUE)
+            if j < len(words) and words[j] == "run":
+                k = _skip_options(words, j + 1, _UV_RUN_VALUE)
+                if k >= len(words):
+                    return name
+                i = k
+                continue
+        if name == "poetry" and i + 1 < len(words):             # `poetry run COMMAND ...`
+            j = _skip_options(words, i + 1, _POETRY_VALUE)
+            if j + 1 < len(words) and words[j] == "run":
+                i = j + 1
+                continue
         if name == "uvx" or (name == "uv" and words[i + 1:i + 3] == ["tool", "run"]):
             j = _skip_options(words, i + (1 if name == "uvx" else 3), _UVX_VALUE)
             return _package_tool(words[j]) if j < len(words) else name
@@ -426,13 +458,17 @@ def required_class(argv: Sequence[str]) -> Optional[str]:
 
     The strictest class over the names at command position (`command_names`) and every other word, or
     white-space-separated piece of a string argument, that names a scanner. An ordinary word such as `cats` or
-    `st` (`AMBIGUOUS_NAMES`) counts only at a command position; a distinctive name counts anywhere, so a
-    scanner behind a wrapper this module does not know still sets the class. A load tool together with a scan
+    `st` (`AMBIGUOUS_NAMES`) counts at a command position and as a whole argv word, not as one piece of a longer
+    string; a distinctive name counts anywhere, so a scanner behind a wrapper this module does not know still
+    sets the class. A load tool together with a scan
     tool gives "mixed", which no declared class covers. Linear.
     """
     words = [str(w) for w in argv]
     found = {cls for cls in (_named_class(name, True) for name in command_names(words)) if cls is not None}
     for word in words:
+        cls = _named_class(word, True)             # a whole argv word counts by any name: no launcher list is complete
+        if cls is not None:
+            found.add(cls)
         for piece in word.split():
             cls = _named_class(piece)
             if cls is not None:

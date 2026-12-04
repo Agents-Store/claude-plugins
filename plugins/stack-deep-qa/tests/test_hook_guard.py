@@ -47,7 +47,7 @@ class HookGuard(unittest.TestCase):
         self.assertEqual(guard.ZAP_IMAGES, frozenset(tools.ZAP_IMAGE_ALIASES))
         self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
         for name in ("_NPX_VALUE", "_NPX_CALL", "_ENV_SPLIT", "_PIPX_VALUE", "_UVX_VALUE", "_PYTHON_VALUE",
-                     "_DOCKER_VALUE", "_DOCKER_GLOBAL_VALUE", "_COMMAND_VALUE"):
+                     "_DOCKER_VALUE", "_DOCKER_GLOBAL_VALUE", "_COMMAND_VALUE", "_UV_RUN_VALUE", "_POETRY_VALUE"):
             self.assertEqual(getattr(guard, name), getattr(tools, name), name)
         self.assertEqual(guard._MAX_UNWRAP, tools._MAX_UNWRAP)
         self.assertEqual(guard._PYTHON_RE.pattern, tools._PYTHON_RE.pattern)
@@ -72,6 +72,34 @@ class HookGuard(unittest.TestCase):
             self.assertNotIn(name, tools.TOOL_MIN_CLASS)
             self.assertNotIn(name, guard.ATTACK_TOOLS)
             self.assertIsNone(decision(name + " x"), name)
+
+    def test_a_scanner_behind_a_launcher_is_denied(self):                          # security review H1
+        for command in ("taskset 1 hydra -l admin -P pw.txt http-post-form", "taskset -c 0-3 k6 run x.js",
+                        "numactl --cpunodebind=0 --membind 0 k6 run x.js", "chrt -r 10 st run x",
+                        "unbuffer -p hydra x", "setpriv --reuid 1000 --no-new-privs hydra x",
+                        "cpulimit -l 50 -- k6 run x", "nsenter -t 1 -n nuclei -u x", "unshare -n sqlmap -u x",
+                        "uv run st run x", "uv run --with requests --python 3.12 st run x",
+                        "uv run python sstimap.py -u x", "poetry run hydra x", "env A=1 taskset 1 uv run cats -c x"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ("taskset -p 1234", "uv pip install x", "poetry install", "uv run python report.py",
+                        "numactl --hardware"):
+            self.assertIsNone(decision(command), command)
+
+    def test_python_options_with_a_value_do_not_hide_the_script(self):             # security review M1
+        deny = ("python3 --check-hash-based-pycs always sstimap.py -u http://x", "python3 -X dev -W ignore commix.py x",
+                "python3 -I --check-hash-based-pycs never ssrfmap.py x")
+        for command in deny:
+            self.assertEqual(decision(command), "deny", command)
+        ask = ("python3 --check-hash-based-pycs always provision.py install --tool a --yes",
+               "python3 --check-hash-based-pycs default static_scan.py update-db --yes",
+               "python3 --check-hash-based-pycs always codify.py write --yes",
+               "uv run provision.py install --tool a --yes", "uv run python static_scan.py update-db --yes",
+               "uv run --python 3.12 python codify.py write --yes", "poetry run python provision.py install --yes",
+               "pipx run provision.py install --yes", "pipx run --spec x codify.py write --yes")
+        for command in ask:
+            self.assertEqual(decision(command), "ask", command)
+        self.assertIsNone(decision("python3 --check-hash-based-pycs always provision.py status"))
+        self.assertEqual(tools.tool_of(["python3", "--check-hash-based-pycs", "always", "sstimap.py"]), "sstimap.py")
 
     def test_the_fixture_count_is_pinned(self):
         self.assertEqual(len(list(FIXTURES.glob("*.json"))), 41)
