@@ -397,7 +397,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run", required=True)
     p.set_defaults(func=cmd_plan)
 
-    p = sub.add_parser("write", help="create branch deep-qa/<run> in a worktree under .deep-qa/codify and commit")
+    p = sub.add_parser("write", help="create branch deep-qa/<run> in a worktree under .deep-qa/codify and commit",
+                      allow_abbrev=False)
     p.add_argument("--run", required=True)
     p.add_argument("--yes", action="store_true", help="the human agreed to the branch and the files")
     p.set_defaults(func=cmd_write)

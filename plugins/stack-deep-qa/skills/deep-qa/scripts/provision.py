@@ -692,7 +692,8 @@ def build_parser() -> argparse.ArgumentParser:
     st = sub.add_parser("status", help="what is installed, per pinned tool")
     st.add_argument("--surface", help="only the tools of one surface (web, api, security)")
     st.add_argument("--json", action="store_true", help="print deep-qa/provision-status@1")
-    ins = sub.add_parser("install", help="install one pinned tool; without --yes only lists what it would fetch")
+    ins = sub.add_parser("install", help="install one pinned tool; without --yes only lists what it would fetch",
+                        allow_abbrev=False)
     ins.add_argument("--tool", required=True)
     ins.add_argument("--yes", action="store_true", help="the human agreed to fetch the listed sources")
     wh = sub.add_parser("which", help="print where an installed tool is; exit 4 when it is not installed")

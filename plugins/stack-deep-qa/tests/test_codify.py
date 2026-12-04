@@ -81,6 +81,12 @@ class Codify(unittest.TestCase):
         self.assertFalse(any(c[:2] == ["git", "worktree"] for c in self.calls))
         self.assertEqual(set(codify.plan(self.root, RUN)["dev_dependencies"]), {"@playwright/test", "@axe-core/playwright"})
 
+    def test_an_abbreviated_yes_is_a_usage_error(self):        # the hook reads only the whole `--yes`
+        for flag in ("--y", "--ye"):
+            self.assertEqual(self.main("write", "--run", RUN, flag), 2, flag)
+        self.assertFalse(self.branch_exists())
+        self.assertFalse((self.root / ".deep-qa/codify").exists())
+
     def test_codify_uses_a_worktree_and_branch_and_never_pushes(self):
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0)
         self.assertEqual(git(self.root, "rev-parse", "--abbrev-ref", "HEAD").strip(), "main")

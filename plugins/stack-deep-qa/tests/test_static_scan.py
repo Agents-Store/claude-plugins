@@ -269,5 +269,15 @@ class Scan(unittest.TestCase):
         self.assertEqual(call(["--root", str(self.root), "run", "--run", "20261204-101500-ffff"]), 2)
 
 
+class ConsentFlag(unittest.TestCase):
+    """The hook reads only the whole `--yes`, so the command must not accept an abbreviation of it."""
+
+    def test_an_abbreviated_yes_is_a_usage_error(self):
+        for flag in ("--y", "--ye"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                static_scan.build_parser().parse_args(["update-db", "--tool", "trivy", flag])
+            self.assertEqual(raised.exception.code, 2, flag)
+
+
 if __name__ == "__main__":
     unittest.main()

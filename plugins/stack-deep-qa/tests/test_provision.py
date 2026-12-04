@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import io
@@ -389,3 +390,13 @@ class Hardening(unittest.TestCase):
             text = script.read_text()
             self.assertNotIn("shell=True", text, name)
             self.assertNotRegex(text, r"[\"'](ba|z|da)?sh[\"']\s*,\s*[\"']-c[\"']", name)
+
+
+class ConsentFlag(unittest.TestCase):
+    """The hook reads only the whole `--yes`, so the command must not accept an abbreviation of it."""
+
+    def test_an_abbreviated_yes_is_a_usage_error(self):
+        for flag in ("--y", "--ye"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                provision.build_parser().parse_args(["install", "--tool", "opengrep", flag])
+            self.assertEqual(raised.exception.code, 2, flag)
