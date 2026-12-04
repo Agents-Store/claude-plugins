@@ -259,14 +259,20 @@ class Run(GuardCase):
 
     def test_run_refuses_a_scanner_behind_a_wrapper_it_does_not_know(self):     # R77
         for tail in (("setsid", "nmap", "http://localhost/"), ("xargs", "nmap", "http://localhost/"),
-                     ("find", ".", "-exec", "nmap", "http://localhost/", ";"), ("su", "-c", "nmap http://localhost/"),
-                     ("flock", "/tmp/l", "nmap", "http://localhost/"), ("script", "-c", "nmap http://localhost/", "/tmp/o")):
+                     ("find", ".", "-exec", "nmap", "http://localhost/", ";"),
+                     ("flock", "/tmp/l", "nmap", "http://localhost/"), ("busybox", "nmap", "http://localhost/")):
             r = self.run_tool("http://localhost/", *tail)
             body = json.loads(r.stderr)
             self.assertEqual((r.returncode, body["reason"], body["required_class"]), (125, "class-too-low", "active-scan"), tail)
             self.assertEqual(ledger.read(self.ledger_path)[-1]["verdict"], "deny", tail)
         r = self.run_tool("http://localhost/", "setsid", "sqlmap", "http://localhost/", cls="active-scan")
         self.assertEqual((r.returncode, json.loads(r.stderr)["required_class"]), (125, "exploit"))
+
+    def test_run_refuses_su_script_and_flock_command_strings_as_shells(self):    # plan 2, task 4
+        for tail in (("su", "-c", "nmap http://localhost/", "jane"), ("script", "-c", "nmap http://localhost/", "/tmp/o"),
+                     ("flock", "/tmp/l", "-c", "nmap http://localhost/")):
+            r = self.run_tool("http://localhost/", *tail)
+            self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "shell-wrapper"), tail)
 
     def test_run_refuses_urls_in_argv_outside_scope(self):              # Review Focus 1
         for aimed in ["https://other.example.test/", "-u=https://other.example.test/", "198.51.100.7",

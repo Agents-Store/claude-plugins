@@ -110,6 +110,18 @@ CLUSTER_FORMS = {
     ("docker", "-lDEBUG", "run", "projectdiscovery/nuclei"): "nuclei",
 }
 
+NEW_WRAPPERS = {
+    ("setsid", "-f", "nuclei"): "nuclei",
+    ("xargs", "-n", "1", "-P", "4", "nuclei"): "nuclei",
+    ("flock", "-w", "5", "/tmp/l", "nuclei"): "nuclei",
+    ("watch", "-n", "5", "nuclei"): "nuclei",
+    ("busybox", "nuclei"): "nuclei",
+    ("strace", "-f", "-o", "/tmp/t", "nuclei"): "nuclei",
+    ("chroot", "--userspec", "1:1", "/tmp/r", "nuclei"): "nuclei",
+    ("find", ".", "-name", "x", "-exec", "nuclei", "-u", "{}", ";"): "nuclei",
+}
+
+
 
 class Tools(unittest.TestCase):
     def test_the_table_is_exactly_the_decided_rows(self):
@@ -228,6 +240,67 @@ class Tools(unittest.TestCase):
         self.assertFalse(class_covers("active-scan", "exploit"))
         self.assertFalse(class_covers("bogus", "observe"))
         self.assertFalse(class_covers("exploit", "bogus"))
+
+
+class Names(unittest.TestCase):                                                 # triage 271, 281/M3
+    def test_ordinary_words_do_not_raise_the_class(self):
+        for argv in (["python3", "report.py", "--label", "st"], ["echo", "cats and dogs"], ["grep", "-r", "zap", "."],
+                     ["git", "commit", "-m", "fix k6 notes"], ["printf", "%s", "strix"]):
+            self.assertIsNone(required_class(argv), argv)
+
+    def test_ambiguous_names_still_count_at_command_position(self):
+        self.assertEqual(required_class(["cats", "-c", "x"]), "active-scan")
+        self.assertEqual(required_class(["env", "st", "run", "x"]), "active-scan")
+        self.assertEqual(required_class(["docker", "run", "--rm", "debian:trixie-slim", "/tools/cats/cats", "-c", "x"]),
+                         "active-scan")
+        self.assertEqual(required_class(["find", ".", "-exec", "k6", "run", "{}", ";"]), "load")
+
+    def test_distinctive_names_count_anywhere(self):
+        self.assertEqual(required_class(["python3", "x.py", "nuclei"]), "active-scan")
+        self.assertEqual(required_class(["echo", "run sqlmap now"]), "exploit")
+
+    def test_digest_pinned_image_names_its_tool(self):
+        image = "ghcr.io/schemathesis/schemathesis@sha256:" + "a" * 64
+        self.assertEqual(required_class(["docker", "run", "--rm", image, "run", "x"]), "active-scan")
+        self.assertEqual(required_class(["echo", image]), "active-scan")
+
+    def test_new_wrappers_resolve_the_tool(self):
+        for argv, tool in NEW_WRAPPERS.items():
+            self.assertEqual(tool_of(list(argv)), tool, argv)
+
+    def test_su_c_and_script_c_are_unreadable_shells(self):
+        for argv in (["su", "-c", "nuclei -u x", "jane"], ["su", "jane", "--command=nuclei"],
+                     ["script", "-qc", "nuclei", "/tmp/log"], ["flock", "/tmp/l", "-c", "nuclei"]):
+            self.assertEqual(tool_of(argv), "sh", argv)
+
+    def test_su_script_and_flock_without_a_command_option_are_plain(self):
+        self.assertEqual(tool_of(["su", "jane"]), "su")
+        self.assertEqual(tool_of(["script", "-q", "/tmp/log"]), "script")
+        self.assertEqual(tool_of(["flock", "/tmp/l", "nuclei", "-u", "x", "-c", "10"]), "nuclei")
+
+    def test_command_names_lists_the_command_positions(self):
+        from tools import command_names
+        self.assertEqual(command_names(["echo", "cats"]), ["echo"])
+        self.assertEqual(command_names(["sudo", "-n", "st", "run"]), ["st"])
+        self.assertEqual(command_names(["xargs", "-n", "1", "k6"]), ["k6"])
+        self.assertEqual(command_names(["find", ".", "-exec", "st", "{}", ";", "-exec", "cats", "{}", ";"]),
+                         ["st", "cats"])
+        self.assertEqual(command_names([]), [])
+        self.assertEqual(tools.AMBIGUOUS_NAMES, frozenset(
+            ("st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta")))
+
+    def test_ambiguous_names_are_all_in_the_table(self):
+        self.assertTrue(tools.AMBIGUOUS_NAMES <= set(TOOL_MIN_CLASS))
+
+    def test_a_hostile_find_is_read_in_linear_time(self):
+        import time
+        size = 1 << 20
+        for argv in (["find"] + ["-exec"] * (size // 6), ["find"] + ["-exec", "sudo"] * (size // 12),
+                     ["find", "."] + ["-exec", "find"] * (size // 12), ["find"] + ["-exec", "x"] * (size // 8) + ["nuclei"]):
+            start = time.process_time()
+            tool_of(argv)
+            required_class(argv)
+            self.assertLess(time.process_time() - start, 5.0)
 
 
 if __name__ == "__main__":

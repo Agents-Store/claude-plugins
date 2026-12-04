@@ -10,7 +10,7 @@ import time
 from helpers import *  # noqa: F401,F403  (puts the guard scripts and the hook on sys.path)
 import guard
 import tools
-from test_tools import CLUSTER_FORMS, DOCKER_FORMS, MORE_WRAPPERS
+from test_tools import CLUSTER_FORMS, DOCKER_FORMS, MORE_WRAPPERS, NEW_WRAPPERS
 
 FIXTURES = REPO / "tests/plugins/stack-deep-qa/hooks"
 DENY_MESSAGE = "stack-deep-qa: run {} through qa_guard.py run, so scope, rate limit and ledger apply."
@@ -40,8 +40,9 @@ class HookGuard(unittest.TestCase):
         self.assertEqual(guard._SHELLS, tools.SHELLS)
         self.assertEqual(guard.ATTACK_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
         self.assertEqual(guard.ZAP_IMAGES, frozenset(tools.ZAP_IMAGE_ALIASES))
+        self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
         for name in ("_NPX_VALUE", "_NPX_CALL", "_ENV_SPLIT", "_PIPX_VALUE", "_UVX_VALUE", "_PYTHON_VALUE",
-                     "_DOCKER_VALUE", "_DOCKER_GLOBAL_VALUE"):
+                     "_DOCKER_VALUE", "_DOCKER_GLOBAL_VALUE", "_COMMAND_VALUE"):
             self.assertEqual(getattr(guard, name), getattr(tools, name), name)
         self.assertEqual(guard._MAX_UNWRAP, tools._MAX_UNWRAP)
         self.assertEqual(guard._PYTHON_RE.pattern, tools._PYTHON_RE.pattern)
@@ -59,7 +60,7 @@ class HookGuard(unittest.TestCase):
             self.assertIsNone(decision(name + " x"), name)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 34)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 38)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -325,7 +326,7 @@ class HookGuard(unittest.TestCase):
 
     def test_the_hook_and_the_guard_agree_on_every_wrapper_form(self):
         forms = {}
-        for data in (MORE_WRAPPERS, DOCKER_FORMS, CLUSTER_FORMS):
+        for data in (MORE_WRAPPERS, DOCKER_FORMS, CLUSTER_FORMS, NEW_WRAPPERS):
             forms.update(data)
         self.assertGreater(len(forms), 70)
         for argv in forms:
@@ -405,6 +406,69 @@ class HookGuard(unittest.TestCase):
                      ".deep-qa" * (size // 8), "./" * (size // 2)):
             start = time.process_time()
             guard.decide({"tool_name": "Write", "tool_input": {"file_path": path}})
+            self.assertLess(time.process_time() - start, CPU_LIMIT)
+
+
+class Readers(unittest.TestCase):
+    def test_new_wrappers_are_denied_like_the_old(self):
+        for argv in NEW_WRAPPERS:
+            self.assertEqual(decision(shlex.join(argv)), "deny", argv)
+        self.assertEqual(decision('su -c "nuclei -u https://shop.example.test" jane'), "deny")
+        self.assertEqual(decision("su jane --command='nuclei -u x'"), "deny")
+        self.assertEqual(decision("script -qc 'nuclei -u x' /tmp/log"), "deny")
+        self.assertEqual(decision("flock /tmp/l -c 'nuclei -u x'"), "deny")
+        self.assertEqual(decision("flock -nc 'nuclei -u x' /tmp/l"), "deny")
+        self.assertEqual(decision("find . -exec echo {} \\; -exec nuclei -u {} \\;"), "deny")
+        self.assertIsNone(decision("su jane"))
+        self.assertIsNone(decision("flock /tmp/l echo done"))
+        self.assertIsNone(decision("find . -name x -exec echo {} \\;"))
+
+    def test_heredoc_body_naming_a_scanner_asks(self):
+        self.assertEqual(decision("bash <<'EOF'\nnuclei -u https://shop.example.test\nEOF"), "ask")
+        self.assertEqual(decision("cat <<-EOF > run.sh\n\tsqlmap -u x\n\tEOF\necho done"), "ask")
+        self.assertEqual(decision('cat <<"EOF"\nnmap x\nEOF'), "ask")
+        self.assertEqual(decision("cat <<A <<B\nfirst\nA\nsqlmap x\nB"), "ask")
+        self.assertEqual(decision("cat <<EOF\nnuclei -u x"), "ask")                    # unterminated: to the end
+
+    def test_heredoc_body_naming_a_guarded_path_asks(self):
+        self.assertEqual(decision("cat <<EOF > x.sh\nrm .deep-qa/scope.yml\nEOF"), "ask")
+
+    def test_heredoc_body_is_not_read_as_commands(self):
+        self.assertIsNone(decision("cat <<EOF > notes.txt\nthe cats sleep\nEOF"))
+        self.assertIsNone(decision("cat <<<'nuclei is a word here'"))
+        self.assertEqual(decision("cat <<EOF\nnotes\nEOF\nnuclei -u x"), "deny")
+        self.assertEqual(guard.segments("cat <<EOF | grep x\nk6 run\nEOF\nls"),
+                         [["cat", "<<", "EOF"], ["grep", "x"], ["ls"]])
+        self.assertEqual(guard.segments("cat <<- 'E O F'\n\tbody\n\tE O F\nls"), [["cat", "<<", "E O F"], ["ls"]])
+        self.assertEqual(guard.segments("a <<E; b\nx\nE\nc"), [["a", "<<", "E"], ["b"], ["c"]])
+
+    def test_ambiguous_words_in_text_do_not_ask(self):
+        self.assertIsNone(decision('bash -c "echo $(cat notes) st"'))
+        self.assertIsNone(decision("echo $(date) st"))
+        self.assertIsNone(decision("echo `date` k6"))
+        self.assertIsNone(decision('echo "it is zap time"'))
+
+    def test_a_word_after_a_substitution_belongs_to_the_enclosing_command(self):
+        self.assertEqual(guard.segments("echo $(cat notes) st"), [["echo", "$", "st"], ["cat", "notes"]])
+        self.assertEqual(guard.segments("a $(b $(c) d) e; f"),
+                         [["a", "$", "e"], ["b", "$", "d"], ["c"], ["f"]])
+        self.assertEqual(guard.segments("(a; b) c"), [["a"], ["b"], ["c"]])
+        self.assertEqual(guard.segments("case x in a) k6 run t;; esac"), [["case", "x", "in", "a"], ["k6", "run", "t"], ["esac"]])
+        self.assertEqual(decision("case x in a) k6 run t;; esac"), "deny")
+
+    def test_a_scanner_after_a_substitution_is_still_seen(self):
+        self.assertEqual(decision("x=$(date) nuclei -u y"), "deny")
+        self.assertEqual(decision("sudo $(echo -u qa) nuclei -u y"), "ask")           # the program is the substitution
+        self.assertEqual(decision("echo $(nuclei -u y)"), "deny")
+        self.assertEqual(decision("cat $(date)>.deep-qa/scope.yml"), "ask")
+
+    def test_hostile_heredocs_and_substitutions_are_read_in_linear_time(self):
+        size = 1 << 17
+        for command in ("cat <<E\n" * (size // 8), "cat <<E\n" + "x\n" * size, "<<E " * (size // 4) + "\n" + "x\n" * 1000,
+                        "$(" * (size // 2) + ")" * (size // 2), "$(a) b " * (size // 7), "`a` b " * (size // 6),
+                        ")" * (1 << 20), "(" * (1 << 20), "cat <<E\n" + "E\n" * (size // 2)):
+            start = time.process_time()
+            guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
             self.assertLess(time.process_time() - start, CPU_LIMIT)
 
 

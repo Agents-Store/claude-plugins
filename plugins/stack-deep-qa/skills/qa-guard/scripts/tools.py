@@ -5,7 +5,8 @@
 are not unwrapped: a command line handed to `bash -c` is the shell's business and the guard
 treats the shell itself as the tool (see `SHELLS`). `TOOL_MIN_CLASS` is the table of attack
 tools; `required_class` is the strictest class of any table tool named on the command line, and None
-when none is named.
+when none is named. A short name that is also an ordinary word (`AMBIGUOUS_NAMES`) counts only where a
+command starts (`command_names`).
 
 A command that runs a command string `tool_of` cannot read (a container command that is a shell,
 `npx -c`, an `env -S` string that does not parse, a wrapper chain past the unwrap cap) is reported
@@ -28,6 +29,10 @@ TOOL_MIN_CLASS: Dict[str, str] = {
         "strix", "shannon", "hydra", "msfconsole")},
     **{name: "load" for name in ("k6", "slowhttptest", "siege", "vegeta", "locust", "wrk")},
 }
+
+# Names that are also ordinary words (`st`, `cats`, `zap`): they raise the class only at a command position.
+AMBIGUOUS_NAMES: FrozenSet[str] = frozenset((
+    "st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta"))
 
 # ZAP image names that run `zap.sh` when the container command names no tool.
 ZAP_IMAGE_ALIASES: Dict[str, str] = {name: "zap.sh" for name in ("zaproxy", "zap-stable", "zap-weekly", "zap-bare")}
@@ -55,12 +60,22 @@ _WRAPPERS = {
     "ionice": (frozenset(("-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid")), 0),
     "exec": (frozenset(("-a",)), 0),
     "command": (frozenset(), 0),
+    "setsid": (frozenset(), 0),
+    "xargs": (frozenset(("-a", "--arg-file", "-d", "--delimiter", "-E", "-I", "-L", "-n", "--max-args", "-P",
+                         "--max-procs", "-s", "--max-chars", "--process-slot-var")), 0),
+    "flock": (frozenset(("-w", "--timeout", "--wait", "-E", "--conflict-exit-code")), 1),
+    "watch": (frozenset(("-n", "--interval")), 0),
+    "busybox": (frozenset(), 0),
+    "strace": (frozenset(("-o", "-e", "-p", "-s", "-u", "-E", "-a", "-b", "-I", "-O", "-P", "-S", "-X")), 0),
+    "chroot": (frozenset(("--userspec", "--groups")), 1),
 }
 
 # package runners -> options that take a value
 _NPX_VALUE = frozenset(("-p", "--package"))
 _NPX_CALL = _NPX_VALUE | frozenset(("-c", "--call"))      # `-c STRING` runs STRING in a shell
 _ENV_SPLIT = frozenset(("-S", "--split-string"))
+_COMMAND_VALUE = frozenset(("-c", "--command"))           # `su`, `script` and `flock` run STRING in a shell
+_EXEC_FLAGS = frozenset(("-exec", "-execdir", "-ok", "-okdir"))      # `find` runs the command that follows
 _PIPX_VALUE = frozenset(("--spec", "--python", "--pip-args", "--index-url"))
 _UVX_VALUE = frozenset(("--from", "--with", "-p", "--python", "--index", "--default-index", "--index-url",
                         "--extra-index-url", "--with-requirements", "--env-file", "--directory", "--project"))
@@ -257,6 +272,33 @@ def _docker(words: List[str], i: int) -> str:
     return ZAP_IMAGE_ALIASES.get(last, last)
 
 
+def _command_option(word: str) -> Optional[str]:
+    """None when `word` is not the command option of `su`, `script` or `flock`; else the value attached to it.
+
+    `-c`, `--command`, `--command=STRING` and a cluster of letters that holds a `c` (`-qc`, `-cSTRING`) are
+    that option. The value is "" when the next word is the value.
+    """
+    if word == "--command":
+        return ""
+    if word.startswith("--command="):
+        return word[len("--command="):]
+    if len(word) > 1 and word[0] == "-" and word[1:].isalpha() and "c" in word:
+        return word[word.index("c") + 1:]
+    return None
+
+
+def _has_command_option(words: List[str], start: int, stop: int) -> bool:
+    return any(_command_option(word) is not None for word in words[start:stop])
+
+
+def _first_exec(words: List[str], start: int) -> int:
+    """Index of the first `-exec`-like word of `words[start:]`, or -1."""
+    for k in range(start, len(words)):
+        if words[k] in _EXEC_FLAGS:
+            return k
+    return -1
+
+
 def tool_of(argv: Sequence[str]) -> Optional[str]:
     """Lower-case basename of the program that `argv` really runs.
 
@@ -283,6 +325,11 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
                     except ValueError:
                         return _UNREADABLE
                     continue
+            elif name == "flock":                 # `flock FILE -c STRING` and `flock -c STRING FILE` run a string
+                j, options = _scan_options(words, i + 1, value_opts | _COMMAND_VALUE)
+                if any(o[0] in _COMMAND_VALUE for o in options) or (
+                        j + 1 < len(words) and _command_option(words[j + 1]) is not None):
+                    return _UNREADABLE
             else:
                 j = _skip_options(words, i + 1, value_opts)
             if name == "command" and any(w in ("-v", "-V") for w in words[i + 1:j]):
@@ -292,6 +339,14 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
                 return name
             i = j
             continue
+        if name == "find":                       # `find ... -exec CMD`: CMD is what runs
+            k = _first_exec(words, i + 1)
+            if k < 0 or k + 1 >= len(words):
+                return name
+            i = k + 1
+            continue
+        if name in ("su", "script") and _has_command_option(words, i + 1, len(words)):
+            return _UNREADABLE
         if name in ("npx", "bunx"):
             j, options = _scan_options(words, i + 1, _NPX_CALL)
             if any(o[0] in ("-c", "--call") for o in options):    # options of npx itself, not of the tool it runs
@@ -318,33 +373,65 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
 
 _URL_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _MIXED = "mixed"          # a load tool next to a scan tool: no declared class covers it
+_DIGEST = "@sha256:"
 
 
-def _named_class(word: str) -> Optional[str]:
-    """The class of the scanner a word names (by basename), or None; a URL names no scanner."""
+def _named_class(word: str, at_command: bool = False) -> Optional[str]:
+    """The class of the scanner a word names (by basename), or None; a URL names no scanner.
+
+    A name in `AMBIGUOUS_NAMES` counts only when `at_command` says the word stands where a command starts.
+    An image reference gives its tool: the `@sha256:` digest and then the `:tag` are cut off.
+    """
     if _URL_PREFIX_RE.match(word):
         return None
     name = _base(word)
-    if name in TOOL_MIN_CLASS:
-        return TOOL_MIN_CLASS[name]
-    if ":" in name:
-        name = name.split(":", 1)[0]                     # an image tag: `zaproxy/zap-stable:2.15`
-        if name in TOOL_MIN_CLASS:
-            return TOOL_MIN_CLASS[name]
-    return TOOL_MIN_CLASS.get(ZAP_IMAGE_ALIASES.get(name, ""))
+    if _DIGEST in name:
+        name = name.split(_DIGEST, 1)[0]                 # `schemathesis@sha256:...`
+    key = name
+    if key not in TOOL_MIN_CLASS and ":" in key:
+        key = key.split(":", 1)[0]                       # an image tag: `zaproxy/zap-stable:2.15`
+    if key not in TOOL_MIN_CLASS:
+        key = ZAP_IMAGE_ALIASES.get(key, "")
+    if key not in TOOL_MIN_CLASS or (key in AMBIGUOUS_NAMES and not at_command):
+        return None
+    return TOOL_MIN_CLASS[key]
+
+
+def command_names(argv: Sequence[str]) -> List[str]:
+    """The basenames at command positions of `argv`, without repeats.
+
+    The tool `tool_of` finds (which already looks through wrappers, `xargs` options and a container command
+    after `docker|podman run ... IMAGE`) and the command after every `-exec`, `-execdir`, `-ok` and `-okdir`
+    of a `find` (up to the unwrap cap). Empty when `argv` has no command word.
+    """
+    words = [str(w) for w in argv]
+    names: List[str] = []
+    tool = tool_of(words)
+    if tool is not None:
+        names.append(tool)
+    if any(_base(word) == "find" for word in words):
+        k = _first_exec(words, 0)
+        seen = 0
+        while 0 <= k < len(words) - 1 and seen < _MAX_UNWRAP:
+            inner = tool_of(words[k + 1:])
+            if inner is not None and inner not in names:
+                names.append(inner)
+            seen += 1
+            k = _first_exec(words, k + 1)
+    return names
 
 
 def required_class(argv: Sequence[str]) -> Optional[str]:
     """The least action class that `argv` needs, or None when no known scanner is named on it.
 
-    The strictest class over the tool at command position (as `tool_of` finds it), every other word that
-    names a scanner, and every white-space-separated word inside a string argument. A scanner behind a
-    wrapper this module does not know (`xargs`, `setsid`, `find -exec`, `su -c`) therefore still sets the
-    class. A load tool together with a scan tool gives "mixed", which no declared class covers. Linear.
+    The strictest class over the names at command position (`command_names`) and every other word, or
+    white-space-separated piece of a string argument, that names a scanner. An ordinary word such as `cats` or
+    `st` (`AMBIGUOUS_NAMES`) counts only at a command position; a distinctive name counts anywhere, so a
+    scanner behind a wrapper this module does not know still sets the class. A load tool together with a scan
+    tool gives "mixed", which no declared class covers. Linear.
     """
     words = [str(w) for w in argv]
-    tool = tool_of(words)
-    found = {TOOL_MIN_CLASS[tool]} if tool in TOOL_MIN_CLASS else set()
+    found = {cls for cls in (_named_class(name, True) for name in command_names(words)) if cls is not None}
     for word in words:
         for piece in word.split():
             cls = _named_class(piece)

@@ -32,6 +32,9 @@ ATTACK_TOOLS: FrozenSet[str] = frozenset((
     "cats", "nikto", "wapiti", "ffuf", "gobuster", "feroxbuster", "nmap", "masscan", "garak",
     "sqlmap", "dalfox", "sstimap", "sstimap.py", "commix", "commix.py", "ssrfmap", "ssrfmap.py", "strix",
     "shannon", "k6", "hydra", "msfconsole", "wfuzz", "dirb", "slowhttptest", "siege", "vegeta", "locust", "wrk"))
+# Must equal `tools.AMBIGUOUS_NAMES`: scanner names that are also ordinary words; text that only mentions one asks nothing.
+AMBIGUOUS_NAMES: FrozenSet[str] = frozenset((
+    "st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta"))
 ZAP_IMAGES: FrozenSet[str] = frozenset(("zaproxy", "zap-stable", "zap-weekly", "zap-bare"))
 READ_ONLY: FrozenSet[str] = frozenset(("cat", "head", "tail", "less", "more", "grep", "rg", "wc", "stat", "ls",
                                        "diff", "file", "sha256sum"))
@@ -65,10 +68,21 @@ _WRAPPERS: Dict[str, Tuple[FrozenSet[str], int]] = {
     "ionice": (frozenset(("-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid")), 0),
     "exec": (frozenset(("-a",)), 0),
     "command": (frozenset(), 0),
+    "setsid": (frozenset(), 0),
+    "xargs": (frozenset(("-a", "--arg-file", "-d", "--delimiter", "-E", "-I", "-L", "-n", "--max-args", "-P",
+                         "--max-procs", "-s", "--max-chars", "--process-slot-var")), 0),
+    "flock": (frozenset(("-w", "--timeout", "--wait", "-E", "--conflict-exit-code")), 1),
+    "watch": (frozenset(("-n", "--interval")), 0),
+    "busybox": (frozenset(), 0),
+    "strace": (frozenset(("-o", "-e", "-p", "-s", "-u", "-E", "-a", "-b", "-I", "-O", "-P", "-S", "-X")), 0),
+    "chroot": (frozenset(("--userspec", "--groups")), 1),
 }
 _NPX_VALUE = frozenset(("-p", "--package"))
 _NPX_CALL = _NPX_VALUE | frozenset(("-c", "--call"))
 _ENV_SPLIT = frozenset(("-S", "--split-string"))
+_COMMAND_VALUE = frozenset(("-c", "--command"))           # `su`, `script` and `flock` run STRING in a shell
+_EXEC_FLAGS = frozenset(("-exec", "-execdir", "-ok", "-okdir"))      # `find` runs the command that follows
+_HOLE = "\x00"          # stands for the command a substitution produced, in the segment that goes on after it
 _PIPX_VALUE = frozenset(("--spec", "--python", "--pip-args", "--index-url"))
 _UVX_VALUE = frozenset(("--from", "--with", "-p", "--python", "--index", "--default-index", "--index-url",
                         "--extra-index-url", "--with-requirements", "--env-file", "--directory", "--project"))
@@ -127,44 +141,137 @@ def _is_assign(word: str) -> bool:
     return eq > 0 and _NAME_RE.fullmatch(word, 0, eq) is not None
 
 
-def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str]]:
+def _read_bodies(text: str, start: int, pending: List[Tuple[str, bool]], bodies: List[str]) -> int:
+    """Read the heredoc bodies that begin at `start`, in order; return the index after the last one.
+
+    A body runs to the first line equal to its delimiter (leading tabs stripped for `<<-`), or to the end
+    of the text when no line is. Linear: every line is looked at once.
+    """
+    pos, size = start, len(text)
+    for word, strip in pending:
+        first = pos
+        while True:
+            newline = text.find("\n", pos)
+            line = text[pos:size if newline < 0 else newline]
+            if (line.lstrip("\t") if strip else line) == word:
+                bodies.append(text[first:pos])
+                pos = size if newline < 0 else newline + 1
+                break
+            if newline < 0:
+                bodies.append(text[first:])
+                pos = size
+                break
+            pos = newline + 1
+    pending.clear()
+    return pos
+
+
+def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], List[str]]:
     """Split a command string into segments of words, the way a POSIX shell reads it.
 
     A segment ends at `;`, `&`, `|`, `(`, `)`, a backtick or a newline (a run of such characters is one
     separator). A redirection (`>`, `>>`, `<`) stays in the segment as a word of its own. Quotes and
-    backslashes work as in a shell; `$'...'` and `$"..."` lose the `$`. A `$(` or a backtick inside double
-    quotes starts a command of its own: the second return value lists those commands. No comment
-    handling: `a#b; c` runs `c`. Raises _Syntax on an unclosed quote or a trailing backslash.
+    backslashes work as in a shell; `$'...'` and `$"..."` lose the `$`. The words around a `$(...)` or a
+    backtick pair are one command: `echo $(date) st` is the segments `echo $ st` and `date`.
+    A `$(` or a backtick inside double quotes starts a command of its own: the second return value lists those
+    commands, each opened by its `$(` or backtick. A heredoc (`<<WORD`, `<<-WORD`, quoted or not; `<<<` is a
+    here-string) puts the text from the next line to its delimiter line in the third return value: the body is
+    text, not commands. No comment handling: `a#b; c` runs `c`. Raises _Syntax on an unclosed quote or a
+    trailing backslash.
     Linear: every step consumes at least one character and looks at each character a bounded
     number of times.
     """
     _charge(budget, len(text))
     segments: List[List[str]] = []
     extras: List[str] = []
+    bodies: List[str] = []
     current: List[str] = []
+    placed = False                       # `current` is already in `segments` (a command that goes on after `$(...)`)
     parts: List[str] = []
     started = False
+    pending: List[Tuple[str, bool]] = []  # heredocs whose body starts at the next line: (delimiter, strips tabs)
+    arm: Optional[bool] = None            # set after `<<`: the next word is a delimiter (True: `<<-`)
+    stack: List[Tuple[str, Optional[List[str]], bool]] = []   # open `(`, `$(` and backtick: kind, outer segment, placed
     pos, size = 0, len(text)
     ansi = False
+
+    def end_word() -> None:
+        nonlocal parts, started, arm
+        word = "".join(parts)
+        parts, started = [], False
+        if arm is not None:
+            pending.append((word, arm))
+            arm = None
+        current.append(word)
+
+    def end_segment() -> None:
+        nonlocal current, placed
+        if current and not placed and current != [_HOLE]:
+            segments.append(current)
+        current, placed = [], False
+
     while pos < size:
         char = text[pos]
         if char in " \t\r\f\v":
             if started:
-                current.append("".join(parts))
-                parts, started = [], False
+                end_word()
             pos = _BLANKS_RE.match(text, pos).end()          # type: ignore[union-attr]
         elif char in ";&|()<>`\n":
             if started:
-                current.append("".join(parts))
-                parts, started = [], False
+                end_word()
+            arm = None                                       # `<<` without a word after it names no delimiter
             end = _OPERATORS_RE.match(text, pos).end()       # type: ignore[union-attr]
             operator = text[pos:end]
-            if operator.strip("<>"):
-                if current:
-                    segments.append(current)
-                    current = []
-            else:
+            heredoc = operator.endswith("<<") and not operator.endswith("<<<")
+            if pending and "\n" in operator:                # the line ends: the heredoc bodies follow it
+                cut = pos + operator.index("\n") + 1
+                operator = text[pos:cut]
+                end = _read_bodies(text, cut, pending, bodies)
+                heredoc = False
+            if not operator.strip("<>"):
                 current.append(operator)
+            elif "(" in operator or ")" in operator or "`" in operator:
+                dollar = pos > 0 and text[pos - 1] == "$"
+                for index, symbol in enumerate(operator):
+                    if symbol == "(":
+                        if index == 0 and dollar and current:               # `$(`: the words around it are one command
+                            if not placed:
+                                segments.append(current)
+                            stack.append(("(", current, True))
+                            current, placed = [], False
+                        else:
+                            end_segment()
+                            stack.append(("(", None, False))
+                    elif symbol == ")":
+                        end_segment()
+                        if stack and stack[-1][0] == "(":
+                            _kind, outer, outer_placed = stack.pop()
+                            if outer is not None:
+                                current, placed = outer, outer_placed
+                    elif symbol == "`":
+                        if stack and stack[-1][0] == "`":
+                            end_segment()
+                            _kind, outer, outer_placed = stack.pop()
+                            current, placed = outer or [], outer_placed       # type: ignore[assignment]
+                        else:
+                            if current:
+                                if not placed:
+                                    segments.append(current)
+                                stack.append(("`", current, True))
+                            else:
+                                stack.append(("`", [_HOLE], False))
+                            current, placed = [], False
+                    elif symbol in ";&|\n":
+                        end_segment()
+                if operator[-1] in "<>":                                   # `$(x)>file`: the redirection stays
+                    current.append(operator[len(operator.rstrip("<>")):])
+            else:
+                end_segment()
+            if heredoc:
+                arm = False
+                if end < size and text[end] == "-":                         # `<<-`: leading tabs of the body do not count
+                    arm = True
+                    end += 1
             pos = end
         elif char == "'":
             if ansi:                                         # `$'...'`: a backslash escapes the next character
@@ -209,7 +316,7 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str]]:
             if "$(" in inner or "`" in inner:
                 for found in _SUBST_RE.finditer(inner):
                     if found.start() == 0 or inner[found.start() - 1] != "\\":
-                        extras.append(inner[found.end():])
+                        extras.append(inner[found.start():])
                         break
             parts.append("".join(buffer))
             started = True
@@ -231,10 +338,9 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str]]:
             parts.append(chunk)
             started = True
     if started:
-        current.append("".join(parts))
-    if current:
-        segments.append(current)
-    return segments, extras
+        end_word()
+    end_segment()
+    return segments, extras, bodies
 
 
 def _split_words(text: str) -> List[str]:
@@ -431,6 +537,19 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
                         return p
                     words = words[:first] + inner + words[after:]
                     continue
+            elif name == "flock":                 # `flock FILE -c STRING` and `flock -c STRING FILE` run a string
+                j, options = _scan_options(words, i + 1, value_opts | _COMMAND_VALUE)
+                strings = [o[1] for o in options if o[0] in _COMMAND_VALUE and o[1] is not None]
+                runs_string = any(o[0] in _COMMAND_VALUE for o in options)
+                if j + 1 < len(words):
+                    attached = _command_option(words[j + 1])
+                    if attached is not None:
+                        runs_string = True
+                        strings.append(attached or (words[j + 2] if j + 2 < len(words) else ""))
+                if runs_string:
+                    p.name, p.words = name, words[i:]
+                    p.strings.extend(strings)
+                    return p
             else:
                 j, _options = _scan_options(words, i + 1, value_opts)
             if name == "command" and any(words[k] in ("-v", "-V") for k in range(i + 1, j)):
@@ -475,6 +594,12 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
             string = _shell_string(words, i)
             if string is not None:
                 p.strings.append(string)
+        elif name == "find":                                    # `find ... -exec CMD ;`: each CMD is a command
+            p.children.extend(_exec_commands(words, i + 1))
+        elif name in ("su", "script"):                          # `-c STRING`, `--command=STRING`: a shell string
+            p.strings.extend(_command_strings(words, i + 1))
+        elif name == _HOLE or name == "$":                      # the program is whatever a substitution printed
+            p.unreadable = " ".join(words[i:])
         elif name == "ssh":
             j, _options = _scan_options(words, i + 1, _SSH_VALUE)
             if j < len(words):                                  # words[j] is the host
@@ -509,6 +634,54 @@ def _container(words: List[str], i: int, p: _Peel) -> None:
         p.children.append(command)
 
 
+def _command_option(word: str) -> Optional[str]:
+    """None when `word` is not the command option of `su`, `script` or `flock`; else the value attached to it.
+
+    Same rules as `tools._command_option`: `-c`, `--command`, `--command=STRING` and a cluster of letters that
+    holds a `c` (`-qc`, `-cSTRING`). The value is "" when the next word is the value.
+    """
+    if word == "--command":
+        return ""
+    if word.startswith("--command="):
+        return word[len("--command="):]
+    if len(word) > 1 and word[0] == "-" and word[1:].isalpha() and "c" in word:
+        return word[word.index("c") + 1:]
+    return None
+
+
+def _command_strings(words: List[str], start: int) -> List[str]:
+    """The command strings given to `su` or `script` by their command option, wherever it stands."""
+    strings: List[str] = []
+    k = start
+    while k < len(words):
+        attached = _command_option(words[k])
+        if attached is None:
+            k += 1
+        elif attached:
+            strings.append(attached)
+            k += 1
+        else:
+            strings.append(words[k + 1] if k + 1 < len(words) else "")
+            k += 2
+    return strings
+
+
+def _exec_commands(words: List[str], start: int) -> List[List[str]]:
+    """The commands after each `-exec`, `-execdir`, `-ok` and `-okdir` of a `find`, up to their `;` or `{} +`."""
+    commands: List[List[str]] = []
+    for k in range(start, len(words)):
+        if words[k] not in _EXEC_FLAGS:
+            continue
+        end = k + 1
+        while end < len(words) and not (words[end] == ";" or (words[end] == "+" and words[end - 1] == "{}")):
+            end += 1
+        if end > k + 1:
+            commands.append(words[k + 1:end])
+        if len(commands) >= _MAX_UNWRAP:
+            break
+    return commands
+
+
 def _guard_subcommand(p: _Peel) -> Optional[List[str]]:
     """The first two words after `qa_guard.py [--root DIR]` when python runs the guard, else None."""
     args = p.guard_args
@@ -541,12 +714,13 @@ def _scan(command: str) -> _Scan:
                 continue
             if kind == "text":
                 try:
-                    found, extras = _split(payload, budget)   # type: ignore[arg-type]
+                    found, extras, bodies = _split(payload, budget)   # type: ignore[arg-type]
                 except _Syntax:
                     result.unreadable.append(payload)         # type: ignore[arg-type]
                     continue
                 for extra in extras:
                     queue.append(("text", extra, depth + 1))
+                result.unreadable.extend(bodies)              # heredoc text: not run, but read for scanner names
             else:
                 found = [payload]                             # type: ignore[list-item]
             for words in found:
@@ -705,7 +879,8 @@ def touches_guarded_state(command: str) -> bool:
 
 
 def _names_a_scanner(text: str) -> bool:
-    return any(_base(word) in ATTACK_TOOLS for word in _NAMES_SPLIT_RE.split(text) if word)
+    return any(name in ATTACK_TOOLS and name not in AMBIGUOUS_NAMES
+               for name in (_base(word) for word in _NAMES_SPLIT_RE.split(text) if word))
 
 
 # --- the hook ---------------------------------------------------------------------------------------
