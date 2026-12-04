@@ -19,6 +19,7 @@ sys.dont_write_bytecode = True
 import argparse
 import json
 import os
+import posixpath
 import re
 import shlex
 import stat
@@ -76,8 +77,19 @@ def _brief(text: str) -> str:
     return mask_text(first)[:300]
 
 
+def _clean_rel(value: object) -> bool:
+    """Whether `value` is a relative path that stays where it starts: no empty, `.` or `..` part, no leading `/`,
+    backslash, colon or control character. Run files are untrusted input; flows.json is not validated on load."""
+    return (isinstance(value, str) and 0 < len(value) <= 400 and not value.startswith("/") and "\\" not in value
+            and ":" not in value and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+            and all(part not in ("", ".", "..") for part in value.split("/"))
+            and posixpath.normpath(value) == value)
+
+
 def _regular(base: Path, rel: str) -> Optional[Path]:
     """`base/rel` when `base`, every folder on the way and the file itself are real (no link), else None."""
+    if not _clean_rel(rel):
+        return None
     try:
         if not stat.S_ISDIR(os.lstat(str(base)).st_mode):
             return None
@@ -184,8 +196,12 @@ def plan(root: Path, run_id: str) -> dict:
             taken.add(dst)
             files.append({"src": src, "dst": dst})
 
-    specs = sorted({f["spec"] for f in document["flows"] if f["surface"] == "web" and f["status"] == "passed"
-                    and isinstance(f.get("spec"), str) and f["spec"].startswith("specs/")})
+    chosen = [f["spec"] for f in document["flows"] if f["surface"] == "web" and f["status"] == "passed"
+              and f.get("spec") is not None]
+    for spec in chosen:
+        if not _clean_rel(spec):
+            raise Exit(4, "a passed flow names a spec path that is not a plain relative path: %s" % mask_text(repr(spec))[:100])
+    specs = sorted({spec for spec in chosen if spec.startswith("specs/")})
     for spec in specs:
         add("%s/%s" % (PROJECT, spec), "%s/%s" % (base, spec))
     if specs:
@@ -198,7 +214,9 @@ def plan(root: Path, run_id: str) -> dict:
     for name in listed:
         if not name.endswith(".hurl"):
             continue
-        if _HURL_NAME_RE.fullmatch(name) is None or _regular(run_dir, "api/flows/" + name) is None:
+        if _HURL_NAME_RE.fullmatch(name) is None or ".." in name:
+            raise Exit(4, "api/flows holds a file with an unusable name: %s" % mask_text(repr(name))[:100])
+        if _regular(run_dir, "api/flows/" + name) is None:
             skipped += 1
             continue
         names.append(name)
@@ -326,6 +344,9 @@ def cmd_write(args: argparse.Namespace) -> int:
         raise Exit(4, "no passed web flow with a spec and no passed Hurl flow: nothing to codify")
     if len(files) > MAX_FILES:
         raise Exit(4, "%d files is more than the %d codify copies at once" % (len(files), MAX_FILES))
+    for item in files:                      # whatever flows.json or a report held, nothing leaves the run or the worktree
+        if not (_clean_rel(item["src"]) and _clean_rel(item["dst"])):
+            raise Exit(4, "refused: %s is not a plain relative path" % mask_text(repr(item["dst"]))[:100])
     if not args.yes:
         _say(dict(result, needs="--yes"))
         raise Exit(3, "write needs --yes, after the human agreed: it creates branch %s in a worktree and commits %d "
@@ -345,6 +366,9 @@ def cmd_write(args: argparse.Namespace) -> int:
         for dst in destinations:
             target = worktree / dst
             target.parent.mkdir(parents=True, exist_ok=True)
+            inside = os.path.realpath(str(worktree))
+            if os.path.commonpath([inside, os.path.realpath(str(target.parent))]) != inside:
+                raise Exit(1, "%s would land outside the worktree; %s" % (mask_text(dst), left))
             with open(str(target), "xb") as handle:
                 handle.write(content[dst])
     except OSError as exc:

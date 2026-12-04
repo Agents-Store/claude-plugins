@@ -193,6 +193,42 @@ class Codify(unittest.TestCase):
         self.assertFalse(self.branch_exists())
         self.assertNotIn("literal-part", self.err)
 
+    def set_spec(self, spec):
+        document = json.loads((self.run_dir / "flows.json").read_text())
+        document["flows"][0]["spec"] = spec
+        (self.run_dir / "flows.json").write_text(json.dumps(document))
+
+    def assert_refused_before_git(self):
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+        self.assertFalse((self.root / ".deep-qa/codify").exists())
+        self.assertFalse(any(c[:2] == ["git", "worktree"] for c in self.calls))
+        self.assertFalse((self.root / ".deep-qa/leak.ts").exists())
+
+    def test_a_spec_that_climbs_out_of_the_run_is_refused(self):
+        (self.run_dir / "web/x.ts").write_text(SPEC)
+        (self.root / "leak.ts").write_text(SPEC)
+        for spec in ("specs/../../x.ts", "specs/../../../../../leak.ts", "specs/./checkout.spec.ts",
+                     "specs//checkout.spec.ts", "specs\\..\\x.ts", "specs/a:b.ts"):
+            self.set_spec(spec)
+            self.assert_refused_before_git()
+            self.assertEqual(self.main("plan", "--run", RUN), 4, spec)
+
+    def test_an_absolute_spec_is_refused(self):
+        outside = self.root / "outside.ts"
+        outside.write_text(SPEC)
+        self.set_spec(str(outside))
+        self.assert_refused_before_git()
+        self.set_spec("/specs/checkout.spec.ts")
+        self.assert_refused_before_git()
+
+    def test_a_hurl_file_name_with_dots_that_climb_is_refused(self):
+        for name in ("a..b.hurl", "..hurl"):
+            path = self.run_dir / "api/flows" / name
+            path.write_text("GET {{base_url}}/\nHTTP 200\n")
+            self.assert_refused_before_git()
+            path.unlink()
+
     def test_a_linked_spec_is_refused(self):
         spec = self.run_dir / "web/project/specs/checkout.spec.ts"
         elsewhere = self.root / "elsewhere.ts"
