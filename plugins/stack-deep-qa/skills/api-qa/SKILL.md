@@ -84,8 +84,15 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_results.py" --root "$ROOT" replay --run
 ```
 
 A Hurl replay prints `{"hurl": path}` (and `"roles"` for `bola`: run the file once per role with
-`api_cmd.py hurl --file <path> --role <role>`). Any other replay prints `{"argv": [...]}`, an `api_cmd.py` command line to run
-from the project root: a `cats` candidate replays as `cats ... --paths <its path>` (only CATS has its fuzzers); an `http-5xx`,
+`api_cmd.py hurl --file <path> --role <role>`). Any other replay prints `{"argv": [...]}`, an `api_cmd.py` command with its arguments as a list. Its elements come from the target's
+spec and a tool's output, so the list never goes through a shell and is never pasted into a command line as text (a path may hold
+`$`, `(`, `;`, `&`, `'` or `*`). A program executes the list from the project root; the replay's JSON is piped straight into it:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/api_results.py" --root "$ROOT" replay --run "$RUN" --candidate "$ID" | python3 -c 'import json, subprocess, sys; sys.exit(subprocess.run(json.load(sys.stdin)["argv"], cwd=sys.argv[1]).returncode)' "$ROOT"
+```
+
+A `cats` candidate replays as `cats ... --paths <its path>` (only CATS has its fuzzers); an `http-5xx`,
 `ignored-auth` or `bola` candidate on POST, PUT or PATCH with a Schemathesis invocation and a seed replays as the seeded
 `schemathesis` command (with `--peers` for `bola`), because a Hurl file keeps no body; all other oracles replay as
 `schemathesis`. Every `schemathesis` replay passes `--checks` with the candidate's own check.
@@ -93,11 +100,13 @@ from the project root: a `cats` candidate replays as `cats ... --paths <its path
 ## Candidates
 
 `api_results.py candidates` writes `.deep-qa/runs/<run>/candidates/api-<tool>.json` with `candidates`, `skipped`, `files`
-and `over_limit`. A candidate is not a finding until it is stored. After a replay reproduces it, `findings.py add --candidate`
-builds the finding with `findings.from_candidate` and stores it, with the real numbers of the replays:
+and `over_limit`. A candidate is not a finding until it is stored. Once a candidate has been replayed at least once, `findings.py add --candidate`
+builds the finding with `findings.from_candidate` and stores it with the real numbers of the replays, below the bar of 2 out of 3
+included: such a finding stays unconfirmed and out of the counts. A candidate that could not be replayed stays a candidate. The
+example is 2 reproductions in 3 attempts (`--confidence` is `high` when every attempt reproduced, `medium` for 2 of 3, `low` below):
 
 ```bash
-python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/findings.py" --root "$ROOT" add --run "$RUN" --candidate "$ID" --reproductions 2 --attempts 3 --confidence high --oracle-level 1
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/findings.py" --root "$ROOT" add --run "$RUN" --candidate "$ID" --reproductions 2 --attempts 3 --confidence medium --oracle-level 1
 ```
 
 All four options are required with `--candidate` and refused without it. Say in the report what is in `skipped` (lines or files that could not

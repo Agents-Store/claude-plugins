@@ -109,8 +109,15 @@ python3 "$SKILLS/api-qa/scripts/api_cmd.py" --root "$ROOT" hurl --run "$RUN" --t
 
 - For `bola` the replay runs once per role in `roles`, each with `--role "$ROLE"`; the attempt reproduced when any of those
   runs failed.
-- An `argv` replay is an `api_cmd.py` command line. Run it unchanged from the project root (`cd "$ROOT"` first). It
-  prints a JSON object with `out`, the tool's folder. The attempt reproduced when reading that folder lists a candidate
+- An `argv` replay is an `api_cmd.py` command held as a list. Its elements come from the target's spec and a tool's
+  output, so they never pass through a shell: never paste one into a Bash command line as text, never retype or quote
+  them by hand. Pipe the replay's JSON into a program that executes the list from the project root:
+
+```bash
+python3 "$SKILLS/api-qa/scripts/api_results.py" --root "$ROOT" replay --run "$RUN" --candidate "$ID" | python3 -c 'import json, subprocess, sys; sys.exit(subprocess.run(json.load(sys.stdin)["argv"], cwd=sys.argv[1]).returncode)' "$ROOT"
+```
+
+  It prints a JSON object with `out`, the tool's folder. The attempt reproduced when reading that folder lists a candidate
   with the same `id`; read it into a scratch file, never over `candidates/`:
 
 ```bash

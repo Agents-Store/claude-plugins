@@ -122,6 +122,26 @@ class Agents(unittest.TestCase):
             self.assertLess(stored[cid]["passed"], 2)
         self.assertTrue(all(entry["candidate"] not in stored for entry in document["blocked"]))
 
+    def test_an_argv_replay_never_passes_through_a_shell(self):
+        executor = 'subprocess.run(json.load(sys.stdin)["argv"]'
+        docs = {"verifier.md": body_of("verifier"),
+                "api-qa SKILL.md": (PLUGIN / "skills/api-qa/SKILL.md").read_text(encoding="utf-8")}
+        for name, text in docs.items():
+            self.assertIn(executor, text, name)
+            self.assertIn("never goes through a shell" if name != "verifier.md" else "never pass through a shell", text, name)
+            self.assertIn("as text", text, name)
+            for old in ("Run it unchanged", "command line to run", "run from the project root"):
+                self.assertNotIn(old, text, name)
+            piped = [ln for ln in text.splitlines() if "api_results.py" in ln and " replay " in ln]
+            self.assertTrue(any("| python3 -c" in ln and executor in ln for ln in piped), name)
+
+    def test_the_api_qa_store_sentence_follows_the_below_the_bar_rule(self):
+        text = (PLUGIN / "skills/api-qa/SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn("After a replay reproduces it", text)
+        self.assertIn("below the bar of 2 out of 3", text)
+        self.assertIn("--reproductions 2 --attempts 3 --confidence medium", text)
+        self.assertNotIn("--attempts 3 --confidence high", text)
+
     def test_the_triager_never_replays_and_cannot_write(self):
         text = body_of("triager")
         self.assertNotIn("Write", frontmatter(AGENTS / "triager.md")[0]["tools"])
