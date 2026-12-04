@@ -30,10 +30,12 @@ if _HERE not in sys.path:
 import approvals  # noqa: E402
 import bucket  # noqa: E402
 import cmdline  # noqa: E402
+import confirmations  # noqa: E402
 import execute as _execute_module  # noqa: E402
 import ledger  # noqa: E402
 import ownership  # noqa: E402
 import paths  # noqa: E402
+import scope as scope_module  # noqa: E402
 import tools  # noqa: E402
 from cmdline import redact_argv  # noqa: E402,F401  (public: findings and the tests read it from here)
 from locking import LockTimeout, locked  # noqa: E402
@@ -41,6 +43,7 @@ from locking import LockTimeout, locked  # noqa: E402
 from masking import (  # noqa: E402,F401  (re-exported: findings and the tests read them from here)
     SECRET_FLAGS_LONG, SECRET_FLAGS_SHORT, _NAME_RE, _SCHEME_AUTH_RE, _SENSITIVE, mask_text, redact_text)
 from scope import CLASSES, DEFAULT_RATE, Decision, Scope, ScopeError, Target, decide, draft_text, load_scope, public_view  # noqa: E402
+from targets import is_local_match  # noqa: E402
 
 # The command-line and process code moved out; the guard keeps the old private names.
 _candidates = cmdline.candidates
@@ -52,7 +55,7 @@ _execute = _execute_module.execute
 AGENT_EVENTS = ("run.start", "run.end", "model.stage", "actions", "blocked_by_policy", "budget.stop",
                 "finding.added", "test.generated", "lease.created", "lease.deleted", "note")
 GUARD_EVENTS = ("action.check", "action.start", "action.end", "action.refused", "approval.granted",
-                "ownership.verified", "ownership.failed", "backoff")
+                "ownership.verified", "ownership.failed", "backoff", "scope.confirmed")
 
 _UINT_RE = re.compile(r"[0-9]{1,15}", re.ASCII)
 
@@ -78,6 +81,10 @@ def check_root(args: argparse.Namespace) -> Path:
     root = Path(os.path.abspath(args.root))
     if not root.is_dir():
         raise Exit(2, "--root is not a directory")
+    try:
+        paths.check_state_dir(root)
+    except paths.StateDirError as exc:
+        raise Exit(5, str(exc))
     return root
 
 
@@ -183,13 +190,27 @@ class Judge:
         self.flow = flow
         self.approval_ids: Dict[Tuple[str, str], str] = {}
         self._proofs: Optional[Dict[str, ownership.Proof]] = None
+        self._confirmation: Optional[bool] = None
 
     def decide(self, target: str, action_class: str) -> Decision:
         if action_class not in CLASSES:
             return Decision("deny", "unknown-class", None, None)
         if self.state.status == "invalid":
             return Decision("deny", "scope-invalid", None, None)
-        return decide(self.state.scope, target, action_class, ownership_ok=self._owned, approval_ok=self._approved)
+        decision = decide(self.state.scope, target, action_class, ownership_ok=self._owned, approval_ok=self._approved)
+        if (decision.verdict != "deny" and action_class != "observe" and self.run_id is not None
+                and not self._confirmed()):
+            return Decision("ask", "scope-unconfirmed", decision.target_id, decision.env)
+        return decision
+
+    def _confirmed(self) -> bool:
+        """Whether the human confirmed the current scope for this run. Without a run there is nothing to bind to."""
+        if self.run_id is None or self.state.scope is None:
+            return False
+        if self._confirmation is None:
+            self._confirmation = confirmations.is_confirmed(
+                paths.approvals_dir(self.root), run_id=self.run_id, scope_sha256=self.state.scope.sha256)
+        return self._confirmation
 
     def _owned(self, target: Target) -> bool:
         if self._proofs is None:
@@ -228,8 +249,53 @@ def cmd_scope_validate(args: argparse.Namespace) -> int:
     return 0 if state.status == "ok" else 5
 
 
+def _role_variables(role: Dict[str, Any]) -> List[str]:
+    """The environment variable names a role reads; the values are never resolved."""
+    names: List[str] = []
+    for value in role.values():
+        if isinstance(value, str):
+            names.extend(m for m in scope_module._VAR_RE.findall(value) if m not in names)
+    return names
+
+
+def scope_text(scope: Scope) -> str:
+    """The scope as plain text for the human to read before confirming it; names only, no values."""
+    lines = ["Scope of project %s" % scope.project,
+             "capability level: %s" % scope.capability_level,
+             "sha256: %s" % scope.sha256,
+             "", "Targets (id  kind  match  env  classes  rate  ownership-method  local):"]
+    for t in scope.targets:
+        lines.append("  %s  %s  %s  %s  %s  %g rps burst %d  %s  local: %s" % (
+            t.id, t.kind, t.match, t.env, ",".join(t.classes), t.rate.rps, t.rate.burst,
+            t.ownership.method if t.ownership else "none", "yes" if is_local_match(t.kind, t.match) else "no"))
+    lines += ["", "Third parties (observe only):"]
+    lines += ["  %s" % origin for origin in scope.third_party] or ["  none"]
+    lines += ["", "Roles (name: variables read):"]
+    lines += ["  %s: %s" % (role.get("name", "?"), ", ".join(_role_variables(role)) or "none")
+              for role in scope.roles] or ["  none"]
+    return "\n".join(lines) + "\n"
+
+
 def cmd_scope_show(args: argparse.Namespace) -> int:
-    emit(public_view(need_scope(check_root(args))))
+    scope = need_scope(check_root(args))
+    if args.format == "text":
+        sys.stdout.write(scope_text(scope))
+    else:
+        emit(public_view(scope))
+    return 0
+
+
+def cmd_scope_confirm(args: argparse.Namespace) -> int:
+    root = check_root(args)
+    run_dir = need_run(root, args.run)
+    scope = need_scope(root)
+    answer = mask_text(args.answer)
+    try:
+        confirmations.confirm(paths.approvals_dir(root), run_id=args.run, scope_sha256=scope.sha256, answer=answer)
+    except ValueError as exc:
+        raise Exit(2, str(exc))
+    log(run_dir, "scope.confirmed", scope_sha256=scope.sha256, answer=answer)
+    emit({"confirmed": True, "run_id": args.run, "scope_sha256": scope.sha256})
     return 0
 
 
@@ -584,10 +650,14 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(func=func)
         return p
 
-    scope_p = top.add_parser("scope", help="validate, show or draft scope.yml", allow_abbrev=False)
+    scope_p = top.add_parser("scope", help="validate, show, confirm or draft scope.yml", allow_abbrev=False)
     scope_sub = scope_p.add_subparsers(dest="scope_name", required=True, metavar="ACTION")
     sub(scope_sub, "validate", cmd_scope_validate, "parse scope.yml and print its errors")
-    sub(scope_sub, "show", cmd_scope_show, "print the normalised scope as JSON")
+    p = sub(scope_sub, "show", cmd_scope_show, "print the normalised scope: JSON, or text for the human to read")
+    p.add_argument("--format", choices=("json", "text"), default="json")
+    p = sub(scope_sub, "confirm", cmd_scope_confirm, "record the human's yes to this scope for one run")
+    p.add_argument("--run", required=True)
+    p.add_argument("--answer", required=True, help="the human's own words")
     p = sub(scope_sub, "draft", cmd_scope_draft, "write a draft scope from detected surfaces")
     p.add_argument("--surfaces", required=True, help="JSON file of detected surfaces")
     p.add_argument("--out", help="a new .yml file inside the project's .deep-qa folder, outside approvals, runs and "

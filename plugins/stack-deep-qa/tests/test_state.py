@@ -48,6 +48,26 @@ class Layout(unittest.TestCase):
         r = sp(root, "init")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, str(root / ".deep-qa")))
 
+    def test_init_refuses_a_state_folder_that_is_a_symlink_or_a_file(self):
+        elsewhere = make_project(self, {})
+        for build in (lambda p: p.symlink_to(elsewhere, target_is_directory=True), lambda p: p.write_text("x")):
+            root = make_project(self, {})
+            build(root / ".deep-qa")
+            r = sp(root, "init")
+            self.assertEqual(r.returncode, 5, r.stderr)
+            self.assertEqual(sorted(p.name for p in elsewhere.iterdir()), [])
+            self.assertEqual(sp(root, "new-run", "--mode", "quick").returncode, 5)
+
+    def test_init_refuses_a_state_subfolder_that_is_a_symlink(self):
+        for name in ("approvals", "runs", "cache"):
+            root = make_project(self, {})
+            elsewhere = make_project(self, {})
+            (root / ".deep-qa").mkdir()
+            (root / ".deep-qa" / name).symlink_to(elsewhere, target_is_directory=True)
+            r = sp(root, "init")
+            self.assertEqual(r.returncode, 5, name)
+            self.assertEqual(sorted(p.name for p in elsewhere.iterdir()), [], name)
+
 
 class Runs(unittest.TestCase):
     def test_new_run_creates_dirs_plan_and_a_ledger_start(self):

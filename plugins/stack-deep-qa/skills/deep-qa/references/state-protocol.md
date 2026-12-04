@@ -12,7 +12,7 @@ file next to a state file is the lock, not data.
 ├── .gitignore               written by `state.py init`
 ├── scope.yml                written by the human only
 ├── scope.draft.yml          written by `detect.py --draft` for the human to review
-├── approvals/               apr-<8 hex>.json, written by `qa_guard.py approve grant` only
+├── approvals/               apr-<8 hex>.json by `qa_guard.py approve grant` only; confirm-<run>-<16 hex>.json by `scope confirm` only
 ├── app-model.json           the app model; its schema is defined by plan 2
 ├── leases.json              reserved for plan 3 (rented machines); the doctor reads it if present
 ├── cache/

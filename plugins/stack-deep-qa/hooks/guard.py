@@ -671,12 +671,12 @@ def _is_read_only(peel: _Peel) -> bool:
 
 
 def _grants_approval(words: List[str]) -> bool:
-    """Whether a segment holds the consecutive words `approve` `grant`, wherever they stand.
+    """Whether a segment holds the consecutive words `approve` `grant` or `scope` `confirm`, wherever they stand.
 
     Not only after a recognised `qa_guard.py`: a nested `run -- python3 qa_guard.py approve grant`, a renamed
-    copy of the guard and a path held in a variable all grant an approval the same way.
+    copy of the guard and a path held in a variable all grant an approval (or confirm the scope) the same way.
     """
-    return any(a == "approve" and b == "grant" for a, b in zip(words, words[1:]))
+    return any((a, b) in (("approve", "grant"), ("scope", "confirm")) for a, b in zip(words, words[1:]))
 
 
 def _touches(scan: _Scan) -> bool:

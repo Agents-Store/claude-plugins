@@ -135,17 +135,21 @@ def argv_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
     return found
 
 
+_HUMAN_ONLY = frozenset((("approve", "grant"), ("scope", "confirm")))   # only the human's own call may run these
+
+
 def guard_recursion(cmd: Sequence[str]) -> bool:
-    """Whether the wrapped command runs the guard itself or grants an approval.
+    """Whether the wrapped command runs the guard itself, grants an approval or confirms the scope.
 
     True when a word, or a white-space-separated word inside an argument, has the basename `qa_guard.py`, or
-    when the words `approve` `grant` follow each other. The second rule also catches a renamed copy of the
-    guard. A wrapped guard call could write an approval the human never gave. Linear.
+    when the words `approve` `grant`, or `scope` `confirm`, follow each other. The second rule also catches a
+    renamed copy of the guard. A wrapped guard call could write an approval or a confirmation the human never
+    gave. Linear.
     """
     pieces = [w for arg in cmd for w in arg.split()]
     if any(tools._base(w) == "qa_guard.py" for w in list(cmd) + pieces):
         return True
     for words in (list(cmd), pieces):
-        if any(a == "approve" and b == "grant" for a, b in zip(words, words[1:])):
+        if any((a, b) in _HUMAN_ONLY for a, b in zip(words, words[1:])):
             return True
     return False

@@ -58,8 +58,8 @@ class HookGuard(unittest.TestCase):
             self.assertNotIn(name, guard.ATTACK_TOOLS)
             self.assertIsNone(decision(name + " x"), name)
 
-    def test_the_thirty_three_fixtures_are_there(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 33)
+    def test_the_fixture_count_is_pinned(self):
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 34)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -211,6 +211,19 @@ class HookGuard(unittest.TestCase):
         for command in ("python3 qa_guard.py approve list", "python3 qa_guard.py approve --help", "echo approve; echo grant",
                         "python3 qa_guard.py run --target x --class observe --run r -- python3 -c pass",
                         "git commit -m approve", "ls grant approve"):
+            self.assertIsNone(decision(command), command)
+
+    def test_scope_confirm_asks_wherever_the_words_appear(self):
+        for command in ("python3 qa_guard.py scope confirm --run R --answer yes",
+                        "env python3 qa_guard.py scope confirm --run R --answer yes",
+                        "env A=1 python3 qa_guard.py --root . scope confirm --run R --answer yes",
+                        "python3 /tmp/g.py scope confirm --run R --answer yes",
+                        "python3 qa_guard.py run --target x --class observe --run R --surface web -- python3 qa_guard.py scope confirm",
+                        "sudo -u qa python3 g.py scope confirm --run R", "bash -c 'python3 g.py scope confirm --run R'",
+                        "echo y | python3 g.py scope confirm"):
+            self.assertEqual(decision(command), "ask", command)
+        for command in ("python3 qa_guard.py scope show --format text", "python3 qa_guard.py scope validate",
+                        "echo scope; echo confirm", "git commit -m scope"):
             self.assertIsNone(decision(command), command)
 
     def test_the_ownership_cache_is_guarded(self):                                 # I1

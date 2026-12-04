@@ -1,6 +1,6 @@
 """Locations and identifier patterns for the state kept in `<project under test>/.deep-qa/`.
 
-Nothing here touches the disk. Every other script builds its paths through these helpers, so
+Only `check_state_dir` looks at the disk. Every other script builds its paths through these helpers, so
 a hostile run id or target id is refused in one place. The id patterns use `$`, which also
 matches before a trailing newline: validate with `.fullmatch(...)`, never `.match(...)`.
 """
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Callable
@@ -17,6 +18,30 @@ RUN_ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{4}$", re.ASCII)
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 FLOW_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
 SURFACES = ("web", "android", "ios", "api", "mcp", "cli", "telegram", "security")
+
+
+class StateDirError(Exception):
+    """`.deep-qa` or one of its state folders is a symlink or not a folder."""
+
+
+def _need_real_dir(path: Path, label: str) -> None:
+    try:
+        mode = os.lstat(str(path)).st_mode
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise StateDirError("cannot read %s: %s" % (label, exc.strerror or type(exc).__name__))
+    if not stat.S_ISDIR(mode):
+        raise StateDirError("%s is a symlink or not a folder; the state folders must be real folders" % label)
+
+
+def check_state_dir(root: Path) -> None:
+    """Refuse a state folder that something else could redirect: StateDirError when `.deep-qa` or its
+    `approvals`, `runs` or `cache` exists and is a symlink or not a directory. A missing folder is fine."""
+    state = Path(root) / STATE_DIR
+    _need_real_dir(state, STATE_DIR)
+    for name in ("approvals", "runs", "cache"):
+        _need_real_dir(state / name, "%s/%s" % (STATE_DIR, name))
 
 
 def state_dir(root: Path) -> Path:

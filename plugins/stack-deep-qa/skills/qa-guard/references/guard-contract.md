@@ -25,7 +25,8 @@ directory is created.
 | Command | Result |
 |---|---|
 | `scope validate` | JSON `status` (`ok`, `missing`, `invalid`) and `errors`; 0, or 5 |
-| `scope show` | the normalised scope as JSON; 5 when missing or invalid |
+| `scope show [--format json\|text]` | the normalised scope with its `sha256`: JSON (default) or text for the human to read (targets with `local: yes\|no`, third parties, roles as variable names, never values); 5 when missing or invalid |
+| `scope confirm --run R --answer TEXT` | records the human's yes to this scope for this run, bound to the scope's sha256; 2 for blank words or an unknown run, 5 for a missing or invalid scope. Prints `{"confirmed": true, "run_id": ..., "scope_sha256": ...}` |
 | `scope draft --surfaces FILE [--out PATH]` | writes the draft, default `.deep-qa/scope.draft.yml` (rewritten on each call); `--out` resolves against the current directory and is refused (2) unless it resolves to a new `.yml` file inside `.deep-qa/`: never `scope.yml`, never into `approvals/`, `runs/` or `cache/`, never an existing file |
 | `check --target T --class C [--run R] [--flow F] [--surface S]` | the decision as JSON; with `--run` also an `action.check` entry |
 | `run --target T --class C --run R --surface S [--flow F] [--timeout SEC] -- CMD...` | see below |
@@ -47,8 +48,8 @@ writes an `action.refused` entry, when:
 
 - the class is unknown (`unknown-class`);
 - the wrapped command runs this guard (a word whose basename is the guard script's name) or holds the
-  words `approve` `grant` one after the other, in any program (`guard-recursion`): an approval is
-  granted by the human's own call, never from inside a wrapped command;
+  words `approve` `grant` or `scope` `confirm` one after the other, in any program (`guard-recursion`): an
+  approval or a scope confirmation is given by the human's own call, never from inside a wrapped command;
 - the command is a shell or runs a command string the guard cannot read (`shell-wrapper`);
 - the tool needs a higher class than declared (`class-too-low`; the refusal names `required_class`);
 - the decision is not allow (its own reason, `verdict` ask or deny);
@@ -89,6 +90,7 @@ net, not a sandbox.
 | `ownership-unproven` | deny | no valid ownership proof for a non-local target |
 | `capability-level` | deny | `exploit` needs `capability_level: L2` |
 | `approval-required` | ask | a human must approve this flow on this target |
+| `scope-unconfirmed` | ask | with `--run`, an action above `observe` while the human has not confirmed the current scope for that run; `deny` stays `deny`, and without `--run` the scope decision stands alone |
 | `class-too-low` | deny | `run`: the tool needs a higher class |
 | `shell-wrapper` | deny | `run`: the command hides what it runs |
 | `guard-recursion` | deny | `run`: the command runs the guard or grants an approval |
@@ -108,6 +110,7 @@ the middle is found by `ledger verify`. Cutting entries off the end is not.
 | `action.end` | `run` | `start_seq`, `exit_code`, `duration_s`, `timed_out`, `error` |
 | `action.refused` | `run` | `reason`, `class`, `target`, `tool`, `argv`, `flow`, `surface`, refusal details |
 | `approval.granted` | `approve grant` | `approval`, `target_id`, `class`, `flow`, `answer`, `expires_at`, `scope_sha256` |
+| `scope.confirmed` | `scope confirm` | `scope_sha256`, `answer` (masked) |
 | `ownership.verified`, `ownership.failed` | `ownership verify --run` | `target_id`, `method`, `token_sha256`, `detail` |
 | `backoff` | `backoff` | `target_id`, `seconds`, `source`, `blocked_until` |
 
@@ -123,6 +126,20 @@ The guard's own events are refused by `ledger append`.
 `answer`, `granted_at`, `expires_at` and `scope_sha256`. An approval applies to exactly that run,
 target, class, flow and scope hash. The default lifetime is 120 minutes, at most 24 hours. Editing
 `scope.yml` ends every approval.
+
+## Scope confirmation files
+
+`.deep-qa/approvals/confirm-<run id>-<first 16 hex of the scope sha256>.json` holds `kind`
+(`scope-confirmation`), `run_id`, `scope_sha256`, `answer` and `confirmed_at`. It counts only when it is a
+plain file of at most 64 KiB, `kind`, `run_id` and the full `scope_sha256` match, and `confirmed_at` is not
+earlier than the run's own start time (from its id) and not more than 300 s in the future. Editing
+`scope.yml` or starting another run needs a new confirmation. A file that does not count is replaced by the
+next real `scope confirm`; one that counts is kept.
+
+## State folders
+
+`.deep-qa` and its `approvals`, `runs` and `cache` folders must be real folders. If one of them is a symlink
+or a file, every command exits 5 (`state.py init` too), so that a repository cannot redirect the state.
 
 ## Redaction
 

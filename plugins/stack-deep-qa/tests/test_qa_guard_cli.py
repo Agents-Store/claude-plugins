@@ -54,12 +54,15 @@ def serve(test, handler_cls):
 
 class GuardCase(unittest.TestCase):
     scope_text = SCOPE
+    confirmed = True            # the human confirmed the scope for RUN; a test of the confirmation sets False
 
     def setUp(self):
         files = {".deep-qa/scope.yml": self.scope_text} if self.scope_text is not None else {}
         self.root = make_project(self, files)
         (self.root / ".deep-qa/runs" / RUN).mkdir(parents=True)
         self.ledger_path = self.root / ".deep-qa/runs" / RUN / "ledger.jsonl"
+        if self.confirmed and qa_guard.load_state(self.root).status == "ok":
+            confirm_scope(self.root, RUN)
 
     def guard(self, *args, env=None):
         return run_py(GUARD_PY, "--root", str(self.root), *args, cwd=self.root, env=env)
@@ -108,7 +111,8 @@ class Check(GuardCase):
                      ("ownership", "verify", "--target-id", "a/b")]:
             self.assertEqual(self.guard(*args).returncode, 2, args)
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), [".deep-qa"])
-        self.assertEqual(sorted(p.name for p in (self.root / ".deep-qa").iterdir()), ["runs", "scope.yml"])
+        self.assertEqual(sorted(p.name for p in (self.root / ".deep-qa").iterdir()), ["approvals", "runs", "scope.yml"])
+        self.assertEqual([p.name[:8] for p in (self.root / ".deep-qa/approvals").iterdir()], ["confirm-"])   # setUp's own
 
     def test_a_run_that_was_never_created_is_refused_before_anything_is_written(self):
         other = "20261203-120000-beef"
@@ -397,6 +401,129 @@ class Run(GuardCase):
         r = self.run_tool("http://localhost/", sys.executable, "-c", f"open({str(marker)!r}, 'w')")
         self.assertEqual(r.returncode, 5)
         self.assertFalse(marker.exists())
+
+
+class Confirmation(GuardCase):                                                 # security review: show and confirm
+    confirmed = False
+
+    def reason(self, target, cls, run=RUN):
+        r = self.guard("check", "--target", target, "--class", cls, "--run", run)
+        return r.returncode, json.loads(r.stdout)["reason"]
+
+    def confirm_file(self):
+        sha = json.loads(self.guard("scope", "show").stdout)["sha256"]
+        return self.root / ".deep-qa/approvals" / ("confirm-%s-%s.json" % (RUN, sha[:16])), sha
+
+    def test_actions_above_observe_ask_until_the_scope_is_confirmed(self):
+        self.assertEqual(self.reason("http://localhost/", "mutate"), (3, "scope-unconfirmed"))
+        self.assertEqual(self.run_tool("http://localhost/", "true", cls="mutate").returncode, 125)
+        r = self.guard("scope", "confirm", "--run", RUN, "--answer", "yes, this scope is right")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.reason("http://localhost/", "mutate"), (0, "allowed"))
+        self.assertIn("scope.confirmed", self.events())
+
+    def test_the_refusal_to_run_names_the_missing_confirmation(self):
+        r = self.run_tool("http://localhost/", "true", cls="mutate")
+        body = json.loads(r.stderr)
+        self.assertEqual((r.returncode, body["verdict"], body["reason"]), (125, "ask", "scope-unconfirmed"))
+
+    def test_confirm_prints_the_binding_and_logs_a_masked_answer(self):
+        r = self.guard("scope", "confirm", "--run", RUN, "--answer", "yes, token=abc123secretvalue")
+        body = json.loads(r.stdout)
+        sha = json.loads(self.guard("scope", "show").stdout)["sha256"]
+        self.assertEqual((r.returncode, body), (0, {"confirmed": True, "run_id": RUN, "scope_sha256": sha}))
+        event = [e for e in ledger.read(self.ledger_path) if e["event"] == "scope.confirmed"][0]
+        self.assertEqual(event["scope_sha256"], sha)
+        self.assertNotIn("abc123secretvalue", self.ledger_path.read_text())
+        self.assertNotIn("abc123secretvalue", self.confirm_file()[0].read_text())
+
+    def test_confirm_needs_a_valid_scope_a_run_and_words(self):
+        self.assertEqual(self.guard("scope", "confirm", "--run", RUN, "--answer", "  ").returncode, 2)
+        self.assertEqual(self.guard("scope", "confirm", "--run", "20261204-101501-beef", "--answer", "yes").returncode, 2)
+        (self.root / ".deep-qa/scope.yml").write_text("version: 1\ntargets: nope\n")
+        self.assertEqual(self.guard("scope", "confirm", "--run", RUN, "--answer", "yes").returncode, 5)
+        self.assertEqual(list(self.root.glob(".deep-qa/approvals/confirm-*")), [])
+
+    def test_observe_needs_no_confirmation(self):
+        self.assertEqual(self.reason("http://localhost/", "observe")[0], 0)
+
+    def test_deny_stays_deny_without_a_confirmation(self):
+        self.assertEqual(self.reason("https://other.example.test/", "mutate"), (4, "out-of-scope"))
+
+    def test_check_without_a_run_reports_the_scope_decision_alone(self):
+        r = self.guard("check", "--target", "http://localhost/", "--class", "mutate")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["reason"]), (0, "allowed"))
+
+    def test_confirmation_is_bound_to_the_run_and_the_scope_hash(self):
+        other = "20261204-101501-beef"
+        (self.root / ".deep-qa/runs" / other).mkdir()
+        self.guard("scope", "confirm", "--run", RUN, "--answer", "yes")
+        self.assertEqual(self.reason("http://localhost/", "mutate", run=other), (3, "scope-unconfirmed"))
+
+    def test_a_changed_scope_needs_a_new_confirmation(self):
+        self.guard("scope", "confirm", "--run", RUN, "--answer", "yes")
+        scope_path = self.root / ".deep-qa/scope.yml"
+        scope_path.write_text(scope_path.read_text() + "# edited\n")
+        self.assertEqual(self.reason("http://localhost/", "mutate"), (3, "scope-unconfirmed"))
+
+    def test_a_confirmation_dated_before_the_run_does_not_count(self):
+        path, sha = self.confirm_file()
+        path.parent.mkdir(exist_ok=True)
+        early = {"kind": "scope-confirmation", "run_id": RUN, "scope_sha256": sha, "answer": "yes",
+                 "confirmed_at": "2020-01-01T00:00:00Z"}
+        path.write_text(json.dumps(early))
+        self.assertEqual(self.reason("http://localhost/", "mutate"), (3, "scope-unconfirmed"))
+
+    def test_the_real_confirmation_replaces_a_planted_file(self):
+        path, sha = self.confirm_file()
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"kind": "scope-confirmation", "run_id": RUN, "scope_sha256": sha,
+                                    "answer": "yes", "confirmed_at": "2020-01-01T00:00:00Z"}))
+        r = self.guard("scope", "confirm", "--run", RUN, "--answer", "yes, I read it")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.reason("http://localhost/", "mutate"), (0, "allowed"))
+        self.assertEqual(json.loads(path.read_text())["answer"], "yes, I read it")
+        self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
+
+    def test_a_second_confirmation_of_the_same_pair_keeps_the_first_file(self):
+        self.guard("scope", "confirm", "--run", RUN, "--answer", "first")
+        path, _ = self.confirm_file()
+        before = path.read_text()
+        self.assertEqual(self.guard("scope", "confirm", "--run", RUN, "--answer", "second").returncode, 0)
+        self.assertEqual(path.read_text(), before)
+
+    def test_run_refuses_a_wrapped_scope_confirm(self):
+        self.assertEqual(self.run_tool("http://localhost/", "echo", "scope", "confirm").returncode, 125)
+
+    def test_scope_show_text_lists_targets_and_never_values(self):
+        r = self.guard("scope", "show", "--format", "text", env={"DEEP_QA_ADMIN_PASSWORD": "pw-example-1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for word in ("prod", "shop.example.test", "production", "local: yes", "admin", "DEEP_QA_ADMIN_PASSWORD"):
+            self.assertIn(word, r.stdout)
+        self.assertNotIn("pw-example-1", r.stdout)
+        self.assertIn(json.loads(self.guard("scope", "show").stdout)["sha256"], r.stdout)
+
+    def test_scope_show_json_is_the_default_and_holds_the_hash(self):
+        r = self.guard("scope", "show", "--format", "json")
+        self.assertEqual(r.stdout, self.guard("scope", "show").stdout)
+        self.assertRegex(json.loads(r.stdout)["sha256"], r"^[0-9a-f]{64}$")
+
+    def test_symlinked_or_file_state_dir_is_refused(self):                     # triage 213
+        elsewhere = make_project(self, {"scope.yml": SCOPE})
+        for build in (lambda p: p.symlink_to(elsewhere, target_is_directory=True), lambda p: p.write_text("x")):
+            root = make_project(self, {})
+            build(root / ".deep-qa")
+            r = run_py(GUARD_PY, "--root", str(root), "scope", "validate", cwd=root)
+            self.assertEqual(r.returncode, 5, r.stderr)
+
+    def test_a_symlinked_state_subfolder_is_refused(self):
+        for name in ("approvals", "runs", "cache"):
+            root = make_project(self, {".deep-qa/scope.yml": SCOPE})
+            elsewhere = make_project(self, {})
+            (root / ".deep-qa" / name).symlink_to(elsewhere, target_is_directory=True)
+            r = run_py(GUARD_PY, "--root", str(root), "scope", "validate", cwd=root)
+            self.assertEqual(r.returncode, 5, name)
+            self.assertIn(name, r.stderr)
 
 
 class Approvals(GuardCase):
@@ -720,8 +847,8 @@ class Docs(unittest.TestCase):
         for code in ["allowed", "third-party-observe", "scope-missing", "scope-invalid", "unknown-class",
                      "target-unparseable", "out-of-scope", "third-party-observe-only", "class-not-allowed",
                      "load-on-production", "production-needs-named-host", "ownership-unproven", "capability-level",
-                     "approval-required", "class-too-low", "shell-wrapper", "guard-recursion", "argv-out-of-scope",
-                     "rate-limited"]:
+                     "approval-required", "scope-unconfirmed", "class-too-low", "shell-wrapper", "guard-recursion",
+                     "argv-out-of-scope", "rate-limited"]:
             self.assertIn("`%s`" % code, contract, code)
         for event in qa_guard.AGENT_EVENTS + qa_guard.GUARD_EVENTS:
             self.assertIn("`%s`" % event, contract, event)

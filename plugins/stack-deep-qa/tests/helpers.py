@@ -48,3 +48,13 @@ def run_py(script: Path, *args: str, cwd: Path, env: Optional[Dict[str, str]] = 
         [sys.executable, "-B", str(script), *args],
         cwd=str(cwd), env=merged, input=stdin, capture_output=True, text=True, timeout=timeout,
     )
+
+
+def confirm_scope(root: Path, run_id: str) -> None:
+    """Write the human's scope confirmation for `run_id` in-process, bound to the hash `scope show` reports."""
+    import confirmations
+    import paths
+    import qa_guard
+    scope = qa_guard.need_scope(Path(root))
+    confirmations.confirm(paths.approvals_dir(Path(root)), run_id=run_id, scope_sha256=scope.sha256,
+                          answer="yes, this scope is right (test helper)")

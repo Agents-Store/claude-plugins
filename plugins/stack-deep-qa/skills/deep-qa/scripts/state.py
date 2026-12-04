@@ -73,6 +73,7 @@ def _clean_text(value: object, label: str, limit: int) -> str:
 
 def init_state(root: Path) -> Path:
     """Create `.deep-qa/` with its folders and a `.gitignore` that keeps only `scope.yml`."""
+    paths.check_state_dir(root)                 # a symlinked or file-shaped state folder would redirect every write
     state = paths.state_dir(root)
     for folder in (paths.approvals_dir(root), paths.cache_dir(root), paths.runs_dir(root)):
         folder.mkdir(parents=True, exist_ok=True)
@@ -404,6 +405,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except InputError as exc:
         sys.stderr.write("state: %s\n" % exc)
         return 2
+    except paths.StateDirError as exc:
+        sys.stderr.write("state: %s\n" % exc)
+        return 5
     except OSError as exc:
         sys.stderr.write("state: cannot read or write state: %s\n" % type(exc).__name__)
         return 5

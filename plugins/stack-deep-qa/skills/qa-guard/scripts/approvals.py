@@ -23,6 +23,7 @@ DEFAULT_TTL_MINUTES = 120
 MAX_TTL_MINUTES = 1440
 FUTURE_SKEW_S = 300
 APPROVAL_ID_RE = re.compile(r"^apr-[0-9a-f]{8}$", re.ASCII)
+_FILE_RE = re.compile(r"^apr-[0-9a-f]{8}\.json$", re.ASCII)
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", re.ASCII)
 MAX_FILE_BYTES = 65536
@@ -91,12 +92,12 @@ def _load(path: Path) -> Optional[Approval]:
 
 
 def list_all(approvals_dir: Path) -> List[Approval]:
-    """Every well-formed approval, oldest grant first (ties by id)."""
+    """Every well-formed approval, oldest grant first (ties by id). Only files named `apr-<8 hex>.json` are read."""
     try:
         names = sorted(os.listdir(str(approvals_dir)))
     except OSError:
         return []
-    found = [a for a in (_load(Path(approvals_dir) / n) for n in names if n.endswith(".json")) if a]
+    found = [a for a in (_load(Path(approvals_dir) / n) for n in names if _FILE_RE.fullmatch(n)) if a]
     return sorted(found, key=lambda a: (a.granted_at, a.id))
 
 
