@@ -451,6 +451,31 @@ class QuotedValues(unittest.TestCase):                                          
                          "run curl -H 'Cookie: ***' -H 'X-Trace: 7' now")
 
 
+class AuthorizationWithAnySeparator(unittest.TestCase):                              # ledger 237, R72
+    FORMS = (
+        ('Authorization=Digest username="jane", response="%s"' % PLANTED, "Authorization=***"),
+        ('Authorization = Digest username="jane", response="%s"' % PLANTED, "Authorization = ***"),
+        ('Authorization =Digest response="%s", nc=1' % PLANTED, "Authorization =***"),
+        ("Proxy-Authorization=Negotiate %s extra" % PLANTED, "Proxy-Authorization=***"),
+        ("authorization=Bearer %s more words" % PLANTED, "authorization=***"),
+        ("curl -H 'Authorization=Digest response=\"%s\"' -H 'Accept: text/html'" % PLANTED,
+         "curl -H 'Authorization=***' -H 'Accept: text/html'"),
+        ("Authorization: Digest response=%s" % PLANTED, "Authorization: ***"),
+    )
+
+    def test_the_whole_value_is_masked_whatever_the_scheme_and_the_separator(self):
+        for raw, expected in self.FORMS:
+            with self.subTest(raw=raw):
+                self.assertEqual(mask_text(raw), expected)
+                self.assertNotIn(PLANTED, mask_text(raw))
+                self.assertEqual(mask_text(mask_text(raw)), mask_text(raw))
+                self.assertNotIn(PLANTED, json.dumps(normalize({**BUG, "actual": raw})))
+
+    def test_other_names_with_an_equals_sign_still_mask_one_token(self):
+        self.assertEqual(mask_text("API_KEY=%s --flag value" % PLANTED), "API_KEY=*** --flag value")
+        self.assertEqual(mask_text("auth_mode=plain x"), "auth_mode=*** x")
+
+
 class Linear(unittest.TestCase):                                                     # R72
     def test_every_masking_pattern_is_linear_on_hostile_runs(self):
         started = time.perf_counter()

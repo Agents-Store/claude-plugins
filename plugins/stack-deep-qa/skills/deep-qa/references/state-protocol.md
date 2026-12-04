@@ -127,7 +127,7 @@ variables are reported as set or not set, never with their values.
     "security": {
       "status": "ok",
       "backends": [],
-      "reason": "docker: scanners can run in a container",
+      "reason": "docker available",
       "skill_installed": false
     }
   },

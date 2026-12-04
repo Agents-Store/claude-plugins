@@ -345,11 +345,11 @@ def capabilities(checks: dict, environ: Mapping[str, str], skills_dir: Path) -> 
         "ios": _ios(configured),
         "api": _best_of(checks, ["node", "tools_python"]),
         "mcp": _best_of(checks, ["node", "tools_python"]),
-        "cli": _cap("ok", "docker: network-isolated sandbox available") if docker_ok
-        else _cap("limited", "no Docker: no network-isolated sandbox"),
+        "cli": _cap("ok", "docker available") if docker_ok
+        else _cap("limited", "no Docker"),
         "telegram": _cap("limited", "offline level only until plan 5") if checks["tools_python"]["status"] == "ok"
         else _cap("unavailable", "tools_python: python3 3.11+ needed"),
-        "security": _cap("ok", "docker: scanners can run in a container") if docker_ok
+        "security": _cap("ok", "docker available") if docker_ok
         else _cap("unavailable", "docker: engine needed for the scanners"),
     }
     for surface, cap in caps.items():

@@ -281,6 +281,9 @@ class Capabilities(Base):
         caps = self.caps(True, True)
         self.assertEqual((caps["cli"]["status"], caps["security"]["status"], caps["telegram"]["status"]), ("ok", "ok", "limited"))
         self.assertIn("plan 5", caps["telegram"]["reason"])
+        # nothing in plan 1 builds an isolated network, so the doctor only says that docker is there (M8)
+        self.assertEqual((caps["cli"]["reason"], caps["security"]["reason"]), ("docker available", "docker available"))
+        self.assertNotIn("isolated", json.dumps(caps))
         caps = self.caps(False, False)
         self.assertEqual((caps["cli"]["status"], caps["security"]["status"], caps["telegram"]["status"]),
                          ("limited", "unavailable", "unavailable"))

@@ -93,12 +93,15 @@ def _eol(text: str, start: int) -> int:
     return m.start() if m else len(text)
 
 
-def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str) -> Optional[Tuple[int, str]]:
+def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str,
+                header: bool = False) -> Optional[Tuple[int, str]]:
     """`(end, replacement)` for the value that starts at `j` after a secret name, or None when there is none.
 
     A quoted value keeps its quotes and loses its content; an object or array value, an unclosed quote and
     an unquoted `Name: value` header value are masked to the end of the line (or to the quote that wraps the
-    header, as in `-H 'Cookie: ...'`); any other value is one token."""
+    header, as in `-H 'Cookie: ...'`); any other value is one token. `header` is true for an `Authorization`
+    name (`Proxy-Authorization` too): its value is a scheme followed by parameters, so it is masked to the end
+    like a `Name: value` header, whichever separator (`:` or `=`) follows the name."""
     if j >= len(text) or text[j] in "\r\n":
         return None
     ch = text[j]
@@ -109,7 +112,7 @@ def _value_span(text: str, j: int, sep: str, quoted_name: bool, wrapper: str) ->
         return _eol(text, j), ch + MASK
     if ch in "{[":
         return _eol(text, j), MASK
-    if sep == ":" and not quoted_name:
+    if (sep == ":" or header) and not quoted_name:
         return (_WRAPPED_RES[wrapper].match(text, j).end() if wrapper else _eol(text, j)), MASK
     token = _TOKEN_RE.match(text, j)
     return (token.end(), MASK) if token else None
@@ -126,7 +129,8 @@ def _mask_pairs(text: str) -> str:
         if after is None:
             continue
         wrapper = text[m.start() - 1] if m.start() > 0 and text[m.start() - 1] in "\"'" else ""
-        found = _value_span(text, after.end(), after.group(2), after.group(1) != "", wrapper)
+        found = _value_span(text, after.end(), after.group(2), after.group(1) != "", wrapper,
+                            m.group(0).lower().endswith("authorization"))
         if found is None or _kept(text[after.end():found[0]]):
             continue
         out.append(text[pos:after.end()])

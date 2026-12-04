@@ -103,9 +103,9 @@ Capabilities
   ios       limited      [static] iOS: static analysis only (skill not installed)
   api       ok           [-] node: node 24 (skill not installed)
   mcp       ok           [-] node: node 24 (skill not installed)
-  cli       ok           [-] docker: network-isolated sandbox available (skill not installed)
+  cli       ok           [-] docker available (skill not installed)
   telegram  limited      [-] offline level only until plan 5 (skill not installed)
-  security  ok           [-] docker: scanners can run in a container (skill not installed)
+  security  ok           [-] docker available (skill not installed)
 ```
 
 The agent tells the human: "Android cannot run here (no KVM and no Java), iOS can only be analysed
