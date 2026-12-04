@@ -2,7 +2,7 @@
 
 Drive the **full [Mattermost](https://mattermost.com/) REST API v4** from Claude Code. Mattermost is an open-source, self-hostable team collaboration platform; this plugin teaches Claude every operation its API exposes — no MCP server required, just `curl` and a session token obtained from your admin credentials.
 
-Built from the official API reference: https://docs.mattermost.com/api (OpenAPI 3.0 spec bundled in `skills/api-reference/references/mattermost-openapi-v4.yaml` — 512 path templates / 640 operations, built from the official sources of server v11.11.1).
+Built from the official API reference: https://docs.mattermost.com/api (OpenAPI 3.0 spec bundled in `skills/api-reference/references/mattermost-openapi-v4.yaml` — 519 path templates / 649 operations, built from the official sources of server v12.1.1).
 
 ## What it covers
 
@@ -69,7 +69,7 @@ MATTERMOST_TOKEN=$(curl -si -X POST "${MATTERMOST_API_URL%/}/api/v4/users/login"
 - **Token lives in a header.** Unlike most APIs, Mattermost returns the session token in the `Token` HTTP response header on login — the `setup` skill extracts it. A `401` mid-session means it expired: log in again.
 - **Personal access tokens can expire (v11.9+).** Create them with `expires_at` (Unix milliseconds); an admin may force an expiry through `MaximumPersonalAccessTokenLifetimeDays`; an expired PAT answers `401`; v11.10 adds `POST /users/tokens/rotate`, DM warnings 7/3/1 days before expiry and a bulk revoke of non-compliant tokens. Tokens made without `expires_at` (and all older ones) never expire. Details: `setup` and `references/auth-sessions.md`.
 - **Admin role required for system endpoints.** A `403` on `/api/v4/system/*`, `/config`, `/roles`, `/ldap`, etc. means the account lacks the System Admin role — not a workaround target.
-- **Heads-up for Mattermost v12.0 (October 2026).** A user session or PAT can no longer set sender-identity `props` (`from_webhook`, `override_username`, `override_icon_url`, …) on posts — the server **silently** drops them (use an incoming webhook or a bot instead); channel-member responses omit `last_viewed_at`/`last_update_at` for other users instead of returning `-1`; the built-in Slack team import endpoint is gone (use `mmetl` + `mmctl import`). Removed already: `POST /posts/ids/reactions` (v11.11) and the `format` parameter on `/config/client`.
+- **Mattermost v12.0 (October 2026) behaviour changes.** A user session or PAT can no longer set sender-identity `props` (`from_webhook`, `override_username`, `override_icon_url`, …) on posts — the server **silently** drops them (use an incoming webhook or a bot instead); channel-member responses omit `last_viewed_at`/`last_update_at` for other users instead of returning `-1`; the built-in Slack team import endpoint is gone (use `mmetl` + `mmctl import`). Also gone: `POST /posts/ids/reactions` (v11.11) and the `format` parameter on `/config/client` and `/license/client`. v12.0 also makes `POST /logs/query` answer `400` for an unparseable `date_from`/`date_to`, and `PATCH`/`DELETE /custom_profile_attributes/fields/{field_id}` answer `400` for a field linked to an Attribute Management template (use the Global Attributes API).
 
 ## License
 
