@@ -1,0 +1,69 @@
+# CATS
+
+CATS 15.6.0 (tag `cats-15.6.0` of `Endava/cats`, pinned in `tools.lock.json`) is a native binary that the guard runs inside a
+`debian-slim` container, mounted read-only at `/tools/cats`, at class `active-scan`, against a sandbox port. Source paths
+below are relative to the repository root at that tag.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" cats --run "$RUN" --service "$SERVICE" --port 3000 --spec openapi.json --role alice --paths /orders,/orders/{orderId}
+```
+
+`--spec` may name a file outside the project; it is mounted read-only. `--paths` narrows the run to contract paths.
+
+## Every flag `api_cmd.py` passes
+
+| Flag | Meaning | Source |
+|---|---|---|
+| `-c/--contract`, `-s/--server` | the mounted spec and the sandbox base URL | `args/ApiArguments.java` |
+| `--maxRequestsPerMinute` | the scope target's rate times 60 | `args/ApiArguments.java` |
+| `--profile security` | the security fuzzers | `args/FilterArguments.java`; `src/main/resources/fuzzer-profiles.yml` |
+| `--skipFuzzers A,B` | the payload-bomb fuzzers below (names are class names without `Fuzzer`) | `args/FilterArguments.java`; `util/ConsoleUtils.java` |
+| `-p/--paths` | comma-separated contract paths | `args/FilterArguments.java` |
+| `-o/--output`, `--reportFormat JUNIT` | the report folder `/out`; `JUNIT` writes `Test<N>.json` and `cats-summary-report.json`, and no JS assets (the XML is never parsed) | `args/ReportingArguments.java`; `report/TestCaseExporter.java` |
+| `-H Authorization=$$DQ_AUTH` | the token, expanded from the environment of the guard child (`DQ_AUTH=Bearer <token>`); CATS has no secrets file for headers | `dsl/CatsDSLParser.java` (`$$` prefix), `dsl/impl/EnvVariableParser.java`, `io/ServiceCaller.java` |
+| `--no-checkUpdate` | no release lookup; the `--no-` spelling is picocli's default negation of a negatable option and is unverified until the live run of plan 3 | `args/ReportingArguments.java` |
+
+## Rulings
+
+- **Skipped fuzzers.** `PAYLOAD_BOMB_FUZZERS` are the 290 annotated fuzzer classes of the tag whose name holds `VeryLarge`, or
+  `Large` together with `Headers`, `Values` or `Strings`: `LargeNumberOfRandomAlphanumericHeaders`,
+  `LargeNumberOfRandomHeaders`, `VeryLargeDecimalsInNumericFields`, `VeryLargeIntegersInNumericFields`,
+  `VeryLargeStringsInFields`, `VeryLargeStringsInHeaders`, `VeryLargeUnicodeStringsInFields`,
+  `VeryLargeUnicodeStringsInHeaders`. The list comes from the source, not from `cats list --fuzzers` (no binary was run);
+  regenerate it at the next CATS pin.
+- **Overflow fuzzers stay active.** `OverflowArraySizeFields` and `OverflowMapSizeFields` are size based but test whether the
+  API enforces `maxItems`, which is a validation finding and not a payload bomb.
+- **Report format.** `HTML_ONLY`, `HTML_JS`, `HTML_JS_CLUSTERS` and `JUNIT` all write the summary and the test files. `WFC_REPORT`
+  writes `report.json` and the test files but no summary, so it is not used.
+- **Not verified without running the binary** (plan 3's first task): the native binary inside `debian-slim` (shared libraries, an
+  unwritable home), the `--no-checkUpdate` spelling, and a Docker exit 125 that looks like the guard's own refusal.
+- A spec or a file outside the project is mounted read-only as given; a name must match `[A-Za-z0-9._-]` because it becomes a
+  container path.
+
+## What the reader takes from the per-test JSON
+
+`api_results.py candidates --tool cats` reads `Test*.json` files of the folder: at most 5000, each at most 4 MiB, regular files
+only (a symlink or a special file under that name is skipped and counted). Each file is one test case written by Gson
+(`model/CatsTestCase.java`, `model/CatsRequest.java`, `model/CatsResponse.java`):
+
+```json
+{"testId": "Test 12", "scenario": "...", "expectedResult": "...", "result": "error",
+ "resultReason": "Missing recommended security headers", "resultDetails": "...",
+ "request": {"headers": [{"key": "Accept", "value": "application/json"}], "payload": "{}", "httpMethod": "GET",
+             "url": "http://shop.example.test/orders"},
+ "response": {"responseCode": 200, "jsonBody": {}, "headers": [{"key": "Content-Type", "value": "application/json"}]},
+ "path": "/orders", "fuzzer": "CheckSecurityHeadersFuzzer", "contractPath": "/orders"}
+```
+
+- `result` `error` is a candidate, `warn` an observation (severity info), anything else (`success`, `skipped`) is ignored.
+- The route is the request method and the normalised `contractPath` (else `path`, else the URL's path).
+- A fuzzer whose name holds `BypassAuthentication` is security CWE-287, severity high; one holding `SecurityHeaders` is security
+  CWE-693, severity low; any other error is a bug of medium severity. Security candidates carry evidence with header names only.
+- The oracle is `cats` and `rule_id` is the fuzzer, so two scanners that report one hole agree on the dedup key. The signature is
+  `fuzzer|METHOD path|status class`.
+
+## Fixtures
+
+`tests/fixtures/cats/Test12.json` (an error) and `Test13.json` (a success) have the field set and the pretty-printed layout of
+`TestCaseExporter.writeJsonTestCase` (`serializeNulls`, header pairs as `{key, value}`), trimmed. Sources: the three model classes
+and `report/TestCaseExporter.java` at the tag.

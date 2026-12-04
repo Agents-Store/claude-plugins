@@ -9,6 +9,8 @@ import unittest
 from typing import Iterator, List, Optional, Tuple
 
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
+import api_cmd
+import api_results
 import app_model
 import detect
 import doctor
@@ -44,6 +46,8 @@ PARSERS = {
     "sandbox.py": sandbox.build_parser,
     "totp.py": totp.build_parser,
     "forwarder.py": forwarder.build_parser,
+    "api_cmd.py": api_cmd.build_parser,
+    "api_results.py": api_results.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_SCRIPT = re.compile(r"\b(%s)\b" % "|".join(re.escape(name) for name in PARSERS))
@@ -75,12 +79,12 @@ class Frontmatter(unittest.TestCase):
     FILES = sorted(PLUGIN.glob("skills/*/SKILL.md"))
 
     def test_every_skill_is_known(self):
-        self.assertEqual({p.parent.name for p in self.FILES}, {"deep-qa", "qa-guard", "examples", "web-qa"})
+        self.assertEqual({p.parent.name for p in self.FILES}, {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa"})
         self.assertEqual({p.name for p in PLUGIN.glob("skills/*") if p.is_dir()},
                          {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa"})
 
     def test_plain_values_carry_nothing_a_strict_yaml_parser_trips_over(self):
-        self.assertEqual(len(self.FILES), 4)
+        self.assertEqual(len(self.FILES), 5)
         problems = []
         for path in self.FILES:
             block = frontmatter_block(path)

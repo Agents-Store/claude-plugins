@@ -283,6 +283,35 @@ def normalize(raw: Mapping) -> dict:
     return finding
 
 
+CANDIDATE_FIELDS = ("title", "surface", "kind", "severity", "oracle", "route", "signature", "expected", "actual",
+                    "rule_id", "flow", "steps", "evidence", "env", "cwe", "location")
+
+
+def from_candidate(candidate: Mapping, *, confidence: str, oracle_level: object, reproductions: int) -> dict:
+    """The fields `normalize` accepts, taken from a candidate that an importer wrote (`api_results.py`,
+    `static_import.py`): only `CANDIDATE_FIELDS` are kept, so `id`, `invocation`, `seed`, `role`, `source` and every
+    other bookkeeping key are dropped, and `location` keeps its known keys only. `confidence` and `oracle_level` are
+    the caller's verdict (a digit string such as "1" is read as the integer); `reproductions` is the number of
+    replays that reproduced the bug, and `attempts` is that number or the attempts the candidate recorded, whichever
+    is larger (at least 1). Every free text is masked, so a candidate that somehow held a credential does not carry
+    it into the finding. FindingError when `candidate` is not an object or `reproductions` is not a count."""
+    if not isinstance(candidate, Mapping):
+        raise FindingError(["a candidate must be an object"])
+    if not _is_int(reproductions) or reproductions < 0:
+        raise FindingError(["reproductions must be a count of at least 0"])
+    raw: Dict[str, Any] = {key: candidate[key] for key in CANDIDATE_FIELDS if key in candidate}
+    if isinstance(raw.get("location"), Mapping):
+        raw["location"] = {key: value for key, value in raw["location"].items() if key in LOCATION_KEYS}
+    earlier = candidate.get("reproductions")
+    attempts = earlier.get("attempts") if isinstance(earlier, Mapping) else None
+    level = int(oracle_level) if isinstance(oracle_level, str) and oracle_level.isascii() and oracle_level.isdigit() \
+        else oracle_level
+    raw.update(confidence=confidence, oracle_level=level,
+               reproductions={"passed": reproductions,
+                              "attempts": max(reproductions, attempts if _is_int(attempts) else 1, 1)})
+    return _masked(raw)
+
+
 def is_confirmed(f: Mapping) -> bool:
     """A bug or security finding, not muted, reproduced once (static oracle) or twice (any other)."""
     if f.get("kind") not in ("bug", "security") or f.get("status") == "muted":
