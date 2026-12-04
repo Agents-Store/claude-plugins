@@ -139,22 +139,38 @@ def _root(args: argparse.Namespace) -> Path:
     return app_model._root(args)
 
 
-def _json_argument(text: str) -> dict:
+def _json_argument(text: str, label: str = "--flow") -> dict:
     if len(text) > MAX_ARGUMENT:
-        raise Exit(2, "--flow is longer than %d characters" % MAX_ARGUMENT)
+        raise Exit(2, "%s is longer than %d characters" % (label, MAX_ARGUMENT))
     try:
         value = loads_bounded(text)
     except ValueError as exc:
-        raise Exit(2, "--flow is not valid JSON: %s" % exc)
+        raise Exit(2, "%s is not valid JSON: %s" % (label, exc))
     if not isinstance(value, dict):
-        raise Exit(2, "--flow is a JSON object")
+        raise Exit(2, "%s is a JSON object" % label)
     return value
+
+
+def _json_file(path: str) -> dict:
+    """The JSON object in `path`, read as at most MAX_ARGUMENT bytes of UTF-8: the way to pass text that came from a page."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_ARGUMENT + 1)
+    except OSError:
+        raise Exit(2, "cannot read --file") from None
+    if len(data) > MAX_ARGUMENT:
+        raise Exit(2, "--file is longer than %d bytes" % MAX_ARGUMENT)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Exit(2, "--file is not UTF-8") from None
+    return _json_argument(text, "--file")
 
 
 def cmd_add(args: argparse.Namespace) -> int:
     root = _root(args)
     run_dir = app_model.need_run(root, args.run)
-    raw = _json_argument(args.flow)
+    raw = _json_file(args.file) if args.file is not None else _json_argument(args.flow)
     nodes = app_model.load(root)["nodes"]
     added: List[dict] = []
 
@@ -228,7 +244,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("add", help="add a flow; its steps must name nodes of the app model")
     p.add_argument("--run", required=True)
-    p.add_argument("--flow", required=True, help="the flow as a JSON object")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--flow", help="the flow as a JSON object (never build it from text of a page or a target)")
+    source.add_argument("--file", help="a file holding the flow as a JSON object (write it with a file tool)")
     p.set_defaults(func=cmd_add)
 
     p = sub.add_parser("list", help="the flows, highest risk first")

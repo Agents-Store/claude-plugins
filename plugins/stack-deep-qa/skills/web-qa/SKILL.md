@@ -105,8 +105,11 @@ Count the actions taken in the browser and check the budget as [deep-qa](../deep
 
 ## Flows and specs
 
+Write the flow as a JSON file with the Write tool (into `.deep-qa/runs/<run>/explore/`) and pass the file: a flow holds text
+from the page, and no JSON built from such text goes on a command line.
+
 ```bash
-python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/flows.py" --root "$ROOT" add --run "$RUN" --flow "$FLOW_JSON"
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/flows.py" --root "$ROOT" add --run "$RUN" --file "$FLOW_FILE"
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/flows.py" --root "$ROOT" set --run "$RUN" --flow "$FLOW" --status running --spec "specs/$FLOW.spec.ts"
 ```
 

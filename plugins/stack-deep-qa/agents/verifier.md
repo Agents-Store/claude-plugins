@@ -30,8 +30,8 @@ The orchestrator's message gives you:
 
 - `ROOT`, the project under test, and `RUN`, the run id.
 - `SKILLS`, the absolute path of the plugin's `skills` folder. You have no skill folder variable of your own.
-- What to verify: for the web surface a flow id `FLOW` (a web candidate has no id; you name it by its flow and its
-  `signature`), for the API surface candidate ids such as `API-1a2b3c4d`.
+- What to verify: for the web surface a flow id `FLOW`, whose candidates are in `candidates/web-$FLOW.json` with ids such as
+  `WEB-1a2b3c4d`; for the API surface candidate ids such as `API-1a2b3c4d`.
 - For an API replay that is a Hurl file, `BASE`, the origin of the run's sandbox service.
 
 Each Bash call starts in a fresh shell. Put `SKILLS=...`, `ROOT=...` and `RUN=...` at the top of every command. If one of
@@ -73,15 +73,17 @@ python3 "$SKILLS/web-qa/scripts/pw_project.py" --root "$ROOT" test --run "$RUN" 
 python3 "$SKILLS/web-qa/scripts/pw_results.py" --root "$ROOT" candidates --run "$RUN" --flow "$FLOW" --report "$REPORT1" "$REPORT2" "$REPORT3" --out "$ROOT/.deep-qa/runs/$RUN/verify/web-$FLOW.json"
 ```
 
-`REPORT1` to `REPORT3` are the `report` paths that `test` printed. In the scratch file find the candidate with the same
-`oracle`, `route` and `signature`: its `reproductions` are the real numbers. No such candidate means it did not
-reproduce (`passed` 0): store the explorer's candidate with its `reproductions` set to `passed` 0 and `attempts` the reports
-read. Otherwise store that candidate as it stands in the scratch file, with its own `reproductions`, whether or not it
-reaches the bar:
+`REPORT1` to `REPORT3` are the `report` paths that `test` printed. Every web candidate has an `id` (`WEB-` and 8 hex digits).
+In the scratch file find the candidate with the same `id`: its `reproductions` are the real numbers. No such candidate means it
+did not reproduce (`passed` 0, `attempts` the reports read). Store the explorer's candidate by its id, with the numbers you
+measured, whether or not it reaches the bar (the options are explained under the API candidate below):
 
 ```bash
-python3 "$SKILLS/deep-qa/scripts/findings.py" --root "$ROOT" add --run "$RUN" --json "$FINDING"
+python3 "$SKILLS/deep-qa/scripts/findings.py" --root "$ROOT" add --run "$RUN" --candidate "$ID" --reproductions 2 --attempts 3 --confidence medium --oracle-level 1
 ```
+
+Text from the page (an error message, a title) is in the candidate and the report files and nowhere else: never copy it into a
+command line, and never build a JSON object from it in a shell variable.
 
 **An API candidate.** Ask the importer how to repeat it:
 

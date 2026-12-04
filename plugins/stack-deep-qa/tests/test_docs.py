@@ -226,6 +226,21 @@ class DocumentedCommands(unittest.TestCase):
         self.assertEqual(failures, [], "\n" + "\n".join(failures))
         self.assertGreaterEqual(count, 15)
 
+    def test_no_json_built_from_target_text_is_put_on_a_command_line(self):       # security review M6
+        """`--json`, `--node` and `--edge` never take a variable or an inline object, and `flows.py add` takes `--file`:
+        the text of a page would reach a shell. The `--flow "$FLOW"` of the other commands is a flow id."""
+        inline = re.compile(r"--(?:json|node|edge)(?:\s+|=)[\"']?[\$\{]")
+        flow_json = re.compile(r"--flow(?:\s+|=)[\"']?[\$\{]")
+        offences, checked = [], 0
+        for path in markdown_files():
+            for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+                checked += 1
+                adds_flow = "flows.py" in line and re.search(r"\badd\b", line) is not None
+                if inline.search(line) or (adds_flow and flow_json.search(line)):
+                    offences.append("%s:%d %s" % (path.relative_to(PLUGIN), number, line.strip()[:120]))
+        self.assertGreater(checked, 1000)
+        self.assertEqual(offences, [])
+
     def test_console_fences_parse(self):                                          # triage 258
         count = 0
         for path, line in console_lines():

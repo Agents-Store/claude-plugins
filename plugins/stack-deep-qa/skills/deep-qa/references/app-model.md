@@ -104,8 +104,15 @@ risks, and `status` is `planned`, `running`, `passed`, `failed`, `blocked` or `s
 `data` holds a credential value. A `${VAR}` reference passes, a literal next to it does not. `list` orders by the
 highest risk first (`auth`, `payment`, `data`, `admin`), a flow without risk last, then by id.
 
+A flow, like a node, is passed as a file (`--file`; `app_model.py add` takes `--node-file` and `--edge-file`): write the JSON with a
+file tool, so no text of a page is ever part of a command line. The file holds:
+
+```json
+{"id": "checkout-guest", "surface": "web", "role": "guest", "risk": ["payment"], "class": "mutate", "title": "Guest pays", "steps": [{"node": "web:/checkout", "action": "open", "data": null}]}
+```
+
 ```bash
-python3 "${CLAUDE_SKILL_DIR}/scripts/flows.py" --root . add --run "$RUN" --flow '{"id": "checkout-guest", "surface": "web", "role": "guest", "risk": ["payment"], "class": "mutate", "title": "Guest pays", "steps": [{"node": "web:/checkout", "action": "open", "data": null}]}'
+python3 "${CLAUDE_SKILL_DIR}/scripts/flows.py" --root . add --run "$RUN" --file "$FLOW_FILE"
 python3 "${CLAUDE_SKILL_DIR}/scripts/flows.py" --root . list --run "$RUN" --status planned --json
 python3 "${CLAUDE_SKILL_DIR}/scripts/flows.py" --root . set --run "$RUN" --flow checkout-guest --status passed --result "paid" --spec specs/checkout-guest.spec.ts
 python3 "${CLAUDE_SKILL_DIR}/scripts/flows.py" --root . show --run "$RUN" --flow checkout-guest

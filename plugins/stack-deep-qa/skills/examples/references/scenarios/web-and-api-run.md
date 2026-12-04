@@ -147,10 +147,10 @@ else, so the static half adds no finding; the report shows the skipped scanner a
 
 The agent dispatches a `verifier` with the project root, the run id, `SKILLS`, the flow `checkout-coupon` and
 `BASE`. It repeats the flow three times from a clean sandbox and reads the reports into a scratch file. The
-failure reproduced three times out of three, and the verifier stores the candidate object it measured:
+failure reproduced three times out of three, and the verifier stores the candidate by its `WEB-` id with the numbers it measured:
 
 ```console
-$ python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --json "$FINDING"
+$ python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --candidate "$ID" --reproductions 3 --attempts 3 --confidence high --oracle-level 1
 {"id": "DQ-5ca7aa19", "created": true}
 ```
 

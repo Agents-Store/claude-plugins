@@ -54,7 +54,7 @@ MAX_INPUT_BYTES = 1024 * 1024
 GUARD_TIMEOUT_S = 60
 CANDIDATES_BYTES = 32 * 1024 * 1024
 CANDIDATES_DEPTH = 64
-CANDIDATE_ID_RE = re.compile(r"(?:API|SEC)-[0-9a-f]{8}", re.ASCII)
+CANDIDATE_ID_RE = re.compile(r"(?:API|SEC|WEB)-[0-9a-f]{8}", re.ASCII)
 
 CWE_RE = re.compile(r"CWE-[1-9][0-9]{0,5}")
 EVIDENCE_RE = re.compile(r"evidence/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
@@ -434,7 +434,7 @@ def find_candidate(run_dir: Path, wanted: str) -> dict:
     [...]}`; a link is not read). ValueError when the id is malformed, no candidate or more than one has it, or a
     candidate file cannot be read as bounded UTF-8 JSON."""
     if not isinstance(wanted, str) or CANDIDATE_ID_RE.fullmatch(wanted) is None:
-        raise ValueError("a candidate id is API- or SEC- and 8 lowercase hex digits")
+        raise ValueError("a candidate id is API-, SEC- or WEB- and 8 lowercase hex digits")
     folder = Path(run_dir) / "candidates"
     names: List[str] = []
     try:
@@ -566,7 +566,7 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--json", help="the finding as one JSON object")
     source.add_argument("--file", help="a file holding the finding as one JSON object")
     source.add_argument("--candidate", metavar="ID",
-                        help="an API- or SEC- candidate of the run's candidates/*.json, stored as a finding")
+                        help="an API-, SEC- or WEB- candidate of the run's candidates/*.json, stored as a finding")
     p.add_argument("--reproductions", type=int, metavar="N", help="with --candidate: replays that reproduced it")
     p.add_argument("--attempts", type=int, metavar="M", help="with --candidate: replays that ran")
     p.add_argument("--confidence", metavar="LEVEL", help="with --candidate: %s" % ", ".join(CONFIDENCES))

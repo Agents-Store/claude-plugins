@@ -61,14 +61,19 @@ python3 "$SKILLS/deep-qa/scripts/flows.py" --root "$ROOT" list --run "$RUN" --js
    exploration recorded, the source), and add what you saw yourself. Then see what no flow covers:
 
 ```bash
-python3 "$SKILLS/deep-qa/scripts/app_model.py" --root "$ROOT" add --node "$NODE"
+python3 "$SKILLS/deep-qa/scripts/app_model.py" --root "$ROOT" add --node-file "$NODE_FILE"
 python3 "$SKILLS/deep-qa/scripts/app_model.py" --root "$ROOT" coverage --run "$RUN"
 ```
+
+   **Never put JSON on a command line.** A node or a flow holds text that came from the page or the spec (a path, a
+   label, a note), and a command line is read by a shell. Write the object with your Write tool to a file in
+   `$ROOT/.deep-qa/runs/$RUN/explore/` (for example `node-1.json`) and pass that file: `--node-file` and `--edge-file`
+   for `app_model.py add`, `--file` for `flows.py add`.
 
 3. Write flows, highest risk first, one role each, with steps that name nodes of the model:
 
 ```bash
-python3 "$SKILLS/deep-qa/scripts/flows.py" --root "$ROOT" add --run "$RUN" --flow "$FLOW_JSON"
+python3 "$SKILLS/deep-qa/scripts/flows.py" --root "$ROOT" add --run "$RUN" --file "$FLOW_FILE"
 python3 "$SKILLS/deep-qa/scripts/flows.py" --root "$ROOT" set --run "$RUN" --flow "$FLOW" --status running
 ```
 

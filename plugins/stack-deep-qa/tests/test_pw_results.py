@@ -44,6 +44,17 @@ class Results(unittest.TestCase):
         self.assertEqual(out["heal"][0]["file"], "specs/checkout.spec.ts")
         self.assertEqual(out["blocked"], [{"origin": "https://tracker.example.com", "method": "POST"}])
 
+    def test_every_web_candidate_has_a_web_id_from_its_identity(self):          # security review M6
+        import re
+        a = pw_results.candidates([self.report("a.json"), self.report("b.json")], run_dir=self.run_dir, flow="checkout")
+        b = pw_results.candidates([self.report("c.json")], run_dir=self.run_dir, flow="checkout")
+        other = pw_results.candidates([self.report("d.json")], run_dir=self.run_dir, flow="cart")
+        ids = [c["id"] for c in a["candidates"]]
+        self.assertTrue(ids and all(re.fullmatch(r"WEB-[0-9a-f]{8}", i) for i in ids), ids)
+        self.assertEqual(len(set(ids)), len(ids))
+        self.assertEqual(ids, [c["id"] for c in b["candidates"]])                # the same bug keeps its id between runs
+        self.assertTrue(set(ids).isdisjoint(c["id"] for c in other["candidates"]))   # another flow, another id
+
     def test_candidates_carry_the_finding_fields_and_the_severity_map(self):
         out = pw_results.candidates([self.report("a.json")], run_dir=self.run_dir, flow="checkout")
         by = {c["oracle"]: c for c in out["candidates"]}

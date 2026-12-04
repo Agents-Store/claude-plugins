@@ -810,14 +810,29 @@ def _json_argument(text: str, label: str) -> dict:
     return value
 
 
+def _json_file(path: str, label: str) -> dict:
+    """The JSON object in `path`, at most MAX_ARGUMENT bytes of UTF-8: the way to pass text that came from a page."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_ARGUMENT + 1)
+    except OSError:
+        raise Exit(2, "cannot read %s" % label) from None
+    if len(data) > MAX_ARGUMENT:
+        raise Exit(2, "%s is longer than %d bytes" % (label, MAX_ARGUMENT))
+    try:
+        return _json_argument(data.decode("utf-8"), label)
+    except UnicodeDecodeError:
+        raise Exit(2, "%s is not UTF-8" % label) from None
+
+
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def cmd_add(args: argparse.Namespace) -> int:
     root = _root(args)
-    if args.node is not None:
-        raw = _json_argument(args.node, "--node")
+    if args.node is not None or args.node_file is not None:
+        raw = _json_argument(args.node, "--node") if args.node is not None else _json_file(args.node_file, "--node-file")
         unknown = sorted(set(raw) - {"kind", "surface", "path", "method", "form", "source", "roles", "risk", "seen", "where"})
         if unknown:
             raise Exit(2, "unknown node field %s" % ", ".join(mask_text(k)[:40] for k in unknown))
@@ -836,7 +851,7 @@ def cmd_add(args: argparse.Namespace) -> int:
         counts = _apply(root, {nid: node}, 0)
         _say(dict(counts, id=nid))
         return 0
-    raw = _json_argument(args.edge, "--edge")
+    raw = _json_argument(args.edge, "--edge") if args.edge is not None else _json_file(args.edge_file, "--edge-file")
     edge = {"from": raw.get("from"), "to": raw.get("to"), "kind": raw.get("kind")}
     if set(raw) != set(edge) or edge["kind"] not in EDGE_KINDS or not all(isinstance(edge[k], str) for k in ("from", "to")):
         raise Exit(2, "an edge is {from, to, kind} with kind one of %s" % ", ".join(EDGE_KINDS))
@@ -1029,8 +1044,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("add", help="add or merge one node (or one edge)")
     group = p.add_mutually_exclusive_group(required=True)
-    group.add_argument("--node", help="a node as a JSON object")
+    group.add_argument("--node", help="a node as a JSON object (never build it from text of a page or a target)")
     group.add_argument("--edge", help="an edge {from, to, kind} as a JSON object")
+    group.add_argument("--node-file", help="a file holding the node as a JSON object (write it with a file tool)")
+    group.add_argument("--edge-file", help="a file holding the edge as a JSON object")
     p.set_defaults(func=cmd_add)
 
     p = sub.add_parser("show", help="print the model")

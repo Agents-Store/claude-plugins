@@ -11,8 +11,15 @@ read-only pages. A flow without a risk goes last. `flows.py list --run "$RUN" --
 highest risk first. The flow's `class` is the lowest guard class its steps need (`observe` when it only reads, else
 `mutate`). Add it with steps that name nodes of the app model:
 
+Write this object to `.deep-qa/runs/<run>/explore/checkout.flow.json` with the Write tool (never as an argument: its text comes
+from the page), then add it by file:
+
+```json
+{"id": "checkout", "surface": "web", "role": "buyer", "risk": ["payment"], "class": "mutate", "title": "Buyer pays an order", "steps": [{"node": "web:/checkout", "action": "pay", "data": null}]}
+```
+
 ```bash
-python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/flows.py" --root "$ROOT" add --run "$RUN" --flow '{"id": "checkout", "surface": "web", "role": "buyer", "risk": ["payment"], "class": "mutate", "title": "Buyer pays an order", "steps": [{"node": "web:/checkout", "action": "pay", "data": null}]}'
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/flows.py" --root "$ROOT" add --run "$RUN" --file "$FLOW_FILE"
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/flows.py" --root "$ROOT" list --run "$RUN" --status planned --json
 ```
 

@@ -6,7 +6,9 @@ attempt) and returns `{candidates, heal, blocked, skipped, refused_paths, other}
 - `candidates`: finding candidates at oracle level 1, one per distinct (oracle, route, signature): a failed
   `expect` (`assertion`, high), the fixture's `deep-qa-oracles` (`pageerror` medium, `http-5xx` high,
   `request-failed` low) and `deep-qa-axe` violations (critical/high, serious/medium, moderate/low, minor/info).
-  `reproductions` is `{"passed": reports in which the signature appears, "attempts": reports read}`.
+  `reproductions` is `{"passed": reports in which the signature appears, "attempts": reports read}`. Every candidate has an
+  `id`, `WEB-` and 8 hex digits of the sha256 of flow, oracle, route and signature, so the verifier stores it by id
+  (`findings.py add --candidate WEB-...`) and no text of the page is ever put on a command line.
 - `heal`: failures to find an element outside an `expect` (a locator timeout, a strict-mode violation) with the
   spec file and line; the healer works on these, they are never candidates.
 - `blocked`: the browser requests the origin policy blocked, as `{origin, method}`.
@@ -456,13 +458,16 @@ class _Collector:
         for key, entry in self.seen.items():
             passed = entry.reports
             raw = dict(entry.fields)
+            identity = "|".join((self.flow,) + key)
             raw["reproductions"] = {"passed": passed, "attempts": max(attempts, passed)}
             raw["confidence"] = "high" if passed == attempts and attempts >= 2 else "medium" if passed >= 2 else "low"
             files = self.evidence(key, entry)
             if files:
                 raw["evidence"] = files
             try:
-                built.append(findings.normalize(raw))
+                item = findings.normalize(raw)
+                item["id"] = "WEB-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:8]
+                built.append(item)
             except findings.FindingError as exc:
                 self.other[("invalid", "|".join(key))] = {"test": raw["route"], "message": _clip("candidate refused: %s" % exc),
                                                            "reports": passed}

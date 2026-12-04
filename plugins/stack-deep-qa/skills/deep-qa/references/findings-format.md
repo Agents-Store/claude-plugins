@@ -6,12 +6,15 @@ report, SARIF, JUnit, the cost) is built from that file.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --file "$FINDING"
-python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --json "$FINDING"
+python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --candidate "$ID" --reproductions 2 --attempts 3 --confidence medium --oracle-level 1
 python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" validate --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" list --run "$RUN" --status new
 ```
 
-`add` takes the object as a file (`--file`) or inline (`--json`), at most 1 MiB, and prints
+`add` takes the object as a file (`--file`; `--json` exists for a small object you wrote yourself), at most 1 MiB, or a
+candidate of the run by id (`--candidate`, an `API-`, `SEC-` or `WEB-` id: the candidate's fields, your numbers). Text that came
+from a page, a tool or a target never goes on a command line, so write the object with a file tool and pass the file, or pass the
+id. `add` prints
 `{"id": ..., "created": true}`; a finding with the same fingerprint is stored once and answers
 `"created": false`. `validate` checks every stored line and names the first bad one. `list` prints the
 stored findings as a JSON array, optionally for one status. Exit codes: 0 ok; 2 the input is not one
