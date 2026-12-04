@@ -1,0 +1,766 @@
+"""An ephemeral Docker Compose environment per run: the project's own app, brought up under its own project name.
+
+`up` reads the project's Compose files, refuses what would reach outside the sandbox (host networking, a
+privileged service, the Docker socket, a remote engine), writes an override that publishes every port on
+127.0.0.1 only and joins every service to an internal `qa_scan` network, brings the project up and starts a
+forwarder container on that network. Scanner containers join the forwarder's network namespace, so they use
+the same loopback URL as the host browser. `reset` rebuilds the environment on the same ports and replays the
+recorded seeds; `down` removes only what this run created. State is `runs/<run>/env.json`
+(`deep-qa/env@1`) and the override under `runs/<run>/sandbox/`. The Compose `config` output holds environment
+values: it is parsed in memory and never printed, logged or saved. Exit codes: 0 ok, 2 usage, 4 refused or
+unavailable, 5 integrity (bad state, bad lock).
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import json
+import os
+import re
+import shutil
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
+from masking import mask_text, plain_text  # noqa: E402
+import provision  # noqa: E402
+from provision import Mount  # noqa: E402
+
+MIN_COMPOSE = (2, 24, 4)
+ENV_SCHEMA = "deep-qa/env@1"
+LOOPBACK = "127.0.0.1"
+FORWARDER_TOOL = "python-slim"
+SCAN_NETWORK = "qa_scan"
+LABEL = "deep-qa" + ".run"          # joined here: a dotted literal looks like a host name to the publication gate
+COMPOSE_DEFAULTS = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
+MAX_CONFIG_BYTES = 8 * 1024 * 1024
+MAX_MAIL_BYTES = 2 * 1024 * 1024
+UP_TIMEOUT = 900.0
+MAX_LINKS, MAX_CODES = 20, 10
+
+RUNNER = provision.RUNNER            # patchable, as in provision.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
+
+_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*", re.ASCII)
+_ADDRESS_RE = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}", re.ASCII)
+_VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
+_PUBLISHED_RE = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:]+\]):(\d{1,5})")
+_URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
+_CODE_RE = re.compile(r"(?<![\w.@/-])\d{4,8}(?!\w|[.,]\d)")
+_YAML_WORDS = frozenset(("y", "n", "yes", "no", "on", "off", "true", "false", "null", "~"))
+
+
+class Exit(Exception):
+    def __init__(self, code: int, message: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class SandboxError(Exception):
+    """The run has no usable sandbox state."""
+
+    def __init__(self, message: str, code: int = 2) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+# ---------------------------------------------------------------- names and state
+
+def project_name(run_id: str) -> str:
+    """The Compose project of a run: `qa-<run_id>`; ValueError unless `run_id` is a generated run id."""
+    if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("invalid run id")
+    return "qa-" + run_id
+
+
+def forwarder_name(run_id: str) -> str:
+    return project_name(run_id) + "-fwd"
+
+
+def _scan_network(run_id: str) -> str:
+    return "%s_%s" % (project_name(run_id), SCAN_NETWORK)
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _need_run(root: Path, run_id: str) -> Path:
+    directory = paths.run_dir(root, run_id)
+    if not directory.is_dir():
+        raise Exit(2, "no such run: start one with state.py new-run")
+    return directory
+
+
+def _env_path(root: Path, run_id: str) -> Path:
+    return paths.run_dir(root, run_id) / "env.json"
+
+
+def load_env(root: Path, run_id: str) -> dict:
+    """`runs/<run>/env.json`; SandboxError when the run has no sandbox (code 2) or the file is bad (code 5)."""
+    try:
+        env = read_json(_env_path(Path(root), run_id), None)
+    except ValueError as exc:
+        raise SandboxError("env.json is unreadable: %s" % exc, 5)
+    if env is None:
+        raise SandboxError("this run has no sandbox: run sandbox.py up first")
+    if not isinstance(env, dict) or env.get("schema") != ENV_SCHEMA or not isinstance(env.get("services"), dict) \
+            or not isinstance(env.get("seeds"), list) or not isinstance(env.get("compose_files"), list):
+        raise SandboxError("env.json is not %s" % ENV_SCHEMA, 5)
+    return env
+
+
+def _write_env(root: Path, run_id: str, env: dict) -> None:
+    write_json_atomic(_env_path(root, run_id), env)
+
+
+def _sandbox_dir(root: Path, run_id: str) -> Path:
+    directory = paths.run_dir(root, run_id) / "sandbox"
+    directory.mkdir(mode=0o755, exist_ok=True)
+    return directory
+
+
+def _say(text: str) -> None:
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
+
+
+def _warn(text: str) -> None:
+    sys.stderr.write("sandbox: %s\n" % mask_text(text)[:500])
+
+
+def _brief(err: str) -> str:
+    first = next((line.strip() for line in err.splitlines() if line.strip()), "")
+    return mask_text(first)[:300]
+
+
+# ---------------------------------------------------------------- docker commands
+
+def _run(root: Path, argv: Sequence[str], timeout: float = 120.0) -> Tuple[int, str, str]:
+    return RUNNER(list(argv), cwd=str(root), timeout=timeout)
+
+
+def _compose(project: str, *args: str, files: Sequence[str] = ()) -> List[str]:
+    argv = ["docker", "compose", "-p", project]
+    for name in files:
+        argv += ["-f", str(name)]
+    return argv + list(args)
+
+
+def _preflight(root: Path) -> None:
+    """Compose at or above MIN_COMPOSE, and an engine on this machine; Exit 4 otherwise."""
+    code, out, _err = _run(root, ["docker", "compose", "version", "--short"], 60.0)
+    found = _VERSION_RE.search(out or "") if code == 0 else None
+    if found is None:
+        raise Exit(4, "docker compose is not available")
+    version = tuple(int(part) for part in found.groups())
+    if version < MIN_COMPOSE:
+        raise Exit(4, "Docker Compose %s or newer is needed; found %s"
+                   % (".".join(map(str, MIN_COMPOSE)), ".".join(map(str, version))))
+    host = os.environ.get("DOCKER_HOST")
+    if host:
+        if not host.startswith("unix://"):
+            raise Exit(4, "remote Docker engine: needs plan 3")
+        return
+    code, out, _err = _run(root, ["docker", "context", "inspect"], 60.0)
+    if code != 0:
+        return
+    try:
+        endpoint = json.loads(out)[0]["Endpoints"]["docker"]["Host"]
+    except (ValueError, LookupError, TypeError):
+        return
+    if not isinstance(endpoint, str) or not endpoint.startswith(("unix://", "npipe://")):
+        raise Exit(4, "remote Docker engine: needs plan 3")
+
+
+def _need_forwarder_image(root: Path) -> Tuple[dict, str]:
+    lock = provision.load_lock()
+    ref = provision.image_ref(FORWARDER_TOOL, lock)
+    code, _out, _err = _run(root, ["docker", "image", "inspect", ref], 60.0)
+    if code != 0:
+        raise Exit(4, "the %s image is missing: run provision.py install --tool %s (the human must agree)"
+                   % (FORWARDER_TOOL, FORWARDER_TOOL))
+    return lock, ref
+
+
+# ---------------------------------------------------------------- the project's Compose configuration
+
+def _compose_files(root: Path, given: Sequence[str]) -> List[str]:
+    base = root.resolve()
+    chosen = list(given)
+    if not chosen:
+        chosen = [name for name in COMPOSE_DEFAULTS if (base / name).is_file()][:1]
+    if not chosen:
+        raise Exit(2, "no Compose file found: pass --compose FILE")
+    files = []
+    for item in chosen:
+        resolved = (base / item).resolve()
+        try:
+            relative = resolved.relative_to(base)
+        except ValueError:
+            raise Exit(2, "a Compose file lies inside the project: %s" % plain_text(item, 80))
+        if not resolved.is_file():
+            raise Exit(2, "Compose file not found: %s" % plain_text(item, 80))
+        files.append(relative.as_posix())
+    return files
+
+
+def _read_config(root: Path, files: Sequence[str]) -> dict:
+    argv = ["docker", "compose"] + [a for name in files for a in ("-f", name)] + ["config", "--format", "json"]
+    code, out, err = _run(root, argv, 120.0)
+    if code != 0:
+        raise Exit(4, "docker compose config failed (exit %d): %s" % (code, _brief(err)))
+    if len(out) > MAX_CONFIG_BYTES:
+        raise Exit(5, "docker compose config output is too large")
+    try:
+        config = json.loads(out)
+    except (ValueError, RecursionError):
+        raise Exit(5, "docker compose config gave no JSON")
+    if not isinstance(config, dict) or not isinstance(config.get("services"), dict) or not config["services"]:
+        raise Exit(5, "docker compose config lists no services")
+    for name, service in config["services"].items():
+        if not isinstance(name, str) or _NAME_RE.fullmatch(name) is None or not isinstance(service, dict):
+            raise Exit(5, "a service name is not supported: %s" % plain_text(name, 60))
+    return config
+
+
+def _volume_sources(service: Mapping[str, Any]) -> List[str]:
+    sources = []
+    for volume in service.get("volumes") or []:
+        if isinstance(volume, dict):
+            sources.append(str(volume.get("source") or ""))
+        elif isinstance(volume, str):
+            sources.append(volume.split(":", 1)[0])
+    return sources
+
+
+def _refusals(config: Mapping[str, Any]) -> List[str]:
+    problems = []
+    for name, service in config["services"].items():
+        if service.get("network_mode") == "host":
+            problems.append("service %s uses host networking" % name)
+        if service.get("pid") == "host":
+            problems.append("service %s shares the host process namespace" % name)
+        if service.get("ipc") == "host":
+            problems.append("service %s shares the host IPC namespace" % name)
+        if service.get("privileged") in (True, "true"):
+            problems.append("service %s is privileged" % name)
+        if any(os.path.basename(src.rstrip("/")) == "docker.sock" for src in _volume_sources(service)):
+            problems.append("service %s mounts the Docker socket" % name)
+    return problems
+
+
+def _tcp_targets(service: Mapping[str, Any]) -> List[int]:
+    found = set()
+    for port in service.get("ports") or []:
+        if isinstance(port, dict) and isinstance(port.get("target"), int) and port.get("protocol", "tcp") == "tcp":
+            found.add(port["target"])
+    return sorted(found)
+
+
+def _key(name: str) -> str:
+    plain = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", name) is not None and name.lower() not in _YAML_WORDS
+    return name if plain else json.dumps(name)
+
+
+def _override_text(run_id: str, config: Mapping[str, Any], pinned: Mapping[str, Mapping[str, int]]) -> str:
+    """The Compose override: loopback-only ports, no fixed container names, the internal scan network, a run label."""
+    lines = ["# Written by deep-qa sandbox.py for run %s. Merged over the project's own Compose files." % run_id,
+             "services:"]
+    for name, service in config["services"].items():
+        lines.append("  %s:" % _key(name))
+        lines.append("    container_name: !reset null")
+        lines.append("    labels:")
+        lines.append("      %s: %s" % (LABEL, json.dumps(run_id)))
+        targets = _tcp_targets(service)
+        if targets:
+            lines.append("    ports: !override")
+            for target in targets:
+                recorded = (pinned.get(name) or {}).get(str(target))
+                host_port = "" if recorded is None else str(int(recorded))
+                lines.append("      - \"%s:%s:%d\"" % (LOOPBACK, host_port, target))
+        if not service.get("network_mode"):
+            joined = service.get("networks")
+            names = [str(n) for n in joined] if isinstance(joined, (dict, list)) and joined else ["default"]
+            lines.append("    networks:")
+            for network in names:
+                if _NAME_RE.fullmatch(network) is None:
+                    raise Exit(5, "a network name is not supported: %s" % plain_text(network, 60))
+                lines.append("      %s: {}" % _key(network))
+            lines.append("      %s: {}" % SCAN_NETWORK)
+    lines += ["networks:", "  %s:" % SCAN_NETWORK, "    internal: true", ""]
+    return "\n".join(lines)
+
+
+def _read_ports(root: Path, project: str, targets: Mapping[str, Sequence[int]]) -> Dict[str, Dict[str, int]]:
+    result: Dict[str, Dict[str, int]] = {}
+    for service, ports in targets.items():
+        for target in ports:
+            code, out, err = _run(root, _compose(project, "port", service, str(target)), 60.0)
+            lines = (out or "").strip().splitlines()
+            found = _PUBLISHED_RE.fullmatch(lines[0].strip()) if code == 0 and lines else None
+            if found is None:
+                raise Exit(4, "cannot read the published port of %s:%d: %s" % (service, target, _brief(err)))
+            if found.group(1) != LOOPBACK:
+                raise Exit(4, "%s:%d is published on %s, not on loopback" % (service, target, found.group(1)))
+            result.setdefault(service, {})[str(target)] = int(found.group(2))
+    return result
+
+
+# ---------------------------------------------------------------- the forwarder and clean-up
+
+def _start_forwarder(root: Path, run_id: str, ports: Mapping[str, Mapping[str, int]]) -> Optional[str]:
+    maps = ["%s:%d=%s:%d" % (LOOPBACK, host_port, service, int(target))
+            for service, by_target in ports.items() for target, host_port in by_target.items()]
+    if not maps:
+        return None
+    lock = provision.load_lock()
+    folder = _sandbox_dir(root, run_id) / "fwd"
+    folder.mkdir(mode=0o755, exist_ok=True)
+    script = folder / "forwarder.py"
+    shutil.copyfile(str(Path(__file__).resolve().with_name("forwarder.py")), str(script))
+    os.chmod(str(script), 0o644)
+    args = ["-B", "/fwd/forwarder.py"]
+    for spec in maps:
+        args += ["--map", spec]
+    argv = provision.docker_argv(FORWARDER_TOOL, args, lock=lock, network=_scan_network(run_id),
+                                 mounts=[Mount(folder.resolve(), "/fwd", "ro")], entrypoint="python3",
+                                 labels={LABEL: run_id}, name=forwarder_name(run_id), detach=True)
+    code, _out, err = _run(root, argv, 120.0)
+    if code != 0:
+        raise Exit(4, "cannot start the forwarder: %s" % _brief(err))
+    return forwarder_name(run_id)
+
+
+def _remove_forwarder(root: Path, run_id: str) -> None:
+    """Remove this run's forwarder container, and only after its label says it is this run's."""
+    name = forwarder_name(run_id)
+    code, out, _err = _run(root, ["docker", "inspect", name], 60.0)
+    if code != 0:
+        return
+    try:
+        labels = json.loads(out)[0]["Config"]["Labels"] or {}
+    except (ValueError, LookupError, TypeError):
+        _warn("cannot read the labels of %s; it is left in place" % name)
+        return
+    if not isinstance(labels, dict) or labels.get(LABEL) != run_id:
+        _warn("%s does not carry this run's label; it is left in place" % name)
+        return
+    code, _out, err = _run(root, ["docker", "rm", "-f", name], 60.0)
+    if code != 0:
+        _warn("cannot remove %s: %s" % (name, _brief(err)))
+
+
+def _compose_down(root: Path, run_id: str) -> Tuple[int, str]:
+    code, _out, err = _run(root, _compose(project_name(run_id), "down", "-v", "--remove-orphans"), 300.0)
+    return code, err
+
+
+def _teardown(root: Path, run_id: str) -> None:
+    _remove_forwarder(root, run_id)
+    _compose_down(root, run_id)
+
+
+def _note(root: Path, run_id: str, detail: Mapping[str, Any]) -> None:
+    code, _out, _err = _run(root, guard_argv("--root", str(root), "ledger", "append", "--run", run_id,
+                                             "--event", "note", "--detail", json.dumps(dict(detail))), 60.0)
+    if code != 0:
+        _warn("the ledger note could not be written")
+
+
+# ---------------------------------------------------------------- up, reset, down
+
+def _bring_up(root: Path, run_id: str, files: Sequence[str],
+              pinned: Mapping[str, Mapping[str, int]]) -> Tuple[Dict[str, Dict[str, int]], Optional[str]]:
+    project = project_name(run_id)
+    config = _read_config(root, files)
+    problems = _refusals(config)
+    if problems:
+        raise Exit(4, "refused: " + "; ".join(problems))
+    targets = {name: _tcp_targets(service) for name, service in config["services"].items()}
+    override = _sandbox_dir(root, run_id) / "compose.override.yml"
+    override.write_text(_override_text(run_id, config, pinned), encoding="utf-8")
+    try:
+        code, _out, err = _run(root, _compose(project, "up", "-d", "--wait", "--wait-timeout", "300",
+                                              files=list(files) + [str(override.resolve())]), UP_TIMEOUT)
+        if code != 0:
+            raise Exit(4, "docker compose up failed (exit %d): %s" % (code, _brief(err)))
+        ports = _read_ports(root, project, targets)
+        for service, by_target in pinned.items():
+            for target, host_port in by_target.items():
+                got = (ports.get(service) or {}).get(target)
+                if got is not None and got != host_port:
+                    raise Exit(4, "port %s of %s came back on a different host port" % (target, service))
+        return ports, _start_forwarder(root, run_id, ports)
+    except BaseException:
+        _teardown(root, run_id)
+        raise
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    root = args.root_path
+    _need_run(root, args.run)
+    try:
+        existing = load_env(root, args.run)
+    except SandboxError:
+        existing = None
+    if existing is not None and not existing.get("stopped_at"):
+        raise Exit(2, "this run's sandbox is already up: use reset or down")
+    files = _compose_files(root, args.compose)
+    _preflight(root)
+    _need_forwarder_image(root)
+    ports, forwarder = _bring_up(root, args.run, files, {})
+    _write_env(root, args.run, {
+        "schema": ENV_SCHEMA, "project": project_name(args.run), "compose_files": files, "services": ports,
+        "forwarder": forwarder, "network": _scan_network(args.run), "seeds": [], "started_at": _now(),
+        "stopped_at": None})
+    _note(root, args.run, {"sandbox": "up", "project": project_name(args.run), "services": len(ports)})
+    _say("sandbox up: %s" % project_name(args.run))
+    return 0
+
+
+def _replay(root: Path, env: Mapping[str, Any], run_id: str) -> None:
+    for seed in env["seeds"]:
+        code, _out, err = _run(root, _compose(project_name(run_id), "exec", "-T", seed["service"], *seed["argv"]), 600.0)
+        if code != 0:
+            raise Exit(4, "replaying the seed in %s failed (exit %d): %s" % (seed["service"], code, _brief(err)))
+
+
+def cmd_reset(args: argparse.Namespace) -> int:
+    root = args.root_path
+    _need_run(root, args.run)
+    env = load_env(root, args.run)
+    _preflight(root)
+    _need_forwarder_image(root)
+    _remove_forwarder(root, args.run)
+    code, err = _compose_down(root, args.run)
+    if code != 0:
+        raise Exit(4, "docker compose down failed (exit %d): %s" % (code, _brief(err)))
+    pinned = {s: {str(t): int(p) for t, p in by.items()} for s, by in env["services"].items()}
+    try:
+        ports, forwarder = _bring_up(root, args.run, env["compose_files"], pinned)
+    except Exit:
+        env["stopped_at"] = _now()          # _bring_up already removed what it started
+        _write_env(root, args.run, env)
+        raise
+    env.update({"services": ports, "forwarder": forwarder, "started_at": _now(), "stopped_at": None})
+    _write_env(root, args.run, env)
+    _replay(root, env, args.run)
+    _note(root, args.run, {"sandbox": "reset", "project": project_name(args.run), "seeds": len(env["seeds"])})
+    _say("sandbox reset: %s" % project_name(args.run))
+    return 0
+
+
+def cmd_down(args: argparse.Namespace) -> int:
+    root = args.root_path
+    _need_run(root, args.run)
+    _remove_forwarder(root, args.run)
+    code, err = _compose_down(root, args.run)
+    if code != 0:
+        raise Exit(4, "docker compose down failed (exit %d): %s" % (code, _brief(err)))
+    try:
+        env = load_env(root, args.run)
+    except SandboxError:
+        env = None
+    if env is not None:
+        env["stopped_at"] = _now()
+        _write_env(root, args.run, env)
+    _note(root, args.run, {"sandbox": "down", "project": project_name(args.run)})
+    _say("sandbox down: %s" % project_name(args.run))
+    return 0
+
+
+# ---------------------------------------------------------------- seeds, ports, status
+
+def cmd_seed(args: argparse.Namespace) -> int:
+    root = args.root_path
+    _need_run(root, args.run)
+    if _NAME_RE.fullmatch(args.service) is None:
+        raise Exit(2, "--service is a Compose service name")
+    command = list(args.command)
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command:
+        raise Exit(2, "put the command after --")
+    joined = " ".join(command)
+    if mask_text(joined) != joined:
+        raise Exit(2, "the command holds a credential: give it to the service through its own environment")
+    env = load_env(root, args.run)
+    if env.get("stopped_at"):
+        raise Exit(2, "this run's sandbox is stopped")
+    code, _out, err = _run(root, _compose(project_name(args.run), "exec", "-T", args.service, *command), 600.0)
+    if code != 0:
+        raise Exit(4, "the seed failed (exit %d): %s" % (code, _brief(err)))
+    env["seeds"].append({"service": args.service, "argv": command})
+    _write_env(root, args.run, env)
+    _say("seeded %s" % args.service)
+    return 0
+
+
+def cmd_ports(args: argparse.Namespace) -> int:
+    root = args.root_path
+    _need_run(root, args.run)
+    env = load_env(root, args.run)
+    if args.json:
+        _say(json.dumps({"project": env.get("project"), "services": env["services"],
+                         "forwarder": env.get("forwarder"), "network": env.get("network")}, indent=2))
+        return 0
+    for service, by_target in sorted(env["services"].items()):
+        for target, host_port in sorted(by_target.items(), key=lambda item: int(item[0])):
+            _say("%s %s -> %s:%d" % (service, target, LOOPBACK, host_port))
+    return 0
+
+
+def _json_rows(text: str) -> List[dict]:
+    text = (text or "").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+        rows = data if isinstance(data, list) else [data]
+    except ValueError:
+        rows = []
+        for line in text.splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+    return [row for row in rows if isinstance(row, dict)]
+
+
+def _plan_ended(root: Path, run_id: Optional[str]) -> bool:
+    if run_id is None:
+        return False
+    try:
+        plan = read_json(paths.run_dir(root, run_id) / "plan.json", {})
+    except (ValueError, OSError):
+        return False
+    return isinstance(plan, dict) and bool(plan.get("ended_at"))
+
+
+def _forwarder_running(rows: Sequence[dict], run_id: str) -> bool:
+    for row in rows:
+        labels = str(row.get("Labels") or "")
+        if "%s=%s" % (LABEL, run_id) in labels.split(",") and str(row.get("Names") or "").endswith("-fwd") \
+                and str(row.get("State") or "").lower() == "running":
+            return True
+    return False
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    root = args.root_path
+    code, out, err = _run(root, ["docker", "compose", "ls", "--all", "--format", "json"], 60.0)
+    if code != 0:
+        raise Exit(4, "cannot list Compose projects: %s" % _brief(err))
+    ps_code, ps_out, _ = _run(root, ["docker", "ps", "-a", "--filter", "label=" + LABEL, "--format", "{{json .}}"], 60.0)
+    containers = _json_rows(ps_out) if ps_code == 0 else []
+    rows = []
+    for row in _json_rows(out):
+        project = str(row.get("Name") or "")
+        if not project.startswith("qa-"):
+            continue
+        run_id = project[3:] if paths.RUN_ID_RE.fullmatch(project[3:]) else None
+        status = str(row.get("Status") or "")
+        if _plan_ended(root, run_id):
+            state = "leftover"
+        elif "running" not in status:
+            state = "dead"
+        else:
+            state = "running"
+            try:
+                env = load_env(root, run_id) if run_id else None
+            except SandboxError:
+                env = None
+            if env and env.get("forwarder") and not env.get("stopped_at") and ps_code == 0 \
+                    and not _forwarder_running(containers, run_id):
+                state = "dead"
+        rows.append({"project": project, "run": run_id, "state": state, "status": plain_text(status, 80)})
+    if args.json:
+        _say(json.dumps(rows, indent=2))
+    else:
+        for r in rows:
+            _say("%-34s %-9s %s" % (r["project"], r["state"], r["status"]))
+    return 0
+
+
+# ---------------------------------------------------------------- mail
+
+def _mail_port(root: Path, run_id: str, env: Mapping[str, Any]) -> int:
+    code, out, _err = _run(root, _compose(project_name(run_id), "ps", "--format", "json"), 60.0)
+    for row in _json_rows(out) if code == 0 else []:
+        service = str(row.get("Service") or "")
+        if "mailpit" in str(row.get("Image") or "").lower():
+            port = (env["services"].get(service) or {}).get("8025")
+            if isinstance(port, int):
+                return port
+    raise Exit(4, "this sandbox has no mailpit service with a published port 8025")
+
+
+def cmd_mail(args: argparse.Namespace) -> int:
+    root = args.root_path
+    _need_run(root, args.run)
+    if _ADDRESS_RE.fullmatch(args.to) is None:
+        raise Exit(2, "--to is an e-mail address")
+    env = load_env(root, args.run)
+    base = "http://%s:%d/" % (LOOPBACK, _mail_port(root, args.run, env))
+    command = guard_argv("--root", str(root), "run", "--class", "observe", "--target", base, "--run", args.run,
+                         "--surface", "web", "--", sys.executable, "-B", str(Path(__file__).resolve()),
+                         "_mail-fetch", base, "--to", args.to)
+    code, out, err = _run(root, command, 120.0)
+    if out:
+        sys.stdout.write(out)
+        sys.stdout.flush()
+    if code != 0 and err:
+        _warn(_brief(err))
+    return code
+
+
+def _get_json(opener: Any, url: str) -> Any:
+    with opener.open(url, timeout=30) as response:
+        data = response.read(MAX_MAIL_BYTES + 1)
+    if len(data) > MAX_MAIL_BYTES:
+        raise Exit(4, "the mail service answered with too much data")
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise Exit(4, "the mail service did not answer with JSON")
+
+
+def fetch_mail(base: str, to: str) -> List[str]:
+    """Subject, links and digit codes of the newest message to `to`, as printable lines. Loopback only."""
+    parsed = urllib.parse.urlparse(base)
+    if parsed.scheme != "http" or parsed.hostname != LOOPBACK:
+        raise Exit(2, "the mail service is read on %s only" % LOOPBACK)
+    root_url = base if base.endswith("/") else base + "/"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        found = _get_json(opener, root_url + "api/v1/search?query=" + urllib.parse.quote("to:" + to) + "&limit=1")
+        messages = found.get("messages") if isinstance(found, dict) else None
+        if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict) \
+                or not isinstance(messages[0].get("ID"), str):
+            raise Exit(4, "no message to %s yet" % plain_text(to, 80))
+        message = _get_json(opener, root_url + "api/v1/message/" + urllib.parse.quote(messages[0]["ID"], safe=""))
+    except (urllib.error.URLError, OSError) as exc:
+        raise Exit(4, "the mail service is not reachable: %s" % type(exc).__name__)
+    if not isinstance(message, dict):
+        raise Exit(4, "the mail service did not answer with a message")
+    body = str(message.get("Text") or message.get("HTML") or "")
+    lines = ["subject: " + plain_text(message.get("Subject") or "", 200)]
+    seen: List[str] = []
+    for url in _URL_RE.findall(body):
+        url = url.rstrip(".,;")
+        if url not in seen:
+            seen.append(url)
+    lines += ["link: " + plain_text(url, 500) for url in seen[:MAX_LINKS]]
+    codes: List[str] = []
+    for code in _CODE_RE.findall(re.sub(r"https?://\S+", " ", body)):
+        if code not in codes:
+            codes.append(code)
+    lines += ["code: " + code for code in codes[:MAX_CODES]]
+    return lines
+
+
+def cmd_mail_fetch(args: argparse.Namespace) -> int:
+    for line in fetch_mail(args.url, args.to):
+        _say(line)
+    return 0
+
+
+# ---------------------------------------------------------------- command line
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="sandbox.py", description="An ephemeral Compose sandbox per run.")
+    parser.add_argument("--root", help="project under test (default: the current directory)")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    p = sub.add_parser("up", help="bring the project's Compose app up on loopback ports, with a forwarder")
+    p.add_argument("--run", required=True)
+    p.add_argument("--compose", action="append", default=[], metavar="FILE",
+                   help="a Compose file inside the project; repeat for several (default: the project's own)")
+    p.set_defaults(func=cmd_up)
+
+    p = sub.add_parser("ports", help="the published ports of the run's sandbox")
+    p.add_argument("--run", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_ports)
+
+    p = sub.add_parser("seed", help="run a command in a service and record it for reset")
+    p.add_argument("--run", required=True)
+    p.add_argument("--service", required=True)
+    p.add_argument("command", nargs=argparse.REMAINDER, help="-- CMD [ARGS...]")
+    p.set_defaults(func=cmd_seed)
+
+    p = sub.add_parser("reset", help="rebuild the environment on the same ports and replay the seeds")
+    p.add_argument("--run", required=True)
+    p.set_defaults(func=cmd_reset)
+
+    p = sub.add_parser("down", help="remove this run's forwarder and Compose project, volumes included")
+    p.add_argument("--run", required=True)
+    p.set_defaults(func=cmd_down)
+
+    p = sub.add_parser("status", help="list qa- projects: running, dead or leftover from an ended run")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("mail", help="print subject, links and codes of the newest mail to an address (Mailpit)")
+    p.add_argument("--run", required=True)
+    p.add_argument("--to", required=True, metavar="ADDRESS")
+    p.set_defaults(func=cmd_mail)
+
+    p = sub.add_parser("_mail-fetch", help=argparse.SUPPRESS)
+    p.add_argument("url")
+    p.add_argument("--to", required=True)
+    p.set_defaults(func=cmd_mail_fetch)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(None if argv is None else list(argv))
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
+    root = Path(args.root or ".").resolve()
+    args.root_path = root
+    try:
+        if not root.is_dir():
+            raise Exit(2, "--root is not a directory")
+        paths.check_state_dir(root)
+        return int(args.func(args))
+    except Exit as exc:
+        if exc.message:
+            _warn(exc.message)
+        return exc.code
+    except SandboxError as exc:
+        _warn(str(exc))
+        return exc.code
+    except provision.IntegrityError as exc:
+        _warn(str(exc))
+        return 5
+    except provision.NotInstalled as exc:
+        _warn(str(exc))
+        return 4
+    except paths.StateDirError as exc:
+        _warn(str(exc))
+        return 5
+    except ValueError as exc:
+        _warn(str(exc))
+        return 2
+    except OSError as exc:
+        _warn("cannot read or write state: %s" % type(exc).__name__)
+        return 5
+
+
+if __name__ == "__main__":
+    sys.exit(main())

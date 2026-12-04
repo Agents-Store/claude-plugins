@@ -16,6 +16,7 @@ GUARD = PLUGIN / "skills/qa-guard/scripts"
 DEEPQA = PLUGIN / "skills/deep-qa/scripts"
 HOOKS = PLUGIN / "hooks"
 REPO = PLUGIN.parents[1]
+FIXTURES = PLUGIN / "tests/fixtures"
 
 for _p in (GUARD, DEEPQA, HOOKS):
     if str(_p) not in sys.path:

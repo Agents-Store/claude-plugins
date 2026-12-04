@@ -1,0 +1,121 @@
+# The sandbox: an ephemeral environment per run
+
+`scripts/sandbox.py` brings the project's own Docker Compose app up for one run, keeps it reachable on loopback
+only, and removes it afterwards. Web, API and static-security work that needs the app running uses it; nothing
+here touches a live target. The Compose app and its images are the project's business: the sandbox runs them as
+they are and changes only how they are named, published and networked.
+
+## Commands
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" up --run "$RUN" --compose compose.yml
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" ports --run "$RUN" --json
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" seed --run "$RUN" --service web -- ./seed.sh --demo
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" reset --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" mail --run "$RUN" --to jane@example.test
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" status --json
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
+```
+
+- `up` without `--compose` uses the first of `compose.yaml`, `compose.yml`, `docker-compose.yaml`,
+  `docker-compose.yml` in the project. A Compose file must lie inside the project.
+- Exit codes are the plugin-wide ones: 2 usage, 4 refused or unavailable, 5 a bad state file or lock.
+- The state is `.deep-qa/runs/<run>/env.json` (`deep-qa/env@1`): the project name, the Compose files, the published
+  ports of every service, the forwarder, the seeds, and `started_at` / `stopped_at`.
+
+## What `up` checks first
+
+1. Docker Compose 2.24.4 or newer. The override below uses the `!override` and `!reset` tags, which older
+   versions do not know.
+2. A Docker engine on this machine. A `DOCKER_HOST` that is not `unix://`, or a current context whose endpoint is
+   neither `unix://` nor `npipe://`, exits 4 with `remote Docker engine: needs plan 3`. Until plan 3 the sandbox
+   never drives an engine on another host.
+3. The pinned `python-slim` image, which runs the forwarder. When it is missing, `up` exits 4 and names
+   `provision.py install --tool python-slim`; installing it needs the human's yes.
+4. The project's merged configuration (`docker compose config --format json`). It holds environment values, so it
+   is parsed in memory and never printed, logged or saved. A service that uses host networking, the host process
+   or IPC namespace, `privileged: true`, or a volume whose source is the Docker socket is refused (exit 4, the
+   service and the reason named); nothing is started.
+
+## The override
+
+`up` writes `.deep-qa/runs/<run>/sandbox/compose.override.yml` and merges it over the project's files. For every
+service it holds:
+
+```text
+services:
+  web:
+    container_name: !reset null
+    labels:
+      deep-qa.run: "<run>"
+    ports: !override
+      - "127.0.0.1::3000"
+    networks:
+      default: {}
+      qa_scan: {}
+networks:
+  qa_scan:
+    internal: true
+```
+
+- `container_name: !reset null` drops a fixed container name, so two runs (or the developer's own stack) never
+  collide on a name. Compose names everything after the project, `qa-<run id>`.
+- `ports: !override` replaces the project's list instead of appending to it, so the original `0.0.0.0:8080` binding
+  disappears. Each TCP target port is published on `127.0.0.1` with a host port Docker picks. UDP ports are not
+  published.
+- `labels` marks the containers as this run's; `status` and `down` rely on it.
+- `qa_scan` is an `internal` network: nothing on it reaches the outside. Every service joins it next to the
+  networks it already had (a service with `network_mode` cannot join networks and is skipped).
+
+## Ports and the forwarder
+
+After `up --wait` the sandbox reads each published address with `docker compose port`. An address that is not
+`127.0.0.1` stops the run. The result is `services: {service: {target_port: host_port}}` in `env.json`; `ports`
+prints it.
+
+A scanner container has its own loopback, so it cannot reach a port the host publishes. The forwarder fixes that.
+It is the `python-slim` image running `forwarder.py` (mounted read-only, hardened like every tool container:
+read-only root, no capabilities, no new privileges, no network but `qa-<run>_qa_scan`) and named
+`qa-<run>-fwd`. For each published port it listens on `127.0.0.1:<host port>` and relays to `<service>:<target port>`
+on `qa_scan`. A scanner started with `--network container:qa-<run>-fwd` shares the forwarder's network namespace and
+uses the same URL as the host browser. The relay listens on loopback only, takes at most 256 connections per
+listener and drops a connection after 300 seconds without traffic.
+
+## Seeds and reset
+
+`seed` runs a command inside a service (`docker compose exec -T`) and records `{service, argv}` in `env.json`. A
+command line that carries a credential (`--password=...`) is refused with exit 2: give the service its credentials
+through its own environment or a file in the project, never through the command.
+
+`reset` returns the environment to its first state without changing a single URL:
+
+1. remove the forwarder and run `down -v`;
+2. write the override again with the recorded host ports pinned (`"127.0.0.1:<host port>:<target>"`); a port taken
+   in the meantime makes `up` fail and exits 4;
+3. bring the project up, start the forwarder, replay the seeds in order.
+
+## Mail
+
+`mail` needs a service whose image name contains `mailpit` and that publishes port 8025 (exit 4 otherwise). It
+reads the newest message to the address through `qa_guard.py run --class observe`, so the read is checked, rate
+limited and logged like any other action, and prints the subject, the links and the digit codes to stdout. Nothing
+is stored. The links may carry one-time tokens: use them, do not copy them into a finding.
+
+## Status and clean-up
+
+`status` lists every Compose project whose name starts with `qa-`:
+
+- `leftover`: the run's `plan.json` says it ended, but the project is still there;
+- `dead`: its containers are not running, or its forwarder is gone;
+- `running` otherwise.
+
+`down` removes the forwarder (only after `docker inspect` shows the label `deep-qa.run=<run>`), then runs
+`docker compose -p qa-<run> down -v --remove-orphans`, and sets `stopped_at`. It never prunes anything and never
+names another project; a leftover of an ended run is removed with `down --run` of that run.
+
+## Credentials for a tool
+
+A tool that cannot read a credential from its environment gets it through `secret_file.py`: a file of mode 0600 in
+its own 0700 folder outside any `.deep-qa` folder, deleted when the tool ends, even on failure (`private_dir()` is
+the same for a whole folder). `totp.py code --secret-env NAME` prints the current one-time code for a test account
+whose secret lives in an environment variable; the secret itself is never printed.

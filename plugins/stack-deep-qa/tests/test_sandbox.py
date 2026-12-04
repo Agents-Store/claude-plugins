@@ -1,0 +1,564 @@
+from __future__ import annotations
+
+import io
+import json
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403
+import provision
+import sandbox
+import secret_file
+
+RUN = "20261204-101500-abcd"
+RUN2 = "20261204-101501-beef"
+CONFIG_OK = (FIXTURES / "compose/config-ok.json").read_text()
+CONFIG_HOST = (FIXTURES / "compose/config-host-network.json").read_text()
+
+CONFIG_MAIL = json.dumps({
+    "name": "shop",
+    "services": {
+        "web": {"image": "example/shop", "ports": [{"target": 3000, "published": "8080", "protocol": "tcp"}],
+                "networks": {"default": None}},
+        "db": {"image": "example/db", "networks": {"default": None}},
+        "mail": {"image": "axllent/mailpit:v1", "ports": [{"target": 8025, "published": "8025", "protocol": "tcp"},
+                                                         {"target": 1025, "published": "1025", "protocol": "tcp"}],
+                 "networks": {"default": None}},
+    },
+})
+
+
+class FakeDocker:
+    """Answers the docker commands sandbox.py sends; records every argv."""
+    def __init__(self, config=CONFIG_OK, version="2.29.1", host_port=49153, ls="[]", running=True,
+                 compose_ps="", mail_out="", image_ok=True, fail=()):
+        self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
+        self.compose_ps, self.mail_out, self.image_ok, self.fail = compose_ps, mail_out, image_ok, fail
+
+    def __call__(self, argv, **kw):
+        self.calls.append(list(argv))
+        words = " ".join(argv)
+        for needle in self.fail:
+            if needle in words:
+                return 1, "", "failed: " + needle
+        if "compose version" in words:
+            return 0, self.version, ""
+        if "config --format json" in words:
+            return 0, self.config, ""
+        if " port " in words:
+            return 0, "127.0.0.1:%d" % self.port, ""
+        if "compose ls" in words:
+            return 0, self.ls, ""
+        if "context inspect" in words:
+            return 0, json.dumps([{"Endpoints": {"docker": {"Host": "unix:///tmp/docker.sock"}}}]), ""
+        if "image inspect" in words:
+            return (0, "[]", "") if self.image_ok else (1, "", "No such image")
+        if argv[:2] == ["docker", "inspect"]:
+            name = argv[-1]
+            run = name[3:-4] if name.startswith("qa-") and name.endswith("-fwd") else ""
+            return 0, json.dumps([{"State": {"Running": self.running},
+                                   "Config": {"Labels": {"deep-qa.run": run}}}]), ""
+        if argv[:2] == ["docker", "compose"] and " ps " in words:
+            return 0, self.compose_ps, ""
+        if "_mail-fetch" in words:
+            return 0, self.mail_out, ""
+        return 0, "", ""
+
+
+def compose_ps(*pairs):
+    return "\n".join(json.dumps({"Service": s, "Image": i, "State": "running"}) for s, i in pairs)
+
+
+class Sandbox(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {"compose.yml": "services: {}\n"})
+        for run in (RUN, RUN2):
+            (self.root / ".deep-qa/runs" / run).mkdir(parents=True)
+
+    def up(self, fake, run=RUN, env=None):
+        with mock.patch.object(sandbox, "RUNNER", fake), mock.patch.dict(os.environ, env or {}, clear=False), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            return sandbox.main(["--root", str(self.root), "up", "--run", run, "--compose", "compose.yml"])
+
+    def run_cmd(self, fake, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sandbox, "RUNNER", fake), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = sandbox.main(["--root", str(self.root), *args])
+        return rc, out.getvalue(), err.getvalue()
+
+    def override(self, run=RUN):
+        return (self.root / ".deep-qa/runs" / run / "sandbox/compose.override.yml").read_text()
+
+    def env_json(self, run=RUN):
+        return json.loads((self.root / ".deep-qa/runs" / run / "env.json").read_text())
+
+    def test_up_publishes_every_port_on_loopback_only(self):
+        self.assertEqual(self.up(FakeDocker()), 0)
+        text = self.override()
+        self.assertIn("ports: !override", text)
+        self.assertIn('"127.0.0.1::%d"' % 3000, text)
+        self.assertIn("container_name: !reset null", text)
+        self.assertIn("internal: true", text)
+        env = self.env_json()
+        self.assertEqual(env["services"]["web"], {"3000": 49153})
+
+    def test_override_keeps_the_default_network_and_labels_the_run(self):
+        self.up(FakeDocker())
+        text = self.override()
+        self.assertIn("qa_scan: {}", text)
+        self.assertIn("default: {}", text)
+        self.assertIn('deep-qa.run: "%s"' % RUN, text)
+
+    def test_service_with_network_mode_gets_no_scan_network(self):
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["web"]["network_mode"] = "service:other"
+        cfg["services"]["web"].pop("networks")
+        self.up(FakeDocker(config=json.dumps(cfg)))
+        web_block = self.override().split("networks:\n  qa_scan")[0]
+        self.assertNotIn("qa_scan: {}", web_block)
+
+    def test_env_json_records_the_environment(self):
+        self.up(FakeDocker())
+        env = self.env_json()
+        self.assertEqual(env["schema"], sandbox.ENV_SCHEMA)
+        self.assertEqual(env["project"], "qa-" + RUN)
+        self.assertEqual(env["forwarder"], "qa-%s-fwd" % RUN)
+        self.assertEqual(env["network"], "qa-%s_qa_scan" % RUN)
+        self.assertEqual(env["compose_files"], ["compose.yml"])
+        self.assertEqual(env["seeds"], [])
+        self.assertTrue(env["started_at"])
+        self.assertIsNone(env["stopped_at"])
+        self.assertEqual(sandbox.load_env(self.root, RUN)["project"], "qa-" + RUN)
+
+    def test_load_env_raises_when_absent(self):
+        with self.assertRaises(sandbox.SandboxError):
+            sandbox.load_env(self.root, RUN)
+
+    def test_up_command_waits_and_uses_the_project_name_and_both_files(self):
+        fake = FakeDocker()
+        self.up(fake)
+        up_call = next(c for c in fake.calls if "up" in c and "compose" in c)
+        words = " ".join(up_call)
+        self.assertIn("-p qa-" + RUN, words)
+        self.assertIn("up -d --wait --wait-timeout 300", words)
+        self.assertEqual(up_call.count("-f"), 2)
+
+    def test_forwarder_is_started_hardened_on_the_scan_network(self):
+        fake = FakeDocker()
+        self.up(fake)
+        run_call = next(c for c in fake.calls if c[:2] == ["docker", "run"])
+        words = " ".join(run_call)
+        self.assertIn("--name qa-%s-fwd" % RUN, words)
+        self.assertIn("--network qa-%s_qa_scan" % RUN, words)
+        for flag in ("--read-only", "--cap-drop ALL", "no-new-privileges", "--pull never", "--label deep-qa.run=" + RUN):
+            self.assertIn(flag, words)
+        self.assertIn("--map %s:%d=web:3000" % ("127.0.0.1", 49153), words)
+        self.assertIn(":/fwd:ro", words)
+        self.assertNotIn("docker.sock", words)
+        self.assertIn("-d", run_call)
+
+    def test_missing_python_slim_image_exits_4_before_anything_starts(self):
+        fake = FakeDocker(image_ok=False)
+        rc, _, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertIn("provision.py install --tool python-slim", err)
+        self.assertFalse(any(" up " in " ".join(c) for c in fake.calls))
+
+    def test_a_failed_compose_up_is_cleaned_up_and_exits_4(self):
+        fake = FakeDocker(fail=("--wait-timeout",))
+        self.assertEqual(self.up(fake), 4)
+        self.assertTrue(any("down -v --remove-orphans" in " ".join(c) for c in fake.calls))
+
+    def test_a_failed_forwarder_start_tears_the_environment_down(self):
+        fake = FakeDocker(fail=("docker run",))
+        self.assertEqual(self.up(fake), 4)
+        self.assertTrue(any("down -v --remove-orphans" in " ".join(c) for c in fake.calls))
+
+    def test_refuses_host_network_privileged_and_docker_socket(self):
+        bad = json.loads(CONFIG_OK)
+        for patch in ({"network_mode": "host"}, {"privileged": True}, {"pid": "host"}, {"ipc": "host"},
+                      {"volumes": [{"type": "bind", "source": "/tmp/x/docker.sock", "target": "/s"}]}):
+            cfg = json.loads(json.dumps(bad))
+            cfg["services"]["web"].update(patch)
+            fake = FakeDocker(config=json.dumps(cfg))
+            rc, _, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+            self.assertEqual(rc, 4, patch)
+            self.assertIn("web", err)
+            self.assertFalse(any(" up " in " ".join(c) for c in fake.calls), patch)
+
+    def test_host_network_fixture_is_refused(self):
+        self.assertEqual(self.up(FakeDocker(config=CONFIG_HOST)), 4)
+
+    def test_refuses_a_remote_engine(self):
+        self.assertEqual(self.up(FakeDocker(), env={"DOCKER_HOST": "tcp://192.0.2.10:2376"}), 4)
+
+    def test_refuses_a_remote_context(self):
+        class Remote(FakeDocker):
+            def __call__(self, argv, **kw):
+                if "context inspect" in " ".join(argv):
+                    self.calls.append(list(argv))
+                    return 0, json.dumps([{"Endpoints": {"docker": {"Host": "ssh://deploy@host.example.test"}}}]), ""
+                return super().__call__(argv, **kw)
+        env = {k: v for k, v in os.environ.items() if k != "DOCKER_HOST"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(self.up(Remote()), 4)
+
+    def test_refuses_compose_older_than_2_24_4(self):
+        self.assertEqual(self.up(FakeDocker(version="2.24.3")), 4)
+        self.assertEqual(self.up(FakeDocker(version="2.24.4")), 0)
+        self.assertEqual(sandbox.MIN_COMPOSE, (2, 24, 4))
+
+    def test_compose_version_with_a_v_prefix_is_read(self):
+        self.assertEqual(self.up(FakeDocker(version="v2.29.1")), 0)
+
+    def test_two_runs_get_separate_projects_and_ports(self):
+        a, b = FakeDocker(host_port=49153), FakeDocker(host_port=49200)
+        self.up(a, RUN)
+        self.up(b, RUN2)
+        self.assertTrue(any("qa-" + RUN in " ".join(c) for c in a.calls))
+        self.assertTrue(any("qa-" + RUN2 in " ".join(c) for c in b.calls))
+        self.assertFalse(any("qa-" + RUN in " ".join(c) for c in b.calls))
+
+    def test_project_and_forwarder_names(self):
+        self.assertEqual(sandbox.project_name(RUN), "qa-" + RUN)
+        self.assertEqual(sandbox.forwarder_name(RUN), "qa-%s-fwd" % RUN)
+        with self.assertRaises(ValueError):
+            sandbox.project_name("not-a-run")
+
+    def test_compose_file_outside_the_project_is_refused(self):
+        fake = FakeDocker()
+        rc, _, _ = self.run_cmd(fake, "up", "--run", RUN, "--compose", "../elsewhere.yml")
+        self.assertEqual(rc, 2)
+        self.assertEqual(fake.calls, [])
+
+    def test_down_removes_only_its_own_project(self):
+        fake = FakeDocker()
+        self.up(fake)
+        fake.calls.clear()
+        rc, _, _ = self.run_cmd(fake, "down", "--run", RUN)
+        self.assertEqual(rc, 0)
+        removed = [c for c in fake.calls if c[:2] == ["docker", "rm"]]
+        self.assertEqual(removed, [["docker", "rm", "-f", sandbox.forwarder_name(RUN)]])
+        self.assertTrue(any("-p qa-%s down -v --remove-orphans" % RUN in " ".join(c) for c in fake.calls))
+        for call in fake.calls:
+            words = " ".join(call)
+            self.assertNotIn(RUN2, words)
+            self.assertNotIn("prune", words)
+        self.assertTrue(self.env_json()["stopped_at"])
+
+    def test_down_leaves_a_container_that_is_not_this_runs(self):
+        fake = FakeDocker()
+        self.up(fake)
+
+        class Foreign(FakeDocker):
+            def __call__(self, argv, **kw):
+                if argv[:2] == ["docker", "inspect"]:
+                    self.calls.append(list(argv))
+                    return 0, json.dumps([{"Config": {"Labels": {"deep-qa.run": RUN2}}}]), ""
+                return super().__call__(argv, **kw)
+        foreign = Foreign()
+        rc, _, _ = self.run_cmd(foreign, "down", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertFalse(any(c[:2] == ["docker", "rm"] for c in foreign.calls))
+
+    def test_down_works_without_env_json(self):
+        fake = FakeDocker()
+        rc, _, _ = self.run_cmd(fake, "down", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("down -v --remove-orphans" in " ".join(c) for c in fake.calls))
+
+    def test_leftover_projects_of_ended_runs_are_listed(self):
+        ls = json.dumps([{"Name": "qa-" + RUN, "Status": "running(2)"}, {"Name": "other-app", "Status": "running(1)"}])
+        (self.root / ".deep-qa/runs" / RUN / "plan.json").write_text(json.dumps({"ended_at": "2026-12-04T11:00:00Z"}))
+        rc, out, _ = self.run_cmd(FakeDocker(ls=ls), "status", "--json")
+        rows = json.loads(out)
+        self.assertEqual([(r["project"], r["state"]) for r in rows], [("qa-" + RUN, "leftover")])
+
+    def test_a_broken_plan_file_counts_as_not_ended(self):
+        ls = json.dumps([{"Name": "qa-" + RUN, "Status": "running(2)"}])
+        (self.root / ".deep-qa/runs" / RUN / "plan.json").write_text("{broken")
+        _, out, _ = self.run_cmd(FakeDocker(ls=ls), "status", "--json")
+        self.assertEqual(json.loads(out)[0]["state"], "running")
+
+    def test_status_reports_a_dead_environment(self):
+        self.up(FakeDocker())
+        ls = json.dumps([{"Name": "qa-" + RUN, "Status": "exited(2)"}])
+        _, out, _ = self.run_cmd(FakeDocker(ls=ls, running=False), "status", "--json")
+        self.assertEqual(json.loads(out)[0]["state"], "dead")
+
+    def test_status_reports_a_dead_forwarder(self):
+        self.up(FakeDocker())
+        ls = json.dumps([{"Name": "qa-" + RUN, "Status": "running(2)"}])
+        row = json.dumps({"Names": "qa-%s-fwd" % RUN, "State": "exited", "Labels": "deep-qa.run=" + RUN})
+
+        class Ps(FakeDocker):
+            def __call__(self, argv, **kw):
+                if argv[:2] == ["docker", "ps"]:
+                    self.calls.append(list(argv))
+                    return 0, row, ""
+                return super().__call__(argv, **kw)
+        _, out, _ = self.run_cmd(Ps(ls=ls), "status", "--json")
+        self.assertEqual(json.loads(out)[0]["state"], "dead")
+
+    def test_status_text_lists_projects(self):
+        ls = json.dumps([{"Name": "qa-" + RUN, "Status": "running(2)"}, {"Name": "other-app", "Status": "running(1)"}])
+        rc, out, _ = self.run_cmd(FakeDocker(ls=ls), "status")
+        self.assertEqual(rc, 0)
+        self.assertIn("qa-" + RUN, out)
+        self.assertNotIn("other-app", out)
+
+    def test_seed_with_a_secret_on_the_command_line_is_refused(self):
+        self.up(FakeDocker())
+        fake = FakeDocker()
+        rc, _, _ = self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--",
+                                "./manage.py", "createuser", "--password=pw-example-1")
+        self.assertEqual(rc, 2)
+        self.assertFalse(any(" exec " in " ".join(c) for c in fake.calls))
+        self.assertEqual(self.env_json()["seeds"], [])
+
+    def test_seed_runs_in_the_service_and_is_recorded(self):
+        self.up(FakeDocker())
+        fake = FakeDocker()
+        rc, _, _ = self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--", "./seed.sh", "--demo")
+        self.assertEqual(rc, 0)
+        call = next(c for c in fake.calls if " exec " in " ".join(c))
+        self.assertEqual(call[-3:], ["web", "./seed.sh", "--demo"])
+        self.assertIn("-T", call)
+        self.assertEqual(self.env_json()["seeds"], [{"service": "web", "argv": ["./seed.sh", "--demo"]}])
+
+    def test_a_failed_seed_is_not_recorded(self):
+        self.up(FakeDocker())
+        rc, _, _ = self.run_cmd(FakeDocker(fail=(" exec ",)), "seed", "--run", RUN, "--service", "web", "--", "./seed.sh")
+        self.assertEqual(rc, 4)
+        self.assertEqual(self.env_json()["seeds"], [])
+
+    def test_seed_service_name_is_checked(self):
+        self.up(FakeDocker())
+        rc, _, _ = self.run_cmd(FakeDocker(), "seed", "--run", RUN, "--service", "-x", "--", "./seed.sh")
+        self.assertEqual(rc, 2)
+
+    def test_reset_reuses_the_ports_and_replays_seeds(self):
+        fake = FakeDocker()
+        self.up(fake)
+        self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--", "./seed.sh")
+        self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--", "./second.sh")
+        fake.calls.clear()
+        rc, _, _ = self.run_cmd(fake, "reset", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertIn('"%s:%d:3000"' % ("127.0.0.1", 49153), self.override())
+        self.assertNotIn('"127.0.0.1::3000"', self.override())
+        replays = [c[-1] for c in fake.calls if " exec " in " ".join(c)]
+        self.assertEqual(replays, ["./seed.sh", "./second.sh"])
+        words = [" ".join(c) for c in fake.calls]
+        down = next(i for i, w in enumerate(words) if "down -v --remove-orphans" in w)
+        up = next(i for i, w in enumerate(words) if " up -d --wait" in w)
+        self.assertLess(down, up)
+        self.assertEqual([c for c in fake.calls if c[:2] == ["docker", "rm"]], [["docker", "rm", "-f", "qa-%s-fwd" % RUN]])
+        self.assertLess(next(i for i, c in enumerate(fake.calls) if c[:2] == ["docker", "rm"]), down)
+
+    def test_reset_exits_4_when_a_pinned_port_is_taken(self):
+        fake = FakeDocker()
+        self.up(fake)
+        rc, _, _ = self.run_cmd(FakeDocker(fail=("--wait-timeout",)), "reset", "--run", RUN)
+        self.assertEqual(rc, 4)
+        self.assertTrue(self.env_json()["stopped_at"])
+        self.assertEqual(self.env_json()["services"], {"web": {"3000": 49153}})
+
+    def test_reset_without_an_environment_exits_2(self):
+        rc, _, _ = self.run_cmd(FakeDocker(), "reset", "--run", RUN)
+        self.assertEqual(rc, 2)
+
+    def test_mail_needs_a_mailpit_in_the_sandbox(self):
+        self.up(FakeDocker())
+        rc, _, _ = self.run_cmd(FakeDocker(), "mail", "--run", RUN, "--to", "jane@example.test")
+        self.assertEqual(rc, 4)
+
+    def test_mail_runs_the_fetch_under_the_guard(self):
+        self.up(FakeDocker(config=CONFIG_MAIL, host_port=49300))
+        fake = FakeDocker(compose_ps=compose_ps(("web", "example/shop"), ("mail", "axllent/mailpit:v1")),
+                          mail_out="subject: Welcome\n")
+        rc, out, _ = self.run_cmd(fake, "mail", "--run", RUN, "--to", "jane@example.test")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "subject: Welcome\n")
+        call = next(c for c in fake.calls if "_mail-fetch" in c)
+        words = " ".join(call)
+        self.assertIn("qa_guard.py", words)
+        self.assertIn("--class observe", words)
+        self.assertIn("--surface web", words)
+        self.assertIn("--run " + RUN, words)
+        base = "http://127.0.0.1:%d/" % 49300
+        self.assertIn("--target " + base, words)
+        self.assertEqual(call[call.index("_mail-fetch") + 1], base)
+        self.assertIn("--to jane@example.test", words)
+
+    def test_mail_refuses_a_bad_address(self):
+        self.up(FakeDocker(config=CONFIG_MAIL))
+        rc, _, _ = self.run_cmd(FakeDocker(), "mail", "--run", RUN, "--to", "jane example.test")
+        self.assertEqual(rc, 2)
+
+    def test_commands_on_a_missing_run_exit_2(self):
+        rc, _, _ = self.run_cmd(FakeDocker(), "up", "--run", "20261204-999999-0000", "--compose", "compose.yml")
+        self.assertEqual(rc, 2)
+
+    def test_no_compose_file_found_exits_2(self):
+        (self.root / "compose.yml").unlink()
+        rc, _, _ = self.run_cmd(FakeDocker(), "up", "--run", RUN)
+        self.assertEqual(rc, 2)
+
+    def test_up_finds_the_default_compose_file(self):
+        fake = FakeDocker()
+        rc, _, _ = self.run_cmd(fake, "up", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.env_json()["compose_files"], ["compose.yml"])
+
+    def test_up_never_prints_the_compose_config(self):
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["web"]["environment"] = {"API_TOKEN": "tok-example-value-123"}
+        fake = FakeDocker(config=json.dumps(cfg))
+        rc, out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 0)
+        saved = "".join(p.read_text() for p in (self.root / ".deep-qa").rglob("*") if p.is_file())
+        self.assertNotIn("tok-example-value-123", out + err + saved)
+
+    def test_up_records_a_ledger_note(self):
+        fake = FakeDocker()
+        self.up(fake)
+        call = next(c for c in fake.calls if "qa_guard.py" in " ".join(c) and "ledger" in c)
+        self.assertEqual(call[call.index("--event") + 1], "note")
+        self.assertIn(RUN, call)
+
+    def test_main_is_parsable_for_every_command(self):
+        parser = sandbox.build_parser()
+        for argv in (["up", "--run", RUN, "--compose", "a.yml", "--compose", "b.yml"], ["ports", "--run", RUN, "--json"],
+                     ["seed", "--run", RUN, "--service", "web", "--", "./x"], ["reset", "--run", RUN],
+                     ["down", "--run", RUN], ["status", "--json"], ["mail", "--run", RUN, "--to", "a@example.test"]):
+            parser.parse_args(argv)
+
+    def test_ports_prints_the_published_ports(self):
+        self.up(FakeDocker())
+        rc, out, _ = self.run_cmd(FakeDocker(), "ports", "--run", RUN, "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["services"], {"web": {"3000": 49153}})
+        rc, out, _ = self.run_cmd(FakeDocker(), "ports", "--run", RUN)
+        self.assertIn("web", out)
+        self.assertIn("49153", out)
+
+
+class MailServer(BaseHTTPRequestHandler):
+    messages = [{"ID": "m1", "Subject": "Your code"}]
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path.startswith("/api/v1/search?"):
+            body = {"messages": self.messages}
+        elif self.path == "/api/v1/message/m1":
+            body = {"Subject": "Your code", "Text": "Hello Jane, your code is 482913. Confirm: "
+                    "https://shop.example.test/confirm/abc and https://shop.example.test/help"}
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class EmptyMailServer(MailServer):
+    messages = []
+
+
+class MailFetch(unittest.TestCase):
+    def serve(self, handler):
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return "http://127.0.0.1:%d/" % server.server_address[1]
+
+    def test_mail_fetch_prints_subject_links_and_codes(self):
+        base = self.serve(MailServer)
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            rc = sandbox.main(["_mail-fetch", base, "--to", "jane@example.test"])
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("subject: Your code", text)
+        self.assertIn("link: https://shop.example.test/confirm/abc", text)
+        self.assertIn("code: 482913", text)
+
+    def test_mail_fetch_with_no_message_exits_4(self):
+        base = self.serve(EmptyMailServer)
+        with mock.patch("sys.stderr", io.StringIO()):
+            rc = sandbox.main(["_mail-fetch", base, "--to", "jane@example.test"])
+        self.assertEqual(rc, 4)
+
+
+class PrivateFiles(unittest.TestCase):
+    def test_private_file_is_0600_outside_state_and_removed(self):
+        seen = {}
+        with self.assertRaises(RuntimeError):
+            with secret_file.private_file(b"example-secret-bytes", suffix=".txt") as path:
+                seen["path"], seen["folder"] = path, path.parent
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                self.assertNotIn(".deep-qa", str(path))
+                self.assertEqual(path.read_bytes(), b"example-secret-bytes")
+                self.assertTrue(path.name.endswith(".txt"))
+                raise RuntimeError("the tool failed")
+        self.assertFalse(seen["path"].exists())
+        self.assertFalse(seen["folder"].exists())
+
+    def test_private_file_is_removed_after_a_clean_block(self):
+        with secret_file.private_file(b"x") as path:
+            folder = path.parent
+        self.assertFalse(path.exists())
+        self.assertFalse(folder.exists())
+
+    def test_private_file_refuses_a_temp_folder_inside_state(self):
+        base = make_project(self, {})
+        inside = base / ".deep-qa" / "tmp"
+        inside.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"TMPDIR": str(inside)}), mock.patch("tempfile.tempdir", None):
+            with self.assertRaises(ValueError):
+                with secret_file.private_file(b"x"):
+                    self.fail("must not be reached")
+        self.assertEqual(list(inside.iterdir()), [])
+
+    def test_private_file_refuses_a_bad_suffix(self):
+        with self.assertRaises(ValueError):
+            with secret_file.private_file(b"x", suffix="/../x"):
+                self.fail("must not be reached")
+
+    def test_private_dir_is_0700_and_removed(self):
+        with secret_file.private_dir() as folder:
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+            self.assertNotIn(".deep-qa", str(folder))
+            (folder / "inner.txt").write_text("x")
+        self.assertFalse(folder.exists())
+
+
+@unittest.skipUnless(os.environ.get("DEEP_QA_LIVE_DOCKER") == "1", "set DEEP_QA_LIVE_DOCKER=1 to start real containers")
+class LiveCompose(unittest.TestCase):
+    def test_live_compose_round_trip(self):
+        image = provision.image_ref("python-slim", provision.load_lock())
+        compose = ("services:\n  web:\n    image: %s\n    command: [\"python3\", \"-m\", \"http.server\", \"8000\"]\n"
+                   "    ports: [\"8000\"]\n" % image)
+        root = make_project(self, {"compose.yml": compose})
+        (root / ".deep-qa/runs" / RUN).mkdir(parents=True)
+        self.addCleanup(sandbox.main, ["--root", str(root), "down", "--run", RUN])
+        self.assertEqual(sandbox.main(["--root", str(root), "up", "--run", RUN, "--compose", "compose.yml"]), 0)
+        code, out, _ = provision.RUNNER(["docker", "compose", "-p", sandbox.project_name(RUN), "port", "web", "8000"])
+        self.assertEqual(code, 0)
+        self.assertTrue(out.strip().startswith("127.0.0.1"))
+        self.assertEqual(sandbox.main(["--root", str(root), "down", "--run", RUN]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
