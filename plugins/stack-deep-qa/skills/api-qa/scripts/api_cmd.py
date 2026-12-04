@@ -56,10 +56,12 @@ PAYLOAD_BOMB_FUZZERS: Tuple[str, ...] = (
 HURL_METHODS = ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE")
 HURL_OBSERVE_METHODS = ("GET", "HEAD", "OPTIONS")
 HURL_REFUSED_OPTIONS = ("location", "location-trusted", "proxy", "unix-socket", "connect-to", "resolve",
-                        "repeat", "retry", "retry-interval", "delay")
+                        "repeat", "retry", "retry-interval", "delay", "user")
 SANDBOX_ONLY = "active scans run in the local sandbox in this version; staging and production come with plan 3"
 PHASES = ("examples", "coverage", "fuzzing", "stateful")
-GUARD_CODES = (3, 4, 124, 125, 126, 127)
+# `qa_guard.py run` refuses with 125 only, and its executor adds 124, 126 and 127; every other code is the tool's own
+# (Hurl: 3 a runtime error, 4 a failed assertion; Schemathesis, CATS: 1 failures found) and is a result, not a refusal
+GUARD_CODES = (124, 125, 126, 127)
 
 SCHEMATHESIS_TOOL, CATS_TOOL, HURL_TOOL, HAR_TOOL, CATS_IMAGE = "schemathesis", "cats", "hurl", "mitmproxy2swagger", \
     "debian-slim"
@@ -86,9 +88,10 @@ _SPEC_PATH_RE = re.compile(r"/[^\s#]{0,300}", re.ASCII)
 _REQUEST_PATH_RE = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]{0,300}", re.ASCII)
 _BASE_VAR_RE = re.compile(r"\{\{[ \t]*base_url[ \t]*\}\}")
 _REQUEST_LINE_RE = re.compile(r"[ \t]*([A-Z]+)[ \t]+(\S.*)")
-_RESPONSE_LINE_RE = re.compile(r"[ \t]*HTTP(?:/[0-9.]+)?(?:[ \t].*)?")
+_RESPONSE_LINE_RE = re.compile(r"[ \t]*HTTP(?:/[0-9.]+)?(?:[ \t]+(?:\*|[0-9]+))?[ \t]*(?:#.*)?")
 _SECTION_LINE_RE = re.compile(r"[ \t]*\[([A-Za-z]+)\][ \t]*")
 _OPTION_LINE_RE = re.compile(r"[ \t]*([A-Za-z0-9._-]+)[ \t]*:(.*)")
+_REFERENCES_ONLY_RE = re.compile(r"\{\{[ \t]*[A-Za-z_][A-Za-z0-9_.-]*[ \t]*\}\}(?::\{\{[ \t]*[A-Za-z_][A-Za-z0-9_.-]*[ \t]*\}\})?")
 _CAPTURE_BASE_RE = re.compile(r"[ \t]*base_url[ \t]*:")
 _HEADER_LINE_RE = re.compile(r"[ \t]*[A-Za-z0-9_-]+[ \t]*:[ \t]")
 _TEMPLATE_LINE_RE = re.compile(r"(\s*-\s+)(['\"]?)ignore:(.*?)\2\s*")
@@ -120,7 +123,7 @@ def check_hurl(text: str) -> str:
     space and a URL: the method must be in `HURL_METHODS` and the URL must be `{{base_url}}` followed by `/`, `?` or
     the end of the URL, so no absolute URL, scheme-relative URL, other variable or user-info host can reach a
     request. An `[Options]` key in `HURL_REFUSED_OPTIONS` or `variable`, a capture named `base_url`, a line that
-    starts with `--` and a request header that holds a literal credential (it must be a `{{name}}` reference) are
+    starts with `--` and a literal credential in a request header, `[BasicAuth]` or `[Cookies]` (every value there is a `{{name}}` reference, as the masker cannot tell a session id from a locale) are
     refused. The class is `mutate` when any method is not GET, HEAD or OPTIONS."""
     if not isinstance(text, str) or len(text) > MAX_HURL_BYTES:
         raise Refused("a Hurl file is at most %d bytes of text" % MAX_HURL_BYTES)
@@ -155,11 +158,18 @@ def check_hurl(text: str) -> str:
             option = _OPTION_LINE_RE.fullmatch(line)
             key = option.group(1).lower() if option else ""
             if key in HURL_REFUSED_OPTIONS:
-                raise Refused("%s: the option %s would redirect traffic" % (where, key))
+                raise Refused("%s: the option %s is not allowed" % (where, key))
             if key == "variable":
                 raise Refused("%s: an [Options] variable could redefine base_url" % where)
         elif section == "captures" and _CAPTURE_BASE_RE.match(line):
             raise Refused("%s: a capture may not be named base_url" % where)
+        elif section in ("basicauth", "cookies") and _OPTION_LINE_RE.fullmatch(line):
+            entry = _OPTION_LINE_RE.fullmatch(line)
+            value = entry.group(2).strip()
+            plain = "%s: %s" % (entry.group(1), value)                  # `sid : x` is `sid: x` to Hurl, not to the masker
+            if _REFERENCES_ONLY_RE.fullmatch(value) is None or mask_text_keep_refs(plain) != plain:
+                raise Refused("%s: a [%s] entry holds a literal credential: use {{token}}"
+                              % (where, "BasicAuth" if section == "basicauth" else "Cookies"))
         elif headers and _HEADER_LINE_RE.match(line):
             if mask_text_keep_refs(line) != line:
                 raise Refused("%s: a request header holds a literal credential: use {{token}}" % where)

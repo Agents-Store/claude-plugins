@@ -231,10 +231,19 @@ class Api(unittest.TestCase):
         self.assertEqual(len(self.seen), 1)
 
     def test_the_guard_exit_codes_pass_through(self):
-        for code in (3, 4, 124, 125):
+        for code in (124, 125, 126, 127):
             self.assertEqual(self.main(*self.st(), status=code)[0], code)
         rc, out = self.main(*self.st(), status=1)                     # the tool found failures: that is a result
         self.assertEqual((rc, json.loads(out)["exit"]), (0, 1))
+
+    def test_a_tools_own_exit_codes_1_to_4_are_results_not_guard_refusals(self):   # review Important 1
+        hurl = ("hurl", "--run", RUN, "--target", BASE + "/", "--file", str(HURL / "ok.hurl"))
+        for code in (1, 2, 3, 4):                     # Hurl: 3 = runtime error, 4 = a failed assertion
+            for command in (hurl, self.st()):
+                rc, out = self.main(*command, status=code)
+                self.assertEqual((rc, json.loads(out)["exit"]), (0, code), (command[0], code))
+        for command in (hurl, self.st()):
+            self.assertEqual(self.main(*command, status=125)[0], 125, command[0])
 
     def test_cats_skips_payload_bomb_fuzzers_and_masks_auth(self):
         argv = self.dry("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json",
@@ -303,6 +312,23 @@ class Api(unittest.TestCase):
             self.assertIn(option, api_cmd.HURL_REFUSED_OPTIONS)
             with self.assertRaises(api_cmd.Refused, msg=option):
                 api_cmd.check_hurl("GET {{base_url}}/x\n[Options]\n%s: 1\nHTTP 200\n" % option)
+
+    def test_hurl_response_lines_need_a_status(self):                         # review Minor 2
+        for line in ("HTTP http://evil.example.com/x", "HTTP evil", "HTTP 20x", "HTTP GET http://evil.example.com/"):
+            with self.assertRaises(api_cmd.Refused, msg=line):
+                api_cmd.check_hurl("GET {{base_url}}/x\n%s\n" % line)
+        for line in ("HTTP 200", "HTTP *", "HTTP/1.1 200", "HTTP/2 404", "HTTP", "HTTP/2", "  HTTP 200 # ok"):
+            self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\n%s\n" % line), "observe", line)
+
+    def test_hurl_literal_credentials_are_refused_in_every_section_that_takes_one(self):   # review Minor 3
+        for section, line in (("BasicAuth", "bob: hunter2hunter2xx"), ("BasicAuth", "bob: {{pw}}x"),
+                              ("Cookies", "session: abcdefabcdef1234"), ("Cookies", "sid : abc123def456ghi"), ("Cookies", "lang: en"),
+                              ("Options", "user: name:password"), ("Options", "user: {{creds}}")):
+            with self.assertRaises(api_cmd.Refused, msg=line):
+                api_cmd.check_hurl("GET {{base_url}}/x\n[%s]\n%s\nHTTP 200\n" % (section, line))
+        for section, line in (("BasicAuth", "bob: {{pw}}"), ("Cookies", "session: {{sid}}"), ("BasicAuth", "bob: {{u}}:{{p}}")):
+            self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\n[%s]\n%s\nHTTP 200\n" % (section, line)),
+                             "observe", line)
 
     def test_hurl_cannot_redefine_the_base_or_use_other_methods(self):        # ruling M09
         for text in ("GET {{base_url}}/x\n[Options]\nvariable: base_url=http://evil.example.com\nHTTP 200\n",
