@@ -140,9 +140,10 @@ class Sandbox(unittest.TestCase):
     def test_service_with_network_mode_gets_no_scan_network(self):
         cfg = json.loads(CONFIG_OK)
         cfg["services"]["web"]["network_mode"] = "service:other"
+        cfg["services"]["other"] = {"image": "example/other", "networks": {"default": None}}
         cfg["services"]["web"].pop("networks")
         self.up(FakeDocker(config=json.dumps(cfg)))
-        web_block = self.override().split("networks:\n  qa_scan")[0]
+        web_block = self.override().split("  web:\n")[1].split("  other:\n")[0]
         self.assertNotIn("qa_scan: {}", web_block)
 
     def test_env_json_records_the_environment(self):
@@ -213,6 +214,73 @@ class Sandbox(unittest.TestCase):
             self.assertEqual(rc, 4, patch)
             self.assertIn("web", err)
             self.assertFalse(any(" up " in " ".join(c) for c in fake.calls), patch)
+
+    def refusals(self, service=None, **top):
+        cfg = {"services": {"web": {"image": "example/shop"}, "db": {"image": "example/db"}}}
+        cfg["services"]["web"].update(service or {})
+        cfg.update(top)
+        return sandbox._refusals(cfg, self.root)
+
+    def test_a_bind_mount_must_resolve_inside_the_project(self):                  # security review H2
+        inside = str(self.root / "data")
+        (self.root / "data").mkdir()
+        (self.root / "link").symlink_to("/tmp")
+        (self.root / "sock").symlink_to("/tmp/docker.sock")
+        bind = lambda source: {"volumes": [{"type": "bind", "source": source, "target": "/x"}]}
+        for source in ("/", "/var/run", "/run", "/etc", "/root", str(self.root.parent), str(self.root / "link"),
+                       str(self.root / "sock"), str(self.root / "data" / ".." / ".." / "x"), "/tmp/x/docker.sock",
+                       inside + "/docker.sock"):
+            self.assertTrue(self.refusals(bind(source)), source)
+        for source in (inside, str(self.root), str(self.root / "missing" / "dir")):
+            self.assertEqual(self.refusals(bind(source)), [], source)
+        self.assertTrue(self.refusals({"volumes": ["/:/host"]}))
+        self.assertTrue(self.refusals({"volumes": ["/var/run:/var/run:ro"]}))
+        self.assertTrue(self.refusals({"volumes": ["~/.config:/c"]}))
+        self.assertEqual(self.refusals({"volumes": ["./data:/d", "cache:/c", "named:/n:ro"]}), [])
+        self.assertEqual(self.refusals({"volumes": [{"type": "volume", "source": "cache", "target": "/c"},
+                                                    {"type": "tmpfs", "target": "/t"}]}), [])
+
+    def test_top_level_volumes_cannot_bind_a_host_path(self):                     # security review H2
+        self.assertTrue(self.refusals(volumes={"v": {"driver": "local",
+                                                     "driver_opts": {"type": "none", "o": "bind", "device": "/"}}}))
+        self.assertEqual(self.refusals(volumes={"v": {"driver": "local", "driver_opts": {
+            "type": "none", "o": "bind", "device": str(self.root)}}}), [])
+        self.assertEqual(self.refusals(volumes={"v": {}}), [])
+        self.assertTrue(self.refusals({"secrets": ["k"]}, secrets={"k": {"file": "/etc/hostname"}}))
+        self.assertTrue(self.refusals({"configs": ["k"]}, configs={"k": {"file": "/etc/hostname"}}))
+        self.assertEqual(self.refusals({"secrets": ["k"]}, secrets={"k": {"file": str(self.root / "k.txt")}}), [])
+
+    def test_privilege_and_namespace_settings_are_refused(self):                  # security review H2
+        for patch in ({"cap_add": ["SYS_ADMIN"]}, {"devices": ["/dev/sda:/dev/sda"]},
+                      {"security_opt": ["seccomp:unconfined"]}, {"security_opt": ["apparmor=unconfined"]},
+                      {"security_opt": ["label=x", "SECCOMP=UNCONFINED"]}, {"userns_mode": "host"}, {"cgroup": "host"},
+                      {"uts": "host"}, {"pid": "host"}, {"pid": "container:other"}, {"ipc": "host"},
+                      {"ipc": "container:other"}, {"network_mode": "host"}, {"network_mode": "container:other"},
+                      {"network_mode": "bridge"}, {"network_mode": "none"}, {"network_mode": "service:nope"},
+                      {"volumes_from": ["container:other"]}, {"volumes_from": ["nope"]}, {"privileged": True},
+                      {"device_cgroup_rules": ["c 1:3 mr"]}):
+            self.assertTrue(self.refusals(patch), patch)
+        for patch in ({"network_mode": "service:db"}, {"volumes_from": ["service:db"]}, {"volumes_from": ["db"]},
+                      {"security_opt": ["no-new-privileges:true"]}, {"cap_add": []}, {"devices": []}, {"cgroup": "private"},
+                      {"pid": "service:db"}, {"ipc": "shareable"}, {"ipc": "private"}, {"read_only": True}):
+            self.assertEqual(self.refusals(patch), [], patch)
+
+    def test_a_top_level_network_cannot_be_external_or_the_host_one(self):         # security review H2
+        for networks in ({"n": {"external": True}}, {"host": {"name": "host", "external": True}},
+                         {"n": {"name": "host"}}, {"n": {"name": "bridge"}}, {"none": {}}, {"n": {"name": "none"}},
+                         {"n": {"driver": "host"}}, {"n": {"driver": "macvlan", "driver_opts": {"parent": "eth0"}}},
+                         {"n": {"external": "true"}}):
+            self.assertTrue(self.refusals(networks=networks), networks)
+        self.assertEqual(self.refusals(networks={"default": {"name": "shop_default"}, "back": {"driver": "bridge"}}), [])
+
+    def test_up_refuses_a_bind_of_the_host_root_and_starts_nothing(self):          # security review H2
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["web"]["volumes"] = [{"type": "bind", "source": "/", "target": "/host"}]
+        fake = FakeDocker(config=json.dumps(cfg))
+        rc, _, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertIn("web", err)
+        self.assertFalse(any(" up " in " ".join(c) for c in fake.calls))
 
     def test_host_network_fixture_is_refused(self):
         self.assertEqual(self.up(FakeDocker(config=CONFIG_HOST)), 4)

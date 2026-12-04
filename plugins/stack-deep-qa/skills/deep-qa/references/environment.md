@@ -33,9 +33,17 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
 3. The pinned `python-slim` image, which runs the forwarder. When it is missing, `up` exits 4 and names
    `provision.py install --tool python-slim`; installing it needs the human's yes.
 4. The project's merged configuration (`docker compose config --format json`). It holds environment values, so it
-   is parsed in memory and never printed, logged or saved. A service that uses host networking, the host process
-   or IPC namespace, `privileged: true`, or a volume whose source is the Docker socket is refused (exit 4, the
-   service and the reason named); nothing is started.
+   is parsed in memory and never printed, logged or saved. It must pass an allow-list, or `up` exits 4 naming the
+   service and the reason, and nothing is started:
+   - a bind source (long or short syntax) resolves, symlinks followed, to the project root or a path under it, and is
+     never `docker.sock`;
+   - no `cap_add`, `devices`, `device_cgroup_rules`, `userns_mode`, `uts`, no `cgroup` other than `private`, no
+     `security_opt` entry holding `unconfined`, no `privileged: true`;
+   - `pid` and `ipc` are not `host` and do not start with `container:`;
+   - `network_mode` is empty or `service:<a service of this project>`; `volumes_from` names only a service of this project;
+   - a top-level network is not `external`, is not named or driven `host`, `bridge`, `none`, `macvlan` or `ipvlan`;
+   - a top-level volume uses the `local` driver and its `driver_opts.device`, when a path, lies inside the project;
+   - a secret or config `file` lies inside the project.
 
 ## The override
 

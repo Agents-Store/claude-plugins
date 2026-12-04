@@ -1,7 +1,8 @@
 """An ephemeral Docker Compose environment per run: the project's own app, brought up under its own project name.
 
-`up` reads the project's Compose files, refuses what would reach outside the sandbox (host networking, a
-privileged service, the Docker socket, a remote engine), writes an override that publishes every port on
+`up` reads the project's Compose files, refuses what would reach outside the sandbox (an allow-list over the
+merged configuration: bind mounts only inside the project, no added capability, device, unconfined profile or host
+namespace, no host or external network; see `_refusals`; and a remote engine), writes an override that publishes every port on
 127.0.0.1 only and joins every service to an internal `qa_scan` network, brings the project up and starts a
 forwarder container on that network. Scanner containers join the forwarder's network namespace, so they use
 the same loopback URL as the host browser. `reset` rebuilds the environment on the same ports and replays the
@@ -235,29 +236,105 @@ def _read_config(root: Path, files: Sequence[str]) -> dict:
     return config
 
 
-def _volume_sources(service: Mapping[str, Any]) -> List[str]:
+_HOST_NETWORKS = frozenset(("host", "bridge", "none"))
+
+
+def _is_path(source: str) -> bool:
+    """Whether a volume source names a host path (a named volume is a bare name)."""
+    return source.startswith(("/", ".", "~"))
+
+
+def _outside_project(root: Path, source: str) -> bool:
+    """Whether a host path does not resolve (symlinks followed) to the project root or something under it."""
+    base = os.path.realpath(str(root))
+    real = os.path.realpath(os.path.join(base, os.path.expanduser(source)))
+    return not (real == base or real.startswith(base + os.sep))
+
+
+def _bind_sources(service: Mapping[str, Any]) -> List[str]:
+    """The host paths a service mounts: the source of every bind volume, in the long and the short syntax."""
     sources = []
     for volume in service.get("volumes") or []:
         if isinstance(volume, dict):
-            sources.append(str(volume.get("source") or ""))
+            source = str(volume.get("source") or "")
+            if volume.get("type") == "bind" or _is_path(source):
+                sources.append(source)
         elif isinstance(volume, str):
-            sources.append(volume.split(":", 1)[0])
+            source = volume.split(":", 1)[0]
+            if _is_path(source):
+                sources.append(source)
     return sources
 
 
-def _refusals(config: Mapping[str, Any]) -> List[str]:
+def _set(value: Any) -> bool:
+    return bool(value) and value != "false"
+
+
+def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
+    """Why the project's Compose configuration may not run in the sandbox; an allow-list over `compose config`.
+
+    A bind source must resolve inside the project root and never to `docker.sock`; no `cap_add`, `devices`,
+    `device_cgroup_rules`, `userns_mode`, `uts`, `cgroup` other than `private`, `security_opt` with `unconfined`, `privileged`;
+    `pid` and `ipc` never `host` or `container:`; `network_mode` empty or `service:` of a service of this project;
+    `volumes_from` only a service of this project. Top level: no external network, none named or driven `host`, `bridge`,
+    `none`, `macvlan` or `ipvlan`; a volume binds no host path outside the project (`driver_opts.device`) and uses the
+    local driver; a secret or config `file` lies inside the project.
+    """
     problems = []
-    for name, service in config["services"].items():
-        if service.get("network_mode") == "host":
-            problems.append("service %s uses host networking" % name)
-        if service.get("pid") == "host":
-            problems.append("service %s shares the host process namespace" % name)
-        if service.get("ipc") == "host":
-            problems.append("service %s shares the host IPC namespace" % name)
+    services = config["services"]
+    for name, service in services.items():
+        why = []
+        for source in _bind_sources(service):
+            if os.path.basename(source.rstrip("/")) == "docker.sock" or \
+                    os.path.basename(os.path.realpath(os.path.join(str(root), os.path.expanduser(source)))) == "docker.sock":
+                why.append("mounts the Docker socket")
+            elif _outside_project(root, source):
+                why.append("bind-mounts %s, which is outside the project" % plain_text(source, 80))
         if service.get("privileged") in (True, "true"):
-            problems.append("service %s is privileged" % name)
-        if any(os.path.basename(src.rstrip("/")) == "docker.sock" for src in _volume_sources(service)):
-            problems.append("service %s mounts the Docker socket" % name)
+            why.append("is privileged")
+        for key in ("cap_add", "devices", "device_cgroup_rules", "userns_mode", "uts"):
+            if _set(service.get(key)):
+                why.append("sets %s" % key)
+        if _set(service.get("cgroup")) and service.get("cgroup") != "private":
+            why.append("sets cgroup %s" % plain_text(service.get("cgroup"), 40))
+        options = service.get("security_opt")
+        if isinstance(options, list) and any("unconfined" in str(option).lower() for option in options):
+            why.append("turns a security profile off (unconfined)")
+        for key in ("pid", "ipc"):
+            value = str(service.get(key) or "")
+            if value == "host" or value.startswith("container:"):
+                why.append("shares the %s namespace of the host or another container" % key)
+        mode = str(service.get("network_mode") or "")
+        if mode and not (mode.startswith("service:") and mode[len("service:"):] in services):
+            why.append("uses network mode %s" % plain_text(mode, 60))
+        for entry in service.get("volumes_from") or []:
+            parts = str(entry).split(":")
+            target = parts[1] if parts[0] == "service" and len(parts) > 1 else parts[0]
+            if parts[0] == "container" or target not in services:
+                why.append("takes volumes from %s, which is not a service of this project" % plain_text(entry, 60))
+        problems.extend("service %s %s" % (name, reason) for reason in why)
+    for name, network in (config.get("networks") or {}).items():
+        network = network if isinstance(network, dict) else {}
+        called = str(network.get("name") or name).lower()
+        if _set(network.get("external")):
+            problems.append("network %s is external" % name)
+        elif name.lower() in _HOST_NETWORKS or called in _HOST_NETWORKS:
+            problems.append("network %s is a host-level network" % name)
+        elif str(network.get("driver") or "") in ("host", "macvlan", "ipvlan"):
+            problems.append("network %s uses the %s driver" % (name, network.get("driver")))
+    for name, volume in (config.get("volumes") or {}).items():
+        volume = volume if isinstance(volume, dict) else {}
+        if str(volume.get("driver") or "local") != "local":
+            problems.append("volume %s uses the %s driver" % (name, plain_text(volume.get("driver"), 40)))
+        options = volume.get("driver_opts")
+        device = str(options.get("device") or "") if isinstance(options, dict) else ""
+        if _is_path(device) and _outside_project(root, device):
+            problems.append("volume %s binds %s, which is outside the project" % (name, plain_text(device, 80)))
+    for kind in ("secrets", "configs"):
+        for name, item in (config.get(kind) or {}).items():
+            path = str(item.get("file") or "") if isinstance(item, dict) else ""
+            if path and _outside_project(root, path):
+                problems.append("%s %s reads %s, which is outside the project" % (kind[:-1], name, plain_text(path, 80)))
     return problems
 
 
@@ -387,7 +464,7 @@ def _bring_up(root: Path, run_id: str, files: Sequence[str],
               pinned: Mapping[str, Mapping[str, int]]) -> Tuple[Dict[str, Dict[str, int]], Optional[str]]:
     project = project_name(run_id)
     config = _read_config(root, files)
-    problems = _refusals(config)
+    problems = _refusals(config, root)
     if problems:
         raise Exit(4, "refused: " + "; ".join(problems))
     targets = {name: _tcp_targets(service) for name, service in config["services"].items()}
