@@ -41,7 +41,7 @@ from cmdline import redact_argv  # noqa: E402,F401  (public: findings and the te
 from locking import LockTimeout, locked  # noqa: E402
 # the masker lives in its own module so that deep-qa can share it without importing this one's CLI
 from masking import (  # noqa: E402,F401  (re-exported: findings and the tests read them from here)
-    SECRET_FLAGS_LONG, SECRET_FLAGS_SHORT, _NAME_RE, _SCHEME_AUTH_RE, _SENSITIVE, mask_text, redact_text)
+    SECRET_FLAGS_LONG, SECRET_FLAGS_SHORT, _NAME_RE, _SCHEME_AUTH_RE, _SENSITIVE, mask_text, plain_text, redact_text)
 from scope import CLASSES, DEFAULT_RATE, Decision, Scope, ScopeError, Target, decide, draft_text, load_scope, public_view  # noqa: E402
 from targets import is_local_match  # noqa: E402
 
@@ -259,19 +259,24 @@ def _role_variables(role: Dict[str, Any]) -> List[str]:
 
 
 def scope_text(scope: Scope) -> str:
-    """The scope as plain text for the human to read before confirming it; names only, no values."""
-    lines = ["Scope of project %s" % scope.project,
-             "capability level: %s" % scope.capability_level,
-             "sha256: %s" % scope.sha256,
+    """The scope as plain text for the human to read before confirming it; names only, no values.
+
+    The scope file may come from a cloned repository, so every string in it goes through `plain_text`: a
+    control character or a line break in it cannot forge or overwrite a line the human relies on."""
+    t = plain_text
+    lines = ["Scope of project %s" % t(scope.project),
+             "capability level: %s" % t(scope.capability_level),
+             "sha256: %s" % t(scope.sha256),
              "", "Targets (id  kind  match  env  classes  rate  ownership-method  local):"]
-    for t in scope.targets:
+    for target in scope.targets:
         lines.append("  %s  %s  %s  %s  %s  %g rps burst %d  %s  local: %s" % (
-            t.id, t.kind, t.match, t.env, ",".join(t.classes), t.rate.rps, t.rate.burst,
-            t.ownership.method if t.ownership else "none", "yes" if is_local_match(t.kind, t.match) else "no"))
+            t(target.id), t(target.kind), t(target.match), t(target.env), t(",".join(target.classes)),
+            target.rate.rps, target.rate.burst, t(target.ownership.method) if target.ownership else "none",
+            "yes" if is_local_match(target.kind, target.match) else "no"))
     lines += ["", "Third parties (observe only):"]
-    lines += ["  %s" % origin for origin in scope.third_party] or ["  none"]
+    lines += ["  %s" % t(origin) for origin in scope.third_party] or ["  none"]
     lines += ["", "Roles (name: variables read):"]
-    lines += ["  %s: %s" % (role.get("name", "?"), ", ".join(_role_variables(role)) or "none")
+    lines += ["  %s: %s" % (t(role.get("name", "?")), ", ".join(t(v) for v in _role_variables(role)) or "none")
               for role in scope.roles] or ["  none"]
     return "\n".join(lines) + "\n"
 

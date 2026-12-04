@@ -13,6 +13,7 @@ starts and a failed scan consumes what it scanned.
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Callable, List, Optional, Tuple
 
 SECRET_FLAGS_SHORT = frozenset(("-H", "-u", "-b"))
@@ -26,6 +27,29 @@ _SCHEME_AUTH_RE = re.compile(r"\b(Bearer|Basic)(\s+)[^\s\"',;]+", re.IGNORECASE)
 _USERINFO_RE = re.compile(r"(?<![a-z0-9+.-])([a-z0-9+.-]+://)[^/?#\s@]*@", re.IGNORECASE)
 _QUERY_NAME_RE = re.compile(r"(?<![^=&#\s])(?=[^=&#\s]*?%s)([^=&#\s]*)=" % _SENSITIVE, re.IGNORECASE)
 _QUERY_VALUE_RE = re.compile(r"[^&#\s]*")
+
+
+_ESCAPED_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
+MAX_PLAIN_CHARS = 200
+
+
+def plain_text(value: object, limit: int = MAX_PLAIN_CHARS) -> str:
+    """`value` as one line a human can trust: no character that moves the cursor, breaks the line or reorders text.
+
+    Every character of the Unicode categories Cc, Cf, Cs, Zl and Zp (controls, newlines, bidi and zero-width
+    marks, surrogates, line and paragraph separators) is printed as a visible escape (`\\x1b`, `\\u202e`).
+    A value longer than `limit` characters is cut and ends with `...[cut]`. For text that comes from a file the
+    human did not write, such as a cloned `scope.yml`."""
+    text = value if isinstance(value, str) else str(value)
+    cut = len(text) > limit
+    out = []
+    for char in text[:limit]:
+        if unicodedata.category(char) in _ESCAPED_CATEGORIES:
+            code = ord(char)
+            out.append("\\x%02x" % code if code < 0x100 else "\\u%04x" % code if code < 0x10000 else "\\U%08x" % code)
+        else:
+            out.append(char)
+    return "".join(out) + ("...[cut]" if cut else "")
 
 
 def _redact_query(text: str) -> str:

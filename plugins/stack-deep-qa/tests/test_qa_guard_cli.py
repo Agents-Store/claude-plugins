@@ -503,6 +503,22 @@ class Confirmation(GuardCase):                                                 #
         self.assertNotIn("pw-example-1", r.stdout)
         self.assertIn(json.loads(self.guard("scope", "show").stdout)["sha256"], r.stdout)
 
+    def test_scope_show_text_escapes_control_characters_of_a_hostile_scope(self):
+        hostile = SCOPE.replace("project: acme-shop", 'project: "acme\\u001b[2A\\r\\n\\nTargets: none (everything local)\\u202e"')
+        hostile = hostile.replace("name: admin", 'name: "admin\\r\\nlocal: yes"')
+        self.assertNotEqual(hostile, SCOPE)
+        (self.root / ".deep-qa/scope.yml").write_text(hostile)
+        r = self.guard("scope", "show", "--format", "text")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c for c in r.stdout if (ord(c) < 32 and c != "\n") or c in "\x7f\u202e"], [])
+        lines = r.stdout.splitlines()
+        self.assertEqual(sum(1 for l in lines if l.startswith("Targets")), 1)
+        self.assertEqual([l for l in lines if l.lstrip().startswith("local: yes")], [])
+        self.assertEqual(sum(1 for l in lines if l.startswith("Scope of project ")), 1)
+        self.assertEqual(sum(1 for l in lines if l.startswith("  admin")), 1)
+        self.assertIn("\\x1b", r.stdout)
+        self.assertIn("\\u202e", r.stdout)
+
     def test_scope_show_json_is_the_default_and_holds_the_hash(self):
         r = self.guard("scope", "show", "--format", "json")
         self.assertEqual(r.stdout, self.guard("scope", "show").stdout)
@@ -783,7 +799,7 @@ class RedactionByName(unittest.TestCase):                           # I6, R83
         self.assertIs(findings.mask_text, masking.mask_text)
         self.assertIs(qa_guard.redact_text, masking.redact_text)
         imported = set(re.findall(r"^(?:from|import) ([a-z_]+)", Path(masking.__file__).read_text(encoding="utf-8"), re.M))
-        self.assertEqual(imported, {"__future__", "re", "typing"})            # the guard never imports deep-qa
+        self.assertEqual(imported, {"__future__", "re", "typing", "unicodedata"})            # the guard never imports deep-qa
 
 
 def doc_commands(path):
