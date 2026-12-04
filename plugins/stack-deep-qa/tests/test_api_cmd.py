@@ -1,0 +1,398 @@
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403
+import api_cmd
+import tools
+
+RUN = "20261204-101500-abcd"
+PORT = 49153
+BASE = "http://127.0.0.1:%d" % PORT
+API = PLUGIN / "tests/fixtures/api"
+HURL = PLUGIN / "tests/fixtures/hurl"
+SCOPE = (API / "scope.yml").read_text()
+TOKENS = {"DEEP_QA_ALICE_TOKEN": "tok-alice-example", "DEEP_QA_BOB_TOKEN": "tok-bob-example"}
+
+
+class Api(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/scope.yml": SCOPE,
+                                        "openapi.json": (API / "openapi.json").read_text()})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.run_dir.mkdir(parents=True)
+        (self.run_dir / "env.json").write_text(json.dumps({
+            "schema": "deep-qa/env@1", "project": "qa-" + RUN, "compose_files": ["compose.yaml"], "seeds": [],
+            "services": {"web": {"3000": PORT}}}))
+        self.seen = []
+        self.private = {}
+        for stream in ("sys.stderr", "sys.stdout"):          # refusals and summaries; a test that reads them patches again
+            quiet = mock.patch(stream, io.StringIO())
+            quiet.start()
+            self.addCleanup(quiet.stop)
+
+    def main(self, *args, env=None, status=0, image=0):
+        def fake(argv, **kw):
+            self.seen.append(list(argv))
+            self.kw = kw
+            for word in argv:                                   # look at private files while they exist
+                if word.endswith(":ro"):
+                    src = Path(word.split(":")[0])
+                    for name in ("auth.json", "secrets.env", "schemathesis.toml"):
+                        if word.endswith("/" + name + ":ro") and src.exists():
+                            self.private[name] = (stat.S_IMODE(src.stat().st_mode), src.read_text(), src)
+            return (image if argv[:3] == ["docker", "image", "inspect"] else status), "", ""
+        out = io.StringIO()
+        with mock.patch.object(api_cmd, "RUNNER", fake), mock.patch.dict(os.environ, {**TOKENS, **(env or {})}), \
+                mock.patch("sys.stdout", out):
+            rc = api_cmd.main(["--root", str(self.root), *args])
+        return rc, out.getvalue()
+
+    @property
+    def auth(self):
+        return self.private["auth.json"]
+
+    def dry(self, *args):
+        rc, out = self.main(*args, "--dry-run")
+        self.assertEqual(rc, 0, out)
+        return json.loads(out)
+
+    def st(self, *extra):
+        return ("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json", *extra)
+
+    def test_schemathesis_argv_for_the_sandbox(self):
+        argv = self.dry("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json")
+        sep = argv.index("--")
+        self.assertEqual(argv[3:sep], ["--root", str(self.root), "run", "--target", BASE + "/", "--class", "active-scan",
+                                       "--run", RUN, "--surface", "api"])
+        tail = " ".join(argv[sep + 1:])
+        for part in ("--network container:" + "qa-%s-fwd" % RUN, "-u " + BASE, "--report json,ndjson,junit",
+                     "--report-dir /out"):
+            self.assertIn(part, tail)
+
+    def test_schemathesis_flags_and_rate(self):
+        argv = self.dry(*self.st("--phases", "examples,fuzzing", "--checks", "not_a_server_error", "--max-examples", "20",
+                                 "--seed", "7", "--operation", "GET /orders/{id}", "--operation", "POST /orders"))
+        tail = argv[argv.index("--") + 1:]
+        image = next(i for i, w in enumerate(tail) if w.startswith("ghcr.io/schemathesis/schemathesis@sha256:"))
+        args = tail[image + 1:]
+        self.assertEqual(args[:5], ["run", "/spec/openapi.json", "-u", BASE, "--report"])
+        for flag, value in (("--rate-limit", "300/m"), ("--phases", "examples,fuzzing"), ("--checks", "not_a_server_error"),
+                            ("--max-examples", "20"), ("--seed", "7")):
+            self.assertEqual(args[args.index(flag) + 1], value, flag)
+        self.assertEqual([args[i + 1] for i, a in enumerate(args) if a == "--include-name"],
+                         ["GET /orders/{id}", "POST /orders"])
+        self.assertEqual(tail[tail.index("--workdir") + 1], "/out")
+        self.assertIn(":/spec/openapi.json:ro", " ".join(tail))
+        self.assertIn(":/out:rw", " ".join(tail))
+
+    def test_schemathesis_spec_path_is_read_from_the_app(self):
+        argv = self.dry("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec-path", "/openapi.json")
+        tail = argv[argv.index("--") + 1:]
+        image = next(i for i, w in enumerate(tail) if w.startswith("ghcr.io/schemathesis/schemathesis@sha256:"))
+        self.assertEqual(tail[image + 1:image + 3], ["run", BASE + "/openapi.json"])
+        self.assertNotIn("/spec/", " ".join(tail))
+
+    def test_the_guard_reads_the_schemathesis_command_as_an_attack_tool(self):
+        argv = self.dry(*self.st())
+        self.assertEqual(tools.required_class(argv[argv.index("--") + 1:]), "active-scan")
+
+    def test_active_scans_outside_the_sandbox_need_plan_3(self):
+        self.assertEqual(self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "8080",
+                                   "--spec", "openapi.json", "--dry-run")[0], 4)
+        self.assertEqual(self.main("schemathesis", "--run", RUN, "--service", "api", "--port", "3000",
+                                   "--spec", "openapi.json", "--dry-run")[0], 4)
+        (self.run_dir / "env.json").unlink()
+        rc, out = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json")
+        self.assertEqual(rc, 4)
+        self.assertEqual(self.seen, [])
+
+    def test_a_damaged_or_stopped_sandbox_is_not_a_scan_target(self):
+        (self.run_dir / "env.json").write_text("{}")
+        self.assertEqual(self.main(*self.st("--dry-run"))[0], 5)
+        (self.run_dir / "env.json").write_text(json.dumps({
+            "schema": "deep-qa/env@1", "project": "p", "compose_files": [], "seeds": [], "stopped_at": "2026-12-04T10:00:00Z",
+            "services": {"web": {"3000": PORT}}}))
+        self.assertEqual(self.main(*self.st("--dry-run"))[0], 4)
+
+    def test_peer_auth_file_is_private_and_removed(self):
+        rc, _ = self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json",
+                          "--peers", "alice,bob", "--checks", "object_level_authorization")
+        self.assertEqual(rc, 0)
+        mode, text, path = self.auth
+        self.assertEqual(mode, 0o600)
+        self.assertEqual([a["name"] for a in json.loads(text)["auth"]], ["alice", "bob"])
+        self.assertEqual(json.loads(text)["auth"][0]["fixedHeaders"],
+                         [{"name": "Authorization", "value": "Bearer tok-alice-example"}])
+        self.assertFalse(path.exists())
+        self.assertNotIn("tok-alice-example", json.dumps(self.seen))
+        toml_mode, toml, _ = self.private["schemathesis.toml"]
+        self.assertEqual(toml, '[auth.wfc]\npath = "/cfg/auth.json"\npeers = ["alice", "bob"]\n')
+        self.assertNotIn("tok-", toml)
+
+    def test_one_role_uses_the_wfc_user_flags(self):
+        rc, _ = self.main(*self.st("--role", "alice"))
+        self.assertEqual(rc, 0)
+        command = self.seen[-1]
+        tail = command[command.index("--") + 1:]
+        self.assertEqual(tail[tail.index("--auth-wfc") + 1], "/cfg/auth.json")
+        self.assertEqual(tail[tail.index("--auth-wfc-user") + 1], "alice")
+        self.assertNotIn("--config-file", tail)
+        self.assertEqual([a["name"] for a in json.loads(self.auth[1])["auth"]], ["alice"])
+        self.assertNotIn("schemathesis.toml", self.private)
+
+    def test_peers_need_two_roles_from_the_scope(self):
+        self.assertEqual(self.main(*self.st("--peers", "alice", "--dry-run"))[0], 2)
+        self.assertEqual(self.main(*self.st("--peers", "alice,mallory", "--dry-run"))[0], 2)
+        self.assertEqual(self.main(*self.st("--role", "mallory", "--dry-run"))[0], 2)
+
+    def test_a_role_without_a_value_exits_2_and_names_the_variable_not_a_value(self):
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            rc, _ = self.main(*self.st("--role", "alice", "--dry-run"), env={"DEEP_QA_ALICE_TOKEN": ""})
+        self.assertEqual(rc, 2)
+        self.assertIn("DEEP_QA_ALICE_TOKEN", err.getvalue())
+        self.assertIn("alice", err.getvalue())
+        self.assertNotIn("tok-", err.getvalue())
+
+    def test_a_role_without_a_token_reference_exits_2(self):
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE + "  - name: carol\n    username: ${DEEP_QA_CAROL_USER}\n")
+        self.assertEqual(self.main(*self.st("--role", "carol", "--dry-run"))[0], 2)
+
+    def test_a_real_run_writes_invocation_json_with_names_only(self):
+        rc, out = self.main(*self.st("--role", "alice"))
+        self.assertEqual(rc, 0)
+        folder = self.run_dir / "api/schemathesis/1"
+        info = json.loads((folder / "invocation.json").read_text())
+        self.assertEqual({k: info[k] for k in ("service", "port", "spec", "role", "peers")},
+                         {"service": "web", "port": 3000, "spec": "openapi.json", "role": "alice", "peers": []})
+        self.assertNotIn("tok-", (folder / "invocation.json").read_text())
+        self.main(*self.st())
+        self.assertTrue((self.run_dir / "api/schemathesis/2/invocation.json").is_file())
+        self.assertEqual(json.loads(out)["out"], str(folder))
+
+    def test_dry_run_creates_nothing_and_hides_private_paths(self):
+        argv = self.dry(*self.st("--peers", "alice,bob"))
+        self.assertFalse((self.run_dir / "api").exists())
+        self.assertEqual(self.seen, [])
+        self.assertIn("<private>:/cfg/auth.json:ro", argv)
+        self.assertTrue(any(w.endswith(":/cfg/schemathesis.toml:ro") for w in argv))
+        self.assertNotIn("tok-alice-example", json.dumps(argv))
+
+    def test_a_missing_image_exits_4(self):
+        rc, _ = self.main(*self.st(), image=1)
+        self.assertEqual(rc, 4)
+        self.assertEqual(len(self.seen), 1)
+
+    def test_the_guard_exit_codes_pass_through(self):
+        for code in (3, 4, 124, 125):
+            self.assertEqual(self.main(*self.st(), status=code)[0], code)
+        rc, out = self.main(*self.st(), status=1)                     # the tool found failures: that is a result
+        self.assertEqual((rc, json.loads(out)["exit"]), (0, 1))
+
+    def test_cats_skips_payload_bomb_fuzzers_and_masks_auth(self):
+        argv = self.dry("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json",
+                        "--role", "alice")
+        self.assertEqual(argv[argv.index("--skipFuzzers") + 1], ",".join(api_cmd.PAYLOAD_BOMB_FUZZERS))
+        self.assertIn("Authorization=$$DQ_AUTH", argv)
+        self.assertIn("DQ_AUTH", argv[argv.index("-e", argv.index("--")) + 1:])
+        self.assertEqual(argv[argv.index("--profile") + 1], "security")
+        self.assertNotIn("tok-alice-example", json.dumps(argv))
+
+    def test_cats_flags_and_mounts(self):
+        argv = self.dry("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json",
+                        "--paths", "/orders,/orders/{id}")
+        tail = argv[argv.index("--") + 1:]
+        start = tail.index("/tools/cats/cats")
+        args = tail[start + 1:]
+        for flag, value in (("-c", "/spec/openapi.json"), ("-s", BASE), ("--maxRequestsPerMinute", "300"),
+                            ("-o", "/out"), ("--reportFormat", "JUNIT"), ("--paths", "/orders,/orders/{id}")):
+            self.assertEqual(args[args.index(flag) + 1], value, flag)
+        self.assertIn("--no-checkUpdate", args)
+        self.assertNotIn("-H", args)
+        self.assertEqual(tail[tail.index("--workdir") + 1], "/out")
+        text = " ".join(tail)
+        self.assertIn(":/tools/cats:ro", text)
+        self.assertIn("debian@sha256:", text)
+        self.assertIn("--network container:qa-%s-fwd" % RUN, text)
+
+    def test_cats_real_run_puts_the_token_in_the_environment_of_the_guard_child_only(self):
+        with mock.patch.object(api_cmd.provision, "release_path",
+                               lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")):
+            rc, _ = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json",
+                              "--role", "alice")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.kw["env"]["DQ_AUTH"], "Bearer tok-alice-example")
+        self.assertNotIn("DEEP_QA_ALICE_TOKEN", self.kw["env"])
+        self.assertEqual(self.kw["env"]["DO_NOT_TRACK"], "1")
+        self.assertNotIn("tok-alice-example", json.dumps(self.seen))
+        self.assertTrue((self.run_dir / "api/cats/1/invocation.json").is_file())
+
+    def test_hurl_file_with_an_absolute_url_is_refused(self):                  # Review Focus 1
+        self.assertEqual(api_cmd.check_hurl((HURL / "ok.hurl").read_text()), "observe")
+        with self.assertRaises(api_cmd.Refused):
+            api_cmd.check_hurl((HURL / "absolute.hurl").read_text())
+        for line in ("GET http://127.0.0.1:%d/x" % PORT, "GET //evil.example.com/x", "POST {{other}}/x",
+                     "GET {{base_url}}@evil.example.com/x", "GET {{base_url}}.evil.example.com/x",
+                     "GET {{base_url}}?@evil.example.com/x", "GET {{base_url}}:81/x", "GET {{base_url}}{{other}}",
+                     "GET {{base_url trim}}/x", "GET /relative", "GET\t//evil.example.com/x"):
+            with self.assertRaises(api_cmd.Refused, msg=line):
+                api_cmd.check_hurl(line + "\nHTTP 200\n")
+
+    def test_hurl_accepts_the_base_url_forms(self):
+        self.assertEqual(api_cmd.check_hurl(chr(0xFEFF) + "GET {{base_url}}/x\nHTTP 200\n"), "observe")
+        for line in ("GET {{base_url}}", "GET {{base_url}}/x", "GET {{ base_url }}/x?a=1", "GET {{base_url}}?a=1",
+                     "  GET {{base_url}}/x # a comment", "GET {{base_url}}/{{id}}"):
+            self.assertEqual(api_cmd.check_hurl(line + "\nHTTP 200\n"), "observe", line)
+
+    def test_hurl_options_that_redirect_traffic_are_refused(self):            # Review Focus 1
+        for option in api_cmd.HURL_REFUSED_OPTIONS:
+            with self.assertRaises(api_cmd.Refused, msg=option):
+                api_cmd.check_hurl("GET {{base_url}}/x\n[Options]\n%s: true\nHTTP 200\n" % option)
+        with self.assertRaises(api_cmd.Refused):
+            api_cmd.check_hurl("GET {{base_url}}/x\n[Options]\nLocation : true\nHTTP 200\n")
+
+    def test_hurl_cannot_redefine_the_base_or_use_other_methods(self):        # ruling M09
+        for text in ("GET {{base_url}}/x\n[Options]\nvariable: base_url=http://evil.example.com\nHTTP 200\n",
+                     "GET {{base_url}}/x\nHTTP 200\n[Captures]\nbase_url: header \"Location\"\n",
+                     "TRACE {{base_url}}/x\nHTTP 200\n", "CONNECT {{base_url}}/x\nHTTP 200\n",
+                     "GET {{base_url}}/x\n--location\nHTTP 200\n", "GET {{base_url}}/x\r\nGET http://e.example.com/\r\n",
+                     "GET {{base_url}}/x\rGET http://e.example.com/\nHTTP 200\n", "# only a comment\n", "",
+                     "GET {{base_url}}/x\n\x00\nHTTP 200\n"):
+            with self.assertRaises(api_cmd.Refused, msg=text):
+                api_cmd.check_hurl(text)
+        self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\r\nHTTP 200\r\n[Captures]\ntoken: jsonpath \"$.t\"\n"), "observe")
+
+    def test_hurl_request_headers_hold_references_not_credentials(self):      # ruling F05
+        self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\nAuthorization: Bearer {{token}}\nAccept: */*\nHTTP 200\n"),
+                         "observe")
+        for header in ("Authorization: Bearer abc123def456", "Cookie: sid=abc123", "X-Api-Key: abc123"):
+            with self.assertRaises(api_cmd.Refused, msg=header):
+                api_cmd.check_hurl("GET {{base_url}}/x\n%s\nHTTP 200\n" % header)
+
+    def test_hurl_class_follows_the_methods(self):
+        self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/a\nHTTP 200\nHEAD {{ base_url }}/b\nHTTP 200\n"), "observe")
+        self.assertEqual(api_cmd.check_hurl("OPTIONS {{base_url}}/a\nHTTP 200\n"), "observe")
+        self.assertEqual(api_cmd.check_hurl((HURL / "post.hurl").read_text()), "mutate")
+        for method in ("PUT", "PATCH", "DELETE"):
+            self.assertEqual(api_cmd.check_hurl("%s {{base_url}}/a\nHTTP 200\n" % method), "mutate", method)
+
+    def test_hurl_dry_run_for_a_sandbox_target(self):
+        argv = self.dry("hurl", "--run", RUN, "--target", BASE + "/", "--file", str(HURL / "post.hurl"), "--role", "alice")
+        sep = argv.index("--")
+        self.assertEqual(argv[3:sep], ["--root", str(self.root), "run", "--target", BASE + "/", "--class", "mutate",
+                                       "--run", RUN, "--surface", "api"])
+        tail = argv[sep + 1:]
+        self.assertEqual(tail[tail.index("--network") + 1], "container:qa-%s-fwd" % RUN)
+        args = tail[next(i for i, w in enumerate(tail) if w.startswith("ghcr.io/orange-opensource/hurl@")) + 1:]
+        self.assertEqual(args[:5], ["--test", "--jobs", "1", "--variable", "base_url=" + BASE])
+        self.assertEqual(args[args.index("--report-json") + 1], "/out")
+        self.assertEqual(args[args.index("--secrets-file") + 1], "/cfg/secrets.env")
+        self.assertEqual(args[-1], "/in/post.hurl")
+        self.assertIn("<private>:/cfg/secrets.env:ro", tail)
+
+    def test_hurl_target_off_the_sandbox_uses_the_bridge_and_the_files_class(self):
+        argv = self.dry("hurl", "--run", RUN, "--target", "http://localhost/", "--file", str(HURL / "ok.hurl"))
+        tail = argv[argv.index("--") + 1:]
+        self.assertEqual(tail[tail.index("--network") + 1], "bridge")
+        self.assertEqual(argv[argv.index("--class") + 1], "observe")
+        self.assertIn("base_url=http://localhost", tail)
+
+    def test_hurl_run_checks_a_copy_and_keeps_the_secret_in_a_private_file(self):
+        rc, _ = self.main("hurl", "--run", RUN, "--target", BASE, "--file", str(HURL / "post.hurl"), "--role", "alice")
+        self.assertEqual(rc, 0)
+        mode, text, path = self.private["secrets.env"]
+        self.assertEqual((mode, text), (0o600, "token=tok-alice-example\n"))
+        self.assertFalse(path.exists())
+        copy = self.run_dir / "api/hurl/1/in/post.hurl"
+        self.assertEqual(copy.read_text(), (HURL / "post.hurl").read_text())
+        self.assertIn(str(copy) + ":/in/post.hurl:ro", self.seen[-1])
+        self.assertNotIn("tok-alice-example", json.dumps(self.seen))
+        info = json.loads((self.run_dir / "api/hurl/1/invocation.json").read_text())
+        self.assertEqual(info["spec"], ["post.hurl"])
+
+    def test_hurl_refuses_a_bad_file_before_anything_runs(self):
+        rc, _ = self.main("hurl", "--run", RUN, "--target", BASE, "--file", str(HURL / "absolute.hurl"))
+        self.assertEqual(rc, 4)
+        self.assertEqual(self.seen, [])
+        self.assertFalse((self.run_dir / "api").exists())
+        rc, _ = self.main("hurl", "--run", RUN, "--target", "http://user:pw@127.0.0.1/", "--file", str(HURL / "ok.hurl"),
+                          "--dry-run")
+        self.assertEqual(rc, 2)
+
+    def test_every_command_runs_through_the_guard(self):
+        for args in (("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json"),
+                     ("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json"),
+                     ("hurl", "--run", RUN, "--target", "http://localhost/", "--file",
+                      str(PLUGIN / "tests/fixtures/hurl/ok.hurl"))):
+            argv = self.dry(*args)
+            self.assertTrue(argv[2].endswith("qa_guard.py"), args)
+            self.assertEqual(argv[3:6], ["--root", str(self.root), "run"], args)
+
+    def test_har2openapi_never_passes_examples(self):
+        har = self.root / "s.har"
+        har.write_text(json.dumps({"log": {"entries": []}}))
+        def fake(argv, **kw):
+            self.seen.append(list(argv))
+            out = Path(argv[argv.index("-o") + 1])
+            if not out.exists():
+                out.write_text("x-path-templates:\n- ignore:/api/orders/{id}\n- ignore:/static/app.js\n")
+            return 0, "", ""
+        with mock.patch.object(api_cmd, "RUNNER", fake), mock.patch.object(api_cmd.provision, "bin_path",
+                                                                          lambda *a, **k: Path("/tmp/m2s")):
+            api_cmd.main(["--root", str(self.root), "har2openapi", "--run", RUN, "--har", str(har),
+                          "--prefix", "https://shop.example.test", "--keep", "^/api/"])
+        self.assertEqual(len(self.seen), 2)
+        for argv in self.seen:
+            self.assertFalse({"-e", "--examples", "--headers", "-hd"} & set(argv))
+        text = (self.run_dir / "api/openapi-from-har.yml").read_text()
+        self.assertIn("- /api/orders/{id}", text)
+        self.assertIn("- ignore:/static/app.js", text)
+
+    def test_har2openapi_arguments_and_defaults(self):
+        har = self.root / "s.har"
+        har.write_text(json.dumps({"log": {"entries": []}}))
+        def run(*extra, status=0):
+            seen = []
+            def fake(argv, **kw):
+                seen.append(list(argv))
+                out = Path(argv[argv.index("-o") + 1])
+                if not out.exists():
+                    out.write_text("x-path-templates:\n  - 'ignore:/a'\n- ignore:/b\nother:\n- ignore:/c\n")
+                return status, "", ""
+            with mock.patch.object(api_cmd, "RUNNER", fake), mock.patch.object(api_cmd.provision, "bin_path",
+                                                                              lambda *a, **k: Path("/tmp/m2s")):
+                rc = api_cmd.main(["--root", str(self.root), "har2openapi", "--run", RUN, "--har", str(har),
+                                   "--prefix", "https://shop.example.test/", *extra])
+            return rc, seen
+        rc, seen = run()
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen[0][0], "/tmp/m2s")
+        self.assertEqual(seen[0][seen[0].index("-p") + 1], "https://shop.example.test/")
+        self.assertEqual(seen[0][seen[0].index("-f") + 1], "har")
+        self.assertEqual(seen[0][seen[0].index("-i") + 1], str(har))
+        text = (self.run_dir / "api/openapi-from-har.yml").read_text()
+        self.assertEqual(text, "x-path-templates:\n  - '/a'\n- /b\nother:\n- ignore:/c\n")     # every path by default
+        self.assertEqual(run("--keep", "(")[0], 2)
+        self.assertEqual(run(status=1)[0], 5)
+
+    def test_har2openapi_refuses_a_missing_tool_and_a_bad_prefix(self):
+        har = self.root / "s.har"
+        har.write_text("{}")
+        def boom(*a, **k):
+            raise api_cmd.provision.NotInstalled("mitmproxy2swagger: not installed")
+        with mock.patch.object(api_cmd.provision, "bin_path", boom):
+            self.assertEqual(api_cmd.main(["--root", str(self.root), "har2openapi", "--run", RUN, "--har", str(har),
+                                           "--prefix", "https://shop.example.test"]), 4)
+        self.assertEqual(api_cmd.main(["--root", str(self.root), "har2openapi", "--run", RUN, "--har", str(har),
+                                       "--prefix", "ftp://shop.example.test"]), 2)
+        self.assertEqual(api_cmd.main(["--root", str(self.root), "har2openapi", "--run", RUN, "--har",
+                                       str(self.root / "none.har"), "--prefix", "https://shop.example.test"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -77,7 +77,7 @@ class Frontmatter(unittest.TestCase):
     def test_every_skill_is_known(self):
         self.assertEqual({p.parent.name for p in self.FILES}, {"deep-qa", "qa-guard", "examples", "web-qa"})
         self.assertEqual({p.name for p in PLUGIN.glob("skills/*") if p.is_dir()},
-                         {"deep-qa", "qa-guard", "examples", "web-qa"})
+                         {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa"})
 
     def test_plain_values_carry_nothing_a_strict_yaml_parser_trips_over(self):
         self.assertEqual(len(self.FILES), 4)
