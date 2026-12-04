@@ -318,6 +318,18 @@ class Hardening(unittest.TestCase):
             provision.docker_argv("schemathesis", [], lock=LOCK, network="bridge")
         self.assertIn("--network bridge", " ".join(provision.docker_argv("hurl", [], lock=LOCK, network="bridge")))
 
+    def test_a_mount_source_must_be_an_absolute_path(self):
+        # A relative source is a Docker named volume, not a bind mount: it could attach another project's data.
+        for src in ("rel", "./x", "qa-%s_db" % RUN):
+            for mode in ("ro", "rw"):
+                with self.assertRaises(ValueError, msg=(src, mode)):
+                    provision.docker_argv("noir", [], lock=LOCK, mounts=[provision.Mount(Path(src), "/s", mode)])
+                with self.assertRaises(ValueError, msg=("str", src, mode)):
+                    provision.docker_argv("noir", [], lock=LOCK, mounts=[provision.Mount(src, "/s", mode)])
+        for mode in ("ro", "rw"):
+            argv = provision.docker_argv("noir", [], lock=LOCK, mounts=[provision.Mount(Path("/tmp/src"), "/s", mode)])
+            self.assertIn("/tmp/src:/s:" + mode, argv)
+
     def test_bridge_is_for_hurl_and_the_database_updates_only(self):
         self.assertEqual(provision.BRIDGE_OK, frozenset({"hurl", "trivy", "osv-scanner"}))
         for name in LOCK["tools"]:

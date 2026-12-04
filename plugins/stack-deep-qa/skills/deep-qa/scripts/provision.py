@@ -303,6 +303,8 @@ def _check_mount(mount: Mount) -> str:
     src = str(mount.src)
     if mount.mode not in ("ro", "rw"):
         raise ValueError("a mount is ro or rw")
+    if not os.path.isabs(src):
+        raise ValueError("a mount source is an absolute path: a bare name would attach a Docker volume")
     if not src or ":" in src or "," in src or "\n" in src:
         raise ValueError("a mount source may not contain ':' or ','")
     resolved = Path(os.path.realpath(src))
