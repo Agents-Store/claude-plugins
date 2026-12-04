@@ -63,7 +63,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 from api_cmd import Refused, check_hurl  # noqa: E402
 from app_model import norm_path  # noqa: E402
-from common import loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
+from common import confine_out, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
 from masking import mask_text, mask_text_keep_refs  # noqa: E402
 
@@ -959,10 +959,10 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     run_dir = _run(root, args.run)
     folder = Path(args.dir) if os.path.isabs(args.dir) else root / args.dir
     try:
+        out = confine_out(run_dir, args.out or str(run_dir / "candidates" / ("api-%s.json" % args.tool)))
         result = candidates(args.tool, folder, run_dir=run_dir)
     except ValueError as exc:
         raise Exit(2, str(exc))
-    out = Path(args.out) if args.out else run_dir / "candidates" / ("api-%s.json" % args.tool)
     out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out, result)
     sys.stdout.write(json.dumps({"out": str(out), "candidates": len(result["candidates"]),
@@ -1008,7 +1008,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run", required=True)
     p.add_argument("--tool", required=True, choices=TOOLS)
     p.add_argument("--dir", required=True, metavar="DIR", help="a folder inside runs/<run>/api/")
-    p.add_argument("--out", metavar="FILE", help="default: candidates/api-<tool>.json in the run folder")
+    p.add_argument("--out", metavar="FILE", help="default: candidates/api-<tool>.json in the run folder; any path must lie in the run's candidates/ or verify/")
     p.set_defaults(func=cmd_candidates)
     p = sub.add_parser("replay", help="a Hurl file or an api_cmd.py command line that repeats a candidate")
     p.add_argument("--run", required=True)

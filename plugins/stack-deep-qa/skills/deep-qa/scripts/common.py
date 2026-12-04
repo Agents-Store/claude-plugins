@@ -35,6 +35,29 @@ def guard_argv(*args: str) -> List[str]:
     return [sys.executable, "-B", str(GUARD_SCRIPTS / "qa_guard.py"), *args]
 
 
+OUT_FOLDERS = ("candidates", "verify")
+OUT_REFUSED_NAMES = ("ledger.jsonl", "env.json", "flows.json")
+
+
+def confine_out(run_dir: Path, raw: str) -> Path:
+    """The file an importer may write for `--out RAW`: inside `runs/<run>/candidates/` or `runs/<run>/verify/`.
+
+    `raw` resolves against the current folder. Refused (ValueError, which the scripts turn into exit 2): a path whose
+    parent folder, symlinks followed, is not one of the two folders or a plain folder below them, a name that is the
+    run's `ledger.jsonl`, `env.json` or `flows.json`, an existing symlink, an existing folder.
+    """
+    base = os.path.realpath(str(run_dir))
+    target = os.path.abspath(raw)
+    parent = os.path.realpath(os.path.dirname(target))
+    name = os.path.basename(target)
+    inside = any(parent == os.path.join(base, folder) or parent.startswith(os.path.join(base, folder) + os.sep)
+                 for folder in OUT_FOLDERS)
+    if not inside or not name or name in OUT_REFUSED_NAMES or os.path.islink(target) or os.path.isdir(target):
+        raise ValueError("--out must be a new or plain file inside runs/<run>/%s/ (never ledger.jsonl, env.json or "
+                         "flows.json, a symlink or a folder)" % "/ or runs/<run>/".join(OUT_FOLDERS))
+    return Path(os.path.join(parent, name))
+
+
 def write_json_atomic(path: Path, data: object) -> None:
     """Write `data` as JSON next to `path`, flush it to disk, then rename it over `path`."""
     path = Path(path)

@@ -43,7 +43,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
+from common import confine_out, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
 from masking import mask_text  # noqa: E402
 
@@ -500,8 +500,8 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     if paths.FLOW_RE.fullmatch(args.flow) is None:
         sys.stderr.write("flow must be a short id of letters, digits, . _ -\n")
         return 2
+    out = confine_out(run_dir, args.out or str(run_dir / "candidates" / ("web-%s.json" % args.flow)))
     result = candidates([Path(r) for r in args.report], run_dir=run_dir, flow=args.flow)
-    out = Path(args.out) if args.out else run_dir / "candidates" / ("web-%s.json" % args.flow)
     out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out, result)
     sys.stdout.write(json.dumps({"out": str(out), "candidates": len(result["candidates"]), "heal": len(result["heal"]),
@@ -521,7 +521,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--run", required=True)
     p.add_argument("--flow", required=True)
     p.add_argument("--report", required=True, nargs="+", metavar="FILE", help="JSON reports, one per attempt")
-    p.add_argument("--out", metavar="FILE", help="default: candidates/web-<flow>.json in the run folder")
+    p.add_argument("--out", metavar="FILE", help="default: candidates/web-<flow>.json in the run folder; any path must lie in the run's candidates/ or verify/")
     p.set_defaults(func=cmd_candidates)
     return parser
 

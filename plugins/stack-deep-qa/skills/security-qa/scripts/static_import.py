@@ -39,7 +39,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import loads_bounded, paths, read_json, write_json_atomic  # noqa: E402
+from common import confine_out, loads_bounded, paths, read_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
 from masking import mask_text  # noqa: E402
 
@@ -341,8 +341,8 @@ def _run(root: Path, run_id: str) -> Path:
 
 def cmd_candidates(args: argparse.Namespace) -> int:
     run_dir = _run(args.root_path, args.run)
+    out = confine_out(run_dir, args.out or str(run_dir / "candidates" / "security-static.json"))
     result = candidates(run_dir)
-    out = Path(args.out) if args.out else run_dir / "candidates" / "security-static.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out, result)
     sys.stdout.write(json.dumps({"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"],
@@ -441,7 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     p = sub.add_parser("candidates", help="turn the scanner results of a run into candidates", allow_abbrev=False)
     p.add_argument("--run", required=True)
-    p.add_argument("--out", metavar="FILE", help="default: candidates/security-static.json in the run folder")
+    p.add_argument("--out", metavar="FILE", help="default: candidates/security-static.json in the run folder; any path must lie in the run's candidates/ or verify/")
     p.set_defaults(func=cmd_candidates)
     p = sub.add_parser("add", help="store the accepted candidates as findings and record every decision",
                        allow_abbrev=False)

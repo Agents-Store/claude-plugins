@@ -146,7 +146,7 @@ class Import(unittest.TestCase):
         stored = json.loads((self.run_dir / "candidates/security-static.json").read_text())
         self.assertEqual(json.loads(r.stdout)["candidates"], len(stored["candidates"]))
         self.assertTrue(stored["candidates"])
-        other = self.root / "elsewhere.json"
+        other = self.run_dir / "verify/elsewhere.json"
         r = run_py(SECQA / "static_import.py", "--root", str(self.root), "candidates", "--run", RUN, "--out", str(other),
                    cwd=self.root)
         self.assertEqual(r.returncode, 0, r.stderr)
