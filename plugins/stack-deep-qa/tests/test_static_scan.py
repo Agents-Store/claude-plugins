@@ -278,6 +278,14 @@ class ConsentFlag(unittest.TestCase):
                 static_scan.build_parser().parse_args(["update-db", "--tool", "trivy", flag])
             self.assertEqual(raised.exception.code, 2, flag)
 
+    def test_an_abbreviated_root_is_a_usage_error(self):
+        parser = static_scan.build_parser()
+        self.assertTrue(parser.parse_args(["--root", ".", "update-db", "--tool", "trivy", "--yes"]).yes)
+        for flag in ("--r", "--ro", "--roo"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                parser.parse_args([flag, ".", "update-db", "--tool", "trivy", "--yes"])
+            self.assertEqual(raised.exception.code, 2, flag)
+
 
 if __name__ == "__main__":
     unittest.main()

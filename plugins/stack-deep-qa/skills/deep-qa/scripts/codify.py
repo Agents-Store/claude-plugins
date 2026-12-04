@@ -389,7 +389,7 @@ def cmd_write(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="codify.py", description="Passed flows as the project's own tests, "
-                                     "on a local branch in a worktree. Never pushes.")
+                                     "on a local branch in a worktree. Never pushes.", allow_abbrev=False)
     parser.add_argument("--root", help="project under test (default: the current directory)")
     sub = parser.add_subparsers(dest="command", required=True)
 

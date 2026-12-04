@@ -504,7 +504,8 @@ def cmd_update_db(args: argparse.Namespace, root: Path, environ: Mapping[str, st
 # ---------------------------------------------------------------- command line
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="static_scan.py", description="Static security scanners in containers.")
+    parser = argparse.ArgumentParser(prog="static_scan.py", description="Static security scanners in containers.",
+                                     allow_abbrev=False)
     parser.add_argument("--root", help="project under test (default: the current directory)")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     p = sub.add_parser("plan", help="which scanners apply, and what each still needs installed", allow_abbrev=False)

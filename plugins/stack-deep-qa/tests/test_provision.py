@@ -400,3 +400,7 @@ class ConsentFlag(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
                 provision.build_parser().parse_args(["install", "--tool", "opengrep", flag])
             self.assertEqual(raised.exception.code, 2, flag)
+
+    def test_the_top_level_parser_has_no_option_a_prefix_could_reach_but_help(self):
+        top = provision.build_parser()
+        self.assertEqual([a.option_strings for a in top._actions if a.option_strings], [["-h", "--help"]])

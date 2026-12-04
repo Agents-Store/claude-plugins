@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -86,6 +87,14 @@ class Codify(unittest.TestCase):
             self.assertEqual(self.main("write", "--run", RUN, flag), 2, flag)
         self.assertFalse(self.branch_exists())
         self.assertFalse((self.root / ".deep-qa/codify").exists())
+
+    def test_an_abbreviated_root_is_a_usage_error(self):       # `--ro . write --yes` would hide the consent from the hook
+        parser = codify.build_parser()
+        self.assertEqual(parser.parse_args(["--root", ".", "write", "--run", RUN, "--yes"]).yes, True)
+        for flag in ("--r", "--ro", "--roo"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                parser.parse_args([flag, ".", "write", "--run", RUN, "--yes"])
+            self.assertEqual(raised.exception.code, 2, flag)
 
     def test_codify_uses_a_worktree_and_branch_and_never_pushes(self):
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0)
