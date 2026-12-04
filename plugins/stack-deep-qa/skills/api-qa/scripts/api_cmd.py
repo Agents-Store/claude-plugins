@@ -385,6 +385,15 @@ def _show(argv: Sequence[str]) -> None:
     sys.stdout.write(json.dumps([w.replace(_PRIVATE, "<private>") for w in argv]) + "\n")
 
 
+def _guard_env(environ: Mapping[str, str], **extra: str) -> Dict[str, str]:
+    """The environment of the guard child: the caller's whole one, as the guard reads `${VAR}` of a scope `match` from it.
+    The guard is this plugin's own code; a container gets only the variables `docker_argv` names with `-e NAME`."""
+    env = dict(environ)
+    env["DO_NOT_TRACK"] = "1"
+    env.update(extra)
+    return env
+
+
 def _guard(root: Path, target: str, cls: str, run_id: str, command: Sequence[str]) -> List[str]:
     return guard_argv("--root", str(root), "run", "--target", target, "--class", cls, "--run", run_id,
                       "--surface", "api", "--", *command)
@@ -470,7 +479,7 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
         _need_image(root, SCHEMATHESIS_TOOL, lock, environ)
         _write_invocation(folder, SCHEMATHESIS_TOOL, service=args.service, port=args.port, **where,
                           role=args.role, peers=peers)
-    return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, provision._env(environ), SCAN_TIMEOUT),
+    return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, _guard_env(environ), SCAN_TIMEOUT),
                      mounts, private, build)
 
 
@@ -524,7 +533,7 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
                                         env_names=(AUTH_ENV,) if token is not None else (), workdir=OUT_DIR)
         return _guard(root, base + "/", "active-scan", args.run, command)
 
-    env = provision._env(environ)
+    env = _guard_env(environ)
     if token is not None and not dry:
         env[AUTH_ENV] = "Bearer " + token
     if not dry:
@@ -605,7 +614,7 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         _need_image(root, HURL_TOOL, lock, environ)
         _write_invocation(folder, HURL_TOOL, service=None, port=None, spec=[name for _p, name, _d in files],
                           role=args.role, peers=[], target=args.target, cls=cls)
-    return _dispatch(_Run(root, args, HURL_TOOL, folder, provision._env(environ), HURL_TIMEOUT), mounts, private, build)
+    return _dispatch(_Run(root, args, HURL_TOOL, folder, _guard_env(environ), HURL_TIMEOUT), mounts, private, build)
 
 
 # ---------------------------------------------------------------- HAR to OpenAPI

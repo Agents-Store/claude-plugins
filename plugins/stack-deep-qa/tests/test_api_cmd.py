@@ -271,15 +271,16 @@ class Api(unittest.TestCase):
         self.assertIn("debian@sha256:", text)
         self.assertIn("--network container:qa-%s-fwd" % RUN, text)
 
-    def test_cats_real_run_puts_the_token_in_the_environment_of_the_guard_child_only(self):
+    def test_cats_real_run_puts_the_token_in_the_environment_of_the_guard_child_and_in_no_argv(self):
         with mock.patch.object(api_cmd.provision, "release_path",
                                lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")):
             rc, _ = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json",
                               "--role", "alice")
         self.assertEqual(rc, 0)
         self.assertEqual(self.kw["env"]["DQ_AUTH"], "Bearer tok-alice-example")
-        self.assertNotIn("DEEP_QA_ALICE_TOKEN", self.kw["env"])
+        self.assertEqual(self.kw["env"]["DEEP_QA_ALICE_TOKEN"], "tok-alice-example")      # the guard child has the whole environment
         self.assertEqual(self.kw["env"]["DO_NOT_TRACK"], "1")
+        self.assertEqual([w for w in self.seen[-1] if "DEEP_QA_ALICE_TOKEN" in w], [])    # the container is handed DQ_AUTH by name only
         self.assertNotIn("tok-alice-example", json.dumps(self.seen))
         self.assertTrue((self.run_dir / "api/cats/1/invocation.json").is_file())
 
@@ -423,6 +424,39 @@ class Api(unittest.TestCase):
         self.assertEqual(api_cmd.check_hurl((HURL / "post.hurl").read_text()), "mutate")
         for method in ("PUT", "PATCH", "DELETE"):
             self.assertEqual(api_cmd.check_hurl("%s {{base_url}}/a\nHTTP 200\n" % method), "mutate", method)
+
+    def test_the_guard_child_gets_the_whole_environment_so_a_scope_variable_resolves(self):   # final review I1
+        import subprocess
+        import sys
+        host_scope = SCOPE.replace("match: 127.0.0.1", "match: ${ACME_STAGING_HOST}")
+        (self.root / ".deep-qa/scope.yml").write_text(host_scope)
+        (self.root / "ok.hurl").write_text((HURL / "ok.hurl").read_text())
+        seen = {}
+
+        def real_guard(argv, **kw):                 # the real guard decides; the wrapped tool is replaced by a no-op
+            if argv[:3] == ["docker", "image", "inspect"]:
+                return 0, "", ""
+            seen["env"] = dict(kw["env"])
+            cut = argv.index("--")
+            done = subprocess.run(argv[:cut] + ["--", sys.executable, "-c", "pass"], env=kw["env"], cwd=kw["cwd"],
+                                  capture_output=True, text=True)
+            seen["stderr"] = done.stderr
+            return done.returncode, done.stdout, done.stderr
+
+        out = io.StringIO()
+        with mock.patch.object(api_cmd, "RUNNER", real_guard), \
+                mock.patch.dict(os.environ, {**TOKENS, "ACME_STAGING_HOST": "127.0.0.1"}), mock.patch("sys.stdout", out):
+            rc = api_cmd.main(["--root", str(self.root), "hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl"])
+        self.assertEqual(rc, 0, seen.get("stderr"))
+        self.assertEqual(seen["env"]["ACME_STAGING_HOST"], "127.0.0.1")
+        self.assertEqual(seen["env"]["DO_NOT_TRACK"], "1")
+        for name in ("schemathesis", "cats"):            # the other two engines hand the guard child the same environment
+            self.seen.clear()
+            with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")), \
+                    mock.patch.object(api_cmd.provision, "install_dir", lambda *a, **k: Path("/tmp/deep-qa-cats-test")):
+                self.main(name, "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json",
+                          env={"ACME_STAGING_HOST": "127.0.0.1"})
+            self.assertEqual(self.kw["env"]["ACME_STAGING_HOST"], "127.0.0.1", name)
 
     def test_hurl_dry_run_for_a_sandbox_target(self):
         argv = self.dry("hurl", "--run", RUN, "--target", BASE + "/", "--file", str(HURL / "post.hurl"), "--role", "alice")
