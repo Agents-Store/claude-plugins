@@ -28,6 +28,27 @@ sh_say "registry:           ${CFG_REGISTRY:-<not set, the CLI default is used>}"
 sh_say "skills repository:  ${CFG_SKILLS_REPO:-<not set>}"
 sh_say "checkout:           ${CFG_CHECKOUT:-<not set>}"
 if [ -n "${AGENTS_STORE_TOKEN:-}" ]; then echo "key:                set in AGENTS_STORE_TOKEN (value not shown)"; else echo "key:                from 'agents-store auth set' (value not shown)"; fi
+# The key cannot tell its own expiry (the server shows it only to token management), so the day is
+# stored next to it: AGENTS_STORE_TOKEN_EXPIRES (the parent's rotation writes it to Infisical), else
+# "keyExpires" in the machine config. Warn from 14 days ahead.
+day_epoch() { date -u -d "$1" +%s 2>/dev/null || date -u -j -f '%Y-%m-%d %H:%M:%S' "$1 00:00:00" +%s 2>/dev/null; }
+EXP_DAY="${AGENTS_STORE_TOKEN_EXPIRES:-$CFG_KEY_EXPIRES}"
+if [ -z "$EXP_DAY" ]; then
+  echo "key expires:        unknown (set keyExpires in the config, or AGENTS_STORE_TOKEN_EXPIRES)"
+elif ! printf '%s' "$EXP_DAY" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' \
+     || ! exp_s="$(day_epoch "$EXP_DAY")" || [ "$(date -u -d "@$exp_s" +%F 2>/dev/null || date -u -r "$exp_s" +%F)" != "$EXP_DAY" ]; then
+  echo "key expires:        unreadable (expected YYYY-MM-DD)"
+else
+  left=$(( (exp_s - $(day_epoch "$(date -u +%F)")) / 86400 ))
+  if [ "$left" -lt 0 ]; then
+    echo "WARNING: the library key expired on $EXP_DAY: install the new one ('agents-store auth set <key>') or rotate it"
+  elif [ "$left" -le 14 ]; then
+    echo "key expires:        $EXP_DAY ($left days left)"
+    echo "WARNING: the library key expires on $EXP_DAY, in $left days: rotate it before then (scripts/skills-keys-rotate.sh in the orchestrator)"
+  else
+    echo "key expires:        $EXP_DAY ($left days left)"
+  fi
+fi
 
 echo; echo "== who am I"
 if sh_cli_present; then

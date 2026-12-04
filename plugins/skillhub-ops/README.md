@@ -27,7 +27,7 @@ Operations (`-ops`), Level 1 - scripts, commands and knowledge, no MCP server, n
 | `/skillhub-ops:publish <skill-dir> [--shelf NAME] [--message TEXT] [--yes] [--allow-client-names] [--allow-files] [--overwrite-newer]` | Copy a skill into the skills repository checkout, commit (signed), verify the signature, push |
 | `/skillhub-ops:sync [--dir PROJECT] [--force] [--no-preview] [--yes]` | Install and update the skills a project lists in `.agents-store-skills.json`; the dry run shows what each update changes |
 | `/skillhub-ops:add <shelf>/<skill>[@version] [--dir PROJECT] [--yes]` | Add an entry to the list (sorted, unique) and run the sync |
-| `/skillhub-ops:status [--dir PROJECT]` | Read-only: config, `whoami`, installed versions, updates, local changes, unlisted skills |
+| `/skillhub-ops:status [--dir PROJECT]` | Read-only: config, the key's expiry (warning from 14 days ahead), `whoami`, installed versions, updates, local changes, unlisted skills |
 
 Writers are a dry run until `--yes` and print the eight-block plan (`TARGET`, `PRECHECK`, `CHANGE`, `BACKUP`, `IMPACT`, `VALIDATE`, `ROLLBACK`, `APPLY`) with a runnable rollback line.
 
@@ -54,11 +54,14 @@ Writers are a dry run until `--yes` and print the eight-block plan (`TARGET`, `P
   "registry": "https://skills.example.com",
   "skillsRepo": "git@example.com:acme/skills.git",
   "checkout": "~/skills-repo",
-  "signingKey": "~/.config/agents-store/skills-signing-key"
+  "signingKey": "~/.config/agents-store/skills-signing-key",
+  "keyExpires": "2027-03-03"
 }
 ```
 
 `signingKey` (optional, needed to publish) is the path of an SSH private key file, or of a public key file whose private half ssh-agent holds. `~` is expanded and any other path must be absolute. The plugin never creates, copies or prints the key.
+
+`keyExpires` (optional, `YYYY-MM-DD`) is the day this machine's library key runs out. A key cannot read its own expiry from the server, so the day is kept next to it; `/skillhub-ops:status` shows the days left and warns from 14 days ahead. `AGENTS_STORE_TOKEN_EXPIRES` in the environment wins over it.
 
 ## Environment
 
@@ -66,6 +69,7 @@ Writers are a dry run until `--yes` and print the eight-block plan (`TARGET`, `P
 |---|---|
 | `SKILLHUB_CONFIG` | Path of the machine config instead of `~/.config/agents-store/skillhub.json` |
 | `AGENTS_STORE_TOKEN` | A key for one run, read by the CLI itself; never printed. With `AGENTS_STORE_REGISTRY` (or `SKILLHUB_TOKEN` with `SKILLHUB_REGISTRY`) it also lets the sync dry run preview updates |
+| `AGENTS_STORE_TOKEN_EXPIRES` | The expiry day (`YYYY-MM-DD`) of the key in use, for the status warning; wins over `keyExpires` |
 | `SKILLHUB_DIFF_LINES` | Lines of diff the sync preview shows per skill (default 200) |
 | `AGENTS_STORE_CLI` | Name of the CLI binary instead of `agents-store`; this is the hook the tests use to put a fake CLI in its place |
 

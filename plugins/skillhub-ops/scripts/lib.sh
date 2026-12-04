@@ -46,7 +46,7 @@ sh_expand_home() { # a leading ~ becomes $HOME
 # Loads CFG_REGISTRY, CFG_SKILLS_REPO, CFG_CHECKOUT, CFG_SIGNING_KEY from the machine config.
 sh_load_config() {
   local f; f="$(sh_config_file)"
-  CFG_REGISTRY=""; CFG_SKILLS_REPO=""; CFG_CHECKOUT=""; CFG_SIGNING_KEY=""
+  CFG_REGISTRY=""; CFG_SKILLS_REPO=""; CFG_CHECKOUT=""; CFG_SIGNING_KEY=""; CFG_KEY_EXPIRES=""
   [ -f "$f" ] || return 0
   sh_need jq
   jq -e 'type == "object"' "$f" >/dev/null 2>&1 || sh_die 1 "config $f is not a JSON object"
@@ -54,6 +54,7 @@ sh_load_config() {
   CFG_SKILLS_REPO="$(jq -r '.skillsRepo // ""' "$f")"
   CFG_CHECKOUT="$(sh_expand_home "$(jq -r '.checkout // ""' "$f")")"
   CFG_SIGNING_KEY="$(sh_expand_home "$(jq -r '.signingKey // ""' "$f")")"
+  CFG_KEY_EXPIRES="$(jq -r '.keyExpires // ""' "$f")"
 }
 
 # The CLI as an argv array in SH_CLI. AGENTS_STORE_CLI replaces the binary (tests).
