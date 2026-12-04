@@ -18,12 +18,12 @@ Every action goes through ALL available providers for that category, one by one:
 
 ## Template library: two providers, different sizes
 
-The official library at n8n.io holds about 12,900 templates (`totalWorkflows` of `api.n8n.io`). The template database **inside n8n-mcp holds about 2,350** of them (roughly 18%). `get_template`, `search_templates` and `n8n_deploy_template` all read that local database, so a template that exists on n8n.io can answer `Template <id> not found` — for example `get_template({templateId: 2947})`. That answer means "not in the local database", not "no such template".
+The official library at n8n.io holds about 14,100 templates (`totalWorkflows` of `api.n8n.io`). The template database **inside n8n-mcp holds about 2,350** of them (roughly 17%). `get_template`, `search_templates` and `n8n_deploy_template` all read that local database, so a template that exists on n8n.io can answer `Template <id> not found` — for example `get_template({templateId: 2947})`. That answer means "not in the local database", not "no such template".
 
 | Provider | Covers | Reach it with |
 |----------|--------|---------------|
 | 1. n8n-mcp-external (local database) | about 2,350 templates, fast, metadata filters | `search_templates`, `get_template`, `n8n_deploy_template` |
-| 2. Public template API `api.n8n.io` (full library) | about 12,900 templates, no authentication | Bash `curl` — see `skills/template-discovery/references/TEMPLATE_API.md` |
+| 2. Public template API `api.n8n.io` (full library) | about 14,100 templates, no authentication | Bash `curl` — see `skills/template-discovery/references/TEMPLATE_API.md` |
 
 The deploy tool has no API fallback of its own. When provider 1 answers "not found", fetch the workflow from `api.n8n.io`, keep only `name`, `nodes`, `connections` and `settings`, and create it with `~~workflow_create` (see `single-workflow-import`, Path 1b).
 
@@ -37,11 +37,11 @@ These connectors interact with the user's n8n instance. Most have a single prima
 | Template details | `~~template_get` | 1. n8n-mcp-external `get_template` (`templateId`, `mode`: `nodes_only` / `structure` / `full`); 2. Bash `curl` to `api.n8n.io/api/workflows/templates/<id>` | "Template … not found" = go to provider 2 |
 | Template deploy | `~~template_deploy` | 1. n8n-mcp-external `n8n_deploy_template` (`templateId`, `name`, `autoFix`, `autoUpgradeVersions`, `stripCredentials`); 2. fetch via `~~template_get` provider 2, then `~~workflow_create` | Provider 1 reads the local database too. The new workflow is never published |
 | Workflow create | `~~workflow_create` | n8n-mcp-external `n8n_create_workflow` (`name`, `nodes`, `connections`, `settings`, `projectId`, `parentFolderId`) | The only provider that takes workflow **JSON**. Native `create_workflow_from_code` takes TypeScript SDK code, not JSON |
-| Workflow validate | `~~workflow_validate` | Before import (JSON in hand): n8n-mcp-external `validate_workflow({workflow: {nodes, connections}})`. After import (workflow on the instance): `n8n_validate_workflow({id})` | Native `validate_workflow` checks SDK code, not JSON — not a provider here. Always validate before deploying |
-| Workflow autofix | `~~workflow_autofix` | n8n-mcp-external `n8n_autofix_workflow({id})` | Preview first (`applyFixes: false`, the default), apply only after review. Run it on the imported workflow: library templates often carry nodes that n8n 3.0 removes |
+| Workflow validate | `~~workflow_validate` | Before import (JSON in hand): n8n-mcp-external `validate_workflow({workflow: {nodes, connections}})` (n8n-mcp 2.106+ reports a removed node as `NODE_REMOVED` with its replacement). After import (workflow on the instance): `n8n_validate_workflow({id})` | Native `validate_workflow` checks SDK code, not JSON — not a provider here. Always validate before deploying |
+| Workflow autofix | `~~workflow_autofix` | n8n-mcp-external `n8n_autofix_workflow({id})` | Preview first (`applyFixes: false`, the default), apply only after review. Run it on the imported workflow. It does not replace nodes that n8n 3.0 removed |
 | Workflow list | `~~workflow_list` | n8n-mcp-external `n8n_list_workflows`, n8n-native-mcp `search_workflows` | Inventory + conflict detection. Filter by tag with `tags: [...]` |
 | Workflow edit | `~~workflow_update` | n8n-mcp-external `n8n_update_partial_workflow` | Operations used here: `addTag`, `moveToFolder`, `activateWorkflow` |
-| Workflow publish | `~~workflow_publish` | n8n-mcp-external `n8n_update_partial_workflow` with operation `activateWorkflow` (publishes on n8n 2.x), n8n-native-mcp `publish_workflow` | Only on explicit user request. Needs the `workflow:activate` scope and the `workflow:publish` permission, otherwise `PUBLISH_FORBIDDEN` (n8n 2.39+) |
+| Workflow publish | `~~workflow_publish` | n8n-mcp-external `n8n_update_partial_workflow` with operation `activateWorkflow` (publishes on n8n 2.x and 3.x), n8n-native-mcp `publish_workflow` | Only on explicit user request. Needs the `workflow:activate` scope and the `workflow:publish` permission, otherwise `PUBLISH_FORBIDDEN` (n8n 2.39+) |
 | Credential manage | `~~credential_manage` | n8n-mcp-external `n8n_manage_credentials` (actions `list`, `get`, `getSchema`, `create`, `update`, `delete`), n8n-native-mcp `list_credentials` (read-only) | List existing, read schemas, create non-OAuth credentials. OAuth2 needs a browser consent |
 | Folders and tags | `~~workflow_organize` | n8n-mcp-external `n8n_manage_folders`, `n8n_list_catalog({kind: "tags" \| "projects"})` | Folders need n8n 2.19+ and a registered (free) Community licence; folder placement is write-only |
 | Instance health | `~~instance_health` | n8n-mcp-external `n8n_health_check` (`mode`: `status` / `diagnostic`) | Pre-flight check. Returns `status`, `instanceId`, `features`, `mcpVersion`, `performance.responseTimeMs` — not uptime, queue or database metrics, and usually no n8n version |
