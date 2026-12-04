@@ -11,9 +11,75 @@ cwd = "plugins/stack-deep-qa"
 needs = ["python3"]
 timeout = 300
 
-# Formats the skeleton writes and the hook contract it relies on.
 [upstream]
-reviewed = 2026-12-03
+reviewed = 2026-12-04
+# One source per pinned tool of skills/deep-qa/tools.lock.json, each npm package of web-node its own.
+# Trivy (held at 0.69.3 on purpose) and the base images are not sources: see LEARNINGS.md, manual checklist.
+[[upstream.source]]
+kind = "npm"
+id = "@playwright/test"
+pinned = "1.65.2"
+[[upstream.source]]
+kind = "npm"
+id = "@axe-core/playwright"
+pinned = "4.14.1"
+[[upstream.source]]
+kind = "npm"
+id = "@playwright/cli"
+pinned = "0.1.25"
+[[upstream.source]]
+kind = "npm"
+id = "@ast-grep/cli"
+pinned = "0.51.3"
+[[upstream.source]]
+kind = "pypi"
+id = "mitmproxy2swagger"
+pinned = "0.15.0"
+[[upstream.source]]
+kind = "github-release"
+id = "schemathesis/schemathesis"
+pinned = "v4.34.4"
+[[upstream.source]]
+kind = "github-release"
+id = "owasp-noir/noir"
+pinned = "v1.5.0"
+[[upstream.source]]
+kind = "github-release"
+id = "google/osv-scanner"
+pinned = "v2.7.1"
+[[upstream.source]]
+kind = "github-release"
+id = "anchore/syft"
+pinned = "v1.57.2"
+[[upstream.source]]
+kind = "github-release"
+id = "zizmorcore/zizmor"
+pinned = "v1.33.1"
+[[upstream.source]]
+kind = "github-release"
+id = "betterleaks/betterleaks"
+pinned = "v1.10.1"
+[[upstream.source]]
+kind = "github-release"
+id = "trufflesecurity/trufflehog"
+pinned = "v3.100.1"
+[[upstream.source]]
+kind = "github-release"
+id = "Orange-OpenSource/hurl"
+pinned = "8.1.0"
+[[upstream.source]]
+kind = "github-release"
+id = "mikefarah/yq"
+pinned = "v4.54.3"
+[[upstream.source]]
+kind = "github-release"
+id = "opengrep/opengrep"
+pinned = "v2.1.0"
+[[upstream.source]]
+kind = "github-release"
+id = "Endava/cats"
+pinned = "cats-15.6.0"
+# Formats the skeleton writes and the hook contract it relies on.
 [[upstream.source]]
 kind = "docs"
 url = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html"

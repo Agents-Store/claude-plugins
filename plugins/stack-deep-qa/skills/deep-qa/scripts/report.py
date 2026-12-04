@@ -40,7 +40,7 @@ import sarif  # noqa: E402
 import state  # noqa: E402
 from findings import Exit, SEVERITIES, emit, is_confirmed, resolve_run  # noqa: E402
 
-TOOL_VERSION = "0.1.0"
+TOOL_VERSION = "0.2.0"
 MAX_CELL = 200
 MAX_BLOCKED = 50                        # blocked origins listed
 MAX_CANDIDATE_FILES = 200
