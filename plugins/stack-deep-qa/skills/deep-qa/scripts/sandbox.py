@@ -441,12 +441,54 @@ def _remove_forwarder(root: Path, run_id: str) -> None:
         _warn("cannot remove %s: %s" % (name, _brief(err)))
 
 
+_COMPOSE_LABEL = "com.docker.compose.project="
+_CONTAINER_ID_RE = re.compile(r"[0-9a-f]{12,64}", re.ASCII)
+
+
+def tool_containers(root: Path, run_id: Optional[str] = None, runner: Any = None) -> List[dict]:
+    """The `docker ps` rows of the tool containers that carry the run label: the scanner and fuzzer containers that
+    `api_cmd.py` and `static_scan.py` start (`provision.docker_argv` with `labels={LABEL: run}`). The Compose services
+    (`compose down` removes those) and the forwarder (named, removed on its own) are not among them. With `run_id` only that
+    run's rows; the label value is checked on every row, whatever the filter returned."""
+    ask = runner if runner is not None else RUNNER
+    label = LABEL if run_id is None else "%s=%s" % (LABEL, run_id)
+    code, out, _err = ask(["docker", "ps", "-a", "--filter", "label=" + label, "--format", "{{json .}}"],
+                          cwd=str(root), timeout=60.0)
+    rows = []
+    for row in _json_rows(out) if code == 0 else []:
+        labels = str(row.get("Labels") or "").split(",")
+        marked = [item.split("=", 1)[1] for item in labels if item.startswith(LABEL + "=")]
+        if not marked or (run_id is not None and marked[0] != run_id):
+            continue
+        if any(item.startswith(_COMPOSE_LABEL) for item in labels) or str(row.get("Names") or "").endswith("-fwd"):
+            continue
+        rows.append(dict(row, _run=marked[0]))
+    return rows
+
+
+def remove_tool_containers(root: Path, run_id: str, runner: Any = None) -> int:
+    """Remove this run's tool containers (see `tool_containers`); the number removed. An id that is not hex is skipped."""
+    ask = runner if runner is not None else RUNNER
+    removed = 0
+    for row in tool_containers(root, run_id, ask):
+        ident = str(row.get("ID") or "")
+        if _CONTAINER_ID_RE.fullmatch(ident) is None:
+            continue
+        code, _out, err = ask(["docker", "rm", "-f", ident], cwd=str(root), timeout=60.0)
+        if code != 0:
+            _warn("cannot remove the tool container %s: %s" % (ident, _brief(err)))
+        else:
+            removed += 1
+    return removed
+
+
 def _compose_down(root: Path, run_id: str) -> Tuple[int, str]:
     code, _out, err = _run(root, _compose(project_name(run_id), "down", "-v", "--remove-orphans"), 300.0)
     return code, err
 
 
 def _teardown(root: Path, run_id: str) -> None:
+    remove_tool_containers(root, run_id)
     _remove_forwarder(root, run_id)
     _compose_down(root, run_id)
 
@@ -544,6 +586,7 @@ def cmd_reset(args: argparse.Namespace) -> int:
 def cmd_down(args: argparse.Namespace) -> int:
     root = args.root_path
     _need_run(root, args.run)
+    remove_tool_containers(root, args.run)
     _remove_forwarder(root, args.run)
     code, err = _compose_down(root, args.run)
     if code != 0:
@@ -665,6 +708,12 @@ def cmd_status(args: argparse.Namespace) -> int:
                     and not _forwarder_running(containers, run_id):
                 state = "dead"
         rows.append({"project": project, "run": run_id, "state": state, "status": plain_text(status, 80)})
+    for row in tool_containers(root) if ps_code == 0 else []:       # scanner containers that outlived their command
+        run_id = row["_run"] if paths.RUN_ID_RE.fullmatch(row["_run"]) else None
+        rows.append({"project": plain_text(str(row.get("Names") or row.get("ID") or ""), 60), "run": run_id,
+                     "state": "leftover" if _plan_ended(root, run_id) else
+                     ("running" if str(row.get("State") or "").lower() == "running" else "dead"),
+                     "status": plain_text(str(row.get("Status") or ""), 80), "kind": "tool"})
     if args.json:
         _say(json.dumps(rows, indent=2))
     else:

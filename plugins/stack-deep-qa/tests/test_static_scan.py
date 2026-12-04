@@ -121,6 +121,32 @@ class Scan(unittest.TestCase):
         with mock.patch.object(static_scan, "RUNNER", lambda argv, **kw: (1, "", "no such image")):
             self.assertEqual(call(["--root", str(self.root), "update-db", "--tool", "trivy", "--yes"]), 4)
 
+    def test_every_scan_container_carries_the_run_label(self):                      # final review I4
+        for name in static_scan.SCANNERS:
+            argv = static_scan.scanner_argv(name, root=self.root, out=Path("/tmp/out"), lock=LOCK, environ={}, run=RUN)
+            self.assertEqual(argv[argv.index("--label") + 1], "deep-qa.run=" + RUN, name)
+            self.assertNotIn("--label", argv_of(name, self.root), name)              # no run, no label
+
+    def test_a_timed_out_scan_removes_the_containers_of_its_run(self):               # final review I4
+        calls = []
+
+        def fake(argv, **kw):
+            calls.append(list(argv))
+            if argv[:2] == ["docker", "ps"]:
+                rows = [{"ID": "0123456789ab", "Names": "pensive_ride", "State": "running", "Labels": "deep-qa.run=" + RUN},
+                        {"ID": "ba9876543210", "Names": "other", "State": "running",
+                         "Labels": "deep-qa.run=20261204-101501-beef"}]
+                return 0, "\n".join(json.dumps(r) for r in rows), ""
+            if argv[:2] == ["docker", "run"]:
+                return 124, "", "docker: timed out"
+            return 0, "", ""
+        with mock.patch.object(static_scan, "RUNNER", fake):
+            self.assertEqual(call(["--root", str(self.root), "run", "--run", RUN, "--tool", "betterleaks"]), 0)
+        self.assertIn(["docker", "rm", "-f", "0123456789ab"], calls)
+        self.assertNotIn(["docker", "rm", "-f", "ba9876543210"], calls)
+        run = next(c for c in calls if c[:2] == ["docker", "run"])
+        self.assertEqual(run[run.index("--label") + 1], "deep-qa.run=" + RUN)
+
     def test_raw_secrets_never_reach_evidence(self):
         raw = (PLUGIN / "tests/fixtures/trufflehog/out.ndjson").read_text()
         holder = {}

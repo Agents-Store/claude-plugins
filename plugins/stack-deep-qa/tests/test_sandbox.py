@@ -342,6 +342,58 @@ class Sandbox(unittest.TestCase):
             self.assertNotIn("prune", words)
         self.assertTrue(self.env_json()["stopped_at"])
 
+    def ps_rows(self):
+        tool = {"ID": "0123456789ab", "Names": "pensive_ride", "State": "running", "Status": "Up 2 minutes",
+                "Labels": "deep-qa.run=" + RUN}
+        other = {"ID": "ba9876543210", "Names": "vigilant_cat", "State": "running", "Status": "Up 1 minute",
+                 "Labels": "deep-qa.run=" + RUN2}
+        service = {"ID": "aaaaaaaaaaaa", "Names": "qa-%s-web-1" % RUN, "State": "running", "Status": "Up",
+                   "Labels": "com.docker.compose.project=qa-%s,deep-qa.run=%s" % (RUN, RUN)}
+        forwarder = {"ID": "bbbbbbbbbbbb", "Names": "qa-%s-fwd" % RUN, "State": "running", "Status": "Up",
+                     "Labels": "deep-qa.run=" + RUN}
+        return "\n".join(json.dumps(r) for r in (tool, other, service, forwarder))
+
+    def with_ps(self, rows):
+        class Ps(FakeDocker):
+            def __call__(self, argv, **kw):
+                if argv[:2] == ["docker", "ps"]:
+                    self.calls.append(list(argv))
+                    return 0, rows, ""
+                return super().__call__(argv, **kw)
+        return Ps
+
+    def test_status_lists_the_tool_containers_of_a_run(self):                      # final review I4
+        ls = json.dumps([{"Name": "qa-" + RUN, "Status": "running(2)"}])
+        self.up(FakeDocker())
+        _, out, _ = self.run_cmd(self.with_ps(self.ps_rows())(ls=ls), "status", "--json")
+        rows = json.loads(out)
+        tools = [(r["project"], r["run"], r["state"]) for r in rows if r.get("kind") == "tool"]
+        self.assertEqual(tools, [("pensive_ride", RUN, "running"), ("vigilant_cat", RUN2, "running")])
+        self.assertEqual([r["project"] for r in rows if r.get("kind") != "tool"], ["qa-" + RUN])
+        _, text, _ = self.run_cmd(self.with_ps(self.ps_rows())(ls=ls), "status")
+        self.assertIn("pensive_ride", text)
+
+    def test_down_removes_the_tool_containers_of_this_run_and_no_other(self):       # final review I4
+        fake = self.with_ps(self.ps_rows())()
+        self.up(fake)
+        fake.calls.clear()
+        rc, _, _ = self.run_cmd(fake, "down", "--run", RUN)
+        self.assertEqual(rc, 0)
+        removed = [c for c in fake.calls if c[:2] == ["docker", "rm"]]
+        self.assertIn(["docker", "rm", "-f", "0123456789ab"], removed)
+        self.assertNotIn(["docker", "rm", "-f", "ba9876543210"], removed)          # another run's container stays
+        self.assertNotIn(["docker", "rm", "-f", "aaaaaaaaaaaa"], removed)          # a Compose service is `compose down`'s
+        ps = [c for c in fake.calls if c[:2] == ["docker", "ps"]]
+        self.assertTrue(ps and "label=deep-qa.run=%s" % RUN in " ".join(ps[0]))
+
+    def test_a_row_with_an_odd_id_is_never_removed(self):
+        rows = json.dumps({"ID": "--force-all", "Names": "x", "State": "running", "Labels": "deep-qa.run=" + RUN})
+        fake = self.with_ps(rows)()
+        self.up(fake)
+        fake.calls.clear()
+        self.run_cmd(fake, "down", "--run", RUN)
+        self.assertFalse(any(c[:2] == ["docker", "rm"] and "--force-all" in c for c in fake.calls))
+
     def test_down_leaves_a_container_that_is_not_this_runs(self):
         fake = FakeDocker()
         self.up(fake)

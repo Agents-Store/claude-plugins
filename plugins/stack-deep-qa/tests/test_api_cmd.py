@@ -68,7 +68,7 @@ class Api(unittest.TestCase):
         argv = self.dry("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json")
         sep = argv.index("--")
         self.assertEqual(argv[3:sep], ["--root", str(self.root), "run", "--target", BASE + "/", "--class", "active-scan",
-                                       "--run", RUN, "--surface", "api"])
+                                       "--run", RUN, "--surface", "api", "--timeout", "3570"])
         tail = " ".join(argv[sep + 1:])
         for part in ("--network container:" + "qa-%s-fwd" % RUN, "-u " + BASE, "--report json,ndjson,junit",
                      "--report-dir /out"):
@@ -458,11 +458,51 @@ class Api(unittest.TestCase):
                           env={"ACME_STAGING_HOST": "127.0.0.1"})
             self.assertEqual(self.kw["env"]["ACME_STAGING_HOST"], "127.0.0.1", name)
 
+    def test_every_tool_container_carries_the_run_label_and_the_guard_gets_a_timeout(self):   # final review I4
+        (self.root / "ok.hurl").write_text((HURL / "ok.hurl").read_text())
+        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")), \
+                mock.patch.object(api_cmd.provision, "install_dir", lambda *a, **k: Path("/tmp/deep-qa-cats-test")):
+            runs = {"schemathesis": (self.st(), api_cmd.SCAN_TIMEOUT),
+                    "cats": (("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json"),
+                             api_cmd.SCAN_TIMEOUT),
+                    "hurl": (("hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl"), api_cmd.HURL_TIMEOUT)}
+            for name, (args, timeout) in runs.items():
+                argv = self.dry(*args)
+                cut = argv.index("--")
+                guard = argv[:cut]
+                self.assertIn("--timeout", guard, name)
+                given = float(guard[guard.index("--timeout") + 1])
+                self.assertTrue(timeout - 120 <= given < timeout, (name, given))       # a little under the runner's
+                docker = argv[cut + 1:]
+                self.assertEqual(docker[docker.index("--label") + 1], "deep-qa.run=" + RUN, name)
+
+    def test_a_guard_timeout_removes_the_runs_tool_containers(self):               # final review I4
+        (self.root / "ok.hurl").write_text((HURL / "ok.hurl").read_text())
+        calls = []
+
+        def fake(argv, **kw):
+            calls.append(list(argv))
+            if argv[:3] == ["docker", "image", "inspect"]:
+                return 0, "", ""
+            if argv[:2] == ["docker", "ps"]:
+                return 0, json.dumps({"ID": "0123456789ab", "Names": "pensive_ride", "State": "running",
+                                      "Labels": "deep-qa.run=" + RUN}), ""
+            if argv[:2] == ["docker", "rm"]:
+                return 0, "", ""
+            return 124, "", "timed out"
+
+        out = io.StringIO()
+        with mock.patch.object(api_cmd, "RUNNER", fake), mock.patch.object(api_cmd.sandbox, "RUNNER", fake), \
+                mock.patch.dict(os.environ, TOKENS), mock.patch("sys.stdout", out):
+            rc = api_cmd.main(["--root", str(self.root), "hurl", "--run", RUN, "--target", BASE, "--file", "ok.hurl"])
+        self.assertEqual(rc, 124)
+        self.assertIn(["docker", "rm", "-f", "0123456789ab"], calls)
+
     def test_hurl_dry_run_for_a_sandbox_target(self):
         argv = self.dry("hurl", "--run", RUN, "--target", BASE + "/", "--file", str(HURL / "post.hurl"), "--role", "alice")
         sep = argv.index("--")
         self.assertEqual(argv[3:sep], ["--root", str(self.root), "run", "--target", BASE + "/", "--class", "mutate",
-                                       "--run", RUN, "--surface", "api"])
+                                       "--run", RUN, "--surface", "api", "--timeout", "1770"])
         tail = argv[sep + 1:]
         self.assertEqual(tail[tail.index("--network") + 1], "container:qa-%s-fwd" % RUN)
         args = tail[next(i for i, w in enumerate(tail) if w.startswith("ghcr.io/orange-opensource/hurl@")) + 1:]

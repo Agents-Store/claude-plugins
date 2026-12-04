@@ -16,6 +16,9 @@ environment of the guard child; argv, `invocation.json` and every log carry name
 `runs/<run>/api/<tool>/<n>/` and starts with `invocation.json`. `--dry-run` prints the guard command as a JSON list
 and creates nothing.
 
+Every tool container carries the run label (`deep-qa.run=<run>`, as `sandbox.py` labels its own), the guard gets `--timeout` a
+little under the runner's so a timeout stops the container, and a run that ends in exit 124 removes the run's tool containers.
+
 Exit codes: 0 the tool ran (its own exit code is in the printed JSON), 2 usage, 3 / 4 / 124 / 125 / 126 / 127 the
 guard did not run the tool, 4 also a refused Hurl file, an installed tool or sandbox that is missing, 5 bad state.
 """
@@ -372,6 +375,8 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
             extra.append(Mount(stack.enter_context(private_file(content, suffix=suffix)), dst, "ro"))
         argv = build(list(mounts) + extra)
         code, out, err = RUNNER(argv, env=run.env, cwd=str(run.root), timeout=run.timeout)
+    if code == 124:                       # the guard or the runner timed out: whatever container of this run still stands goes
+        sandbox.remove_tool_containers(run.root, run.args.run, RUNNER)
     text = mask_text("%s\n%s" % (out, err))
     (run.folder / "run.log").write_bytes(text.encode("utf-8", "replace")[:MAX_LOG_BYTES])
     sys.stdout.write(json.dumps({"tool": run.tool, "out": str(run.folder), "exit": code}) + "\n")
@@ -394,9 +399,14 @@ def _guard_env(environ: Mapping[str, str], **extra: str) -> Dict[str, str]:
     return env
 
 
-def _guard(root: Path, target: str, cls: str, run_id: str, command: Sequence[str]) -> List[str]:
+GUARD_SLACK = 30.0       # the guard's own timeout is this much under the runner's: the guard stops the tool, not the runner
+
+
+def _guard(root: Path, target: str, cls: str, run_id: str, command: Sequence[str], timeout: float) -> List[str]:
+    """The guard command for `command`. `--timeout` (a little under the runner's) makes the guard stop the process group,
+    and so `docker run` forwards the stop to its container; killing the guard alone would leave the container scanning."""
     return guard_argv("--root", str(root), "run", "--target", target, "--class", cls, "--run", run_id,
-                      "--surface", "api", "--", *command)
+                      "--surface", "api", "--timeout", "%d" % max(1, int(timeout - GUARD_SLACK)), "--", *command)
 
 
 def _private_stand_ins(private: Sequence[Tuple[bytes, str, str]]) -> List[Mount]:
@@ -472,8 +482,8 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
 
     def build(all_mounts: Sequence[Mount]) -> List[str]:
         command = provision.docker_argv(SCHEMATHESIS_TOOL, arguments, lock=lock, network=network, mounts=all_mounts,
-                                        workdir=OUT_DIR)
-        return _guard(root, base + "/", "active-scan", args.run, command)
+                                        workdir=OUT_DIR, labels={sandbox.LABEL: args.run})
+        return _guard(root, base + "/", "active-scan", args.run, command, SCAN_TIMEOUT)
 
     if not dry:
         _need_image(root, SCHEMATHESIS_TOOL, lock, environ)
@@ -530,8 +540,9 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
 
     def build(all_mounts: Sequence[Mount]) -> List[str]:
         command = provision.docker_argv(CATS_IMAGE, arguments, lock=lock, network=network, mounts=all_mounts,
-                                        env_names=(AUTH_ENV,) if token is not None else (), workdir=OUT_DIR)
-        return _guard(root, base + "/", "active-scan", args.run, command)
+                                        env_names=(AUTH_ENV,) if token is not None else (), workdir=OUT_DIR,
+                                        labels={sandbox.LABEL: args.run})
+        return _guard(root, base + "/", "active-scan", args.run, command, SCAN_TIMEOUT)
 
     env = _guard_env(environ)
     if token is not None and not dry:
@@ -607,8 +618,8 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
 
     def build(all_mounts: Sequence[Mount]) -> List[str]:
         command = provision.docker_argv(HURL_TOOL, arguments, lock=lock, network=network, mounts=all_mounts,
-                                        workdir=OUT_DIR)
-        return _guard(root, args.target, cls, args.run, command)
+                                        workdir=OUT_DIR, labels={sandbox.LABEL: args.run})
+        return _guard(root, args.target, cls, args.run, command, HURL_TIMEOUT)
 
     if not dry:
         _need_image(root, HURL_TOOL, lock, environ)

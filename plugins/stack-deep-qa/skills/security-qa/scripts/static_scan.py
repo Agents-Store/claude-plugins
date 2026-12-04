@@ -13,6 +13,10 @@ project (mode 0700, removed when the scan ends, even on failure), and `scrub_sec
 has its message texts masked; TruffleHog rows are rebuilt from an allowlist, so `Raw`, `RawV2`, `Redacted`,
 `ExtraData`, `StructuredData` and `SecretParts` can never come through. A scanner that fails leaves nothing in evidence.
 
+Every scanner container carries the run label (`deep-qa.run=<run>`), so `sandbox.py status` lists it and `down` removes it;
+a scan that the runner stops at its timeout (exit 124) removes the containers of its run at once. (Static scans do not go through
+`qa_guard.py run`: it needs a target and a scope, and these touch none.)
+
 Each scanner leaves one ledger `note`: `{"scanner", "exit", "results", "seconds"}`, or `{"scanner", "skipped"}` with
 the reason when it is not installed. Exit codes: 0 done, 2 usage, 3 needs `--yes`, 4 a tool, image or database is
 missing or a download failed, 5 bad state, 124, 125, 126, 127 as the runner reports them.
@@ -40,6 +44,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 from common import guard_argv, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
 from masking import mask_text  # noqa: E402
 import provision  # noqa: E402
+import sandbox  # noqa: E402
 from provision import Mount  # noqa: E402
 from secret_file import private_dir  # noqa: E402
 
@@ -118,8 +123,11 @@ def _with_env(argv: List[str], ref: str, env: Mapping[str, str]) -> List[str]:
 
 
 def _run_docker(tool: str, args: Sequence[str], *, lock: dict, mounts: Sequence[Mount], env: Mapping[str, str],
-                network: str = "none", entrypoint: Optional[str] = None) -> List[str]:
-    argv = provision.docker_argv(tool, args, lock=lock, network=network, mounts=mounts, entrypoint=entrypoint)
+                network: str = "none", entrypoint: Optional[str] = None, run: Optional[str] = None) -> List[str]:
+    """The `docker run` command; with `run` the container carries the run label, so `sandbox.py status` lists it and `down`
+    (or a timed-out scan) removes it."""
+    argv = provision.docker_argv(tool, args, lock=lock, network=network, mounts=mounts, entrypoint=entrypoint,
+                                 labels={sandbox.LABEL: run} if run else None)
     return _with_env(argv, provision.image_ref(tool, lock), env)
 
 
@@ -127,7 +135,8 @@ def _rule_files() -> List[Path]:
     return sorted(RULES_DIR.glob("*.json"))
 
 
-def scanner_argv(name: str, *, root: Path, out: Path, lock: dict, environ: Mapping[str, str]) -> List[str]:
+def scanner_argv(name: str, *, root: Path, out: Path, lock: dict, environ: Mapping[str, str],
+                 run: Optional[str] = None) -> List[str]:
     """The `docker run` command of one scanner: no network, a read-only root, `root` at `/src` read-only, `out` at
     `/out` read-write. Nothing here needs the tool to be installed; `run` checks that."""
     if name not in SCANNERS:
@@ -165,7 +174,7 @@ def scanner_argv(name: str, *, root: Path, out: Path, lock: dict, environ: Mappi
         entrypoint = "trufflehog"
         args = ["filesystem", "/src", "--json", "--no-verification", "--no-update"]
     return _run_docker(_image_tool(name), args, lock=lock, mounts=mounts, env=_container_env(name),
-                       entrypoint=entrypoint)
+                       entrypoint=entrypoint, run=run)
 
 
 # ---------------------------------------------------------------- scrubbing what a scanner wrote
@@ -410,9 +419,11 @@ def _scan(name: str, root: Path, run_dir: Path, lock: dict, environ: Mapping[str
     timeout = TIMEOUTS.get(name, DEFAULT_TIMEOUT)
     dest = run_dir.joinpath(*EVIDENCE) / name
     with private_dir() as raw:
-        argv = scanner_argv(name, root=root, out=raw, lock=lock, environ=environ)
+        argv = scanner_argv(name, root=root, out=raw, lock=lock, environ=environ, run=run_dir.name)
         started = time.monotonic()
         code, out, err = RUNNER(argv, env=provision._env(environ), cwd=str(root), timeout=timeout)
+        if code == 124:                   # the runner timed out and killed the docker client: the container may still scan
+            sandbox.remove_tool_containers(root, run_dir.name, RUNNER)
         seconds = round(time.monotonic() - started, 1)
         if name in STDOUT_REPORTS and out:
             (raw / STDOUT_REPORTS[name]).write_bytes(out.encode("utf-8", "replace")[:MAX_OUTPUT_BYTES])

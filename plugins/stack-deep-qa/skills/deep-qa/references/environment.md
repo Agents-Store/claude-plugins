@@ -124,7 +124,12 @@ is stored. The links may carry one-time tokens: use them, do not copy them into 
 - `dead`: its containers are not running, or its forwarder is gone;
 - `running` otherwise.
 
-`down` removes the forwarder (only after `docker inspect` shows the label `deep-qa.run=<run>`), then runs
+It also lists, with `"kind": "tool"`, every container that carries the label `deep-qa.run=<run>` and is neither a Compose
+service nor the forwarder: the scanner and fuzzer containers that `api_cmd.py` and `static_scan.py` start (every one is
+labelled with its run). They remove themselves when they end; one that is still listed outlived its command.
+
+`down` first removes the tool containers of the run (the label value is checked on every row, the id must be hex), then
+removes the forwarder (only after `docker inspect` shows the label `deep-qa.run=<run>`), then runs
 `docker compose -p qa-<run> down -v --remove-orphans`, and sets `stopped_at`. It never prunes anything and never
 names another project; a leftover of an ended run is removed with `down --run` of that run.
 
