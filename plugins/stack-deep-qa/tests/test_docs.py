@@ -129,7 +129,8 @@ class Frontmatter(unittest.TestCase):
 
 
 def markdown_files() -> List:
-    return sorted(PLUGIN.glob("skills/*/SKILL.md")) + sorted(PLUGIN.glob("skills/*/references/**/*.md"))
+    return (sorted(PLUGIN.glob("skills/*/SKILL.md")) + sorted(PLUGIN.glob("skills/*/references/**/*.md"))
+            + sorted(AGENTS.glob("*.md")))
 
 
 def logical_lines(fence: str) -> Iterator[str]:
@@ -153,7 +154,7 @@ def parse_arguments(line: str) -> Optional[Tuple[str, List[str]]]:
         return None
     rest: List[str] = []
     for token in tokens[index + 1:]:
-        if token in OPERATORS:
+        if token in OPERATORS or token.startswith("<"):                 # a pipe, a redirect or a here-document
             break
         rest.append(RUN_ID if RE_RUN_VARIABLE.fullmatch(token) else ("x" if "$" in token else token))
     return name, rest
