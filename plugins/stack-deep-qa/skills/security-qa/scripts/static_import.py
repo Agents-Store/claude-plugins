@@ -1,0 +1,482 @@
+"""Static scanner results as finding candidates, and the triage decisions that turn candidates into findings.
+
+`candidates` reads what `static_scan.py run` left under `runs/<run>/evidence/security/<tool>/` (every `.sarif` file, and
+TruffleHog's `.ndjson`) and returns `{candidates, skipped, files, over_limit}`. The tool of a result is the name of the
+folder it is in, never what the file says about itself, and only the six tools of `ORACLE_OF` are read. A candidate has
+the finding fields of `findings.CANDIDATE_FIELDS` plus `id` (`SEC-` and 8 hex digits of the sha16 of tool and
+signature), `tool`, `oracle_level` 1 and `reproductions` `{"passed": 1, "attempts": 1}`. The signature is
+`ruleId|file|startLine`: a secret value never takes part in it, and a secret candidate's title is the rule's name, never
+the scanner's message, which some scanners fill with the match. A found secret is at least `high`.
+
+Everything read here is untrusted: files are regular files that are not links, at most 32 MiB of strict UTF-8, nested at
+most 64 levels, at most 50000 results per file and 2000 candidates in all (the most severe are kept); a file or line
+that breaks a limit is skipped and counted, and every text passes `masking.mask_text`.
+
+`add` takes the triage decisions, `{"<candidate id>": {"decision": "accept|reject|known", "reason": TEXT}}`: `accept`
+stores a finding with status `new` (through `findings.from_candidate` and `findings.add`), `known` stores one with
+status `known`, `reject` stores nothing. Every decision with its masked reason goes to `runs/<run>/triage.json`.
+A decision file with one bad entry changes nothing.
+
+Exit codes: 0 ok, 2 usage (a bad run, candidate id or decision), 5 no input could be read or the state cannot be written.
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+_HERE = Path(__file__).resolve().parent
+for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
+    if str(_folder) not in sys.path:
+        sys.path.insert(0, str(_folder))
+
+from common import loads_bounded, paths, read_json, write_json_atomic  # noqa: E402
+import findings  # noqa: E402
+from masking import mask_text  # noqa: E402
+
+ORACLE_OF = {"opengrep": "sast", "osv-scanner": "sca", "trivy": "sca", "zizmor": "iac", "betterleaks": "secrets",
+             "trufflehog": "secrets"}                       # trivy: the default; `oracle_of` tells its IaC rules apart
+MAX_CANDIDATES = 2000
+LIMITS = {"file_bytes": 32 * 1024 * 1024, "line_bytes": 1024 * 1024, "depth": 64, "results_per_file": 50000,
+          "decisions_bytes": 1024 * 1024}
+DECISIONS = ("accept", "reject", "known")
+TEXT_CHARS = 300
+TITLE_CHARS = 160
+REASON_CHARS = 500
+SEVERITY_RANK = {name: n for n, name in enumerate(findings.SEVERITIES)}
+LEVELS = {"error": "high", "warning": "medium", "note": "low", "none": "info"}
+SCHEMA = "deep-qa/static-triage@1"
+ID_RE = re.compile(r"SEC-[0-9a-f]{8}", re.ASCII)
+_CWE_TAG = re.compile(r"cwe-0*([1-9][0-9]{0,5})(?![0-9])", re.I | re.ASCII)
+_IAC_RULE = re.compile(r"(?:AVD-|DS[0-9]|KSV[0-9])")        # not `DSA-`, a Debian advisory
+_SPACE = re.compile(r"\s+")
+
+
+class Exit(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+# ---------------------------------------------------------------- mapping
+
+def oracle_of(tool: str, rule_id: str) -> str:
+    """The oracle of a result: the tool's own, except that Trivy reports misconfigurations (`iac`) and packages (`sca`)."""
+    if tool == "trivy" and _IAC_RULE.match(rule_id):
+        return "iac"
+    return ORACLE_OF[tool]
+
+
+def _properties(node: object) -> Dict[str, Any]:
+    props = node.get("properties") if isinstance(node, dict) else None
+    return props if isinstance(props, dict) else {}
+
+
+def _score(node: object) -> Optional[float]:
+    value = _properties(node).get("security-severity")
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def severity_of(result: dict, rule: dict) -> str:
+    """`security-severity` of the result, else of its rule (9.0 critical, 7.0 high, 4.0 medium, above 0 low); without
+    one, the `level` of the result, else the rule's default level, else SARIF's default `warning`."""
+    score = _score(result)
+    if score is None:
+        score = _score(rule)
+    if score is not None:
+        for floor, name in ((9.0, "critical"), (7.0, "high"), (4.0, "medium")):
+            if score >= floor:
+                return name
+        if score > 0:
+            return "low"
+    level = result.get("level") if isinstance(result, dict) else None
+    if not isinstance(level, str):
+        default = rule.get("defaultConfiguration") if isinstance(rule, dict) else None
+        level = default.get("level") if isinstance(default, dict) else None
+    return LEVELS.get(level, "medium") if isinstance(level, str) else "medium"
+
+
+def cwe_of(rule: dict) -> Optional[str]:
+    """The first `CWE-n` or `external/cwe/cwe-n` among the rule's tags."""
+    tags = _properties(rule).get("tags")
+    if isinstance(tags, list):
+        for tag in tags:
+            found = _CWE_TAG.search(tag) if isinstance(tag, str) else None
+            if found:
+                return "CWE-%d" % int(found.group(1))
+    return None
+
+
+# ---------------------------------------------------------------- small readers of untrusted JSON
+
+def _dict(value: object) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value: object) -> List[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _str(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _int(value: object) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _clip(text: str, limit: int) -> str:
+    return _SPACE.sub(" ", mask_text(text)).strip()[:limit]
+
+
+def _part(text: str) -> str:
+    """A signature part: no `|`, never empty."""
+    return _SPACE.sub(" ", text.replace("|", "_")).strip()[:200] or "-"
+
+
+def _sha16(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def relative_path(uri: str) -> str:
+    """The project-relative path of an artifact URI: `file://` and the container's `/src/` are not part of it, and
+    empty, `.` and `..` segments are dropped."""
+    text = uri[7:] if uri.startswith("file://") else uri
+    text = text.replace("\\", "/")
+    if text == "/src" or text.startswith("/src/"):
+        text = text[4:]
+    return "/".join(s for s in text.split("/") if s not in ("", ".", ".."))
+
+
+def _read_regular(path: Path) -> Optional[bytes]:
+    """The bytes of a regular file that is not a link, at most `file_bytes` of them; None otherwise."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            data = handle.read(LIMITS["file_bytes"] + 1)
+    finally:
+        os.close(fd)
+    return None if len(data) > LIMITS["file_bytes"] else data
+
+
+# ---------------------------------------------------------------- building candidates
+
+class _Builder:
+    def __init__(self) -> None:
+        self.found: Dict[str, Dict[str, Any]] = {}
+        self.invalid = 0
+        self.over = 0
+
+    def add(self, tool: str, rule_id: str, file: str, line: Optional[int], *, severity: str, message: str,
+            cwe: Optional[str]) -> None:
+        oracle = oracle_of(tool, rule_id)
+        secret = oracle == "secrets"
+        if secret and SEVERITY_RANK[severity] > SEVERITY_RANK["high"]:
+            severity = "high"
+        if secret and cwe is None:
+            cwe = "CWE-798"
+        signature = "%s|%s|%d" % (_part(rule_id), _part(file), line or 0)
+        cid = "SEC-" + _sha16("%s|%s" % (tool, signature))[:8]
+        known = self.found.get(cid)
+        if known is not None:
+            if SEVERITY_RANK[severity] < SEVERITY_RANK[known["severity"]]:
+                known["severity"] = severity
+            return
+        shown = _clip(rule_id, 100) or "-"
+        # a scanner's message can hold the match: a secret candidate never quotes it
+        title = "Secret detected: %s" % shown if secret else (_clip(message, TITLE_CHARS) or shown)
+        fields: Dict[str, Any] = {
+            "id": cid, "tool": tool, "title": title, "surface": "security", "kind": "security", "severity": severity,
+            "oracle": oracle, "route": file or "(project)", "signature": signature, "rule_id": shown,
+            "oracle_level": 1, "reproductions": {"passed": 1, "attempts": 1}}
+        if not secret:
+            fields["actual"] = _clip(message, TEXT_CHARS) or shown
+        if cwe:
+            fields["cwe"] = cwe
+        location: Dict[str, Any] = {}
+        if file:
+            location["file"] = file
+            if line:
+                location["line"] = line
+        if location:
+            fields["location"] = location
+        try:
+            findings.normalize(findings.from_candidate(fields, confidence="medium", oracle_level=1, reproductions=1))
+        except findings.FindingError:
+            self.invalid += 1
+            return
+        self.found[cid] = fields
+
+    def build(self) -> List[Dict[str, Any]]:
+        ordered = sorted(self.found.values(), key=lambda c: (SEVERITY_RANK[c["severity"]], c["tool"], c["signature"]))
+        self.over += max(0, len(ordered) - MAX_CANDIDATES)
+        return ordered[:MAX_CANDIDATES]
+
+
+def _read_sarif(builder: _Builder, tool: str, data: bytes) -> None:
+    document = _dict(loads_bounded(data.decode("utf-8"), LIMITS["depth"]))
+    for run in _list(document.get("runs")):
+        run = _dict(run)
+        rules = _list(_dict(_dict(run.get("tool")).get("driver")).get("rules"))
+        by_id = {r["id"]: r for r in rules if isinstance(r, dict) and isinstance(r.get("id"), str)}
+        results = _list(run.get("results"))
+        builder.over += max(0, len(results) - LIMITS["results_per_file"])
+        for result in results[:LIMITS["results_per_file"]]:
+            result = _dict(result)
+            rule_id = _str(result.get("ruleId"))
+            index = _int(result.get("ruleIndex"))
+            rule = by_id.get(rule_id) or (_dict(rules[index]) if index is not None and 0 <= index < len(rules) else {})
+            rule_id = rule_id or _str(_dict(rule).get("id"))
+            if not rule_id:
+                builder.invalid += 1
+                continue
+            location = _dict(_list(result.get("locations"))[0] if _list(result.get("locations")) else None)
+            physical = _dict(location.get("physicalLocation"))
+            uri = _dict(physical.get("artifactLocation")).get("uri")
+            line = _int(_dict(physical.get("region")).get("startLine"))
+            cwe = cwe_of(rule) or (cwe_of({"properties": {"tags": [rule_id]}}) if rule_id.upper().startswith("CWE-")
+                                   else None)
+            builder.add(tool, rule_id, relative_path(uri) if isinstance(uri, str) else "", line if line and line > 0 else None,
+                        severity=severity_of(result, rule), message=_str(_dict(result.get("message")).get("text")),
+                        cwe=cwe)
+
+
+def _read_trufflehog(builder: _Builder, data: bytes) -> int:
+    """Results of a TruffleHog NDJSON file: the detector, the file and the line, and nothing else. Returns the number
+    of lines that were not a result."""
+    bad = 0
+    lines = data.split(b"\n")
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            if len(raw) > LIMITS["line_bytes"]:
+                raise ValueError("line too long")
+            row = _dict(loads_bounded(raw.decode("utf-8"), LIMITS["depth"]))
+        except (ValueError, UnicodeDecodeError):
+            bad += 1
+            continue
+        where = _dict(_dict(_dict(row.get("SourceMetadata")).get("Data")).get("Filesystem"))
+        detector = _str(row.get("DetectorName"))
+        file, line = _str(where.get("file")), _int(where.get("line"))
+        if not detector or not file:
+            bad += 1
+            continue
+        builder.add("trufflehog", detector, relative_path(file), line if line and line > 0 else None, severity="high",
+                    message="", cwe=None)
+    return bad
+
+
+def candidates(run_dir: Path) -> dict:
+    """The candidates of every scanner folder of `runs/<run>/evidence/security/`: `{candidates, skipped, files,
+    over_limit}`. `files` is the number of input files that were read, `skipped` the files and lines that were not,
+    `over_limit` the results beyond the limits."""
+    base = Path(run_dir).joinpath(*("evidence", "security"))
+    builder = _Builder()
+    skipped = files = 0
+    try:
+        folders = sorted(base.iterdir()) if base.is_dir() else []
+    except OSError:
+        folders = []
+    for folder in folders:
+        try:
+            names = sorted(folder.iterdir()) if folder.is_dir() and not folder.is_symlink() else []
+        except OSError:
+            names = []
+        for path in names:
+            if path.suffix not in (".sarif", ".ndjson"):
+                continue
+            if folder.name not in ORACLE_OF:
+                skipped += 1
+                continue
+            data = _read_regular(path)
+            try:
+                if data is None:
+                    raise ValueError("not a regular file within the limits")
+                if path.suffix == ".sarif":
+                    _read_sarif(builder, folder.name, data)
+                elif folder.name == "trufflehog":
+                    skipped += _read_trufflehog(builder, data)
+                else:
+                    raise ValueError("not a SARIF file")
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                skipped += 1
+                continue
+            files += 1
+    built = builder.build()
+    return {"candidates": built, "skipped": skipped + builder.invalid, "files": files, "over_limit": builder.over}
+
+
+# ---------------------------------------------------------------- commands
+
+def _run(root: Path, run_id: str) -> Path:
+    try:
+        folder = paths.run_dir(root, run_id)
+    except ValueError:
+        raise Exit(2, "invalid run id")
+    if not folder.is_dir():
+        raise Exit(2, "no such run: %s" % run_id)
+    return folder
+
+
+def cmd_candidates(args: argparse.Namespace) -> int:
+    run_dir = _run(args.root_path, args.run)
+    result = candidates(run_dir)
+    out = Path(args.out) if args.out else run_dir / "candidates" / "security-static.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(out, result)
+    sys.stdout.write(json.dumps({"out": str(out), "candidates": len(result["candidates"]), "skipped": result["skipped"],
+                                 "files": result["files"], "over_limit": result["over_limit"]}) + "\n")
+    if result["files"] == 0:
+        sys.stderr.write("no scanner output could be read: run static_scan.py run first; a scan that did not report "
+                         "is not a pass\n")
+        return 5
+    return 0
+
+
+def _read_decisions(source: str) -> Dict[str, Any]:
+    limit = LIMITS["decisions_bytes"]
+    try:
+        if source == "-":
+            data = sys.stdin.buffer.read(limit + 1)
+        else:
+            with open(source, "rb") as handle:
+                data = handle.read(limit + 1)
+    except OSError:
+        raise Exit(2, "cannot read --decisions")
+    if len(data) > limit:
+        raise Exit(2, "--decisions is larger than %d bytes" % limit)
+    try:
+        document = loads_bounded(data.decode("utf-8"), LIMITS["depth"])
+    except (ValueError, UnicodeDecodeError):
+        raise Exit(2, "--decisions is not UTF-8 JSON")
+    if not isinstance(document, dict):
+        raise Exit(2, "--decisions is one JSON object of candidate ids")
+    return document
+
+
+def _check_decisions(document: Dict[str, Any], known: Dict[str, Dict[str, Any]]) -> Dict[str, Tuple[str, str]]:
+    checked: Dict[str, Tuple[str, str]] = {}
+    for cid, entry in document.items():
+        if ID_RE.fullmatch(cid) is None:
+            raise Exit(2, "%s is not a candidate id (SEC- and 8 hex digits)" % _clip(cid, 40))
+        if cid not in known:
+            raise Exit(2, "no candidate %s: run candidates again" % cid)
+        if not isinstance(entry, dict) or set(entry) != {"decision", "reason"}:
+            raise Exit(2, "%s: a decision is {\"decision\": ..., \"reason\": ...}" % cid)
+        decision, reason = entry["decision"], entry["reason"]
+        if decision not in DECISIONS:
+            raise Exit(2, "%s: decision is one of %s" % (cid, ", ".join(DECISIONS)))
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > REASON_CHARS or \
+                any(ord(c) < 32 and c not in "\n\t" for c in reason):
+            raise Exit(2, "%s: reason is 1 to %d characters of text" % (cid, REASON_CHARS))
+        checked[cid] = (decision, mask_text(reason.strip()))
+    return checked
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    run_dir = _run(args.root_path, args.run)
+    known = {c["id"]: c for c in candidates(run_dir)["candidates"]}
+    decisions = _check_decisions(_read_decisions(args.decisions), known)
+    raws: Dict[str, Dict[str, Any]] = {}
+    for cid, (decision, _reason) in decisions.items():
+        if decision == "reject":
+            continue
+        raw = findings.from_candidate(known[cid], confidence="medium", oracle_level=1, reproductions=1)
+        if decision == "known":
+            raw["status"] = "known"
+        try:
+            findings.normalize(raw)
+        except findings.FindingError as exc:
+            raise Exit(2, "%s cannot be stored: %s" % (cid, exc))
+        raws[cid] = raw
+    stored: Dict[str, str] = {}
+    created = 0
+    try:
+        for cid, raw in raws.items():
+            finding, was_new = findings.add(run_dir, raw)
+            stored[cid] = finding["id"]
+            created += 1 if was_new else 0
+    except RuntimeError as exc:
+        raise Exit(5, str(exc))
+    path = run_dir / "triage.json"
+    try:
+        document = _dict(read_json(path, {}))
+    except ValueError:
+        raise Exit(5, "triage.json is not valid JSON")
+    table = _dict(document.get("decisions"))
+    for cid, (decision, reason) in decisions.items():
+        table[cid] = {"decision": decision, "reason": reason, "tool": known[cid]["tool"],
+                      "signature": known[cid]["signature"], "finding": stored.get(cid)}
+    write_json_atomic(path, {"schema": SCHEMA, "decisions": table})
+    counts = {name: sum(1 for d, _r in decisions.values() if d == name) for name in DECISIONS}
+    sys.stdout.write(json.dumps({"triage": str(path), "findings_created": created, **counts}) + "\n")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="static_import.py",
+                                     description="Static scanner results as finding candidates, and triage decisions.")
+    parser.add_argument("--root", help="project under test (default: the current directory)")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    p = sub.add_parser("candidates", help="turn the scanner results of a run into candidates", allow_abbrev=False)
+    p.add_argument("--run", required=True)
+    p.add_argument("--out", metavar="FILE", help="default: candidates/security-static.json in the run folder")
+    p.set_defaults(func=cmd_candidates)
+    p = sub.add_parser("add", help="store the accepted candidates as findings and record every decision",
+                       allow_abbrev=False)
+    p.add_argument("--run", required=True)
+    p.add_argument("--decisions", required=True, metavar="FILE|-",
+                   help="a JSON object {candidate id: {decision, reason}}; - reads standard input")
+    p.set_defaults(func=cmd_add)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    try:
+        args = build_parser().parse_args(None if argv is None else list(argv))
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
+    root = Path(args.root or ".").resolve()
+    args.root_path = root
+    try:
+        if not root.is_dir():
+            raise Exit(2, "--root is not a directory")
+        paths.check_state_dir(root)
+        return int(args.func(args))
+    except Exit as exc:
+        sys.stderr.write("%s\n" % exc.message)
+        return exc.code
+    except paths.StateDirError as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 5
+    except ValueError as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 2
+    except OSError as exc:
+        sys.stderr.write("cannot read or write state: %s\n" % type(exc).__name__)
+        return 5
+
+
+if __name__ == "__main__":
+    sys.exit(main())

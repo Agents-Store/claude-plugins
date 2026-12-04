@@ -1,8 +1,9 @@
 """SARIF 2.1.0 export of confirmed security findings, and the merge of SARIF files from several tools.
 
 The export carries only what a code-scanning service can act on: confirmed `security` findings. The
-merge keeps every run of every input in order and drops a result that an earlier position already holds
-(same fingerprint, or same file, line and rule), so a finding reported by two scanners appears once.
+merge keeps every run of every input in order and drops a result that an earlier position already holds: the same
+tool, the same rule and the same fingerprint (or the same file and line). Two tools that report one spot keep both
+results, because they are two opinions; one tool's repeat is dropped. The export keeps one result per `dedup_key`.
 """
 from __future__ import annotations
 
@@ -53,9 +54,13 @@ def findings_to_sarif(findings: List[dict], *, tool_version: str) -> dict:
     """One SARIF run holding the confirmed security findings; the rules carry the worst severity seen."""
     rules: Dict[str, dict] = {}
     results: List[dict] = []
+    seen_keys = set()
     for finding in findings:
         if finding.get("kind") != "security" or not is_confirmed(finding):
             continue
+        if finding["dedup_key"] in seen_keys:           # the first finding of a dedup key is the one that is reported
+            continue
+        seen_keys.add(finding["dedup_key"])
         rule_id = _rule_id(finding)
         rank = SEVERITIES.index(finding["severity"])
         rule = rules.get(rule_id)
@@ -105,18 +110,39 @@ def _hashable(value: object) -> object:
     return value if value is None or isinstance(value, (str, int, float)) else repr(value)
 
 
-def result_key(result: dict, run: dict) -> tuple:
-    """What makes two results the same finding: the first partial fingerprint, else (uri, line, rule)."""
+def _driver_name(run: object) -> object:
+    tool = run.get("tool") if isinstance(run, dict) else None
+    driver = tool.get("driver") if isinstance(tool, dict) else None
+    name = driver.get("name") if isinstance(driver, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def _fingerprint(result: dict) -> Optional[str]:
+    """The first partial fingerprint that holds a value: a scanner that leaves one empty (Betterleaks writes an
+    empty `commitSha` for a folder scan) must not make every result of a rule the same finding."""
     fingerprints = result.get("partialFingerprints")
-    if isinstance(fingerprints, dict) and fingerprints:
-        return (str(next(iter(fingerprints.values()))),)
+    if isinstance(fingerprints, dict):
+        for value in fingerprints.values():
+            if value is not None and str(value) != "":
+                return str(value)
+    return None
+
+
+def result_key(result: dict, run: dict) -> tuple:
+    """What makes two results the same finding: `(tool name, ruleId, fingerprint)`, or `(tool name, ruleId, (uri,
+    line))` when the result carries no fingerprint. The tool and the rule come first: two tools, or two rules, that
+    point at one line are two findings."""
+    tool, rule = _driver_name(run), _hashable(result.get("ruleId"))
+    fingerprint = _fingerprint(result)
+    if fingerprint is not None:
+        return (tool, rule, fingerprint)
     locations = result.get("locations")
     first = locations[0] if isinstance(locations, list) and locations else None
     uri = _artifact_uri(first, run)
     physical = first.get("physicalLocation") if isinstance(first, dict) else None
     region = physical.get("region") if isinstance(physical, dict) else None
     line = region.get("startLine") if isinstance(region, dict) else None
-    return (uri, _hashable(line), _hashable(result.get("ruleId")))
+    return (tool, rule, (uri, _hashable(line)))
 
 
 def merge(docs: Sequence[dict]) -> dict:

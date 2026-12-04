@@ -76,21 +76,32 @@ class Export(unittest.TestCase):
         run = findings_to_sarif([normalize(BUG)], tool_version="0.1.0")["runs"][0]
         self.assertEqual((run["results"], run["tool"]["driver"]["rules"]), ([], []))
 
+    def test_one_result_per_dedup_key(self):                                    # triage 225
+        f = normalize(SEC)
+        doc = findings_to_sarif([f, dict(f, title="same issue, other title")], tool_version="0.2.0")
+        self.assertEqual(len(doc["runs"][0]["results"]), 1)
+        self.assertEqual(doc["runs"][0]["results"][0]["message"], {"text": SEC["title"]})
+
     def test_the_document_is_json_serialisable(self):
         json.dumps(findings_to_sarif([normalize(SEC)], tool_version="0.1.0"))
 
 
 class Merge(unittest.TestCase):
-    def test_merge_deduplicates_across_tools(self):
+    def test_merge_keeps_what_two_tools_report(self):                           # ruling F07: the key starts with tool and rule
         docs = fixtures()
         merged = merge(docs)
         total = sum(len(r["results"]) for d in docs for r in d["runs"])
         self.assertEqual(len(merged["runs"]), 2)
-        self.assertEqual(sum(len(r["results"]) for r in merged["runs"]), total - 1)
+        self.assertEqual(sum(len(r["results"]) for r in merged["runs"]), total)
         self.assertEqual([r["tool"]["driver"]["name"] for r in merged["runs"]], ["opengrep", "trivy"])
-        self.assertEqual([x["ruleId"] for x in merged["runs"][1]["results"]], ["AVD-DEMO-0001"])
+        self.assertEqual([x["ruleId"] for x in merged["runs"][1]["results"]], ["CWE-798", "AVD-DEMO-0001"])
         self.assertEqual((merged["version"], merged["$schema"]),
                          ("2.1.0", "https://json.schemastore.org/sarif-2.1.0.json"))
+
+    def test_merge_drops_a_repeat_of_the_same_tool_and_rule(self):
+        a = fixtures()[0]
+        merged = merge([a, copy.deepcopy(a)])
+        self.assertEqual([len(r["results"]) for r in merged["runs"]], [2, 0])
 
     def test_merge_does_not_change_its_inputs(self):
         docs = fixtures()
@@ -100,20 +111,36 @@ class Merge(unittest.TestCase):
 
     def test_a_fingerprint_decides_before_the_location(self):
         a, b = fixtures()
+        b["runs"][0]["tool"]["driver"]["name"] = "opengrep"                  # one tool, so the fingerprint decides
         for doc, value in ((a, "same"), (b, "same")):
             doc["runs"][0]["results"][0]["partialFingerprints"] = {"k": value}
         b["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]["startLine"] = 99
         merged = merge([a, b])
         self.assertEqual(sum(len(r["results"]) for r in merged["runs"]), 3)
         run = a["runs"][0]
-        self.assertEqual(result_key(run["results"][0], run), ("same",))
-        self.assertEqual(result_key(run["results"][1], run), ("src/db.py", 40, "CWE-89"))
+        self.assertEqual(result_key(run["results"][0], run), ("opengrep", "CWE-798", "same"))
+        self.assertEqual(result_key(run["results"][1], run), ("opengrep", "CWE-89", ("src/db.py", 40)))
+
+    def test_an_empty_fingerprint_does_not_decide(self):                        # Betterleaks leaves commitSha empty
+        run = {"tool": {"driver": {"name": "betterleaks"}}}
+        a = {"ruleId": "R", "partialFingerprints": {"commitSha": "", "email": ""},
+             "locations": [{"physicalLocation": {"artifactLocation": {"uri": "a.py"}, "region": {"startLine": 1}}}]}
+        b = dict(a, locations=[{"physicalLocation": {"artifactLocation": {"uri": "b.py"}, "region": {"startLine": 1}}}])
+        self.assertNotEqual(result_key(a, run), result_key(b, run))
+        self.assertEqual(result_key(a, run), ("betterleaks", "R", ("a.py", 1)))
 
     def test_the_key_resolves_an_artifact_index(self):
         run = {"artifacts": [{"location": {"uri": "src/x.py"}}],
                "results": [{"ruleId": "R1", "locations": [{"physicalLocation": {
                    "artifactLocation": {"index": 0}, "region": {"startLine": 5}}}]}]}
-        self.assertEqual(result_key(run["results"][0], run), ("src/x.py", 5, "R1"))
+        self.assertEqual(result_key(run["results"][0], run), (None, "R1", ("src/x.py", 5)))
+
+    def test_result_key_includes_tool_and_rule(self):                           # triage 224
+        run_a = {"tool": {"driver": {"name": "opengrep"}}}
+        run_b = {"tool": {"driver": {"name": "trivy"}}}
+        r = {"ruleId": "R1", "partialFingerprints": {"x": "same"}}
+        self.assertNotEqual(result_key(r, run_a), result_key(r, run_b))
+        self.assertNotEqual(result_key(r, run_a), result_key(dict(r, ruleId="R2"), run_a))
 
     def test_a_result_that_is_not_an_object_is_kept(self):
         doc = {"version": "2.1.0", "runs": [{"results": ["odd", "odd", {"ruleId": "R"}]}]}
