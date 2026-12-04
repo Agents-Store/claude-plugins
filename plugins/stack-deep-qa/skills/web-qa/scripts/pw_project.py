@@ -6,9 +6,11 @@ flow's class, up to N attempts; a flow above observe gets `sandbox.py reset` bet
 `{"attempts": [{"n", "exit", "report", "log"}]}` and exits 0 when the attempts ran, whatever their result. Before it
 runs anything it refuses (exit 2) a spec, or a helper under `specs/`, whose code reaches around the browser
 policy: it takes `request`, `browser` or `playwright` from the test arguments, or uses `.request`, `.browser()`,
-`newContext(`, `launch(`, `launchPersistentContext(` or `connectOverCDP(`. The scan skips comments and string
-text; it is a small scanner, not a parser. When the
-guard asks for an approval or refuses to start the spec, the loop stops and that exit code (3, 4 or 125) is
+`newContext(`, `launch(`, `launchPersistentContext(` or `connectOverCDP(`; it imports anything but the deep-qa
+fixture, a helper inside `specs/` or a Node builtin that cannot reach the network (`@playwright/test` included;
+`import type` is allowed), loads a module with a non-literal `require(` or `import(`, or calls Node's global `fetch`,
+`XMLHttpRequest` or `new WebSocket(` outside the first argument of `page.evaluate` and its relatives. The scan
+skips comments and string text; it is a small scanner, not a parser. When the guard asks for an approval or refuses to start the spec, the loop stops and that exit code (3, 4 or 125) is
 returned. Other exit codes: 2 usage, 4 a tool is not installed or the base URL is outside the scope, 5 bad state.
 """
 from __future__ import annotations
@@ -20,6 +22,7 @@ sys.dont_write_bytecode = True
 import argparse
 import json
 import os
+import posixpath
 import re
 import shutil
 from pathlib import Path
@@ -166,12 +169,15 @@ _PATTERN_ASSIGNED = re.compile(r"\{([^{}]*)\}\s*=(?![=>])")
 
 class _Code:
     """The code of a TypeScript or JavaScript file with comments and string text blanked out; template
-    expressions (`${...}`) stay code. `keys` holds string literals written as `[...]` property keys."""
+    expressions (`${...}`) stay code. `keys` holds string literals written as `[...]` property keys. Each string
+    or template leaves the marker `\\x01N\\x02` in the code; `strings[N]` is its text, or None for a template that
+    has expressions."""
 
     def __init__(self, text: str) -> None:
         self.text = text
         self.out: List[str] = []
         self.keys: List[str] = []
+        self.strings: List[Optional[str]] = []
         self.end = self.run(0, False)
 
     def tail(self) -> str:
@@ -195,7 +201,7 @@ class _Code:
                     j += 2 if text[j] == "\\" else 1
                 if self.tail().endswith("["):
                     self.keys.append(text[i + 1:j])
-                self.out.append(" ")
+                self.mark(text[i + 1:j])
                 i = j + 1
             elif c == "`":
                 i = self.template(i + 1)
@@ -234,14 +240,117 @@ class _Code:
                 i += 1
         if plain and self.tail().endswith("["):
             self.keys.append(text[start:i])
-        self.out.append(" ")
+        self.mark(text[start:i] if plain else None)
         return i + 1
 
+    def mark(self, content: Optional[str]) -> None:
+        self.out.append(" \x01%d\x02 " % len(self.strings))
+        self.strings.append(content)
 
-def refused_token(text: str) -> Optional[str]:
+
+_MARKER = r"\x01(\d+)\x02"
+_FROM = re.compile(r"\bfrom\s*" + _MARKER)
+_SIDE_EFFECT = re.compile(r"\bimport\s*" + _MARKER)
+_LOAD = re.compile(r"(?<![\w$.])(?:require|import)\s*\(")
+_LITERAL_ARGUMENT = re.compile(r"\s*" + _MARKER + r"\s*[,)]")
+_HEAD = re.compile(r"\b(?:import|export)\b")
+_TYPE_ONLY = re.compile(r"(?:import|export)\s+type\s+(?:[{*]|(?!from\b)[A-Za-z_$])")
+_IN_BROWSER = re.compile(r"\.\s*(?:evaluate|evaluateHandle|addInitScript|evaluateAll|\$eval|\$\$eval|waitForFunction)"
+                         r"\s*(?:<[^()]*>)?\s*\(")
+_NODE_GLOBALS = ((re.compile(r"(?<![\w$.])fetch\s*\("), "fetch("),
+                 (re.compile(r"\b(?:globalThis|global)\s*\.\s*fetch\b"), "globalThis.fetch"),
+                 (re.compile(r"\bXMLHttpRequest\b"), "XMLHttpRequest"),
+                 (re.compile(r"\bnew\s+WebSocket\s*\("), "new WebSocket("))
+FIXTURE_MODULES = ("deep-qa-fixture", "deep-qa-fixture.ts", "deep-qa-fixture.js")
+NODE_NETWORK = frozenset(("http", "https", "http2", "net", "tls", "dgram", "dns", "child_process", "worker_threads",
+                          "cluster", "vm", "inspector"))
+NODE_BUILTINS = frozenset((
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram",
+    "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net",
+    "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline", "repl", "stream", "string_decoder",
+    "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib"))
+NODE_PREFIXED_ONLY = frozenset(("test", "sea", "sqlite"))
+
+
+def _clip(text: str) -> str:
+    return "".join(c if c.isprintable() else "?" for c in text[:80])
+
+
+def _module_problem(source: str, directory: str) -> Optional[str]:
+    """Why a spec may not import `source` (None when it may). `directory` is the importing file's folder
+    relative to the project, as posix text. Allowed: the deep-qa fixture, a relative path that stays inside
+    specs/, and a Node builtin that cannot open a network connection or a process."""
+    if source.startswith("./") or source.startswith("../") or source in (".", ".."):
+        resolved = posixpath.normpath(posixpath.join(directory, source))
+        if resolved in FIXTURE_MODULES or resolved == "specs" or resolved.startswith("specs/"):
+            return None
+        return "import of '%s' (a path outside specs/ that is not the deep-qa fixture)" % _clip(source)
+    name = source[5:] if source.startswith("node:") else source
+    base = name.split("/", 1)[0]
+    if base in NODE_NETWORK:
+        return "import of '%s' (a Node module that can reach the network or start a process)" % _clip(source)
+    if base in NODE_BUILTINS or (source.startswith("node:") and base in NODE_PREFIXED_ONLY):
+        return None
+    return "import of '%s'" % _clip(source)
+
+
+def _first_argument(code: str, start: int) -> Tuple[int, int]:
+    """The span of the first call argument; `start` is just after the opening parenthesis."""
+    depth, i = 0, start
+    while i < len(code):
+        c = code[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif c == "," and depth == 0:
+            break
+        i += 1
+    return start, i
+
+
+def _module_token(scan: "_Code", code: str, directory: str) -> Optional[str]:
+    sources: List[Tuple[int, str]] = []
+    for found in _FROM.finditer(code):
+        heads = list(_HEAD.finditer(code, 0, found.start()))
+        if heads and _TYPE_ONLY.match(code, heads[-1].start(), found.start() + 4):
+            continue                              # import type / export type: erased before anything runs
+        sources.append((found.start(), scan.strings[int(found.group(1))] or ""))
+    for found in _SIDE_EFFECT.finditer(code):
+        sources.append((found.start(), scan.strings[int(found.group(1))] or ""))
+    for found in _LOAD.finditer(code):
+        literal = _LITERAL_ARGUMENT.match(code, found.end())
+        if literal is None or scan.strings[int(literal.group(1))] is None:
+            return "non-literal %s" % code[found.start():found.end()].replace(" ", "")
+        sources.append((found.start(), scan.strings[int(literal.group(1))] or ""))
+    for _position, source in sorted(sources):
+        problem = _module_problem(source, directory)
+        if problem is not None:
+            return problem
+    return None
+
+
+def _node_global_token(code: str) -> Optional[str]:
+    """A global that sends a request from Node, outside the browser: it skips the routes, the WebSocket handler
+    and the resolver rule. Inside the first argument of page.evaluate and its relatives the call runs in the page."""
+    spans = []
+    for found in _IN_BROWSER.finditer(code):
+        spans.append(_first_argument(code, found.end()))
+    hits = []
+    for pattern, token in _NODE_GLOBALS:
+        for found in pattern.finditer(code):
+            if not any(a <= found.start() < b for a, b in spans):
+                hits.append((found.start(), token))
+    return min(hits)[1] if hits else None
+
+
+def refused_token(text: str, directory: str = "specs") -> Optional[str]:
     """The first way `text` reaches around the browser policy, or None. Not a parser: it reads code with
     comments and string text skipped, so a name built at run time (`page['req' + 'uest']`) is not seen; the
-    run-time denial in the fixture and the Chromium resolver rule are the other layers."""
+    run-time denial in the fixture and the Chromium resolver rule are the other layers. `directory` is the
+    folder of the file, relative to the project, for judging relative imports."""
     scan = _Code(text)
     code = "".join(scan.out)
     for key in scan.keys:
@@ -260,7 +369,7 @@ def refused_token(text: str) -> Optional[str]:
                 name = re.split(r"[:=]", part.strip().lstrip("."))[0].strip()
                 if name in _NAMES_BANNED:
                     return "destructured %s" % name
-    return None
+    return _module_token(scan, code, directory) or _node_global_token(code)
 
 
 def _scan_files(project: Path, spec: str) -> List[Path]:
@@ -277,10 +386,11 @@ def check_spec(project: Path, spec: str) -> None:
     for path in _scan_files(project, spec):
         if path.stat().st_size > MAX_SPEC_BYTES:
             raise Refused("%s is larger than %d bytes" % (path.name, MAX_SPEC_BYTES))
-        token = refused_token(path.read_bytes().decode("utf-8", "replace"))
+        relative = path.relative_to(project)
+        token = refused_token(path.read_bytes().decode("utf-8", "replace"), relative.parent.as_posix())
         if token is not None:
-            raise Refused("%s reaches around the browser policy (%s): use the page and context fixtures from "
-                          "deep-qa-fixture.ts and drive the app through the page" % (path.relative_to(project), token))
+            raise Refused("%s reaches around the browser policy (%s): import test and expect from the deep-qa "
+                          "fixture (deep-qa-fixture.ts) and drive the app through the page" % (relative, token))
 
 
 def _save_log(path: Path, out: str, err: str) -> None:

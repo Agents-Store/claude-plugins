@@ -154,12 +154,94 @@ REFUSED = [
 ]
 
 
+FIXTURE_IMPORT = "import { test, expect } from '../deep-qa-fixture.ts';\n"
+ALLOWED_SPECS = [
+    ("the fixture, with .ts", FIXTURE_IMPORT, "specs"),
+    ("the fixture, without an extension", "import { test } from '../deep-qa-fixture';", "specs"),
+    ("the fixture, with .js", "import { test } from '../deep-qa-fixture.js';", "specs"),
+    ("the fixture from a helper folder", "import { test } from '../../deep-qa-fixture.ts';", "specs/helpers"),
+    ("a helper inside specs/", FIXTURE_IMPORT + "import { login } from './helpers/login';", "specs"),
+    ("a helper next to the helper", "import { x } from '../shared/x.ts'; import { y } from './y';", "specs/helpers"),
+    ("Node builtins that cannot reach the network",
+     FIXTURE_IMPORT + "import path from 'node:path'; import fs from 'fs'; import 'fs/promises'; import t from 'node:test';",
+     "specs"),
+    ("a type-only import of Playwright", "import type { Page } from '@playwright/test';\n" + FIXTURE_IMPORT, "specs"),
+    ("a type-only re-export", "export type { Page } from '@playwright/test';", "specs"),
+    ("a literal require of a builtin", "const p = require('node:path');", "specs"),
+    ("a literal dynamic import of a helper", "const m = await import('./helpers/x');", "specs"),
+    ("fetch, XMLHttpRequest and WebSocket inside page.evaluate",
+     "await page.evaluate(() => fetch('/x').then((r) => r.text()));\n"
+     "await page.evaluate(async (u) => { new WebSocket(u); new XMLHttpRequest(); return globalThis.fetch(u); }, url);", "specs"),
+    ("the same inside evaluateHandle and addInitScript, on a frame",
+     "await page.addInitScript(() => { fetch('/a'); });\nawait frame.evaluateHandle(() => fetch('/b'));", "specs"),
+    ("the tokens in comments, strings and templates",
+     "// fetch('x'); new WebSocket('x'); import x from 'ws'\n/* require('undici') */\n"
+     "const a = \"fetch('x') new WebSocket(1) import 'ws'\"; const b = `XMLHttpRequest import('x')`;", "specs"),
+    ("route.fetch and other .fetch( calls are the fixture's to deny", "await route.fetch(); await client.fetch('x');", "specs"),
+]
+REFUSED_MODULES = [
+    ("import of '@playwright/test'", "import { test, expect } from '@playwright/test';", "specs"),
+    ("import of 'playwright'", "import { chromium } from 'playwright';", "specs"),
+    ("import of 'playwright-core'", "import { request } from 'playwright-core';", "specs"),
+    ("import of 'undici'", "import { fetch } from 'undici';", "specs"),
+    ("import of 'ws'", "import WebSocket from 'ws';", "specs"),
+    ("import of 'axios'", "import axios from 'axios';", "specs"),
+    ("import of 'node-fetch'", "import f from 'node-fetch';", "specs"),
+    ("import of 'ws'", "import 'ws';", "specs"),
+    ("import of 'undici'", "export * from 'undici';", "specs"),
+    ("import of 'ws'", "const w = require('ws');", "specs"),
+    ("import of 'undici'", "const w = await import('undici');", "specs"),
+    ("import of '@playwright/test'", "import { type Page } from '@playwright/test';", "specs"),
+    ("import of 'x'", "import type from 'x';", "specs"),
+    ("import of '../../elsewhere/x.ts'", FIXTURE_IMPORT + "import { x } from '../../elsewhere/x.ts';", "specs"),
+    ("import of '../policy.ts'", "import { allowed } from '../policy.ts';", "specs"),
+    ("import of '../../x'", "import { x } from '../../x';", "specs/helpers"),
+    ("non-literal require(", "const w = require(name);", "specs"),
+    ("non-literal require(", "const w = require('a' + b);", "specs"),
+    ("non-literal import(", "const w = await import(`./${name}`);", "specs"),
+    ("non-literal import(", "const w = await import(name);", "specs"),
+]
+for _family in ("http", "https", "http2", "net", "tls", "dgram", "dns", "child_process", "worker_threads", "cluster",
+                "vm", "inspector"):
+    for _spelling in (_family, "node:" + _family, _family + "/promises", "node:" + _family + "/promises"):
+        REFUSED_MODULES.append(("import of '%s'" % _spelling, "import x from '%s';" % _spelling, "specs"))
+REFUSED_GLOBALS = [
+    ("fetch(", "const r = await fetch('http://x.example.test/');"),
+    ("fetch(", "await page.evaluate(() => 1, fetch('http://x.example.test/'));"),
+    ("globalThis.fetch", "const f = globalThis.fetch;"),
+    ("globalThis.fetch", "await global.fetch('http://x.example.test/');"),
+    ("XMLHttpRequest", "const x = new XMLHttpRequest();"),
+    ("new WebSocket(", "const w = new WebSocket('wss://x.example.test/');"),
+]
+
+
 class SpecScan(unittest.TestCase):
     def test_normal_spec_is_not_refused(self):
         self.assertIsNone(pw_project.refused_token(NORMAL_SPEC))
 
     def test_each_way_around_the_policy_is_named(self):
         for token, code in REFUSED:
+            with self.subTest(code=code):
+                found = pw_project.refused_token(code)
+                self.assertIsNotNone(found, code)
+                self.assertIn(token, found)
+
+
+class SpecModules(unittest.TestCase):
+    def test_allowed_imports_and_browser_side_calls_pass(self):
+        for name, code, directory in ALLOWED_SPECS:
+            with self.subTest(name):
+                self.assertIsNone(pw_project.refused_token(code, directory))
+
+    def test_each_refused_module_is_named(self):
+        for token, code, directory in REFUSED_MODULES:
+            with self.subTest(code=code, directory=directory):
+                found = pw_project.refused_token(code, directory)
+                self.assertIsNotNone(found, code)
+                self.assertIn(token, found)
+
+    def test_node_globals_that_send_requests_are_refused_outside_the_browser(self):
+        for token, code in REFUSED_GLOBALS:
             with self.subTest(code=code):
                 found = pw_project.refused_token(code)
                 self.assertIsNotNone(found, code)
@@ -206,3 +288,24 @@ class SpecRefusal(ProjectCase):
         self.assertEqual(code, 2)
         self.assertIn("specs/helpers/login.ts", err)
         self.assertIn("newContext(", err)
+
+    def test_a_spec_imported_the_usual_way_is_refused_with_the_way_out(self):
+        self.write_flow("observe")
+        self.put("checkout.spec.ts", "import { test, expect } from '@playwright/test';\ntest('a', async ({ page }) => {});")
+        code, err = self.run_test()
+        self.assertEqual((code, self.calls), (2, []))
+        self.assertIn("specs/checkout.spec.ts", err)
+        self.assertIn("import of '@playwright/test'", err)
+        self.assertIn("deep-qa fixture", err)
+        self.assertIn("drive the app through the page", err)
+
+    def test_a_helper_in_a_subfolder_may_import_the_fixture_by_its_own_relative_path(self):
+        self.write_flow("observe")
+        self.put("checkout.spec.ts", NORMAL_SPEC)
+        self.put("helpers/login.ts", "import { expect } from '../../deep-qa-fixture.ts';\nexport const x = expect;")
+        self.assertEqual(self.run_test()[0], 0)
+        self.put("helpers/login.ts", "import { expect } from '../deep-qa-fixture.ts';\nconst r = await fetch('http://x.example.test/');")
+        code, err = self.run_test()
+        self.assertEqual(code, 2)
+        self.assertIn("specs/helpers/login.ts", err)
+        self.assertIn("fetch(", err)
