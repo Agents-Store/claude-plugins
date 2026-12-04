@@ -3,7 +3,9 @@
 `build` turns the scope's targets and third parties into `deep-qa/browser-policy@1` and a playwright-cli config.
 The policy is enforced in three layers: a route allowlist in the Playwright fixture, closed WebSockets and no
 service workers, and a Chromium host-resolver rule that sends every unlisted host name nowhere (which also stops
-redirect hops, which routes do not see). `allowed` here and `allowed` in `assets/policy.ts` are the same
+redirect hops, which routes do not see). The rule lists every scope host, IP literals included: Chromium maps a literal
+address to nothing as well, so a scope with an IP host would otherwise fail closed (IPv6 is listed bare, without
+brackets: the bracketed form does not match). `allowed` here and `allowed` in `assets/policy.ts` are the same
 algorithm. The playwright-cli config is no security boundary: its README says so, and the guard wrapper and
 the resolver rule are. Exit codes: 0 ok, 2 usage, 5 scope or state invalid.
 """
@@ -14,7 +16,6 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
-import ipaddress
 import os
 import re
 from pathlib import Path
@@ -140,14 +141,6 @@ def _origin_entry(text: str) -> Optional[Origin]:
     return _entry(scheme, parsed.host, port)
 
 
-def _is_ip(host: str) -> bool:
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return True
-
-
 def _add(entries: List[Origin], entry: Origin) -> None:
     if entry not in entries:
         entries.append(entry)
@@ -188,7 +181,8 @@ def build(view: Mapping[str, Any]) -> dict:
             skipped.append({"target": "third_party[%d]" % number, "reason": NON_ASCII_REASON})
         else:
             _add(third, entry)
-    names = sorted({e["host"] for e in listed + third if not _is_ip(e["host"])})
+    # every host, IP literals included: Chromium's `MAP * ~NOTFOUND` maps a literal address too (IPv6 bare, no brackets)
+    names = sorted({e["host"] for e in listed + third})
     rules = "MAP * ~NOTFOUND" + "".join(", EXCLUDE %s" % name for name in names)
     return {"schema": POLICY_SCHEMA, "targets": listed, "third_party": third,
             "third_party_methods": list(READ_METHODS), "host_resolver_rules": rules,

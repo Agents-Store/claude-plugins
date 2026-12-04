@@ -73,15 +73,27 @@ class Policy(unittest.TestCase):
         self.assertEqual(POLICY["host_resolver_rules"],
                          "MAP * ~NOTFOUND, EXCLUDE cdn.example.test, EXCLUDE localhost, EXCLUDE shop.example.test")
 
-    def test_ip_hosts_need_no_resolver_exclusion(self):
+    def test_ip_hosts_are_excluded_from_the_resolver_rule_too(self):         # Ruling T8-r1
         view = {"targets": [{"id": "ip", "kind": "host", "match": "192.0.2.7", "env": "local", "classes": ["observe"]},
                             {"id": "v6", "kind": "url", "match": "http://[2001:db8::1]:8080/", "env": "local",
-                             "classes": ["observe"]}], "third_party": []}
+                             "classes": ["observe"]},
+                            {"id": "loop", "kind": "host", "match": "::1", "env": "local", "classes": ["observe"]},
+                            {"id": "name", "kind": "host", "match": "localhost", "env": "local", "classes": ["observe"]}],
+                "third_party": ["http://198.51.100.9:8000"]}
         policy = origins.build(view)
-        self.assertEqual(policy["host_resolver_rules"], "MAP * ~NOTFOUND")
+        # Chromium's `MAP * ~NOTFOUND` maps a literal address as well; an IPv6 literal is listed bare, because the
+        # bracketed form did not match in a headless Chromium check (and the bare form did)
+        self.assertEqual(policy["host_resolver_rules"],
+                         "MAP * ~NOTFOUND, EXCLUDE 192.0.2.7, EXCLUDE 198.51.100.9, EXCLUDE 2001:db8::1, "
+                         "EXCLUDE ::1, EXCLUDE localhost")
+        self.assertNotIn("[", policy["host_resolver_rules"])
         self.assertTrue(origins.allowed(policy, "http://192.0.2.7:9000/"))
         self.assertTrue(origins.allowed(policy, "http://[2001:db8::1]:8080/x"))
         self.assertFalse(origins.allowed(policy, "http://[2001:db8::1]:8081/x"))
+        self.assertTrue(origins.allowed(policy, "http://198.51.100.9:8000/lib.js"))
+        self.assertFalse(origins.allowed(policy, "http://198.51.100.10:8000/lib.js"))
+        cfg = origins.cli_config(policy)
+        self.assertIn("--host-resolver-rules=" + policy["host_resolver_rules"], cfg["browser"]["launchOptions"]["args"])
 
     def test_non_ascii_hosts_are_skipped(self):
         view = {"targets": [{"id": "idn", "kind": "host", "match": "bücher.example.test", "env": "local",
