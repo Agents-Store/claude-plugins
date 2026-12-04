@@ -169,6 +169,76 @@ class Scan(unittest.TestCase):
         self.assertEqual(self.notes()[0]["scanner"], "trufflehog")
         self.assertEqual((self.notes()[0]["exit"], self.notes()[0]["results"]), (0, 3))
 
+    def test_a_truffle_row_without_a_line_is_kept_and_reaches_a_candidate(self):       # final review I5
+        import static_import
+        rows = [{"SourceMetadata": {"Data": {"Filesystem": {"file": "/src/app/.env"}}}, "DetectorName": "AWS",
+                 "Raw": FAKE, "RawV2": FAKE, "Redacted": "fake-exa...", "ExtraData": {"a": FAKE}},
+                {"SourceMetadata": {"Data": {"Filesystem": {"file": "/src/b.py", "line": 7}}}, "DetectorName": "Slack",
+                 "Raw": FAKE},
+                {"SourceMetadata": {"Data": {"Filesystem": {"file": "/src/c.py", "line": "x"}}}, "DetectorName": "Github",
+                 "Raw": FAKE},
+                {"SourceMetadata": {"Data": {"Filesystem": {"line": 3}}}, "DetectorName": "NoFile", "Raw": FAKE},
+                {"SourceMetadata": {}, "Raw": FAKE}]
+        text = "\n".join(json.dumps(r) for r in rows)
+
+        def fake(argv, **kw):
+            return (0, text, "") if argv[:2] == ["docker", "run"] else (0, "", "")
+        with mock.patch.object(static_scan, "RUNNER", fake):
+            self.assertEqual(call(["--root", str(self.root), "run", "--run", RUN, "--tool", "trufflehog"]), 0)
+        kept = [json.loads(line) for line in (self.run_dir / "evidence/security/trufflehog/trufflehog.ndjson")
+                .read_text().splitlines()]
+        self.assertEqual([r["DetectorName"] for r in kept], ["AWS", "Slack", "Github"])
+        self.assertEqual(kept[0]["SourceMetadata"]["Data"]["Filesystem"], {"file": "/src/app/.env"})
+        self.assertEqual(kept[1]["SourceMetadata"]["Data"]["Filesystem"], {"file": "/src/b.py", "line": 7})
+        self.assertEqual(kept[2]["SourceMetadata"]["Data"]["Filesystem"], {"file": "/src/c.py"})
+        self.assertNotIn(FAKE, (self.run_dir / "evidence/security/trufflehog/trufflehog.ndjson").read_text())
+        self.assertEqual(self.notes()[0]["results"], 3)
+        found = static_import.candidates(self.run_dir)
+        self.assertEqual(sorted(c["location"].get("file") for c in found["candidates"]), ["app/.env", "b.py", "c.py"])
+        self.assertNotIn(FAKE, json.dumps(found))
+
+    def scan(self, tool, code, *, out="", report=None):
+        """Run one scanner through a fake runner; `report` is written into its `/out` folder as `(name, text)`."""
+        def fake(argv, **kw):
+            if argv[:2] != ["docker", "run"]:
+                return 0, "", ""
+            if report is not None:
+                folder = Path(next(w for w in argv if w.endswith(":/out:rw")).split(":")[0])
+                (folder / report[0]).write_text(report[1])
+            return code, out, "scanner said: token=abc123def456 stopped"
+        stdout = io.StringIO()
+        with mock.patch.object(static_scan, "RUNNER", fake), contextlib.redirect_stdout(stdout):
+            self.assertEqual(static_scan.main(["--root", str(self.root), "run", "--run", RUN, "--tool", tool]), 0)
+        (row,) = json.loads(stdout.getvalue())["scanners"]
+        note = [n for n in self.notes() if n.get("scanner") == tool][-1]
+        return row, note
+
+    def test_a_scanner_that_crashed_or_timed_out_is_failed_not_ran(self):             # final review I3
+        sarif = (PLUGIN / "tests/fixtures/sarif/betterleaks.sarif").read_text()
+        for code in (2, 124, 125, 126, 127, 137, -9):
+            row, note = self.scan("betterleaks", code, report=("betterleaks.sarif", sarif))
+            self.assertEqual((row["status"], row["exit"], row["results"]), ("failed", code, 0), code)
+            self.assertEqual((note["status"], note["exit"], note["results"]), ("failed", code, 0), code)
+            self.assertNotIn("abc123def456", json.dumps([row, note]))
+            self.assertIn("scanner said", note["error"])
+            evidence = self.run_dir / "evidence/security/betterleaks"
+            self.assertEqual(list(evidence.glob("*")) if evidence.exists() else [], [], code)    # a failed scan leaves nothing
+        for code in (0, 1):
+            row, note = self.scan("betterleaks", code, report=("betterleaks.sarif", sarif))
+            self.assertEqual((row["status"], note["status"]), ("ran", "ran"), code)
+            self.assertGreater(row["results"], 0)
+
+    def test_a_scanner_whose_report_is_missing_is_failed(self):                        # final review I3
+        row, note = self.scan("betterleaks", 0)
+        self.assertEqual((row["status"], note["status"], row["results"]), ("failed", "failed", 0))
+        self.assertIn("no report file betterleaks.sarif", note["error"])
+        row, note = self.scan("syft", 0)
+        self.assertEqual(row["status"], "failed")
+
+    def test_trufflehog_with_nothing_to_report_is_a_clean_run(self):                  # final review I3
+        row, note = self.scan("trufflehog", 0, out="")
+        self.assertEqual((row["status"], note["status"], row["results"]), ("ran", "ran", 0))
+
     def test_raw_folder_is_removed_when_the_scanner_fails(self):
         holder = {}
 

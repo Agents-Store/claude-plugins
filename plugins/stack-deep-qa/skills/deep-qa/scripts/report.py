@@ -74,7 +74,7 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "flows": "Flows", "blocked_origins": "Blocked origins", "scanners": "Static scanners",
         "th_count": "Flows", "th_origin": "Origin", "th_method": "Method", "th_scanner": "Scanner",
         "th_results": "Results", "th_seconds": "Seconds", "flows_unreadable": "flows.json is unreadable",
-        "scan_ran": "ran, exit", "scan_skipped": "skipped",
+        "scan_ran": "ran, exit", "scan_failed": "failed, exit", "scan_skipped": "skipped",
         "dynamic_skipped": "dynamic security: not in this version (plan 3)",
         "redirect_risk": "residual risk, IP-literal redirect: the guard reads command lines, not responses, so only the browser's host-resolver rule and the sandbox network stop a redirect from an allowed host to an IP literal",
     },
@@ -100,7 +100,7 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "flows": "Потоки", "blocked_origins": "Заблокированные источники", "scanners": "Статические сканеры",
         "th_count": "Потоков", "th_origin": "Источник", "th_method": "Метод", "th_scanner": "Сканер",
         "th_results": "Результатов", "th_seconds": "Секунд", "flows_unreadable": "flows.json не читается",
-        "scan_ran": "выполнен, код", "scan_skipped": "пропущен",
+        "scan_ran": "выполнен, код", "scan_failed": "сбой, код", "scan_skipped": "пропущен",
         "dynamic_skipped": "динамическая проверка безопасности: нет в этой версии (план 3)",
         "redirect_risk": "остаточный риск, редирект на IP-адрес: охрана читает командные строки, а не ответы, поэтому редирект с разрешённого хоста на IP-адрес останавливают только правило разрешения имён браузера и сеть песочницы",
     },
@@ -266,6 +266,13 @@ def _scanner_rows(entries: List[dict], text: Mapping[str, str]) -> List[Tuple[st
             continue
         if "skipped" in detail:
             rows.append((detail["scanner"], "%s: %s" % (text["scan_skipped"], detail["skipped"]), "-", "-"))
+            continue
+        if detail.get("status") == "failed":       # it did not scan: no results figure, and the reason after the exit code
+            reason = detail.get("error")
+            outcome = "%s %s" % (text["scan_failed"], detail.get("exit"))
+            if isinstance(reason, str) and reason:
+                outcome += ": " + reason
+            rows.append((detail["scanner"], outcome, "-", str(detail.get("seconds", "-"))))
             continue
         outcome = "%s %s" % (text["scan_ran"], detail.get("exit"))
         rows.append((detail["scanner"], outcome, str(detail.get("results", "-")), str(detail.get("seconds", "-"))))

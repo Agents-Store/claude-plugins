@@ -75,6 +75,20 @@ def rp(root, *args):
 
 
 class FlowsBlockedAndScanners(unittest.TestCase):
+    def test_a_failed_scanner_is_shown_as_failed_with_no_results(self):                # final review I3
+        root, rid, run = make_run(self)
+        ledger_note(run, {"scanner": "trivy", "status": "failed", "exit": 137, "results": 0, "seconds": 4.5,
+                          "error": "killed"})
+        ledger_note(run, {"scanner": "syft", "status": "ran", "exit": 0, "results": 120, "seconds": 2})
+        text = render_run(root, rid, run)
+        trivy = next(line for line in text.splitlines() if line.startswith("| trivy "))
+        syft = next(line for line in text.splitlines() if line.startswith("| syft "))
+        self.assertIn("failed, exit 137", trivy)
+        self.assertNotIn("ran", trivy)
+        self.assertIn(" - ", trivy)                                           # no results figure for a scan that did not run
+        self.assertIn("ran, exit 0", syft)
+        self.assertIn("120", syft)
+
     def test_flows_blocked_origins_and_static_scanners(self):
         root, rid, run = make_run(self)
         (run / "flows.json").write_text(json.dumps({"schema": "deep-qa/flows@1", "flows": [

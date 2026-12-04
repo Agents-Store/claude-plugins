@@ -112,7 +112,10 @@ Flags, licences and what is unverified: [scanners](references/scanners.md).
 | `static_scan.py` | done | usage, unknown scanner, no such run | `update-db` without `--yes` | image or database missing, download failed | bad state |
 | `static_import.py` | written or stored | usage, a bad decision | | | no scanner output could be read, state unwritable |
 
-A scanner's own exit code is in the ledger note (`exit`); most tools exit 1 when they found something.
+A scanner's own exit code is in the ledger note (`exit`); most tools exit 1 when they found something. An exit outside 0 and 1
+(a crash, a timeout, a container the engine refused) or a missing report file makes the note `"status": "failed"` with the masked
+reason in `error`: the report shows `failed, exit N`, the scan counts as not run, and nothing of it is kept as evidence. A failed
+scan is never a clean one.
 
 ## References
 

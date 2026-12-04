@@ -17,8 +17,9 @@ Every scanner container carries the run label (`deep-qa.run=<run>`), so `sandbox
 a scan that the runner stops at its timeout (exit 124) removes the containers of its run at once. (Static scans do not go through
 `qa_guard.py run`: it needs a target and a scope, and these touch none.)
 
-Each scanner leaves one ledger `note`: `{"scanner", "exit", "results", "seconds"}`, or `{"scanner", "skipped"}` with
-the reason when it is not installed. Exit codes: 0 done, 2 usage, 3 needs `--yes`, 4 a tool, image or database is
+Each scanner leaves one ledger `note`: `{"scanner", "status", "exit", "results", "seconds"}` (`status` is `ran`, or `failed`
+for an exit outside 0 and 1 or a missing report file: a failed scan counts as not run, keeps nothing in evidence and has an
+`error` with the masked reason), or `{"scanner", "skipped"}` with the reason when it is not installed. Exit codes: 0 done, 2 usage, 3 needs `--yes`, 4 a tool, image or database is
 missing or a download failed, 5 bad state, 124, 125, 126, 127 as the runner reports them.
 """
 from __future__ import annotations
@@ -62,6 +63,9 @@ UPDATE_TIMEOUT = 1800.0
 GUARD_TIMEOUT = 60
 # a tool whose report is its standard output: `run` writes what it printed into the raw folder under this name
 STDOUT_REPORTS = {"zizmor": "zizmor.sarif", "trufflehog": "trufflehog.ndjson"}
+# the file each scanner always writes when it ran; TruffleHog prints nothing when it found nothing, so none is expected of it
+REPORT_FILES = {"opengrep": "opengrep.sarif", "osv-scanner": "osv.sarif", "syft": "sbom.cdx.json", "trivy": "trivy.sarif",
+                "zizmor": "zizmor.sarif", "betterleaks": "betterleaks.sarif", "trufflehog": None}
 # what each tool needs from the project, and the folder of the vulnerability database it reads
 LOCKFILES = frozenset((
     "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb", "Pipfile.lock",
@@ -213,8 +217,9 @@ def _trufflehog_row(row: object) -> Optional[dict]:
     data = data.get("Data") if isinstance(data, dict) else None
     where = data.get("Filesystem") if isinstance(data, dict) else None
     file, line = (where.get("file"), where.get("line")) if isinstance(where, dict) else (None, None)
-    if not isinstance(file, str) or isinstance(line, bool) or not isinstance(line, int):
+    if not isinstance(file, str):
         return None
+    has_line = isinstance(line, int) and not isinstance(line, bool)      # TruffleHog leaves out a zero or unknown line
     kept: Dict[str, object] = {}
     for key in TRUFFLEHOG_KEEP:
         value = row.get(key)
@@ -222,7 +227,10 @@ def _trufflehog_row(row: object) -> Optional[dict]:
             kept[key] = mask_text(value)
         elif isinstance(value, (bool, int)):
             kept[key] = value
-    kept["SourceMetadata"] = {"Data": {"Filesystem": {"file": file, "line": line}}}
+    location: Dict[str, object] = {"file": file}
+    if has_line:
+        location["line"] = line
+    kept["SourceMetadata"] = {"Data": {"Filesystem": location}}
     return kept
 
 
@@ -427,10 +435,20 @@ def _scan(name: str, root: Path, run_dir: Path, lock: dict, environ: Mapping[str
         seconds = round(time.monotonic() - started, 1)
         if name in STDOUT_REPORTS and out:
             (raw / STDOUT_REPORTS[name]).write_bytes(out.encode("utf-8", "replace")[:MAX_OUTPUT_BYTES])
+        wanted = REPORT_FILES[name]
+        reasons = []
+        if wanted is not None and not (raw / wanted).is_file():
+            reasons.append("no report file %s" % wanted)
         _fresh_folder(dest)
-        results, skipped = scrub_dir(name, raw, dest)
-    return {"scanner": name, "exit": code, "results": results, "seconds": seconds, "_skipped": skipped,
-            "_error": mask_text(err.strip()[-300:]) if code not in (0, 1) else ""}
+        failed = code not in (0, 1) or bool(reasons)
+        # a scanner that crashed, timed out or left no report did not scan: it counts as not run and leaves nothing
+        results, skipped = (0, 0) if failed else scrub_dir(name, raw, dest)
+    done = {"scanner": name, "status": "failed" if failed else "ran", "exit": code, "results": results,
+            "seconds": seconds, "_skipped": skipped}
+    if failed:
+        tail = mask_text(err.strip()[-300:])
+        done["error"] = "; ".join(reasons + ([tail] if tail else []))
+    return done
 
 
 def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -457,12 +475,12 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             continue
         done = _scan(name, root, run_dir, lock, environ)
         _note(root, args.run, {k: v for k, v in done.items() if not k.startswith("_")})
-        row = {"tool": name, "status": "ran", "exit": done["exit"], "results": done["results"],
+        row = {"tool": name, "status": done["status"], "exit": done["exit"], "results": done["results"],
                "seconds": done["seconds"]}
         if done["_skipped"]:
             row["unreadable"] = done["_skipped"]
-        if done["_error"]:
-            row["error"] = done["_error"]
+        if done.get("error"):
+            row["error"] = done["error"]
         summary.append(row)
     sys.stdout.write(json.dumps({"run": args.run, "scanners": summary}) + "\n")
     return 0
