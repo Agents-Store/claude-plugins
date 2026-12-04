@@ -104,6 +104,7 @@ _WORD_SPECIAL_RE = re.compile(r"[\s'\"\\]")
 _DQUOTE_RE = re.compile(r"[\"\\]")
 _BLANKS_RE = re.compile(r"[ \t\r\f\v]+")
 _OPERATORS_RE = re.compile(r"[;&|()<>`\n]+")
+_AMP_REDIRECT_RE = re.compile(r"&(?=>)|(?<=[<>])&")      # the `&` of `&>`, `&>>`, `>&`, `<&`
 _UNQUOTED_RE = re.compile(r"[^ \t\r\f\v\n;&|()<>`'\"\\]+")
 _SUBST_RE = re.compile(r"\$\(|`")
 _ANSI_QUOTE_RE = re.compile(r"['\\]")
@@ -141,49 +142,14 @@ def _is_assign(word: str) -> bool:
     return eq > 0 and _NAME_RE.fullmatch(word, 0, eq) is not None
 
 
-_PARENS_RE = re.compile(r"[()]")
-
-
-def _substitutions(body: str) -> List[str]:
-    """The `$(...)` and backtick substitutions of an unquoted heredoc body, each from its opener to its closer.
-
-    The shell runs them. A backslash before the opener makes it text. Linear: the search goes on after each one.
-    """
-    found: List[str] = []
-    pos, size = 0, len(body)
-    while True:
-        match = _SUBST_RE.search(body, pos)
-        if match is None:
-            return found
-        if match.start() and body[match.start() - 1] == "\\":
-            pos = match.end()
-            continue
-        stop = size
-        if match.group() == "`":
-            close = body.find("`", match.end())
-            if close >= 0:
-                stop = close + 1
-        else:
-            depth, i = 1, match.end()
-            while depth:
-                paren = _PARENS_RE.search(body, i)
-                if paren is None:
-                    break
-                depth += 1 if paren.group() == "(" else -1
-                i = paren.end()
-                if depth == 0:
-                    stop = i
-        found.append(body[match.start():stop])
-        pos = stop
-
-
 def _read_bodies(text: str, start: int, pending: List[Tuple[str, bool, bool, List[str]]],
                  bodies: List[Tuple[str, List[str]]], extras: List[str]) -> int:
     """Read the heredoc bodies that begin at `start`, in order; return the index after the last one.
 
     A body runs to the first line equal to its delimiter (leading tabs stripped for `<<-`), or to the end
-    of the text when no line is. Each body is kept with the segment of its `<<`. The substitutions of a body
-    whose delimiter was not quoted are added to `extras`: the shell runs those. Linear: every line is looked at once.
+    of the text when no line is. Each body is kept with the segment of its `<<`. A body whose delimiter was not
+    quoted and that holds `$(` or a backtick is added whole to `extras`: the shell runs its substitutions, and
+    the tokenizer that reads quotes inside `$(...)` reads the text around them. Linear: every line is looked at once.
     """
     pos, size = start, len(text)
     for word, strip, quoted, segment in pending:
@@ -201,8 +167,8 @@ def _read_bodies(text: str, start: int, pending: List[Tuple[str, bool, bool, Lis
                 break
             pos = newline + 1
         bodies.append((body, segment))
-        if not quoted:
-            extras.extend(_substitutions(body))
+        if not quoted and ("$(" in body or "`" in body):
+            extras.append(body)
     pending.clear()
     return pos
 
@@ -211,15 +177,17 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
     """Split a command string into segments of words, the way a POSIX shell reads it.
 
     A segment ends at `;`, `&`, `|`, `(`, `)`, a backtick or a newline (a run of such characters is one
-    separator). A redirection (`>`, `>>`, `<`) stays in the segment as a word of its own. Quotes and
+    separator). A redirection (`>`, `>>`, `<`, and with an ampersand `N>&M`, `N<&M`, `&>`, `&>>`) stays in the
+    segment as a word of its own, without the ampersand. A `#` that starts a word outside quotes is a comment
+    to the end of the line. Quotes and
     backslashes work as in a shell; `$'...'` and `$"..."` lose the `$`. The words around a `$(...)` or a
     backtick pair are one command: `echo $(date) st` is the segments `echo $ st` and `date`.
     A `$(` or a backtick inside double quotes starts a command of its own: the second return value lists those
     commands, each opened by its `$(` or backtick. A heredoc (`<<WORD`, `<<-WORD`, quoted or not; `<<<` is a
     here-string; `<<` inside `((` is a shift) puts the text from the next line to its delimiter line in the
     third return value, with the segment that holds its `<<`: the body is text, not commands, except that an
-    unquoted delimiter lets the shell run its substitutions (they join `extras`). No comment handling:
-    `a#b; c` runs `c`. Raises _Syntax on an unclosed quote or a trailing backslash.
+    unquoted delimiter lets the shell run its substitutions (a body that holds one joins `extras`, whole).
+    Raises _Syntax on an unclosed quote or a trailing backslash.
     Linear: every step consumes at least one character and looks at each character a bounded
     number of times.
     """
@@ -268,12 +236,14 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
             arm = None                                       # `<<` without a word after it names no delimiter
             end = _OPERATORS_RE.match(text, pos).end()       # type: ignore[union-attr]
             operator = text[pos:end]
-            heredoc = operator.endswith("<<") and not operator.endswith("<<<") and not arithmetic
-            if pending and "\n" in operator:                # the line ends: the heredoc bodies follow it
+            body_follows = bool(pending) and "\n" in operator
+            if body_follows:                                 # the line ends: the heredoc bodies follow it
                 cut = pos + operator.index("\n") + 1
                 operator = text[pos:cut]
                 end = _read_bodies(text, cut, pending, bodies, extras)
-                heredoc = False
+            operator = _AMP_REDIRECT_RE.sub("", operator)    # `2>&1`, `&>`: redirections, not the `&` operator
+            heredoc = (not body_follows and not arithmetic and operator.endswith("<<")
+                       and not operator.endswith("<<<"))
             if not operator.strip("<>"):
                 current.append(operator)
             elif "(" in operator or ")" in operator or "`" in operator:
@@ -380,6 +350,9 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
                 parts.append(text[pos + 1])
                 started = quoted = True
             pos += 2
+        elif char == "#" and not started:                    # a word that starts with `#`: a comment to the end of the line
+            end = text.find("\n", pos)
+            pos = size if end < 0 else end
         else:
             match = _UNQUOTED_RE.match(text, pos)
             chunk = match.group()                             # type: ignore[union-attr]
@@ -752,18 +725,50 @@ class _Scan:
         self.segments: List[List[str]] = []
         self.peels: List[_Peel] = []
         self.unreadable: List[str] = []
+        self.scanner_line = False            # a heredoc text body has a line that starts with a scanner
+
+
+def _scanner_word(word: str) -> bool:
+    name = _base(word)
+    return name in ATTACK_TOOLS or name in ZAP_IMAGES
+
+
+def _body_has_scanner_line(body: str, budget: List[int]) -> bool:
+    """Whether a line of a heredoc text body starts, after the usual wrappers, with a scanner (ambiguous names too).
+
+    Misreading a `<<` as a heredoc can only turn the lines after it into such a body, so those lines still ask.
+    A line with an open quote is read word by word. Linear: each line is read once.
+    """
+    _charge(budget, len(body))
+    if not any(_scanner_word(word) for word in _NAMES_SPLIT_RE.split(body) if word):
+        return False
+    for line in body.split("\n"):
+        if not any(_scanner_word(word) for word in _NAMES_SPLIT_RE.split(line) if word):
+            continue
+        scan = _scan(line)
+        if _direct_attack(scan) is not None:
+            return True
+        if scan.unreadable:
+            try:
+                peel = _peel(line.split(), [4 * len(line) + 4096])
+            except _Budget:
+                return True
+            if peel.name in ATTACK_TOOLS or (peel.image is not None and (peel.image in ATTACK_TOOLS or peel.image in ZAP_IMAGES)):
+                return True
+    return False
 
 
 def _reads_stdin(words: List[str]) -> bool:
     """Whether the shell `words[0]` reads its script from standard input: no `-c`, and no script file unless `-s`."""
     rest: List[str] = []
     skip = False
-    for word in words[1:]:                                  # a redirection and its target are not arguments
+    for index in range(1, len(words)):                      # a redirection, its target and its fd number are not arguments
+        word = words[index]
         if skip:
             skip = False
         elif word and word.strip("<>") == "":
             skip = True
-        else:
+        elif not (word.isdigit() and index + 1 < len(words) and words[index + 1].strip("<>") == ""):
             rest.append(word)
     j = 0
     option_s = False
@@ -826,6 +831,8 @@ def _scan(command: str) -> _Scan:
                     queue.append(("text", body, depth + 1))
                 else:
                     result.unreadable.append(body)            # not run, but read for scanner names
+                    if not result.scanner_line and _body_has_scanner_line(body, budget):
+                        result.scanner_line = True
     except _Budget:
         result.unreadable.append(command)
     return result
@@ -1001,7 +1008,7 @@ def decide(event: object) -> Optional[Dict[str, object]]:
             return _output("deny", DENY_MESSAGE.format(found))
         if _touches(scan):
             return _output("ask", SCOPE_MESSAGE)
-        if any(_names_a_scanner(text) for text in scan.unreadable):
+        if scan.scanner_line or any(_names_a_scanner(text) for text in scan.unreadable):
             return _output("ask", UNREADABLE_MESSAGE)
         return None
     if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):

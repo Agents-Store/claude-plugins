@@ -308,7 +308,8 @@ class HookGuard(unittest.TestCase):
         self.assertEqual(guard.segments("ssh -p 22 host ls -l"), [["ssh", "-p", "22", "host", "ls", "-l"], ["ls", "-l"]])
         self.assertEqual(guard.segments("echo 'x"), [])
         self.assertEqual(guard.segments(""), [])
-        self.assertEqual(guard.segments("a # b ; c"), [["a", "#", "b"], ["c"]])
+        self.assertEqual(guard.segments("a # b ; c"), [["a"]])                       # a word that starts with # is a comment
+        self.assertEqual(guard.segments("a#b; c # d\ne"), [["a#b"], ["c"], ["e"]])
 
     def test_direct_attack_names_the_tool(self):
         self.assertEqual(guard.direct_attack("sudo -u qa sqlmap -u x"), "sqlmap")
@@ -430,9 +431,11 @@ class Readers(unittest.TestCase):
         self.assertEqual(decision("sudo -n sh -s -- a <<'EOF'\nst run x\nEOF"), "deny")
         self.assertEqual(decision("env A=1 bash <<-EOF\n\tk6 run x\n\tEOF"), "deny")
         self.assertIsNone(decision("bash <<EOF\necho the cats sleep\nEOF"))
-        self.assertIsNone(decision("bash script.sh <<EOF\nk6 run x\nEOF"))            # the body is the script's input
-        self.assertIsNone(decision("bash -c 'cat' <<EOF\nk6 run x\nEOF"))             # and here the input of cat
-        self.assertIsNone(decision("cat <<EOF | grep x\nk6 run x\nEOF"))
+        self.assertEqual(decision("bash script.sh <<EOF\nk6 run x\nEOF"), "ask")      # the script's input: text, but a scanner line asks
+        self.assertEqual(decision("bash -c 'cat' <<EOF\nk6 run x\nEOF"), "ask")       # and here the input of cat
+        self.assertEqual(decision("cat <<EOF | grep x\nst run x\nEOF"), "ask")
+        self.assertEqual(decision("sudo -n k6 run x <<EOF\nnotes\nEOF"), "deny")
+        self.assertIsNone(decision("bash script.sh <<EOF\nthe cats sleep\nEOF"))
 
     def test_heredoc_body_naming_a_scanner_asks(self):
         self.assertEqual(decision("cat <<-EOF > run.sh\n\tsqlmap -u x\n\tEOF\necho done"), "ask")
@@ -478,18 +481,67 @@ class Readers(unittest.TestCase):
             self.assertEqual(decision("(( x = 1<<3 ))\n" + scanner), "deny", scanner)
             self.assertEqual(decision("echo $(( (1<<3) + 1 ))\n" + scanner), "deny", scanner)
         self.assertEqual(guard.segments("echo $((1<<3))\nls"), [["echo", "$"], ["1", "<<", "3"], ["ls"]])
-        self.assertEqual(decision("cat <<EOF\nk6 notes\nEOF"), None)                  # a real heredoc still is one
+        self.assertEqual(decision("cat <<EOF\nk6 notes\nEOF"), "ask")                 # a real heredoc still is one: its scanner line asks
+        self.assertIsNone(decision("cat <<EOF\nthe cats sleep\nEOF"))
 
     def test_an_unquoted_heredoc_body_runs_its_substitutions(self):
         for scanner in ("k6 run x", "nuclei -u x"):
             self.assertEqual(decision("cat <<EOF\n$(" + scanner + ")\nEOF"), "deny", scanner)
             self.assertEqual(decision("cat <<EOF\nreport: `" + scanner + "`\nEOF"), "deny", scanner)
-            self.assertEqual(decision('cat <<"EOF"\n$(' + scanner + ")\nEOF"), "ask" if "nuclei" in scanner else None)
-        self.assertEqual(decision("cat <<'EOF'\n$(nuclei -u x)\nEOF"), "ask")           # quoted: text, never run
+            self.assertEqual(decision('cat <<"EOF"\n$(' + scanner + ")\nEOF"), "ask", scanner)    # quoted: text, never run
+            self.assertEqual(decision("cat <<'EOF'\n" + scanner + "\nEOF"), "ask", scanner)
         self.assertEqual(decision("cat <<\\EOF\n$(nuclei -u x)\nEOF"), "ask")
-        self.assertIsNone(decision("cat <<EOF\n$(date) done\nk6 notes\nEOF"))        # only the substitution is run
-        self.assertIsNone(decision("cat <<EOF\n\\$(k6 run x)\nEOF"))                  # an escaped one is text
+        self.assertEqual(decision("cat <<EOF\n$(date) done\nk6 notes\nEOF"), "deny")  # an unquoted body with a substitution is read whole
         self.assertEqual(decision("cat <<EOF\n$(date $(k6 run x))\nEOF"), "deny")
+        self.assertIsNone(decision("cat <<EOF\n$(date) done\nthe cats sleep\nEOF"))
+
+    def test_a_quote_inside_a_substitution_does_not_end_it(self):
+        for scanner in ("k6 run x", "nuclei -u x", "st run x"):
+            for quoted in ("\")\"", "')'", "\"(\""):
+                self.assertEqual(decision("cat <<EOF\n$(echo " + quoted + " ; " + scanner + ")\nEOF"), "deny", (quoted, scanner))
+                self.assertEqual(decision("cat <<EOF\n`echo " + quoted + " ; " + scanner + "`\nEOF"), "deny", (quoted, scanner))
+
+    def test_redirects_with_an_ampersand_stay_in_their_command(self):
+        self.assertEqual(guard.segments("bash 2>&1 <<EOF\nk6 run x\nEOF"),
+                         [["bash", "2", ">", "1", "<<", "EOF"], ["k6", "run", "x"]])             # the shell's script, read as commands
+        self.assertEqual(guard.segments("a &> b"), [["a", ">", "b"]])
+        self.assertEqual(guard.segments("a &>> b"), [["a", ">>", "b"]])
+        self.assertEqual(guard.segments("a >& b"), [["a", ">", "b"]])
+        self.assertEqual(guard.segments("a <&3 c"), [["a", "<", "3", "c"]])
+        self.assertEqual(guard.segments("a 2>&1; b & c |& d"), [["a", "2", ">", "1"], ["b"], ["c"], ["d"]])
+        self.assertTrue(guard.touches_guarded_state("cat x >& .deep-qa/scope.yml"))
+        self.assertTrue(guard.touches_guarded_state("cat x &>> .deep-qa/scope.yml"))
+        for scanner in ("k6 run x", "nuclei -u x", "st run x"):
+            for redirects in ("2>&1", ">/dev/null 2>&1", "&>/dev/null", "&> out.log", "2>&1 >/dev/null", "<&0"):
+                for shell in ("bash", "sh -s", "sudo -n bash"):
+                    self.assertEqual(decision(shell + " " + redirects + " <<EOF\n" + scanner + "\nEOF"), "deny",
+                                     (shell, redirects, scanner))
+                    self.assertEqual(decision(shell + " " + redirects + " <<'EOF'\n" + scanner + "\nEOF"), "deny")
+        self.assertIsNone(decision("bash 2>&1 <<EOF\necho the cats sleep\nEOF"))
+        self.assertEqual(decision("bash script.sh 2>&1 <<EOF\nk6 run x\nEOF"), "ask")
+
+    def test_a_misread_heredoc_never_hides_a_scanner(self):
+        shapes = ("echo $[1<<3]\n@", "echo ${x:1<<3}\n@", "a[1<<3]=5\n@", "echo hi # <<X\n@", "cat <<EOF | bash\n@\nEOF",
+                  "echo $((1<<3))\n@", "(( x = 1<<3 ))\n@", "echo \"<<X\"\n@", "echo a <<X b\n@")
+        for shape in shapes:
+            for scanner in ("k6 run x", "nuclei -u x", "st run x", "sqlmap -u x"):
+                self.assertIn(decision(shape.replace("@", scanner)), ("deny", "ask"), (shape, scanner))
+        self.assertEqual(decision("echo hi # <<X\nk6 run x"), "deny")
+        self.assertEqual(decision("echo hi # <<X\nnuclei -u x"), "deny")
+
+    def test_a_comment_starts_at_a_word_and_ends_at_the_line(self):
+        self.assertEqual(guard.segments("echo a#b # c d\nls"), [["echo", "a#b"], ["ls"]])
+        self.assertEqual(guard.segments("echo '#' \"#\" \\# $#"), [["echo", "#", "#", "#", "$#"]])
+        self.assertEqual(guard.segments("echo ${#x} a;#c\nls"), [["echo", "${#x}", "a"], ["ls"]])
+        self.assertIsNone(decision("echo hi # nuclei\nls"))
+
+    def test_every_body_line_that_starts_with_a_scanner_asks(self):
+        self.assertEqual(decision("cat <<EOF\nnotes\n  \tk6 run x\nEOF"), "ask")
+        self.assertEqual(decision("cat <<'EOF'\nnotes\nsudo st run x\nEOF"), "ask")
+        self.assertEqual(decision("cat <<'EOF'\nenv A=1 timeout 5 k6 run x\nEOF"), "ask")
+        self.assertEqual(decision("cat <<'EOF'\nk6 run \"unclosed\nEOF"), "ask")
+        self.assertEqual(decision("cat <<'EOF'\nrun nuclei here\nEOF"), "ask")          # a distinctive name anywhere asks
+        self.assertIsNone(decision("cat <<'EOF'\nrun k6 here\nthe cats sleep\nEOF"))
 
     def test_hostile_heredocs_and_substitutions_are_read_in_linear_time(self):
         size = 1 << 17
@@ -497,7 +549,12 @@ class Readers(unittest.TestCase):
                         "$(" * (size // 2) + ")" * (size // 2), "$(a) b " * (size // 7), "`a` b " * (size // 6),
                         ")" * (1 << 20), "(" * (1 << 20), "cat <<E\n" + "E\n" * (size // 2),
                         "bash <<E\n" + "$(a " * (size // 4), "bash <<E\n" + "`a` " * (size // 4),
-                        "cat <<E\n" + "$(" * (size // 2), "$((" * (size // 3) + "<<E\n" * 100):
+                        "cat <<E\n" + "$(" * (size // 2), "$((" * (size // 3) + "<<E\n" * 100,
+                        "bash 2>&1 <<E\n" * (size // 16), "2>&1 " * (size // 5) + "&> " * (size // 3), "&>" * (1 << 20),
+                        "# <<X\n" * (size // 6), "#" * (1 << 20), "a #" * (size // 3), "echo hi # " + "<<X " * (size // 4) + "\nk6",
+                        "cat <<E\n" + "k6 run x\n" * (size // 9), "cat <<'E'\n" + "sudo st run x\n" * (size // 14),
+                        "cat <<'E'\n" + "k6 run 'x\n" * (size // 11), "cat <<E\n$(x)\n" + "k6 run x\n" * (size // 9),
+                        "cat <<'E'\n" + "echo k6\n" * (size // 8), "cat <<'E'\n" + "echo st 'x\n" * (size // 11)):
             start = time.process_time()
             guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
             self.assertLess(time.process_time() - start, CPU_LIMIT)
