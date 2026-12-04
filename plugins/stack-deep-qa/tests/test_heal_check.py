@@ -107,6 +107,50 @@ class HealCheck(unittest.TestCase):                                             
         self.assertFalse(self.ok(BASE.replace(".click()", ".dblclick()")))
         self.assertFalse(self.ok(BASE.replace(".click()", ".click(1)")))
 
+    def test_a_locator_kept_in_a_variable_cannot_change(self):                 # Important 1, variable indirection
+        before = BASE.replace("  await expect(page.getByText('Paid')).toBeVisible();",
+                              "  const status = page.getByText('Paid');\n  await expect(status).toBeVisible();")
+        self.assertTrue(self.ok(before, before))
+        self.assertFalse(self.ok(before.replace("getByText('Paid')", "getByText('Nothing')"), before))
+        self.assertFalse(self.ok(before.replace("getByText('Paid')", "locator('#other')"), before))
+
+    def test_a_helper_that_asserts_on_its_parameter_cannot_get_another_locator(self):
+        before = BASE.replace("test('pay'", "async function seen(l) { await expect(l).toBeVisible(); }\ntest('pay'").replace(
+            "  await expect(page.getByText('Paid')).toBeVisible();", "  await seen(page.getByText('Paid'));")
+        self.assertFalse(self.ok(before.replace("getByText('Paid')", "getByText('Nothing')"), before))
+
+    def test_a_read_that_is_asserted_cannot_change_its_locator(self):
+        before = BASE.replace("  await expect(page.getByText('Paid')).toBeVisible();",
+                              "  const t = await page.getByText('Paid').textContent();\n  expect(t).toBe('Paid');")
+        self.assertTrue(self.ok(before, before))
+        self.assertFalse(self.ok(before.replace("getByText('Paid')", "getByText('Nothing')"), before))
+        count = BASE.replace("  await expect(page.getByText('Paid')).toBeVisible();",
+                             "  expect(await page.getByRole('row').count()).toBe(3);")
+        self.assertFalse(self.ok(count.replace("getByRole('row')", "getByRole('cell')"), count))
+
+    def test_only_an_interaction_on_the_chain_lets_it_change(self):
+        for action in ("fill('x')", "press('Enter')", "check()", "hover()", "selectOption('a')", "waitFor({ state: 'visible' })"):
+            before = BASE.replace(".click()", "." + action)
+            self.assertTrue(self.ok(before.replace(PAY, "locator('#pay')"), before), action)
+
+    def test_an_aliased_expect_is_refused(self):
+        aliased = BASE.replace("{ test, expect }", "{ test, expect as e }").replace(
+            "await expect(page.getByText('Paid'))", "await e(page.getByText('Paid'))")
+        ok, reason = heal_check.check(aliased, aliased)
+        self.assertFalse(ok)
+        self.assertIn("expect", reason)
+        self.assertFalse(self.ok(aliased.replace("getByText('Paid')", "getByText('Nothing')"), aliased))
+
+    def test_expect_bound_to_a_name_is_refused(self):
+        for binding in ("const e = expect.configure({ timeout: 1000 });", "const e = test.expect;", "const { expect: e } = test;",
+                        "const e = expect;", "let e; e = expect;", "helper(expect);", "const { expect } = test;"):
+            text = BASE.replace("  await page.goto", "  %s\n  await page.goto" % binding)
+            self.assertFalse(heal_check.check(text, text)[0], binding)
+
+    def test_calling_expect_in_its_forms_is_not_a_binding(self):
+        text = BASE.replace("  // ok", "  expect.soft(1).toBe(1);\n  test.expect(1).toBe(1);\n  expect.extend({});\n  const m = expect.poll(() => 1);")
+        self.assertTrue(heal_check.check(text, text)[0])
+
     def test_tokenizer_error_fails(self):
         self.assertFalse(self.ok(BASE.replace("'Paid')", "'Paid)")))
         self.assertFalse(self.ok(BASE.replace("// ok", "/* ok")))

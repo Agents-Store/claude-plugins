@@ -80,6 +80,10 @@ outside the scope, blocks service workers, and records page errors, 5xx response
   helper under `specs/`.
 - Specs never save `storageState`.
 - Use user-facing locators first: `getByRole`, `getByLabel`, `getByText`, `getByTestId`. Never a fixed sleep as a fix.
+- Write each locator inline at the action (`await page.getByRole('button', { name: 'Pay' }).click()`, codegen style), not in a
+  variable, a page-object field or a helper argument: `heal_check.py` lets a heal change only a locator that an action is
+  called on directly, so a locator kept elsewhere cannot be healed (the heal is refused and becomes a candidate). Do not
+  rename `expect` (`import { expect as e }`, destructuring, `expect.configure`): such a spec is refused whole.
 - End with an `expect` that states the outcome the user cares about (the order is paid, the row is gone). Run
   `checkA11y(page)` on the key pages; it attaches `deep-qa-axe` and throws `axe canary failed` when the scan did not run.
 - Keep a flow independent: it creates its own data and does not rely on another flow's leftovers.

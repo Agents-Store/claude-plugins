@@ -9,9 +9,12 @@ file and line. A failed `expect` is a bug candidate, not a heal item, even when 
 It compares the spec before and after, token by token (comments are ignored), and accepts the change only when it is one
 of these, anywhere outside an `expect(...)` expression:
 
-- a different locator: `getByRole('button', { name: 'Pay' })` becomes `locator('#pay')`, `getByTestId('pay').first()` and
-  so on (a chain that starts at an identifier and uses `.locator`, `.getBy*`, `.frameLocator`, `.nth`, `.first`, `.last`,
-  `.filter`, `.and`, `.or`);
+- a different locator **at the action**: `page.getByRole('button', { name: 'Pay' }).click()` becomes
+  `page.locator('#pay').click()`, `getByTestId('pay').first()` and so on (a chain that starts at an identifier and uses
+  `.locator`, `.getBy*`, `.frameLocator`, `.nth`, `.first`, `.last`, `.filter`, `.and`, `.or`). A chain counts as a
+  locator only where an interaction or a wait is called on it directly: `.click`, `.dblclick`, `.fill`, `.type`,
+  `.pressSequentially`, `.press`, `.check`, `.uncheck`, `.setChecked`, `.selectOption`, `.setInputFiles`, `.hover`,
+  `.tap`, `.focus`, `.blur`, `.clear`, `.dragTo`, `.scrollIntoViewIfNeeded`, `.waitFor`;
 - an added or removed wait: `page.waitForTimeout(...)`, `page.waitForLoadState(...)`, `page.waitForSelector(...)`, and
   `<locator>.waitFor(...)`, as a statement of their own;
 - a changed or added `timeout: <number>` (an options object left empty by it is dropped, so `.click({ timeout: 10000 })`
@@ -26,8 +29,16 @@ function, an assignment, a call that is not a locator call, or a call of a call 
 locator, so the change shows up as a difference and is refused. A spec that cannot be tokenized (an unterminated string, a
 template, a comment, a regular expression, unbalanced parentheses) is refused too.
 
-This is a token comparison, not a parser, and it errs toward refusing. It does not prove that the healed spec is right, only
-that it did not weaken what the spec asserts.
+Every other locator chain stays token for token the same, so the locator an assertion could look at cannot be retargeted:
+a locator kept in a variable (`const status = page.getByText('Paid')`), a locator passed to a helper that asserts on its
+parameter, a returned locator, and a read whose result is asserted (`textContent`, `innerText`, `inputValue`,
+`getAttribute`, `isVisible`, `count`, `all*`, `evaluate*`, ...). A heal of such a locator is refused and becomes a
+candidate. A spec that binds `expect` to another name (`import { expect as e }`, `const { expect } = test`, `const e =
+expect.configure(...)`, `const e = test.expect`, `expect` passed to a function) is refused outright, with a message naming
+it, because the assertions can then no longer be told apart.
+
+This is a token comparison, not a parser, and it errs toward refusing. It checks that the healed spec still asserts the
+same things about the same locators; it does not prove that the spec is right.
 
 ## The procedure
 

@@ -7,11 +7,19 @@ dropped) and compares them after three normalisations:
    `.waitForSelector(...)`, and `<locator>.waitFor(...)`;
 2. a `timeout: <number>` property is dropped, and an object literal that this leaves empty goes with it, so
    `.click({ timeout: 10000 })` equals `.click()`;
-3. outside `expect(...)`, a locator chain (the receiver identifier followed by `.locator`, `.getBy*`,
-   `.frameLocator`, `.nth`, `.first`, `.last`, `.filter`, `.and`, `.or` calls) collapses into one token.
+3. a locator chain (the receiver identifier followed by `.locator`, `.getBy*`, `.frameLocator`, `.nth`, `.first`, `.last`,
+   `.filter`, `.and`, `.or` calls) collapses into one token, but only where an interaction or a wait is called on it
+   directly (`<chain>.click(...)`, `.fill`, `.type`, `.pressSequentially`, `.press`, `.check`, `.uncheck`,
+   `.setChecked`, `.selectOption`, `.setInputFiles`, `.hover`, `.tap`, `.focus`, `.blur`, `.clear`, `.dragTo`,
+   `.scrollIntoViewIfNeeded`, `.waitFor`). Every other chain stays verbatim: a declaration's initializer, a function
+   argument, a return value, a read whose result can be asserted (`textContent`, `inputValue`, `count`, ...).
 
 An `expect(...)` expression with its whole call chain (`.not`, `.toHaveText(...)`) stays verbatim, so an assertion, its
-locator and its expected value cannot change; neither can `test.skip`, `expect.soft` or `.not`. The arguments of a
+locator and its expected value cannot change; neither can `test.skip`, `expect.soft` or `.not`. A locator kept in a
+variable, or passed to a helper that asserts on it, cannot change either, so a heal of such a locator is refused: write
+the locator inline at the action. A spec that binds `expect` to another name (an import `as`, a destructuring, an
+assignment, a parameter, `expect.configure(...)`, `test.expect` held in a name) is refused, because the assertions
+could then no longer be told apart. The arguments of a
 locator call or of a dropped wait may hold plain values only: a banned word (`expect`, `test`, `function`, `eval`, `new`,
 `require`, `import`, `await`, `delete`, `yield`, `async`, `class`), an arrow, an assignment, a call that is not itself a
 locator call, or a call of a call make the chain or the statement stay verbatim, which then shows up as a difference.
@@ -52,11 +60,18 @@ HEADER_WORDS = frozenset(("if", "for", "while", "with", "switch", "catch"))
 KEYWORD_BEFORE_REGEX = frozenset(("return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case",
                                   "do", "else", "yield", "await"))
 NOT_A_STATEMENT_START = KEYWORD_BEFORE_REGEX | HEADER_WORDS | frozenset(("extends", "export", "default", "async"))
+INTERACTIONS = frozenset(("click", "dblclick", "fill", "type", "pressSequentially", "press", "check", "uncheck",
+                          "setChecked", "selectOption", "setInputFiles", "hover", "tap", "focus", "blur", "clear",
+                          "dragTo", "scrollIntoViewIfNeeded", "waitFor"))
 BINARY_WORDS = frozenset(("instanceof", "in", "of", "as", "satisfies"))
 
 
 class TokenizeError(ValueError):
     """A spec cannot be read: an unterminated string, template, comment or regular expression, or unbalanced brackets."""
+
+
+class AliasError(TokenizeError):
+    """A spec binds `expect` to another name, so its assertions cannot be told apart."""
 
 
 # ---------------------------------------------------------------- the tokenizer
@@ -212,6 +227,42 @@ def _bad_prefix(toks: List[Token]) -> List[int]:
     return prefix
 
 
+def _expect_aliases(toks: List[Token]) -> Optional[str]:
+    """Why a spec binds `expect` to another name, or None. `expect` may be called (`expect(`, `expect.soft(`, `test.expect(`)
+    and named in an import list; anything else (`expect as e`, `const { expect } = x`, `const e = expect...`,
+    `expect.configure(...)`, a parameter, an argument) is a binding."""
+    braces: List[bool] = []                 # whether each open `{` is an import or export list
+    for k, (kind, value) in enumerate(toks):
+        if kind == "p" and value == "{":
+            before = toks[max(0, k - 6):k]
+            names = [v for _, v in before]
+            braces.append(bool(names) and (names[-1] in ("import", "export") or names[-2:] == ["import", "type"]
+                                           or (names[-1] == "," and "import" in names)))
+        elif kind == "p" and value == "}":
+            if braces:
+                braces.pop()
+        elif kind == "id" and value == "expect":
+            prev = toks[k - 1] if k else None
+            nxt = toks[k + 1] if k + 1 < len(toks) else None
+            after = toks[k + 2] if k + 2 < len(toks) else None
+            if nxt == ("id", "as") or prev == ("id", "as"):
+                return "`expect` renamed with `as`"
+            if _is(nxt, "("):
+                continue
+            if _is(prev, "."):
+                return "`.expect` is held in a name"
+            if _is(nxt, ".") and after == ("id", "configure"):
+                return "`expect.configure` returns another `expect`"
+            if _is(nxt, ".") and after is not None and after[0] == "id":
+                if k + 3 < len(toks) and _is(toks[k + 3], "("):
+                    continue
+                return "`expect.%s` is held in a name" % after[1]
+            if nxt is not None and nxt[0] == "p" and nxt[1] in (",", "}") and braces and braces[-1]:
+                continue
+            return "`expect` is bound to another name or passed around"
+    return None
+
+
 def _drop_timeouts(toks: List[Token]) -> List[Token]:
     """Remove `timeout: <number>` properties, and the object literal that this leaves empty."""
     out: List[Token] = []
@@ -292,6 +343,12 @@ class _Normalizer:
             j = self.match[j + 2] + 1
         return j
 
+    def interaction_at(self, j: int) -> bool:
+        """Whether an interaction or a wait is called at `j`: `.click(`, `.fill(`, `.waitFor(` ..."""
+        t = self.t
+        return (j + 2 < self.n and _is(t[j], ".") and t[j + 1][0] == "id" and t[j + 1][1] in INTERACTIONS
+                and _is(t[j + 2], "("))
+
     def wait_end(self, i: int) -> int:
         """The end of a statement that only waits and starts at `i`, or -1."""
         t, n = self.t, self.n
@@ -349,7 +406,7 @@ class _Normalizer:
                     continue
             if token[0] == "id":
                 j = self.chain_end(i)
-                if j > i + 1:
+                if j > i + 1 and self.interaction_at(j):
                     self.emit(token)
                     self.emit(LOC)
                     i = j
@@ -362,7 +419,11 @@ class _Normalizer:
 def normalized(text: str) -> List[str]:
     """The comparison form of a spec: its tokens, with waits, timeouts and locators normalised. TokenizeError when the
     spec cannot be read."""
-    toks = _drop_timeouts(tokens(text))
+    raw = tokens(text)
+    alias = _expect_aliases(raw)
+    if alias is not None:
+        raise AliasError(alias)
+    toks = _drop_timeouts(raw)
     return [value if kind not in ("tpl",) else "`%s`" % value for kind, value in _Normalizer(toks).run()]
 
 
@@ -378,6 +439,8 @@ def check(before: str, after: str) -> Tuple[bool, str]:
     try:
         old = normalized(before)
         new = normalized(after)
+    except AliasError as exc:
+        return False, "a spec binds `expect` to another name (%s): the healer cannot tell its assertions apart" % mask_text(str(exc))
     except TokenizeError as exc:
         return False, "a spec cannot be read: %s" % mask_text(str(exc))
     if old == new:
