@@ -14,9 +14,17 @@ import detect
 import doctor
 import findings
 import flows
+import forwarder
+import heal_check
+import origins
+import provision
+import pw_project
+import pw_results
 import qa_guard
 import report
+import sandbox
 import state
+import totp
 from scope_yaml import loads as subset_loads
 
 PARSERS = {
@@ -28,6 +36,14 @@ PARSERS = {
     "report.py": report.build_parser,
     "app_model.py": app_model.build_parser,
     "flows.py": flows.build_parser,
+    "origins.py": origins.build_parser,
+    "pw_project.py": pw_project.build_parser,
+    "pw_results.py": pw_results.build_parser,
+    "heal_check.py": heal_check.build_parser,
+    "provision.py": provision.build_parser,
+    "sandbox.py": sandbox.build_parser,
+    "totp.py": totp.build_parser,
+    "forwarder.py": forwarder.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_SCRIPT = re.compile(r"\b(%s)\b" % "|".join(re.escape(name) for name in PARSERS))
@@ -58,8 +74,13 @@ class Frontmatter(unittest.TestCase):
 
     FILES = sorted(PLUGIN.glob("skills/*/SKILL.md"))
 
+    def test_every_skill_is_known(self):
+        self.assertEqual({p.parent.name for p in self.FILES}, {"deep-qa", "qa-guard", "examples", "web-qa"})
+        self.assertEqual({p.name for p in PLUGIN.glob("skills/*") if p.is_dir()},
+                         {"deep-qa", "qa-guard", "examples", "web-qa"})
+
     def test_plain_values_carry_nothing_a_strict_yaml_parser_trips_over(self):
-        self.assertEqual(len(self.FILES), 3)
+        self.assertEqual(len(self.FILES), 4)
         problems = []
         for path in self.FILES:
             block = frontmatter_block(path)

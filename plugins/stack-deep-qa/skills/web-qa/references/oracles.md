@@ -1,0 +1,53 @@
+# Oracles: what becomes a candidate
+
+`pw_results.py candidates` reads the JSON reports of the attempts of one flow. Everything below is oracle level 1:
+a rule decided by code, with no model judgement. A level 2 oracle needs a second look by the verifier, and a level 3
+oracle (a model's reading of text or layout) may only report an observation.
+
+| Oracle | Comes from | Kind | Severity |
+|---|---|---|---|
+| `assertion` | a failed `expect` in the spec | bug | high |
+| `pageerror` | `deep-qa-oracles`: an uncaught exception in the page | bug | medium |
+| `http-5xx` | `deep-qa-oracles`: a 5xx response from the scope's own origins | bug | high |
+| `request-failed` | `deep-qa-oracles`: a request that failed for a reason other than the policy | bug | low |
+| `axe` | `deep-qa-axe`: a WCAG violation found by axe | bug | critical to high, serious to medium, moderate to low, minor to info |
+
+An attachment of the failed or passed test carries `deep-qa-oracles` (`{"oracles": [...], "blocked": [...]}`) and, after
+`checkA11y`, `deep-qa-axe` (`{"violations": [...]}`). Oracles of a passing test are candidates too: a page error that
+the spec did not assert on is still a bug. A candidate has every finding text field plus `oracle_level`, `reproductions`,
+`flow`, `evidence` and `env`, and it passes `findings.normalize`, so it can be stored as it is.
+
+## Reproductions and signatures
+
+A candidate is one per (oracle, route, signature). Its `reproductions` is `{"passed": n, "attempts": m}`: the number of
+reports in which the signature appears and the number of reports read (a report that was skipped is no attempt). A bug is
+confirmed when it appears in at least 2 attempts out of 3; below that it stays unconfirmed, and confidence is `low`.
+
+The signature is the first line of the message, plus the `Expected:` and `Received:` lines for an assertion. ANSI codes go;
+times, numbers, hex ids and UUIDs become `N`, URLs become their path with `{id}` segments, quoted values stay; the result
+is cut to 200 characters and masked. So the same failure in two runs has the same signature, and a different expected
+value has a different one. `route` is the page path found in the error, else the spec's title.
+
+## What does not become a candidate
+
+- **Heal items.** A locator timeout (`locator.click: Timeout ... waiting for getByRole(...)`), a strict-mode violation (a
+  locator that matched several elements) and an `expect` that found no element at all (`element(s) not found`) say that
+  the spec cannot find its element. They go to `heal` with the spec file and line from `errorLocation`. If the element is
+  really gone from the app, healing cannot fix it: look at the page, and when the app lost the element, record that as a
+  candidate by hand.
+- **Blocked requests.** `blocked` lists `{origin, method}` for what the policy stopped (`WEBSOCKET` for a socket). A page
+  that calls a third party the scope does not list is not a bug of the app; tell the human, who may list the origin.
+- **`other`.** A test timeout without a locator, a navigation timeout, `axe canary failed`, a refused API call. The first
+  line is kept so that nothing fails silently; decide by hand.
+- **Skipped reports.** A report over 32 MiB, not UTF-8 JSON, nested deeper than 64 levels, with more than 5000 tests, or not
+  a Playwright report is counted in `skipped` and read no further.
+
+## Evidence
+
+Attachments with a `path` (traces, screenshots, video) are copied to `evidence/web/<flow>/<id>/` of the run when the file is
+a regular file inside `web/project/`, reached without a symlink, and at most 100 MiB. Any other path (outside the project,
+a symlink, too big) is not read and is counted in `refused_paths`; a nonzero count means a report named a file it should
+not have, which is worth a look. Candidates list the copies as `evidence/web/...` paths, up to 12 per candidate. A security
+finding needs evidence; a web bug is stronger with the trace.
+
+Everything that goes into a candidate passes `masking.mask_text`, and a secret in an error message appears as `***`.

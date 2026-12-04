@@ -1,0 +1,55 @@
+# Healing a spec
+
+A spec can fail because the app changed under it: a button was renamed, a field moved, a page needs a moment more. That is
+a `heal` item of `pw_results.py candidates` (a locator timeout, a strict-mode violation, an `expect` that found no
+element), with the spec file and line. Healing fixes the spec's way of finding things and nothing else.
+
+## What `heal_check.py` accepts
+
+It compares the spec before and after, token by token (comments are ignored), and accepts the change only when it is one
+of these, anywhere outside an `expect(...)` expression:
+
+- a different locator: `getByRole('button', { name: 'Pay' })` becomes `locator('#pay')`, `getByTestId('pay').first()` and
+  so on (a chain that starts at an identifier and uses `.locator`, `.getBy*`, `.frameLocator`, `.nth`, `.first`, `.last`,
+  `.filter`, `.and`, `.or`);
+- an added or removed wait: `page.waitForTimeout(...)`, `page.waitForLoadState(...)`, `page.waitForSelector(...)`, and
+  `<locator>.waitFor(...)`, as a statement of their own;
+- a changed or added `timeout: <number>` (an options object left empty by it is dropped, so `.click({ timeout: 10000 })`
+  equals `.click()`);
+- a comment.
+
+Everything else is refused. An `expect(...)` expression with its whole call chain must stay token for token the same: the
+assertion, its locator, its matcher and its expected value, so `.not`, `expect.soft`, `test.skip`, a removed `expect` and a
+changed expected value are all refused. The arguments of a locator call or of a wait must hold plain values: a banned word
+(`expect`, `test`, `function`, `eval`, `new`, `require`, `import`, `await`, `delete`, `yield`, `async`, `class`), an arrow
+function, an assignment, a call that is not a locator call, or a call of a call stops the chain from being treated as a
+locator, so the change shows up as a difference and is refused. A spec that cannot be tokenized (an unterminated string, a
+template, a comment, a regular expression, unbalanced parentheses) is refused too.
+
+This is a token comparison, not a parser, and it errs toward refusing. It does not prove that the healed spec is right, only
+that it did not weaken what the spec asserts.
+
+## The procedure
+
+1. Copy the failing spec away from `specs/`: `cp specs/<flow>.spec.ts heal/<flow>.before.ts` inside `web/project/`
+   (a file under `specs/` is scanned as a helper).
+2. Look at the page with playwright-cli (snapshot, `generate-locator`) to find the new locator.
+3. Edit the locator or the wait in `specs/<flow>.spec.ts`. Change nothing else.
+4. Judge the edit:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/heal_check.py" --before "$PROJECT/heal/$FLOW.before.ts" --after "$PROJECT/specs/$FLOW.spec.ts"
+```
+
+   Exit 0: keep the edit and run the flow again (`pw_project.py test`). Exit 4: put the old spec back. The message names
+   the first difference.
+5. At most two heal rounds per flow. After that, or after any refusal, stop healing.
+
+## A refused heal is a candidate, not an edit
+
+When `heal_check.py` refuses, or the healed spec still fails the same way, do not edit the assertion or the expected value
+to make it pass. Restore the original spec. Look at what the app does: if the page no longer offers what the flow needs
+(the button is gone, the status text changed), that is a finding candidate for the verifier, with the trace of the failing
+run as evidence. State plainly that the test is right and the app is wrong, or that the flow needs a human decision. A
+spec that was healed stays in the run's `web/project/specs/` and is not copied into the user's project; regression tests go
+into the project only on a separate branch and after the human agreed.

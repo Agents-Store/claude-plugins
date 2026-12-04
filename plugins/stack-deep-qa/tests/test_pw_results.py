@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import base64
+import json
+import os
+
+from helpers import *  # noqa: F401,F403
+import pw_results
+
+FIX = PLUGIN / "tests/fixtures/playwright"
+RUN = "20261204-101500-abcd"
+
+
+def body(obj):
+    return base64.b64encode(json.dumps(obj).encode()).decode()
+
+
+class Results(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        (self.run_dir / "web/project/test-results").mkdir(parents=True)
+        (self.run_dir / "web/project/test-results/trace.zip").write_bytes(b"PK")
+
+    def report(self, name, text=None):
+        path = self.run_dir / "web/project/results" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(text, bytes):
+            path.write_bytes(text)
+        else:
+            path.write_text(text if text is not None else (FIX / "report-fail.json").read_text())
+        return path
+
+    def fail_doc(self):
+        return json.loads((FIX / "report-fail.json").read_text())
+
+    def test_oracles_become_candidates_with_reproductions(self):
+        out = pw_results.candidates([self.report("a.json"), self.report("b.json"), self.report("c.json",
+                                     (FIX / "report-pass.json").read_text())], run_dir=self.run_dir, flow="checkout")
+        oracles = sorted(c["oracle"] for c in out["candidates"])
+        self.assertEqual(oracles, ["assertion", "axe", "http-5xx", "pageerror"])
+        self.assertTrue(all(c["reproductions"] == {"passed": 2, "attempts": 3} for c in out["candidates"]))
+        self.assertEqual(out["heal"][0]["file"], "specs/checkout.spec.ts")
+        self.assertEqual(out["blocked"], [{"origin": "https://tracker.example.com", "method": "POST"}])
+
+    def test_candidates_carry_the_finding_fields_and_the_severity_map(self):
+        out = pw_results.candidates([self.report("a.json")], run_dir=self.run_dir, flow="checkout")
+        by = {c["oracle"]: c for c in out["candidates"]}
+        self.assertEqual({o: c["severity"] for o, c in by.items()},
+                         {"assertion": "high", "pageerror": "medium", "http-5xx": "high", "axe": "medium"})
+        for c in out["candidates"]:
+            self.assertEqual((c["surface"], c["kind"], c["oracle_level"], c["flow"]), ("web", "bug", 1, "checkout"))
+            for key in pw_results.findings.REQUIRED_TEXT:
+                self.assertTrue(c[key], key)
+            self.assertIn("browser", c["env"])
+            self.assertTrue(c["title"].startswith(c["oracle"] + ": "))
+            self.assertLessEqual(len(c["title"]), 120)
+        self.assertEqual((by["assertion"]["expected"], by["assertion"]["actual"]), ('"Paid"', '"Pending"'))
+        self.assertEqual(by["axe"]["rule_id"], "color-contrast")
+        self.assertIn("/api/orders/{id}", by["http-5xx"]["signature"])
+
+    def test_the_locator_timeout_goes_to_heal_not_to_candidates(self):
+        out = pw_results.candidates([self.report("a.json")], run_dir=self.run_dir, flow="checkout")
+        self.assertEqual(len(out["heal"]), 1)
+        heal = out["heal"][0]
+        self.assertEqual((heal["file"], heal["line"], heal["reason"]), ("specs/checkout.spec.ts", 21, "locator-timeout"))
+        self.assertIn("Receipt", heal["message"])
+        self.assertFalse(any("timeout" in c["signature"].lower() for c in out["candidates"]))
+
+    def test_a_strict_mode_violation_and_a_missing_element_go_to_heal(self):
+        doc = self.fail_doc()
+        for index, message in ((0, "Error: locator.click: Error: strict mode violation: getByRole('button') resolved to 2 elements"),
+                               (1, "Error: expect(locator).toBeVisible() failed\n\nLocator: locator('#x')\nExpected: visible\n"
+                                   "Timeout: 5000ms\nError: element(s) not found\n")):
+            result = doc["suites"][0]["specs"][index]["tests"][0]["results"][0]
+            result["errors"] = [dict(result["errors"][0], message=message)]
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        self.assertEqual(sorted(h["reason"] for h in out["heal"]), ["element-not-found", "strict-mode"])
+        self.assertNotIn("assertion", [c["oracle"] for c in out["candidates"]])
+
+    def test_other_failures_are_listed_not_dropped(self):
+        doc = self.fail_doc()
+        result = doc["suites"][0]["specs"][1]["tests"][0]["results"][0]
+        result["errors"] = [dict(result["errors"][0], message="Error: axe canary failed: the scan evaluated no rule")]
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        self.assertEqual(out["heal"], [])
+        self.assertEqual(len(out["other"]), 1)
+        self.assertIn("axe canary failed", out["other"][0]["message"])
+
+    def test_request_failed_and_axe_impacts_map_to_severities(self):
+        doc = self.fail_doc()
+        attachments = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]["attachments"]
+        attachments[0]["body"] = body({"oracles": [{"oracle": "request-failed", "method": "GET", "origin": "https://cdn.example.com",
+                                                     "path": "/main.js", "error": "net::ERR_CONNECTION_RESET"}], "blocked": []})
+        attachments[1]["body"] = body({"violations": [{"id": "r%d" % n, "impact": impact, "help": "h", "nodes": []}
+                                                      for n, impact in enumerate(("critical", "serious", "moderate", "minor"))]})
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        sev = {c["signature"]: c["severity"] for c in out["candidates"] if c["oracle"] in ("axe", "request-failed")}
+        self.assertEqual(sorted(sev.values()), ["high", "info", "low", "low", "medium"])
+        self.assertEqual([c["severity"] for c in out["candidates"] if c["oracle"] == "request-failed"], ["low"])
+
+    def test_oracles_of_a_passing_test_are_still_candidates(self):
+        doc = json.loads((FIX / "report-pass.json").read_text())
+        result = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]
+        result["attachments"] = [{"name": "deep-qa-oracles", "contentType": "application/json",
+                                  "body": body({"oracles": [{"oracle": "pageerror", "message": "boom"}], "blocked": []})}]
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        self.assertEqual([c["oracle"] for c in out["candidates"]], ["pageerror"])
+
+    def test_signatures_are_stable_across_runs(self):
+        a = pw_results.signature("assertion", "Expected: \"Paid\"\nReceived: \"Pending\" at 12:01:33 id=8f3a2c")
+        b = pw_results.signature("assertion", "Expected: \"Paid\"\nReceived: \"Pending\" at 09:44:10 id=11aa22")
+        self.assertEqual(a, b)
+
+    def test_signature_rules(self):
+        sig = pw_results.signature
+        self.assertEqual(sig("http-5xx", "POST https://shop.example.test/api/orders/48213?token=abc 500"),
+                         "POST /api/orders/{id} N")
+        self.assertEqual(sig("assertion", "Error: expect(x).toBe(y)\n\x1b[2mExpected: \"Total 42\"\x1b[22m\nReceived: 7"),
+                         'Error: expect(x).toBe(y) | Expected: "Total 42" | Received: N')
+        self.assertNotEqual(sig("assertion", 'Expected: "a1"'), sig("assertion", 'Expected: "a2"'))
+        self.assertLessEqual(len(sig("pageerror", "x" * 1000)), 200)
+        self.assertEqual(sig("pageerror", "Boom\nat file.js:12:5\nmore"), "Boom")
+
+    def test_hostile_playwright_report_is_bounded(self):                      # Review Focus 2
+        for text in ("[" * 10000, "{\"suites\": " + "[" * 100 + "]" * 100 + "}", b"\xff\xfe{}", "{\"suites\": [}",
+                     "[]", "{}", "{\"suites\": 3}"):
+            out = pw_results.candidates([self.report("h.json", text)], run_dir=self.run_dir, flow="checkout")
+            self.assertEqual(out["candidates"], [])
+            self.assertEqual(out["skipped"], 1)
+        big = self.report("big.json", " " * (pw_results.LIMITS["bytes"] + 1))
+        self.assertEqual(pw_results.candidates([big], run_dir=self.run_dir, flow="checkout")["skipped"], 1)
+
+    def test_a_report_with_too_many_tests_is_skipped(self):
+        doc = self.fail_doc()
+        spec = doc["suites"][0]["specs"][0]
+        doc["suites"][0]["specs"] = [spec] * (pw_results.LIMITS["tests"] + 1)
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        self.assertEqual((out["candidates"], out["skipped"]), ([], 1))
+
+    def test_attachment_paths_outside_the_project_are_refused(self):          # Review Focus 2
+        doc = self.fail_doc()
+        res = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]
+        res["attachments"] = [{"name": "trace", "contentType": "application/zip", "path": "/tmp/outside.txt"},
+                              {"name": "trace", "contentType": "application/zip",
+                               "path": str(self.run_dir / "web/project/../../../../escape.zip")},
+                              {"name": "trace", "contentType": "application/zip",
+                               "path": str(self.run_dir / "web/project/test-results/trace.zip")}]
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc)), self.report("b.json", json.dumps(doc))],
+                                    run_dir=self.run_dir, flow="checkout")
+        self.assertEqual(out["refused_paths"], 2)
+        evidence = [e for c in out["candidates"] for e in c.get("evidence", [])]
+        self.assertTrue(evidence and all(e.startswith("evidence/web/checkout/") for e in evidence))
+
+    def test_evidence_is_copied_inside_the_run_and_a_symlink_is_refused(self):
+        project = self.run_dir / "web/project"
+        secret = self.root / "secret.txt"
+        secret.write_text("not for evidence")
+        os.symlink(str(secret), str(project / "test-results/link.png"))
+        (project / "test-results/shot.png").write_bytes(b"png")
+        doc = self.fail_doc()
+        res = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]
+        res["attachments"] = [{"name": n, "contentType": "image/png", "path": str(project / "test-results" / n)}
+                              for n in ("link.png", "shot.png", "missing.png")]
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        self.assertEqual(out["refused_paths"], 1)
+        evidence = [e for c in out["candidates"] for e in c["evidence"]]
+        self.assertEqual({e.rsplit("/", 1)[1] for e in evidence}, {"shot.png"})
+        for e in evidence:
+            self.assertEqual((self.run_dir / e).read_bytes(), b"png")
+        self.assertFalse(list((self.run_dir / "evidence").rglob("link.png")))
+
+    def test_an_oversize_attachment_is_refused(self):
+        project = self.run_dir / "web/project"
+        (project / "test-results/big.zip").write_bytes(b"x" * 20)
+        doc = self.fail_doc()
+        doc["suites"][0]["specs"][0]["tests"][0]["results"][0]["attachments"] = [
+            {"name": "trace", "contentType": "application/zip", "path": str(project / "test-results/big.zip")}]
+        saved = dict(pw_results.LIMITS)
+        self.addCleanup(lambda: pw_results.LIMITS.update(saved))
+        pw_results.LIMITS["copy_bytes"] = 10
+        out = pw_results.candidates([self.report("a.json", json.dumps(doc))], run_dir=self.run_dir, flow="checkout")
+        self.assertEqual(out["refused_paths"], 1)
+        self.assertFalse((self.run_dir / "evidence").exists())
+
+    def test_no_secret_reaches_a_candidate(self):
+        doc = (FIX / "report-fail.json").read_text().replace("Pending", "Pending token=abc123secret")
+        out = pw_results.candidates([self.report("a.json", doc)], run_dir=self.run_dir, flow="checkout")
+        self.assertNotIn("abc123secret", json.dumps(out))
+        self.assertTrue(out["candidates"])
+
+    def test_a_secret_in_an_oracle_or_a_heal_message_is_masked(self):
+        text = (FIX / "report-fail.json").read_text().replace("Receipt", "Receipt password=hunter2xyz")
+        out = pw_results.candidates([self.report("a.json", text)], run_dir=self.run_dir, flow="checkout")
+        self.assertNotIn("hunter2xyz", json.dumps(out))
+
+    def test_cli_writes_the_default_file(self):
+        self.report("a.json")
+        r = run_py(WEBQA / "pw_results.py", "--root", str(self.root), "candidates", "--run", RUN, "--flow", "checkout",
+                   "--report", str(self.run_dir / "web/project/results/a.json"), cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        written = json.loads((self.run_dir / "candidates/web-checkout.json").read_text())
+        self.assertEqual(sorted(c["oracle"] for c in written["candidates"]), ["assertion", "axe", "http-5xx", "pageerror"])
+        self.assertEqual(json.loads(r.stdout)["candidates"], 4)
+
+    def test_cli_exit_codes(self):
+        bad = self.report("bad.json", "{")
+        r = run_py(WEBQA / "pw_results.py", "--root", str(self.root), "candidates", "--run", RUN, "--flow", "checkout",
+                   "--report", str(bad), cwd=self.root)
+        self.assertEqual(r.returncode, 5)
+        r = run_py(WEBQA / "pw_results.py", "--root", str(self.root), "candidates", "--run", "nope", "--flow", "checkout",
+                   "--report", str(bad), cwd=self.root)
+        self.assertEqual(r.returncode, 2)
+        r = run_py(WEBQA / "pw_results.py", "--root", str(self.root), "candidates", "--run", RUN, "--flow", "Bad Flow",
+                   "--report", str(bad), cwd=self.root)
+        self.assertEqual(r.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
