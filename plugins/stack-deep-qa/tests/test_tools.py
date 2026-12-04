@@ -305,3 +305,36 @@ class Names(unittest.TestCase):                                                 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DockerArgvIsReadByTheGuard(unittest.TestCase):                           # T10-c1
+    """The guard must read every command `provision.docker_argv` writes, with every keyword option set."""
+
+    def argv(self, tool, args, entrypoint=None):
+        import provision
+        from provision import Mount
+        run = "20261204-101500-abcd"
+        return provision.docker_argv(
+            tool, args, lock=provision.load_lock(), network="container:qa-%s-fwd" % run,
+            mounts=[Mount(Path("/tmp/x"), "/spec", "ro")], env_names=("DQ_AUTH",), workdir="/out",
+            entrypoint=entrypoint, labels={"deep-qa.run": run}, name="qa-%s-fwd" % run, detach=True)
+
+    def test_every_value_option_docker_argv_writes_is_known_to_the_guard(self):
+        argv = self.argv("schemathesis", ["run", "x"], entrypoint="python3")
+        image = next(i for i, w in enumerate(argv) if w.startswith("ghcr.io/"))
+        head = argv[2:image]                                  # between `docker run` and the image
+        taking = [w for i, w in enumerate(head) if w.startswith("-") and i + 1 < len(head) and not head[i + 1].startswith("-")]
+        self.assertIn("--pids-limit", taking)
+        for option in taking:
+            self.assertIn(option, tools._DOCKER_VALUE, option)
+        self.assertEqual(argv[:2], ["docker", "run"])
+
+    def test_an_image_tool_is_found_with_every_option_set(self):
+        argv = self.argv("schemathesis", ["run", "/spec/openapi.json", "-u", "http://127.0.0.1:1"])
+        self.assertEqual(tool_of(argv), "schemathesis")
+        self.assertEqual(required_class(argv), "active-scan")
+
+    def test_the_cats_binary_in_debian_slim_is_found_with_every_option_set(self):
+        argv = self.argv("debian-slim", ["/tools/cats/cats", "-c", "x", "-s", "http://127.0.0.1:1"], entrypoint=None)
+        self.assertEqual(tool_of(argv), "cats")
+        self.assertEqual(required_class(argv), "active-scan")

@@ -92,7 +92,7 @@ _DOCKER_VALUE = frozenset((
     "--workdir", "--user", "--volume", "--publish",
     "--add-host", "--cap-add", "--cap-drop", "--cpus", "-m", "--memory", "--hostname", "-h", "--label", "-l",
     "--pull", "--restart", "--security-opt", "--tmpfs", "--ulimit", "--device", "--dns", "--group-add",
-    "--cidfile", "--log-driver", "--pid", "--ipc", "--shm-size", "--gpus"))
+    "--cidfile", "--log-driver", "--pid", "--ipc", "--shm-size", "--gpus", "--pids-limit"))
 _DOCKER_GLOBAL_VALUE = frozenset(("-H", "--host", "--context", "-c", "--config", "-l", "--log-level"))
 _SSH_VALUE = frozenset(("-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p",
                         "-Q", "-R", "-S", "-W", "-w"))

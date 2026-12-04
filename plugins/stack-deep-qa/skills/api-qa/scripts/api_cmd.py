@@ -55,7 +55,8 @@ PAYLOAD_BOMB_FUZZERS: Tuple[str, ...] = (
     "VeryLargeUnicodeStringsInFields", "VeryLargeUnicodeStringsInHeaders")
 HURL_METHODS = ("GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE")
 HURL_OBSERVE_METHODS = ("GET", "HEAD", "OPTIONS")
-HURL_REFUSED_OPTIONS = ("location", "location-trusted", "proxy", "unix-socket", "connect-to", "resolve")
+HURL_REFUSED_OPTIONS = ("location", "location-trusted", "proxy", "unix-socket", "connect-to", "resolve",
+                        "repeat", "retry", "retry-interval", "delay")
 SANDBOX_ONLY = "active scans run in the local sandbox in this version; staging and production come with plan 3"
 PHASES = ("examples", "coverage", "fuzzing", "stateful")
 GUARD_CODES = (3, 4, 124, 125, 126, 127)
@@ -390,11 +391,11 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
         spec = _file_arg(root, args.spec, "--spec", MAX_SPEC_BYTES)
         name = _container_name(spec, "--spec")
         mounts.append(Mount(spec, "%s/%s" % (SPEC_DIR, name), "ro"))
-        location, spec_name = "%s/%s" % (SPEC_DIR, name), _relative(root, spec)
+        location, where = "%s/%s" % (SPEC_DIR, name), {"spec": _relative(root, spec)}
     else:
         if _SPEC_PATH_RE.fullmatch(args.spec_path) is None:
             raise Stop(2, "--spec-path is a path that starts with '/'")
-        location, spec_name = base + args.spec_path, args.spec_path
+        location, where = base + args.spec_path, {"spec_path": args.spec_path}
     dry = args.dry_run
     n, folder = _out_dir(run_dir, SCHEMATHESIS_TOOL, create=not dry)
     private: List[Tuple[bytes, str, str]] = []
@@ -430,17 +431,18 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
 
     if not dry:
         _need_image(root, SCHEMATHESIS_TOOL, lock, environ)
-        _write_invocation(folder, SCHEMATHESIS_TOOL, service=args.service, port=args.port, spec=spec_name,
+        _write_invocation(folder, SCHEMATHESIS_TOOL, service=args.service, port=args.port, **where,
                           role=args.role, peers=peers)
     return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, provision._env(environ), SCAN_TIMEOUT),
                      mounts, private, build)
 
 
 def _relative(root: Path, path: Path) -> str:
+    """The path as a later `--spec` reads it: relative to the project inside it, absolute outside it."""
     try:
-        return path.relative_to(root).as_posix()
+        return path.relative_to(root.resolve()).as_posix()
     except ValueError:
-        return path.name
+        return str(path)
 
 
 # ---------------------------------------------------------------- cats
@@ -533,9 +535,9 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
             raise Stop(4, "%s is refused: %s" % (name, exc))
         cls = "mutate" if kind == "mutate" else cls
         files.append((path, name, data))
-    token = None
-    if args.role:
-        token = _role_token(_scope(root), args.role, environ)
+    scope = _scope(root)
+    token = _role_token(scope, args.role, environ) if args.role else None
+    delay_ms = -(-60000 // _per_minute(scope, base))               # Hurl waits this long before each request
     env_state = _sandbox(root, args.run)
     on_sandbox = env_state is not None and host in (sandbox.LOOPBACK, "localhost") \
         and port in {h for ports in _host_ports(env_state).values() for h in ports.values()}
@@ -550,7 +552,8 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     mounts = [Mount(inputs / name, "%s/%s" % (IN_DIR, name), "ro") for _path, name, _data in files]
     mounts.append(Mount(folder, OUT_DIR, "rw"))
     private: List[Tuple[bytes, str, str]] = []
-    arguments = ["--test", "--jobs", "1", "--variable", "base_url=" + base, "--report-json", OUT_DIR]
+    arguments = ["--test", "--jobs", "1", "--variable", "base_url=" + base, "--delay", str(delay_ms),
+                 "--report-json", OUT_DIR]
     if token is not None:
         private.append((("token=%s\n" % token).encode("utf-8"), CONFIG_DIR + "/secrets.env", ".env"))
         arguments += ["--secrets-file", CONFIG_DIR + "/secrets.env"]

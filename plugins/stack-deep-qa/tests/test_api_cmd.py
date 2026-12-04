@@ -97,9 +97,16 @@ class Api(unittest.TestCase):
         self.assertEqual(tail[image + 1:image + 3], ["run", BASE + "/openapi.json"])
         self.assertNotIn("/spec/", " ".join(tail))
 
-    def test_the_guard_reads_the_schemathesis_command_as_an_attack_tool(self):
+    def test_the_guard_reads_the_schemathesis_and_cats_commands_as_attack_tools(self):      # T10-c1
         argv = self.dry(*self.st())
+        self.assertEqual(tools.tool_of(argv[argv.index("--") + 1:]), "schemathesis")
         self.assertEqual(tools.required_class(argv[argv.index("--") + 1:]), "active-scan")
+        with mock.patch.object(api_cmd.provision, "release_path",
+                               lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")):
+            argv = self.dry("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json")
+        tail = argv[argv.index("--") + 1:]
+        self.assertEqual(tools.tool_of(tail), "cats")
+        self.assertEqual(tools.required_class(tail), "active-scan")
 
     def test_active_scans_outside_the_sandbox_need_plan_3(self):
         self.assertEqual(self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "8080",
@@ -174,6 +181,41 @@ class Api(unittest.TestCase):
         self.main(*self.st())
         self.assertTrue((self.run_dir / "api/schemathesis/2/invocation.json").is_file())
         self.assertEqual(json.loads(out)["out"], str(folder))
+
+    def test_invocation_spec_replays_to_the_same_file(self):                   # T10-c5
+        outside = make_project(self, {"elsewhere/openapi.json": (API / "openapi.json").read_text()})
+        far = str(outside / "elsewhere/openapi.json")
+        (self.root / "docs").mkdir()
+        (self.root / "docs/api.json").write_text((API / "openapi.json").read_text())
+        for given, recorded in (("openapi.json", "openapi.json"), ("docs/api.json", "docs/api.json"),
+                                ("./docs/../openapi.json", "openapi.json"), (far, far)):
+            before = sorted((self.run_dir / "api/schemathesis").glob("*")) if (self.run_dir / "api/schemathesis").exists() else []
+            rc, _ = self.main(*self.st()[:-2], "--spec", given)
+            self.assertEqual(rc, 0, given)
+            folder = sorted((self.run_dir / "api/schemathesis").glob("*"))[len(before)]
+            info = json.loads((folder / "invocation.json").read_text())
+            self.assertEqual(info["spec"], recorded)
+            self.assertNotIn("spec_path", info)
+            self.assertEqual((self.root / info["spec"]).resolve(), Path(given if os.path.isabs(given) else self.root / given).resolve())
+
+    def test_invocation_records_spec_path_instead_of_spec(self):               # T10-c5
+        rc, _ = self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec-path", "/openapi.json")
+        self.assertEqual(rc, 0)
+        info = json.loads((self.run_dir / "api/schemathesis/1/invocation.json").read_text())
+        self.assertEqual(info["spec_path"], "/openapi.json")
+        self.assertNotIn("spec", info)
+
+    def test_cats_invocation_records_an_outside_spec_as_an_absolute_path(self):  # T10-c5
+        outside = make_project(self, {"openapi.json": (API / "openapi.json").read_text()})
+        far = str(outside / "openapi.json")
+        with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")):
+            rc, _ = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", far)
+            self.assertEqual(rc, 0)
+            rc, _ = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json")
+            self.assertEqual(rc, 0)
+        self.assertEqual(json.loads((self.run_dir / "api/cats/1/invocation.json").read_text())["spec"], far)
+        self.assertEqual(json.loads((self.run_dir / "api/cats/2/invocation.json").read_text())["spec"], "openapi.json")
+        self.assertNotIn("spec_path", json.loads((self.run_dir / "api/cats/1/invocation.json").read_text()))
 
     def test_dry_run_creates_nothing_and_hides_private_paths(self):
         argv = self.dry(*self.st("--peers", "alice,bob"))
@@ -256,6 +298,12 @@ class Api(unittest.TestCase):
         with self.assertRaises(api_cmd.Refused):
             api_cmd.check_hurl("GET {{base_url}}/x\n[Options]\nLocation : true\nHTTP 200\n")
 
+    def test_hurl_options_that_change_the_pace_or_the_count_are_refused(self):  # T10-c2
+        for option in ("repeat", "retry", "retry-interval", "delay"):
+            self.assertIn(option, api_cmd.HURL_REFUSED_OPTIONS)
+            with self.assertRaises(api_cmd.Refused, msg=option):
+                api_cmd.check_hurl("GET {{base_url}}/x\n[Options]\n%s: 1\nHTTP 200\n" % option)
+
     def test_hurl_cannot_redefine_the_base_or_use_other_methods(self):        # ruling M09
         for text in ("GET {{base_url}}/x\n[Options]\nvariable: base_url=http://evil.example.com\nHTTP 200\n",
                      "GET {{base_url}}/x\nHTTP 200\n[Captures]\nbase_url: header \"Location\"\n",
@@ -294,6 +342,31 @@ class Api(unittest.TestCase):
         self.assertEqual(args[args.index("--secrets-file") + 1], "/cfg/secrets.env")
         self.assertEqual(args[-1], "/in/post.hurl")
         self.assertIn("<private>:/cfg/secrets.env:ro", tail)
+
+    def hurl_args(self, *extra, target=BASE + "/"):
+        argv = self.dry("hurl", "--run", RUN, "--target", target, "--file", str(HURL / "ok.hurl"), *extra)
+        tail = argv[argv.index("--") + 1:]
+        return tail[next(i for i, w in enumerate(tail) if w.startswith("ghcr.io/orange-opensource/hurl@")) + 1:]
+
+    def test_hurl_is_paced_from_the_slowest_scope_rate(self):                  # T10-c2: 5 rps = 300/min = 200 ms
+        args = self.hurl_args()
+        self.assertEqual(args[args.index("--delay") + 1], "200")
+        self.assertEqual(args.count("--delay"), 1)
+        args = self.hurl_args(target="http://localhost/")
+        self.assertEqual(args[args.index("--delay") + 1], "200")
+
+    def test_hurl_delay_rounds_up_and_follows_the_slowest_covering_target(self):
+        slow = SCOPE.replace("match: localhost\n    env: local\n    classes: [observe, mutate, active-scan]\n    rate: {rps: 5, burst: 10}",
+                             "match: localhost\n    env: local\n    classes: [observe, mutate, active-scan]\n    rate: {rps: 0.7, burst: 2}")
+        self.assertNotEqual(slow, SCOPE)
+        (self.root / ".deep-qa/scope.yml").write_text(slow)
+        # 0.7 rps = int(42.0) or 41/min; the delay is ceil(60000 / per_minute)
+        per_minute = api_cmd._per_minute(api_cmd._scope(self.root), "http://localhost")
+        args = self.hurl_args(target="http://localhost/")
+        self.assertEqual(args[args.index("--delay") + 1], str(-(-60000 // per_minute)))
+        self.assertGreater(int(args[args.index("--delay") + 1]), 200)
+        args = self.hurl_args()                                                  # the 127.0.0.1 target is still 5 rps
+        self.assertEqual(args[args.index("--delay") + 1], "200")
 
     def test_hurl_target_off_the_sandbox_uses_the_bridge_and_the_files_class(self):
         argv = self.dry("hurl", "--run", RUN, "--target", "http://localhost/", "--file", str(HURL / "ok.hurl"))

@@ -47,6 +47,15 @@ class HookGuard(unittest.TestCase):
         self.assertEqual(guard._MAX_UNWRAP, tools._MAX_UNWRAP)
         self.assertEqual(guard._PYTHON_RE.pattern, tools._PYTHON_RE.pattern)
 
+    def test_the_hook_denies_the_docker_commands_the_api_commands_build(self):    # T10-c1
+        import provision
+        from provision import Mount
+        run = "20261204-101500-abcd"
+        for tool, args in (("schemathesis", ["run", "/spec/o.json"]), ("debian-slim", ["/tools/cats/cats", "-c", "x"])):
+            argv = provision.docker_argv(tool, args, lock=provision.load_lock(), network="container:qa-%s-fwd" % run,
+                                         mounts=[Mount(Path("/tmp/x"), "/spec", "ro")], workdir="/out")
+            self.assertEqual(decision(shlex.join(argv)), "deny", tool)
+
     def test_the_scanners_added_after_the_final_review_are_known_to_both(self):    # R81
         for name, cls in (("hydra", "exploit"), ("msfconsole", "exploit"), ("wfuzz", "active-scan"),
                           ("dirb", "active-scan"), ("slowhttptest", "load"), ("siege", "load"), ("vegeta", "load"),
