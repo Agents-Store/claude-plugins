@@ -535,6 +535,21 @@ class Readers(unittest.TestCase):
         self.assertEqual(guard.segments("echo ${#x} a;#c\nls"), [["echo", "${#x}", "a"], ["ls"]])
         self.assertIsNone(decision("echo hi # nuclei\nls"))
 
+    def test_a_hash_inside_a_word_is_not_a_comment(self):                      # ruling T4-r5
+        shapes = ("echo $(date)#x; @", "echo `date`#x; @", "echo $((1))#x; @", "echo $(date)# y; @", "echo \"a\"#b; @",
+                  "echo 'a'#b; @", "echo ${x}#b; @", "echo $[1]#b; @", "cat <(date)#x; @", "echo \\#x; @", "echo $#; @",
+                  "echo ${#x}; @", "x=#; @", "echo a#b; @", "echo $'a'#b; @", "echo (a)#b; @")
+        for shape in shapes:
+            for scanner in ("k6 run x", "nuclei -u x"):
+                self.assertEqual(decision(shape.replace("@", scanner)), "deny", (shape, scanner))
+        self.assertEqual(decision("echo hi # <<X\nk6 run x"), "deny")
+        self.assertEqual(decision("echo $(date) # <<X\nk6 run x"), "deny")
+        self.assertEqual(decision("a;# c\nk6 run x"), "deny")
+        self.assertEqual(guard.segments("a # b ; c"), [["a"]])
+        self.assertEqual(guard.segments("echo $(date)#x; c"), [["echo", "$", "#x"], ["date"], ["c"]])
+        self.assertEqual(guard.segments("a |#c\nb >#c\nd"), [["a"], ["b", ">"], ["d"]])
+        self.assertEqual(guard.segments("#c\nb"), [["b"]])
+
     def test_every_body_line_that_starts_with_a_scanner_asks(self):
         self.assertEqual(decision("cat <<EOF\nnotes\n  \tk6 run x\nEOF"), "ask")
         self.assertEqual(decision("cat <<'EOF'\nnotes\nsudo st run x\nEOF"), "ask")
@@ -554,6 +569,8 @@ class Readers(unittest.TestCase):
                         "# <<X\n" * (size // 6), "#" * (1 << 20), "a #" * (size // 3), "echo hi # " + "<<X " * (size // 4) + "\nk6",
                         "cat <<E\n" + "k6 run x\n" * (size // 9), "cat <<'E'\n" + "sudo st run x\n" * (size // 14),
                         "cat <<'E'\n" + "k6 run 'x\n" * (size // 11), "cat <<E\n$(x)\n" + "k6 run x\n" * (size // 9),
+                        "$(a)#" * (size // 5) + "; k6", "`a`#" * (size // 4), "$((1))#" * (size // 7), "\"a\"#" * (size // 4),
+                        "<(a)#" * (size // 5), "a;#" * (size // 3), "a #" * (size // 3) + "\nk6", "${#x}#" * (size // 6),
                         "cat <<'E'\n" + "echo k6\n" * (size // 8), "cat <<'E'\n" + "echo st 'x\n" * (size // 11)):
             start = time.process_time()
             guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})

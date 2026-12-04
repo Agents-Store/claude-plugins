@@ -203,6 +203,7 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
     #                                                         (delimiter, strips tabs, quoted, segment of its `<<`)
     quoted = False                        # the word being read has a quote or a backslash in it
     arithmetic = 0                        # open `((` : a `<<` there is a shift
+    boundary = True                       # a new word certainly starts here (a `#` is then a comment)
     arm: Optional[bool] = None            # set after `<<`: the next word is a delimiter (True: `<<-`)
     stack: List[Tuple[str, Optional[List[str]], bool]] = []   # open `(`, `((`, `$(` and backtick: kind, outer, placed
     pos, size = 0, len(text)
@@ -230,17 +231,20 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
             if started:
                 end_word()
             pos = _BLANKS_RE.match(text, pos).end()          # type: ignore[union-attr]
+            boundary = True
         elif char in ";&|()<>`\n":
             if started:
                 end_word()
             arm = None                                       # `<<` without a word after it names no delimiter
             end = _OPERATORS_RE.match(text, pos).end()       # type: ignore[union-attr]
             operator = text[pos:end]
+            boundary = operator[-1] in ";&|<>\n"             # not after `(`, `)` or a backtick: the word may go on
             body_follows = bool(pending) and "\n" in operator
             if body_follows:                                 # the line ends: the heredoc bodies follow it
                 cut = pos + operator.index("\n") + 1
                 operator = text[pos:cut]
                 end = _read_bodies(text, cut, pending, bodies, extras)
+                boundary = True
             operator = _AMP_REDIRECT_RE.sub("", operator)    # `2>&1`, `&>`: redirections, not the `&` operator
             heredoc = (not body_follows and not arithmetic and operator.endswith("<<")
                        and not operator.endswith("<<<"))
@@ -293,8 +297,10 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
                 if end < size and text[end] == "-":                         # `<<-`: leading tabs of the body do not count
                     arm = True
                     end += 1
+                    boundary = False
             pos = end
         elif char == "'":
+            boundary = False
             if ansi:                                         # `$'...'`: a backslash escapes the next character
                 i = pos + 1
                 while True:
@@ -316,6 +322,7 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
                 pos = end + 1
             started = quoted = True
         elif char == '"':
+            boundary = False
             i = pos + 1
             buffer: List[str] = []
             while True:
@@ -344,16 +351,18 @@ def _split(text: str, budget: List[int]) -> Tuple[List[List[str]], List[str], Li
             started = quoted = True
             pos = k + 1
         elif char == "\\":
+            boundary = False
             if pos + 1 >= size:
                 raise _Syntax()
             if text[pos + 1] != "\n":                         # a backslash before a newline joins the lines
                 parts.append(text[pos + 1])
                 started = quoted = True
             pos += 2
-        elif char == "#" and not started:                    # a word that starts with `#`: a comment to the end of the line
+        elif char == "#" and boundary:                       # a word that starts with `#`: a comment to the end of the line
             end = text.find("\n", pos)
             pos = size if end < 0 else end
         else:
+            boundary = False
             match = _UNQUOTED_RE.match(text, pos)
             chunk = match.group()                             # type: ignore[union-attr]
             pos = match.end()                                 # type: ignore[union-attr]
