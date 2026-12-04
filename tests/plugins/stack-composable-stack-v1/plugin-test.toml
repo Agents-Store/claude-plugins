@@ -29,19 +29,19 @@ snapshot = "names"
 # .mcp.json, and the rest are the services they connect.
 # No vendored paths.
 [upstream]
-reviewed = 2026-11-27
+reviewed = 2026-12-04
 [[upstream.source]]
 kind = "github-release"
 id = "n8n-io/n8n"
-pinned = "2.49.8"
+pinned = "3.4.4"
 [[upstream.source]]
 kind = "npm"
 id = "n8n-mcp"
-pinned = "2.104.2"
+pinned = "2.106.0"
 [[upstream.source]]
 kind = "npm"
 id = "trigger.dev"
-pinned = "4.8.10"
+pinned = "4.9.3"
 [[upstream.source]]
 kind = "github-release"
 id = "nocodb/nocodb"
@@ -53,7 +53,7 @@ pinned = "2.2.53"
 [[upstream.source]]
 kind = "github-release"
 id = "googleapis/mcp-toolbox"
-pinned = "1.18.0"
+pinned = "1.19.0"
 [[upstream.source]]
 kind = "github-release"
 id = "PostgREST/postgrest"
