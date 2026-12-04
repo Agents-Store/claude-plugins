@@ -264,6 +264,8 @@ def _split(text: str, budget: List[int], comments: bool = True
             elif "(" in operator or ")" in operator or "`" in operator:
                 dollar = pos > 0 and text[pos - 1] == "$"
                 after_word = bool(current) and not all(word in _SUBSHELL_LEADERS for word in current)
+                if current and current[-1] == "!" and pos > 0 and text[pos - 1] == "!":
+                    after_word = True                                       # `!(` with no blank is an extglob group: its `)` ends no word
                 for index, symbol in enumerate(operator):
                     if symbol == "(":
                         if index == 0 and dollar and current:               # `$(`: the words around it are one command

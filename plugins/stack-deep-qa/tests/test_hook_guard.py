@@ -569,6 +569,20 @@ class Readers(unittest.TestCase):
         self.assertEqual(guard.segments("(echo a)#'\nb"), [["echo", "a"], ["b"]])
         self.assertEqual(guard.segments("case a in a)#c\nb"), [["case", "a", "in", "a"], ["b"]])
 
+    def test_an_extglob_group_after_a_bang_continues_the_word(self):
+        # with extglob on, `!(pat)` is one word, so the `#` after its `)` is literal and the scanner on the line runs
+        shapes = ("shopt -s extglob\n!(a)#b; @", "shopt -s extglob\n{ !(a)#b; @; }",
+                  "shopt -s extglob\nif !(a)#b; @; then :; fi", "shopt -s extglob\n! !(a)#b; @")
+        for shape in shapes:
+            for scanner in ("k6 run x", "st run x", "nuclei -u x"):
+                self.assertEqual(decision(shape.replace("@", scanner)), "deny", (shape, scanner))
+        # a blank after `!`, or `time`, makes a real subshell: the `#` after its `)` starts a comment
+        for shape in ("! (echo a)#'\n@", "time (echo a)#'\n@", "time(echo a)#'\n@", "! (echo a)#\\\n@"):
+            for scanner in ("k6 run x", "st run x", "nuclei -u x"):
+                self.assertEqual(decision(shape.replace("@", scanner)), "deny", (shape, scanner))
+        self.assertEqual(guard.segments("!(a)#b; c"), [["!"], ["a"], ["#b"], ["c"]])
+        self.assertEqual(guard.segments("! (a)#b; c"), [["!"], ["a"]])
+
     def test_text_the_reader_cannot_finish_asks_when_a_line_starts_with_a_scanner(self):   # ruling T4-r6 (b)
         for shape in ("echo 'x\n@", "echo \"x\n@", "echo $'x\n@", "echo x\\\n@\"",
                       "echo 'x\n  sudo @", "echo 'x\nenv A=1 timeout 5 @"):
@@ -613,7 +627,9 @@ class Readers(unittest.TestCase):
                         "(a)#`\n" * (size // 6), "((" * (size // 2) + "#'\nk6", "a)#'\n" * (size // 5),
                         "echo '" + "k6 run 'x\n" * (size // 11), "x\n" * size + "echo '",
                         "(" * size + "\n#" * size, "`" + "(" * size + "\n#" * size, "`(a)#`" * (size // 6),
-                        "a)#" * (size // 3), ")" * size + "#'\nk6", "(a)#\n" * (size // 5) + "k6 run 'x"):
+                        "a)#" * (size // 3), ")" * size + "#'\nk6", "(a)#\n" * (size // 5) + "k6 run 'x",
+                        "!(a)#b; " * (size // 8) + "k6", "! !(a)#'\n" * (size // 9) + "k6", "!(" * (size // 2) + "#'\nk6",
+                        "! (a)#'\n" * (size // 8) + "k6", "time (a)#'\n" * (size // 11) + "k6", "!" * size + "(a)#'\nk6"):
             start = time.process_time()
             guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
             self.assertLess(time.process_time() - start, CPU_LIMIT)
