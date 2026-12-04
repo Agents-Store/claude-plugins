@@ -146,9 +146,12 @@ class Tools(unittest.TestCase):
         for argv in (["A=" + "b" * size, "nuclei"], ["sudo", "-" + "n" * size, "nuclei"],
                      ["nohup"] * (size // 8) + ["nuclei"], ["sudo"] + ["-n"] * (size // 4) + ["nuclei"],
                      ["env", "-S", "a " * (size // 2)], ["env", "-S", "a" * size], ["env", "-S", "'" + "a" * size],
-                     ["env", "-S", '"' + "\\" * size], ["env", "-S", "\\a" * (size // 2)], ["env"] + ["-S", "x"] * (size // 8),["docker", "run"] + ["-it"] * (size // 4) + ["img", "x"]):
+                     ["env", "-S", '"' + "\\" * size], ["env", "-S", "\\a" * (size // 2)], ["env"] + ["-S", "x"] * (size // 8),["docker", "run"] + ["-it"] * (size // 4) + ["img", "x"],
+                     ["setsid", "x " * (size // 2)], ["setsid"] + ["nmap"] * (size // 5), ["setsid", "a" * size],
+                     ["setsid", "/" * size], ["setsid", "http://" + "n" * size], ["setsid", " " * size]):
             start = time.process_time()
             tool_of(argv)
+            required_class(argv)
             self.assertLess(time.process_time() - start, 5.0)
 
     def test_a_command_string_it_cannot_read_is_reported_as_a_shell(self):
@@ -187,6 +190,33 @@ class Tools(unittest.TestCase):
         for tool, cls in BRIEF_TABLE.items():
             self.assertEqual(required_class(["env", "A=1", tool]), cls, tool)
         self.assertIsNone(required_class([]))
+
+    def test_a_scanner_behind_an_unknown_wrapper_still_sets_the_class(self):     # R77
+        forms = [("xargs", "nmap", "x"), ("find", ".", "-exec", "nmap", "{}", ";"), ("su", "-c", "nmap x"),
+                 ("su", "-c", "echo hi; nmap x"), ("setsid", "nmap"), ("setsid", "-f", "/tmp/bin/NMAP.exe", "x"),
+                 ("flock", "/tmp/l", "nmap", "x"), ("watch", "-n", "5", "nmap", "x"), ("busybox", "nmap", "x"),
+                 ("strace", "-f", "nmap", "x"), ("chroot", "/tmp/jail", "nmap", "x"),
+                 ("script", "-c", "nmap x", "/tmp/out"), ("xargs", "-I{}", "sh", "-c", "nmap {}"),
+                 ("env", "X=1", "setsid", "nmap")]
+        for argv in forms:
+            self.assertEqual(required_class(list(argv)), "active-scan", argv)
+        self.assertEqual(required_class(["setsid", "sqlmap", "-u", "x"]), "exploit")
+        self.assertEqual(required_class(["setsid", "nmap", "x", "--", "sqlmap"]), "exploit")
+        self.assertEqual(required_class(["xargs", "zap-baseline.py"]), "observe")
+        self.assertEqual(required_class(["setsid", "zaproxy/zap-stable:2.15"]), "active-scan")
+        self.assertEqual(required_class(["setsid", "k6", "run", "t.js"]), "load")
+        # a command that no class can cover: a load tool next to a scan tool
+        self.assertFalse(any(class_covers(c, required_class(["setsid", "k6", "nmap"])) for c in CLASS_RANK))
+        self.assertFalse(class_covers("load", required_class(["setsid", "k6", "nmap"])))
+
+    def test_harmless_argvs_keep_their_class(self):
+        for argv in (["setsid", "echo", "hi"], ["xargs", "wc", "-l"], ["find", ".", "-name", "*.py"],
+                     ["ls", "nuclei-templates"], ["cat", "nmap-notes.txt"], ["echo", "run a scan later"],
+                     ["curl", "https://nmap.example.test/nuclei"], ["curl", "-u=https://nmap.example.test/", "x"],
+                     ["su", "-c", "echo https://nmap.example.test/x"], ["tool", "--url=http://k6.example.test/"], []):
+            self.assertIsNone(required_class(argv), argv)
+        self.assertEqual(required_class(["nuclei", "-u", "https://nmap.example.test/"]), "active-scan")
+        self.assertEqual(required_class(["zap-baseline.py", "-t", "https://sqlmap.example.test/"]), "observe")
 
     def test_class_covers(self):
         self.assertTrue(class_covers("exploit", "active-scan")); self.assertFalse(class_covers("observe", "active-scan"))

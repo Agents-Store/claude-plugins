@@ -39,7 +39,9 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/qa_guard.py" check --target "$TARGET" --cla
 
 1. Run every scanner, crawler and test client as `run`. Never call one directly.
 2. Declare the lowest class the action needs: `observe` reads, `mutate` changes state,
-   `active-scan` probes, `exploit` proves a vulnerability, `load` generates load.
+   `active-scan` probes, `exploit` proves a vulnerability, `load` generates load. `run` refuses a class
+   below the strictest one of any known scanner named on the command line, behind a wrapper or inside
+   a quoted string too, so `setsid nmap` or `xargs sqlmap` needs the class of `nmap` or `sqlmap`.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/qa_guard.py" run --target "$TARGET" --class active-scan --run "$RUN" --surface web --flow "$FLOW" --timeout 600 -- nuclei -u "$TARGET"
@@ -102,4 +104,6 @@ strings inside `bash -c`, `ssh` and containers. It denies a scanner started outs
 the human before any change to `scope.yml`, an approval or a run's ledger, and before `approve grant`.
 It lets the guard's own commands through, asks when it cannot read a command that names a scanner, and
 fails open when its own input is unreadable. It sees command text only, so a command assembled at run
-time slips past it. Other agents have no hook: for them the rules above are the only barrier.
+time slips past it, and so does a scanner behind a wrapper it does not know (`xargs`, `setsid`,
+`find -exec`, `su -c` ...); through `run` the guard's class check still applies to those.
+Other agents have no hook: for them the rules above are the only barrier.

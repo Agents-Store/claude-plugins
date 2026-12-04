@@ -4,7 +4,8 @@
 `docker run`, ...) to the program that really runs and returns its lower-case basename. Shells
 are not unwrapped: a command line handed to `bash -c` is the shell's business and the guard
 treats the shell itself as the tool (see `SHELLS`). `TOOL_MIN_CLASS` is the table of attack
-tools; a tool that is not in it needs no class here (`required_class` returns None).
+tools; `required_class` is the strictest class of any table tool named on the command line, and None
+when none is named.
 
 A command that runs a command string `tool_of` cannot read (a container command that is a shell,
 `npx -c`, an `env -S` string that does not parse, a wrapper chain past the unwrap cap) is reported
@@ -315,10 +316,45 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
     return _UNREADABLE                       # a wrapper chain longer than the cap
 
 
+_URL_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+_MIXED = "mixed"          # a load tool next to a scan tool: no declared class covers it
+
+
+def _named_class(word: str) -> Optional[str]:
+    """The class of the scanner a word names (by basename), or None; a URL names no scanner."""
+    if _URL_PREFIX_RE.match(word):
+        return None
+    name = _base(word)
+    if name in TOOL_MIN_CLASS:
+        return TOOL_MIN_CLASS[name]
+    if ":" in name:
+        name = name.split(":", 1)[0]                     # an image tag: `zaproxy/zap-stable:2.15`
+        if name in TOOL_MIN_CLASS:
+            return TOOL_MIN_CLASS[name]
+    return TOOL_MIN_CLASS.get(ZAP_IMAGE_ALIASES.get(name, ""))
+
+
 def required_class(argv: Sequence[str]) -> Optional[str]:
-    """The least action class that `argv` needs, or None when its tool is not in the table."""
-    tool = tool_of(argv)
-    return TOOL_MIN_CLASS.get(tool) if tool is not None else None
+    """The least action class that `argv` needs, or None when no known scanner is named on it.
+
+    The strictest class over the tool at command position (as `tool_of` finds it), every other word that
+    names a scanner, and every white-space-separated word inside a string argument. A scanner behind a
+    wrapper this module does not know (`xargs`, `setsid`, `find -exec`, `su -c`) therefore still sets the
+    class. A load tool together with a scan tool gives "mixed", which no declared class covers. Linear.
+    """
+    words = [str(w) for w in argv]
+    tool = tool_of(words)
+    found = {TOOL_MIN_CLASS[tool]} if tool in TOOL_MIN_CLASS else set()
+    for word in words:
+        for piece in word.split():
+            cls = _named_class(piece)
+            if cls is not None:
+                found.add(cls)
+    if not found:
+        return None
+    if "load" in found and len(found) > 1:
+        return _MIXED
+    return max(found, key=lambda c: CLASS_RANK.get(c, -1))
 
 
 def class_covers(declared: str, required: str) -> bool:

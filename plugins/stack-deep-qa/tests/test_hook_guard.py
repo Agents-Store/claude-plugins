@@ -244,7 +244,9 @@ class HookGuard(unittest.TestCase):
             command = shlex.join(argv)
             tool = tools.tool_of(argv)
             found = guard.direct_attack(command)
-            if tools.required_class(argv) is not None:
+            # the class of the tool at command position: `required_class` also counts scanner names that appear
+            # only as arguments (R77), which the hook by design does not treat as a call
+            if tools.TOOL_MIN_CLASS.get(tool) is not None:
                 self.assertIsNotNone(found, argv)
             if tool not in tools.TOOL_MIN_CLASS and tool not in tools.SHELLS:
                 self.assertIsNone(found, (argv, tool, found))
