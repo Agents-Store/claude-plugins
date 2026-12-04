@@ -123,16 +123,18 @@ $ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" new-run --mode standard
 ```
 
 The agent adds one task per surface found (`t01` web, `t02` android, `t03` ios, `t04` telegram, `t05`
-security) and records which model plans the run:
+security). When the planning stage ends, it records the model that did the planning and the tokens it
+spent. Planning belongs to no surface, so the entry has no `--surface` and counts against the run's
+budget only; the stage of a surface is recorded the same way when that stage ends, with the surface's
+own `--surface`, `--model` and `--tokens`:
 
 ```console
 $ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan add --run "$RUN" --surface web --title "Check the web surface"
 t01
-$ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger append --run "$RUN" --event model.stage --surface security --model "$MODEL" --tokens 18000
+$ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger append --run "$RUN" --event model.stage --model "$MODEL" --tokens 18000
 {
   "seq": 2,
   "event": "model.stage",
-  "surface": "security",
   "model": "example-model",
   "tokens": 18000,
   ...

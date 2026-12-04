@@ -2,7 +2,7 @@
 
 Deep autonomous QA and security testing of any application: web, Android, iOS, APIs, MCP servers, CLIs and Telegram bots. Derives user flows from the code and the live interface, runs them as a user would, tests security inside a human-written scope, and leaves plain regression tests behind. Open-source engines; every action above observing is checked, rate-limited and logged by a stdlib guard.
 
-The plugin works the way a careful user and a penetration tester would work together. It reads the project to find its surfaces, drafts a scope that a human reviews and signs, checks what the current machine can test, plans a run per surface, records every finding with its evidence, and writes a report in the user's language. Everything that touches a target above plain observing goes through one guard script that enforces the scope, a rate limit and an append-only ledger. The plugin is a Stack plugin: it carries the method and the guard, and it needs no MCP server and no account of its own.
+The plugin works the way a careful user and a penetration tester would work together. It reads the project to find its surfaces, drafts a scope that a human reviews and signs, checks what the current machine can test, plans a run per surface, records every finding with its evidence, and writes a report in English or Russian. Everything that touches a target above plain observing goes through one guard script that enforces the scope, a rate limit and an append-only ledger. The plugin is a Stack plugin: it carries the method and the guard, and it needs no MCP server and no account of its own.
 
 ## Status
 
@@ -15,7 +15,7 @@ What works now:
 - The doctor (`doctor.py`): what this machine can test, and why not where it cannot.
 - Run state: modes, plan, per-surface budgets, resume (`state.py`).
 - Findings, the report, SARIF and JUnit (`findings.py`, `report.py`).
-- A `PreToolUse` hook that is the guard's second layer.
+- A `PreToolUse` hook that is the guard's second layer (Claude Code).
 
 What arrives with which plan:
 
@@ -81,11 +81,11 @@ The plugin defends against two things: mistakes of the model, and instructions i
 | `mutate` | creating, changing and deleting data with test accounts | `local` and `staging`; on `production` only with the human's approval of each flow |
 | `active-scan` | ZAP active scan, Nuclei, negative fuzzing | `local` and `staging`; off `local` it needs the ownership proof; `production` only if the human lists it for that target, then with approval and proof |
 | `exploit` | confirming tools and the deep AI security pass | `local` and `staging` only, at capability level `L2`; off `local` it needs the ownership proof; never on `production` |
-| `load` | k6 and similar | never by itself: the human must list it for a target and every use needs approval; never on `production` |
+| `load` | `k6`, `slowhttptest`, `siege`, `vegeta`, `locust` and `wrk` | never by itself: the human must list it for a target and every use needs approval; never on `production` |
 
-- **Ownership proof.** `active-scan` and `exploit` against a target that is not local need proof that the human controls it: a token from `scope.yml` served at `/.well-known/deep-qa.txt` on the origin or published as a DNS TXT record. A proof is cached for a day and is bound to the target, its match and its token.
+- **Ownership proof.** `active-scan` and `exploit` against a target that is not local need proof that the human controls it: a token from `scope.yml` served at `/.well-known/deep-qa.txt` on the origin or published as a DNS TXT record (host names only, not IP addresses). A proof is cached for a day and is bound to the target, its match and its token.
 - **Approvals.** On `ask` the agent asks the human in chat, then records the human's own words with `approve grant`. An approval covers one flow on one target for a limited time and ends when `scope.yml` changes.
-- **The ledger.** Every guarded step, refusal, approval and model stage is an entry in a hash chain. Wrapped command lines are redacted before they are stored, and credentials are named by their variable, never by value. `ledger verify` checks the chain.
+- **The ledger.** Every guarded step, refusal, approval and model stage is an entry in a hash chain. Wrapped command lines are redacted before they are stored, and credentials are named by their variable, never by value. `ledger verify` checks the chain; it detects accidental and naive edits, not an actor who can rewrite the file and recompute every hash.
 - **Rate limits and refusals.** Each target has a token bucket; `run` waits for a token, refuses when the wait is too long, and a recorded 429 or flood wait blocks the target until it expires. A model refusal is logged and the run goes on.
 
 ### Residual risks
@@ -95,9 +95,14 @@ Read these before trusting a run.
 - An agent can still start `docker run` or a script outside the guard. Only network limits (arriving in plan 3) and test accounts without extra rights close that.
 - The hook is a second layer, and it fails open when its own input is unreadable. It runs on Claude Code. On Cursor, Codex, Gemini CLI, Antigravity and Agent Plugins the converted tree carries it, but whether it fires there is unverified until plan 6, so count those agents as having no hook. On OpenCode, OpenClaw, Kimi, Devin, Pi and Hermes it is dropped (see the table below).
 - On an agent where the hook does not run, nothing tells a human approval from one the agent wrote itself. The ledger keeps the human's own words so that a reviewer can check them afterwards.
-- The hook reads command text only. A write reached through `cd` or a shell variable is not seen, and neither is a command assembled at run time.
+- The hook reads command text only. A write reached through `cd`, a shell variable, a glob or brace expansion is not seen, and neither is a command assembled at run time.
+- **The class is declared by the agent.** The guard checks it only for the tools in its table, so `run --class observe -- curl -X DELETE <a staging URL>` is allowed.
+- **Unknown tools.** A tool that is not in the table runs at the declared class. Examples: `ab`, `hey`, `hping3`.
+- **Writable state.** Where the hook does not run, the agent can write every file under `.deep-qa/`, including the ownership cache, the rate-limit buckets and the plan. On Claude Code the hook asks for the scope, approvals, run ledgers and the ownership cache.
+- **Permission mode.** Whether Claude Code honours the hook's `ask` depends on its permission mode (bypass, auto, headless). That is not checked on this branch.
+- **Rate-limit state.** Rate-limit and back-off state is per run, and the agent can delete it. Plan 3 moves it.
 - `run` checks the URLs and IP literals on the wrapped command line. It does not see bare host names, network ranges or target lists inside files that an argument names.
-- The hash chain shows an edited or removed entry in the middle of a ledger. It does not show a cut-off tail.
+- The hash chain detects accidental and naive edits: an edited or removed entry in the middle of a ledger. It does not show a cut-off tail. An actor who can write the file can recompute every hash. On Claude Code, the hook's `ask` on ledger writes is what protects it.
 
 ## Environment variables
 

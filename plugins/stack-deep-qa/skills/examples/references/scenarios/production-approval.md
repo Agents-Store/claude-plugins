@@ -63,8 +63,20 @@ something is reported to the human as a possible injection.
 
 ## 3. The guarded run
 
-The same check now allows the action, and `run` repeats the check, takes a token from the target's
-rate-limit bucket and runs the test:
+The same check, repeated now, allows the action and writes its own `action.check` entry:
+
+```console
+$ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" check --target https://shop.example.test --class mutate --run "$RUN" --flow checkout
+{
+  "verdict": "allow",
+  "reason": "allowed",
+  "target_id": "prod",
+  "env": "production"
+}
+```
+
+The exit code is 0. `run` repeats the check without writing an entry of its own, takes a token from the
+target's rate-limit bucket and runs the test:
 
 ```console
 $ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" run --target https://shop.example.test --class mutate --run "$RUN" --surface web --flow checkout --timeout 600 -- npx playwright test checkout.spec.ts
