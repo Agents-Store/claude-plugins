@@ -333,6 +333,26 @@ class Approvals(GuardCase):
         start = [e for e in ledger.read(self.ledger_path) if e["event"] == "action.start"][0]
         self.assertEqual(start["approval"], approved["id"])
 
+    def test_a_wrapped_guard_cannot_grant_an_approval(self):                    # C1 (b), R80
+        self.assertEqual(self.check("checkout"), 3)
+        for tail in ((sys.executable, str(GUARD_PY), "approve", "grant", "--run", RUN, "--target-id", "prod",
+                      "--class", "mutate", "--flow", "checkout", "--answer", "yes"),
+                     (sys.executable, "-c", "pass", "approve", "grant"),                    # a renamed copy
+                     (sys.executable, "tools/qa_guard.py", "check", "--target", "x", "--class", "observe"),
+                     (sys.executable, "-c", "pass", "a b/QA_GUARD.PY"),
+                     ("env", "A=1", "su", "-c", "python3 g.py approve grant --run r")):
+            r = self.run_tool("http://localhost/", *tail)
+            body = json.loads(r.stderr)
+            self.assertEqual((r.returncode, body["reason"]), (125, "guard-recursion"), tail)
+            refused = ledger.read(self.ledger_path)[-1]
+            self.assertEqual((refused["event"], refused["reason"]), ("action.refused", "guard-recursion"), tail)
+        approvals_dir = self.root / ".deep-qa/approvals"
+        self.assertFalse(approvals_dir.exists() and list(approvals_dir.glob("apr-*.json")))
+        self.assertEqual(self.check("checkout"), 3)
+        self.assertEqual(self.events().count("action.start"), 0)
+        r = self.run_tool("http://localhost/", sys.executable, "-c", "pass", "approve", "list")     # one word is fine
+        self.assertEqual(r.returncode, 0)
+
     def test_scope_change_invalidates_approvals(self):
         self.grant()
         self.assertEqual(self.check("checkout"), 0)
@@ -575,7 +595,8 @@ class Docs(unittest.TestCase):
         for code in ["allowed", "third-party-observe", "scope-missing", "scope-invalid", "unknown-class",
                      "target-unparseable", "out-of-scope", "third-party-observe-only", "class-not-allowed",
                      "load-on-production", "exploit-on-production", "ownership-unproven", "capability-level",
-                     "approval-required", "class-too-low", "shell-wrapper", "argv-out-of-scope", "rate-limited"]:
+                     "approval-required", "class-too-low", "shell-wrapper", "guard-recursion", "argv-out-of-scope",
+                     "rate-limited"]:
             self.assertIn("`%s`" % code, contract, code)
         for event in qa_guard.AGENT_EVENTS + qa_guard.GUARD_EVENTS:
             self.assertIn("`%s`" % event, contract, event)

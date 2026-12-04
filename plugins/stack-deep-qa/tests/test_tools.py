@@ -4,15 +4,16 @@ from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
 import tools
 from tools import CLASS_RANK, SHELLS, TOOL_MIN_CLASS, class_covers, required_class, tool_of
 
+# the decided rows of the brief, plus the scanners R81 added after the final review
 BRIEF_TABLE = {
     "zap-baseline.py": "observe",
     **{t: "active-scan" for t in (
         "zap.sh", "zap", "zap-full-scan.py", "zap-api-scan.py", "nuclei", "schemathesis", "st", "cats",
-        "nikto", "wapiti", "ffuf", "gobuster", "feroxbuster", "nmap", "masscan", "garak")},
+        "nikto", "wapiti", "ffuf", "gobuster", "feroxbuster", "nmap", "masscan", "garak", "wfuzz", "dirb")},
     **{t: "exploit" for t in (
         "sqlmap", "dalfox", "sstimap", "sstimap.py", "commix", "commix.py", "ssrfmap", "ssrfmap.py",
-        "strix", "shannon")},
-    "k6": "load",
+        "strix", "shannon", "hydra", "msfconsole")},
+    **{t: "load" for t in ("k6", "slowhttptest", "siege", "vegeta", "locust", "wrk")},
 }
 
 

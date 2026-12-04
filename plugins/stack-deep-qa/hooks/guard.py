@@ -2,7 +2,8 @@
 """PreToolUse hook of stack-deep-qa: the second layer behind `qa_guard.py`.
 
 It denies a scanner that is started outside the guard (`qa_guard.py run ... -- <tool>` is the only
-sanctioned way) and asks the human before a change to the QA scope, an approval or a run's ledger.
+sanctioned way) and asks the human before a change to the QA scope, an approval, a run's ledger or the cached ownership
+proof.
 It reads command text only. It is a defence against the agent's own mistakes and against injected
 instructions, not a sandbox: a command built at run time (a variable, a script written to disk,
 `xargs`, `eval`) is not seen.
@@ -30,7 +31,7 @@ ATTACK_TOOLS: FrozenSet[str] = frozenset((
     "zap-baseline.py", "zap.sh", "zap", "zap-full-scan.py", "zap-api-scan.py", "nuclei", "schemathesis", "st",
     "cats", "nikto", "wapiti", "ffuf", "gobuster", "feroxbuster", "nmap", "masscan", "garak",
     "sqlmap", "dalfox", "sstimap", "sstimap.py", "commix", "commix.py", "ssrfmap", "ssrfmap.py", "strix",
-    "shannon", "k6"))
+    "shannon", "k6", "hydra", "msfconsole", "wfuzz", "dirb", "slowhttptest", "siege", "vegeta", "locust", "wrk"))
 ZAP_IMAGES: FrozenSet[str] = frozenset(("zaproxy", "zap-stable", "zap-weekly", "zap-bare"))
 READ_ONLY: FrozenSet[str] = frozenset(("cat", "head", "tail", "less", "more", "grep", "rg", "wc", "stat", "ls",
                                        "diff", "file", "sha256sum"))
@@ -43,7 +44,7 @@ UNREADABLE_MESSAGE = ("stack-deep-qa: could not read this command; confirm it do
 
 _MAX_UNWRAP = 32
 _STATE_DIR = ".deep-qa"
-_SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "fish"))
+_SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"))
 _SHELL_VALUE = frozenset(("-o", "+o", "-O", "+O", "--rcfile", "--init-file"))
 # words that open a command inside a compound command: `if x; then nuclei; fi`, `{ nuclei; }`
 _KEYWORDS = frozenset(("if", "then", "else", "elif", "while", "until", "do", "!", "{", "}"))
@@ -93,7 +94,7 @@ _UNQUOTED_RE = re.compile(r"[^ \t\r\f\v\n;&|()<>`'\"\\]+")
 _SUBST_RE = re.compile(r"\$\(|`")
 _ANSI_QUOTE_RE = re.compile(r"['\\]")
 _NAMES_SPLIT_RE = re.compile(r"[\s;&|()<>`'\"$=\\,:{}\[\]]+")
-_EMBEDDED_RE = re.compile(r"(?<![\w.-])\.deep-qa(?=/)")
+_EMBEDDED_RE = re.compile(r"(?<![\w.-])\.deep-qa(?=/)")      # matched on lower-cased text
 _TAIL_RE = re.compile(r"[^\s'\"`,;()\[\]{}<>|&]*")
 _TAIL_LIMIT = 512
 
@@ -597,7 +598,10 @@ def direct_attack(command: str) -> Optional[str]:
 
 
 def _rest_is_guarded(rest: List[str], whole: bool) -> bool:
-    """Whether the components after `.deep-qa` name guarded state; `whole` also guards the folder itself."""
+    """Whether the components after `.deep-qa` name guarded state; `whole` also guards the folder itself.
+
+    The components are lower-case: on a case-insensitive file system `.DEEP-QA/Scope.yml` is the same file.
+    """
     if not rest:
         return whole
     first = rest[0]
@@ -607,14 +611,17 @@ def _rest_is_guarded(rest: List[str], whole: bool) -> bool:
         return True
     if first == "runs":
         return whole if len(rest) == 1 else rest[-1] == "ledger.jsonl"
+    if first == "cache":                                     # the ownership proof; the folder itself is not guarded
+        return len(rest) == 2 and rest[1] == "ownership.json"
     return False
 
 
 def path_is_guarded(file_path: str) -> bool:
     """Whether a path (a whole argument or a tool's `file_path`) is guarded state or the state folder."""
-    if _STATE_DIR not in file_path:
+    lowered = file_path.lower()
+    if _STATE_DIR not in lowered:
         return False
-    parts = posixpath.normpath(file_path.replace("\\", "/")).split("/")
+    parts = posixpath.normpath(lowered.replace("\\", "/")).split("/")
     if _STATE_DIR not in parts:
         return False
     first = parts.index(_STATE_DIR)
@@ -624,6 +631,7 @@ def path_is_guarded(file_path: str) -> bool:
 
 def _embedded_guarded(text: str) -> bool:
     """Whether `text` holds a path to guarded state somewhere inside it (`open('.deep-qa/scope.yml', 'a')`)."""
+    text = text.lower()
     if _STATE_DIR not in text:
         return False
     for match in _EMBEDDED_RE.finditer(text):
@@ -636,7 +644,7 @@ def _embedded_guarded(text: str) -> bool:
 
 
 def _word_is_guarded(word: str) -> bool:
-    return _STATE_DIR in word and (path_is_guarded(word) or _embedded_guarded(word))
+    return _STATE_DIR in word.lower() and (path_is_guarded(word) or _embedded_guarded(word))
 
 
 def _git_subcommand(words: List[str]) -> Optional[str]:
@@ -657,14 +665,23 @@ def _is_read_only(peel: _Peel) -> bool:
     if peel.name in READ_ONLY:
         return True
     if peel.name == "git" and _git_subcommand(peel.words) in READ_ONLY_GIT:
-        return not any(w.startswith("--output") for w in peel.words)      # `git diff --output=FILE` writes
+        # `git diff --output=FILE` writes; `--output-indicator-new` does not
+        return not any(w == "--output" or w.startswith("--output=") for w in peel.words)
     return False
+
+
+def _grants_approval(words: List[str]) -> bool:
+    """Whether a segment holds the consecutive words `approve` `grant`, wherever they stand.
+
+    Not only after a recognised `qa_guard.py`: a nested `run -- python3 qa_guard.py approve grant`, a renamed
+    copy of the guard and a path held in a variable all grant an approval the same way.
+    """
+    return any(a == "approve" and b == "grant" for a, b in zip(words, words[1:]))
 
 
 def _touches(scan: _Scan) -> bool:
     for words, peel in zip(scan.segments, scan.peels):
-        sub = _guard_subcommand(peel)
-        if sub is not None and sub[:2] == ["approve", "grant"]:
+        if _grants_approval(words):
             return True
         mentioned = False
         redirected = False

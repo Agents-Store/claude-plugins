@@ -22,11 +22,11 @@ TOOL_MIN_CLASS: Dict[str, str] = {
     "zap-baseline.py": "observe",
     **{name: "active-scan" for name in (
         "zap.sh", "zap", "zap-full-scan.py", "zap-api-scan.py", "nuclei", "schemathesis", "st", "cats",
-        "nikto", "wapiti", "ffuf", "gobuster", "feroxbuster", "nmap", "masscan", "garak")},
+        "nikto", "wapiti", "ffuf", "gobuster", "feroxbuster", "nmap", "masscan", "garak", "wfuzz", "dirb")},
     **{name: "exploit" for name in (
         "sqlmap", "dalfox", "sstimap", "sstimap.py", "commix", "commix.py", "ssrfmap", "ssrfmap.py",
-        "strix", "shannon")},
-    "k6": "load",
+        "strix", "shannon", "hydra", "msfconsole")},
+    **{name: "load" for name in ("k6", "slowhttptest", "siege", "vegeta", "locust", "wrk")},
 }
 
 # ZAP image names that run `zap.sh` when the container command names no tool.

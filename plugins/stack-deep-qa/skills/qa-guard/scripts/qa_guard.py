@@ -377,11 +377,29 @@ def _argv_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
     return found
 
 
+def _guard_recursion(cmd: Sequence[str]) -> bool:
+    """Whether the wrapped command runs the guard itself or grants an approval.
+
+    True when a word, or a white-space-separated word inside an argument, has the basename `qa_guard.py`, or
+    when the words `approve` `grant` follow each other. The second rule also catches a renamed copy of the
+    guard. A wrapped guard call could write an approval the human never gave. Linear.
+    """
+    pieces = [w for arg in cmd for w in arg.split()]
+    if any(tools._base(w) == "qa_guard.py" for w in list(cmd) + pieces):
+        return True
+    for words in (list(cmd), pieces):
+        if any(a == "approve" and b == "grant" for a, b in zip(words, words[1:])):
+            return True
+    return False
+
+
 def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Optional[Dict[str, Any]], Optional[Decision]]:
     """`(refusal, None)` when the command may not start, else `(None, the allowing decision)`."""
     if cls not in CLASSES:
         return judge.decide(target, cls).to_json(), None
     tool = tools.tool_of(cmd)
+    if _guard_recursion(cmd):
+        return {"verdict": "deny", "reason": "guard-recursion", "tool": tool}, None
     if tool in tools.SHELLS:
         return {"verdict": "deny", "reason": "shell-wrapper", "tool": tool}, None
     needed = tools.required_class(cmd)

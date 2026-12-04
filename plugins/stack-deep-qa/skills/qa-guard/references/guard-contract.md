@@ -46,6 +46,9 @@ A decision is `{"verdict": "allow|ask|deny", "reason": ..., "target_id": ..., "e
 writes an `action.refused` entry, when:
 
 - the class is unknown (`unknown-class`);
+- the wrapped command runs this guard (a word whose basename is the guard script's name) or holds the
+  words `approve` `grant` one after the other, in any program (`guard-recursion`): an approval is
+  granted by the human's own call, never from inside a wrapped command;
 - the command is a shell or runs a command string the guard cannot read (`shell-wrapper`);
 - the tool needs a higher class than declared (`class-too-low`; the refusal names `required_class`);
 - the decision is not allow (its own reason, `verdict` ask or deny);
@@ -84,6 +87,7 @@ not seen. The argv check is a net, not a sandbox.
 | `approval-required` | ask | a human must approve this flow on this target |
 | `class-too-low` | deny | `run`: the tool needs a higher class |
 | `shell-wrapper` | deny | `run`: the command hides what it runs |
+| `guard-recursion` | deny | `run`: the command runs the guard or grants an approval |
 | `argv-out-of-scope` | deny | `run`: a URL or IP in the command is not allowed |
 | `rate-limited` | deny | `run`: no token within the wait limit |
 

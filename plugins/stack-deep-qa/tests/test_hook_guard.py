@@ -35,8 +35,31 @@ class HookGuard(unittest.TestCase):
         self.assertEqual(guard.ZAP_IMAGES, frozenset({"zaproxy", "zap-stable", "zap-weekly", "zap-bare"}))
         self.assertEqual(set(guard.ZAP_IMAGES), set(tools.ZAP_IMAGE_ALIASES))
 
-    def test_the_thirty_fixtures_are_there(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 30)
+    def test_every_duplicated_table_equals_the_guards_own(self):                  # ledger 273, M4
+        self.assertEqual(guard._WRAPPERS, tools._WRAPPERS)
+        self.assertEqual(guard._SHELLS, tools.SHELLS)
+        self.assertEqual(guard.ATTACK_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
+        self.assertEqual(guard.ZAP_IMAGES, frozenset(tools.ZAP_IMAGE_ALIASES))
+        for name in ("_NPX_VALUE", "_NPX_CALL", "_ENV_SPLIT", "_PIPX_VALUE", "_UVX_VALUE", "_PYTHON_VALUE",
+                     "_DOCKER_VALUE", "_DOCKER_GLOBAL_VALUE"):
+            self.assertEqual(getattr(guard, name), getattr(tools, name), name)
+        self.assertEqual(guard._MAX_UNWRAP, tools._MAX_UNWRAP)
+        self.assertEqual(guard._PYTHON_RE.pattern, tools._PYTHON_RE.pattern)
+
+    def test_the_scanners_added_after_the_final_review_are_known_to_both(self):    # R81
+        for name, cls in (("hydra", "exploit"), ("msfconsole", "exploit"), ("wfuzz", "active-scan"),
+                          ("dirb", "active-scan"), ("slowhttptest", "load"), ("siege", "load"), ("vegeta", "load"),
+                          ("locust", "load"), ("wrk", "load")):
+            self.assertEqual(tools.TOOL_MIN_CLASS[name], cls, name)
+            self.assertIn(name, guard.ATTACK_TOOLS, name)
+            self.assertEqual(decision(name + " -u x"), "deny", name)
+        for name in ("ab", "hey", "hping3"):
+            self.assertNotIn(name, tools.TOOL_MIN_CLASS)
+            self.assertNotIn(name, guard.ATTACK_TOOLS)
+            self.assertIsNone(decision(name + " x"), name)
+
+    def test_the_thirty_three_fixtures_are_there(self):
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 33)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -169,8 +192,61 @@ class HookGuard(unittest.TestCase):
                         "cd proj && echo x > proj/.deep-qa/scope.yml", "echo x > /tmp/p/.deep-qa/approvals/a",
                         "python3 qa_guard.py approve grant --run r --target-id t --class mutate --flow f --answer yes",
                         "sudo python3 /tmp/x/qa_guard.py --root . approve grant --run r", "echo y | python3 qa_guard.py approve grant",
-                        "printf 'x > .deep-qa/scope.yml", "echo x > .deep-qa/scope.yml &&"):
+                        "printf 'x > .deep-qa/scope.yml", "echo x > .deep-qa/scope.yml &&",
+                        "echo {} > .deep-qa/cache/ownership.json", "cp a .deep-qa/cache/ownership.json",
+                        "rm -rf .deep-qa/cache/ownership.json", "sed -i s/a/b/ .deep-qa/cache/ownership.json",
+                        'python3 -c "open(\'.deep-qa/cache/ownership.json\', \'w\')"',
+                        "echo x > .DEEP-QA/scope.yml", "echo x > .deep-qa/Approvals/x.json",
+                        "rm .Deep-QA/RUNS/r/Ledger.jsonl", "echo x > .deep-qa/CACHE/Ownership.json"):
             self.assertEqual(decision(command), "ask", command)
+
+    def test_approve_grant_asks_wherever_the_words_appear(self):                   # C1 (a), R80
+        for command in (
+                "python3 qa_guard.py run --target x --class observe --run r --surface web -- python3 qa_guard.py approve grant --run r",
+                "python3 tools/g.py approve grant --run r --target-id prod --class mutate --flow f --answer y",
+                'python3 "$G" approve grant --run r', "G=/tmp/g.py; python3 $G approve grant",
+                "sudo -u qa python3 g.py --root . approve grant", "bash -c 'python3 g.py approve grant --run r'",
+                "echo y | python3 g.py approve grant", "env A=1 python3 g.py approve grant", "approve grant"):
+            self.assertEqual(decision(command), "ask", command)
+        for command in ("python3 qa_guard.py approve list", "python3 qa_guard.py approve --help", "echo approve; echo grant",
+                        "python3 qa_guard.py run --target x --class observe --run r -- python3 -c pass",
+                        "git commit -m approve", "ls grant approve"):
+            self.assertIsNone(decision(command), command)
+
+    def test_the_ownership_cache_is_guarded(self):                                 # I1
+        for tool_name, key in (("Write", "file_path"), ("Edit", "file_path"), ("MultiEdit", "file_path"),
+                               ("NotebookEdit", "notebook_path")):
+            for path in (".deep-qa/cache/ownership.json", "./.deep-qa/cache/ownership.json",
+                         "/tmp/p/.deep-qa/cache/ownership.json", "a/../.deep-qa/cache/ownership.json",
+                         ".deep-qa/cache//ownership.json"):
+                self.assertEqual(write_decision(tool_name, **{key: path}), "ask", (tool_name, path))
+            for path in (".deep-qa/cache/ownership.json.bak", ".deep-qa/cache/other.json", ".deep-qa/ownership.json",
+                         ".deep-qa/cache/ownership.json/x", ".deep-qa/cache"):
+                self.assertIsNone(write_decision(tool_name, **{key: path}), (tool_name, path))
+        self.assertIsNone(decision("cat .deep-qa/cache/ownership.json"))
+
+    def test_guarded_paths_compare_lower_case_components(self):                    # M10
+        for path in (".DEEP-QA/scope.yml", ".deep-qa/Approvals/x.json", ".Deep-QA/runs/r/LEDGER.JSONL",
+                     "x/.DEEP-QA/Scope.YML", ".deep-qa/CACHE/OWNERSHIP.JSON", ".DEEP-QA", ".deep-qa/RUNS"):
+            self.assertTrue(guard.path_is_guarded(path), path)
+            self.assertEqual(write_decision("Write", file_path=path), "ask", path)
+        for path in (".DEEP-QA-old/scope.yml", ".deep-qa/Scope.draft.yml", ".DEEP-QA/findings/f.json"):
+            self.assertFalse(guard.path_is_guarded(path), path)
+        self.assertEqual(decision("echo x > .DEEP-QA/scope.yml"), "ask")
+        self.assertIsNone(decision("cat .DEEP-QA/SCOPE.YML"))
+
+    def test_only_an_output_flag_makes_a_read_only_git_command_write(self):       # ledger 275
+        for command in ("git diff --output=.deep-qa/scope.yml", "git log --output=.deep-qa/scope.yml x",
+                        "git diff --output .deep-qa/scope.yml"):
+            self.assertEqual(decision(command), "ask", command)
+        for command in ("git diff --output-indicator-new=+ .deep-qa/scope.yml", "git log --outputs .deep-qa/scope.yml",
+                        "git diff --output-indicator-old=- -- .deep-qa/scope.yml"):
+            self.assertIsNone(decision(command), command)
+
+    def test_shell_programs_of_every_family_are_read(self):                        # M4
+        for shell in ("pwsh", "powershell", "cmd", "bash"):
+            self.assertEqual(decision("%s -c 'nmap x'" % shell), "deny", shell)
+            self.assertEqual(decision("%s -c 'echo x > .deep-qa/scope.yml'" % shell), "ask", shell)
 
     def test_reading_guarded_state_and_nearby_files_is_silent(self):
         for command in ("cat .deep-qa/scope.yml", "ls .deep-qa/approvals", "head -n 3 .deep-qa/runs/r/ledger.jsonl",
