@@ -1,14 +1,15 @@
-# Directus: the plugin was verified against Directus server 12.4.1 and @directus/sdk 26.0.0 (README, mcp-tools, sdk-patterns, docker-local-dev, LEARNINGS 2026-10-03).
+# Directus: the plugin was verified against Directus server 12.7.0 and @directus/sdk 27.2.0 (README, mcp-tools, sdk-patterns, docker-local-dev, LEARNINGS 2026-11-30).
 # The directus/directus Docker image uses the same numbers as the GitHub release, so a separate source is not needed. No vendored paths.
 [upstream]
+reviewed = 2026-11-30
 [[upstream.source]]
 kind = "github-release"
 id = "directus/directus"
-pinned = "12.4.1"
+pinned = "12.7.0"
 [[upstream.source]]
 kind = "npm"
 id = "@directus/sdk"
-pinned = "26.0.0"
+pinned = "27.2.0"
 [[upstream.source]]
 kind = "docs"
 url = "https://directus.io/docs"
