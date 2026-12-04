@@ -21,3 +21,10 @@
 **Known limits (documented, not fixed):** `read_pdf.js` stays on pdf-parse 1.1.4, which cannot read PDFs from `engine: "pdfkit"` ("bad XRef entry"; the same on pdfkit 0.15.2, Playwright PDFs are fine) — pdf-parse 2.x reads them but changes the API, migration pending. `npm audit` reports 2 high (pptxgenjs 4.0.1 -> image-size, denial of service on crafted images); the only offered fix downgrades pptxgenjs, so it stays.
 **Root cause:** The first generation of the plugin was written against a snapshot and never re-verified; the pandoc claim was never tested, and path variables did not exist yet.
 **Severity:** Minor
+
+## 2026-12-02 — refresh: dependency lock current, `read_pdf.js` on pdf-parse 2.x (3.1.9)
+
+**Problem:** The lock trailed upstream: docx 9.8.1 (latest 9.16.2), pdfkit 0.20.2 (0.21.0), Playwright 1.63.0 (1.65.2). `read_pdf.js` stayed on pdf-parse 1.1.4, which cannot read PDFs from `engine: "pdfkit"` ("bad XRef entry"), and the agent doc told users so.
+**Fix:** Lock moved to docx 9.16.2, pdfkit 0.21.0, Playwright 1.65.2 and pdf-parse 2.4.5; none of their breaking changes touch the generators (the Playwright ones concern the test runner and the API request context, the docx ones are id-numbering and schema-order fixes). `read_pdf.js` uses `new PDFParse({ data })`, `getText({ pageJoiner: "" })` (no page markers, same text shape as 1.x), `getInfo()` and `destroy()`; checked on a pdfkit PDF and a Playwright PDF, output keys unchanged. pdf-parse 2.x needs Node 20.16+ (not 21) or 22.3+, so `engines` and the Node check in `check_deps.js` say so. A new Playwright minor needs its own Chromium build: `check_deps.js` reports it as missing and lists `npx playwright install chromium`. `npm audit` still reports the pptxgenjs 4.0.1 -> image-size advisory (pptxgenjs 4.0.1 is still the latest release; the only offered fix downgrades it).
+**Source:** npm registry (docx 9.16.2, pdfkit 0.21.0, playwright 1.65.2, pdf-parse 2.4.5), the docx releases, the pdfkit changelog and the Playwright release notes for 1.64 and 1.65 (checked 2026-12-02).
+**Severity:** Minor
