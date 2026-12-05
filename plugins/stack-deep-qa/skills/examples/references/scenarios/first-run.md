@@ -90,7 +90,7 @@ Checks
   docker        missing  docker not found
   compose       missing  docker not found
   uv            warn     uv not found, the Python scanners and Schemathesis need it
-  tools         warn     18 of 18 provisioned tools not installed: web-node, playwright-chromium, ast-grep, mitmproxy2swagger, schemathesis, noir, osv-scanner, syft, trivy, zizmor and 8 more (provision.py install)
+  tools         warn     18 of 18 provisioned tools not installed: web-node, playwright-chromium, ast-grep, mitmproxy2swagger, schemathesis, noir, osv-scanner, syft, trivy, zizmor and 8 more (provision.py install; DEEP_QA_TOOLS_DIR unset)
   kvm           missing  KVM not present
   disk          ok       245 GB free
   memory        ok       24.1 GB available
@@ -103,10 +103,10 @@ Checks
   leases        ok       no leases recorded
 
 Capabilities
-  web       ok           [-] node: node 24 (skill installed)
+  web       ok           [-] node: node 24; the Compose sandbox needs docker and compose, exploring a running target does not (skill installed)
   android   unavailable  [-] no emulator backend: local needs KVM, Java 17+; or set DEEP_QA_KVM_SSH or the Scaleway keys (skill not installed)
   ios       limited      [static] iOS: static analysis only (skill not installed)
-  api       ok           [-] node: node 24 (skill installed)
+  api       unavailable  [-] docker: an engine is needed, Schemathesis, CATS and Hurl run in containers (skill installed)
   mcp       ok           [-] node: node 24 (skill not installed)
   cli       limited      [-] no Docker (skill not installed)
   telegram  limited      [-] offline level only until plan 5 (skill not installed)
@@ -114,8 +114,8 @@ Capabilities
 ```
 
 The web, API and static security skills are part of this version; the mobile, bot, MCP and CLI skills are not.
-The agent tells the human: "The web surface needs the project's Compose app running in a sandbox, and the code
-scanners run in containers, so both need Docker, which is not installed here. Android cannot run (no KVM and no
+The agent tells the human: "The API tools and the code scanners run in containers, and the sandbox for the project's
+Compose app needs Docker too, which is not installed here; the web surface can still explore an app that is already running. Android cannot run (no KVM and no
 Java), iOS could only be analysed statically, and the bot has no skill in this version. The pinned tools
 (`web-node`, `playwright-chromium` and the rest) are not installed either; I will download them only after your
 yes, and I will not install an Android SDK or emulator images at all without it."

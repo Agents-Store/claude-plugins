@@ -300,6 +300,41 @@ class Capabilities(Base):
         self.assertEqual(caps["android"]["status"], "unavailable")
         self.assertIn("KVM", caps["android"]["reason"])
 
+    def test_api_needs_docker_and_the_sandbox_needs_compose(self):                  # final review I6
+        every = self.caps(all_tools=True, kvm=True)
+        self.assertEqual(every["api"]["status"], "ok")
+        no_docker = tuple(t for t in ALL_TOOLS if t != "docker")
+        caps = self.run_doctor(which=make_which(no_docker), runner=make_runner(docker=(127, "")))["capabilities"]
+        self.assertEqual(caps["api"]["status"], "unavailable")
+        self.assertIn("docker", caps["api"]["reason"])
+        self.assertIn("containers", caps["api"]["reason"])
+        self.assertEqual(caps["web"]["status"], "ok")                                # exploring a running target needs no Docker
+        self.assertIn("running target", caps["web"]["reason"])
+        self.assertIn("Compose", caps["web"]["reason"])
+        no_compose = self.run_doctor(runner=make_runner(compose="garbage"))["capabilities"]
+        self.assertEqual(no_compose["api"]["status"], "limited")
+        self.assertIn("Compose", no_compose["api"]["reason"])
+        self.assertIn("running target", no_compose["api"]["reason"])
+        self.assertIn("Compose", no_compose["web"]["reason"])
+        self.assertNotIn("Compose", every["web"]["reason"])                           # nothing to add when both are there
+        no_node = self.run_doctor(which=make_which(tuple(t for t in ALL_TOOLS if t != "node")))["capabilities"]
+        self.assertEqual(no_node["api"]["status"], "ok")                               # docker, Compose and Python are there
+        self.assertEqual(self.run_doctor(which=make_which(("docker", "git")))["capabilities"]["api"]["status"], "unavailable")
+
+    def test_the_tools_check_says_whether_the_tools_dir_is_set(self):                # ledger T17, minor 7
+        rows = [{"name": "hurl", "installed": True}]
+        with mock.patch.object(doctor.provision, "status", lambda *a, **k: rows):
+            unset = self.run_doctor({})["checks"]["tools"]["detail"]
+            blank = self.run_doctor({"DEEP_QA_TOOLS_DIR": ""})["checks"]["tools"]["detail"]
+            given = self.run_doctor({"DEEP_QA_TOOLS_DIR": "/tmp/x-private-tools-folder"})["checks"]["tools"]["detail"]
+        self.assertIn("DEEP_QA_TOOLS_DIR unset", unset)
+        self.assertIn("DEEP_QA_TOOLS_DIR unset", blank)
+        self.assertIn("DEEP_QA_TOOLS_DIR set", given)
+        self.assertNotIn("x-private-tools-folder", given)                             # never the value
+        rows = [{"name": "hurl", "installed": False}]
+        with mock.patch.object(doctor.provision, "status", lambda *a, **k: rows):
+            self.assertIn("DEEP_QA_TOOLS_DIR set", self.run_doctor({"DEEP_QA_TOOLS_DIR": "/tmp/y"})["checks"]["tools"]["detail"])
+
     def test_scaleway_adds_lease_backends(self):
         caps = self.caps(True, False, {"SCW_ACCESS_KEY": "a", "SCW_SECRET_KEY": "b"})
         self.assertEqual(caps["android"]["backends"], ["remote-kvm (lease)"])

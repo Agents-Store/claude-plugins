@@ -201,13 +201,14 @@ def _tools_check(environ: Mapping[str, str], runner: Runner) -> Check:
         rows = provision.status(provision.load_lock(), environ, provision_runner)
     except (provision.IntegrityError, ValueError, OSError, KeyError):
         return _check("warn", "the tools lock could not be read")
+    where = "DEEP_QA_TOOLS_DIR %s" % ("set" if _value(environ, "DEEP_QA_TOOLS_DIR") else "unset")   # never the value
     missing = [row["name"] for row in rows if not row.get("installed")]
     if not missing:
-        return _check("ok", "all %d provisioned tools installed" % len(rows))
+        return _check("ok", "all %d provisioned tools installed (%s)" % (len(rows), where))
     shown = ", ".join(missing[:MAX_MISSING_TOOLS])
     more = " and %d more" % (len(missing) - MAX_MISSING_TOOLS) if len(missing) > MAX_MISSING_TOOLS else ""
-    return _check("warn", "%d of %d provisioned tools not installed: %s%s (provision.py install)"
-                  % (len(missing), len(rows), shown, more))
+    return _check("warn", "%d of %d provisioned tools not installed: %s%s (provision.py install; %s)"
+                  % (len(missing), len(rows), shown, more, where))
 
 
 def _kvm_check(host: Host) -> Check:
@@ -369,6 +370,25 @@ def _ios(configured: Callable[[str], bool]) -> dict:
     return _cap("limited", "iOS: static analysis only", backends)
 
 
+def _web(checks: dict) -> dict:
+    """Exploring a running target needs Node; the Compose sandbox that the Run section starts needs Docker and Compose too."""
+    cap = _best_of(checks, ["node"])
+    if checks["docker"]["status"] != "ok" or checks["compose"]["status"] != "ok":
+        cap["reason"] += "; the Compose sandbox needs docker and compose, exploring a running target does not"
+    return cap
+
+
+def _api(checks: dict) -> dict:
+    """Every API engine (Schemathesis, CATS, Hurl) runs in a container, so Docker is needed; the sandbox needs Compose."""
+    if checks["docker"]["status"] != "ok":
+        return _cap("unavailable", "docker: an engine is needed, Schemathesis, CATS and Hurl run in containers")
+    cap = _best_of(checks, ["node", "tools_python"])
+    if checks["compose"]["status"] != "ok" and cap["status"] != "unavailable":
+        return _cap("limited", "compose: the Compose sandbox needs Docker Compose %s+; Hurl against a listed running target still works"
+                    % ".".join(str(part) for part in MIN_COMPOSE))
+    return cap
+
+
 def capabilities(checks: dict, environ: Mapping[str, str], skills_dir: Path) -> dict:
     """The surfaces this machine can test, derived from `checks`; `environ` says which remote hosts are configured."""
     env_of = {"mac_ssh": ENV_MAC, "kvm_ssh": ENV_KVM}
@@ -382,10 +402,10 @@ def capabilities(checks: dict, environ: Mapping[str, str], skills_dir: Path) -> 
 
     docker_ok = checks["docker"]["status"] == "ok"
     caps = {
-        "web": _best_of(checks, ["node"]),
+        "web": _web(checks),
         "android": _android(checks, configured),
         "ios": _ios(configured),
-        "api": _best_of(checks, ["node", "tools_python"]),
+        "api": _api(checks),
         "mcp": _best_of(checks, ["node", "tools_python"]),
         "cli": _cap("ok", "docker available") if docker_ok
         else _cap("limited", "no Docker"),
