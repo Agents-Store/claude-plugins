@@ -148,7 +148,16 @@ def _brief(err: str) -> str:
 
 # ---------------------------------------------------------------- docker commands
 
+def _compose_env() -> Dict[str, str]:
+    """The environment of every `docker compose` command: the allow-listed names only (`provision._env`: PATH, HOME, locale,
+    proxies, `DOCKER_*` and the like), so `${VAR}` in the project's Compose file is interpolated from the project's own `.env`
+    and those names, never from the rest of the caller's environment."""
+    return provision._env(os.environ)
+
+
 def _run(root: Path, argv: Sequence[str], timeout: float = 120.0) -> Tuple[int, str, str]:
+    if list(argv[:2]) == ["docker", "compose"]:
+        return RUNNER(list(argv), env=_compose_env(), cwd=str(root), timeout=timeout)
     return RUNNER(list(argv), cwd=str(root), timeout=timeout)
 
 
@@ -217,19 +226,38 @@ def _compose_files(root: Path, given: Sequence[str]) -> List[str]:
     return files
 
 
-def _read_config(root: Path, files: Sequence[str]) -> dict:
-    argv = ["docker", "compose"] + [a for name in files for a in ("-f", name)] + ["config", "--format", "json"]
+def _config_json(root: Path, files: Sequence[str], *flags: str) -> Any:
+    argv = ["docker", "compose"] + [a for name in files for a in ("-f", name)] + ["config", *flags, "--format", "json"]
     code, out, err = _run(root, argv, 120.0)
     if code != 0:
         raise Exit(4, "docker compose config failed (exit %d): %s" % (code, _brief(err)))
     if len(out) > MAX_CONFIG_BYTES:
         raise Exit(5, "docker compose config output is too large")
     try:
-        config = json.loads(out)
+        return json.loads(out)
     except (ValueError, RecursionError):
         raise Exit(5, "docker compose config gave no JSON")
+
+
+def _read_config(root: Path, files: Sequence[str]) -> dict:
+    """The merged configuration, in memory only (it holds interpolated values and is never printed, logged or saved).
+
+    Two readings: `config` (interpolated, normalised) and `config --no-interpolate`. The first inlines every `env_file` into
+    `environment` and every `label_file` into `labels` and drops the keys, so the files a service reads can only be judged
+    from the second, which keeps both with absolute paths; they are copied onto the services of the first."""
+    config = _config_json(root, files)
     if not isinstance(config, dict) or not isinstance(config.get("services"), dict) or not config["services"]:
         raise Exit(5, "docker compose config lists no services")
+    raw = _config_json(root, files, "--no-interpolate")
+    kept = raw.get("services") if isinstance(raw, dict) else None
+    if not isinstance(kept, dict):
+        raise Exit(5, "docker compose config --no-interpolate lists no services")
+    for name, service in kept.items():
+        target = config["services"].get(name)
+        if isinstance(service, dict) and isinstance(target, dict):
+            for key in ("env_file", "label_file"):
+                if key in service:
+                    target[key] = service[key]
     for name, service in config["services"].items():
         if not isinstance(name, str) or _NAME_RE.fullmatch(name) is None or not isinstance(service, dict):
             raise Exit(5, "a service name is not supported: %s" % plain_text(name, 60))
@@ -292,6 +320,7 @@ BUILD_KEYS = frozenset((
     "context", "dockerfile", "dockerfile_inline", "args", "labels", "target", "tags", "platforms", "no_cache", "pull",
     "shm_size", "extra_hosts", "ulimits", "isolation", "additional_contexts", "secrets", "network", "ssh", "privileged",
     "entitlements"))
+NO_NEW_PRIVILEGES = frozenset(("no-new-privileges", "no-new-privileges:true", "no-new-privileges=true"))
 LOCAL_LOGGING = frozenset(("json-file", "local", "none"))
 _REMOTE_CONTEXT_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://|git@|github\.com/")
 
@@ -347,10 +376,10 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
     `logging` driver that is local; no devices reserved under `deploy.resources`.
 
     A bind source must resolve inside the project root and never to `docker.sock`; no `cap_add`, `devices`,
-    `device_cgroup_rules`, `userns_mode`, `uts`, `cgroup` other than `private`, `security_opt` with `unconfined`, `privileged`;
+    `device_cgroup_rules`, `userns_mode`, `uts`, `cgroup` other than `private`, `security_opt` other than `no-new-privileges` true, `privileged`;
     `pid` and `ipc` never `host` or `container:`; `network_mode` empty or `service:` of a service of this project;
     `volumes_from` only a service of this project. Top level: no external network, none named or driven `host`, `bridge`,
-    `none`, `macvlan` or `ipvlan`; a volume binds no host path outside the project (`driver_opts.device`) and uses the
+    `none`, `macvlan` or `ipvlan`; a volume carries `driver_opts` only for tmpfs and uses the
     local driver; a secret or config `file` lies inside the project.
     """
     problems = []
@@ -362,7 +391,9 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
         if service.get("build"):
             why.extend(_build_problems(service["build"], root, services, top_secrets))
         for path in _env_file_paths(service.get("env_file")) + _env_file_paths(service.get("label_file")):
-            if _outside_project(root, path):
+            if "$" in path:
+                why.append("reads a file whose path holds a variable: %s" % plain_text(path, 80))
+            elif _outside_project(root, path):
                 why.append("reads %s, which is outside the project" % plain_text(path, 80))
         logging = service.get("logging")
         if isinstance(logging, dict) and logging.get("driver") and logging["driver"] not in LOCAL_LOGGING:
@@ -384,8 +415,9 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
         if _set(service.get("cgroup")) and service.get("cgroup") != "private":
             why.append("sets cgroup %s" % plain_text(service.get("cgroup"), 40))
         options = service.get("security_opt")
-        if isinstance(options, list) and any("unconfined" in str(option).lower() for option in options):
-            why.append("turns a security profile off (unconfined)")
+        if options and (not isinstance(options, list) or any(
+                str(option).strip().lower() not in NO_NEW_PRIVILEGES for option in options)):
+            why.append("sets security_opt other than no-new-privileges true")
         for key in ("pid", "ipc"):
             value = str(service.get(key) or "")
             if value == "host" or value.startswith("container:"):
@@ -413,9 +445,10 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
         if str(volume.get("driver") or "local") != "local":
             problems.append("volume %s uses the %s driver" % (name, plain_text(volume.get("driver"), 40)))
         options = volume.get("driver_opts")
-        device = str(options.get("device") or "") if isinstance(options, dict) else ""
-        if _is_path(device) and _outside_project(root, device):
-            problems.append("volume %s binds %s, which is outside the project" % (name, plain_text(device, 80)))
+        if options and not (isinstance(options, dict) and options.get("type") == "tmpfs"
+                            and str(options.get("device") or "tmpfs") == "tmpfs"):
+            # a local volume with a bind, nfs or device option reaches the host (a relative `device` is resolved by the engine)
+            problems.append("volume %s has driver_opts that are not tmpfs" % name)
     for kind in ("secrets", "configs"):
         for name, item in (config.get(kind) or {}).items():
             path = str(item.get("file") or "") if isinstance(item, dict) else ""

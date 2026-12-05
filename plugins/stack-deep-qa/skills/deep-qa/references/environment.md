@@ -32,17 +32,25 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
    never drives an engine on another host.
 3. The pinned `python-slim` image, which runs the forwarder. When it is missing, `up` exits 4 and names
    `provision.py install --tool python-slim`; installing it needs the human's yes.
-4. The project's merged configuration (`docker compose config --format json`). It holds environment values, so it
+4. The project's merged configuration, read twice: `docker compose config --format json` and `docker compose config
+   --no-interpolate --format json`. The first inlines every `env_file` into `environment` and every `label_file` into `labels`
+   and drops those keys (recorded from Compose v5.2.0 in `tests/fixtures/compose/`), so the files a service reads are judged
+   from the second, which keeps both with absolute paths. Every `docker compose` command runs with the allow-listed
+   environment only (`provision._env`: `PATH`, `HOME`, locale, proxies, `DOCKER_*` and the like), so `${VAR}` in the Compose
+   file is interpolated from the project's own `.env` and those names, never from the rest of the caller's environment: a
+   project that needs a shell variable must set it in its `.env`. The output holds interpolated values, so it
    is parsed in memory and never printed, logged or saved. It must pass an allow-list, or `up` exits 4 naming the
    service and the reason, and nothing is started:
    - a bind source (long or short syntax) resolves, symlinks followed, to the project root or a path under it, and is
      never `docker.sock`;
    - no `cap_add`, `devices`, `device_cgroup_rules`, `userns_mode`, `uts`, no `cgroup` other than `private`, no
-     `security_opt` entry holding `unconfined`, no `privileged: true`;
+     `security_opt` other than `no-new-privileges` true (no `label=`, `seccomp=`, `apparmor=`, `systempaths=` entry), no
+     `privileged: true`;
    - `pid` and `ipc` are not `host` and do not start with `container:`;
    - `network_mode` is empty or `service:<a service of this project>`; `volumes_from` names only a service of this project;
    - a top-level network is not `external`, is not named or driven `host`, `bridge`, `none`, `macvlan` or `ipvlan`;
-   - a top-level volume uses the `local` driver and its `driver_opts.device`, when a path, lies inside the project;
+   - a top-level volume uses the `local` driver and carries `driver_opts` only for tmpfs (`type: tmpfs`, `device` absent or
+     `tmpfs`): a bind, nfs or device option reaches the host, and the engine resolves a relative `device` itself;
    - a secret or config `file` lies inside the project, and none is read from an environment variable of the host;
    - a service carries only keys of the fixed allow-list `SERVICE_KEYS` (taken from the service attributes of the Compose
      Specification, `05-services.md`): `image`, `command`, `entrypoint`, `environment`, `env_file` (inside the project), `ports`,

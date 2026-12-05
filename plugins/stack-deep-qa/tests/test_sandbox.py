@@ -33,18 +33,22 @@ CONFIG_MAIL = json.dumps({
 class FakeDocker:
     """Answers the docker commands sandbox.py sends; records every argv."""
     def __init__(self, config=CONFIG_OK, version="2.29.1", host_port=49153, ls="[]", running=True,
-                 compose_ps="", mail_out="", image_ok=True, fail=()):
+                 compose_ps="", mail_out="", image_ok=True, fail=(), raw=None):
+        self.raw, self.envs = raw, []
         self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
         self.compose_ps, self.mail_out, self.image_ok, self.fail = compose_ps, mail_out, image_ok, fail
 
     def __call__(self, argv, **kw):
         self.calls.append(list(argv))
+        self.envs.append((list(argv), kw.get("env")))
         words = " ".join(argv)
         for needle in self.fail:
             if needle in words:
                 return 1, "", "failed: " + needle
         if "compose version" in words:
             return 0, self.version, ""
+        if "config --no-interpolate --format json" in words:        # the second representation: keeps env_file and label_file
+            return 0, self.raw if self.raw is not None else self.config, ""
         if "config --format json" in words:
             return 0, self.config, ""
         if " port " in words:
@@ -244,8 +248,14 @@ class Sandbox(unittest.TestCase):
     def test_top_level_volumes_cannot_bind_a_host_path(self):                     # security review H2
         self.assertTrue(self.refusals(volumes={"v": {"driver": "local",
                                                      "driver_opts": {"type": "none", "o": "bind", "device": "/"}}}))
-        self.assertEqual(self.refusals(volumes={"v": {"driver": "local", "driver_opts": {
-            "type": "none", "o": "bind", "device": str(self.root)}}}), [])
+        self.assertTrue(self.refusals(volumes={"v": {"driver": "local", "driver_opts": {
+            "type": "none", "o": "bind", "device": str(self.root)}}}))                   # even inside the project: tmpfs only
+        for device in ("etc", ".", "..", "/", "~", "data"):
+            self.assertTrue(self.refusals(volumes={"v": {"driver_opts": {"type": "none", "o": "bind", "device": device}}}), device)
+        self.assertTrue(self.refusals(volumes={"v": {"driver_opts": {"type": "nfs", "o": "addr=192.0.2.5", "device": ":/x"}}}))
+        self.assertEqual(self.refusals(volumes={"v": {"driver_opts": {"type": "tmpfs", "device": "tmpfs", "o": "size=64m"}}}), [])
+        self.assertEqual(self.refusals(volumes={"v": {"driver_opts": {"type": "tmpfs", "o": "size=64m"}}}), [])
+        self.assertTrue(self.refusals(volumes={"v": {"driver_opts": {"type": "tmpfs", "device": "etc"}}}))
         self.assertEqual(self.refusals(volumes={"v": {}}), [])
         outside = "/" + "/".join(("etc", "hostname"))
         self.assertTrue(self.refusals({"secrets": ["k"]}, secrets={"k": {"file": outside}}))
@@ -353,6 +363,81 @@ class Sandbox(unittest.TestCase):
             for needle in ("use_api_socket", "SERVICE_KEYS", "additional_contexts", "entitlements", "x-"):
                 self.assertIn(needle, text, (path.name, needle))
         self.assertNotIn("use_api_socket", sandbox.SERVICE_KEYS)
+        for path in (PLUGIN / "README.md", DEEPQA.parent / "references/environment.md"):         # residual round 2: claim what is enforced
+            text = path.read_text(encoding="utf-8")
+            for needle in ("--no-interpolate", ".env", "allow-listed", "tmpfs", "no-new-privileges"):
+                self.assertIn(needle, text, (path.name, needle))
+
+    def real_config(self, name):
+        text = (FIXTURES / "compose" / name).read_text()
+        return text.replace("@ROOT@", str(self.root)).replace("@PARENT@", str(self.root.parent))
+
+    def test_an_env_file_outside_the_project_is_refused_on_real_compose_output(self):   # residual round 2, FR-5
+        # recorded from Compose v5.2.0: `config` inlines env_file and label_file and drops the keys, `config --no-interpolate` keeps them
+        plain = json.loads(self.real_config("real-config.json"))
+        self.assertNotIn("env_file", plain["services"]["web"])
+        self.assertNotIn("label_file", plain["services"]["web"])
+        fake = FakeDocker(config=self.real_config("real-config.json"), raw=self.real_config("real-config-no-interpolate.json"))
+        rc, _, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertIn("service web", err)
+        self.assertIn("outside.env", err)
+        self.assertFalse(any(" up " in " ".join(c) for c in fake.calls))
+
+    def test_label_file_outside_and_a_variable_in_a_path_are_refused(self):             # residual round 2, FR-5
+        raw = json.loads(self.real_config("real-config-no-interpolate.json"))
+        plain = json.loads(self.real_config("real-config.json"))
+        web = raw["services"]["web"]
+        web.pop("use_api_socket")
+        plain["services"]["web"].pop("use_api_socket")
+        plain["services"]["web"]["security_opt"] = ["no-new-privileges:true"]
+        web["security_opt"] = ["no-new-privileges:true"]
+        web["env_file"] = [{"path": str(self.root / "web.env"), "required": True}]
+        for label_file, path in ((["@PARENT@/l.env"], "l.env"), (["@ROOT@/${DIR}/l.env"], "${DIR}")):
+            web["label_file"] = [p.replace("@ROOT@", str(self.root)).replace("@PARENT@", str(self.root.parent)) for p in label_file]
+            fake = FakeDocker(config=json.dumps(plain), raw=json.dumps(raw))
+            rc, _, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+            self.assertEqual(rc, 4, label_file)
+            self.assertIn(path, err)
+        web["label_file"] = [str(self.root / "labels.env")]
+        rc, _, err = self.run_cmd(FakeDocker(config=json.dumps(plain), raw=json.dumps(raw)), "up", "--run", RUN,
+                                  "--compose", "compose.yml")
+        self.assertEqual(rc, 0, err)                                                    # the same files inside the project come up
+
+    def test_compose_commands_run_with_the_allow_listed_environment(self):               # residual round 2, FR-5
+        fake = FakeDocker()
+        with mock.patch.dict(os.environ, {"ACME_HOST_VALUE": "host-only-marker", "DOCKER_HOST": "unix:///tmp/d.sock",
+                                          "COMPOSE_FILE": "x.yml"}):
+            self.assertEqual(self.up(fake), 0)
+            self.run_cmd(fake, "down", "--run", RUN)
+        compose = [(argv, env) for argv, env in fake.envs if argv[:2] == ["docker", "compose"] and "version" not in argv]
+        self.assertTrue(any("config" in argv for argv, _ in compose) and any("up" in argv for argv, _ in compose))
+        for argv, env in compose:
+            self.assertIsNotNone(env, argv)
+            self.assertNotIn("ACME_HOST_VALUE", env, argv)
+            self.assertNotIn("COMPOSE_FILE", env, argv)
+            self.assertEqual(env.get("DOCKER_HOST"), "unix:///tmp/d.sock")
+            self.assertIn("PATH", env)
+            self.assertEqual(env["DO_NOT_TRACK"], "1")
+        configs = [argv for argv, _ in compose if "config" in argv]
+        self.assertEqual(len(configs), 2)                                            # the interpolated one and the one that keeps env_file
+        self.assertTrue(any("--no-interpolate" in argv for argv in configs))
+
+    def test_config_output_with_host_values_is_never_written_to_disk(self):              # residual round 2, FR-5
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["web"]["environment"] = {"K": "host-only-marker-7f3a"}
+        self.assertEqual(self.up(FakeDocker(config=json.dumps(cfg))), 0)
+        for path in self.root.rglob("*"):
+            if path.is_file():
+                self.assertNotIn("host-only-marker-7f3a", path.read_text(errors="replace"), str(path))
+
+    def test_security_opt_holds_only_no_new_privileges_true(self):                       # residual round 2, FR-5
+        for options in (["label=disable"], ["label=type:spc_t"], ["no-new-privileges=false"], ["no-new-privileges:false"],
+                        ["seccomp={\"defaultAction\":\"SCMP_ACT_ALLOW\"}"], ["apparmor=unconfined"], ["seccomp=unconfined"],
+                        ["systempaths=unconfined"], ["no-new-privileges:true", "label=disable"], ["x"], "label=disable"):
+            self.assertTrue(self.refusals({"security_opt": options}), options)
+        for options in ([], ["no-new-privileges"], ["no-new-privileges:true"], ["no-new-privileges=true"], ["NO-NEW-PRIVILEGES:TRUE"]):
+            self.assertEqual(self.refusals({"security_opt": options}), [], options)
 
     def test_up_refuses_a_bind_of_the_host_root_and_starts_nothing(self):          # security review H2
         cfg = json.loads(CONFIG_OK)
