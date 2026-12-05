@@ -28,13 +28,14 @@ timeout = 900
 # The plugin is the vendored vercel/vercel-plugin 0.53.0 (e8a2e71) with local patches (LEARNINGS.md). The repository has neither
 # releases nor tags, and the version lives only in its package.json, so it is registered as a source by a docs link, without pinned;
 # updating the vendor is a separate resync by the recipe in LEARNINGS.md, not refresh. The CLI pinned is the version
-# references/cli-deploys.md was verified against (62.2.0). Vendored: the hook code, the build, the tests and the skills/*/upstream mirrors.
+# references/cli-deploys.md was verified against (68.6.0). Vendored: the hook code, the build, the tests and the skills/*/upstream mirrors.
 [upstream]
+reviewed = 2026-12-05
 skip_paths = ["hooks/*", "src/*", "scripts/*", "tests/*", "skills/*/upstream/*", "skills/*/overlay.yaml"]
 [[upstream.source]]
 kind = "npm"
 id = "vercel"
-pinned = "62.2.0"
+pinned = "68.6.0"
 [[upstream.source]]
 kind = "docs"
 url = "https://github.com/vercel/vercel-plugin"
