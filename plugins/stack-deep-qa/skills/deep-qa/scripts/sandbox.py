@@ -270,8 +270,81 @@ def _set(value: Any) -> bool:
     return bool(value) and value != "false"
 
 
+# The service keys of the Compose Specification (compose-spec/compose-spec, `05-services.md`, "Attributes") that the sandbox
+# accepts. Keys with a check of their own below (`volumes`, `network_mode`, `pid`, `ipc`, `cgroup`, `security_opt`, `cap_add`,
+# `devices`, `device_cgroup_rules`, `userns_mode`, `uts`, `privileged`, `volumes_from`, `build`, `env_file`, `deploy`, `logging`)
+# are in the list so that check runs. Every other key is refused by name, `use_api_socket` (the Docker API socket) first among
+# them; so are `provider` (a host plugin), `links` and `external_links` (containers outside the project), `gpus`, `runtime`,
+# `group_add`, `cgroup_parent`, `sysctls`, `storage_opt`, `extends`, `develop`, `models` and the lifecycle hooks. A key that
+# starts with `x-` is a specification extension field and is ignored by Compose.
+SERVICE_KEYS = frozenset((
+    "annotations", "attach", "blkio_config", "build", "cap_add", "cap_drop", "cgroup", "command", "configs", "container_name",
+    "cpu_count", "cpu_percent", "cpu_period", "cpu_quota", "cpu_rt_period", "cpu_rt_runtime", "cpu_shares", "cpus", "cpuset",
+    "depends_on", "deploy", "device_cgroup_rules", "devices", "dns", "dns_opt", "dns_search", "domainname", "entrypoint",
+    "env_file", "environment", "expose", "extra_hosts", "healthcheck", "hostname", "image", "init", "ipc", "label_file",
+    "labels", "logging", "mac_address", "mem_limit", "mem_reservation", "mem_swappiness", "memswap_limit", "network_mode",
+    "networks", "oom_kill_disable", "oom_score_adj", "pid", "pids_limit", "platform", "ports", "privileged", "profiles",
+    "pull_policy", "read_only", "restart", "scale", "secrets", "security_opt", "shm_size", "stdin_open", "stop_grace_period",
+    "stop_signal", "tmpfs", "tty", "ulimits", "user", "userns_mode", "uts", "volumes", "volumes_from", "working_dir"))
+# the `build` attributes accepted (Compose Specification `build.md`); `network`, `ssh`, `privileged` and `entitlements` are
+# accepted only when empty or false, and `cache_from`, `cache_to`, `provenance` and `sbom` (registries) are not accepted at all
+BUILD_KEYS = frozenset((
+    "context", "dockerfile", "dockerfile_inline", "args", "labels", "target", "tags", "platforms", "no_cache", "pull",
+    "shm_size", "extra_hosts", "ulimits", "isolation", "additional_contexts", "secrets", "network", "ssh", "privileged",
+    "entitlements"))
+LOCAL_LOGGING = frozenset(("json-file", "local", "none"))
+_REMOTE_CONTEXT_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://|git@|github\.com/")
+
+
+def _env_file_paths(value: Any) -> List[str]:
+    entries = value if isinstance(value, list) else [value]
+    return [str(e.get("path") if isinstance(e, dict) else e) for e in entries if e]
+
+
+def _build_problems(build: Any, root: Path, services: Mapping[str, Any], secrets: Mapping[str, Any]) -> List[str]:
+    """Why a service's `build` may not run: a context, a `dockerfile` or an additional context outside the project (or a remote
+    one), `network`, `ssh`, `privileged` or `entitlements` set, a key outside `BUILD_KEYS`, a build secret that is not a
+    file inside the project."""
+    spec = {"context": build} if isinstance(build, str) else build
+    if not isinstance(spec, dict):
+        return ["has a build the sandbox cannot read"]
+    why = ["build key %s is not allowed" % plain_text(key, 40) for key in spec if key not in BUILD_KEYS]
+    context = str(spec.get("context") or ".")
+    if _REMOTE_CONTEXT_RE.match(context) or _outside_project(root, context):
+        why.append("build context %s is not inside the project" % plain_text(context, 80))
+    dockerfile = str(spec.get("dockerfile") or "")
+    if dockerfile and _outside_project(root, os.path.join(os.path.expanduser(context), dockerfile)):
+        why.append("build dockerfile %s is not inside the project" % plain_text(dockerfile, 80))
+    extra = spec.get("additional_contexts") or {}
+    pairs = [str(item).split("=", 1) for item in extra] if isinstance(extra, list) else \
+        [[str(k), str(v)] for k, v in extra.items()] if isinstance(extra, dict) else [["?", "?"]]
+    for pair in pairs:
+        value = pair[1] if len(pair) > 1 else ""
+        if value.startswith("service:") and value[len("service:"):] in services:
+            continue
+        if _REMOTE_CONTEXT_RE.match(value) or "://" in value or not value or value.startswith("service:") \
+                or _outside_project(root, value):
+            why.append("build additional context %s is not inside the project" % plain_text(pair[0], 40))
+    for key in ("network", "ssh", "entitlements"):
+        if _set(spec.get(key)):
+            why.append("build sets %s" % key)
+    if spec.get("privileged") in (True, "true"):
+        why.append("build is privileged")
+    for item in spec.get("secrets") or []:
+        source = str(item.get("source") if isinstance(item, dict) else item)
+        entry = secrets.get(source)
+        path = str(entry.get("file") or "") if isinstance(entry, dict) else ""
+        if not path or _outside_project(root, path):
+            why.append("build secret %s is not a file inside the project" % plain_text(source, 40))
+    return why
+
+
 def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
     """Why the project's Compose configuration may not run in the sandbox; an allow-list over `compose config`.
+
+    A service may carry only the keys of `SERVICE_KEYS` (and `x-` extension fields); any other key is refused by name,
+    `use_api_socket` included. `build` only inside the project (`_build_problems`); an `env_file` inside the project; a
+    `logging` driver that is local; no devices reserved under `deploy.resources`.
 
     A bind source must resolve inside the project root and never to `docker.sock`; no `cap_add`, `devices`,
     `device_cgroup_rules`, `userns_mode`, `uts`, `cgroup` other than `private`, `security_opt` with `unconfined`, `privileged`;
@@ -282,8 +355,21 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
     """
     problems = []
     services = config["services"]
+    top_secrets = config.get("secrets") if isinstance(config.get("secrets"), dict) else {}
     for name, service in services.items():
-        why = []
+        why = ["has the key %s, which is not on the sandbox's allow-list of Compose service keys" % plain_text(key, 40)
+               for key in service if key not in SERVICE_KEYS and not str(key).startswith("x-")]
+        if service.get("build"):
+            why.extend(_build_problems(service["build"], root, services, top_secrets))
+        for path in _env_file_paths(service.get("env_file")) + _env_file_paths(service.get("label_file")):
+            if _outside_project(root, path):
+                why.append("reads %s, which is outside the project" % plain_text(path, 80))
+        logging = service.get("logging")
+        if isinstance(logging, dict) and logging.get("driver") and logging["driver"] not in LOCAL_LOGGING:
+            why.append("logs through the %s driver" % plain_text(logging["driver"], 40))
+        resources = ((service.get("deploy") or {}).get("resources") or {}) if isinstance(service.get("deploy"), dict) else {}
+        if isinstance(resources, dict) and any(isinstance(part, dict) and part.get("devices") for part in resources.values()):
+            why.append("reserves devices in deploy.resources")
         for source in _bind_sources(service):
             if os.path.basename(source.rstrip("/")) == "docker.sock" or \
                     os.path.basename(os.path.realpath(os.path.join(str(root), os.path.expanduser(source)))) == "docker.sock":
@@ -335,6 +421,8 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
             path = str(item.get("file") or "") if isinstance(item, dict) else ""
             if path and _outside_project(root, path):
                 problems.append("%s %s reads %s, which is outside the project" % (kind[:-1], name, plain_text(path, 80)))
+            if isinstance(item, dict) and item.get("environment"):          # a variable of the host's own environment
+                problems.append("%s %s is read from an environment variable of the host" % (kind[:-1], name))
     return problems
 
 

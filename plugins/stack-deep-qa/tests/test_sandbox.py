@@ -275,6 +275,85 @@ class Sandbox(unittest.TestCase):
             self.assertTrue(self.refusals(networks=networks), networks)
         self.assertEqual(self.refusals(networks={"default": {"name": "shop_default"}, "back": {"driver": "bridge"}}), [])
 
+    def test_a_service_key_outside_the_compose_allow_list_is_refused_by_name(self):    # residual round, FR-4
+        for key, value in (("use_api_socket", True), ("use_api_socket", False), ("provider", {"type": "x"}),
+                           ("links", ["db"]), ("external_links", ["other"]), ("gpus", "all"), ("runtime", "nvidia"),
+                           ("group_add", ["docker"]), ("cgroup_parent", "x"), ("models", {"m": {}}), ("develop", {"watch": []}),
+                           ("storage_opt", {"size": "1G"}), ("sysctls", {"net.core.somaxconn": 1}), ("extends", {"service": "a"}),
+                           ("post_start", [{"command": "x"}]), ("not_a_compose_key", 1)):
+            problems = self.refusals({key: value})
+            self.assertTrue(any(key in problem and "service web" in problem for problem in problems), (key, problems))
+        self.assertEqual(self.refusals({"x-note": {"anything": 1}, "x_not_an_extension": None})[0].count("x_not_an_extension"), 1)
+        self.assertEqual(self.refusals({"x-note": {"anything": 1}}), [])                 # a spec extension field is ignored
+
+    def test_build_is_allowed_only_inside_the_project(self):                           # residual round, FR-4
+        inside = str(self.root / "app")
+        (self.root / "app").mkdir()
+        (self.root / "app/k.txt").write_text("x")
+        outside = "/" + "/".join(("etc", "docker"))
+        secrets = {"inside": {"file": str(self.root / "app/k.txt")}, "env": {"environment": "HOME"},
+                   "out": {"file": "/" + "/".join(("etc", "hostname"))}}
+        for build in ({"context": outside}, {"context": "https://git.example.test/org/repo.git"}, {"context": "git@git.example.test:o/r"},
+                      {"context": inside, "dockerfile": outside + "/Dockerfile"}, {"context": inside, "dockerfile": "../../x/Dockerfile"},
+                      {"context": inside, "additional_contexts": {"base": outside}},
+                      {"context": inside, "additional_contexts": {"base": "docker-image://alpine"}},
+                      {"context": inside, "additional_contexts": ["base=https://example.test/x.tar"]},
+                      {"context": inside, "additional_contexts": {"base": "service:nope"}},
+                      {"context": inside, "network": "host"}, {"context": inside, "ssh": ["default"]},
+                      {"context": inside, "privileged": True}, {"context": inside, "entitlements": ["network.host"]},
+                      {"context": inside, "cache_to": ["type=registry,ref=example.test/c"]},
+                      {"context": inside, "cache_from": ["example.test/c"]}, {"context": inside, "provenance": True},
+                      {"context": inside, "secrets": ["env"]}, {"context": inside, "secrets": ["out"]},
+                      {"context": inside, "secrets": [{"source": "env"}]}, {"context": inside, "secrets": ["missing"]},
+                      {"context": inside, "unknown_build_key": 1}):
+            problems = self.refusals({"build": build}, secrets=secrets)
+            self.assertTrue(any("build" in problem and "service web" in problem for problem in problems), (build, problems))
+        for build in (inside, {"context": inside}, {"context": inside, "dockerfile": "Dockerfile", "args": {"A": "1"},
+                                                    "target": "prod", "labels": {"a": "b"}, "tags": ["shop:dev"], "platforms": ["linux/amd64"],
+                                                    "no_cache": True, "pull": False, "privileged": False, "network": "",
+                                                    "ssh": [], "additional_contexts": {"base": inside, "peer": "service:db"},
+                                                    "secrets": ["inside", {"source": "inside"}]}):
+            self.assertEqual(self.refusals({"build": build}, secrets={"inside": secrets["inside"]}), [], build)
+
+    def test_an_env_file_must_lie_inside_the_project(self):                            # residual round, FR-4
+        outside = "/" + "/".join(("etc", "hostname"))
+        for env_file in (outside, [outside], [{"path": outside, "required": False}]):
+            self.assertTrue(self.refusals({"env_file": env_file}), env_file)
+        self.assertEqual(self.refusals({"env_file": [{"path": str(self.root / ".env"), "required": False}]}), [])
+        self.assertEqual(self.refusals({"env_file": str(self.root / "web.env")}), [])
+        self.assertTrue(self.refusals({"image": "x"}, secrets={"s": {"environment": "HOME"}}))
+        self.assertTrue(self.refusals({"image": "x"}, configs={"c": {"environment": "HOME"}}))
+
+    def test_a_compose_file_of_allowed_keys_only_comes_up(self):                       # residual round, FR-4
+        service = {"image": "example/shop", "command": ["serve"], "entrypoint": ["/bin/app"], "environment": {"A": "1"},
+                   "env_file": [{"path": str(self.root / "web.env"), "required": False}], "ports": [
+                       {"mode": "ingress", "target": 3000, "published": "8080", "protocol": "tcp"}], "expose": ["3000"],
+                   "depends_on": {"db": {"condition": "service_started"}}, "healthcheck": {"test": ["CMD", "true"]},
+                   "labels": {"a": "b"}, "restart": "unless-stopped", "working_dir": "/work", "user": "1000", "tmpfs": ["/tmp"],
+                   "read_only": True, "init": True, "stop_signal": "SIGTERM", "stop_grace_period": "5s",
+                   "ulimits": {"nofile": 1024}, "shm_size": "64m", "extra_hosts": ["db.example.test:192.0.2.5"],
+                   "hostname": "shop", "container_name": "shop", "logging": {"driver": "json-file"},
+                   "deploy": {"resources": {"limits": {"cpus": "1"}}}, "cap_drop": ["ALL"], "mem_limit": "512m",
+                   "cpus": 1.0, "profiles": ["dev"], "pull_policy": "never", "platform": "linux/amd64", "tty": False,
+                   "networks": {"default": None}, "volumes": [{"type": "volume", "source": "data", "target": "/d"}],
+                   "security_opt": ["no-new-privileges:true"], "x-note": "free text"}
+        self.assertEqual(self.refusals(service), [])
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["web"] = dict(service)
+        cfg["services"]["db"] = {"image": "example/db", "networks": {"default": None}}
+        fake = FakeDocker(config=json.dumps(cfg))
+        self.assertEqual(self.up(fake), 0)
+        self.assertTrue(any(" up " in " ".join(c) for c in fake.calls))
+        self.assertTrue(self.refusals({**service, "logging": {"driver": "syslog", "options": {"syslog-address": "tcp://a:1"}}}))
+        self.assertTrue(self.refusals({**service, "deploy": {"resources": {"reservations": {"devices": [{"driver": "nvidia"}]}}}}))
+
+    def test_the_docs_list_the_service_key_allow_list(self):                           # residual round, FR-4
+        for path in (PLUGIN / "README.md", DEEPQA.parent / "references/environment.md"):
+            text = path.read_text(encoding="utf-8")
+            for needle in ("use_api_socket", "SERVICE_KEYS", "additional_contexts", "entitlements", "x-"):
+                self.assertIn(needle, text, (path.name, needle))
+        self.assertNotIn("use_api_socket", sandbox.SERVICE_KEYS)
+
     def test_up_refuses_a_bind_of_the_host_root_and_starts_nothing(self):          # security review H2
         cfg = json.loads(CONFIG_OK)
         cfg["services"]["web"]["volumes"] = [{"type": "bind", "source": "/", "target": "/host"}]

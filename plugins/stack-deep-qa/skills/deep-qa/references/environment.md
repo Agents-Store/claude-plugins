@@ -43,7 +43,19 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
    - `network_mode` is empty or `service:<a service of this project>`; `volumes_from` names only a service of this project;
    - a top-level network is not `external`, is not named or driven `host`, `bridge`, `none`, `macvlan` or `ipvlan`;
    - a top-level volume uses the `local` driver and its `driver_opts.device`, when a path, lies inside the project;
-   - a secret or config `file` lies inside the project.
+   - a secret or config `file` lies inside the project, and none is read from an environment variable of the host;
+   - a service carries only keys of the fixed allow-list `SERVICE_KEYS` (taken from the service attributes of the Compose
+     Specification, `05-services.md`): `image`, `command`, `entrypoint`, `environment`, `env_file` (inside the project), `ports`,
+     `expose`, `depends_on`, `healthcheck`, `labels`, `restart`, `working_dir`, `user`, `tmpfs`, `read_only`, `init`,
+     `stop_signal`, `stop_grace_period`, `ulimits`, `shm_size`, `extra_hosts`, `hostname`, `container_name`, `logging` (driver
+     `json-file`, `local` or `none`), `deploy` (no reserved devices), the CPU and memory limits, `profiles`, `pull_policy`,
+     `platform`, `networks`, `volumes`, `secrets`, `configs`, and the keys with a check above; `x-` extension fields are ignored.
+     Every other key is refused by name: `use_api_socket` (it mounts the Docker API socket), `provider`, `links`,
+     `external_links`, `gpus`, `runtime`, `group_add`, `cgroup_parent`, `sysctls`, `storage_opt`, `extends`, `develop`, `models`
+     and the lifecycle hooks. A legitimate key that is missing joins the list by a change to `SERVICE_KEYS`;
+   - `build` has a `context`, `dockerfile` and `additional_contexts` inside the project (an additional context may also be
+     `service:<a service of this project>`), no `network`, `ssh`, `privileged` or `entitlements`, no `cache_from`, `cache_to`,
+     `provenance` or `sbom`, and `secrets` only from files inside the project; a remote (URL or git) context is refused.
 
 ## The override
 
