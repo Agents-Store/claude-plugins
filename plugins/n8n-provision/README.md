@@ -1,12 +1,12 @@
 # n8n-provision
 
-n8n instance provisioning plugin for the Agents Store. Discover workflows from the official template library (12,900+ templates), GitHub repositories, and community platforms, then analyze, import, and batch-deploy them to provision an n8n instance. Written for n8n 2.x (workflows are published, not activated; imported workflows stay drafts until the user publishes them).
+n8n instance provisioning plugin for the Agents Store. Discover workflows from the official template library (14,000+ templates), GitHub repositories, and community platforms, then analyze, import, and batch-deploy them to provision an n8n instance. Written for n8n 3.x, the stable line, and usable against 2.x targets (workflows are published, not activated; imported workflows stay drafts until the user publishes them).
 
 ## Relationship to Other n8n Plugins
 
 | Plugin | Role | Focus |
 |--------|------|-------|
-| `n8n-dev` | dev | Knowledge for building and operating workflows — n8n 2.x patterns, expressions, validation, code nodes, MCP tools (external and native), REST API, CLI |
+| `n8n-dev` | dev | Knowledge for building and operating workflows — n8n patterns, expressions, validation, code nodes, MCP tools (external and native), REST API, CLI |
 | **`n8n-provision`** | **provision** | **Discover and import existing workflows to provision an instance** |
 
 The earlier `n8n` plugin was retired; `n8n-dev` replaces it.
@@ -15,9 +15,9 @@ The earlier `n8n` plugin was retired; `n8n-dev` replaces it.
 
 | Skill | Description |
 |-------|-------------|
-| `template-discovery` | Search the official n8n template library (12,900+ templates; n8n-mcp covers about 2,350 of them, `api.n8n.io` all) |
+| `template-discovery` | Search the official n8n template library (14,000+ templates; n8n-mcp covers about 2,350 of them, `api.n8n.io` all) |
 | `community-source-discovery` | Find workflows on GitHub repos and community platforms |
-| `workflow-analysis` | Analyze workflow JSON before importing — complexity, credentials, security, nodes removed in n8n 2.0 and 3.0 |
+| `workflow-analysis` | Analyze workflow JSON before importing — complexity, credentials, security, nodes removed in n8n 2.0 and 3.0, deprecated-node save block |
 | `single-workflow-import` | Import and deploy one workflow to an n8n instance |
 | `batch-provisioning` | Provision an instance with multiple workflows in one session |
 | `credential-planning` | Plan credential setup before importing workflows |
@@ -45,13 +45,14 @@ This plugin uses the CONNECTORS pattern (`~~capability` placeholders) for tool-n
 
 ## Workflow Sources
 
-- **Official:** n8n.io template library — 12,900+ templates, free public API at `api.n8n.io`. The template database inside n8n-mcp holds about 2,350 of them (roughly 18%); templates it lacks (`Template <id> not found`) are fetched from `api.n8n.io` instead
-- **GitHub:** Zie619/n8n-workflows (about 56.9k stars), enescingoz/awesome-n8n-templates (about 25.7k stars), and 4+ more repos
-- **Community:** n8nworkflows.xyz, n8nflow.net, n8nfind.net (search only), n8nbasket.com (paid)
+- **Official:** n8n.io template library — 14,000+ templates, free public API at `api.n8n.io`. The template database inside n8n-mcp holds about 2,350 of them (roughly 17%); templates it lacks (`Template <id> not found`) are fetched from `api.n8n.io` instead
+- **GitHub:** Zie619/n8n-workflows (about 57k stars), enescingoz/awesome-n8n-templates (about 27k stars), and 4+ more repos
+- **Community:** n8nworkflows.xyz, n8nfind.net (search only), n8nbasket.com (paid)
 
 ## Prerequisites
 
 - n8n MCP server connected. Importing JSON workflows (templates from `api.n8n.io`, community JSON) and the credential, health, audit and autofix tools need `n8n-mcp-external` configured with `N8N_API_URL` and `N8N_API_KEY`; the native `n8n-native-mcp` server takes TypeScript SDK code, not JSON, and covers listing, credentials (read-only) and publishing
+- An n8n-mcp release that matches the instance: 2.106.0 and later are built for n8n 3.x; for a 2.x instance stay on 2.105.x
 - An n8n API key from Settings > n8n API (a Label and an Expiration are required; an expired key answers 401)
 - Web search tools available (Exa, Firecrawl, Jina, or Perplexity) for community source discovery
 - `curl` available to the agent for the `api.n8n.io` template fallback

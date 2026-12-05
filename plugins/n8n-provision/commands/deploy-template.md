@@ -22,12 +22,12 @@ Parse from "$ARGUMENTS".
 ## Process
 
 1. **Get template details** via `~~template_get` with the template ID at full detail level.
-   - n8n-mcp `get_template` reads a local database of about 2,350 of the 12,900 library templates. If it answers `Template <id> not found`, fetch the template from the public API instead: `curl -s https://api.n8n.io/api/workflows/templates/<id>` (the workflow JSON is `.workflow`). HTTP 404 there means the template does not exist.
+   - n8n-mcp `get_template` reads a local database of about 2,350 of the 14,100 library templates. If it answers `Template <id> not found`, fetch the template from the public API instead: `curl -s https://api.n8n.io/api/workflows/templates/<id>` (the workflow JSON is `.workflow`). HTTP 404 there means the template does not exist.
 
 2. **Analyze the template:**
    - List all nodes and their types
    - Identify required credentials (services that need authentication)
-   - Check for community nodes and for nodes that n8n 3.0 removes (see `workflow-analysis`)
+   - Check for community nodes, and for removed or deprecated nodes (see `workflow-analysis`, Step 6): on a 3.x instance a node removed in n8n 3.0 must be replaced before the workflow can run, and `n8n_deploy_template` deploys it unchanged
    - Check the price **by ID lookup**: neither `get_template` nor the by-ID `api.n8n.io` endpoints carry `price`/`purchaseUrl`, only search items do. Fetch the title (`curl -s https://api.n8n.io/api/workflows/templates/<id>`, field `.name`), search it (`curl -s "https://api.n8n.io/api/templates/search?rows=20&search=<url-encoded title>"`) and match the item on `id`. `purchaseUrl` non-null or `price` > 0 = paid (a missing `price` = free) — stop and ask the user. If no search item matches the ID, say so and ask before importing; do not assume free
    - Report complexity (node count, branching)
 

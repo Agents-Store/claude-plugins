@@ -1,16 +1,17 @@
-# n8n: the plugin was verified against n8n 2.41.6 (the latest stable release on the verification date 2026-10-03; the publishing rules
-# PUBLISH_FORBIDDEN from 2.39+, folders from 2.19+) and the external MCP n8n-mcp 2.91.0 (the latest release on the same date; the plugin
-# text does not name the version — it names the tool names and parameters). The api.n8n.io template catalog has no versions;
-# the documentation describes it. The plugin has no vendored directories, so skip_paths is not needed.
+# n8n: the plugin was verified against n8n 3.4.4 (the current stable release on the review date 2026-12-04; the publishing rules
+# PUBLISH_FORBIDDEN from 2.39+, folders from 2.19+, the deprecated-node save block from 2.44+) and the external MCP n8n-mcp 2.106.0
+# (the latest release on the same date, built for n8n 3.x; 2.105.x is named in the plugin text for 2.x instances). The api.n8n.io
+# template catalog has no versions; the documentation describes it. The plugin has no vendored directories, so skip_paths is not needed.
 [upstream]
+reviewed = 2026-12-04
 [[upstream.source]]
 kind = "github-release"
 id = "n8n-io/n8n"
-pinned = "2.41.6"
+pinned = "3.4.4"
 [[upstream.source]]
 kind = "npm"
 id = "n8n-mcp"
-pinned = "2.91.0"
+pinned = "2.106.0"
 [[upstream.source]]
 kind = "docs"
 url = "https://docs.n8n.io"
