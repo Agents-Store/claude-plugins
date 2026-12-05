@@ -1,0 +1,416 @@
+"""The scope model and the guard's decision: may this action run against this target?
+
+Standard library only. `parse_scope` reads the human-written `.deep-qa/scope.yml` and fails
+closed: a structural mistake raises ScopeError; a mistake inside one target drops that target
+alone and records the reason in `Scope.errors`. `decide` then judges a target string and an
+action class against the scope, and takes the strictest verdict when several targets match.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+
+import paths
+import scope_yaml
+import targets as _targets
+from targets import (CLASSES, DEFAULT_RATE, ENVS, KINDS, LEVELS, Ownership, Parsed, Rate, Target,  # noqa: F401
+                     TargetError)
+
+# The moved names keep their old private spellings here, so the code below reads as before.
+_SCHEMES = _targets._SCHEMES
+_Parsed = _targets.Parsed
+_reject_chars = _targets.reject_chars
+_norm_host = _targets.norm_host
+_check_path = _targets.check_path
+_parse_url = _targets.parse_url
+_parse_bare = _targets.parse_bare
+_parse_target = _targets.parse_target
+_effective_port = _targets.effective_port
+_same_origin = _targets.same_origin
+_scope_parse = _targets.scope_parse
+_target_matches = _targets.target_matches
+_is_number = _targets.is_number
+_validate_match = _targets.validate_match
+_is_ip = _targets.is_ip
+_parse_rate = _targets.parse_rate
+_parse_ownership = _targets.parse_ownership
+
+_VAR_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
+_VAR_ONLY_RE = re.compile(r"^\$\{[A-Z_][A-Z0-9_]*\}$")
+_TARGET_KEYS = frozenset(("id", "kind", "match", "env", "classes", "rate", "ownership"))
+_TOP_KEYS = frozenset(("version", "project", "capability_level", "lease_budget_eur", "targets",
+                       "third_party", "roles"))
+_RANK = {"allow": 0, "ask": 1, "deny": 2}
+
+
+class ScopeError(ValueError):
+    """The scope file is structurally invalid; nothing in it can be trusted."""
+
+
+@dataclass(frozen=True)
+class Scope:
+    version: int
+    project: str
+    capability_level: str
+    lease_budget_eur: float
+    targets: Tuple[Target, ...]
+    third_party: Tuple[str, ...]
+    roles: Tuple[dict, ...]
+    sha256: str
+    errors: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Decision:
+    verdict: str
+    reason: str
+    target_id: Optional[str]
+    env: Optional[str]
+
+    def to_json(self) -> dict:
+        return {"verdict": self.verdict, "reason": self.reason,
+                "target_id": self.target_id, "env": self.env}
+
+
+# ---------------------------------------------------------------- scope matching
+
+def match_targets(scope: Scope, target: str) -> List[Target]:
+    """Every scope target that covers `target`, in file order. Raises TargetError."""
+    parsed = _parse_target(target)
+    return [t for t in scope.targets if _target_matches(t, parsed)]
+
+
+def is_third_party(scope: Scope, target: str) -> bool:
+    """True when `target` lies on a declared third-party origin. Raises TargetError."""
+    parsed = _parse_target(target)
+    for origin in scope.third_party:
+        o = _scope_parse(origin)
+        if o is not None and _same_origin(o, parsed):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- decision
+
+def _check(callback: Callable[..., bool], *args: Any) -> bool:
+    try:
+        return bool(callback(*args))
+    except Exception:
+        return False   # a proof or approval that cannot be checked is not a proof
+
+
+def _decide_one(scope: Scope, t: Target, cls: str, ownership_ok: Callable[[Target], bool],
+                approval_ok: Callable[[Target, str], bool]) -> Decision:
+    def make(verdict: str, reason: str) -> Decision:
+        return Decision(verdict, reason, t.id, t.env)
+
+    if cls not in t.classes:
+        return make("deny", "class-not-allowed")
+    if cls == "load" and t.env == "production":
+        return make("deny", "load-on-production")
+    if (cls in ("active-scan", "exploit") and t.env == "production"
+            and not (t.kind == "url" or (t.kind == "host" and "*" not in t.match))):
+        return make("deny", "production-needs-named-host")
+    if cls in ("active-scan", "exploit") and t.env != "local" and not _check(ownership_ok, t):
+        return make("deny", "ownership-unproven")
+    if cls == "exploit" and scope.capability_level != "L2":
+        return make("deny", "capability-level")
+    if ((cls in ("mutate", "active-scan", "exploit") and t.env == "production") or cls == "load"):
+        if _check(approval_ok, t, cls):
+            return make("allow", "allowed")
+        return make("ask", "approval-required")
+    return make("allow", "allowed")
+
+
+def decide(scope: Optional[Scope], target: str, action_class: str, *,
+           ownership_ok: Callable[[Target], bool],
+           approval_ok: Callable[[Target, str], bool]) -> Decision:
+    """The guard's verdict for one action; `deny` unless the scope plainly allows it."""
+    if action_class not in CLASSES:
+        return Decision("deny", "unknown-class", None, None)
+    if scope is None:
+        return Decision("deny", "scope-missing", None, None)
+    try:
+        parsed = _parse_target(target)
+    except TargetError:
+        return Decision("deny", "target-unparseable", None, None)
+    matched = [t for t in scope.targets if _target_matches(t, parsed)]
+    if not matched:
+        if is_third_party(scope, target):
+            if action_class == "observe":
+                return Decision("allow", "third-party-observe", None, None)
+            return Decision("deny", "third-party-observe-only", None, None)
+        return Decision("deny", "out-of-scope", None, None)
+    best: Optional[Decision] = None
+    for t in matched:
+        d = _decide_one(scope, t, action_class, ownership_ok, approval_ok)
+        if best is None or _RANK[d.verdict] > _RANK[best.verdict]:
+            best = d
+    assert best is not None
+    return best
+
+
+# ---------------------------------------------------------------- parsing the scope file
+
+
+def _resolve_vars(text: str, environ: Mapping[str, str], problems: List[str]) -> str:
+    def sub(m: "re.Match[str]") -> str:
+        value = environ.get(m.group(1))
+        if not value:
+            problems.append("variable %s is not set" % m.group(1))
+            return m.group(0)
+        return value
+    return _VAR_RE.sub(sub, text)
+
+
+def _parse_target_entry(raw: Any, environ: Mapping[str, str]) -> Tuple[Optional[Target], List[str]]:
+    """(target, []) when valid, else (None, problems)."""
+    if not isinstance(raw, dict):
+        return None, ["not a mapping"]
+    problems: List[str] = []
+    for key in raw:
+        if key not in _TARGET_KEYS:
+            problems.append("unknown key %s" % repr(key))
+    tid = raw.get("id")
+    if not isinstance(tid, str) or paths.ID_RE.fullmatch(tid) is None:
+        problems.append("id must match [a-z0-9][a-z0-9-]{0,62}")
+    kind = raw.get("kind")
+    if kind not in KINDS:
+        problems.append("unknown kind %s" % repr(kind))
+    env = raw.get("env")
+    if env not in ENVS:
+        problems.append("unknown env %s" % repr(env))
+    classes: List[str] = []
+    raw_classes = raw.get("classes")
+    if not isinstance(raw_classes, list) or not raw_classes:
+        problems.append("classes must be a non-empty list")
+    else:
+        for c in raw_classes:
+            if c in CLASSES and isinstance(c, str):
+                classes.append(c)
+            else:
+                problems.append("unknown class %s" % repr(c))
+    match = raw.get("match")
+    resolved = ""
+    if not isinstance(match, str):
+        problems.append("match must be a string")
+    else:
+        resolved = _resolve_vars(match, environ, problems)
+        if "${" in resolved:
+            problems.append("malformed variable reference in match")
+        elif kind in KINDS and not any(p.startswith("variable ") for p in problems):
+            issue = _validate_match(kind, resolved)
+            if issue is not None:
+                problems.append("malformed match (%s)" % issue)
+    if (env == "local" and kind in KINDS and resolved and not problems
+            and not _targets.is_local_match(kind, resolved)):
+        problems.append("env local needs a loopback, private or reserved-name address")
+    rate = _parse_rate(raw.get("rate"), problems)
+    ownership = _parse_ownership(raw.get("ownership"), problems)
+    if problems:
+        return None, problems
+    assert isinstance(tid, str) and isinstance(kind, str) and isinstance(env, str)
+    if kind == "host" and resolved.startswith("*."):
+        resolved = "*." + _norm_host(resolved[2:])[0]          # matched against normalised hosts
+    return Target(tid, kind, resolved, env, tuple(classes), rate, ownership), []
+
+
+def _parse_third_party(raw: Any, errors: List[str]) -> Tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ScopeError("third_party must be a list")
+    kept: List[str] = []
+    for i, entry in enumerate(raw):
+        problem: Optional[str] = None
+        if not isinstance(entry, str):
+            problem = "must be an origin string"
+        else:
+            try:
+                _reject_chars(entry)
+                scheme = entry.split("://", 1)[0].lower() if "://" in entry else ""
+                if scheme not in _SCHEMES:
+                    problem = "scheme must be one of http, https, ws, wss"
+                else:
+                    parsed = _parse_url(entry, scheme)
+                    if parsed.path not in ("", "/") or parsed.extra or "@" in entry.split("://", 1)[1].split("/", 1)[0]:
+                        problem = "must be an origin: scheme, host and optional port only"
+            except TargetError as exc:
+                problem = str(exc)
+        if problem is None:
+            kept.append(entry)
+        else:
+            errors.append("third_party[%d]: %s" % (i, problem))
+    return tuple(kept)
+
+
+def _parse_roles(raw: Any) -> Tuple[dict, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ScopeError("roles must be a list")
+    roles: List[dict] = []
+    for i, role in enumerate(raw):
+        if not isinstance(role, dict):
+            raise ScopeError("roles[%d] must be a mapping" % i)
+        name = role.get("name")
+        if not isinstance(name, str) or not name:
+            raise ScopeError("roles[%d].name is required" % i)
+        for key, value in role.items():
+            if key != "name" and not (isinstance(value, str) and _VAR_ONLY_RE.fullmatch(value)):
+                raise ScopeError("roles[%d].%s must be a ${VAR} reference, never a literal value" % (i, key))
+        roles.append(dict(role))
+    return tuple(roles)
+
+
+def parse_scope(text: str, environ: Mapping[str, str]) -> Scope:
+    """Parse and validate scope text. ScopeError for structural faults; bad targets are
+    dropped and listed in `errors`."""
+    try:
+        data = scope_yaml.loads(text)
+    except scope_yaml.YamlSubsetError as exc:
+        raise ScopeError(str(exc))
+    if not isinstance(data, dict):
+        raise ScopeError("the top level must be a mapping")
+    for key in data:
+        if key not in _TOP_KEYS:
+            raise ScopeError("unknown top-level key %s" % repr(key))
+    version = data.get("version")
+    if isinstance(version, bool) or version != 1:
+        raise ScopeError("version must be 1")
+    project = data.get("project", "")
+    if not isinstance(project, str):
+        raise ScopeError("project must be a string")
+    level = data.get("capability_level", "L0")
+    if level not in LEVELS:
+        raise ScopeError("capability_level must be one of %s" % ", ".join(LEVELS))
+    budget = data.get("lease_budget_eur", 0)
+    if not _is_number(budget) or budget < 0:
+        raise ScopeError("lease_budget_eur must be a non-negative number")
+    raw_targets = data.get("targets")
+    if not isinstance(raw_targets, list) or not raw_targets:
+        raise ScopeError("targets must be a non-empty list")
+    seen: set = set()
+    for entry in raw_targets:
+        tid = entry.get("id") if isinstance(entry, dict) else None
+        if isinstance(tid, str):
+            if tid in seen:
+                raise ScopeError("duplicate target id %s" % repr(tid))
+            seen.add(tid)
+    errors: List[str] = []
+    targets: List[Target] = []
+    for i, entry in enumerate(raw_targets):
+        target, problems = _parse_target_entry(entry, environ)
+        if target is not None:
+            targets.append(target)
+            continue
+        label = entry.get("id") if isinstance(entry, dict) and isinstance(entry.get("id"), str) else "?"
+        for problem in problems:
+            errors.append("targets[%d] (%s): %s" % (i, label, problem))
+    third_party = _parse_third_party(data.get("third_party"), errors)
+    roles = _parse_roles(data.get("roles"))
+    return Scope(1, project, level, float(budget), tuple(targets), third_party, roles,
+                 hashlib.sha256(text.encode("utf-8")).hexdigest(), tuple(errors))
+
+
+def load_scope(path: Path, environ: Mapping[str, str]) -> Optional[Scope]:
+    """The scope at `path`, or None when the file does not exist."""
+    try:
+        raw = Path(path).read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ScopeError("cannot read the scope file: %s" % exc.strerror)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ScopeError("the scope file is not valid UTF-8")
+    return parse_scope(text, environ)
+
+
+# ---------------------------------------------------------------- views and drafts
+
+def public_view(scope: Scope) -> dict:
+    """The normalised scope as plain JSON types. Role values stay as their `${NAME}` text."""
+    targets = []
+    for t in scope.targets:
+        targets.append({
+            "id": t.id, "kind": t.kind, "match": t.match, "env": t.env, "classes": list(t.classes),
+            "rate": {"rps": t.rate.rps, "burst": t.rate.burst},
+            "ownership": None if t.ownership is None else {"method": t.ownership.method, "token": t.ownership.token},
+        })
+    return {"version": scope.version, "project": scope.project, "capability_level": scope.capability_level,
+            "lease_budget_eur": scope.lease_budget_eur, "targets": targets,
+            "third_party": list(scope.third_party), "roles": [dict(r) for r in scope.roles],
+            "errors": list(scope.errors), "sha256": scope.sha256}
+
+
+_DRAFT_HEADER = """# Draft scope - generated from the detected surfaces. A human reviews and edits it,
+# then saves it as .deep-qa/scope.yml. Nothing is tested until that file exists.
+#
+# classes (what an action may do):
+#   observe      read only
+#   mutate       change state of the system under test
+#   active-scan  send probing traffic
+#   exploit      prove a vulnerability (needs capability_level L2)
+#   load         generate load (always needs approval; never on production)
+# exploit on production needs a named host, proof of ownership, level L2 and the human's approval of each action.
+# env: local, staging or production
+# capability_level: L0 (default), L1 or L2
+#
+# Credentials are references only, resolved from the environment at run time:
+# roles:
+#   - name: admin
+#     username: ${DEEP_QA_ADMIN_USER}
+#     secret: ${DEEP_QA_ADMIN_PASSWORD}
+"""
+
+
+def _plain_id(value: Any) -> Optional[str]:
+    if isinstance(value, str) and value and not any(c.isspace() or ord(c) < 0x20 for c in value):
+        return value
+    return None
+
+
+_PLAIN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def draft_text(surfaces: dict) -> str:
+    """A conservative scope draft for the detected surfaces: level L0, local targets only,
+    never `exploit`, never `production`."""
+    entries = [e for e in surfaces.get("surfaces", []) if isinstance(e, dict)]
+    found = {e.get("surface") for e in entries}
+    project = surfaces.get("project")
+    targets: List[Dict[str, Any]] = []
+    used: set = set()
+
+    def add(base: str, kind: str, match: str, classes: List[str]) -> None:
+        tid, n = base, 1
+        while tid in used:
+            n += 1
+            tid = "%s-%d" % (base, n)
+        used.add(tid)
+        targets.append({"id": tid, "kind": kind, "match": match, "env": "local", "classes": classes})
+
+    if found & {"web", "api", "mcp"}:
+        add("local-host", "host", "localhost", ["observe", "mutate", "active-scan"])
+        add("local-ip", "host", "127.0.0.1", ["observe", "mutate", "active-scan"])
+    for e in entries:
+        surface = e.get("surface")
+        ids = e.get("ids") if isinstance(e.get("ids"), dict) else {}
+        if surface in ("android", "ios"):
+            add("%s-app" % surface, "app", _plain_id(ids.get(surface)) or "${DEEP_QA_APP_ID}", ["observe", "mutate"])
+        elif surface == "telegram":
+            add("telegram-bot", "bot", "${DEEP_QA_BOT_USERNAME}", ["observe", "mutate"])
+        elif surface == "cli":
+            add("cli", "cli", _plain_id(ids.get("cli")) or _plain_id(e.get("bin")) or "${DEEP_QA_CLI_NAME}",
+                ["observe", "mutate"])
+    name = project if isinstance(project, str) and project else "my-project"
+    if _PLAIN_NAME_RE.fullmatch(name) is None:
+        name = scope_yaml.ForcedQuotes(name)                 # anything but a plain name is written in quotes
+    doc = {"version": 1, "project": name,
+           "capability_level": "L0", "lease_budget_eur": 0, "third_party": [], "roles": [], "targets": targets}
+    return _DRAFT_HEADER + "\n" + scope_yaml.dumps(doc)

@@ -1,0 +1,602 @@
+"""The Playwright spec project of one run: `runs/<run>/web/project/` with `specs/` and `results/`.
+
+`init` writes the browser policy, copies the fixture, the policy module and the config from `assets/` and links
+`node_modules` to the provisioned `web-node` install. `test` runs one flow's spec through the guard at the
+flow's class, up to N attempts; a flow above observe gets `sandbox.py reset` between attempts. It prints
+`{"attempts": [{"n", "exit", "report", "log"}]}` and exits 0 when the attempts ran, whatever their result. Before it
+runs anything it refuses (exit 2) a spec, or a helper under `specs/`, whose code reaches around the browser
+policy: it takes `request`, `browser` or `playwright` from the test arguments, or uses `.request`, `.browser()`,
+`newContext(`, `launch(`, `launchPersistentContext(` or `connectOverCDP(`; it imports anything but the deep-qa
+fixture, a helper inside `specs/` or a Node builtin that cannot reach the network (`@playwright/test` included;
+`import type` is allowed), loads a module with a non-literal `require(` or `import(`, or calls Node's global `fetch`,
+`XMLHttpRequest` or `new WebSocket(` outside the first argument of `page.evaluate` and its relatives, or names `process`
+(other than `process.env`), `module`, `eval`, `Function`, `getBuiltinModule`, `binding`, `createRequire` or `import.meta`. The spec
+filter given to Playwright is the exact path, anchored. The scan
+skips comments and string text; it is a small scanner, not a parser. When the guard asks for an approval or refuses to start the spec, the loop stops and that exit code (3, 4 or 125) is
+returned. Other exit codes: 2 usage, 4 a tool is not installed or the base URL is outside the scope, 5 bad state.
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import json
+import os
+import posixpath
+import re
+import shutil
+import stat
+from pathlib import Path
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+_HERE = Path(__file__).resolve().parent
+for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
+    if str(_folder) not in sys.path:
+        sys.path.insert(0, str(_folder))
+
+from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
+import flows  # noqa: E402
+from masking import mask_text  # noqa: E402
+import origins  # noqa: E402
+import provision  # noqa: E402
+
+ASSETS = _HERE.parent / "assets"
+ASSET_FILES = ("playwright.config.ts", "deep-qa-fixture.ts", "policy.ts")
+META_SCHEMA = "deep-qa/web-project@1"
+META_FILE = "project.json"
+DEFAULT_ATTEMPTS = 3
+MAX_ATTEMPTS = 10
+ATTEMPT_TIMEOUT = 1800.0
+MAX_LOG_BYTES = 262144
+MAX_SPEC_BYTES = 2097152
+SOURCE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+GUARD_CODES = (3, 4, 125)
+NODE_TOOL, BROWSER_TOOL = "web-node", "playwright-chromium"
+NODE_BIN = Path("node_modules") / ".bin" / "playwright"
+
+RUNNER = provision.RUNNER            # patchable, as in provision.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
+
+
+class Refused(Exception):
+    """A command that cannot run: carries the exit code."""
+
+    def __init__(self, message: str, code: int = 2) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _warn(text: str) -> None:
+    sys.stderr.write("%s\n" % text)
+
+
+def _web_dir(root: Path, run_id: str) -> Path:
+    return paths.run_dir(root, run_id) / "web"
+
+
+def _need_run(root: Path, run_id: str) -> Path:
+    folder = paths.run_dir(root, run_id)
+    if not folder.is_dir():
+        raise Refused("no such run: %s" % run_id)
+    return folder
+
+
+def _node_install(environ: Mapping[str, str]) -> Path:
+    try:
+        lock = provision.load_lock()
+        directory = provision.install_dir(NODE_TOOL, lock, environ)
+    except (provision.IntegrityError, ValueError) as exc:
+        raise Refused("tools.lock.json: %s" % exc, 5)
+    if not (directory / NODE_BIN).is_file() or not (directory / "node_modules" / "@playwright" / "test").is_dir():
+        raise Refused("%s is not installed: run provision.py install --tool %s --yes" % (NODE_TOOL, NODE_TOOL), 4)
+    return directory
+
+
+def _browsers_path(environ: Mapping[str, str]) -> Path:
+    return provision.install_dir(BROWSER_TOOL, provision.load_lock(), environ)
+
+
+# ---------------------------------------------------------------- init
+
+def cmd_init(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
+    root = args.root_path
+    _need_run(root, args.run)
+    install = _node_install(environ)
+    try:
+        _policy_file, _config, policy = origins.write_policy(root, args.run, environ)
+    except origins.StateError as exc:
+        raise Refused(str(exc), 5)
+    if not origins.allowed(policy, args.base):
+        raise Refused("--base %s is outside the scope's browser origins" % args.base, 4)
+    web = _web_dir(root, args.run)
+    project = web / "project"
+    (project / "specs").mkdir(parents=True, exist_ok=True)
+    (project / "results").mkdir(exist_ok=True)
+    for name in ASSET_FILES:
+        shutil.copyfile(str(ASSETS / name), str(project / name))
+    write_json_atomic(project / "package.json", {"private": True})
+    link = project / "node_modules"
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to(install / "node_modules")
+    write_json_atomic(web / META_FILE, {"schema": META_SCHEMA, "base_url": args.base})
+    sys.stdout.write("%s\n" % project)
+    return 0
+
+
+# ---------------------------------------------------------------- test
+
+def _meta(web: Path) -> dict:
+    try:
+        meta = read_json(web / META_FILE, None)
+    except ValueError:
+        raise Refused("web/%s is unreadable" % META_FILE, 5)
+    if meta is None:
+        raise Refused("this run has no spec project: run pw_project.py init first")
+    if not isinstance(meta, dict) or meta.get("schema") != META_SCHEMA or not isinstance(meta.get("base_url"), str):
+        raise Refused("web/%s is not %s" % (META_FILE, META_SCHEMA), 5)
+    return meta
+
+
+def _find_flow(run_dir: Path, flow_id: str) -> dict:
+    try:
+        document = flows.load(run_dir)
+    except ValueError as exc:
+        raise Refused(str(exc), 5)
+    for flow in document["flows"]:
+        if flow["id"] == flow_id:
+            return flow
+    raise Refused("no such flow: %s" % flow_id)
+
+
+def _spec_path(flow: dict) -> str:
+    spec = flow.get("spec") or "specs/%s.spec.ts" % flow["id"]
+    if not isinstance(spec, str) or spec.startswith("/") or "\\" in spec:
+        raise Refused("the flow's spec must be a path under specs/")
+    parts = spec.split("/")
+    if ".." in parts or parts[0] != "specs":
+        raise Refused("the flow's spec must be a path under specs/")
+    return spec
+
+
+# ---------------------------------------------------------------- the spec scan
+
+_REGEX_AFTER = re.compile(r"(?:[(,=:\[!&|?{};]|\b(?:return|typeof|case|in|of|delete|void|throw|new|else|do))$")
+_NAMES_BANNED = ("request", "browser", "playwright")
+_KEYS_BANNED = ("request", "browser", "newContext", "launch", "launchPersistentContext", "connectOverCDP",
+                "process", "module", "eval", "Function", "getBuiltinModule", "binding", "createRequire")
+_CALLS_BANNED = ("newContext", "launch", "launchPersistentContext", "connectOverCDP")
+# Node-side ways to a network or a process that the browser policy does not see (security review M3): the `process` global
+# (except reading `process.env`), `module`, `eval`, `Function`, `getBuiltinModule`, `binding`, `createRequire` and `import.meta`
+_NODE_ESCAPE_NAMES = ("module", "eval", "Function", "getBuiltinModule", "binding", "createRequire")
+_PROCESS_NOT_ENV = re.compile(r"\bprocess\b(?!\s*\.\s*env\b)")
+_IMPORT_META = re.compile(r"\bimport\s*\.\s*meta\b")
+_PATTERN_ARGS = re.compile(r"[(,]\s*\{([^{}]*)\}\s*[):=,]")
+_PATTERN_ASSIGNED = re.compile(r"\{([^{}]*)\}\s*=(?![=>])")
+
+
+class _Code:
+    """The code of a TypeScript or JavaScript file with comments and string text blanked out; template
+    expressions (`${...}`) stay code. `keys` holds string literals written as `[...]` property keys. Each string
+    or template leaves the marker `\\x01N\\x02` in the code; `strings[N]` is its text, or None for a template that
+    has expressions."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.out: List[str] = []
+        self.keys: List[str] = []
+        self.strings: List[Optional[str]] = []
+        self.end = self.run(0, False)
+
+    def tail(self) -> str:
+        return "".join(self.out[-24:]).rstrip()
+
+    def run(self, i: int, in_expression: bool) -> int:
+        text, n, depth = self.text, len(self.text), 0
+        while i < n:
+            c, nxt = text[i], text[i + 1:i + 2]
+            if c == "/" and nxt == "/":
+                i = text.find("\n", i)
+                i = n if i < 0 else i
+                self.out.append(" ")
+            elif c == "/" and nxt == "*":
+                i = text.find("*/", i + 2)
+                i = n if i < 0 else i + 2
+                self.out.append(" ")
+            elif c in "'\"":
+                j = i + 1
+                while j < n and text[j] != c and text[j] != "\n":
+                    j += 2 if text[j] == "\\" else 1
+                if self.tail().endswith("["):
+                    self.keys.append(text[i + 1:j])
+                self.mark(text[i + 1:j])
+                i = j + 1
+            elif c == "`":
+                i = self.template(i + 1)
+            elif c == "/" and (not self.tail() or _REGEX_AFTER.search(self.tail())):
+                j, in_class = i + 1, False
+                while j < n and text[j] != "\n" and (in_class or text[j] != "/"):
+                    if text[j] == "\\":
+                        j += 1
+                    elif text[j] == "[":
+                        in_class = True
+                    elif text[j] == "]":
+                        in_class = False
+                    j += 1
+                self.out.append(" ")
+                i = j + 1
+            else:
+                if in_expression and c == "}" and depth == 0:
+                    return i + 1
+                depth += 1 if c == "{" else -1 if c == "}" else 0
+                self.out.append(c)
+                i += 1
+        return n
+
+    def template(self, i: int) -> int:
+        text, n, start = self.text, len(self.text), i
+        plain = True
+        while i < n and text[i] != "`":
+            if text[i] == "\\":
+                i += 2
+            elif text[i] == "$" and text[i + 1:i + 2] == "{":
+                plain = False
+                self.out.append(" ( ")
+                i = self.run(i + 2, True)
+                self.out.append(" ) ")
+            else:
+                i += 1
+        if plain and self.tail().endswith("["):
+            self.keys.append(text[start:i])
+        self.mark(text[start:i] if plain else None)
+        return i + 1
+
+    def mark(self, content: Optional[str]) -> None:
+        self.out.append(" \x01%d\x02 " % len(self.strings))
+        self.strings.append(content)
+
+
+_MARKER = r"\x01(\d+)\x02"
+_FROM = re.compile(r"\bfrom\s*" + _MARKER)
+_SIDE_EFFECT = re.compile(r"\bimport\s*" + _MARKER)
+_LOAD = re.compile(r"(?<![\w$.])(?:require|import)\s*\(")
+_LITERAL_ARGUMENT = re.compile(r"\s*" + _MARKER + r"\s*[,)]")
+_HEAD = re.compile(r"\b(?:import|export)\b")
+_TYPE_ONLY = re.compile(r"(?:import|export)\s+type\s+(?:[{*]|(?!from\b)[A-Za-z_$])")
+_IN_BROWSER = re.compile(r"\.\s*(?:evaluate|evaluateHandle|addInitScript|evaluateAll|\$eval|\$\$eval|waitForFunction)"
+                         r"\s*(?:<[^()]*>)?\s*\(")
+_NODE_GLOBALS = ((re.compile(r"(?<![\w$.])fetch\s*\("), "fetch("),
+                 (re.compile(r"\b(?:globalThis|global)\s*\.\s*fetch\b"), "globalThis.fetch"),
+                 (re.compile(r"\bXMLHttpRequest\b"), "XMLHttpRequest"),
+                 (re.compile(r"\bnew\s+WebSocket\s*\("), "new WebSocket("))
+FIXTURE_MODULES = ("deep-qa-fixture", "deep-qa-fixture.ts", "deep-qa-fixture.js")
+NODE_NETWORK = frozenset(("http", "https", "http2", "net", "tls", "dgram", "dns", "child_process", "worker_threads",
+                          "cluster", "vm", "inspector", "module", "process", "v8"))
+NODE_BUILTINS = frozenset((
+    "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram",
+    "diagnostics_channel", "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net",
+    "os", "path", "perf_hooks", "process", "punycode", "querystring", "readline", "repl", "stream", "string_decoder",
+    "sys", "timers", "tls", "trace_events", "tty", "url", "util", "v8", "vm", "wasi", "worker_threads", "zlib"))
+NODE_PREFIXED_ONLY = frozenset(("test", "sea", "sqlite"))
+
+
+def _clip(text: str) -> str:
+    return "".join(c if c.isprintable() else "?" for c in text[:80])
+
+
+def _module_problem(source: str, directory: str) -> Optional[str]:
+    """Why a spec may not import `source` (None when it may). `directory` is the importing file's folder
+    relative to the project, as posix text. Allowed: the deep-qa fixture, a relative path that stays inside
+    specs/, and a Node builtin that cannot open a network connection or a process."""
+    if source.startswith("./") or source.startswith("../") or source in (".", ".."):
+        resolved = posixpath.normpath(posixpath.join(directory, source))
+        if resolved in FIXTURE_MODULES or resolved == "specs" or resolved.startswith("specs/"):
+            return None
+        return "import of '%s' (a path outside specs/ that is not the deep-qa fixture)" % _clip(source)
+    name = source[5:] if source.startswith("node:") else source
+    base = name.split("/", 1)[0]
+    if base in NODE_NETWORK:
+        return "import of '%s' (a Node module that can reach the network or start a process)" % _clip(source)
+    if base in NODE_BUILTINS or (source.startswith("node:") and base in NODE_PREFIXED_ONLY):
+        return None
+    return "import of '%s'" % _clip(source)
+
+
+def _first_argument(code: str, start: int) -> Tuple[int, int]:
+    """The span of the first call argument; `start` is just after the opening parenthesis."""
+    depth, i = 0, start
+    while i < len(code):
+        c = code[i]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif c == "," and depth == 0:
+            break
+        i += 1
+    return start, i
+
+
+def _import_sources(scan: "_Code", code: str) -> Tuple[List[Tuple[int, str]], Optional[str]]:
+    """The literal module names a file imports or requires, with their positions, and the first `require(` or `import(`
+    whose argument is not a literal (its token, else None). `import type` and `export type` are erased before anything runs."""
+    sources: List[Tuple[int, str]] = []
+    for found in _FROM.finditer(code):
+        heads = list(_HEAD.finditer(code, 0, found.start()))
+        if heads and _TYPE_ONLY.match(code, heads[-1].start(), found.start() + 4):
+            continue
+        sources.append((found.start(), scan.strings[int(found.group(1))] or ""))
+    for found in _SIDE_EFFECT.finditer(code):
+        sources.append((found.start(), scan.strings[int(found.group(1))] or ""))
+    for found in _LOAD.finditer(code):
+        literal = _LITERAL_ARGUMENT.match(code, found.end())
+        if literal is None or scan.strings[int(literal.group(1))] is None:
+            return sources, "non-literal %s" % code[found.start():found.end()].replace(" ", "")
+        sources.append((found.start(), scan.strings[int(literal.group(1))] or ""))
+    return sources, None
+
+
+def _module_token(scan: "_Code", code: str, directory: str) -> Optional[str]:
+    sources, nonliteral = _import_sources(scan, code)
+    if nonliteral is not None:
+        return nonliteral
+    for _position, source in sorted(sources):
+        problem = _module_problem(source, directory)
+        if problem is not None:
+            return problem
+    return None
+
+
+def _node_global_token(code: str) -> Optional[str]:
+    """A global that sends a request from Node, outside the browser: it skips the routes, the WebSocket handler
+    and the resolver rule. Inside the first argument of page.evaluate and its relatives the call runs in the page."""
+    spans = []
+    for found in _IN_BROWSER.finditer(code):
+        spans.append(_first_argument(code, found.end()))
+    hits = []
+    for pattern, token in _NODE_GLOBALS:
+        for found in pattern.finditer(code):
+            if not any(a <= found.start() < b for a, b in spans):
+                hits.append((found.start(), token))
+    return min(hits)[1] if hits else None
+
+
+def refused_token(text: str, directory: str = "specs") -> Optional[str]:
+    """The first way `text` reaches around the browser policy, or None. Not a parser: it reads code with
+    comments and string text skipped, so a name built at run time (`page['req' + 'uest']`) is not seen; the
+    run-time denial in the fixture and the Chromium resolver rule are the other layers. `directory` is the
+    folder of the file, relative to the project, for judging relative imports."""
+    scan = _Code(text)
+    code = "".join(scan.out)
+    for key in scan.keys:
+        if key in _KEYS_BANNED:
+            return "[%r]" % key
+    if re.search(r"\.\s*request\b(?!\s*\()", code):
+        return ".request"            # the APIRequestContext property; `route.request()` and `response.request()` are calls
+    if re.search(r"\.\s*browser\s*\(", code):
+        return ".browser()"
+    for name in _CALLS_BANNED:
+        if re.search(r"\b%s\s*\(" % name, code):
+            return "%s(" % name
+    for pattern in (_PATTERN_ARGS, _PATTERN_ASSIGNED):
+        for found in pattern.finditer(code):
+            for part in found.group(1).split(","):
+                name = re.split(r"[:=]", part.strip().lstrip("."))[0].strip()
+                if name in _NAMES_BANNED:
+                    return "destructured %s" % name
+    return _node_escape_token(code) or _module_token(scan, code, directory) or _node_global_token(code)
+
+
+def _node_escape_token(code: str) -> Optional[str]:
+    """A name through which Node-side code reaches the network or a process, or None: `process` unless it is
+    `process.env`, `import.meta` and `_NODE_ESCAPE_NAMES`. The scan reads code, not strings or comments."""
+    found = [(m.start(), "process") for m in _PROCESS_NOT_ENV.finditer(code)]
+    found += [(m.start(), "import.meta") for m in _IMPORT_META.finditer(code)]
+    for name in _NODE_ESCAPE_NAMES:
+        found += [(m.start(), name) for m in re.finditer(r"(?<![\w$])%s(?![\w$])" % name, code)]
+    return min(found)[1] if found else None
+
+
+def _plain_file(project: Path, relative: str) -> bool:
+    """Whether `relative` (posix, under `project`) is a regular file reached without a link on the way."""
+    current = project
+    try:
+        parts = relative.split("/")
+        for index, part in enumerate(parts):
+            current = current / part
+            mode = os.lstat(str(current)).st_mode
+            if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) if index == len(parts) - 1 else stat.S_ISDIR(mode)):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _resolve_helper(project: Path, base: str) -> Optional[str]:
+    """The source file a relative import stands for: the path as written, a `.js` name for its `.ts` source, the path with
+    one of the source suffixes, or the folder's `index` file; None when none is a plain file."""
+    names = [base]
+    stem = base.rsplit(".", 1)[0] if base.endswith((".js", ".jsx", ".mjs", ".cjs")) else None
+    if stem is not None:
+        names += [stem + suffix for suffix in (".ts", ".tsx", ".mts", ".cts")]
+    names += [base + suffix for suffix in SOURCE_SUFFIXES] + [base + "/index" + suffix for suffix in SOURCE_SUFFIXES]
+    for name in names:
+        if _plain_file(project, name):
+            return name
+    return None
+
+
+def spec_helpers(project: Path, spec: str, limit: int = 100) -> List[str]:
+    """The helper files a spec needs, as posix paths under the project: every file under `specs/` that the spec imports by a
+    relative path, and every one those import in turn (at most `limit`). The deep-qa fixture and the policy module are not
+    helpers (the project copies them itself); a path outside `specs/`, a link and a file that does not exist are left out. The
+    spec itself is not in the list. Used by `codify.py`, so that a committed spec keeps what it imports."""
+    project = Path(project)
+    found: List[str] = []
+    queue = [spec]
+    seen = {spec}
+    while queue and len(found) < limit:
+        current = queue.pop(0)
+        if not _plain_file(project, current):
+            continue
+        with open(str(project / current), "rb") as handle:
+            text = handle.read(MAX_SPEC_BYTES + 1).decode("utf-8", "replace")
+        scan = _Code(text)
+        sources, _nonliteral = _import_sources(scan, "".join(scan.out))
+        for _position, source in sorted(sources):
+            if not source.startswith(("./", "../")) and source not in (".", ".."):
+                continue
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(current), source))
+            if resolved in FIXTURE_MODULES or not resolved.startswith("specs/"):
+                continue
+            target = _resolve_helper(project, resolved)
+            if target is None or target in seen or not target.startswith("specs/"):
+                continue
+            seen.add(target)
+            found.append(target)
+            queue.append(target)
+            if len(found) >= limit:
+                return sorted(found)
+    return sorted(found)
+
+
+def _scan_files(project: Path, spec: str) -> List[Path]:
+    """The spec and the helpers beside it: every source file under specs/ that is not another flow's spec."""
+    chosen = [project / spec]
+    for path in sorted((project / "specs").rglob("*")):
+        if path.is_file() and path.suffix in SOURCE_SUFFIXES and ".spec." not in path.name and path not in chosen:
+            chosen.append(path)
+    return [p for p in chosen if p.is_file()]
+
+
+def check_spec(project: Path, spec: str) -> None:
+    """Refuse (Refused, code 2) when the spec or a helper reaches around the browser policy."""
+    for path in _scan_files(project, spec):
+        if path.stat().st_size > MAX_SPEC_BYTES:
+            raise Refused("%s is larger than %d bytes" % (path.name, MAX_SPEC_BYTES))
+        relative = path.relative_to(project)
+        token = refused_token(path.read_bytes().decode("utf-8", "replace"), relative.parent.as_posix())
+        if token is not None:
+            raise Refused("%s reaches around the browser policy (%s): import test and expect from the deep-qa "
+                          "fixture (deep-qa-fixture.ts) and drive the app through the page" % (relative, token))
+
+
+def _spec_filter(spec: str) -> str:
+    """The test-file filter Playwright takes for `spec`: it reads the argument as a regular expression and tests it
+    against each file's path, so the bare path would also match `a.spec.tsx` for `a.spec.ts`. Anchored at both ends."""
+    return "(^|/)%s$" % re.escape(spec)
+
+
+def _save_log(path: Path, out: str, err: str) -> None:
+    text = mask_text("%s\n%s" % (out, err))
+    path.write_bytes(text.encode("utf-8", "replace")[:MAX_LOG_BYTES])
+
+
+def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
+    root = args.root_path
+    run_dir = _need_run(root, args.run)
+    web = _web_dir(root, args.run)
+    project = web / "project"
+    meta = _meta(web)
+    if not project.is_dir():
+        raise Refused("this run has no spec project: run pw_project.py init first")
+    flow = _find_flow(run_dir, args.flow)
+    if flow["surface"] != "web":
+        raise Refused("flow %s is a %s flow, not a web flow" % (args.flow, flow["surface"]))
+    attempts = args.attempts
+    if attempts < 1 or attempts > MAX_ATTEMPTS:
+        raise Refused("--attempts must be between 1 and %d" % MAX_ATTEMPTS)
+    spec = _spec_path(flow)
+    if not (project / spec).is_file():
+        _warn("warning: %s does not exist yet" % spec)
+    check_spec(project, spec)
+    install = _node_install(environ)
+    browsers = _browsers_path(environ)
+    if not browsers.is_dir():
+        _warn("warning: %s is not installed: run provision.py install --tool %s --yes" % (BROWSER_TOOL, BROWSER_TOOL))
+    policy_file = web / origins.POLICY_FILE
+    if not policy_file.is_file():
+        raise Refused("this run has no browser policy: run pw_project.py init first")
+    cls, base = flow["class"], meta["base_url"]
+    sandboxed = (run_dir / "env.json").exists()
+    if cls != "observe" and attempts > 1 and not sandboxed:
+        _warn("warning: flow %s is %s and the run has no sandbox: its attempts share state" % (args.flow, cls))
+    reset = [sys.executable, "-B", str(Path(provision.__file__).resolve().with_name("sandbox.py")),
+             "--root", str(root), "reset", "--run", args.run]
+    done: List[Dict[str, object]] = []
+    code = 0
+    for n in range(1, attempts + 1):
+        if n > 1 and cls != "observe" and sandboxed:
+            reset_code, _out, err = RUNNER(reset, env=dict(environ), cwd=str(root), timeout=ATTEMPT_TIMEOUT)
+            if reset_code != 0:
+                _warn("sandbox reset failed (exit %d): %s" % (reset_code, mask_text(err.strip()[-300:])))
+                code = 4
+                break
+        report = project / "results" / ("%s-%d.json" % (args.flow, n))
+        env = dict(environ)
+        env.update({"DEEP_QA_POLICY": str(policy_file), "DEEP_QA_BASE_URL": base,
+                    "PLAYWRIGHT_BROWSERS_PATH": str(browsers), "PLAYWRIGHT_JSON_OUTPUT_FILE": str(report)})
+        argv = guard_argv("--root", str(root), "run", "--target", base, "--class", cls, "--run", args.run,
+                          "--flow", args.flow, "--surface", "web", "--", str(install / NODE_BIN), "test", _spec_filter(spec),
+                          "--config", str(project / "playwright.config.ts"))
+        status, out, err = RUNNER(argv, env=env, cwd=str(project), timeout=ATTEMPT_TIMEOUT)
+        log = project / "results" / ("%s-%d.log" % (args.flow, n))
+        _save_log(log, out, err)
+        done.append({"n": n, "exit": status, "report": str(report) if report.is_file() else None, "log": str(log)})
+        if status in GUARD_CODES:
+            _warn("the guard did not run the spec (exit %d): %s" % (status, mask_text(err.strip()[-300:])))
+            code = status
+            break
+    sys.stdout.write(json.dumps({"attempts": done}, indent=2) + "\n")
+    return code
+
+
+# ---------------------------------------------------------------- command line
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="pw_project.py", description="The Playwright spec project of a run.")
+    parser.add_argument("--root", help="project under test (default: the current directory)")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    p = sub.add_parser("init", help="create the spec project of a run")
+    p.add_argument("--run", required=True)
+    p.add_argument("--base", required=True, metavar="URL", help="the app's base URL, inside the scope")
+    p.set_defaults(func=cmd_init)
+    p = sub.add_parser("test", help="run one flow's spec through the guard")
+    p.add_argument("--run", required=True)
+    p.add_argument("--flow", required=True)
+    p.add_argument("--attempts", type=int, default=DEFAULT_ATTEMPTS, metavar="N")
+    p.set_defaults(func=cmd_test)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    try:
+        args = build_parser().parse_args(None if argv is None else list(argv))
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
+    root = Path(args.root or ".").resolve()
+    args.root_path = root
+    try:
+        if not root.is_dir():
+            raise Refused("--root is not a directory")
+        paths.check_state_dir(root)
+        return int(args.func(args, os.environ))
+    except Refused as exc:
+        _warn(str(exc))
+        return exc.code
+    except paths.StateDirError as exc:
+        _warn(str(exc))
+        return 5
+    except ValueError as exc:
+        _warn(str(exc))
+        return 2
+    except OSError as exc:
+        _warn("cannot read or write state: %s" % type(exc).__name__)
+        return 5
+
+
+if __name__ == "__main__":
+    sys.exit(main())

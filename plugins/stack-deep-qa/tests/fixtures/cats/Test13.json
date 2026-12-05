@@ -1,0 +1,59 @@
+{
+  "testId": "Test 13",
+  "traceId": "trace-13",
+  "scenario": "Send a valid request with all fields populated",
+  "expectedResult": "2XX response with a body that matches the schema",
+  "result": "success",
+  "resultReason": "Response matches expectations",
+  "resultDetails": "Response code 200 is documented and the body matches the schema",
+  "resultIgnoreDetails": null,
+  "request": {
+    "headers": [
+      {
+        "key": "Accept",
+        "value": "application/json"
+      },
+      {
+        "key": "Authorization",
+        "value": "$$DQ_AUTH"
+      }
+    ],
+    "payload": "{}",
+    "httpMethod": "GET",
+    "url": "http://shop.example.test/orders",
+    "sendBody": false,
+    "preserveContentType": false,
+    "timestamp": "Fri, 4 Dec 2026 10:15:00 GMT"
+  },
+  "response": {
+    "responseCode": 200,
+    "httpMethod": "GET",
+    "responseTimeInMs": 12,
+    "numberOfWordsInResponse": 3,
+    "numberOfLinesInResponse": 1,
+    "contentLengthInBytes": 38,
+    "capturedBodyBytes": 38,
+    "declaredContentLength": 38,
+    "responseBodyLimit": 1048576,
+    "bodyTruncated": false,
+    "jsonBody": {
+      "orders": []
+    },
+    "headers": [
+      {
+        "key": "Content-Type",
+        "value": "application/json"
+      }
+    ],
+    "responseContentType": "application/json"
+  },
+  "path": "/orders",
+  "fuzzer": "HappyPathFuzzer",
+  "fullRequestPath": "http://shop.example.test/orders",
+  "contractPath": "/orders",
+  "server": "http://shop.example.test",
+  "requestProvenance": {
+    "mutationTargets": [],
+    "runtimeCorrelations": []
+  }
+}

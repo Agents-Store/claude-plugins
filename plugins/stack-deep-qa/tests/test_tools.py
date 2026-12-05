@@ -1,0 +1,398 @@
+from __future__ import annotations
+
+from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
+import tools
+from tools import CLASS_RANK, SHELLS, TOOL_MIN_CLASS, class_covers, required_class, tool_of
+
+# the decided rows of the brief, plus the scanners R81 added after the final review
+BRIEF_TABLE = {
+    "zap-baseline.py": "observe",
+    **{t: "active-scan" for t in (
+        "zap.sh", "zap", "zap-full-scan.py", "zap-api-scan.py", "nuclei", "schemathesis", "st", "cats",
+        "nikto", "wapiti", "ffuf", "gobuster", "feroxbuster", "nmap", "masscan", "garak", "wfuzz", "dirb")},
+    **{t: "exploit" for t in (
+        "sqlmap", "dalfox", "sstimap", "sstimap.py", "commix", "commix.py", "ssrfmap", "ssrfmap.py",
+        "strix", "shannon", "hydra", "msfconsole")},
+    **{t: "load" for t in ("k6", "slowhttptest", "siege", "vegeta", "locust", "wrk")},
+}
+
+
+MORE_WRAPPERS = {
+    ("A=1", "B=two words", "nuclei"): "nuclei",
+    ("env", "-u", "HOME", "-C", "work", "nmap", "x"): "nmap",
+    ("env", "-i", "--", "nmap"): "nmap",
+    ("env", "-S", "nuclei -u x"): "nuclei",
+    ("sudo", "-n", "-g", "qa", "-h", "box", "ffuf"): "ffuf",
+    ("sudo", "--user=qa", "ffuf"): "ffuf",
+    ("sudo", "--user", "qa", "ffuf"): "ffuf",
+    ("doas", "-u", "qa", "nikto"): "nikto",
+    ("nice", "-n", "10", "nuclei"): "nuclei",
+    ("nice", "-10", "nuclei"): "nuclei",
+    ("nohup", "nuclei"): "nuclei",
+    ("timeout", "-k", "5", "-s", "KILL", "60", "nuclei"): "nuclei",
+    ("timeout", "--signal=KILL", "60", "nuclei"): "nuclei",
+    ("timeout", "--foreground", "1m", "nuclei"): "nuclei",
+    ("time", "-p", "sqlmap"): "sqlmap",
+    ("stdbuf", "-oL", "-e", "0", "nuclei"): "nuclei",
+    ("ionice", "-c", "3", "nmap"): "nmap",
+    ("exec", "-a", "x", "nuclei"): "nuclei",
+    ("command", "nuclei"): "nuclei",
+    ("command", "-v", "nuclei"): "command",
+    ("nice", "env", "A=1", "sudo", "timeout", "9", "nohup", "./bin/nuclei"): "nuclei",
+    ("bunx", "--bun", "nuclei@1.2.3"): "nuclei",
+    ("npx", "--package", "foo", "sqlmap"): "sqlmap",
+    ("npx", "-y", "@scope/dalfox@2"): "dalfox",
+    ("npx", "-c", "nuclei -u x"): "sh",
+    ("npx", "--call=nuclei -u x"): "sh",
+    ("npx", "nuclei", "-c", "config.yaml"): "nuclei",
+    ("pnpm", "dlx", "sqlmap"): "sqlmap",
+    ("pnpm", "install"): "pnpm",
+    ("yarn", "dlx", "ffuf"): "ffuf",
+    ("pipx", "run", "--spec", "schemathesis==4", "st", "run"): "st",
+    ("uvx", "--from", "schemathesis", "st"): "st",
+    ("uv", "tool", "run", "nikto==1"): "nikto",
+    ("python3", "-B", "-W", "ignore", "-m", "schemathesis.cli", "run"): "schemathesis",
+    ("python3.11", "./bin/zap-baseline.py", "-t", "x"): "zap-baseline.py",
+    ("python3", "-c", "print(1)"): "python3",
+    ("python3",): "python3",
+    ("./bin/NUCLEI.exe", "-u", "x"): "nuclei",
+    ("sudo",): "sudo",
+    ("timeout",): "timeout",
+}
+
+DOCKER_FORMS = {
+    ("docker", "run", "-e", "A=1", "-v", "vol:work", "--name", "x", "img", "sqlmap"): "sqlmap",
+    ("podman", "create", "--rm", "img", "nuclei"): "nuclei",
+    ("docker", "container", "run", "--rm", "projectdiscovery/nuclei:v3"): "nuclei",
+    ("docker", "-H", "tcp://scan.example.test", "run", "projectdiscovery/nuclei"): "nuclei",
+    ("docker", "run", "--entrypoint", "sqlmap", "img", "-u", "x"): "sqlmap",
+    ("docker", "run", "--entrypoint=sqlmap", "img", "-u", "x"): "sqlmap",
+    ("docker", "run", "--env=A=1", "-it", "registry.example.test/team/nuclei:v3@sha256:" + "0" * 64): "nuclei",
+    ("docker", "run", "img", "timeout", "5", "nuclei", "-u", "x"): "nuclei",
+    ("docker", "run", "--rm", "zaproxy/zap-stable", "zap.sh", "-daemon"): "zap.sh",
+    ("docker", "run", "--rm", "zaproxy/zap-weekly"): "zap.sh",
+    ("docker", "run", "--rm", "zaproxy/zap-bare"): "zap.sh",
+    ("docker", "run", "--rm", "alpine", "sh", "-c", "x"): "sh",
+    ("docker", "run", "alpine", "echo", "hi"): "alpine",
+    ("docker", "run", "--rm"): "docker",
+    ("docker", "ps"): "docker",
+    ("docker",): "docker",
+}
+
+# Short-option clusters and attached forms (R57): the guard and the hook must agree on these.
+CLUSTER_FORMS = {
+    ("sudo", "-nu", "qa", "nmap", "x"): "nmap",
+    ("sudo", "-uqa", "nmap", "x"): "nmap",
+    ("sudo", "-nuqa", "nmap", "x"): "nmap",
+    ("sudo", "-nE", "-u", "qa", "nmap"): "nmap",
+    ("doas", "-nu", "qa", "nikto"): "nikto",
+    ("timeout", "-k5", "60", "nuclei"): "nuclei",
+    ("timeout", "-sKILL", "-k", "5", "60", "nuclei"): "nuclei",
+    ("nice", "-n10", "nuclei"): "nuclei",
+    ("env", "-iu", "HOME", "nmap", "x"): "nmap",
+    ("env", "-uHOME", "nmap", "x"): "nmap",
+    ("env", "--split-string=nuclei -u x"): "nuclei",
+    ("env", "--split-string", "nuclei -u x"): "nuclei",
+    ("env", "-Snuclei -u x"): "nuclei",
+    ("env", "-i", "-S", "nuclei -u x"): "nuclei",
+    ("env", "-iS", "nuclei -u x"): "nuclei",
+    ("env", "-u", "HOME", "-S", "A=1 nmap x"): "nmap",
+    ("env", "-S", "nice -n 5", "nuclei"): "nuclei",
+    ("env", "-S"): "env",
+    ("env", "-Snuclei 'unterminated"): "sh",
+    ("npx", "-yc", "nuclei -u x"): "sh",
+    ("npx", "-y", "-c", "nuclei -u x"): "sh",
+    ("npx", "-yp", "foo", "sqlmap"): "sqlmap",
+    ("npx", "-pfoo", "sqlmap"): "sqlmap",
+    ("docker", "run", "-itv", "vol:/w", "img", "sqlmap"): "sqlmap",
+    ("docker", "run", "-uroot", "img", "nuclei"): "nuclei",
+    ("docker", "run", "-itu", "root", "--rm", "projectdiscovery/nuclei:v3"): "nuclei",
+    ("docker", "-lDEBUG", "run", "projectdiscovery/nuclei"): "nuclei",
+}
+
+NEW_WRAPPERS = {
+    ("setsid", "-f", "nuclei"): "nuclei",
+    ("xargs", "-n", "1", "-P", "4", "nuclei"): "nuclei",
+    ("flock", "-w", "5", "/tmp/l", "nuclei"): "nuclei",
+    ("watch", "-n", "5", "nuclei"): "nuclei",
+    ("busybox", "nuclei"): "nuclei",
+    ("strace", "-f", "-o", "/tmp/t", "nuclei"): "nuclei",
+    ("chroot", "--userspec", "1:1", "/tmp/r", "nuclei"): "nuclei",
+    ("find", ".", "-name", "x", "-exec", "nuclei", "-u", "{}", ";"): "nuclei",
+}
+
+
+
+class Tools(unittest.TestCase):
+    def test_the_table_is_exactly_the_decided_rows(self):
+        self.assertEqual(TOOL_MIN_CLASS, BRIEF_TABLE)
+        self.assertEqual(CLASS_RANK, {"observe": 0, "mutate": 1, "active-scan": 2, "exploit": 3})
+        self.assertEqual(SHELLS, frozenset(("bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh",
+                                            "powershell", "cmd")))
+        for alias in ("zaproxy", "zap-stable", "zap-weekly", "zap-bare"):
+            self.assertNotIn(alias, TOOL_MIN_CLASS)
+            self.assertEqual(tools.ZAP_IMAGE_ALIASES[alias], "zap.sh")
+
+    def test_tool_of_sees_through_wrappers(self):
+        cases = {("env", "A=1", "timeout", "60", "nuclei", "-u", "x"): "nuclei",
+                 ("sudo", "-u", "qa", "sqlmap", "-u", "x"): "sqlmap",
+                 ("uvx", "schemathesis==4.1.0", "run"): "schemathesis",
+                 ("python3", "-m", "schemathesis", "run"): "schemathesis",
+                 ("docker", "run", "--rm", "--network", "qa-net", "ghcr.io/zaproxy/zaproxy:stable", "zap-baseline.py", "-t", "x"): "zap-baseline.py",
+                 ("docker", "run", "--rm", "projectdiscovery/nuclei:v3", "-u", "x"): "nuclei",
+                 ("npx", "-y", "playwright", "test"): "playwright",
+                 ("bash", "-c", "nuclei -u x"): "bash"}
+        for argv, tool in cases.items():
+            self.assertEqual(tool_of(list(argv)), tool, argv)
+
+    def test_more_wrappers(self):
+        for argv, tool in MORE_WRAPPERS.items():
+            self.assertEqual(tool_of(list(argv)), tool, argv)
+
+    def test_short_option_clusters_and_attached_forms(self):
+        for argv, tool in CLUSTER_FORMS.items():
+            self.assertEqual(tool_of(list(argv)), tool, argv)
+
+    def test_a_hostile_argv_is_read_in_linear_time(self):
+        import time
+        size = 1 << 20
+        for argv in (["A=" + "b" * size, "nuclei"], ["sudo", "-" + "n" * size, "nuclei"],
+                     ["nohup"] * (size // 8) + ["nuclei"], ["sudo"] + ["-n"] * (size // 4) + ["nuclei"],
+                     ["env", "-S", "a " * (size // 2)], ["env", "-S", "a" * size], ["env", "-S", "'" + "a" * size],
+                     ["env", "-S", '"' + "\\" * size], ["env", "-S", "\\a" * (size // 2)], ["env"] + ["-S", "x"] * (size // 8),["docker", "run"] + ["-it"] * (size // 4) + ["img", "x"],
+                     ["setsid", "x " * (size // 2)], ["setsid"] + ["nmap"] * (size // 5), ["setsid", "a" * size],
+                     ["setsid", "/" * size], ["setsid", "http://" + "n" * size], ["setsid", " " * size]):
+            start = time.process_time()
+            tool_of(argv)
+            required_class(argv)
+            self.assertLess(time.process_time() - start, 5.0)
+
+    def test_a_command_string_it_cannot_read_is_reported_as_a_shell(self):
+        def nuclei_after(count):
+            return ["nohup"] * count + ["nuclei", "-u", "x"]
+        self.assertEqual(tool_of(nuclei_after(5)), "nuclei")
+        for argv in [nuclei_after(40),
+                     ["docker", "run", "alpine", "sh", "-c", "nuclei -u x"],
+                     ["docker", "run", "--entrypoint", "sh", "img", "-c", "nuclei -u x"],
+                     ["docker", "run", "--entrypoint=sh", "img", "-c", "nuclei -u x"],
+                     ["docker", "run", "img", "env", "A=1", "sh", "-c", "nuclei -u x"],
+                     ["docker", "run", "img", "bash", "-c", "nuclei -u x"],
+                     ["npx", "-c", "nuclei -u x"],
+                     ["env", "-S", "nuclei 'unterminated"]]:
+            self.assertIn(tool_of(argv), SHELLS, argv)
+        self.assertEqual(tool_of(nuclei_after(40)), "sh")
+        self.assertEqual(tool_of(["docker", "run", "alpine", "sh", "-c", "nuclei -u x"]), "sh")
+        self.assertEqual(tool_of(["docker", "run", "--entrypoint", "sh", "img", "-c", "nuclei -u x"]), "sh")
+        self.assertEqual(tool_of(["npx", "-c", "nuclei -u x"]), "sh")
+        self.assertEqual(tool_of(["env", "-S", "nuclei 'unterminated"]), "sh")
+        # a table tool in the container command is still reported as that tool
+        self.assertEqual(tool_of(["docker", "run", "img", "sqlmap", "-u", "x"]), "sqlmap")
+
+    def test_tool_of_has_nothing_for_an_empty_command(self):
+        self.assertIsNone(tool_of([]))
+        self.assertIsNone(tool_of(["A=1"]))
+
+    def test_docker_forms(self):
+        for argv, tool in DOCKER_FORMS.items():
+            self.assertEqual(tool_of(list(argv)), tool, argv)
+
+    def test_required_class_table(self):
+        self.assertEqual([required_class([t]) for t in ["zap-baseline.py", "nuclei", "sqlmap", "k6", "playwright"]],
+                         ["observe", "active-scan", "exploit", "load", None])
+        self.assertEqual(required_class(["docker", "run", "ghcr.io/zaproxy/zaproxy:stable"]), "active-scan")
+        for tool, cls in BRIEF_TABLE.items():
+            self.assertEqual(required_class(["env", "A=1", tool]), cls, tool)
+        self.assertIsNone(required_class([]))
+
+    def test_a_scanner_behind_an_unknown_wrapper_still_sets_the_class(self):     # R77
+        forms = [("xargs", "nmap", "x"), ("find", ".", "-exec", "nmap", "{}", ";"), ("su", "-c", "nmap x"),
+                 ("su", "-c", "echo hi; nmap x"), ("setsid", "nmap"), ("setsid", "-f", "/tmp/bin/NMAP.exe", "x"),
+                 ("flock", "/tmp/l", "nmap", "x"), ("watch", "-n", "5", "nmap", "x"), ("busybox", "nmap", "x"),
+                 ("strace", "-f", "nmap", "x"), ("chroot", "/tmp/jail", "nmap", "x"),
+                 ("script", "-c", "nmap x", "/tmp/out"), ("xargs", "-I{}", "sh", "-c", "nmap {}"),
+                 ("env", "X=1", "setsid", "nmap")]
+        for argv in forms:
+            self.assertEqual(required_class(list(argv)), "active-scan", argv)
+        self.assertEqual(required_class(["setsid", "sqlmap", "-u", "x"]), "exploit")
+        self.assertEqual(required_class(["setsid", "nmap", "x", "--", "sqlmap"]), "exploit")
+        self.assertEqual(required_class(["xargs", "zap-baseline.py"]), "observe")
+        self.assertEqual(required_class(["setsid", "zaproxy/zap-stable:2.15"]), "active-scan")
+        self.assertEqual(required_class(["setsid", "k6", "run", "t.js"]), "load")
+        # a command that no class can cover: a load tool next to a scan tool
+        self.assertFalse(any(class_covers(c, required_class(["setsid", "k6", "nmap"])) for c in CLASS_RANK))
+        self.assertFalse(class_covers("load", required_class(["setsid", "k6", "nmap"])))
+
+    def test_harmless_argvs_keep_their_class(self):
+        for argv in (["setsid", "echo", "hi"], ["xargs", "wc", "-l"], ["find", ".", "-name", "*.py"],
+                     ["ls", "nuclei-templates"], ["cat", "nmap-notes.txt"], ["echo", "run a scan later"],
+                     ["curl", "https://nmap.example.test/nuclei"], ["curl", "-u=https://nmap.example.test/", "x"],
+                     ["su", "-c", "echo https://nmap.example.test/x"], ["tool", "--url=http://k6.example.test/"], []):
+            self.assertIsNone(required_class(argv), argv)
+        self.assertEqual(required_class(["nuclei", "-u", "https://nmap.example.test/"]), "active-scan")
+        self.assertEqual(required_class(["zap-baseline.py", "-t", "https://sqlmap.example.test/"]), "observe")
+
+    def test_class_covers(self):
+        self.assertTrue(class_covers("exploit", "active-scan")); self.assertFalse(class_covers("observe", "active-scan"))
+        self.assertTrue(class_covers("load", "load")); self.assertFalse(class_covers("exploit", "load"))
+        self.assertFalse(class_covers("load", "observe"))
+        self.assertTrue(class_covers("mutate", "observe"))
+        self.assertTrue(class_covers("active-scan", "active-scan"))
+        self.assertFalse(class_covers("active-scan", "exploit"))
+        self.assertFalse(class_covers("bogus", "observe"))
+        self.assertFalse(class_covers("exploit", "bogus"))
+
+
+class DriverCode(unittest.TestCase):                                            # security review M3
+    def test_the_commands_that_run_node_side_code_are_named(self):
+        for argv in (["playwright-cli", "run-code", "async page => 1"], ["/x/node_modules/.bin/playwright-cli", "-s=qa", "run-code", "x"],
+                     ["playwright-cli", "-s=qa-web", "screenshot", "--filename=a.png"],
+                     ["playwright-cli", "screenshot", "--filename", "a.png"],
+                     ["playwright-cli", "--config=c.json", "run-code", "--filename=job.js"],
+                     ["npx", "-y", "@playwright/cli", "run-code", "x"], ["npx", "@playwright/cli@0.1.8", "run-code", "x"],
+                     ["PLAYWRIGHT-CLI.exe", "run-code", "x"], ["env", "A=1", "playwright-cli", "run-code", "x"]):
+            self.assertIsNotNone(tools.driver_code_word(argv), argv)
+        self.assertEqual(tools.driver_code_word(["playwright-cli", "run-code", "x"]), "run-code")
+        self.assertEqual(tools.driver_code_word(["playwright-cli", "shot", "--filename=a.png"]), "--filename=a.png")
+        for argv in (["playwright-cli", "snapshot", "--depth=4"], ["playwright-cli", "eval", "() => 1"],
+                     ["playwright-cli", "click", "e12"], ["echo", "run-code"], ["ls", "--filename"], ["nuclei", "--filename", "x"],
+                     ["playwright-cli"], []):
+            self.assertIsNone(tools.driver_code_word(argv), argv)
+
+
+class Names(unittest.TestCase):                                                 # triage 271, 281/M3
+    def test_ordinary_words_do_not_raise_the_class(self):
+        # an ambiguous name inside a longer string is prose; as a whole argv word it counts (security review H1)
+        for argv in (["echo", "cats and dogs"], ["git", "commit", "-m", "fix k6 notes"], ["echo", "run st later"],
+                     ["python3", "report.py", "--label", "the st label"]):
+            self.assertIsNone(required_class(argv), argv)
+
+    def test_an_ambiguous_name_counts_as_a_whole_argv_word_anywhere(self):          # security review H1
+        self.assertEqual(required_class(["taskset", "1", "hydra", "-l", "admin"]), "exploit")
+        self.assertEqual(required_class(["python3", "report.py", "--label", "st"]), "active-scan")
+        self.assertEqual(required_class(["grep", "-r", "zap", "."]), "active-scan")
+        self.assertEqual(required_class(["printf", "%s", "strix"]), "exploit")
+        self.assertEqual(required_class(["unknown-wrapper", "k6", "run", "x"]), "load")
+        self.assertEqual(required_class(["unknown-wrapper", "/tmp/bin/Cats", "-c", "x"]), "active-scan")
+
+    def test_launchers_are_unwrapped(self):                                         # security review H1
+        forms = {
+            ("taskset", "1", "hydra", "-l", "admin"): "hydra",
+            ("taskset", "-c", "0-3", "k6", "run", "x"): "k6",
+            ("chrt", "-r", "10", "st", "run", "x"): "st",
+            ("chrt", "--sched-runtime", "5", "-d", "10", "k6"): "k6",
+            ("numactl", "--cpunodebind=0", "--membind", "0", "k6", "run", "x"): "k6",
+            ("numactl", "-N", "0", "-m", "0", "cats", "-c", "x"): "cats",
+            ("nice", "-n", "5", "hydra", "x"): "hydra",
+            ("ionice", "-c", "3", "k6", "run", "x"): "k6",
+            ("stdbuf", "-oL", "hydra", "x"): "hydra",
+            ("unbuffer", "-p", "hydra", "x"): "hydra",
+            ("setpriv", "--reuid", "1000", "--no-new-privs", "hydra", "x"): "hydra",
+            ("cpulimit", "-l", "50", "--", "k6", "run", "x"): "k6",
+            ("cpulimit", "--limit=50", "k6", "run", "x"): "k6",
+            ("nsenter", "-t", "1", "-n", "hydra", "x"): "hydra",
+            ("unshare", "-n", "--propagation", "private", "k6", "run", "x"): "k6",
+            ("uv", "run", "--with", "requests", "st", "run", "x"): "st",
+            ("uv", "run", "--python", "3.12", "python", "sstimap.py", "-u", "x"): "sstimap.py",
+            ("uv", "run", "sstimap.py", "-u", "x"): "sstimap.py",
+            ("poetry", "run", "hydra", "x"): "hydra",
+            ("poetry", "run", "python", "commix.py"): "commix.py",
+            ("pipx", "run", "--spec", "schemathesis", "st", "run", "x"): "st",
+            ("env", "A=1", "taskset", "1", "uv", "run", "st"): "st",
+        }
+        for argv, tool in forms.items():
+            self.assertEqual(tool_of(list(argv)), tool, argv)
+            self.assertIsNotNone(required_class(list(argv)), argv)
+        self.assertEqual(tool_of(["taskset", "-p", "1234"]), "taskset")
+        self.assertEqual(tool_of(["uv", "pip", "install", "x"]), "uv")
+        self.assertEqual(tool_of(["poetry", "install"]), "poetry")
+
+    def test_ambiguous_names_still_count_at_command_position(self):
+        self.assertEqual(required_class(["cats", "-c", "x"]), "active-scan")
+        self.assertEqual(required_class(["env", "st", "run", "x"]), "active-scan")
+        self.assertEqual(required_class(["docker", "run", "--rm", "debian:trixie-slim", "/tools/cats/cats", "-c", "x"]),
+                         "active-scan")
+        self.assertEqual(required_class(["find", ".", "-exec", "k6", "run", "{}", ";"]), "load")
+
+    def test_distinctive_names_count_anywhere(self):
+        self.assertEqual(required_class(["python3", "x.py", "nuclei"]), "active-scan")
+        self.assertEqual(required_class(["echo", "run sqlmap now"]), "exploit")
+
+    def test_digest_pinned_image_names_its_tool(self):
+        image = "ghcr.io/schemathesis/schemathesis@sha256:" + "a" * 64
+        self.assertEqual(required_class(["docker", "run", "--rm", image, "run", "x"]), "active-scan")
+        self.assertEqual(required_class(["echo", image]), "active-scan")
+
+    def test_new_wrappers_resolve_the_tool(self):
+        for argv, tool in NEW_WRAPPERS.items():
+            self.assertEqual(tool_of(list(argv)), tool, argv)
+
+    def test_su_c_and_script_c_are_unreadable_shells(self):
+        for argv in (["su", "-c", "nuclei -u x", "jane"], ["su", "jane", "--command=nuclei"],
+                     ["script", "-qc", "nuclei", "/tmp/log"], ["flock", "/tmp/l", "-c", "nuclei"]):
+            self.assertEqual(tool_of(argv), "sh", argv)
+
+    def test_su_script_and_flock_without_a_command_option_are_plain(self):
+        self.assertEqual(tool_of(["su", "jane"]), "su")
+        self.assertEqual(tool_of(["script", "-q", "/tmp/log"]), "script")
+        self.assertEqual(tool_of(["flock", "/tmp/l", "nuclei", "-u", "x", "-c", "10"]), "nuclei")
+
+    def test_command_names_lists_the_command_positions(self):
+        from tools import command_names
+        self.assertEqual(command_names(["echo", "cats"]), ["echo"])
+        self.assertEqual(command_names(["sudo", "-n", "st", "run"]), ["st"])
+        self.assertEqual(command_names(["xargs", "-n", "1", "k6"]), ["k6"])
+        self.assertEqual(command_names(["find", ".", "-exec", "st", "{}", ";", "-exec", "cats", "{}", ";"]),
+                         ["st", "cats"])
+        self.assertEqual(command_names([]), [])
+        self.assertEqual(tools.AMBIGUOUS_NAMES, frozenset(
+            ("st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta")))
+
+    def test_ambiguous_names_are_all_in_the_table(self):
+        self.assertTrue(tools.AMBIGUOUS_NAMES <= set(TOOL_MIN_CLASS))
+
+    def test_a_hostile_find_is_read_in_linear_time(self):
+        import time
+        size = 1 << 20
+        for argv in (["find"] + ["-exec"] * (size // 6), ["find"] + ["-exec", "sudo"] * (size // 12),
+                     ["find", "."] + ["-exec", "find"] * (size // 12), ["find"] + ["-exec", "x"] * (size // 8) + ["nuclei"]):
+            start = time.process_time()
+            tool_of(argv)
+            required_class(argv)
+            self.assertLess(time.process_time() - start, 5.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class DockerArgvIsReadByTheGuard(unittest.TestCase):                           # T10-c1
+    """The guard must read every command `provision.docker_argv` writes, with every keyword option set."""
+
+    def argv(self, tool, args, entrypoint=None):
+        import provision
+        from provision import Mount
+        run = "20261204-101500-abcd"
+        return provision.docker_argv(
+            tool, args, lock=provision.load_lock(), network="container:qa-%s-fwd" % run,
+            mounts=[Mount(Path("/tmp/x"), "/spec", "ro")], env_names=("DQ_AUTH",), workdir="/out",
+            entrypoint=entrypoint, labels={"deep-qa.run": run}, name="qa-%s-fwd" % run, detach=True)
+
+    def test_every_value_option_docker_argv_writes_is_known_to_the_guard(self):
+        argv = self.argv("schemathesis", ["run", "x"], entrypoint="python3")
+        image = next(i for i, w in enumerate(argv) if w.startswith("ghcr.io/"))
+        head = argv[2:image]                                  # between `docker run` and the image
+        taking = [w for i, w in enumerate(head) if w.startswith("-") and i + 1 < len(head) and not head[i + 1].startswith("-")]
+        self.assertIn("--pids-limit", taking)
+        for option in taking:
+            self.assertIn(option, tools._DOCKER_VALUE, option)
+        self.assertEqual(argv[:2], ["docker", "run"])
+
+    def test_an_image_tool_is_found_with_every_option_set(self):
+        argv = self.argv("schemathesis", ["run", "/spec/openapi.json", "-u", "http://127.0.0.1:1"])
+        self.assertEqual(tool_of(argv), "schemathesis")
+        self.assertEqual(required_class(argv), "active-scan")
+
+    def test_the_cats_binary_in_debian_slim_is_found_with_every_option_set(self):
+        argv = self.argv("debian-slim", ["/tools/cats/cats", "-c", "x", "-s", "http://127.0.0.1:1"], entrypoint=None)
+        self.assertEqual(tool_of(argv), "cats")
+        self.assertEqual(required_class(argv), "active-scan")

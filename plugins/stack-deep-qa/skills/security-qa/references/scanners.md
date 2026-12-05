@@ -1,0 +1,78 @@
+# Scanners
+
+Seven tools, all read-only over the project, none with a network. Versions come only from `tools.lock.json`; nothing is
+installed or downloaded without the human's yes. Every flag below was read in the source or the documentation of the
+pinned tag (a shallow clone of the tag; no image was pulled and no binary was run). The first live run of every tool is
+the first task of plan 3, and what it must confirm is listed at the end.
+
+Every container gets `HOME=/tmp` (the root is read-only and a user without a passwd entry has `/` as its home) and
+`DO_NOT_TRACK=1`. `scanner_argv` builds each command; `static_scan.py plan` and `run` use it.
+
+## Commands and where each flag was checked
+
+| Tool (pin, licence) | Command after the image's entrypoint | Source at the tag |
+|---|---|---|
+| Opengrep 2.1.0, LGPL-2.1, release binary in `debian-slim` | `/tools/opengrep/opengrep scan --config /rules/<id>.json ... --sarif -o /out/opengrep.sarif /src` | `src/osemgrep/cli_scan/Scan_CLI.ml` (`--sarif`, `-o`/`--output`, `-c`/`--config`) |
+| OSV-Scanner 2.7.1, Apache-2.0 | `scan source -r --offline --format sarif --output-file /out/osv.sarif /src` | `cmd/osv-scanner/internal/helper/flags.go` (`--offline` sets `offline-vulnerabilities` and `no-resolve`; `--format`; `--output-file`; the cache folder is `--local-db-path` or `OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY`), `internal/reporter/format.go` (`sarif`) |
+| Syft 1.57.2, Apache-2.0 | `scan dir:/src -o cyclonedx-json=/out/sbom.cdx.json` | `cmd/syft/internal/options/output.go` (`-o <format>=<file>`), `options/update_check.go` and `test/cli/utils_test.go` (`SYFT_CHECK_FOR_APP_UPDATE=false`) |
+| Trivy 0.69.3, Apache-2.0 | `fs --scanners vuln,misconfig,license --format sarif -o /out/trivy.sarif --cache-dir /cache --skip-db-update --skip-java-db-update --skip-check-update --offline-scan --disable-telemetry --skip-version-check /src` | `pkg/flag/db_flags.go`, `rego_flags.go`, `scan_flags.go`, `global_flags.go`, `report_flags.go`; `pkg/commands/app.go` (`fs` uses the memory cache) |
+| zizmor 1.33.1, MIT | `--offline --format sarif /src/.github/workflows` (the report is on standard output) | `crates/zizmor/src/cli.rs` (`--offline`, `--format`), `main.rs` (SARIF exits 0), `output/sarif.rs` |
+| Betterleaks 1.10.1, MIT | `dir /src --report-format sarif --report-path /out/betterleaks.sarif --no-banner --redact=100` | `cmd/root.go` (persistent flags; `--redact` has a bare default of 100), `report/sarif.go` |
+| TruffleHog 3.100.1, AGPL-3.0 | `filesystem /src --json --no-verification --no-update` with `--entrypoint trufflehog` (the report is on standard output) | `main.go` (`--json`, `--no-verification`, `--no-update`), `pkg/output/json.go`, `entrypoint.sh` |
+
+AGPL, GPL and LGPL tools (TruffleHog, Opengrep) run only as a downloaded image or binary; nothing of theirs is
+committed to the plugin.
+
+## Rulings
+
+- **Opengrep takes each rule file by name.** `--config <folder>` loads `.yaml` and `.yml` files only
+  (`Rule_file.is_valid_rule_filename`), so a folder of `.json` rules would load nothing. `scanner_argv` passes one
+  `--config /rules/<id>.json` per rule. A file named on the command line is parsed whatever its extension
+  (`Rule_fetching.load_rules_from_file`).
+- **No `--metrics=off` for Opengrep.** 2.1.0 has no such flag; it never contacts a server (`Scan_CLI.ml`: the version
+  check flags are inert, there is no metrics option). `DO_NOT_TRACK=1` is still set.
+- **Syft's update check** is off through `SYFT_CHECK_FOR_APP_UPDATE=false`: the application's config key
+  `check-for-app-update` with the `SYFT_` prefix, as Syft's own CLI tests set it.
+- **Betterleaks `--redact`** exists at 1.10.1. It rewrites the secret in every finding before the report is written
+  (`detect.RedactFindings`), so the SARIF holds `REDACTED`. It is a second line: the scrub does not rely on it. Betterleaks
+  does not load a config from the scanned folder unless `--unsafe-auto-load-config` is passed, and the plugin never
+  passes it; `--validation` (calls to live APIs) is off by default and never passed.
+- **TruffleHog's image entrypoint** is `entrypoint.sh`, which feeds its last argument through `bash -c`. The scan
+  bypasses it with `--entrypoint trufflehog`, so no argument is interpreted by a shell.
+- **OSV-Scanner's database download** is `scan source --offline-vulnerabilities --download-offline-databases -r /src`
+  with `OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY=/db` (the usage example in `cmd/osv-scanner/internal/cmd/helpers.go`). The
+  databases are fetched per ecosystem the project uses, so the project needs a lockfile. The tool exits 1 when it found
+  a vulnerability; `update-db` treats that as success.
+- **Trivy's database download** is `image --download-db-only` and `image --download-java-db-only` into the cache
+  folder (`DownloadDBOnlyFlag`, `DownloadJavaDBOnlyFlag`; `validateArgs` lets both run without an image name). Secrets
+  are left to the two secret scanners (`--scanners` has no `secret`). `update-db` is the one run with `--network bridge`,
+  allowed for `trivy` and `osv-scanner` only (`provision.BRIDGE_OK`).
+- **zizmor needs a home.** Its default cache folder is computed when the arguments are parsed, and the computation
+  panics without one; `HOME=/tmp` covers it. `--offline` also drops every audit that needs the GitHub API.
+- **Run only the files that exist.** OSV-Scanner, Syft and Trivy run when the project has a lockfile (at most six
+  folders deep, never inside `node_modules`, `.git`, `.deep-qa` and similar); zizmor when `.github/workflows` has a
+  `.yml` or `.yaml` file.
+
+## What is kept
+
+Each scanner writes into a private folder (mode 0700, outside the project, removed when the scan ends). `scrub_secrets`
+copies from it to `evidence/security/<tool>/`:
+
+- every SARIF file loses `snippet`, `contextRegion`, `fixes`, `insertedContent`, `logicalLocations` and `contents` at
+  any depth, and its `message`, `shortDescription`, `fullDescription` and `help` texts are masked;
+- TruffleHog rows are rebuilt from an allowlist (the detector, the decoder, `Verified` and the file and line), so
+  `Raw`, `RawV2`, `Redacted`, `ExtraData`, `StructuredData`, `SecretParts` and `VerificationError` cannot come
+  through;
+- the SBOM is copied as it is (it holds package names, not file contents).
+
+Checked at the pins: Betterleaks puts the secret in `region.snippet` and the match context in `contextRegion` and in
+nothing else (its result properties are the rule's tags); TruffleHog puts it in `Raw`, `RawV2`, `Redacted`, `ExtraData`,
+`StructuredData` and `SecretParts`; zizmor's `snippet` is the YAML text of the flagged key, which can hold a hard-coded
+password; Opengrep's `snippet`, `codeFlows` and `fixes` quote the matched code. All of them are dropped.
+
+## Unverified until the live run (plan 3)
+
+- Opengrep's release binary runs inside `debian-slim` with a read-only root, and loads all twelve rule files.
+- Trivy opens its database from a read-only mount; `--skip-check-update` uses the embedded checks.
+- The exact SARIF each tool prints for a real project (the fixtures follow the output code at the pins).
+- A killed scan leaves its container running until `--rm` fires: the runner kills the `docker` client on a timeout.

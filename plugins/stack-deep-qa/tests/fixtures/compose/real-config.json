@@ -1,0 +1,51 @@
+{
+  "name": "shop",
+  "networks": {
+    "default": {
+      "name": "shop_default",
+      "ipam": {}
+    }
+  },
+  "services": {
+    "db": {
+      "command": null,
+      "entrypoint": null,
+      "image": "example/db",
+      "networks": {
+        "default": null
+      }
+    },
+    "web": {
+      "build": {
+        "context": "@ROOT@/web-src",
+        "dockerfile": "Dockerfile"
+      },
+      "command": null,
+      "entrypoint": null,
+      "environment": {
+        "A": "1",
+        "K": "fallback",
+        "X": "1"
+      },
+      "image": "example/shop",
+      "labels": {
+        "L": "1"
+      },
+      "networks": {
+        "default": null
+      },
+      "ports": [
+        {
+          "mode": "ingress",
+          "target": 3000,
+          "protocol": "tcp"
+        }
+      ],
+      "security_opt": [
+        "label=disable",
+        "no-new-privileges:true"
+      ],
+      "use_api_socket": true
+    }
+  }
+}

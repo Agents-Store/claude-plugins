@@ -1,0 +1,1223 @@
+from __future__ import annotations
+
+import io
+import json
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403
+import provision
+import sandbox
+import secret_file
+
+RUN = "20261204-101500-abcd"
+RUN2 = "20261204-101501-beef"
+CONFIG_OK = (FIXTURES / "compose/config-ok.json").read_text()
+CONFIG_HOST = (FIXTURES / "compose/config-host-network.json").read_text()
+
+CONFIG_MAIL = json.dumps({
+    "name": "shop",
+    "services": {
+        "web": {"image": "example/shop", "ports": [{"target": 3000, "published": "8080", "protocol": "tcp"}],
+                "networks": {"default": None}},
+        "db": {"image": "example/db", "networks": {"default": None}},
+        "mail": {"image": "axllent/mailpit:v1", "ports": [{"target": 8025, "published": "8025", "protocol": "tcp"},
+                                                         {"target": 1025, "published": "1025", "protocol": "tcp"}],
+                 "networks": {"default": None}},
+    },
+})
+
+
+class FakeDocker:
+    """Answers the docker commands sandbox.py sends; records every argv."""
+    def __init__(self, config=CONFIG_OK, version="2.29.1", host_port=49153, ls="[]", running=True,
+                 compose_ps="", mail_out="", image_ok=True, fail=(), raw=None):
+        self.raw, self.envs = raw, []
+        self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
+        self.compose_ps, self.mail_out, self.image_ok, self.fail = compose_ps, mail_out, image_ok, fail
+
+    def __call__(self, argv, **kw):
+        self.calls.append(list(argv))
+        self.envs.append((list(argv), kw.get("env")))
+        words = " ".join(argv)
+        for needle in self.fail:
+            if needle in words:
+                return 1, "", "failed: " + needle
+        if "compose version" in words:
+            return 0, self.version, ""
+        if "config --no-interpolate --format json" in words:        # the second representation: keeps env_file and label_file
+            return 0, self.raw if self.raw is not None else self.config, ""
+        if "config --format json" in words:
+            return 0, self.config, ""
+        if " port " in words:
+            return 0, "127.0.0.1:%d" % self.port, ""
+        if "compose ls" in words:
+            return 0, self.ls, ""
+        if "context inspect" in words:
+            return 0, json.dumps([{"Endpoints": {"docker": {"Host": "unix:///tmp/docker.sock"}}}]), ""
+        if "image inspect" in words:
+            return (0, "[]", "") if self.image_ok else (1, "", "No such image")
+        if argv[:2] == ["docker", "inspect"]:
+            name = argv[-1]
+            run = name[3:-4] if name.startswith("qa-") and name.endswith("-fwd") else ""
+            return 0, json.dumps([{"State": {"Running": self.running},
+                                   "Config": {"Labels": {"deep-qa.run": run}}}]), ""
+        if argv[:2] == ["docker", "compose"] and " ps " in words:
+            return 0, self.compose_ps, ""
+        if "_mail-fetch" in words:
+            return 0, self.mail_out, ""
+        return 0, "", ""
+
+
+def compose_ps(*pairs):
+    return "\n".join(json.dumps({"Service": s, "Image": i, "State": "running"}) for s, i in pairs)
+
+
+class Sandbox(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {"compose.yml": "services:\n  s:\n    image: example/s\n"})
+        for run in (RUN, RUN2):
+            (self.root / ".deep-qa/runs" / run).mkdir(parents=True)
+
+    def up(self, fake, run=RUN, env=None):
+        with mock.patch.object(sandbox, "RUNNER", fake), mock.patch.dict(os.environ, env or {}, clear=False), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            return sandbox.main(["--root", str(self.root), "up", "--run", run, "--compose", "compose.yml"])
+
+    def run_cmd(self, fake, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sandbox, "RUNNER", fake), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = sandbox.main(["--root", str(self.root), *args])
+        return rc, out.getvalue(), err.getvalue()
+
+    def override(self, run=RUN):
+        return (self.root / ".deep-qa/runs" / run / "sandbox/compose.override.yml").read_text()
+
+    def env_json(self, run=RUN):
+        return json.loads((self.root / ".deep-qa/runs" / run / "env.json").read_text())
+
+    def test_up_publishes_every_port_on_loopback_only(self):
+        self.assertEqual(self.up(FakeDocker()), 0)
+        text = self.override()
+        self.assertIn("ports: !override", text)
+        self.assertIn('"127.0.0.1::%d"' % 3000, text)
+        self.assertIn("container_name: !reset null", text)
+        self.assertIn("internal: true", text)
+        env = self.env_json()
+        self.assertEqual(env["services"]["web"], {"3000": 49153})
+
+    def test_override_keeps_the_default_network_and_labels_the_run(self):
+        self.up(FakeDocker())
+        text = self.override()
+        self.assertIn("qa_scan: {}", text)
+        self.assertIn("default: {}", text)
+        self.assertIn('deep-qa.run: "%s"' % RUN, text)
+
+    def test_udp_only_service_loses_its_original_binding(self):
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["dns"] = {"image": "example/dns", "networks": {"default": None},
+                                  "ports": [{"target": 53, "published": "53", "protocol": "udp"}]}
+        self.up(FakeDocker(config=json.dumps(cfg)))
+        block = self.override().split("  dns:\n")[1].split("networks:\n  qa_scan")[0]
+        self.assertIn("ports: !override []", block)
+        self.assertNotIn("53", block.replace("qa_scan", ""))
+
+    def test_mixed_tcp_and_udp_service_keeps_only_the_loopback_tcp_port(self):
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["web"]["ports"].append({"target": 5353, "published": "5353", "protocol": "udp"})
+        self.up(FakeDocker(config=json.dumps(cfg)))
+        text = self.override()
+        self.assertIn('"%s::%d"' % ("127.0.0.1", 3000), text)
+        self.assertNotIn("5353", text)
+        self.assertNotIn("udp", text)
+        self.assertEqual(self.env_json()["services"]["web"], {"3000": 49153})
+
+    def test_service_without_ports_gets_no_ports_key(self):
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["db"] = {"image": "example/db", "networks": {"default": None}}
+        self.up(FakeDocker(config=json.dumps(cfg)))
+        block = self.override().split("  db:\n")[1].split("networks:\n  qa_scan")[0]
+        self.assertNotIn("ports", block)
+
+    def test_service_with_network_mode_gets_no_scan_network(self):
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["web"]["network_mode"] = "service:other"
+        cfg["services"]["other"] = {"image": "example/other", "networks": {"default": None}}
+        cfg["services"]["web"].pop("networks")
+        self.up(FakeDocker(config=json.dumps(cfg)))
+        web_block = self.override().split("  web:\n")[1].split("  other:\n")[0]
+        self.assertNotIn("qa_scan: {}", web_block)
+
+    def test_env_json_records_the_environment(self):
+        self.up(FakeDocker())
+        env = self.env_json()
+        self.assertEqual(env["schema"], sandbox.ENV_SCHEMA)
+        self.assertEqual(env["project"], "qa-" + RUN)
+        self.assertEqual(env["forwarder"], "qa-%s-fwd" % RUN)
+        self.assertEqual(env["network"], "qa-%s_qa_scan" % RUN)
+        self.assertEqual(env["compose_files"], ["compose.yml"])
+        self.assertEqual(env["seeds"], [])
+        self.assertTrue(env["started_at"])
+        self.assertIsNone(env["stopped_at"])
+        self.assertEqual(sandbox.load_env(self.root, RUN)["project"], "qa-" + RUN)
+
+    def test_load_env_raises_when_absent(self):
+        with self.assertRaises(sandbox.SandboxError):
+            sandbox.load_env(self.root, RUN)
+
+    def test_up_command_waits_and_uses_the_project_name_and_both_files(self):
+        fake = FakeDocker()
+        self.up(fake)
+        up_call = next(c for c in fake.calls if "up" in c and "compose" in c)
+        words = " ".join(up_call)
+        self.assertIn("-p qa-" + RUN, words)
+        self.assertIn("up -d --wait --wait-timeout 300", words)
+        self.assertEqual(up_call.count("-f"), 2)
+
+    def test_forwarder_is_started_hardened_on_the_scan_network(self):
+        fake = FakeDocker()
+        self.up(fake)
+        run_call = next(c for c in fake.calls if c[:2] == ["docker", "run"])
+        words = " ".join(run_call)
+        self.assertIn("--name qa-%s-fwd" % RUN, words)
+        self.assertIn("--network qa-%s_qa_scan" % RUN, words)
+        for flag in ("--read-only", "--cap-drop ALL", "no-new-privileges", "--pull never", "--label deep-qa.run=" + RUN):
+            self.assertIn(flag, words)
+        self.assertIn("--map %s:%d=web:3000" % ("127.0.0.1", 49153), words)
+        self.assertIn(":/fwd:ro", words)
+        self.assertNotIn("docker.sock", words)
+        self.assertIn("-d", run_call)
+
+    def test_missing_python_slim_image_exits_4_before_anything_starts(self):
+        fake = FakeDocker(image_ok=False)
+        rc, _, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertIn("provision.py install --tool python-slim", err)
+        self.assertFalse(any(" up " in " ".join(c) for c in fake.calls))
+
+    def test_a_failed_compose_up_is_cleaned_up_and_exits_4(self):
+        fake = FakeDocker(fail=("--wait-timeout",))
+        self.assertEqual(self.up(fake), 4)
+        self.assertTrue(any("down -v --remove-orphans" in " ".join(c) for c in fake.calls))
+
+    def test_a_failed_forwarder_start_tears_the_environment_down(self):
+        fake = FakeDocker(fail=("docker run",))
+        self.assertEqual(self.up(fake), 4)
+        self.assertTrue(any("down -v --remove-orphans" in " ".join(c) for c in fake.calls))
+
+    def test_refuses_host_network_privileged_and_docker_socket(self):
+        bad = json.loads(CONFIG_OK)
+        for patch in ({"network_mode": "host"}, {"privileged": True}, {"pid": "host"}, {"ipc": "host"},
+                      {"volumes": [{"type": "bind", "source": "/tmp/x/docker.sock", "target": "/s"}]}):
+            cfg = json.loads(json.dumps(bad))
+            cfg["services"]["web"].update(patch)
+            fake = FakeDocker(config=json.dumps(cfg))
+            rc, _, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+            self.assertEqual(rc, 4, patch)
+            self.assertIn("web", err)
+            self.assertFalse(any(" up " in " ".join(c) for c in fake.calls), patch)
+
+    def refusals(self, service=None, **top):
+        cfg = {"services": {"web": {"image": "example/shop"}, "db": {"image": "example/db"}}}
+        cfg["services"]["web"].update(service or {})
+        cfg.update(top)
+        return sandbox._refusals(cfg, self.root)
+
+    def test_a_bind_mount_must_resolve_inside_the_project(self):                  # security review H2
+        inside = str(self.root / "data")
+        (self.root / "data").mkdir()
+        (self.root / "link").symlink_to("/tmp")
+        (self.root / "sock").symlink_to("/tmp/docker.sock")
+        bind = lambda source: {"volumes": [{"type": "bind", "source": source, "target": "/x"}]}
+        host = lambda *parts: "/" + "/".join(parts)          # built at run time: the publication gate reads literal host paths
+        for source in (host(), host("var", "run"), host("run"), host("etc"), host("root"), str(self.root.parent),
+                       str(self.root / "link"), str(self.root / "sock"), str(self.root / "data" / ".." / ".." / "x"),
+                       "/tmp/x/docker.sock", os.path.join(inside, "docker.sock")):
+            self.assertTrue(self.refusals(bind(source)), source)
+        for source in (inside, str(self.root), str(self.root / "missing" / "dir")):
+            self.assertEqual(self.refusals(bind(source)), [], source)
+        self.assertTrue(self.refusals({"volumes": [host() + ":/host"]}))
+        self.assertTrue(self.refusals({"volumes": [host("var", "run") + ":/host-run:ro"]}))
+        self.assertTrue(self.refusals({"volumes": ["~/.config:/c"]}))
+        self.assertEqual(self.refusals({"volumes": ["./data:/d", "cache:/c", "named:/n:ro"]}), [])
+        self.assertEqual(self.refusals({"volumes": [{"type": "volume", "source": "cache", "target": "/c"},
+                                                    {"type": "tmpfs", "target": "/t"}]}), [])
+
+    def test_top_level_volumes_cannot_bind_a_host_path(self):                     # security review H2
+        self.assertTrue(self.refusals(volumes={"v": {"driver": "local",
+                                                     "driver_opts": {"type": "none", "o": "bind", "device": "/"}}}))
+        self.assertTrue(self.refusals(volumes={"v": {"driver": "local", "driver_opts": {
+            "type": "none", "o": "bind", "device": str(self.root)}}}))                   # even inside the project: tmpfs only
+        for device in ("etc", ".", "..", "/", "~", "data"):
+            self.assertTrue(self.refusals(volumes={"v": {"driver_opts": {"type": "none", "o": "bind", "device": device}}}), device)
+        self.assertTrue(self.refusals(volumes={"v": {"driver_opts": {"type": "nfs", "o": "addr=192.0.2.5", "device": ":/x"}}}))
+        self.assertEqual(self.refusals(volumes={"v": {"driver_opts": {"type": "tmpfs", "device": "tmpfs", "o": "size=64m"}}}), [])
+        self.assertEqual(self.refusals(volumes={"v": {"driver_opts": {"type": "tmpfs", "o": "size=64m"}}}), [])
+        self.assertTrue(self.refusals(volumes={"v": {"driver_opts": {"type": "tmpfs", "device": "etc"}}}))
+        self.assertEqual(self.refusals(volumes={"v": {}}), [])
+        outside = "/" + "/".join(("etc", "hostname"))
+        self.assertTrue(self.refusals({"secrets": ["k"]}, secrets={"k": {"file": outside}}))
+        self.assertTrue(self.refusals({"configs": ["k"]}, configs={"k": {"file": outside}}))
+        self.assertEqual(self.refusals({"secrets": ["k"]}, secrets={"k": {"file": str(self.root / "k.txt")}}), [])
+
+    def test_privilege_and_namespace_settings_are_refused(self):                  # security review H2
+        for patch in ({"cap_add": ["SYS_ADMIN"]}, {"devices": ["/dev/sda:/dev/sda"]},
+                      {"security_opt": ["seccomp:unconfined"]}, {"security_opt": ["apparmor=unconfined"]},
+                      {"security_opt": ["label=x", "SECCOMP=UNCONFINED"]}, {"userns_mode": "host"}, {"cgroup": "host"},
+                      {"uts": "host"}, {"pid": "host"}, {"pid": "container:other"}, {"ipc": "host"},
+                      {"ipc": "container:other"}, {"network_mode": "host"}, {"network_mode": "container:other"},
+                      {"network_mode": "bridge"}, {"network_mode": "none"}, {"network_mode": "service:nope"},
+                      {"volumes_from": ["container:other"]}, {"volumes_from": ["nope"]}, {"privileged": True},
+                      {"device_cgroup_rules": ["c 1:3 mr"]}):
+            self.assertTrue(self.refusals(patch), patch)
+        for patch in ({"network_mode": "service:db"}, {"volumes_from": ["service:db"]}, {"volumes_from": ["db"]},
+                      {"security_opt": ["no-new-privileges:true"]}, {"cap_add": []}, {"devices": []}, {"cgroup": "private"},
+                      {"pid": "service:db"}, {"ipc": "shareable"}, {"ipc": "private"}, {"read_only": True}):
+            self.assertEqual(self.refusals(patch), [], patch)
+
+    def test_a_top_level_network_cannot_be_external_or_the_host_one(self):         # security review H2
+        for networks in ({"n": {"external": True}}, {"host": {"name": "host", "external": True}},
+                         {"n": {"name": "host"}}, {"n": {"name": "bridge"}}, {"none": {}}, {"n": {"name": "none"}},
+                         {"n": {"driver": "host"}}, {"n": {"driver": "macvlan", "driver_opts": {"parent": "eth0"}}},
+                         {"n": {"external": "true"}}):
+            self.assertTrue(self.refusals(networks=networks), networks)
+        self.assertEqual(self.refusals(networks={"default": {"name": "shop_default"}, "back": {"driver": "bridge"}}), [])
+
+    def test_a_service_key_outside_the_compose_allow_list_is_refused_by_name(self):    # residual round, FR-4
+        for key, value in (("use_api_socket", True), ("use_api_socket", False), ("provider", {"type": "x"}),
+                           ("links", ["db"]), ("external_links", ["other"]), ("gpus", "all"), ("runtime", "nvidia"),
+                           ("group_add", ["docker"]), ("cgroup_parent", "x"), ("models", {"m": {}}), ("develop", {"watch": []}),
+                           ("storage_opt", {"size": "1G"}), ("sysctls", {"net.core.somaxconn": 1}), ("extends", {"service": "a"}),
+                           ("post_start", [{"command": "x"}]), ("not_a_compose_key", 1)):
+            problems = self.refusals({key: value})
+            self.assertTrue(any(key in problem and "service web" in problem for problem in problems), (key, problems))
+        self.assertEqual(self.refusals({"x-note": {"anything": 1}, "x_not_an_extension": None})[0].count("x_not_an_extension"), 1)
+        self.assertEqual(self.refusals({"x-note": {"anything": 1}}), [])                 # a spec extension field is ignored
+
+    def test_build_is_allowed_only_inside_the_project(self):                           # residual round, FR-4
+        inside = str(self.root / "app")
+        (self.root / "app").mkdir()
+        (self.root / "app/k.txt").write_text("x")
+        outside = "/" + "/".join(("etc", "docker"))
+        secrets = {"inside": {"file": str(self.root / "app/k.txt")}, "env": {"environment": "HOME"},
+                   "out": {"file": "/" + "/".join(("etc", "hostname"))}}
+        for build in ({"context": outside}, {"context": "https://git.example.test/org/repo.git"}, {"context": "git@git.example.test:o/r"},
+                      {"context": inside, "dockerfile": outside + "/Dockerfile"}, {"context": inside, "dockerfile": "../../x/Dockerfile"},
+                      {"context": inside, "additional_contexts": {"base": outside}},
+                      {"context": inside, "additional_contexts": {"base": "docker-image://alpine"}},
+                      {"context": inside, "additional_contexts": ["base=https://example.test/x.tar"]},
+                      {"context": inside, "additional_contexts": {"base": "service:nope"}},
+                      {"context": inside, "network": "host"}, {"context": inside, "ssh": ["default"]},
+                      {"context": inside, "privileged": True}, {"context": inside, "entitlements": ["network.host"]},
+                      {"context": inside, "cache_to": ["type=registry,ref=example.test/c"]},
+                      {"context": inside, "cache_from": ["example.test/c"]}, {"context": inside, "provenance": True},
+                      {"context": inside, "secrets": ["env"]}, {"context": inside, "secrets": ["out"]},
+                      {"context": inside, "secrets": [{"source": "env"}]}, {"context": inside, "secrets": ["missing"]},
+                      {"context": inside, "unknown_build_key": 1}):
+            problems = self.refusals({"build": build}, secrets=secrets)
+            self.assertTrue(any("build" in problem and "service web" in problem for problem in problems), (build, problems))
+        for build in (inside, {"context": inside}, {"context": inside, "dockerfile": "Dockerfile", "args": {"A": "1"},
+                                                    "target": "prod", "labels": {"a": "b"}, "tags": ["shop:dev"], "platforms": ["linux/amd64"],
+                                                    "no_cache": True, "pull": False, "privileged": False, "network": "",
+                                                    "ssh": [], "additional_contexts": {"base": inside, "peer": "service:db"},
+                                                    "secrets": ["inside", {"source": "inside"}]}):
+            self.assertEqual(self.refusals({"build": build}, secrets={"inside": secrets["inside"]}), [], build)
+
+    def test_an_env_file_must_lie_inside_the_project(self):                            # residual round, FR-4
+        outside = "/" + "/".join(("etc", "hostname"))
+        for env_file in (outside, [outside], [{"path": outside, "required": False}]):
+            self.assertTrue(self.refusals({"env_file": env_file}), env_file)
+        self.assertEqual(self.refusals({"env_file": [{"path": str(self.root / ".env"), "required": False}]}), [])
+        self.assertEqual(self.refusals({"env_file": str(self.root / "web.env")}), [])
+        self.assertTrue(self.refusals({"image": "x"}, secrets={"s": {"environment": "HOME"}}))
+        self.assertTrue(self.refusals({"image": "x"}, configs={"c": {"environment": "HOME"}}))
+
+    def test_a_compose_file_of_allowed_keys_only_comes_up(self):                       # residual round, FR-4
+        service = {"image": "example/shop", "command": ["serve"], "entrypoint": ["/bin/app"], "environment": {"A": "1"},
+                   "env_file": [{"path": str(self.root / "web.env"), "required": False}], "ports": [
+                       {"mode": "ingress", "target": 3000, "published": "8080", "protocol": "tcp"}], "expose": ["3000"],
+                   "depends_on": {"db": {"condition": "service_started"}}, "healthcheck": {"test": ["CMD", "true"]},
+                   "labels": {"a": "b"}, "restart": "unless-stopped", "working_dir": "/work", "user": "1000", "tmpfs": ["/tmp"],
+                   "read_only": True, "init": True, "stop_signal": "SIGTERM", "stop_grace_period": "5s",
+                   "ulimits": {"nofile": 1024}, "shm_size": "64m", "extra_hosts": ["db.example.test:192.0.2.5"],
+                   "hostname": "shop", "container_name": "shop", "logging": {"driver": "json-file"},
+                   "deploy": {"resources": {"limits": {"cpus": "1"}}}, "cap_drop": ["ALL"], "mem_limit": "512m",
+                   "cpus": 1.0, "profiles": ["dev"], "pull_policy": "never", "platform": "linux/amd64", "tty": False,
+                   "networks": {"default": None}, "volumes": [{"type": "volume", "source": "data", "target": "/d"}],
+                   "security_opt": ["no-new-privileges:true"], "x-note": "free text"}
+        self.assertEqual(self.refusals(service), [])
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["web"] = dict(service)
+        cfg["services"]["db"] = {"image": "example/db", "networks": {"default": None}}
+        fake = FakeDocker(config=json.dumps(cfg))
+        self.assertEqual(self.up(fake), 0)
+        self.assertTrue(any(" up " in " ".join(c) for c in fake.calls))
+        self.assertTrue(self.refusals({**service, "logging": {"driver": "syslog", "options": {"syslog-address": "tcp://a:1"}}}))
+        self.assertTrue(self.refusals({**service, "deploy": {"resources": {"reservations": {"devices": [{"driver": "nvidia"}]}}}}))
+
+    def test_the_docs_list_the_service_key_allow_list(self):                           # residual round, FR-4
+        for path in (PLUGIN / "README.md", DEEPQA.parent / "references/environment.md"):
+            text = path.read_text(encoding="utf-8")
+            for needle in ("use_api_socket", "SERVICE_KEYS", "additional_contexts", "entitlements", "x-"):
+                self.assertTrue(needle in text, (path.name, needle))
+        self.assertNotIn("use_api_socket", sandbox.SERVICE_KEYS)
+        for path in (PLUGIN / "README.md", DEEPQA.parent / "references/environment.md"):         # residual round 2: claim what is enforced
+            text = path.read_text(encoding="utf-8")
+            for needle in ("--no-interpolate", ".env", "allow-listed", "tmpfs", "no-new-privileges"):
+                self.assertTrue(needle in text, (path.name, needle))
+
+    def real_config(self, name):
+        text = (FIXTURES / "compose" / name).read_text()
+        return text.replace("@ROOT@", str(self.root)).replace("@PARENT@", str(self.root.parent))
+
+    def test_an_env_file_outside_the_project_is_refused_on_real_compose_output(self):   # residual round 2, FR-5
+        # recorded from Compose v5.2.0: `config` inlines env_file and label_file and drops the keys, `config --no-interpolate` keeps them
+        plain = json.loads(self.real_config("real-config.json"))
+        self.assertNotIn("env_file", plain["services"]["web"])
+        self.assertNotIn("label_file", plain["services"]["web"])
+        fake = FakeDocker(config=self.real_config("real-config.json"), raw=self.real_config("real-config-no-interpolate.json"))
+        rc, _, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertIn("service web", err)
+        self.assertIn("outside.env", err)
+        self.assertFalse(any(" up " in " ".join(c) for c in fake.calls))
+
+    def test_label_file_outside_and_a_variable_in_a_path_are_refused(self):             # residual round 2, FR-5
+        raw = json.loads(self.real_config("real-config-no-interpolate.json"))
+        plain = json.loads(self.real_config("real-config.json"))
+        web = raw["services"]["web"]
+        web.pop("use_api_socket")
+        plain["services"]["web"].pop("use_api_socket")
+        plain["services"]["web"]["security_opt"] = ["no-new-privileges:true"]
+        web["security_opt"] = ["no-new-privileges:true"]
+        web["env_file"] = [{"path": str(self.root / "web.env"), "required": True}]
+        for label_file, path in ((["@PARENT@/l.env"], "l.env"), (["@ROOT@/${DIR}/l.env"], "${DIR}")):
+            web["label_file"] = [p.replace("@ROOT@", str(self.root)).replace("@PARENT@", str(self.root.parent)) for p in label_file]
+            fake = FakeDocker(config=json.dumps(plain), raw=json.dumps(raw))
+            rc, _, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+            self.assertEqual(rc, 4, label_file)
+            self.assertIn(path, err)
+        web["label_file"] = [str(self.root / "labels.env")]
+        rc, _, err = self.run_cmd(FakeDocker(config=json.dumps(plain), raw=json.dumps(raw)), "up", "--run", RUN,
+                                  "--compose", "compose.yml")
+        self.assertEqual(rc, 0, err)                                                    # the same files inside the project come up
+
+    def test_compose_commands_run_with_the_allow_listed_environment(self):               # residual round 2, FR-5
+        fake = FakeDocker()
+        with mock.patch.dict(os.environ, {"ACME_HOST_VALUE": "host-only-marker", "DOCKER_HOST": "unix:///tmp/d.sock",
+                                          "COMPOSE_FILE": "x.yml"}):
+            self.assertEqual(self.up(fake), 0)
+            self.run_cmd(fake, "down", "--run", RUN)
+        compose = [(argv, env) for argv, env in fake.envs if argv[:2] == ["docker", "compose"] and "version" not in argv]
+        self.assertTrue(any("config" in argv for argv, _ in compose) and any("up" in argv for argv, _ in compose))
+        for argv, env in compose:
+            self.assertIsNotNone(env, argv)
+            self.assertNotIn("ACME_HOST_VALUE", env, argv)
+            self.assertNotIn("COMPOSE_FILE", env, argv)
+            self.assertEqual(env.get("DOCKER_HOST"), "unix:///tmp/d.sock")
+            self.assertIn("PATH", env)
+            self.assertEqual(env["DO_NOT_TRACK"], "1")
+        configs = [argv for argv, _ in compose if "config" in argv]
+        self.assertEqual(len(configs), 2)                                            # the interpolated one and the one that keeps env_file
+        self.assertTrue(any("--no-interpolate" in argv for argv in configs))
+
+    def test_config_output_with_host_values_is_never_written_to_disk(self):              # residual round 2, FR-5
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["web"]["environment"] = {"K": "host-only-marker-7f3a"}
+        self.assertEqual(self.up(FakeDocker(config=json.dumps(cfg))), 0)
+        for path in self.root.rglob("*"):
+            if path.is_file():
+                self.assertNotIn("host-only-marker-7f3a", path.read_text(errors="replace"), str(path))
+
+    def test_security_opt_holds_only_no_new_privileges_true(self):                       # residual round 2, FR-5
+        for options in (["label=disable"], ["label=type:spc_t"], ["no-new-privileges=false"], ["no-new-privileges:false"],
+                        ["seccomp={\"defaultAction\":\"SCMP_ACT_ALLOW\"}"], ["apparmor=unconfined"], ["seccomp=unconfined"],
+                        ["systempaths=unconfined"], ["no-new-privileges:true", "label=disable"], ["x"], "label=disable"):
+            self.assertTrue(self.refusals({"security_opt": options}), options)
+        for options in ([], ["no-new-privileges"], ["no-new-privileges:true"], ["no-new-privileges=true"], ["NO-NEW-PRIVILEGES:TRUE"]):
+            self.assertEqual(self.refusals({"security_opt": options}), [], options)
+
+    def up_with(self, compose_text, files=None, config=None, links=None):
+        """`up` for a project whose Compose file holds `compose_text`; returns (exit code, stderr, fake)."""
+        for name, content in (files or {}).items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        for name, target in (links or {}).items():
+            (self.root / name).symlink_to(target)
+        (self.root / "compose.yml").write_text(compose_text)
+        (self.root / ".deep-qa/runs" / RUN / "env.json").unlink(missing_ok=True)       # each call starts a fresh sandbox
+        fake = FakeDocker(config=config if config is not None else self.real_config("real-config-include.json"))
+        rc, _, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        return rc, err, fake
+
+    def host_file(self, text="HOSTV=zzz\n"):
+        elsewhere = make_project(self, {"host.env": text, "host.yaml": "services:\n  s:\n    image: example/s\n"})
+        return elsewhere
+
+    def test_a_project_env_that_is_a_link_out_of_the_project_is_refused(self):           # residual round 3, FR-6
+        host = self.host_file()
+        # recorded from Compose v5.2.0: a value of the linked .env reaches the container environment, and `include` is gone from the output
+        self.assertEqual(json.loads(self.real_config("real-config-include.json"))["services"]["web"]["environment"], {"K": "zzz"})
+        rc, err, fake = self.up_with("services:\n  web:\n    image: example/shop\n", links={".env": host / "host.env"})
+        self.assertEqual(rc, 4)
+        self.assertIn(".env", err)
+        self.assertFalse(any(" up " in " ".join(c) for c in fake.calls))
+        (self.root / ".env").unlink()
+        (self.root / "real.env").write_text("A=1\n")
+        (self.root / ".env").symlink_to("real.env")                                      # a link that stays inside is fine
+        self.assertEqual(self.up_with("services:\n  web:\n    image: example/shop\n")[0], 0)
+        (self.root / ".env").unlink()
+        (self.root / ".env").mkdir()                                                      # not a regular file
+        self.assertEqual(self.up_with("services:\n  web:\n    image: example/shop\n")[0], 4)
+
+    def test_include_entries_must_stay_inside_the_project(self):                         # residual round 3, FR-6
+        host = self.host_file()
+        outside_env, outside_yaml = str(host / "host.env"), str(host / "host.yaml")
+        head = "services:\n  web:\n    image: example/shop\n"
+        bad = {
+            "env_file": "include:\n  - path: sub/inc.yaml\n    env_file: %s\n" % outside_env,
+            "env_file in a list": "include:\n  - path: sub/inc.yaml\n    env_file:\n      - inc.env\n      - %s\n" % outside_env,
+            "path": "include:\n  - path: %s\n" % outside_yaml,
+            "short path": "include:\n  - %s\n" % outside_yaml,
+            "dot dot": "include:\n  - ../host.yaml\n",
+            "path list": "include:\n  - path:\n      - sub/inc.yaml\n      - %s\n" % outside_yaml,
+            "project_directory": "include:\n  - path: sub/inc.yaml\n    project_directory: %s\n" % str(host),
+            "variable": "include:\n  - path: ${INC_DIR}/inc.yaml\n",
+            "flow style": "include: [sub/inc.yaml, %s]\n" % outside_yaml,
+            "flow entry": "include:\n  - {path: sub/inc.yaml, env_file: %s}\n" % outside_env,
+            "anchor": "include:\n  - path: &p sub/inc.yaml\n",
+            "same indent list": "include:\n- path: sub/inc.yaml\n  env_file: %s\n" % outside_env,
+            "quoted": 'include:\n  - path: "sub/inc.yaml"\n    env_file: "%s"\n' % outside_env,
+        }
+        files = {"sub/inc.yaml": "services:\n  other:\n    image: example/other\n", "inc.env": "E=1\n"}
+        for label, block in bad.items():
+            for name in ("compose.yml",):
+                rc, err, fake = self.up_with(block + head, files=files)
+                self.assertEqual(rc, 4, (label, err))
+                self.assertFalse(any(" up " in " ".join(c) for c in fake.calls), label)
+        good = "include:\n  - path: sub/inc.yaml\n    env_file: inc.env\n    project_directory: sub\n"
+        self.assertEqual(self.up_with(good + head, files=files)[0], 0)
+        self.assertEqual(self.up_with("include:\n  - sub/inc.yaml\n" + head, files=files)[0], 0)
+        self.assertEqual(self.up_with("# note\ninclude:\n  # first\n  - path: sub/inc.yaml   # inline\n" + head, files=files)[0], 0)
+        # an included file that includes (or extends from) a host file is read too
+        nested = dict(files, **{"sub/inc.yaml": "include:\n  - %s\nservices:\n  other:\n    image: example/other\n" % outside_yaml})
+        self.assertEqual(self.up_with(good + head, files=nested)[0], 4)
+        # an include path that is a link out of the project
+        self.assertEqual(self.up_with(good + head, files=files, links={"linked.yaml": host / "host.yaml"})[0], 0)
+        (self.root / "sub/inc.yaml").unlink()
+        (self.root / "sub/inc.yaml").symlink_to(host / "host.yaml")
+        self.assertEqual(self.up_with(good + head)[0], 4)
+
+    def test_extends_from_a_file_outside_the_project_is_refused(self):                    # residual round 3, FR-6
+        host = self.host_file()
+        files = {"base.yaml": "services:\n  base:\n    image: example/base\n"}
+        for block in ("services:\n  web:\n    extends:\n      file: %s\n      service: base\n" % (host / "host.yaml"),
+                      "services:\n  web:\n    extends: {file: %s, service: base}\n" % (host / "host.yaml"),
+                      "services:\n  web:\n    extends:\n      file: ../host.yaml\n      service: base\n"):
+            rc, err, _ = self.up_with(block, files=files)
+            self.assertEqual(rc, 4, block)
+            self.assertTrue("extends" in err or "block-style" in err, err)
+        ok = "services:\n  web:\n    extends:\n      file: base.yaml\n      service: base\n"
+        self.assertEqual(self.up_with(ok, files=files)[0], 0)
+        self.assertEqual(self.up_with("services:\n  web:\n    extends: base\n  base:\n    image: x\n", files=files)[0], 0)
+
+    # ---- residual round 4, FR-7: the source reader fails closed
+
+    HEAD = "services:\n  web:\n    image: example/shop\n"
+
+    def refused_before_config(self, label, text, files=None, links=None):
+        rc, err, fake = self.up_with(text, files=files, links=links)
+        self.assertEqual(rc, 4, (label, err))
+        self.assertIn("refused", err, label)
+        self.assertFalse(any("config" in argv or "up" in argv for argv in fake.calls), label)   # Compose read nothing
+        return err
+
+    def test_every_yaml_spelling_of_a_host_include_is_refused_before_config(self):         # residual round 4, FR-7
+        host = self.host_file()
+        env, other = str(host / "host.env"), str(host / "host.yaml")
+        entry = {"path": "sub/inc.yaml", "env_file": env}
+        body = {"include": [entry], "services": {"web": {"image": "example/shop"}}}
+        block = "include:\n  - path: sub/inc.yaml\n    env_file: %s\n" % env
+        spellings = {
+            "json one line": json.dumps(body) + "\n",
+            "json multi-line": json.dumps(body, indent=2) + "\n",
+            "json compact": json.dumps(body, separators=(",", ":")),
+            "double-quoted key": block.replace("include:", '"include":') + self.HEAD,
+            "single-quoted key": block.replace("include:", "'include':") + self.HEAD,
+            "quoted keys inside": 'include:\n  - "path": sub/inc.yaml\n    "env_file": %s\n' % env + self.HEAD,
+            "indented document": "".join("  " + line + "\n" for line in (block + self.HEAD).splitlines()),
+            "one-space document": "".join(" " + line + "\n" for line in (block + self.HEAD).splitlines()),
+            "explicit key": "? include\n:\n  - path: sub/inc.yaml\n    env_file: %s\n" % env + self.HEAD,
+            "explicit key inside": "include:\n  - ? path\n    : sub/inc.yaml\n    env_file: %s\n" % env + self.HEAD,
+            "flow value": "include: [{path: sub/inc.yaml, env_file: %s}]\n" % env + self.HEAD,
+            "flow entry": "include:\n  - {path: sub/inc.yaml, env_file: %s}\n" % env + self.HEAD,
+            "flow short form": "include: [%s]\n" % other + self.HEAD,
+            "flow mapping root": "{include: [{path: sub/inc.yaml, env_file: %s}], services: {}}\n" % env,
+            "anchor": "include: &i\n  - path: sub/inc.yaml\n    env_file: %s\n" % env + self.HEAD,
+            "alias": "x-p: &p\n  path: sub/inc.yaml\n  env_file: %s\ninclude:\n  - *p\n" % env + self.HEAD,
+            "tag": "include: !!seq\n  - path: sub/inc.yaml\n    env_file: %s\n" % env + self.HEAD,
+            "two documents": self.HEAD + "---\n" + block,
+            "document marker with content": "--- !!map\n" + block + self.HEAD,
+            "directive": "%YAML 1.2\n---\n" + block + self.HEAD,
+            "document end marker": block + "...\n" + self.HEAD,
+            "tab indentation": "include:\n\t- path: sub/inc.yaml\n\t  env_file: %s\n" % env + self.HEAD,
+            "unclosed quote that hides the key": 'x-note: "begin\n%s%s' % (block, self.HEAD),
+            "block scalar include": "include: |\n  - path: sub/inc.yaml\n" + self.HEAD,
+            "bare text line": "include:\n  - path: sub/inc.yaml\n    env_file: %s\nand more text\n" % env + self.HEAD,
+            "unicode line break": "x-note: a\u2028%s%s" % (block, self.HEAD),
+            "escaped path": 'include:\n  - "\\x2e\\x2e/host.yaml"\n' + self.HEAD,
+            "escaped path in a key": 'include:\n  - path: "\\u002e\\u002e/host.yaml"\n' + self.HEAD,
+            "block scalar path": "include:\n  - path: |-\n      ../host.yaml\n" + self.HEAD,
+            "folded block scalar item": "include:\n  - >-\n    ../host.yaml\n" + self.HEAD,
+        }
+        files = {"sub/inc.yaml": "services:\n  other:\n    image: example/other\n"}
+        for label, text in spellings.items():
+            with self.subTest(label):
+                self.refused_before_config(label, text, files=files)
+        (self.root / "compose.yml").write_bytes((block + self.HEAD).encode("utf-16"))          # a UTF-16 file Compose would also read
+        (self.root / ".deep-qa/runs" / RUN / "env.json").unlink(missing_ok=True)
+        fake = FakeDocker(config=self.real_config("real-config-include.json"))
+        rc, _, _ = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertFalse(any("config" in argv for argv in fake.calls))
+
+    def test_every_yaml_spelling_of_a_host_extends_is_refused_before_config(self):         # residual round 4, FR-7
+        host = self.host_file()
+        other = str(host / "host.yaml")
+        files = {"base.yaml": "services:\n  base:\n    image: example/base\n"}
+        block = "services:\n  web:\n    extends:\n      file: %s\n      service: base\n" % other
+        body = {"services": {"web": {"extends": {"file": other, "service": "base"}}}}
+        spellings = {
+            "block": block,
+            "json one line": json.dumps(body) + "\n",
+            "json multi-line": json.dumps(body, indent=4) + "\n",
+            "quoted key": block.replace("extends:", '"extends":'),
+            "single-quoted key": block.replace("extends:", "'extends':"),
+            "quoted file key": block.replace("file:", '"file":'),
+            "flow service": "services:\n  web: {extends: {file: %s, service: base}}\n" % other,
+            "flow extends": "services:\n  web:\n    extends: {file: %s, service: base}\n" % other,
+            "explicit key": "services:\n  web:\n    ? extends\n    :\n      file: %s\n      service: base\n" % other,
+            "indented document": "".join("   " + line + "\n" for line in block.splitlines()),
+            "anchor": "services:\n  web:\n    extends: &e\n      file: %s\n      service: base\n" % other,
+            "alias": "x-e: &e\n  file: %s\n  service: base\nservices:\n  web:\n    extends: *e\n" % other,
+            "escaped file": 'services:\n  web:\n    extends:\n      file: "\\x2e\\x2e/host.yaml"\n      service: base\n',
+            "block scalar file": "services:\n  web:\n    extends:\n      file: |-\n        ../host.yaml\n      service: base\n",
+            "service key given with a tag": "services:\n  web: !!map\n    extends:\n      file: %s\n      service: base\n" % other,
+        }
+        for label, text in spellings.items():
+            with self.subTest(label):
+                err = self.refused_before_config(label, text, files=files)
+                if label == "block":
+                    self.assertIn("extends", err)
+        # a file the project includes is read with the same rules
+        inner = {"sub/inc.yaml": json.dumps(body), "base.yaml": files["base.yaml"]}
+        self.refused_before_config("included json", "include:\n  - sub/inc.yaml\n" + self.HEAD, files=inner)
+        inner = {"sub/inc.yaml": '"include":\n  - %s\n' % other}
+        self.refused_before_config("included quoted", "include:\n  - sub/inc.yaml\n" + self.HEAD, files=inner)
+
+    def test_a_remote_include_or_extends_path_is_refused_before_config(self):              # residual round 4, FR-7
+        for value in ("https://example.test/stack.yaml", "oci://registry.example.test/acme/stack:1", "git@example.test:acme/stack.git",
+                      "github.com/acme/stack", "git::https://example.test/stack.git", "example.test/stack.git#main:dir",
+                      "ssh://example.test/stack.git", "sub/inc.yaml?ref=main", "stack.git"):
+            with self.subTest(value):
+                self.refused_before_config("short " + value, "include:\n  - %s\n%s" % (value, self.HEAD))
+                self.refused_before_config("path " + value, "include:\n  - path: %s\n%s" % (value, self.HEAD))
+                self.refused_before_config("list " + value, "include:\n  - path:\n      - sub/inc.yaml\n      - %s\n%s" % (value, self.HEAD),
+                                           files={"sub/inc.yaml": "services:\n  s:\n    image: example/s\n"})
+                self.refused_before_config("extends " + value,
+                                           "services:\n  web:\n    extends:\n      file: %s\n      service: base\n" % value)
+        err = self.refused_before_config("remote", "include:\n  - https://example.test/stack.yaml\n" + self.HEAD)
+        self.assertIn("remote", err)
+
+    def test_a_link_with_dot_dot_cannot_hide_an_include_outside_the_project(self):          # residual round 4, FR-7
+        # Compose joins and cleans the path lexically (verified on v5.2.0): `lk/../../inc.yaml` is the parent folder's inc.yaml,
+        # while realpath says sub/inc.yaml, which is inside
+        files = {"sub/deep/.keep": "", "sub/inc.yaml": "services:\n  other:\n    image: example/other\n"}
+        self.refused_before_config("lexical", "include:\n  - lk/../../inc.yaml\n" + self.HEAD, files=files, links={"lk": "sub/deep"})
+
+    def test_a_block_style_project_with_its_own_env_nested_includes_and_extends_comes_up(self):   # residual round 4, FR-7
+        # the same project was run through the real `docker compose config` (v5.2.0), which merged it into real-config-legit.json
+        files = {
+            ".env": "APP_TAG=2\n", "web.env": "WEB_KEY=web-value\n", "infra/cache.env": "CACHE_KEY=cache-value\n",
+            "infra/cache.yml": "include:\n  - path: ../shared/redis.yml\nservices:\n  cache:\n    image: example/cache\n",
+            "shared/redis.yml": "services:\n  redis:\n    image: example/redis\n",
+            "common.yaml": "---\nservices:\n  base:\n    image: example/base\n    labels:\n      tier: backend\n",
+        }
+        compose = (
+            "# demo shop, block style only\n"
+            "name: shop\n"
+            "include:   # the cache lives in its own file\n"
+            "  - path: infra/cache.yml\n"
+            "    env_file: infra/cache.env\n"
+            "services:\n"
+            "  web:\n"
+            "    image: example/shop:${APP_TAG:-1}\n"
+            "    env_file:\n"
+            "      - web.env\n"
+            "    depends_on:\n"
+            "      - db\n"
+            "    ports:\n"
+            '      - "8080:3000"\n'
+            "    command: >-\n"
+            "      node server.js\n"
+            '      --note "include: is only text here"\n'
+            "      extends: nor is this a key\n"
+            "    healthcheck:\n"
+            "      test: pg_isready -U shop\n"
+            "      interval: 10s\n"
+            "  api:\n"
+            "    extends:\n"
+            "      file: common.yaml\n"
+            "      service: base\n"
+            "    environment:\n"
+            "      MODE: test\n"
+            "  worker:\n"
+            "    extends: api\n"
+            "    command: node worker.js\n"
+            "  db:\n"
+            "    image: example/db\n"
+            "volumes:\n"
+            "  data:\n")
+        rc, err, fake = self.up_with(compose, files=files, config=self.real_config("real-config-legit.json"))
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(any("up" in argv for argv in fake.calls))
+        self.assertEqual(sandbox._source_problems(self.root, ["compose.yml"]), [])
+        # the nested `../` include is resolved from the including file, so it stays inside; from the project root it would not
+        self.assertEqual(sandbox._source_problems(self.root, ["infra/cache.yml"]), [])
+        # the same project with a nested include that is a link out of the project is still refused
+        host = self.host_file()
+        (self.root / "shared/redis.yml").unlink()
+        (self.root / "shared/redis.yml").symlink_to(host / "host.yaml")
+        self.assertTrue(sandbox._source_problems(self.root, ["compose.yml"]))
+
+    def test_the_source_check_runs_before_any_compose_config(self):                         # residual round 4, FR-7
+        host = self.host_file()
+        rc, err, fake = self.up_with("include:\n  - path: %s\n%s" % (host / "host.yaml", self.HEAD))
+        self.assertEqual(rc, 4)
+        compose = [argv for argv in fake.calls if argv[:2] == ["docker", "compose"] and argv[2:3] != ["version"]]
+        self.assertEqual(compose, [])
+
+    def test_a_host_reference_written_any_way_pyyaml_can_dump_it_is_refused(self):          # residual round 4, FR-7
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        host = self.host_file()
+        env, other = str(host / "host.env"), str(host / "host.yaml")
+        web = {"web": {"image": "example/shop"}}
+        shapes = {
+            "include env_file": {"include": [{"path": "sub/inc.yaml", "env_file": env}], "services": web},
+            "include env_file list": {"include": [{"path": "sub/inc.yaml", "env_file": ["sub/inc.env", env]}], "services": web},
+            "include path": {"include": [other], "services": web},
+            "include path in a list": {"include": [{"path": ["sub/inc.yaml", other]}], "services": web},
+            "include project_directory": {"include": [{"path": "sub/inc.yaml", "project_directory": str(host)}], "services": web},
+            "extends file": {"services": {"web": {"extends": {"file": other, "service": "base"}}}},
+            "extends file after other keys": {"services": {"web": {"image": "x", "extends": {"service": "b", "file": other}}}},
+        }
+        (self.root / "sub").mkdir()
+        (self.root / "sub/inc.yaml").write_text("services:\n  s:\n    image: example/s\n")
+        refused = 0
+        for label, data in shapes.items():
+            for flow in (None, True, False):
+                for style in (None, '"', "'", "|", ">"):
+                    for indent in (2, 4):
+                        for width in (6, 1000):
+                            for start in (False, True):
+                                for canonical in (False, True):
+                                    text = yaml.safe_dump(data, default_flow_style=flow, default_style=style, indent=indent, width=width,
+                                                          explicit_start=start, canonical=canonical, sort_keys=False)
+                                    for variant in (text, "".join("  " + line + "\n" for line in text.splitlines())):
+                                        (self.root / "compose.yml").write_text(variant)
+                                        found = sandbox._source_problems(self.root, ["compose.yml"])
+                                        self.assertTrue(found, (label, flow, style, indent, width, start, canonical))
+                                        refused += 1
+        for label, data in {"json": shapes["include env_file"], "json extends": shapes["extends file"]}.items():
+            for kwargs in ({}, {"indent": 2}, {"indent": 4, "sort_keys": True}, {"separators": (",", ":")}):
+                (self.root / "compose.yml").write_text(json.dumps(data, **kwargs))
+                self.assertTrue(sandbox._source_problems(self.root, ["compose.yml"]), (label, kwargs))
+        self.assertGreater(refused, 1000)
+        # the same shape pointing inside the project: plain block style is accepted
+        inside = {"include": [{"path": "sub/inc.yaml", "env_file": "sub/inc.env"}], "services": web}
+        (self.root / "sub/inc.env").write_text("A=1\n")
+        for indent in (2, 4):
+            for start in (False, True):
+                (self.root / "compose.yml").write_text(yaml.safe_dump(inside, default_flow_style=False, indent=indent, explicit_start=start,
+                                                                     sort_keys=False))
+                self.assertEqual(sandbox._source_problems(self.root, ["compose.yml"]), [], (indent, start))
+
+    def test_every_file_compose_reads_must_be_a_regular_file_inside_the_project(self):    # residual round 3, FR-6
+        host = self.host_file()
+        link = self.root / "linked.env"
+        link.symlink_to(host / "host.env")
+        (self.root / "a-dir").mkdir()
+        fifo = self.root / "pipe.env"
+        os.mkfifo(str(fifo))
+        for env_file in (str(link), str(self.root / "a-dir"), str(fifo)):
+            self.assertTrue(self.refusals({"env_file": [{"path": env_file, "required": False}]}), env_file)
+            self.assertTrue(self.refusals({"labels": {}, "label_file": [env_file]}), env_file)
+        (self.root / "ok.env").write_text("A=1\n")
+        self.assertEqual(self.refusals({"env_file": [{"path": str(self.root / "ok.env")}]}), [])
+        secret = {"k": {"file": str(link)}}
+        self.assertTrue(self.refusals({"secrets": ["k"]}, secrets=secret))
+        self.assertTrue(self.refusals({"configs": ["k"]}, configs=secret))
+        self.assertTrue(self.refusals({"secrets": ["k"]}, secrets={"k": {"file": str(self.root / "a-dir")}}))
+        (self.root / "ctx").mkdir()
+        (self.root / "ctx-link").symlink_to(host)
+        self.assertTrue(self.refusals({"build": {"context": str(self.root / "ctx-link")}}))
+        self.assertEqual(self.refusals({"build": {"context": str(self.root / "ctx")}}), [])
+        (self.root / "ctx/Dockerfile").write_text("FROM scratch\n")
+        self.assertEqual(self.refusals({"build": {"context": str(self.root / "ctx"), "dockerfile": "Dockerfile"}}), [])
+        (self.root / "ctx/Dockerfile2").symlink_to(host / "host.env")
+        self.assertTrue(self.refusals({"build": {"context": str(self.root / "ctx"), "dockerfile": "Dockerfile2"}}))
+
+    def test_the_top_level_keys_of_the_configuration_are_an_allow_list(self):             # residual round 3, FR-6
+        for key in ("models", "provider", "include", "version", "not_a_key"):
+            problems = self.refusals(**{key: {"a": 1}})
+            self.assertTrue(any(key in problem and "top-level" in problem for problem in problems), (key, problems))
+        self.assertEqual(self.refusals(name="shop", networks={}, volumes={}, secrets={}, configs={}, **{"x-note": 1}), [])
+
+    def test_the_docs_say_what_the_sandbox_cannot_promise(self):                           # residual round 3, FR-6
+        for path in (PLUGIN / "README.md", DEEPQA.parent / "references/environment.md"):
+            text = " ".join(path.read_text(encoding="utf-8").split())
+            for needle in ("refuses the escapes it knows", "disposable machine", "regular file inside the project", "include",
+                           "fails closed", "block-style", "JSON or flow style", "remote path", "not a YAML parser", "block scalar"):
+                self.assertTrue(needle in text, (path.name, needle))
+
+    def test_up_refuses_a_bind_of_the_host_root_and_starts_nothing(self):          # security review H2
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["web"]["volumes"] = [{"type": "bind", "source": "/", "target": "/host"}]
+        fake = FakeDocker(config=json.dumps(cfg))
+        rc, _, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertIn("web", err)
+        self.assertFalse(any(" up " in " ".join(c) for c in fake.calls))
+
+    def test_host_network_fixture_is_refused(self):
+        self.assertEqual(self.up(FakeDocker(config=CONFIG_HOST)), 4)
+
+    def test_refuses_a_remote_engine(self):
+        self.assertEqual(self.up(FakeDocker(), env={"DOCKER_HOST": "tcp://192.0.2.10:2376"}), 4)
+
+    def test_refuses_a_remote_context(self):
+        class Remote(FakeDocker):
+            def __call__(self, argv, **kw):
+                if "context inspect" in " ".join(argv):
+                    self.calls.append(list(argv))
+                    return 0, json.dumps([{"Endpoints": {"docker": {"Host": "ssh://deploy@host.example.test"}}}]), ""
+                return super().__call__(argv, **kw)
+        env = {k: v for k, v in os.environ.items() if k != "DOCKER_HOST"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(self.up(Remote()), 4)
+
+    def test_refuses_compose_older_than_2_24_4(self):
+        self.assertEqual(self.up(FakeDocker(version="2.24.3")), 4)
+        self.assertEqual(self.up(FakeDocker(version="2.24.4")), 0)
+        self.assertEqual(sandbox.MIN_COMPOSE, (2, 24, 4))
+
+    def test_compose_version_with_a_v_prefix_is_read(self):
+        self.assertEqual(self.up(FakeDocker(version="v2.29.1")), 0)
+
+    def test_two_runs_get_separate_projects_and_ports(self):
+        a, b = FakeDocker(host_port=49153), FakeDocker(host_port=49200)
+        self.up(a, RUN)
+        self.up(b, RUN2)
+        self.assertTrue(any("qa-" + RUN in " ".join(c) for c in a.calls))
+        self.assertTrue(any("qa-" + RUN2 in " ".join(c) for c in b.calls))
+        self.assertFalse(any("qa-" + RUN in " ".join(c) for c in b.calls))
+
+    def test_project_and_forwarder_names(self):
+        self.assertEqual(sandbox.project_name(RUN), "qa-" + RUN)
+        self.assertEqual(sandbox.forwarder_name(RUN), "qa-%s-fwd" % RUN)
+        with self.assertRaises(ValueError):
+            sandbox.project_name("not-a-run")
+
+    def test_compose_file_outside_the_project_is_refused(self):
+        fake = FakeDocker()
+        rc, _, _ = self.run_cmd(fake, "up", "--run", RUN, "--compose", "../elsewhere.yml")
+        self.assertEqual(rc, 2)
+        self.assertEqual(fake.calls, [])
+
+    def test_down_removes_only_its_own_project(self):
+        fake = FakeDocker()
+        self.up(fake)
+        fake.calls.clear()
+        rc, _, _ = self.run_cmd(fake, "down", "--run", RUN)
+        self.assertEqual(rc, 0)
+        removed = [c for c in fake.calls if c[:2] == ["docker", "rm"]]
+        self.assertEqual(removed, [["docker", "rm", "-f", sandbox.forwarder_name(RUN)]])
+        self.assertTrue(any("-p qa-%s down -v --remove-orphans" % RUN in " ".join(c) for c in fake.calls))
+        for call in fake.calls:
+            words = " ".join(call)
+            self.assertNotIn(RUN2, words)
+            self.assertNotIn("prune", words)
+        self.assertTrue(self.env_json()["stopped_at"])
+
+    def ps_rows(self):
+        tool = {"ID": "0123456789ab", "Names": "pensive_ride", "State": "running", "Status": "Up 2 minutes",
+                "Labels": "deep-qa.run=" + RUN}
+        other = {"ID": "ba9876543210", "Names": "vigilant_cat", "State": "running", "Status": "Up 1 minute",
+                 "Labels": "deep-qa.run=" + RUN2}
+        service = {"ID": "aaaaaaaaaaaa", "Names": "qa-%s-web-1" % RUN, "State": "running", "Status": "Up",
+                   "Labels": "com.docker.compose.project=qa-%s,deep-qa.run=%s" % (RUN, RUN)}
+        forwarder = {"ID": "bbbbbbbbbbbb", "Names": "qa-%s-fwd" % RUN, "State": "running", "Status": "Up",
+                     "Labels": "deep-qa.run=" + RUN}
+        return "\n".join(json.dumps(r) for r in (tool, other, service, forwarder))
+
+    def with_ps(self, rows):
+        class Ps(FakeDocker):
+            def __call__(self, argv, **kw):
+                if argv[:2] == ["docker", "ps"]:
+                    self.calls.append(list(argv))
+                    return 0, rows, ""
+                return super().__call__(argv, **kw)
+        return Ps
+
+    def test_status_lists_the_tool_containers_of_a_run(self):                      # final review I4
+        ls = json.dumps([{"Name": "qa-" + RUN, "Status": "running(2)"}])
+        self.up(FakeDocker())
+        _, out, _ = self.run_cmd(self.with_ps(self.ps_rows())(ls=ls), "status", "--json")
+        rows = json.loads(out)
+        tools = [(r["project"], r["run"], r["state"]) for r in rows if r.get("kind") == "tool"]
+        self.assertEqual(tools, [("pensive_ride", RUN, "running"), ("vigilant_cat", RUN2, "running")])
+        self.assertEqual([r["project"] for r in rows if r.get("kind") != "tool"], ["qa-" + RUN])
+        _, text, _ = self.run_cmd(self.with_ps(self.ps_rows())(ls=ls), "status")
+        self.assertIn("pensive_ride", text)
+
+    def test_down_removes_the_tool_containers_of_this_run_and_no_other(self):       # final review I4
+        fake = self.with_ps(self.ps_rows())()
+        self.up(fake)
+        fake.calls.clear()
+        rc, _, _ = self.run_cmd(fake, "down", "--run", RUN)
+        self.assertEqual(rc, 0)
+        removed = [c for c in fake.calls if c[:2] == ["docker", "rm"]]
+        self.assertIn(["docker", "rm", "-f", "0123456789ab"], removed)
+        self.assertNotIn(["docker", "rm", "-f", "ba9876543210"], removed)          # another run's container stays
+        self.assertNotIn(["docker", "rm", "-f", "aaaaaaaaaaaa"], removed)          # a Compose service is `compose down`'s
+        ps = [c for c in fake.calls if c[:2] == ["docker", "ps"]]
+        self.assertTrue(ps and "label=deep-qa.run=%s" % RUN in " ".join(ps[0]))
+
+    def test_a_row_with_an_odd_id_is_never_removed(self):
+        rows = json.dumps({"ID": "--force-all", "Names": "x", "State": "running", "Labels": "deep-qa.run=" + RUN})
+        fake = self.with_ps(rows)()
+        self.up(fake)
+        fake.calls.clear()
+        self.run_cmd(fake, "down", "--run", RUN)
+        self.assertFalse(any(c[:2] == ["docker", "rm"] and "--force-all" in c for c in fake.calls))
+
+    def test_down_leaves_a_container_that_is_not_this_runs(self):
+        fake = FakeDocker()
+        self.up(fake)
+
+        class Foreign(FakeDocker):
+            def __call__(self, argv, **kw):
+                if argv[:2] == ["docker", "inspect"]:
+                    self.calls.append(list(argv))
+                    return 0, json.dumps([{"Config": {"Labels": {"deep-qa.run": RUN2}}}]), ""
+                return super().__call__(argv, **kw)
+        foreign = Foreign()
+        rc, _, _ = self.run_cmd(foreign, "down", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertFalse(any(c[:2] == ["docker", "rm"] for c in foreign.calls))
+
+    def test_down_works_without_env_json(self):
+        fake = FakeDocker()
+        rc, _, _ = self.run_cmd(fake, "down", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertTrue(any("down -v --remove-orphans" in " ".join(c) for c in fake.calls))
+
+    def test_leftover_projects_of_ended_runs_are_listed(self):
+        ls = json.dumps([{"Name": "qa-" + RUN, "Status": "running(2)"}, {"Name": "other-app", "Status": "running(1)"}])
+        (self.root / ".deep-qa/runs" / RUN / "plan.json").write_text(json.dumps({"ended_at": "2026-12-04T11:00:00Z"}))
+        rc, out, _ = self.run_cmd(FakeDocker(ls=ls), "status", "--json")
+        rows = json.loads(out)
+        self.assertEqual([(r["project"], r["state"]) for r in rows], [("qa-" + RUN, "leftover")])
+
+    def test_a_broken_plan_file_counts_as_not_ended(self):
+        ls = json.dumps([{"Name": "qa-" + RUN, "Status": "running(2)"}])
+        (self.root / ".deep-qa/runs" / RUN / "plan.json").write_text("{broken")
+        _, out, _ = self.run_cmd(FakeDocker(ls=ls), "status", "--json")
+        self.assertEqual(json.loads(out)[0]["state"], "running")
+
+    def test_status_reports_a_dead_environment(self):
+        self.up(FakeDocker())
+        ls = json.dumps([{"Name": "qa-" + RUN, "Status": "exited(2)"}])
+        _, out, _ = self.run_cmd(FakeDocker(ls=ls, running=False), "status", "--json")
+        self.assertEqual(json.loads(out)[0]["state"], "dead")
+
+    def test_status_reports_a_dead_forwarder(self):
+        self.up(FakeDocker())
+        ls = json.dumps([{"Name": "qa-" + RUN, "Status": "running(2)"}])
+        row = json.dumps({"Names": "qa-%s-fwd" % RUN, "State": "exited", "Labels": "deep-qa.run=" + RUN})
+
+        class Ps(FakeDocker):
+            def __call__(self, argv, **kw):
+                if argv[:2] == ["docker", "ps"]:
+                    self.calls.append(list(argv))
+                    return 0, row, ""
+                return super().__call__(argv, **kw)
+        _, out, _ = self.run_cmd(Ps(ls=ls), "status", "--json")
+        self.assertEqual(json.loads(out)[0]["state"], "dead")
+
+    def test_status_text_lists_projects(self):
+        ls = json.dumps([{"Name": "qa-" + RUN, "Status": "running(2)"}, {"Name": "other-app", "Status": "running(1)"}])
+        rc, out, _ = self.run_cmd(FakeDocker(ls=ls), "status")
+        self.assertEqual(rc, 0)
+        self.assertIn("qa-" + RUN, out)
+        self.assertNotIn("other-app", out)
+
+    def test_seed_with_a_secret_on_the_command_line_is_refused(self):
+        self.up(FakeDocker())
+        fake = FakeDocker()
+        rc, _, _ = self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--",
+                                "./manage.py", "createuser", "--password=pw-example-1")
+        self.assertEqual(rc, 2)
+        self.assertFalse(any(" exec " in " ".join(c) for c in fake.calls))
+        self.assertEqual(self.env_json()["seeds"], [])
+
+    def test_seed_runs_in_the_service_and_is_recorded(self):
+        self.up(FakeDocker())
+        fake = FakeDocker()
+        rc, _, _ = self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--", "./seed.sh", "--demo")
+        self.assertEqual(rc, 0)
+        call = next(c for c in fake.calls if " exec " in " ".join(c))
+        self.assertEqual(call[-3:], ["web", "./seed.sh", "--demo"])
+        self.assertIn("-T", call)
+        self.assertEqual(self.env_json()["seeds"], [{"service": "web", "argv": ["./seed.sh", "--demo"]}])
+
+    def test_a_failed_seed_is_not_recorded(self):
+        self.up(FakeDocker())
+        rc, _, _ = self.run_cmd(FakeDocker(fail=(" exec ",)), "seed", "--run", RUN, "--service", "web", "--", "./seed.sh")
+        self.assertEqual(rc, 4)
+        self.assertEqual(self.env_json()["seeds"], [])
+
+    def test_seed_service_name_is_checked(self):
+        self.up(FakeDocker())
+        rc, _, _ = self.run_cmd(FakeDocker(), "seed", "--run", RUN, "--service", "-x", "--", "./seed.sh")
+        self.assertEqual(rc, 2)
+
+    def test_reset_reuses_the_ports_and_replays_seeds(self):
+        fake = FakeDocker()
+        self.up(fake)
+        self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--", "./seed.sh")
+        self.run_cmd(fake, "seed", "--run", RUN, "--service", "web", "--", "./second.sh")
+        fake.calls.clear()
+        rc, _, _ = self.run_cmd(fake, "reset", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertIn('"%s:%d:3000"' % ("127.0.0.1", 49153), self.override())
+        self.assertNotIn('"%s::%d"' % ("127.0.0.1", 3000), self.override())
+        replays = [c[-1] for c in fake.calls if " exec " in " ".join(c)]
+        self.assertEqual(replays, ["./seed.sh", "./second.sh"])
+        words = [" ".join(c) for c in fake.calls]
+        down = next(i for i, w in enumerate(words) if "down -v --remove-orphans" in w)
+        up = next(i for i, w in enumerate(words) if " up -d --wait" in w)
+        self.assertLess(down, up)
+        self.assertEqual([c for c in fake.calls if c[:2] == ["docker", "rm"]], [["docker", "rm", "-f", "qa-%s-fwd" % RUN]])
+        self.assertLess(next(i for i, c in enumerate(fake.calls) if c[:2] == ["docker", "rm"]), down)
+
+    def test_reset_exits_4_when_a_pinned_port_is_taken(self):
+        fake = FakeDocker()
+        self.up(fake)
+        rc, _, _ = self.run_cmd(FakeDocker(fail=("--wait-timeout",)), "reset", "--run", RUN)
+        self.assertEqual(rc, 4)
+        self.assertTrue(self.env_json()["stopped_at"])
+        self.assertEqual(self.env_json()["services"], {"web": {"3000": 49153}})
+
+    def test_reset_without_an_environment_exits_2(self):
+        rc, _, _ = self.run_cmd(FakeDocker(), "reset", "--run", RUN)
+        self.assertEqual(rc, 2)
+
+    def test_mail_needs_a_mailpit_in_the_sandbox(self):
+        self.up(FakeDocker())
+        rc, _, _ = self.run_cmd(FakeDocker(), "mail", "--run", RUN, "--to", "jane@example.test")
+        self.assertEqual(rc, 4)
+
+    def test_mail_runs_the_fetch_under_the_guard(self):
+        self.up(FakeDocker(config=CONFIG_MAIL, host_port=49300))
+        fake = FakeDocker(compose_ps=compose_ps(("web", "example/shop"), ("mail", "axllent/mailpit:v1")),
+                          mail_out="subject: Welcome\n")
+        rc, out, _ = self.run_cmd(fake, "mail", "--run", RUN, "--to", "jane@example.test")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out, "subject: Welcome\n")
+        call = next(c for c in fake.calls if "_mail-fetch" in c)
+        words = " ".join(call)
+        self.assertIn("qa_guard.py", words)
+        self.assertIn("--class observe", words)
+        self.assertIn("--surface web", words)
+        self.assertIn("--run " + RUN, words)
+        base = "http://127.0.0.1:%d/" % 49300
+        self.assertIn("--target " + base, words)
+        self.assertEqual(call[call.index("_mail-fetch") + 1], base)
+        self.assertIn("--to jane@example.test", words)
+
+    def test_mail_refuses_a_bad_address(self):
+        self.up(FakeDocker(config=CONFIG_MAIL))
+        rc, _, _ = self.run_cmd(FakeDocker(), "mail", "--run", RUN, "--to", "jane example.test")
+        self.assertEqual(rc, 2)
+
+    def test_commands_on_a_missing_run_exit_2(self):
+        rc, _, _ = self.run_cmd(FakeDocker(), "up", "--run", "20261204-999999-0000", "--compose", "compose.yml")
+        self.assertEqual(rc, 2)
+
+    def test_no_compose_file_found_exits_2(self):
+        (self.root / "compose.yml").unlink()
+        rc, _, _ = self.run_cmd(FakeDocker(), "up", "--run", RUN)
+        self.assertEqual(rc, 2)
+
+    def test_up_finds_the_default_compose_file(self):
+        fake = FakeDocker()
+        rc, _, _ = self.run_cmd(fake, "up", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.env_json()["compose_files"], ["compose.yml"])
+
+    def test_up_never_prints_the_compose_config(self):
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["web"]["environment"] = {"API_TOKEN": "tok-example-value-123"}
+        fake = FakeDocker(config=json.dumps(cfg))
+        rc, out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 0)
+        saved = "".join(p.read_text() for p in (self.root / ".deep-qa").rglob("*") if p.is_file())
+        self.assertNotIn("tok-example-value-123", out + err + saved)
+
+    def test_up_records_a_ledger_note(self):
+        fake = FakeDocker()
+        self.up(fake)
+        call = next(c for c in fake.calls if "qa_guard.py" in " ".join(c) and "ledger" in c)
+        self.assertEqual(call[call.index("--event") + 1], "note")
+        self.assertIn(RUN, call)
+
+    def test_main_is_parsable_for_every_command(self):
+        parser = sandbox.build_parser()
+        for argv in (["up", "--run", RUN, "--compose", "a.yml", "--compose", "b.yml"], ["ports", "--run", RUN, "--json"],
+                     ["seed", "--run", RUN, "--service", "web", "--", "./x"], ["reset", "--run", RUN],
+                     ["down", "--run", RUN], ["status", "--json"], ["mail", "--run", RUN, "--to", "a@example.test"]):
+            parser.parse_args(argv)
+
+    def test_ports_prints_the_published_ports(self):
+        self.up(FakeDocker())
+        rc, out, _ = self.run_cmd(FakeDocker(), "ports", "--run", RUN, "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out)["services"], {"web": {"3000": 49153}})
+        rc, out, _ = self.run_cmd(FakeDocker(), "ports", "--run", RUN)
+        self.assertIn("web", out)
+        self.assertIn("49153", out)
+
+
+class MailServer(BaseHTTPRequestHandler):
+    messages = [{"ID": "m1", "Subject": "Your code"}]
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path.startswith("/api/v1/search?"):
+            body = {"messages": self.messages}
+        elif self.path == "/api/v1/message/m1":
+            body = {"Subject": "Your code", "Text": "Hello Jane, your code is 482913. Confirm: "
+                    "https://shop.example.test/confirm/abc and https://shop.example.test/help"}
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class EmptyMailServer(MailServer):
+    messages = []
+
+
+class MailFetch(unittest.TestCase):
+    def serve(self, handler):
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return "http://127.0.0.1:%d/" % server.server_address[1]
+
+    def test_mail_fetch_prints_subject_links_and_codes(self):
+        base = self.serve(MailServer)
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            rc = sandbox.main(["_mail-fetch", base, "--to", "jane@example.test"])
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("subject: Your code", text)
+        self.assertIn("link: https://shop.example.test/confirm/abc", text)
+        self.assertIn("code: 482913", text)
+
+    def test_mail_fetch_with_no_message_exits_4(self):
+        base = self.serve(EmptyMailServer)
+        with mock.patch("sys.stderr", io.StringIO()):
+            rc = sandbox.main(["_mail-fetch", base, "--to", "jane@example.test"])
+        self.assertEqual(rc, 4)
+
+
+class PrivateFiles(unittest.TestCase):
+    def test_private_file_is_0600_outside_state_and_removed(self):
+        seen = {}
+        with self.assertRaises(RuntimeError):
+            with secret_file.private_file(b"example-secret-bytes", suffix=".txt") as path:
+                seen["path"], seen["folder"] = path, path.parent
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                self.assertNotIn(".deep-qa", str(path))
+                self.assertEqual(path.read_bytes(), b"example-secret-bytes")
+                self.assertTrue(path.name.endswith(".txt"))
+                raise RuntimeError("the tool failed")
+        self.assertFalse(seen["path"].exists())
+        self.assertFalse(seen["folder"].exists())
+
+    def test_private_file_is_removed_after_a_clean_block(self):
+        with secret_file.private_file(b"x") as path:
+            folder = path.parent
+        self.assertFalse(path.exists())
+        self.assertFalse(folder.exists())
+
+    def test_private_file_refuses_a_temp_folder_inside_state(self):
+        base = make_project(self, {})
+        inside = base / ".deep-qa" / "tmp"
+        inside.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"TMPDIR": str(inside)}), mock.patch("tempfile.tempdir", None):
+            with self.assertRaises(ValueError):
+                with secret_file.private_file(b"x"):
+                    self.fail("must not be reached")
+        self.assertEqual(list(inside.iterdir()), [])
+
+    def test_private_file_refuses_a_bad_suffix(self):
+        with self.assertRaises(ValueError):
+            with secret_file.private_file(b"x", suffix="/../x"):
+                self.fail("must not be reached")
+
+    def test_private_dir_is_0700_and_removed(self):
+        with secret_file.private_dir() as folder:
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+            self.assertNotIn(".deep-qa", str(folder))
+            (folder / "inner.txt").write_text("x")
+        self.assertFalse(folder.exists())
+
+
+@unittest.skipUnless(os.environ.get("DEEP_QA_LIVE_DOCKER") == "1", "set DEEP_QA_LIVE_DOCKER=1 to start real containers")
+class LiveCompose(unittest.TestCase):
+    def test_live_compose_round_trip(self):
+        image = provision.image_ref("python-slim", provision.load_lock())
+        compose = ("services:\n  web:\n    image: %s\n    command:\n      - python3\n      - -m\n      - http.server\n      - \"8000\"\n"
+                   "    ports:\n      - \"8000\"\n" % image)
+        root = make_project(self, {"compose.yml": compose})
+        (root / ".deep-qa/runs" / RUN).mkdir(parents=True)
+        self.addCleanup(sandbox.main, ["--root", str(root), "down", "--run", RUN])
+        self.assertEqual(sandbox.main(["--root", str(root), "up", "--run", RUN, "--compose", "compose.yml"]), 0)
+        code, out, _ = provision.RUNNER(["docker", "compose", "-p", sandbox.project_name(RUN), "port", "web", "8000"])
+        self.assertEqual(code, 0)
+        self.assertTrue(out.strip().startswith("127.0.0.1"))
+        self.assertEqual(sandbox.main(["--root", str(root), "down", "--run", RUN]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

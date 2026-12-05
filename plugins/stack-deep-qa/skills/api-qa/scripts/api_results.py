@@ -1,0 +1,1047 @@
+"""Schemathesis, CATS and Hurl output turned into finding candidates, and candidates turned into replays.
+
+`candidates` reads what `api_cmd.py` left in one `runs/<run>/api/<tool>/<n>/` folder and returns
+`{candidates, skipped, files, over_limit}`:
+
+- Schemathesis: every `*.ndjson` file (`--report ndjson` writes `ndjson-<timestamp>.ndjson`). The reader does not
+  depend on event names, which changed in 4.34.0: a check is any object with a `name` in `CHECK_ORACLES` and a
+  `status` of `failure` or `failed`. Where the check keeps its context elsewhere, the reader takes it from there: the
+  real `ScenarioFinished` event holds `recorder.checks[<case id>]` with the check and its `failure_info.failure`,
+  `recorder.cases[<case id>].value` with the method and the path template, and `recorder.interactions[<case id>]` with
+  the request and the response; the seed is in the `Initialize` line. A flat check that carries its own `label`,
+  `message`, `request` and `response` reads too.
+- CATS: every `Test<N>.json` (`result` `error` is a candidate, `warn` an observation, anything else is ignored).
+- Hurl: `report.json`, one candidate per failed assert, signature `<file>:<line>`.
+
+Each candidate has the finding fields of `findings.CANDIDATE_FIELDS` plus `id` (`API-` and 8 hex digits of the signature's
+sha16), `invocation` (what the folder's `invocation.json` says, names only), `oracle_level` 1, `reproductions`
+`{"passed": 1, "attempts": 1}`, `seed` when Schemathesis printed one, and, for a failed Hurl assert, `source` (the
+checked input that ran). `findings.from_candidate` turns a candidate into a finding. A security candidate (BOLA, ignored
+auth, CATS authentication bypass and security headers) carries `evidence`: the masked check, case, request and response
+(header names only) in `evidence/api/<tool>/<sig16>.json` of the run.
+
+`replay` turns a candidate into the cheapest repeat that can reproduce it. A Hurl file `runs/<run>/api/replay/<id>.hurl` for
+`http-5xx`, `ignored-auth`, `bola` and `hurl-assert` (`{"hurl": path}`, plus `"roles"` for `bola`); a replay file names the
+base URL as `{{base_url}}` and the credential as `{{token}}`, never holds a value, and passes `api_cmd.check_hurl` before it
+is written. Otherwise an `api_cmd.py` command line (`{"argv": [...]}`): a `cats` candidate (oracle `cats` or
+`invocation.tool` `cats`) replays as `cats ... --paths <its path>`, since only CATS has its fuzzers; an `http-5xx`,
+`ignored-auth` or `bola` candidate on POST, PUT or PATCH that has a Schemathesis invocation and a seed replays as the seeded
+`schemathesis` command (a Hurl file would carry no body), with `--peers` from `invocation.peers` for `bola`; every other
+oracle replays as `schemathesis`. Every `schemathesis` command passes `--checks` with the candidate's own check name.
+
+Everything read here is untrusted: tool output and candidate files are bounded in size, nesting, line length and number
+of results, strict UTF-8, read only from regular files that are not symlinks, and every text passes `masking.mask_text`.
+`candidates --dir` must resolve inside `runs/<run>/api/`.
+
+Exit codes: 0 ok, 2 usage (a folder outside the run's `api/`, a bad id, a candidate that cannot be replayed), 5 no input
+could be read or the state cannot be written.
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import base64
+import binascii
+import hashlib
+import json
+import os
+import re
+import stat
+import tempfile
+import unicodedata
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
+
+_HERE = Path(__file__).resolve().parent
+for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
+    if str(_folder) not in sys.path:
+        sys.path.insert(0, str(_folder))
+
+from api_cmd import Refused, check_hurl  # noqa: E402
+from app_model import norm_path  # noqa: E402
+from common import confine_out, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
+import findings  # noqa: E402
+from masking import mask_text, mask_text_keep_refs  # noqa: E402
+
+CHECK_ORACLES = {
+    "not_a_server_error": "http-5xx",
+    "status_code_conformance": "status-code",
+    "response_schema_conformance": "schema-violation",
+    "negative_data_rejection": "negative-data-accepted",
+    "ignored_auth": "ignored-auth",
+    "use_after_free": "use-after-free",
+    "object_level_authorization": "bola",
+}
+SECURITY_CWE = {"ignored-auth": "CWE-287", "bola": "CWE-639"}
+SEVERITY = {"http-5xx": "high", "bola": "high", "ignored-auth": "high", "use-after-free": "medium",
+            "negative-data-accepted": "medium", "status-code": "low", "schema-violation": "low",
+            "hurl-assert": "medium"}
+EXPECTED = {
+    "http-5xx": "no server error response",
+    "status-code": "a status code the schema declares",
+    "schema-violation": "a response that matches the declared schema",
+    "negative-data-accepted": "invalid input is rejected with a client error",
+    "ignored-auth": "401 or 403 for a request without valid credentials",
+    "use-after-free": "404 for a resource that was deleted",
+    "bola": "no role reads an object that another role owns",
+}
+MAX_CANDIDATES = 500
+LIMITS = {"ndjson_bytes": 64 * 1024 * 1024, "line_bytes": 1024 * 1024, "depth": 64, "nodes": 200000,
+          "cats_files": 5000, "cats_bytes": 4 * 1024 * 1024, "hurl_bytes": 16 * 1024 * 1024, "hurl_files": 1000,
+          "hurl_entries": 5000, "invocation_bytes": 65536, "candidates_bytes": 32 * 1024 * 1024,
+          "folder_entries": 20000, "checks_per_case": 50}
+HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+HURL_ORACLES = ("http-5xx", "ignored-auth", "bola", "hurl-assert")
+BODY_ORACLES = ("http-5xx", "ignored-auth", "bola")
+BODY_METHODS = ("POST", "PUT", "PATCH")
+CHECK_NAMES = {oracle: check for check, oracle in CHECK_ORACLES.items()}
+FAILED = ("failure", "failed")
+SEVERITY_RANK = {name: n for n, name in enumerate(findings.SEVERITIES)}
+TOOLS = ("schemathesis", "cats", "hurl")
+TEXT_CHARS = 300
+TITLE_CHARS = 160
+EVIDENCE_TEXT = 2000
+ID_RE = re.compile(r"API-[0-9a-f]{8}", re.ASCII)
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_LABEL = re.compile(r"\s*([A-Za-z]+)\s+(/\S*)\s*")
+_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
+_ROLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", re.ASCII)
+_CATS_FILE = re.compile(r"Test[A-Za-z0-9_-]{0,60}\.json", re.ASCII)
+_NDJSON_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}\.ndjson", re.ASCII)
+_CATS_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+;=:@%/{}-]{0,300}", re.ASCII)
+_URL_TARGET = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@%/?-]{0,2000}", re.ASCII)
+_FILE_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+
+
+class _Skip(Exception):
+    """A file or line that is not read."""
+
+
+# ---------------------------------------------------------------- small readers of untrusted JSON
+
+def _dict(value: object) -> Dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value: object) -> List[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _str(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _int(value: object) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _status(value: object) -> Optional[int]:
+    code = _int(value)
+    return code if code is not None and 100 <= code <= 599 else None
+
+
+def _clip(text: object, limit: int = TEXT_CHARS) -> str:
+    """One masked line of at most `limit` characters."""
+    return mask_text(re.sub(r"\s+", " ", _ANSI.sub("", str(text))).strip())[:limit]
+
+
+def _sha16(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _has_control(text: str) -> bool:
+    return any(unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zl", "Zp") for c in text)
+
+
+def _regular(path: Path) -> bool:
+    """A regular file that is not a symlink."""
+    try:
+        return stat.S_ISREG(os.lstat(str(path)).st_mode)
+    except OSError:
+        return False
+
+
+def _open_regular(path: Path):
+    """The file opened for reading without following a symlink, or None when it is not a regular file."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+    except OSError:
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb")
+
+
+def _files(folder: Path, pattern: "re.Pattern[str]") -> Tuple[List[Path], int]:
+    """`(regular files of `folder` whose name matches, entries skipped)`: a symlink, a directory or a special file
+    that carries a matching name is skipped and counted; non-matching names are ignored."""
+    found: List[Path] = []
+    skipped = 0
+    try:
+        with os.scandir(str(folder)) as entries:
+            for seen, entry in enumerate(entries):
+                if seen >= LIMITS["folder_entries"]:
+                    skipped += 1
+                    break
+                if pattern.fullmatch(entry.name) is None:
+                    continue
+                try:
+                    plain = entry.is_file(follow_symlinks=False) and not entry.is_symlink()
+                except OSError:
+                    plain = False
+                if plain:
+                    found.append(Path(entry.path))
+                else:
+                    skipped += 1
+    except OSError:
+        return [], 0
+    found.sort(key=lambda p: (len(p.name), p.name))
+    return found, skipped
+
+
+def _inside_api(folder: Path, run_dir: Path) -> Path:
+    """`folder` resolved; ValueError unless it lies inside `<run>/api/` (a symlink on the way is resolved first)."""
+    api = (Path(run_dir) / "api").resolve()
+    real = Path(folder).resolve()
+    try:
+        real.relative_to(api)
+    except ValueError:
+        raise ValueError("the folder must be inside the run's api/ folder") from None
+    return real
+
+
+# ---------------------------------------------------------------- routes, uris, evidence
+
+def _route(method: object, path: object) -> Optional[str]:
+    if not isinstance(method, str) or method.upper() not in HTTP_METHODS or not isinstance(path, str) or not path:
+        return None
+    try:
+        return "%s %s" % (method.upper(), norm_path(path))
+    except ValueError:
+        return None
+
+
+def _route_of_label(label: object) -> Optional[str]:
+    found = _LABEL.fullmatch(label) if isinstance(label, str) and len(label) < 500 else None
+    return _route(found.group(1), found.group(2)) if found else None
+
+
+def _good_uri(uri: object) -> Optional[str]:
+    """The masked absolute http(s) URL, or None when it is not one the findings accept."""
+    if not isinstance(uri, str) or not uri or len(uri) > 2000:
+        return None
+    if "\\" in uri or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in uri):
+        return None
+    try:
+        parts = urlsplit(uri)
+        parts.port  # noqa: B018  (raises ValueError on a bad port)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
+        return None
+    return mask_text(uri)
+
+
+def _status_class(code: Optional[int]) -> str:
+    return "%dxx" % (code // 100) if code is not None else "none"
+
+
+def _header_names(headers: object) -> List[str]:
+    """Names only: a mapping's keys, or the `key` of each `{key, value}` or `{name, value}` pair."""
+    names: List[str] = []
+    if isinstance(headers, dict):
+        names = [k for k in headers if isinstance(k, str)]
+    elif isinstance(headers, list):
+        for item in headers:
+            item = _dict(item)
+            name = item.get("key", item.get("name"))
+            if isinstance(name, str):
+                names.append(name)
+    return sorted({_clip(n, 80) for n in names})[:60]
+
+
+def _content_text(value: object) -> str:
+    """A response body as masked text: a string, or Schemathesis's `{"$base64": ...}`."""
+    text = ""
+    if isinstance(value, str):
+        text = value
+    elif isinstance(value, dict) and isinstance(value.get("$base64"), str):
+        try:
+            text = base64.b64decode(value["$base64"][:200000], validate=True)[:EVIDENCE_TEXT * 4].decode("utf-8", "replace")
+        except (binascii.Error, ValueError):
+            text = ""
+    elif isinstance(value, (dict, list)):
+        text = json.dumps(value, separators=(",", ":"))[:EVIDENCE_TEXT * 4]
+    return mask_text(text)[:EVIDENCE_TEXT]
+
+
+def _mask_deep(value: Any, depth: int = 0) -> Any:
+    if isinstance(value, str):
+        return _clip(value, EVIDENCE_TEXT)
+    if depth > 6:
+        return None
+    if isinstance(value, dict):
+        return {_clip(k, 80): _mask_deep(v, depth + 1) for k, v in list(value.items())[:40]}
+    if isinstance(value, list):
+        return [_mask_deep(v, depth + 1) for v in value[:40]]
+    return value if value is None or isinstance(value, (bool, int, float)) else None
+
+
+# ---------------------------------------------------------------- the candidate builder
+
+class _Builder:
+    """Collects candidates one per (oracle, route, signature) and writes the evidence of the ones that stay."""
+
+    def __init__(self, tool: str, run_dir: Path, invocation: Dict[str, Any]) -> None:
+        self.tool = tool
+        self.run_dir = Path(run_dir)
+        self.invocation = invocation
+        self.found: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self.proof: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        self.over = 0
+        self.invalid = 0
+
+    def add(self, *, oracle: str, route: str, signature: str, kind: str, severity: str, title: str, expected: str,
+            actual: str, cwe: Optional[str] = None, rule_id: Optional[str] = None, uri: Optional[str] = None,
+            method: Optional[str] = None, file: Optional[str] = None, line: Optional[int] = None,
+            seed: Optional[int] = None, source: Optional[str] = None, proof: Optional[Dict[str, Any]] = None) -> None:
+        key = (oracle, route, signature)
+        if key in self.found:
+            return
+        if len(self.found) >= MAX_CANDIDATES:
+            self.over += 1
+            return
+        location: Dict[str, Any] = {}
+        if method in HTTP_METHODS:
+            location["method"] = method
+        if uri:
+            location["uri"] = uri
+        if file:
+            location["file"] = file
+        if line:
+            location["line"] = line
+        fields: Dict[str, Any] = {
+            "id": "API-" + _sha16(signature)[:8], "title": re.sub(r"\s+", " ", title).strip()[:findings.MAX_TITLE],
+            "surface": "api", "kind": kind, "severity": severity, "oracle": oracle, "route": route,
+            "signature": signature, "expected": expected, "actual": actual, "oracle_level": 1,
+            "reproductions": {"passed": 1, "attempts": 1}}
+        if cwe:
+            fields["cwe"] = cwe
+        if rule_id:
+            fields["rule_id"] = rule_id
+        if location:
+            fields["location"] = location
+        if seed is not None:
+            fields["seed"] = seed
+        if source:
+            fields["source"] = source
+        fields["invocation"] = self.invocation
+        self.found[key] = fields
+        if proof is not None:
+            self.proof[key] = proof
+
+    def build(self) -> List[Dict[str, Any]]:
+        built: List[Dict[str, Any]] = []
+        for key, fields in self.found.items():
+            if fields["kind"] == "security":
+                fields["evidence"] = [self.write_evidence(key, self.proof.get(key) or {})]
+            try:
+                findings.normalize(findings.from_candidate(fields, confidence="low", oracle_level=1, reproductions=1))
+            except findings.FindingError:
+                self.invalid += 1
+                continue
+            built.append(fields)
+        built.sort(key=lambda c: (SEVERITY_RANK[c["severity"]], c["oracle"], c["signature"]))
+        return built
+
+    def write_evidence(self, key: Tuple[str, str, str], proof: Dict[str, Any]) -> str:
+        oracle, route, signature = key
+        name = _sha16(signature) + ".json"
+        folder = self.run_dir / "evidence" / "api" / self.tool
+        os.makedirs(str(folder), mode=0o755, exist_ok=True)
+        document = {"tool": self.tool, "oracle": oracle, "route": _clip(route, 200), "signature": _clip(signature, 300)}
+        document.update(_mask_deep(proof))
+        write_json_atomic(folder / name, document)
+        return "evidence/api/%s/%s" % (self.tool, name)
+
+
+# ---------------------------------------------------------------- Schemathesis
+
+def _failed(node: Dict[str, Any]) -> bool:
+    return isinstance(node.get("name"), str) and node["name"] in CHECK_ORACLES and node.get("status") in FAILED
+
+
+def _nearest(link: Any, *keys: str) -> Optional[Dict[str, Any]]:
+    """The nearest enclosing object that holds one of `keys`."""
+    while link is not None:
+        node, link = link
+        if any(key in node for key in keys):
+            return node
+    return None
+
+
+def _labels_up(link: Any) -> List[Any]:
+    out: List[Any] = []
+    while link is not None:
+        node, link = link
+        out.append(node.get("label"))
+    return out
+
+
+class _Schemathesis:
+    def __init__(self, builder: _Builder) -> None:
+        self.builder = builder
+        self.seed: Optional[int] = None
+        self.skipped = 0
+        self.files = 0
+
+    def read(self, path: Path) -> None:
+        handle = _open_regular(path)
+        if handle is None:
+            self.skipped += 1
+            return
+        self.files += 1
+        total = 0
+        with handle:
+            while True:
+                chunk = handle.readline(LIMITS["line_bytes"] + 1)
+                if not chunk:
+                    return
+                total += len(chunk)
+                if total > LIMITS["ndjson_bytes"]:
+                    self.skipped += 1
+                    return
+                if len(chunk) > LIMITS["line_bytes"] and not chunk.endswith(b"\n"):
+                    self.skipped += 1
+                    while chunk and not chunk.endswith(b"\n"):          # drop the rest of the line, a block at a time
+                        chunk = handle.readline(LIMITS["line_bytes"])
+                        total += len(chunk)
+                    continue
+                if not chunk.strip():
+                    continue
+                try:
+                    obj = loads_bounded(chunk.decode("utf-8"), LIMITS["depth"])
+                    self.walk(obj)
+                except (ValueError, RecursionError, _Skip):
+                    self.skipped += 1
+
+    def walk(self, root: object) -> None:
+        handled: set = set()
+        stack: List[Tuple[Any, Any]] = [(root, None)]
+        visited = 0
+        while stack:
+            node, link = stack.pop()
+            visited += 1
+            if visited > LIMITS["nodes"]:
+                raise _Skip("too many nodes")
+            if isinstance(node, dict):
+                seed = _int(node.get("seed"))
+                if seed is not None and 0 <= seed < 2 ** 63:
+                    self.seed = seed
+                checks = node.get("checks")
+                if isinstance(checks, dict):
+                    for case_id, items in checks.items():
+                        for item in _list(items)[:LIMITS["checks_per_case"]]:
+                            if isinstance(item, dict):
+                                handled.add(id(item))
+                                if _failed(item):
+                                    self.check(item, case_id if isinstance(case_id, str) else "", node, link)
+                if id(node) not in handled and _failed(node):
+                    self.check(node, "", _nearest(link, "interactions", "cases"), link)
+                inner = (node, link)
+                for value in reversed(list(node.values())):
+                    if isinstance(value, (dict, list)):
+                        stack.append((value, inner))
+            elif isinstance(node, list):
+                for value in reversed(node):
+                    if isinstance(value, (dict, list)):
+                        stack.append((value, link))
+
+    def check(self, check: Dict[str, Any], case_id: str, scope: Optional[Dict[str, Any]], link: Any) -> None:
+        oracle = CHECK_ORACLES[check["name"]]
+        failure = _dict(_dict(check.get("failure_info")).get("failure")) or _dict(check.get("failure"))
+        scope = scope or {}
+        cases, interactions = _dict(scope.get("cases")), _dict(scope.get("interactions"))
+        failing = _str(failure.get("case_id")) or case_id            # BOLA: the peer's request is the failing one
+        case = _dict(_dict(cases.get(failing)).get("value")) or _dict(_dict(cases.get(case_id)).get("value"))
+        route = _route_of_label(check.get("label")) or _route_of_label(failure.get("operation")) \
+            or _route(case.get("method"), case.get("path")) or _route_of_label(scope.get("label")) \
+            or next((r for r in (_route_of_label(x) for x in _labels_up(link)) if r), None)
+        if route is None:
+            self.skipped += 1
+            return
+        request = _dict(check.get("request")) or _dict(_dict(interactions.get(failing)).get("request")) \
+            or _dict(_dict(interactions.get(case_id)).get("request"))
+        response = _dict(check.get("response")) or _dict(_dict(interactions.get(failing)).get("response")) \
+            or _dict(_dict(interactions.get(case_id)).get("response"))
+        status = _status(response.get("status_code"))
+        message = _clip(check.get("message") or failure.get("message") or failure.get("title") or "")
+        method = route.split(" ", 1)[0]
+        uri = _good_uri(request.get("uri", request.get("url")))
+        kind = "security" if oracle in SECURITY_CWE else "bug"
+        where = "HTTP %s" % status if status is not None else "a response"
+        proof = None
+        if kind == "security":
+            proof = {"check": {"name": check["name"], "status": _clip(check.get("status"), 20),
+                               "failure": {k: failure.get(k) for k in ("type", "code", "operation", "title", "message",
+                                                                       "case_id", "severity")}},
+                     "case": {k: case.get(k) for k in ("id", "method", "path", "auth_identity")},
+                     "request": {"method": request.get("method"), "uri": request.get("uri", request.get("url")),
+                                 "header_names": _header_names(request.get("headers"))},
+                     "response": {"status_code": status, "header_names": _header_names(response.get("headers")),
+                                  "content": _content_text(response.get("content"))}}
+        self.builder.add(
+            oracle=oracle, route=route, signature="%s|%s|%s" % (oracle, route, _status_class(status)), kind=kind,
+            severity=SEVERITY[oracle], title="%s: %s" % (oracle, route)[:TITLE_CHARS], rule_id=check["name"],
+            expected=EXPECTED[oracle], actual=_clip("%s from %s%s" % (where, route, ": " + message if message else "")),
+            cwe=SECURITY_CWE.get(oracle), uri=uri, method=method, seed=self.seed, proof=proof)
+
+
+# ---------------------------------------------------------------- CATS
+
+def _cats_security(fuzzer: str) -> Tuple[str, str, Optional[str]]:
+    """`(kind, severity, cwe)` of an error of this fuzzer."""
+    if "BypassAuthentication" in fuzzer:
+        return "security", "high", "CWE-287"
+    if "SecurityHeaders" in fuzzer:
+        return "security", "low", "CWE-693"
+    return "bug", "medium", None
+
+
+def _cats_case(builder: _Builder, document: Dict[str, Any]) -> bool:
+    result = _str(document.get("result")).lower()
+    if result not in ("error", "warn"):
+        return True
+    fuzzer = _str(document.get("fuzzer"))
+    if _NAME.fullmatch(fuzzer) is None:
+        return False
+    request, response = _dict(document.get("request")), _dict(document.get("response"))
+    method = _str(request.get("httpMethod")).upper()
+    if method not in HTTP_METHODS:
+        method = _str(response.get("httpMethod")).upper()
+    url = request.get("url") if isinstance(request.get("url"), str) else document.get("fullRequestPath")
+    path = next((p for p in (document.get("contractPath"), document.get("path")) if isinstance(p, str)
+                 and p.startswith("/")), None)
+    if path is None and isinstance(url, str) and "://" in url:
+        path = urlsplit(url).path or "/"
+    route = _route(method, path)
+    if route is None:
+        return False
+    code = _status(response.get("responseCode"))
+    kind, severity, cwe = _cats_security(fuzzer) if result == "error" else ("observation", "info", None)
+    reason, details = _clip(document.get("resultReason"), 120), _clip(document.get("resultDetails"))
+    proof = None
+    if kind == "security":
+        proof = {"scenario": _clip(document.get("scenario")), "expected": _clip(document.get("expectedResult")),
+                 "result": result, "reason": reason, "details": details, "fuzzer": fuzzer,
+                 "request": {"method": method, "url": url, "header_names": _header_names(request.get("headers")),
+                             "payload": _clip(request.get("payload"), EVIDENCE_TEXT)},
+                 "response": {"status_code": code, "header_names": _header_names(response.get("headers")),
+                              "content": _content_text(response.get("jsonBody"))}}
+    builder.add(
+        oracle="cats", route=route, signature="%s|%s|%s" % (fuzzer, route, _status_class(code)), kind=kind,
+        severity=severity, title="cats %s: %s" % (fuzzer, route)[:TITLE_CHARS], rule_id=fuzzer,
+        expected=_clip(document.get("expectedResult")) or "the response the contract describes",
+        actual=_clip("%s%s%s" % ("HTTP %d: " % code if code is not None else "", reason, ": " + details if details else "")),
+        cwe=cwe, uri=_good_uri(url), method=method, proof=proof)
+    return True
+
+
+def _read_cats(builder: _Builder, folder: Path) -> Tuple[int, int]:
+    files, skipped = _files(folder, _CATS_FILE)
+    if len(files) > LIMITS["cats_files"]:
+        skipped += len(files) - LIMITS["cats_files"]
+        files = files[:LIMITS["cats_files"]]
+    read = 0
+    for path in files:
+        try:
+            document = read_bounded_json(path, LIMITS["cats_bytes"], LIMITS["depth"])
+        except (ValueError, OSError, RecursionError):
+            skipped += 1
+            continue
+        read += 1
+        if not isinstance(document, dict) or not _cats_case(builder, document):
+            skipped += 1
+    return read, skipped
+
+
+# ---------------------------------------------------------------- Hurl
+
+def _read_hurl(builder: _Builder, folder: Path, run_root: Path) -> Tuple[int, int]:
+    path = folder / "report.json"
+    if not _regular(path):
+        return 0, 0 if not os.path.lexists(str(path)) else 1
+    try:
+        document = read_bounded_json(path, LIMITS["hurl_bytes"], LIMITS["depth"])
+    except (ValueError, OSError, RecursionError):
+        return 0, 1
+    if not isinstance(document, list):
+        return 0, 1
+    skipped = 0
+    for result in document[:LIMITS["hurl_files"]]:
+        result = _dict(result)
+        name = _FILE_CHARS.sub("_", _str(result.get("filename")).replace("\\", "/").rsplit("/", 1)[-1])[:100]
+        if not name.strip("."):
+            skipped += 1
+            continue
+        source = _hurl_source(folder, run_root, name)
+        for entry in _list(result.get("entries"))[:LIMITS["hurl_entries"]]:
+            entry = _dict(entry)
+            call = _dict(_list(entry.get("calls"))[-1]) if _list(entry.get("calls")) else {}
+            request = _dict(call.get("request"))
+            method = _str(request.get("method")).upper()
+            url = request.get("url")
+            route = None
+            if method in HTTP_METHODS and isinstance(url, str):
+                try:
+                    route = _route(method, urlsplit(url).path or "/")
+                except ValueError:
+                    route = None
+            for assertion in _list(entry.get("asserts")):
+                assertion = _dict(assertion)
+                line = _int(assertion.get("line"))
+                if assertion.get("success") is not False or line is None or line < 1:
+                    continue
+                signature = "%s:%d" % (name, line)
+                message = _clip(assertion.get("message") or "an assert failed")
+                builder.add(
+                    oracle="hurl-assert", route=route or "UNKNOWN /", signature=signature, kind="bug",
+                    severity=SEVERITY["hurl-assert"], title="hurl-assert: %s" % signature,
+                    expected="every assert of the entry holds", actual=message, uri=_good_uri(url),
+                    method=method if method in HTTP_METHODS else None, file=name, line=line, source=source)
+    return 1, skipped
+
+
+def _hurl_source(folder: Path, run_root: Path, name: str) -> Optional[str]:
+    """The path, relative to the run, of the checked input a Hurl run executed; None when it is not there."""
+    copy = folder / "in" / name
+    if not _regular(copy):
+        return None
+    try:
+        return str(copy.resolve().relative_to(run_root))
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------- invocation.json
+
+def _plain(value: object, limit: int = 300) -> Optional[str]:
+    if not isinstance(value, str) or not value or len(value) > limit or _has_control(value):
+        return None
+    return value
+
+
+def _invocation(folder: Path) -> Dict[str, Any]:
+    """The names `invocation.json` records, validated: a key whose value is not plain text is left out."""
+    path = folder / "invocation.json"
+    if not _regular(path):
+        return {}
+    try:
+        document = _dict(read_bounded_json(path, LIMITS["invocation_bytes"], 16))
+    except (ValueError, OSError, RecursionError):
+        return {}
+    out: Dict[str, Any] = {}
+    for key in ("tool", "service", "spec_path", "role", "target", "cls"):
+        text = _plain(document.get(key))
+        if text is not None:
+            out[key] = text
+    spec = document.get("spec")
+    if isinstance(spec, list):
+        names = [_plain(x) for x in spec[:100]]
+        if all(n is not None for n in names):
+            out["spec"] = names
+    elif _plain(spec) is not None:
+        out["spec"] = spec
+    peers = document.get("peers")
+    if isinstance(peers, list):
+        roles = [_plain(p, 63) for p in peers[:20]]
+        if all(r is not None for r in roles):
+            out["peers"] = roles
+    port = document.get("port")
+    if _int(port) is not None and 0 < port < 65536:
+        out["port"] = port
+    elif isinstance(port, str) and port.isascii() and port.isdigit() and 0 < int(port) < 65536:
+        out["port"] = int(port)
+    return out
+
+
+# ---------------------------------------------------------------- public: candidates
+
+def candidates(tool: str, folder: Path, *, run_dir: Path) -> dict:
+    """The candidates of one tool folder: `{candidates, skipped, files, over_limit}`.
+
+    `skipped` counts what was not read: a line or file that is too big, nested too deep, not UTF-8 JSON or not the
+    expected shape, a symlink or special file under a name the tool uses, and a check or case with no usable route.
+    `files` is the number of input files that were opened, `over_limit` the candidates beyond `MAX_CANDIDATES`.
+    ValueError for an unknown tool or a folder outside `<run>/api/`."""
+    if tool not in TOOLS:
+        raise ValueError("tool must be one of %s" % ", ".join(TOOLS))
+    run_dir = Path(run_dir)
+    real = _inside_api(folder, run_dir)
+    builder = _Builder(tool, run_dir, _invocation(real))
+    skipped = 0
+    opened = 0
+    if tool == "schemathesis":
+        reader = _Schemathesis(builder)
+        names, skipped = _files(real, _NDJSON_FILE)
+        for path in names:
+            reader.read(path)
+        skipped += reader.skipped
+        opened = reader.files
+    elif tool == "cats":
+        opened, skipped = _read_cats(builder, real)
+    else:
+        opened, skipped = _read_hurl(builder, real, run_dir.resolve())
+    built = builder.build()
+    return {"candidates": built, "skipped": skipped + builder.invalid, "files": opened, "over_limit": builder.over}
+
+
+# ---------------------------------------------------------------- public: replay
+
+def _need_text(value: object, what: str, limit: int = 400) -> str:
+    """Plain one-line text that cannot be mistaken for an option; ValueError otherwise."""
+    if not isinstance(value, str) or not value or len(value) > limit or _has_control(value) or value.startswith("-"):
+        raise ValueError("%s is not usable text" % what)
+    return value
+
+
+def _target(candidate: Dict[str, Any]) -> Tuple[str, str]:
+    """`(method, path and query)` of the request a replay sends; the host is never kept."""
+    location = _dict(candidate.get("location"))
+    route = _need_text(candidate.get("route"), "route")
+    found = _LABEL.fullmatch(route)
+    if found is None or found.group(1) not in HTTP_METHODS:
+        raise ValueError("route is not 'METHOD /path'")
+    method = location.get("method", found.group(1))
+    if method not in HTTP_METHODS:
+        raise ValueError("method is not one of %s" % ", ".join(HTTP_METHODS))
+    uri = location.get("uri")
+    if not isinstance(uri, str) or not uri or len(uri) > 2000:
+        raise ValueError("the candidate holds no request URL to repeat")
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in uri):         # urlsplit would silently drop \t \r \n
+        raise ValueError("the request URL holds white space or a control character")
+    try:
+        parts = urlsplit(uri)
+    except ValueError:
+        raise ValueError("the request URL is not a URL") from None
+    target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
+    if (_URL_TARGET.fullmatch(target) is None or not target.startswith("/") or "{{" in target or "}}" in target
+            or "{" in target or "}" in target):
+        raise ValueError("the request path or query holds a character a replay does not carry")
+    return method, target
+
+
+def _write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink():
+        raise ValueError("the replay folder is a symlink")
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _replay_hurl(candidate: Dict[str, Any], cid: str, run_dir: Path) -> dict:
+    oracle = candidate["oracle"]
+    if oracle == "hurl-assert":
+        text = _hurl_original(candidate, run_dir)
+    else:
+        method, target = _target(candidate)
+        lines = ["%s {{base_url}}%s" % (method, target)]
+        if oracle == "bola":
+            lines.append("Authorization: Bearer {{token}}")
+        lines += ["HTTP *", "[Asserts]", "status < 500" if oracle == "http-5xx" else "status >= 400"]
+        text = "\n".join(lines) + "\n"
+        if mask_text_keep_refs(text) != text:
+            raise ValueError("the replay would hold a credential value")
+    try:
+        check_hurl(text)
+    except Refused as exc:
+        raise ValueError("the replay file is refused by the Hurl gate: %s" % exc) from None
+    out = Path(run_dir) / "api" / "replay" / (cid + ".hurl")
+    _write_text(out, text)
+    result: Dict[str, Any] = {"hurl": str(out)}
+    if oracle == "bola":
+        invocation = _dict(candidate.get("invocation"))
+        roles = invocation.get("peers") if isinstance(invocation.get("peers"), list) and invocation.get("peers") \
+            else ([candidate["role"]] if candidate.get("role") else [])
+        if not roles or any(not isinstance(r, str) or _ROLE.fullmatch(r) is None for r in roles):
+            raise ValueError("a bola replay needs the peer roles: invocation.peers or role")
+        result["roles"] = list(dict.fromkeys(roles))
+    return result
+
+
+def _hurl_original(candidate: Dict[str, Any], run_dir: Path) -> str:
+    """The text of the checked input a failed Hurl assert came from."""
+    source = candidate.get("source")
+    if not isinstance(source, str) or not source or _has_control(source) or source.startswith("-"):
+        raise ValueError("the candidate names no Hurl input file to repeat")
+    api = (Path(run_dir) / "api").resolve()
+    path = (Path(run_dir) / source).resolve()
+    try:
+        path.relative_to(api)
+    except ValueError:
+        raise ValueError("the Hurl input must be inside the run's api/ folder") from None
+    handle = _open_regular(path)
+    if handle is None:
+        raise ValueError("the Hurl input is not a regular file")
+    with handle:
+        data = handle.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ValueError("the Hurl input is larger than 1 MiB")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("the Hurl input is not UTF-8") from None
+
+
+def _invocation_args(candidate: Dict[str, Any], run_id: str, command: str, *, file_only: bool) -> List[str]:
+    """`api_cmd.py <command> --run --service --port (--spec | --spec-path) [--role]`, every value validated.
+
+    `file_only`: the command takes a spec file only (`cats`), so `spec_path` is refused."""
+    invocation = _dict(candidate.get("invocation"))
+    if not invocation:
+        raise ValueError("the candidate carries no invocation to repeat")
+    service = invocation.get("service")
+    if not isinstance(service, str) or _NAME.fullmatch(service) is None:
+        raise ValueError("invocation.service is not a service name")
+    port = invocation.get("port")
+    if isinstance(port, str) and port.isascii() and port.isdigit():
+        port = int(port)
+    if _int(port) is None or not 0 < port < 65536:
+        raise ValueError("invocation.port is not a port number")
+    has_spec, has_path = "spec" in invocation, "spec_path" in invocation
+    if has_spec == has_path:
+        raise ValueError("invocation names either spec or spec_path")
+    if file_only and has_path:
+        raise ValueError("this command takes a spec file, not a served spec path")
+    argv = [sys.executable, "-B", str(_HERE / "api_cmd.py"), command, "--run", run_id, "--service", service,
+            "--port", str(port)]
+    if has_spec:
+        argv += ["--spec", _need_text(invocation["spec"], "invocation.spec")]
+    else:
+        spec_path = _need_text(invocation["spec_path"], "invocation.spec_path")
+        if not spec_path.startswith("/"):
+            raise ValueError("invocation.spec_path starts with '/'")
+        argv += ["--spec-path", spec_path]
+    role = invocation.get("role")
+    if role is not None:
+        if not isinstance(role, str) or _ROLE.fullmatch(role) is None:
+            raise ValueError("invocation.role is not a role name")
+        argv += ["--role", role]
+    return argv
+
+
+def _route_parts(candidate: Dict[str, Any]) -> Tuple[str, str, str]:
+    """`(route, method, path)` of a candidate's `METHOD /path` route."""
+    route = _need_text(candidate.get("route"), "route", 300)
+    found = _LABEL.fullmatch(route)
+    if found is None or found.group(1) not in HTTP_METHODS or not found.group(2).isascii():
+        raise ValueError("route is not 'METHOD /path'")
+    return route, found.group(1), found.group(2)
+
+
+def _replay_cats(candidate: Dict[str, Any], run_id: str) -> dict:
+    """The CATS run for the candidate's own contract path: Schemathesis has no CATS fuzzer, so only CATS can repeat it."""
+    _, _, path = _route_parts(candidate)
+    if _CATS_PATH.fullmatch(path) is None:
+        raise ValueError("the route path holds a character the CATS --paths list does not carry (or a comma)")
+    argv = _invocation_args(candidate, run_id, "cats", file_only=True)
+    return {"argv": argv + ["--paths", path]}
+
+
+def _replay_argv(candidate: Dict[str, Any], run_id: str) -> dict:
+    """The seeded Schemathesis run that repeats the operation, limited to the candidate's own check."""
+    check = CHECK_NAMES.get(candidate.get("oracle"))
+    if check is None:
+        raise ValueError("no Schemathesis check repeats this oracle")
+    route, _, _ = _route_parts(candidate)
+    argv = _invocation_args(candidate, run_id, "schemathesis", file_only=False)
+    argv += ["--operation", route, "--checks", check]
+    if candidate["oracle"] == "bola":
+        peers = _dict(candidate.get("invocation")).get("peers")
+        if (not isinstance(peers, list) or not peers or any(not isinstance(r, str) or _ROLE.fullmatch(r) is None
+                                                          for r in peers)):
+            raise ValueError("a bola replay needs the peer roles: invocation.peers")
+        argv += ["--peers", ",".join(dict.fromkeys(peers))]
+    seed = candidate.get("seed")
+    if seed is not None:
+        if _int(seed) is None or not 0 <= seed < 2 ** 63:
+            raise ValueError("seed is not a number")
+        argv += ["--seed", str(seed)]
+    return {"argv": argv}
+
+
+def _is_cats(candidate: Dict[str, Any]) -> bool:
+    return candidate.get("oracle") == "cats" or _dict(candidate.get("invocation")).get("tool") == "cats"
+
+
+def _needs_the_body(candidate: Dict[str, Any]) -> bool:
+    """A body-less Hurl file cannot repeat this one: POST, PUT or PATCH with a Schemathesis invocation and a seed."""
+    invocation = _dict(candidate.get("invocation"))
+    if not invocation or invocation.get("tool") not in (None, "schemathesis") or candidate.get("seed") is None:
+        return False
+    location = _dict(candidate.get("location"))
+    method = location.get("method")
+    if method is None:
+        found = _LABEL.fullmatch(candidate["route"]) if isinstance(candidate.get("route"), str) else None
+        method = found.group(1) if found else None
+    return method in BODY_METHODS
+
+
+def replay(candidate: dict, *, run_dir: Path) -> dict:
+    """The repeat of a candidate: `{"hurl": path}` (and `"roles"` for `bola`), or `{"argv": [...]}` (`cats`, or
+    `schemathesis` with `--checks`; see the module text for which candidate gets which).
+
+    ValueError, nothing written, for a candidate that is not a mapping, an id that is not `API-` and 8 lowercase hex
+    digits, a method outside `HTTP_METHODS`, a path or query that holds a control character, white space, a brace or
+    anything else a URL does not carry, a route or invocation value that is not plain text or starts with `-`, and a
+    `bola` candidate with no peer role. Only the path and query of `location.uri` are kept, so the host is always
+    `{{base_url}}`."""
+    if not isinstance(candidate, dict):
+        raise ValueError("a candidate is an object")
+    cid = candidate.get("id")
+    if not isinstance(cid, str) or ID_RE.fullmatch(cid) is None:
+        raise ValueError("a candidate id is API- and 8 lowercase hex digits")
+    oracle = candidate.get("oracle")
+    if not isinstance(oracle, str):
+        raise ValueError("a candidate has an oracle")
+    run_dir = Path(run_dir)
+    if paths.RUN_ID_RE.fullmatch(run_dir.name) is None:
+        raise ValueError("not a deep-qa run folder")
+    if _is_cats(candidate):
+        return _replay_cats(candidate, run_dir.name)
+    if oracle in HURL_ORACLES and not (oracle in BODY_ORACLES and _needs_the_body(candidate)):
+        return _replay_hurl(candidate, cid, run_dir)
+    return _replay_argv(candidate, run_dir.name)
+
+
+# ---------------------------------------------------------------- command line
+
+class Exit(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _run(root: Path, run_id: str) -> Path:
+    if paths.RUN_ID_RE.fullmatch(run_id) is None:
+        raise Exit(2, "invalid run id")
+    run_dir = paths.run_dir(root, run_id)
+    if not run_dir.is_dir():
+        raise Exit(2, "no such run: %s" % run_id)
+    return run_dir
+
+
+def cmd_candidates(args: argparse.Namespace) -> int:
+    root = args.root_path
+    run_dir = _run(root, args.run)
+    folder = Path(args.dir) if os.path.isabs(args.dir) else root / args.dir
+    try:
+        out = confine_out(run_dir, args.out or str(run_dir / "candidates" / ("api-%s.json" % args.tool)))
+        result = candidates(args.tool, folder, run_dir=run_dir)
+    except ValueError as exc:
+        raise Exit(2, str(exc))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(out, result)
+    sys.stdout.write(json.dumps({"out": str(out), "candidates": len(result["candidates"]),
+                                 "skipped": result["skipped"], "files": result["files"],
+                                 "over_limit": result["over_limit"]}) + "\n")
+    if result["files"] == 0:
+        sys.stderr.write("no %s output could be read in %s\n" % (args.tool, _clip(args.dir, 100)))
+        return 5
+    return 0
+
+
+def _find_candidate(run_dir: Path, wanted: str) -> Dict[str, Any]:
+    base = run_dir / "candidates"
+    files, _skipped = _files(base, re.compile(r"api-[a-z]+\.json")) if base.is_dir() else ([], 0)
+    for path in files:
+        try:
+            document = _dict(read_bounded_json(path, LIMITS["candidates_bytes"], LIMITS["depth"]))
+        except (ValueError, OSError, RecursionError):
+            continue
+        for item in _list(document.get("candidates")):
+            if isinstance(item, dict) and item.get("id") == wanted:
+                return item
+    raise Exit(2, "no candidate %s in candidates/api-*.json" % wanted)
+
+
+def cmd_replay(args: argparse.Namespace) -> int:
+    run_dir = _run(args.root_path, args.run)
+    if ID_RE.fullmatch(args.candidate) is None:
+        raise Exit(2, "a candidate id is API- and 8 lowercase hex digits")
+    try:
+        result = replay(_find_candidate(run_dir, args.candidate), run_dir=run_dir)
+    except ValueError as exc:
+        raise Exit(2, str(exc))
+    sys.stdout.write(json.dumps(result) + "\n")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="api_results.py", description="API tool output as finding candidates and replays.")
+    parser.add_argument("--root", help="project under test (default: the current directory)")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    p = sub.add_parser("candidates", help="turn one tool folder of runs/<run>/api/ into candidates")
+    p.add_argument("--run", required=True)
+    p.add_argument("--tool", required=True, choices=TOOLS)
+    p.add_argument("--dir", required=True, metavar="DIR", help="a folder inside runs/<run>/api/")
+    p.add_argument("--out", metavar="FILE", help="default: candidates/api-<tool>.json in the run folder; any path must lie in the run's candidates/ or verify/")
+    p.set_defaults(func=cmd_candidates)
+    p = sub.add_parser("replay", help="a Hurl file or an api_cmd.py command line that repeats a candidate")
+    p.add_argument("--run", required=True)
+    p.add_argument("--candidate", required=True, metavar="ID", help="API- and 8 hex digits")
+    p.set_defaults(func=cmd_replay)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    try:
+        args = build_parser().parse_args(None if argv is None else list(argv))
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
+    root = Path(args.root or ".").resolve()
+    args.root_path = root
+    try:
+        if not root.is_dir():
+            raise Exit(2, "--root is not a directory")
+        paths.check_state_dir(root)
+        return int(args.func(args))
+    except Exit as exc:
+        sys.stderr.write("%s\n" % exc.message)
+        return exc.code
+    except paths.StateDirError as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 5
+    except ValueError as exc:
+        sys.stderr.write("%s\n" % exc)
+        return 2
+    except OSError as exc:
+        sys.stderr.write("cannot read or write state: %s\n" % type(exc).__name__)
+        return 5
+
+
+if __name__ == "__main__":
+    sys.exit(main())

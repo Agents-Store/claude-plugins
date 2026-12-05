@@ -1,0 +1,12 @@
+version: 1
+project: acme-shop
+capability_level: L0
+lease_budget_eur: 0
+targets:
+  - id: local
+    kind: host
+    match: localhost
+    env: local
+    classes: [observe, mutate]
+third_party:
+  - https://cdn.example.test

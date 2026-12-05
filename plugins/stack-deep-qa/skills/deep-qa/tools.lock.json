@@ -1,0 +1,367 @@
+{
+  "schema": "deep-qa/tools-lock@1",
+  "tools": {
+    "web-node": {
+      "version": "1.65.2",
+      "source": "npm",
+      "license": "Apache-2.0, MPL-2.0",
+      "surfaces": [
+        "web"
+      ],
+      "class": null,
+      "prerelease": true,
+      "upstream": {
+        "kind": "npm",
+        "id": "@playwright/test",
+        "pinned": "1.65.2"
+      },
+      "lockfile": "assets/npm/web-node",
+      "npm_scripts": false,
+      "packages": {
+        "@playwright/test": "1.65.2",
+        "@axe-core/playwright": "4.14.1",
+        "@playwright/cli": "0.1.25"
+      },
+      "bins": {
+        "playwright": "node_modules/.bin/playwright",
+        "playwright-cli": "node_modules/.bin/playwright-cli"
+      }
+    },
+    "playwright-chromium": {
+      "version": "1.65.2",
+      "source": "playwright-browser",
+      "license": "Apache-2.0 (browser build: BSD-3-Clause)",
+      "surfaces": [
+        "web"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "npm",
+        "id": "@playwright/test",
+        "pinned": "1.65.2"
+      },
+      "requires": "web-node",
+      "browser": "chromium"
+    },
+    "ast-grep": {
+      "version": "0.51.3",
+      "source": "npm",
+      "license": "MIT",
+      "surfaces": [
+        "web",
+        "api"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "npm",
+        "id": "@ast-grep/cli",
+        "pinned": "0.51.3"
+      },
+      "lockfile": "assets/npm/ast-grep",
+      "npm_scripts": false,
+      "packages": {
+        "@ast-grep/cli": "0.51.3"
+      },
+      "bins": {
+        "ast-grep": {
+          "linux-x86_64": "node_modules/@ast-grep/cli-linux-x64-gnu/ast-grep",
+          "linux-aarch64": "node_modules/@ast-grep/cli-linux-arm64-gnu/ast-grep"
+        }
+      }
+    },
+    "mitmproxy2swagger": {
+      "version": "0.15.0",
+      "source": "pypi",
+      "license": "MIT",
+      "surfaces": [
+        "api"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "pypi",
+        "id": "mitmproxy2swagger",
+        "pinned": "0.15.0"
+      },
+      "package": "mitmproxy2swagger",
+      "python": "3.12",
+      "requirements": "assets/pypi/mitmproxy2swagger.txt",
+      "bins": {
+        "mitmproxy2swagger": ".venv/bin/mitmproxy2swagger"
+      }
+    },
+    "schemathesis": {
+      "version": "4.34.4",
+      "source": "docker",
+      "license": "MIT",
+      "surfaces": [
+        "api"
+      ],
+      "class": "active-scan",
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "schemathesis/schemathesis",
+        "pinned": "v4.34.4"
+      },
+      "image": "ghcr.io/schemathesis/schemathesis",
+      "tag": "4.34.4",
+      "digest": "sha256:1d25affc81d9ba08d6a6720ec645d6b95722b510d6ca69ff4395ef146d3270fe"
+    },
+    "noir": {
+      "version": "1.5.0",
+      "source": "docker",
+      "license": "MIT",
+      "surfaces": [
+        "web",
+        "api"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "owasp-noir/noir",
+        "pinned": "v1.5.0"
+      },
+      "image": "ghcr.io/owasp-noir/noir",
+      "tag": "1.5.0",
+      "digest": "sha256:f78e6cea67cf71f08ddb13d6faf08e15c86e132eed671b9a7981328ae99fca54"
+    },
+    "osv-scanner": {
+      "version": "2.7.1",
+      "source": "docker",
+      "license": "Apache-2.0",
+      "surfaces": [
+        "security"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "google/osv-scanner",
+        "pinned": "v2.7.1"
+      },
+      "image": "ghcr.io/google/osv-scanner",
+      "tag": "v2.7.1",
+      "digest": "sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde"
+    },
+    "syft": {
+      "version": "1.57.2",
+      "source": "docker",
+      "license": "Apache-2.0",
+      "surfaces": [
+        "security"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "anchore/syft",
+        "pinned": "v1.57.2"
+      },
+      "image": "ghcr.io/anchore/syft",
+      "tag": "v1.57.2",
+      "digest": "sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a"
+    },
+    "trivy": {
+      "version": "0.69.3",
+      "source": "docker",
+      "license": "Apache-2.0",
+      "surfaces": [
+        "security"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": null,
+      "image": "ghcr.io/aquasecurity/trivy",
+      "tag": "0.69.3",
+      "digest": "sha256:bcc376de8d77cfe086a917230e818dc9f8528e3c852f7b1aff648949b6258d1c"
+    },
+    "zizmor": {
+      "version": "1.33.1",
+      "source": "docker",
+      "license": "MIT",
+      "surfaces": [
+        "security"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "zizmorcore/zizmor",
+        "pinned": "v1.33.1"
+      },
+      "image": "ghcr.io/zizmorcore/zizmor",
+      "tag": "1.33.1",
+      "digest": "sha256:ecd3ffe6158de1322e05a044ed43749bee12b1dccb7e1a7859bc6ac4b2a1c516"
+    },
+    "betterleaks": {
+      "version": "1.10.1",
+      "source": "docker",
+      "license": "MIT",
+      "surfaces": [
+        "security"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "betterleaks/betterleaks",
+        "pinned": "v1.10.1"
+      },
+      "image": "ghcr.io/betterleaks/betterleaks",
+      "tag": "v1.10.1",
+      "digest": "sha256:f345c1ac502abc51ec334c3d815ad18a79fb1509555fc4496b2cb88e760681b3"
+    },
+    "trufflehog": {
+      "version": "3.100.1",
+      "source": "docker",
+      "license": "AGPL-3.0",
+      "surfaces": [
+        "security"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "trufflesecurity/trufflehog",
+        "pinned": "v3.100.1"
+      },
+      "image": "ghcr.io/trufflesecurity/trufflehog",
+      "tag": "3.100.1",
+      "digest": "sha256:9c7a8325d43a4af2960d3f21d61a08981d8a1bf0542e007efa2e47097e386452"
+    },
+    "hurl": {
+      "version": "8.1.0",
+      "source": "docker",
+      "license": "Apache-2.0",
+      "surfaces": [
+        "api"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "Orange-OpenSource/hurl",
+        "pinned": "8.1.0"
+      },
+      "image": "ghcr.io/orange-opensource/hurl",
+      "tag": "8.1.0",
+      "digest": "sha256:f8aed33658ba793ed53c5a5b2e57cadd9ec9322c8b56c550652c1f4cbaa241c5"
+    },
+    "yq": {
+      "version": "4.54.3",
+      "source": "docker",
+      "license": "MIT",
+      "surfaces": [
+        "web",
+        "api"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "mikefarah/yq",
+        "pinned": "v4.54.3"
+      },
+      "image": "mikefarah/yq",
+      "tag": "4.54.3",
+      "digest": "sha256:7834187596ad56fd5a81436114e0b0b9dd54c91bb43946d1f7145b2be5f9c3d2"
+    },
+    "python-slim": {
+      "version": "3.12-slim",
+      "source": "docker",
+      "license": "PSF-2.0",
+      "surfaces": [
+        "web",
+        "api"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": null,
+      "image": "python",
+      "tag": "3.12-slim",
+      "digest": "sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
+    },
+    "debian-slim": {
+      "version": "trixie-slim",
+      "source": "docker",
+      "license": "DFSG-free (mixed licences)",
+      "surfaces": [
+        "web",
+        "api",
+        "security"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": null,
+      "image": "debian",
+      "tag": "trixie-slim",
+      "digest": "sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
+    },
+    "opengrep": {
+      "version": "2.1.0",
+      "source": "release",
+      "license": "LGPL-2.1",
+      "surfaces": [
+        "security"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "opengrep/opengrep",
+        "pinned": "v2.1.0"
+      },
+      "assets": {
+        "linux-x86_64": {
+          "url": "https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_linux_x86",
+          "sha256": "d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974",
+          "sha256_source": "recorded",
+          "archive": null,
+          "path": "opengrep"
+        },
+        "linux-aarch64": {
+          "url": "https://github.com/opengrep/opengrep/releases/download/v2.1.0/opengrep_linux_aarch64",
+          "sha256": "3abfc87d66f208efd143a1b408d489af934cea7d9968ab1f37dca001f9886092",
+          "sha256_source": "recorded",
+          "archive": null,
+          "path": "opengrep"
+        }
+      }
+    },
+    "cats": {
+      "version": "15.6.0",
+      "source": "release",
+      "license": "Apache-2.0",
+      "surfaces": [
+        "api"
+      ],
+      "class": "active-scan",
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "Endava/cats",
+        "pinned": "cats-15.6.0"
+      },
+      "assets": {
+        "linux-x86_64": {
+          "url": "https://github.com/Endava/cats/releases/download/cats-15.6.0/cats_linux_amd64_15.6.0.tar.gz",
+          "sha256": "d7a84f716cabd74a3137cc35a8a236f0be1a8679f13fc43d530561a3b118b30c",
+          "sha256_source": "recorded",
+          "archive": "tar.gz",
+          "path": "cats"
+        },
+        "linux-aarch64": {
+          "url": "https://github.com/Endava/cats/releases/download/cats-15.6.0/cats_linux_arm64_15.6.0.tar.gz",
+          "sha256": "14b7fe72cf49f8f5aeff9d954036cfc8742e74815d536f501f7497335ca998d5",
+          "sha256_source": "recorded",
+          "archive": "tar.gz",
+          "path": "cats"
+        }
+      }
+    }
+  }
+}
