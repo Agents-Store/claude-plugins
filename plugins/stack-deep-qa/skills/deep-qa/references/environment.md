@@ -64,16 +64,23 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
    - every file Compose reads must be a regular file inside the project (a folder, for a project directory or a build context) after realpath, and no link among them may
      leave it: the Compose files, the project's `.env`, every `include` entry (`path`, `env_file` and `project_directory`),
      every `extends` file, `env_file` and `label_file`, secret and config files, build contexts and Dockerfiles. `compose
-     config` merges `include` and `extends` away and reads `.env` without saying so, so those are read from the Compose files
-     themselves, line by line, in block style; an `include` or `extends` in flow style, with an anchor, or with a variable in
-     a path is refused, and so is an included file that includes or extends from outside;
+     config` merges `include` and `extends` away and reads `.env` without saying so, so the sandbox reads the Compose files
+     themselves, before it runs any `compose config`, as plain block-style YAML and fails closed: a file is refused unless
+     every line is a comment, a plain `key:` line, a list item or the text of a block scalar. A flow collection (JSON, `{...}`,
+     `[...]`), a quoted or `?` key, an anchor, an alias, a tag, a directive, a second document, a double-quoted value with an
+     escape and a document whose top-level keys are not at column 0 are refused wherever they appear: a Compose file written
+     in JSON or flow style must be rewritten in block style. A relative `include` or `extends` path is resolved from the folder
+     of the file that names it and must land inside the project, both as Compose joins it and as links lead; a remote path (a
+     URL, `oci://`, a git reference), a path given as a block scalar and a variable in a path are refused, and so is an
+     included or extended file that does any of this;
    - the top-level keys of the configuration are `services`, `networks`, `volumes`, `secrets`, `configs`, `name` and `x-`
      fields, nothing else;
    - `build` has a `context`, `dockerfile` and `additional_contexts` inside the project (an additional context may also be
      `service:<a service of this project>`), no `network`, `ssh`, `privileged` or `entitlements`, no `cache_from`, `cache_to`,
      `provenance` or `sbom`, and `secrets` only from files inside the project; a remote (URL or git) context is refused.
 
-The sandbox refuses the escapes it knows. It is not a proof that a Compose file is safe: a repository you do not trust
+The sandbox refuses the escapes it knows. The source reader is line-based, not a YAML parser; it was tried against PyYAML spellings
+and mutations, not proven. It is not a proof that a Compose file is safe: a repository you do not trust
 belongs on a disposable machine (plan 3's leased host), not on this one. A project whose `.env` is a link out of the
 project must replace it with a regular file.
 

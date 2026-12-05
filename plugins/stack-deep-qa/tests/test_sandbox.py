@@ -77,7 +77,7 @@ def compose_ps(*pairs):
 
 class Sandbox(unittest.TestCase):
     def setUp(self):
-        self.root = make_project(self, {"compose.yml": "services: {}\n"})
+        self.root = make_project(self, {"compose.yml": "services:\n  s:\n    image: example/s\n"})
         for run in (RUN, RUN2):
             (self.root / ".deep-qa/runs" / run).mkdir(parents=True)
 
@@ -454,7 +454,7 @@ class Sandbox(unittest.TestCase):
         return rc, err, fake
 
     def host_file(self, text="HOSTV=zzz\n"):
-        elsewhere = make_project(self, {"host.env": text, "host.yaml": "services: {}\n"})
+        elsewhere = make_project(self, {"host.env": text, "host.yaml": "services:\n  s:\n    image: example/s\n"})
         return elsewhere
 
     def test_a_project_env_that_is_a_link_out_of_the_project_is_refused(self):           # residual round 3, FR-6
@@ -519,10 +519,234 @@ class Sandbox(unittest.TestCase):
                       "services:\n  web:\n    extends:\n      file: ../host.yaml\n      service: base\n"):
             rc, err, _ = self.up_with(block, files=files)
             self.assertEqual(rc, 4, block)
-            self.assertIn("extends", err)
+            self.assertTrue("extends" in err or "block-style" in err, err)
         ok = "services:\n  web:\n    extends:\n      file: base.yaml\n      service: base\n"
         self.assertEqual(self.up_with(ok, files=files)[0], 0)
         self.assertEqual(self.up_with("services:\n  web:\n    extends: base\n  base:\n    image: x\n", files=files)[0], 0)
+
+    # ---- residual round 4, FR-7: the source reader fails closed
+
+    HEAD = "services:\n  web:\n    image: example/shop\n"
+
+    def refused_before_config(self, label, text, files=None, links=None):
+        rc, err, fake = self.up_with(text, files=files, links=links)
+        self.assertEqual(rc, 4, (label, err))
+        self.assertIn("refused", err, label)
+        self.assertFalse(any("config" in argv or "up" in argv for argv in fake.calls), label)   # Compose read nothing
+        return err
+
+    def test_every_yaml_spelling_of_a_host_include_is_refused_before_config(self):         # residual round 4, FR-7
+        host = self.host_file()
+        env, other = str(host / "host.env"), str(host / "host.yaml")
+        entry = {"path": "sub/inc.yaml", "env_file": env}
+        body = {"include": [entry], "services": {"web": {"image": "example/shop"}}}
+        block = "include:\n  - path: sub/inc.yaml\n    env_file: %s\n" % env
+        spellings = {
+            "json one line": json.dumps(body) + "\n",
+            "json multi-line": json.dumps(body, indent=2) + "\n",
+            "json compact": json.dumps(body, separators=(",", ":")),
+            "double-quoted key": block.replace("include:", '"include":') + self.HEAD,
+            "single-quoted key": block.replace("include:", "'include':") + self.HEAD,
+            "quoted keys inside": 'include:\n  - "path": sub/inc.yaml\n    "env_file": %s\n' % env + self.HEAD,
+            "indented document": "".join("  " + line + "\n" for line in (block + self.HEAD).splitlines()),
+            "one-space document": "".join(" " + line + "\n" for line in (block + self.HEAD).splitlines()),
+            "explicit key": "? include\n:\n  - path: sub/inc.yaml\n    env_file: %s\n" % env + self.HEAD,
+            "explicit key inside": "include:\n  - ? path\n    : sub/inc.yaml\n    env_file: %s\n" % env + self.HEAD,
+            "flow value": "include: [{path: sub/inc.yaml, env_file: %s}]\n" % env + self.HEAD,
+            "flow entry": "include:\n  - {path: sub/inc.yaml, env_file: %s}\n" % env + self.HEAD,
+            "flow short form": "include: [%s]\n" % other + self.HEAD,
+            "flow mapping root": "{include: [{path: sub/inc.yaml, env_file: %s}], services: {}}\n" % env,
+            "anchor": "include: &i\n  - path: sub/inc.yaml\n    env_file: %s\n" % env + self.HEAD,
+            "alias": "x-p: &p\n  path: sub/inc.yaml\n  env_file: %s\ninclude:\n  - *p\n" % env + self.HEAD,
+            "tag": "include: !!seq\n  - path: sub/inc.yaml\n    env_file: %s\n" % env + self.HEAD,
+            "two documents": self.HEAD + "---\n" + block,
+            "document marker with content": "--- !!map\n" + block + self.HEAD,
+            "directive": "%YAML 1.2\n---\n" + block + self.HEAD,
+            "document end marker": block + "...\n" + self.HEAD,
+            "tab indentation": "include:\n\t- path: sub/inc.yaml\n\t  env_file: %s\n" % env + self.HEAD,
+            "unclosed quote that hides the key": 'x-note: "begin\n%s%s' % (block, self.HEAD),
+            "block scalar include": "include: |\n  - path: sub/inc.yaml\n" + self.HEAD,
+            "bare text line": "include:\n  - path: sub/inc.yaml\n    env_file: %s\nand more text\n" % env + self.HEAD,
+            "unicode line break": "x-note: a\u2028%s%s" % (block, self.HEAD),
+            "escaped path": 'include:\n  - "\\x2e\\x2e/host.yaml"\n' + self.HEAD,
+            "escaped path in a key": 'include:\n  - path: "\\u002e\\u002e/host.yaml"\n' + self.HEAD,
+            "block scalar path": "include:\n  - path: |-\n      ../host.yaml\n" + self.HEAD,
+            "folded block scalar item": "include:\n  - >-\n    ../host.yaml\n" + self.HEAD,
+        }
+        files = {"sub/inc.yaml": "services:\n  other:\n    image: example/other\n"}
+        for label, text in spellings.items():
+            with self.subTest(label):
+                self.refused_before_config(label, text, files=files)
+        (self.root / "compose.yml").write_bytes((block + self.HEAD).encode("utf-16"))          # a UTF-16 file Compose would also read
+        (self.root / ".deep-qa/runs" / RUN / "env.json").unlink(missing_ok=True)
+        fake = FakeDocker(config=self.real_config("real-config-include.json"))
+        rc, _, _ = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertFalse(any("config" in argv for argv in fake.calls))
+
+    def test_every_yaml_spelling_of_a_host_extends_is_refused_before_config(self):         # residual round 4, FR-7
+        host = self.host_file()
+        other = str(host / "host.yaml")
+        files = {"base.yaml": "services:\n  base:\n    image: example/base\n"}
+        block = "services:\n  web:\n    extends:\n      file: %s\n      service: base\n" % other
+        body = {"services": {"web": {"extends": {"file": other, "service": "base"}}}}
+        spellings = {
+            "block": block,
+            "json one line": json.dumps(body) + "\n",
+            "json multi-line": json.dumps(body, indent=4) + "\n",
+            "quoted key": block.replace("extends:", '"extends":'),
+            "single-quoted key": block.replace("extends:", "'extends':"),
+            "quoted file key": block.replace("file:", '"file":'),
+            "flow service": "services:\n  web: {extends: {file: %s, service: base}}\n" % other,
+            "flow extends": "services:\n  web:\n    extends: {file: %s, service: base}\n" % other,
+            "explicit key": "services:\n  web:\n    ? extends\n    :\n      file: %s\n      service: base\n" % other,
+            "indented document": "".join("   " + line + "\n" for line in block.splitlines()),
+            "anchor": "services:\n  web:\n    extends: &e\n      file: %s\n      service: base\n" % other,
+            "alias": "x-e: &e\n  file: %s\n  service: base\nservices:\n  web:\n    extends: *e\n" % other,
+            "escaped file": 'services:\n  web:\n    extends:\n      file: "\\x2e\\x2e/host.yaml"\n      service: base\n',
+            "block scalar file": "services:\n  web:\n    extends:\n      file: |-\n        ../host.yaml\n      service: base\n",
+            "service key given with a tag": "services:\n  web: !!map\n    extends:\n      file: %s\n      service: base\n" % other,
+        }
+        for label, text in spellings.items():
+            with self.subTest(label):
+                err = self.refused_before_config(label, text, files=files)
+                if label == "block":
+                    self.assertIn("extends", err)
+        # a file the project includes is read with the same rules
+        inner = {"sub/inc.yaml": json.dumps(body), "base.yaml": files["base.yaml"]}
+        self.refused_before_config("included json", "include:\n  - sub/inc.yaml\n" + self.HEAD, files=inner)
+        inner = {"sub/inc.yaml": '"include":\n  - %s\n' % other}
+        self.refused_before_config("included quoted", "include:\n  - sub/inc.yaml\n" + self.HEAD, files=inner)
+
+    def test_a_remote_include_or_extends_path_is_refused_before_config(self):              # residual round 4, FR-7
+        for value in ("https://example.test/stack.yaml", "oci://registry.example.test/acme/stack:1", "git@example.test:acme/stack.git",
+                      "github.com/acme/stack", "git::https://example.test/stack.git", "example.test/stack.git#main:dir",
+                      "ssh://example.test/stack.git", "sub/inc.yaml?ref=main", "stack.git"):
+            with self.subTest(value):
+                self.refused_before_config("short " + value, "include:\n  - %s\n%s" % (value, self.HEAD))
+                self.refused_before_config("path " + value, "include:\n  - path: %s\n%s" % (value, self.HEAD))
+                self.refused_before_config("list " + value, "include:\n  - path:\n      - sub/inc.yaml\n      - %s\n%s" % (value, self.HEAD),
+                                           files={"sub/inc.yaml": "services:\n  s:\n    image: example/s\n"})
+                self.refused_before_config("extends " + value,
+                                           "services:\n  web:\n    extends:\n      file: %s\n      service: base\n" % value)
+        err = self.refused_before_config("remote", "include:\n  - https://example.test/stack.yaml\n" + self.HEAD)
+        self.assertIn("remote", err)
+
+    def test_a_link_with_dot_dot_cannot_hide_an_include_outside_the_project(self):          # residual round 4, FR-7
+        # Compose joins and cleans the path lexically (verified on v5.2.0): `lk/../../inc.yaml` is the parent folder's inc.yaml,
+        # while realpath says sub/inc.yaml, which is inside
+        files = {"sub/deep/.keep": "", "sub/inc.yaml": "services:\n  other:\n    image: example/other\n"}
+        self.refused_before_config("lexical", "include:\n  - lk/../../inc.yaml\n" + self.HEAD, files=files, links={"lk": "sub/deep"})
+
+    def test_a_block_style_project_with_its_own_env_nested_includes_and_extends_comes_up(self):   # residual round 4, FR-7
+        # the same project was run through the real `docker compose config` (v5.2.0), which merged it into real-config-legit.json
+        files = {
+            ".env": "APP_TAG=2\n", "web.env": "WEB_KEY=web-value\n", "infra/cache.env": "CACHE_KEY=cache-value\n",
+            "infra/cache.yml": "include:\n  - path: ../shared/redis.yml\nservices:\n  cache:\n    image: example/cache\n",
+            "shared/redis.yml": "services:\n  redis:\n    image: example/redis\n",
+            "common.yaml": "---\nservices:\n  base:\n    image: example/base\n    labels:\n      tier: backend\n",
+        }
+        compose = (
+            "# demo shop, block style only\n"
+            "name: shop\n"
+            "include:   # the cache lives in its own file\n"
+            "  - path: infra/cache.yml\n"
+            "    env_file: infra/cache.env\n"
+            "services:\n"
+            "  web:\n"
+            "    image: example/shop:${APP_TAG:-1}\n"
+            "    env_file:\n"
+            "      - web.env\n"
+            "    depends_on:\n"
+            "      - db\n"
+            "    ports:\n"
+            '      - "8080:3000"\n'
+            "    command: >-\n"
+            "      node server.js\n"
+            '      --note "include: is only text here"\n'
+            "      extends: nor is this a key\n"
+            "    healthcheck:\n"
+            "      test: pg_isready -U shop\n"
+            "      interval: 10s\n"
+            "  api:\n"
+            "    extends:\n"
+            "      file: common.yaml\n"
+            "      service: base\n"
+            "    environment:\n"
+            "      MODE: test\n"
+            "  worker:\n"
+            "    extends: api\n"
+            "    command: node worker.js\n"
+            "  db:\n"
+            "    image: example/db\n"
+            "volumes:\n"
+            "  data:\n")
+        rc, err, fake = self.up_with(compose, files=files, config=self.real_config("real-config-legit.json"))
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(any("up" in argv for argv in fake.calls))
+        self.assertEqual(sandbox._source_problems(self.root, ["compose.yml"]), [])
+        # the nested `../` include is resolved from the including file, so it stays inside; from the project root it would not
+        self.assertEqual(sandbox._source_problems(self.root, ["infra/cache.yml"]), [])
+        # the same project with a nested include that is a link out of the project is still refused
+        host = self.host_file()
+        (self.root / "shared/redis.yml").unlink()
+        (self.root / "shared/redis.yml").symlink_to(host / "host.yaml")
+        self.assertTrue(sandbox._source_problems(self.root, ["compose.yml"]))
+
+    def test_the_source_check_runs_before_any_compose_config(self):                         # residual round 4, FR-7
+        host = self.host_file()
+        rc, err, fake = self.up_with("include:\n  - path: %s\n%s" % (host / "host.yaml", self.HEAD))
+        self.assertEqual(rc, 4)
+        compose = [argv for argv in fake.calls if argv[:2] == ["docker", "compose"] and argv[2:3] != ["version"]]
+        self.assertEqual(compose, [])
+
+    def test_a_host_reference_written_any_way_pyyaml_can_dump_it_is_refused(self):          # residual round 4, FR-7
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest("PyYAML is not installed")
+        host = self.host_file()
+        env, other = str(host / "host.env"), str(host / "host.yaml")
+        web = {"web": {"image": "example/shop"}}
+        shapes = {
+            "include env_file": {"include": [{"path": "sub/inc.yaml", "env_file": env}], "services": web},
+            "include env_file list": {"include": [{"path": "sub/inc.yaml", "env_file": ["sub/inc.env", env]}], "services": web},
+            "include path": {"include": [other], "services": web},
+            "include path in a list": {"include": [{"path": ["sub/inc.yaml", other]}], "services": web},
+            "include project_directory": {"include": [{"path": "sub/inc.yaml", "project_directory": str(host)}], "services": web},
+            "extends file": {"services": {"web": {"extends": {"file": other, "service": "base"}}}},
+            "extends file after other keys": {"services": {"web": {"image": "x", "extends": {"service": "b", "file": other}}}},
+        }
+        (self.root / "sub").mkdir()
+        (self.root / "sub/inc.yaml").write_text("services:\n  s:\n    image: example/s\n")
+        refused = 0
+        for label, data in shapes.items():
+            for flow in (None, True, False):
+                for style in (None, '"', "'", "|", ">"):
+                    for indent in (2, 4):
+                        for width in (6, 1000):
+                            for start in (False, True):
+                                for canonical in (False, True):
+                                    text = yaml.safe_dump(data, default_flow_style=flow, default_style=style, indent=indent, width=width,
+                                                          explicit_start=start, canonical=canonical, sort_keys=False)
+                                    for variant in (text, "".join("  " + line + "\n" for line in text.splitlines())):
+                                        (self.root / "compose.yml").write_text(variant)
+                                        found = sandbox._source_problems(self.root, ["compose.yml"])
+                                        self.assertTrue(found, (label, flow, style, indent, width, start, canonical))
+                                        refused += 1
+        for label, data in {"json": shapes["include env_file"], "json extends": shapes["extends file"]}.items():
+            for kwargs in ({}, {"indent": 2}, {"indent": 4, "sort_keys": True}, {"separators": (",", ":")}):
+                (self.root / "compose.yml").write_text(json.dumps(data, **kwargs))
+                self.assertTrue(sandbox._source_problems(self.root, ["compose.yml"]), (label, kwargs))
+        self.assertGreater(refused, 1000)
+        # the same shape pointing inside the project: plain block style is accepted
+        inside = {"include": [{"path": "sub/inc.yaml", "env_file": "sub/inc.env"}], "services": web}
+        (self.root / "sub/inc.env").write_text("A=1\n")
+        for indent in (2, 4):
+            for start in (False, True):
+                (self.root / "compose.yml").write_text(yaml.safe_dump(inside, default_flow_style=False, indent=indent, explicit_start=start,
+                                                                     sort_keys=False))
+                self.assertEqual(sandbox._source_problems(self.root, ["compose.yml"]), [], (indent, start))
 
     def test_every_file_compose_reads_must_be_a_regular_file_inside_the_project(self):    # residual round 3, FR-6
         host = self.host_file()
@@ -558,7 +782,8 @@ class Sandbox(unittest.TestCase):
     def test_the_docs_say_what_the_sandbox_cannot_promise(self):                           # residual round 3, FR-6
         for path in (PLUGIN / "README.md", DEEPQA.parent / "references/environment.md"):
             text = " ".join(path.read_text(encoding="utf-8").split())
-            for needle in ("refuses the escapes it knows", "disposable machine", "regular file inside the project", "include"):
+            for needle in ("refuses the escapes it knows", "disposable machine", "regular file inside the project", "include",
+                           "fails closed", "block-style", "JSON or flow style", "remote path", "not a YAML parser", "block scalar"):
                 self.assertTrue(needle in text, (path.name, needle))
 
     def test_up_refuses_a_bind_of_the_host_root_and_starts_nothing(self):          # security review H2
@@ -982,8 +1207,8 @@ class PrivateFiles(unittest.TestCase):
 class LiveCompose(unittest.TestCase):
     def test_live_compose_round_trip(self):
         image = provision.image_ref("python-slim", provision.load_lock())
-        compose = ("services:\n  web:\n    image: %s\n    command: [\"python3\", \"-m\", \"http.server\", \"8000\"]\n"
-                   "    ports: [\"8000\"]\n" % image)
+        compose = ("services:\n  web:\n    image: %s\n    command:\n      - python3\n      - -m\n      - http.server\n      - \"8000\"\n"
+                   "    ports:\n      - \"8000\"\n" % image)
         root = make_project(self, {"compose.yml": compose})
         (root / ".deep-qa/runs" / RUN).mkdir(parents=True)
         self.addCleanup(sandbox.main, ["--root", str(root), "down", "--run", RUN])

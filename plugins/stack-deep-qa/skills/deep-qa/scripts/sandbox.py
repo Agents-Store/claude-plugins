@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -269,121 +269,245 @@ def _read_config(root: Path, files: Sequence[str]) -> dict:
 
 MAX_SOURCE_FILES = 50
 MAX_SOURCE_BYTES = 1024 * 1024
-_KEY_LINE_RE = re.compile(r"(\s*)([A-Za-z_][\w.-]*)\s*:\s*(.*)")
-_DASH_LINE_RE = re.compile(r"(\s*)-(?:\s+(.*))?\s*")
+_KEY_RE = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_./-]*) *:(?:[ \t]+(.*))?")
+_BLOCK_SCALAR_RE = re.compile(r"[|>][+-]?[1-9]?[+-]?(?:[ \t]+#.*)?")
+_PLAIN_KEY_IN_VALUE_RE = re.compile(r":(?:[ \t]|$)")
+_COMMENT_RE = re.compile(r"[ \t]#")
+# characters YAML (go-yaml in Compose) reads as something other than text: C0 and C1 controls, the Unicode line and paragraph
+# separators, the byte order mark. `str.splitlines()` then splits exactly where YAML does.
+_ODD_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029\ufeff]")
+# a path Compose may fetch instead of reading: a URL, an `oci://` or git reference (`git@host:...`, `host/org/repo.git#ref`)
+_REMOTE_PATH_RE = re.compile(r"[:@#?]|\.git(?:/|$)|(?:^|/)(?:github|gitlab|bitbucket)\.(?:com|org)(?:/|$)", re.IGNORECASE)
 
 
-def _scalar(value: str) -> Optional[str]:
-    """The text of a plain or quoted YAML scalar without a trailing comment; None for flow style, an anchor, an alias, a tag
-    or a block scalar (forms this reader does not follow)."""
-    text = value.strip()
-    if text[:1] in ("'", '"'):
-        end = text.find(text[0], 1)
-        return text[1:end] if end > 0 else None
-    text = re.split(r"\s#", text, 1)[0].strip()
-    if text[:1] in tuple("{[&*!|>%@`"):
-        return None
-    return text
+class _Event(NamedTuple):
+    """One piece of a block-style Compose file: a `key` (with its scalar `value`, "" when a block follows), a `dash` (a list item
+    starts) or an `item` (a scalar list item). `col` is the column of the key or the scalar, or of the dash. `block` marks a
+    value that is a block scalar (`|`, `>`): its text is not read, so a path given that way is refused."""
+    kind: str
+    line: int
+    col: int
+    name: str
+    value: str
+    block: bool = False
 
 
-def _indent(line: str) -> int:
-    return len(line) - len(line.lstrip(" "))
-
-
-def _block_after(lines: List[str], start: int, base: int, same_indent_list: bool = False) -> List[str]:
-    """The lines after `lines[start]` that belong to its block: deeper than `base`, or (for a list) a `-` at `base`."""
-    block = []
-    for line in lines[start + 1:]:
-        if not line.strip() or line.lstrip().startswith("#"):
+def _quoted_end(text: str) -> Optional[int]:
+    """The index just after the closing quote of the quoted scalar that starts `text`; None when it does not end on this line."""
+    quote, index = text[0], 1
+    while index < len(text):
+        char = text[index]
+        if quote == '"' and char == "\\":
+            index += 2
             continue
-        if _indent(line) > base or (same_indent_list and _indent(line) == base and line.lstrip().startswith("-")):
-            block.append(line)
-        else:
-            break
-    return block
-
-
-def _include_entries(lines: List[str], start: int) -> Tuple[List[Dict[str, List[str]]], Optional[str]]:
-    """The entries of the top-level `include:` at `lines[start]`: `{key: [values]}` for `path`, `env_file`,
-    `project_directory`; or the reason it cannot be read (flow style, an anchor, a form this reader does not follow)."""
-    head = _scalar(lines[start].split(":", 1)[1])
-    if head is None or head:
-        return [], "an include written inline or in flow style; write it as a block"
-    entries: List[Dict[str, List[str]]] = []
-    current: Optional[Dict[str, List[str]]] = None
-    list_key: Optional[str] = None
-    level: Optional[int] = None
-    for line in _block_after(lines, start, 0, same_indent_list=True):
-        dash = _DASH_LINE_RE.fullmatch(line)
-        if dash is not None:
-            depth, rest = len(dash.group(1)), (dash.group(2) or "")
-            level = depth if level is None else level
-            if depth <= level:
-                current = {}
-                entries.append(current)
-                list_key = None
-                if not rest:
-                    continue
-                key = _KEY_LINE_RE.fullmatch(" " * (depth + 2) + rest)
-                if key is None:
-                    value = _scalar(rest)
-                    if not value:
-                        return [], "an include entry this reader cannot follow"
-                    current["path"] = [value]
-                    continue
-                line = " " * (depth + 2) + rest
-            else:
-                value = _scalar(rest)
-                if current is None or list_key is None or not value:
-                    return [], "an include list this reader cannot follow"
-                current[list_key].append(value)
+        if char == quote:
+            if quote == "'" and text[index + 1:index + 2] == "'":
+                index += 2
                 continue
-        key = _KEY_LINE_RE.fullmatch(line)
-        if key is None or current is None:
-            return [], "an include entry this reader cannot follow"
-        name, raw = key.group(2), key.group(3)
-        if raw.strip() == "":
-            list_key = name
-            current.setdefault(name, [])
-            continue
-        value = _scalar(raw)
-        if value is None:
-            return [], "an include value in flow style or with an anchor"
-        list_key = None
-        current.setdefault(name, []).append(value)
-    return entries, None
+            return index + 1
+        index += 1
+    return None
 
 
-def _extends_files(lines: List[str]) -> Tuple[List[str], Optional[str]]:
-    """The `file:` values of every `extends` mapping; or the reason one cannot be read."""
-    found: List[str] = []
-    for index, line in enumerate(lines):
-        key = _KEY_LINE_RE.fullmatch(line)
-        if key is None or key.group(2) != "extends":
+def _unquote(text: str) -> str:
+    return text[1:-1].replace("''", "'") if text[0] == "'" else text[1:-1]
+
+
+def _value(rest: str) -> Tuple[str, bool, Optional[str]]:
+    """(value, opens a block scalar, why not) for the text after `key:` or after a `- `: "" when empty (a block follows), the text
+    of a plain or quoted scalar. `why not` names the form this reader does not follow (flow collection, anchor, alias, tag, a
+    quoted key, a plain scalar that holds a key, a block scalar header it cannot read)."""
+    text = rest.strip(" \t")
+    if not text or text[0] == "#":
+        return "", False, None
+    head = text[0]
+    if head in "\"'":
+        end = _quoted_end(text)
+        if end is None:
+            return "", False, "a quoted scalar that does not end on its line"
+        tail = text[end:].strip(" \t")
+        if tail and tail[0] != "#":
+            return "", False, "a quoted key, or text after a quoted scalar"
+        if head == '"' and "\\" in text[:end]:
+            return "", False, "a double-quoted scalar with an escape"
+        return _unquote(text[:end]), False, None
+    if head in "{[":
+        return "", False, "a flow collection"
+    if head in "&*!":
+        return "", False, "an anchor, an alias or a tag"
+    if head in "%@`":
+        return "", False, "a reserved indicator"
+    if head in "|>":
+        if _BLOCK_SCALAR_RE.fullmatch(text):
+            return "", True, None
+        return "", False, "a block scalar header it cannot read"
+    if head in "?:-" and (len(text) == 1 or text[1] in " \t"):
+        return "", False, "an explicit key or a list marker in a value"
+    plain = _COMMENT_RE.split(text, 1)[0].rstrip(" \t")
+    if _PLAIN_KEY_IN_VALUE_RE.search(plain):
+        return "", False, "a plain scalar that holds a key"
+    return plain, False, None
+
+
+def _scan(text: str) -> Tuple[List[_Event], Optional[str]]:
+    """Reads a Compose file as plain block-style YAML and fails closed: every line must be blank, a comment, a `key:` line with a
+    plain key (letters, digits, `_`, `.`, `-`, `/`), a list item (`- ...`, also in front of a key), or, inside a block scalar,
+    text. Anything else gives a reason and no further events: a flow collection (`{...}`, `[...]`, JSON), a quoted or explicit
+    (`?`) key, an anchor, an alias, a tag, a directive, more than one document, a tab in the indentation, a line that is only
+    text, a first line that is indented (the top-level keys must start at column 0). The events of the lines read so far are
+    returned with the reason."""
+    events: List[_Event] = []
+    if _ODD_CHARS_RE.search(text):
+        return events, "a control character, a line separator other than a line feed, or a byte order mark"
+    started = opened = False
+    skip: Optional[int] = None                      # inside a block scalar: its lines are text while they are indented deeper than this
+    for number, line in enumerate(text.splitlines(), 1):
+        body = line.lstrip(" ")
+        indent = len(line) - len(body)
+        if not body.strip(" \t"):
             continue
-        value = key.group(3).strip()
-        if value.startswith("{"):
-            if "file" in value:
-                return [], "an extends in flow style that names a file"
+        if skip is not None:
+            if indent > skip:
+                continue
+            skip = None
+
+        def stop(why: str) -> Tuple[List[_Event], Optional[str]]:
+            return events, "line %d: %s" % (number, why)
+
+        if body[0] == "\t":
+            return stop("a tab in the indentation")
+        if body[0] == "#":
             continue
-        if value and not value.startswith("#"):
-            continue                                            # `extends: base`: a service of the same file
-        for inner in _block_after(lines, index, len(key.group(1))):
-            sub = _KEY_LINE_RE.fullmatch(inner)
-            if sub is not None and sub.group(2) == "file":
-                scalar = _scalar(sub.group(3))
-                if not scalar:
-                    return [], "an extends file this reader cannot follow"
-                found.append(scalar)
-    return found, None
+        if indent == 0 and line[:3] in ("---", "...") and (len(line) == 3 or line[3] in " \t"):
+            if line[:3] == "---" and not started and not opened and (not line[3:].strip() or line[3:].strip()[0] == "#"):
+                opened = True
+                continue
+            return stop("a second document, or content on a document marker")
+        if indent == 0 and body[0] == "%":
+            return stop("a directive")
+        if not started and indent != 0:
+            return stop("the top-level keys are not at column 0")
+        col, dashed, dash_col = indent, False, indent
+        while body and body[0] == "-" and (len(body) == 1 or body[1] in " \t"):
+            if not started:
+                return stop("the document is not a mapping")
+            events.append(_Event("dash", number, col, "", ""))
+            dashed, dash_col = True, col
+            tail = body[1:]
+            body = tail.lstrip(" \t")
+            col += 1 + len(tail) - len(body)
+            if body[:1] == "#":
+                body = ""
+        if not body:
+            continue
+        head = body[0]
+        if head in "?:" and (len(body) == 1 or body[1] in " \t"):
+            return stop("an explicit key")
+        if head in "\"'":
+            end = _quoted_end(body)
+            tail = body[end:].strip(" \t") if end else "x"
+            if end is None or (tail and tail[0] != "#"):
+                return stop("a quoted key, or a quoted scalar that does not end on its line")
+            if head == '"' and "\\" in body[:end]:
+                return stop("a double-quoted scalar with an escape")
+            if not dashed:
+                return stop("a quoted scalar that is not a list item")
+            events.append(_Event("item", number, col, "", _unquote(body[:end])))
+            started = True
+            continue
+        if head in "{[":
+            return stop("a flow collection")
+        if head in "&*!":
+            return stop("an anchor, an alias or a tag")
+        if head in "%@`":
+            return stop("a reserved indicator")
+        if head in "|>":
+            if dashed and _BLOCK_SCALAR_RE.fullmatch(body):
+                events.append(_Event("item", number, col, "", "", True))
+                skip, started = dash_col, True
+                continue
+            return stop("a block scalar this reader does not follow")
+        key = _KEY_RE.fullmatch(body)
+        if key is not None:
+            value, block, why = _value(key.group(2) or "")
+            if why:
+                return stop(why)
+            if block and key.group(1) in ("include", "extends"):
+                return stop("a block scalar as the value of %s" % key.group(1))
+            events.append(_Event("key", number, col, key.group(1), value, block))
+            if block:
+                skip = col
+            started = True
+            continue
+        if not dashed:
+            return stop("text that is not a key")
+        value, _block, why = _value(body)
+        if why:
+            return stop(why)
+        events.append(_Event("item", number, col, "", value))
+        started = True
+    return events, None
+
+
+_INCLUDE_KEYS = {"include": "path", "path": "path", "env_file": "env_file", "project_directory": "project_directory"}
+
+
+def _references(events: List[_Event]) -> Tuple[List[Tuple[str, str]], List[str]]:
+    """The files a Compose file names for Compose to read: `(kind, value)` for each `include` entry (`path`, `env_file`,
+    `project_directory`; a short-form entry is a path) and each `extends` `file:`; and the reasons a form cannot be followed."""
+    found: List[Tuple[str, str]] = []
+    problems: List[str] = []
+    for index, event in enumerate(events):
+        if event.kind != "key":
+            continue
+        if event.name == "include" and event.col == 0:
+            if event.value:
+                problems.append("line %d: an include written inline; write it as a block list" % event.line)
+                continue
+            stack = [(0, "include")]
+            for inner in events[index + 1:]:
+                if inner.kind == "key" and inner.col == 0:
+                    break
+                if inner.kind == "dash":
+                    while len(stack) > 1 and stack[-1][0] > inner.col:
+                        stack.pop()
+                    continue
+                if inner.kind == "key":
+                    while len(stack) > 1 and stack[-1][0] >= inner.col:
+                        stack.pop()
+                    stack.append((inner.col, inner.name))
+                context = stack[-1][1]
+                if inner.block:
+                    problems.append("line %d: an include value written as a block scalar" % inner.line)
+                elif inner.value or inner.kind == "item":
+                    kind = _INCLUDE_KEYS.get(context)
+                    if kind is None:
+                        problems.append("line %d: the include key %s, which this reader does not know" % (inner.line, plain_text(context, 40)))
+                    elif inner.value:
+                        found.append((kind, inner.value))
+                    else:
+                        problems.append("line %d: an include value this reader does not follow" % inner.line)
+        elif event.name == "extends" and not event.value:
+            for inner in events[index + 1:]:
+                if inner.kind != "dash" and inner.col <= event.col:
+                    break
+                if inner.kind == "key" and inner.name == "file":
+                    if inner.value and not inner.block:
+                        found.append(("extends file", inner.value))
+                    else:
+                        problems.append("line %d: an extends file this reader does not follow" % inner.line)
+    return found, problems
 
 
 def _source_problems(root: Path, files: Sequence[str]) -> List[str]:
     """Every file Compose reads on its own account, which `compose config` does not show (it merges `include` and `extends`
     and reads `.env` without saying so): the Compose files, the files they `include` (`path`, `env_file`,
     `project_directory`), the files an `extends` names, and the `.env` of each project folder. Each must resolve, after
-    realpath, to a regular file or folder inside the project; a link that leaves it is refused. A Compose file that holds
-    an `include` or `extends` in a form this reader does not follow is refused too."""
+    realpath and as Compose joins it (lexically), to a regular file or folder inside the project; a link that leaves it is
+    refused, and so is a remote path (URL, `oci://`, git).
+
+    The reader fails closed (`_scan`): a Compose file it reads must be plain block-style YAML it fully understands, else it is
+    refused. A relative path is resolved from the folder of the file that names it. Runs before any `compose config`."""
     problems: List[str] = []
     base = Path(os.path.realpath(str(root)))
     queue = [(str(base / name), "Compose file") for name in files]
@@ -401,44 +525,38 @@ def _source_problems(root: Path, files: Sequence[str]) -> List[str]:
         seen.add(real)
         folder = os.path.dirname(real)
         folders.add(folder)
+        name = plain_text(os.path.basename(real), 60)
         with open(real, "rb") as handle:
             data = handle.read(MAX_SOURCE_BYTES + 1)
         if len(data) > MAX_SOURCE_BYTES:
-            problems.append("%s %s is larger than %d bytes" % (label, plain_text(os.path.basename(real), 60), MAX_SOURCE_BYTES))
+            problems.append("%s %s is larger than %d bytes" % (label, name, MAX_SOURCE_BYTES))
             continue
-        lines = data.decode("utf-8", "replace").splitlines()
-        names = plain_text(os.path.basename(real), 60)
-        for index, line in enumerate(lines):
-            if re.fullmatch(r"include\s*:.*", line):
-                entries, why = _include_entries(lines, index)
-                if why:
-                    problems.append("%s %s has %s" % (label, names, why))
-                for entry in entries:
-                    for key, values in entry.items():
-                        if key not in ("path", "env_file", "project_directory"):
-                            continue
-                        for value in values:
-                            kind = "dir" if key == "project_directory" else "file"
-                            for anchor in dict.fromkeys((folder, str(base))):          # Compose may resolve it from either
-                                target = os.path.join(anchor, os.path.expanduser(value))
-                                problem = _read_problem(root, target, kind, "include %s" % key)
-                                if problem:
-                                    problems.append(problem)
-                                elif key == "path":
-                                    queue.append((target, "included file"))
-                                elif key == "project_directory":
-                                    folders.add(os.path.realpath(target))
-        files_extended, why = _extends_files(lines)
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            problems.append("%s %s is not UTF-8 text" % (label, name))
+            continue
+        events, why = _scan(text)
         if why:
-            problems.append("%s %s has %s" % (label, names, why))
-        for value in files_extended:
-            for anchor in dict.fromkeys((folder, str(base))):
-                target = os.path.join(anchor, os.path.expanduser(value))
-                problem = _read_problem(root, target, "file", "extends file")
-                if problem:
-                    problems.append(problem)
-                else:
-                    queue.append((target, "extended file"))
+            problems.append("%s %s is not plain block-style YAML (%s); write it in block style" % (label, name, why))
+            continue
+        references, unreadable = _references(events)
+        problems.extend("%s %s has %s" % (label, name, item) for item in unreadable)
+        anchors = list(dict.fromkeys((os.path.dirname(os.path.normpath(path)), folder)))    # the file as named, and where its links lead
+        for kind, value in references:
+            if _REMOTE_PATH_RE.search(value):
+                problems.append("%s %s names the remote %s %s; a remote file is not read" % (label, name, kind, plain_text(value, 80)))
+                continue
+            for anchor in anchors:
+                joined = os.path.join(anchor, os.path.expanduser(value))
+                for target in dict.fromkeys((os.path.normpath(joined), joined)):       # Compose cleans the path lexically; the OS follows links
+                    problem = _read_problem(root, target, "dir" if kind == "project_directory" else "file", kind)
+                    if problem:
+                        problems.append(problem)
+                    elif kind == "project_directory":
+                        folders.add(os.path.realpath(target))
+                    elif kind in ("path", "extends file"):
+                        queue.append((target, "included file" if kind == "path" else "extended file"))
     if queue:
         problems.append("the Compose files include more than %d files" % MAX_SOURCE_FILES)
     for folder in sorted(folders):
@@ -461,8 +579,12 @@ def _is_path(source: str) -> bool:
 def _outside_project(root: Path, source: str) -> bool:
     """Whether a host path does not resolve (symlinks followed) to the project root or something under it."""
     base = os.path.realpath(str(root))
-    real = os.path.realpath(os.path.join(base, os.path.expanduser(source)))
-    return not (real == base or real.startswith(base + os.sep))
+    joined = os.path.join(base, os.path.expanduser(source))
+    for candidate in (joined, os.path.normpath(joined)):        # the OS follows links; Compose cleans a path lexically first
+        real = os.path.realpath(candidate)
+        if not (real == base or real.startswith(base + os.sep)):
+            return True
+    return False
 
 
 def _bind_sources(service: Mapping[str, Any]) -> List[str]:
@@ -843,8 +965,11 @@ def _note(root: Path, run_id: str, detail: Mapping[str, Any]) -> None:
 def _bring_up(root: Path, run_id: str, files: Sequence[str],
               pinned: Mapping[str, Mapping[str, int]]) -> Tuple[Dict[str, Dict[str, int]], Optional[str]]:
     project = project_name(run_id)
+    problems = _source_problems(root, files)               # before any `compose config`: Compose reads includes, `.env` and links on its own
+    if problems:
+        raise Exit(4, "refused: " + "; ".join(problems))
     config = _read_config(root, files)
-    problems = _refusals(config, root) + _source_problems(root, files)
+    problems = _refusals(config, root)
     if problems:
         raise Exit(4, "refused: " + "; ".join(problems))
     targets = {name: _tcp_targets(service) for name, service in config["services"].items()}
