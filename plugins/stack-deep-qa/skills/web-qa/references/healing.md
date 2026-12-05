@@ -42,8 +42,15 @@ same things about the same locators; it does not prove that the spec is right.
 
 ## The procedure
 
-1. Copy the failing spec away from `specs/`: `cp specs/<flow>.spec.ts heal/<flow>.before.ts` inside `web/project/`
-   (a file under `specs/` is scanned as a helper).
+1. Copy the failing spec away from `specs/`, into a `heal/` folder of the spec project that you create first (a file under
+   `specs/` is scanned as a helper):
+
+```bash
+PROJECT="$ROOT/.deep-qa/runs/$RUN/web/project"
+mkdir -p "$PROJECT/heal"
+cp "$PROJECT/specs/$FLOW.spec.ts" "$PROJECT/heal/$FLOW.before.ts"
+```
+
 2. Look at the page with playwright-cli (snapshot, `generate-locator`) to find the new locator.
 3. Edit the locator or the wait in `specs/<flow>.spec.ts`. Change nothing else.
 4. Judge the edit:

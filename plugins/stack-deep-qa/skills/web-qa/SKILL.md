@@ -126,7 +126,11 @@ A spec follows these rules; `pw_project.py test` refuses a spec that breaks the 
 
 ## Run, read, heal
 
+`PROJECT` is the run's spec project; `heal/` holds the copy of a spec before an edit and is created when it is first needed.
+
 ```bash
+PROJECT="$ROOT/.deep-qa/runs/$RUN/web/project"
+mkdir -p "$PROJECT/heal"
 python3 "${CLAUDE_SKILL_DIR}/scripts/pw_project.py" --root "$ROOT" test --run "$RUN" --flow "$FLOW" --attempts 3
 python3 "${CLAUDE_SKILL_DIR}/scripts/pw_results.py" --root "$ROOT" candidates --run "$RUN" --flow "$FLOW" --report "$PROJECT"/results/"$FLOW"-*.json
 python3 "${CLAUDE_SKILL_DIR}/scripts/heal_check.py" --before "$PROJECT/heal/$FLOW.before.ts" --after "$PROJECT/specs/$FLOW.spec.ts"

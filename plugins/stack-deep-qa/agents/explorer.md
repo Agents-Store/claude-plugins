@@ -81,6 +81,7 @@ python3 "$SKILLS/deep-qa/scripts/flows.py" --root "$ROOT" set --run "$RUN" --flo
    flow written with Write, `pw_project.py test`, then the results:
 
 ```bash
+PROJECT="$ROOT/.deep-qa/runs/$RUN/web/project"
 python3 "$SKILLS/web-qa/scripts/pw_project.py" --root "$ROOT" test --run "$RUN" --flow "$FLOW" --attempts 3
 python3 "$SKILLS/web-qa/scripts/pw_results.py" --root "$ROOT" candidates --run "$RUN" --flow "$FLOW" --report "$PROJECT"/results/"$FLOW"-*.json
 ```

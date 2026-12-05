@@ -479,6 +479,10 @@ def resolve_run(args: argparse.Namespace) -> Tuple[Path, Path]:
     root = Path(args.root) if args.root else Path.cwd()
     if not root.is_dir():
         raise Exit(2, "--root is not a directory")
+    try:
+        paths.check_state_dir(root)            # a redirected state folder would send every read and write elsewhere
+    except paths.StateDirError as exc:
+        raise Exit(5, str(exc))
     if paths.RUN_ID_RE.fullmatch(args.run) is None:
         raise Exit(2, "invalid run id")
     run = paths.run_dir(root, args.run)

@@ -597,6 +597,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             init_state(root)
             cache_file = paths.cache_dir(root) / "surfaces.json"
             write_json_atomic(cache_file, result)
+        except paths.StateDirError as exc:
+            sys.stderr.write("detect: %s\n" % exc)
+            return 5
         except OSError as exc:
             sys.stderr.write("detect: cannot write state: %s\n" % type(exc).__name__)
             return 5

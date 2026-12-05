@@ -259,6 +259,10 @@ def _scaleway_check(environ: Mapping[str, str]) -> Check:
 
 
 def _state_check(root: Path) -> Check:
+    try:
+        paths.check_state_dir(root)
+    except paths.StateDirError as exc:
+        return _check("fail", str(exc))
     state = paths.state_dir(root)
     if state.is_dir():
         ok = os.access(str(state), os.W_OK | os.X_OK)
@@ -279,6 +283,10 @@ def _guard_check(root: Path, runner: Runner) -> Tuple[Check, Optional[dict]]:
 
 
 def _leases_check(root: Path) -> Check:
+    try:
+        paths.check_state_dir(root)
+    except paths.StateDirError:
+        return _check("warn", "the state folder is redirected, leases are not read")
     try:
         entries = read_json(paths.state_dir(root) / "leases.json", None)
     except (ValueError, OSError):
@@ -458,6 +466,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         try:
             init_state(root)
             write_json_atomic(paths.cache_dir(root) / "doctor.json", result)
+        except paths.StateDirError as exc:
+            sys.stderr.write("doctor: %s\n" % exc)
+            return 5
         except OSError as exc:
             sys.stderr.write("doctor: cannot write state: %s\n" % type(exc).__name__)
             return 5

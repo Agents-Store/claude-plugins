@@ -241,6 +241,20 @@ class DocumentedCommands(unittest.TestCase):
         self.assertGreater(checked, 1000)
         self.assertEqual(offences, [])
 
+    def test_the_spec_project_folder_and_heal_are_defined_before_they_are_used(self):   # ledger T9, minor 2
+        for path in (PLUGIN / "skills/web-qa/SKILL.md", PLUGIN / "skills/web-qa/references/healing.md",
+                     AGENTS / "explorer.md"):
+            text = path.read_text(encoding="utf-8")
+            used = text.index("$PROJECT")
+            defined = re.search(r"^PROJECT=\"?\$ROOT/\.deep-qa/runs/\$RUN/web/project\"?$", text, re.M)
+            self.assertIsNotNone(defined, path.name)
+            self.assertLess(defined.start(), used, path.name)
+            if "$PROJECT/heal" in text:
+                made = text.index('mkdir -p "$PROJECT/heal"')
+                self.assertLess(made, text.index("$PROJECT/heal/"), path.name)
+            if "cp specs/<flow>.spec.ts heal/" in text:
+                self.assertLess(text.index('mkdir -p "$PROJECT/heal"'), text.index("cp specs/<flow>.spec.ts heal/"))
+
     def test_console_fences_parse(self):                                          # triage 258
         count = 0
         for path, line in console_lines():
