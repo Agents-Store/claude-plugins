@@ -7,27 +7,28 @@ snapshot = "names"
 start = "server"
 env = { TRIGGER_ACCESS_TOKEN = "dummy", TRIGGER_API_URL = "https://trigger.example.com", TRIGGER_PROJECT_REF = "proj_dummy" }
 
-# The stack describes architecture and was verified against the same versions as its technology plugins directus-dev, nextjs-dev and
-# trigger-dev: Directus 12.4.1, @directus/sdk 26, next 16.3.8 and Trigger.dev 4.7.2 (LEARNINGS 2026-10-03: the server, the trigger.dev CLI,
-# @trigger.dev/sdk and @trigger.dev/react-hooks share one version, so in npm we track the CLI). No vendored paths;
-# the directus and trigger-dev servers from .mcp.json are checked by mcp-list.
+# The stack describes architecture and follows the same products as its technology plugins directus-dev, nextjs-dev and trigger-dev:
+# Directus 12.7.0, @directus/sdk 27, next 16.5.0 with the 16.4.5 security floor and Trigger.dev 4.9.3 with the 4.9.0 server floor
+# (README, init-project, deployment). The server, the trigger.dev CLI, @trigger.dev/sdk and @trigger.dev/react-hooks share one
+# version, so in npm we track the CLI. No vendored paths; the directus and trigger-dev servers from .mcp.json are checked by mcp-list.
 [upstream]
+reviewed = 2026-12-05
 [[upstream.source]]
 kind = "github-release"
 id = "directus/directus"
-pinned = "12.4.1"
+pinned = "12.7.0"
 [[upstream.source]]
 kind = "npm"
 id = "@directus/sdk"
-pinned = "26.0.0"
+pinned = "27.2.0"
 [[upstream.source]]
 kind = "npm"
 id = "next"
-pinned = "16.3.8"
+pinned = "16.5.0"
 [[upstream.source]]
 kind = "npm"
 id = "trigger.dev"
-pinned = "4.7.2"
+pinned = "4.9.3"
 [[upstream.source]]
 kind = "docs"
 url = "https://directus.io/docs"
