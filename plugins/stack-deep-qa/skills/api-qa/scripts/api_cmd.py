@@ -376,7 +376,7 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
         argv = build(list(mounts) + extra)
         code, out, err = RUNNER(argv, env=run.env, cwd=str(run.root), timeout=run.timeout)
     if code == 124:                       # the guard or the runner timed out: whatever container of this run still stands goes
-        sandbox.remove_tool_containers(run.root, run.args.run, RUNNER)
+        sandbox.remove_tool_containers(run.root, _run_of(run), RUNNER)
     text = mask_text("%s\n%s" % (out, err))
     (run.folder / "run.log").write_bytes(text.encode("utf-8", "replace")[:MAX_LOG_BYTES])
     sys.stdout.write(json.dumps({"tool": run.tool, "out": str(run.folder), "exit": code}) + "\n")
@@ -397,6 +397,15 @@ def _guard_env(environ: Mapping[str, str], **extra: str) -> Dict[str, str]:
     env["DO_NOT_TRACK"] = "1"
     env.update(extra)
     return env
+
+
+def _run_labels(run_id: str) -> Dict[str, str]:
+    """The label every tool container carries, as `sandbox.py` labels its own: `status` lists it and `down` removes it."""
+    return {sandbox.LABEL: run_id}
+
+
+def _run_of(run: "_Run") -> str:
+    return str(getattr(run.args, "run"))
 
 
 GUARD_SLACK = 30.0       # the guard's own timeout is this much under the runner's: the guard stops the tool, not the runner
@@ -482,7 +491,7 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
 
     def build(all_mounts: Sequence[Mount]) -> List[str]:
         command = provision.docker_argv(SCHEMATHESIS_TOOL, arguments, lock=lock, network=network, mounts=all_mounts,
-                                        workdir=OUT_DIR, labels={sandbox.LABEL: args.run})
+                                        workdir=OUT_DIR, labels=_run_labels(args.run))
         return _guard(root, base + "/", "active-scan", args.run, command, SCAN_TIMEOUT)
 
     if not dry:
@@ -541,7 +550,7 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     def build(all_mounts: Sequence[Mount]) -> List[str]:
         command = provision.docker_argv(CATS_IMAGE, arguments, lock=lock, network=network, mounts=all_mounts,
                                         env_names=(AUTH_ENV,) if token is not None else (), workdir=OUT_DIR,
-                                        labels={sandbox.LABEL: args.run})
+                                        labels=_run_labels(args.run))
         return _guard(root, base + "/", "active-scan", args.run, command, SCAN_TIMEOUT)
 
     env = _guard_env(environ)
@@ -618,7 +627,7 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
 
     def build(all_mounts: Sequence[Mount]) -> List[str]:
         command = provision.docker_argv(HURL_TOOL, arguments, lock=lock, network=network, mounts=all_mounts,
-                                        workdir=OUT_DIR, labels={sandbox.LABEL: args.run})
+                                        workdir=OUT_DIR, labels=_run_labels(args.run))
         return _guard(root, args.target, cls, args.run, command, HURL_TIMEOUT)
 
     if not dry:

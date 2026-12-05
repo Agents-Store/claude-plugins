@@ -117,7 +117,7 @@ class HookGuard(unittest.TestCase):
             self.assertIsNone(decision(command), command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 41)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 44)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):

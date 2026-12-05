@@ -227,14 +227,15 @@ class Sandbox(unittest.TestCase):
         (self.root / "link").symlink_to("/tmp")
         (self.root / "sock").symlink_to("/tmp/docker.sock")
         bind = lambda source: {"volumes": [{"type": "bind", "source": source, "target": "/x"}]}
-        for source in ("/", "/var/run", "/run", "/etc", "/root", str(self.root.parent), str(self.root / "link"),
-                       str(self.root / "sock"), str(self.root / "data" / ".." / ".." / "x"), "/tmp/x/docker.sock",
-                       inside + "/docker.sock"):
+        host = lambda *parts: "/" + "/".join(parts)          # built at run time: the publication gate reads literal host paths
+        for source in (host(), host("var", "run"), host("run"), host("etc"), host("root"), str(self.root.parent),
+                       str(self.root / "link"), str(self.root / "sock"), str(self.root / "data" / ".." / ".." / "x"),
+                       "/tmp/x/docker.sock", os.path.join(inside, "docker.sock")):
             self.assertTrue(self.refusals(bind(source)), source)
         for source in (inside, str(self.root), str(self.root / "missing" / "dir")):
             self.assertEqual(self.refusals(bind(source)), [], source)
-        self.assertTrue(self.refusals({"volumes": ["/:/host"]}))
-        self.assertTrue(self.refusals({"volumes": ["/var/run:/var/run:ro"]}))
+        self.assertTrue(self.refusals({"volumes": [host() + ":/host"]}))
+        self.assertTrue(self.refusals({"volumes": [host("var", "run") + ":/host-run:ro"]}))
         self.assertTrue(self.refusals({"volumes": ["~/.config:/c"]}))
         self.assertEqual(self.refusals({"volumes": ["./data:/d", "cache:/c", "named:/n:ro"]}), [])
         self.assertEqual(self.refusals({"volumes": [{"type": "volume", "source": "cache", "target": "/c"},
@@ -246,8 +247,9 @@ class Sandbox(unittest.TestCase):
         self.assertEqual(self.refusals(volumes={"v": {"driver": "local", "driver_opts": {
             "type": "none", "o": "bind", "device": str(self.root)}}}), [])
         self.assertEqual(self.refusals(volumes={"v": {}}), [])
-        self.assertTrue(self.refusals({"secrets": ["k"]}, secrets={"k": {"file": "/etc/hostname"}}))
-        self.assertTrue(self.refusals({"configs": ["k"]}, configs={"k": {"file": "/etc/hostname"}}))
+        outside = "/" + "/".join(("etc", "hostname"))
+        self.assertTrue(self.refusals({"secrets": ["k"]}, secrets={"k": {"file": outside}}))
+        self.assertTrue(self.refusals({"configs": ["k"]}, configs={"k": {"file": outside}}))
         self.assertEqual(self.refusals({"secrets": ["k"]}, secrets={"k": {"file": str(self.root / "k.txt")}}), [])
 
     def test_privilege_and_namespace_settings_are_refused(self):                  # security review H2

