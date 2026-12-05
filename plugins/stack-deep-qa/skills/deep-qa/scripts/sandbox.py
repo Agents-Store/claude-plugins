@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import time
 import urllib.error
 import urllib.parse
@@ -264,6 +265,191 @@ def _read_config(root: Path, files: Sequence[str]) -> dict:
     return config
 
 
+# ---------------------------------------------------------------- what Compose reads from the Compose files themselves
+
+MAX_SOURCE_FILES = 50
+MAX_SOURCE_BYTES = 1024 * 1024
+_KEY_LINE_RE = re.compile(r"(\s*)([A-Za-z_][\w.-]*)\s*:\s*(.*)")
+_DASH_LINE_RE = re.compile(r"(\s*)-(?:\s+(.*))?\s*")
+
+
+def _scalar(value: str) -> Optional[str]:
+    """The text of a plain or quoted YAML scalar without a trailing comment; None for flow style, an anchor, an alias, a tag
+    or a block scalar (forms this reader does not follow)."""
+    text = value.strip()
+    if text[:1] in ("'", '"'):
+        end = text.find(text[0], 1)
+        return text[1:end] if end > 0 else None
+    text = re.split(r"\s#", text, 1)[0].strip()
+    if text[:1] in tuple("{[&*!|>%@`"):
+        return None
+    return text
+
+
+def _indent(line: str) -> int:
+    return len(line) - len(line.lstrip(" "))
+
+
+def _block_after(lines: List[str], start: int, base: int, same_indent_list: bool = False) -> List[str]:
+    """The lines after `lines[start]` that belong to its block: deeper than `base`, or (for a list) a `-` at `base`."""
+    block = []
+    for line in lines[start + 1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if _indent(line) > base or (same_indent_list and _indent(line) == base and line.lstrip().startswith("-")):
+            block.append(line)
+        else:
+            break
+    return block
+
+
+def _include_entries(lines: List[str], start: int) -> Tuple[List[Dict[str, List[str]]], Optional[str]]:
+    """The entries of the top-level `include:` at `lines[start]`: `{key: [values]}` for `path`, `env_file`,
+    `project_directory`; or the reason it cannot be read (flow style, an anchor, a form this reader does not follow)."""
+    head = _scalar(lines[start].split(":", 1)[1])
+    if head is None or head:
+        return [], "an include written inline or in flow style; write it as a block"
+    entries: List[Dict[str, List[str]]] = []
+    current: Optional[Dict[str, List[str]]] = None
+    list_key: Optional[str] = None
+    level: Optional[int] = None
+    for line in _block_after(lines, start, 0, same_indent_list=True):
+        dash = _DASH_LINE_RE.fullmatch(line)
+        if dash is not None:
+            depth, rest = len(dash.group(1)), (dash.group(2) or "")
+            level = depth if level is None else level
+            if depth <= level:
+                current = {}
+                entries.append(current)
+                list_key = None
+                if not rest:
+                    continue
+                key = _KEY_LINE_RE.fullmatch(" " * (depth + 2) + rest)
+                if key is None:
+                    value = _scalar(rest)
+                    if not value:
+                        return [], "an include entry this reader cannot follow"
+                    current["path"] = [value]
+                    continue
+                line = " " * (depth + 2) + rest
+            else:
+                value = _scalar(rest)
+                if current is None or list_key is None or not value:
+                    return [], "an include list this reader cannot follow"
+                current[list_key].append(value)
+                continue
+        key = _KEY_LINE_RE.fullmatch(line)
+        if key is None or current is None:
+            return [], "an include entry this reader cannot follow"
+        name, raw = key.group(2), key.group(3)
+        if raw.strip() == "":
+            list_key = name
+            current.setdefault(name, [])
+            continue
+        value = _scalar(raw)
+        if value is None:
+            return [], "an include value in flow style or with an anchor"
+        list_key = None
+        current.setdefault(name, []).append(value)
+    return entries, None
+
+
+def _extends_files(lines: List[str]) -> Tuple[List[str], Optional[str]]:
+    """The `file:` values of every `extends` mapping; or the reason one cannot be read."""
+    found: List[str] = []
+    for index, line in enumerate(lines):
+        key = _KEY_LINE_RE.fullmatch(line)
+        if key is None or key.group(2) != "extends":
+            continue
+        value = key.group(3).strip()
+        if value.startswith("{"):
+            if "file" in value:
+                return [], "an extends in flow style that names a file"
+            continue
+        if value and not value.startswith("#"):
+            continue                                            # `extends: base`: a service of the same file
+        for inner in _block_after(lines, index, len(key.group(1))):
+            sub = _KEY_LINE_RE.fullmatch(inner)
+            if sub is not None and sub.group(2) == "file":
+                scalar = _scalar(sub.group(3))
+                if not scalar:
+                    return [], "an extends file this reader cannot follow"
+                found.append(scalar)
+    return found, None
+
+
+def _source_problems(root: Path, files: Sequence[str]) -> List[str]:
+    """Every file Compose reads on its own account, which `compose config` does not show (it merges `include` and `extends`
+    and reads `.env` without saying so): the Compose files, the files they `include` (`path`, `env_file`,
+    `project_directory`), the files an `extends` names, and the `.env` of each project folder. Each must resolve, after
+    realpath, to a regular file or folder inside the project; a link that leaves it is refused. A Compose file that holds
+    an `include` or `extends` in a form this reader does not follow is refused too."""
+    problems: List[str] = []
+    base = Path(os.path.realpath(str(root)))
+    queue = [(str(base / name), "Compose file") for name in files]
+    folders = {str(base)}
+    seen: set = set()
+    while queue and len(seen) < MAX_SOURCE_FILES:
+        path, label = queue.pop(0)
+        problem = _read_problem(root, path, "file", label)
+        if problem:
+            problems.append(problem)
+            continue
+        real = os.path.realpath(path)
+        if real in seen or not os.path.isfile(real):
+            continue
+        seen.add(real)
+        folder = os.path.dirname(real)
+        folders.add(folder)
+        with open(real, "rb") as handle:
+            data = handle.read(MAX_SOURCE_BYTES + 1)
+        if len(data) > MAX_SOURCE_BYTES:
+            problems.append("%s %s is larger than %d bytes" % (label, plain_text(os.path.basename(real), 60), MAX_SOURCE_BYTES))
+            continue
+        lines = data.decode("utf-8", "replace").splitlines()
+        names = plain_text(os.path.basename(real), 60)
+        for index, line in enumerate(lines):
+            if re.fullmatch(r"include\s*:.*", line):
+                entries, why = _include_entries(lines, index)
+                if why:
+                    problems.append("%s %s has %s" % (label, names, why))
+                for entry in entries:
+                    for key, values in entry.items():
+                        if key not in ("path", "env_file", "project_directory"):
+                            continue
+                        for value in values:
+                            kind = "dir" if key == "project_directory" else "file"
+                            for anchor in dict.fromkeys((folder, str(base))):          # Compose may resolve it from either
+                                target = os.path.join(anchor, os.path.expanduser(value))
+                                problem = _read_problem(root, target, kind, "include %s" % key)
+                                if problem:
+                                    problems.append(problem)
+                                elif key == "path":
+                                    queue.append((target, "included file"))
+                                elif key == "project_directory":
+                                    folders.add(os.path.realpath(target))
+        files_extended, why = _extends_files(lines)
+        if why:
+            problems.append("%s %s has %s" % (label, names, why))
+        for value in files_extended:
+            for anchor in dict.fromkeys((folder, str(base))):
+                target = os.path.join(anchor, os.path.expanduser(value))
+                problem = _read_problem(root, target, "file", "extends file")
+                if problem:
+                    problems.append(problem)
+                else:
+                    queue.append((target, "extended file"))
+    if queue:
+        problems.append("the Compose files include more than %d files" % MAX_SOURCE_FILES)
+    for folder in sorted(folders):
+        env = os.path.join(folder, ".env")
+        if os.path.lexists(env):
+            problem = _read_problem(root, env, "file", "the project .env")
+            if problem:
+                problems.append(problem)
+    return list(dict.fromkeys(problems))
+
+
 _HOST_NETWORKS = frozenset(("host", "bridge", "none"))
 
 
@@ -320,9 +506,32 @@ BUILD_KEYS = frozenset((
     "context", "dockerfile", "dockerfile_inline", "args", "labels", "target", "tags", "platforms", "no_cache", "pull",
     "shm_size", "extra_hosts", "ulimits", "isolation", "additional_contexts", "secrets", "network", "ssh", "privileged",
     "entitlements"))
+TOP_KEYS = frozenset(("services", "networks", "volumes", "secrets", "configs", "name"))
 NO_NEW_PRIVILEGES = frozenset(("no-new-privileges", "no-new-privileges:true", "no-new-privileges=true"))
 LOCAL_LOGGING = frozenset(("json-file", "local", "none"))
 _REMOTE_CONTEXT_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://|git@|github\.com/")
+
+
+def _not_plain(path: str, kind: str) -> bool:
+    """Whether an existing `path` is not a regular file (`kind` "file") or folder ("dir") after its links are followed: a
+    FIFO, a device or the wrong type. A path that does not exist is not judged here (Compose fails on it by itself)."""
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return False
+    return not (stat.S_ISREG(mode) if kind == "file" else stat.S_ISDIR(mode))
+
+
+def _read_problem(root: Path, path: str, kind: str, label: str) -> Optional[str]:
+    """Why Compose may not read `path` (a `file` or a `dir`): after realpath it is outside the project (a link that leaves it
+    included), or it exists and is not a regular file or folder. None when it may."""
+    if "$" in path:
+        return "%s %s holds a variable" % (label, plain_text(path, 80))
+    if _outside_project(root, path):
+        return "%s %s is outside the project, or a link that leaves it" % (label, plain_text(path, 80))
+    if _not_plain(os.path.join(os.path.realpath(str(root)), os.path.expanduser(path)), kind):
+        return "%s %s is not a regular %s" % (label, plain_text(path, 80), "file" if kind == "file" else "folder")
+    return None
 
 
 def _env_file_paths(value: Any) -> List[str]:
@@ -339,11 +548,17 @@ def _build_problems(build: Any, root: Path, services: Mapping[str, Any], secrets
         return ["has a build the sandbox cannot read"]
     why = ["build key %s is not allowed" % plain_text(key, 40) for key in spec if key not in BUILD_KEYS]
     context = str(spec.get("context") or ".")
-    if _REMOTE_CONTEXT_RE.match(context) or _outside_project(root, context):
+    if _REMOTE_CONTEXT_RE.match(context):
         why.append("build context %s is not inside the project" % plain_text(context, 80))
+    else:
+        problem = _read_problem(root, context, "dir", "build context")
+        if problem:
+            why.append(problem)
     dockerfile = str(spec.get("dockerfile") or "")
-    if dockerfile and _outside_project(root, os.path.join(os.path.expanduser(context), dockerfile)):
-        why.append("build dockerfile %s is not inside the project" % plain_text(dockerfile, 80))
+    if dockerfile and not _REMOTE_CONTEXT_RE.match(context):
+        problem = _read_problem(root, os.path.join(os.path.expanduser(context), dockerfile), "file", "build dockerfile")
+        if problem:
+            why.append(problem)
     extra = spec.get("additional_contexts") or {}
     pairs = [str(item).split("=", 1) for item in extra] if isinstance(extra, list) else \
         [[str(k), str(v)] for k, v in extra.items()] if isinstance(extra, dict) else [["?", "?"]]
@@ -363,8 +578,8 @@ def _build_problems(build: Any, root: Path, services: Mapping[str, Any], secrets
         source = str(item.get("source") if isinstance(item, dict) else item)
         entry = secrets.get(source)
         path = str(entry.get("file") or "") if isinstance(entry, dict) else ""
-        if not path or _outside_project(root, path):
-            why.append("build secret %s is not a file inside the project" % plain_text(source, 40))
+        if not path or _read_problem(root, path, "file", "build secret"):
+            why.append("build secret %s is not a regular file inside the project" % plain_text(source, 40))
     return why
 
 
@@ -382,7 +597,9 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
     `none`, `macvlan` or `ipvlan`; a volume carries `driver_opts` only for tmpfs and uses the
     local driver; a secret or config `file` lies inside the project.
     """
-    problems = []
+    problems = ["the configuration has the top-level key %s, which is not on the sandbox's allow-list (services, networks, "
+                "volumes, secrets, configs, name, x-*)" % plain_text(key, 40)
+                for key in config if key not in TOP_KEYS and not str(key).startswith("x-")]
     services = config["services"]
     top_secrets = config.get("secrets") if isinstance(config.get("secrets"), dict) else {}
     for name, service in services.items():
@@ -391,10 +608,9 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
         if service.get("build"):
             why.extend(_build_problems(service["build"], root, services, top_secrets))
         for path in _env_file_paths(service.get("env_file")) + _env_file_paths(service.get("label_file")):
-            if "$" in path:
-                why.append("reads a file whose path holds a variable: %s" % plain_text(path, 80))
-            elif _outside_project(root, path):
-                why.append("reads %s, which is outside the project" % plain_text(path, 80))
+            problem = _read_problem(root, path, "file", "reads the file")
+            if problem:
+                why.append(problem)
         logging = service.get("logging")
         if isinstance(logging, dict) and logging.get("driver") and logging["driver"] not in LOCAL_LOGGING:
             why.append("logs through the %s driver" % plain_text(logging["driver"], 40))
@@ -452,8 +668,9 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
     for kind in ("secrets", "configs"):
         for name, item in (config.get(kind) or {}).items():
             path = str(item.get("file") or "") if isinstance(item, dict) else ""
-            if path and _outside_project(root, path):
-                problems.append("%s %s reads %s, which is outside the project" % (kind[:-1], name, plain_text(path, 80)))
+            problem = _read_problem(root, path, "file", "%s %s reads" % (kind[:-1], name)) if path else None
+            if problem:
+                problems.append(problem)
             if isinstance(item, dict) and item.get("environment"):          # a variable of the host's own environment
                 problems.append("%s %s is read from an environment variable of the host" % (kind[:-1], name))
     return problems
@@ -627,7 +844,7 @@ def _bring_up(root: Path, run_id: str, files: Sequence[str],
               pinned: Mapping[str, Mapping[str, int]]) -> Tuple[Dict[str, Dict[str, int]], Optional[str]]:
     project = project_name(run_id)
     config = _read_config(root, files)
-    problems = _refusals(config, root)
+    problems = _refusals(config, root) + _source_problems(root, files)
     if problems:
         raise Exit(4, "refused: " + "; ".join(problems))
     targets = {name: _tcp_targets(service) for name, service in config["services"].items()}

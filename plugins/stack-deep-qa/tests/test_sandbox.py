@@ -361,12 +361,12 @@ class Sandbox(unittest.TestCase):
         for path in (PLUGIN / "README.md", DEEPQA.parent / "references/environment.md"):
             text = path.read_text(encoding="utf-8")
             for needle in ("use_api_socket", "SERVICE_KEYS", "additional_contexts", "entitlements", "x-"):
-                self.assertIn(needle, text, (path.name, needle))
+                self.assertTrue(needle in text, (path.name, needle))
         self.assertNotIn("use_api_socket", sandbox.SERVICE_KEYS)
         for path in (PLUGIN / "README.md", DEEPQA.parent / "references/environment.md"):         # residual round 2: claim what is enforced
             text = path.read_text(encoding="utf-8")
             for needle in ("--no-interpolate", ".env", "allow-listed", "tmpfs", "no-new-privileges"):
-                self.assertIn(needle, text, (path.name, needle))
+                self.assertTrue(needle in text, (path.name, needle))
 
     def real_config(self, name):
         text = (FIXTURES / "compose" / name).read_text()
@@ -438,6 +438,128 @@ class Sandbox(unittest.TestCase):
             self.assertTrue(self.refusals({"security_opt": options}), options)
         for options in ([], ["no-new-privileges"], ["no-new-privileges:true"], ["no-new-privileges=true"], ["NO-NEW-PRIVILEGES:TRUE"]):
             self.assertEqual(self.refusals({"security_opt": options}), [], options)
+
+    def up_with(self, compose_text, files=None, config=None, links=None):
+        """`up` for a project whose Compose file holds `compose_text`; returns (exit code, stderr, fake)."""
+        for name, content in (files or {}).items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        for name, target in (links or {}).items():
+            (self.root / name).symlink_to(target)
+        (self.root / "compose.yml").write_text(compose_text)
+        (self.root / ".deep-qa/runs" / RUN / "env.json").unlink(missing_ok=True)       # each call starts a fresh sandbox
+        fake = FakeDocker(config=config if config is not None else self.real_config("real-config-include.json"))
+        rc, _, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        return rc, err, fake
+
+    def host_file(self, text="HOSTV=zzz\n"):
+        elsewhere = make_project(self, {"host.env": text, "host.yaml": "services: {}\n"})
+        return elsewhere
+
+    def test_a_project_env_that_is_a_link_out_of_the_project_is_refused(self):           # residual round 3, FR-6
+        host = self.host_file()
+        # recorded from Compose v5.2.0: a value of the linked .env reaches the container environment, and `include` is gone from the output
+        self.assertEqual(json.loads(self.real_config("real-config-include.json"))["services"]["web"]["environment"], {"K": "zzz"})
+        rc, err, fake = self.up_with("services:\n  web:\n    image: example/shop\n", links={".env": host / "host.env"})
+        self.assertEqual(rc, 4)
+        self.assertIn(".env", err)
+        self.assertFalse(any(" up " in " ".join(c) for c in fake.calls))
+        (self.root / ".env").unlink()
+        (self.root / "real.env").write_text("A=1\n")
+        (self.root / ".env").symlink_to("real.env")                                      # a link that stays inside is fine
+        self.assertEqual(self.up_with("services:\n  web:\n    image: example/shop\n")[0], 0)
+        (self.root / ".env").unlink()
+        (self.root / ".env").mkdir()                                                      # not a regular file
+        self.assertEqual(self.up_with("services:\n  web:\n    image: example/shop\n")[0], 4)
+
+    def test_include_entries_must_stay_inside_the_project(self):                         # residual round 3, FR-6
+        host = self.host_file()
+        outside_env, outside_yaml = str(host / "host.env"), str(host / "host.yaml")
+        head = "services:\n  web:\n    image: example/shop\n"
+        bad = {
+            "env_file": "include:\n  - path: sub/inc.yaml\n    env_file: %s\n" % outside_env,
+            "env_file in a list": "include:\n  - path: sub/inc.yaml\n    env_file:\n      - inc.env\n      - %s\n" % outside_env,
+            "path": "include:\n  - path: %s\n" % outside_yaml,
+            "short path": "include:\n  - %s\n" % outside_yaml,
+            "dot dot": "include:\n  - ../host.yaml\n",
+            "path list": "include:\n  - path:\n      - sub/inc.yaml\n      - %s\n" % outside_yaml,
+            "project_directory": "include:\n  - path: sub/inc.yaml\n    project_directory: %s\n" % str(host),
+            "variable": "include:\n  - path: ${INC_DIR}/inc.yaml\n",
+            "flow style": "include: [sub/inc.yaml, %s]\n" % outside_yaml,
+            "flow entry": "include:\n  - {path: sub/inc.yaml, env_file: %s}\n" % outside_env,
+            "anchor": "include:\n  - path: &p sub/inc.yaml\n",
+            "same indent list": "include:\n- path: sub/inc.yaml\n  env_file: %s\n" % outside_env,
+            "quoted": 'include:\n  - path: "sub/inc.yaml"\n    env_file: "%s"\n' % outside_env,
+        }
+        files = {"sub/inc.yaml": "services:\n  other:\n    image: example/other\n", "inc.env": "E=1\n"}
+        for label, block in bad.items():
+            for name in ("compose.yml",):
+                rc, err, fake = self.up_with(block + head, files=files)
+                self.assertEqual(rc, 4, (label, err))
+                self.assertFalse(any(" up " in " ".join(c) for c in fake.calls), label)
+        good = "include:\n  - path: sub/inc.yaml\n    env_file: inc.env\n    project_directory: sub\n"
+        self.assertEqual(self.up_with(good + head, files=files)[0], 0)
+        self.assertEqual(self.up_with("include:\n  - sub/inc.yaml\n" + head, files=files)[0], 0)
+        self.assertEqual(self.up_with("# note\ninclude:\n  # first\n  - path: sub/inc.yaml   # inline\n" + head, files=files)[0], 0)
+        # an included file that includes (or extends from) a host file is read too
+        nested = dict(files, **{"sub/inc.yaml": "include:\n  - %s\nservices:\n  other:\n    image: example/other\n" % outside_yaml})
+        self.assertEqual(self.up_with(good + head, files=nested)[0], 4)
+        # an include path that is a link out of the project
+        self.assertEqual(self.up_with(good + head, files=files, links={"linked.yaml": host / "host.yaml"})[0], 0)
+        (self.root / "sub/inc.yaml").unlink()
+        (self.root / "sub/inc.yaml").symlink_to(host / "host.yaml")
+        self.assertEqual(self.up_with(good + head)[0], 4)
+
+    def test_extends_from_a_file_outside_the_project_is_refused(self):                    # residual round 3, FR-6
+        host = self.host_file()
+        files = {"base.yaml": "services:\n  base:\n    image: example/base\n"}
+        for block in ("services:\n  web:\n    extends:\n      file: %s\n      service: base\n" % (host / "host.yaml"),
+                      "services:\n  web:\n    extends: {file: %s, service: base}\n" % (host / "host.yaml"),
+                      "services:\n  web:\n    extends:\n      file: ../host.yaml\n      service: base\n"):
+            rc, err, _ = self.up_with(block, files=files)
+            self.assertEqual(rc, 4, block)
+            self.assertIn("extends", err)
+        ok = "services:\n  web:\n    extends:\n      file: base.yaml\n      service: base\n"
+        self.assertEqual(self.up_with(ok, files=files)[0], 0)
+        self.assertEqual(self.up_with("services:\n  web:\n    extends: base\n  base:\n    image: x\n", files=files)[0], 0)
+
+    def test_every_file_compose_reads_must_be_a_regular_file_inside_the_project(self):    # residual round 3, FR-6
+        host = self.host_file()
+        link = self.root / "linked.env"
+        link.symlink_to(host / "host.env")
+        (self.root / "a-dir").mkdir()
+        fifo = self.root / "pipe.env"
+        os.mkfifo(str(fifo))
+        for env_file in (str(link), str(self.root / "a-dir"), str(fifo)):
+            self.assertTrue(self.refusals({"env_file": [{"path": env_file, "required": False}]}), env_file)
+            self.assertTrue(self.refusals({"labels": {}, "label_file": [env_file]}), env_file)
+        (self.root / "ok.env").write_text("A=1\n")
+        self.assertEqual(self.refusals({"env_file": [{"path": str(self.root / "ok.env")}]}), [])
+        secret = {"k": {"file": str(link)}}
+        self.assertTrue(self.refusals({"secrets": ["k"]}, secrets=secret))
+        self.assertTrue(self.refusals({"configs": ["k"]}, configs=secret))
+        self.assertTrue(self.refusals({"secrets": ["k"]}, secrets={"k": {"file": str(self.root / "a-dir")}}))
+        (self.root / "ctx").mkdir()
+        (self.root / "ctx-link").symlink_to(host)
+        self.assertTrue(self.refusals({"build": {"context": str(self.root / "ctx-link")}}))
+        self.assertEqual(self.refusals({"build": {"context": str(self.root / "ctx")}}), [])
+        (self.root / "ctx/Dockerfile").write_text("FROM scratch\n")
+        self.assertEqual(self.refusals({"build": {"context": str(self.root / "ctx"), "dockerfile": "Dockerfile"}}), [])
+        (self.root / "ctx/Dockerfile2").symlink_to(host / "host.env")
+        self.assertTrue(self.refusals({"build": {"context": str(self.root / "ctx"), "dockerfile": "Dockerfile2"}}))
+
+    def test_the_top_level_keys_of_the_configuration_are_an_allow_list(self):             # residual round 3, FR-6
+        for key in ("models", "provider", "include", "version", "not_a_key"):
+            problems = self.refusals(**{key: {"a": 1}})
+            self.assertTrue(any(key in problem and "top-level" in problem for problem in problems), (key, problems))
+        self.assertEqual(self.refusals(name="shop", networks={}, volumes={}, secrets={}, configs={}, **{"x-note": 1}), [])
+
+    def test_the_docs_say_what_the_sandbox_cannot_promise(self):                           # residual round 3, FR-6
+        for path in (PLUGIN / "README.md", DEEPQA.parent / "references/environment.md"):
+            text = " ".join(path.read_text(encoding="utf-8").split())
+            for needle in ("refuses the escapes it knows", "disposable machine", "regular file inside the project", "include"):
+                self.assertTrue(needle in text, (path.name, needle))
 
     def test_up_refuses_a_bind_of_the_host_root_and_starts_nothing(self):          # security review H2
         cfg = json.loads(CONFIG_OK)

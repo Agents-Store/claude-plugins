@@ -61,9 +61,21 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
      Every other key is refused by name: `use_api_socket` (it mounts the Docker API socket), `provider`, `links`,
      `external_links`, `gpus`, `runtime`, `group_add`, `cgroup_parent`, `sysctls`, `storage_opt`, `extends`, `develop`, `models`
      and the lifecycle hooks. A legitimate key that is missing joins the list by a change to `SERVICE_KEYS`;
+   - every file Compose reads must be a regular file inside the project (a folder, for a project directory or a build context) after realpath, and no link among them may
+     leave it: the Compose files, the project's `.env`, every `include` entry (`path`, `env_file` and `project_directory`),
+     every `extends` file, `env_file` and `label_file`, secret and config files, build contexts and Dockerfiles. `compose
+     config` merges `include` and `extends` away and reads `.env` without saying so, so those are read from the Compose files
+     themselves, line by line, in block style; an `include` or `extends` in flow style, with an anchor, or with a variable in
+     a path is refused, and so is an included file that includes or extends from outside;
+   - the top-level keys of the configuration are `services`, `networks`, `volumes`, `secrets`, `configs`, `name` and `x-`
+     fields, nothing else;
    - `build` has a `context`, `dockerfile` and `additional_contexts` inside the project (an additional context may also be
      `service:<a service of this project>`), no `network`, `ssh`, `privileged` or `entitlements`, no `cache_from`, `cache_to`,
      `provenance` or `sbom`, and `secrets` only from files inside the project; a remote (URL or git) context is refused.
+
+The sandbox refuses the escapes it knows. It is not a proof that a Compose file is safe: a repository you do not trust
+belongs on a disposable machine (plan 3's leased host), not on this one. A project whose `.env` is a link out of the
+project must replace it with a regular file.
 
 ## The override
 
