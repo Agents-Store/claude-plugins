@@ -1,7 +1,7 @@
 """Regression tests from a run: the flows that passed become the project's own tests, on a local branch.
 
-`plan` lists what would be copied: the Playwright specs of passed web flows (with the fixture and the policy file
-they import, so the layout is kept and `../deep-qa-fixture` still resolves) into `<test dir>/deep-qa/`, and the
+`plan` lists what would be copied: the Playwright specs of passed web flows (with the helpers they import from `specs/`, those
+helpers import in turn, and the fixture and the policy file, so the layout is kept and `../deep-qa-fixture` still resolves) into `<test dir>/deep-qa/`, and the
 Hurl flows whose newest report says `success: true` into `tests/hurl/deep-qa/`. `write` needs `--yes`, which the
 agent passes only after the human agreed. It checks everything first, then creates the branch `deep-qa/<run>` in a
 git worktree under `.deep-qa/codify/<run>`, copies the files (never over a file the project already has, never a
@@ -27,12 +27,15 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
+_WEBQA = str(Path(__file__).resolve().parents[2] / "web-qa" / "scripts")
+for _folder in (_HERE, _WEBQA):
+    if _folder not in sys.path:
+        sys.path.insert(0, _folder)
 
 import app_model  # noqa: E402
 import flows  # noqa: E402
 import provision  # noqa: E402
+import pw_project  # noqa: E402
 from app_model import Exit  # noqa: E402
 from common import guard_argv, paths, read_bounded_json  # noqa: E402
 from masking import mask_text, mask_text_keep_refs  # noqa: E402
@@ -204,6 +207,8 @@ def plan(root: Path, run_id: str) -> dict:
     specs = sorted({spec for spec in chosen if spec.startswith("specs/")})
     for spec in specs:
         add("%s/%s" % (PROJECT, spec), "%s/%s" % (base, spec))
+        for helper in pw_project.spec_helpers(run_dir / PROJECT, spec):      # what the spec imports from specs/, kept as laid out
+            add("%s/%s" % (PROJECT, helper), "%s/%s" % (base, helper))
     if specs:
         for name in (FIXTURE, POLICY):
             add("%s/%s" % (PROJECT, name), "%s/%s" % (base, name))
@@ -316,7 +321,7 @@ def _log_generated(root: Path, run_id: str, branch: str, files: Sequence[Dict[st
     with its surface and destination; True when every append worked."""
     ok = True
     for item in files:
-        if item["src"].startswith(PROJECT + "/specs/"):
+        if item["src"].startswith(PROJECT + "/specs/") and ".spec." in posixpath.basename(item["src"]):
             surface = "web"
         elif item["dst"].startswith(HURL_DIR + "/"):
             surface = "api"

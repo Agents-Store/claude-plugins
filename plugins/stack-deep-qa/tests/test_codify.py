@@ -96,6 +96,54 @@ class Codify(unittest.TestCase):
                 parser.parse_args([flag, ".", "write", "--run", RUN, "--yes"])
             self.assertEqual(raised.exception.code, 2, flag)
 
+    def helper_spec(self):
+        proj = self.run_dir / "web/project/specs"
+        (proj / "helpers").mkdir()
+        (proj / "checkout.spec.ts").write_text(
+            "import { test } from '../deep-qa-fixture';\nimport { login } from './helpers/login';\n"
+            "import type { Page } from '@playwright/test';\ntest('checkout', async ({ page }) => { await login(page); });\n")
+        (proj / "helpers/login.ts").write_text(
+            "import { expect } from '../../deep-qa-fixture';\nimport { email } from './data.js';\nimport { more } from './nested';\n"
+            "export const login = async (page: any) => { await page.goto('/login'); expect(email).toBeTruthy(); };\n")
+        (proj / "helpers/data.ts").write_text("export const email = process.env.QA_BUYER_EMAIL!;\n")
+        (proj / "helpers/nested").mkdir()
+        (proj / "helpers/nested/index.ts").write_text("export const more = 1;\n")
+        (proj / "helpers/unused.ts").write_text("export const unused = 1;\n")
+
+    def test_a_codified_spec_takes_the_helpers_it_imports_with_it(self):            # final review I2
+        self.helper_spec()
+        plan = codify.plan(self.root, RUN)
+        dst = sorted(f["dst"] for f in plan["files"] if "/specs/" in f["dst"])
+        self.assertEqual(dst, ["tests/e2e/deep-qa/specs/checkout.spec.ts", "tests/e2e/deep-qa/specs/helpers/data.ts",
+                               "tests/e2e/deep-qa/specs/helpers/login.ts", "tests/e2e/deep-qa/specs/helpers/nested/index.ts"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(self.committed(), sorted([
+            "tests/e2e/deep-qa/deep-qa-fixture.ts", "tests/e2e/deep-qa/policy.ts", "tests/e2e/deep-qa/specs/checkout.spec.ts",
+            "tests/e2e/deep-qa/specs/helpers/data.ts", "tests/e2e/deep-qa/specs/helpers/login.ts",
+            "tests/e2e/deep-qa/specs/helpers/nested/index.ts", "tests/hurl/deep-qa/orders.hurl"]))
+        generated = [c for c in self.calls if "test.generated" in c]
+        self.assertEqual(len(generated), 2)                       # the spec and the Hurl file; a helper is no test
+
+    def test_a_helper_with_a_secret_or_outside_specs_is_not_codified_silently(self):      # final review I2
+        self.helper_spec()
+        (self.run_dir / "web/project/specs/helpers/data.ts").write_text("export const email = 'a'; const h = { Authorization: 'Bearer example-not-a-token' };\n")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("helpers/data.ts", self.err)
+        self.assertNotIn("example-not-a-token", self.err + self.out)
+        self.assertFalse(self.branch_exists())
+        (self.run_dir / "web/project/specs/helpers/data.ts").write_text("export const email = 'a';\n")
+        outside = self.run_dir / "web/project/elsewhere.ts"
+        outside.write_text("export const x = 1;\n")
+        (self.run_dir / "web/project/specs/helpers/login.ts").write_text(
+            "import { x } from '../../elsewhere';\nimport { l } from '../../../../../../../etc/x';\nexport const login = x;\n")
+        files = [f["src"] for f in codify.plan(self.root, RUN)["files"]]
+        self.assertFalse(any("elsewhere" in f or "etc" in f for f in files))
+        link = self.run_dir / "web/project/specs/helpers/data.ts"
+        link.unlink()
+        link.symlink_to(self.root / "package.json")
+        (self.run_dir / "web/project/specs/helpers/login.ts").write_text("import { email } from './data';\nexport const e = email;\n")
+        self.assertFalse(any(f["src"].endswith("helpers/data.ts") for f in codify.plan(self.root, RUN)["files"]))
+
     def test_codify_uses_a_worktree_and_branch_and_never_pushes(self):
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0)
         self.assertEqual(git(self.root, "rev-parse", "--abbrev-ref", "HEAD").strip(), "main")

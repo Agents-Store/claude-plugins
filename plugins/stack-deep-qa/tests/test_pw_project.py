@@ -306,6 +306,37 @@ class NodeSide(unittest.TestCase):                                              
             self.assertIsNone(pw_project.refused_token(code), code)
 
 
+class SpecHelpers(unittest.TestCase):                                           # final review I2
+    def project(self, files):
+        return make_project(self, files)
+
+    def test_the_helpers_a_spec_needs_are_found_transitively(self):
+        root = self.project({
+            "specs/a.spec.ts": "import { l } from './helpers/login';\nimport x from './plain.js';\nimport { f } from '../deep-qa-fixture';",
+            "specs/helpers/login.ts": "import { d } from './data';\nimport { c } from '../common/index';\nconst m = require('./cjs');",
+            "specs/helpers/data.tsx": "import { back } from './login';\nexport const d = 1;",
+            "specs/common/index.ts": "export const c = 1;", "specs/plain.ts": "export default 1;",
+            "specs/helpers/cjs.js": "module.exports = 1;", "specs/unused.ts": "export const u = 1;",
+            "specs/b.spec.ts": "import { z } from './other';", "specs/other.ts": "export const z = 1;"})
+        self.assertEqual(pw_project.spec_helpers(root, "specs/a.spec.ts"),
+                         ["specs/common/index.ts", "specs/helpers/cjs.js", "specs/helpers/data.tsx", "specs/helpers/login.ts",
+                          "specs/plain.ts"])
+
+    def test_nothing_outside_specs_a_link_or_a_type_import_is_a_helper(self):
+        root = self.project({
+            "specs/a.spec.ts": "import type { T } from './types';\nimport { x } from '../outside';\nimport { y } from '../../up';\n"
+                               "import { l } from './linked';\nimport { m } from './missing';\nconst n = require(name);",
+            "specs/types.ts": "export type T = 1;", "outside.ts": "export const x = 1;", "target.ts": "export const l = 1;"})
+        (root / "specs/linked.ts").symlink_to(root / "target.ts")
+        self.assertEqual(pw_project.spec_helpers(root, "specs/a.spec.ts"), [])
+        self.assertEqual(pw_project.spec_helpers(root, "specs/missing.spec.ts"), [])
+
+    def test_the_helper_list_is_bounded(self):
+        files = {"specs/a.spec.ts": "".join("import './h%d';\n" % i for i in range(30))}
+        files.update({"specs/h%d.ts" % i: "export {};" for i in range(30)})
+        self.assertEqual(len(pw_project.spec_helpers(self.project(files), "specs/a.spec.ts", limit=10)), 10)
+
+
 class SpecRefusal(ProjectCase):
     def put(self, name, text):
         path = self.root / ".deep-qa/runs" / RUN / "web/project/specs" / name

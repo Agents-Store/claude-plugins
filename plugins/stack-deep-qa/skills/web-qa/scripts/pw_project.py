@@ -27,6 +27,7 @@ import os
 import posixpath
 import re
 import shutil
+import stat
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -319,20 +320,29 @@ def _first_argument(code: str, start: int) -> Tuple[int, int]:
     return start, i
 
 
-def _module_token(scan: "_Code", code: str, directory: str) -> Optional[str]:
+def _import_sources(scan: "_Code", code: str) -> Tuple[List[Tuple[int, str]], Optional[str]]:
+    """The literal module names a file imports or requires, with their positions, and the first `require(` or `import(`
+    whose argument is not a literal (its token, else None). `import type` and `export type` are erased before anything runs."""
     sources: List[Tuple[int, str]] = []
     for found in _FROM.finditer(code):
         heads = list(_HEAD.finditer(code, 0, found.start()))
         if heads and _TYPE_ONLY.match(code, heads[-1].start(), found.start() + 4):
-            continue                              # import type / export type: erased before anything runs
+            continue
         sources.append((found.start(), scan.strings[int(found.group(1))] or ""))
     for found in _SIDE_EFFECT.finditer(code):
         sources.append((found.start(), scan.strings[int(found.group(1))] or ""))
     for found in _LOAD.finditer(code):
         literal = _LITERAL_ARGUMENT.match(code, found.end())
         if literal is None or scan.strings[int(literal.group(1))] is None:
-            return "non-literal %s" % code[found.start():found.end()].replace(" ", "")
+            return sources, "non-literal %s" % code[found.start():found.end()].replace(" ", "")
         sources.append((found.start(), scan.strings[int(literal.group(1))] or ""))
+    return sources, None
+
+
+def _module_token(scan: "_Code", code: str, directory: str) -> Optional[str]:
+    sources, nonliteral = _import_sources(scan, code)
+    if nonliteral is not None:
+        return nonliteral
     for _position, source in sorted(sources):
         problem = _module_problem(source, directory)
         if problem is not None:
@@ -388,6 +398,69 @@ def _node_escape_token(code: str) -> Optional[str]:
     for name in _NODE_ESCAPE_NAMES:
         found += [(m.start(), name) for m in re.finditer(r"(?<![\w$])%s(?![\w$])" % name, code)]
     return min(found)[1] if found else None
+
+
+def _plain_file(project: Path, relative: str) -> bool:
+    """Whether `relative` (posix, under `project`) is a regular file reached without a link on the way."""
+    current = project
+    try:
+        parts = relative.split("/")
+        for index, part in enumerate(parts):
+            current = current / part
+            mode = os.lstat(str(current)).st_mode
+            if stat.S_ISLNK(mode) or not (stat.S_ISREG(mode) if index == len(parts) - 1 else stat.S_ISDIR(mode)):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def _resolve_helper(project: Path, base: str) -> Optional[str]:
+    """The source file a relative import stands for: the path as written, a `.js` name for its `.ts` source, the path with
+    one of the source suffixes, or the folder's `index` file; None when none is a plain file."""
+    names = [base]
+    stem = base.rsplit(".", 1)[0] if base.endswith((".js", ".jsx", ".mjs", ".cjs")) else None
+    if stem is not None:
+        names += [stem + suffix for suffix in (".ts", ".tsx", ".mts", ".cts")]
+    names += [base + suffix for suffix in SOURCE_SUFFIXES] + [base + "/index" + suffix for suffix in SOURCE_SUFFIXES]
+    for name in names:
+        if _plain_file(project, name):
+            return name
+    return None
+
+
+def spec_helpers(project: Path, spec: str, limit: int = 100) -> List[str]:
+    """The helper files a spec needs, as posix paths under the project: every file under `specs/` that the spec imports by a
+    relative path, and every one those import in turn (at most `limit`). The deep-qa fixture and the policy module are not
+    helpers (the project copies them itself); a path outside `specs/`, a link and a file that does not exist are left out. The
+    spec itself is not in the list. Used by `codify.py`, so that a committed spec keeps what it imports."""
+    project = Path(project)
+    found: List[str] = []
+    queue = [spec]
+    seen = {spec}
+    while queue and len(found) < limit:
+        current = queue.pop(0)
+        if not _plain_file(project, current):
+            continue
+        with open(str(project / current), "rb") as handle:
+            text = handle.read(MAX_SPEC_BYTES + 1).decode("utf-8", "replace")
+        scan = _Code(text)
+        sources, _nonliteral = _import_sources(scan, "".join(scan.out))
+        for _position, source in sorted(sources):
+            if not source.startswith(("./", "../")) and source not in (".", ".."):
+                continue
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(current), source))
+            if resolved in FIXTURE_MODULES or not resolved.startswith("specs/"):
+                continue
+            target = _resolve_helper(project, resolved)
+            if target is None or target in seen or not target.startswith("specs/"):
+                continue
+            seen.add(target)
+            found.append(target)
+            queue.append(target)
+            if len(found) >= limit:
+                return sorted(found)
+    return sorted(found)
 
 
 def _scan_files(project: Path, spec: str) -> List[Path]:

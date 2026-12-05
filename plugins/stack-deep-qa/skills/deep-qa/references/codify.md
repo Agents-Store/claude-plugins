@@ -10,6 +10,7 @@ never touched, and `package.json` is never edited.
 | Source (in `.deep-qa/runs/<run>/`) | Destination (in the project) |
 |---|---|
 | `web/project/specs/<spec>` of every web flow with status `passed` | `<test dir>/deep-qa/specs/<spec>` |
+| the helpers under `web/project/specs/` that a passed spec imports by a relative path, and the ones they import (at most 100) | `<test dir>/deep-qa/specs/` (same layout) |
 | `web/project/deep-qa-fixture.ts` and `policy.ts`, once, when any spec is copied | `<test dir>/deep-qa/` |
 | `api/flows/<name>.hurl` whose newest report says `success: true` | `tests/hurl/deep-qa/<name>.hurl` |
 
@@ -51,7 +52,7 @@ Every check runs before the first git change; any failure exits 4 and names the 
 Then it runs `git worktree add -b deep-qa/<run> .deep-qa/codify/<run> HEAD`, copies the files, runs `git add` and
 `git commit` there (your hooks and signing run as usual), and logs one `test.generated` ledger entry per codified
 test file, each spec (`--surface web`) and each Hurl file (`--surface api`), with `detail` `{path, branch}`; the
-fixture and the policy module get no entry. The report lists them under the generated tests. A failure after the worktree exists (a hook, no git identity, the ledger) exits 1 and leaves the
+helpers, the fixture and the policy module get no entry. The report lists them under the generated tests. A failure after the worktree exists (a hook, no git identity, the ledger) exits 1 and leaves the
 worktree and the branch for you to look at.
 
 Exit codes: 0 done, 1 git or the ledger failed after the checks, 2 usage, 3 needs `--yes`, 4 refused or nothing
