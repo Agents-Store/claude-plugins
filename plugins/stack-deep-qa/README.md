@@ -189,6 +189,15 @@ Python 3.9 or later; the scripts use the standard library only. The pinned tools
 - `uv` for `mitmproxy2swagger`;
 - Git, for the local branch of regression tests.
 
+Release-binary tools (Opengrep and CATS) install on Linux hosts only (x86_64 and aarch64): `provision.py install` on another host
+exits 4 and says so, and an image-based tool needs only Docker. On macOS with Docker Desktop the Docker-based tools run, but those two
+do not install.
+
+Without a Compose file in the project, `sandbox.py up` exits 2 and Schemathesis and CATS exit 4 (they run only against the Compose
+sandbox in this version). Still available: the web surface and Hurl against a running target that the scope lists (the web explorer
+and `api_cmd.py hurl --target URL`), the static scanners, and the report. Not available: Schemathesis, CATS and any flow that needs
+the project's app started and reset by the sandbox.
+
 The doctor reports these, plus Java, KVM, disk, memory and the remote hosts, as capabilities of each surface and installs nothing.
 
 ## Where each part runs

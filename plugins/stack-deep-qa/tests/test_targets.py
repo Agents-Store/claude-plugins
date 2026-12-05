@@ -38,6 +38,16 @@ class Split(unittest.TestCase):
 
 
 class Local(unittest.TestCase):                                                 # security review: local from the address
+    def test_the_cloud_metadata_addresses_are_never_local(self):                    # final review minor 5
+        rows = [("host", "169.254.169.254", False), ("host", "fd00:ec2::254", False), ("host", "FD00:EC2:0::254", False),
+                ("host", "::ffff:169.254.169.254", False), ("url", "http://169.254.169.254/latest/meta-data/", False),
+                ("url", "http://[fd00:ec2::254]/", False), ("cidr", "169.254.169.254/32", False),
+                ("cidr", "169.254.0.0/16", False), ("cidr", "fd00::/8", False), ("cidr", "fc00::/7", False),
+                ("host", "169.254.169.253", True), ("host", "169.254.1.1", True), ("cidr", "169.254.1.0/24", True),
+                ("cidr", "169.254.169.0/25", True), ("host", "fd00:ec2::255", True), ("cidr", "fd00:ec3::/32", True)]
+        for kind, match, local in rows:
+            self.assertIs(targets.is_local_match(kind, match), local, (kind, match))
+
     def test_local_is_derived_from_the_address(self):
         rows = [("host", "localhost", True), ("host", "app.localhost", True), ("host", "*.localhost", True),
                 ("host", "127.0.0.1", True), ("host", "10.1.2.3", True), ("host", "172.16.0.5", True),

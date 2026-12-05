@@ -76,7 +76,7 @@ A target has these keys, and no others:
 | `id` | lower-case letters, digits and `-`, at most 63 characters, starting with a letter or digit |
 | `kind` | `url`, `host`, `cidr`, `app`, `bot`, `mcp` or `cli` |
 | `match` | what the target covers; may contain `${VAR}`, resolved from the environment (an unset variable drops the target) |
-| `env` | `local`, `staging` or `production`; `local` is read from the address: a loopback, private (RFC 1918, link-local, unique-local) or reserved-name (`.test`, `.example`, `.invalid`, `.localhost`, `.local`, `.internal`, `.home.arpa`) match, or a prefix kind, otherwise the target is dropped and the scope is invalid |
+| `env` | `local`, `staging` or `production`; `local` is read from the address: a loopback, private (RFC 1918, link-local, unique-local) or reserved-name (`.test`, `.example`, `.invalid`, `.localhost`, `.local`, `.internal`, `.home.arpa`) match, or a prefix kind, otherwise the target is dropped and the scope is invalid; the cloud metadata addresses `169.254.169.254` and `fd00:ec2::254`, and a CIDR that contains one, are never local |
 | `classes` | non-empty list of the classes the target allows |
 | `rate` | optional `{rps, burst}`: tokens per second and bucket size; default `2` and `5` |
 | `ownership` | optional `{method, token}`; method `well-known` or `dns`, token at least 8 characters |

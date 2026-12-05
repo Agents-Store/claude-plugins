@@ -653,7 +653,12 @@ def _install_release(name: str, entry: dict, lock: dict, environ: Mapping[str, s
 def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, yes: bool) -> int:
     entry = _entry(name, lock)
     if not yes:
-        _say("would install %s %s: %s" % (name, entry["version"], _plan(name, entry)))
+        try:
+            plan = _plan(name, entry)
+        except NotInstalled as exc:        # a release binary has no build for this host: Linux x86_64 and aarch64 only
+            _warn("%s: %s; release-binary tools (Opengrep, CATS) install on Linux hosts only" % (name, exc))
+            return 4
+        _say("would install %s %s: %s" % (name, entry["version"], plan))
         _say("run again with --yes once the human has agreed")
         return 3
     source = entry["source"]
@@ -674,7 +679,8 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
         else:
             code = _install_release(name, entry, lock, environ)
     except NotInstalled as exc:
-        _warn(str(exc))
+        _warn(str(exc) + ("; release-binary tools (Opengrep, CATS) install on Linux hosts only"
+                          if "no release build is pinned" in str(exc) else ""))
         return 4
     except IntegrityError as exc:
         _warn("integrity: %s" % exc)

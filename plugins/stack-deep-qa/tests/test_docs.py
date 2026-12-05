@@ -255,6 +255,17 @@ class DocumentedCommands(unittest.TestCase):
             if "cp specs/<flow>.spec.ts heal/" in text:
                 self.assertLess(text.index('mkdir -p "$PROJECT/heal"'), text.index("cp specs/<flow>.spec.ts heal/"))
 
+    def test_the_readme_and_the_run_section_state_the_host_and_compose_limits(self):   # final review minors 3 and 6
+        readme = (PLUGIN / "README.md").read_text(encoding="utf-8")
+        requirements = readme.split("## Requirements")[1].split("## Where each part runs")[0]
+        for needle in ("Linux hosts only", "Opengrep", "CATS", "Without a Compose file", "Hurl against a running target",
+                       "Schemathesis"):
+            self.assertIn(needle, requirements)
+        run_section = (PLUGIN / "skills/deep-qa/SKILL.md").read_text(encoding="utf-8").split("5. **Sandbox.**")[1].split("6. **Model")[0]
+        for needle in ("A project without a Compose file has no sandbox", "`sandbox.py up` exits 2",
+                       "Hurl against a running target"):
+            self.assertIn(needle, run_section)
+
     def test_console_fences_parse(self):                                          # triage 258
         count = 0
         for path, line in console_lines():

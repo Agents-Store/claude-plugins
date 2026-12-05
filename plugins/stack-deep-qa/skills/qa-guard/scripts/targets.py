@@ -58,6 +58,9 @@ class Target:
 LOCAL_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
     "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
     "::1/128", "fc00::/7", "fe80::/10"))
+# the cloud metadata services sit inside the link-local and unique-local ranges and hold credentials: never local, so a scope
+# that lists one needs ownership proof like any other host, and a CIDR that contains one is not local either
+NEVER_LOCAL = tuple(ipaddress.ip_network(n) for n in ("169.254.169.254/32", "fd00:ec2::254/128"))
 LOCAL_SUFFIXES = (".test", ".example", ".invalid", ".localhost", ".local", ".internal", ".home.arpa")
 
 DEFAULT_RATE = Rate(2.0, 5)
@@ -229,6 +232,8 @@ def target_matches(t: Target, p: Parsed) -> bool:
 # ---------------------------------------------------------------- is a match local?
 
 def _ip_is_local(ip: Any) -> bool:
+    if any(ip.version == n.version and ip in n for n in NEVER_LOCAL):
+        return False
     return any(ip.version == n.version and ip in n for n in LOCAL_NETWORKS)
 
 
@@ -248,6 +253,8 @@ def is_local_match(kind: str, match: str) -> bool:
     try:
         if kind == "cidr":
             net = ipaddress.ip_network(match, strict=False)
+            if any(net.version == n.version and net.overlaps(n) for n in NEVER_LOCAL):
+                return False
             return any(net.version == n.version and net.subnet_of(n) for n in LOCAL_NETWORKS)
         if kind == "url":
             parsed = parse_target(match)

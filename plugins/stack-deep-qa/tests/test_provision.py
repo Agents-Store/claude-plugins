@@ -111,6 +111,26 @@ class Install(unittest.TestCase):
         self.assertEqual(provision.main(["install", "--tool", "opengrep"], environ=self.env), 3)
         self.assertEqual([p for p in self.tools_dir.rglob("*")], [])
 
+    def test_a_release_tool_on_an_unsupported_platform_is_a_message_not_a_traceback(self):   # final review minor 3
+        import sys
+        for system, machine in (("Darwin", "arm64"), ("Windows", "AMD64"), ("Linux", "riscv64")):
+            for tail in ([], ["--yes"]):
+                err = io.StringIO()
+                calls = []
+                with mock.patch.object(provision.platform, "system", lambda s=system: s), \
+                        mock.patch.object(provision.platform, "machine", lambda m=machine: m), \
+                        mock.patch.object(provision, "RUNNER", lambda argv, **kw: calls.append(argv) or (0, "", "")), \
+                        mock.patch("sys.stderr", err):
+                    code = provision.main(["install", "--tool", "opengrep", *tail], environ=self.env)
+                self.assertEqual(code, 4, (system, machine, tail))
+                self.assertIn("no release build is pinned for %s %s" % (system, machine.lower()), err.getvalue())
+                self.assertIn("Linux", err.getvalue())
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertEqual(calls, [])
+        with mock.patch.object(provision.platform, "system", lambda: "Darwin"), \
+                mock.patch.object(provision.platform, "machine", lambda: "arm64"):
+            self.assertEqual(provision.main(["install", "--tool", "hurl"], environ=self.env), 3)     # an image works anywhere
+
     def test_unknown_tool_is_a_usage_error(self):
         self.assertEqual(provision.main(["install", "--tool", "nope", "--yes"], environ=self.env), 2)
 

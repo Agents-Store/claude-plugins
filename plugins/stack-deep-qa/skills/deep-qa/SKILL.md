@@ -108,6 +108,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" ports --run "$RUN" --json
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" seed --run "$RUN" --service web -- ./seed.sh --demo
 ```
 
+   A project without a Compose file has no sandbox: `sandbox.py up` exits 2, Schemathesis and CATS exit 4, and flows are not reset
+   between attempts. Still possible: the web surface and Hurl against a running target that the scope lists, and the static scanners.
+   Say so in the plan and skip the tasks that need the sandbox, with that reason.
+
 6. **Model and exploration.** Fill the app model from the source, then let the explorers map the surfaces and write
    flows ([app-model](references/app-model.md)).
 
