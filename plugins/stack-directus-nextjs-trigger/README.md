@@ -43,10 +43,10 @@ More from `trigger-dev` that fits this stack once the basics work: a human appro
 
 ## Prerequisites
 
-- Directus 12 (MCP needs 11.12 or later and is switched on in Settings → AI)
-- Next.js 16, `next@^16.3.8`
-- Node.js 22 or later (`@directus/sdk` 26 requires it)
-- A self-hosted Trigger.dev 4.x server (webapp and supervisor running); `@trigger.dev/sdk`, `@trigger.dev/react-hooks` and the `trigger.dev` CLI at the **version of the server**
+- Directus 12, current 12.7.0 (MCP is switched on in Settings → AI). Releases before 12.5.0 have published security advisories
+- Next.js 16, `next@^16.4.5` or later (current 16.5.0); earlier versions have security advisories
+- Node.js 22 or later for the app (`@directus/sdk` 27 requires it). Directus itself needs Node 26 from 12.6.0 if you run it outside its Docker image
+- A self-hosted Trigger.dev 4.x server (webapp and supervisor running), 4.9.0 or later (current 4.9.3): earlier releases have published security advisories. `@trigger.dev/sdk`, `@trigger.dev/react-hooks` and the `trigger.dev` CLI at the **version of the server**
 - Docker, for a local Directus
 
 ## Installation
@@ -66,9 +66,10 @@ This plugin's `.mcp.json` connects Claude to Directus and to Trigger.dev. Tools 
 | `directus` | HTTP | `${NEXT_PUBLIC_DIRECTUS_URL}/mcp` with `Bearer ${DIRECTUS_ADMIN_TOKEN}` |
 | `trigger-dev` | stdio | `npx trigger.dev@${TRIGGER_CLI_VERSION:-latest} mcp --dev-only --project-ref ${TRIGGER_PROJECT_REF}`, with `TRIGGER_ACCESS_TOKEN` and `TRIGGER_API_URL` |
 
-- Directus MCP acts with the permissions of the token's user, so a token of a dedicated user with a narrow policy also narrows what the model can change.
+- Directus MCP acts with the permissions of the token's user, so a token of a dedicated user with a narrow policy also narrows what the model can change. The `collections`, `fields`, `relations`, `flows` and `operations` tools are admin only: with such a token they answer `You must be an admin to access this tool`, while `schema` and `items` follow the user's policy. Change the data model and Flows in Studio, or through MCP with an administrator token on a local instance only.
 - Trigger.dev MCP runs with `--dev-only`: every tool that takes an environment answers only for `dev`, and `deploy` and the deploy and preview-branch listings are refused. It keeps `trigger_task`, so the agent can start a test run. Drop the flag to reach production, or add `--readonly` to hide the write tools (`trigger_task` included).
 - Set `TRIGGER_CLI_VERSION` to the version of your server so the MCP server runs the matching CLI; the default is `latest`.
+- `--project-ref` takes effect from CLI 4.9.2. An older CLI ignores it: pass `projectRef` in the tool call, or let the server read it from `trigger.config.ts`.
 - `${VAR}` in `.mcp.json` is expanded from the environment Claude Code runs in (your shell, or the `env` block of `.claude/settings.local.json`), not from `.env.local`.
 
 ## Environment Variables
@@ -87,7 +88,7 @@ Copy `templates/.env.example` to your project root as `.env.local` (Next.js), an
 | `PUBLIC_ASSET_FOLDER_ID` | Directus folder whose files the asset proxy may serve (proxy path only) | No |
 | `TRIGGER_API_URL` | Address of the self-hosted server. Set wherever `tasks.trigger()` runs: without it the SDK falls back to Trigger.dev Cloud | No |
 | `TRIGGER_SECRET_KEY` | Environment secret key (`tr_dev_...` for dev). The SDK in the Next.js server triggers tasks with it | No |
-| `TRIGGER_ACCESS_TOKEN` | Personal Access Token (`tr_pat_...`) for the MCP server and `trigger deploy` | No |
+| `TRIGGER_ACCESS_TOKEN` | Personal Access Token (`tr_pat_...`) for the MCP server and `trigger deploy` from your machine. CI uses an environment API key instead (see `deployment`) | No |
 | `TRIGGER_PROJECT_REF` | Project ref (`proj_...`) | No |
 | `NEXT_PUBLIC_TRIGGER_API_URL` | The server address for browser hooks (`baseURL`); expands to `${TRIGGER_API_URL}` in `.env.local` | Yes |
 | `TRIGGER_CLI_VERSION` | Optional: the version of your server, for the MCP server's CLI | No |
