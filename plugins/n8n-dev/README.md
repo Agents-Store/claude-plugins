@@ -79,7 +79,7 @@ The instance must have MCP enabled (**Settings → Instance-level MCP → Enable
 
 ### MCP Servers
 
-**External MCP** (recommended for development; `npx n8n-mcp` pulls the latest release and needs a patched Node.js 22.23.4+, 24.22.1+ or 26.12.1+ — pin it as `n8n-mcp@<version>` for a reproducible setup):
+**External MCP** (recommended for development; `npx n8n-mcp` pulls the latest release and needs a patched Node.js 22.23.4+, 24.22.1+ or 26.12.1+ — pin it as `n8n-mcp@<version>` for a reproducible setup; releases from 2.106.0 target n8n 3.x, so use `n8n-mcp@2.105` with a 2.x instance):
 ```json
 {
   "n8n-mcp-external": {

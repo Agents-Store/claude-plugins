@@ -82,3 +82,11 @@ These are defects or gaps in the **vendored** files. They are not fixed here (th
 **Root cause:** A pinned version moved across a major release; every number and tool list in the plugin was a snapshot of 2.41.
 **Severity:** Major — a 3.x user would get npm install advice, a deleted agent tool, removed API routes and a wrong restart rule.
 **Sources:** n8n docs v3.0 breaking changes and MCP tools reference (2026-12-02), n8n release notes 2.47.0 / 2.49.0 / 2.50.0 / 3.0.0, n8n sources at tags `n8n@2.41.6` and `n8n@3.4.2`, n8n-mcp releases 2.92.0 to 2.104.2, `@n8n/cli` 1.4.1 package.
+
+## 2026-12-06 — refresh: n8n 3.4.4, n8n-mcp 2.106.0
+
+**Problem:** n8n-mcp 2.106.0 is the first release built on n8n 3.x, so `npx n8n-mcp` against a 2.x instance now reports removed nodes as errors. The chatbot scenario still used the legacy HTTP Request Tool node, which n8n 3.0 removed. n8n 3.4.4 makes the native MCP node tools return a node's default version instead of the latest one. Deleting a published workflow answers 409 and the plugin did not say so.
+**Fix:** `examples` (chatbot scenario): `n8n-nodes-base.httpRequestTool` with `$fromAI()`. `setup` and the README: pin `n8n-mcp@2.105` for n8n 2.x; built-in node count. `troubleshoot`: `NODE_REMOVED` and the published-workflow delete error. `api-reference`: the 409 on delete. `n8n-native-mcp`: default node version.
+**Root cause:** Upstream moved to the 3.x node set; the earlier 3.x review did not check the node types used by the example scenarios.
+**Severity:** Major — the chatbot example failed on a 3.x instance.
+**Sources:** n8n releases 3.4.3 and 3.4.4 and the sources at tag `n8n@3.4.4`, n8n-mcp CHANGELOG 2.105.0 and 2.106.0 (2026-12-06).
