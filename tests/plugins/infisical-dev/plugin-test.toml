@@ -1,20 +1,29 @@
 # A snapshot of --help of the official release. Raise the version together with re-taking the snapshot.
+# The top-level run / secrets / export / dynamic-secrets commands are hidden from --help since 0.45.2 but still work;
+# they stay listed so that the plugin's mentions of the legacy forms are still checked.
 [cli.infisical]
-version = "0.43.138"
+version = "0.45.19"
 commands = ["login", "run", "export", "init", "scan", "agent", "vault", "token", "user",
-            "secrets", "secrets get", "secrets set", "secrets delete", "secrets folders", "dynamic-secrets", "profile", "profile create"]
+            "secrets", "secrets get", "secrets set", "secrets delete", "secrets folders", "dynamic-secrets", "profile", "profile create",
+            "secrets-manager run", "secrets-manager secrets", "secrets-manager secrets get", "secrets-manager secrets create",
+            "secrets-manager secrets update", "secrets-manager secrets delete", "secrets-manager secrets export",
+            "secrets-manager folders", "secrets-manager folders get", "secrets-manager folders create", "secrets-manager folders delete",
+            "secrets-manager dynamic-secrets", "secrets-manager dynamic-secrets lease create", "secrets-manager dynamic-secrets lease list",
+            "secrets-manager dynamic-secrets lease renew", "secrets-manager dynamic-secrets lease delete",
+            "bootstrap", "pam access", "pam accounts get"]
 
-# Infisical CLI: the plugin was verified against CLI 0.43.138 (--help of the release binary and the docs, text as of 2026-10-03).
+# Infisical CLI: the plugin was verified against CLI 0.45.19 (--help of the release binary and the docs, text as of 2026-12-06).
 # There is no vendored content, so skip_paths is not needed. The plugin has no MCP server; cli-flags checks the CLI.
 [upstream]
+reviewed = 2026-12-06
 [[upstream.source]]
 kind = "github-release"
 id = "Infisical/cli"
-pinned = "0.43.138"
+pinned = "0.45.19"
 [[upstream.source]]
 kind = "npm"
 id = "@infisical/cli"
-pinned = "0.43.138"
+pinned = "0.45.19"
 [[upstream.source]]
 kind = "docs"
 url = "https://infisical.com/docs/cli/overview"
