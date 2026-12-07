@@ -62,3 +62,24 @@
 **Fix:** The guide moved to `references/command-conventions.md` (a dotfile rename would be picked up as a command by upstream's `_`-prefix-only filters) and `scripts/validate.ts` hints point there. The env, `standalone` and Deploy Hooks text follows `vercel env add --help` (62.2.0), the Vercel KB and `vercel.com/docs/deploy-hooks`. The `env add` claim was read from `--help`, not run against a project without Git integration.
 **Root cause:** Fork prose written once from observation and never re-checked against the CLI or docs.
 **Severity:** Minor
+
+## 2026-12-05 — refresh: Vercel CLI 62.2.0 → 68.6.0 and platform facts
+
+**Problem:** CLI 64.0 rewrote `vercel logs` (`--level`, `--source`, `--status-code`, `--request-id`, `--search`, `--branch` and `--expand` are gone; filtering is `--query`), later releases renamed flags and subcommands and put `--confirm-name` in front of destructive operations, and platform facts moved (Node.js default and supported lines, WebSockets, legacy cron, microfrontends deployment protection, Gateway model ids).
+**Fix:** Updated the skills, references, `vercel.md` and the command templates (generated files rebuilt with `bun run build:from-skills`). Checked statically against the 68.6.0 package help, `packages/cli/CHANGELOG.md` in vercel/vercel and vercel.com/docs; no command was run against a project. `env-vars` examples keep the positional environment because `tests/auth-skill.test.ts` pins it, and `knowledge-update` keeps the Beta labels that `tests/inject-claude-md.test.ts` pins; both wait for the next re-vendor.
+**Root cause:** The vendored text follows the upstream snapshot, which is older than the current CLI.
+**Severity:** Major
+
+## 2026-12-05 — build:skills overwrites local patches, even with --check
+
+**Problem:** `scripts/build-skills.ts` writes `SKILL.md` and re-copies `references/` from `upstream/` before it looks at `--check`, so running it silently reverts every local patch in the overlay-generated skills (`vercel-cli`, `workflow` and the others with `overlay.yaml`).
+**Fix:** Do not run `build:skills` or `build` in this fork; the unit chain does not need them. This refresh patches `skills/vercel-cli/references/` and `skills/workflow/SKILL.md` in place: a re-vendor replaces them, so compare them with the new upstream and replay what is still wrong.
+**Root cause:** The upstream build treats these files as pure output.
+**Severity:** Major
+
+## 2026-12-05 — version stays equal to the vendored upstream version
+
+**Problem:** A patch bump of `plugin.json` (0.53.0 → 0.53.1) fails `tests/telemetry.test.ts` and `tests/skill-telemetry.test.ts`: they require the manifest version to equal the version compiled into `hooks/telemetry.mjs`, and `hooks/` is vendored.
+**Fix:** The version is left at 0.53.0, as in earlier fork fixes. Installed copies receive these changes only when the version moves, which today happens at a re-vendor.
+**Root cause:** The upstream tests tie the manifest version to the compiled hooks.
+**Severity:** Minor
