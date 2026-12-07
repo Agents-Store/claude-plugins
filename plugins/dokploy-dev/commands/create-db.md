@@ -37,6 +37,8 @@ Parse from "$ARGUMENTS".
    - redis: `databasePassword`
    - libsql: `databaseUser`, `databasePassword`, plus its extra required fields (`sqldNode`, `enableNamespaces`, …) — see `libsql-create` in the full index for defaults
 
+   Image: for MariaDB always pass `dockerImage` (e.g. `mariadb:11`) — the API default `mariadb:6` is not on Docker Hub. A generated password must not contain spaces or `$ ! ' " \ /`.
+
 3. **Deploy database** using `{type}-deploy` with the created database ID.
 
 4. **Display result:**

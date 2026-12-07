@@ -35,7 +35,7 @@ Parse from "$ARGUMENTS".
 3. **Validate domain** using MCP tool `domain-validateDomain { domain: "<host>", serverId? }` — pass the **hostname string** (NOT the domainId) to check DNS resolution; add `serverId` when the application runs on a remote server so the check uses that server's IPs.
 
 4. **Display result:**
-   Show domain, port, HTTPS status, and validation result. If DNS not resolving, remind user to add an A record pointing to the server IP.
+   Show domain, port, HTTPS status, and validation result. `ipMismatch: true` (0.31.5+) comes with `isValid: true` — report it as a warning (fine behind a load balancer or NAT, otherwise the record is wrong). If DNS not resolving, remind user to add an A record pointing to the server IP.
 
 To take a domain out of service later without deleting it, use `domain-toggleEnable { domainId }` (v0.30+) — it flips `enabled`; certificate, path and middleware settings are kept. Applications change instantly; compose domains change on the next deploy.
 
