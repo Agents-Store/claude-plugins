@@ -32,7 +32,7 @@ cat > package.json <<'JSON'
     "check": "tsc --noEmit"
   },
   "dependencies": {
-    "grammy": "^1.46.0"
+    "grammy": "^1.48.0"
   },
   "devDependencies": {
     "tsx": "^4.19.0",

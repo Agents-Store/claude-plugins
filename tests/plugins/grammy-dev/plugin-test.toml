@@ -1,14 +1,15 @@
-# grammY: the plugin was verified against grammY 1.46 (Bot API 10.3) and @grammyjs/types 5.0 (README, api-reference, plugins-catalog, setup, the scaffold script).
+# grammY: the plugin was verified against grammY 1.48 (Bot API 10.5) and @grammyjs/types 5.2 (README, api-reference, plugins-catalog, setup, the scaffold script).
 # The ecosystem plugins are menu 1.5, commands 1.4, conversations 2.x, runner 2.x. No vendored paths.
 [upstream]
+reviewed = 2026-12-06
 [[upstream.source]]
 kind = "npm"
 id = "grammy"
-pinned = "1.46.0"
+pinned = "1.48.0"
 [[upstream.source]]
 kind = "npm"
 id = "@grammyjs/types"
-pinned = "5.0.0"
+pinned = "5.2.0"
 [[upstream.source]]
 kind = "npm"
 id = "@grammyjs/menu"
