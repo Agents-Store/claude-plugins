@@ -2,14 +2,14 @@
 [skip]
 "skill-budget" = ["skills/testing-patterns/SKILL.md"]
 
-# Next.js: the plugin was verified against next 16.4.6 (README, setup, security-patterns, cache-components, LEARNINGS 2026-11-24; the November security release).
+# Next.js: the plugin was verified against next 16.5.1 (README, setup, security-patterns, cache-components, LEARNINGS 2026-12-07).
 # No vendored paths: skip_paths is not needed. next-devtools-mcp is checked by mcp-list and is not listed here.
 [upstream]
-reviewed = 2026-11-24
+reviewed = 2026-12-07
 [[upstream.source]]
 kind = "npm"
 id = "next"
-pinned = "16.4.6"
+pinned = "16.5.1"
 [[upstream.source]]
 kind = "docs"
 url = "https://nextjs.org/docs"
