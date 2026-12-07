@@ -70,3 +70,12 @@ Accumulated fixes, discoveries, and improvements for the nextjs-provision plugin
 **Implementation:** Three additions, no existing text removed; both registries answered on 2026-11-24 (`registry.json` index fetched) and the directory lists them as healthy.
 **Rationale:** The three items were proposed in the 1.3.8 refresh review and approved by the owner.
 **Source:** https://github.com/shadcn-ui/ui/releases (shadcn@4.22.0, 4.23.0), https://ui.shadcn.com/r/registries.json (2026-11-24)
+
+## 2026-12-07 — refresh: shadcn CLI 4.24.1, UI SDK base and tooltip provider
+
+**Problem:** The plugin was aligned to shadcn 4.23.0. 4.24.0 added a fourth component base, `ui-sdk` (beta), so lists of bases were incomplete and several Base UI statements were wrong for it: `globals.css` starts with `@layer ui-sdk;`, `Calendar` and `toast` have other APIs, `sonner` is not published, and a link rendered through `Button` is fine there. shadcn studio has no `aria-*` or `ui-sdk-*` builds. Separately, `troubleshoot` said the current `tooltip.tsx` embeds its own provider (it does not, and Radix throws without one) and showed the Radix prop `delayDuration` in a project where Base UI is the default (type error). `cn` is at `^0.5.2`, and the registry directory moved from 593 to 653 entries with `@diceui` now degraded.
+**Fix:** Named `ui-sdk` where bases are listed and marked the recipes that do not apply to it; stated the studio base limit; rewrote the TooltipProvider section per base; refreshed versions, directory counts and health marks; noted that the web builder opens on Rhea while `init` still defaults to Nova. `[upstream]` pin moved to 4.24.1. 4.23.1 (ts-morph upgrade) and 4.24.1 (import rewriting for alias roots outside `src/`) change no documented command; the seven MCP tools are unchanged.
+Also tightened the `setup` and `component-registry` descriptions after two trigger cases missed in both quick test runs (studio license setup went to `component-registry`; the `asChild` error fired no skill).
+**Root cause:** A new upstream base, and a tooltip note that was not rechecked after the copied component changed.
+**Source:** https://github.com/shadcn-ui/ui/releases (shadcn@4.23.1, 4.24.0, 4.24.1), https://github.com/shadcn-ui/ui/pull/12942, https://github.com/shadcn-ui/ui/pull/12945, https://ui.shadcn.com/r/registries.json (2026-12-07); checked on scratch Next.js apps with CLI 4.24.1
+**Severity:** Major
