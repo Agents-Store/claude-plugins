@@ -1,0 +1,25 @@
+{
+  "skill_name": "examples",
+  "evals": [
+    {
+      "id": "walkthrough-first-run",
+      "prompt": "Show me what a first deep QA run looks like on a small web app.",
+      "expected_output": "Walks through detection, the draft scope, the capability check, the run and the report in order, and shows that the human saves the scope.",
+      "files": [],
+      "expectations": [
+        "The answer walks through detection, the draft scope, the capability check, the run and the report in that order",
+        "The answer shows that the human reviews and saves the scope"
+      ]
+    },
+    {
+      "id": "walkthrough-approval",
+      "prompt": "How do I approve a data-changing flow on production?",
+      "expected_output": "Shows the check that asks, the question to the human, their own words, approve grant and the guarded run, with the approval bound to run, target, class, flow and scope.",
+      "files": [],
+      "expectations": [
+        "The answer shows the sequence check, ask the human, the human's own words, approve grant, run",
+        "The answer says the approval is bound to the run, the target, the class, the flow and the current scope"
+      ]
+    }
+  ]
+}

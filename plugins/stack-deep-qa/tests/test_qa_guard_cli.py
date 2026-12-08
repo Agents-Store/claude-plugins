@@ -1,0 +1,909 @@
+from __future__ import annotations
+
+import http.server
+import json
+import re
+import shlex
+import sys
+import threading
+import time
+
+from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
+import ledger
+import paths
+import qa_guard
+from test_scope import SCOPE
+
+RUN = "20261203-120000-abcd"
+TOKEN = "deep-qa-example-token"
+GUARD_PY = GUARD / "qa_guard.py"
+SKILL = PLUGIN / "skills/qa-guard"
+OBSERVE = ("--class", "observe", "--run", RUN, "--surface", "web")
+
+
+class Quiet(http.server.BaseHTTPRequestHandler):
+    body = TOKEN.encode()
+    path_ok = "/.well-known/deep-qa.txt"
+
+    def do_GET(self):
+        if self.path == self.path_ok:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(self.body)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def serve(test, handler_cls):
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    srv.daemon_threads = True
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+
+    def stop():
+        srv.shutdown()
+        srv.server_close()
+        thread.join(5)
+    test.addCleanup(stop)
+    return srv.server_address[1]
+
+
+class GuardCase(unittest.TestCase):
+    scope_text = SCOPE
+    confirmed = True            # the human confirmed the scope for RUN; a test of the confirmation sets False
+
+    def setUp(self):
+        files = {".deep-qa/scope.yml": self.scope_text} if self.scope_text is not None else {}
+        self.root = make_project(self, files)
+        (self.root / ".deep-qa/runs" / RUN).mkdir(parents=True)
+        self.ledger_path = self.root / ".deep-qa/runs" / RUN / "ledger.jsonl"
+        if self.confirmed and qa_guard.load_state(self.root).status == "ok":
+            confirm_scope(self.root, RUN)
+
+    def guard(self, *args, env=None):
+        return run_py(GUARD_PY, "--root", str(self.root), *args, cwd=self.root, env=env)
+
+    def events(self):
+        return [e["event"] for e in ledger.read(self.ledger_path)]
+
+    def run_tool(self, target, *tail, cls="observe", extra=()):
+        return self.guard("run", "--target", target, "--class", cls, "--run", RUN, "--surface", "web", *extra,
+                          "--", *tail)
+
+
+class Check(GuardCase):
+    def test_check_prints_the_decision_and_exits_by_verdict(self):
+        self.assertEqual(self.guard("check", "--target", "http://localhost/", "--class", "observe").returncode, 0)
+        r = self.guard("check", "--target", "https://shop.example.test/", "--class", "mutate")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["reason"]), (3, "approval-required"))
+        self.assertEqual(self.guard("check", "--target", "https://other.example.test/", "--class", "observe").returncode, 4)
+
+    def test_check_with_run_writes_the_ledger(self):
+        self.guard("check", "--target", "http://localhost/", "--class", "observe", "--run", RUN)
+        self.assertEqual(self.events(), ["action.check"])
+
+    def test_check_ledger_entry_fields(self):
+        self.guard("check", "--target", "https://jane:pw@shop.example.test/", "--class", "mutate", "--run", RUN,
+                   "--flow", "checkout", "--surface", "web")
+        e = ledger.read(self.ledger_path)[0]
+        self.assertEqual((e["verdict"], e["reason"], e["target_id"], e["class"], e["flow"], e["surface"]),
+                         ("ask", "approval-required", "prod", "mutate", "checkout", "web"))
+        self.assertEqual(e["target"], "https://***@shop.example.test/")
+
+    def test_unknown_class_and_bad_surface(self):
+        r = self.guard("check", "--target", "http://localhost/", "--class", "x")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["reason"]), (4, "unknown-class"))
+        self.assertEqual(self.guard("check", "--target", "http://localhost/", "--class", "observe",
+                                    "--surface", "fax").returncode, 2)
+
+    def test_hostile_identifiers_are_refused(self):                     # Review Focus 5
+        for args in [("ledger", "verify", "--run", "../../x"),
+                     ("check", "--target", "http://localhost/", "--class", "observe", "--run", ".."),
+                     ("approve", "grant", "--run", RUN, "--target-id", "../x", "--class", "mutate", "--flow", "f",
+                      "--answer", "yes"),
+                     ("approve", "grant", "--run", RUN, "--target-id", "prod", "--class", "mutate", "--flow", "a/b",
+                      "--answer", "yes"),
+                     ("backoff", "--run", RUN, "--target-id", "../x", "--seconds", "1"),
+                     ("ownership", "verify", "--target-id", "a/b")]:
+            self.assertEqual(self.guard(*args).returncode, 2, args)
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), [".deep-qa"])
+        self.assertEqual(sorted(p.name for p in (self.root / ".deep-qa").iterdir()), ["approvals", "runs", "scope.yml"])
+        self.assertEqual([p.name[:8] for p in (self.root / ".deep-qa/approvals").iterdir()], ["confirm-"])   # setUp's own
+
+    def test_a_run_that_was_never_created_is_refused_before_anything_is_written(self):
+        other = "20261203-120000-beef"
+        for args in [("check", "--target", "http://localhost/", "--class", "observe", "--run", other),
+                     ("ledger", "append", "--run", other, "--event", "note"),
+                     ("approve", "list", "--run", other)]:
+            r = self.guard(*args)
+            self.assertEqual(r.returncode, 2, args)
+            self.assertIn("no such run", r.stderr)
+        self.assertEqual(sorted(p.name for p in (self.root / ".deep-qa/runs").iterdir()), [RUN])
+        self.assertEqual(self.guard("--root", "/tmp/definitely-not-here-0", "doctor").returncode, 2)
+
+    def test_scope_missing_and_invalid_are_denied(self):
+        (self.root / ".deep-qa/scope.yml").unlink()
+        r = self.guard("check", "--target", "http://localhost/", "--class", "observe")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["reason"]), (4, "scope-missing"))
+        for args in (("scope", "validate"), ("scope", "show"),
+                     ("approve", "grant", "--run", RUN, "--target-id", "prod", "--class", "mutate", "--flow", "f",
+                      "--answer", "yes"), ("ownership", "verify", "--target-id", "prod")):
+            self.assertEqual(self.guard(*args).returncode, 5, args)
+        (self.root / ".deep-qa/scope.yml").write_text("version: 1\ntargets: nope\n")
+        r = self.guard("check", "--target", "http://localhost/", "--class", "observe")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["reason"]), (4, "scope-invalid"))
+        self.assertEqual(self.guard("scope", "validate").returncode, 5)
+        r = self.run_tool("http://localhost/", sys.executable, "-c", "pass")
+        self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "scope-invalid"))
+
+    def test_a_dropped_target_makes_the_scope_invalid(self):
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE.replace("kind: cidr", "kind: nonsense"))
+        r = self.guard("scope", "validate")
+        self.assertEqual(r.returncode, 5)
+        self.assertTrue(json.loads(r.stdout)["errors"])
+        self.assertEqual(self.guard("check", "--target", "http://localhost/", "--class", "observe").returncode, 4)
+
+    def test_env_local_on_a_public_address_makes_the_scope_invalid(self):
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE.replace("match: localhost", "match: shop.example.com"))
+        r = self.guard("check", "--target", "http://localhost/", "--class", "observe")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["reason"]), (4, "scope-invalid"))
+
+    def test_scope_validate_ok_and_show(self):
+        r = self.guard("scope", "validate")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["status"]), (0, "ok"))
+        self.assertEqual(json.loads(self.guard("scope", "show").stdout)["project"], "acme-shop")
+
+    def test_scope_show_never_prints_credential_values(self):           # Review Focus 4
+        r = self.guard("scope", "show", env={"DEEP_QA_ADMIN_PASSWORD": "sentinel-value-123"})
+        self.assertNotIn("sentinel-value-123", r.stdout)
+        self.assertIn("${DEEP_QA_ADMIN_PASSWORD}", r.stdout)
+
+    def test_scope_draft_never_writes_scope_yml(self):
+        surfaces = self.root / "s.json"
+        surfaces.write_text('{"schema": "deep-qa/surfaces@1", "surfaces": []}')
+        before = (self.root / ".deep-qa/scope.yml").read_text()
+        self.assertEqual(self.guard("scope", "draft", "--surfaces", str(surfaces), "--out", ".deep-qa/scope.yml").returncode, 2)
+        self.assertEqual(self.guard("scope", "draft", "--surfaces", str(surfaces)).returncode, 0)
+        self.assertTrue((self.root / ".deep-qa/scope.draft.yml").is_file())
+        self.assertEqual((self.root / ".deep-qa/scope.yml").read_text(), before)
+        self.assertIn("project: " + self.root.name, (self.root / ".deep-qa/scope.draft.yml").read_text())
+
+    def test_scope_draft_refuses_a_symlink_to_scope_and_state_directories(self):
+        surfaces = self.root / "s.json"
+        surfaces.write_text('{"surfaces": []}')
+        (self.root / "link.yml").symlink_to(self.root / ".deep-qa/scope.yml")
+        for out in ["link.yml", ".deep-qa/runs/" + RUN + "/ledger.jsonl", ".deep-qa/approvals/x.json"]:
+            self.assertEqual(self.guard("scope", "draft", "--surfaces", str(surfaces), "--out", out).returncode, 2, out)
+        surfaces.write_text("[1]")
+        self.assertEqual(self.guard("scope", "draft", "--surfaces", str(surfaces)).returncode, 2)
+        self.assertEqual(self.guard("scope", "draft", "--surfaces", str(self.root / "missing.json")).returncode, 2)
+
+
+    def test_scope_draft_out_stays_inside_the_state_folder_and_never_overwrites(self):      # I2
+        surfaces = self.root / "s.json"
+        surfaces.write_text('{"surfaces": []}')
+        victim = self.root / "victim.txt"
+        victim.write_text("keep")
+        outside = self.root.parent / "victim_outside.txt"
+        self.addCleanup(lambda: outside.exists() and outside.unlink())     # a failing run must not leave it behind
+        self.assertFalse(outside.exists())
+        for out in ("../victim_outside.txt", str(victim), "victim.txt", "draft.yml", ".deep-qa/draft.txt",
+                    ".deep-qa/../draft.yml", ".deep-qa/scope.yml"):
+            r = self.guard("scope", "draft", "--surfaces", str(surfaces), "--out", out)
+            self.assertEqual(r.returncode, 2, out)
+        self.assertEqual(victim.read_text(), "keep")
+        self.assertFalse(outside.exists())
+        self.assertFalse((self.root / "draft.yml").exists())
+        ok = self.guard("scope", "draft", "--surfaces", str(surfaces), "--out", ".deep-qa/my-draft.yml")
+        self.assertEqual(ok.returncode, 0)
+        self.assertTrue((self.root / ".deep-qa/my-draft.yml").is_file())
+        again = self.guard("scope", "draft", "--surfaces", str(surfaces), "--out", ".deep-qa/my-draft.yml")
+        self.assertEqual(again.returncode, 2)
+        self.assertIn("exists", again.stderr)
+        for _ in range(2):                      # the default draft is the guard's own file: written again, never elsewhere
+            self.assertEqual(self.guard("scope", "draft", "--surfaces", str(surfaces)).returncode, 0)
+        (self.root / ".deep-qa/scope.draft.yml").unlink()
+        (self.root / ".deep-qa/scope.draft.yml").symlink_to(victim)             # a link out of the state folder
+        self.assertEqual(self.guard("scope", "draft", "--surfaces", str(surfaces)).returncode, 2)
+        self.assertEqual(victim.read_text(), "keep")
+        sub = self.guard("scope", "draft", "--surfaces", str(surfaces), "--out", ".deep-qa/drafts/a.yml")
+        self.assertEqual(sub.returncode, 0)
+
+    def test_a_draft_quotes_the_project_value(self):                                 # I2
+        surfaces = self.root / "s.json"
+        surfaces.write_text(json.dumps({"project": "$(echo pwned)", "surfaces": []}))
+        self.assertEqual(self.guard("scope", "draft", "--surfaces", str(surfaces)).returncode, 0)
+        text = (self.root / ".deep-qa/scope.draft.yml").read_text()
+        line = [l for l in text.splitlines() if l.startswith("project:")][0]
+        self.assertEqual(line, 'project: "$(echo pwned)"')
+        import scope_yaml
+        self.assertEqual(scope_yaml.loads(text)["project"], "$(echo pwned)")
+
+
+class Run(GuardCase):
+    def test_run_executes_only_when_allowed_and_logs_both_ends(self):
+        r = self.guard("run", "--target", "http://localhost/", *OBSERVE,
+                       "--", sys.executable, "-c", "import os; print(os.environ['DO_NOT_TRACK'])")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "1"))
+        self.assertEqual(self.events(), ["action.start", "action.end"])
+        start, end = ledger.read(self.ledger_path)
+        self.assertEqual((start["class"], start["target_id"], start["surface"]), ("observe", "local", "web"))
+        self.assertEqual((end["exit_code"], end["start_seq"]), (0, start["seq"]))
+        marker = self.root / "ran"
+        r = self.guard("run", "--target", "https://other.example.test/", *OBSERVE,
+                       "--", sys.executable, "-c", f"open({str(marker)!r}, 'w')")
+        self.assertEqual(r.returncode, 125)
+        self.assertFalse(marker.exists())
+        self.assertEqual(json.loads(r.stderr)["reason"], "out-of-scope")
+        refused = ledger.read(self.ledger_path)[-1]
+        self.assertEqual((refused["event"], refused["reason"], refused["surface"]), ("action.refused", "out-of-scope", "web"))
+
+    def test_the_childs_exit_code_is_passed_on(self):
+        r = self.run_tool("http://localhost/", sys.executable, "-c", "import sys; sys.exit(7)")
+        self.assertEqual(r.returncode, 7)
+        self.assertEqual(ledger.read(self.ledger_path)[-1]["exit_code"], 7)
+
+    def test_a_command_needs_the_double_dash(self):
+        r = self.guard("run", "--target", "http://localhost/", *OBSERVE)
+        self.assertEqual(r.returncode, 2)
+        r = self.guard("run", "--target", "http://localhost/", *OBSERVE, "--")
+        self.assertEqual(r.returncode, 2)
+
+    def test_run_refuses_a_class_below_what_the_tool_needs(self):
+        r = self.run_tool("http://localhost/", "nuclei", "-u", "http://localhost/")
+        self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "class-too-low"))
+
+    def test_run_refuses_a_scanner_behind_a_wrapper_it_does_not_know(self):     # R77
+        for tail in (("setsid", "nmap", "http://localhost/"), ("xargs", "nmap", "http://localhost/"),
+                     ("find", ".", "-exec", "nmap", "http://localhost/", ";"),
+                     ("flock", "/tmp/l", "nmap", "http://localhost/"), ("busybox", "nmap", "http://localhost/")):
+            r = self.run_tool("http://localhost/", *tail)
+            body = json.loads(r.stderr)
+            self.assertEqual((r.returncode, body["reason"], body["required_class"]), (125, "class-too-low", "active-scan"), tail)
+            self.assertEqual(ledger.read(self.ledger_path)[-1]["verdict"], "deny", tail)
+        r = self.run_tool("http://localhost/", "setsid", "sqlmap", "http://localhost/", cls="active-scan")
+        self.assertEqual((r.returncode, json.loads(r.stderr)["required_class"]), (125, "exploit"))
+
+    def test_run_refuses_a_class_bypass_behind_a_launcher(self):                # security review H1
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        marker = self.root / "ran"
+        stub = bin_dir / "hydra"
+        stub.write_text("#!/bin/sh\ntouch %s\n" % marker)
+        stub.chmod(0o755)
+        env = {"PATH": "%s%s%s" % (bin_dir, os.pathsep, os.environ["PATH"])}
+        r = self.guard("run", "--target", "http://localhost/", *OBSERVE, "--", "taskset", "1", "hydra", "-l", "admin",
+                       env=env)
+        self.assertEqual((r.returncode, json.loads(r.stderr)["required_class"]), (125, "exploit"))
+        self.assertFalse(marker.exists())
+        for tail, need in ((("numactl", "--cpunodebind=0", "k6", "run", "x.js"), "load"),
+                           (("uv", "run", "--with", "x", "st", "run", "x"), "active-scan"),
+                           (("unknown-wrapper", "hydra", "x"), "exploit")):
+            r = self.run_tool("http://localhost/", *tail)
+            body = json.loads(r.stderr)
+            self.assertEqual((r.returncode, body["reason"], body["required_class"]), (125, "class-too-low", need), tail)
+
+    def test_run_refuses_the_driver_commands_that_run_node_side_code(self):     # security review M3
+        for tail in (("playwright-cli", "-s=qa-web", "run-code", "async page => 1"),
+                     ("playwright-cli", "-s=qa-web", "screenshot", "--filename=a.png"),
+                     ("npx", "@playwright/cli", "run-code", "--filename=job.js")):
+            for cls in ("observe", "mutate"):
+                r = self.run_tool("http://localhost/", *tail, cls=cls)
+                body = json.loads(r.stderr)
+                self.assertEqual((r.returncode, body["reason"]), (125, "driver-code"), tail)
+                self.assertEqual(ledger.read(self.ledger_path)[-1]["reason"], "driver-code")
+
+    def test_run_refuses_su_script_and_flock_command_strings_as_shells(self):    # plan 2, task 4
+        for tail in (("su", "-c", "nmap http://localhost/", "jane"), ("script", "-c", "nmap http://localhost/", "/tmp/o"),
+                     ("flock", "/tmp/l", "-c", "nmap http://localhost/")):
+            r = self.run_tool("http://localhost/", *tail)
+            self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "shell-wrapper"), tail)
+
+    def test_run_refuses_urls_in_argv_outside_scope(self):              # Review Focus 1
+        for aimed in ["https://other.example.test/", "-u=https://other.example.test/", "198.51.100.7",
+                      "198.51.100.7:8080", "[2001:db8::1]", "--x=http://localhost/?next=https://other.example.test/"]:
+            r = self.run_tool("http://localhost/", sys.executable, "-c", "pass", aimed)
+            self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "argv-out-of-scope"), aimed)
+        ok = self.run_tool("http://localhost/", sys.executable, "-c", "pass", "http://localhost/cart",
+                           "https://cdn.example.test/app.js")
+        self.assertEqual(ok.returncode, 0)
+
+    def test_glued_and_scheme_relative_urls_are_found(self):             # I4, M1, R82
+        for aimed in ["-uhttp://evil.example.test", "//evil.example.test/x", " http://evil.example.test",
+                      "-u=//evil.example.test/x", "HTTPS://evil.example.test/", "a,http://evil.example.test",
+                      "--data={'u':'http://evil.example.test/'}", "x=y=wss://evil.example.test/s",
+                      "http://localhost/ok?next=//evil.example.test/", "http://localhost/ok/http://evil.example.test/"]:
+            r = self.run_tool("http://localhost/", sys.executable, "-c", "pass", aimed)
+            self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "argv-out-of-scope"), aimed)
+        for fine in ["-uhttp://localhost/x", "--url=http://localhost/a", "see:http://localhost/b,http://localhost/c",
+                     "plain/text//with//slashes", "a=b", "100%"]:
+            r = self.run_tool("http://localhost/", sys.executable, "-c", "pass", fine)
+            self.assertEqual(r.returncode, 0, fine)
+
+    def test_floor_division_in_inline_code_is_not_a_target(self):              # residual 1
+        r = self.run_tool("http://localhost/", sys.executable, "-c", "print(7 // 2)")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "3"), r.stderr)
+
+    def test_scheme_relative_host_after_equals_is_judged(self):                # residual 1
+        self.assertEqual(self.run_tool("http://localhost/", "true", "--next=//evil.example.test/x").returncode, 125)
+        self.assertEqual(self.run_tool("http://localhost/", "true", "--sep=//").returncode, 0)
+        self.assertEqual(self.run_tool("http://localhost/", "true", "a=b//c").returncode, 0)
+
+    def test_draft_out_help_names_the_real_rule(self):                         # residual 2
+        out = self.guard("scope", "draft", "--help").stdout
+        self.assertIn("a new .yml file inside the project's .deep-qa folder", " ".join(out.split()))
+
+    def test_the_refused_argument_is_named_redacted(self):
+        r = self.run_tool("http://localhost/", sys.executable, "-c", "pass", "https://jane:pw-secret@other.example.test/")
+        body = json.loads(r.stderr)
+        self.assertEqual(body["argument"], "https://***@other.example.test/")
+        self.assertNotIn("pw-secret", self.ledger_path.read_text())
+
+    def test_run_refuses_shell_wrappers(self):
+        r = self.run_tool("http://localhost/", "bash", "-c", "echo hi")
+        self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "shell-wrapper"))
+        r = self.run_tool("http://localhost/", "docker", "run", "img", "sh", "-c", "echo hi")
+        self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "shell-wrapper"))
+
+    def test_run_refuses_an_unknown_class_and_a_pending_approval(self):
+        r = self.run_tool("http://localhost/", sys.executable, "-c", "pass", cls="nonsense")
+        self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "unknown-class"))
+        r = self.run_tool("https://shop.example.test/", sys.executable, "-c", "pass", cls="mutate")
+        body = json.loads(r.stderr)
+        self.assertEqual((r.returncode, body["verdict"], body["reason"]), (125, "ask", "approval-required"))
+
+    def test_run_stops_a_tool_at_its_timeout(self):
+        r = self.run_tool("http://localhost/", sys.executable, "-c", "import time; time.sleep(5)",
+                          extra=("--timeout", "1"))
+        self.assertEqual(r.returncode, 124)
+        end = ledger.read(self.ledger_path)[-1]
+        self.assertEqual((end["event"], end["exit_code"], end["timed_out"]), ("action.end", 124, True))
+
+    def test_a_timeout_stops_the_whole_process_group(self):
+        marker = self.root / "grandchild"
+        child = self.root / "child.py"
+        child.write_text("import pathlib, time\ntime.sleep(2)\npathlib.Path(%r).write_text('x')\n" % str(marker))
+        code = ("import subprocess, sys, time\n"
+                "subprocess.Popen([sys.executable, %r])\n"
+                "time.sleep(30)\n" % str(child))
+        r = self.run_tool("http://localhost/", sys.executable, "-c", code, extra=("--timeout", "1"))
+        self.assertEqual(r.returncode, 124)
+        time.sleep(2.5)
+        self.assertFalse(marker.exists())
+
+    def test_not_found_and_not_executable_follow_gnu_timeout(self):
+        r = self.run_tool("http://localhost/", "deep-qa-no-such-program")
+        self.assertEqual(r.returncode, 127)
+        self.assertIn("error", ledger.read(self.ledger_path)[-1])
+        plain = self.root / "plain.txt"
+        plain.write_text("not a program")
+        r = self.run_tool("http://localhost/", str(plain))
+        self.assertEqual(r.returncode, 126)
+        self.assertEqual(self.events(), ["action.start", "action.end", "action.start", "action.end"])
+        self.assertIn("error", ledger.read(self.ledger_path)[-1])
+
+    def test_run_redacts_secrets_in_the_ledger(self):                   # Review Focus 4
+        self.run_tool("http://localhost/", sys.executable, "-c", "pass", "-H", "Authorization: Bearer abc123def",
+                      "--password", "hunter2", "API_KEY=zzz-secret", "https://jane:pw-secret@localhost/")
+        text = self.ledger_path.read_text()
+        for secret in ["abc123def", "hunter2", "zzz-secret", "pw-secret"]:
+            self.assertNotIn(secret, text)
+        self.assertIn("***", text)
+        self.assertIn("action.start", text)
+
+    def test_run_keeps_more_secrets_out_of_the_ledger(self):             # I6, R83
+        self.run_tool("http://localhost/", sys.executable, "-c", "pass", "--client-secret", "v1-secret", "--auth", "u2-secret",
+                      "--proxy-user", "u3:p3-secret", "--oauth2-bearer", "tok4-secret", "-d", '{"password":"x5-secret"}')
+        self.run_tool("http://localhost/", "curl", "-u", "user6:pass6-secret", "-U", "user7:pass7-secret", "--version")
+        text = self.ledger_path.read_text()
+        for secret in ["v1-secret", "u2-secret", "p3-secret", "tok4-secret", "x5-secret", "pass6-secret", "pass7-secret"]:
+            self.assertNotIn(secret, text)
+        self.assertGreaterEqual(text.count("action.start"), 2)
+
+    def test_argv_targets_and_redaction_are_linear_on_hostile_arguments(self):    # M1, R82
+        size = 1 << 20
+        shapes = ["=" * size, "a" * size, "http://" * (size // 7), "=//" * (size // 3), "a,b " * (size // 4),
+                  " " * size, "-u=" * (size // 3), "[::1]:1=" * (size // 8), "/" * size, "x=http://localhost/ " * (size // 20)]
+        for shape in shapes:
+            start = time.process_time()
+            qa_guard._argv_targets(["tool", shape])
+            qa_guard.redact_argv(["curl", "-U", shape, "--secret=" + shape[:1000], shape])
+            self.assertLess(time.process_time() - start, 20.0, shape[:12])
+
+    def test_third_party_observe_uses_the_shared_bucket(self):
+        r = self.run_tool("https://cdn.example.test/app.js", sys.executable, "-c", "pass")
+        self.assertEqual(r.returncode, 0)
+        self.assertTrue((self.root / ".deep-qa/runs" / RUN / "buckets/third-party.json").is_file())
+        self.assertEqual(ledger.read(self.ledger_path)[0]["target_id"], None)
+        r = self.run_tool("https://cdn.example.test/app.js", sys.executable, "-c", "pass", cls="mutate")
+        self.assertEqual(json.loads(r.stderr)["reason"], "third-party-observe-only")
+
+    def test_a_blocked_bucket_refuses_with_rate_limited(self):
+        self.guard("backoff", "--run", RUN, "--target-id", "local", "--seconds", "3600")
+        r = self.run_tool("http://localhost/", sys.executable, "-c", "pass")
+        self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "rate-limited"))
+        self.assertEqual(ledger.read(self.ledger_path)[-1]["reason"], "rate-limited")
+
+    def test_a_broken_ledger_stops_the_command_before_it_starts(self):
+        self.guard("ledger", "append", "--run", RUN, "--event", "note")
+        with open(self.ledger_path, "a") as fh:
+            fh.write("garbage without newline")
+        marker = self.root / "ran"
+        r = self.run_tool("http://localhost/", sys.executable, "-c", f"open({str(marker)!r}, 'w')")
+        self.assertEqual(r.returncode, 5)
+        self.assertFalse(marker.exists())
+
+
+class Confirmation(GuardCase):                                                 # security review: show and confirm
+    confirmed = False
+
+    def reason(self, target, cls, run=RUN):
+        r = self.guard("check", "--target", target, "--class", cls, "--run", run)
+        return r.returncode, json.loads(r.stdout)["reason"]
+
+    def confirm_file(self):
+        sha = json.loads(self.guard("scope", "show").stdout)["sha256"]
+        return self.root / ".deep-qa/approvals" / ("confirm-%s-%s.json" % (RUN, sha[:16])), sha
+
+    def test_actions_above_observe_ask_until_the_scope_is_confirmed(self):
+        self.assertEqual(self.reason("http://localhost/", "mutate"), (3, "scope-unconfirmed"))
+        self.assertEqual(self.run_tool("http://localhost/", "true", cls="mutate").returncode, 125)
+        r = self.guard("scope", "confirm", "--run", RUN, "--answer", "yes, this scope is right")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.reason("http://localhost/", "mutate"), (0, "allowed"))
+        self.assertIn("scope.confirmed", self.events())
+
+    def test_the_refusal_to_run_names_the_missing_confirmation(self):
+        r = self.run_tool("http://localhost/", "true", cls="mutate")
+        body = json.loads(r.stderr)
+        self.assertEqual((r.returncode, body["verdict"], body["reason"]), (125, "ask", "scope-unconfirmed"))
+
+    def test_confirm_prints_the_binding_and_logs_a_masked_answer(self):
+        r = self.guard("scope", "confirm", "--run", RUN, "--answer", "yes, token=abc123secretvalue")
+        body = json.loads(r.stdout)
+        sha = json.loads(self.guard("scope", "show").stdout)["sha256"]
+        self.assertEqual((r.returncode, body), (0, {"confirmed": True, "run_id": RUN, "scope_sha256": sha}))
+        event = [e for e in ledger.read(self.ledger_path) if e["event"] == "scope.confirmed"][0]
+        self.assertEqual(event["scope_sha256"], sha)
+        self.assertNotIn("abc123secretvalue", self.ledger_path.read_text())
+        self.assertNotIn("abc123secretvalue", self.confirm_file()[0].read_text())
+
+    def test_confirm_needs_a_valid_scope_a_run_and_words(self):
+        self.assertEqual(self.guard("scope", "confirm", "--run", RUN, "--answer", "  ").returncode, 2)
+        self.assertEqual(self.guard("scope", "confirm", "--run", "20261204-101501-beef", "--answer", "yes").returncode, 2)
+        (self.root / ".deep-qa/scope.yml").write_text("version: 1\ntargets: nope\n")
+        self.assertEqual(self.guard("scope", "confirm", "--run", RUN, "--answer", "yes").returncode, 5)
+        self.assertEqual(list(self.root.glob(".deep-qa/approvals/confirm-*")), [])
+
+    def test_observe_needs_no_confirmation(self):
+        self.assertEqual(self.reason("http://localhost/", "observe")[0], 0)
+
+    def test_deny_stays_deny_without_a_confirmation(self):
+        self.assertEqual(self.reason("https://other.example.test/", "mutate"), (4, "out-of-scope"))
+
+    def test_check_without_a_run_reports_the_scope_decision_alone(self):
+        r = self.guard("check", "--target", "http://localhost/", "--class", "mutate")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["reason"]), (0, "allowed"))
+
+    def test_confirmation_is_bound_to_the_run_and_the_scope_hash(self):
+        other = "20261204-101501-beef"
+        (self.root / ".deep-qa/runs" / other).mkdir()
+        self.guard("scope", "confirm", "--run", RUN, "--answer", "yes")
+        self.assertEqual(self.reason("http://localhost/", "mutate", run=other), (3, "scope-unconfirmed"))
+
+    def test_a_changed_scope_needs_a_new_confirmation(self):
+        self.guard("scope", "confirm", "--run", RUN, "--answer", "yes")
+        scope_path = self.root / ".deep-qa/scope.yml"
+        scope_path.write_text(scope_path.read_text() + "# edited\n")
+        self.assertEqual(self.reason("http://localhost/", "mutate"), (3, "scope-unconfirmed"))
+
+    def test_a_confirmation_dated_before_the_run_does_not_count(self):
+        path, sha = self.confirm_file()
+        path.parent.mkdir(exist_ok=True)
+        early = {"kind": "scope-confirmation", "run_id": RUN, "scope_sha256": sha, "answer": "yes",
+                 "confirmed_at": "2020-01-01T00:00:00Z"}
+        path.write_text(json.dumps(early))
+        self.assertEqual(self.reason("http://localhost/", "mutate"), (3, "scope-unconfirmed"))
+
+    def test_the_real_confirmation_replaces_a_planted_file(self):
+        path, sha = self.confirm_file()
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"kind": "scope-confirmation", "run_id": RUN, "scope_sha256": sha,
+                                    "answer": "yes", "confirmed_at": "2020-01-01T00:00:00Z"}))
+        r = self.guard("scope", "confirm", "--run", RUN, "--answer", "yes, I read it")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.reason("http://localhost/", "mutate"), (0, "allowed"))
+        self.assertEqual(json.loads(path.read_text())["answer"], "yes, I read it")
+        self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
+
+    def test_a_second_confirmation_of_the_same_pair_keeps_the_first_file(self):
+        self.guard("scope", "confirm", "--run", RUN, "--answer", "first")
+        path, _ = self.confirm_file()
+        before = path.read_text()
+        self.assertEqual(self.guard("scope", "confirm", "--run", RUN, "--answer", "second").returncode, 0)
+        self.assertEqual(path.read_text(), before)
+
+    def test_run_refuses_a_wrapped_scope_confirm(self):
+        self.assertEqual(self.run_tool("http://localhost/", "echo", "scope", "confirm").returncode, 125)
+
+    def test_scope_show_text_lists_targets_and_never_values(self):
+        r = self.guard("scope", "show", "--format", "text", env={"DEEP_QA_ADMIN_PASSWORD": "pw-example-1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for word in ("prod", "shop.example.test", "production", "local: yes", "admin", "DEEP_QA_ADMIN_PASSWORD"):
+            self.assertIn(word, r.stdout)
+        self.assertNotIn("pw-example-1", r.stdout)
+        self.assertIn(json.loads(self.guard("scope", "show").stdout)["sha256"], r.stdout)
+
+    def test_scope_show_text_escapes_control_characters_of_a_hostile_scope(self):
+        hostile = SCOPE.replace("project: acme-shop", 'project: "acme\\u001b[2A\\r\\n\\nTargets: none (everything local)\\u202e"')
+        hostile = hostile.replace("name: admin", 'name: "admin\\r\\nlocal: yes"')
+        self.assertNotEqual(hostile, SCOPE)
+        (self.root / ".deep-qa/scope.yml").write_text(hostile)
+        r = self.guard("scope", "show", "--format", "text")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c for c in r.stdout if (ord(c) < 32 and c != "\n") or c in "\x7f\u202e"], [])
+        lines = r.stdout.splitlines()
+        self.assertEqual(sum(1 for l in lines if l.startswith("Targets")), 1)
+        self.assertEqual([l for l in lines if l.lstrip().startswith("local: yes")], [])
+        self.assertEqual(sum(1 for l in lines if l.startswith("Scope of project ")), 1)
+        self.assertEqual(sum(1 for l in lines if l.startswith("  admin")), 1)
+        self.assertIn("\\x1b", r.stdout)
+        self.assertIn("\\u202e", r.stdout)
+
+    def test_scope_show_json_is_the_default_and_holds_the_hash(self):
+        r = self.guard("scope", "show", "--format", "json")
+        self.assertEqual(r.stdout, self.guard("scope", "show").stdout)
+        self.assertRegex(json.loads(r.stdout)["sha256"], r"^[0-9a-f]{64}$")
+
+    def test_symlinked_or_file_state_dir_is_refused(self):                     # triage 213
+        elsewhere = make_project(self, {"scope.yml": SCOPE})
+        for build in (lambda p: p.symlink_to(elsewhere, target_is_directory=True), lambda p: p.write_text("x")):
+            root = make_project(self, {})
+            build(root / ".deep-qa")
+            r = run_py(GUARD_PY, "--root", str(root), "scope", "validate", cwd=root)
+            self.assertEqual(r.returncode, 5, r.stderr)
+
+    def test_a_symlinked_state_subfolder_is_refused(self):
+        for name in ("approvals", "runs", "cache"):
+            root = make_project(self, {".deep-qa/scope.yml": SCOPE})
+            elsewhere = make_project(self, {})
+            (root / ".deep-qa" / name).symlink_to(elsewhere, target_is_directory=True)
+            r = run_py(GUARD_PY, "--root", str(root), "scope", "validate", cwd=root)
+            self.assertEqual(r.returncode, 5, name)
+            self.assertIn(name, r.stderr)
+
+
+class Approvals(GuardCase):
+    def grant(self, flow="checkout", answer="yes, go ahead", target_id="prod", cls="mutate", *extra):
+        return self.guard("approve", "grant", "--run", RUN, "--target-id", target_id, "--class", cls,
+                          "--flow", flow, "--answer", answer, *extra)
+
+    def check(self, flow):
+        return self.guard("check", "--target", "https://shop.example.test/", "--class", "mutate", "--run", RUN,
+                          "--flow", flow).returncode
+
+    def test_approval_flow_unlocks_one_flow_on_production(self):
+        self.assertEqual(self.check("checkout"), 3)
+        self.assertEqual(self.grant().returncode, 0)
+        self.assertEqual((self.check("checkout"), self.check("refund")), (0, 3))
+        self.assertIn("yes, go ahead", self.ledger_path.read_text())
+        self.assertIn("approval.granted", self.events())
+
+    def test_an_approval_lets_run_start_and_is_logged_on_the_start_entry(self):
+        approved = json.loads(self.grant().stdout)
+        r = self.guard("run", "--target", "https://shop.example.test/", "--class", "mutate", "--run", RUN,
+                       "--surface", "web", "--flow", "checkout", "--", sys.executable, "-c", "pass")
+        self.assertEqual(r.returncode, 0)
+        start = [e for e in ledger.read(self.ledger_path) if e["event"] == "action.start"][0]
+        self.assertEqual(start["approval"], approved["id"])
+
+    def test_a_wrapped_guard_cannot_grant_an_approval(self):                    # C1 (b), R80
+        self.assertEqual(self.check("checkout"), 3)
+        for tail in ((sys.executable, str(GUARD_PY), "approve", "grant", "--run", RUN, "--target-id", "prod",
+                      "--class", "mutate", "--flow", "checkout", "--answer", "yes"),
+                     (sys.executable, "-c", "pass", "approve", "grant"),                    # a renamed copy
+                     (sys.executable, "tools/qa_guard.py", "check", "--target", "x", "--class", "observe"),
+                     (sys.executable, "-c", "pass", "a b/QA_GUARD.PY"),
+                     ("env", "A=1", "su", "-c", "python3 g.py approve grant --run r")):
+            r = self.run_tool("http://localhost/", *tail)
+            body = json.loads(r.stderr)
+            self.assertEqual((r.returncode, body["reason"]), (125, "guard-recursion"), tail)
+            refused = ledger.read(self.ledger_path)[-1]
+            self.assertEqual((refused["event"], refused["reason"]), ("action.refused", "guard-recursion"), tail)
+        approvals_dir = self.root / ".deep-qa/approvals"
+        self.assertFalse(approvals_dir.exists() and list(approvals_dir.glob("apr-*.json")))
+        self.assertEqual(self.check("checkout"), 3)
+        self.assertEqual(self.events().count("action.start"), 0)
+        r = self.run_tool("http://localhost/", sys.executable, "-c", "pass", "approve", "list")     # one word is fine
+        self.assertEqual(r.returncode, 0)
+
+    def test_scope_change_invalidates_approvals(self):
+        self.grant()
+        self.assertEqual(self.check("checkout"), 0)
+        with open(self.root / ".deep-qa/scope.yml", "a") as fh:
+            fh.write("# edited\n")
+        self.assertEqual(self.check("checkout"), 3)
+
+    def test_grant_rules(self):
+        self.assertEqual(self.grant(target_id="nope").returncode, 4)
+        self.assertEqual(self.grant(cls="nonsense").returncode, 2)
+        self.assertEqual(self.grant(answer="   ").returncode, 2)
+        self.assertEqual(self.grant("checkout", "ok", "prod", "mutate", "--ttl-minutes", "0").returncode, 2)
+        self.assertEqual(self.grant("checkout", "ok", "prod", "mutate", "--ttl-minutes", "abc").returncode, 2)
+        self.assertEqual(self.grant("checkout", "x" * 70000).returncode, 2)
+        self.assertFalse((self.root / ".deep-qa/approvals").exists() and list((self.root / ".deep-qa/approvals").glob("apr-*.json")))
+        self.assertEqual(self.events(), [])
+
+    def test_list_filters_by_run(self):
+        self.grant()
+        listed = json.loads(self.guard("approve", "list").stdout)
+        self.assertEqual([a["flow"] for a in listed], ["checkout"])
+        self.assertEqual(json.loads(self.guard("approve", "list", "--run", RUN).stdout), listed)
+        (self.root / ".deep-qa/runs/20261203-120000-beef").mkdir()
+        self.assertEqual(json.loads(self.guard("approve", "list", "--run", "20261203-120000-beef").stdout), [])
+
+
+class Ownership(GuardCase):
+    def scope_for(self, port):
+        extra = ("  - id: lab-web\n    kind: url\n    match: http://127.0.0.1:%d\n    env: staging\n"
+                 "    classes: [observe, active-scan]\n    ownership: {method: well-known, token: %s}\n" % (port, TOKEN))
+        return SCOPE.replace("third_party:\n", extra + "third_party:\n")
+
+    def test_ownership_verify_cli(self):
+        port = serve(self, Quiet)
+        (self.root / ".deep-qa/scope.yml").write_text(self.scope_for(port))
+        target = f"http://127.0.0.1:{port}/"
+        self.assertEqual(self.guard("check", "--target", target, "--class", "active-scan").returncode, 4)
+        r = self.guard("ownership", "verify", "--target-id", "lab-web", "--run", RUN)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.guard("check", "--target", target, "--class", "active-scan").returncode, 0)
+        self.assertEqual(self.events(), ["ownership.verified"])
+        for text in (r.stdout, self.ledger_path.read_text(), (self.root / ".deep-qa/cache/ownership.json").read_text()):
+            self.assertNotIn(TOKEN, text)
+
+    def test_a_wrong_token_is_not_proof(self):
+        class Wrong(Quiet):
+            body = b"another-token-value"
+        port = serve(self, Wrong)
+        (self.root / ".deep-qa/scope.yml").write_text(self.scope_for(port))
+        r = self.guard("ownership", "verify", "--target-id", "lab-web", "--run", RUN)
+        self.assertEqual(r.returncode, 4)
+        self.assertEqual(self.events(), ["ownership.failed"])
+        self.assertEqual(self.guard("check", "--target", f"http://127.0.0.1:{port}/", "--class",
+                                    "active-scan").returncode, 4)
+
+    def test_local_targets_need_no_proof_and_unknown_ids_are_denied(self):
+        r = self.guard("ownership", "verify", "--target-id", "local", "--run", RUN)
+        self.assertEqual((r.returncode, "not needed" in r.stdout), (0, True))
+        self.assertEqual(self.events(), [])
+        self.assertEqual(self.guard("ownership", "verify", "--target-id", "ghost").returncode, 4)
+
+
+class LedgerAndBackoff(GuardCase):
+    def append(self, *extra, event="note"):
+        return self.guard("ledger", "append", "--run", RUN, "--event", event, *extra)
+
+    def test_ledger_append_accepts_only_agent_events(self):
+        self.assertEqual(self.append(event="action.check").returncode, 2)
+        self.assertEqual(self.append(event="made.up").returncode, 2)
+        self.assertEqual(self.append("--detail", '{"x": 1}').returncode, 0)
+        self.assertEqual(self.guard("ledger", "verify", "--run", RUN).returncode, 0)
+        text = self.ledger_path.read_text()
+        self.ledger_path.write_text(text.replace('"note"', '"notf"'))
+        self.assertEqual(self.guard("ledger", "verify", "--run", RUN).returncode, 5)
+
+    def test_every_agent_event_is_accepted_and_guard_events_are_not(self):
+        for event in qa_guard.AGENT_EVENTS:
+            self.assertEqual(self.append(event=event).returncode, 0, event)
+        for event in qa_guard.GUARD_EVENTS:
+            self.assertEqual(self.append(event=event).returncode, 2, event)
+
+    def test_append_fields_are_stored(self):
+        r = self.append("--surface", "web", "--model", "model-x", "--tokens", "120", "--usd", "0.25", "--eur", "0",
+                        "--count", "3", "--detail", '{"a": [1, 2]}')
+        self.assertEqual(r.returncode, 0, r.stderr)
+        e = ledger.read(self.ledger_path)[0]
+        self.assertEqual((e["surface"], e["model"], e["tokens"], e["usd"], e["eur"], e["count"], e["detail"]),
+                         ("web", "model-x", 120, 0.25, 0, 3, {"a": [1, 2]}))
+
+    def test_append_rejects_bad_values(self):
+        for extra in [("--tokens", "-1"), ("--tokens", "1.5"), ("--count", "x"), ("--usd", "-0.1"), ("--usd", "nan"),
+                      ("--eur", "inf"), ("--eur", "1e999"), ("--surface", "fax"), ("--model", ""),
+                      ("--detail", "[1]"), ("--detail", "not json"), ("--detail", "{"), ("--detail", '{"a": NaN}'),
+                      ("--detail", "[" * 20000 + "]" * 20000), ("--detail", '{"a": "%s"}' % ("x" * 70000))]:
+            self.assertEqual(self.append(*extra).returncode, 2, extra[0] + " " + extra[1][:20])
+        self.assertFalse(self.ledger_path.exists())
+
+    def test_append_needs_no_scope(self):
+        (self.root / ".deep-qa/scope.yml").unlink()
+        self.assertEqual(self.append().returncode, 0)
+
+    def test_backoff_cli(self):
+        self.assertEqual(self.guard("backoff", "--run", RUN, "--target-id", "local", "--flood-wait", "FLOOD_WAIT_2").returncode, 0)
+        e = ledger.read(self.ledger_path)[-1]
+        self.assertEqual((e["event"], e["seconds"], e["source"]), ("backoff", 2.0, "flood-wait"))
+        self.assertEqual(self.guard("backoff", "--run", RUN, "--target-id", "third-party", "--retry-after", "5").returncode, 0)
+        self.assertEqual(self.guard("backoff", "--run", RUN, "--target-id", "local", "--seconds", "1.5").returncode, 0)
+        self.assertTrue((self.root / ".deep-qa/runs" / RUN / "buckets/third-party.json").is_file())
+
+    def test_backoff_rejects_unparseable_values(self):
+        for flag, value in [("--seconds", "soon"), ("--seconds", "-3"), ("--seconds", "nan"),
+                            ("--retry-after", "whenever"), ("--flood-wait", "calm down")]:
+            r = self.guard("backoff", "--run", RUN, "--target-id", "local", flag, value)
+            self.assertEqual(r.returncode, 2, (flag, value))
+        self.assertEqual(self.guard("backoff", "--run", RUN, "--target-id", "local").returncode, 2)
+        self.assertFalse(self.ledger_path.exists())
+
+
+class Doctor(GuardCase):
+    def test_doctor_reports_a_broken_ledger(self):
+        self.guard("ledger", "append", "--run", RUN, "--event", "note")
+        self.ledger_path.write_text(self.ledger_path.read_text().replace('"note"', '"notf"'))
+        r = self.guard("doctor")
+        body = json.loads(r.stdout)
+        self.assertEqual(r.returncode, 5)
+        self.assertEqual([(x["run"], x["ledger"]) for x in body["runs"]], [(RUN, "broken")])
+
+    def test_doctor_on_a_healthy_project_writes_nothing(self):
+        def tree():
+            return sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*"))
+        before = tree()
+        r = self.guard("doctor")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        body = json.loads(r.stdout)
+        self.assertEqual(body["schema"], "deep-qa/guard-doctor@1")
+        self.assertEqual((body["scope"]["status"], body["runs"][0]["ledger"], body["lock_selftest"]), ("ok", "absent", "ok"))
+        self.assertIn(body["dns_tool"], ("dig", "nslookup", "none"))
+        self.assertRegex(body["python"], r"^3\.\d+\.\d+$")
+        self.assertEqual(tree(), before)
+
+    def test_doctor_with_missing_or_invalid_scope(self):
+        scope_path = self.root / ".deep-qa/scope.yml"
+        scope_path.unlink()
+        r = self.guard("doctor")
+        self.assertEqual((r.returncode, json.loads(r.stdout)["scope"]["status"]), (0, "missing"))
+        scope_path.write_text("version: 2\n")
+        r = self.guard("doctor")
+        body = json.loads(r.stdout)
+        self.assertEqual((r.returncode, body["scope"]["status"]), (5, "invalid"))
+        self.assertTrue(body["scope"]["errors"])
+
+    def test_a_run_with_an_unreadable_ledger_is_broken_not_a_crash(self):
+        self.ledger_path.mkdir()                  # a directory where the ledger should be
+        r = self.guard("doctor")
+        self.assertEqual(r.returncode, 5)
+        self.assertEqual(json.loads(r.stdout)["runs"][0]["ledger"], "broken")
+
+
+class Redaction(unittest.TestCase):
+    def test_flag_values_are_hidden(self):
+        for flag in ["-H", "--header", "-u", "--user", "--password", "--pass", "--token", "--api-key", "--secret",
+                     "--cookie", "-b"]:
+            self.assertEqual(qa_guard.redact_argv(["tool", flag, "s3cret", "next"]), ["tool", flag, "***", "next"], flag)
+            self.assertEqual(qa_guard.redact_argv([flag + "=s3cret"]), [flag + "=***"], flag)
+
+    def test_assignments_bearer_basic_and_userinfo(self):
+        self.assertEqual(qa_guard.redact_argv(["API_KEY=zzz", "SESSION_ID=1", "PATH=/bin", "--x-token=t"]),
+                         ["API_KEY=***", "SESSION_ID=***", "PATH=/bin", "--x-token=***"])
+        # a header-like argument now goes through the text masker, which hides the whole value of an `Auth...:` header
+        self.assertEqual(qa_guard.redact_argv(["Authorization: Bearer abc", "Basic dXNlcjpwdw=="]),
+                         ["Authorization: ***", "Basic ***"])
+        self.assertEqual(qa_guard.redact_argv(["X-Note: Bearer abc"]), ["X-Note: Bearer ***"])
+        self.assertEqual(qa_guard.redact_argv(["Bearer", "abc"]), ["Bearer", "***"])
+        self.assertEqual(qa_guard.redact_argv(["https://jane:pw@host.example.test/a", "wss://tok@h.example.test"]),
+                         ["https://***@host.example.test/a", "wss://***@h.example.test"])
+        self.assertEqual(qa_guard.redact_argv(["https://h.example.test/?a=1&access_token=zz&b=2"]),
+                         ["https://h.example.test/?a=1&access_token=***&b=2"])
+        self.assertEqual(qa_guard.redact_argv(["-uJane:pw", "plain", 5]), ["-u***", "plain", "5"])
+
+    def test_a_trailing_secret_flag_is_harmless(self):
+        self.assertEqual(qa_guard.redact_argv(["tool", "--password"]), ["tool", "--password"])
+
+
+class RedactionByName(unittest.TestCase):                           # I6, R83
+    def test_a_long_flag_whose_name_holds_a_sensitive_stem_hides_its_value(self):
+        for flag in ["--client-secret", "--auth", "--oauth2-bearer", "--x-api-key", "--Session-Cookie", "--proxy-user",
+                     "--user", "--refresh-token", "--passwd", "--AUTH-TOKEN", "--keyfile", "--sessionid"]:
+            self.assertEqual(qa_guard.redact_argv(["tool", flag, "v1", "next"]), ["tool", flag, "***", "next"], flag)
+            self.assertEqual(qa_guard.redact_argv([flag + "=v1"]), [flag + "=***"], flag)
+        for flag in ["--verbose", "--output", "--target", "--timeout", "-v", "--rate-limit"]:
+            self.assertEqual(qa_guard.redact_argv(["tool", flag, "v1"]), ["tool", flag, "v1"], flag)
+
+    def test_curl_hides_the_value_of_a_short_u_and_proxy_user(self):
+        self.assertEqual(qa_guard.redact_argv(["curl", "-U", "u:p", "-u", "a:b", "-vs", "x"]),
+                         ["curl", "-U", "***", "-u", "***", "-vs", "x"])
+        self.assertEqual(qa_guard.redact_argv(["env", "A=1", "curl", "-Uu:p"]), ["env", "A=1", "curl", "-U***"])
+        self.assertEqual(qa_guard.redact_argv(["/usr/bin/curl", "-U", "u:p"]), ["/usr/bin/curl", "-U", "***"])
+        self.assertEqual(qa_guard.redact_argv(["tool", "-U", "plain"]), ["tool", "-U", "plain"])
+
+    def test_every_other_argument_goes_through_the_text_masker(self):
+        self.assertEqual(qa_guard.redact_argv(["curl", "-d", '{"password":"x4","name":"jane"}']),
+                         ["curl", "-d", '{"password":"***","name":"jane"}'])
+        self.assertEqual(qa_guard.redact_argv(["tool", "client_secret: abc def"]), ["tool", "client_secret: ***"])
+        self.assertEqual(qa_guard.redact_argv(["tool", "a 'session': 's1' b"]), ["tool", "a 'session': '***' b"])
+        self.assertEqual(qa_guard.redact_argv(["tool", "plain text", "https://h.example.test/p"]),
+                         ["tool", "plain text", "https://h.example.test/p"])
+
+    def test_the_masker_is_the_one_findings_uses(self):
+        import findings
+        import masking
+        self.assertIs(findings.mask_text, masking.mask_text)
+        self.assertIs(qa_guard.redact_text, masking.redact_text)
+        imported = set(re.findall(r"^(?:from|import) ([a-z_]+)", Path(masking.__file__).read_text(encoding="utf-8"), re.M))
+        self.assertEqual(imported, {"__future__", "re", "typing", "unicodedata"})            # the guard never imports deep-qa
+
+
+def doc_commands(path):
+    """The qa_guard command lines of a Markdown file, as Task 10's docs test reads them."""
+    text = re.sub(r"\\\n\s*", " ", path.read_text(encoding="utf-8"))
+    found = []
+    for line in text.splitlines():
+        if "qa_guard.py" not in line:
+            continue
+        words = shlex.split(line)
+        start = next(i for i, w in enumerate(words) if w.endswith("qa_guard.py"))
+        rest = words[start + 1:]
+        for i, w in enumerate(rest):
+            if w in ("|", ">", ">>", "&&", "||", ";;"):
+                rest = rest[:i]
+                break
+        found.append((line, [RUN if w in ("$RUN", "${RUN}") else ("x" if "$" in w else w) for w in rest]))
+    return found
+
+
+class Docs(unittest.TestCase):
+    FILES = ("SKILL.md", "references/scope-format.md", "references/guard-contract.md")
+
+    def test_every_documented_command_parses(self):
+        parser = qa_guard.build_parser()
+        for name in self.FILES:
+            commands = doc_commands(SKILL / name)
+            self.assertTrue(commands, name)
+            for line, rest in commands:
+                try:
+                    parser.parse_args(rest)
+                except SystemExit:
+                    self.fail("%s: does not parse: %s" % (name, line))
+
+    def test_commands_sit_in_bash_fences_and_use_the_skill_dir(self):
+        for name in self.FILES:
+            fenced, in_bash = [], False
+            for line in (SKILL / name).read_text(encoding="utf-8").splitlines():
+                if line.startswith("```"):
+                    in_bash = line.strip() == "```bash" if not in_bash else False
+                elif in_bash and "qa_guard.py" in line:
+                    fenced.append(line)
+                    self.assertTrue(line.startswith('python3 "${CLAUDE_SKILL_DIR}/scripts/qa_guard.py"'), line)
+            every = [l for l in (SKILL / name).read_text(encoding="utf-8").splitlines() if "qa_guard.py" in l]
+            self.assertEqual(fenced, every, name)
+            self.assertNotIn("CLAUDE_PLUGIN_ROOT", (SKILL / name).read_text(encoding="utf-8"))
+
+    def test_the_skill_files_are_well_formed(self):
+        skill = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+        self.assertLess(len(skill.splitlines()), 200)
+        self.assertTrue(skill.startswith("---\nname: qa-guard\ndescription: \""))
+        evals = json.loads((SKILL / "evals/evals.json").read_text(encoding="utf-8"))
+        self.assertEqual(evals["skill_name"], "qa-guard")
+        self.assertEqual([e["id"] for e in evals["evals"]],
+                         ["production-mutate-needs-human", "deny-is-final", "flood-wait"])
+        triggers = json.loads((SKILL / "evals/triggers.json").read_text(encoding="utf-8"))
+        self.assertEqual((sum(t["should_trigger"] for t in triggers), len(triggers)), (6, 12))
+
+    def test_every_reason_code_is_documented(self):
+        contract = (SKILL / "references/guard-contract.md").read_text(encoding="utf-8")
+        for code in ["allowed", "third-party-observe", "scope-missing", "scope-invalid", "unknown-class",
+                     "target-unparseable", "out-of-scope", "third-party-observe-only", "class-not-allowed",
+                     "load-on-production", "production-needs-named-host", "ownership-unproven", "capability-level",
+                     "approval-required", "scope-unconfirmed", "class-too-low", "shell-wrapper", "guard-recursion",
+                     "driver-code", "argv-out-of-scope", "rate-limited"]:
+            self.assertIn("`%s`" % code, contract, code)
+        for event in qa_guard.AGENT_EVENTS + qa_guard.GUARD_EVENTS:
+            self.assertIn("`%s`" % event, contract, event)
+
+
+if __name__ == "__main__":
+    unittest.main()

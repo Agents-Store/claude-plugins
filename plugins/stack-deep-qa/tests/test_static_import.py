@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import json
+
+from helpers import *  # noqa: F401,F403
+import findings
+import static_import
+
+RUN = "20261204-101500-abcd"
+FIX = PLUGIN / "tests/fixtures/sarif"
+FAKE = "fake-example-secret-value"
+
+
+class Import(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        for tool, name in (("opengrep", "opengrep.sarif"), ("trivy", "trivy.sarif"), ("betterleaks", "betterleaks.sarif"),
+                           ("zizmor", "zizmor.sarif"), ("osv-scanner", "osv.sarif")):
+            d = self.run_dir / "evidence/security" / tool
+            d.mkdir(parents=True)
+            (d / name).write_text((FIX / name).read_text())
+
+    def by_tool(self, out):
+        grouped = {}
+        for c in out["candidates"]:
+            grouped.setdefault(c["tool"], []).append(c)
+        return grouped
+
+    def test_severity_and_cwe_mapping(self):
+        rows = [({"properties": {"security-severity": "9.8"}}, {}, "critical"), ({"level": "error"}, {}, "high"),
+                ({"level": "warning"}, {}, "medium"), ({"level": "note"}, {}, "low"),
+                ({}, {"properties": {"security-severity": "7.5"}}, "high"),
+                ({"level": "none"}, {}, "info"), ({}, {}, "medium"),
+                ({"properties": {"security-severity": "0.0"}, "level": "error"}, {}, "high"),
+                ({"properties": {"security-severity": "4.0"}}, {}, "medium"),
+                ({"properties": {"security-severity": "0.1"}}, {}, "low"),
+                ({}, {"defaultConfiguration": {"level": "error"}}, "high"),               # Opengrep writes no result level
+                ({"level": "note"}, {"defaultConfiguration": {"level": "error"}}, "low")]
+        for result, rule, want in rows:
+            self.assertEqual(static_import.severity_of(result, rule), want, (result, rule))
+        self.assertEqual(static_import.cwe_of({"properties": {"tags": ["security", "external/cwe/cwe-79"]}}), "CWE-79")
+        self.assertEqual(static_import.cwe_of({"properties": {"tags": ["CWE-89: SQL Injection"]}}), "CWE-89")
+        self.assertEqual(static_import.cwe_of({"properties": {"tags": ["OWASP-A03:2021", "CWE-0078"]}}), "CWE-78")
+        self.assertIsNone(static_import.cwe_of({"properties": {"tags": ["security"]}}))
+        self.assertIsNone(static_import.cwe_of({}))
+        self.assertIsNone(static_import.cwe_of({"properties": {"tags": "CWE-79"}}))
+
+    def test_oracle_follows_the_tool_and_trivy_the_rule(self):
+        self.assertEqual({t: static_import.oracle_of(t, "x") for t in ("opengrep", "osv-scanner", "zizmor", "betterleaks",
+                                                                        "trufflehog")},
+                         {"opengrep": "sast", "osv-scanner": "sca", "zizmor": "iac", "betterleaks": "secrets",
+                          "trufflehog": "secrets"})
+        for rule_id, want in (("AVD-DS-0002", "iac"), ("DS002", "iac"), ("KSV001", "iac"), ("AVD-AWS-0086", "iac"),
+                              ("CVE-2099-0001", "sca"), ("GHSA-aaaa-bbbb-cccc", "sca"), ("DSA-5000-1", "sca"),
+                              ("DLA-3000-1", "sca"), ("LIC-GPL", "sca")):
+            self.assertEqual(static_import.oracle_of("trivy", rule_id), want, rule_id)
+        for oracle in static_import.ORACLE_OF.values():
+            self.assertIn(oracle, findings.STATIC_ORACLES)
+
+    def test_every_tool_gives_candidates_a_finding_accepts(self):
+        out = static_import.candidates(self.run_dir)
+        grouped = self.by_tool(out)
+        self.assertEqual(sorted(grouped), ["betterleaks", "opengrep", "osv-scanner", "trivy", "zizmor"])
+        self.assertEqual({c["oracle"] for c in grouped["trivy"]}, {"sca", "iac"})
+        self.assertEqual({c["oracle"] for c in grouped["zizmor"]}, {"iac"})
+        self.assertEqual({c["oracle"] for c in grouped["osv-scanner"]}, {"sca"})
+        for c in out["candidates"]:
+            self.assertRegex(c["id"], r"^SEC-[0-9a-f]{8}$")
+            self.assertEqual((c["surface"], c["kind"]), ("security", "security"))
+            findings.normalize(findings.from_candidate(c, confidence="medium", oracle_level=1, reproductions=1))
+        self.assertEqual(len({c["id"] for c in out["candidates"]}), len(out["candidates"]))
+        self.assertEqual((out["skipped"], out["over_limit"]), (0, 0))
+        zizmor = grouped["zizmor"][0]
+        self.assertEqual(zizmor["location"], {"file": ".github/workflows/ci.yml", "line": zizmor["location"]["line"]})
+        osv = grouped["osv-scanner"][0]
+        self.assertEqual(osv["location"], {"file": "package-lock.json"})              # file:///src/ is not part of the path
+        self.assertEqual(osv["signature"].split("|")[1], "package-lock.json")
+
+    def test_candidates_are_ordered_by_severity(self):
+        ranks = [findings.SEVERITIES.index(c["severity"]) for c in static_import.candidates(self.run_dir)["candidates"]]
+        self.assertEqual(ranks, sorted(ranks))
+
+    def test_secret_signature_has_no_value(self):
+        out = static_import.candidates(self.run_dir)
+        secrets = [c for c in out["candidates"] if c["oracle"] == "secrets"]
+        self.assertTrue(secrets)
+        for c in secrets:
+            self.assertRegex(c["signature"], r"^[^|]+\|[^|]+\|\d+$")
+        self.assertNotIn(FAKE, json.dumps(out))
+        self.assertEqual({c["severity"] for c in secrets}, {"high"})                  # a found secret is at least high
+
+    def test_a_secret_candidate_never_quotes_the_scanner_message(self):
+        d = self.run_dir / "evidence/security/betterleaks"
+        doc = json.loads((d / "betterleaks.sarif").read_text())
+        doc["runs"][0]["results"][0]["message"]["text"] = "found %s in the file" % FAKE
+        (d / "betterleaks.sarif").write_text(json.dumps(doc))
+        out = static_import.candidates(self.run_dir)
+        self.assertNotIn(FAKE, json.dumps(out))
+        self.assertTrue(all(c["title"].startswith("Secret") for c in out["candidates"] if c["oracle"] == "secrets"))
+
+    def test_trufflehog_ndjson_is_read_by_allowlist(self):
+        d = self.run_dir / "evidence/security/trufflehog"
+        d.mkdir(parents=True)
+        (d / "trufflehog.ndjson").write_text((PLUGIN / "tests/fixtures/trufflehog/out.ndjson").read_text() + "not json\n")
+        out = static_import.candidates(self.run_dir)
+        truffle = self.by_tool(out)["trufflehog"]
+        self.assertEqual([c["signature"] for c in sorted(truffle, key=lambda c: c["signature"])],
+                         ["AWS|app/config.py|3", "Github|scripts/deploy.sh|12", "PrivateKey|deploy/demo.pem|1"])
+        self.assertEqual({c["oracle"] for c in truffle}, {"secrets"})
+        self.assertEqual(out["skipped"], 1)                                          # the line that is not JSON
+        self.assertNotIn(FAKE, json.dumps(out))
+
+    def test_hostile_sarif_is_bounded(self):                                  # Review Focus 2
+        d = self.run_dir / "evidence/security/opengrep"
+        (d / "deep.sarif").write_text('{"runs": ' + "[" * 5000 + "]" * 5000 + "}")
+        (d / "bad.sarif").write_bytes(b"\xff\xfe{}")
+        results = [{"ruleId": "r%d" % n, "message": {"text": "m"}} for n in range(60000)]       # ruling M26: distinct ids
+        (d / "many.sarif").write_text(json.dumps({"runs": [{"tool": {"driver": {"name": "opengrep"}},
+                                                            "results": results}]}))
+        out = static_import.candidates(self.run_dir)
+        self.assertGreaterEqual(out["skipped"], 2)
+        self.assertLessEqual(len(out["candidates"]), static_import.MAX_CANDIDATES)
+        self.assertGreater(out["over_limit"], 0)
+
+    def test_a_symlink_or_a_folder_of_another_name_is_not_read(self):
+        (self.run_dir / "evidence/security/unknown-tool").mkdir()
+        (self.run_dir / "evidence/security/unknown-tool/x.sarif").write_text((FIX / "opengrep.sarif").read_text())
+        outside = self.root / "outside.sarif"
+        outside.write_text((FIX / "opengrep.sarif").read_text())
+        (self.run_dir / "evidence/security/opengrep/link.sarif").symlink_to(outside)
+        out = static_import.candidates(self.run_dir)
+        self.assertEqual(sorted(self.by_tool(out)), ["betterleaks", "opengrep", "osv-scanner", "trivy", "zizmor"])
+        self.assertGreaterEqual(out["skipped"], 2)
+
+    def test_an_empty_run_has_no_candidates(self):
+        empty = make_project(self, {})
+        run_dir = empty / ".deep-qa/runs" / RUN
+        run_dir.mkdir(parents=True)
+        self.assertEqual(static_import.candidates(run_dir),
+                         {"candidates": [], "skipped": 0, "files": 0, "over_limit": 0})
+
+    def test_candidates_command_writes_the_default_file(self):
+        r = run_py(SECQA / "static_import.py", "--root", str(self.root), "candidates", "--run", RUN, cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stored = json.loads((self.run_dir / "candidates/security-static.json").read_text())
+        self.assertEqual(json.loads(r.stdout)["candidates"], len(stored["candidates"]))
+        self.assertTrue(stored["candidates"])
+        other = self.run_dir / "verify/elsewhere.json"
+        r = run_py(SECQA / "static_import.py", "--root", str(self.root), "candidates", "--run", RUN, "--out", str(other),
+                   cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(other.read_text()), stored)
+
+    def test_triage_decisions_add_accepted_findings_only(self):
+        cands = static_import.candidates(self.run_dir)["candidates"]
+        decisions = {cands[0]["id"]: {"decision": "accept", "reason": "real"},
+                     cands[1]["id"]: {"decision": "reject", "reason": "test fixture"},
+                     cands[2]["id"]: {"decision": "known", "reason": "ticket exists"}}
+        path = self.root / "d.json"
+        path.write_text(json.dumps(decisions))
+        r = run_py(SECQA / "static_import.py", "--root", str(self.root), "add", "--run", RUN, "--decisions", str(path),
+                   cwd=self.root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stored = [json.loads(line) for line in (self.run_dir / "findings.jsonl").read_text().splitlines()]
+        self.assertEqual(sorted(f["status"] for f in stored), ["known", "new"])
+        self.assertEqual(len(json.loads((self.run_dir / "triage.json").read_text())["decisions"]), 3)
+        for f in stored:
+            self.assertEqual((f["surface"], f["kind"], f["oracle_level"], f["reproductions"]["passed"]),
+                             ("security", "security", 1, 1))
+            self.assertTrue(f["id"].startswith("DQ-"))
+            for dropped in ("tool", "invocation", "source"):
+                self.assertNotIn(dropped, f)
+            self.assertTrue(findings.is_confirmed(f))
+
+    def test_decisions_read_from_stdin_and_are_idempotent(self):
+        cands = static_import.candidates(self.run_dir)["candidates"]
+        text = json.dumps({cands[0]["id"]: {"decision": "accept", "reason": "api_key=abcdef0123456789abcdef is live"}})
+        for _ in range(2):
+            r = run_py(SECQA / "static_import.py", "--root", str(self.root), "add", "--run", RUN, "--decisions", "-",
+                       cwd=self.root, stdin=text)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len((self.run_dir / "findings.jsonl").read_text().splitlines()), 1)
+        triage = (self.run_dir / "triage.json").read_text()
+        self.assertNotIn("abcdef0123456789abcdef", triage)
+        self.assertEqual(len(json.loads(triage)["decisions"]), 1)
+
+    def test_a_later_add_keeps_the_earlier_decisions(self):
+        cands = static_import.candidates(self.run_dir)["candidates"]
+        for one in cands[:2]:
+            r = run_py(SECQA / "static_import.py", "--root", str(self.root), "add", "--run", RUN, "--decisions", "-",
+                       cwd=self.root, stdin=json.dumps({one["id"]: {"decision": "reject", "reason": "noise"}}))
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(json.loads((self.run_dir / "triage.json").read_text())["decisions"]), 2)
+        self.assertFalse((self.run_dir / "findings.jsonl").exists())
+
+    def test_bad_decisions_change_nothing(self):
+        cands = static_import.candidates(self.run_dir)["candidates"]
+        good = {"decision": "accept", "reason": "real"}
+        for bad in ({"SEC-00000000": good}, {cands[0]["id"]: {"decision": "maybe", "reason": "x"}},
+                    {cands[0]["id"]: {"decision": "accept"}}, {cands[0]["id"]: {"decision": "accept", "reason": ""}},
+                    {cands[0]["id"]: "accept"}, {"not an id": good}, [], "x"):
+            stdin = json.dumps({cands[1]["id"]: good, **bad} if isinstance(bad, dict) else bad)
+            r = run_py(SECQA / "static_import.py", "--root", str(self.root), "add", "--run", RUN, "--decisions", "-",
+                       cwd=self.root, stdin=stdin)
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+            self.assertFalse((self.run_dir / "findings.jsonl").exists(), bad)
+            self.assertFalse((self.run_dir / "triage.json").exists(), bad)
+        r = run_py(SECQA / "static_import.py", "--root", str(self.root), "add", "--run", RUN, "--decisions", "-",
+                   cwd=self.root, stdin="{not json")
+        self.assertEqual(r.returncode, 2)
+
+    def test_no_run_is_a_usage_error(self):
+        r = run_py(SECQA / "static_import.py", "--root", str(self.root), "candidates", "--run", "20261204-101500-ffff",
+                   cwd=self.root)
+        self.assertEqual(r.returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

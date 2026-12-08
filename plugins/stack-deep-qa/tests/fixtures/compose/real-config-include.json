@@ -1,0 +1,30 @@
+{
+  "name": "shop",
+  "networks": {
+    "default": {
+      "name": "shop_default",
+      "ipam": {}
+    }
+  },
+  "services": {
+    "other": {
+      "command": null,
+      "entrypoint": null,
+      "image": "example/other",
+      "networks": {
+        "default": null
+      }
+    },
+    "web": {
+      "command": null,
+      "entrypoint": null,
+      "environment": {
+        "K": "zzz"
+      },
+      "image": "example/shop",
+      "networks": {
+        "default": null
+      }
+    }
+  }
+}

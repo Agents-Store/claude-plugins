@@ -1,0 +1,509 @@
+"""Which scanner or attack tool a command line runs, and the least action class it needs.
+
+`tool_of` looks through the usual wrappers (`env`, `sudo`, `timeout`, `npx`, `uvx`, `python -m`,
+`docker run`, ...) to the program that really runs and returns its lower-case basename. Shells
+are not unwrapped: a command line handed to `bash -c` is the shell's business and the guard
+treats the shell itself as the tool (see `SHELLS`). `TOOL_MIN_CLASS` is the table of attack
+tools; `required_class` is the strictest class of any table tool named on the command line, and None
+when none is named. A short name that is also an ordinary word (`AMBIGUOUS_NAMES`) counts where a command
+starts (`command_names`) and as a whole argv word anywhere (a launcher this module does not know hides the command);
+only inside a longer string is it prose.
+
+A command that runs a command string `tool_of` cannot read (a container command that is a shell,
+`npx -c`, an `env -S` string that does not parse, a wrapper chain past the unwrap cap) is reported
+as a shell, so the guard refuses it as a shell wrapper instead of waving it through.
+"""
+from __future__ import annotations
+
+import re
+from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
+
+CLASS_RANK = {"observe": 0, "mutate": 1, "active-scan": 2, "exploit": 3}
+
+TOOL_MIN_CLASS: Dict[str, str] = {
+    "zap-baseline.py": "observe",
+    **{name: "active-scan" for name in (
+        "zap.sh", "zap", "zap-full-scan.py", "zap-api-scan.py", "nuclei", "schemathesis", "st", "cats",
+        "nikto", "wapiti", "ffuf", "gobuster", "feroxbuster", "nmap", "masscan", "garak", "wfuzz", "dirb")},
+    **{name: "exploit" for name in (
+        "sqlmap", "dalfox", "sstimap", "sstimap.py", "commix", "commix.py", "ssrfmap", "ssrfmap.py",
+        "strix", "shannon", "hydra", "msfconsole")},
+    **{name: "load" for name in ("k6", "slowhttptest", "siege", "vegeta", "locust", "wrk")},
+}
+
+# Names that are also ordinary words (`st`, `cats`, `zap`): they raise the class only at a command position.
+AMBIGUOUS_NAMES: FrozenSet[str] = frozenset((
+    "st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta"))
+
+# ZAP image names that run `zap.sh` when the container command names no tool.
+ZAP_IMAGE_ALIASES: Dict[str, str] = {name: "zap.sh" for name in ("zaproxy", "zap-stable", "zap-weekly", "zap-bare")}
+
+SHELLS: FrozenSet[str] = frozenset(("bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"))
+
+_ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+_PYTHON_RE = re.compile(r"(python[0-9.]*|pythonw|py)")
+_VERSION_SPLIT_RE = re.compile(r"[=<>!~\[;@ ].*", re.DOTALL)
+_MAX_UNWRAP = 32
+_UNREADABLE = "sh"     # reported when the real command is hidden in a string we cannot read
+
+# wrapper -> (options that take a value, number of positional words to skip before the command)
+_WRAPPERS = {
+    "env": (frozenset(("-u", "--unset", "-C", "--chdir")), 0),
+    "sudo": (frozenset(("-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-T", "-D", "-R", "--user", "--group",
+                        "--close-from", "--host", "--prompt", "--other-user", "--role", "--type",
+                        "--command-timeout", "--chdir", "--chroot")), 0),
+    "doas": (frozenset(("-u", "-C")), 0),
+    "nice": (frozenset(("-n", "--adjustment")), 0),
+    "nohup": (frozenset(), 0),
+    "timeout": (frozenset(("-k", "--kill-after", "-s", "--signal")), 1),
+    "time": (frozenset(("-f", "--format", "-o", "--output")), 0),
+    "stdbuf": (frozenset(("-i", "-o", "-e", "--input", "--output", "--error")), 0),
+    "ionice": (frozenset(("-c", "--class", "-n", "--classdata", "-p", "--pid", "-P", "--pgid", "-u", "--uid")), 0),
+    "exec": (frozenset(("-a",)), 0),
+    "command": (frozenset(), 0),
+    "setsid": (frozenset(), 0),
+    "xargs": (frozenset(("-a", "--arg-file", "-d", "--delimiter", "-E", "-I", "-L", "-n", "--max-args", "-P",
+                         "--max-procs", "-s", "--max-chars", "--process-slot-var")), 0),
+    "flock": (frozenset(("-w", "--timeout", "--wait", "-E", "--conflict-exit-code")), 1),
+    "watch": (frozenset(("-n", "--interval")), 0),
+    "busybox": (frozenset(), 0),
+    "strace": (frozenset(("-o", "-e", "-p", "-s", "-u", "-E", "-a", "-b", "-I", "-O", "-P", "-S", "-X")), 0),
+    "chroot": (frozenset(("--userspec", "--groups")), 1),
+    # launchers (security review H1): each runs the command that follows its own options and positional words
+    "taskset": (frozenset(), 1),
+    "chrt": (frozenset(("-T", "-P", "-D", "--sched-runtime", "--sched-period", "--sched-deadline")), 1),
+    "numactl": (frozenset(("-C", "--physcpubind", "-N", "--cpunodebind", "-m", "--membind", "-i", "--interleave",
+                           "-p", "--preferred", "-w", "--weighted-interleave", "-S", "--shm", "-s", "--shmmap")), 0),
+    "unbuffer": (frozenset(), 0),
+    "setpriv": (frozenset(("--reuid", "--regid", "--ruid", "--rgid", "--euid", "--egid", "--groups", "--inh-caps",
+                           "--ambient-caps", "--bounding-set", "--securebits", "--pdeathsig", "--selinux-label",
+                           "--apparmor-profile", "--landlock-access", "--seccomp-filter", "--reset-env-var")), 0),
+    "cpulimit": (frozenset(("-l", "--limit", "-p", "--pid", "-e", "--exe", "-P", "--path")), 0),
+    "nsenter": (frozenset(("-t", "--target", "-S", "--setuid", "-G", "--setgid")), 0),
+    "unshare": (frozenset(("--propagation", "-S", "--setuid", "-G", "--setgid", "--map-user", "--map-group",
+                           "--map-users", "--map-groups", "--monotonic", "--boottime", "-R", "--root", "-w", "--wd")), 0),
+}
+
+# package runners -> options that take a value
+_NPX_VALUE = frozenset(("-p", "--package"))
+_NPX_CALL = _NPX_VALUE | frozenset(("-c", "--call"))      # `-c STRING` runs STRING in a shell
+_ENV_SPLIT = frozenset(("-S", "--split-string"))
+_COMMAND_VALUE = frozenset(("-c", "--command"))           # `su`, `script` and `flock` run STRING in a shell
+_EXEC_FLAGS = frozenset(("-exec", "-execdir", "-ok", "-okdir"))      # `find` runs the command that follows
+_PIPX_VALUE = frozenset(("--spec", "--python", "--pip-args", "--index-url"))
+_UVX_VALUE = frozenset(("--from", "--with", "-p", "--python", "--index", "--default-index", "--index-url",
+                        "--extra-index-url", "--with-requirements", "--env-file", "--directory", "--project"))
+_UV_RUN_VALUE = frozenset((
+    "--with", "--with-editable", "--with-requirements", "--extra", "--group", "--no-group", "--only-group",
+    "-p", "--python", "--project", "--directory", "--env-file", "--package", "--index", "--default-index",
+    "--index-url", "--extra-index-url", "-f", "--find-links", "--config-file", "--from", "--cache-dir"))
+_POETRY_VALUE = frozenset(("-C", "--directory", "-P", "--project"))
+_PYTHON_VALUE = frozenset(("-W", "-X", "--check-hash-based-pycs"))
+
+_DOCKER_VALUE = frozenset((
+    "-e", "-v", "-p", "-w", "-u", "--name", "--network", "--entrypoint", "--env-file", "--mount", "--platform",
+    "--workdir", "--user", "--volume", "--publish",
+    # not in the decided list, but each takes a value and would otherwise be read as the image
+    "--add-host", "--cap-add", "--cap-drop", "--cpus", "-m", "--memory", "--hostname", "-h", "--label", "-l",
+    "--pull", "--restart", "--security-opt", "--tmpfs", "--ulimit", "--device", "--dns", "--group-add",
+    "--cidfile", "--log-driver", "--pid", "--ipc", "--shm-size", "--gpus", "--pids-limit"))
+_DOCKER_GLOBAL_VALUE = frozenset(("-H", "--host", "--context", "-c", "--config", "-l", "--log-level"))
+
+
+def _base(word: str) -> str:
+    """Lower-case basename of a program word, without a `.exe` suffix."""
+    name = word.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _scan_options(words: List[str], i: int, value_opts: FrozenSet[str]) -> Tuple[int, List[Tuple[str, Optional[str], int, int]]]:
+    """Walk the leading options of `words[i:]`; return the index after them and every option met.
+
+    A long option (`--user qa`, `--user=qa`) takes the next word when it is listed in `value_opts` and
+    has no `=`. A short-option cluster (`-nu qa`, `-uqa`, `-yc`) takes the next word when its last letter
+    takes a value, and nothing more when a value-taking letter is followed by the value itself. Each
+    option comes back as `(name, value, first word index, index after its words)`; `value` is None when
+    the command line ends before it. Linear in the number of words and letters.
+    """
+    found: List[Tuple[str, Optional[str], int, int]] = []
+    while i < len(words):
+        word = words[i]
+        if word == "--":
+            return i + 1, found
+        if not word.startswith("-") or word == "-":
+            return i, found
+        if word.startswith("--"):
+            name, eq, value = word.partition("=")
+            if eq:
+                found.append((name, value, i, i + 1))
+                i += 1
+            elif name in value_opts:
+                found.append((name, words[i + 1] if i + 1 < len(words) else None, i, i + 2))
+                i += 2
+            else:
+                found.append((name, None, i, i + 1))
+                i += 1
+            continue
+        for k in range(1, len(word)):
+            letter = "-" + word[k]
+            if letter not in value_opts:
+                continue
+            if k + 1 < len(word):                         # `-uqa`: the value is attached
+                found.append((letter, word[k + 1:], i, i + 1))
+                i += 1
+            else:                                         # `-nu qa`: the value is the next word
+                found.append((letter, words[i + 1] if i + 1 < len(words) else None, i, i + 2))
+                i += 2
+            break
+        else:
+            i += 1
+    return i, found
+
+
+def _skip_options(words: List[str], i: int, value_opts: FrozenSet[str]) -> int:
+    """Index after the leading options of `words[i:]`; see `_scan_options`."""
+    return _scan_options(words, i, value_opts)[0]
+
+
+_WORD_SPECIAL_RE = re.compile(r"[\s'\"\\]")
+_DQUOTE_SPECIAL_RE = re.compile(r"[\"\\]")
+
+
+def _split_words(text: str) -> List[str]:
+    """Split `text` into words the way a POSIX shell does (quotes and backslashes, no operators).
+
+    Raises ValueError for an unclosed quote or a trailing backslash. Unlike `shlex.split`, which
+    appends to one string character by character and so takes quadratic time on a long word, this
+    jumps from one special character to the next and is linear.
+    """
+    words: List[str] = []
+    parts: List[str] = []
+    started = False
+    i, n = 0, len(text)
+    while i < n:
+        match = _WORD_SPECIAL_RE.search(text, i)
+        if match is None:
+            parts.append(text[i:])
+            started = True
+            break
+        k = match.start()
+        if k > i:
+            parts.append(text[i:k])
+            started = True
+        char = text[k]
+        if char == "'":
+            end = text.find("'", k + 1)
+            if end < 0:
+                raise ValueError("no closing quotation")
+            parts.append(text[k + 1:end])
+            started = True
+            i = end + 1
+        elif char == '"':
+            i = k + 1
+            while True:
+                special = _DQUOTE_SPECIAL_RE.search(text, i)
+                if special is None:
+                    raise ValueError("no closing quotation")
+                parts.append(text[i:special.start()])
+                started = True
+                if text[special.start()] == '"':
+                    i = special.end()
+                    break
+                if special.end() >= n:
+                    raise ValueError("no escaped character")
+                escaped = text[special.end()]
+                parts.append(escaped if escaped in '"\\$`' else "\\" + escaped)
+                i = special.end() + 1
+        elif char == "\\":
+            if k + 1 >= n:
+                raise ValueError("no escaped character")
+            parts.append(text[k + 1])
+            started = True
+            i = k + 2
+        else:                                           # white space ends a word
+            if started:
+                words.append("".join(parts))
+                parts, started = [], False
+            i = k + 1
+    if started:
+        words.append("".join(parts))
+    return words
+
+
+def _package_tool(spec: str) -> str:
+    """The program a package spec runs: `@scope/name@1.2` and `name==1.2` both give `name`."""
+    if spec.startswith("@") and "/" in spec:
+        spec = spec.split("/", 1)[1]
+    return _base(_VERSION_SPLIT_RE.sub("", spec))
+
+
+def _python(words: List[str], i: int) -> str:
+    name = _base(words[i])
+    j = i + 1
+    while j < len(words):
+        word = words[j]
+        if word == "-m" and j + 1 < len(words):
+            return _base(words[j + 1].split(".", 1)[0])
+        if word.startswith("-m") and not word.startswith("--") and len(word) > 2:
+            return _base(word[2:].split(".", 1)[0])
+        if word.startswith("-c") and not word.startswith("--"):
+            return name
+        if word == "--":
+            return _base(words[j + 1]) if j + 1 < len(words) else name
+        if word == "-":
+            return name                      # the script comes from standard input
+        if not word.startswith("-"):
+            return _base(word)               # a script: `python3 ./bin/zap-baseline.py`
+        j += 2 if word in _PYTHON_VALUE else 1
+    return name
+
+
+def _docker(words: List[str], i: int) -> str:
+    name = _base(words[i])
+    j = _skip_options(words, i + 1, _DOCKER_GLOBAL_VALUE)
+    if j < len(words) and words[j] == "container":
+        j += 1
+    if j >= len(words) or words[j] not in ("run", "create"):
+        return name
+    j += 1
+    entrypoint = None
+    j, options = _scan_options(words, j, _DOCKER_VALUE)
+    for option, value, _first, _after in options:
+        if option == "--entrypoint" and value:
+            entrypoint = value
+    if j >= len(words):
+        return name
+    image = words[j]
+    command = words[j + 1:]
+    candidates = []
+    if entrypoint:
+        candidates.append(tool_of([entrypoint]))
+    if command:
+        candidates.append(_base(command[0]))
+        candidates.append(tool_of(command))
+    for candidate in candidates:
+        if candidate in TOOL_MIN_CLASS:
+            return candidate  # type: ignore[return-value]
+    for candidate in candidates:
+        if candidate in SHELLS:               # the container runs a command string we cannot read
+            return candidate  # type: ignore[return-value]
+    last = image.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0].lower()
+    return ZAP_IMAGE_ALIASES.get(last, last)
+
+
+def _command_option(word: str) -> Optional[str]:
+    """None when `word` is not the command option of `su`, `script` or `flock`; else the value attached to it.
+
+    `-c`, `--command`, `--command=STRING` and a cluster of letters that holds a `c` (`-qc`, `-cSTRING`) are
+    that option. The value is "" when the next word is the value.
+    """
+    if word == "--command":
+        return ""
+    if word.startswith("--command="):
+        return word[len("--command="):]
+    if len(word) > 1 and word[0] == "-" and word[1:].isalpha() and "c" in word:
+        return word[word.index("c") + 1:]
+    return None
+
+
+def _has_command_option(words: List[str], start: int, stop: int) -> bool:
+    return any(_command_option(word) is not None for word in words[start:stop])
+
+
+def _first_exec(words: List[str], start: int) -> int:
+    """Index of the first `-exec`-like word of `words[start:]`, or -1."""
+    for k in range(start, len(words)):
+        if words[k] in _EXEC_FLAGS:
+            return k
+    return -1
+
+
+def tool_of(argv: Sequence[str]) -> Optional[str]:
+    """Lower-case basename of the program that `argv` really runs.
+
+    None only when `argv` has no command word (empty, or nothing but `NAME=value` words). A command
+    string that cannot be read gives a shell name (see the module docstring), never None.
+    """
+    words = [str(w) for w in argv]
+    i = 0
+    for _ in range(_MAX_UNWRAP):
+        while i < len(words) and _ENV_ASSIGN_RE.fullmatch(words[i]):
+            i += 1
+        if i >= len(words):
+            return None
+        name = _base(words[i])
+        if name in _WRAPPERS:
+            value_opts, positional = _WRAPPERS[name]
+            if name == "env":
+                j, options = _scan_options(words, i + 1, value_opts | _ENV_SPLIT)
+                split = [o for o in options if o[0] in _ENV_SPLIT and o[1] is not None]
+                if split:                      # `env -S STRING`, `-SSTRING`, `--split-string=STRING`, `-iS STRING`
+                    _name, string, first, after = split[0]
+                    try:
+                        words = words[:first] + _split_words(string) + words[after:]
+                    except ValueError:
+                        return _UNREADABLE
+                    continue
+            elif name == "flock":                 # `flock FILE -c STRING` and `flock -c STRING FILE` run a string
+                j, options = _scan_options(words, i + 1, value_opts | _COMMAND_VALUE)
+                if any(o[0] in _COMMAND_VALUE for o in options) or (
+                        j + 1 < len(words) and _command_option(words[j + 1]) is not None):
+                    return _UNREADABLE
+            else:
+                j = _skip_options(words, i + 1, value_opts)
+            if name == "command" and any(w in ("-v", "-V") for w in words[i + 1:j]):
+                return name
+            j += positional
+            if j >= len(words):
+                return name
+            i = j
+            continue
+        if name == "find":                       # `find ... -exec CMD`: CMD is what runs
+            k = _first_exec(words, i + 1)
+            if k < 0 or k + 1 >= len(words):
+                return name
+            i = k + 1
+            continue
+        if name in ("su", "script") and _has_command_option(words, i + 1, len(words)):
+            return _UNREADABLE
+        if name in ("npx", "bunx"):
+            j, options = _scan_options(words, i + 1, _NPX_CALL)
+            if any(o[0] in ("-c", "--call") for o in options):    # options of npx itself, not of the tool it runs
+                return _UNREADABLE
+            return _package_tool(words[j]) if j < len(words) else name
+        if name in ("pnpm", "yarn"):
+            if i + 1 < len(words) and (words[i + 1] == "dlx" or (name == "pnpm" and words[i + 1] == "exec")):
+                j = _skip_options(words, i + 2, _NPX_VALUE)
+                return _package_tool(words[j]) if j < len(words) else name
+            return name
+        if name == "pipx" and i + 1 < len(words) and words[i + 1] == "run":
+            j = _skip_options(words, i + 2, _PIPX_VALUE)
+            return _package_tool(words[j]) if j < len(words) else name
+        if name == "uv" and i + 1 < len(words):                  # `uv run [options] COMMAND ...` runs COMMAND
+            j = _skip_options(words, i + 1, _UV_RUN_VALUE)
+            if j < len(words) and words[j] == "run":
+                k = _skip_options(words, j + 1, _UV_RUN_VALUE)
+                if k >= len(words):
+                    return name
+                i = k
+                continue
+        if name == "poetry" and i + 1 < len(words):             # `poetry run COMMAND ...`
+            j = _skip_options(words, i + 1, _POETRY_VALUE)
+            if j + 1 < len(words) and words[j] == "run":
+                i = j + 1
+                continue
+        if name == "uvx" or (name == "uv" and words[i + 1:i + 3] == ["tool", "run"]):
+            j = _skip_options(words, i + (1 if name == "uvx" else 3), _UVX_VALUE)
+            return _package_tool(words[j]) if j < len(words) else name
+        if _PYTHON_RE.fullmatch(name):
+            return _python(words, i)
+        if name in ("docker", "podman"):
+            return _docker(words, i)
+        return name
+    return _UNREADABLE                       # a wrapper chain longer than the cap
+
+
+_URL_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+_MIXED = "mixed"          # a load tool next to a scan tool: no declared class covers it
+_DIGEST = "@sha256:"
+
+
+def _named_class(word: str, at_command: bool = False) -> Optional[str]:
+    """The class of the scanner a word names (by basename), or None; a URL names no scanner.
+
+    A name in `AMBIGUOUS_NAMES` counts only when `at_command` says the word stands where a command starts.
+    An image reference gives its tool: the `@sha256:` digest and then the `:tag` are cut off.
+    """
+    if _URL_PREFIX_RE.match(word):
+        return None
+    name = _base(word)
+    if _DIGEST in name:
+        name = name.split(_DIGEST, 1)[0]                 # `schemathesis@sha256:...`
+    key = name
+    if key not in TOOL_MIN_CLASS and ":" in key:
+        key = key.split(":", 1)[0]                       # an image tag: `zaproxy/zap-stable:2.15`
+    if key not in TOOL_MIN_CLASS:
+        key = ZAP_IMAGE_ALIASES.get(key, "")
+    if key not in TOOL_MIN_CLASS or (key in AMBIGUOUS_NAMES and not at_command):
+        return None
+    return TOOL_MIN_CLASS[key]
+
+
+def command_names(argv: Sequence[str]) -> List[str]:
+    """The basenames at command positions of `argv`, without repeats.
+
+    The tool `tool_of` finds (which already looks through wrappers, `xargs` options and a container command
+    after `docker|podman run ... IMAGE`) and the command after every `-exec`, `-execdir`, `-ok` and `-okdir`
+    of a `find` (up to the unwrap cap). Empty when `argv` has no command word.
+    """
+    words = [str(w) for w in argv]
+    names: List[str] = []
+    tool = tool_of(words)
+    if tool is not None:
+        names.append(tool)
+    if any(_base(word) == "find" for word in words):
+        k = _first_exec(words, 0)
+        seen = 0
+        while 0 <= k < len(words) - 1 and seen < _MAX_UNWRAP:
+            inner = tool_of(words[k + 1:])
+            if inner is not None and inner not in names:
+                names.append(inner)
+            seen += 1
+            k = _first_exec(words, k + 1)
+    return names
+
+
+def required_class(argv: Sequence[str]) -> Optional[str]:
+    """The least action class that `argv` needs, or None when no known scanner is named on it.
+
+    The strictest class over the names at command position (`command_names`) and every other word, or
+    white-space-separated piece of a string argument, that names a scanner. An ordinary word such as `cats` or
+    `st` (`AMBIGUOUS_NAMES`) counts at a command position and as a whole argv word, not as one piece of a longer
+    string; a distinctive name counts anywhere, so a scanner behind a wrapper this module does not know still
+    sets the class. A load tool together with a scan
+    tool gives "mixed", which no declared class covers. Linear.
+    """
+    words = [str(w) for w in argv]
+    found = {cls for cls in (_named_class(name, True) for name in command_names(words)) if cls is not None}
+    for word in words:
+        cls = _named_class(word, True)             # a whole argv word counts by any name: no launcher list is complete
+        if cls is not None:
+            found.add(cls)
+        for piece in word.split():
+            cls = _named_class(piece)
+            if cls is not None:
+                found.add(cls)
+    if not found:
+        return None
+    if "load" in found and len(found) > 1:
+        return _MIXED
+    return max(found, key=lambda c: CLASS_RANK.get(c, -1))
+
+
+_DRIVER_PROGRAM = "playwright-cli"
+_DRIVER_PACKAGE_RE = re.compile(r"@playwright/cli(@[^/]*)?", re.IGNORECASE)
+
+
+def driver_code_word(argv: Sequence[str]) -> Optional[str]:
+    """`run-code` or a `--filename` option (`--filename`, `--filename=FILE`) given to `playwright-cli`, else None.
+
+    Those run a function or a script file in the driver's Node process, where `fetch` and `require` exist, so the browser's route
+    list, WebSocket handler and resolver rule do not govern what they send. The driver is any word whose basename is
+    `playwright-cli` or the package `@playwright/cli`; the words after it are looked at. Linear.
+    """
+    words = [str(w) for w in argv]
+    for index, word in enumerate(words):
+        if _base(word) == _DRIVER_PROGRAM or _DRIVER_PACKAGE_RE.fullmatch(word):
+            for later in words[index + 1:]:
+                if later == "run-code" or later == "--filename" or later.startswith("--filename="):
+                    return later
+    return None
+
+
+def class_covers(declared: str, required: str) -> bool:
+    """Whether a declared class permits an action of class `required`; `load` stands alone."""
+    if declared == "load" or required == "load":
+        return declared == required
+    if declared not in CLASS_RANK or required not in CLASS_RANK:
+        return False
+    return CLASS_RANK[declared] >= CLASS_RANK[required]

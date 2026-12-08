@@ -1,0 +1,14 @@
+id: payload-collection
+language: typescript
+severity: hint
+message: "A Payload collection: its slug becomes the REST routes under /api/<slug>."
+rule:
+  pattern:
+    context: "({ slug: $SLUG })"
+    selector: pair
+  inside:
+    kind: object
+    has:
+      pattern:
+        context: "({ fields: $FIELDS })"
+        selector: pair

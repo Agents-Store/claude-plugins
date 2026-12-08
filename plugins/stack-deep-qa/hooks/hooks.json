@@ -1,0 +1,14 @@
+{
+  "description": "stack-deep-qa guard: scanners run only through qa_guard.py, and only the human confirms changes to the QA scope or an approval.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {"type": "command", "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard.py\"", "timeout": 10,
+           "statusMessage": "stack-deep-qa: checking the action against the QA guard"}
+        ]
+      }
+    ]
+  }
+}

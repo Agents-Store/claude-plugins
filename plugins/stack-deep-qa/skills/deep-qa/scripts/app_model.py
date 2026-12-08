@@ -1,0 +1,1098 @@
+"""The app model of deep-qa: one graph of pages, forms and API operations, filled from several sources.
+
+The model is `<project>/.deep-qa/app-model.json`: `nodes` keyed by node id and `edges`. Static extractors fill it
+from the source (Noir, an OpenAPI document, the routes of a Next.js app, the plugin's own ast-grep rules for
+Payload and Directus); dynamic sightings fill it from a HAR file and from exploration (`add`). A node seen both
+ways has source `both`. Every importer reads at most 16 MiB of strict UTF-8 JSON, nested at most 64 levels, with
+at most 20000 entries; an entry without the fields it needs is skipped and counted, and every text field is
+masked and cut to 300 characters. Writes hold a lock and replace the file atomically.
+
+Exit codes: 0 ok, 2 usage, 4 unavailable (a tool that was asked for by name, or no valid scope for `import-har`),
+5 bad input file or invalid state.
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import json
+import os
+import re
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from common import MAX_JSON_BYTES, loads_bounded, paths, read_bounded_json, read_json, write_json_atomic  # noqa: E402
+from locking import LockTimeout, locked  # noqa: E402
+from masking import mask_text  # noqa: E402
+import provision  # noqa: E402
+import secret_file  # noqa: E402
+
+SCHEMA = "deep-qa/app-model@1"
+EXTRACT_SCHEMA = "deep-qa/extract@1"
+MODEL_FILE = ".deep-qa/app-model.json"
+NODE_KINDS = ("page", "form", "operation")
+EDGE_KINDS = ("links", "submits", "calls", "reads", "writes", "requires-role")
+RISKS = ("auth", "payment", "data", "admin")
+SOURCES = ("static", "dynamic", "both")
+HTTP_METHODS = ("GET", "PUT", "POST", "DELETE", "OPTIONS", "HEAD", "PATCH", "TRACE")
+OPERATION_METHODS = HTTP_METHODS + ("ANY",)
+LABEL_EDGES = ("reads", "writes", "requires-role")     # the `to` of these is a name, not a node
+MAX_ENTRIES = 20000
+MAX_NODES = 20000
+MAX_EDGES = 50000
+MAX_TEXT = 300
+MAX_PATH = 500
+MAX_ARGUMENT = 65536
+MAX_SOURCE_FILE = 1024 * 1024
+YQ_TIMEOUT_S = 120.0
+TOOL_TIMEOUT_S = 600.0
+RULES_DIR = Path(__file__).resolve().parents[1] / "assets" / "ast-grep"
+PAYLOAD_METHODS = (("GET", ""), ("POST", ""), ("GET", "/{id}"), ("PATCH", "/{id}"), ("DELETE", "/{id}"))
+
+# patchable seam, as in provision.py and sandbox.py: runner(argv, *, cwd, timeout) -> (code, stdout, stderr)
+RUNNER = provision.RUNNER
+
+_RISK_WORDS = (
+    ("auth", re.compile(r"login|logout|auth|token|password|session|signup|register|otp|2fa", re.IGNORECASE)),
+    ("payment", re.compile(r"pay|checkout|order|invoice|billing|cart|subscription|refund", re.IGNORECASE)),
+    ("admin", re.compile(r"admin|manage|staff|internal", re.IGNORECASE)),
+)
+_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+_UUID_SEGMENT = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", re.ASCII)
+_SEGMENTS = (
+    (re.compile(r"\[\[\.\.\.(%s)\]\]" % _NAME), "{%s*}"),     # Next.js optional catch-all
+    (re.compile(r"\[\.\.\.(%s)\]" % _NAME), "{%s*}"),         # Next.js catch-all
+    (re.compile(r"\[(%s)\]" % _NAME), "{%s}"),                # Next.js
+    (re.compile(r":(%s)[*+]" % _NAME), "{%s*}"),              # Express repeated parameter
+    (re.compile(r":(%s)\??" % _NAME), "{%s}"),                # Express
+    (re.compile(r"<(?:[A-Za-z_]+:)?(%s)>" % _NAME), "{%s}"),  # Flask and Django, with or without a converter
+)
+_TEMPLATE_SEGMENT = re.compile(r"\{[^{}/]+\}")
+_FORM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+_FOLDER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_ISO_RE = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d{1,9})?(Z|[+-]\d\d:?\d\d)?", re.ASCII)
+_ROUTE_FILE = re.compile(r"(page|route)\.(tsx|ts|jsx|js|mdx)")
+_PAGE_FILE = re.compile(r"(.+)\.(tsx|ts|jsx|js|mdx)")
+_EXPORT_METHOD = re.compile(
+    r"export\s+(?:async\s+)?function\s+(%s)\b|export\s+const\s+(%s)\b" % ("|".join(HTTP_METHODS), "|".join(HTTP_METHODS)))
+_DIRECTUS_ID = re.compile(r"""\bid\s*:\s*(['"`])([A-Za-z0-9_-]{1,64})\1""")
+_GROUP_SEGMENT = re.compile(r"\([^.()][^()]*\)")
+_PAGES_SKIPPED = frozenset(("_app", "_document", "_error", "404", "500"))
+_STATIC_SUFFIXES = frozenset((
+    ".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".avif", ".ico", ".woff",
+    ".woff2", ".ttf", ".otf", ".eot", ".mp4", ".webm", ".mp3", ".wasm"))
+_STATIC_TYPES = frozenset(("image", "stylesheet", "font", "script", "media", "manifest", "texttrack"))
+_SKIP_DIRS = frozenset(("node_modules", ".git", ".next", "dist", "build"))
+_ENTRY_FOLDERS_SKIPPED = frozenset(("src", "dist", "lib", "build", "endpoints", "api"))
+
+
+class Exit(Exception):
+    """Stop with this exit code; the message, if any, goes to stderr."""
+
+    def __init__(self, code: int, message: str = "") -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _warn(text: str) -> None:
+    sys.stderr.write("app_model: %s\n" % mask_text(text)[:500])
+
+
+def _say(obj: object) -> None:
+    sys.stdout.write(json.dumps(obj) + "\n")
+
+
+def _brief(text: str) -> str:
+    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    return mask_text(first)[:MAX_TEXT]
+
+
+# ---------------------------------------------------------------- ids, paths and risk
+
+def _segment(seg: str) -> str:
+    seg = seg.split(";", 1)[0]                                  # a matrix parameter is not part of the route
+    if _TEMPLATE_SEGMENT.fullmatch(seg):
+        return seg
+    for pattern, template in _SEGMENTS:
+        found = pattern.fullmatch(seg)
+        if found:
+            return template % found.group(1)
+    if seg in ("*", "**"):
+        return "{path*}"
+    if seg.isascii() and seg.isdigit():
+        return "{id}"
+    if _UUID_SEGMENT.fullmatch(seg):
+        return "{id}"
+    return seg
+
+
+def norm_path(path: str) -> str:
+    """The route in one spelling: `:id`, `[id]` and `<id>` become `{id}`, a catch-all `{name*}`, a segment made only
+    of digits (the whole segment) or a UUID segment `{id}`; no query, no trailing slash, always a leading slash."""
+    if not isinstance(path, str):
+        raise ValueError("a path is text")
+    if "://" in path:
+        path = urlsplit(path).path
+    path = path.split("?", 1)[0].split("#", 1)[0]
+    parts = [_segment(seg) for seg in path.split("/") if seg != ""]
+    return "/" + "/".join(parts)
+
+
+def risk_of(method: Optional[str], path: str) -> List[str]:
+    """The risks a route carries, sorted: by keywords in the path, and `data` for a method that writes."""
+    found = {name for name, pattern in _RISK_WORDS if pattern.search(path)}
+    if isinstance(method, str) and method.upper() in ("POST", "PUT", "PATCH", "DELETE"):
+        found.add("data")
+    return sorted(found)
+
+
+def risk_rank(risk: Sequence[str]) -> int:
+    """Position of the highest risk in RISKS (0 is first); a node without risk ranks after all."""
+    ranks = [RISKS.index(r) for r in risk if r in RISKS]
+    return min(ranks) if ranks else len(RISKS)
+
+
+def node_id(surface: str, kind: str, *, method: Optional[str] = None, path: str, form: Optional[str] = None) -> str:
+    """`api:GET:/orders/{id}`, `web:/checkout` or `web:/checkout#payment`; ValueError for an invalid part."""
+    if surface not in paths.SURFACES:
+        raise ValueError("surface must be one of %s" % ", ".join(paths.SURFACES))
+    if kind not in NODE_KINDS:
+        raise ValueError("kind must be one of %s" % ", ".join(NODE_KINDS))
+    route = norm_path(path)
+    if len(route) > MAX_PATH or any(ord(c) < 32 or ord(c) == 127 for c in route):
+        raise ValueError("a path is at most %d printable characters" % MAX_PATH)
+    if kind == "operation":
+        if method is not None and not isinstance(method, str):
+            raise ValueError("a method is text")
+        verb = (method or "").upper()
+        if verb not in OPERATION_METHODS:
+            raise ValueError("an operation has a method: %s" % ", ".join(OPERATION_METHODS))
+        return "%s:%s:%s" % (surface, verb, route)
+    if kind == "form":
+        if not isinstance(form, str) or not _FORM_RE.fullmatch(form):
+            raise ValueError("a form has a name of letters, digits, '.', '_' and '-'")
+        return "%s:%s#%s" % (surface, route, form)
+    return "%s:%s" % (surface, route)
+
+
+def _text(value: object) -> Optional[str]:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("text expected")
+    return mask_text(value)[:MAX_TEXT]
+
+
+def make_node(kind: str, surface: str, path: str, *, method: Optional[str] = None, form: Optional[str] = None,
+              source: str = "dynamic", roles: Iterable[str] = (), risk: Optional[Iterable[str]] = None,
+              seen: Optional[str] = None, where: Optional[str] = None) -> Tuple[str, dict]:
+    """`(id, node)` for one sighting; ValueError when a field is invalid. `risk` defaults to `risk_of`."""
+    nid = node_id(surface, kind, method=method, path=path, form=form)
+    if source not in SOURCES:
+        raise ValueError("source must be one of %s" % ", ".join(SOURCES))
+    role_list = []
+    for role in roles:
+        masked = _text(role)
+        if not masked or not _ROLE_RE.fullmatch(masked):
+            raise ValueError("a role is a short name of letters, digits, '.', '_' and '-'")
+        role_list.append(masked)
+    route = norm_path(path)
+    risk_list = risk_of(method, route) if risk is None else list(risk)
+    if any(r not in RISKS for r in risk_list):
+        raise ValueError("risk must be a list of %s" % ", ".join(RISKS))
+    if seen is not None and (not isinstance(seen, str) or len(seen) > 40):
+        raise ValueError("seen is a UTC timestamp")
+    node: Dict[str, Any] = {"kind": kind, "surface": surface, "path": route, "source": source,
+                            "roles": sorted(set(role_list)), "risk": sorted(set(risk_list)), "seen": seen,
+                            "where": _text(where)}
+    if kind == "operation":
+        node["method"] = method.upper() if isinstance(method, str) else "ANY"
+    if kind == "form":
+        node["form"] = form
+    return nid, node
+
+
+def merge_node(old: dict, new: dict) -> dict:
+    """Two sightings of one node: the union of `roles` and of `risk` (sorted), the later `seen`, the first
+    non-null `where`; a node seen statically and dynamically has source `both`."""
+    merged = dict(old)
+    for key, value in new.items():
+        if merged.get(key) is None:
+            merged[key] = value
+    pair = (old.get("source"), new.get("source"))
+    merged["source"] = pair[0] if pair[0] == pair[1] and pair[0] != "both" else "both"
+    merged["roles"] = sorted(set(old.get("roles") or []) | set(new.get("roles") or []))
+    merged["risk"] = sorted(set(old.get("risk") or []) | set(new.get("risk") or []))
+    seen = [s for s in (old.get("seen"), new.get("seen")) if s]
+    merged["seen"] = max(seen) if seen else None
+    merged["where"] = old.get("where") if old.get("where") is not None else new.get("where")
+    return merged
+
+
+# ---------------------------------------------------------------- the model file
+
+def empty_model() -> dict:
+    return {"schema": SCHEMA, "nodes": {}, "edges": []}
+
+
+def model_file(root: Path) -> Path:
+    return Path(root) / MODEL_FILE
+
+
+def check_model(model: object) -> List[str]:
+    """Every reason `model` is not a valid app model; an empty list when it is."""
+    if not isinstance(model, dict) or model.get("schema") != SCHEMA:
+        return ["the file is not %s" % SCHEMA]
+    nodes, edges = model.get("nodes"), model.get("edges")
+    if not isinstance(nodes, dict) or not isinstance(edges, list):
+        return ["nodes is an object and edges a list"]
+    problems: List[str] = []
+    for key, node in nodes.items():
+        if not isinstance(node, dict):
+            problems.append("%s: not an object" % str(key)[:80])
+            continue
+        try:
+            expected = node_id(node.get("surface"), node.get("kind"), method=node.get("method"),  # type: ignore[arg-type]
+                               path=node.get("path"), form=node.get("form"))  # type: ignore[arg-type]
+        except ValueError as exc:
+            problems.append("%s: %s" % (str(key)[:80], exc))
+            continue
+        if key != expected:
+            problems.append("%s: the id does not match the node (%s)" % (str(key)[:80], expected))
+        if node.get("path") != norm_path(node.get("path")):
+            problems.append("%s: the path is not normalised" % key)
+        if node.get("source") not in SOURCES:
+            problems.append("%s: bad source" % key)
+        for field in ("roles", "risk"):
+            if not isinstance(node.get(field), list) or not all(isinstance(v, str) for v in node[field]):
+                problems.append("%s: %s is a list of text" % (key, field))
+        if isinstance(node.get("risk"), list) and any(r not in RISKS for r in node["risk"]):
+            problems.append("%s: unknown risk" % key)
+        for field in ("seen", "where"):
+            if node.get(field) is not None and not isinstance(node.get(field), str):
+                problems.append("%s: %s is text or null" % (key, field))
+    for i, edge in enumerate(edges):
+        if (not isinstance(edge, dict) or edge.get("kind") not in EDGE_KINDS or not isinstance(edge.get("from"), str)
+                or not isinstance(edge.get("to"), str)):
+            problems.append("edges[%d]: bad shape" % i)
+        elif edge["from"] not in nodes or (edge["kind"] not in LABEL_EDGES and edge["to"] not in nodes):
+            problems.append("edges[%d]: names a node that does not exist" % i)
+    return problems[:50]
+
+
+def load(root: Path) -> dict:
+    """The app model of the project; an empty one when there is no file; ValueError when the file is not a model."""
+    data = read_json(model_file(root), None)
+    if data is None:
+        return empty_model()
+    problems = check_model(data)
+    if problems:
+        raise ValueError("app-model.json is not a valid app model: %s" % problems[0])
+    return data  # type: ignore[return-value]
+
+
+def _write(root: Path, model: dict) -> None:
+    problems = check_model(model)
+    if problems:
+        raise ValueError("refusing to write an invalid app model: %s" % problems[0])
+    if len(model["nodes"]) > MAX_NODES or len(model["edges"]) > MAX_EDGES:
+        raise Exit(5, "the app model is full (%d nodes, %d edges at most)" % (MAX_NODES, MAX_EDGES))
+    path = model_file(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(path, model)
+
+
+def save(root: Path, model: dict) -> None:
+    """Write `model` atomically, under the model's lock."""
+    with locked(model_file(root)):
+        _write(root, model)
+
+
+def _update(root: Path, change: Callable[[dict], None]) -> None:
+    """Read, change and write the model while holding its lock, so parallel writers never lose each other."""
+    with locked(model_file(root)):
+        model = load(root)
+        change(model)
+        _write(root, model)
+
+
+def _apply(root: Path, found: Mapping[str, dict], skipped: int) -> Dict[str, int]:
+    counts = {"added": 0, "updated": 0, "skipped": skipped}
+
+    def change(model: dict) -> None:
+        for nid, node in found.items():
+            old = model["nodes"].get(nid)
+            if old is None:
+                model["nodes"][nid] = node
+                counts["added"] += 1
+                continue
+            merged = merge_node(old, node)
+            if merged != old:
+                model["nodes"][nid] = merged
+                counts["updated"] += 1
+
+    _update(root, change)
+    return counts
+
+
+class Batch:
+    """The nodes one import found: sightings of one node inside the import merge before they reach the model."""
+
+    def __init__(self) -> None:
+        self.nodes: Dict[str, dict] = {}
+        self.skipped = 0
+
+    def add(self, *args: Any, **kwargs: Any) -> None:
+        try:
+            nid, node = make_node(*args, **kwargs)
+        except ValueError:
+            self.skipped += 1
+            return
+        self.nodes[nid] = merge_node(self.nodes[nid], node) if nid in self.nodes else node
+
+    def skip(self) -> None:
+        self.skipped += 1
+
+    def __len__(self) -> int:
+        return len(self.nodes) + self.skipped
+
+
+def _entries(items: object, label: str) -> list:
+    if not isinstance(items, list):
+        raise Exit(5, "%s: a list was expected" % label)
+    if len(items) > MAX_ENTRIES:
+        raise Exit(5, "%s holds more than %d entries" % (label, MAX_ENTRIES))
+    return items
+
+
+def _read_input(path: str) -> object:
+    try:
+        return read_bounded_json(Path(path))
+    except FileNotFoundError:
+        raise Exit(2, "no such file: %s" % mask_text(path)[:200])
+    except ValueError as exc:
+        raise Exit(5, str(exc))
+    except OSError as exc:
+        raise Exit(2, "cannot read the file: %s" % (exc.strerror or type(exc).__name__))
+
+
+def _url_path(url: str) -> str:
+    return urlsplit(url).path or "/" if "://" in url else url
+
+
+# ---------------------------------------------------------------- Noir
+
+def noir_nodes(data: object) -> Batch:
+    """Nodes from the JSON of `noir scan -f json`: a list of `{url, method, params, details}`, or `{"endpoints": [...]}`."""
+    items = data.get("endpoints") if isinstance(data, dict) else data
+    batch = Batch()
+    for item in _entries(items, "the Noir output"):
+        url = item.get("url") if isinstance(item, dict) else None
+        method = item.get("method") if isinstance(item, dict) else None
+        if not isinstance(url, str) or not url or not isinstance(method, str) or method.upper() not in HTTP_METHODS:
+            batch.skip()
+            continue
+        where = None
+        details = item.get("details")
+        code_paths = details.get("code_paths") if isinstance(details, dict) else None
+        if isinstance(code_paths, list) and code_paths and isinstance(code_paths[0], dict):
+            file, line = code_paths[0].get("path"), code_paths[0].get("line")
+            if isinstance(file, str) and file:
+                where = (file[5:] if file.startswith("/src/") else file) + (":%d" % line if isinstance(line, int) else "")
+        try:
+            route = _url_path(url)
+        except ValueError:                      # a URL that cannot be parsed is one skipped entry, not a lost import
+            batch.skip()
+            continue
+        batch.add("operation", "api", route, method=method, source="static", where=where)
+    return batch
+
+
+# ---------------------------------------------------------------- OpenAPI
+
+def openapi_nodes(data: object, label: str) -> Batch:
+    paths_object = data.get("paths") if isinstance(data, dict) else None
+    if not isinstance(paths_object, dict):
+        raise Exit(5, "the OpenAPI document has no paths object")
+    batch = Batch()
+    count = 0
+    for route, item in paths_object.items():
+        if not isinstance(route, str) or not route.startswith("/") or not isinstance(item, dict):
+            batch.skip()
+            continue
+        for method in HTTP_METHODS:
+            operation = item.get(method.lower())
+            if operation is None:
+                continue
+            count += 1
+            if count > MAX_ENTRIES:
+                raise Exit(5, "the OpenAPI document holds more than %d operations" % MAX_ENTRIES)
+            if not isinstance(operation, dict):
+                batch.skip()
+                continue
+            op_id = operation.get("operationId")
+            batch.add("operation", "api", route, method=method, source="static",
+                      where="%s %s" % (label, op_id) if isinstance(op_id, str) else label)
+    return batch
+
+
+def _image_ready(tool: str, lock: dict) -> None:
+    """NotInstalled unless the pinned image of `tool` is on this machine (or there is no docker)."""
+    code, _out, _err = RUNNER(["docker", "image", "inspect", provision.image_ref(tool, lock)], timeout=60.0)
+    if code != 0:
+        raise provision.NotInstalled("%s: the image is missing: run provision.py install --tool %s (the human must agree)"
+                                     % (tool, tool))
+
+
+def yaml_to_json(spec: Path) -> object:
+    """A YAML document as parsed JSON, through the pinned `yq` image: no network, the file mounted read-only."""
+    lock = provision.load_lock()
+    _image_ready("yq", lock)
+    argv = provision.docker_argv("yq", ["-o=json", "/in/spec"], lock=lock,
+                                 mounts=[provision.Mount(spec, "/in/spec", "ro")])
+    code, out, err = RUNNER(argv, timeout=YQ_TIMEOUT_S)
+    if code != 0:
+        raise Exit(5, "yq could not read the document: %s" % _brief(err))
+    if len(out.encode("utf-8", "replace")) > MAX_JSON_BYTES:
+        raise Exit(5, "the converted document is larger than %d bytes" % MAX_JSON_BYTES)
+    try:
+        return loads_bounded(out)
+    except ValueError as exc:
+        raise Exit(5, "yq output: %s" % exc)
+
+
+# ---------------------------------------------------------------- Next.js routes
+
+def _route_segments(parts: Sequence[str]) -> Optional[List[str]]:
+    """The URL segments of an `app/` folder path; None when the folder is not a route (a private or intercepting
+    folder). Route groups and parallel-route slots leave no segment."""
+    out: List[str] = []
+    for part in parts:
+        if part.startswith("(.") or part.startswith("_"):
+            return None
+        if part.startswith("@") or _GROUP_SEGMENT.fullmatch(part):
+            continue
+        out.append(part)
+    return out
+
+
+def _read_text(path: Path) -> str:
+    with open(str(path), "rb") as handle:
+        return handle.read(MAX_SOURCE_FILE).decode("utf-8", "replace")
+
+
+def _walk(base: Path) -> Iterable[Tuple[Path, List[str]]]:
+    """Every regular file under `base` that is not behind a symlink, with its folder parts below `base`."""
+    for folder, dirs, files in os.walk(str(base), followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS and not os.path.islink(os.path.join(folder, d)))
+        relative = Path(folder).relative_to(base).parts
+        for name in sorted(files):
+            full = Path(folder) / name
+            if not full.is_symlink():
+                yield full, list(relative)
+
+
+def pages_nodes(root: Path) -> Batch:
+    """Pages and API routes of the Next.js app in `root`: `app/` and `src/app/` (page and route files), `pages/` and
+    `src/pages/` (a file is a page; under `pages/api` it is an operation with method ANY)."""
+    root = Path(root)
+    batch = Batch()
+    count = 0
+    for prefix in ("app", "src/app"):
+        base = root / prefix
+        if not base.is_dir() or base.is_symlink():
+            continue
+        for full, parts in _walk(base):
+            found = _ROUTE_FILE.fullmatch(full.name)
+            if not found:
+                continue
+            count += 1
+            if count > MAX_ENTRIES:
+                raise Exit(5, "more than %d route files" % MAX_ENTRIES)
+            segments = _route_segments(parts)
+            if segments is None:
+                batch.skip()
+                continue
+            route = "/" + "/".join(segments)
+            where = "%s/%s" % (prefix, "/".join(parts + [full.name]))
+            if found.group(1) == "page":
+                batch.add("page", "web", route, source="static", where=where)
+                continue
+            methods = sorted({m for pair in _EXPORT_METHOD.findall(_read_text(full)) for m in pair if m})
+            if not methods:
+                batch.skip()
+            for method in methods:
+                batch.add("operation", "api", route, method=method, source="static", where=where)
+    for prefix in ("pages", "src/pages"):
+        base = root / prefix
+        if not base.is_dir() or base.is_symlink():
+            continue
+        for full, parts in _walk(base):
+            found = _PAGE_FILE.fullmatch(full.name)
+            if not found:
+                continue
+            stem = found.group(1)
+            if stem in _PAGES_SKIPPED or stem.endswith((".d", ".test", ".spec")):
+                continue
+            count += 1
+            if count > MAX_ENTRIES:
+                raise Exit(5, "more than %d route files" % MAX_ENTRIES)
+            segments = list(parts) + ([] if stem == "index" else [stem])
+            route = "/" + "/".join(segments)
+            where = "%s/%s" % (prefix, "/".join(parts + [full.name]))
+            if segments[:1] == ["api"]:
+                batch.add("operation", "api", route, method="ANY", source="static", where=where)
+            else:
+                batch.add("page", "web", route, source="static", where=where)
+    return batch
+
+
+# ---------------------------------------------------------------- ast-grep
+
+def _string_literal(text: object) -> Optional[str]:
+    """The content of a plain string literal, or None (a variable, a template with `${}`, a concatenation)."""
+    if not isinstance(text, str) or len(text) < 2 or text[0] != text[-1] or text[0] not in "'\"`":
+        return None
+    inner = text[1:-1]
+    return None if (text[0] in text[1:-1] or "\\" in inner or "${" in inner) else inner
+
+
+def _directus_mount(file: str, src: Optional[Path]) -> Optional[str]:
+    """The URL folder of a Directus endpoint file: the extension's own `id` when the file declares one, else the
+    name of its folder."""
+    if src is not None:
+        candidate = src / file
+        try:
+            inside = os.path.realpath(str(candidate)).startswith(os.path.realpath(str(src)) + os.sep)
+            if inside and candidate.is_file() and not candidate.is_symlink():
+                found = _DIRECTUS_ID.search(_read_text(candidate))
+                if found:
+                    return found.group(2)
+        except OSError:
+            pass
+    for part in reversed(Path(file).parts[:-1]):
+        if part not in _ENTRY_FOLDERS_SKIPPED and _FOLDER_RE.fullmatch(part):
+            return part
+    return None
+
+
+def astgrep_nodes(text: str, src: Optional[Path] = None) -> Batch:
+    """Nodes from `ast-grep --json=stream` output of the plugin's rules, one JSON object per line (a JSON array
+    is read too): Payload collections become their REST routes, Directus endpoints their router calls."""
+    stripped = text.lstrip()
+    try:
+        if stripped.startswith("["):
+            lines: list = _entries(loads_bounded(text), "the ast-grep output")
+        else:
+            lines = [loads_bounded(line) for line in text.splitlines() if line.strip()]
+            _entries(lines, "the ast-grep output")
+    except ValueError as exc:
+        raise Exit(5, "the ast-grep output: %s" % exc)
+    batch = Batch()
+    for item in lines:
+        rule = item.get("ruleId") if isinstance(item, dict) else None
+        file = item.get("file") if isinstance(item, dict) else None
+        meta = item.get("metaVariables") if isinstance(item, dict) else None
+        single = meta.get("single") if isinstance(meta, dict) else None
+        if not isinstance(file, str) or not file or not isinstance(single, dict):
+            batch.skip()
+            continue
+        file = file[5:] if file.startswith("/src/") else file
+        rng = item.get("range")
+        start = rng.get("start") if isinstance(rng, dict) else None
+        line = start.get("line") if isinstance(start, dict) else None
+        where = "%s:%d" % (file, line + 1) if isinstance(line, int) and not isinstance(line, bool) else file
+
+        def captured(name: str) -> Optional[str]:
+            value = single.get(name)
+            return value.get("text") if isinstance(value, dict) else None
+
+        if rule == "payload-collection":
+            slug = _string_literal(captured("SLUG"))
+            if slug is None or not _SLUG_RE.fullmatch(slug):
+                batch.skip()
+                continue
+            for method, suffix in PAYLOAD_METHODS:
+                batch.add("operation", "api", "/api/%s%s" % (slug, suffix), method=method, source="static", where=where)
+        elif rule == "directus-endpoint":
+            method, route = captured("METHOD"), _string_literal(captured("PATH"))
+            verb = {"all": "ANY", "use": "ANY"}.get(method or "", (method or "").upper())
+            mount = _directus_mount(file, src)
+            if route is None or verb not in OPERATION_METHODS or mount is None:
+                batch.skip()
+                continue
+            batch.add("operation", "api", "/%s/%s" % (mount, route.lstrip("/")), method=verb, source="static",
+                      where=where)
+        else:
+            batch.skip()
+    return batch
+
+
+# ---------------------------------------------------------------- HAR
+
+def _iso_utc(text: object) -> Optional[str]:
+    found = _ISO_RE.fullmatch(text) if isinstance(text, str) else None
+    if not found:
+        return None
+    y, mo, d, h, mi, s, zone = found.groups()
+    try:
+        moment = datetime(int(y), int(mo), int(d), int(h), int(mi), int(s))
+    except ValueError:
+        return None
+    if zone and zone != "Z":
+        offset = timedelta(hours=int(zone[1:3]), minutes=int(zone[-2:]))
+        moment = moment - offset if zone[0] == "+" else moment + offset
+    return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def har_nodes(data: object, in_scope: Callable[[str], bool]) -> Batch:
+    """Dynamic nodes from a HAR 1.2 file: the entries whose URL `in_scope` accepts. An HTML document is a page,
+    anything else an operation; static assets are skipped."""
+    log = data.get("log") if isinstance(data, dict) else None
+    entries = log.get("entries") if isinstance(log, dict) else None
+    batch = Batch()
+    for entry in _entries(entries, "the HAR file"):
+        request = entry.get("request") if isinstance(entry, dict) else None
+        url = request.get("url") if isinstance(request, dict) else None
+        method = request.get("method") if isinstance(request, dict) else None
+        if not isinstance(url, str) or not isinstance(method, str) or method.upper() not in HTTP_METHODS:
+            batch.skip()
+            continue
+        if not in_scope(url):
+            batch.skip()
+            continue
+        try:
+            route = urlsplit(url).path or "/"
+        except ValueError:
+            batch.skip()
+            continue
+        if Path(route).suffix.lower() in _STATIC_SUFFIXES or entry.get("_resourceType") in _STATIC_TYPES:
+            batch.skip()
+            continue
+        response = entry.get("response")
+        content = response.get("content") if isinstance(response, dict) else None
+        mime = content.get("mimeType") if isinstance(content, dict) else None
+        seen = _iso_utc(entry.get("startedDateTime"))
+        if method.upper() == "GET" and isinstance(mime, str) and mime.lower().startswith("text/html"):
+            batch.add("page", "web", route, source="dynamic", seen=seen)
+        else:
+            batch.add("operation", "api", route, method=method, source="dynamic", seen=seen)
+    return batch
+
+
+# ---------------------------------------------------------------- commands
+
+def _root(args: argparse.Namespace) -> Path:
+    root = Path(os.path.abspath(args.root or "."))
+    if not root.is_dir():
+        raise Exit(2, "--root is not a directory")
+    try:
+        paths.check_state_dir(root)
+    except paths.StateDirError as exc:
+        raise Exit(5, str(exc))
+    return root
+
+
+def need_run(root: Path, value: str) -> Path:
+    try:
+        directory = paths.run_dir(root, value)
+    except ValueError:
+        raise Exit(2, "invalid run id")
+    if not directory.is_dir():
+        raise Exit(2, "no such run")
+    return directory
+
+
+def _report(counts: Mapping[str, int]) -> int:
+    _say(dict(counts))
+    return 0
+
+
+def cmd_import_noir(args: argparse.Namespace) -> int:
+    root = _root(args)
+    return _report(_apply(root, *_found(noir_nodes(_read_input(args.file)))))
+
+
+def _found(batch: Batch) -> Tuple[Dict[str, dict], int]:
+    return batch.nodes, batch.skipped
+
+
+def cmd_import_openapi(args: argparse.Namespace) -> int:
+    root = _root(args)
+    path = Path(os.path.abspath(args.file))
+    if not path.is_file():
+        raise Exit(2, "no such file: %s" % mask_text(args.file)[:200])
+    if path.suffix.lower() in (".yml", ".yaml"):
+        try:
+            data = yaml_to_json(path)
+        except ValueError as exc:
+            raise Exit(2, str(exc))
+        except provision.NotInstalled as exc:      # an IntegrityError (a bad lock file) is exit 5, as everywhere
+            raise Exit(4, str(exc))
+    else:
+        data = _read_input(args.file)
+    return _report(_apply(root, *_found(openapi_nodes(data, path.name[:80]))))
+
+
+def cmd_import_pages(args: argparse.Namespace) -> int:
+    root = _root(args)
+    if not Path(args.dir).is_dir():
+        raise Exit(2, "not a folder: %s" % mask_text(args.dir)[:200])
+    return _report(_apply(root, *_found(pages_nodes(Path(args.dir)))))
+
+
+def _read_text_input(path: str) -> str:
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_JSON_BYTES + 1)
+    except FileNotFoundError:
+        raise Exit(2, "no such file: %s" % mask_text(path)[:200])
+    except OSError as exc:
+        raise Exit(2, "cannot read the file: %s" % (exc.strerror or type(exc).__name__))
+    if len(data) > MAX_JSON_BYTES:
+        raise Exit(5, "the file is larger than %d bytes" % MAX_JSON_BYTES)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Exit(5, "the file is not UTF-8")
+
+
+def cmd_import_astgrep(args: argparse.Namespace) -> int:
+    root = _root(args)
+    src = Path(os.path.abspath(args.src)) if args.src else None
+    if src is not None and not src.is_dir():
+        raise Exit(2, "--src is not a folder")
+    return _report(_apply(root, *_found(astgrep_nodes(_read_text_input(args.file), src))))
+
+
+def cmd_import_har(args: argparse.Namespace) -> int:
+    root = _root(args)
+    need_run(root, args.run)
+    import qa_guard                      # the guard's own scope loading and target matching
+    from scope import match_targets
+    from targets import TargetError
+
+    state = qa_guard.load_state(root)
+    if state.status != "ok" or state.scope is None:
+        raise Exit(4, "scope.yml is %s: nothing was imported" % state.status)
+    scope = state.scope
+
+    def in_scope(url: str) -> bool:
+        try:
+            return bool(match_targets(scope, url))
+        except (TargetError, ValueError):
+            return False
+
+    return _report(_apply(root, *_found(har_nodes(_read_input(args.file), in_scope))))
+
+
+def _json_argument(text: str, label: str) -> dict:
+    if len(text) > MAX_ARGUMENT:
+        raise Exit(2, "%s is longer than %d characters" % (label, MAX_ARGUMENT))
+    try:
+        value = loads_bounded(text)
+    except ValueError as exc:
+        raise Exit(2, "%s is not valid JSON: %s" % (label, exc))
+    if not isinstance(value, dict):
+        raise Exit(2, "%s is a JSON object" % label)
+    return value
+
+
+def _json_file(path: str, label: str) -> dict:
+    """The JSON object in `path`, at most MAX_ARGUMENT bytes of UTF-8: the way to pass text that came from a page."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_ARGUMENT + 1)
+    except OSError:
+        raise Exit(2, "cannot read %s" % label) from None
+    if len(data) > MAX_ARGUMENT:
+        raise Exit(2, "%s is longer than %d bytes" % (label, MAX_ARGUMENT))
+    try:
+        return _json_argument(data.decode("utf-8"), label)
+    except UnicodeDecodeError:
+        raise Exit(2, "%s is not UTF-8" % label) from None
+
+
+def _now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    root = _root(args)
+    if args.node is not None or args.node_file is not None:
+        raw = _json_argument(args.node, "--node") if args.node is not None else _json_file(args.node_file, "--node-file")
+        unknown = sorted(set(raw) - {"kind", "surface", "path", "method", "form", "source", "roles", "risk", "seen", "where"})
+        if unknown:
+            raise Exit(2, "unknown node field %s" % ", ".join(mask_text(k)[:40] for k in unknown))
+        roles = raw.get("roles", [])
+        risk = raw.get("risk")
+        if (not isinstance(roles, list) or (risk is not None and not isinstance(risk, list))
+                or not isinstance(raw.get("path"), str)):
+            raise Exit(2, "path is text; roles and risk are lists")
+        source = raw.get("source", "dynamic")
+        try:
+            nid, node = make_node(str(raw.get("kind")), str(raw.get("surface")), raw["path"], method=raw.get("method"),
+                                  form=raw.get("form"), source=source, roles=roles, risk=risk,
+                                  seen=raw.get("seen") or (_now() if source != "static" else None), where=raw.get("where"))
+        except (ValueError, TypeError) as exc:
+            raise Exit(2, str(exc))
+        counts = _apply(root, {nid: node}, 0)
+        _say(dict(counts, id=nid))
+        return 0
+    raw = _json_argument(args.edge, "--edge") if args.edge is not None else _json_file(args.edge_file, "--edge-file")
+    edge = {"from": raw.get("from"), "to": raw.get("to"), "kind": raw.get("kind")}
+    if set(raw) != set(edge) or edge["kind"] not in EDGE_KINDS or not all(isinstance(edge[k], str) for k in ("from", "to")):
+        raise Exit(2, "an edge is {from, to, kind} with kind one of %s" % ", ".join(EDGE_KINDS))
+    if edge["kind"] in LABEL_EDGES:
+        edge["to"] = mask_text(edge["to"])[:MAX_TEXT]
+    added = [False]
+
+    def change(model: dict) -> None:
+        if edge["from"] not in model["nodes"] or (edge["kind"] not in LABEL_EDGES and edge["to"] not in model["nodes"]):
+            raise Exit(2, "an edge joins nodes that exist")
+        if edge not in model["edges"]:
+            model["edges"].append(edge)
+            added[0] = True
+
+    _update(root, change)
+    _say({"added": int(added[0])})
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    model = load(_root(args))
+    if args.json:
+        sys.stdout.write(json.dumps(model, indent=2) + "\n")
+        return 0
+    for nid in sorted(model["nodes"]):
+        node = model["nodes"][nid]
+        sys.stdout.write("%-48s %-8s %-18s %s\n" % (nid, node["source"], ",".join(node["risk"]) or "-",
+                                                    ",".join(node["roles"]) or "-"))
+    sys.stdout.write("%d nodes, %d edges\n" % (len(model["nodes"]), len(model["edges"])))
+    return 0
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    root = _root(args)
+    try:
+        data = read_json(model_file(root), None)
+    except ValueError as exc:
+        raise Exit(5, str(exc))
+    problems = check_model(empty_model() if data is None else data)
+    if problems:
+        for problem in problems[:20]:
+            _warn(problem)
+        return 5
+    nodes = 0 if data is None else len(data["nodes"])
+    sys.stdout.write("ok: %d nodes\n" % nodes)
+    return 0
+
+
+def cmd_coverage(args: argparse.Namespace) -> int:
+    import flows
+    root = _root(args)
+    run_dir = need_run(root, args.run)
+    model = load(root)
+    referenced = {step["node"] for flow in flows.load(run_dir)["flows"] for step in flow["steps"]}
+    missing = sorted((nid for nid in model["nodes"] if nid not in referenced),
+                     key=lambda nid: (risk_rank(model["nodes"][nid]["risk"]), nid))
+    _say({"total": len(model["nodes"]), "covered": len(model["nodes"]) - len(missing),
+          "uncovered": [{"id": nid, "kind": model["nodes"][nid]["kind"], "risk": model["nodes"][nid]["risk"]}
+                        for nid in missing]})
+    return 0
+
+
+# ---------------------------------------------------------------- extract
+
+def _tool_failed(step: dict, code: int, err: str) -> None:
+    step.update(status="failed", detail="exit %d: %s" % (code, _brief(err)))
+
+
+def extract(root: Path, src: Path, run_dir: Path, environ: Mapping[str, str]) -> List[dict]:
+    """Fill the model from the source folder `src`: Noir, the plugin's ast-grep rules, the Next.js routes. Both
+    scanners run in containers with no network and the source mounted read-only, writing to a private folder
+    outside the project; a tool that is not installed skips its step."""
+    steps: List[dict] = []
+    lock = provision.load_lock()
+    src = Path(os.path.realpath(str(src)))
+
+    def counts_of(batch: Batch) -> Dict[str, int]:
+        return _apply(root, *_found(batch))
+
+    step: Dict[str, Any] = {"tool": "noir"}
+    steps.append(step)
+    try:
+        _image_ready("noir", lock)
+        with secret_file.private_dir() as out:
+            argv = provision.docker_argv(
+                "noir", ["noir", "scan", "/src", "-f", "json", "-o", "/out/noir.json"], lock=lock,
+                mounts=[provision.Mount(src, "/src", "ro"), provision.Mount(out, "/out", "rw")])
+            code, _stdout, err = RUNNER(argv, cwd=str(root), timeout=TOOL_TIMEOUT_S)
+            if code != 0:
+                _tool_failed(step, code, err)
+            else:
+                try:
+                    step.update(status="ok", **counts_of(noir_nodes(read_bounded_json(out / "noir.json"))))
+                except FileNotFoundError:
+                    step.update(status="failed", detail="Noir wrote no output")
+                except ValueError as exc:
+                    step.update(status="failed", detail=str(exc)[:MAX_TEXT])
+    except provision.NotInstalled as exc:
+        step.update(status="skipped", detail=_brief(str(exc)))
+
+    step = {"tool": "ast-grep"}
+    steps.append(step)
+    try:
+        _image_ready("debian-slim", lock)
+        binary = provision.bin_path("ast-grep", "ast-grep", lock, environ)
+        total = {"added": 0, "updated": 0, "skipped": 0}
+        failure = None
+        for rule in sorted(RULES_DIR.glob("*.yml")):
+            argv = provision.docker_argv(
+                "debian-slim", ["scan", "-r", "/rules/%s" % rule.name, "--json=stream", "/src"], lock=lock,
+                mounts=[provision.Mount(binary, "/tools/ast-grep", "ro"), provision.Mount(RULES_DIR, "/rules", "ro"),
+                        provision.Mount(src, "/src", "ro")],
+                entrypoint="/tools/ast-grep")
+            code, stdout, err = RUNNER(argv, cwd=str(root), timeout=TOOL_TIMEOUT_S)
+            if code not in (0, 1):
+                failure = "%s: exit %d: %s" % (rule.stem, code, _brief(err))
+                break
+            if len(stdout.encode("utf-8", "replace")) > MAX_JSON_BYTES:
+                failure = "%s: the output is larger than %d bytes" % (rule.stem, MAX_JSON_BYTES)
+                break
+            try:
+                done = counts_of(astgrep_nodes(stdout, src))
+            except Exit as exc:
+                failure = "%s: %s" % (rule.stem, exc.message)
+                break
+            for key in total:
+                total[key] += done[key]
+        step.update(total, status="failed" if failure else "ok", **({"detail": failure} if failure else {}))
+    except provision.NotInstalled as exc:
+        step.update(status="skipped", detail=_brief(str(exc)))
+
+    step = {"tool": "next-routes"}
+    steps.append(step)
+    step.update(status="ok", **counts_of(pages_nodes(src)))
+
+    for entry in steps:
+        if entry["status"] != "ok":
+            _warn("%s %s: %s" % (entry["tool"], entry["status"], entry.get("detail", "")))
+    write_json_atomic(run_dir / "extract.json", {"schema": EXTRACT_SCHEMA, "steps": steps})
+    return steps
+
+
+def cmd_extract(args: argparse.Namespace) -> int:
+    root = _root(args)
+    run_dir = need_run(root, args.run)
+    src = Path(os.path.abspath(args.src))
+    if not src.is_dir():
+        raise Exit(2, "--src is not a folder")
+    try:
+        steps = extract(root, src, run_dir, os.environ)
+    except provision.IntegrityError as exc:
+        raise Exit(5, str(exc))
+    _say({"steps": steps})
+    return 5 if any(s["status"] == "failed" for s in steps) else 0
+
+
+# ---------------------------------------------------------------- command line
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="app_model.py", description="The app model: pages, forms and API operations.")
+    parser.add_argument("--root", help="project under test (default: the current directory)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("extract", help="fill the model from a source folder: Noir, the ast-grep rules, Next.js routes")
+    p.add_argument("--src", required=True, help="the source folder; mounted read-only, never written")
+    p.add_argument("--run", required=True)
+    p.set_defaults(func=cmd_extract)
+
+    p = sub.add_parser("import-noir", help="import the JSON of `noir scan -f json`")
+    p.add_argument("file")
+    p.set_defaults(func=cmd_import_noir)
+
+    p = sub.add_parser("import-openapi", help="import an OpenAPI document (JSON, or YAML through the yq image)")
+    p.add_argument("file")
+    p.set_defaults(func=cmd_import_openapi)
+
+    p = sub.add_parser("import-pages", help="import the pages and API routes of a Next.js app")
+    p.add_argument("dir")
+    p.set_defaults(func=cmd_import_pages)
+
+    p = sub.add_parser("import-astgrep", help="import `ast-grep --json=stream` output of the bundled rules")
+    p.add_argument("file")
+    p.add_argument("--src", help="the scanned source folder, to read a Directus extension's id")
+    p.set_defaults(func=cmd_import_astgrep)
+
+    p = sub.add_parser("import-har", help="import the in-scope entries of a HAR file as dynamic sightings")
+    p.add_argument("file")
+    p.add_argument("--run", required=True)
+    p.set_defaults(func=cmd_import_har)
+
+    p = sub.add_parser("add", help="add or merge one node (or one edge)")
+    group = p.add_mutually_exclusive_group(required=True)
+    group.add_argument("--node", help="a node as a JSON object (never build it from text of a page or a target)")
+    group.add_argument("--edge", help="an edge {from, to, kind} as a JSON object")
+    group.add_argument("--node-file", help="a file holding the node as a JSON object (write it with a file tool)")
+    group.add_argument("--edge-file", help="a file holding the edge as a JSON object")
+    p.set_defaults(func=cmd_add)
+
+    p = sub.add_parser("show", help="print the model")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_show)
+
+    sub.add_parser("validate", help="check the model file; exit 5 when it is invalid").set_defaults(func=cmd_validate)
+
+    p = sub.add_parser("coverage", help="the nodes no flow of the run refers to, highest risk first")
+    p.add_argument("--run", required=True)
+    p.set_defaults(func=cmd_coverage)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_parser()
+    try:
+        args = parser.parse_args(None if argv is None else list(argv))
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
+    try:
+        return int(args.func(args))
+    except Exit as exc:
+        if exc.message:
+            _warn(exc.message)
+        return exc.code
+    except provision.IntegrityError as exc:
+        _warn(str(exc))
+        return 5
+    except provision.NotInstalled as exc:
+        _warn(str(exc))
+        return 4
+    except paths.StateDirError as exc:
+        _warn(str(exc))
+        return 5
+    except LockTimeout as exc:
+        _warn(str(exc))
+        return 5
+    except ValueError as exc:
+        _warn(str(exc))
+        return 5
+    except OSError as exc:
+        _warn("cannot read or write state: %s" % type(exc).__name__)
+        return 5
+
+
+if __name__ == "__main__":
+    sys.exit(main())

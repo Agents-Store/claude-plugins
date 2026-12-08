@@ -1,0 +1,93 @@
+# LEARNINGS
+
+Decisions of plan 2 (web, API and static security) that a later maintainer must keep or consciously reverse. One entry per skill; each line of **Fix** is one rule to act on.
+
+## 2026-12-04 — deep-qa: pinned tools and the sandbox
+
+**Problem:** Plan 2 pins every external tool and runs them in containers; each pin and each container option had a choice behind it that the code alone does not explain.
+**Fix:**
+- A pin that does not exist upstream is replaced by the latest stable release that does, recorded in `references/provisioning.md`; a mutable tag is never used.
+- Trivy stays at 0.69.3 and is never set to a version the March 2026 advisory names (0.69.4, 0.69.5, 0.69.6).
+- Every `@playwright/cli` release depends on the next Playwright alpha, so `web-node` nests a 1.66 alpha beside the pinned 1.65.2 runner; that is upstream's design, not a pin error, so do not "fix" it.
+- `provision.docker_argv(tool, ...)` takes the tool first; the container name goes in as the keyword `name=`, because `name` is the container.
+- `docker_argv` keeps `--user <caller uid>:<caller gid>`; a root caller gets uid 0 inside, which with a read-only root, no capabilities and `no-new-privileges` is no more than the caller already holds.
+- Check every flag a script passes to a pinned tool against the tool's source or docs at the pinned tag, never by pulling an image or running a downloaded binary; the reference for that tool names the source of each flag.
+- A change of a pin means re-reading its flags and its output shape at the new tag, then the refresh may update the lock.
+**Root cause:** Pins, flags and fixtures were written from documentation because no tool may run in this plan (nothing installs without the owner's yes).
+**Severity:** Major
+
+## 2026-12-04 — deep-qa: consent flags, codify and the agents
+
+**Problem:** `--yes` is the human's consent, and the code that checks for it, the agents and the local branch of regression tests each had a way to act without it.
+**Fix:**
+- A RED check of a consent flag must never call the command's handler: parse the arguments only (`build_parser().parse_args(...)`). The first RED check of Task 15 ran `provision.main(["install", "--tool", "opengrep", "--y"])` against the old code, where `--y` meant `--yes`, and downloaded about 155 MB into the tools directory.
+- Every parser of a consent command sets `allow_abbrev=False`, at the top level and on the subcommand, because the hook reads only a whole `--yes` and a whole `--root`.
+- The hook reads `--yes` as one whole word in a plain command; it does not see it inside `qa_guard.py run -- ...` or `python3 -m codify`, so the rule "ask the human in chat first" is the barrier there.
+- The agents never pass `--yes`; the orchestrator does, after the human's yes in the conversation.
+- `codify.py` writes tests only to a local branch `deep-qa/<run>` in a worktree: no push, fetch, remote, reset or checkout, and `package.json` is never edited.
+- A copied test file must hold no secret-shaped text, but a `{{token}}` reference is allowed (`mask_text_keep_refs`); a `{{token}}-literal-part` is refused.
+- `codify.py` refuses a spec or Hurl file name that is absolute or climbs out of the run folder; `flows.json` is hand-editable, so its paths are re-checked before any copy.
+- The verifier stores every candidate it replayed at least once, below the 2-of-3 bar included, as unconfirmed; a candidate it never replayed stays a candidate.
+- An `argv` replay is a list that never passes through a shell and is never pasted as text; run it with `subprocess.run(argv, cwd=<project root>)`.
+- `state.py end-run` writes `run.end` once, outside the plan lock; a refused run end takes its mark back.
+**Root cause:** Consent, hostile file contents and shell quoting are all places where a harmless-looking shortcut lets an action run that nobody agreed to.
+**Severity:** Major
+
+## 2026-12-04 — web-qa: the browser can reach only the scope
+
+**Problem:** The browser policy has three layers, and the first two live on the fixture's `context` and `page`; the usual ways of writing a Playwright spec step around them.
+**Fix:**
+- The layers are a route allowlist on the fixture, closed WebSockets with no service workers, and a Chromium host-resolver rule; the playwright-cli config is no boundary.
+- The fixture overrides `request`, so using it fails with a deep-qa message; `pw_project.py test` refuses a spec that destructures `request`, `browser` or `playwright`, or uses `.request`, `.browser()`, `newContext(`, `launch(`, `launchPersistentContext(` or `connectOverCDP(`.
+- `pw_project.py test` also refuses an import, `require(` or `import(` whose source is not the deep-qa fixture, a relative helper under `specs/` or an allowed `node:` builtin, a non-literal `require(` argument, and a global `fetch(`, `XMLHttpRequest` or `new WebSocket(` outside a `page.evaluate`, `evaluateHandle` or `addInitScript` argument; `import type` of any source stays allowed.
+- That static refusal is a net for accidents, not a boundary against deliberate evasion; the fixture's routes, the resolver rule and the guard are the boundary.
+- The resolver rule excludes every target and third-party host, IP literals included, because Chromium maps a literal address to nothing as well; IPv6 is listed bare, without brackets.
+- `origins.cli_config(policy, executable_path=None)` points playwright-cli at the Chromium that `playwright-chromium` installed (`browser.launchOptions.executablePath`), so both copies drive one build; with no single match the key is omitted and stderr says so.
+- Attachment bodies in the Playwright JSON reporter are base64; decode them before reading.
+**Root cause:** The plan's first design said IP literals need no resolver entry, and a spec written the usual way skipped the fixture; both were found in review and closed.
+**Severity:** Critical
+
+## 2026-12-04 — api-qa: tools that reach the network, and what they may read
+
+**Problem:** Schemathesis, CATS and Hurl send traffic the guard reads only as one command line, and their input and output files are untrusted.
+**Fix:**
+- `api_cmd.py` reads the sandbox through `sandbox.load_env`; `--port` is the service's container port, looked up in `services[S][str(P)]`. No `env.json` or an unlisted port exits 4, a damaged `env.json` exits 5, and the container network is built from `sandbox.forwarder_name(run)`, never written as a literal.
+- The guard's class check needs `qa-guard/scripts/tools.py` `_DOCKER_VALUE` to list every value-taking option that `docker_argv` emits (`--pids-limit` included), or it misreads a container command and loses the tool's class; a test runs `tool_of` and `required_class` over `docker_argv` output, and the hook's mirror of the table moves with it.
+- A Hurl file is refused before it runs unless every request line is a listed method plus `{{base_url}}`; the options `location`, `location-trusted`, `proxy`, `unix-socket`, `connect-to`, `resolve`, `repeat`, `retry`, `retry-interval` and `delay` are refused, and so is any line that could be a custom-method request, because Hurl's reading of it could not be tested without running it.
+- In `[BasicAuth]` and `[Cookies]` every line needs a literal name and a `{{reference}}` value (BasicAuth may be `{{u}}:{{p}}`), because the checked file is copied into `.deep-qa/runs/<run>/in/`.
+- Every Hurl run passes `--delay` from the slowest scope rate covering the target (milliseconds = ceil(60000 / requests per minute)).
+- `PAYLOAD_BOMB_FUZZERS` is built from the fuzzer names in CATS's source at the pin; `OverflowArraySizeFields` and `OverflowMapSizeFields` stay on because they test `maxItems` enforcement, which is a validation finding, not a payload bomb.
+- `--spec` and `--file` may name files outside the project: a spec is mounted read-only, and a Hurl file is checked and copied first.
+- `invocation.json` must replay: `spec` is a path that a later `--spec` resolves to the same file (project-relative inside the project, absolute outside), and a URL spec is recorded as `spec_path`, never both.
+- Importers follow the real output shape at the pin (Schemathesis 4.34.4 NDJSON, CATS 15.6.0 per-test JSON, Hurl 8.1.0 JSON report) and find a check by its `name` and `status`, never by event name.
+- `candidates --dir` must resolve inside `runs/<run>/api/`; the reader skips symlinks and non-regular files and counts them in `skipped`.
+- `replay` refuses an id that is not `API-` plus 8 lowercase hex, a method outside GET HEAD POST PUT PATCH DELETE OPTIONS, a control character, white space, `{{` or `}}` in a path or query, and a route or `invocation` value that is not a string or starts with `-`; only the path and query of `location.uri` are kept, so the host is always `{{base_url}}`.
+- A `bola` replay returns `{"hurl": path, "roles": [...]}` (the peers in `invocation.peers`, else the candidate's own role, else a refusal) and the verifier runs the file once per role.
+- A CATS candidate replays through `api_cmd.py cats ... --paths <its path>` (a path with a comma is refused); an `http-5xx`, `ignored-auth` or `bola` candidate with a body method, a Schemathesis invocation and a seed replays as the seeded Schemathesis argv; every Schemathesis replay passes `--checks` with the candidate's own check name.
+- CATS severities: authentication bypass high, security headers low, other errors medium, a `warn` is an `info` observation.
+**Root cause:** The traffic never passes the guard request by request, so refusals have to happen on the files before the run and on the output after it.
+**Severity:** Critical
+
+## 2026-12-04 — security-qa: scanners over untrusted files
+
+**Problem:** Static scanners read the project's files and print results that can carry the very secret they found.
+**Fix:**
+- `scrub_secrets` drops every field the real output can carry a secret in (TruffleHog `Raw`, `RawV2`, `Redacted`, `ExtraData`; SARIF `snippet` and `contextRegion`; any result or rule property a tool fills with the match) and masks message texts; the fixtures put the fake value in each such field, and tests assert it reaches neither evidence nor candidates.
+- Fixtures follow the real output at the pin, with demo values only; the flag table in `references/scanners.md` names the source of each flag (Opengrep `--metrics=off`, Syft's update-check variable, Betterleaks `--redact`, OSV-Scanner's offline database flags).
+- Step 2 of the `security-qa` SKILL.md installs everything the scans and both `update-db` runs need, each applying scanner by its lock name; a test pins it.
+- A scanner container is not labelled with the run, so `sandbox.py status` cannot list one that outlives a killed runner (the `--rm` container runs on until its scan ends); the whole-branch review decides on a run label for every `docker_argv` container.
+- The default runner reads a scanner's whole standard output before it applies the 64 MiB cap.
+- The zizmor fixture's `$schema` names schemastore, not the OASIS host that strict scope refuses; nothing reads `$schema`.
+**Root cause:** A scanner is built to find secrets and print them; keeping them out of the evidence is the plugin's job, not the scanner's.
+**Severity:** Major
+
+## 2026-12-04 — deep-qa: manual checklist (tools the refresh does not watch)
+
+**Problem:** The nightly refresh watches the upstream sources in `tests/plugins/stack-deep-qa/plugin-test.toml`; Trivy and the base images are not among them, and nothing has yet run against a live tool.
+**Fix:**
+- Trivy: before any change of its pin, read the March 2026 advisory (GHSA-69fq-xp46-6x23) again and read the digest from GHCR, Docker Hub and ECR Public; the owner decides, and 0.69.4, 0.69.5 and 0.69.6 are never written into the lock.
+- Base images `python:3.12-slim` and `debian:trixie-slim`: at each refresh read the new index digest with `docker buildx imagetools inspect` and check the base image's security notes; no mutable tag.
+- Betterleaks stays on 1.x while 2.0 exists only as release candidates.
+- Plan 3 runs each of these live, none of which has run yet: CATS's native binary in `debian-slim` (shared libraries, `HOME`, the `--no-checkUpdate` spelling); Schemathesis under `--read-only` with `--workdir /out`; the importers on real Schemathesis NDJSON, CATS `Test*.json` and Hurl `report.json`; the twelve Opengrep rules on their bad and good samples; every scanner flag at its pin; the Trivy and OSV-Scanner offline databases on a read-only mount; `HOME=/tmp` with a read-only root; real SARIF and TruffleHog output through `scrub_secrets` and `static_import`.
+**Root cause:** Plan 2 may not run a tool against anything, so the first real run belongs to plan 3.
+**Severity:** Minor
