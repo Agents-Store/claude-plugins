@@ -11,8 +11,10 @@ the week before anything is scheduled.
 | `POSTIZ_URL` | the Postiz instance, e.g. `https://postiz.example.com` |
 | `POSTIZ_API_KEY` | the public API key of the Postiz organization (Settings → Public API) |
 
-Keys are read from the project's `.env`, then `social/.env`, then the environment (the later wins). The MCP server
-`postiz` of this plugin reads the same two from the session's environment.
+Both keys must come from the same place: the project's `.env`, `social/.env` or the environment, and the URL must be
+https (a project file that sets only the URL cannot send a key kept elsewhere to its host). The MCP server `postiz`
+of this plugin reads the same two from the session's environment. A dry run (`schedule` without `--yes`) needs no
+keys.
 
 ## How publishing works
 
@@ -26,14 +28,25 @@ Keys are read from the project's `.env`, then `social/.env`, then the environmen
    the whole week; the batch then goes to Postiz.
 5. `health` checks the channels and the queue.
 
-## The guard
+## The guard and the hard stops
 
 `hooks/guard.py` runs before every Bash command and every tool of the `postiz` MCP server:
 
-- `social.py schedule … --yes` asks the person, and is denied when `SOCIAL_OPS_HEADLESS=1` (scheduled runs);
-- a write to the Postiz API by any other command (`curl -X POST $POSTIZ_URL/...`) is denied;
+- `social.py schedule … --yes` and `social.py channels … --yes` ask the person; the question names the week file or
+  the group for one plain call and shows the whole command otherwise; both are denied when `SOCIAL_OPS_HEADLESS=1`
+  (scheduled runs);
+- a write to the Postiz API by any other command (`curl -X POST $POSTIZ_URL/...`) is denied; a direct use of the
+  toolkit asks, and in a scheduled run is denied together with any touch of the key or the flag;
 - only the reading tools of the Postiz MCP server pass (channel list, posts list, analytics, media list); every
-  other tool is denied.
+  other tool is denied, including ones a later Postiz adds.
+
+The guard reads command text, so it is a seatbelt for a session with a person. The hard stops are in the code and
+the setup: the Postiz client refuses every write when `SOCIAL_OPS_HEADLESS` is set, and a scheduled run is started
+without the Postiz key at all (drafting needs none).
+
+## Skills
+
+`setup-brand`, `plan-month`, `week-drafts`, `approve`, `health`, and `examples` for walkthroughs.
 
 ## Files
 
