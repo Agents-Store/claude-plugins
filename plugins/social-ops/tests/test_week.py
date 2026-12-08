@@ -173,6 +173,26 @@ class WeekTest(unittest.TestCase):
         self.assertEqual(client.uploads, [])
         self.assertEqual(sorted(r[0] for r in result.rejected), ["d1", "d2", "d3"])
 
+    def test_symlinked_media_or_picture_is_rejected(self):
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "decoy.png").write_bytes(b"not for upload")
+        (self.ws / "media" / "2026-W51" / "link.png").symlink_to(outside / "decoy.png")
+        self.write([self.item(1, network="instagram", channel="ig1", images=["media/2026-W51/link.png"])])
+        client = FakeClient()
+        self.assertEqual([r[0] for r in self.run_week(client).rejected], ["d1"])
+
+        ws2 = Path(self.tmp.name) / "ws2" / "social"
+        (ws2 / "drafts").mkdir(parents=True)
+        (ws2 / "media").symlink_to(outside)
+        path2 = ws2 / "drafts" / "2026-W51.json"
+        path2.write_text(json.dumps({"brand": "putlive", "week": "2026-W51", "items": [
+            self.item(1, network="instagram", channel="ig1", images=["media/decoy.png"])]}))
+        result = week.schedule_week(path2, client, ALLOWED, NOW, dry_run=False)
+        self.assertEqual([r[0] for r in result.rejected], ["d1"])
+        self.assertIn("link", result.rejected[0][1])
+        self.assertEqual(client.uploads, [])
+
     def test_non_image_file_is_rejected(self):
         (self.ws / "media" / "2026-W51" / "notes.txt").write_text("x")
         self.write([self.item(1, network="facebook", images=["media/2026-W51/notes.txt"])])

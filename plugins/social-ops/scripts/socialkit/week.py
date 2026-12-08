@@ -47,7 +47,9 @@ def picture_path(ws: Path, img: str):
     uploaded: a path in a week file must not send anything else from the machine to Postiz."""
     if not isinstance(img, str) or not img or Path(img).is_absolute():
         return None, f"picture {img!r} must be a path inside social/media/"
-    media = (Path(ws) / "media").resolve()
+    if (Path(ws) / "media").is_symlink():
+        return None, "social/media is a link to another folder; pictures must sit in social/media itself"
+    media = Path(ws).resolve() / "media"
     full = (Path(ws) / img).resolve()
     if not full.is_relative_to(media):
         return None, f"picture {img} is outside social/media/"
