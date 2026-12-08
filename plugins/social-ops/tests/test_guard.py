@@ -1,0 +1,105 @@
+import json
+import os
+import subprocess
+import sys
+import unittest
+
+HOOKS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hooks")
+sys.path.insert(0, HOOKS)
+
+import guard  # noqa: E402
+
+MCP = "mcp__plugin_social-ops_postiz__"
+ENV = {"POSTIZ_URL": "https://postiz.example.com"}
+HEADLESS = dict(ENV, SOCIAL_OPS_HEADLESS="1")
+SCHEDULE = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/social.py" schedule social/drafts/2026-W51.json --yes'
+
+
+def bash(command):
+    return {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
+
+
+def mcp(tool, **args):
+    return {"hook_event_name": "PreToolUse", "tool_name": MCP + tool, "tool_input": args}
+
+
+def decision(answer):
+    return (answer.get("hookSpecificOutput") or {}).get("permissionDecision", "allow")
+
+
+class GuardTest(unittest.TestCase):
+    def test_schedule_with_yes_asks_and_names_the_week(self):
+        answer = guard.decide(bash(SCHEDULE), ENV)
+        self.assertEqual(decision(answer), "ask")
+        self.assertIn("2026-W51.json", answer["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_schedule_with_yes_is_denied_headless(self):
+        self.assertEqual(decision(guard.decide(bash(SCHEDULE), HEADLESS)), "deny")
+
+    def test_schedule_dry_run_passes(self):
+        cmd = SCHEDULE.replace(" --yes", "")
+        self.assertEqual(guard.decide(bash(cmd), ENV), {})
+        self.assertEqual(guard.decide(bash(cmd), HEADLESS), {})
+
+    def test_schedule_wrapped_in_a_shell_still_asks(self):
+        self.assertEqual(decision(guard.decide(bash("bash -c '" + SCHEDULE.replace('"', '') + "'"), ENV)), "ask")
+
+    def test_channels_yes_passes(self):
+        self.assertEqual(guard.decide(bash("python3 social.py channels --customer putlive --yes"), ENV), {})
+
+    def test_curl_write_to_postiz_is_denied(self):
+        for cmd in (
+            'curl -X POST "$POSTIZ_URL/api/public/v1/posts" -H "Authorization: $POSTIZ_API_KEY" -d @post.json',
+            'curl --request DELETE https://postiz.example.com/api/public/v1/posts/p1',
+            'curl -s https://postiz.example.com/api/public/v1/upload -F file=@a.png',
+            'curl --data-binary @x.json "${POSTIZ_URL}/api/public/v1/posts"',
+            'wget --post-data "x" https://postiz.example.com/api/public/v1/posts',
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(decision(guard.decide(bash(cmd), ENV)), "deny")
+
+    def test_curl_read_from_postiz_passes(self):
+        cmd = 'curl -s -H "Authorization: $POSTIZ_API_KEY" "$POSTIZ_URL/api/public/v1/integrations"'
+        self.assertEqual(guard.decide(bash(cmd), ENV), {})
+
+    def test_unrelated_bash_passes(self):
+        self.assertEqual(guard.decide(bash("curl -X POST https://example.org/api -d x && git status"), ENV), {})
+
+    def test_mcp_read_tools_pass(self):
+        for tool in ("integrationList", "postsListTool", "groupList", "integrationAnalyticsTool",
+                     "postAnalyticsTool", "mediaListTool"):
+            with self.subTest(tool=tool):
+                self.assertEqual(guard.decide(mcp(tool), ENV), {})
+
+    def test_mcp_write_tools_are_denied(self):
+        for tool in ("schedulePostTool", "triggerTool", "deletePostTool", "integrationConnectTool",
+                     "uploadFromUrlTool", "generateImageTool", "ask_postiz", "somethingNew"):
+            with self.subTest(tool=tool):
+                self.assertEqual(decision(guard.decide(mcp(tool), ENV)), "deny")
+
+    def test_other_mcp_servers_pass(self):
+        self.assertEqual(guard.decide({"tool_name": "mcp__plane__workitem", "tool_input": {}}, ENV), {})
+
+
+class GuardProcessTest(unittest.TestCase):
+    """The hook as Claude Code runs it: JSON on stdin, JSON on stdout, exit 0."""
+
+    def run_hook(self, stdin, env):
+        full_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        full_env.update(env)
+        return subprocess.run([sys.executable, "-B", os.path.join(HOOKS, "guard.py")], input=stdin,
+                              capture_output=True, text=True, env=full_env, timeout=10)
+
+    def test_broken_json_asks(self):
+        out = self.run_hook("{not json", ENV)
+        self.assertEqual(out.returncode, 0)
+        self.assertEqual(decision(json.loads(out.stdout)), "ask")
+
+    def test_headless_schedule_denied_end_to_end(self):
+        out = self.run_hook(json.dumps(bash(SCHEDULE)), HEADLESS)
+        self.assertEqual(out.returncode, 0)
+        self.assertEqual(decision(json.loads(out.stdout)), "deny")
+
+
+if __name__ == "__main__":
+    unittest.main()

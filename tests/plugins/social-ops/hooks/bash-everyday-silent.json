@@ -1,0 +1,15 @@
+{
+  "event": "PreToolUse",
+  "matcher": "Bash",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 social.py schedule social/drafts/2026-W51.json && git status"
+    }
+  },
+  "expect": {
+    "exit": 0,
+    "stdout_contains": "{}"
+  }
+}
