@@ -159,6 +159,33 @@ class WeekTest(unittest.TestCase):
         self.assertEqual(client.created, [])
         self.assertEqual([r[0] for r in result.rejected], ["d1"])
 
+    def test_image_outside_media_is_rejected(self):
+        secret = Path(self.tmp.name) / "decoy.png"
+        secret.write_bytes(b"not for upload")
+        (self.ws / ".env.png").write_bytes(b"x")
+        self.write([
+            self.item(1, network="instagram", channel="ig1", images=["../decoy.png"]),
+            self.item(2, network="instagram", channel="ig1", images=[str(secret)]),
+            self.item(3, network="instagram", channel="ig1", images=[".env.png"]),
+        ])
+        client = FakeClient()
+        result = self.run_week(client)
+        self.assertEqual(client.uploads, [])
+        self.assertEqual(sorted(r[0] for r in result.rejected), ["d1", "d2", "d3"])
+
+    def test_non_image_file_is_rejected(self):
+        (self.ws / "media" / "2026-W51" / "notes.txt").write_text("x")
+        self.write([self.item(1, network="facebook", images=["media/2026-W51/notes.txt"])])
+        client = FakeClient()
+        result = self.run_week(client)
+        self.assertEqual(client.uploads, [])
+        self.assertEqual([r[0] for r in result.rejected], ["d1"])
+
+    def test_dry_run_lists_pictures(self):
+        self.write([self.item(1, network="instagram", channel="ig1", images=["media/2026-W51/a.png"])])
+        result = self.run_week(FakeClient(), dry_run=True)
+        self.assertIn("media/2026-W51/a.png", week.describe(result, dry_run=True))
+
 
 if __name__ == "__main__":
     unittest.main()

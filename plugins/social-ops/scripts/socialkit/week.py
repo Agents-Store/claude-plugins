@@ -20,6 +20,7 @@ NETWORKS = {"facebook": 63206, "instagram": 2200}  # this stage's networks and t
 NEEDS_IMAGE = {"instagram"}
 MIN_LEAD = timedelta(minutes=10)
 MAX_LEAD = timedelta(days=30)  # Facebook refuses a scheduled post further out
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
 
 @dataclass
@@ -27,7 +28,7 @@ class ScheduleResult:
     scheduled: int = 0
     skipped: int = 0
     rejected: list = field(default_factory=list)  # (item id, reason)
-    planned: list = field(default_factory=list)   # (item id, network, date) scheduled or would be
+    planned: list = field(default_factory=list)   # (item id, network, date, images) scheduled or would be
 
 
 def utcnow() -> datetime:
@@ -39,6 +40,22 @@ def parse_date(value: str) -> datetime:
     if dt.tzinfo is None:
         raise ValueError("date has no time zone")
     return dt.astimezone(timezone.utc)
+
+
+def picture_path(ws: Path, img: str):
+    """(resolved path, None) for a picture inside social/media/, else (None, reason). Only files there are ever
+    uploaded: a path in a week file must not send anything else from the machine to Postiz."""
+    if not isinstance(img, str) or not img or Path(img).is_absolute():
+        return None, f"picture {img!r} must be a path inside social/media/"
+    media = (Path(ws) / "media").resolve()
+    full = (Path(ws) / img).resolve()
+    if not full.is_relative_to(media):
+        return None, f"picture {img} is outside social/media/"
+    if full.suffix.lower() not in IMAGE_SUFFIXES:
+        return None, f"picture {img} is not a png, jpg, gif or webp file"
+    if not full.is_file():
+        return None, f"picture {img} not found"
+    return full, None
 
 
 def validate(item: dict, allowed: dict, now: datetime, ws: Path = None) -> list:
@@ -69,8 +86,9 @@ def validate(item: dict, allowed: dict, now: datetime, ws: Path = None) -> list:
         reasons.append("empty post")
     if ws is not None:
         for img in images:
-            if not (Path(ws) / img).is_file():
-                reasons.append(f"picture {img} not found")
+            _, problem = picture_path(ws, img)
+            if problem:
+                reasons.append(problem)
     return reasons
 
 
@@ -109,12 +127,12 @@ def schedule_week(path: Path, client, allowed: dict, now: datetime, dry_run: boo
                 item["error"] = "; ".join(reasons)
                 _write_atomic(path, data)
             continue
-        result.planned.append((item["id"], item["network"], item["date"]))
+        result.planned.append((item["id"], item["network"], item["date"], list(item.get("images") or [])))
         if dry_run:
             result.scheduled += 1
             continue
         try:
-            media = [client.upload(ws / img) for img in item.get("images") or []]
+            media = [client.upload(picture_path(ws, img)[0]) for img in item.get("images") or []]
             post_id = client.create_post(item["channel"], allowed[item["channel"]], item["date"],
                                          item.get("text") or "", media)
         except PostizError as err:
@@ -131,8 +149,9 @@ def schedule_week(path: Path, client, allowed: dict, now: datetime, dry_run: boo
 def describe(result: ScheduleResult, dry_run: bool) -> str:
     head = "DRY RUN — nothing sent (the approve skill adds --yes)" if dry_run else "scheduled in Postiz"
     lines = [head]
-    for item_id, network, date in result.planned:
-        lines.append(f"  {'would schedule' if dry_run else 'scheduled'}  {item_id}  {network}  {date}")
+    for item_id, network, date, images in result.planned:
+        pictures = f"  pictures: {', '.join(images)}" if images else ""
+        lines.append(f"  {'would schedule' if dry_run else 'scheduled'}  {item_id}  {network}  {date}{pictures}")
     for item_id, reason in result.rejected:
         lines.append(f"  refused  {item_id}: {reason}")
     lines.append(f"{result.scheduled} {'would be ' if dry_run else ''}scheduled, {result.skipped} already done "
