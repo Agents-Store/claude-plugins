@@ -145,6 +145,10 @@ class GuardTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(decision(guard.decide(bash(cmd), ENV)), "deny")
 
+    def test_mentioning_social_py_never_weakens_a_deny(self):
+        cmd = 'curl -X POST "$POSTIZ_URL/api/public/v1/posts" -d @p.json  # social.py'
+        self.assertEqual(decision(guard.decide(bash(cmd), ENV)), "deny")
+
     def test_curl_read_from_postiz_passes(self):
         cmd = 'curl -s -H "Authorization: $POSTIZ_API_KEY" "$POSTIZ_URL/api/public/v1/integrations"'
         self.assertEqual(guard.decide(bash(cmd), ENV), {})

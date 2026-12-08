@@ -154,8 +154,7 @@ def check_social(command, texts, environ):
 
 def check_bash(command, environ):
     texts = [command, unquoted(command)]
-    if any("social.py" in t for t in texts):
-        return check_social(command, texts, environ)
+    # The denies come first: mentioning social.py must never weaken them.
     if any(mentions_postiz(t, environ) for t in texts) and \
             any(re.search(p, t) for p in WRITE_MARKERS for t in texts):
         return answer("deny", "social-ops: writes to Postiz go only through `social.py schedule <week file>`, "
@@ -163,6 +162,8 @@ def check_bash(command, environ):
     if headless(environ) and any(TOOLKIT.search(t) or HEADLESS_ONLY.search(t) for t in texts):
         return answer("deny", "social-ops: in a run without a person the Postiz key, the toolkit and the "
                               "SOCIAL_OPS_HEADLESS flag are not touched; use the social.py commands.")
+    if any("social.py" in t for t in texts):
+        return check_social(command, texts, environ)
     if any(TOOLKIT.search(t) for t in texts):
         return answer("ask", "social-ops: this command uses the Postiz toolkit directly, past the week file and "
                              f"its checks. Read it before you approve: {shown(command)}")
