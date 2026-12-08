@@ -1,6 +1,6 @@
 # n8n-dev
 
-n8n workflow automation development plugin for Agents Store. Comprehensive knowledge base for building, debugging, and managing n8n workflows and n8n Agents. Targets **n8n 2.x and 3.x** (checked against 3.4).
+n8n workflow automation development plugin for Agents Store. Comprehensive knowledge base for building, debugging, and managing n8n workflows and n8n Agents. Targets **n8n 2.x and 3.x** (checked against 3.5).
 
 ## Skills (21)
 
@@ -33,7 +33,7 @@ Hand-written for this plugin; the sync never touches them.
 | Skill | Description |
 |-------|-------------|
 | **n8n-native-mcp** | Native (instance-level) MCP guide — SDK workflows, atomic edits, tests, publishing, first-class Agents |
-| **api-reference** | REST API reference — 195 operations across 30 tags (n8n 3.4.2 public API bundled from the n8n repo), curl examples |
+| **api-reference** | REST API reference — 204 operations across 31 tags (n8n 3.5.4 public API bundled from the n8n repo), curl examples |
 | **cli-recipes** | Server CLI (publish, export/import, license, users) and the remote `@n8n/cli` |
 | **setup** | MCP connection configuration and verification |
 | **troubleshoot** | Common errors, diagnostics, and solutions |
