@@ -41,7 +41,15 @@ to the channels listed there.
    because this file decides where posts may go.
 3. A channel the group does not have yet is connected in Postiz first (Add channel, inside the group).
 
-## 4. Finish
+## 4. Picture library
 
-Commit `social/brand.md` and `social/channels.json` in the product's repository. `social/.env` stays out of git.
+Put 6 to 12 reusable pictures in `social/media/library/` (png, jpg, gif or webp): screenshots of the product's main
+screens (taken in this session with a browser tool when one is available), the logo, the site's preview image from
+the product's repository. No personal data, no customer names, no other company's marks. The scheduled weekly run
+has no browser and no image generator, so its Instagram drafts take their pictures from this library.
+
+## 5. Finish
+
+Commit `social/brand.md`, `social/channels.json` and `social/media/library/` in the product's repository.
+`social/.env` stays out of git.
 Next step: the `plan-month` skill.

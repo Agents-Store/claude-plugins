@@ -31,8 +31,9 @@ same: the run ends with the drafts.
   the week at times the audience is awake.
 - `text`: written for that network, in the brand's language and voice. Instagram: up to 2200 characters, a picture
   is required, hashtags (3 to 8) at the end, no links in the text. Facebook: a link to the page the idea points to.
-- `images`: paths inside `social/media/YYYY-Www/` only (png, jpg, gif, webp): product screenshots, or images made
-  with an image generator available in the session. No personal data, no other company's marks.
+- `images`: paths inside `social/media/` only (png, jpg, gif, webp). In a scheduled run take them from
+  `social/media/library/` (see `setup-brand`); with a person, new product screenshots or images from an image
+  generator available in the session go to `social/media/YYYY-Www/`. No personal data, no other company's marks.
 - `status` starts as `draft`; ids are `d1`, `d2`, … in date order.
 
 ## Check
