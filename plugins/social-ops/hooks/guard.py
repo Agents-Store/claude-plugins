@@ -70,6 +70,9 @@ def mentions_postiz(command, environ):
 
 PYTHONS = {"python3", "python"}
 PLUGIN_SCRIPT = "${CLAUDE_PLUGIN_ROOT}/scripts/social.py"
+OWN_SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts", "social.py")
+EXPANDS = set("$`*?[{~")
+READ_ONLY = {"init", "doctor", "health", "channels", "schedule"}  # without --yes
 
 
 def unquoted(command):
@@ -81,20 +84,29 @@ def unquoted(command):
 
 
 def plain_call(command):
-    """The arguments after social.py when the command is exactly `python3 <social.py> <args>`: one statement, no
-    variables but the plugin's own path, no backslashes, no environment prefix. None otherwise."""
+    """The arguments after social.py when the command is exactly `python3 <this plugin's social.py> <args>`: one
+    statement, the plain interpreter, this plugin's own script, no backslash and no argument the shell would expand.
+    None otherwise."""
     if COMPOUND.search(command) or "\\" in command:
         return None
     try:
         argv = shlex.split(command)
     except ValueError:
         return None
-    if len(argv) < 3 or os.path.basename(argv[0]) not in PYTHONS:
+    if len(argv) < 3 or argv[0] not in PYTHONS or argv[1] not in (PLUGIN_SCRIPT, OWN_SCRIPT):
         return None
-    script = argv[1]
-    if script != PLUGIN_SCRIPT and ("$" in script or os.path.basename(script) != "social.py"):
+    if any(EXPANDS & set(token) for token in argv[2:]):
         return None
     return argv[2:]
+
+
+def reading(rest):
+    """A plain call that only reads or dry-runs: init, doctor, health, channels or schedule, without --yes."""
+    if rest is None:
+        return False
+    if rest[:1] == ["--dir"]:
+        rest = rest[2:]
+    return bool(rest) and rest[0] in READ_ONLY and not any(t.startswith("--y") for t in rest)
 
 
 def plain_week(rest):
@@ -117,39 +129,41 @@ def shown(command):
     return command if len(command) <= MAX_SHOWN else command[:MAX_SHOWN] + " …"
 
 
-def any_text(texts, pattern):
-    return any(re.search(pattern, t) for t in texts)
+def check_social(command, texts, environ):
+    """Any command that mentions social.py. Fails closed: only a verified plain call of a reading subcommand passes."""
+    rest = plain_call(command)
+    publish = any(re.search(r"\bschedule\b", t) and re.search(YES, t) for t in texts)
+    boundary = any(re.search(r"\bchannels\b", t) and re.search(YES, t) for t in texts)
+    if not publish and not boundary and reading(rest):
+        return {}
+    what = "scheduling posts" if publish else "changing the brand's channels" if boundary else \
+        "a social.py call that is not one plain call of this plugin's script"
+    if headless(environ):
+        return answer("deny", f"social-ops: {what} needs a person, and this is a run without one "
+                              "(SOCIAL_OPS_HEADLESS=1). Use plain reading calls of social.py only.")
+    week = plain_week(rest) if publish else None
+    if week:
+        return answer("ask", f"social-ops: schedule the approved drafts of {week} in Postiz? "
+                             "They will be published at their dates.")
+    customer = plain_customer(rest) if boundary and not publish else None
+    if customer:
+        return answer("ask", f"social-ops: write the Postiz channels of the group {customer} into this "
+                             "brand's channels.json? Posts may go only to the channels listed there.")
+    return answer("ask", f"social-ops: this is {what}. Read all of it before you approve: {shown(command)}")
 
 
 def check_bash(command, environ):
     texts = [command, unquoted(command)]
-    is_social = any("social.py" in t for t in texts)
-    publish = is_social and any(re.search(r"\bschedule\b", t) and re.search(YES, t) for t in texts)
-    boundary = is_social and any(re.search(r"\bchannels\b", t) and re.search(YES, t) for t in texts)
-    if publish or boundary:
-        what = "scheduling posts" if publish else "changing the brand's channels"
-        if headless(environ):
-            return answer("deny", f"social-ops: {what} needs a person, and this is a run without one "
-                                  "(SOCIAL_OPS_HEADLESS=1). Leave it for the approve or setup-brand skill.")
-        rest = plain_call(command)
-        week = plain_week(rest) if publish else None
-        if week:
-            return answer("ask", f"social-ops: schedule the approved drafts of {week} in Postiz? "
-                                 "They will be published at their dates.")
-        customer = plain_customer(rest) if boundary and not publish else None
-        if customer:
-            return answer("ask", f"social-ops: write the Postiz channels of the group {customer} into this "
-                                 "brand's channels.json? Posts may go only to the channels listed there.")
-        return answer("ask", f"social-ops: this command is not one plain social.py call; it is {what}. "
-                             f"Read all of it before you approve: {shown(command)}")
+    if any("social.py" in t for t in texts):
+        return check_social(command, texts, environ)
     if any(mentions_postiz(t, environ) for t in texts) and \
-            any(any_text(texts, p) for p in WRITE_MARKERS):
+            any(re.search(p, t) for p in WRITE_MARKERS for t in texts):
         return answer("deny", "social-ops: writes to Postiz go only through `social.py schedule <week file>`, "
                               "which checks the brand's channels and asks a person.")
     if headless(environ) and any(TOOLKIT.search(t) or HEADLESS_ONLY.search(t) for t in texts):
         return answer("deny", "social-ops: in a run without a person the Postiz key, the toolkit and the "
                               "SOCIAL_OPS_HEADLESS flag are not touched; use the social.py commands.")
-    if any(TOOLKIT.search(t) for t in texts) and plain_call(command) is None:
+    if any(TOOLKIT.search(t) for t in texts):
         return answer("ask", "social-ops: this command uses the Postiz toolkit directly, past the week file and "
                              f"its checks. Read it before you approve: {shown(command)}")
     return {}

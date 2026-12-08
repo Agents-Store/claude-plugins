@@ -12,7 +12,9 @@ import guard  # noqa: E402
 MCP = "mcp__plugin_social-ops_postiz__"
 ENV = {"POSTIZ_URL": "https://postiz.example.com"}
 HEADLESS = dict(ENV, SOCIAL_OPS_HEADLESS="1")
-SCHEDULE = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/social.py" schedule social/drafts/2026-W51.json --yes'
+PY = 'python3 "${CLAUDE_PLUGIN_ROOT}/scripts/social.py"'
+SCHEDULE = PY + " schedule social/drafts/2026-W51.json --yes"
+OWN = "python3 " + os.path.join(HOOKS[:-len("/hooks")], "scripts", "social.py")
 
 
 def bash(command):
@@ -50,7 +52,7 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(decision(answer), "ask")
         self.assertIn("putlive", answer["hookSpecificOutput"]["permissionDecisionReason"])
         self.assertEqual(decision(guard.decide(bash(cmd), HEADLESS)), "deny")
-        self.assertEqual(guard.decide(bash("python3 social.py channels --customer putlive"), HEADLESS), {})
+        self.assertEqual(guard.decide(bash(PY + " channels --customer putlive"), HEADLESS), {})
 
     def test_abbreviated_yes_still_asks(self):
         for flag in ("--ye", "--y"):
@@ -100,6 +102,20 @@ class GuardTest(unittest.TestCase):
                 reason = guard.decide(bash(cmd), ENV)["hookSpecificOutput"]["permissionDecisionReason"]
                 self.assertIn("/tmp/x", reason)
 
+    def test_unverified_social_call_fails_closed(self):
+        for cmd in ("python3 /tmp/x/social.py health", "/usr/bin/python3 " + PY[len("python3 "):] + " health",
+                    PY + " health *", PY + " $CMD", "grep -n schedule scripts/social.py"):
+            with self.subTest(cmd=cmd):
+                answer = guard.decide(bash(cmd), ENV)
+                self.assertEqual(decision(answer), "ask")
+                self.assertIn(cmd, answer["hookSpecificOutput"]["permissionDecisionReason"])
+                self.assertEqual(decision(guard.decide(bash(cmd), HEADLESS)), "deny")
+
+    def test_own_absolute_path_is_a_plain_call(self):
+        reason = guard.decide(bash(OWN + " schedule social/drafts/2026-W51.json --yes"), ENV)[
+            "hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("schedule the approved drafts of social/drafts/2026-W51.json", reason)
+
     def test_direct_toolkit_use_asks_and_is_denied_headless(self):
         cmd = "python3 -c 'from socialkit import postiz; postiz.PostizClient(u, k).create_post(1, 2, 3, 4, [])'"
         self.assertEqual(decision(guard.decide(bash(cmd), ENV)), "ask")
@@ -113,8 +129,8 @@ class GuardTest(unittest.TestCase):
                 self.assertEqual(decision(guard.decide(bash(cmd), HEADLESS)), "deny")
 
     def test_reading_commands_pass_headless(self):
-        for cmd in ("python3 social.py health", "python3 social.py doctor",
-                    "python3 social.py schedule social/drafts/2026-W51.json"):
+        for cmd in (PY + " health", PY + " doctor", PY + " schedule social/drafts/2026-W51.json",
+                    PY + " --dir brands/putlive/social health", OWN + " health"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(guard.decide(bash(cmd), HEADLESS), {})
 
