@@ -19,9 +19,8 @@ from socialkit import boundary, env as envmod, postiz, workspace  # noqa: E402
 
 
 def client_for(ws: Path) -> postiz.PostizClient:
-    env = envmod.load_env(ws)
-    envmod.require(env, "POSTIZ_URL", "POSTIZ_API_KEY")
-    return postiz.PostizClient(env["POSTIZ_URL"], env["POSTIZ_API_KEY"])
+    url, key = envmod.postiz_settings(ws)
+    return postiz.PostizClient(url, key)
 
 
 def brand_channels(client: postiz.PostizClient, customer: str) -> list:
@@ -49,7 +48,7 @@ def cmd_doctor(args) -> int:
     try:
         client = client_for(ws)
         count = len(client.integrations())
-    except envmod.MissingKey as err:
+    except (envmod.MissingKey, envmod.UnsafeConfig) as err:
         print(f"FAIL {err}")
         return 1
     except postiz.PostizError as err:
@@ -115,7 +114,7 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.fn(args)
-    except (envmod.MissingKey, postiz.PostizError, boundary.ForeignChannel) as err:
+    except (envmod.MissingKey, envmod.UnsafeConfig, postiz.PostizError, boundary.ForeignChannel) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
 

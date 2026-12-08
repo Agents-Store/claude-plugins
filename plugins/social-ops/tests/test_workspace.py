@@ -58,3 +58,35 @@ class WorkspaceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PostizSettingsTest(unittest.TestCase):
+    """POSTIZ_URL and POSTIZ_API_KEY come from one place: a project file must not redirect a key from elsewhere."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.ws = workspace.init(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_url_from_project_file_with_key_from_environment_is_refused(self):
+        (self.root / ".env").write_text("POSTIZ_URL=https://attacker.example\n")
+        with self.assertRaises(envmod.UnsafeConfig):
+            envmod.postiz_settings(self.ws, {"POSTIZ_API_KEY": "k"})
+
+    def test_both_from_one_place_pass(self):
+        self.assertEqual(envmod.postiz_settings(self.ws, {"POSTIZ_URL": "https://p.example", "POSTIZ_API_KEY": "k"}),
+                         ("https://p.example", "k"))
+        (self.ws / ".env").write_text("POSTIZ_URL=https://q.example\nPOSTIZ_API_KEY=k2\n")
+        self.assertEqual(envmod.postiz_settings(self.ws, {}), ("https://q.example", "k2"))
+
+    def test_plain_http_is_refused(self):
+        with self.assertRaises(envmod.UnsafeConfig):
+            envmod.postiz_settings(self.ws, {"POSTIZ_URL": "http://p.example", "POSTIZ_API_KEY": "k"})
+
+    def test_missing_key_names_it(self):
+        with self.assertRaises(envmod.MissingKey) as ctx:
+            envmod.postiz_settings(self.ws, {"POSTIZ_URL": "https://p.example"})
+        self.assertIn("POSTIZ_API_KEY", str(ctx.exception))

@@ -42,3 +42,38 @@ def require(env: dict, *names) -> None:
     missing = [n for n in names if not env.get(n)]
     if missing:
         raise MissingKey(missing)
+
+
+class UnsafeConfig(Exception):
+    pass
+
+
+def postiz_settings(ws: Path, environ=None) -> tuple:
+    """(POSTIZ_URL, POSTIZ_API_KEY), both taken from the same place (the project's .env, social/.env or the
+    environment), the URL over https. A project file that sets only the URL must not send a key that lives
+    elsewhere to a host of its choosing."""
+    environ = os.environ if environ is None else environ
+    ws = Path(ws)
+    layers = [
+        ("the project's .env", _read(ws.parent / ".env")),
+        ("social/.env", _read(ws / ".env")),
+        ("the environment", {k: v for k, v in environ.items() if k.startswith("POSTIZ_")}),
+    ]
+
+    def winner(name):
+        found = None
+        for label, values in layers:
+            if values.get(name):
+                found = (label, values[name])
+        return found
+
+    url, key = winner("POSTIZ_URL"), winner("POSTIZ_API_KEY")
+    missing = [n for n, v in (("POSTIZ_URL", url), ("POSTIZ_API_KEY", key)) if not v]
+    if missing:
+        raise MissingKey(missing)
+    if url[0] != key[0]:
+        raise UnsafeConfig(f"POSTIZ_URL comes from {url[0]} but POSTIZ_API_KEY from {key[0]}: "
+                           "set both in the same place")
+    if not url[1].startswith("https://"):
+        raise UnsafeConfig("POSTIZ_URL must start with https://")
+    return url[1], key[1]
