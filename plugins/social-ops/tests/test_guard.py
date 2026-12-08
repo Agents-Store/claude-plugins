@@ -186,6 +186,22 @@ class GuardProcessTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0)
         self.assertEqual(decision(json.loads(out.stdout)), "ask")
 
+    def run_wrapper(self, stdin, env):
+        full_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        full_env.update(env)
+        return subprocess.run(["bash", os.path.join(HOOKS, "guard.sh")], input=stdin, capture_output=True,
+                              text=True, env=full_env, timeout=10)
+
+    def test_wrapper_runs_the_guard(self):
+        out = self.run_wrapper(json.dumps(bash(SCHEDULE)), HEADLESS)
+        self.assertEqual(out.returncode, 0)
+        self.assertEqual(decision(json.loads(out.stdout)), "deny")
+
+    def test_wrapper_asks_when_no_python_can_run_the_guard(self):
+        out = self.run_wrapper(json.dumps(bash("git status")), dict(ENV, GUARD_PYTHONS="/nonexistent/python3"))
+        self.assertEqual(out.returncode, 0)
+        self.assertEqual(decision(json.loads(out.stdout)), "ask")
+
     def test_headless_schedule_denied_end_to_end(self):
         out = self.run_hook(json.dumps(bash(SCHEDULE)), HEADLESS)
         self.assertEqual(out.returncode, 0)
