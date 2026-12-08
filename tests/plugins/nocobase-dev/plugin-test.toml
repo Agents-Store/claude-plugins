@@ -18,20 +18,21 @@ run = "node --test ./tests/*.test.js ../scripts/*.test.mjs"
 cwd = "plugins/nocobase-dev/skills/nocobase-ui-builder/runtime"
 needs = ["node"]
 
-# NocoBase: the plugin was verified against @nocobase/cli 2.2.20 (stable channel; README, cli-recipes, LEARNINGS 2026-10-03) and against the
-# NocoBase core OpenAPI snapshot v2.1.0-beta.29 (references/openapi, api-reference; an update from a 2.2.x stand is planned).
+# NocoBase: the plugin was verified against @nocobase/cli 2.2.57 (stable channel) and the NocoBase 2.2.56 server code (REST recipes;
+# LEARNINGS 2026-12-07). The OpenAPI snapshot is still v2.1.0-beta.29 (references/openapi; an update from a 2.2.x stand is planned).
 # The twenty nocobase-* skills are mirrored from nocobase/skills (scripts/sync-nocobase-skills.sh) — their version is driven by
 # the weekly sync, and refresh does not edit them. The own skills (overview, auth, cli-recipes, api-reference, examples) are edited by refresh.
 [upstream]
+reviewed = 2026-12-07
 skip_paths = ["skills/nocobase-*"]
 [[upstream.source]]
 kind = "npm"
 id = "@nocobase/cli"
-pinned = "2.2.20"
+pinned = "2.2.57"
 [[upstream.source]]
 kind = "github-release"
 id = "nocobase/nocobase"
-pinned = "2.1.0-beta.29"
+pinned = "2.2.56"
 [[upstream.source]]
 kind = "docs"
-url = "https://docs.nocobase.com"
+url = "https://nocode.docs.nocobase.com"
