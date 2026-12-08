@@ -101,6 +101,28 @@ class ChannelsCommandTest(unittest.TestCase):
 
 
 class CommandLineTest(unittest.TestCase):
+    def test_dry_run_needs_no_keys(self):
+        import contextlib
+        import io
+        import os
+        from unittest import mock
+        import social
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "social"
+            (ws / "drafts").mkdir(parents=True)
+            (ws / "channels.json").write_text(json.dumps(
+                {"brand": "putlive", "channels": [{"id": "fb1", "identifier": "facebook", "name": "p"}]}))
+            week_file = ws / "drafts" / "2099-W01.json"
+            week_file.write_text(json.dumps({"brand": "putlive", "week": "2099-W01", "items": [
+                {"id": "d1", "network": "facebook", "channel": "fb1", "date": "2099-01-01T09:00:00Z",
+                 "text": "Hi", "images": [], "status": "draft", "postizId": None, "error": None}]}))
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("POSTIZ_", "SOCIAL_"))}
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(out):
+                code = social.main(["--dir", str(ws), "schedule", str(week_file)])
+        self.assertIn("DRY RUN", out.getvalue())
+        self.assertEqual(code, 2)  # 2099 is beyond 30 days: refused, reported, no keys needed
+
     def test_schedule_yes_refused_headless_before_any_request(self):
         import contextlib
         import io

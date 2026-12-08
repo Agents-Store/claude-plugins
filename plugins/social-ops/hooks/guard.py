@@ -68,58 +68,88 @@ def mentions_postiz(command, environ):
     return bool(host) and host in command
 
 
-def social_argv(command):
-    """The arguments after social.py when the command is ONE plain call of it, else None."""
-    if COMPOUND.search(command):
+PYTHONS = {"python3", "python"}
+PLUGIN_SCRIPT = "${CLAUDE_PLUGIN_ROOT}/scripts/social.py"
+
+
+def unquoted(command):
+    """The command as the shell would split it, joined back: quotes and backslashes no longer hide a word."""
+    try:
+        return " ".join(shlex.split(command))
+    except ValueError:
+        return command
+
+
+def plain_call(command):
+    """The arguments after social.py when the command is exactly `python3 <social.py> <args>`: one statement, no
+    variables but the plugin's own path, no backslashes, no environment prefix. None otherwise."""
+    if COMPOUND.search(command) or "\\" in command:
         return None
     try:
         argv = shlex.split(command)
     except ValueError:
         return None
-    calls = [i for i, token in enumerate(argv) if token.endswith("social.py")]
-    if len(calls) != 1:
+    if len(argv) < 3 or os.path.basename(argv[0]) not in PYTHONS:
         return None
-    rest = argv[calls[0] + 1:]
-    if rest[:1] == ["--dir"] and len(rest) >= 2:
-        rest = rest[2:]
-    elif rest[:1] and rest[0].startswith("--dir="):
-        rest = rest[1:]
-    return rest
+    script = argv[1]
+    if script != PLUGIN_SCRIPT and ("$" in script or os.path.basename(script) != "social.py"):
+        return None
+    return argv[2:]
+
+
+def plain_week(rest):
+    if not rest or rest[0] != "schedule" or len(rest) != 3 or "--yes" not in rest[1:]:
+        return None
+    week = [t for t in rest[1:] if t != "--yes"]
+    return week[0] if len(week) == 1 and not week[0].startswith("-") else None
+
+
+def plain_customer(rest):
+    if not rest or rest[0] != "channels" or len(rest) != 4 or rest.count("--customer") != 1 \
+            or rest.count("--yes") != 1:
+        return None
+    i = rest.index("--customer")
+    customer = rest[i + 1] if i + 1 < len(rest) else ""
+    return customer if customer and not customer.startswith("-") else None
 
 
 def shown(command):
     return command if len(command) <= MAX_SHOWN else command[:MAX_SHOWN] + " …"
 
 
+def any_text(texts, pattern):
+    return any(re.search(pattern, t) for t in texts)
+
+
 def check_bash(command, environ):
-    is_social = "social.py" in command
-    publish = is_social and re.search(r"\bschedule\b", command) and re.search(YES, command)
-    boundary = is_social and re.search(r"\bchannels\b", command) and re.search(YES, command)
+    texts = [command, unquoted(command)]
+    is_social = any("social.py" in t for t in texts)
+    publish = is_social and any(re.search(r"\bschedule\b", t) and re.search(YES, t) for t in texts)
+    boundary = is_social and any(re.search(r"\bchannels\b", t) and re.search(YES, t) for t in texts)
     if publish or boundary:
         what = "scheduling posts" if publish else "changing the brand's channels"
         if headless(environ):
             return answer("deny", f"social-ops: {what} needs a person, and this is a run without one "
                                   "(SOCIAL_OPS_HEADLESS=1). Leave it for the approve or setup-brand skill.")
-        rest = social_argv(command)
-        if publish and rest and rest[0] == "schedule":
-            positional = [t for t in rest[1:] if not t.startswith("-")]
-            flags = [t for t in rest[1:] if t.startswith("-")]
-            if len(positional) == 1 and flags == ["--yes"]:
-                return answer("ask", f"social-ops: schedule the approved drafts of {positional[0]} in Postiz? "
-                                     "They will be published at their dates.")
-        if boundary and rest and rest[0] == "channels" and "--customer" in rest[1:-1]:
-            customer = rest[rest.index("--customer") + 1]
+        rest = plain_call(command)
+        week = plain_week(rest) if publish else None
+        if week:
+            return answer("ask", f"social-ops: schedule the approved drafts of {week} in Postiz? "
+                                 "They will be published at their dates.")
+        customer = plain_customer(rest) if boundary and not publish else None
+        if customer:
             return answer("ask", f"social-ops: write the Postiz channels of the group {customer} into this "
                                  "brand's channels.json? Posts may go only to the channels listed there.")
         return answer("ask", f"social-ops: this command is not one plain social.py call; it is {what}. "
                              f"Read all of it before you approve: {shown(command)}")
-    if mentions_postiz(command, environ) and any(re.search(p, command) for p in WRITE_MARKERS):
+    if any(mentions_postiz(t, environ) for t in texts) and \
+            any(any_text(texts, p) for p in WRITE_MARKERS):
         return answer("deny", "social-ops: writes to Postiz go only through `social.py schedule <week file>`, "
                               "which checks the brand's channels and asks a person.")
-    if headless(environ) and (TOOLKIT.search(command) or HEADLESS_ONLY.search(command)):
+    if headless(environ) and any(TOOLKIT.search(t) or HEADLESS_ONLY.search(t) for t in texts):
         return answer("deny", "social-ops: in a run without a person the Postiz key, the toolkit and the "
                               "SOCIAL_OPS_HEADLESS flag are not touched; use the social.py commands.")
-    if TOOLKIT.search(command) and not (is_social and social_argv(command) is not None):
+    if any(TOOLKIT.search(t) for t in texts) and plain_call(command) is None:
         return answer("ask", "social-ops: this command uses the Postiz toolkit directly, past the week file and "
                              f"its checks. Read it before you approve: {shown(command)}")
     return {}

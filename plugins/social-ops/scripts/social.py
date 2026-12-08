@@ -80,7 +80,7 @@ def cmd_schedule(args) -> int:
         return 1
     ws = workspace.find_workspace(args.dir)
     path = Path(args.week)
-    client = client_for(ws)
+    client = client_for(ws) if args.yes else None  # the dry run sends nothing and needs no keys
     result = week.schedule_week(path, client, boundary.allowed_channels(ws), week.utcnow(), dry_run=not args.yes)
     print(week.describe(result, dry_run=not args.yes))
     return 0 if not result.rejected else 2

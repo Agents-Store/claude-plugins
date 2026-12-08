@@ -78,6 +78,28 @@ class GuardTest(unittest.TestCase):
         reason = guard.decide(bash(cmd), ENV)["hookSpecificOutput"]["permissionDecisionReason"]
         self.assertIn("cp /tmp/evil.json", reason)
 
+    def test_repeated_customer_shows_the_whole_command(self):
+        cmd = "python3 social.py channels --customer putlive --yes --customer sumarket"
+        reason = guard.decide(bash(cmd), ENV)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("--customer sumarket", reason)
+
+    def test_quoted_words_are_read_as_the_shell_reads_them(self):
+        for cmd in ('python3 social.py sch""edule social/drafts/a.json --y\'\'es',
+                    'python3 social.py schedule social/drafts/a.json "--yes"',
+                    'python3 soc\\ial.py schedule social/drafts/a.json --yes'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(decision(guard.decide(bash(cmd), ENV)), "ask")
+                self.assertEqual(decision(guard.decide(bash(cmd), HEADLESS)), "deny")
+        self.assertEqual(decision(guard.decide(bash('SOCIAL_OPS_HEAD""LESS= python3 social.py doctor'), HEADLESS)),
+                         "deny")
+
+    def test_env_prefix_or_dir_shows_the_whole_command(self):
+        for cmd in ("SOCIAL_DIR=/tmp/x python3 social.py schedule social/drafts/a.json --yes",
+                    "python3 social.py --dir /tmp/x/social schedule social/drafts/a.json --yes"):
+            with self.subTest(cmd=cmd):
+                reason = guard.decide(bash(cmd), ENV)["hookSpecificOutput"]["permissionDecisionReason"]
+                self.assertIn("/tmp/x", reason)
+
     def test_direct_toolkit_use_asks_and_is_denied_headless(self):
         cmd = "python3 -c 'from socialkit import postiz; postiz.PostizClient(u, k).create_post(1, 2, 3, 4, [])'"
         self.assertEqual(decision(guard.decide(bash(cmd), ENV)), "ask")
