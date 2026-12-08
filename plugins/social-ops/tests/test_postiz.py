@@ -68,6 +68,17 @@ class PostizClientTest(unittest.TestCase):
         self.assertIn("startDate=2026-12-01T00%3A00%3A00Z", op.calls[0]["url"])
         self.assertIn("endDate=2026-12-08T00%3A00%3A00Z", op.calls[0]["url"])
 
+    def test_writes_refused_in_headless_run(self):
+        op = FakeOpener([(200, [])])
+        client = postiz.PostizClient(BASE, KEY, opener=op, environ={"SOCIAL_OPS_HEADLESS": "1"})
+        with self.assertRaises(postiz.HeadlessRefused):
+            client.create_post("c1", "facebook", "2026-12-15T09:00:00Z", "Hi", [])
+        with self.assertRaises(postiz.HeadlessRefused):
+            client.upload(Path("/nonexistent.png"))
+        self.assertEqual(op.calls, [])
+        client.integrations()
+        self.assertEqual(len(op.calls), 1)
+
 
 class ChannelsCommandTest(unittest.TestCase):
     def test_channels_keeps_only_brand_customer(self):
@@ -87,6 +98,27 @@ class ChannelsCommandTest(unittest.TestCase):
         self.assertEqual(data["brand"], "putlive")
         self.assertEqual([c["id"] for c in data["channels"]], ["c1"])
         self.assertEqual(data["channels"][0]["identifier"], "instagram")
+
+
+class CommandLineTest(unittest.TestCase):
+    def test_schedule_yes_refused_headless_before_any_request(self):
+        import contextlib
+        import io
+        import os
+        from unittest import mock
+        import social
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"SOCIAL_OPS_HEADLESS": "1"}), contextlib.redirect_stderr(err):
+            code = social.main(["--dir", "/nonexistent/social", "schedule", "w.json", "--yes"])
+        self.assertEqual(code, 1)
+        self.assertIn("needs a person", err.getvalue())
+
+    def test_abbreviated_yes_is_an_error(self):
+        import social
+        for argv in (["schedule", "w.json", "--ye"], ["channels", "--customer", "x", "--y"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as ctx:
+                social.main(argv)
+            self.assertEqual(ctx.exception.code, 2)
 
 
 if __name__ == "__main__":

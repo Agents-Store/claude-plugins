@@ -10,6 +10,7 @@ The API key goes in the Authorization header as it is, without `Bearer`.
 """
 import json
 import mimetypes
+import os
 import uuid
 import urllib.error
 import urllib.parse
@@ -22,6 +23,15 @@ class PostizError(Exception):
         self.status = status
         self.body_excerpt = body_excerpt
         super().__init__(f"Postiz answered {status}: {body_excerpt}")
+
+
+class HeadlessRefused(Exception):
+    """A write to Postiz in a run without a person (SOCIAL_OPS_HEADLESS set)."""
+
+
+def headless(environ=None) -> bool:
+    environ = os.environ if environ is None else environ
+    return environ.get("SOCIAL_OPS_HEADLESS", "") not in ("", "0", "false", "no")
 
 
 def _urllib_opener(method, url, headers, body):
@@ -42,10 +52,17 @@ def provider_settings(identifier: str) -> dict:
 
 
 class PostizClient:
-    def __init__(self, base_url: str, api_key: str, opener=None):
+    def __init__(self, base_url: str, api_key: str, opener=None, environ=None):
         self.base = base_url.rstrip("/") + "/api/public/v1"
         self._key = api_key
         self._open = opener or _urllib_opener
+        self._environ = environ
+
+    def _refuse_if_headless(self):
+        # The guard hook asks a person before a publish; in a run without a person the client itself refuses,
+        # whatever command reached it.
+        if headless(self._environ):
+            raise HeadlessRefused("Postiz writes are refused in a run without a person (SOCIAL_OPS_HEADLESS)")
 
     def _request(self, method, path, body=None, headers=None):
         hdrs = {"Authorization": self._key, "Accept": "application/json"}
@@ -66,6 +83,7 @@ class PostizClient:
         return self._request("GET", "/integrations") or []
 
     def upload(self, path: Path) -> dict:
+        self._refuse_if_headless()
         path = Path(path)
         boundary = "socialops" + uuid.uuid4().hex
         ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -81,6 +99,7 @@ class PostizClient:
         return {"id": media["id"], "path": media["path"]}
 
     def create_post(self, channel_id: str, identifier: str, date_iso: str, text: str, media: list) -> str:
+        self._refuse_if_headless()
         payload = {
             "type": "schedule",
             "shortLink": False,

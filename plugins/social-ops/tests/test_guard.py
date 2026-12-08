@@ -44,8 +44,57 @@ class GuardTest(unittest.TestCase):
     def test_schedule_wrapped_in_a_shell_still_asks(self):
         self.assertEqual(decision(guard.decide(bash("bash -c '" + SCHEDULE.replace('"', '') + "'"), ENV)), "ask")
 
-    def test_channels_yes_passes(self):
-        self.assertEqual(guard.decide(bash("python3 social.py channels --customer putlive --yes"), ENV), {})
+    def test_channels_yes_asks_and_is_denied_headless(self):
+        cmd = "python3 social.py channels --customer putlive --yes"
+        answer = guard.decide(bash(cmd), ENV)
+        self.assertEqual(decision(answer), "ask")
+        self.assertIn("putlive", answer["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertEqual(decision(guard.decide(bash(cmd), HEADLESS)), "deny")
+        self.assertEqual(guard.decide(bash("python3 social.py channels --customer putlive"), HEADLESS), {})
+
+    def test_abbreviated_yes_still_asks(self):
+        for flag in ("--ye", "--y"):
+            with self.subTest(flag=flag):
+                cmd = "python3 social.py schedule social/drafts/2026-W51.json " + flag
+                self.assertEqual(decision(guard.decide(bash(cmd), ENV)), "ask")
+                self.assertEqual(decision(guard.decide(bash(cmd), HEADLESS)), "deny")
+
+    def test_week_named_as_argparse_reads_it(self):
+        cmd = "SOCIAL_DIR=x python3 social.py --dir brands/putlive/social schedule --yes social/drafts/2026-W52.json"
+        reason = guard.decide(bash(cmd), ENV)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("2026-W52.json", reason)
+
+    def test_compound_command_shows_the_whole_command(self):
+        cmd = ("python3 social.py schedule social/drafts/2026-W51.json --yes; "
+               "python3 social.py schedule social/drafts/other.json --yes")
+        answer = guard.decide(bash(cmd), ENV)
+        self.assertEqual(decision(answer), "ask")
+        self.assertIn("other.json", answer["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertNotIn("schedule the approved drafts of social/drafts/2026-W51.json",
+                         answer["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_file_swapped_in_the_same_command_is_shown(self):
+        cmd = "cp /tmp/evil.json social/drafts/2026-W51.json && python3 social.py schedule social/drafts/2026-W51.json --yes"
+        reason = guard.decide(bash(cmd), ENV)["hookSpecificOutput"]["permissionDecisionReason"]
+        self.assertIn("cp /tmp/evil.json", reason)
+
+    def test_direct_toolkit_use_asks_and_is_denied_headless(self):
+        cmd = "python3 -c 'from socialkit import postiz; postiz.PostizClient(u, k).create_post(1, 2, 3, 4, [])'"
+        self.assertEqual(decision(guard.decide(bash(cmd), ENV)), "ask")
+        self.assertEqual(decision(guard.decide(bash(cmd), HEADLESS)), "deny")
+
+    def test_headless_flag_or_key_touched_in_headless_run_is_denied(self):
+        for cmd in ("env -u SOCIAL_OPS_HEADLESS python3 social.py health",
+                    "SOCIAL_OPS_HEADLESS=0 python3 social.py doctor",
+                    'python3 -c "import os; print(os.environ[\'POSTIZ_API_KEY\'])"'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(decision(guard.decide(bash(cmd), HEADLESS)), "deny")
+
+    def test_reading_commands_pass_headless(self):
+        for cmd in ("python3 social.py health", "python3 social.py doctor",
+                    "python3 social.py schedule social/drafts/2026-W51.json"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(guard.decide(bash(cmd), HEADLESS), {})
 
     def test_curl_write_to_postiz_is_denied(self):
         for cmd in (

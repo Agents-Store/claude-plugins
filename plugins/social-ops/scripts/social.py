@@ -75,6 +75,9 @@ def cmd_channels(args) -> int:
 
 def cmd_schedule(args) -> int:
     from socialkit import week
+    if args.yes and postiz.headless():
+        print("error: scheduling needs a person; this is a run without one (SOCIAL_OPS_HEADLESS)", file=sys.stderr)
+        return 1
     ws = workspace.find_workspace(args.dir)
     path = Path(args.week)
     client = client_for(ws)
@@ -96,25 +99,27 @@ def cmd_health(args) -> int:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="social.py", description=__doc__,
+    # allow_abbrev=False everywhere: "--ye" must not mean "--yes" (the guard hook matches the full flag)
+    parser = argparse.ArgumentParser(prog="social.py", description=__doc__, allow_abbrev=False,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dir", help="the social/ workspace (default: SOCIAL_DIR, then ./social)")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("init").set_defaults(fn=cmd_init)
-    sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
-    p = sub.add_parser("channels")
+    sub.add_parser("init", allow_abbrev=False).set_defaults(fn=cmd_init)
+    sub.add_parser("doctor", allow_abbrev=False).set_defaults(fn=cmd_doctor)
+    p = sub.add_parser("channels", allow_abbrev=False)
     p.add_argument("--customer", required=True, help="the brand's group (customer) name in Postiz")
     p.add_argument("--yes", action="store_true")
     p.set_defaults(fn=cmd_channels)
-    p = sub.add_parser("schedule")
+    p = sub.add_parser("schedule", allow_abbrev=False)
     p.add_argument("week", help="social/drafts/YYYY-Www.json")
     p.add_argument("--yes", action="store_true", help="schedule for real (the guard asks a person)")
     p.set_defaults(fn=cmd_schedule)
-    sub.add_parser("health").set_defaults(fn=cmd_health)
+    sub.add_parser("health", allow_abbrev=False).set_defaults(fn=cmd_health)
     args = parser.parse_args(argv)
     try:
         return args.fn(args)
-    except (envmod.MissingKey, envmod.UnsafeConfig, postiz.PostizError, boundary.ForeignChannel) as err:
+    except (envmod.MissingKey, envmod.UnsafeConfig, postiz.PostizError, postiz.HeadlessRefused,
+            boundary.ForeignChannel) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
 
