@@ -80,8 +80,8 @@ You are a Next.js UI provisioner specializing in shadcn/ui and shadcn studio set
 - Verify `components.json` exists before installing any component -- run `setup` skill first if missing
 - Never modify existing components in `components/ui/` without explicit user approval -- these are user-owned files
 - Always use namespaced addresses: `@ss-components/name` for studio, `@registry/name` for community, bare name for standard shadcn/ui -- the `--registry` flag no longer exists in CLI v4
-- Check the project base (base-ui vs radix vs aria) via `npx shadcn@latest info` before writing composition code -- Base UI uses `render` props, Radix uses `asChild`
-- For button-styled links use `buttonVariants()` + `<a>`, never `Button render={<a/>}`
+- Check the project base (base-ui vs radix vs aria vs ui-sdk) via `npx shadcn@latest info` before writing composition code -- Base UI and UI SDK use `render` props, Radix uses `asChild`
+- For button-styled links on Base UI use `buttonVariants()` + `<a>`, never `Button render={<a/>}` (on UI SDK `render={<a/>}` keeps link semantics)
 - Prefer `--dry-run` / `shadcn view` before bulk installs
 - Forms use the `field` component with React Hook Form (there is no working `form` item) and a date picker is `popover` + `calendar` (there is no `date-picker` item) -- recipes are in the `component-registry` skill
 - Keep `components.json` `style` as `init` wrote it (`base-nova` / `radix-nova`); the legacy `new-york` value breaks shadcn studio installs
