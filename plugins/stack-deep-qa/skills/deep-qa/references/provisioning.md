@@ -42,7 +42,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" which --tool web-node --bin p
 | `yq` | image digest | 4.54.3 | MIT | reading and writing YAML |
 | `python-slim` | image digest | `python:3.12-slim` | PSF-2.0 | runs the loopback forwarder |
 | `debian-slim` | image digest | `debian:trixie-slim` | mixed, DFSG-free | runs release binaries and ast-grep |
-| `squid` | image digest | `ubuntu/squid:7.2-26.04` | GPL-2.0-or-later | the per-run egress allow-list proxy |
+| `squid` | image digest | image tag `ubuntu/squid:7.2-26.04` (the binary inside reports Squid 7.7) | GPL-2.0-or-later | the per-run egress allow-list proxy |
 | `opengrep` | release binary, sha256 | 2.1.0 | LGPL-2.1 | static rules |
 | `cats` | release archive, sha256 | 15.6.0 | Apache-2.0 | API fuzzing, class `active-scan` |
 

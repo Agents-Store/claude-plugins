@@ -314,6 +314,7 @@
       "image": "ubuntu/squid",
       "tag": "7.2-26.04",
       "digest": "sha256:51e524f1b8c72b5ce15c288ba0b1618771cee09dc1a317b0dd7d81dc4f441312",
+      "note": "7.2-26.04 is the image tag, not Squid's version: the binary inside reports Squid 7.7 (its error page, read live on 2026-12-09).",
       "memory": "1g",
       "cpus": "2",
       "user": "584792:584792"

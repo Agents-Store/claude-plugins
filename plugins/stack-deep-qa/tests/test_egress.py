@@ -671,6 +671,18 @@ class Wiring(unittest.TestCase):
         self.assertIsNone(entry["class"])
         self.assertEqual(entry["user"], "584792:584792")
 
+    def test_the_tag_is_not_read_as_squids_version(self):
+        """The image tag `7.2-26.04` is the rock's, the binary inside reports Squid 7.7 (read from the proxy's own error page)."""
+        entry = LOCK["tools"]["squid"]
+        self.assertIn("7.7", entry["note"])
+        self.assertIn("tag", entry["note"])
+        readme = (PLUGIN / "README.md").read_text(encoding="utf-8")
+        row = [line for line in readme.splitlines() if line.startswith("| `squid` |")][0]
+        self.assertIn("7.2-26.04", row)
+        self.assertIn("Squid 7.7", row)
+        reference = (PLUGIN / "skills/deep-qa/references/provisioning.md").read_text(encoding="utf-8")
+        self.assertIn("Squid 7.7", [line for line in reference.splitlines() if line.startswith("| `squid` |")][0])
+
     def test_the_squid_image_is_installed_by_the_same_command_as_every_other(self):
         self.assertIn("squid", {e["name"] for e in provision.status(LOCK, {}, lambda argv, **kw: (1, "", ""))})
 
