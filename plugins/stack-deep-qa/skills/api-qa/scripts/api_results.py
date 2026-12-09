@@ -90,7 +90,9 @@ EXPECTED = {
     "bola": "no role reads an object that another role owns",
 }
 MAX_CANDIDATES = 500
-LIMITS = {"ndjson_bytes": 64 * 1024 * 1024, "line_bytes": 1024 * 1024, "depth": 64, "nodes": 200000,
+# `line_bytes` and `nodes`: the line of a scenario that failed holds every case it generated (1.07 MB for 113 cases at
+# Schemathesis 4.34.4, live run of plan 3 task 3), so a limit of 1 MB skipped exactly the lines that carry the failures
+LIMITS = {"ndjson_bytes": 64 * 1024 * 1024, "line_bytes": 16 * 1024 * 1024, "depth": 64, "nodes": 2000000,
           "cats_files": 5000, "cats_bytes": 4 * 1024 * 1024, "hurl_bytes": 16 * 1024 * 1024, "hurl_files": 1000,
           "hurl_entries": 5000, "invocation_bytes": 65536, "candidates_bytes": 32 * 1024 * 1024,
           "folder_entries": 20000, "checks_per_case": 50}

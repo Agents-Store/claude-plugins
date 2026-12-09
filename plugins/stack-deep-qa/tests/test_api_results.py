@@ -25,6 +25,47 @@ class Base(unittest.TestCase):
         return d
 
 
+class LiveOutput(Base):
+    """The importers on what the pinned tools wrote on the live demo app (Schemathesis 4.34.4, CATS 15.6.0, Hurl 8.1.0):
+    recorded by tests/live, rewritten to demo hosts."""
+
+    def test_schemathesis_ndjson_with_sanitised_headers(self):
+        text = (FIX / "schemathesis/live/events.ndjson").read_text()
+        self.assertIn('"Initialize"', text)
+        self.assertNotIn("Bearer ", text)                                           # Schemathesis filters the header itself
+        d = self.folder({"events.ndjson": text}, tool="schemathesis")
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual((out["skipped"], out["files"]), (0, 1))
+        got = {(c["oracle"], c["route"]) for c in out["candidates"]}
+        self.assertIn(("http-5xx", "POST /rest/user/login"), got)
+        for c in out["candidates"]:
+            self.assertEqual(c["seed"], 7)                                          # from the Initialize line
+            self.assertTrue(c["location"]["uri"].startswith("http://shop.example.test:8080/"), c["location"])
+            self.assertEqual(c["reproductions"], {"passed": 1, "attempts": 1})
+            self.assertNotIn("Bearer", json.dumps(c))
+
+    def test_cats_files_of_every_result_kind(self):
+        d = self.folder({"Test%s.json" % n: (FIX / ("cats/live/Test%s.json" % n)).read_text()
+                         for n in ("Error", "Success", "Warn")}, tool="cats")
+        out = api_results.candidates("cats", d, run_dir=self.run_dir)
+        self.assertEqual((out["skipped"], out["files"]), (0, 3))
+        by_route = {c["route"]: c for c in out["candidates"]}
+        self.assertEqual(by_route["GET /api/Products"]["kind"], "security")         # BypassAuthentication
+        self.assertEqual(by_route["GET /api/Products"]["cwe"], "CWE-287")
+        self.assertEqual(by_route["POST /api/Products"]["kind"], "observation")     # a warning is an observation
+        self.assertEqual(len(out["candidates"]), 2)                                 # the success gives none
+        for c in out["candidates"]:
+            self.assertNotIn("Bearer", json.dumps(c))
+
+    def test_hurl_assert_failure_gives_a_candidate_and_a_runtime_error_gives_none(self):
+        d = self.folder({"report.json": (FIX / "hurl/live/report.json").read_text()}, tool="hurl")
+        out = api_results.candidates("hurl", d, run_dir=self.run_dir)
+        self.assertEqual([(c["oracle"], c["signature"]) for c in out["candidates"]], [("hurl-assert", "catalogue.hurl:15")])
+        report = json.loads((FIX / "hurl/live/report.json").read_text())
+        self.assertEqual(len(report), 2)                                            # runtime-error.hurl is in the report ...
+        self.assertTrue(any(not any(e.get("asserts") for e in f["entries"]) for f in report))   # ... without an assertion
+
+
 class Results(Base):
     def test_schemathesis_ndjson_is_read_tolerantly(self):                     # Review Focus 2
         text = (FIX / "schemathesis/events.ndjson").read_text()
@@ -224,6 +265,22 @@ class HostileInputs(Base):
         out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
         self.assertEqual(out["skipped"], 1)
         self.assertEqual(len(out["candidates"]), 3)
+
+    def test_a_failing_scenario_with_many_cases_is_read(self):               # live: Schemathesis 4.34.4 wrote a line of 1.07 MB
+        # The ScenarioFinished line of a scenario that failed carries every case it generated, and a run with the default
+        # 100 examples makes that line larger than a megabyte: the line that holds the failures must not be the one skipped
+        padding = {"c%d" % i: {"value": {"method": "GET", "path": "/orders", "id": "c%d" % i,
+                                         "headers": {"Authorization": "[Filtered]"}, "query": {"q": "x" * 8000}}}
+                   for i in range(300)}
+        line = {"ScenarioFinished": {"status": "failure", "phase": "fuzzing", "recorder": {
+            "label": "GET /orders", "cases": padding,
+            "checks": {"c1": [{"name": "not_a_server_error", "status": "failure", "message": "500",
+                               "failure_info": {"failure": {"message": "", "operation": "GET /orders"}}}]}}}}
+        text = json.dumps(line) + "\n"
+        self.assertGreater(len(text), 1024 * 1024)
+        d = self.folder({"events.ndjson": text})
+        out = api_results.candidates("schemathesis", d, run_dir=self.run_dir)
+        self.assertEqual((out["skipped"], [c["oracle"] for c in out["candidates"]]), (0, ["http-5xx"]))
 
     def test_hurl_and_cats_shapes_that_are_wrong_are_skipped(self):
         d = self.folder({"report.json": "{}"}, tool="hurl")
