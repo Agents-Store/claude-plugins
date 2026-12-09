@@ -435,12 +435,90 @@ class Api(ApiBase):
         self.assertEqual(api_cmd.check_hurl(base + "  [Options]  \n# a note\ncompressed: true\n\nmax-time: 10\nHTTP 200\n"),
                          "observe")
 
-    def test_a_line_that_starts_with_a_bracket_is_a_header_or_refused(self):       # security review H3
+    def test_a_line_that_opens_like_a_section_header_is_a_header_or_refused(self):    # security review H3
         base = "GET {{base_url}}/x\n"
-        for line in ("[Options", "[Options]x", "[Options] x", "[ Options ]", "[Options]]", "[]", "[1,2]", "[Opt ions]",
-                     "[Options]#c x", "  [Captures", "[Options] # c\n[Options"):
+        for line in ("[Options", "[Options]x", "[Options] x", "[ Options ]", "[Options]]", "[Options ]", "[Options]#c x",
+                     "  [Captures", "[Options] # c\n[Options", "[options]", "[OPTIONS]", "[Foo]", "[Options1]", "[1]",
+                     "[true]", "[null]", "[a]", "[Options][Options]", "\u00a0[Options]"):
             with self.assertRaises(api_cmd.Refused, msg=line):
                 api_cmd.check_hurl(base + line + "\nlocation: true\nHTTP 200\n")
+
+    def test_json_array_bodies_are_accepted(self):                          # Task 12: Hurl 8.1.0 reads these as bodies
+        for text, kind in (('POST {{base_url}}/items\n[{"id": 1}]\nHTTP 201\n', "mutate"),
+                           ('POST {{base_url}}/items\nContent-Type: application/json\n[{"id": 1}, {"id": 2}]\nHTTP 201\n', "mutate"),
+                           ('POST {{base_url}}/items\nAuthorization: Bearer {{token}}\n[1, 2]\nHTTP 201\n', "mutate"),
+                           ("POST {{base_url}}/items\n[]\nHTTP 201\n", "mutate"),
+                           ('PUT {{base_url}}/items\n["a"]\nHTTP 200\n', "mutate"),
+                           ('POST {{base_url}}/items\n\t[{"id": 1}]\nHTTP 201\n', "mutate"),
+                           ('POST {{base_url}}/items\r\n[{"id": 1}]\r\nHTTP 201\r\n', "mutate"),
+                           ("POST {{base_url}}/items\n[\n  [1, 2],\n  [3, 4]\n]\nHTTP 201\n", "mutate"),
+                           ("POST {{base_url}}/items\n[\n[true],\n[null]\n]\nHTTP 201\n", "mutate"),
+                           ('POST {{base_url}}/items\n["[Options]", "location: true"]\nHTTP 201\n', "mutate"),
+                           ('POST {{base_url}}/items\n[{"id": 1}]\nHTTP 201\n[Captures]\nid: jsonpath "$.id"\n[Asserts]\nstatus == 201\n',
+                            "mutate"),
+                           ('POST {{base_url}}/items\n[Options]\ncompressed: true\n[{"id": 1}]\nHTTP 201\n', "mutate"),
+                           ('POST {{base_url}}/items\n[Options]\ncompressed: true\n\n[1, 2]\nHTTP 201\n', "mutate"),
+                           ('POST {{base_url}}/items\n[Cookies]\nsid: {{sid}}\n[{"id": 1}]\nHTTP 201\n', "mutate"),
+                           ('GET {{base_url}}/items\nHTTP 200\n[{"id": 1}]\n', "observe"),
+                           ('GET {{base_url}}/items\nHTTP 200\n[\n  {"id": 1}\n]\n', "observe")):
+            self.assertEqual(api_cmd.check_hurl(text), kind, text)
+
+    def test_a_line_inside_a_body_that_looks_like_a_short_array_is_body_text(self):
+        """Hurl 8.1.0 tries a section only where a body starts: `[3]` as the first body line is a parse error there, as a later line
+        of an array or an object it is JSON. A line with a section name in it stays a header wherever it stands."""
+        post = "POST {{base_url}}/items\n"
+        for text in (post + "[\n  [1, 2],\n  [3]\n]\nHTTP 201\n",
+                     post + "[\n  [true],\n  [null]\n]\nHTTP 201\n",
+                     post + '{\n  "ids":\n  [3]\n}\nHTTP 201\n',
+                     post + "Content-Type: application/json\n[\n  1,\n  [3]\n]\nHTTP 201\n"):
+            self.assertEqual(api_cmd.check_hurl(text), "mutate", text)
+        for text in (post + "[3]\nHTTP 201\n", post + "[true]\nHTTP 201\n", post + "[null]\nHTTP 201\n",
+                     post + "[\n  [options]\n]\nHTTP 201\n", post + "[\n  [Options]\n]\nHTTP 201\n",
+                     post + "[1, 2]\nHTTP 201\n[3]\nGET {{base_url}}/y\nHTTP 200\n"):
+            with self.assertRaises(api_cmd.Refused, msg=text):
+                api_cmd.check_hurl(text)
+
+    def test_a_json_array_body_does_not_end_the_header_rules(self):
+        """A body line is not a header, so the lines under a body are read as before: a request line, a header-shaped line
+        and a credential in a header still count (Hurl 8.1.0 starts a new entry at a request line after a body)."""
+        post = "POST {{base_url}}/items\n"
+        for text in (post + "[1, 2]\nGET http://evil.example.test/\nHTTP 201\n",
+                     post + "[1, 2]\nPOST {{other}}/y\nHTTP 201\n",
+                     post + "[1, 2]\n[Options]\nlocation: true\nHTTP 201\n",
+                     post + "[1, 2]\n[Options] # c\nproxy: http://evil.example.test:3128\nHTTP 201\n",
+                     post + "[\n[Options]\nlocation: true\n]\nHTTP 201\n",
+                     post + "[Options]\nlocation: true\n[1, 2]\nHTTP 201\n",
+                     post + "[1, 2]\nHTTP 201\n[Captures]\nbase_url: jsonpath \"$.u\"\nPOST {{base_url}}/z\nHTTP 201\n",
+                     post + "Authorization: Bearer abcdef0123456789abcdef\n[1, 2]\nHTTP 201\n",
+                     post + "[1, 2]\nHTTP 201\n[1, 2]\nGET http://evil.example.test/\nHTTP 200\n"):
+            with self.assertRaises(api_cmd.Refused, msg=text):
+                api_cmd.check_hurl(text)
+
+    def test_a_header_with_a_comment_is_still_a_header(self):                # security review H3 stays closed
+        base = "GET {{base_url}}/x\n"
+        for header in ("[Options] # c", "[Options]# c", "[Options]#c", "[Options]\t# c", "  [Options]  # c", "[Options] # a # b"):
+            for hidden in ("location: true", "proxy: http://evil.example.test:3128", "connect-to: a:80:evil.example.test:80",
+                           "resolve: a:80:198.51.100.7", "variable: base_url=http://evil.example.test", "output: out"):
+                with self.assertRaises(api_cmd.Refused, msg=(header, hidden)):
+                    api_cmd.check_hurl(base + header + "\n" + hidden + "\nHTTP 200\n")
+            self.assertEqual(api_cmd.check_hurl(base + header + "\ncompressed: true\nHTTP 200\n"), "observe", header)
+        with self.assertRaises(api_cmd.Refused):                              # after an array body the header is still read as one
+            api_cmd.check_hurl('POST {{base_url}}/x\n[{"id": 1}]\n[Options] # c\nlocation: true\nHTTP 201\n')
+
+    def test_unknown_bracket_lines_outside_a_body_are_refused(self):         # FR-3 stays closed
+        for text in ("[1, 2]\nGET {{base_url}}/x\nHTTP 200\n",                  # before the first request there is no body
+                     '[{"id": 1}]\nPOST {{base_url}}/x\nHTTP 200\n',
+                     "# c\n\n[1, 2]\nGET {{base_url}}/x\nHTTP 200\n",
+                     "[Options]\ncompressed: true\nGET {{base_url}}/x\nHTTP 200\n",   # a header before any request
+                     "GET {{base_url}}/x\n[Foo]\nHTTP 200\n",                   # unknown names: Hurl 8.1.0 refuses them too
+                     "GET {{base_url}}/x\n[options]\ncompressed: true\nHTTP 200\n",   # names are case-sensitive in Hurl
+                     "GET {{base_url}}/x\n[basicauth]\nbob: {{pw}}\nHTTP 200\n",
+                     "GET {{base_url}}/x\n[Captures]\nid: jsonpath \"$.id\"\nHTTP 200\n",   # a response section before the response
+                     "GET {{base_url}}/x\nHTTP 200\n[Options]\ncompressed: true\n",       # a request section after it
+                     "GET {{base_url}}/x\nHTTP 200\n[BasicAuth]\nbob: {{pw}}\n",
+                     "GET {{base_url}}/x\nHTTP 200\n[Cookies]\nsid: {{v}}\n"):
+            with self.assertRaises(api_cmd.Refused, msg=text):
+                api_cmd.check_hurl(text)
 
     def test_options_are_an_allow_list_of_the_hurl_8_1_0_keys(self):            # security review H3
         base = "GET {{base_url}}/x\n[Options]\n"
@@ -478,11 +556,17 @@ class Api(ApiBase):
             with self.assertRaises(api_cmd.Refused, msg=option):
                 api_cmd.check_hurl("GET {{base_url}}/x\n[Options]\n%s: 1\nHTTP 200\n" % option)
 
-    def test_hurl_response_lines_need_a_status(self):                         # review Minor 2
-        for line in ("HTTP http://evil.example.com/x", "HTTP evil", "HTTP 20x", "HTTP GET http://evil.example.com/"):
+    def test_hurl_response_lines_need_a_status(self):                         # review Minor 2, LEDGER:272 item 1
+        """Hurl 8.1.0 itself (the pinned image, `hurl --test` without a network): `HTTP <word>`, `HTTP <url>`, `HTTP GET <url>`,
+        `HTTP 20x`, `HTTP 2xx`, `HTTP *x`, a bare `HTTP`, `HTTP/2` and `HTTP/1.1` without a status and `HTTP/2.0 200` are parse errors
+        (exit 2); `HTTP 200`, `HTTP *`, `HTTP/1.0|1.1|2|3 <status or *>`, any run of blanks, a comment and `HTTP 99` are accepted."""
+        for line in ("HTTP http://evil.example.test/x", "HTTP evil", "HTTP 20x", "HTTP 2xx", "HTTP *x", "HTTP GET http://evil.example.test/",
+                     "HTTP", "HTTP ", "HTTP/2", "HTTP/1.1", "HTTP/1.1 ", "HTTP/2.0 200", "HTTP/0.9 200", "HTTP/ 200", "HTTP/4 200",
+                     "HTTP -1", "HTTP 200 x", "HTTP\t# c", "HTTP # 200"):
             with self.assertRaises(api_cmd.Refused, msg=line):
                 api_cmd.check_hurl("GET {{base_url}}/x\n%s\n" % line)
-        for line in ("HTTP 200", "HTTP *", "HTTP/1.1 200", "HTTP/2 404", "HTTP", "HTTP/2", "  HTTP 200 # ok"):
+        for line in ("HTTP 200", "HTTP *", "HTTP/1.0 200", "HTTP/1.1 200", "HTTP/2 404", "HTTP/3 *", "HTTP/1.1 *", "HTTP  200", "HTTP\t200",
+                     "HTTP 99", "HTTP 1000", "HTTP * # c", "  HTTP 200 # ok", "\tHTTP 200"):
             self.assertEqual(api_cmd.check_hurl("GET {{base_url}}/x\n%s\n" % line), "observe", line)
 
     def test_hurl_literal_credentials_are_refused_in_every_section_that_takes_one(self):   # review Minor 3

@@ -96,6 +96,11 @@ HURL_ALLOWED_OPTIONS = (
 HURL_REFUSED_OPTIONS = tuple(key for key in HURL_ALL_OPTIONS if key not in HURL_ALLOWED_OPTIONS)
 NO_SANDBOX_PORT = ("the run's own sandbox publishes no such service port (sandbox.py up, then sandbox.py ports); "
                    "a staging or production host is passed as --target URL")
+# The sections Hurl 8.1.0 accepts, by where they stand (a request has its sections before its body, a response has its own); the names are
+# case-sensitive. `[BasicAuth]` is read by the parser though its error message does not list it.
+HURL_REQUEST_SECTIONS = ("Query", "Form", "Multipart", "Cookies", "Options", "BasicAuth")
+HURL_RESPONSE_SECTIONS = ("Captures", "Asserts")
+_HURL_SECTION_NAMES = tuple(name.lower() for name in HURL_REQUEST_SECTIONS + HURL_RESPONSE_SECTIONS)
 ACTIVE_SCAN = "active-scan"
 PHASES = ("examples", "coverage", "fuzzing", "stateful")
 
@@ -145,8 +150,14 @@ _SPEC_PATH_RE = re.compile(r"/[^\s#]{0,300}", re.ASCII)
 _REQUEST_PATH_RE = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/{}-]{0,300}", re.ASCII)
 _BASE_VAR_RE = re.compile(r"\{\{[ \t]*base_url[ \t]*\}\}")
 _REQUEST_LINE_RE = re.compile(r"[ \t]*([A-Z]+)[ \t]+(\S.*)")
-_RESPONSE_LINE_RE = re.compile(r"[ \t]*HTTP(?:/[0-9.]+)?(?:[ \t]+(?:\*|[0-9]+))?[ \t]*(?:#.*)?")
-_SECTION_LINE_RE = re.compile(r"[ \t]*\[([A-Za-z0-9]+)\][ \t]*(?:#.*)?")      # Hurl: `[Name]`, blanks, an optional comment
+# Hurl 8.1.0 reads a response line as `HTTP`, an optional version from this list, blanks, and a status or `*`: a bare `HTTP`, `HTTP/2`
+# or `HTTP/2.0 200` is a parse error there (checked against the pinned image, see references/hurl.md)
+_RESPONSE_LINE_RE = re.compile(r"[ \t]*HTTP(?:/(?:1\.0|1\.1|2|3))?[ \t]+(?:\*|[0-9]+)[ \t]*(?:#.*)?")
+_HTTP_START_RE = re.compile(r"[ \t]*HTTP(?:[/ \t#]|$)")            # anything else that opens like a response line
+# Hurl: `[Name]`, blanks, an optional comment; leading blanks are spaces and tabs only, and the name is letters and digits with no blank
+# inside the brackets
+_SECTION_LINE_RE = re.compile(r"[ \t]*\[([A-Za-z0-9]+)\][ \t]*(?:#.*)?")
+_SECTION_OPENING_RE = re.compile(r"\s*\[\s*([A-Za-z0-9]+)")        # how a line that is no clean header may still open like one
 _OPTION_LINE_RE = re.compile(r"[ \t]*([A-Za-z0-9._-]+)[ \t]*:(.*)")
 _REFERENCES_ONLY_RE = re.compile(r"\{\{[ \t]*[A-Za-z_][A-Za-z0-9_.-]*[ \t]*\}\}(?::\{\{[ \t]*[A-Za-z_][A-Za-z0-9_.-]*[ \t]*\}\})?")
 _CAPTURE_BASE_RE = re.compile(r"[ \t]*base_url[ \t]*:")
@@ -166,16 +177,29 @@ def check_hurl(text: str) -> str:
     The file is read line by line, as Hurl reads it (a line ends at a line feed). A request line is a method, white
     space and a URL: the method must be in `HURL_METHODS` and the URL must be `{{base_url}}` followed by `/`, `?` or
     the end of the URL, so no absolute URL, scheme-relative URL, other variable or user-info host can reach a
-    request. A section header is `[Name]`, blanks and an optional `#` comment, as in Hurl; any other line that starts
-    with `[` is refused. An `[Options]` key outside `HURL_ALLOWED_OPTIONS`, a capture named `base_url`, a line that
-    starts with `--` and a literal credential in a request header, `[BasicAuth]` or `[Cookies]` (every value there is a `{{name}}` reference, as the masker cannot tell a session id from a locale) are
-    refused. The class is `mutate` when any method is not GET, HEAD or OPTIONS."""
+    request. A response line is `HTTP`, an optional version, and a status or `*`, as in Hurl 8.1.0.
+
+    A section header is `[Name]`, blanks and an optional `#` comment, as in Hurl; the name must be one that Hurl accepts at that
+    place (`HURL_REQUEST_SECTIONS` after a request line, `HURL_RESPONSE_SECTIONS` after a response line). A line that starts with
+    `[` and is no clean header is a body line (a JSON array body such as `[{"id": 1}]`) when a request or a response is open,
+    unless it opens like a header (`[Options`, `[ Options ]`, `[Options]x`): that is refused, so no header can hide the lines under
+    it; before the first request it is refused whatever it holds. Hurl tries a section only where a body starts, so once a body is
+    open a line such as `[3]` is a body line, while `[3]` as the first line of a body is refused (Hurl refuses it too); a line
+    that holds a section name stays a header wherever it stands. A request line is read wherever it stands, body or not (Hurl
+    starts a new entry at one). The file may still be refused by Hurl itself (it parses a whole file before it sends the first
+    request); this function only decides what the plugin lets through.
+
+    An `[Options]` key outside `HURL_ALLOWED_OPTIONS`, a capture named `base_url`, a line that starts with `--` and a literal
+    credential in a request header, `[BasicAuth]` or `[Cookies]` (every value there is a `{{name}}` reference, as the masker cannot
+    tell a session id from a locale) are refused. The class is `mutate` when any method is not GET, HEAD or OPTIONS."""
     if not isinstance(text, str) or len(text) > MAX_HURL_BYTES:
         raise Refused("a Hurl file is at most %d bytes of text" % MAX_HURL_BYTES)
     if text.startswith(chr(0xFEFF)):
         text = text[1:]
     section: Optional[str] = None
+    place: Optional[str] = None             # None before the first request, then "request" or "response"
     headers = False
+    body = False                            # a body is open: its lines (a nested `[3]`) are not section headers
     seen = False
     mutate = False
     for number, raw in enumerate(text.split("\n"), 1):
@@ -187,20 +211,36 @@ def check_hurl(text: str) -> str:
             raise Refused("%s looks like a command-line option: %s" % (where, plain_text(line.strip(), 60)))
         request = _REQUEST_LINE_RE.fullmatch(line)
         if _RESPONSE_LINE_RE.fullmatch(line) is not None:
-            section, headers = None, False
+            section, headers, place, body = None, False, "response", False
+        elif _HTTP_START_RE.match(line) is not None:
+            raise Refused("%s: a response line is HTTP, an optional version (HTTP/1.0, HTTP/1.1, HTTP/2, HTTP/3), blanks and a status "
+                          "or *: %s" % (where, plain_text(line.strip(), 60)))
         elif request is not None:
             method, rest = request.group(1), request.group(2)
             if method not in HURL_METHODS:
                 raise Refused("%s: the method %s is not allowed" % (where, plain_text(method, 20)))
             _check_hurl_url(rest, where)
-            seen, section, headers = True, None, True
+            seen, section, headers, place, body = True, None, True, "request", False
             mutate = mutate or method not in HURL_OBSERVE_METHODS
         elif not line.strip():
             headers = False
-        elif _SECTION_LINE_RE.fullmatch(line) is not None:
-            section, headers = _SECTION_LINE_RE.fullmatch(line).group(1).lower(), False
-        elif line.lstrip().startswith("["):                      # a malformed header would hide the lines under it
-            raise Refused("%s: a line that starts with '[' is a section header: %s" % (where, plain_text(line.strip(), 60)))
+        elif _SECTION_LINE_RE.fullmatch(line) is not None and \
+                (not body or _SECTION_LINE_RE.fullmatch(line).group(1).lower() in _HURL_SECTION_NAMES):
+            name = _SECTION_LINE_RE.fullmatch(line).group(1)
+            valid = {"request": HURL_REQUEST_SECTIONS, "response": HURL_RESPONSE_SECTIONS}.get(place or "", ())
+            if name not in valid:               # an unknown or lower-case name, or one from the other side: Hurl refuses it too
+                raise Refused("%s: Hurl does not accept [%s] %s; accepted there: %s"
+                              % (where, plain_text(name, 30), "before the first request" if place is None else "here",
+                                 ", ".join("[%s]" % item for item in valid) or "none"))
+            section, headers, body = name.lower(), False, False
+        elif line.lstrip().startswith("["):
+            opening = _SECTION_OPENING_RE.match(line)
+            if opening is not None and opening.group(1).lower() in _HURL_SECTION_NAMES:    # a malformed header would hide the lines under it
+                raise Refused("%s: a line that opens like a section header is a section header: %s" % (where, plain_text(line.strip(), 60)))
+            if place is None:
+                raise Refused("%s: a line that starts with '[' is a section header or a body, and no request is open: %s"
+                              % (where, plain_text(line.strip(), 60)))
+            section, headers, body = None, False, True      # a body line (a JSON array): its lines are not options or headers
         elif section == "options":
             if line.lstrip().startswith("#"):
                 continue
@@ -227,6 +267,7 @@ def check_hurl(text: str) -> str:
                 raise Refused("%s: a request header holds a literal credential: use {{token}}" % where)
         elif not line.lstrip().startswith("#"):
             headers = False
+            body = body or (place is not None and section is None)     # a line no rule above owns, with no section open: the body
     if not seen:
         raise Refused("the file holds no request")
     return "mutate" if mutate else "observe"

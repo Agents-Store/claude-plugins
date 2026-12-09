@@ -18,11 +18,31 @@ file must live inside the project (a file elsewhere is refused with exit 2: copy
 
 - A request line is a method from `GET HEAD OPTIONS POST PUT PATCH DELETE` and `{{base_url}}` followed by `/`, `?` or the end.
   No absolute URL, scheme-relative URL, other variable, `{{base_url}}.evil` or user-info host.
-- A response line is `HTTP`, optionally with a version, and a status or `*`.
+- A response line is `HTTP`, an optional version (`HTTP/1.0`, `HTTP/1.1`, `HTTP/2`, `HTTP/3`), blanks and a status or `*`. Hurl 8.1.0
+  itself refuses `HTTP evil`, `HTTP <url>`, `HTTP GET <url>`, `HTTP 20x`, a bare `HTTP`, `HTTP/2` without a status and `HTTP/2.0 200`
+  (parse error, exit 2), and so does the gate.
 - A request header value is a `{{name}}` reference (`Authorization: Bearer {{token}}`), never a literal credential.
-  `[BasicAuth]` and `[Cookies]` lines are a literal name, a colon and a reference.
-- A section header is `[Name]`, optional blanks and an optional `# comment`, as Hurl reads it. Any other line that starts with `[`
-  (an unclosed or padded header, a one-line JSON array) is refused, so no header can hide the lines under it.
+  `[BasicAuth]` and `[Cookies]` lines are a literal name, a colon and a reference. Hurl 8.1.0 accepts a literal there and sends it
+  (`[BasicAuth]` as an `Authorization: Basic` header, though its error message does not list the section), so the refusal is the gate's
+  own rule: the checked file is copied into the run folder, and a credential belongs in the secrets file.
+- A section header is `[Name]`, optional blanks and an optional `# comment`, as Hurl reads it: leading blanks are spaces or tabs, no
+  blank inside the brackets, names are case-sensitive. The name must be one Hurl accepts at that place: `Query`, `Form`, `Multipart`,
+  `Cookies`, `Options`, `BasicAuth` after a request line (before its body), `Captures`, `Asserts` after a response line; any other
+  name, a lower-case name and a header before the first request are refused.
+- A JSON array body is accepted: after a request line, its headers and its sections, or after a response line and its sections, a
+  line that starts with `[` and is no clean header is body text (`[{"id": 1}]`, a multi-line array, an array with nested `[1, 2]` and
+  `[3]` lines). Hurl tries a section only where a body starts, so `[3]`, `[true]` and `[null]` as the first line of a body are a
+  parse error in Hurl and are refused here; write `[3, 4]` or split the array over lines. A line that opens like a header (`[Options`,
+  `[ Options ]`, `[Options]x`, `[Options]]`) is refused wherever it stands, and a line that starts with `[` before the first request
+  is refused, so no header can hide the lines under it. A request line is read wherever it stands, body or not: Hurl starts a new
+  entry at one, so a body cannot carry a second request to another host.
+- The gate decides what the plugin lets through, not what Hurl runs: Hurl parses a whole file before it sends the first request, and a
+  file the gate accepts can still be a parse error there (a section twice, an object body followed by a section, two lines in
+  `[BasicAuth]`, `[1]x`), which ends with Hurl's exit 2 and no traffic. A line in a multi-line string (backticks) or XML body that
+  looks like a request line, a header or an option is read as one and may be refused.
+- How these rules were checked: Hurl 8.1.0 has no dry-run option, so each case ran in the pinned image on a container with no network
+  (`hurl --test --variable base_url=...`, and `hurlfmt --out json` for the parsed structure). Exit 2 is a parse error; exit 3 with
+  "Could not resolve host" is a clean parse that found no route, so nothing was sent. Re-check a rule the same way after a Hurl bump.
 - `[Options]` is an allow-list of the keys Hurl 8.1.0 accepts that cannot send traffic elsewhere or write a file (the match on the
   option name in `packages/hurl_core/src/parser/option.rs` at the tag lists 48 keys): `compressed`, `connect-timeout`,
   `fail-with-body`, `http1.0`, `http1.1`, `http2`, `http2-prior-knowledge`, `http3`, `ipv4`, `ipv6`, `limit-rate`, `max-redirs`,
