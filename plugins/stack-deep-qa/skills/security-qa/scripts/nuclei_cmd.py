@@ -16,9 +16,11 @@ security`, and Nuclei is given that origin and no other:
 
 - `--openapi FILE` is a copy of the project's OpenAPI 3 or Swagger 2 document whose `servers` (or `host`, `basePath` and
   `schemes`) are exactly the guarded target; the servers of the original, of a path and of an operation never reach Nuclei,
-  which sends every request to the server a spec names. A YAML spec is read through the pinned yq container and written as JSON.
+  which sends every request to the server a spec names. The copy also has a placeholder value in every parameter and no `security`
+  (`guarded_spec`): a required parameter with no value ends Nuclei 3.11.1 with exit 1, and a `security` requirement with no header
+  value is fatal, or with `-sfv` a silent skip of every request. A run that sent nothing is `failed` (`log_reasons`). A YAML spec is read through the pinned yq container and written as JSON.
 - `--urls FILE` is a list of URLs, one per line (an app model's pages, with their query strings: they are what Nuclei fuzzes);
-  only the URLs on the target's own origin are written to the list Nuclei reads. The others are dropped and counted, and their
+  only the URLs on the target's own origin are written to the list Nuclei reads, each without its `#fragment` (counted). The others are dropped and counted, and their
   origins are printed so another run can name them as its target: one guarded run per origin.
 
 The container never gets `bridge`. A local target (a loopback address that is one of the run's sandbox ports) is reached through
@@ -35,12 +37,12 @@ scope's (a window limiter lets `N` requests through at once and then waits, so a
 Secrets: `--role ROLE` writes the role's token into a private file (mode 0600, in its own 0700 folder outside `.deep-qa/`) in the
 format Nuclei 3.11.1 documents for authenticated scans, `static: [{type: bearertoken, domains: [<host[:port]>], token}]`, mounted
 read-only at `/cfg/secrets.yaml` and passed as `-sf`. The domain is the target's `host:port` (the default port left out, as Nuclei
-matches it), so the token goes to the target and to no other host. The file is removed when the run ends; the token is on no
+matches it), so the token goes to the target and to no other host. The file is removed when the run ends, SIGTERM and SIGHUP included (`cmdkit.run_main` unwinds on them; only SIGKILL leaves it); the token is on no
 command line, in no input file and not in `invocation.json`. What the target echoed (a token in a response body) is hidden by value
 in the run's folder after the run (`secrets_scrub.scrub_tree`).
 
 The ledger note of a run is `{"scanner": "nuclei", "status", "exit", "results", "seconds"}` (`status` `ran`, `failed` for no
-output file or an exit code other than 0, or `refused`). Nuclei exits 0 when it finishes, with or without findings, and 1 on a fatal
+output file, no target loaded or an exit code other than 0, or `refused`). Nuclei exits 0 when it finishes, with or without findings, and 1 on a fatal
 error. Every attempt leaves a note: the guard's 124 (the time budget, `--max-minutes`) is `failed`, 125 (the guard refused, or
 the engine could not start the container) is `refused`, 126 and 127 are `failed`.
 
@@ -60,7 +62,7 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 _HERE = Path(__file__).resolve().parent
 for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
@@ -76,7 +78,6 @@ import dast_import  # noqa: E402
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
 import scanrun  # noqa: E402
-import secrets_scrub  # noqa: E402
 from secret_file import private_file  # noqa: E402
 
 NUCLEI_TOOL = "nuclei"
@@ -99,15 +100,22 @@ MAX_SPEC_BYTES = 16 * 1024 * 1024
 MAX_LIST_BYTES = 1024 * 1024
 MAX_URLS = 500
 MAX_OTHER_ORIGINS = 5
-MAX_LOG_BYTES = 262144
 RUN_EXIT_CODES = (0,)                   # Nuclei: 0 it finished (findings or none), 1 a fatal error
-GUARD_CODES, GUARD_OUTCOMES = scanrun.GUARD_CODES, scanrun.GUARD_OUTCOMES
 INVOCATION_SCHEMA = "deep-qa/dast-invocation@1"
 HTTP_VERBS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
 
 RUNNER = provision.RUNNER               # patchable, as in provision.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
 
 _CONTAINER_PATH_RE = re.compile(r"/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*", re.ASCII)
+_TARGETS_RE = re.compile(r"Targets loaded for current scan: ([0-9]+)")
+_TEMPLATES_RE = re.compile(r"Templates loaded for current scan: ([0-9]+)")
+# a value for a parameter whose schema gives none, by format and then by type: Nuclei sends one request per operation with a value for
+# every parameter, and a required parameter with none ends the run (a missing value is exit 1, or a silent skip with -sfv)
+UUID_PLACEHOLDER = "-".join(("00000000", "0000", "4000", "8000", "000000000001"))      # joined: a literal one reads as a real id to the gate
+PLACEHOLDER_FORMATS = {"uuid": UUID_PLACEHOLDER, "date": "2026-01-01", "date-time": "2026-01-01T00:00:00Z",
+                       "email": "user@example.test", "uri": "http://example.test/", "url": "http://example.test/",
+                       "hostname": "example.test", "ipv4": "192.0.2.1", "byte": "MQ==", "password": "demo-password"}
+MAX_REF_DEPTH = 8
 
 
 # ---------------------------------------------------------------- the command inside the container
@@ -147,16 +155,90 @@ def nuclei_argv(*, inputs: Path, input_mode: str, rate: Pace, proxy: Optional[st
 
 # ---------------------------------------------------------------- the inputs
 
+def _deref(node: Any, document: Mapping[str, Any]) -> Any:
+    """The object a local `$ref` (`#/a/b/c`) of `document` points to, followed up to `MAX_REF_DEPTH` links; `node` itself when it is
+    not a reference; None when the reference leaves the document or leads nowhere."""
+    for _ in range(MAX_REF_DEPTH):
+        if not (isinstance(node, dict) and isinstance(node.get("$ref"), str)):
+            return node
+        reference = node["$ref"]
+        if not reference.startswith("#/"):
+            return None
+        found: Any = document
+        for part in reference[2:].split("/"):
+            part = part.replace("~1", "/").replace("~0", "~")
+            found = found.get(part) if isinstance(found, dict) else None
+        node = found
+    return None
+
+
+def placeholder(schema: Mapping[str, Any], depth: int = 0) -> Any:
+    """A demo value for a parameter whose schema has none: by format (a UUID, a date, an e-mail), else by type (1, true, a list of
+    one, `{}`, the text `1` padded to `minLength`). It is the value Nuclei sends on a clean request, and the place its templates
+    put their payloads."""
+    kind = schema.get("type")
+    if kind in ("integer", "number"):
+        low, high = schema.get("minimum"), schema.get("maximum")
+        value: Any = low if isinstance(low, (int, float)) and not isinstance(low, bool) and low > 1 else 1
+        if isinstance(high, (int, float)) and not isinstance(high, bool) and high < value:
+            value = high
+        return int(value) if kind == "integer" else value
+    if kind == "boolean":
+        return True
+    if kind == "array":
+        items = schema.get("items")
+        return [placeholder(items, depth + 1)] if isinstance(items, dict) and depth < MAX_REF_DEPTH else []
+    if kind == "object":
+        return {}
+    text = PLACEHOLDER_FORMATS.get(str(schema.get("format")), "1")
+    minimum = schema.get("minLength")
+    if isinstance(minimum, int) and not isinstance(minimum, bool) and len(text) < minimum:
+        text = (text * minimum)[:min(minimum, 64)]
+    return text
+
+
+def _fill_parameter(parameter: Any, document: Mapping[str, Any], swagger: bool) -> None:
+    """Give one parameter (OpenAPI 3: `schema.example`, which is what Nuclei reads; Swagger 2: `default`) a value when its schema
+    names no default, example or enum. A reference is filled where it points. A body parameter is left to Nuclei."""
+    target = _deref(parameter, document)
+    if not isinstance(target, dict) or target.get("in") == "body":
+        return
+    if swagger:
+        if "default" not in target and not target.get("enum"):
+            target["default"] = placeholder(target)
+        return
+    schema = target.get("schema")
+    if isinstance(schema, dict) and "$ref" in schema:
+        resolved = _deref(schema, document)
+        schema = copy.deepcopy(resolved) if isinstance(resolved, dict) else None
+        target["schema"] = schema if schema is not None else {"type": "string"}
+    elif not isinstance(schema, dict):
+        if "content" in target:                       # a parameter that carries a media type instead of a schema
+            return
+        schema = target["schema"] = {"type": "string"}
+    if "default" in schema or "example" in schema or schema.get("enum"):
+        return
+    schema["example"] = target["example"] if "example" in target else placeholder(schema)
+
+
 def guarded_spec(document: object, target: str) -> Tuple[dict, str]:
-    """`(a copy of the OpenAPI 3 or Swagger 2 document that aims at `target` only, the Nuclei input mode)`; ValueError when the
-    document is neither. Nuclei sends each request to a server the spec names, so the servers of the original, of every path
-    and of every operation are removed and replaced by the guarded target, never merged with it."""
+    """`(a copy of the OpenAPI 3 or Swagger 2 document that Nuclei can send and that aims at `target` only, the input mode)`;
+    ValueError when the document is neither.
+
+    Nuclei sends each request to a server the spec names, so the servers of the original, of every path and of every operation are
+    removed and replaced by the guarded target, never merged with it. Two more things in an ordinary spec stop Nuclei 3.11.1
+    before it sends anything, and both are removed here (fix round 1): a parameter whose schema has no default, example or enum
+    ends the run with "Found N missing parameters" and exit 1 (with `-sfv` the request is skipped in silence), so every parameter
+    gets a placeholder value; and a `security` requirement, at the top or on an operation, needs a `-var` for its header (fatal
+    without it, a silent skip of all requests with `-sfv`), so it is removed, and the private secrets file of `--role` is what
+    supplies the header, per domain. The `securitySchemes` themselves stay."""
     if not isinstance(document, dict):
         raise ValueError("the spec is a JSON or YAML object")
     scheme, host, port, path = cmdkit.split_url(target, "the target")
     copied = copy.deepcopy(document)
     base = path.rstrip("/")
     version = copied.get("openapi")
+    swagger = False
     if isinstance(version, str) and version.startswith("3."):
         copied["servers"] = [{"url": cmdkit.show_url(scheme, host, port, base)}]
         mode = "openapi"
@@ -167,38 +249,57 @@ def guarded_spec(document: object, target: str) -> Tuple[dict, str]:
         else:
             copied.pop("basePath", None)              # kin-openapi turns `/` into a server URL that ends in a slash
         copied["schemes"] = [scheme]
-        mode = "swagger"
+        mode, swagger = "swagger", True
     else:
         raise ValueError("the spec is an OpenAPI 3 or a Swagger 2 document (it has no `openapi: 3.x` or `swagger: 2.x`)")
     if not isinstance(copied.get("paths"), dict):
         raise ValueError("the spec has no `paths` object")
+    copied.pop("security", None)
     for item in copied["paths"].values():
-        if isinstance(item, dict):
-            item.pop("servers", None)
-            for verb in HTTP_VERBS:
-                if isinstance(item.get(verb), dict):
-                    item[verb].pop("servers", None)
+        if not isinstance(item, dict):
+            continue
+        item.pop("servers", None)
+        for parameter in item.get("parameters") or []:
+            _fill_parameter(parameter, copied, swagger)
+        for verb in HTTP_VERBS:
+            operation = item.get(verb)
+            if isinstance(operation, dict):
+                operation.pop("servers", None)
+                operation.pop("security", None)
+                for parameter in operation.get("parameters") or []:
+                    _fill_parameter(parameter, copied, swagger)
     return copied, mode
 
 
-def guarded_urls(text: str, target: str) -> Tuple[List[str], int, List[str]]:
-    """`(URLs on the target's origin, how many were dropped, the origins of the dropped ones)` of a list, one URL per line.
+class UrlList(NamedTuple):
+    kept: List[str]
+    dropped: int              # URLs of another origin
+    others: List[str]         # those origins, a few
+    fragments: int            # lines whose `#fragment` was cut off
 
-    A blank line and a `#` comment are skipped; a line that is not a plain http(s) URL (user-info, a fragment, a quote, a space) is
-    a ValueError that names its line; a URL is normalised, kept once, and kept only when its scheme, host and port are the
-    target's: the guard was asked about that origin and no other. At most `MAX_URLS` are kept."""
+
+def guarded_urls(text: str, target: str) -> UrlList:
+    """The URLs of a list, one per line, that may be scanned: those on the target's origin.
+
+    A blank line and a line that starts with `#` are skipped. A `#fragment` is cut off (a single-page app's route, `/#/basket`,
+    names no request of its own: the URL before it stays, once) and counted. A line that is not a plain http(s) URL (user-info, a
+    space or a double quote) is a ValueError that names its line. A URL is normalised, kept once, and kept only when its scheme, host
+    and port are the target's: the guard was asked about that origin and no other. At most `MAX_URLS` are kept."""
     wanted = cmdkit.origin_of(target, "the target")
     kept: List[str] = []
-    dropped = 0
+    dropped = fragments = 0
     others: List[str] = []
     for number, line in enumerate(text.splitlines(), 1):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
+        if "#" in line:
+            line = line.split("#", 1)[0]
+            fragments += 1
         try:
             parts = cmdkit.split_url(line, "line %d" % number, query=True)
         except ValueError:
-            raise ValueError("line %d of the list is not a plain http(s) URL (no user-info, fragment, space or quote): %s"
+            raise ValueError("line %d of the list is not a plain http(s) URL (no user-info, space or double quote; a #fragment is cut off): %s"
                              % (number, plain_text(mask_text(line), 60))) from None
         url = cmdkit.show_url(*parts)
         if cmdkit.origin_of(url, "line %d" % number, query=True) != wanted:
@@ -213,7 +314,23 @@ def guarded_urls(text: str, target: str) -> Tuple[List[str], int, List[str]]:
             raise ValueError("the list holds more than %d URLs of the target: split it" % MAX_URLS)
     if not kept:
         raise ValueError("no URL of the list is on the target's own origin")
-    return kept, dropped, others
+    return UrlList(kept, dropped, others, fragments)
+
+
+def log_reasons(log: str) -> List[str]:
+    """What Nuclei said about its own run that makes it no scan at all, though it exited 0: no target loaded (every request of the
+    input was skipped: a parameter with no value, an authentication it was not given) or no template. A clean zero of results
+    prints the targets; skipping everything does not (checked on 3.11.1: `Scan completed in 6.8ms. No results found.` with no
+    `Targets loaded` line, exit 0, an empty output file)."""
+    reasons: List[str] = []
+    targets = _TARGETS_RE.search(log)
+    if targets is None or int(targets.group(1)) == 0:
+        reasons.append("Nuclei loaded no target: it sent nothing, because the input holds no request it could send "
+                       "(a parameter with no value, or an authentication it was not given)")
+    templates = _TEMPLATES_RE.search(log)
+    if templates is not None and int(templates.group(1)) == 0:
+        reasons.append("Nuclei loaded no template")
+    return reasons
 
 
 def secrets_yaml(token: str, target: str) -> bytes:
@@ -227,13 +344,6 @@ def secrets_yaml(token: str, target: str) -> bytes:
 
 # ---------------------------------------------------------------- state, scope and the route
 
-def _lock() -> dict:
-    try:
-        return provision.load_lock()
-    except provision.IntegrityError as exc:
-        raise Stop(5, "tools.lock.json: %s" % exc)
-
-
 def _judge(root: Path, run_id: str):
     """The guard's own judge for this run: what it allows is what the egress proxy lets through."""
     return scanrun.judge_for(root, run_id)
@@ -241,12 +351,6 @@ def _judge(root: Path, run_id: str):
 
 def _route(root: Path, run_id: str, scope: object, urls: Sequence[str]) -> scanrun.Route:
     return scanrun.choose_route(root, run_id, scope, urls, ACTION_CLASS, _judge(root, run_id))
-
-
-def _image_present(root: Path, lock: dict, environ: Mapping[str, str]) -> bool:
-    code, _out, _err = RUNNER(["docker", "image", "inspect", provision.image_ref(NUCLEI_TOOL, lock)],
-                              env=provision._env(environ), cwd=str(root), timeout=60.0)
-    return code == 0
 
 
 def _templates_folder(lock: dict, environ: Mapping[str, str], dry: bool) -> Path:
@@ -290,7 +394,7 @@ def _out_dir(run_dir: Path, create: bool) -> Tuple[int, Path]:
 
 def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = _need_run(root, args.run)
-    lock = _lock()
+    lock = scanrun.load_lock()
     try:
         target = cmdkit.show_url(*cmdkit.split_url(args.target, "--target"))
     except ValueError as exc:
@@ -300,7 +404,7 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         raise Stop(2, "the time budget is 1 to %d minutes" % MAX_MINUTES)
     _scheme, host, _port = cmdkit.origin_of(target, "--target")
     # the input first: a bad file is a usage error before anything is asked of Docker
-    dropped, others = 0, []                                             # type: Tuple[int, List[str]]
+    extra: Dict[str, object] = {}
     if args.openapi is not None:
         try:
             spec, mode = guarded_spec(_read_spec(root, args.run, args.openapi), target)
@@ -310,15 +414,17 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         if len(text.encode("utf-8")) > MAX_SPEC_BYTES:
             raise Stop(2, "--openapi: the spec is larger than %d bytes once its servers are replaced" % MAX_SPEC_BYTES)
         input_name, count = SPEC_FILE, None
+        extra = {"input": mode}
     else:
         path = cmdkit.file_arg(root, args.urls, "--urls", MAX_LIST_BYTES)
         try:
-            kept, dropped, others = guarded_urls(path.read_text(encoding="utf-8", errors="strict"), target)
+            found = guarded_urls(path.read_text(encoding="utf-8", errors="strict"), target)
         except UnicodeDecodeError:
             raise Stop(2, "--urls is not UTF-8 text")
         except ValueError as exc:
             raise Stop(2, "--urls: %s" % plain_text(str(exc), 200))
-        text, mode, input_name, count = "\n".join(kept) + "\n", "list", LIST_FILE, len(kept)
+        text, mode, input_name, count = "\n".join(found.kept) + "\n", "list", LIST_FILE, len(found.kept)
+        extra = {"input": mode, "urls": count, "dropped": found.dropped, "other_origins": found.others, "fragments": found.fragments}
     scope = _scope(root)
     rate = pace_for(scope, target)
     token = None
@@ -329,7 +435,7 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
             raise Stop(2, plain_text(str(exc), 200))
     route = _route(root, args.run, scope, [target])
     dry = args.dry_run
-    if not dry and not _image_present(root, lock, environ):
+    if not dry and not scanrun.image_present(root, NUCLEI_TOOL, lock, environ, RUNNER):
         raise Stop(4, "the nuclei image is missing: run provision.py install --tool %s --yes (the human must agree)" % NUCLEI_TOOL)
     templates = _templates_folder(lock, environ, dry)
     n, folder = _out_dir(run_dir, create=not dry)
@@ -364,58 +470,31 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
             code, out, err = RUNNER(argv, env=scanrun.guard_env(environ), cwd=str(root), timeout=minutes * 60 + GUARD_SLACK)
             live.code = code
     seconds = round(time.monotonic() - started, 1)
-    with secrets_scrub.active(root):
-        cleaned = secrets_scrub.scrub_tree(folder, root)          # what the target echoed is hidden in Nuclei's own files
-        err_text = secrets_scrub.scrub(err)
-        log = secrets_scrub.scrub("%s\n%s" % (out, err))
-    (folder / "run.log").write_bytes(log.encode("utf-8", "replace")[:MAX_LOG_BYTES])
-    secrets_scrub.note_removed(root, args.run, SURFACE, NUCLEI_TOOL, cleaned)
-    extra: Dict[str, object] = {"input": mode, "urls": count, "dropped": dropped, "other_origins": others}
-    if code in GUARD_CODES:
-        # every attempt is a note, so the report never shows Nuclei as never tried: a timeout and a command that would not start
-        # failed, the guard's 125 (or the engine's, the same number) is a refusal
-        shown, note_status, why = GUARD_OUTCOMES[code]
-        tail = mask_text(err_text.strip()[-300:])
-        if code == 124:
-            _warn("nuclei timed out (exit 124, the budget was %d minutes): its container was removed" % minutes)
-        elif code == 125:
-            _warn("nuclei did not run (exit 125): the guard refused it, or the Docker engine could not start the container: %s" % tail)
-        else:
-            _warn("the guard did not run nuclei (exit %d): %s" % (code, tail))
-        refusal: Dict[str, object] = {"scanner": NUCLEI_TOOL, "status": note_status, "exit": code, "results": 0,
-                                      "seconds": seconds, "error": why + ("; " + tail if tail and code != 124 else "")}
-        scanrun.note(root, args.run, refusal)
-        sys.stdout.write(json.dumps({"tool": NUCLEI_TOOL, "out": str(folder), "exit": code, "status": shown, **extra,
-                                     **cleaned.to_json()}) + "\n")
-        return code
-    reasons: List[str] = []
-    results = 0
-    reported = (folder / JSONL).is_file()
-    if not reported:
-        reasons.append("no output file %s" % JSONL)
-    if code not in RUN_EXIT_CODES:
-        reasons.append("Nuclei exited with %d" % code)
-    failed = bool(reasons)
-    if not failed:
-        try:
-            results = dast_import.count_results(NUCLEI_TOOL, folder)
-        except (ValueError, OSError) as exc:
-            failed = True
-            reasons.append("the output could not be read: %s" % plain_text(str(exc), 100))
-    done: Dict[str, object] = {"scanner": NUCLEI_TOOL, "status": "failed" if failed else "ran", "exit": code,
-                               "results": 0 if failed else results, "seconds": seconds}
-    if failed:
-        tail = secrets_scrub.scrub(err_text.strip()[-300:]) if err_text.strip() else ""
-        done["error"] = "; ".join(reasons + ([tail] if tail else []))
-    scanrun.note(root, args.run, done)
-    sys.stdout.write(json.dumps({"tool": NUCLEI_TOOL, "out": str(folder), **done, **extra, **cleaned.to_json()}) + "\n")
-    if dropped:
+    return_code = scanrun.finish(
+        root, args.run, tool=NUCLEI_TOOL, label="Nuclei", surface=SURFACE, folder=folder, code=code, out=out, err=err, seconds=seconds,
+        ok_codes=RUN_EXIT_CODES, count=lambda: _count(folder), reported=_reported, missing_text="no output file %s" % JSONL,
+        timeout_note="nuclei timed out (exit 124, the budget was %d minutes): its container was removed" % minutes,
+        summary_extra=extra, log_reasons=log_reasons)
+    if extra.get("dropped"):
         _warn("%d URL(s) of the list are not on the target's origin and were not scanned: run again with --target %s"
-              % (dropped, " or ".join(others) if others else "their origin"))
-    if not cleaned.ok:
-        _warn("nuclei left a file that could not be cleaned of a secret value: %s" % ", ".join(cleaned.failed[:3]))
-        return 5
-    return 0
+              % (extra["dropped"], " or ".join(extra["other_origins"]) if extra["other_origins"] else "their origin"))  # type: ignore[arg-type]
+    return return_code
+
+
+def _reported(folder: Path, log: str) -> bool:
+    """Whether Nuclei left its result file, or finished a scan that found nothing and wrote none. Nuclei 3.11.1 creates `-o` even
+    with zero results (seen live: a 0-byte file), but a version that did not would still show `Targets loaded` and `Scan completed`."""
+    if (folder / JSONL).is_file():
+        return True
+    targets = _TARGETS_RE.search(log)
+    return targets is not None and int(targets.group(1)) > 0 and "Scan completed in" in log
+
+
+def _count(folder: Path) -> int:
+    """The result lines of `nuclei.jsonl`; 0 when the scan finished and wrote no file."""
+    if not (folder / JSONL).is_file():
+        return 0
+    return dast_import.count_results(NUCLEI_TOOL, folder)
 
 
 # ---------------------------------------------------------------- command line

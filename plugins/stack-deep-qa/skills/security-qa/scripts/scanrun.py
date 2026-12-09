@@ -1,5 +1,5 @@
-"""What the dynamic scanner wrappers (`zap_cmd.py`, `nuclei_cmd.py`) share: the route to a target, the container's cleanup and
-the outcomes of a guarded run.
+"""What the dynamic scanner wrappers (`zap_cmd.py`, `nuclei_cmd.py`) share: the route to a target, the container's cleanup, the
+outcomes of a guarded run and the end of a run (`finish`: scrub, log, ledger note, printed result).
 
 Every scanner container gets exactly one route to a target:
 
@@ -9,9 +9,14 @@ Every scanner container gets exactly one route to a target:
   action class, `egress.start` starts Squid for exactly those, and the container joins `qa-<run>_egress_in` with its own proxy
   setting pointing at `qa-<run>-egress:3128`.
 
-`session` starts the proxy of a staging route, hands out the network, and in one `finally` removes the run's container of that
-tool by its labels (when the run did not end by itself) and then the proxy with its two networks: a network that a container
-still uses cannot be removed, so the order is part of the contract. Library module, no command line.
+`session` starts the proxy of a staging route, hands out the network, and in a `finally` removes the run's container of that
+tool by its labels (when the run did not end by itself) and then, in an inner `finally` that runs even when that removal raised,
+the proxy with its two networks: a network that a container still uses cannot be removed, so the order is part of the contract.
+
+`finish` is what every wrapper does after the container ran: it hides the role and target secret values in every file of the run's
+tool folder (a file that cannot be cleaned is removed; one that cannot be removed ends the run with exit 5, whatever the guard
+reported), writes `run.log`, writes the ledger note (`{"scanner", "status", "exit", "results", "seconds"}` and `error` when it
+did not run), and prints the result. Library module, no command line.
 """
 from __future__ import annotations
 
@@ -20,23 +25,27 @@ import sys
 sys.dont_write_bytecode = True
 
 import contextlib
+import json
 from pathlib import Path
-from typing import Any, Dict, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
 _HERE = Path(__file__).resolve().parent
 for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from masking import plain_text  # noqa: E402
+from masking import mask_text, plain_text  # noqa: E402
 import cmdkit  # noqa: E402
-from cmdkit import Stop  # noqa: E402
+from cmdkit import Stop, warn  # noqa: E402
 import egress  # noqa: E402
+import provision  # noqa: E402
 import qa_guard  # noqa: E402
 import sandbox  # noqa: E402
+import secrets_scrub  # noqa: E402
 import static_scan  # noqa: E402
 
 LOOPBACK_NAMES = (sandbox.LOOPBACK, "localhost")
+MAX_LOG_BYTES = 262144
 GUARD_CODES = (124, 125, 126, 127)
 # exit code -> (status printed, status of the ledger note, why)
 GUARD_OUTCOMES = {124: ("timeout", "failed", "timed out"),
@@ -50,6 +59,21 @@ class Route:
 
     def __init__(self, kind: str, network: str, proxy: Optional[str], allowed: Sequence["egress.Allowed"] = ()) -> None:
         self.kind, self.network, self.proxy, self.allowed = kind, network, proxy, list(allowed)
+
+
+def load_lock() -> dict:
+    """The parsed tools lock; Stop 5 when it is damaged."""
+    try:
+        return provision.load_lock()
+    except provision.IntegrityError as exc:
+        raise Stop(5, "tools.lock.json: %s" % exc)
+
+
+def image_present(root: Path, tool: str, lock: dict, environ: Mapping[str, str], runner: Any) -> bool:
+    """Whether the pinned image of `tool` is on this machine's Docker engine."""
+    code, _out, _err = runner(["docker", "image", "inspect", provision.image_ref(tool, lock)], env=provision._env(environ),
+                              cwd=str(root), timeout=60.0)
+    return code == 0
 
 
 def judge_for(root: Path, run_id: str):
@@ -105,10 +129,12 @@ def session(root: Path, run_id: str, route: Route, *, lock: dict, runner: Any, t
             current.network = started.network
         yield current
     finally:
-        if current.code is None or current.code == 124:
-            sandbox.remove_tool_containers(root, run_id, runner, tool=tool)
-        if proxy_started:
-            egress.stop(root, run_id, runner)
+        try:
+            if current.code is None or current.code == 124:
+                sandbox.remove_tool_containers(root, run_id, runner, tool=tool)
+        finally:                                       # the proxy and its networks go even when the listing above raised
+            if proxy_started:
+                egress.stop(root, run_id, runner)
 
 
 def labels(run_id: str, tool: str) -> Dict[str, str]:
@@ -129,3 +155,81 @@ def note(root: Path, run_id: str, detail: Mapping[str, object]) -> None:
         static_scan._note(root, run_id, dict(detail))
     except static_scan.Stop as exc:
         raise Stop(exc.code, exc.message)
+
+
+def finish(root: Path, run_id: str, *, tool: str, label: str, surface: str, folder: Path, code: int, out: str, err: str,
+           seconds: float, ok_codes: Sequence[int], count: Callable[[], int], reported: Callable[[Path, str], bool],
+           missing_text: str, timeout_note: str, summary_extra: Optional[Mapping[str, object]] = None,
+           log_reasons: Optional[Callable[[str], List[str]]] = None, notes: Optional[Callable[[int], List[str]]] = None) -> int:
+    """The end of a wrapper's run, after the container ran and `session` cleaned up. Must be called inside
+    `secrets_scrub.active(root)` (`cmdkit.run_main` does).
+
+    Every file below `folder` is cleaned of the role and target secret values (`secrets_scrub.scrub_tree`: a file that cannot
+    be rewritten is removed), `run.log` is written from the scrubbed output, and a ledger note says what happened. The note
+    and the printed JSON `{tool, out, ...}` carry:
+
+    - the guard's own codes (`GUARD_OUTCOMES`: 124 timeout, 125 refused, 126 and 127 failed): `status` of the note and `error`;
+    - otherwise `ran` with `results` (`count()`), unless the tool's exit code is not in `ok_codes`, `reported(folder, log)` says
+      it left no result file, `count()` cannot read it, or `log_reasons(log)` (what the tool said about its own run) names a
+      problem: then `failed` with those reasons and the tail of stderr in `error`, and `results` 0.
+
+    `summary_extra` is merged into the printed JSON; `notes(code)` returns lines (a plan's own errors) added to it as
+    `plan_notes` when it returns any. The result is the exit code: the guard's own, 0, or 5 when a file could not be cleaned or
+    removed, whatever the tool reported (the file may still hold a secret)."""
+    cleaned = secrets_scrub.scrub_tree(folder, root)
+    err_text = secrets_scrub.scrub(err)
+    log = secrets_scrub.scrub("%s\n%s" % (out, err))
+    (folder / "run.log").write_bytes(log.encode("utf-8", "replace")[:MAX_LOG_BYTES])
+    secrets_scrub.note_removed(root, run_id, surface, tool, cleaned)
+    extra = dict(summary_extra or {})
+    if code in GUARD_CODES:
+        # every attempt is a note, so the report never shows a scanner as never tried: a timeout and a command that would not
+        # start failed, the guard's 125 (or the engine's, the same number) is a refusal
+        shown, note_status, why = GUARD_OUTCOMES[code]
+        tail = mask_text(err_text.strip()[-300:])
+        if code == 124:
+            warn(timeout_note)
+        elif code == 125:
+            warn("%s did not run (exit 125): the guard refused it, or the Docker engine could not start the container: %s" % (tool, tail))
+        else:
+            warn("the guard did not run %s (exit %d): %s" % (tool, code, tail))
+        refusal: Dict[str, object] = {"scanner": tool, "status": note_status, "exit": code, "results": 0, "seconds": seconds,
+                                      "error": why + ("; " + tail if tail and code != 124 else "")}
+        note(root, run_id, refusal)
+        sys.stdout.write(json.dumps({"tool": tool, "out": str(folder), "exit": code, "status": shown, **extra,
+                                     **cleaned.to_json()}) + "\n")
+        return _clean_exit(tool, cleaned, code)
+    reasons: List[str] = []
+    results = 0
+    if not reported(folder, log):
+        reasons.append(missing_text)
+    if code not in ok_codes:
+        reasons.append("%s exited with %d" % (label, code))
+    if not reasons:
+        try:
+            results = count()
+        except (ValueError, OSError) as exc:
+            reasons.append("the report could not be read: %s" % plain_text(str(exc), 100))
+    if not reasons and log_reasons is not None:
+        reasons += log_reasons(log)
+    failed = bool(reasons)
+    done: Dict[str, object] = {"scanner": tool, "status": "failed" if failed else "ran", "exit": code,
+                               "results": 0 if failed else results, "seconds": seconds}
+    if failed:
+        tail = secrets_scrub.scrub(err_text.strip()[-300:]) if err_text.strip() else ""
+        done["error"] = "; ".join(reasons + ([tail] if tail else []))
+    note(root, run_id, done)
+    summary: Dict[str, object] = {"tool": tool, "out": str(folder), **done, **extra, **cleaned.to_json()}
+    lines = notes(code) if notes is not None else []
+    if lines:
+        summary["plan_notes"] = lines
+    sys.stdout.write(json.dumps(summary) + "\n")
+    return _clean_exit(tool, cleaned, 0)
+
+
+def _clean_exit(tool: str, cleaned: "secrets_scrub.ScrubReport", code: int) -> int:
+    """`code`, or 5 when a file of the run could not be cleaned of a secret value and could not be removed either."""
+    if cleaned.ok:
+        return code
+    warn("%s left a file that could not be cleaned of a secret value: %s" % (tool, ", ".join(cleaned.failed[:3])))
+    return 5

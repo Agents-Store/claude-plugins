@@ -129,3 +129,13 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 - The route, the proxy, the cleanup order (the tool's container by its labels, then the proxy and its networks), the guard outcomes (124, 125, 126, 127) and the ledger note are shared with ZAP in `scanrun.py`; the URL helpers and the proxy check moved to `cmdkit.py`.
 **Root cause:** The second wrapper would have copied the first one's route and cleanup code, and the fix of one would have missed the other.
 **Severity:** Minor
+
+## 2026-12-09 — security-qa: Nuclei fix round 1 (an ordinary spec, one shared end of a run)
+
+**Problem:** Nuclei 3.11.1 sent nothing for an ordinary OpenAPI spec: a required parameter with no example (every `/items/{id}`) ended the run with exit 1, and a `security` requirement with no header value was fatal, or with `-sfv` a silent skip of every request (exit 0, 0 results, a `ran` note). The live specs had only optional parameters and no `security`, so they passed either way. Smaller things: the end of ZAP's and Nuclei's run was written twice; a failing container listing skipped the proxy cleanup; a guard exit never checked whether a file could be scrubbed; SIGTERM left the 0600 file of a credential; template ids that normalise alike shared one evidence file; one `#/route` URL refused a whole list.
+**Fix:**
+- `guarded_spec` fills a placeholder in every parameter and removes `security` (the secrets file supplies the header); a run whose log shows no `Targets loaded` (or no template) is `failed` with the reason.
+- `scanrun.finish` is the one end of a run for ZAP and Nuclei (scrub, `run.log`, ledger note, printed JSON); a file that cannot be cleaned or removed is exit 5 whatever the guard said. `scanrun.session` removes the proxy in an inner `finally`. `cmdkit.run_main` turns SIGTERM and SIGHUP into `SystemExit`, so the private file goes; only SIGKILL leaves it.
+- The oracle of a rewritten or cut template id ends in 6 hex digits of its sha256; a `#fragment` of a URL list is cut off and counted.
+**Root cause:** The wrapper was tested with specs written to pass, and the second copy of the end-of-run code was never compared with the first.
+**Severity:** Major

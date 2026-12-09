@@ -1,0 +1,193 @@
+"""`scanrun`: what the dynamic scanner wrappers share (the route, the cleanup order, the end of a run). No Docker, no network."""
+from __future__ import annotations
+
+import io
+import json
+import os
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403
+import cmdkit
+import egress
+import provision
+import scanrun
+import secrets_scrub
+
+RUN = "20261209-101500-abcd"
+LOCK = provision.load_lock()
+SCOPE = """version: 1
+project: acme-shop
+capability_level: L0
+lease_budget_eur: 0
+targets:
+  - id: staging
+    kind: host
+    match: shop.example.test
+    env: staging
+    classes: [observe, mutate, active-scan]
+    rate: {rps: 5, burst: 10}
+roles:
+  - name: alice
+    token: ${DEEP_QA_ALICE_TOKEN}
+"""
+TOKEN = "tok-alice-example"
+STAGING = scanrun.Route("staging", egress.network_in(RUN), "http://%s:3128" % egress.proxy_name(RUN), [egress.Allowed("shop.example.test", 80)])
+SANDBOX = scanrun.Route("sandbox", "container:qa-%s-fwd" % RUN, None)
+
+
+class Session(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.calls = []
+        fake_start = lambda root, run_id, allowed, **kw: (self.calls.append("start"), egress.Egress(egress.network_in(run_id), "http://x:3128", "x"))[1]
+        fake_stop = lambda root, run_id, runner=None: self.calls.append("stop") or 0
+        for patch in (mock.patch.object(scanrun.egress, "start", fake_start), mock.patch.object(scanrun.egress, "stop", fake_stop),
+                      mock.patch.object(scanrun.sandbox, "remove_tool_containers", lambda *a, **k: self.calls.append("rm") or 0)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_session(self, route, code):
+        with scanrun.session(self.root, RUN, route, lock=LOCK, runner=None, tool="zap") as live:
+            self.calls.append("run:" + live.network)
+            live.code = code
+
+    def test_a_normal_staging_run_stops_the_proxy_and_removes_no_container(self):
+        self.run_session(STAGING, 0)
+        self.assertEqual(self.calls, ["start", "run:" + egress.network_in(RUN), "stop"])
+
+    def test_a_timeout_removes_the_container_before_the_proxy(self):
+        self.run_session(STAGING, 124)
+        self.assertEqual(self.calls, ["start", "run:" + egress.network_in(RUN), "rm", "stop"])
+
+    def test_a_sandbox_run_has_no_proxy(self):
+        self.run_session(SANDBOX, 124)
+        self.assertEqual(self.calls, ["run:container:qa-%s-fwd" % RUN, "rm"])
+
+    def test_the_proxy_goes_even_when_the_container_listing_raises(self):             # fix round 1, item 3
+        with mock.patch.object(scanrun.sandbox, "remove_tool_containers", side_effect=OSError("the listing broke")):
+            with self.assertRaises(OSError):
+                self.run_session(STAGING, None)
+        self.assertEqual(self.calls, ["start", "run:" + egress.network_in(RUN), "stop"])
+
+    def test_the_proxy_goes_when_the_block_raised_and_the_listing_raises_too(self):
+        with mock.patch.object(scanrun.sandbox, "remove_tool_containers", side_effect=RuntimeError("listing")):
+            with self.assertRaises(RuntimeError):
+                with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="zap"):
+                    raise KeyboardInterrupt()
+        self.assertEqual(self.calls, ["start", "stop"])
+
+    def test_a_proxy_that_does_not_start_is_exit_4_and_leaves_nothing_to_stop(self):
+        with mock.patch.object(scanrun.egress, "start", side_effect=egress.EgressError("no image")):
+            with self.assertRaises(cmdkit.Stop) as raised:
+                self.run_session(STAGING, 0)
+        self.assertEqual(raised.exception.code, 4)
+        self.assertNotIn("stop", self.calls)
+
+
+class Finish(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/scope.yml": SCOPE})
+        self.folder = self.root / ".deep-qa/runs" / RUN / "dast" / "demo" / "1"
+        self.folder.mkdir(parents=True)
+        self.notes = []
+        self.out = io.StringIO()
+        self.err = io.StringIO()
+        for patch in (mock.patch.object(scanrun.static_scan, "_note", lambda root, run, detail: self.notes.append(dict(detail))),
+                      mock.patch.dict(os.environ, {"DEEP_QA_ALICE_TOKEN": TOKEN}), mock.patch("sys.stdout", self.out),
+                      mock.patch("sys.stderr", self.err)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        secrets_scrub.clear_cache()
+        self.addCleanup(secrets_scrub.clear_cache)
+
+    def finish(self, code=0, *, out="out", err="err", count=lambda: 3, report=True, **kw):
+        if report:
+            (self.folder / "report.txt").write_text("report")
+        args = dict(tool="demo", label="Demo", surface="security", folder=self.folder, code=code, out=out, err=err, seconds=1.5,
+                    ok_codes=(0,), count=count, reported=lambda folder, log: (folder / "report.txt").is_file(),
+                    missing_text="no report file report.txt", timeout_note="demo timed out: its container was removed")
+        args.update(kw)
+        with secrets_scrub.active(self.root):
+            rc = scanrun.finish(self.root, RUN, **args)
+        lines = [l for l in self.out.getvalue().splitlines() if l.startswith("{")]
+        return rc, (json.loads(lines[-1]) if lines else {})
+
+    def test_a_run_that_reported_is_ran_with_its_result_count(self):
+        rc, summary = self.finish()
+        self.assertEqual(rc, 0)
+        note = self.notes[-1]
+        self.assertEqual(set(note), {"scanner", "status", "exit", "results", "seconds"})
+        self.assertEqual((note["scanner"], note["status"], note["exit"], note["results"], note["seconds"]), ("demo", "ran", 0, 3, 1.5))
+        self.assertEqual((summary["tool"], summary["status"], summary["out"]), ("demo", "ran", str(self.folder)))
+        self.assertEqual((self.folder / "run.log").read_text(), "out\nerr")
+
+    def test_an_exit_code_that_does_not_count_or_a_missing_report_is_failed_and_says_why(self):
+        rc, summary = self.finish(2, err="the tool said no")
+        self.assertEqual((rc, self.notes[-1]["status"], self.notes[-1]["results"], summary["status"]), (0, "failed", 0, "failed"))
+        self.assertIn("Demo exited with 2", self.notes[-1]["error"])
+        self.assertIn("the tool said no", self.notes[-1]["error"])
+        (self.folder / "report.txt").unlink()
+        self.finish(0, report=False)
+        self.assertEqual(self.notes[-1]["status"], "failed")
+        self.assertIn("no report file report.txt", self.notes[-1]["error"])
+
+    def test_a_counter_that_cannot_read_the_report_fails_the_run(self):
+        def broken():
+            raise ValueError("not a report")
+        self.finish(count=broken)
+        self.assertEqual(self.notes[-1]["status"], "failed")
+        self.assertIn("could not be read: not a report", self.notes[-1]["error"])
+
+    def test_a_reason_from_the_tools_own_log_fails_a_run_that_looked_fine(self):          # fix round 1, item 1
+        seen = []
+        self.finish(err="[INF] nothing", log_reasons=lambda log: seen.append(log) or ["Demo sent no request"])
+        self.assertEqual((self.notes[-1]["status"], self.notes[-1]["results"]), ("failed", 0))
+        self.assertIn("Demo sent no request", self.notes[-1]["error"])
+        self.assertIn("[INF] nothing", seen[0])
+        self.finish(err="[INF] fine", log_reasons=lambda log: [])
+        self.assertEqual(self.notes[-1]["status"], "ran")
+
+    def test_every_guard_outcome_is_a_note_and_its_own_status(self):
+        want = {124: ("failed", "timeout", "timed out"), 125: ("refused", "refused", "refused"),
+                126: ("failed", "failed", "could not be executed"), 127: ("failed", "failed", "not found")}
+        for code, (note_status, shown, words) in want.items():
+            rc, summary = self.finish(code)
+            note = self.notes[-1]
+            self.assertEqual((rc, note["status"], note["exit"], note["results"], summary["status"]), (code, note_status, code, 0, shown))
+            self.assertIn(words, note["error"])
+        self.assertIn("demo timed out", self.err.getvalue())
+
+    def test_summary_extra_and_notes_reach_the_printed_result(self):
+        rc, summary = self.finish(2, ok_codes=(0, 1, 2), summary_extra={"input": "list", "urls": 3},
+                                  notes=lambda code: ["warning: from the plan"] if code in (1, 2) else [])
+        self.assertEqual((summary["input"], summary["urls"], summary["plan_notes"], summary["status"]), ("list", 3, ["warning: from the plan"], "ran"))
+        self.assertNotIn("plan_notes", self.notes[-1])
+
+    def test_the_role_token_is_hidden_in_every_file_of_the_folder_and_in_the_log(self):
+        (self.folder / "report.txt").write_text("echo %s" % TOKEN)
+        rc, _ = self.finish(0, err="denied %s" % TOKEN, report=False)
+        self.assertEqual(rc, 0)
+        self.assertNotIn(TOKEN, (self.folder / "report.txt").read_text())
+        self.assertNotIn(TOKEN, (self.folder / "run.log").read_text())
+        self.assertNotIn(TOKEN, json.dumps(self.notes))
+
+    def test_a_file_that_could_not_be_cleaned_is_exit_5_whatever_the_guard_code(self):       # fix round 1, item 4
+        stuck = secrets_scrub.ScrubReport()
+        stuck.failed.append("report.txt")
+        for code in (0, 124, 125, 126, 127):
+            self.err.truncate(0)
+            self.err.seek(0)
+            with mock.patch.object(secrets_scrub, "scrub_tree", lambda folder, root=None, **kw: stuck):
+                rc, summary = self.finish(code)
+            self.assertEqual(rc, 5, code)
+            self.assertEqual(summary["failed"], ["report.txt"], code)
+            self.assertIn("could not be cleaned", self.err.getvalue(), code)
+            self.assertTrue(self.notes, code)                                              # the attempt is a note all the same
+
+    def test_a_file_that_cannot_be_rewritten_is_removed_and_the_run_goes_on(self):
+        (self.folder / "report.txt").write_text("echo %s" % TOKEN)
+        removed = secrets_scrub.ScrubReport()
+        removed.removed.append(("report.txt", "could not be rewritten"))
+        with mock.patch.object(secrets_scrub, "scrub_tree", lambda folder, root=None, **kw: removed):
+            rc, summary = self.finish(124, report=False)
+        self.assertEqual((rc, summary["removed"][0]["file"]), (124, "report.txt"))

@@ -11,10 +11,12 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import contextlib
 import os
 import re
+import signal
 from pathlib import Path
-from typing import Callable, Mapping, Optional, Sequence, Tuple, Type
+from typing import Callable, Iterator, Mapping, Optional, Sequence, Tuple, Type
 from urllib.parse import urlsplit
 
 from common import paths
@@ -146,10 +148,32 @@ def container_name(path: Path, what: str) -> str:
     return path.name
 
 
+@contextlib.contextmanager
+def unwind_on_signals() -> Iterator[None]:
+    """Turn SIGTERM and SIGHUP into `SystemExit(128 + signal)` for the duration of the block, so that a command that is told to
+    stop unwinds like one that raised: its `with` blocks and `finally` clauses run, which removes the private file that holds
+    a credential and the container and proxy of the run. Python's default for these signals ends the process at once and skips
+    all of them; only SIGKILL cannot be handled. The caller's handlers come back afterwards. Outside the main thread a handler
+    cannot be installed, and the block runs as it is."""
+    previous = {}
+    try:
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            def raise_exit(received, frame, number=number):
+                raise SystemExit(128 + int(received))
+            previous[number] = signal.signal(number, raise_exit)
+    except ValueError:                       # not the main thread
+        pass
+    try:
+        yield
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
 def run_main(build_parser: Callable[[], argparse.ArgumentParser], argv: Optional[Sequence[str]],
              extra_exits: Optional[Mapping[Type[Exception], int]] = None) -> int:
     """The `main` of a command wrapper: parse, resolve `--root`, check the state folder, run `args.func(args, root, environ)`
-    inside `secrets_scrub.active(root)` and turn the failures into exit codes (`Stop` its own, a state-folder problem 5, a
+    inside `secrets_scrub.active(root)` and `unwind_on_signals` and turn the failures into exit codes (`Stop` its own, a state-folder problem 5, a
     ValueError 2, an OSError 5, and `extra_exits` for the wrapper's own exceptions)."""
     try:
         args = build_parser().parse_args(None if argv is None else list(argv))
@@ -160,7 +184,7 @@ def run_main(build_parser: Callable[[], argparse.ArgumentParser], argv: Optional
         if not root.is_dir():
             raise Stop(2, "--root is not a directory")
         paths.check_state_dir(root)
-        with secrets_scrub.active(root):
+        with unwind_on_signals(), secrets_scrub.active(root):
             return int(args.func(args, root, os.environ))
     except Stop as exc:
         warn(exc.message)

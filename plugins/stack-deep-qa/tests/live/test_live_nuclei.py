@@ -161,32 +161,48 @@ class NucleiOnJuiceShop(unittest.TestCase):
         self.assertEqual(sandbox.tool_containers(live.root, live.run_id), [])            # the container is gone (--rm)
         self.assertEqual(live.labelled()["containers"].count("nuclei"), 0)
 
-    def test_a_dast_run_over_an_openapi_spec_aims_at_the_target_whatever_the_spec_says(self):
+    def test_a_dast_run_over_an_ordinary_openapi_spec_sends_requests_whatever_the_spec_says(self):
+        """An ordinary spec has a required path parameter with no example and a `security` requirement; Nuclei 3.11.1 exits 1 on the
+        first and ends in a silent skip of every request on the second. The wrapper's copy has neither problem."""
         live = self.live
         with_rate(live, 40, burst=80)
         spec = {"openapi": "3.0.3", "info": {"title": "Demo shop", "version": "1"}, "servers": [{"url": "https://prod.example.test/api"}],
-                "paths": {"/rest/products/search": {"get": {"parameters": [{"name": "q", "in": "query", "required": False,
+                "security": [{"bearerAuth": []}],
+                "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}}},
+                "paths": {"/rest/products/search": {"get": {"parameters": [{"name": "q", "in": "query", "required": True,
                                                                                "schema": {"type": "string"}}],
                                                             "responses": {"200": {"description": "ok"}}}},
-                          "/rest/user/login": {"servers": [{"url": "https://elsewhere.example.test"}], "post": {
+                          "/rest/products/{id}/reviews": {"servers": [{"url": "https://elsewhere.example.test"}], "get": {
+                              "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                              "responses": {"200": {"description": "ok"}}}},
+                          "/rest/user/login": {"post": {"security": [],
                               "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {
                                   "email": {"type": "string"}, "password": {"type": "string"}}}}}},
                               "responses": {"200": {"description": "ok"}}}}}}
         (live.root / "api.json").write_text(json.dumps(spec), encoding="utf-8")
-        started = time.monotonic()
-        code, out, err = nuclei(live, "--target", self.base, "--openapi", "api.json", "--max-minutes", "10")
-        seconds = time.monotonic() - started
-        self.assertEqual(code, 0, err[-800:])
-        self.assertEqual((out["status"], out["exit"], out["input"]), ("ran", 0, "openapi"), out)
-        folder = live.runs_dir() / "dast" / "nuclei" / "1"
-        written = json.loads((folder / "spec.json").read_text())
-        self.assertEqual(written["servers"], [{"url": self.base.rstrip("/")}])
-        self.assertNotIn("example.test", (folder / "spec.json").read_text())
-        log = (folder / "run.log").read_text()
-        print("openapi run: %.0f s, exit %s, %s results; log tail: %s" % (seconds, out["exit"], out["results"], " | ".join(log.strip().splitlines()[-3:])[:300]))
-        found = dast_import.candidates("nuclei", folder, run_dir=live.runs_dir())
-        print("openapi candidates: %d (%s)" % (len(found["candidates"]), ", ".join(sorted({c["oracle"] for c in found["candidates"]}))[:300]))
-        self.assertNotIn("no URL", log)
+        for number, extra in ((1, ()), (2, ("--role", "shopper"))):
+            started = time.monotonic()
+            code, out, err = nuclei(live, "--target", self.base, "--openapi", "api.json", "--max-minutes", "10", *extra)
+            seconds = time.monotonic() - started
+            self.assertEqual(code, 0, err[-800:])
+            self.assertEqual((out["status"], out["exit"], out["input"]), ("ran", 0, "openapi"), out)
+            folder = live.runs_dir() / "dast" / "nuclei" / str(number)
+            written = json.loads((folder / "spec.json").read_text())
+            self.assertEqual(written["servers"], [{"url": self.base.rstrip("/")}])
+            self.assertNotIn("example.test", (folder / "spec.json").read_text())
+            self.assertNotIn("security", written)
+            log = (folder / "run.log").read_text()
+            loaded = re.search(r"Targets loaded for current scan: ([0-9]+)", log)
+            self.assertIsNotNone(loaded, log[-600:])
+            self.assertGreaterEqual(int(loaded.group(1)), 3)                      # a request per operation was loaded, none skipped
+            exists = (folder / "nuclei.jsonl").exists()
+            print("ordinary spec %s: %.0f s, exit %s, %s results, targets loaded %s, nuclei.jsonl exists: %s (%d bytes)"
+                  % ("with a role" if extra else "without a role", seconds, out["exit"], out["results"], loaded.group(1), exists,
+                     (folder / "nuclei.jsonl").stat().st_size if exists else -1))
+            if out["results"] == 0:
+                self.assertTrue(exists, "Nuclei 3.11.1 writes -o even with no results; the wrapper copes with a version that does not")
+            found = dast_import.candidates("nuclei", folder, run_dir=live.runs_dir())
+            print("ordinary spec candidates: %d (%s)" % (len(found["candidates"]), ", ".join(sorted({c["oracle"] for c in found["candidates"]}))[:200]))
 
 
 class NucleiAuth(unittest.TestCase):
@@ -228,6 +244,32 @@ class NucleiAuth(unittest.TestCase):
         folder = live.runs_dir() / "dast" / "nuclei" / "2"
         self.assertNotIn(token, (folder / "invocation.json").read_text())
 
+
+    def test_a_spec_with_a_path_parameter_and_a_bearer_requirement_is_sent_with_and_without_a_role(self):
+        live = self.live
+        with_rate(live, 20, burst=40)
+        container = service_container(live, "headers")
+        target = live.url("headers", 8080) + "/"
+        token = live.env[harness.ROLE_TOKEN_ENV]
+        spec = {"openapi": "3.0.3", "info": {"title": "Demo", "version": "1"}, "servers": [{"url": "https://prod.example.test/api"}],
+                "security": [{"bearerAuth": []}], "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"}}},
+                "paths": {"/items/{id}": {"get": {"parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}},
+                                                                   {"name": "q", "in": "query", "required": True, "schema": {"type": "string"}}],
+                                                  "responses": {"200": {"description": "ok"}}}}}}
+        (live.root / "api.json").write_text(json.dumps(spec), encoding="utf-8")
+        code, out, err = nuclei(live, "--target", target, "--openapi", "api.json", "--max-minutes", "5")
+        self.assertEqual((code, out["status"]), (0, "ran"), err[-500:])
+        plain = request_log(container)
+        self.assertGreater(len(plain), 10, plain)                                            # requests were sent, not skipped
+        self.assertTrue(all(line.endswith("auth=absent") for _t, line in plain), sorted({l for _t, l in plain})[:5])
+        code, out, err = nuclei(live, "--target", target, "--openapi", "api.json", "--max-minutes", "5", "--role", "shopper")
+        self.assertEqual((code, out["status"]), (0, "ran"), err[-500:])
+        authenticated = request_log(container)[len(plain):]
+        self.assertGreater(len(authenticated), 10, authenticated)
+        expected = "auth=present scheme=Bearer len=%d" % len("Bearer " + token)
+        self.assertEqual({line.split(" ", 2)[2] for _t, line in authenticated}, {expected})
+        print("spec with a path parameter and bearer security: %d requests without a role (none authenticated), %d with the role (all '%s')"
+              % (len(plain), len(authenticated), expected.replace(str(len("Bearer " + token)), "N")))
 
     def test_an_openapi_spec_is_sent_to_the_target_whatever_servers_it_names(self):
         live = self.live

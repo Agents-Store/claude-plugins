@@ -25,7 +25,8 @@ a target whose scope rate is under 1 a second is refused: exit 4, a ledger note 
 
 Secrets: ZAP reads its authentication header only from its process environment. `--role ROLE` puts
 `ZAP_AUTH_HEADER_VALUE=Bearer <token>` and `ZAP_AUTH_HEADER_SITE=<target host>` into a private file (mode 0600, outside
-`.deep-qa/`) that `docker run --env-file` reads; the file is removed when the run ends. Nothing secret is on a command line,
+`.deep-qa/`) that `docker run --env-file` reads; the file is removed when the run ends, SIGTERM and SIGHUP included (`cmdkit.run_main` unwinds on them; only SIGKILL
+leaves it). Nothing secret is on a command line,
 in the plan or in `invocation.json`. What the target echoed (a token in a response body) is hidden by value in the run's
 folder after the run (`secrets_scrub.scrub_tree`).
 
@@ -59,15 +60,14 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
         sys.path.insert(0, str(_folder))
 
 from common import Pace, guarded, pace_for, role_token, write_json_atomic  # noqa: E402
-from masking import mask_text, plain_text  # noqa: E402
+from masking import plain_text  # noqa: E402
 import dast_import  # noqa: E402
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
 import scanrun  # noqa: E402
-import secrets_scrub  # noqa: E402
 from secret_file import private_file  # noqa: E402
 import cmdkit  # noqa: E402
-from cmdkit import Stop, need_run as _need_run, need_scope as _scope, warn as _warn  # noqa: E402
+from cmdkit import Stop, need_run as _need_run, need_scope as _scope  # noqa: E402
 
 ZAP_TOOL = "zap"
 SURFACE = "security"
@@ -90,9 +90,7 @@ MIN_PER_MINUTE = 60                     # the Network add-on's cap is whole requ
 PLAN_MARGIN_MINUTES = 5                 # the plan's hard stop is this long after its jobs' own caps
 RUNNER_MARGIN_SECONDS = 180.0           # the runner waits this long after the plan's hard stop
 MAX_SPEC_BYTES = 16 * 1024 * 1024
-MAX_LOG_BYTES = 262144
 PLAN_EXIT_CODES = (0, 1, 2)             # ZAP: clean, an error in the plan, warnings
-GUARD_CODES, GUARD_OUTCOMES = scanrun.GUARD_CODES, scanrun.GUARD_OUTCOMES
 
 RUNNER = provision.RUNNER               # patchable, as in provision.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
 
@@ -257,22 +255,9 @@ def _per_second(rate: Pace) -> str:
     return ("%.2f" % (rate.per_minute / 60.0)).rstrip("0").rstrip(".")
 
 
-def _lock() -> dict:
-    try:
-        return provision.load_lock()
-    except provision.IntegrityError as exc:
-        raise Stop(5, "tools.lock.json: %s" % exc)
-
-
 def _judge(root: Path, run_id: str):
     """The guard's own judge for this run: what it allows is what the egress proxy lets through."""
     return scanrun.judge_for(root, run_id)
-
-
-def _image_present(root: Path, lock: dict, environ: Mapping[str, str]) -> bool:
-    code, _out, _err = RUNNER(["docker", "image", "inspect", provision.image_ref(ZAP_TOOL, lock)],
-                              env=provision._env(environ), cwd=str(root), timeout=60.0)
-    return code == 0
 
 
 def _spec_file(root: Path, value: str) -> Path:
@@ -302,7 +287,7 @@ def _labels(run_id: str) -> Dict[str, str]:
 
 def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = _need_run(root, args.run)
-    lock = _lock()
+    lock = scanrun.load_lock()
     try:
         urls = [_show(*_split(args.target, "--target"))]
         caps = budget(args.mode, args.ajax, args.max_minutes)
@@ -344,7 +329,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             raise Stop(2, plain_text(str(exc), 200))
     route = _route(root, args.run, scope, urls)
     dry = args.dry_run
-    if not dry and not _image_present(root, lock, environ):
+    if not dry and not scanrun.image_present(root, ZAP_TOOL, lock, environ, RUNNER):
         raise Stop(4, "the zap image is missing: run provision.py install --tool zap (the human must agree)")
     try:
         text = plan_yaml([target], mode=args.mode, openapi=openapi, graphql=graphql, rate=rate, auth=token is not None,
@@ -384,59 +369,12 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             code, out, err = RUNNER(argv, env=scanrun.guard_env(environ), cwd=str(root), timeout=runner_timeout)
             live.code = code
     seconds = round(time.monotonic() - started, 1)
-    with secrets_scrub.active(root):
-        cleaned = secrets_scrub.scrub_tree(folder, root)          # what the target echoed is hidden in ZAP's own files
-        err_text = secrets_scrub.scrub(err)
-        log = secrets_scrub.scrub("%s\n%s" % (out, err))
-    (folder / "run.log").write_bytes(log.encode("utf-8", "replace")[:MAX_LOG_BYTES])
-    secrets_scrub.note_removed(root, args.run, SURFACE, ZAP_TOOL, cleaned)
-    if code in GUARD_CODES:
-        # every attempt is a note, so the report never shows ZAP as never tried: a timeout and a command that would not start
-        # failed, the guard's 125 (or the engine's, the same number) is a refusal
-        shown, note_status, why = GUARD_OUTCOMES[code]
-        tail = mask_text(err_text.strip()[-300:])
-        if code == 124:
-            _warn("zap timed out (exit 124): its container was removed")
-        elif code == 125:
-            _warn("zap did not run (exit 125): the guard refused it, or the Docker engine could not start the container: %s" % tail)
-        else:
-            _warn("the guard did not run zap (exit %d): %s" % (code, tail))
-        refusal: Dict[str, object] = {"scanner": ZAP_TOOL, "status": note_status, "exit": code, "results": 0,
-                                      "seconds": seconds, "error": why + ("; " + tail if tail and code != 124 else "")}
-        scanrun.note(root, args.run, refusal)
-        sys.stdout.write(json.dumps({"tool": ZAP_TOOL, "out": str(folder), "exit": code, "status": shown,
-                                     **cleaned.to_json()}) + "\n")
-        return code
-    reasons: List[str] = []
-    results = 0
-    reported = (folder / (JSON_REPORT + ".json")).is_file()
-    if not reported:
-        reasons.append("no report file %s.json" % JSON_REPORT)
-    if code not in PLAN_EXIT_CODES:
-        reasons.append("ZAP exited with %d" % code)
-    failed = bool(reasons)
-    if not failed:
-        try:
-            results = dast_import.count_results(ZAP_TOOL, folder)
-        except (ValueError, OSError) as exc:
-            failed = True
-            reasons.append("the report could not be read: %s" % plain_text(str(exc), 100))
-    done: Dict[str, object] = {"scanner": ZAP_TOOL, "status": "failed" if failed else "ran", "exit": code,
-                               "results": 0 if failed else results, "seconds": seconds}
-    if failed:
-        tail = secrets_scrub.scrub(err_text.strip()[-300:]) if err_text.strip() else ""
-        done["error"] = "; ".join(reasons + ([tail] if tail else []))
-    scanrun.note(root, args.run, done)
-    summary: Dict[str, object] = {"tool": ZAP_TOOL, "out": str(folder), **done, **cleaned.to_json()}
-    if code in (1, 2):                                  # ZAP says what in the plan it did not like
-        notes = dast_import.plan_notes(ZAP_TOOL, folder)
-        if notes:
-            summary["plan_notes"] = notes
-    sys.stdout.write(json.dumps(summary) + "\n")
-    if not cleaned.ok:
-        _warn("zap left a file that could not be cleaned of a secret value: %s" % ", ".join(cleaned.failed[:3]))
-        return 5
-    return 0
+    return scanrun.finish(
+        root, args.run, tool=ZAP_TOOL, label="ZAP", surface=SURFACE, folder=folder, code=code, out=out, err=err, seconds=seconds,
+        ok_codes=PLAN_EXIT_CODES, count=lambda: dast_import.count_results(ZAP_TOOL, folder),
+        reported=lambda where, log: (where / (JSON_REPORT + ".json")).is_file(), missing_text="no report file %s.json" % JSON_REPORT,
+        timeout_note="zap timed out (exit 124): its container was removed",
+        notes=lambda exit_code: dast_import.plan_notes(ZAP_TOOL, folder) if exit_code in (1, 2) else [])
 
 
 # ---------------------------------------------------------------- command line

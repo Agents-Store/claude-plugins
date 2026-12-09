@@ -24,10 +24,13 @@ candidates (`candidates/dast-nuclei.json`) with evidence under `evidence/dast/nu
 | Option | Meaning |
 |---|---|
 | `--target URL` | the one origin to scan; the guard is asked about exactly this URL |
-| `--openapi FILE` | an OpenAPI 3 or Swagger 2 file inside the project (JSON, or YAML, which the pinned yq reads). Nuclei is given a copy whose servers are the target and nothing else; the servers of the file, of its paths and of its operations are removed |
+| `--openapi FILE` | an OpenAPI 3 or Swagger 2 file inside the project (JSON, or YAML, which the pinned yq reads). Nuclei is given a copy that it can send: its servers are the target and nothing else (the servers of the file, of its paths and of its operations are removed), every parameter has a placeholder value (a required parameter with none ends the run), and `security` is removed (see below). The project's own file is not changed |
 | `--urls FILE` | URLs inside the project, one per line, with their query strings (an app model's pages and requests). Only URLs on the target's own origin are scanned; the others are dropped, counted, and their origins printed so that another run can take them as its `--target` |
 | `--role ROLE` | the role's token goes to Nuclei in a private secrets file, as `Authorization: Bearer ...`, for the target's host and port only |
 | `--max-minutes N` | time budget, 1 to 240 (default 20); the guard stops the container after it (exit 124, a `failed` note with 0 results; what Nuclei wrote before that stays in `nuclei.jsonl` and `candidates` can still read it) |
+
+A `#fragment` in the list is cut off and counted in `fragments` (an app's `/#/basket` is one request, `/`); a line that is not a plain
+http(s) URL (user-info, a space or a double quote) is a usage error that names the line.
 
 Exactly one of `--openapi` and `--urls` is required. A project with no spec feeds the list from its app model; HAR is not an input
 at 3.11.1 (see the table below).
@@ -70,6 +73,25 @@ machine (2026-12-09).
 | Home | Nuclei writes its config and cache under `$HOME/.config/nuclei` and `$HOME/.cache/nuclei`: the lock gives it `home: /nuclei-home`, a memory folder owned by the container user (the publication gate refuses a path in a user's home folder). `-version` prints `Nuclei Config Directory: /nuclei-home/.config/nuclei` |
 | Secrets file | `-sf` / `-secret-file` (line 520). Format of `pkg/authprovider/authx/file.go`: top-level `static:` list of secrets with `type` (`bearertoken` sets `Authorization: Bearer <token>`, `bearer_auth.go` lines 24-30), `domains` or `domains-regex`, and `token`; `Validate` refuses a missing `domains` or an empty token. A domain matches the request's `host[:port]` by case-insensitive equality after `:80` and `:443` are cut from the entry and from the address (`pkg/authprovider/file.go`, `init` and `LookupAddr`, lines 78-84 and 128-150), so the entry is the target's host, and its port when it is not the default one. The extension must be `.yaml`, `.yml` or `.json` (documentation, "Encrypting Secret Files") |
 
+## Why the spec is rewritten, and when a run is `failed`
+
+Read at 3.11.1 and on this machine (2026-12-09), with the spec as an ordinary project writes it:
+
+| Spec | Nuclei with `-im openapi` | With `-sfv` |
+|---|---|---|
+| a required parameter with no default, example or enum (every `/items/{id}`) | `Found 1 missing parameters ...`, exit 1, nothing sent (`generator.go` lines 205-225 skip the request, lines 114-128 end with `os.Exit(1)`) | the request is skipped, exit 0 |
+| `security` at the top or on an operation, no `-var` for its header | `missing global auth parameter: Authorization`, fatal, exit 1 (`generator.go` lines 49-63) | every request skipped, exit 0, an empty output file |
+
+So the wrapper does not pass `-sfv` (it would turn both into a silent clean run). The copy it writes has a placeholder in every
+parameter's schema (`example`; Swagger 2: `default`), by format (a UUID, a date, an e-mail), else by type (`1`, `true`, a list of
+one); one that has a default, an example or an enum keeps it. `security` is removed at both levels, so the private secrets file of
+`--role` alone supplies the header, per domain. The `securitySchemes` stay.
+
+A run in which Nuclei sent nothing is `failed`, never `ran`: Nuclei prints `Targets loaded for current scan: N` when it scans, and
+a run that skipped every request has no such line (`Scan completed in 6.8ms. No results found.`, exit 0, a 0-byte file), so a log
+with no target, or with no template, makes the note `failed` with the reason. Nuclei 3.11.1 writes the `-o` file even when
+there are no results (live: 0 bytes); if a version did not, a finished scan with targets loaded and no file is still `ran` with 0.
+
 ## The secrets file
 
 `--role` writes, for a target `http://127.0.0.1:<port>/`, a file like this (a JSON string is a YAML string, so the token cannot break
@@ -84,8 +106,9 @@ static:
 ```
 
 in its own folder (mode 0700) as `secret.yaml` (mode 0600), outside `.deep-qa/`, mounted read-only at `/cfg/secrets.yaml`, and
-removed when the run ends. The token is on no command line, in no input file, and not in `invocation.json`. If the run is killed
-with SIGKILL, the file stays in the temporary folder until the system removes it: that is the one case the wrapper cannot clean up.
+removed when the run ends. The token is on no command line, in no input file, and not in `invocation.json`. A wrapper that is
+told to stop with SIGTERM or SIGHUP unwinds like one that failed (exit 143 or 129) and removes the file and the run's container
+and proxy; only SIGKILL leaves the file in the temporary folder until the system removes it, the one case the wrapper cannot clean up.
 
 Live proof that the header is delivered (a server in the sandbox that prints, per request, only whether `Authorization` came, its
 scheme and its length): a list run without a role sent 300 requests, none with a credential; the same list with `--role` sent 300,

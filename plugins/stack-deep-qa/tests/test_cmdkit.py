@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import argparse
 import io
+import os
+import signal
+import time
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
@@ -127,6 +130,59 @@ class Skeleton(unittest.TestCase):
             return 0
         self.assertEqual(self.run_main(func, "--root", str(root))[0], 0)
         self.assertEqual(seen, ["password=***"])
+
+
+class Signals(unittest.TestCase):
+    """A command that is told to stop (SIGTERM, SIGHUP) unwinds like one that raised, so its private files go (fix round 1, item 5)."""
+
+    def parser(self, func):
+        def build():
+            p = argparse.ArgumentParser()
+            p.add_argument("--root")
+            p.set_defaults(func=func)
+            return p
+        return build
+
+    def test_sigterm_and_sighup_remove_the_private_file_and_exit_with_the_signals_code(self):
+        import secret_file
+        root = make_project(self, {})
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            seen = {}
+
+            def func(args, root, environ, number=number):
+                with secret_file.private_file(b"NAME=value\n", suffix=".env") as path:
+                    seen["path"] = path
+                    os.kill(os.getpid(), number)
+                    time.sleep(5)                                  # not reached: the handler raised in the main thread
+                    seen["after"] = True
+                return 0
+            with mock.patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    cmdkit.run_main(self.parser(func), ["--root", str(root)])
+            self.assertEqual(raised.exception.code, 128 + int(number), number)
+            self.assertNotIn("after", seen)
+            self.assertFalse(seen["path"].exists(), number)                     # the 0600 file is gone
+            self.assertFalse(seen["path"].parent.exists(), number)
+
+    def test_the_handlers_are_the_callers_again_when_the_command_ends(self):
+        root = make_project(self, {})
+        before = {n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGHUP)}
+        self.assertEqual(cmdkit.run_main(self.parser(lambda a, r, e: 0), ["--root", str(root)]), 0)
+        for number, handler in before.items():
+            self.assertEqual(signal.getsignal(number), handler)
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(cmdkit.run_main(self.parser(lambda a, r, e: 0), ["--root", str(root / "missing")]), 2)
+        for number, handler in before.items():
+            self.assertEqual(signal.getsignal(number), handler)
+
+    def test_a_thread_that_is_not_the_main_one_runs_the_command_without_handlers(self):
+        import threading
+        root = make_project(self, {})
+        result = []
+        thread = threading.Thread(target=lambda: result.append(cmdkit.run_main(self.parser(lambda a, r, e: 0), ["--root", str(root)])))
+        thread.start()
+        thread.join()
+        self.assertEqual(result, [0])                 # `signal.signal` is refused outside the main thread: no handler, no failure
 
 
 class Folders(unittest.TestCase):

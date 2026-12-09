@@ -575,18 +575,48 @@ class NucleiCandidates(NucleiProject):
         self.assertEqual(got["nuclei-error-based-sqli"]["location"]["parameter"], "email")
         self.assertEqual(got["nuclei-error-based-sqli"]["location"]["method"], "POST")
 
-    def test_the_oracle_is_the_template_id_cut_to_63_characters_and_kept_to_the_id_alphabet(self):
-        cases = {"CVE-2024-0001": "nuclei-cve-2024-0001", "Dast_Xss.Reflected": "nuclei-dast-xss-reflected",
-                 "a" * 80: ("nuclei-" + "a" * 80)[:63], "x" * 56 + "-" + "y" * 20: ("nuclei-" + "x" * 56 + "-" + "y" * 20)[:63]}
+    def test_the_oracle_is_the_template_id_kept_to_the_id_alphabet_and_to_63_characters(self):
+        def tag(template_id):
+            return "-" + sha16(template_id)[:6]
+        cases = {"CVE-2024-0001": "nuclei-cve-2024-0001",                                    # case alone is no rewrite: the readable form stays
+                 "reflected-xss": "nuclei-reflected-xss",
+                 "Dast_Xss.Reflected": "nuclei-dast-xss-reflected" + tag("Dast_Xss.Reflected")}
         self.put_lines(*[record(**{"template-id": tid, "matched-at": "http://shop.example.test/p%d" % n}) for n, tid in enumerate(cases)])
         found = sorted(c["oracle"] for c in self.run_import()["candidates"])
         self.assertEqual(found, sorted(cases.values()))
-        for oracle in found:
+        long_id = "a" * 80
+        self.put_lines(record(**{"template-id": long_id}))
+        cut = self.run_import()["candidates"][0]["oracle"]
+        self.assertEqual(cut, ("nuclei-" + "a" * 80)[:63 - 7] + tag(long_id))
+        for oracle in found + [cut]:
             self.assertRegex(oracle, r"^[a-z0-9][a-z0-9-]{0,62}$")
             self.assertLessEqual(len(oracle), 63)
-        self.assertFalse(any(o.endswith("-") for o in found))
+        self.assertEqual(len(cut), 63)
+        self.assertFalse(any(o.endswith("-") for o in found + [cut]))
         self.put_lines(record(**{"template-id": "---"}), record(**{"template-id": ""}), record(**{"template-id": 7}))
         self.assertEqual(self.run_import()["candidates"], [])
+
+    def test_two_template_ids_that_normalise_alike_are_two_candidates_with_their_own_evidence(self):      # fix round 1, item 6
+        same_route = {"matched-at": "http://shop.example.test/search?q=x"}
+        self.put_lines(record(**{"template-id": "sqli.error", **same_route}), record(**{"template-id": "sqli-error", **same_route}),
+                       record(**{"template-id": "sqli_error", **same_route}))
+        result = self.run_import()
+        self.assertEqual(len(result["candidates"]), 3)
+        self.assertEqual(len({c["oracle"] for c in result["candidates"]}), 3)
+        self.assertEqual(len({c["id"] for c in result["candidates"]}), 3)
+        self.assertEqual(len({c["evidence"][0] for c in result["candidates"]}), 3)
+        self.assertEqual(len(list((self.run_dir / "evidence/dast/nuclei").iterdir())), 3)
+        self.assertIn("nuclei-sqli-error", {c["oracle"] for c in result["candidates"]})                   # the one that was not rewritten
+
+    def test_two_long_template_ids_that_share_their_first_56_characters_stay_apart(self):
+        head = "x" * 60
+        self.put_lines(record(**{"template-id": head + "-one", "matched-at": "http://shop.example.test/a"}),
+                       record(**{"template-id": head + "-two", "matched-at": "http://shop.example.test/a"}))
+        result = self.run_import()
+        self.assertEqual(len(result["candidates"]), 2)
+        self.assertEqual(len({c["oracle"] for c in result["candidates"]}), 2)
+        self.assertEqual(len({c["evidence"][0] for c in result["candidates"]}), 2)
+        self.assertTrue(all(len(c["oracle"]) <= 63 for c in result["candidates"]))
 
     def test_every_candidate_is_a_finding_that_findings_accepts_once_confirmed(self):
         self.put()

@@ -8,7 +8,7 @@ of `findings.CANDIDATE_FIELDS` plus `id` (`DAST-` and 8 hex digits of the sha16 
 `oracle_level` 1, `reproductions` `{"passed": 1, "attempts": 1}` and an `invocation` of names only (the run's target, mode and
 role, never a credential). The oracle is `zap-<plugin id>`, the severity comes from ZAP's `riskcode` (3 high, 2 medium, 1 low,
 0 info), the CWE from `cweid`. A Nuclei result is `nuclei-<template id>` (lower case, every character outside a-z, 0-9 and `-` turned into
-`-`, cut to 63 characters), its severity is `info.severity`, its CWE the first of `info.classification.cwe-id`, its method the
+`-`; an id that was rewritten or cut to 63 characters ends in `-` and 6 hex digits of its sha256, so two ids never share an oracle), its severity is `info.severity`, its CWE the first of `info.classification.cwe-id`, its method the
 one of the request it sent, its parameter `fuzzing_parameter`. One candidate stands for one rule, one method, one route and one
 parameter: the same alert on other query strings or other `{id}` values of a route is one candidate.
 
@@ -489,9 +489,21 @@ def _zap(builder: _Builder, folder: Path) -> Tuple[int, int]:
 
 def _nuclei_oracle(template_id: str) -> Optional[str]:
     """`nuclei-<template id>` as an oracle id (`paths.ID_RE`: lower case, digits and hyphens, at most 63 characters); None when the
-    template id leaves nothing."""
-    clean = _TEMPLATE_CHARS.sub("-", template_id.lower()).strip("-")
-    return ("nuclei-" + clean)[:ORACLE_CHARS].rstrip("-") if clean else None
+    template id leaves nothing.
+
+    A template id that is already lower case (or only differs in case, as `CVE-2024-0001` does) and fits keeps its readable form.
+    One that had characters replaced (`sqli.error` and `sqli-error` would meet) or that was cut (two long ids that share their
+    first 56 characters would meet) gets `-` and the first 6 hex digits of the sha256 of the original id, so two different template
+    ids are two different oracles, and so two candidates with their own evidence."""
+    lower = template_id.lower()
+    clean = _TEMPLATE_CHARS.sub("-", lower).strip("-")
+    if not clean:
+        return None
+    oracle = "nuclei-" + clean
+    if clean == lower and len(oracle) <= ORACLE_CHARS:
+        return oracle
+    suffix = "-" + hashlib.sha256(template_id.encode("utf-8")).hexdigest()[:6]
+    return oracle[:ORACLE_CHARS - len(suffix)].rstrip("-") + suffix
 
 
 def _nuclei_cwe(info: Dict[str, Any]) -> Optional[str]:

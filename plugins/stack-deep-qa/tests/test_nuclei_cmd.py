@@ -65,6 +65,11 @@ SPEC = {"openapi": "3.0.3", "info": {"title": "t", "version": "1"},
                                      "parameters": [{"name": "q", "in": "query", "schema": {"type": "string"}}],
                                      "responses": {"200": {"description": "ok"}}}}}}
 R = common.Pace(2)
+GOOD_LOG = ("[INF] Templates loaded for current scan: 55\n[INF] Executing 55 signed templates from projectdiscovery/nuclei-templates\n"
+            "[INF] Targets loaded for current scan: 4\n[INF] Scan completed in 1.2s. 3 matches found.\n")
+# what Nuclei 3.11.1 printed when every request of a spec was skipped (a parameter with no value), with -sfv, exit 0 (read live)
+SKIPPED_LOG = ("[INF] Templates loaded for current scan: 57\n[INF] Executing 57 signed templates from projectdiscovery/nuclei-templates\n"
+               "[INF] Scan completed in 6.8ms. No results found.\n")
 
 
 def allow_all():
@@ -177,6 +182,7 @@ class Nuclei(unittest.TestCase):
         self.explode = False
         self.image = True
         self.report = None
+        self.log = GOOD_LOG
         for stream in ("sys.stderr", "sys.stdout"):
             quiet = mock.patch(stream, io.StringIO())
             quiet.start()
@@ -214,7 +220,7 @@ class Nuclei(unittest.TestCase):
                 self.inputs = {p.name: p.read_text() for p in self.folder.iterdir() if p.is_file()}
                 if self.report is not None and self.guard_status == 0:
                     (self.folder / "nuclei.jsonl").write_text(self.report)
-            return self.guard_status, "out", "err"
+            return self.guard_status, self.log, "err"
         return 0, "", ""
 
     def main(self, *args, env=None, dry=False, judge=None):
@@ -442,7 +448,7 @@ class Nuclei(unittest.TestCase):
         self.run_ok()
         written = json.loads(self.inputs["spec.json"])
         self.assertEqual(written["servers"], [{"url": BASE}])
-        self.assertEqual(written["paths"]["/items"]["get"]["parameters"], SPEC["paths"]["/items"]["get"]["parameters"])
+        self.assertEqual(written["paths"]["/items"]["get"]["parameters"][0]["name"], "q")
         self.assertNotIn("servers", written["paths"]["/items"])
         self.assertNotIn("servers", written["paths"]["/items"]["get"])
         text = self.inputs["spec.json"]
@@ -456,6 +462,105 @@ class Nuclei(unittest.TestCase):
     def test_a_target_with_a_path_prefix_is_the_servers_url_without_a_trailing_slash(self):
         self.run_ok(target=BASE + "/api/")
         self.assertEqual(json.loads(self.inputs["spec.json"])["servers"], [{"url": BASE + "/api"}])
+
+    # ---- an ordinary spec must be sendable (fix round 1, item 1)
+
+    def written_spec(self, spec, **kw):
+        (self.root / "api.json").write_text(json.dumps(spec))
+        self.run_ok("--openapi", "api.json", mode=(), **kw)
+        return json.loads(self.inputs["spec.json"])
+
+    def test_a_path_parameter_with_no_example_gets_a_placeholder_by_type(self):
+        spec = {"openapi": "3.0.3", "info": {"title": "t", "version": "1"}, "paths": {"/items/{id}": {"parameters": [
+                    {"name": "shared", "in": "query", "required": True, "schema": {"type": "string", "format": "uuid"}}],
+                "get": {"parameters": [
+                    {"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}},
+                    {"name": "flag", "in": "query", "required": True, "schema": {"type": "boolean"}},
+                    {"name": "tags", "in": "query", "required": True, "schema": {"type": "array", "items": {"type": "string"}}},
+                    {"name": "X-Trace", "in": "header", "required": True, "schema": {"type": "string", "minLength": 4}},
+                    {"name": "when", "in": "query", "required": False, "schema": {"type": "string", "format": "date-time"}},
+                    {"name": "mode", "in": "query", "required": True, "schema": {"type": "string", "enum": ["a", "b"]}},
+                    {"name": "has", "in": "query", "required": True, "schema": {"type": "string", "default": "kept"}},
+                    {"name": "ex", "in": "query", "required": True, "schema": {"type": "string", "example": "mine"}},
+                    {"name": "own", "in": "query", "required": True, "example": "top-level", "schema": {"type": "string"}}],
+                        "responses": {"200": {"description": "ok"}}}}}}
+        written = self.written_spec(spec)
+        shared = written["paths"]["/items/{id}"]["parameters"][0]["schema"]
+        self.assertEqual(shared["example"], nuclei_cmd.UUID_PLACEHOLDER)
+        self.assertRegex(shared["example"], r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")
+        got = {p["name"]: p["schema"] for p in written["paths"]["/items/{id}"]["get"]["parameters"]}
+        self.assertEqual(got["id"]["example"], 1)
+        self.assertIs(got["flag"]["example"], True)
+        self.assertEqual(got["tags"]["example"], ["1"])
+        self.assertEqual(got["X-Trace"]["example"], "1111")                              # minLength is met
+        self.assertEqual(got["when"]["example"], "2026-01-01T00:00:00Z")                  # an optional one is filled too: Nuclei skips none
+        self.assertNotIn("example", got["mode"])                                           # an enum has its first value already
+        self.assertEqual((got["has"]["default"], "example" in got["has"]), ("kept", False))
+        self.assertEqual(got["ex"]["example"], "mine")
+        self.assertEqual(got["own"]["example"], "top-level")                              # the parameter's own example is the schema's
+        self.assertEqual(json.loads((self.root / "api.json").read_text()), spec)           # the project's file is untouched
+
+    def test_a_referenced_parameter_and_schema_are_filled_where_they_are_used(self):
+        spec = {"openapi": "3.0.3", "info": {"title": "t", "version": "1"},
+                "components": {"parameters": {"Id": {"name": "id", "in": "path", "required": True, "schema": {"$ref": "#/components/schemas/Num"}}},
+                               "schemas": {"Num": {"type": "integer", "minimum": 7}}},
+                "paths": {"/items/{id}": {"get": {"parameters": [{"$ref": "#/components/parameters/Id"}, {"$ref": "http://elsewhere.example.test/p.json"},
+                                                                   {"$ref": "#/components/parameters/Missing"}],
+                                                  "responses": {"200": {"description": "ok"}}}}}}
+        written = self.written_spec(spec)
+        self.assertEqual(written["components"]["parameters"]["Id"]["schema"]["example"], 7)           # placed where the reference points
+        self.assertIn("{'$ref': 'http://elsewhere.example.test/p.json'}", str(written["paths"]["/items/{id}"]["get"]["parameters"]))   # left alone, never fetched
+
+    def test_a_security_requirement_is_removed_so_the_secrets_file_alone_supplies_the_header(self):
+        spec = {"openapi": "3.0.3", "info": {"title": "t", "version": "1"}, "security": [{"bearerAuth": []}],
+                "components": {"securitySchemes": {"bearerAuth": {"type": "http", "scheme": "bearer"},
+                                                   "key": {"type": "apiKey", "in": "header", "name": "X-Key"}}},
+                "paths": {"/a": {"get": {"security": [{"key": []}], "responses": {"200": {"description": "ok"}}}},
+                          "/b": {"post": {"security": [], "responses": {"200": {"description": "ok"}}}}}}
+        written = self.written_spec(spec)
+        self.assertNotIn("security", written)
+        self.assertNotIn("security", written["paths"]["/a"]["get"])
+        self.assertNotIn("security", written["paths"]["/b"]["post"])
+        self.assertIn("bearerAuth", written["components"]["securitySchemes"])                # the schemes stay: they document the API
+        self.run_ok("--openapi", "api.json", "--role", "alice", mode=())
+        self.assertIn("bearertoken", self.private["file"][1])                                  # and the header comes from the secrets file
+
+    def test_swagger_two_parameters_get_a_default(self):
+        swagger = {"swagger": "2.0", "info": {"title": "t", "version": "1"}, "host": "prod.example.test", "security": [{"k": []}],
+                   "paths": {"/items/{id}": {"get": {"parameters": [
+                       {"name": "id", "in": "path", "required": True, "type": "integer"},
+                       {"name": "q", "in": "query", "required": True, "type": "string", "enum": ["x"]},
+                       {"name": "body", "in": "body", "required": True, "schema": {"type": "object"}}],
+                       "responses": {"200": {"description": "ok"}}}}}}
+        written = self.written_spec(swagger)
+        params = {p["name"]: p for p in written["paths"]["/items/{id}"]["get"]["parameters"]}
+        self.assertEqual(params["id"]["default"], 1)
+        self.assertNotIn("default", params["q"])
+        self.assertNotIn("default", params["body"])
+        self.assertNotIn("security", written)
+
+    def test_every_request_skipped_is_a_failed_run_not_a_clean_one(self):
+        self.report = ""
+        self.log = SKIPPED_LOG                                                            # exit 0, an empty file, no targets loaded
+        self.run_ok()
+        note = self.notes[-1]
+        self.assertEqual((note["status"], note["exit"], note["results"]), ("failed", 0, 0))
+        self.assertIn("loaded no target", note["error"])
+        self.assertIn("a parameter with no value", note["error"])
+        self.log = GOOD_LOG.replace("Targets loaded for current scan: 4", "Targets loaded for current scan: 0")
+        self.run_ok()
+        self.assertEqual(self.notes[-1]["status"], "failed")
+        self.log = GOOD_LOG.replace("Templates loaded for current scan: 55", "Templates loaded for current scan: 0")
+        self.run_ok()
+        self.assertIn("no template", self.notes[-1]["error"])
+        self.log = GOOD_LOG
+        self.run_ok()
+        self.assertEqual(self.notes[-1]["status"], "ran")
+
+    def test_the_log_reasons_read_what_nuclei_prints(self):
+        self.assertEqual(nuclei_cmd.log_reasons(GOOD_LOG), [])
+        self.assertEqual(len(nuclei_cmd.log_reasons(SKIPPED_LOG)), 1)
+        self.assertEqual(len(nuclei_cmd.log_reasons("")), 1)
 
     def test_a_swagger_two_spec_keeps_only_the_targets_host(self):
         swagger = {"swagger": "2.0", "info": {"title": "t", "version": "1"}, "host": "prod.example.test", "basePath": "/v1",
@@ -518,6 +623,19 @@ class Nuclei(unittest.TestCase):
         self.assertIn("prod.example.test", out["other_origins"][0] + "".join(out["other_origins"]))
         self.assertIn(str(self.folder / "urls.txt") + ":/in/urls.txt:ro", self.guard_argv)
 
+    def test_a_fragment_is_cut_off_and_counted_not_refused(self):                           # fix round 1, item 7
+        lines = [BASE + "/", BASE + "/#/basket", BASE + "/#/login", BASE + "/rest/x?id=1#/frag", BASE + "/rest/x?id=1",
+                 "# a comment with a #hash", "http://prod.example.test/#/other"]
+        (self.root / "urls.txt").write_text("\n".join(lines) + "\n")
+        out = self.run_ok("--urls", "urls.txt", mode=())
+        self.assertEqual(self.inputs["urls.txt"].splitlines(), [BASE + "/", BASE + "/rest/x?id=1"])        # the URL before the # stays, once
+        self.assertEqual((out["urls"], out["fragments"], out["dropped"]), (2, 4, 1))
+        found = nuclei_cmd.guarded_urls("%s/a#x\n%s/b\n" % (BASE, BASE), BASE + "/")
+        self.assertEqual((found.kept, found.fragments, found.dropped), ([BASE + "/a", BASE + "/b"], 1, 0))
+        self.assertEqual(nuclei_cmd.guarded_urls("%s/\n" % BASE, BASE + "/").fragments, 0)
+        with self.assertRaises(ValueError):                                                    # a list of fragments only has no request
+            nuclei_cmd.guarded_urls("# only a comment\n", BASE + "/")
+
     def test_a_list_of_staging_urls_keeps_the_proxy_pairs_only(self):
         (self.root / "urls.txt").write_text("http://shop.example.test/a?id=1\nhttp://shop.example.test:8080/b?id=2\nhttp://prod.example.test/c?id=3\n")
         rc, text = self.main(*self.nuclei("--urls", "urls.txt", mode=(), target="http://shop.example.test/"), judge=allow_all())
@@ -526,7 +644,7 @@ class Nuclei(unittest.TestCase):
         self.assertEqual(self.egress_calls[0][2], [egress.Allowed("shop.example.test", 80)])       # the proxy lets through the target's pair only
 
     def test_a_bad_line_in_the_list_is_a_usage_error_with_its_number(self):
-        for bad in ("ftp://127.0.0.1/", "http://u:p@127.0.0.1:%d/" % PORT, BASE + '/a"b', BASE + "/#frag", "just words", BASE + "/a b"):
+        for bad in ("ftp://127.0.0.1/", "http://u:p@127.0.0.1:%d/" % PORT, BASE + '/a"b', "just words", BASE + "/a b"):
             (self.root / "urls.txt").write_text("%s/ok\n%s\n" % (BASE, bad))
             err = io.StringIO()
             with mock.patch("sys.stderr", err):
@@ -534,6 +652,7 @@ class Nuclei(unittest.TestCase):
             self.assertEqual(rc, 2, bad)
             self.assertIn("line 2", err.getvalue())
             self.assertNotIn("u:p@", err.getvalue())
+            self.assertIn("double quote", err.getvalue())              # the message names what is refused
         (self.root / "urls.txt").write_text("http://prod.example.test/a?x=1\n")
         self.assertEqual(self.main(*self.nuclei("--urls", "urls.txt", mode=()))[0], 2)               # nothing of the target's origin is left
         (self.root / "urls.txt").write_text("".join("%s/p%d?id=1\n" % (BASE, n) for n in range(nuclei_cmd.MAX_URLS + 1)))
@@ -622,9 +741,13 @@ class Nuclei(unittest.TestCase):
         self.run_ok()
         self.assertEqual((self.notes[-1]["status"], self.notes[-1]["results"]), ("ran", 0))        # an empty file is a scan that found nothing
         self.report = None
+        self.run_ok()                                                   # a finished scan that wrote no file (Nuclei 3.11.1 always writes one)
+        self.assertEqual((self.notes[-1]["status"], self.notes[-1]["results"]), ("ran", 0))
+        self.log = "[INF] Templates loaded for current scan: 55\n"      # no scan at all and no file
         self.run_ok()
         self.assertEqual((self.notes[-1]["status"], self.notes[-1]["results"]), ("failed", 0))
         self.assertIn("no output file", self.notes[-1]["error"])
+        self.log = GOOD_LOG
         self.report = ""
         self.guard_status = 1                                                                      # Nuclei's fatal exit
         self.run_ok()
