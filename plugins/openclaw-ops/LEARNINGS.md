@@ -29,6 +29,24 @@ Accumulated fixes and discoveries for the OpenClaw fleet-operations plugin. Newe
 **Severity:** Critical / Major / Minor
 -->
 
+## 2026-12-09 — refresh: aligned with the current OpenClaw stable after the 2026.12 line
+
+**Problem:** three upgrade facts had moved. Current Doctor imports pre-July cron job files, Voice Wake settings,
+conversation bindings and OAuth credentials directly, so the catalog row for a cron file the runtime does not list
+sent such an instance through the bridge release for no reason. The official image entrypoint now starts the Gateway
+directly on an image replacement (boot migrates in place, plugins converge after readiness) instead of running a
+repairing Doctor pass first, so the upgrade skill and command told operators a pass had been done that never ran,
+and that no full pre-repair capture exists. Doctor's recovery originals are no longer retired by a container
+restart; a verified update retires its own, a later update or `update cleanup` retires the recorded group, and
+standalone `doctor --fix` keeps only the newest sealed copy.
+**Fix:** rewrote the cron-migration row, the bridge paragraph, the image post-check step, the update command's
+post-check line and the backup-layer note in `instance-upgrade`. The bridge constants, the heartbeat, memory, auth,
+skills-tier, health-probe and security-audit statements were re-checked and left as they were.
+**Source:** https://docs.openclaw.ai/cli/doctor/state-migrations · https://docs.openclaw.ai/install/updating ·
+https://docs.openclaw.ai/install/docker · https://docs.openclaw.ai/cli/update/repair-and-recovery
+**Root cause:** fast upstream release cadence; the plugin was last reviewed at the previous stable.
+**Severity:** Major
+
 ## 2026-11-27 — refresh: aligned with the current OpenClaw stable after two months of upstream changes
 
 **Problem:** the plugin was written against the early-October stable. Since then upstream turned the heartbeat
