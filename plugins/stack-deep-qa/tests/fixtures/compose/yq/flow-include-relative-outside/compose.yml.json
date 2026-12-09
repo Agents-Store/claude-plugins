@@ -1,0 +1,10 @@
+{
+  "include": [
+    "../host.yaml"
+  ],
+  "services": {
+    "web": {
+      "image": "example/shop"
+    }
+  }
+}

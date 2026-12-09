@@ -211,8 +211,14 @@ def _write_marker(directory: Path, name: str, entry: dict, **extra: str) -> None
     write_json_atomic(directory / MARKER, {"name": name, "version": entry["version"], **extra, "installed_at": _utc_now()})
 
 
-def _env(environ: Mapping[str, str], **extra: str) -> Dict[str, str]:
-    env = {k: v for k, v in environ.items() if k in _ENV_KEEP or k.startswith(_ENV_PREFIXES)}
+# What `docker compose` must not interpolate into a project's Compose file: proxy URLs (they may carry credentials) and the
+# caller's home folder and user name. `PATH`, locale and `DOCKER_*` stay: the engine and the plugin need them.
+_COMPOSE_DROP = frozenset(("HOME", "USER", "LOGNAME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"))
+
+
+def _env(environ: Mapping[str, str], *, compose: bool = False, **extra: str) -> Dict[str, str]:
+    """The allow-listed part of `environ` plus `DO_NOT_TRACK` and `extra`; `compose=True` also drops `_COMPOSE_DROP`."""
+    env = {k: v for k, v in environ.items() if (k in _ENV_KEEP or k.startswith(_ENV_PREFIXES)) and not (compose and k in _COMPOSE_DROP)}
     env["DO_NOT_TRACK"] = "1"
     env.update(extra)
     return env

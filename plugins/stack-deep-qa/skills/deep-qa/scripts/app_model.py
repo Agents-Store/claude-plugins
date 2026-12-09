@@ -31,6 +31,7 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from common import MAX_JSON_BYTES, loads_bounded, paths, read_bounded_json, read_json, write_json_atomic  # noqa: E402
+import compose_read  # noqa: E402
 from locking import LockTimeout, locked  # noqa: E402
 from masking import mask_text  # noqa: E402
 import provision  # noqa: E402
@@ -53,7 +54,7 @@ MAX_TEXT = 300
 MAX_PATH = 500
 MAX_ARGUMENT = 65536
 MAX_SOURCE_FILE = 1024 * 1024
-YQ_TIMEOUT_S = 120.0
+MAX_SPEC_BYTES = 8 * 1024 * 1024        # an OpenAPI document read through yq
 TOOL_TIMEOUT_S = 600.0
 RULES_DIR = Path(__file__).resolve().parents[1] / "assets" / "ast-grep"
 PAYLOAD_METHODS = (("GET", ""), ("POST", ""), ("GET", "/{id}"), ("PATCH", "/{id}"), ("DELETE", "/{id}"))
@@ -463,20 +464,15 @@ def _run_labels(run: Optional[str]) -> Dict[str, str]:
 
 
 def yaml_to_json(spec: Path, run: Optional[str] = None) -> object:
-    """A YAML document as parsed JSON, through the pinned `yq` image: no network, the file mounted read-only."""
+    """A YAML document as parsed JSON, through the plugin's one hardened yq reader (`compose_read.read_yaml`): no network, the
+    file mounted read-only, anchors exploded, at most `MAX_SPEC_BYTES`, one document, the run label (`unscoped` without a run)."""
     lock = provision.load_lock()
     _image_ready("yq", lock)
-    argv = provision.docker_argv("yq", ["-o=json", "/in/spec"], lock=lock,
-                                 mounts=[provision.Mount(spec, "/in/spec", "ro")], labels=_run_labels(run))
-    code, out, err = RUNNER(argv, timeout=YQ_TIMEOUT_S)
-    if code != 0:
-        raise Exit(5, "yq could not read the document: %s" % _brief(err))
-    if len(out.encode("utf-8", "replace")) > MAX_JSON_BYTES:
-        raise Exit(5, "the converted document is larger than %d bytes" % MAX_JSON_BYTES)
     try:
-        return loads_bounded(out)
-    except ValueError as exc:
-        raise Exit(5, "yq output: %s" % exc)
+        return compose_read.read_yaml(spec, lock=lock, run_id=run, max_bytes=MAX_SPEC_BYTES, what="the YAML document",
+                                      runner=RUNNER)
+    except compose_read.ComposeReadError as exc:
+        raise Exit(5, str(exc))
 
 
 # ---------------------------------------------------------------- Next.js routes

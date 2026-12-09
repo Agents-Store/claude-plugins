@@ -1,0 +1,12 @@
+{
+  "include": [
+    {
+      "path": "infra/cache.yml"
+    }
+  ],
+  "services": {
+    "web": {
+      "image": "example/shop"
+    }
+  }
+}

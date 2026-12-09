@@ -1,0 +1,5 @@
+include:
+  - path: ../shared/redis.yml
+services:
+  cache:
+    image: example/cache

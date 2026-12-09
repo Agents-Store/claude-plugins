@@ -1,0 +1,1 @@
+{"services": {"web": {"extends": {"file": "@PARENT@/host.yaml", "service": "base"}}}}

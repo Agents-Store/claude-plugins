@@ -50,7 +50,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
    - `network_mode` is empty or `service:<a service of this project>`; `volumes_from` names only a service of this project;
    - a top-level network is not `external`, is not named or driven `host`, `bridge`, `none`, `macvlan` or `ipvlan`;
    - a top-level volume uses the `local` driver and carries `driver_opts` only for tmpfs (`type: tmpfs`, `device` absent or
-     `tmpfs`): a bind, nfs or device option reaches the host, and the engine resolves a relative `device` itself;
+     `tmpfs`, and no `bind` or `rbind` in `o`): a bind, nfs or device option reaches the host, and the engine resolves a relative `device` itself;
    - a secret or config `file` lies inside the project, and none is read from an environment variable of the host;
    - a service carries only keys of the fixed allow-list `SERVICE_KEYS` (taken from the service attributes of the Compose
      Specification, `05-services.md`): `image`, `command`, `entrypoint`, `environment`, `env_file` (inside the project), `ports`,
@@ -64,25 +64,28 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
    - every file Compose reads must be a regular file inside the project (a folder, for a project directory or a build context) after realpath, and no link among them may
      leave it: the Compose files, the project's `.env`, every `include` entry (`path`, `env_file` and `project_directory`),
      every `extends` file, `env_file` and `label_file`, secret and config files, build contexts and Dockerfiles. `compose
-     config` merges `include` and `extends` away and reads `.env` without saying so, so the sandbox reads the Compose files
-     themselves, before it runs any `compose config`, as plain block-style YAML and fails closed: a file is refused unless
-     every line is a comment, a plain `key:` line, a list item or the text of a block scalar. A flow collection (JSON, `{...}`,
-     `[...]`), a quoted or `?` key, an anchor, an alias, a tag, a directive, a second document, a double-quoted value with an
-     escape and a document whose top-level keys are not at column 0 are refused wherever they appear: a Compose file written
-     in JSON or flow style must be rewritten in block style. A relative `include` or `extends` path is resolved from the folder
-     of the file that names it and must land inside the project, both as Compose joins it and as links lead; a remote path (a
-     URL, `oci://`, a git reference), a path given as a block scalar and a variable in a path are refused, and so is an
-     included or extended file that does any of this;
+     config` merges `include` and `extends` away and reads `.env` without saying so, so the sandbox reads each Compose file
+     itself, before it runs any `compose config`, through the pinned `yq` image (`compose_read.py`) with full YAML semantics:
+     a container with no network, the file mounted read-only, anchors exploded to the YAML spec, `yq`'s file operators off,
+     a size cap (1 MiB) checked before it starts, a 30 second limit, 512 MB of memory and one CPU, the run label. Whatever
+     the spelling (block or flow style, JSON, quoted or `?` keys, anchors, aliases, tags) the rules apply to what the YAML
+     means. A file that is not exactly one document (a second `---` document is refused: Compose reads one document per
+     file), that `yq` cannot read (an alias bomb is killed at the memory cap) or that repeats a key is refused. The
+     JSON `yq` prints is walked for every key that names a file: each `include` entry (`path`, `env_file`,
+     `project_directory`), `extends` `file`, `env_file`, `label_file`, secret and config `file` and the build context and
+     Dockerfile. A relative `include` or `extends` path is resolved from the folder of the file that names it and must land
+     inside the project, both as Compose joins it and as links lead; a remote path (a URL, `oci://`, a git reference) and a
+     variable in an include or extends path are refused, and so is an included or extended file that does any of this. A
+     variable in an `env_file`, secret, config or build path is judged on the interpolated `compose config` afterwards;
    - the top-level keys of the configuration are `services`, `networks`, `volumes`, `secrets`, `configs`, `name` and `x-`
      fields, nothing else;
    - `build` has a `context`, `dockerfile` and `additional_contexts` inside the project (an additional context may also be
      `service:<a service of this project>`), no `network`, `ssh`, `privileged` or `entitlements`, no `cache_from`, `cache_to`,
      `provenance` or `sbom`, and `secrets` only from files inside the project; a remote (URL or git) context is refused.
 
-The sandbox refuses the escapes it knows. The source reader is line-based, not a YAML parser; it was tried against PyYAML spellings
-and mutations, not proven. It is not a proof that a Compose file is safe: a repository you do not trust
-belongs on a disposable machine (plan 3's leased host), not on this one. A project whose `.env` is a link out of the
-project must replace it with a regular file.
+The sandbox refuses the escapes it knows; it is not a proof that a Compose file is safe. A repository you do not trust
+belongs on a separate machine (plan 6), not on this one. A project whose `.env` is a link out of the project must replace it
+with a regular file.
 
 ## The override
 

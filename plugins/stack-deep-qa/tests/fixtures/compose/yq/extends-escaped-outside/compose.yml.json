@@ -1,0 +1,10 @@
+{
+  "services": {
+    "web": {
+      "extends": {
+        "file": "../host.yaml",
+        "service": "base"
+      }
+    }
+  }
+}

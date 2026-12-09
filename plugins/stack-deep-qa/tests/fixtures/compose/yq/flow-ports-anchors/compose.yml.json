@@ -1,0 +1,40 @@
+{
+  "x-common": {
+    "restart": "unless-stopped",
+    "environment": {
+      "MODE": "demo"
+    }
+  },
+  "services": {
+    "web": {
+      "restart": "unless-stopped",
+      "environment": {
+        "MODE": "demo"
+      },
+      "image": "example/shop:1",
+      "ports": [
+        "8080:3000",
+        "8443:3443"
+      ],
+      "depends_on": [
+        "db"
+      ],
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "true"
+        ],
+        "interval": "10s"
+      }
+    },
+    "db": {
+      "image": "example/db:1",
+      "labels": {
+        "tier": "data"
+      }
+    }
+  },
+  "volumes": {
+    "data": {}
+  }
+}

@@ -1,0 +1,2 @@
+services: {web: {image: example/shop, secrets: [k]}}
+secrets: {k: {file: "@PARENT@/host.env"}}

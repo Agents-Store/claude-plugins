@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
+import compose_read
 import provision
 import sandbox
 import secret_file
@@ -78,6 +79,17 @@ class FakeDocker:
         return 0, "", ""
 
 
+def with_yq(fake):
+    """A runner for `compose_read.RUNNER`: a yq container run is answered from the YAML text it is given (`yq_from_text`) and
+    noted on `fake`; anything else goes to `fake`. No test of this module reaches the real Docker engine."""
+    def runner(argv, **kw):
+        if is_yq_run(argv):
+            fake.calls.append(list(argv))
+            return yq_from_text(argv, **kw)
+        return fake(argv, **kw)
+    return runner
+
+
 def compose_ps(*pairs):
     return "\n".join(json.dumps({"Service": s, "Image": i, "State": "running"}) for s, i in pairs)
 
@@ -89,15 +101,22 @@ class Sandbox(unittest.TestCase):
             (self.root / ".deep-qa/runs" / run).mkdir(parents=True)
 
     def up(self, fake, run=RUN, env=None):
-        with mock.patch.object(sandbox, "RUNNER", fake), mock.patch.dict(os.environ, env or {}, clear=False), \
+        with mock.patch.object(sandbox, "RUNNER", fake), mock.patch.object(compose_read, "RUNNER", with_yq(fake)), \
+                mock.patch.dict(os.environ, env or {}, clear=False), \
                 mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
             return sandbox.main(["--root", str(self.root), "up", "--run", run, "--compose", "compose.yml"])
 
     def run_cmd(self, fake, *args):
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(sandbox, "RUNNER", fake), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+        with mock.patch.object(sandbox, "RUNNER", fake), mock.patch.object(compose_read, "RUNNER", with_yq(fake)), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
             rc = sandbox.main(["--root", str(self.root), *args])
         return rc, out.getvalue(), err.getvalue()
+
+    def walk(self, files=("compose.yml",)):
+        """The problems of `compose_read.walk` for the project's Compose files, yq answered from their text."""
+        with mock.patch.object(compose_read, "RUNNER", with_yq(FakeDocker())):
+            return compose_read.walk(self.root, list(files), lock=provision.load_lock(), run_id=RUN)
 
     def override(self, run=RUN):
         return (self.root / ".deep-qa/runs" / run / "sandbox/compose.override.yml").read_text()
@@ -238,7 +257,7 @@ class Sandbox(unittest.TestCase):
     def test_forwarder_is_started_hardened_on_the_scan_network(self):
         fake = FakeDocker()
         self.up(fake)
-        run_call = next(c for c in fake.calls if c[:2] == ["docker", "run"])
+        run_call = next(c for c in fake.calls if c[:2] == ["docker", "run"] and "--name" in c)       # not the yq run
         words = " ".join(run_call)
         self.assertIn("--name qa-%s-fwd" % RUN, words)
         self.assertIn("--network qa-%s_qa_scan" % RUN, words)
@@ -469,7 +488,8 @@ class Sandbox(unittest.TestCase):
     def test_compose_commands_run_with_the_allow_listed_environment(self):               # residual round 2, FR-5
         fake = FakeDocker()
         with mock.patch.dict(os.environ, {"ACME_HOST_VALUE": "host-only-marker", "DOCKER_HOST": "unix:///tmp/d.sock",
-                                          "COMPOSE_FILE": "x.yml"}):
+                                          "COMPOSE_FILE": "x.yml", "HOME": "/".join(("", "home", "demo")), "USER": "demo", "LOGNAME": "demo",
+                                          "HTTPS_PROXY": "http://jane:pw@proxy.example.test:3128", "no_proxy": "example.test"}):
             self.assertEqual(self.up(fake), 0)
             self.run_cmd(fake, "down", "--run", RUN)
         compose = [(argv, env) for argv, env in fake.envs if argv[:2] == ["docker", "compose"] and "version" not in argv]
@@ -479,6 +499,8 @@ class Sandbox(unittest.TestCase):
             self.assertNotIn("ACME_HOST_VALUE", env, argv)
             self.assertNotIn("COMPOSE_FILE", env, argv)
             self.assertEqual(env.get("DOCKER_HOST"), "unix:///tmp/d.sock")
+            for name in ("HOME", "USER", "LOGNAME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
+                self.assertNotIn(name, env, (name, argv))
             self.assertIn("PATH", env)
             self.assertEqual(env["DO_NOT_TRACK"], "1")
         configs = [argv for argv, _ in compose if "config" in argv]
@@ -550,7 +572,6 @@ class Sandbox(unittest.TestCase):
             "variable": "include:\n  - path: ${INC_DIR}/inc.yaml\n",
             "flow style": "include: [sub/inc.yaml, %s]\n" % outside_yaml,
             "flow entry": "include:\n  - {path: sub/inc.yaml, env_file: %s}\n" % outside_env,
-            "anchor": "include:\n  - path: &p sub/inc.yaml\n",
             "same indent list": "include:\n- path: sub/inc.yaml\n  env_file: %s\n" % outside_env,
             "quoted": 'include:\n  - path: "sub/inc.yaml"\n    env_file: "%s"\n' % outside_env,
         }
@@ -563,6 +584,10 @@ class Sandbox(unittest.TestCase):
         good = "include:\n  - path: sub/inc.yaml\n    env_file: inc.env\n    project_directory: sub\n"
         self.assertEqual(self.up_with(good + head, files=files)[0], 0)
         self.assertEqual(self.up_with("include:\n  - sub/inc.yaml\n" + head, files=files)[0], 0)
+        # a spelling the line reader refused and that only reads the project's own files is harmless, and now accepted
+        self.assertEqual(self.up_with("include:\n  - path: &p sub/inc.yaml\n" + head, files=files)[0], 0)
+        self.assertEqual(self.up_with("include: [sub/inc.yaml]\nservices: {web: {image: example/shop}}\n", files=files)[0], 0)
+        self.assertEqual(self.up_with('{"include": ["sub/inc.yaml"], "services": {"web": {"image": "example/shop"}}}\n', files=files)[0], 0)
         self.assertEqual(self.up_with("# note\ninclude:\n  # first\n  - path: sub/inc.yaml   # inline\n" + head, files=files)[0], 0)
         # an included file that includes (or extends from) a host file is read too
         nested = dict(files, **{"sub/inc.yaml": "include:\n  - %s\nservices:\n  other:\n    image: example/other\n" % outside_yaml})
@@ -746,14 +771,14 @@ class Sandbox(unittest.TestCase):
         rc, err, fake = self.up_with(compose, files=files, config=self.real_config("real-config-legit.json"))
         self.assertEqual(rc, 0, err)
         self.assertTrue(any("up" in argv for argv in fake.calls))
-        self.assertEqual(sandbox._source_problems(self.root, ["compose.yml"]), [])
+        self.assertEqual(self.walk(), [])
         # the nested `../` include is resolved from the including file, so it stays inside; from the project root it would not
-        self.assertEqual(sandbox._source_problems(self.root, ["infra/cache.yml"]), [])
+        self.assertEqual(self.walk(["infra/cache.yml"]), [])
         # the same project with a nested include that is a link out of the project is still refused
         host = self.host_file()
         (self.root / "shared/redis.yml").unlink()
         (self.root / "shared/redis.yml").symlink_to(host / "host.yaml")
-        self.assertTrue(sandbox._source_problems(self.root, ["compose.yml"]))
+        self.assertTrue(self.walk())
 
     def test_the_source_check_runs_before_any_compose_config(self):                         # residual round 4, FR-7
         host = self.host_file()
@@ -793,13 +818,13 @@ class Sandbox(unittest.TestCase):
                                                           explicit_start=start, canonical=canonical, sort_keys=False)
                                     for variant in (text, "".join("  " + line + "\n" for line in text.splitlines())):
                                         (self.root / "compose.yml").write_text(variant)
-                                        found = sandbox._source_problems(self.root, ["compose.yml"])
+                                        found = self.walk()
                                         self.assertTrue(found, (label, flow, style, indent, width, start, canonical))
                                         refused += 1
         for label, data in {"json": shapes["include env_file"], "json extends": shapes["extends file"]}.items():
             for kwargs in ({}, {"indent": 2}, {"indent": 4, "sort_keys": True}, {"separators": (",", ":")}):
                 (self.root / "compose.yml").write_text(json.dumps(data, **kwargs))
-                self.assertTrue(sandbox._source_problems(self.root, ["compose.yml"]), (label, kwargs))
+                self.assertTrue(self.walk(), (label, kwargs))
         self.assertGreater(refused, 1000)
         # the same shape pointing inside the project: plain block style is accepted
         inside = {"include": [{"path": "sub/inc.yaml", "env_file": "sub/inc.env"}], "services": web}
@@ -808,7 +833,7 @@ class Sandbox(unittest.TestCase):
             for start in (False, True):
                 (self.root / "compose.yml").write_text(yaml.safe_dump(inside, default_flow_style=False, indent=indent, explicit_start=start,
                                                                      sort_keys=False))
-                self.assertEqual(sandbox._source_problems(self.root, ["compose.yml"]), [], (indent, start))
+                self.assertEqual(self.walk(), [], (indent, start))
 
     def test_every_file_compose_reads_must_be_a_regular_file_inside_the_project(self):    # residual round 3, FR-6
         host = self.host_file()
@@ -841,12 +866,79 @@ class Sandbox(unittest.TestCase):
             self.assertTrue(any(key in problem and "top-level" in problem for problem in problems), (key, problems))
         self.assertEqual(self.refusals(name="shop", networks={}, volumes={}, secrets={}, configs={}, **{"x-note": 1}), [])
 
-    def test_the_docs_say_what_the_sandbox_cannot_promise(self):                           # residual round 3, FR-6
+    def test_the_docs_say_what_the_sandbox_cannot_promise(self):                           # residual round 3, FR-6; rewritten for yq
         for path in (PLUGIN / "README.md", DEEPQA.parent / "references/environment.md"):
-            text = " ".join(path.read_text(encoding="utf-8").split())
-            for needle in ("refuses the escapes it knows", "disposable machine", "regular file inside the project", "include",
-                           "fails closed", "block-style", "JSON or flow style", "remote path", "not a YAML parser", "block scalar"):
+            text = " ".join(path.read_text(encoding="utf-8").replace("`", "").split())
+            for needle in ("refuses the escapes it knows", "separate machine", "regular file inside the project", "include",
+                           "pinned yq", "full YAML semantics", "remote path", "extends", "one document", "size cap"):
                 self.assertTrue(needle in text, (path.name, needle))
+            for gone in ("block-style", "line-based", "not a YAML parser", "must be rewritten in block style", "JSON or flow style"):
+                self.assertNotIn(gone, text, (path.name, gone))
+
+    def test_bring_up_reads_compose_through_yq_before_config(self):                      # plan 3 task 2: walk, config, refusals
+        order = []
+        fake = FakeDocker()
+
+        def runner(argv, **kw):
+            if argv[:2] == ["docker", "compose"] and "config" in argv and "--no-interpolate" not in argv:
+                order.append("config")
+            return fake(argv, **kw)
+
+        def yq_runner(argv, **kw):
+            if is_yq_run(argv):
+                order.append("yq")
+                fake.calls.append(list(argv))
+                return yq_from_text(argv, **kw)
+            return fake(argv, **kw)
+        real = sandbox._refusals
+
+        def refusals(config, root):
+            order.append("refusals")
+            return real(config, root)
+        with mock.patch.object(sandbox, "RUNNER", runner), mock.patch.object(compose_read, "RUNNER", yq_runner), \
+                mock.patch.object(sandbox, "_refusals", refusals), \
+                mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(sandbox.main(["--root", str(self.root), "up", "--run", RUN, "--compose", "compose.yml"]), 0)
+        self.assertEqual(order, ["yq", "config", "refusals"])
+        yq = next(c for c in fake.calls if is_yq_run(c))
+        self.assertEqual(yq[yq.index("--network") + 1], "none")
+        self.assertIn("deep-qa.run=" + RUN, yq)                                           # the container carries the run label
+
+    def test_up_and_reset_need_the_yq_image(self):
+        class NoYq(FakeDocker):
+            def __call__(self, argv, **kw):
+                if argv[:3] == ["docker", "image", "inspect"] and "yq" in " ".join(argv):
+                    self.calls.append(list(argv))
+                    return 1, "", "No such image"
+                return super().__call__(argv, **kw)
+        fake = NoYq()
+        rc, _, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertIn("yq image is missing", err)
+        self.assertFalse(any(" up " in " ".join(c) for c in fake.calls))
+
+    def test_the_line_reader_is_gone(self):
+        for name in ("_scan", "_source_problems", "_references", "_read_problem", "_outside_project", "_not_plain"):
+            self.assertFalse(hasattr(sandbox, name), name)
+        self.assertIs(sandbox.read_problem, compose_read.read_problem)
+        self.assertEqual(sandbox.LABEL, provision.RUN_LABEL)
+
+    def test_a_tmpfs_volume_with_a_bind_option_is_refused(self):                           # LEDGER:496
+        tmpfs = {"type": "tmpfs", "device": "tmpfs"}
+        for opts in ({"o": "bind"}, {"o": "size=1m,bind"}, {"o": "rbind"}, {"o": " Bind "}, {"o": "ro,rbind,size=1m"}):
+            problems = self.refusals(volumes={"scratch": {"driver_opts": dict(tmpfs, **opts)}})
+            self.assertTrue(any("scratch" in problem and "bind" in problem for problem in problems), opts)
+        for opts in ({}, {"o": "size=64m,uid=1000"}, {"o": "mode=1777"}):
+            self.assertEqual(self.refusals(volumes={"scratch": {"driver_opts": dict(tmpfs, **opts)}}), [], opts)
+
+    def test_the_interpolation_environment_has_no_proxy_home_or_user(self):                 # LEDGER:495
+        environ = {"PATH": "/usr/bin", "HOME": "/".join(("", "home", "demo")), "USER": "demo", "LOGNAME": "demo", "LANG": "C.UTF-8",
+                   "HTTP_PROXY": "http://proxy.example.test", "https_proxy": "http://proxy.example.test", "NO_PROXY": "x",
+                   "DOCKER_HOST": "unix:///tmp/d.sock", "SECRET_NAME": "x"}
+        env = provision._env(environ, compose=True)
+        self.assertEqual(sorted(env), ["DOCKER_HOST", "DO_NOT_TRACK", "LANG", "PATH"])
+        self.assertIn("HOME", provision._env(environ))                                    # installers keep them
+        self.assertIn("https_proxy", provision._env(environ))
 
     def test_up_refuses_a_bind_of_the_host_root_and_starts_nothing(self):          # security review H2
         cfg = json.loads(CONFIG_OK)

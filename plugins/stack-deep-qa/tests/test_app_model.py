@@ -9,6 +9,7 @@ from unittest import mock
 
 from helpers import *  # noqa: F401,F403
 import app_model
+import compose_read
 import common
 import provision
 import scope_yaml
@@ -439,7 +440,9 @@ class OpenapiYaml(unittest.TestCase):
             code = app_model.main(["--root", str(root), "import-openapi", str(root / "spec.yaml")])
         self.assertEqual(code, 0)
         run = seen[-1]
-        self.assertEqual((run[run.index("--network") + 1], run[-2:]), ("none", ["-o=json", "/in/spec"]))
+        self.assertEqual((run[run.index("--network") + 1], run[-2:]), ("none", ["explode(.)", compose_read.YQ_DESTINATION]))
+        for flag in ("--security-disable-file-ops", "--yaml-fix-merge-anchor-to-spec=true", "-p=yaml", "-o=json"):
+            self.assertIn(flag, run)                                                       # the one hardened yq reader
         self.assertIn("api:GET:/products", app_model.load(root)["nodes"])
         with mock.patch.object(app_model, "RUNNER", lambda argv, **k: (1, "", "")), \
                 contextlib.redirect_stderr(io.StringIO()):
@@ -457,10 +460,31 @@ class OpenapiYaml(unittest.TestCase):
             with mock.patch.object(app_model, "RUNNER", runner), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(app_model.main(["--root", str(root), "import-openapi", str(root / "spec.yaml")] + extra), 0)
             run = seen[-1]
-            self.assertEqual(run.count("--label"), 1)
-            self.assertEqual(run[run.index("--label") + 1], label)
+            labels = [run[i + 1] for i, word in enumerate(run) if word == "--label"]
+            self.assertEqual([item for item in labels if item.startswith("deep-qa.run=")], [label])
+            self.assertEqual(len(labels), 2)                                              # the run label and the call's own
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(app_model.main(["--root", str(root), "import-openapi", str(root / "spec.yaml"), "--run", "x y"]), 2)
+
+    def test_a_yaml_spec_is_read_through_the_hardened_reader_with_its_own_size_cap(self):    # plan 3 task 2
+        root = make_project(self, {".deep-qa/.gitignore": "*\n", "spec.yaml": "openapi: 3.0.3\n"})
+        self.assertEqual(app_model.MAX_SPEC_BYTES, 8 * 1024 * 1024)
+        (root / "spec.yaml").write_text("x: " + "a" * (app_model.MAX_SPEC_BYTES + 1) + "\n")
+        seen = []
+
+        def runner(argv, **kwargs):
+            seen.append(argv)
+            return (0, "", "") if argv[:3] == ["docker", "image", "inspect"] else (0, "{}", "")
+        with mock.patch.object(app_model, "RUNNER", runner), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(app_model.main(["--root", str(root), "import-openapi", str(root / "spec.yaml")]), 5)
+        self.assertIn("larger than %d bytes" % app_model.MAX_SPEC_BYTES, err.getvalue())
+        self.assertEqual([c for c in seen if c[:2] == ["docker", "run"]], [])                 # refused before yq ran
+        (root / "spec.yaml").write_text("openapi: 3.0.3\n")
+        two = '{"openapi": "3.0.3"}\n{"openapi": "3.0.3"}\n'
+        with mock.patch.object(app_model, "RUNNER", lambda argv, **k: (0, "", "") if argv[:3] == ["docker", "image", "inspect"] else (0, two, "")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(app_model.main(["--root", str(root), "import-openapi", str(root / "spec.yaml")]), 5)
+        self.assertIn("one document", err.getvalue())
 
     def test_a_bad_lock_file_is_exit_five_not_four(self):
         root = make_project(self, {".deep-qa/.gitignore": "*\n", "spec.yaml": "openapi: 3.0.3\n"})

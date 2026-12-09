@@ -1,0 +1,2 @@
+include: [{path: "@PARENT@/host.yaml"}]
+services: {web: {image: example/shop}}

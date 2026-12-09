@@ -1,0 +1,6 @@
+   include:
+     - path: sub/inc.yaml
+       env_file: "@PARENT@/host.env"
+   services:
+     web:
+       image: example/shop

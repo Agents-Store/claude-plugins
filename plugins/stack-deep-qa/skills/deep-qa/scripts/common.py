@@ -14,7 +14,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import List
+from typing import Callable, List, Optional
 
 GUARD_SCRIPTS = Path(__file__).resolve().parents[2] / "qa-guard" / "scripts"
 MAX_JSON_BYTES = 16 * 1024 * 1024
@@ -98,10 +98,10 @@ def _refuse_constant(name: str) -> object:
     raise ValueError("%s is not valid JSON" % name)
 
 
-def loads_bounded(text: str, max_depth: int = MAX_JSON_DEPTH) -> object:
+def loads_bounded(text: str, max_depth: int = MAX_JSON_DEPTH, object_pairs_hook: Optional[Callable] = None) -> object:
     """Parse JSON text that came from a tool or a target: brackets nested deeper than `max_depth` are refused
     before `json.loads` runs (one pass over the text, brackets inside strings do not count), and `NaN` and
-    `Infinity` are refused. ValueError for anything else that is not JSON."""
+    `Infinity` are refused. `object_pairs_hook` is passed to `json.loads`. ValueError for anything else that is not JSON."""
     depth = 0
     in_string = False
     escaped = False
@@ -122,7 +122,7 @@ def loads_bounded(text: str, max_depth: int = MAX_JSON_DEPTH) -> object:
         elif char in "]}":
             depth -= 1
     try:
-        return json.loads(text, parse_constant=_refuse_constant)
+        return json.loads(text, parse_constant=_refuse_constant, object_pairs_hook=object_pairs_hook)
     except RecursionError:
         raise ValueError("JSON nested too deeply") from None
 

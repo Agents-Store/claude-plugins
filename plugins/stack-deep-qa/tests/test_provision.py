@@ -18,7 +18,7 @@ LOCK = provision.load_lock()
 PINNED = {"web-node": "1.65.2", "ast-grep": "0.51.3", "mitmproxy2swagger": "0.15.0", "schemathesis": "4.34.4",
           "noir": "1.5.0", "osv-scanner": "2.7.1", "syft": "1.57.2", "trivy": "0.69.3", "zizmor": "1.33.1",
           "betterleaks": "1.10.1", "trufflehog": "3.100.1", "hurl": "8.1.0", "opengrep": "2.1.0", "cats": "15.6.0"}
-NEW_SCRIPTS = ("provision", "sandbox", "forwarder", "totp", "secret_file", "app_model", "flows", "codify", "origins",
+NEW_SCRIPTS = ("provision", "sandbox", "compose_read", "forwarder", "totp", "secret_file", "app_model", "flows", "codify", "origins",
                "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import")
 RUN = "20261204-101500-a1b2"
 
