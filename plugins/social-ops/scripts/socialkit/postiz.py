@@ -92,7 +92,8 @@ class PostizClient:
     def integrations(self) -> list:
         return self._request("GET", "/integrations") or []
 
-    def upload(self, path: Path) -> dict:
+    def upload(self, path: Path, content: bytes = None) -> dict:
+        """Upload a picture; `content`, when given, is sent instead of reading the file again."""
         self._refuse_if_headless()
         path = Path(path)
         boundary = "socialops" + uuid.uuid4().hex
@@ -101,7 +102,7 @@ class PostizClient:
             f"--{boundary}\r\n".encode(),
             f'Content-Disposition: form-data; name="file"; filename="{path.name}"\r\n'.encode(),
             f"Content-Type: {ctype}\r\n\r\n".encode(),
-            path.read_bytes(),
+            path.read_bytes() if content is None else content,
             f"\r\n--{boundary}--\r\n".encode(),
         ])
         media = self._request("POST", "/upload", body,

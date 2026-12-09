@@ -37,8 +37,9 @@ class FakeClient:
         self.windows.append((start_iso, end_iso))
         return list(self.existing)
 
-    def upload(self, path):
+    def upload(self, path, content=None):
         self.uploads.append(Path(path).name)
+        self.contents = getattr(self, "contents", []) + [content]
         return {"id": f"m{len(self.uploads)}", "path": f"https://cdn.example/{Path(path).name}"}
 
     def create_post(self, channel_id, identifier, date_iso, text, media):
@@ -216,6 +217,40 @@ class WeekTest(unittest.TestCase):
         with self.assertRaises(week.NotApproved):
             week.schedule_week(self.path, client, ALLOWED, NOW, dry_run=False, brand="putlive", expect=code)
         self.assertEqual((client.created, self.path.read_bytes()), ([], before))
+
+    def test_the_code_covers_the_very_data_that_is_sent(self):
+        from unittest import mock
+        self.write([self.item(1, text="Approved text")])
+        code = week.approval_code(self.path)
+        swapped = json.dumps({"brand": "putlive", "week": "2026-W51", "items": [self.item(1, text="Swapped text")]})
+        approved = self.path.read_text()
+        reads = iter([swapped] + [approved] * 10)  # the file changes between two reads of one run
+        client = FakeClient()
+        with mock.patch.object(Path, "read_text", lambda self_, *a, **k: next(reads)), \
+                self.assertRaises(week.NotApproved):
+            week.schedule_week(self.path, client, ALLOWED, NOW, dry_run=False, brand="putlive", expect=code)
+        self.assertEqual(client.created, [])
+
+    def test_picture_swapped_after_the_approval_is_not_uploaded(self):
+        pic = self.ws / "media" / "2026-W51" / "a.png"
+        self.write([self.item(1, network="instagram", channel="ig1", images=["media/2026-W51/a.png"])])
+        client = FakeClient()
+        original = client.integrations
+
+        def swap_then_list():  # runs after the code check, before the upload
+            pic.write_bytes(b"another picture")
+            return original()
+        client.integrations = swap_then_list
+        result = self.run_week(client)
+        self.assertEqual((client.uploads, client.created), ([], []))
+        self.assertIn("changed", result.rejected[0][1])
+        self.assertEqual(self.read()[0]["status"], "draft")
+
+    def test_uploads_the_bytes_that_were_approved(self):
+        self.write([self.item(1, network="instagram", channel="ig1", images=["media/2026-W51/a.png"])])
+        client = FakeClient()
+        self.run_week(client)
+        self.assertEqual(client.contents, [b"png"])
 
     def test_approval_code_follows_texts_dates_channels_and_pictures(self):
         img = ["media/2026-W51/a.png"]

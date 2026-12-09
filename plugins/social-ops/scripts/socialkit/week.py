@@ -68,8 +68,13 @@ def approval_code(path: Path) -> str:
     """12 hex characters over everything the real run would send: per pending post its id, network, channel, date,
     text and the bytes of its pictures, and the week's brand."""
     path = Path(path)
-    data = json.loads(path.read_text())
-    ws = path.parent.parent
+    return code_of(json.loads(path.read_text()), path.parent.parent)
+
+
+def code_of(data: dict, ws: Path, digests: dict = None) -> str:
+    """The approval code of week data already read. `digests`, when given, receives {picture: sha256} of the bytes
+    hashed, so the real run uploads only those bytes."""
+    digests = {} if digests is None else digests
     digest = hashlib.sha256(json.dumps(data.get("brand"), ensure_ascii=False).encode() + b"\n")
     for item in data.get("items", []):
         if item.get("status", "draft") in DONE:
@@ -77,7 +82,8 @@ def approval_code(path: Path) -> str:
         pictures = []
         for img in item.get("images") or []:
             full, _ = picture_path(ws, img)
-            pictures.append([img, hashlib.sha256(full.read_bytes()).hexdigest() if full else None])
+            digests[img] = hashlib.sha256(full.read_bytes()).hexdigest() if full else None
+            pictures.append([img, digests[img]])
         fields = [item.get(k) for k in ("id", "network", "channel", "date")] + [item.get("text") or "", pictures]
         digest.update(json.dumps(fields, ensure_ascii=False, sort_keys=True).encode() + b"\n")
     return digest.hexdigest()[:12]
@@ -191,7 +197,8 @@ def schedule_week(path: Path, client, allowed: dict, now: datetime, dry_run: boo
         raise boundary.ForeignBrand(data.get("brand"), brand)
     boundary.check([i.get("channel") for i in items], allowed)
 
-    result = ScheduleResult(code=approval_code(path))
+    digests = {}
+    result = ScheduleResult(code=code_of(data, ws, digests))  # over the very data read above, never a second read
     if not dry_run:
         if not expect or expect != result.code:
             raise NotApproved("the real run needs --expect with the approval code of the dry run the person read; "
@@ -233,7 +240,13 @@ def schedule_week(path: Path, client, allowed: dict, now: datetime, dry_run: boo
             result.scheduled += 1
             continue
         try:  # an upload creates no post: a failure here is clean
-            media = [client.upload(picture_path(ws, img)[0]) for img in item.get("images") or []]
+            media = []
+            for img in item.get("images") or []:
+                full = picture_path(ws, img)[0]
+                content = full.read_bytes() if full else b""
+                if not full or hashlib.sha256(content).hexdigest() != digests.get(img):
+                    raise PostizError(0, f"picture {img} changed after the approval; run the dry run again")
+                media.append(client.upload(full, content))  # the approved bytes, read once
         except PostizError as err:
             item["error"] = str(err)
             result.rejected.append((item["id"], str(err)))

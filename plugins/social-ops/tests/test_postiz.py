@@ -61,6 +61,16 @@ class PostizClientTest(unittest.TestCase):
         self.assertIn(b'name="file"; filename="a.png"', call["body"])
         self.assertIn(b"\x89PNG fake", call["body"])
 
+    def test_upload_sends_the_bytes_given(self):
+        opener = FakeOpener([(201, {"id": "m1", "path": "https://cdn/a.png"})])
+        client = postiz.PostizClient("https://postiz.example.com", "k", opener=opener, environ={})
+        with tempfile.TemporaryDirectory() as tmp:
+            pic = Path(tmp) / "a.png"
+            pic.write_bytes(b"on disk now")
+            client.upload(pic, b"approved bytes")
+        self.assertIn(b"approved bytes", opener.calls[0]["body"])
+        self.assertNotIn(b"on disk now", opener.calls[0]["body"])
+
     def test_posts_window(self):
         op = FakeOpener([(200, {"posts": [{"id": "p1"}]})])
         posts = postiz.PostizClient(BASE, KEY, opener=op).posts("2026-12-01T00:00:00Z", "2026-12-08T00:00:00Z")
