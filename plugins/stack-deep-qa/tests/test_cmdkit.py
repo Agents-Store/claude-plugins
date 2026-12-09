@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import io
-import os
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403

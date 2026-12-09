@@ -57,8 +57,8 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 - In `[BasicAuth]` and `[Cookies]` every line needs a literal name and a `{{reference}}` value (BasicAuth may be `{{u}}:{{p}}`), because the checked file is copied into `.deep-qa/runs/<run>/in/`.
 - Every Hurl run passes `--delay` from the slowest scope rate covering the target (milliseconds = ceil(60000 / requests per minute)).
 - `PAYLOAD_BOMB_FUZZERS` is built from the fuzzer names in CATS's source at the pin; `OverflowArraySizeFields` and `OverflowMapSizeFields` stay on because they test `maxItems` enforcement, which is a validation finding, not a payload bomb.
-- `--spec` and `--file` may name files outside the project: a spec is mounted read-only, and a Hurl file is checked and copied first.
-- `invocation.json` must replay: `spec` is a path that a later `--spec` resolves to the same file (project-relative inside the project, absolute outside), and a URL spec is recorded as `spec_path`, never both.
+- `--spec` and `--file` may name files outside the project: a spec is mounted read-only, and a Hurl file is checked and copied first. (superseded 2026-12-09, see the entry at the end of this file)
+- `invocation.json` must replay: `spec` is a path that a later `--spec` resolves to the same file (project-relative inside the project, absolute outside), and a URL spec is recorded as `spec_path`, never both. (the absolute-outside half is superseded 2026-12-09, see the entry at the end of this file)
 - Importers follow the real output shape at the pin (Schemathesis 4.34.4 NDJSON, CATS 15.6.0 per-test JSON, Hurl 8.1.0 JSON report) and find a check by its `name` and `status`, never by event name.
 - `candidates --dir` must resolve inside `runs/<run>/api/`; the reader skips symlinks and non-regular files and counts them in `skipped`.
 - `replay` refuses an id that is not `API-` plus 8 lowercase hex, a method outside GET HEAD POST PUT PATCH DELETE OPTIONS, a control character, white space, `{{` or `}}` in a path or query, and a route or `invocation` value that is not a string or starts with `-`; only the path and query of `location.uri` are kept, so the host is always `{{base_url}}`.
@@ -104,4 +104,15 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 - Playwright empties its output folder at every run, so the screenshot of a failed flow was gone before `pw_results.py` copied it (`--output` per flow and attempt).
 - Confirmed unchanged: every flag of Schemathesis 4.34.4 (`--include-name`, `--auth-wfc`, the `[auth.wfc]` config, `--workdir /out` under `--read-only`), CATS 15.6.0 (native binary in `debian-slim`, `--no-checkUpdate`, the eight payload-bomb names), Hurl 8.1.0 (`--secrets-file`; the 48 option names equal the list in the code), mitmproxy2swagger 0.15.0, the scanner flags, the `scheme://host:*` origin form of playwright-cli, the resolver-rule block of a redirect hop, and `docker compose` with `HOME` dropped.
 **Root cause:** A fixture follows what the author read; only a run shows what the tool writes and what it does to the folder it is given.
+**Severity:** Major
+
+## 2026-12-09 — api-qa, security-qa: file arguments lie inside the project
+
+**Problem:** The 2026-12-04 api-qa entry above let `--spec`, `--file` and `--har` name files anywhere on the host, and mounted or read them as given. With ZAP's `--openapi` (plan 3) the same habit would hand a container any file of this host that the caller could name, and every new wrapper would have copied the check again.
+**Fix:**
+- Every file argument of the api-qa and security-qa wrappers (`--spec`, `--file`, `--har`, `--openapi`) must lie inside the project once its links are followed. `cmdkit.file_arg` refuses anything else with exit 2 and says "outside the project"; no tool is started and nothing is written.
+- To use a file from elsewhere, copy it into the project first, for example under `.deep-qa/`.
+- `invocation.json` records `spec` relative to the project, always; the absolute-path form is gone with the branch that wrote it.
+- A new wrapper takes its run lookup, scope lookup, file arguments, numbered output folder and `main` skeleton from `skills/deep-qa/scripts/cmdkit.py`; it does not copy them.
+**Root cause:** The first wrappers were written one at a time, each with its own file check, and the one that accepted outside files was copied.
 **Severity:** Major
