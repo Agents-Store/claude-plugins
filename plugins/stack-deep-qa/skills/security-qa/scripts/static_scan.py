@@ -520,7 +520,9 @@ def cmd_update_db(args: argparse.Namespace, root: Path, environ: Mapping[str, st
         commands = [(["scan", "source", "--offline-vulnerabilities", "--download-offline-databases", "-r", "/src"],
                      [Mount(root, "/src", "ro"), Mount(base, "/db", "rw")])]
     for command, mounts in commands:
-        argv = _run_docker(args.tool, command, lock=lock, mounts=mounts, env=env, network="bridge")
+        # no run owns a database update: its label value is `unscoped`, so `docker ps --filter label=<run label>` still finds it
+        argv = _run_docker(args.tool, command, lock=lock, mounts=mounts, env=env, network="bridge",
+                           run=provision.UNSCOPED_RUN)
         code, _out, err = RUNNER(argv, env=provision._env(environ), cwd=str(root), timeout=UPDATE_TIMEOUT)
         # OSV-Scanner exits 1 when the project has a known vulnerability: the download itself worked
         if code in (124, 125, 126, 127) or code not in (0, 1 if args.tool == "osv-scanner" else 0):

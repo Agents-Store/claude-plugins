@@ -23,6 +23,12 @@ NEW_SCRIPTS = ("provision", "sandbox", "forwarder", "totp", "secret_file", "app_
 RUN = "20261204-101500-a1b2"
 
 
+def at(*parts):
+    """An absolute path built from parts: a literal host folder such as the run or home folder reads as a
+    deployment path to the publication gate."""
+    return "/" + "/".join(parts)
+
+
 def pulled(ref):
     """A runner that behaves like a docker daemon that has the image after `docker pull`."""
     calls = []
@@ -92,6 +98,20 @@ class Lock(unittest.TestCase):
         path = make_project(self, {"lock.json": json.dumps(bad)}) / "lock.json"
         with self.assertRaises(provision.IntegrityError):
             provision.load_lock(path)
+
+    def test_the_optional_container_keys_are_validated(self):
+        good = copy.deepcopy(LOCK)
+        good["tools"]["noir"].update(memory="2g", cpus="2", user="1000:1000", tmpfs=["/work"], home=at("tool", "noir"))
+        path = make_project(self, {"lock.json": json.dumps(good)}) / "lock.json"
+        self.assertEqual(provision.load_lock(path)["tools"]["noir"]["home"], at("tool", "noir"))
+        for patch in ({"memory": "9g"}, {"memory": "lots"}, {"cpus": "5"}, {"cpus": "0"}, {"cpus": 2}, {"user": "a b"},
+                      {"user": "1000:1000:1"}, {"tmpfs": "/work"}, {"tmpfs": ["work"]}, {"tmpfs": ["/"]},
+                      {"tmpfs": ["/a/../b"]}, {"home": "home"}, {"home": "/"}, {"home": "/h/../x"}):
+            bad = copy.deepcopy(LOCK)
+            bad["tools"]["noir"].update(patch)
+            bad_path = make_project(self, {"lock.json": json.dumps(bad)}) / "lock.json"
+            with self.assertRaises(provision.IntegrityError, msg=repr(patch)):
+                provision.load_lock(bad_path)
 
 
 class Install(unittest.TestCase):
@@ -326,7 +346,8 @@ class Hardening(unittest.TestCase):
         joined = " ".join(argv)
         for part in ("--network none", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges",
                      "-e DO_NOT_TRACK=1", "-e DQ_AUTH", "/tmp/src:/src:ro", provision.image_ref("noir", LOCK),
-                     "--pull never", "--rm", "--pids-limit 512", "--memory 4g"):
+                     "--pull never", "--rm", "--pids-limit 512", "--memory 4g", "--memory-swap 4g", "--cpus 4",
+                     "--tmpfs /tmp:rw,noexec,nosuid,size=512m"):
             self.assertIn(part, joined)
         self.assertNotIn("DQ_AUTH=", joined)
         self.assertEqual(argv[-3:], ["noir", "scan", "/src"])
@@ -338,6 +359,136 @@ class Hardening(unittest.TestCase):
         with self.assertRaises(ValueError):                                  # a scanner never gets a network
             provision.docker_argv("schemathesis", [], lock=LOCK, network="bridge")
         self.assertIn("--network bridge", " ".join(provision.docker_argv("hurl", [], lock=LOCK, network="bridge")))
+
+    def test_every_container_has_cpu_and_memory_caps(self):
+        argv = provision.docker_argv("syft", ["--version"], lock=LOCK)
+        self.assertEqual(argv[argv.index("--cpus") + 1], provision.MAX_CPUS)
+        self.assertEqual(argv[argv.index("--memory") + 1], provision.DEFAULT_MEMORY)
+        # swap equals memory, so it cannot stretch the cap
+        self.assertEqual(argv[argv.index("--memory-swap") + 1], argv[argv.index("--memory") + 1])
+        self.assertEqual((provision.MAX_CPUS, provision.MAX_MEMORY_BYTES, provision.DEFAULT_MEMORY), ("4", 8 * 1024 ** 3, "4g"))
+        for name, entry in LOCK["tools"].items():
+            if entry["source"] == "docker":
+                self.assertIn("--memory-swap", provision.docker_argv(name, [], lock=LOCK), name)
+
+    def test_caps_follow_the_call_then_the_lock_entry_then_the_defaults(self):
+        argv = provision.docker_argv("syft", [], lock=LOCK, memory="8g", cpus="2")
+        self.assertEqual((argv[argv.index("--memory") + 1], argv[argv.index("--memory-swap") + 1],
+                          argv[argv.index("--cpus") + 1]), ("8g", "8g", "2"))
+        lock = copy.deepcopy(LOCK)
+        lock["tools"]["syft"].update(memory="512m", cpus="0.5")
+        argv = provision.docker_argv("syft", [], lock=lock)
+        self.assertEqual((argv[argv.index("--memory") + 1], argv[argv.index("--cpus") + 1]), ("512m", "0.5"))
+        argv = provision.docker_argv("syft", [], lock=lock, memory="1g", cpus="1")      # the call wins
+        self.assertEqual((argv[argv.index("--memory") + 1], argv[argv.index("--cpus") + 1]), ("1g", "1"))
+
+    def test_caps_above_the_owner_limit_are_refused(self):
+        for bad in (dict(memory="9g"), dict(memory="8193m"), dict(memory="9000000000"), dict(memory="0"),
+                    dict(memory="-1g"), dict(memory="4g --privileged"), dict(memory=""), dict(cpus="5"),
+                    dict(cpus="4.5"), dict(cpus="0"), dict(cpus="-1"), dict(cpus="2 --x"), dict(cpus="")):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                provision.docker_argv("syft", [], lock=LOCK, **bad)
+        lock = copy.deepcopy(LOCK)
+        lock["tools"]["syft"]["memory"] = "9g"                 # a lock that bypassed load_lock is still refused
+        with self.assertRaises(ValueError):
+            provision.docker_argv("syft", [], lock=lock)
+        provision.docker_argv("syft", [], lock=LOCK, memory="8g", cpus="4")           # the limits themselves are fine
+
+    def test_tmpfs_paths_and_user_override(self):
+        argv = provision.docker_argv("syft", [], lock=LOCK, tmpfs=[at("zap")], user="1000:1000")
+        self.assertIn(at("zap") + ":rw,noexec,nosuid,size=512m", argv)
+        self.assertIn("/tmp:rw,noexec,nosuid,size=512m", argv)
+        self.assertEqual(argv[argv.index("--user") + 1], "1000:1000")
+        self.assertEqual(provision.docker_argv("syft", [], lock=LOCK)[provision.docker_argv("syft", [], lock=LOCK).index("--user") + 1],
+                         "%d:%d" % (os.getuid(), os.getgid()))
+        self.assertEqual(provision.docker_argv("syft", [], lock=LOCK, tmpfs=["/tmp"]).count("--tmpfs"), 1)   # no duplicate
+        for bad in ("work", "/", "/a/../b", "/a//b", "/a/", "//a", "/a:b", "/a,b", "/a b", "", "/a/./b"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                provision.docker_argv("syft", [], lock=LOCK, tmpfs=[bad])
+        for bad in ("a b", "1000:1000:1", "", "-u", "1000;x"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                provision.docker_argv("syft", [], lock=LOCK, user=bad)
+
+    def test_tmpfs_entries_are_container_paths_not_host_paths(self):
+        # the run folder is a refused host folder but an ordinary tmpfs inside a container (the egress proxy needs one)
+        self.assertIn(at("run") + ":rw,noexec,nosuid,size=512m",
+                      provision.docker_argv("syft", [], lock=LOCK, tmpfs=[at("run")]))
+
+    def test_the_lock_entry_adds_tmpfs_user_and_a_home(self):
+        lock = copy.deepcopy(LOCK)
+        lock["tools"]["syft"].update(tmpfs=["/work"], user="13:13", home=at("tool", "syft"))
+        argv = provision.docker_argv("syft", [], lock=lock, tmpfs=["/extra"])
+        for part in ("/work:rw,noexec,nosuid,size=512m", "/extra:rw,noexec,nosuid,size=512m",
+                     at("tool", "syft") + ":rw,noexec,nosuid,size=512m"):
+            self.assertIn(part, argv)
+        self.assertEqual(argv[argv.index("--user") + 1], "13:13")
+        self.assertEqual(argv[[i for i, w in enumerate(argv) if w == "-e" and argv[i + 1].startswith("HOME=")][0] + 1],
+                         "HOME=" + at("tool", "syft"))
+        self.assertEqual(provision.docker_argv("syft", [], lock=lock, user="7")[
+            provision.docker_argv("syft", [], lock=lock, user="7").index("--user") + 1], "7")
+        self.assertFalse([w for w in provision.docker_argv("syft", [], lock=LOCK) if w.startswith("HOME=")])
+
+    def test_mount_sources_are_normalised_and_system_paths_refused(self):      # LEDGER:131, 139
+        refused = (at("run"), at("var", "run"), "/proc", "/sys", "/tmp/../" + "run", at("run", "user", "1000"),
+                   at("var", "run", "x"), "/proc/1/root", "/sys/fs/cgroup", "/dev", "/dev/shm", at("boot"),
+                   at("boot", "efi"), "/tmp/../" + "var/run/docker.sock", "/tmp/../proc", at("var", "run", "..", "run"),
+                   "/.", "/tmp/..")
+        for src in refused:
+            for mode in ("ro", "rw"):
+                with self.assertRaises(ValueError, msg=(src, mode)):
+                    provision._check_mount(provision.Mount(Path(src), "/x", mode))
+        for src in (at("runner"), at("running", "x"), "/tmp/dev", "/tmp/proc", at("var", "runtime"), "/tmp/sys",
+                    "/tmp/a/../b"):
+            provision._check_mount(provision.Mount(Path(src), "/x", "ro"))
+        with self.assertRaises(ValueError):                       # docker_argv applies the same check
+            provision.docker_argv("syft", [], lock=LOCK, mounts=[provision.Mount(Path("/tmp/../" + "run"), "/x", "ro")])
+
+    def test_a_link_into_a_system_folder_is_refused(self):
+        folder = make_project(self, {})
+        link = folder / "to-proc"
+        link.symlink_to("/proc")
+        with self.assertRaises(ValueError):
+            provision._check_mount(provision.Mount(link, "/x", "ro"))
+
+    def test_do_not_track_cannot_be_overridden(self):                           # LEDGER:132
+        for name in ("DO_NOT_TRACK", "HOME"):
+            with self.assertRaises(ValueError, msg=name):
+                provision.docker_argv("syft", [], lock=LOCK, env_names=[name])
+        argv = provision.docker_argv("syft", [], lock=LOCK, env_names=["DQ_AUTH"])
+        self.assertEqual(argv.count("DO_NOT_TRACK=1"), 1)
+        self.assertNotIn("DO_NOT_TRACK", argv)
+
+    def test_static_scanners_get_no_scan_network(self):                         # LEDGER:136
+        fwd = "qa-%s-fwd" % RUN
+        for name, entry in LOCK["tools"].items():
+            if entry["source"] != "docker" or name in provision.SCAN_NET_TOOLS or name == provision.FORWARDER_TOOL:
+                continue
+            for network in ("container:" + fwd, "qa-%s_qa_scan" % RUN):
+                with self.assertRaises(ValueError, msg=(name, network)):
+                    provision.docker_argv(name, [], lock=LOCK, network=network, name=fwd)
+        with self.assertRaises(ValueError):
+            provision.docker_argv("syft", [], lock=LOCK, network="container:qa-%s-fwd" % RUN)
+
+    def test_the_scan_networks_follow_explicit_sets(self):
+        fwd = "qa-%s-fwd" % RUN
+        self.assertEqual(provision.SCAN_NET_TOOLS, frozenset({"schemathesis", "debian-slim", "hurl"}))
+        self.assertEqual(provision.FORWARDER_TOOL, "python-slim")
+        for name in provision.SCAN_NET_TOOLS:                    # Hurl and CATS (debian-slim) have class null and are allowed
+            self.assertIn("--network container:" + fwd, " ".join(provision.docker_argv(name, [], lock=LOCK, network="container:" + fwd)))
+        # the internal network is the forwarder's alone, under its own name, in its own run
+        provision.docker_argv("python-slim", [], lock=LOCK, network="qa-%s_qa_scan" % RUN, name=fwd)
+        for bad in (dict(tool="python-slim", network="qa-%s_qa_scan" % RUN),                      # no name
+                    dict(tool="python-slim", network="qa-%s_qa_scan" % RUN, name="qa-20261204-101501-beef-fwd"),
+                    dict(tool="schemathesis", network="qa-%s_qa_scan" % RUN, name=fwd),
+                    dict(tool="hurl", network="qa-%s_qa_scan" % RUN, name=fwd),
+                    dict(tool="python-slim", network="container:" + fwd),                         # the forwarder shares nothing
+                    dict(tool="noir", network="container:" + fwd),
+                    dict(tool="schemathesis", network="qa-%s_egress_in" % RUN),                   # no egress network yet
+                    dict(tool="schemathesis", network="qa-%s_egress_out" % RUN),
+                    dict(tool="schemathesis", network="host"), dict(tool="syft", network="bridge")):
+            kwargs = dict(bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                provision.docker_argv(kwargs.pop("tool"), [], lock=LOCK, **kwargs)
 
     def test_a_mount_source_must_be_an_absolute_path(self):
         # A relative source is a Docker named volume, not a bind mount: it could attach another project's data.

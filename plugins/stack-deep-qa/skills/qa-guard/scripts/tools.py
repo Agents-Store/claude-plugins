@@ -104,7 +104,7 @@ _DOCKER_VALUE = frozenset((
     "-e", "-v", "-p", "-w", "-u", "--name", "--network", "--entrypoint", "--env-file", "--mount", "--platform",
     "--workdir", "--user", "--volume", "--publish",
     # not in the decided list, but each takes a value and would otherwise be read as the image
-    "--add-host", "--cap-add", "--cap-drop", "--cpus", "-m", "--memory", "--hostname", "-h", "--label", "-l",
+    "--add-host", "--cap-add", "--cap-drop", "--cpus", "-m", "--memory", "--memory-swap", "--hostname", "-h", "--label", "-l",
     "--pull", "--restart", "--security-opt", "--tmpfs", "--ulimit", "--device", "--dns", "--group-add",
     "--cidfile", "--log-driver", "--pid", "--ipc", "--shm-size", "--gpus", "--pids-limit"))
 _DOCKER_GLOBAL_VALUE = frozenset(("-H", "--host", "--context", "-c", "--config", "-l", "--log-level"))

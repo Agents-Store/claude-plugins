@@ -64,15 +64,25 @@ committed to the plugin, and the committed asset folders hold lockfiles and a re
 ## How a container runs
 
 `docker_argv` is the one place that builds a `docker run` command: `--rm --pull never`, a network from the short
-list below, `--read-only --cap-drop ALL --security-opt no-new-privileges`, `--pids-limit 512 --memory 4g`, a
-`noexec` tmpfs at `/tmp`, the caller's own `--user`, and `-e DO_NOT_TRACK=1`. Environment variables go by name only
-(`-e NAME`), so a value never appears in a command line. A mount source may not be the root folder or a Docker
-socket. The network is one of:
+list below, `--read-only --cap-drop ALL --security-opt no-new-privileges`, `--pids-limit 512`, `--cpus 4`,
+`--memory 4g --memory-swap 4g` (swap equal to memory, so swap cannot stretch the cap), a `noexec` tmpfs at `/tmp`,
+the caller's own `--user`, and `-e DO_NOT_TRACK=1`. The owner's limits are 4 cores and 8 GB: `memory` and `cpus` come
+from the call, else from the tool's lock entry, else from those defaults, and a value above the limit is refused.
+Optional lock keys per tool: `memory`, `cpus`, `user`, `tmpfs` (container paths, each `rw,noexec,nosuid,size=512m`)
+and `home` (a container path that becomes a tmpfs and `HOME`). Environment variables go by name only (`-e NAME`), so
+a value never appears in a command line; `DO_NOT_TRACK` and `HOME` cannot be passed. A mount source is normalised
+and may not be the root folder, a Docker socket, or the kernel's and the engine's own folders (the proc, sys, dev,
+run, var/run and boot folders at the root) or anything under them. Every container carries the run label (`label=<run label>=<run id>`); a container no run owns, a database
+update, carries the value `unscoped`. The network is one of:
 
 - `none`, the default and the only choice of every static scanner;
-- `bridge`, only for `hurl` against a remote target and for the `update-db` runs of `trivy` and `osv-scanner`;
-- `container:qa-<run id>-fwd`, to share the loopback forwarder of a run's sandbox;
-- `qa-<run id>_qa_scan`, the internal network of that run's Compose project, used to start the forwarder.
+- `bridge`, only for `hurl` against a remote target (until it moves behind the egress proxy) and for the `update-db`
+  runs of `trivy` and `osv-scanner`;
+- `container:qa-<run id>-fwd`, to share the loopback forwarder of a run's sandbox, only for `schemathesis`,
+  `debian-slim` (the CATS runtime) and `hurl`;
+- `qa-<run id>_qa_scan`, the internal network of that run's Compose project, only for the forwarder container
+  (`python-slim`, named `qa-<run id>-fwd`). It is created with `internal: true` and the gateway modes `isolated`
+  (an engine option that older engines lack; `sandbox.py up` probes it), so the host holds no address on it.
 
 A container name is only ever `qa-<run id>-fwd`. Anything else raises `ValueError`.
 

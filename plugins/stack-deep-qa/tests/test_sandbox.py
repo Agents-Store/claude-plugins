@@ -33,8 +33,8 @@ CONFIG_MAIL = json.dumps({
 class FakeDocker:
     """Answers the docker commands sandbox.py sends; records every argv."""
     def __init__(self, config=CONFIG_OK, version="2.29.1", host_port=49153, ls="[]", running=True,
-                 compose_ps="", mail_out="", image_ok=True, fail=(), raw=None):
-        self.raw, self.envs = raw, []
+                 compose_ps="", mail_out="", image_ok=True, fail=(), raw=None, probe_keeps=True):
+        self.raw, self.envs, self.probe_keeps = raw, [], probe_keeps
         self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
         self.compose_ps, self.mail_out, self.image_ok, self.fail = compose_ps, mail_out, image_ok, fail
 
@@ -55,6 +55,9 @@ class FakeDocker:
             return 0, "127.0.0.1:%d" % self.port, ""
         if "compose ls" in words:
             return 0, self.ls, ""
+        if argv[:3] == ["docker", "network", "inspect"]:               # the gateway-isolation probe network
+            options = dict(provision.GATEWAY_ISOLATION) if self.probe_keeps else {}
+            return 0, json.dumps([{"Name": argv[-1], "Internal": True, "Options": options}]), ""
         if "context inspect" in words:
             return 0, json.dumps([{"Endpoints": {"docker": {"Host": "unix:///tmp/docker.sock"}}}]), ""
         if "image inspect" in words:
@@ -107,6 +110,53 @@ class Sandbox(unittest.TestCase):
         self.assertIn("internal: true", text)
         env = self.env_json()
         self.assertEqual(env["services"]["web"], {"3000": 49153})
+
+    def test_internal_networks_drop_the_gateway(self):                          # Review Focus 1
+        self.up(FakeDocker())
+        override = self.override()
+        for key, value in provision.GATEWAY_ISOLATION.items():
+            self.assertIn("%s: %s" % (key, value), override)
+        self.assertEqual(provision.GATEWAY_ISOLATION, {"com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+                                                       "com.docker.network.bridge.gateway_mode_ipv6": "isolated"})
+        networks = override.split("\nnetworks:\n", 1)[1]
+        self.assertLess(networks.index("internal: true"), networks.index("driver_opts:"))
+        self.assertLess(networks.index("driver_opts:"), networks.index("gateway_mode_ipv4"))
+        # no service network (the project's own, or the default) gets the options: only the scan network is rewritten
+        self.assertEqual(override.count("gateway_mode_ipv4"), 1)
+        self.assertEqual(sandbox._override_text(RUN, json.loads(CONFIG_OK), {}).count("driver_opts"), 1)
+
+    def test_up_probes_the_engine_for_gateway_isolation_and_removes_the_probe(self):
+        fake = FakeDocker()
+        self.assertEqual(self.up(fake), 0)
+        commands = [" ".join(c) for c in fake.calls]
+        create = next(c for c in commands if c.startswith("docker network create"))
+        self.assertIn("--internal", create)
+        self.assertIn("-o com.docker.network.bridge.gateway_mode_ipv4=isolated", create)
+        self.assertIn("-o com.docker.network.bridge.gateway_mode_ipv6=isolated", create)
+        self.assertIn("--label deep-qa.run=" + RUN, create)
+        self.assertTrue(create.endswith("qa-%s_probe" % RUN))
+        self.assertTrue(any(c == "docker network rm qa-%s_probe" % RUN for c in commands))
+        self.assertLess(commands.index(create), next(i for i, c in enumerate(commands) if "compose" in c and " up " in c))
+
+    def test_up_refuses_an_engine_that_cannot_isolate_the_gateway(self):
+        for fake in (FakeDocker(fail=("network create",)), FakeDocker(probe_keeps=False)):
+            rc, _out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+            self.assertEqual(rc, 4)
+            self.assertIn("this Docker engine cannot isolate the gateway of an internal network", err)
+            self.assertFalse(any(" up " in " ".join(c) and "compose" in c for c in fake.calls))      # nothing started
+            self.assertFalse(any(c[:2] == ["docker", "run"] for c in fake.calls))
+            self.assertFalse((self.root / ".deep-qa/runs" / RUN / "env.json").exists())
+        # a probe that was created is removed even when the engine did not keep the options
+        fake = FakeDocker(probe_keeps=False)
+        self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertTrue(any(c[:3] == ["docker", "network", "rm"] for c in fake.calls))
+        fake = FakeDocker(fail=("network create",))                      # nothing was created, so nothing to remove
+        self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertFalse(any(c[:3] == ["docker", "network", "rm"] for c in fake.calls))
+
+    def test_the_forwarder_label_and_the_run_label_share_one_name(self):
+        self.assertEqual(sandbox.LABEL, provision.RUN_LABEL)
+        self.assertEqual(sandbox.FORWARDER_TOOL, provision.FORWARDER_TOOL)
 
     def test_override_keeps_the_default_network_and_labels_the_run(self):
         self.up(FakeDocker())
@@ -184,6 +234,9 @@ class Sandbox(unittest.TestCase):
         self.assertIn("--name qa-%s-fwd" % RUN, words)
         self.assertIn("--network qa-%s_qa_scan" % RUN, words)
         for flag in ("--read-only", "--cap-drop ALL", "no-new-privileges", "--pull never", "--label deep-qa.run=" + RUN):
+            self.assertIn(flag, words)
+        self.assertEqual(run_call.count("--label"), 1)
+        for flag in ("--cpus 4", "--memory 4g", "--memory-swap 4g", "--tmpfs /tmp:rw,noexec,nosuid,size=512m"):
             self.assertIn(flag, words)
         self.assertIn("--map %s:%d=web:3000" % ("127.0.0.1", 49153), words)
         self.assertIn(":/fwd:ro", words)

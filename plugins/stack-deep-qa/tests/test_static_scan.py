@@ -117,6 +117,18 @@ class Scan(unittest.TestCase):
         self.assertTrue(any(w == "%s:/db:rw" % (self.tools / "osv-db") for w in runs[2]))
         self.assertTrue(any(w == "%s:/src:ro" % self.root.resolve() for w in runs[2]))
 
+    def test_update_db_runs_carry_the_unscoped_run_label(self):                     # Review Focus 5
+        calls = []
+        with mock.patch.object(static_scan, "RUNNER", lambda argv, **kw: calls.append(argv) or (0, "", "")):
+            self.assertEqual(call(["--root", str(self.root), "update-db", "--tool", "trivy", "--yes"]), 0)
+            self.assertEqual(call(["--root", str(self.root), "update-db", "--tool", "osv-scanner", "--yes"]), 0)
+        runs = [c for c in calls if c[:2] == ["docker", "run"]]
+        self.assertEqual(len(runs), 3)
+        for argv in runs:
+            self.assertEqual(argv[argv.index("--label") + 1], "deep-qa.run=unscoped")
+            self.assertEqual(argv.count("--label"), 1)
+        self.assertEqual(provision.UNSCOPED_RUN, "unscoped")
+
     def test_update_db_stops_when_the_image_is_missing(self):
         with mock.patch.object(static_scan, "RUNNER", lambda argv, **kw: (1, "", "no such image")):
             self.assertEqual(call(["--root", str(self.root), "update-db", "--tool", "trivy", "--yes"]), 4)

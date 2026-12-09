@@ -456,12 +456,18 @@ def _image_ready(tool: str, lock: dict) -> None:
                                      % (tool, tool))
 
 
-def yaml_to_json(spec: Path) -> object:
+def _run_labels(run: Optional[str]) -> Dict[str, str]:
+    """The run label of a helper container: the run's id, or `unscoped` when no run owns the call, so that
+    `docker ps --filter label=<run label>` lists it either way."""
+    return {provision.RUN_LABEL: run if run else provision.UNSCOPED_RUN}
+
+
+def yaml_to_json(spec: Path, run: Optional[str] = None) -> object:
     """A YAML document as parsed JSON, through the pinned `yq` image: no network, the file mounted read-only."""
     lock = provision.load_lock()
     _image_ready("yq", lock)
     argv = provision.docker_argv("yq", ["-o=json", "/in/spec"], lock=lock,
-                                 mounts=[provision.Mount(spec, "/in/spec", "ro")])
+                                 mounts=[provision.Mount(spec, "/in/spec", "ro")], labels=_run_labels(run))
     code, out, err = RUNNER(argv, timeout=YQ_TIMEOUT_S)
     if code != 0:
         raise Exit(5, "yq could not read the document: %s" % _brief(err))
@@ -731,12 +737,14 @@ def _found(batch: Batch) -> Tuple[Dict[str, dict], int]:
 
 def cmd_import_openapi(args: argparse.Namespace) -> int:
     root = _root(args)
+    if args.run is not None and paths.RUN_ID_RE.fullmatch(args.run) is None:
+        raise Exit(2, "invalid run id")
     path = Path(os.path.abspath(args.file))
     if not path.is_file():
         raise Exit(2, "no such file: %s" % mask_text(args.file)[:200])
     if path.suffix.lower() in (".yml", ".yaml"):
         try:
-            data = yaml_to_json(path)
+            data = yaml_to_json(path, getattr(args, "run", None))
         except ValueError as exc:
             raise Exit(2, str(exc))
         except provision.NotInstalled as exc:      # an IntegrityError (a bad lock file) is exit 5, as everywhere
@@ -927,6 +935,7 @@ def extract(root: Path, src: Path, run_dir: Path, environ: Mapping[str, str]) ->
     steps: List[dict] = []
     lock = provision.load_lock()
     src = Path(os.path.realpath(str(src)))
+    labels = _run_labels(run_dir.name)
 
     def counts_of(batch: Batch) -> Dict[str, int]:
         return _apply(root, *_found(batch))
@@ -938,7 +947,7 @@ def extract(root: Path, src: Path, run_dir: Path, environ: Mapping[str, str]) ->
         with secret_file.private_dir() as out:
             argv = provision.docker_argv(
                 "noir", ["noir", "scan", "/src", "-f", "json", "-o", "/out/noir.json"], lock=lock,
-                mounts=[provision.Mount(src, "/src", "ro"), provision.Mount(out, "/out", "rw")])
+                mounts=[provision.Mount(src, "/src", "ro"), provision.Mount(out, "/out", "rw")], labels=labels)
             code, _stdout, err = RUNNER(argv, cwd=str(root), timeout=TOOL_TIMEOUT_S)
             if code != 0:
                 _tool_failed(step, code, err)
@@ -964,7 +973,7 @@ def extract(root: Path, src: Path, run_dir: Path, environ: Mapping[str, str]) ->
                 "debian-slim", ["scan", "-r", "/rules/%s" % rule.name, "--json=stream", "/src"], lock=lock,
                 mounts=[provision.Mount(binary, "/tools/ast-grep", "ro"), provision.Mount(RULES_DIR, "/rules", "ro"),
                         provision.Mount(src, "/src", "ro")],
-                entrypoint="/tools/ast-grep")
+                entrypoint="/tools/ast-grep", labels=labels)
             code, stdout, err = RUNNER(argv, cwd=str(root), timeout=TOOL_TIMEOUT_S)
             if code not in (0, 1):
                 failure = "%s: exit %d: %s" % (rule.stem, code, _brief(err))
@@ -1026,6 +1035,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("import-openapi", help="import an OpenAPI document (JSON, or YAML through the yq image)")
     p.add_argument("file")
+    p.add_argument("--run", help="the run that owns the yq container of a YAML document (label only)")
     p.set_defaults(func=cmd_import_openapi)
 
     p = sub.add_parser("import-pages", help="import the pages and API routes of a Next.js app")

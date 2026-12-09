@@ -377,6 +377,17 @@ class Extract(unittest.TestCase):
         summary = json.loads((self.root / ".deep-qa/runs" / RUN / "extract.json").read_text())
         self.assertEqual(summary["schema"], app_model.EXTRACT_SCHEMA)
 
+    def test_every_container_carries_the_run_label(self):                       # Review Focus 5, LEDGER:478
+        fake = FakeDocker()
+        code, _out, err = self.extract(fake)
+        self.assertEqual(code, 0, err)
+        runs = [c for c in fake.calls if c[:2] == ["docker", "run"]]
+        self.assertEqual(len(runs), 3)                                  # Noir and two ast-grep rules
+        for argv in runs:
+            self.assertEqual(argv.count("--label"), 1, argv)
+            self.assertEqual(argv[argv.index("--label") + 1], "deep-qa.run=" + RUN)
+        self.assertEqual({"noir", "ast-grep"}, {("noir" if "noir" in c else "ast-grep") for c in runs})
+
     def test_tool_output_never_lands_in_the_source_tree(self):
         before = sorted(p for p in self.src.rglob("*"))
         self.extract(FakeDocker())
@@ -433,6 +444,23 @@ class OpenapiYaml(unittest.TestCase):
         with mock.patch.object(app_model, "RUNNER", lambda argv, **k: (1, "", "")), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(app_model.main(["--root", str(root), "import-openapi", str(root / "spec.yaml")]), 4)
+
+    def test_the_yq_container_carries_the_run_label_or_the_unscoped_one(self):          # Review Focus 5
+        root = make_project(self, {".deep-qa/.gitignore": "*\n", "spec.yaml": "openapi: 3.0.3\n"})
+        run_id = "20261204-101500-a1b2"
+        for extra, label in (([], "deep-qa.run=unscoped"), (["--run", run_id], "deep-qa.run=" + run_id)):
+            seen = []
+
+            def runner(argv, **kwargs):
+                seen.append(argv)
+                return (0, "", "") if argv[:3] == ["docker", "image", "inspect"] else (0, (FIX / "openapi/shop.json").read_text(), "")
+            with mock.patch.object(app_model, "RUNNER", runner), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(app_model.main(["--root", str(root), "import-openapi", str(root / "spec.yaml")] + extra), 0)
+            run = seen[-1]
+            self.assertEqual(run.count("--label"), 1)
+            self.assertEqual(run[run.index("--label") + 1], label)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(app_model.main(["--root", str(root), "import-openapi", str(root / "spec.yaml"), "--run", "x y"]), 2)
 
     def test_a_bad_lock_file_is_exit_five_not_four(self):
         root = make_project(self, {".deep-qa/.gitignore": "*\n", "spec.yaml": "openapi: 3.0.3\n"})

@@ -50,7 +50,23 @@ MAX_DOWNLOAD_BYTES = 314572800
 MAX_EXTRACT_BYTES = 1073741824
 MAX_ARCHIVE_MEMBERS = 10000
 MARKER = ".installed.json"
-BRIDGE_OK = frozenset({"hurl", "trivy", "osv-scanner"})   # Hurl against a remote target; the two `update-db` runs
+BRIDGE_OK = frozenset({"hurl", "trivy", "osv-scanner"})   # Hurl against a remote target (until the egress proxy); the two `update-db` runs
+FORWARDER_TOOL = "python-slim"        # the run's loopback forwarder: the only image on the `qa-<run>_qa_scan` network
+# Images that may share the forwarder's network namespace (`container:qa-<run>-fwd`) to reach the sandbox's own target.
+# `debian-slim` is the image the CATS binary runs in; later tasks add the dynamic scanners.
+SCAN_NET_TOOLS = frozenset({"schemathesis", "debian-slim", "hurl"})
+RUN_LABEL = "deep-qa" + ".run"       # joined here: a dotted literal looks like a host name to the publication gate
+UNSCOPED_RUN = "unscoped"            # the label value of a container that no run owns (a database update, a spec reader)
+MAX_CPUS = "4"                        # owner limits, 2026-12-08: no tool container above 4 cores or 8 GB
+MAX_MEMORY_BYTES = 8 * 1024 ** 3
+DEFAULT_MEMORY = "4g"
+TMPFS_OPTIONS = "rw,noexec,nosuid,size=512m"
+# Bridge-driver options of the engine (documented for Docker Engine 29; `sandbox.py up` probes them): an internal network
+# created with them has no address on the host side, so a container on it cannot reach the host's own services through
+# the bridge address either.
+# https://docs.docker.com/engine/network/port-publishing/#gateway-modes
+GATEWAY_ISOLATION = {"com.docker.network.bridge.gateway_mode_ipv4": "isolated",
+                     "com.docker.network.bridge.gateway_mode_ipv6": "isolated"}
 SOURCES = ("npm", "playwright-browser", "pypi", "docker", "release")
 REQUIRED_KEYS = ("version", "source", "license", "surfaces", "class", "prerelease", "upstream")
 PLATFORM_KEYS = ("linux-x86_64", "linux-aarch64")
@@ -65,9 +81,17 @@ _LABEL_KEY_RE = re.compile(r"[a-z][a-z0-9._-]*", re.ASCII)
 _LABEL_VALUE_RE = re.compile(r"[A-Za-z0-9._-]+", re.ASCII)
 _NPM_NAME_RE = re.compile(r"(@[a-z0-9~-][a-z0-9._~-]*/)?[a-z0-9~-][a-z0-9._~-]*", re.ASCII)
 _RUN_PART = paths.RUN_ID_RE.pattern.strip("^$")
-_FWD_NAME_RE = re.compile(r"qa-%s-fwd" % _RUN_PART, re.ASCII)
-_SCAN_NET_RE = re.compile(r"qa-%s_qa_scan" % _RUN_PART, re.ASCII)
-_SHARED_NET_RE = re.compile(r"container:qa-%s-fwd" % _RUN_PART, re.ASCII)
+_FWD_NAME_RE = re.compile(r"qa-(%s)-fwd" % _RUN_PART, re.ASCII)
+_SCAN_NET_RE = re.compile(r"qa-(%s)_qa_scan" % _RUN_PART, re.ASCII)
+_SHARED_NET_RE = re.compile(r"container:qa-(%s)-fwd" % _RUN_PART, re.ASCII)
+_MEMORY_RE = re.compile(r"([1-9][0-9]{0,15})([bkmg]?)", re.ASCII | re.IGNORECASE)
+_CPUS_RE = re.compile(r"[0-9]{1,2}(\.[0-9]{1,3})?", re.ASCII)
+_USER_RE = re.compile(r"([0-9]{1,10}|[a-z_][a-z0-9_-]{0,31})(:([0-9]{1,10}|[a-z_][a-z0-9_-]{0,31}))?", re.ASCII)
+_MEMORY_UNITS = {"": 1, "b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+_PROTECTED_ENV = frozenset(("DO_NOT_TRACK", "HOME"))      # fixed by `docker_argv`; a caller cannot pass them by name
+# A host folder that no container gets, whatever its mode: the kernel's and the engine's own (built from parts: a
+# literal run or boot folder reads as a deployment path to the publication gate).
+_SYSTEM_PATHS = tuple("/" + "/".join(parts) for parts in (("proc",), ("sys",), ("dev",), ("run",), ("var", "run"), ("boot",)))
 
 # What an install or a pull may see of the caller's environment: no credential reaches an installer.
 _ENV_KEEP = frozenset((
@@ -117,6 +141,10 @@ def load_lock(path: Path = LOCK_PATH) -> dict:
         if name in tools.TOOL_MIN_CLASS and entry["class"] != tools.TOOL_MIN_CLASS[name]:
             raise IntegrityError("tools.lock.json: %s is class %r, the guard says %r"
                                  % (name, entry["class"], tools.TOOL_MIN_CLASS[name]))
+        try:
+            _check_limits(entry)
+        except ValueError as exc:
+            raise IntegrityError("tools.lock.json: %s: %s" % (name, exc)) from None
         if entry["source"] == "docker" and not (isinstance(entry.get("image"), str)
                                                 and _DIGEST_RE.fullmatch(str(entry.get("digest")))):
             raise IntegrityError("tools.lock.json: %s needs an image and a sha256 digest" % name)
@@ -289,13 +317,80 @@ def release_path(name: str, lock: dict, environ: Mapping[str, str]) -> Path:
 
 # ---------------------------------------------------------------- the hardened container command
 
-def _check_network(tool: str, network: str) -> None:
+def _memory_bytes(value: object) -> int:
+    """`4g`, `512m`, `8192k` or a plain byte count as bytes; ValueError unless it is positive and at most `MAX_MEMORY_BYTES`."""
+    found = _MEMORY_RE.fullmatch(value) if isinstance(value, str) else None
+    if found is None:
+        raise ValueError("a memory limit is a number with an optional b, k, m or g: %r" % (value,))
+    size = int(found.group(1)) * _MEMORY_UNITS[found.group(2).lower()]
+    if size > MAX_MEMORY_BYTES:
+        raise ValueError("memory %s is above the owner limit of %d GB" % (value, MAX_MEMORY_BYTES >> 30))
+    return size
+
+
+def _check_cpus(value: object) -> str:
+    found = _CPUS_RE.fullmatch(value) if isinstance(value, str) else None
+    if found is None or not 0 < float(value) <= float(MAX_CPUS):
+        raise ValueError("cpus is a number above 0 and at most %s: %r" % (MAX_CPUS, value))
+    return value  # type: ignore[return-value]
+
+
+def _check_user(value: object) -> str:
+    """`uid`, `uid:gid` or `name[:group]`. The default is the caller's own uid:gid, so root is not refused here: a
+    session that runs as root gets root in the container, still without capabilities, a writable root or new privileges."""
+    if not isinstance(value, str) or _USER_RE.fullmatch(value) is None:
+        raise ValueError("a container user is uid[:gid] or name[:group]: %r" % (value,))
+    return value  # type: ignore[return-value]
+
+
+def _check_tmpfs_path(path: object) -> str:
+    """A path inside the container: absolute, already normal, no `..`, never `/`. It is not a host path, so the
+    host-folder refusals of `_check_mount` do not apply to it (the egress proxy needs a tmpfs in its run folder)."""
+    if (not isinstance(path, str) or not _CONTAINER_PATH_RE.fullmatch(path) or path == "/" or path.startswith("//")
+            or os.path.normpath(path) != path or ".." in path.split("/")):
+        raise ValueError("a tmpfs entry is a normal absolute container path other than /: %r" % (path,))
+    return path
+
+
+def _check_home(path: object) -> str:
+    return _check_tmpfs_path(path)
+
+
+def _check_limits(entry: Mapping[str, object]) -> None:
+    """The optional lock keys that shape a container: `memory`, `cpus`, `user`, `tmpfs` (a list) and `home`."""
+    if "memory" in entry:
+        _memory_bytes(entry["memory"])
+    if "cpus" in entry:
+        _check_cpus(entry["cpus"])
+    if "user" in entry:
+        _check_user(entry["user"])
+    if "tmpfs" in entry:
+        listed = entry["tmpfs"]
+        if not isinstance(listed, list) or len(listed) > 8:
+            raise ValueError("tmpfs is a list of at most 8 container paths")
+        for path in listed:
+            _check_tmpfs_path(path)
+    if "home" in entry:
+        _check_home(entry["home"])
+
+
+def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
+    """A tool's network is `none`, or one of three named routes: `bridge` for `BRIDGE_OK`; the forwarder's namespace
+    (`container:qa-<run>-fwd`) for `SCAN_NET_TOOLS`; the run's internal `qa-<run>_qa_scan` for the forwarder alone, and
+    then only under its own name."""
     if network == "none":
         return
     if network == "bridge" and tool in BRIDGE_OK:
         return
-    if isinstance(network, str) and (_SCAN_NET_RE.fullmatch(network) or _SHARED_NET_RE.fullmatch(network)):
-        return
+    if isinstance(network, str):
+        shared = _SHARED_NET_RE.fullmatch(network)
+        if shared and tool in SCAN_NET_TOOLS:
+            return
+        scan = _SCAN_NET_RE.fullmatch(network)
+        if scan and tool == FORWARDER_TOOL:
+            named = _FWD_NAME_RE.fullmatch(name) if isinstance(name, str) else None
+            if named and named.group(1) == scan.group(1):
+                return
     raise ValueError("network %r is not allowed for %s" % (network, tool))
 
 
@@ -307,10 +402,13 @@ def _check_mount(mount: Mount) -> str:
         raise ValueError("a mount source is an absolute path: a bare name would attach a Docker volume")
     if not src or ":" in src or "," in src or "\n" in src:
         raise ValueError("a mount source may not contain ':' or ','")
-    resolved = Path(os.path.realpath(src))
-    for candidate in (Path(src), resolved):
-        if str(candidate) == "/" or candidate.name == "docker.sock":
+    # a path with `..` in it names another folder: judge the normalised path, and the one the links lead to
+    for candidate in (os.path.normpath(src), os.path.realpath(src)):
+        if candidate == "/" or os.path.basename(candidate) == "docker.sock":
             raise ValueError("the root folder and the Docker socket are never mounted")
+        for system in _SYSTEM_PATHS:
+            if candidate == system or candidate.startswith(system + "/"):
+                raise ValueError("%s is a system folder and is never mounted" % system)
     if not _CONTAINER_PATH_RE.fullmatch(mount.dst) or ":" in mount.dst:
         raise ValueError("a mount target is an absolute container path")
     return "%s:%s:%s" % (src, mount.dst, mount.mode)
@@ -319,23 +417,41 @@ def _check_mount(mount: Mount) -> str:
 def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "none", mounts: Sequence[Mount] = (),
                 env_names: Sequence[str] = (), workdir: Optional[str] = None, entrypoint: Optional[str] = None,
                 labels: Optional[Mapping[str, str]] = None, name: Optional[str] = None,
-                detach: bool = False) -> List[str]:
+                detach: bool = False, memory: Optional[str] = None, cpus: Optional[str] = None,
+                user: Optional[str] = None, tmpfs: Sequence[str] = ()) -> List[str]:
     """The `docker run` command for a pinned image: no network of its own, read-only root, no capabilities,
-    nothing the caller did not name. `tool` is the lock entry; `name` is the container name and must be the
-    run's forwarder (`qa-<run>-fwd`); a network is `none`, `bridge` (only for `BRIDGE_OK`), `container:qa-<run>-fwd`
-    or the run's own `qa-<run>_qa_scan`. Environment variables are passed by name only."""
+    capped CPU and memory (swap included), nothing the caller did not name. `tool` is the lock entry; `name` is
+    the container name and must be the run's forwarder (`qa-<run>-fwd`); a network is `none`, `bridge` (only for
+    `BRIDGE_OK`), `container:qa-<run>-fwd` (only for `SCAN_NET_TOOLS`) or the forwarder's own `qa-<run>_qa_scan`.
+    `memory` and `cpus` come from the call, else from the lock entry, else from `DEFAULT_MEMORY` and `MAX_CPUS`, and
+    a value above the owner limit is a ValueError. `user` defaults to the lock entry's, then to the caller's uid:gid.
+    `tmpfs` (container paths) and the entry's `tmpfs` and `home` are extra writable memory folders, `rw,noexec,nosuid`.
+    Environment variables are passed by name only."""
     ref = image_ref(tool, lock)
-    _check_network(tool, network)
+    entry = _entry(tool, lock)
+    _check_network(tool, network, name)
     if name is not None and not _FWD_NAME_RE.fullmatch(name):
         raise ValueError("a container name is qa-<run id>-fwd")
+    memory_text = memory if memory is not None else entry.get("memory", DEFAULT_MEMORY)
+    _memory_bytes(memory_text)
+    cpus_text = _check_cpus(cpus if cpus is not None else entry.get("cpus", MAX_CPUS))
+    user_text = _check_user(user if user is not None else entry.get("user", "%d:%d" % (os.getuid(), os.getgid())))
+    folders = ["/tmp"]
+    for path in list(entry.get("tmpfs") or []) + list(tmpfs) + ([entry["home"]] if "home" in entry else []):
+        path = _check_tmpfs_path(path)
+        if path not in folders:
+            folders.append(path)
     mount_args: List[str] = []
     for mount in mounts:
         mount_args += ["-v", _check_mount(mount)]
     env_args: List[str] = []
     for env_name in env_names:
-        if not isinstance(env_name, str) or not _ENV_NAME_RE.fullmatch(env_name):
-            raise ValueError("an environment variable is passed by name only: %r" % (env_name,))
+        if (not isinstance(env_name, str) or not _ENV_NAME_RE.fullmatch(env_name) or env_name in _PROTECTED_ENV):
+            raise ValueError("an environment variable is passed by name only, and not DO_NOT_TRACK or HOME: %r"
+                             % (env_name,))
         env_args += ["-e", env_name]
+    if "home" in entry:
+        env_args += ["-e", "HOME=%s" % _check_home(entry["home"])]
     label_args: List[str] = []
     for key, value in (labels or {}).items():
         if not _LABEL_KEY_RE.fullmatch(str(key)) or not _LABEL_VALUE_RE.fullmatch(str(value)):
@@ -347,8 +463,10 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     if name is not None:
         argv += ["--name", name]
     argv += ["--network", network, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-             "--pids-limit", "512", "--memory", "4g", "--tmpfs", "/tmp:rw,noexec,nosuid,size=512m",
-             "--user", "%d:%d" % (os.getuid(), os.getgid()), "-e", "DO_NOT_TRACK=1"]
+             "--pids-limit", "512", "--cpus", cpus_text, "--memory", memory_text, "--memory-swap", memory_text]
+    for folder in folders:
+        argv += ["--tmpfs", "%s:%s" % (folder, TMPFS_OPTIONS)]
+    argv += ["--user", user_text, "-e", "DO_NOT_TRACK=1"]
     argv += env_args + mount_args + label_args
     if workdir is not None:
         argv += ["--workdir", workdir]

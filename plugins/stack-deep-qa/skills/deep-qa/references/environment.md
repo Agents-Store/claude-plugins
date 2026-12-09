@@ -103,6 +103,9 @@ services:
 networks:
   qa_scan:
     internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
 ```
 
 - `container_name: !reset null` drops a fixed container name, so two runs (or the developer's own stack) never
@@ -113,8 +116,11 @@ networks:
   `ports: !override []`, so none of its own bindings survives. UDP and SCTP ports are not published at all. A
   service with no `ports` key gets none.
 - `labels` marks the containers as this run's; `status` and `down` rely on it.
-- `qa_scan` is an `internal` network: nothing on it reaches the outside. Every service joins it next to the
-  networks it already had (a service with `network_mode` cannot join networks and is skipped).
+- `qa_scan` is an `internal` network: nothing on it reaches the outside. Its gateway modes are `isolated` (a bridge-driver option that older engines lack), so the host holds no address on its bridge and a container on it cannot reach the host's own
+  services either; before it starts anything, `up` creates and removes a labelled probe network with those options
+  and exits 4 when the engine cannot ("this Docker engine cannot isolate the gateway of an internal network").
+  Every service joins it next to the networks it already had (a service with `network_mode` cannot join networks and
+  is skipped).
 
 `up --wait` waits until every service is running or healthy. A one-shot service that exits (a migration or seed
 job) is accepted only when another service depends on it with `condition: service_completed_successfully`;

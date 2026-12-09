@@ -42,9 +42,9 @@ from provision import Mount  # noqa: E402
 MIN_COMPOSE = (2, 24, 4)
 ENV_SCHEMA = "deep-qa/env@1"
 LOOPBACK = "127.0.0.1"
-FORWARDER_TOOL = "python-slim"
+FORWARDER_TOOL = provision.FORWARDER_TOOL
 SCAN_NETWORK = "qa_scan"
-LABEL = "deep-qa" + ".run"          # joined here: a dotted literal looks like a host name to the publication gate
+LABEL = provision.RUN_LABEL
 COMPOSE_DEFAULTS = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 MAX_CONFIG_BYTES = 8 * 1024 * 1024
 MAX_MAIL_BYTES = 2 * 1024 * 1024
@@ -193,6 +193,39 @@ def _preflight(root: Path) -> None:
         return
     if not isinstance(endpoint, str) or not endpoint.startswith(("unix://", "npipe://")):
         raise Exit(4, "remote Docker engine: needs plan 3")
+
+
+def _probe_name(run_id: str) -> str:
+    return project_name(run_id) + "_probe"
+
+
+def _check_gateway_isolation(root: Path, run_id: str) -> None:
+    """Exit 4 unless this engine creates an internal network with the gateway-isolation options and keeps them. A probe
+    network carries the run label and is removed at once, whatever the answer."""
+    name = _probe_name(run_id)
+    argv = ["docker", "network", "create", "--internal"]
+    for key, value in provision.GATEWAY_ISOLATION.items():
+        argv += ["-o", "%s=%s" % (key, value)]
+    argv += ["--label", "%s=%s" % (LABEL, run_id), name]
+    code, _out, err = _run(root, argv, 60.0)
+    if code != 0:
+        raise Exit(4, "this Docker engine cannot isolate the gateway of an internal network: %s" % _brief(err))
+    try:
+        code, out, _err = _run(root, ["docker", "network", "inspect", name], 60.0)
+        try:
+            described = json.loads(out)[0] if code == 0 else {}
+            options = described.get("Options") or {}
+            kept = bool(described.get("Internal")) and all(options.get(key) == value
+                                                           for key, value in provision.GATEWAY_ISOLATION.items())
+        except (ValueError, LookupError, TypeError, AttributeError):
+            kept = False
+        if not kept:
+            raise Exit(4, "this Docker engine cannot isolate the gateway of an internal network: "
+                          "the probe network did not keep the options")
+    finally:
+        code, _out, err = _run(root, ["docker", "network", "rm", name], 60.0)
+        if code != 0:
+            _warn("cannot remove the probe network %s: %s" % (name, _brief(err)))
 
 
 def _need_forwarder_image(root: Path) -> Tuple[dict, str]:
@@ -838,7 +871,12 @@ def _override_text(run_id: str, config: Mapping[str, Any], pinned: Mapping[str, 
                     raise Exit(5, "a network name is not supported: %s" % plain_text(network, 60))
                 lines.append("      %s: {}" % _key(network))
             lines.append("      %s: {}" % SCAN_NETWORK)
-    lines += ["networks:", "  %s:" % SCAN_NETWORK, "    internal: true", ""]
+    # An internal network has no route out, but the host still holds an address on its bridge: with `isolated` gateway
+    # modes the bridge has none, so a scanner on this network cannot reach the host's own services either.
+    lines += ["networks:", "  %s:" % SCAN_NETWORK, "    internal: true", "    driver_opts:"]
+    for key, value in provision.GATEWAY_ISOLATION.items():
+        lines.append("      %s: %s" % (_key(key), value))
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -1004,6 +1042,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     files = _compose_files(root, args.compose)
     _preflight(root)
     _need_forwarder_image(root)
+    _check_gateway_isolation(root, args.run)
     ports, forwarder = _bring_up(root, args.run, files, {})
     _write_env(root, args.run, {
         "schema": ENV_SCHEMA, "project": project_name(args.run), "compose_files": files, "services": ports,
