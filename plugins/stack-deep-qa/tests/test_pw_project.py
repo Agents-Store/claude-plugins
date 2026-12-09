@@ -72,6 +72,18 @@ class Project(ProjectCase):
         self.assertTrue(env["PLAYWRIGHT_BROWSERS_PATH"].startswith(str(self.tools)))
         self.assertTrue(env["PLAYWRIGHT_JSON_OUTPUT_FILE"].endswith("results/checkout-1.json"))
 
+    def test_every_attempt_has_its_own_output_folder(self):                      # live: Playwright clears test-results at each run
+        # Playwright empties its output folder when a run starts, so the screenshot of a failed spec was gone as soon as another
+        # flow ran, before `pw_results.py` copied it: each flow and attempt writes to a folder of its own
+        self.write_flow("observe")
+        self.assertEqual(self.main("test", "--run", RUN, "--flow", "checkout", "--attempts", "2"), 0)
+        outputs = []
+        for argv, _env in self.calls:
+            after = argv[argv.index("--") + 1:]
+            outputs.append(after[after.index("--output") + 1])
+        project = self.root / ".deep-qa/runs" / RUN / "web/project"
+        self.assertEqual(outputs, [str(project / "test-results" / "checkout-1"), str(project / "test-results" / "checkout-2")])
+
     def test_the_spec_filter_is_the_exact_path_anchored(self):                    # security review M3
         import re
         self.write_flow("observe")

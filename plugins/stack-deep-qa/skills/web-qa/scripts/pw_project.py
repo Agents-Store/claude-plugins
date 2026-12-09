@@ -541,7 +541,10 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
                     "PLAYWRIGHT_BROWSERS_PATH": str(browsers), "PLAYWRIGHT_JSON_OUTPUT_FILE": str(report)})
         argv = guard_argv("--root", str(root), "run", "--target", base, "--class", cls, "--run", args.run,
                           "--flow", args.flow, "--surface", "web", "--", str(install / NODE_BIN), "test", _spec_filter(spec),
-                          "--config", str(project / "playwright.config.ts"))
+                          "--config", str(project / "playwright.config.ts"),
+                          # Playwright empties its output folder at the start of a run: one folder per flow and attempt keeps
+                          # the screenshot of a failed spec until `pw_results.py` has copied it
+                          "--output", str(project / "test-results" / ("%s-%d" % (args.flow, n))))
         status, out, err = RUNNER(argv, env=env, cwd=str(project), timeout=ATTEMPT_TIMEOUT)
         log = project / "results" / ("%s-%d.log" % (args.flow, n))
         _save_log(log, out, err)
