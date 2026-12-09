@@ -90,3 +90,11 @@ These are defects or gaps in the **vendored** files. They are not fixed here (th
 **Root cause:** Upstream moved to the 3.x node set; the earlier 3.x review did not check the node types used by the example scenarios.
 **Severity:** Major — the chatbot example failed on a 3.x instance.
 **Sources:** n8n releases 3.4.3 and 3.4.4 and the sources at tag `n8n@3.4.4`, n8n-mcp CHANGELOG 2.105.0 and 2.106.0 (2026-12-06).
+
+## 2026-12-08 — refresh: n8n 3.5.4, @n8n/cli 1.5.0
+
+**Problem:** n8n 3.5 changed the public API: `PUT /promotions/settings` became `PATCH` (partial update, new `requireApproval` setting), and the Agent, ExecutionLimits and Promotions tags gained nine operations (agent run, stop, executions and version history; instance execution limits; promotion reviews), so the bundled spec and its 195-operation tables described 3.4. n8n package export and import now also need the `aiPreference:*` scopes when a package carries Preferences. The native `update_workflow` tool gained a `setNodeNotes` operation that the operation table did not list. `cli-recipes` still named `@n8n/cli` 1.4.1.
+**Fix:** `api-reference`: spec re-bundled from tag `n8n@3.5.4` with the 2026-10-03 procedure (the same script reproduces the old 3.4.4 bundle byte for byte), Agent, N8nPackage and Promotions tables regenerated, new ExecutionLimits table, overview and notes updated to 204 operations across 31 tags. `n8n-native-mcp`: `setNodeNotes` (3.5+). `cli-recipes`: `@n8n/cli` 1.5.0. README and `n8n-developer`: counts and version.
+**Root cause:** A minor n8n release moved the API surface the plugin bundles as a snapshot.
+**Severity:** Minor — one documented route (`PUT /promotions/settings`) no longer exists in 3.5; everything else was missing, not wrong.
+**Sources:** n8n releases 3.5.0 to 3.5.4 and 3.4.5 (GitHub, 2026-12-01 to 2026-12-07), n8n sources at tags `n8n@3.4.4` and `n8n@3.5.4` (`packages/cli/src/public-api/v1`, `packages/cli/src/modules/mcp`), `@n8n/cli` 1.4.1 and 1.5.0 npm packages.

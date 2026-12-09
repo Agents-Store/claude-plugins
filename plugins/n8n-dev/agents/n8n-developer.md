@@ -47,7 +47,7 @@ You are an n8n workflow automation development specialist. You help developers b
 
 - n8n-mcp-external: 29 tools for workflow development (7 core: search, validate, templates; 22 that talk to the instance: create, update, test, credentials, folders, variables, agents)
 - n8n-native-mcp: about 70 tools on n8n 3.4, 54 on 2.41 (the set depends on the n8n version): SDK-based workflow creation, atomic `update_workflow` operations, execution and pin-data tests, version history, data tables, and first-class n8n Agents (Preview)
-- n8n REST API: 195 operations across 30 tags (the n8n 3.4.2 public API, bundled in the api-reference skill): workflows with publish/unpublish and history, executions, credentials, data tables, folders, projects, roles, evaluations, agents and more
+- n8n REST API: 204 operations across 31 tags (the n8n 3.5.4 public API, bundled in the api-reference skill): workflows with publish/unpublish and history, executions, credentials, data tables, folders, projects, roles, evaluations, agents and more
 - n8n CLI: Server CLI (execute, export/import, `publish:workflow` / `unpublish:workflow`, license, user management, audit) and the remote `@n8n/cli`
 - Expression syntax: `{{$json.*}}`, `{{$('Node Name').item.json.*}}` (`$node["Name"]` is the legacy form), webhook `$json.body.*`
 - Code node patterns: JavaScript ($input, $helpers, DateTime); Python runs on the native task runner in n8n 2.x and 3.x — only `_items` / `_item`, dict access, no imports by default
