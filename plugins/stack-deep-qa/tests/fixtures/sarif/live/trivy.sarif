@@ -13,18 +13,18 @@
               "id": "CVE-2020-8203",
               "name": "LanguageSpecificPackageVulnerability",
               "shortDescription": {
-                "text": "nodejs-lodash: prototype pollution in zipObjectDeep function"
+                "text": "Demo advisory text."
               },
               "fullDescription": {
-                "text": "Prototype pollution attack when using _.zipObjectDeep in lodash before 4.17.20."
+                "text": "Demo advisory text."
               },
               "defaultConfiguration": {
                 "level": "error"
               },
               "helpUri": "https://docs.example.test/nvd/cve-2020-8203",
               "help": {
-                "text": "Vulnerability CVE-2020-8203\nSeverity: HIGH\nPackage: lodash\nFixed Version: 4.17.19\nLink: [CVE-2020-8203](https://docs.example.test/nvd/cve-2020-8203)\nPrototype pollution attack when using _.zipObjectDeep in lodash before 4.17.20.",
-                "markdown": "**Vulnerability CVE-2020-8203**\n| Severity | Package | Fixed Version | Link |\n| --- | --- | --- | --- |\n|HIGH|lodash|4.17.19|[CVE-2020-8203](https://docs.example.test/nvd/cve-2020-8203)|\n\nPrototype pollution attack when using _.zipObjectDeep in lodash before 4.17.20."
+                "text": "Demo advisory text.",
+                "markdown": "Demo advisory text."
               },
               "properties": {
                 "cvssv3_baseScore": 7.4,
@@ -42,18 +42,18 @@
               "id": "CVE-2021-23337",
               "name": "LanguageSpecificPackageVulnerability",
               "shortDescription": {
-                "text": "nodejs-lodash: command injection via template"
+                "text": "Demo advisory text."
               },
               "fullDescription": {
-                "text": "Lodash versions prior to 4.17.21 are vulnerable to Command Injection via the template function."
+                "text": "Demo advisory text."
               },
               "defaultConfiguration": {
                 "level": "error"
               },
               "helpUri": "https://docs.example.test/nvd/cve-2021-23337",
               "help": {
-                "text": "Vulnerability CVE-2021-23337\nSeverity: HIGH\nPackage: lodash\nFixed Version: 4.17.21\nLink: [CVE-2021-23337](https://docs.example.test/nvd/cve-2021-23337)\nLodash versions prior to 4.17.21 are vulnerable to Command Injection via the template function.",
-                "markdown": "**Vulnerability CVE-2021-23337**\n| Severity | Package | Fixed Version | Link |\n| --- | --- | --- | --- |\n|HIGH|lodash|4.17.21|[CVE-2021-23337](https://docs.example.test/nvd/cve-2021-23337)|\n\nLodash versions prior to 4.17.21 are vulnerable to Command Injection via the template function."
+                "text": "Demo advisory text.",
+                "markdown": "Demo advisory text."
               },
               "properties": {
                 "cvssv3_baseScore": 7.2,
@@ -71,18 +71,18 @@
               "id": "CVE-2026-4800",
               "name": "LanguageSpecificPackageVulnerability",
               "shortDescription": {
-                "text": "lodash: lodash: Arbitrary code execution via untrusted input in template imports"
+                "text": "Demo advisory text."
               },
               "fullDescription": {
-                "text": "The fix for CVE-2021-23337 added validation for the variable option in _.template but did not apply the same validation to options.imports key names, and both paths flow into the same Function() constructor sink. When an application passes untrusted input as options.imports key names, an attacker can inject default-parameter expressions that execute arbitrary code at template compilation time. Additionally, _.template uses assignInWith to merge imports, which enumerates inherited properties via for..in, so if Object.prototype has been polluted by another vector the polluted keys are copied into the imports object and passed to Function(). The issue is fixed in 4.18.1 for lodash, lodash-es, lodash-amd, and lodash.template. As a workaround, do not pass untrusted input as key names in options.imports; use only developer-controlled, static key names."
+                "text": "Demo advisory text."
               },
               "defaultConfiguration": {
                 "level": "error"
               },
               "helpUri": "https://docs.example.test/nvd/cve-2026-4800",
               "help": {
-                "text": "Vulnerability CVE-2026-4800\nSeverity: HIGH\nPackage: lodash\nFixed Version: 4.18.0\nLink: [CVE-2026-4800](https://docs.example.test/nvd/cve-2026-4800)\nThe fix for CVE-2021-23337 added validation for the variable option in _.template but did not apply the same validation to options.imports key names, and both paths flow into the same Function() constructor sink. When an application passes untrusted input as options.imports key names, an attacker can inject default-parameter expressions that execute arbitrary code at template compilation time. Additionally, _.template uses assignInWith to merge imports, which enumerates inherited properties via for..in, so if Object.prototype has been polluted by another vector the polluted keys are copied into the imports object and passed to Function(). The issue is fixed in 4.18.1 for lodash, lodash-es, lodash-amd, and lodash.template. As a workaround, do not pass untrusted input as key names in options.imports; use only developer-controlled, static key names.",
-                "markdown": "**Vulnerability CVE-2026-4800**\n| Severity | Package | Fixed Version | Link |\n| --- | --- | --- | --- |\n|HIGH|lodash|4.18.0|[CVE-2026-4800](https://docs.example.test/nvd/cve-2026-4800)|\n\nThe fix for CVE-2021-23337 added validation for the variable option in _.template but did not apply the same validation to options.imports key names, and both paths flow into the same Function() constructor sink. When an application passes untrusted input as options.imports key names, an attacker can inject default-parameter expressions that execute arbitrary code at template compilation time. Additionally, _.template uses assignInWith to merge imports, which enumerates inherited properties via for..in, so if Object.prototype has been polluted by another vector the polluted keys are copied into the imports object and passed to Function(). The issue is fixed in 4.18.1 for lodash, lodash-es, lodash-amd, and lodash.template. As a workaround, do not pass untrusted input as key names in options.imports; use only developer-controlled, static key names."
+                "text": "Demo advisory text.",
+                "markdown": "Demo advisory text."
               },
               "properties": {
                 "cvssv3_baseScore": 8.1,
@@ -100,18 +100,18 @@
               "id": "NSWG-ECO-516",
               "name": "LanguageSpecificPackageVulnerability",
               "shortDescription": {
-                "text": "Allocation of Resources Without Limits or Throttling"
+                "text": "Demo advisory text."
               },
               "fullDescription": {
-                "text": "Prototype pollution attack (lodash)"
+                "text": "Demo advisory text."
               },
               "defaultConfiguration": {
                 "level": "error"
               },
               "helpUri": "https://docs.example.test/advisories/1523",
               "help": {
-                "text": "Vulnerability NSWG-ECO-516\nSeverity: HIGH\nPackage: lodash\nFixed Version: >=4.17.19\nLink: [NSWG-ECO-516](https://docs.example.test/advisories/1523)\nPrototype pollution attack (lodash)",
-                "markdown": "**Vulnerability NSWG-ECO-516**\n| Severity | Package | Fixed Version | Link |\n| --- | --- | --- | --- |\n|HIGH|lodash|>=4.17.19|[NSWG-ECO-516](https://docs.example.test/advisories/1523)|\n\nPrototype pollution attack (lodash)"
+                "text": "Demo advisory text.",
+                "markdown": "Demo advisory text."
               },
               "properties": {
                 "precision": "very-high",
@@ -127,18 +127,18 @@
               "id": "CVE-2020-28500",
               "name": "LanguageSpecificPackageVulnerability",
               "shortDescription": {
-                "text": "nodejs-lodash: ReDoS via the toNumber, trim and trimEnd functions"
+                "text": "Demo advisory text."
               },
               "fullDescription": {
-                "text": "Lodash versions prior to 4.17.21 are vulnerable to Regular Expression Denial of Service (ReDoS) via the toNumber, trim and trimEnd functions."
+                "text": "Demo advisory text."
               },
               "defaultConfiguration": {
                 "level": "warning"
               },
               "helpUri": "https://docs.example.test/nvd/cve-2020-28500",
               "help": {
-                "text": "Vulnerability CVE-2020-28500\nSeverity: MEDIUM\nPackage: lodash\nFixed Version: 4.17.21\nLink: [CVE-2020-28500](https://docs.example.test/nvd/cve-2020-28500)\nLodash versions prior to 4.17.21 are vulnerable to Regular Expression Denial of Service (ReDoS) via the toNumber, trim and trimEnd functions.",
-                "markdown": "**Vulnerability CVE-2020-28500**\n| Severity | Package | Fixed Version | Link |\n| --- | --- | --- | --- |\n|MEDIUM|lodash|4.17.21|[CVE-2020-28500](https://docs.example.test/nvd/cve-2020-28500)|\n\nLodash versions prior to 4.17.21 are vulnerable to Regular Expression Denial of Service (ReDoS) via the toNumber, trim and trimEnd functions."
+                "text": "Demo advisory text.",
+                "markdown": "Demo advisory text."
               },
               "properties": {
                 "cvssv3_baseScore": 5.3,
@@ -156,18 +156,18 @@
               "id": "CVE-2025-13465",
               "name": "LanguageSpecificPackageVulnerability",
               "shortDescription": {
-                "text": "lodash: prototype pollution in _.unset and _.omit functions"
+                "text": "Demo advisory text."
               },
               "fullDescription": {
-                "text": "The _.unset and _.omit functions in Lodash are vulnerable to prototype pollution. An attacker can pass crafted paths which cause Lodash to delete methods from global prototypes. The issue permits deletion of properties but does not allow overwriting their original behavior. The issue is patched from 4.17.23 to 4.18.0 depending on the package: lodash, lodash-es, and lodash-amd in 4.17.23, and the standalone lodash.unset and lodash.omit packages in 4.18.0."
+                "text": "Demo advisory text."
               },
               "defaultConfiguration": {
                 "level": "warning"
               },
               "helpUri": "https://docs.example.test/nvd/cve-2025-13465",
               "help": {
-                "text": "Vulnerability CVE-2025-13465\nSeverity: MEDIUM\nPackage: lodash\nFixed Version: 4.17.23\nLink: [CVE-2025-13465](https://docs.example.test/nvd/cve-2025-13465)\nThe _.unset and _.omit functions in Lodash are vulnerable to prototype pollution. An attacker can pass crafted paths which cause Lodash to delete methods from global prototypes. The issue permits deletion of properties but does not allow overwriting their original behavior. The issue is patched from 4.17.23 to 4.18.0 depending on the package: lodash, lodash-es, and lodash-amd in 4.17.23, and the standalone lodash.unset and lodash.omit packages in 4.18.0.",
-                "markdown": "**Vulnerability CVE-2025-13465**\n| Severity | Package | Fixed Version | Link |\n| --- | --- | --- | --- |\n|MEDIUM|lodash|4.17.23|[CVE-2025-13465](https://docs.example.test/nvd/cve-2025-13465)|\n\nThe _.unset and _.omit functions in Lodash are vulnerable to prototype pollution. An attacker can pass crafted paths which cause Lodash to delete methods from global prototypes. The issue permits deletion of properties but does not allow overwriting their original behavior. The issue is patched from 4.17.23 to 4.18.0 depending on the package: lodash, lodash-es, and lodash-amd in 4.17.23, and the standalone lodash.unset and lodash.omit packages in 4.18.0."
+                "text": "Demo advisory text.",
+                "markdown": "Demo advisory text."
               },
               "properties": {
                 "cvssv3_baseScore": 6.5,
@@ -187,18 +187,18 @@
               "id": "CVE-2018-1000656",
               "name": "LanguageSpecificPackageVulnerability",
               "shortDescription": {
-                "text": "python-flask: Denial of Service via crafted JSON file"
+                "text": "Demo advisory text."
               },
               "fullDescription": {
-                "text": "The Pallets Project flask version Before 0.12.3 contains a CWE-20: Improper Input Validation vulnerability in flask that can result in Large amount of memory usage possibly leading to denial of service. This attack appear to be exploitable via Attacker provides JSON data in incorrect encoding. This vulnerability appears to have been fixed in 0.12.3. NOTE: this may overlap CVE-2019-1010083."
+                "text": "Demo advisory text."
               },
               "defaultConfiguration": {
                 "level": "error"
               },
               "helpUri": "https://docs.example.test/nvd/cve-2018-1000656",
               "help": {
-                "text": "Vulnerability CVE-2018-1000656\nSeverity: HIGH\nPackage: Flask\nFixed Version: 0.12.3\nLink: [CVE-2018-1000656](https://docs.example.test/nvd/cve-2018-1000656)\nThe Pallets Project flask version Before 0.12.3 contains a CWE-20: Improper Input Validation vulnerability in flask that can result in Large amount of memory usage possibly leading to denial of service. This attack appear to be exploitable via Attacker provides JSON data in incorrect encoding. This vulnerability appears to have been fixed in 0.12.3. NOTE: this may overlap CVE-2019-1010083.",
-                "markdown": "**Vulnerability CVE-2018-1000656**\n| Severity | Package | Fixed Version | Link |\n| --- | --- | --- | --- |\n|HIGH|Flask|0.12.3|[CVE-2018-1000656](https://docs.example.test/nvd/cve-2018-1000656)|\n\nThe Pallets Project flask version Before 0.12.3 contains a CWE-20: Improper Input Validation vulnerability in flask that can result in Large amount of memory usage possibly leading to denial of service. This attack appear to be exploitable via Attacker provides JSON data in incorrect encoding. This vulnerability appears to have been fixed in 0.12.3. NOTE: this may overlap CVE-2019-1010083."
+                "text": "Demo advisory text.",
+                "markdown": "Demo advisory text."
               },
               "properties": {
                 "cvssv3_baseScore": 7.5,
@@ -218,18 +218,18 @@
               "id": "CVE-2019-1010083",
               "name": "LanguageSpecificPackageVulnerability",
               "shortDescription": {
-                "text": "python-flask: unexpected memory usage can lead to denial of service via crafted encoded JSON data"
+                "text": "Demo advisory text."
               },
               "fullDescription": {
-                "text": "The Pallets Project Flask before 1.0 is affected by: unexpected memory usage. The impact is: denial of service. The attack vector is: crafted encoded JSON data. The fixed version is: 1. NOTE: this may overlap CVE-2018-1000656."
+                "text": "Demo advisory text."
               },
               "defaultConfiguration": {
                 "level": "error"
               },
               "helpUri": "https://docs.example.test/nvd/cve-2019-1010083",
               "help": {
-                "text": "Vulnerability CVE-2019-1010083\nSeverity: HIGH\nPackage: Flask\nFixed Version: 1.0\nLink: [CVE-2019-1010083](https://docs.example.test/nvd/cve-2019-1010083)\nThe Pallets Project Flask before 1.0 is affected by: unexpected memory usage. The impact is: denial of service. The attack vector is: crafted encoded JSON data. The fixed version is: 1. NOTE: this may overlap CVE-2018-1000656.",
-                "markdown": "**Vulnerability CVE-2019-1010083**\n| Severity | Package | Fixed Version | Link |\n| --- | --- | --- | --- |\n|HIGH|Flask|1.0|[CVE-2019-1010083](https://docs.example.test/nvd/cve-2019-1010083)|\n\nThe Pallets Project Flask before 1.0 is affected by: unexpected memory usage. The impact is: denial of service. The attack vector is: crafted encoded JSON data. The fixed version is: 1. NOTE: this may overlap CVE-2018-1000656."
+                "text": "Demo advisory text.",
+                "markdown": "Demo advisory text."
               },
               "properties": {
                 "cvssv3_baseScore": 7.5,
@@ -249,18 +249,18 @@
               "id": "CVE-2023-30861",
               "name": "LanguageSpecificPackageVulnerability",
               "shortDescription": {
-                "text": "flask: Possible disclosure of permanent session cookie due to missing Vary: Cookie header"
+                "text": "Demo advisory text."
               },
               "fullDescription": {
-                "text": "Flask is a lightweight WSGI web application framework. When all of the following conditions are met, a response containing data intended for one client may be cached and subsequently sent by the proxy to other clients. If the proxy also caches `Set-Cookie` headers, it may send one client's `session` cookie to other clients. The severity depends on the application's use of the session and the proxy's behavior regarding cookies. The risk depends on all these conditions being met.\n\n1. The application must be hosted behind a caching proxy that does not strip cookies or ignore responses with cookies.\n2. The application sets `session.permanent = ***\n3. The application does not access or modify the session at any point during a request.\n4. `SESSION_REFRESH_EACH_REQUEST` enabled (the default).\n5. The application does not set a `Cache-Control` header to indicate that a page is private or should not be cached.\n\nThis happens because vulnerable versions of Flask only set the `Vary: Cookie` header when the session is accessed or modified, not when it is refreshed (re-sent to update the expiration) without being accessed or modified. This issue has been fixed in versions 2.3.2 and 2.2.5."
+                "text": "Demo advisory text."
               },
               "defaultConfiguration": {
                 "level": "error"
               },
               "helpUri": "https://docs.example.test/nvd/cve-2023-30861",
               "help": {
-                "text": "Vulnerability CVE-2023-30861\nSeverity: HIGH\nPackage: Flask\nFixed Version: 2.3.2, 2.2.5\nLink: [CVE-2023-30861](https://docs.example.test/nvd/cve-2023-30861)\nFlask is a lightweight WSGI web application framework. When all of the following conditions are met, a response containing data intended for one client may be cached and subsequently sent by the proxy to other clients. If the proxy also caches `Set-Cookie` headers, it may send one client's `session` cookie to other clients. The severity depends on the application's use of the session and the proxy's behavior regarding cookies. The risk depends on all these conditions being met.\n\n1. The application must be hosted behind a caching proxy that does not strip cookies or ignore responses with cookies.\n2. The application sets `session.permanent = ***\n3. The application does not access or modify the session at any point during a request.\n4. `SESSION_REFRESH_EACH_REQUEST` enabled (the default).\n5. The application does not set a `Cache-Control` header to indicate that a page is private or should not be cached.\n\nThis happens because vulnerable versions of Flask only set the `Vary: Cookie` header when the session is accessed or modified, not when it is refreshed (re-sent to update the expiration) without being accessed or modified. This issue has been fixed in versions 2.3.2 and 2.2.5.",
-                "markdown": "**Vulnerability CVE-2023-30861**\n| Severity | Package | Fixed Version | Link |\n| --- | --- | --- | --- |\n|HIGH|Flask|2.3.2, 2.2.5|[CVE-2023-30861](https://docs.example.test/nvd/cve-2023-30861)|\n\nFlask is a lightweight WSGI web application framework. When all of the following conditions are met, a response containing data intended for one client may be cached and subsequently sent by the proxy to other clients. If the proxy also caches `Set-Cookie` headers, it may send one client's `session` cookie to other clients. The severity depends on the application's use of the session and the proxy's behavior regarding cookies. The risk depends on all these conditions being met.\n\n1. The application must be hosted behind a caching proxy that does not strip cookies or ignore responses with cookies.\n2. The application sets `session.permanent = ***\n3. The application does not access or modify the session at any point during a request.\n4. `SESSION_REFRESH_EACH_REQUEST` enabled (the default).\n5. The application does not set a `Cache-Control` header to indicate that a page is private or should not be cached.\n\nThis happens because vulnerable versions of Flask only set the `Vary: Cookie` header when the session is accessed or modified, not when it is refreshed (re-sent to update the expiration) without being accessed or modified. This issue has been fixed in versions 2.3.2 and 2.2.5."
+                "text": "Demo advisory text.",
+                "markdown": "Demo advisory text."
               },
               "properties": {
                 "cvssv3_baseScore": 7.5,
@@ -280,18 +280,18 @@
               "id": "CVE-2026-27205",
               "name": "LanguageSpecificPackageVulnerability",
               "shortDescription": {
-                "text": "flask: Flask: Information disclosure via improper caching of session data"
+                "text": "Demo advisory text."
               },
               "fullDescription": {
-                "text": "Flask is a web server gateway interface (WSGI) web application framework. In versions 3.1.2 and below, when the session object is accessed, Flask should set the Vary: Cookie header., resulting in a Use of Cache Containing Sensitive Information vulnerability. The logic instructs caches not to cache the response, as it may contain information specific to a logged in user. This is handled in most cases, but some forms of access such as the Python in operator were overlooked. The severity and risk depend on the application being hosted behind a caching proxy that doesn't ignore responses with cookies, not setting a Cache-Control header to mark pages as private or non-cacheable, and accessing the session in a way that only touches keys without reading values or mutating the session. The issue has been fixed in version 3.1.3."
+                "text": "Demo advisory text."
               },
               "defaultConfiguration": {
                 "level": "note"
               },
               "helpUri": "https://docs.example.test/nvd/cve-2026-27205",
               "help": {
-                "text": "Vulnerability CVE-2026-27205\nSeverity: LOW\nPackage: Flask\nFixed Version: 3.1.3\nLink: [CVE-2026-27205](https://docs.example.test/nvd/cve-2026-27205)\nFlask is a web server gateway interface (WSGI) web application framework. In versions 3.1.2 and below, when the session object is accessed, Flask should set the Vary: Cookie header., resulting in a Use of Cache Containing Sensitive Information vulnerability. The logic instructs caches not to cache the response, as it may contain information specific to a logged in user. This is handled in most cases, but some forms of access such as the Python in operator were overlooked. The severity and risk depend on the application being hosted behind a caching proxy that doesn't ignore responses with cookies, not setting a Cache-Control header to mark pages as private or non-cacheable, and accessing the session in a way that only touches keys without reading values or mutating the session. The issue has been fixed in version 3.1.3.",
-                "markdown": "**Vulnerability CVE-2026-27205**\n| Severity | Package | Fixed Version | Link |\n| --- | --- | --- | --- |\n|LOW|Flask|3.1.3|[CVE-2026-27205](https://docs.example.test/nvd/cve-2026-27205)|\n\nFlask is a web server gateway interface (WSGI) web application framework. In versions 3.1.2 and below, when the session object is accessed, Flask should set the Vary: Cookie header., resulting in a Use of Cache Containing Sensitive Information vulnerability. The logic instructs caches not to cache the response, as it may contain information specific to a logged in user. This is handled in most cases, but some forms of access such as the Python in operator were overlooked. The severity and risk depend on the application being hosted behind a caching proxy that doesn't ignore responses with cookies, not setting a Cache-Control header to mark pages as private or non-cacheable, and accessing the session in a way that only touches keys without reading values or mutating the session. The issue has been fixed in version 3.1.3."
+                "text": "Demo advisory text.",
+                "markdown": "Demo advisory text."
               },
               "properties": {
                 "cvssv40_baseScore": 2.3,
@@ -309,18 +309,18 @@
               "id": "DS-0002",
               "name": "Misconfiguration",
               "shortDescription": {
-                "text": "Image user should not be 'root'"
+                "text": "Demo advisory text."
               },
               "fullDescription": {
-                "text": "Running containers with 'root' user can lead to a container escape situation. It is a best practice to run containers as non-root users, which can be done by adding a 'USER' statement to the Dockerfile."
+                "text": "Demo advisory text."
               },
               "defaultConfiguration": {
                 "level": "error"
               },
               "helpUri": "https://docs.example.test/misconfig/ds-0002",
               "help": {
-                "text": "Misconfiguration DS-0002\nType: Dockerfile Security Check\nSeverity: HIGH\nCheck: Image user should not be 'root'\nMessage: Specify at least 1 USER command in Dockerfile with non-root user as argument\nLink: [DS-0002](https://docs.example.test/misconfig/ds-0002)\nRunning containers with 'root' user can lead to a container escape situation. It is a best practice to run containers as non-root users, which can be done by adding a 'USER' statement to the Dockerfile.",
-                "markdown": "**Misconfiguration DS-0002**\n| Type | Severity | Check | Message | Link |\n| --- | --- | --- | --- | --- |\n|Dockerfile Security Check|HIGH|Image user should not be 'root'|Specify at least 1 USER command in Dockerfile with non-root user as argument|[DS-0002](https://docs.example.test/misconfig/ds-0002)|\n\nRunning containers with 'root' user can lead to a container escape situation. It is a best practice to run containers as non-root users, which can be done by adding a 'USER' statement to the Dockerfile."
+                "text": "Demo advisory text.",
+                "markdown": "Demo advisory text."
               },
               "properties": {
                 "precision": "very-high",
@@ -336,18 +336,18 @@
               "id": "DS-0026",
               "name": "Misconfiguration",
               "shortDescription": {
-                "text": "No HEALTHCHECK defined"
+                "text": "Demo advisory text."
               },
               "fullDescription": {
-                "text": "You should add HEALTHCHECK instruction in your docker container images to perform the health check on running containers."
+                "text": "Demo advisory text."
               },
               "defaultConfiguration": {
                 "level": "note"
               },
               "helpUri": "https://docs.example.test/misconfig/ds-0026",
               "help": {
-                "text": "Misconfiguration DS-0026\nType: Dockerfile Security Check\nSeverity: LOW\nCheck: No HEALTHCHECK defined\nMessage: Add HEALTHCHECK instruction in your Dockerfile\nLink: [DS-0026](https://docs.example.test/misconfig/ds-0026)\nYou should add HEALTHCHECK instruction in your docker container images to perform the health check on running containers.",
-                "markdown": "**Misconfiguration DS-0026**\n| Type | Severity | Check | Message | Link |\n| --- | --- | --- | --- | --- |\n|Dockerfile Security Check|LOW|No HEALTHCHECK defined|Add HEALTHCHECK instruction in your Dockerfile|[DS-0026](https://docs.example.test/misconfig/ds-0026)|\n\nYou should add HEALTHCHECK instruction in your docker container images to perform the health check on running containers."
+                "text": "Demo advisory text.",
+                "markdown": "Demo advisory text."
               },
               "properties": {
                 "precision": "very-high",
@@ -363,18 +363,18 @@
               "id": "DS-0029",
               "name": "Misconfiguration",
               "shortDescription": {
-                "text": "'apt-get' missing '--no-install-recommends'"
+                "text": "Demo advisory text."
               },
               "fullDescription": {
-                "text": "'apt-get' install should use '--no-install-recommends' to minimize image size."
+                "text": "Demo advisory text."
               },
               "defaultConfiguration": {
                 "level": "error"
               },
               "helpUri": "https://docs.example.test/misconfig/ds-0029",
               "help": {
-                "text": "Misconfiguration DS-0029\nType: Dockerfile Security Check\nSeverity: HIGH\nCheck: 'apt-get' missing '--no-install-recommends'\nMessage: '--no-install-recommends' flag is missed: 'apt-get update && apt-get install -y python3'\nLink: [DS-0029](https://docs.example.test/misconfig/ds-0029)\n'apt-get' install should use '--no-install-recommends' to minimize image size.",
-                "markdown": "**Misconfiguration DS-0029**\n| Type | Severity | Check | Message | Link |\n| --- | --- | --- | --- | --- |\n|Dockerfile Security Check|HIGH|'apt-get' missing '--no-install-recommends'|'--no-install-recommends' flag is missed: 'apt-get update && apt-get install -y python3'|[DS-0029](https://docs.example.test/misconfig/ds-0029)|\n\n'apt-get' install should use '--no-install-recommends' to minimize image size."
+                "text": "Demo advisory text.",
+                "markdown": "Demo advisory text."
               },
               "properties": {
                 "precision": "very-high",

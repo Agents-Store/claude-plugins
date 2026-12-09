@@ -71,11 +71,11 @@
                 "level": "error"
               },
               "fullDescription": {
-                "text": "child_process.exec runs its string in a shell, and the string is built from a variable: use execFile with an argument array."
+                "text": "Demo advisory text."
               },
               "help": {
-                "markdown": "child_process.exec runs its string in a shell, and the string is built from a variable: use execFile with an argument array.",
-                "text": "child_process.exec runs its string in a shell, and the string is built from a variable: use execFile with an argument array."
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "id": "rules.dq-js-child-process-exec-concat",
               "name": "rules.dq-js-child-process-exec-concat",
@@ -88,7 +88,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Opengrep Finding: rules.dq-js-child-process-exec-concat"
+                "text": "Demo advisory text."
               }
             },
             {
@@ -96,11 +96,11 @@
                 "level": "warning"
               },
               "fullDescription": {
-                "text": "cors allows any origin (origin * or true) together with credentials: true, so any site can read a signed-in user's responses. Name the allowed origins."
+                "text": "Demo advisory text."
               },
               "help": {
-                "markdown": "cors allows any origin (origin * or true) together with credentials: true, so any site can read a signed-in user's responses. Name the allowed origins.",
-                "text": "cors allows any origin (origin * or true) together with credentials: true, so any site can read a signed-in user's responses. Name the allowed origins."
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "id": "rules.dq-js-cors-credentials-wildcard",
               "name": "rules.dq-js-cors-credentials-wildcard",
@@ -113,7 +113,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Opengrep Finding: rules.dq-js-cors-credentials-wildcard"
+                "text": "Demo advisory text."
               }
             },
             {
@@ -121,11 +121,11 @@
                 "level": "warning"
               },
               "fullDescription": {
-                "text": "eval runs a string as code. With anything but a literal, input can become code: parse the data instead."
+                "text": "Demo advisory text."
               },
               "help": {
-                "markdown": "eval runs a string as code. With anything but a literal, input can become code: parse the data instead.",
-                "text": "eval runs a string as code. With anything but a literal, input can become code: parse the data instead."
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "id": "rules.dq-js-eval-non-literal",
               "name": "rules.dq-js-eval-non-literal",
@@ -138,7 +138,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Opengrep Finding: rules.dq-js-eval-non-literal"
+                "text": "Demo advisory text."
               }
             },
             {
@@ -146,11 +146,11 @@
                 "level": "warning"
               },
               "fullDescription": {
-                "text": "res.redirect sends the user to an address taken from the query string: anyone can build a link that lands on another site. Check the target against an allowlist."
+                "text": "Demo advisory text."
               },
               "help": {
-                "markdown": "res.redirect sends the user to an address taken from the query string: anyone can build a link that lands on another site. Check the target against an allowlist.",
-                "text": "res.redirect sends the user to an address taken from the query string: anyone can build a link that lands on another site. Check the target against an allowlist."
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "id": "rules.dq-js-express-redirect-query",
               "name": "rules.dq-js-express-redirect-query",
@@ -163,7 +163,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Opengrep Finding: rules.dq-js-express-redirect-query"
+                "text": "Demo advisory text."
               }
             },
             {
@@ -171,11 +171,11 @@
                 "level": "error"
               },
               "fullDescription": {
-                "text": "jwt.verify accepts the none algorithm: a token without a signature passes. List the signing algorithms the service uses."
+                "text": "Demo advisory text."
               },
               "help": {
-                "markdown": "jwt.verify accepts the none algorithm: a token without a signature passes. List the signing algorithms the service uses.",
-                "text": "jwt.verify accepts the none algorithm: a token without a signature passes. List the signing algorithms the service uses."
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "id": "rules.dq-js-jwt-verify-none",
               "name": "rules.dq-js-jwt-verify-none",
@@ -188,7 +188,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Opengrep Finding: rules.dq-js-jwt-verify-none"
+                "text": "Demo advisory text."
               }
             },
             {
@@ -196,11 +196,11 @@
                 "level": "warning"
               },
               "fullDescription": {
-                "text": "dangerouslySetInnerHTML is given a variable: HTML that input can reach becomes cross-site scripting. Render text, or sanitise the HTML first."
+                "text": "Demo advisory text."
               },
               "help": {
-                "markdown": "dangerouslySetInnerHTML is given a variable: HTML that input can reach becomes cross-site scripting. Render text, or sanitise the HTML first.",
-                "text": "dangerouslySetInnerHTML is given a variable: HTML that input can reach becomes cross-site scripting. Render text, or sanitise the HTML first."
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "id": "rules.dq-js-react-dangerous-inner-html",
               "name": "rules.dq-js-react-dangerous-inner-html",
@@ -213,7 +213,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Opengrep Finding: rules.dq-js-react-dangerous-inner-html"
+                "text": "Demo advisory text."
               }
             },
             {
@@ -221,11 +221,11 @@
                 "level": "warning"
               },
               "fullDescription": {
-                "text": "run(debug=True) starts the Werkzeug debugger, which lets anyone who reaches the port run code: never enable it outside a developer machine."
+                "text": "Demo advisory text."
               },
               "help": {
-                "markdown": "run(debug=True) starts the Werkzeug debugger, which lets anyone who reaches the port run code: never enable it outside a developer machine.",
-                "text": "run(debug=True) starts the Werkzeug debugger, which lets anyone who reaches the port run code: never enable it outside a developer machine."
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "id": "rules.dq-python-flask-debug-true",
               "name": "rules.dq-python-flask-debug-true",
@@ -238,7 +238,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Opengrep Finding: rules.dq-python-flask-debug-true"
+                "text": "Demo advisory text."
               }
             },
             {
@@ -246,11 +246,11 @@
                 "level": "warning"
               },
               "fullDescription": {
-                "text": "pickle.load and pickle.loads run code that the data chooses: never unpickle data that does not come from a trusted writer."
+                "text": "Demo advisory text."
               },
               "help": {
-                "markdown": "pickle.load and pickle.loads run code that the data chooses: never unpickle data that does not come from a trusted writer.",
-                "text": "pickle.load and pickle.loads run code that the data chooses: never unpickle data that does not come from a trusted writer."
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "id": "rules.dq-python-pickle-load",
               "name": "rules.dq-python-pickle-load",
@@ -263,7 +263,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Opengrep Finding: rules.dq-python-pickle-load"
+                "text": "Demo advisory text."
               }
             },
             {
@@ -271,11 +271,11 @@
                 "level": "warning"
               },
               "fullDescription": {
-                "text": "TLS certificate verification is turned off in a requests call: the connection can be intercepted."
+                "text": "Demo advisory text."
               },
               "help": {
-                "markdown": "TLS certificate verification is turned off in a requests call: the connection can be intercepted.",
-                "text": "TLS certificate verification is turned off in a requests call: the connection can be intercepted."
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "id": "rules.dq-python-requests-verify-false",
               "name": "rules.dq-python-requests-verify-false",
@@ -288,7 +288,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Opengrep Finding: rules.dq-python-requests-verify-false"
+                "text": "Demo advisory text."
               }
             },
             {
@@ -296,11 +296,11 @@
                 "level": "error"
               },
               "fullDescription": {
-                "text": "A SQL statement is built with %, .format or an f-string before execute(): use a parameterised query."
+                "text": "Demo advisory text."
               },
               "help": {
-                "markdown": "A SQL statement is built with %, .format or an f-string before execute(): use a parameterised query.",
-                "text": "A SQL statement is built with %, .format or an f-string before execute(): use a parameterised query."
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "id": "rules.dq-python-sql-string-build",
               "name": "rules.dq-python-sql-string-build",
@@ -313,7 +313,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Opengrep Finding: rules.dq-python-sql-string-build"
+                "text": "Demo advisory text."
               }
             },
             {
@@ -321,11 +321,11 @@
                 "level": "error"
               },
               "fullDescription": {
-                "text": "subprocess is called with shell=True: a command built from input can run extra commands. Pass an argument list and leave shell off."
+                "text": "Demo advisory text."
               },
               "help": {
-                "markdown": "subprocess is called with shell=True: a command built from input can run extra commands. Pass an argument list and leave shell off.",
-                "text": "subprocess is called with shell=True: a command built from input can run extra commands. Pass an argument list and leave shell off."
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "id": "rules.dq-python-subprocess-shell-true",
               "name": "rules.dq-python-subprocess-shell-true",
@@ -338,7 +338,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Opengrep Finding: rules.dq-python-subprocess-shell-true"
+                "text": "Demo advisory text."
               }
             },
             {
@@ -346,11 +346,11 @@
                 "level": "error"
               },
               "fullDescription": {
-                "text": "yaml.load without a safe loader can build arbitrary Python objects from the document: use yaml.safe_load."
+                "text": "Demo advisory text."
               },
               "help": {
-                "markdown": "yaml.load without a safe loader can build arbitrary Python objects from the document: use yaml.safe_load.",
-                "text": "yaml.load without a safe loader can build arbitrary Python objects from the document: use yaml.safe_load."
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "id": "rules.dq-python-yaml-unsafe-load",
               "name": "rules.dq-python-yaml-unsafe-load",
@@ -363,7 +363,7 @@
                 ]
               },
               "shortDescription": {
-                "text": "Opengrep Finding: rules.dq-python-yaml-unsafe-load"
+                "text": "Demo advisory text."
               }
             }
           ],

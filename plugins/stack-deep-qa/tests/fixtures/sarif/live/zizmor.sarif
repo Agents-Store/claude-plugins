@@ -285,8 +285,8 @@
           "rules": [
             {
               "help": {
-                "markdown": "`artipacked`: credential persistence through GitHub Actions artifacts\n\nDocs: <https://docs.example.test/audits/#artipacked>",
-                "text": "credential persistence through GitHub Actions artifacts"
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "helpUri": "https://docs.example.test/audits/#artipacked",
               "id": "zizmor/artipacked",
@@ -299,8 +299,8 @@
             },
             {
               "help": {
-                "markdown": "`dangerous-triggers`: use of fundamentally insecure workflow trigger\n\nDocs: <https://docs.example.test/audits/#dangerous-triggers>",
-                "text": "use of fundamentally insecure workflow trigger"
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "helpUri": "https://docs.example.test/audits/#dangerous-triggers",
               "id": "zizmor/dangerous-triggers",
@@ -313,8 +313,8 @@
             },
             {
               "help": {
-                "markdown": "`template-injection`: code injection via template expansion\n\nDocs: <https://docs.example.test/audits/#template-injection>",
-                "text": "code injection via template expansion"
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "helpUri": "https://docs.example.test/audits/#template-injection",
               "id": "zizmor/template-injection",
@@ -327,8 +327,8 @@
             },
             {
               "help": {
-                "markdown": "`unpinned-uses`: unpinned action reference\n\nDocs: <https://docs.example.test/audits/#unpinned-uses>",
-                "text": "unpinned action reference"
+                "markdown": "Demo advisory text.",
+                "text": "Demo advisory text."
               },
               "helpUri": "https://docs.example.test/audits/#unpinned-uses",
               "id": "zizmor/unpinned-uses",

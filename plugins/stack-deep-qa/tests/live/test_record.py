@@ -1,6 +1,7 @@
 """The recorder makes recorded output demo data only, and every committed live fixture already went through it (no Docker needed)."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import unittest
@@ -10,16 +11,49 @@ import harness  # noqa: E402,F401  (puts the test helpers on the path)
 import record  # noqa: E402
 
 
-class Recorder(unittest.TestCase):
-    def test_a_real_person_in_a_product_text_becomes_a_demo_name(self):
-        text = '<em>The official Companion Guide</em> by Björn Kimminich available at https://shop.example.test/guide'
-        out = record.rewrite(text)
-        self.assertNotIn("Kimminich", out)
-        self.assertIn("by Alex Example available", out)
-        for name in ("Liyuan Chen", "Uncle Dittmeyer"):
-            self.assertEqual(record.rewrite("by reporter %s:" % name), "by reporter Alex Example:")
+def walk(node):
+    """Every (key, value) pair of a JSON document, depth first."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield key, value
+            yield from walk(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from walk(item)
 
-    def test_rewriting_is_idempotent_and_keeps_demo_values(self):
+
+def documents(path):
+    """The JSON documents of a fixture: the whole file, or one per line for NDJSON."""
+    text = path.read_text(encoding="utf-8")
+    try:
+        return [json.loads(text)]
+    except ValueError:
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+class Recorder(unittest.TestCase):
+    def test_free_text_fields_become_placeholders_and_the_rest_stays(self):
+        text = json.dumps({"data": [{"id": 7, "name": "Apple Juice", "description": "text that a person wrote about it", "price": 1.99}],
+                           "rules": [{"id": "CVE-0000-0001", "properties": {"security-severity": "7.5"},
+                                      "shortDescription": {"text": "a short advisory text"},
+                                      "fullDescription": {"text": "a long advisory text with credits"},
+                                      "help": {"text": "help {with braces} text", "markdown": "**help** markdown"}}]}, indent=2)
+        out = json.loads(record.rewrite(text))
+        item = out["data"][0]
+        self.assertEqual((item["id"], item["name"], item["price"]), (7, "Apple Juice", 1.99))
+        self.assertEqual(item["description"], record.PLACEHOLDER_DESCRIPTION)
+        rule = out["rules"][0]
+        self.assertEqual((rule["id"], rule["properties"]), ("CVE-0000-0001", {"security-severity": "7.5"}))
+        for holder in ("shortDescription", "fullDescription", "help"):
+            self.assertEqual(set(rule[holder].values()), {record.PLACEHOLDER_ADVISORY}, holder)
+        self.assertEqual(record.rewrite(record.rewrite(text)), record.rewrite(text))      # idempotent
+        self.assertIn("\n  ", record.rewrite(text))                                          # the layout of the file is kept
+
+    def test_other_keys_that_contain_the_word_are_left_alone(self):
+        sample = '{"DetectorDescription": "kept", "descriptions": "kept", "id": "x"}'
+        self.assertEqual(record.rewrite(sample), sample)
+
+    def test_rewriting_keeps_demo_values(self):
         sample = "http://shop.example.test:8080/a user@example.test 192.0.2.1 Alex Example docs.example.test"
         self.assertEqual(record.rewrite(sample), sample)
 
@@ -31,6 +65,23 @@ class Recorder(unittest.TestCase):
                 self.assertEqual(record.rewrite(text), text, str(path.relative_to(record.FIXTURES)))
                 checked += 1
         self.assertGreater(checked, 15)
+
+    def test_the_free_text_fields_of_every_committed_fixture_hold_placeholders(self):
+        found = 0
+        for path in sorted(record.FIXTURES.glob("*/live/*")):
+            if not path.is_file() or path.suffix not in (".json", ".sarif", ".ndjson"):
+                continue
+            for document in documents(path):
+                for key, value in walk(document):
+                    if key == "description" and isinstance(value, str):
+                        self.assertEqual(value, record.PLACEHOLDER_DESCRIPTION, str(path))
+                        found += 1
+                    if key in record.ADVISORY_HOLDERS and isinstance(value, dict):
+                        for part, text in value.items():
+                            if part in ("text", "markdown"):
+                                self.assertEqual(text, record.PLACEHOLDER_ADVISORY, "%s %s" % (path, key))
+                                found += 1
+        self.assertGreater(found, 20)
 
 
 if __name__ == "__main__":
