@@ -141,7 +141,8 @@ class Agents(unittest.TestCase):
                        "no longer served is no finding"):
             self.assertIn(needle, text, needle)
         skill = " ".join((PLUGIN / "skills/api-qa/SKILL.md").read_text(encoding="utf-8").split())
-        for needle in ("role_matrix.py", "an anonymous cell sends no credential", "only read cells run", "coverage", "never the object's owner"):
+        for needle in ("role_matrix.py", "an anonymous cell sends no credential", "only read cells run", "coverage", "never the object's owner",
+                       "--privileged", "never erases an earlier result"):
             self.assertIn(needle, skill, needle)
         self.assertNotIn("once per role in `roles`", text)                  # the old rule ran the replay as the owner too
 

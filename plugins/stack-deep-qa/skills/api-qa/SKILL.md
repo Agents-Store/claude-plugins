@@ -104,7 +104,9 @@ also replays as the seeded `schemathesis` command, which compares both peers its
    document and the roles of `scope.yml`, record who owns which object, then send the cells. Every cell is one guarded Hurl run;
    an anonymous cell sends no credential. Write cells run only with `--writes` and only against the run's own sandbox, each followed by a
    reset; on staging only read cells run. A denied cell that is served becomes an `API-` candidate (`bola`, `bfla`,
-   `ignored-auth`) only when the owner's own request succeeded. Say in the report what `coverage` lists as having no cells. Details:
+   `ignored-auth`) only when the owner's own request succeeded. Build with `--privileged ROLE` for every role that is legitimately served
+   other roles' objects (an admin), or its access is reported as leaks. A rerun never erases an earlier result it did not
+   re-judge. Say in the report what `coverage` lists as having no cells. Details:
    [role-matrix](references/role-matrix.md).
 
 ```bash

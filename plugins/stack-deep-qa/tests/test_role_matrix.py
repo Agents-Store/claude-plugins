@@ -69,8 +69,8 @@ class Project(unittest.TestCase):
             code = role_matrix.main(["--root", str(self.root)] + list(args))
         return code, out.getvalue(), err.getvalue()
 
-    def build(self, spec="api/matrix.yaml"):
-        code, out, err = self.cli("build", "--run", RUN, "--spec", spec)
+    def build(self, spec="api/matrix.yaml", *extra):
+        code, out, err = self.cli("build", "--run", RUN, "--spec", spec, *extra)
         self.assertEqual(code, 0, err)
         return json.loads(out)
 
@@ -342,7 +342,8 @@ class TheFile(Project):
 
     def test_the_file_is_the_documented_schema(self):
         matrix = self.matrix()
-        self.assertEqual(list(matrix), ["schema", "operations", "roles", "owners", "cells"])
+        self.assertEqual(list(matrix), ["schema", "operations", "roles", "privileged", "owners", "cells"])
+        self.assertEqual(matrix["privileged"], [])
         self.assertEqual(matrix["schema"], "deep-qa/role-matrix@1")
         self.assertEqual(matrix["owners"], [{"object": ORDER_OBJECT, "id": "1", "role": "alice"}])
         self.assertEqual(stat_mode(self.run_dir / "api/matrix/matrix.json") & 0o022, 0)        # not writable by others
@@ -364,6 +365,12 @@ class TheFile(Project):
             "params": lambda m: m["operations"][0].update(params=["other"]),
             "roles no anonymous": lambda m: m.update(roles=["alice", "bob"]),
             "roles twice": lambda m: m.update(roles=["alice", "alice", "anonymous"]),
+            "privileged anonymous": lambda m: m.update(privileged=["anonymous"]),
+            "privileged unknown": lambda m: m.update(privileged=["mallory"]),
+            "privileged twice": lambda m: m.update(privileged=["alice", "alice"]),
+            "privileged not a list": lambda m: m.update(privileged="alice"),
+            "privileged missing": lambda m: m.pop("privileged"),
+            "privileged but cells not derived from it": lambda m: m.update(privileged=["bob"]),
             "anonymous owner": lambda m: m["owners"][0].update(role="anonymous"),
             "unknown owner object": lambda m: m["owners"][0].update(object="/ghost/{}"),
             "path trick id": lambda m: m["owners"][0].update(id="../x"),
@@ -444,6 +451,54 @@ class NoRoles(Project):
         self.assertEqual(self.matrix()["cells"], [])
 
 
+class Privileged(Project):
+    """A role that is legitimately served other roles' objects (an admin) is not a leak."""
+
+    def setUp(self):
+        super().setUp()
+        self.build("api/matrix.yaml", "--privileged", "bob")
+        self.own("alice", "GET /orders/{id}", "1001")
+        self.own("bob", "GET /orders/{id}", "1002")
+
+    def expect(self, actor, owner, operation="GET /orders/{id}"):
+        return next(c["expect"] for c in self.matrix()["cells"] if (c["actor"], c["owner"], c["operation"]) == (actor, owner, operation))
+
+    def test_a_privileged_roles_foreign_cells_expect_allow_and_the_others_still_deny(self):
+        self.assertEqual(self.matrix()["privileged"], ["bob"])
+        self.assertEqual(self.expect("bob", "alice"), "allow")
+        self.assertEqual(self.expect("bob", "alice", "DELETE /orders/{id}"), "allow")
+        self.assertEqual(self.expect("alice", "bob"), "deny")                     # a normal role
+        self.assertEqual(self.expect("anonymous", "alice"), "deny")               # anonymous is never privileged
+        self.assertEqual(self.expect("alice", "alice"), "allow")
+        shown = json.loads(self.cli("show", "--run", RUN)[1])
+        self.assertEqual(shown["privileged"], ["bob"])
+
+    def test_privileged_roles_are_scope_roles_never_anonymous(self):
+        for bad in ("anonymous", "mallory", "Bob"):
+            code, _out, err = self.cli("build", "--run", RUN, "--spec", "api/matrix.yaml", "--privileged", bad)
+            self.assertEqual(code, 2, bad)
+        code, _out, _err = self.cli("build", "--run", RUN, "--spec", "api/matrix.yaml", "--privileged", "bob", "--no-privileged")
+        self.assertEqual(code, 2)
+        self.assertEqual(self.matrix()["privileged"], ["bob"])                    # a refused build changes nothing
+
+    def test_a_rebuild_keeps_the_privileged_roles_until_told_otherwise(self):
+        self.build()
+        self.assertEqual(self.matrix()["privileged"], ["bob"])
+        self.build("api/matrix.yaml", "--privileged", "alice", "--privileged", "alice")
+        self.assertEqual(self.matrix()["privileged"], ["alice"])
+        self.build("api/matrix.yaml", "--no-privileged")
+        self.assertEqual(self.matrix()["privileged"], [])
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE.replace("  - name: bob\n    token: ${DEEP_QA_BOB_TOKEN}\n", ""),
+                                                      encoding="utf-8")
+        self.build("api/matrix.yaml", "--privileged", "alice")
+        self.build()
+        self.assertEqual(self.matrix()["privileged"], ["alice"])
+        (self.root / ".deep-qa/scope.yml").write_text(SCOPE.replace("  - name: alice\n    token: ${DEEP_QA_ALICE_TOKEN}\n", ""),
+                                                      encoding="utf-8")
+        self.build()
+        self.assertEqual(self.matrix()["privileged"], [])                         # a role that left the scope leaves the list
+
+
 # ---------------------------------------------------------------- running the cells
 
 PORT = 49153
@@ -480,6 +535,8 @@ class FakeTarget:
         argv = list(argv)
         if argv[:3] == ["docker", "image", "inspect"]:
             return self.image, "", ""
+        if "--" not in argv:                  # `docker ps` and `docker rm` of the cleanup after a guard timeout
+            return 0, "", ""
         cut = argv.index("--")
         guard, docker = argv[:cut], argv[cut + 1:]
         cls = guard[guard.index("--class") + 1]
@@ -514,12 +571,14 @@ class FakeTarget:
 
 
 class Running(Project):
+    build_args = ()
+
     def setUp(self):
         super().setUp()
         (self.run_dir / "env.json").write_text(json.dumps({
             "schema": "deep-qa/env@1", "project": "qa-" + RUN, "compose_files": ["compose.yaml"], "seeds": [],
             "services": {"web": {"3000": PORT}}}))
-        self.build()
+        self.build("api/matrix.yaml", *self.build_args)
         self.own("alice", "GET /orders/{id}", "1001")
         self.own("bob", "GET /orders/{id}", "1002")
         self.target = FakeTarget()
@@ -560,6 +619,21 @@ class Running(Project):
     def cell(self, operation, actor, owner):
         return next(c["id"] for c in self.matrix()["cells"]
                     if (c["operation"], c["actor"], c["owner"]) == (operation, actor, owner))
+
+
+class RunningPrivileged(Running):
+    build_args = ("--privileged", "bob")
+
+    def test_an_admin_reading_other_objects_is_no_candidate_while_a_normal_role_is(self):
+        for path in ("/orders/1001", "/orders/1002"):
+            for role in ("alice", "bob"):
+                self.target.served[("GET", path, role)] = 200                     # every role is served everything
+        code, summary = self.run_cells()
+        self.assertEqual(code, 0, summary)
+        found = {(c["actor"], c["owner"]) for c in self.candidates()}
+        self.assertNotIn(("bob", "alice"), found)                                 # the admin
+        self.assertIn(("alice", "bob"), found)                                    # a normal role reading another's object
+        self.assertEqual(self.rows(operation="GET /orders/{id}", actor="bob", owner="alice")[0]["outcome"], "ok")
 
 
 class Judging(Running):
@@ -661,6 +735,253 @@ class Judging(Running):
         self.assertEqual(self.rows(operation="GET /orders/{id}", actor="alice", owner="alice")[0]["outcome"], "failed")
         self.assertEqual(self.rows(operation="GET /orders/{id}", actor="bob", owner="alice")[0]["outcome"], "inconclusive")
         self.assertEqual(self.results()["counts"]["failed"], 1)
+
+
+class Rerunning(Running):
+    """A rerun that sent nothing, or could not judge, never erases an earlier judgement."""
+
+    def leak_cell(self):
+        self.target.served[("DELETE", "/orders/1001", "bob")] = 204
+        code, _ = self.run_cells("--writes")
+        self.assertEqual(code, 0)
+        cell = self.cell("DELETE /orders/{id}", "bob", "alice")
+        self.assertEqual([c["cell"] for c in self.candidates()], [cell])
+        return cell
+
+    def assert_kept(self, cell, attempt):
+        row = self.rows(cell=cell)[0]
+        self.assertEqual((row["outcome"], row["status"]), ("leak", 204), row)
+        self.assertEqual(row["last_attempt"]["outcome"], attempt)
+        self.assertEqual([c["cell"] for c in self.candidates()], [cell])
+        evidence = json.loads((self.run_dir / self.candidates()[0]["evidence"][0]).read_text(encoding="utf-8"))
+        self.assertEqual(evidence["actor_response"]["status"], 204)
+
+    def test_a_rerun_of_a_write_leak_without_writes_keeps_the_result_and_the_candidate(self):
+        cell = self.leak_cell()
+        code, summary = self.run_cells("--cell", cell)                     # no --writes: the cell is skipped
+        self.assertEqual(code, 0)
+        self.assertEqual(summary["this_run"]["skipped"], 2)                 # the cell and its owner's cell
+        self.assert_kept(cell, "skipped")
+        code, _ = self.run_cells("--writes", "--cell", cell, base=STAGING)  # not the sandbox: skipped again
+        self.assert_kept(cell, "skipped")
+
+    def test_a_rerun_the_guard_refuses_or_that_gets_no_response_keeps_the_result(self):
+        cell = self.leak_cell()
+        self.target.exit_for["mutate"] = 125
+        code, _ = self.run_cells("--writes", "--cell", cell)
+        self.assertEqual(code, 125)
+        self.assert_kept(cell, "blocked")
+        self.target.exit_for.clear()
+        self.target.silent.add(("DELETE", "/orders/1001", "bob"))
+        code, _ = self.run_cells("--writes", "--cell", cell)
+        self.assertEqual(code, 0)
+        self.assert_kept(cell, "failed")                                     # the owner's cell was served, the actor's got nothing
+
+    def test_a_full_run_that_ends_blocked_merges_instead_of_replacing(self):
+        cell = self.leak_cell()
+        rows = len(self.results()["cells"])
+        self.target.exit_for["mutate"] = 125
+        self.target.exit_for["observe"] = 125
+        code, _ = self.run_cells("--writes")
+        self.assertEqual(code, 125)
+        self.assertEqual(len(self.results()["cells"]), rows)
+        self.assertEqual(self.rows(cell=cell)[0]["outcome"], "leak")
+        self.assertEqual([c["cell"] for c in self.candidates()], [cell])
+        self.assertTrue(all(r["outcome"] in ("ok", "leak", "inconclusive") for r in self.results()["cells"]))
+
+    def test_a_real_judgement_still_replaces_the_earlier_one(self):
+        cell = self.leak_cell()
+        self.target.served[("DELETE", "/orders/1001", "bob")] = 403
+        self.run_cells("--writes", "--cell", cell)
+        self.assertEqual(self.rows(cell=cell)[0]["outcome"], "ok")
+        self.assertNotIn("last_attempt", self.rows(cell=cell)[0])
+        self.assertEqual(self.candidates(), [])
+
+    def test_rows_of_cells_that_no_longer_exist_are_dropped(self):
+        self.leak_cell()
+        (self.root / "api/smaller.json").write_text(json.dumps({"openapi": "3.0.3", "paths": {"/orders/{id}": {"get": {}}}}), encoding="utf-8")
+        self.build("api/smaller.json")
+        self.own("alice", "GET /orders/{id}", "1001")
+        self.own("bob", "GET /orders/{id}", "1002")
+        self.run_cells("--cell", self.cell("GET /orders/{id}", "bob", "alice"))
+        ids = {c["id"] for c in self.matrix()["cells"]}
+        self.assertTrue({r["cell"] for r in self.results()["cells"]} <= ids)
+        self.assertEqual(self.candidates(), [])
+
+
+class Judgement5xx(Running):
+    def test_a_denied_cell_answered_with_a_server_error_is_inconclusive_with_the_status(self):
+        self.target.served[("GET", "/orders/1001", "bob")] = 500
+        self.target.served[("GET", "/orders/1001", None)] = 503
+        code, _ = self.run_cells()
+        self.assertEqual(code, 0)
+        for actor, status in (("bob", 500), ("anonymous", 503)):
+            row = self.rows(operation="GET /orders/{id}", owner="alice", actor=actor)[0]
+            self.assertEqual((row["outcome"], row["status"]), ("inconclusive", status))
+            self.assertIn(str(status), row["reason"])
+        self.assertEqual(self.candidates(), [])
+        self.assertEqual(self.rows(operation="GET /orders/{id}", owner="alice", actor="bob")[0]["outcome"], "inconclusive")
+        cell = {"actor": "bob", "owner": "alice", "expect": "deny"}
+        self.assertEqual(role_matrix.judge(cell, 403, 200), ("ok", ""))
+        self.assertEqual(role_matrix.judge(cell, 404, 200)[0], "ok")
+        self.assertEqual(role_matrix.judge(cell, 302, 200)[0], "ok")
+        self.assertEqual(role_matrix.judge(cell, 500, 200)[0], "inconclusive")
+        self.assertEqual(role_matrix.judge(cell, 200, 200)[0], "leak")
+
+
+class Failing(Running):
+    """Every path leaves what was judged, a note, and (for check) one JSON object; a sent write is always reset."""
+
+    def test_a_stop_after_a_write_was_sent_still_resets_the_sandbox(self):
+        write = self.cell("DELETE /orders/{id}", "bob", "alice")
+        for patch in (mock.patch.object(api_cmd, "cmd_hurl", lambda *a, **k: 5),                      # a file that could not be cleaned
+                      mock.patch.object(api_cmd, "cmd_hurl", lambda *a, **k: 0)):                      # printed no run folder
+            with patch:
+                self.resets.clear()
+                code, summary = self.run_cells("--writes", "--cell", write)
+            self.assertEqual(code, 5, summary)
+            self.assertEqual(len(self.resets), 1)                         # the first write cell: sent, then reset, then the run stopped
+            self.assertEqual(self.notes[-1]["status"], "failed")
+            self.assertTrue(self.results()["cells"])
+        self.resets.clear()
+        with mock.patch.object(api_cmd, "cmd_hurl", lambda *a, **k: 5):
+            code, summary = self.run_cells("--cell", self.cell("GET /orders/{id}", "bob", "alice"))
+        self.assertEqual(code, 5)
+        self.assertEqual(self.resets, [])                                 # a read cell never resets
+
+    def test_a_reset_that_fails_after_a_stop_is_reported_with_it(self):
+        def broken(args):
+            raise sandbox.Exit(4, "compose down failed")
+        with mock.patch.object(api_cmd, "cmd_hurl", lambda *a, **k: 5), mock.patch.object(sandbox, "cmd_reset", broken):
+            code, summary = self.run_cells("--writes", "--cell", self.cell("DELETE /orders/{id}", "bob", "alice"))
+        self.assertEqual(code, 4)
+        self.assertIn("reset", summary["stopped"])
+        self.assertIn("exit 5", summary["stopped"])
+
+    def test_the_stop_of_a_write_check_resets_and_leaves_json_and_a_note(self):
+        cell = self.cell("DELETE /orders/{id}", "bob", "alice")
+        out = io.StringIO()
+        with mock.patch.object(api_cmd, "cmd_hurl", lambda *a, **k: 5), contextlib.redirect_stdout(out):
+            code = role_matrix.main(["--root", str(self.root), "check", "--run", RUN, "--base", BASE, "--cell", cell, "--writes"])
+        self.assertEqual(code, 5)
+        self.assertEqual(len(self.resets), 1)
+        result = json.loads(out.getvalue())
+        self.assertEqual((result["completed"], result["reproduced"]), (False, False))
+        self.assertIn("exit 5", result["reason"])
+        note = self.notes[-1]
+        self.assertEqual((note["scanner"], note["status"], note["replay"]), ("role-matrix", "failed", True))
+
+    def test_reset_sandbox_maps_every_failure_to_reset_failed(self):
+        for error in (sandbox.Exit(4, "compose down failed"), sandbox.SandboxError("no sandbox"), OSError("disk"),
+                      RuntimeError("boom"), ValueError("bad")):
+            def broken(args, error=error):
+                raise error
+            with mock.patch.object(sandbox, "cmd_reset", broken):
+                with self.assertRaises(role_matrix.ResetFailed) as raised:
+                    role_matrix.reset_sandbox(self.root, RUN)
+            self.assertIn("reset failed", str(raised.exception))
+        self.assertIsNone(role_matrix.reset_sandbox(self.root, RUN))
+
+    def test_an_error_in_the_middle_of_a_run_keeps_the_rows_judged_so_far(self):
+        real = role_matrix._Cells.play
+        seen = []
+
+        def play(self_, cell):
+            seen.append(cell["id"])
+            if len(seen) == 3:
+                raise OSError("disk full")
+            return real(self_, cell)
+        with mock.patch.object(role_matrix._Cells, "play", play):
+            code, _ = self.run_cells()
+        self.assertEqual(code, 5)
+        self.assertEqual(len(self.results()["cells"]), 3)                 # the two that were sent and the one that raised
+        note = self.notes[-1]
+        self.assertEqual((note["scanner"], note["status"], note["exit"]), ("role-matrix", "failed", 5))
+        self.assertIn("OSError", note["error"])
+        self.assertNotIn("disk full", json.dumps(note))
+        seen.clear()
+
+        def interrupt(self_, cell):
+            seen.append(cell["id"])
+            if len(seen) == 2:
+                raise KeyboardInterrupt()
+            return real(self_, cell)
+        with mock.patch.object(role_matrix._Cells, "play", interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_cells()
+        self.assertTrue(self.results()["cells"])
+        self.assertIn("KeyboardInterrupt", self.notes[-1]["error"])
+
+
+class CheckingEverywhere(Running):
+    def setUp(self):
+        super().setUp()
+        self.target.served[("GET", "/orders/1001", "bob")] = 200
+        self.cell_id = self.cell("GET /orders/{id}", "bob", "alice")
+
+    def check(self, *args, cell=None):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = role_matrix.main(["--root", str(self.root), "check", "--run", RUN, "--base", BASE, "--cell", cell or self.cell_id, *args])
+        try:
+            return code, json.loads(out.getvalue())
+        except ValueError:
+            return code, out.getvalue()
+
+    def test_a_guard_timeout_or_failure_is_a_json_object_a_note_and_the_guards_code(self):
+        for code, status, note_status in ((124, "timeout", "failed"), (126, "failed", "failed"), (125, "refused", "refused"),
+                                          (127, "failed", "failed")):
+            self.target.exit_for = {"observe": code}
+            got, result = self.check()
+            self.assertEqual(got, code)
+            self.assertEqual((result["completed"], result["reproduced"], result["status"]), (False, False, status))
+            self.assertTrue(result["reason"])
+            note = self.notes[-1]
+            self.assertEqual((note["scanner"], note["status"], note["exit"], note["replay"]), ("role-matrix", note_status, code, True))
+            self.assertIn("error", note)
+
+    def test_a_failed_reset_after_a_write_check_is_json_a_note_and_exit_4(self):
+        def broken(args):
+            raise sandbox.Exit(4, "compose down failed")
+        cell = self.cell("DELETE /orders/{id}", "bob", "alice")
+        self.target.served[("DELETE", "/orders/1001", "bob")] = 204
+        with mock.patch.object(sandbox, "cmd_reset", broken):
+            code, result = self.check("--writes", cell=cell)
+        self.assertEqual(code, 4)
+        self.assertEqual((result["completed"], result["reproduced"]), (False, False))
+        self.assertIn("reset", result["reason"])
+        self.assertEqual((self.notes[-1]["status"], self.notes[-1]["exit"]), ("failed", 4))
+
+    def test_check_refuses_a_cell_whose_owner_id_was_recorded_again(self):
+        self.run_cells()
+        self.assertEqual(len(self.candidates()), 1)
+        code, result = self.check()
+        self.assertEqual((code, result["reproduced"]), (0, True))           # the same object: fine
+        self.own("alice", "GET /orders/{id}", "2001")                        # another object under the same cell id
+        self.target.calls.clear()
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = role_matrix.main(["--root", str(self.root), "check", "--run", RUN, "--base", BASE, "--cell", self.cell_id])
+        self.assertEqual(code, 2)
+        self.assertEqual(self.target.calls, [])
+        self.assertIn("run --cell", err.getvalue())
+        self.target.served[("GET", "/orders/2001", "bob")] = 200
+        self.target.served[("GET", "/orders/2001", "alice")] = 200
+        self.run_cells("--cell", self.cell_id)                               # the run replaces the evidence with the new object
+        code, result = self.check()
+        self.assertEqual((code, result["reproduced"]), (0, True))
+        self.assertEqual([c["path"] for c in self.target.calls[-2:]], ["/orders/2001", "/orders/2001"])
+
+    def test_check_refuses_evidence_that_cannot_be_read(self):
+        self.run_cells()
+        evidence = self.run_dir / self.candidates()[0]["evidence"][0]
+        evidence.write_text("{not json", encoding="utf-8")
+        self.target.calls.clear()
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, _ = self.check()
+        self.assertEqual(code, 2)
+        self.assertEqual(self.target.calls, [])
 
 
 class Sending(Running):
@@ -840,7 +1161,9 @@ class Coverage(Running):
         self.assertIn("no owner", without["GET /notes/{id}"])
         shown = json.loads(self.cli("show", "--run", RUN)[1])
         self.assertEqual(shown["coverage"], coverage)
-        self.assertIn("coverage", (PLUGIN / "skills/api-qa/references/role-matrix.md").read_text(encoding="utf-8").lower())
+        reference = (PLUGIN / "skills/api-qa/references/role-matrix.md").read_text(encoding="utf-8")
+        for needle in ("coverage", "--privileged", "last_attempt", "5xx", "recorded the owner's id again"):
+            self.assertIn(needle, reference.lower() if needle == "coverage" else reference, needle)
 
     def test_coverage_counts_grow_with_the_owners(self):
         self.own("bob", "GET /notes/{id}", "7")
