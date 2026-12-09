@@ -83,7 +83,17 @@ class Rules(unittest.TestCase):
                 for banned in ("rm -rf", "/etc/", "curl ", "wget ", "nc -e", "/bin/sh", "bash -i"):
                     self.assertNotIn(banned, text, sample)
 
+    def test_bad_samples_do_not_hand_the_tool_a_constant(self):           # live, Opengrep 2.1.0: constant propagation
+        # Opengrep propagates a constant: `const code = "1 + 1"; eval(code);` is `eval("1 + 1")` to `pattern-not`, so
+        # a bad sample must take its value from a parameter or a request, never from a literal in the same file.
+        sample = (SAMPLES / "dq-js-eval-non-literal").glob("bad.*")
+        for path in sample:
+            text = path.read_text()
+            self.assertNotRegex(text, r"(?m)^\s*(?:const|let|var)\s+\w+\s*=\s*[\"'`]", path.name)
+
     def test_rules_match_bad_samples_and_not_good_ones(self):
+        if os.environ.get("DEEP_QA_LIVE") != "1":                         # one switch for every live test
+            self.skipTest("set DEEP_QA_LIVE=1 to run the rules on a real Opengrep binary")
         try:
             binary = provision.release_path("opengrep", provision.load_lock(), os.environ)
         except provision.NotInstalled:

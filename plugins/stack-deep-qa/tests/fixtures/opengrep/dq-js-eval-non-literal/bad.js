@@ -1,2 +1,3 @@
-const code = "1 + 1";
-eval(code);
+function run(input) {
+  return eval(input);
+}
