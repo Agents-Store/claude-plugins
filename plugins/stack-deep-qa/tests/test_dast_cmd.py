@@ -271,11 +271,10 @@ class Choice(Replay):
         self.assertNotIn("sqlmap", text)
         self.assertNotIn("dalfox", " ".join(" ".join(a) for a in self.seen if "qa_guard.py" in " ".join(a[:3])))
 
-    def test_xss_candidates_are_confirmed_by_dalfox(self):
+    def test_reflected_xss_candidates_are_confirmed_by_dalfox(self):
         url = BASE + "/search?q=zapprobe&page=2"
-        for cid in (self.zap_candidate(oracle="zap-40012", uri=url), self.zap_candidate(oracle="zap-40014", uri=url),
-                    self.zap_candidate(oracle="zap-40026", uri=url), self.nuclei_candidate(oracle="nuclei-reflected-xss", template="reflected-xss", uri=url),
-                    self.nuclei_candidate(oracle="nuclei-dom-xss-sink-8a1b2c", template="dom.xss.sink", uri=url), self.dalfox_candidate(uri=url)):
+        for cid in (self.zap_candidate(oracle="zap-40012", uri=url), self.nuclei_candidate(oracle="nuclei-reflected-xss", template="reflected-xss", uri=url),
+                    self.nuclei_candidate(oracle="nuclei-xss-in-search", template="xss-in-search", uri=url), self.dalfox_candidate(uri=url)):
             shown = self.dry(cid)
             self.assertEqual((shown["replayer"], shown["fallback"]), ("dalfox", None), cid)
             args = self.inside(shown["argv"], DALFOX_REF)
@@ -285,6 +284,25 @@ class Choice(Replay):
             self.assertEqual(guard[guard.index("--class") + 1], "exploit")
             self.assertEqual(guard[guard.index("--target") + 1], BASE + "/search")
             self.assertEqual((tools.tool_of(self.tail(guard)), tools.required_class(self.tail(guard))), ("dalfox", "exploit"))
+
+    def test_a_persistent_or_dom_xss_is_replayed_by_the_scanner_that_found_it_and_never_by_a_reflection_check(self):
+        # dalfox looks for its payload in the reply to the request that carried it: that shows a reflection, not a stored or a DOM flow
+        self.log = NUCLEI_LOG
+        url = BASE + "/search?q=zapprobe"
+        for oracle in ("zap-40014", "zap-40026"):
+            shown = self.dry(self.zap_candidate(oracle=oracle, uri=url))
+            self.assertEqual((shown["replayer"], shown["scanner"], shown["fallback"]), ("zap", "zap", None), oracle)       # no excuse needed: it is the rule
+        for oracle, template in (("nuclei-stored-xss", "stored-xss"), ("nuclei-dom-xss-sink-8a1b2c", "dom.xss.sink"),
+                                 ("nuclei-persistent-xss", "persistent-xss"), ("nuclei-blind-xss", "blind_xss")):
+            shown = self.dry(self.nuclei_candidate(oracle=oracle, template=template, uri=url))
+            self.assertEqual((shown["replayer"], shown["scanner"]), ("nuclei", "nuclei"), oracle)
+        # an id that merely contains the letters is not the word: `domain-xss` is not DOM-based
+        self.assertEqual(self.dry(self.nuclei_candidate(oracle="nuclei-domain-xss", template="domain-xss", uri=url))["replayer"], "dalfox")
+        cid = self.zap_candidate(oracle="zap-40014", uri=url)
+        self.result(cid)
+        self.assertFalse([a for a in self.seen if dast_cmd.DALFOX_BIN in a])
+        plan = scope_plan(self.files["plan.yaml"])
+        self.assertEqual([r["id"] for r in plan["jobs"][2]["policyDefinition"]["rules"]], [40014])
 
     def test_an_xss_candidate_dalfox_cannot_aim_at_falls_back_to_the_scanner_that_found_it(self):
         self.log = NUCLEI_LOG
@@ -336,6 +354,68 @@ class Choice(Replay):
             self.store(candidate3, evidence3)
             self.assertEqual(self.replay(candidate3["id"])[0], 4, bad)
         self.assertFalse([a for a in self.seen if any(w.endswith("qa_guard.py") for w in a[:3])])
+
+    def test_a_candidate_whose_evidence_file_is_missing_or_unreadable_is_refused_before_anything_runs(self):
+        # the finding could never be stored (no exploit, no report): the attempts would be spent for nothing
+        self.log = NUCLEI_LOG
+        cases = []
+        for maker in (lambda: make_candidate("zap", "zap-40018", BASE + "/a?q=1", "q"), lambda: make_candidate("dalfox", "dalfox-xss", BASE + "/b?q=1", "q"),
+                      lambda: make_candidate("nuclei", "nuclei-error-based-sqli", BASE + "/c?q=1", "q", template="error-based-sqli")):
+            candidate, _evidence = maker()
+            cases.append(self.store(candidate, None))                                    # the candidate, no evidence file
+        broken, evidence = make_candidate("zap", "zap-40018", BASE + "/d?q=1", "q")
+        self.store(broken, evidence)
+        path = self.run_dir / broken["evidence"][0]
+        path.write_text("not json")                                                      # unreadable
+        cases.append(broken["id"])
+        listed, evidence = make_candidate("zap", "zap-40018", BASE + "/e?q=1", "q")
+        self.store(listed, evidence)
+        listed["evidence"] = []                                                          # it names none
+        cases.append(self.store(listed))
+        err = io.StringIO()
+        for cid in cases:
+            with mock.patch("sys.stderr", err):
+                self.assertEqual(self.replay(cid)[0], 4, cid)
+                self.assertEqual(self.replay(cid, dry=True)[0], 4, cid)
+        self.assertIn("evidence file is missing or unreadable", err.getvalue())
+        self.assertFalse([a for a in self.seen if any(w.endswith("qa_guard.py") for w in a[:3])])
+        self.assertFalse((self.run_dir / "dast").exists())
+        self.assertEqual(self.notes, [])
+
+    def test_the_attempt_folder_is_reserved_once_after_the_checks_and_the_job_is_built_for_it(self):
+        # another replay already took dast/zap/1: this one is /2 in its mounts, its plan, its invocation and its result
+        (self.run_dir / "dast/zap/1").mkdir(parents=True)
+        cid = self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/1", param=None)
+        self.output["zap"] = (FIXTURES / "zap" / "report.json").read_text()
+        calls = []
+        real = dast_cmd.cmdkit.out_dir
+        with mock.patch.object(dast_cmd.cmdkit, "out_dir", lambda base, create: calls.append(create) or real(base, create)):
+            result = self.result(cid)
+        self.assertEqual(calls, [True])                                                  # one reservation, not a look and a second one
+        expected = self.run_dir / "dast/zap/2"
+        self.assertEqual((self.folder, Path(result["attempt_dir"])), (expected, expected))
+        self.assertIn(str(expected) + ":/zap/work:rw", self.guard_argv)
+        self.assertEqual({"plan.yaml", "invocation.json", "report.json", "run.log"} - set(p.name for p in expected.iterdir()), set())
+        self.assertEqual(list((self.run_dir / "dast/zap/1").iterdir()), [])              # the other replay's folder is left alone
+        self.assertEqual((result["completed"], result["reproduced"]), (True, True))
+        # a replay that fails a check after the others passed leaves no folder behind
+        with mock.patch.object(dast_cmd.nuclei_cmd, "templates_folder", side_effect=dast_cmd.Stop(4, "the templates are not installed")):
+            rc, _ = self.replay(self.nuclei_candidate())
+        self.assertEqual(rc, 4)
+        self.assertFalse((self.run_dir / "dast/nuclei").exists() and list((self.run_dir / "dast/nuclei").iterdir()))
+        self.image = False
+        self.replay(self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/2", param=None))
+        self.assertFalse((self.run_dir / "dast/zap/3").exists())                         # a missing image is found before the folder is made
+
+    def test_the_oracle_that_reproduced_it_is_named_in_the_result(self):
+        finding = {"type": "V", "method": "GET", "param": "q", "data": BASE + "/search?q=x", "payload": "p", "severity": "High", "cwe": "CWE-79",
+                   "location": "Query", "inject_type": "inHTML", "evidence": "verified"}
+        self.output["dalfox"] = json.dumps({"findings": [finding], "meta": {"incomplete": False}})
+        zap = self.zap_candidate(oracle="zap-40012", uri=BASE + "/search?q=zapprobe", param="q")
+        result = self.result(zap)
+        self.assertEqual((result["scanner"], result["replayer"], result["reproduced_by"]), ("zap", "dalfox", "dalfox-xss"))
+        self.output["dalfox"] = json.dumps({"findings": [], "meta": {"incomplete": False}})
+        self.assertNotIn("reproduced_by", self.result(zap))
 
     def test_only_a_dast_candidate_of_a_known_tool_is_replayed(self):
         for cid in ("SEC-0123abcd", "API-0123abcd", "WEB-0123abcd", "not-an-id", "DAST-xyz"):
@@ -491,6 +571,18 @@ class Dalfox(Replay):
                 self.assertNotIn("tok-alice-example", found.read_text(errors="replace"), found.name)
         self.assertEqual(json.loads((self.folder / "invocation.json").read_text())["role"], "alice")
 
+    def test_nothing_makes_dalfox_call_anyone_but_the_target(self):
+        # dalfox 3.3.0 has no update check, version ping or analytics (src/main.rs, startup.rs read at the tag); its only other outbound calls
+        # are the remote payload and wordlist fetches (src/payload/remote.rs) and the interactsh server (src/oob), all behind flags the wrapper
+        # never passes, and a config file could switch them on, so the one the wrapper writes holds a header list and nothing else
+        self.assertEqual(json.loads(dast_cmd.dalfox_config("tok")), {"scan": {"headers": ["Authorization: Bearer tok"]}})
+        for key in ("remote_payloads", "remote_wordlists", "blind_callback_url", "blind_oob", "analyze_external_js", "follow_redirects",
+                    "custom_blind_xss_payload", "proxy", "sxss_url"):
+            self.assertNotIn(key, dast_cmd.dalfox_config("tok").decode())
+        self.result(self.candidate())
+        self.assertNotIn("--config", self.args())                                       # without a role there is no config file at all: dalfox writes its own, inside its memory folder
+        self.assertEqual(self.guard_argv[self.guard_argv.index("--network") + 1], "container:qa-%s-fwd" % RUN)    # and no other network is there to call out on
+
     def test_a_token_that_needs_quoting_stays_one_header(self):
         cid = self.dalfox_candidate(uri=self.URL, role="alice")
         for token in ('a"b', "a\\b", "x: y # z", "a'bé"):
@@ -592,16 +684,54 @@ class Outcome(Replay):
         result = self.result(cid)
         self.assertEqual((result["status"], result["completed"], result["reproduced"]), ("ran", True, False))
 
-    def test_a_zap_plan_error_is_not_a_completed_attempt_and_a_warning_is(self):
+    def zap_report(self, warns=(), errors=()):
+        document = json.loads((FIXTURES / "zap" / "report.json").read_text())
+        document["afPlanWarns"], document["afPlanErrors"] = list(warns), list(errors)
+        return json.dumps(document)
+
+    def test_a_zap_plan_error_is_not_a_completed_attempt(self):
         cid = self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/1", param=None)
-        self.output["zap"] = (FIXTURES / "zap" / "report.json").read_text()
+        self.output["zap"] = self.zap_report()
         self.guard_status = 1                                     # ZAP: an error in the plan (the target was down, a job failed)
         result = self.result(cid)
         self.assertEqual((result["status"], result["completed"], result["reproduced"]), ("failed", False, False))
         self.assertIn("ZAP exited with 1", self.notes[-1]["error"])
-        self.guard_status, self.writes = 2, (0, 1, 2)             # ZAP: warnings only (a passive rule id in the active policy)
+
+    def test_exit_two_is_a_completed_attempt_only_when_its_one_warning_is_the_unknown_active_rule_id(self):
+        cid = self.zap_candidate(oracle="zap-10096", uri=BASE + "/rest/products/1", param=None)
+        expected = "Unrecognised active scan rule ID for job activeScan : 10096"
+        self.guard_status, self.writes = 2, (0, 1, 2)
+        self.output["zap"] = self.zap_report(warns=[expected])                       # a passive rule: the active policy cannot name it
         result = self.result(cid)
-        self.assertEqual((result["status"], result["completed"], result["reproduced"]), ("ran", True, True))
+        self.assertEqual((result["status"], result["completed"], result["reproduced"], result["reproduced_by"]), ("ran", True, True, "zap-10096"))
+        self.assertEqual(result["plan_notes"], ["warning: " + expected])             # and it is still shown
+        # any other warning, an error beside it, or the warning of another rule: the attempt may not have looked at what it was asked
+        for warns, errors in (([expected, "Job activeScan: no URL to scan"], []), (["Something else was not set"], []),
+                              (["Unrecognised active scan rule ID for job activeScan : 40012"], []), ([expected], ["A job failed"])):
+            self.output["zap"] = self.zap_report(warns=warns, errors=errors)
+            result = self.result(cid)
+            self.assertEqual((result["status"], result["completed"], result["reproduced"]), ("failed", False, False), (warns, errors))
+            self.assertIn("ZAP", self.notes[-1]["error"])
+            self.assertEqual(self.notes[-1]["status"], "failed")
+        self.guard_status = 0                                                          # exit 0 with a warning in the report is no different
+        self.output["zap"] = self.zap_report(warns=["Something else was not set"])
+        self.assertEqual(self.result(cid)["completed"], False)
+        self.output["zap"] = self.zap_report()
+        self.assertEqual((self.result(cid)["completed"], self.result(cid)["reproduced"]), (True, True))
+
+    def test_a_rule_zap_may_not_know_that_raised_nothing_is_no_non_reproduction(self):
+        # the warning is the same for a passive rule and for an id this ZAP has never heard of: only an alert shows that the rule ran
+        cid = self.zap_candidate(oracle="zap-99999", uri=BASE + "/rest/products/1", param=None)
+        self.guard_status, self.writes = 2, (0, 1, 2)
+        self.output["zap"] = self.zap_report(warns=["Unrecognised active scan rule ID for job activeScan : 99999"])
+        result = self.result(cid)
+        self.assertEqual((result["status"], result["completed"], result["reproduced"]), ("ran", False, False))
+        self.assertIn("nothing shows that the rule ran", result["why"])
+        self.assertFalse((self.run_dir / "verify").exists())
+        self.guard_status = 0                                                           # an active rule that ran and found nothing is a real non-reproduction
+        self.output["zap"] = self.zap_report()
+        result = self.result(cid)
+        self.assertEqual((result["completed"], result["reproduced"]), (True, False))
 
     def test_every_attempt_is_a_ledger_note_with_the_scanner_and_a_replay_marker(self):
         cid = self.zap_candidate()

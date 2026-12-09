@@ -719,6 +719,26 @@ class CandidateSource(unittest.TestCase):
         self.write("dast-zap.json", {k: v for k, v in dast.items() if k != "evidence"})
         self.assertNotEqual(self.add("DAST-0a1b2c3d").returncode, 0)
 
+    def test_the_oracle_that_reproduced_a_candidate_is_recorded_as_a_step(self):
+        dast = {"id": "DAST-0a1b2c3d", "title": "XSS", "surface": "security", "kind": "security", "severity": "high",
+                "oracle": "zap-40012", "route": "GET /search", "signature": "zap|40012|GET|/search|q", "cwe": "CWE-79",
+                "oracle_level": 1, "tool": "zap", "reproductions": {"passed": 1, "attempts": 1}, "steps": ["Open the search page."],
+                "evidence": ["evidence/dast/zap/0123456789abcdef.json"],
+                "location": {"method": "GET", "uri": "http://shop.example.test/search?q=1", "parameter": "q"}}
+        self.write("dast-zap.json", dast)
+        full = ("--reproductions", "2", "--attempts", "2", "--confidence", "high", "--oracle-level", "1")
+        for bad in ("Dalfox-XSS", "dalfox xss", "../x", "-x", "x" * 64, ""):
+            self.assertEqual(self.add("DAST-0a1b2c3d", *full, "--reproduced-by", bad).returncode, 2, bad)
+        self.assertFalse((self.run / "findings.jsonl").exists())
+        r = self.add("DAST-0a1b2c3d", *full, "--reproduced-by", "dalfox-xss")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stored = self.stored()[0]
+        self.assertEqual(stored["oracle"], "zap-40012")                                      # the finding is still the candidate's
+        self.assertEqual(stored["steps"], ["Open the search page.", "Reproduced by the oracle dalfox-xss."])
+        self.assertTrue(findings_module.is_confirmed(stored))
+        stray = fp(self.root, "add", "--run", self.rid, "--json", json.dumps(BUG), "--reproduced-by", "dalfox-xss")
+        self.assertEqual(stray.returncode, 2, stray.stderr)                                   # it goes with --candidate only
+
     def test_an_api_candidate_is_stored_without_its_bookkeeping_and_with_the_real_numbers(self):
         self.write("api-schemathesis.json", CANDIDATE)
         r = self.add("API-1a2b3c4d")

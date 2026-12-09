@@ -164,12 +164,14 @@ It prints one JSON line. Read three keys: `completed`, `reproduced` and `status`
   true is a real non-reproduction and counts as an attempt that did not reproduce.
 - `completed` false (`status` `failed`, `refused` or `timeout`, a dalfox exit 2, a run that says it is incomplete) is not an
   attempt: never count it as a non-reproduction. Run it again once; if it fails again the candidate is blocked.
-- Exit 4 means the candidate cannot be replayed from its evidence (a POST has no body in it, a Nuclei candidate whose evidence
-  names no template, a target the guard does not allow, a missing image, `exploit` class without `capability_level: L2` for
+- Exit 4 means the candidate cannot be replayed from its evidence (a POST has no body in it, a candidate whose evidence file is
+  missing or unreadable, a Nuclei candidate whose evidence names no template, a target the guard does not allow, a missing image, `exploit` class without `capability_level: L2` for
   dalfox) and exit 3 or 125 is the guard asking or refusing: report it under `blocked`, never retry at a lower class or elsewhere.
 
 Replay at least twice and at most three times, and stop as soon as the bar (2 reproductions) can no longer be reached. Count only
-the completed attempts, and store the candidate with `findings.py add` as above, below the bar included. The finding keeps the
+the completed attempts, and store the candidate with `findings.py add` as above, below the bar included. When the result
+says `reproduced_by` and it is not the candidate's own oracle (dalfox confirming a ZAP candidate), add `--reproduced-by "$ORACLE"`
+with that value: the finding then records which oracle reproduced it. The finding keeps the
 candidate's own evidence; the replays' output is in `verify/`, read-only for you. A SQL injection is confirmed the same way as any
 other: by the scanner that found it, run again on the single URL with the single rule (there is no sqlmap).
 

@@ -125,7 +125,7 @@ class Agents(unittest.TestCase):
     def test_the_verifier_replays_a_dast_candidate_by_one_command_and_counts_only_completed_attempts(self):
         text = " ".join(body_of("verifier").split())
         for needle in ("DAST-", "dast_cmd.py", "completed", "reproduced", "confirmation.md", "no sqlmap", "no exploit, no report",
-                       "Replay at least twice and at most three times"):
+                       "Replay at least twice and at most three times", "--reproduced-by"):
             self.assertIn(needle, text, needle)
         lines = [ln for ln in body_of("verifier").splitlines() if "dast_cmd.py" in ln and ln.startswith("python3")]
         self.assertEqual(len(lines), 1)

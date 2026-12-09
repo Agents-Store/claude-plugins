@@ -14,13 +14,15 @@ run again on the single URL with the single rule. Strix waits for the pilots.
 python3 "${CLAUDE_SKILL_DIR}/scripts/dast_cmd.py" --root "$ROOT" replay --run "$RUN" --candidate "$ID" --dry-run
 python3 "${CLAUDE_SKILL_DIR}/scripts/dast_cmd.py" --root "$ROOT" replay --run "$RUN" --candidate "$ID"
 python3 "${CLAUDE_SKILL_DIR}/scripts/dast_cmd.py" --root "$ROOT" replay --run "$RUN" --candidate "$ID" --role alice --max-minutes 10
-python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/findings.py" --root "$ROOT" add --run "$RUN" --candidate "$ID" --reproductions 2 --attempts 2 --confidence high --oracle-level 1
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/findings.py" --root "$ROOT" add --run "$RUN" --candidate "$ID" --reproductions 2 --attempts 2 --confidence high --oracle-level 1 --reproduced-by dalfox-xss
 ```
 
 `--dry-run` prints the guard command (a JSON list; the private file of a role shows as `<private>`) and starts nothing.
 `--role` replaces the role the candidate was found with (its `invocation.role`); a replay of a candidate found with a role is
 run with that role unless told otherwise. `--max-minutes` is the time budget, 1 to 30, default 5; the guard stops the container
 after it (exit 124).
+
+`--reproduced-by` is the `reproduced_by` of the result, and it is only needed when it is not the candidate's own oracle.
 
 The command is not an argv for the verifier to run: it runs the replay itself, through the same route, cleanup and scrub as a
 scan, because a printed command would skip the egress proxy's life cycle and the scrub after the run. It prints one JSON line:
@@ -30,7 +32,8 @@ scan, because a printed command would skip the egress proxy's life cycle and the
 | `completed` | the replay ran to its end (the ledger note is `ran`, and for dalfox the report does not say `incomplete`). Only a completed attempt counts in `--attempts` |
 | `reproduced` | the new output holds the same oracle on the same route and parameter, or, for dalfox confirming another scanner's candidate, a verified dalfox finding on that route and parameter. False when the attempt did not complete |
 | `replayer`, `scanner` | the tool that ran, and the scanner that raised the candidate |
-| `fallback` | why an XSS candidate was not replayed by dalfox (only when it was not) |
+| `fallback` | why a reflected-XSS candidate was not replayed by dalfox (only when it was not) |
+| `reproduced_by` | the oracle that fired again (`dalfox-xss` for a ZAP candidate that dalfox confirmed); pass it to `findings.py add --reproduced-by`, and the finding records it as the step `Reproduced by the oracle ...` |
 | `candidates_file` | the new output read by `dast_import.py`, `runs/<run>/verify/<candidate>-<n>.json` |
 | `attempt_dir`, `status`, `exit`, `results`, `seconds` | the folder `runs/<run>/dast/<tool>/<n>/` (its `invocation.json` says `"mode": "replay"` and names the candidate), and what the ledger note says |
 
@@ -48,7 +51,8 @@ guard does not allow it, 5 bad state or a file that could not be cleaned of a se
 |---|---|
 | `zap-<plugin id>` | ZAP with a one-request plan: a context of the URL's path, a `requestor` job that sends the URL (with its query), the passive scan of that response, and an active scan whose policy has `defaultThreshold: Off` and only the candidate's plugin on (threshold and strength Medium, the defaults of a scan). The passive rules still read the response, so a passive alert of another rule may appear in the output; only the candidate's rule counts. A passive rule's own id is unknown to the active policy: ZAP warns (`Unrecognised active scan rule ID`, exit 2, printed as `plan_notes`) and the plan still runs, and the passive scan raises that rule from the response (checked live). Exit 1, an error in the plan, is not a completed attempt |
 | `nuclei-<template id>` | Nuclei `-id <template> -u <url>` on the pinned `/templates/dast` folder, with `-ni -duc -dast -pt http`. The template id is read from the candidate's own evidence (the oracle holds a normalised copy), and no severity filter is passed |
-| `zap-40012`, `zap-40014`, `zap-40026`, `nuclei-*xss*`, `dalfox-xss` | dalfox `scan <url> -p <param>:query`, when the request is a GET and the parameter is in the URL's query string and the scope allows 1 request a second or more. Otherwise the scanner that found it runs again (`fallback` says why); a dalfox candidate has no other scanner and is blocked (exit 4) |
+| a reflected-XSS oracle: `zap-40012`, `dalfox-xss`, a `nuclei-*xss*` template whose id does not say stored, persistent, DOM or blind | dalfox `scan <url> -p <param>:query`, when the request is a GET and the parameter is in the URL's query string and the scope allows 1 request a second or more. Otherwise the scanner that found it runs again (`fallback` says why); a dalfox candidate has no other scanner and is blocked (exit 4) |
+| a persistent or DOM-based XSS: `zap-40014`, `zap-40026`, a stored, persistent, DOM or blind Nuclei template | the scanner that found it, with its one rule or template, as for a SQL injection. dalfox is not used: it sends its own payload and looks for it in the reply to that same request, which shows a reflection and not a stored or a DOM flow, so it would confirm the wrong claim (a payload that is not reflected at once would also count as a non-reproduction of a real stored XSS) |
 
 A candidate whose request is not a GET is blocked with exit 4: the evidence keeps a request line, header names and an excerpt, never
 a request body, so a POST cannot be sent again from it. A Nuclei candidate whose evidence names no template is blocked for the same
@@ -59,6 +63,36 @@ Nuclei replays are `active-scan`. The guard is asked about the candidate's URL w
 and no host), once, for its origin; a loopback address is reached only when it is one of the run's sandbox ports (the forwarder's
 network, no proxy), any other host only through the run's egress proxy for the pairs the guard allows, and a replay never gets
 `bridge`.
+
+## Before and after the run: three refusals
+
+- **Evidence first.** A candidate whose evidence file is missing, unreadable or not listed is refused before anything runs (exit 4):
+  `findings.py add` stores a dynamic finding only with evidence (no exploit, no report), so a replay would spend attempts that
+  could not be used.
+- **One folder, reserved once.** The attempt's folder `runs/<run>/dast/<tool>/<n>/` is reserved after every check has passed
+  (route, guard, image, templates), and the mounts, the plan, `invocation.json` and the result all name that one folder, whatever
+  another replay of the run does at the same time. A check that fails leaves no folder behind.
+- **A broken ZAP attempt is not counted.** ZAP's exit 2 means warnings. It is a completed attempt only when its one warning is
+  `Unrecognised active scan rule ID for job activeScan : <this plugin>` (a passive rule's id, see above); any other warning, a plan
+  error, or exit 1 is `failed`, because a job that did not run may not have looked at what it was asked to look at. If that one
+  warning is there and nothing reproduced, the attempt is not completed either (`why`): a passive rule and an id this ZAP has never
+  heard of give the same warning, so only an alert proves that the rule ran.
+
+## What a replay sends, and what it does not verify
+
+- **A replay sends the original payload again.** The candidate's URL is the alert's own request, so it carries the payload that
+  raised the alert; ZAP then replaces the parameter with its own payloads, dalfox with its own, and Nuclei with its template's. On
+  a target that stores what it is sent (a comment form reached by a GET, a log, a counter) the replay stores a payload again, and each
+  attempt stores one more. Replay on a sandbox or a staging copy; the guard's class (`active-scan`, `exploit`) is what says that is
+  allowed, and no replay is a read-only action.
+- **TLS is not verified, by default.** dalfox does not verify the target's certificate unless told: its help and `config.md` give
+  `--insecure=false` (config key `insecure`), and `src/target_parser/mod.rs` (366-373 at `v3.3.0`) builds its target client with
+  `danger_accept_invalid_certs(insecure)`. The wrapper does **not** pass `--insecure=false`: a staging host with a private CA would
+  fail every replay (dalfox exit 2, `failed`), and the traffic goes through the run's own proxy tunnel. Nuclei 3.11.1 has no flag
+  for it (`nuclei -h` of the pinned image lists only client certificates, `-sni` and `-tlsi`); its client does not verify, and
+  nothing in the plugin changes that. ZAP's own setting is the image's default. A replay therefore confirms that the target
+  answers like the candidate says, not who it is: that is the proxy's allow-list and the scanner network's job. Turning
+  verification on for dalfox is one flag to add to `dalfox_argv`, at the cost of the private-CA case.
 
 ## dalfox at the pin
 
@@ -80,9 +114,10 @@ full path (`dast_cmd.DALFOX_BIN`) with `scan ...` and passes `--user`. Sources: 
 | Role | the token travels in a private JSON config (mode 0600, mounted read-only at `/cfg/dalfox.json`, removed when the run ends): `{"scan": {"headers": ["Authorization: Bearer ..."]}}`, read through `--config`. dalfox has no environment variable or flag that keeps a header off the command line. Live: 18 of 18 requests carried the Bearer header with a role, none without |
 | Report | `-f json -o`: `{"findings": [...], "meta": {...}}`. A finding has `type` (`V` verified, `A` AST flow, `R` reflected, `I` informational), `method`, `param`, `data` (the proof-of-concept URL), `payload`, `evidence`, `cwe`, `severity`, `inject_type`, `location`, and with `--include-request` and `--include-response` the raw `request` and `response`. `meta` has `incomplete`, `failed_requests`, `findings_count`, `total_requests`. The importer keeps `V` only: no exploit, no report |
 | Exit codes | 0 completed, no finding; 1 completed with a finding of any type (seen live for a verified one); 2 an error, or a run with no finding that could not finish cleanly (all targets skipped, a crashed worker, 10 % or more of the requests lost, a lost session). Exit 2 is `failed`, never clean; an exit 0 whose report says `incomplete` and holds no verified finding is not a completed attempt either |
+| Outbound calls | none but the target. Read at `v3.3.0`: no update check, version ping or analytics (`src/main.rs` starts the scan and builds no client; the HTTP clients are built in three places only: `src/target_parser/mod.rs:366` for the target (`.no_proxy()` at 370: scan traffic ignores `HTTP_PROXY`), `src/payload/remote.rs:300` for remote payloads and wordlists, `src/oob/interactsh/mod.rs:133` for blind-XSS callbacks). The one fixed outside host is the author's asset host, listed in `src/payload/remote.rs:166-184`, reached only with `--remote-payloads` or `--remote-wordlists` (`src/cmd/scan/startup.rs:378`); interactsh only with `--blind-oob`. The wrapper passes none of these, writes a config with no key but `headers`, and the container has no route to anything but the target (the forwarder's namespace or the internal egress network), so nothing needs switching off |
 | Home | `/dalfox-home`, a memory folder: dalfox writes a default config there on its first run |
 | Output | the raw report holds the request that was sent, header values included, until the wrapper hides the role and target secret values by value in the whole attempt folder |
-| Not confirmed | stored XSS (`--sxss`), blind XSS (needs a callback) and DOM-only flows that dalfox reports as `A`: they are not replayed here and stay candidates |
+| Not confirmed | stored XSS (`--sxss`), blind XSS (needs a callback) and DOM-only flows that dalfox reports as `A`: dalfox never confirms them here (a persistent or DOM candidate goes to ZAP, see above) |
 
 ## Why it is built this way
 

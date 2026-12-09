@@ -533,8 +533,14 @@ def _candidate_finding(args: argparse.Namespace, run: Path) -> Mapping:
         candidate = find_candidate(run, args.candidate)
     except ValueError as exc:
         raise Exit(2, str(exc))
-    return from_candidate(candidate, confidence=args.confidence, oracle_level=args.oracle_level,
-                          reproductions=args.reproductions, attempts=args.attempts)
+    raw = dict(from_candidate(candidate, confidence=args.confidence, oracle_level=args.oracle_level,
+                              reproductions=args.reproductions, attempts=args.attempts))
+    if args.reproduced_by is not None:
+        if paths.ID_RE.fullmatch(args.reproduced_by) is None:
+            raise Exit(2, "--reproduced-by is an oracle id: lower case letters, digits and hyphens, at most 63 characters")
+        # the oracle that fired again may be another tool's (dalfox confirms a ZAP candidate): the finding says which one it was
+        raw["steps"] = list(raw.get("steps") or []) + ["Reproduced by the oracle %s." % args.reproduced_by]
+    return raw
 
 
 def cmd_add(args: argparse.Namespace) -> int:
@@ -543,7 +549,7 @@ def cmd_add(args: argparse.Namespace) -> int:
         if args.candidate is not None:
             raw = _candidate_finding(args, run)
         else:
-            stray = [name for name in VERDICT_OPTIONS if getattr(args, name) is not None]
+            stray = [name for name in VERDICT_OPTIONS + ("reproduced_by",) if getattr(args, name) is not None]
             if stray:
                 raise Exit(2, "--%s goes with --candidate only" % stray[0].replace("_", "-"))
             raw = _read_object(args)
@@ -581,6 +587,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--attempts", type=int, metavar="M", help="with --candidate: replays that ran")
     p.add_argument("--confidence", metavar="LEVEL", help="with --candidate: %s" % ", ".join(CONFIDENCES))
     p.add_argument("--oracle-level", metavar="N", help="with --candidate: 1, 2 or 3")
+    p.add_argument("--reproduced-by", metavar="ORACLE", help="with --candidate, optional: the oracle that reproduced it when it is not the "
+                   "candidate's own (dalfox-xss for a ZAP candidate); stored as a step of the finding")
     p.set_defaults(func=cmd_add)
     p = sub.add_parser("validate", help="check every stored finding; exit 5 names the first bad line")
     p.add_argument("--run", required=True)

@@ -12,8 +12,11 @@ What runs, by the candidate's oracle, always on the candidate's single URL and n
   (`zap_cmd.replay_plan_yaml`);
 - `nuclei-<template id>`: Nuclei with `-id <template> -u <url>` on the pinned templates (`nuclei_cmd.nuclei_argv`); the real
   template id is read from the candidate's own evidence file, because the oracle holds a normalised copy of it;
-- an XSS oracle (`zap-40012`, `zap-40014`, `zap-40026`, `nuclei-*xss*`, `dalfox-xss`): dalfox on the URL and the parameter, when
-  the request is a GET and the parameter is in its query string; otherwise the scanner that found it runs again.
+- a reflected-XSS oracle (`zap-40012`, a `nuclei-*xss*` template that is not stored, persistent, DOM or blind, `dalfox-xss`): dalfox
+  on the URL and the parameter, when the request is a GET and the parameter is in its query string; otherwise the scanner that found
+  it runs again. A persistent XSS (`zap-40014`) or a DOM-based one (`zap-40026`) is always replayed by ZAP, as a SQL injection is:
+  dalfox sends its own payload and looks for it in the reply to that same request, which shows a reflection and not a stored or
+  DOM flow, and would confirm the wrong claim.
 
 A replay goes through `scanrun`, like a scan: the route (the run's forwarder for a sandbox target, the per-run egress proxy for
 a staging host, never `bridge`), one guarded run for the candidate's origin (`--class active-scan`, and `exploit` for dalfox,
@@ -25,11 +28,13 @@ the run ends, the role and target secret values scrubbed from the attempt's fold
 The result is one JSON line. `completed` says that the replay ran to its end (the ledger note is `ran`): only a completed attempt
 counts in `--attempts`; a refused, timed-out or failed one (dalfox exit 2 is never "clean") is blocked, not a non-reproduction.
 `reproduced` is true only when the new output holds a candidate on the same route and parameter with the same oracle, or, for
-a dalfox replay of another scanner's candidate, a verified dalfox finding on that route and parameter. `candidates_file` is the
+a dalfox replay of another scanner's candidate, a verified dalfox finding on that route and parameter; `reproduced_by` then names the
+oracle that fired (`findings.py add --reproduced-by` records it). `candidates_file` is the
 new output read by `dast_import.py` (`runs/<run>/verify/<candidate>-<n>.json`); the evidence files of the candidate are left as
 they are.
 
-The request body of a POST is not kept in a candidate's evidence (a request line, header names and an excerpt only), so a candidate
+A candidate whose evidence file is missing or unreadable is refused before anything runs (exit 4): `findings.py add` could not store it,
+so the attempts would be spent for nothing. The request body of a POST is not kept in a candidate's evidence (a request line, header names and an excerpt only), so a candidate
 whose request is not a GET cannot be replayed from its evidence: exit 4, it stays a candidate.
 
 Secrets: a role (the candidate's own, or `--role`) reaches a container only through a private file of mode 0600 that the
@@ -87,7 +92,11 @@ DALFOX_BIN = "/".join(("", "app", "dalfox"))    # the image has no entrypoint: i
 DALFOX_OUT = "/out/dalfox.json"
 DALFOX_CONFIG = "/cfg/dalfox.json"
 SECRETS_PATH = nuclei_cmd.SECRETS_PATH
-XSS_ORACLES = frozenset(("zap-40012", "zap-40014", "zap-40026", "dalfox-xss"))     # reflected, persistent and DOM XSS of ZAP
+# dalfox confirms a REFLECTED XSS: it sends its own payload and looks for it in the response of that same request. A persistent
+# (stored) or DOM-based XSS is not shown by that, and a reflection would confirm the wrong claim, so those candidates are replayed
+# by the scanner that found them, as a SQL injection is.
+REFLECTED_XSS_ORACLES = frozenset(("zap-40012", "dalfox-xss"))                  # ZAP's "Cross Site Scripting (Reflected)"
+_NOT_REFLECTED_WORDS = ("stored", "persistent", "dom", "blind")
 _XSS_NUCLEI_RE = re.compile(r"nuclei-.*xss", re.ASCII)
 _ZAP_ORACLE_RE = re.compile(r"zap-([0-9]{1,9})", re.ASCII)
 _NUCLEI_ORACLE_RE = re.compile(r"nuclei-[a-z0-9-]{1,100}", re.ASCII)
@@ -115,8 +124,16 @@ class Plan:
     fallback: Optional[str] = None            # why an XSS candidate is not confirmed by dalfox
 
 
-def _is_xss(oracle: str, template: Optional[str]) -> bool:
-    return oracle in XSS_ORACLES or _XSS_NUCLEI_RE.match(oracle) is not None or (template is not None and "xss" in template.lower())
+def _is_reflected_xss(oracle: str, template: Optional[str]) -> bool:
+    """Whether dalfox's own check (the payload comes back executable in the reply to the request that carried it) is the claim of
+    this candidate: ZAP's reflected-XSS rule, dalfox's own oracle, and a Nuclei template about XSS whose id does not say it is
+    stored, persistent, DOM-based or blind. `zap-40014` (persistent) and `zap-40026` (DOM) are not."""
+    if oracle in REFLECTED_XSS_ORACLES:
+        return True
+    if _XSS_NUCLEI_RE.match(oracle) is None and not (template is not None and "xss" in template.lower()):
+        return False
+    words = re.split(r"[^a-z0-9]+", (template or oracle).lower())
+    return not any(word in words for word in _NOT_REFLECTED_WORDS)
 
 
 SLOW_WHY = ("the scope allows less than 1 request a second for this host, and dalfox's rate limit holds whole requests per second, so "
@@ -167,7 +184,7 @@ def plan_replay(candidate: Mapping[str, Any], evidence: Optional[Mapping[str, An
     elif oracle != "dalfox-xss":
         raise ValueError("the oracle %s is not a ZAP, Nuclei or dalfox oracle" % plain_text(oracle, 40))
     fallback = None
-    if _is_xss(oracle, template):
+    if _is_reflected_xss(oracle, template):
         names = [name for name, _value in parse_qsl(urlsplit(path).query, keep_blank_values=True)]
         usable = param is not None and _PARAM_RE.fullmatch(param) is not None and param in names
         if usable and not slow:
@@ -244,6 +261,30 @@ def dalfox_config(token: str) -> bytes:
     return (json.dumps({"scan": {"headers": ["Authorization: Bearer %s" % token]}}) + "\n").encode("utf-8")
 
 
+def _zap_unknown_rule(plugin: Optional[str]) -> str:
+    """The one warning a ZAP replay may carry: the candidate's rule id is not an active scan rule (it is a passive one: the active
+    policy cannot name it, the passive scan still reads the response)."""
+    return "Unrecognised active scan rule ID for job activeScan : %s" % plugin
+
+
+def zap_plan_reasons(folder: Path, plugin: Optional[str]) -> List[str]:
+    """Why a ZAP replay that exited 0 or 2 is not a completed attempt: its report holds a plan error, or a plan warning other than
+    `_zap_unknown_rule`. Exit 2 is only 'warnings': a replay with any other warning (a job that did not run, a rule that was not
+    set) may not have looked at what it was asked to look at, so it is not counted as a non-reproduction. The caller is inside
+    `secrets_scrub.active`."""
+    reasons: List[str] = []
+    for note in dast_import.plan_notes("zap", folder):
+        kind, _colon, text = note.partition(": ")
+        if kind == "warning" and text == _zap_unknown_rule(plugin):
+            continue
+        reasons.append("ZAP %s in its plan: %s" % ("reported an error" if kind == "error" else "warned", text[:120]))
+    return reasons[:3]
+
+
+def _zap_unknown_rule_warned(folder: Path, plugin: Optional[str]) -> bool:
+    return any(note == "warning: " + _zap_unknown_rule(plugin) for note in dast_import.plan_notes("zap", folder))
+
+
 # ---------------------------------------------------------------- one job, whatever the tool
 
 @dataclass
@@ -290,6 +331,7 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
                    missing_text="no report file %s.json" % zap_cmd.JSON_REPORT,
                    timeout_note="zap timed out (exit 124): its container was removed",
                    notes=lambda exit_code: dast_import.plan_notes("zap", folder) if exit_code in (1, 2) else [],
+                   log_reasons=lambda log: zap_plan_reasons(folder, plan.plugin),
                    count=lambda where: dast_import.count_results("zap", where))
     if plan.tool == "nuclei":
         templates = nuclei_cmd.templates_folder(lock, environ, dry)
@@ -364,8 +406,11 @@ def _candidate(run_dir: Path, wanted: str) -> Dict[str, Any]:
 
 def prepare(root: Path, run_id: str, candidate: Mapping[str, Any], environ: Mapping[str, str], *, role: Optional[str] = None,
             minutes: Optional[int] = None, dry: bool = False) -> Prepared:
-    """Everything one replay needs, decided and checked, with nothing started or written (`dry`, or not: the attempt's folder is
-    only named). Stop 2 for a usage error, 4 for a candidate that cannot be replayed or a target with no route."""
+    """Everything one replay needs, decided and checked. `dry` writes nothing and only names the attempt's folder; otherwise the
+    folder is reserved here, once, after every check has passed (a missing image included), and the job is built for that folder:
+    the mounts, the plan and the result all name the same one, whatever another replay does at the same time. Stop 2 for a usage
+    error, 4 for a candidate that cannot be replayed (its evidence file is missing or unreadable, so that the finding could never be
+    stored: the attempts would be spent for nothing), a target with no route, or an image that is not there."""
     run_dir = cmdkit.need_run(root, run_id)
     lock = scanrun.load_lock()
     budget = DEFAULT_MINUTES if minutes is None else minutes
@@ -373,6 +418,9 @@ def prepare(root: Path, run_id: str, candidate: Mapping[str, Any], environ: Mapp
         raise Stop(2, "the time budget is 1 to %d minutes" % MAX_MINUTES)
     try:
         evidence = dast_import.read_evidence(run_dir, candidate)
+        if evidence is None:
+            raise Cannot("the candidate's evidence file is missing or unreadable, and a finding needs it (no exploit, no report): "
+                         "replaying would spend attempts that findings.py add could not use")
         plan = plan_replay(candidate, evidence, role=role)
     except Cannot as exc:
         raise Stop(4, str(exc))
@@ -393,9 +441,17 @@ def prepare(root: Path, run_id: str, candidate: Mapping[str, Any], environ: Mapp
             raise Stop(2, plain_text(str(exc), 200))
     action_class = DALFOX_CLASS if plan.tool == DALFOX_TOOL else SCANNER_CLASS
     route = scanrun.choose_route(root, run_id, scope, [plan.target], action_class, _judge(root, run_id))
-    n, folder = cmdkit.out_dir(run_dir / "dast" / plan.tool, create=False)
-    job = _make_job(plan, root=root, run_id=run_id, lock=lock, rate=rate, route=route, folder=folder, minutes=budget,
-                    token=token, environ=environ, dry=dry)
+    if not dry and not scanrun.image_present(root, plan.tool, lock, environ, RUNNER):
+        raise Stop(4, "the %s image is missing: run provision.py install --tool %s --yes (the human must agree)" % (plan.tool, plan.tool))
+    n, folder = cmdkit.out_dir(run_dir / "dast" / plan.tool, create=not dry)
+    try:
+        job = _make_job(plan, root=root, run_id=run_id, lock=lock, rate=rate, route=route, folder=folder, minutes=budget,
+                        token=token, environ=environ, dry=dry)
+    except BaseException:
+        if not dry:
+            with contextlib.suppress(OSError):
+                folder.rmdir()                                  # nothing was written into it yet
+        raise
     return Prepared(plan, job, route, rate, budget, n, folder, lock)
 
 
@@ -426,12 +482,7 @@ def cmd_replay(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     if args.dry_run:
         sys.stdout.write(json.dumps(_shown(prepared)) + "\n")
         return 0
-    if not scanrun.image_present(root, job.tool, prepared.lock, environ, RUNNER):
-        raise Stop(4, "the %s image is missing: run provision.py install --tool %s --yes (the human must agree)" % (job.tool, job.tool))
-    n, folder = cmdkit.out_dir(run_dir / "dast" / plan.tool, create=True)
-    if folder != prepared.folder:                                         # another attempt took the number: the mounts name the folder
-        prepared = prepare(root, args.run, candidate, environ, role=args.role, minutes=args.max_minutes, dry=False)
-        job = prepared.job
+    n, folder = prepared.n, prepared.folder
     for name, text in job.files.items():
         (folder / name).write_text(text, encoding="utf-8")
     write_json_atomic(folder / "invocation.json", {
@@ -467,16 +518,25 @@ def _outcome(run_dir: Path, original: Mapping[str, Any], plan: Plan, folder: Pat
         found = dast_import.candidates(plan.tool, folder, run_dir=run_dir, keep_evidence=True)
     except ValueError:
         return {"completed": False, "reproduced": False}
-    reproduced = any(same_issue(original, c, plan.tool) for c in found["candidates"])
+    matching = [c for c in found["candidates"] if same_issue(original, c, plan.tool)]
+    reproduced = bool(matching)
     if not reproduced and state is not None and state["incomplete"]:
         # dalfox found nothing and says it did not look at everything: that is no clean result
         return {"completed": False, "reproduced": False, "why": "dalfox says its run was incomplete (%d failed requests)"
                                                               % state["failed_requests"]}
+    if not reproduced and plan.tool == "zap" and _zap_unknown_rule_warned(folder, plan.plugin):
+        # a passive rule id and an id this ZAP does not know give the same warning: only an alert proves the rule exists, so
+        # silence from a rule ZAP may not have is no non-reproduction
+        return {"completed": False, "reproduced": False, "why": "ZAP does not know rule %s as an active scan rule and its passive "
+                                                              "scan did not raise it: nothing shows that the rule ran" % plan.plugin}
     out_dir = run_dir / "verify"
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / ("%s-%d.json" % (plan.candidate, n))
     write_json_atomic(out, found)
-    return {"completed": True, "reproduced": reproduced, "candidates_file": str(out)}
+    answer: Dict[str, object] = {"completed": True, "reproduced": reproduced, "candidates_file": str(out)}
+    if reproduced:
+        answer["reproduced_by"] = matching[0]["oracle"]               # the oracle that fired again: the finding records it (findings.py add --reproduced-by)
+    return answer
 
 
 # ---------------------------------------------------------------- command line

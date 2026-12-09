@@ -295,6 +295,28 @@ class DocumentedCommands(unittest.TestCase):
         self.assertEqual(stored[0]["id"], normalize({k: v for k, v in findings_shown[0].items()
                                                      if k not in COMPUTED})["id"])
 
+    def test_the_confirmation_reference_agrees_with_the_routing_in_the_code(self):          # task 8 review, round 1
+        raw = (PLUGIN / "skills/security-qa/references/confirmation.md").read_text(encoding="utf-8")
+        text = " ".join(raw.split())
+        # the oracles dalfox confirms are the ones the code sends it, and a persistent or DOM XSS is said to go to its own scanner
+        for oracle in dast_cmd.REFLECTED_XSS_ORACLES:
+            self.assertIn("`%s`" % oracle, text)
+        dalfox_row = next(row for row in raw.splitlines() if row.startswith("| a reflected-XSS oracle"))
+        for not_reflected in ("zap-40014", "zap-40026"):
+            self.assertNotIn(not_reflected, dalfox_row)
+        scanner_row = next(row for row in raw.splitlines() if row.startswith("| a persistent or DOM-based XSS"))
+        for phrase in ("zap-40014", "zap-40026", "the scanner that found it", "a reflection and not a stored or a DOM flow"):
+            self.assertIn(phrase, scanner_row)
+        for needle in ("--reproduced-by", "reproduced_by", "evidence file is missing, unreadable", "original payload again",
+                       "TLS is not verified", "--insecure=false", "Unrecognised active scan rule ID", "src/payload/remote.rs",
+                       "the author's asset host", "nothing needs switching off"):
+            self.assertIn(needle, text, needle)
+        learnings = (PLUGIN / "LEARNINGS.md").read_text(encoding="utf-8")
+        for needle in ("persistent", "re-sends", "TLS"):
+            self.assertIn(needle, learnings, needle)
+        verifier = " ".join((PLUGIN / "agents/verifier.md").read_text(encoding="utf-8").split())
+        self.assertIn("--reproduced-by", verifier)
+
 
 if __name__ == "__main__":
     unittest.main()

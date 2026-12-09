@@ -151,3 +151,16 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 - A candidate whose request is not a GET cannot be replayed: the evidence keeps a request line, header names and an excerpt, never a body.
 **Root cause:** The plan was written from the tool's documentation; each of these only showed against the running tool. The pace flag and the context were checked with the demo service's own request log.
 **Severity:** Major
+
+## 2026-12-09 — security-qa: replay fix round 1 (plan 3, task 8)
+
+**Problem:** A persistent XSS was replayed by a reflection check and could be confirmed by a reflection; the attempt's folder was reserved twice; a ZAP replay with an unexpected plan warning counted as a clean non-reproduction; a candidate without its evidence file spent its attempts and failed at `findings.py add`; and the docs did not say that a replay re-sends the original payload or that TLS is not verified.
+**Fix:**
+- dalfox confirms reflected XSS only (`zap-40012`, `dalfox-xss`, a Nuclei XSS template not stored, persistent, DOM or blind). `zap-40014` and `zap-40026` go to ZAP with their one rule, as a SQL injection does. The result names `reproduced_by`, and `findings.py add --reproduced-by ORACLE` records it as a step of the finding.
+- `prepare` reserves the attempt's folder once, after every check, and builds the job for it (the first version asked twice and mounted the next number).
+- ZAP exit 2 is completed only when the one warning is `Unrecognised active scan rule ID ... : <the plugin>`; another warning, a plan error, or that warning with nothing reproduced (a passive rule and an unknown id look the same) is not a completed attempt.
+- A candidate with no readable evidence file is refused (exit 4) before anything runs.
+- dalfox 3.3.0 makes no call but the target unless a flag asks it to: no update check or analytics; remote payloads and wordlists (the author's asset host, `--remote-payloads`, `--remote-wordlists`) and interactsh (`--blind-oob`) are the only others, and the wrapper passes none and its config file holds `headers` only.
+- A replay re-sends the original alert's payload, on a target that stores what it is sent it stores it again. dalfox and Nuclei do not verify TLS by default; dalfox can (`--insecure=false`), Nuclei 3.11.1 has no flag, and the wrapper leaves both as they are (a private-CA staging host would fail every replay).
+**Root cause:** The routing followed the plan's list of rule ids instead of what each tool can show; the first design of `prepare` kept its folder logic in the caller.
+**Severity:** Major
