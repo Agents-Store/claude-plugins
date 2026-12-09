@@ -72,6 +72,9 @@ password; Opengrep's `snippet`, `codeFlows` and `fixes` quote the matched code. 
 
 ## Confirmed by the live run (plan 3, task 3)
 
+- The project's own `.deep-qa/` folder is hidden from every scanner by an empty memory folder (`--tmpfs /src/.deep-qa`), when the
+  project has one: it holds the run's raw tool output and evidence, and scanning it gave 35 Betterleaks results against 3 in a clean
+  copy. The engine cannot create the mount point in a read-only mount, so a project without the folder gets no mask.
 - Opengrep's release binary runs inside `debian-slim` with a read-only root, and loads all twelve rule files.
 - Trivy and OSV-Scanner read their databases from a read-only mount with no network; `--skip-check-update` uses the embedded
   checks. The databases are about 3.4 GB (Trivy, with the Java database) and 250 MB (OSV-Scanner).

@@ -127,11 +127,12 @@ def _with_env(argv: List[str], ref: str, env: Mapping[str, str]) -> List[str]:
 
 
 def _run_docker(tool: str, args: Sequence[str], *, lock: dict, mounts: Sequence[Mount], env: Mapping[str, str],
-                network: str = "none", entrypoint: Optional[str] = None, run: Optional[str] = None) -> List[str]:
+                network: str = "none", entrypoint: Optional[str] = None, run: Optional[str] = None,
+                tmpfs: Sequence[str] = ()) -> List[str]:
     """The `docker run` command; with `run` the container carries the run label, so `sandbox.py status` lists it and `down`
     (or a timed-out scan) removes it."""
     argv = provision.docker_argv(tool, args, lock=lock, network=network, mounts=mounts, entrypoint=entrypoint,
-                                 labels={sandbox.LABEL: run} if run else None)
+                                 labels={sandbox.LABEL: run} if run else None, tmpfs=tmpfs)
     return _with_env(argv, provision.image_ref(tool, lock), env)
 
 
@@ -179,8 +180,12 @@ def scanner_argv(name: str, *, root: Path, out: Path, lock: dict, environ: Mappi
         # the image's own entrypoint is a bash wrapper that runs its last argument through `bash -c`: bypass it
         entrypoint = "trufflehog"
         args = ["filesystem", "/src", "--json", "--no-verification", "--no-update"]
+    # The project's own `.deep-qa/` (runs, raw tool output, evidence) is the plugin's state, not the project's code: an empty
+    # memory folder hides it from the scanner. Only when it exists: the engine cannot create a mount point inside a
+    # read-only mount (a live check), and a project without the folder has nothing to hide.
+    hidden = ["/src/%s" % paths.STATE_DIR] if (Path(root) / paths.STATE_DIR).is_dir() else []
     return _run_docker(_image_tool(name), args, lock=lock, mounts=mounts, env=_container_env(name),
-                       entrypoint=entrypoint, run=run)
+                       entrypoint=entrypoint, run=run, tmpfs=hidden)
 
 
 # ---------------------------------------------------------------- scrubbing what a scanner wrote

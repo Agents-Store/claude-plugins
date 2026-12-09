@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sys
 import unittest
 
@@ -136,6 +137,32 @@ class ScannersLive(unittest.TestCase):
         trivy_ids = {c["rule_id"]: c["oracle"] for c in candidates if c["tool"] == "trivy"}
         self.assertEqual(trivy_ids["DS-0002"], "iac")                         # a Dockerfile misconfiguration is not a package
         self.assertTrue(any(oracle == "sca" for oracle in trivy_ids.values()))
+
+    def test_scanners_ignore_the_state_folder(self):                          # controller ruling C1
+        tools = ("betterleaks", "trufflehog", "opengrep")
+        for tool in ("debian-slim",) + tools:
+            harness.need_tool(tool)
+        clean = harness.project(self, repo=True)
+        used = harness.project(self, repo=True)
+        # a project that has run the API tools: raw output of CATS (with a token the target echoed) and a recorded Test file
+        raw = used.runs_dir() / "api" / "cats" / "1"
+        raw.mkdir(parents=True)
+        harness.write_secrets(raw)
+        for name in ("TestError.json", "TestWarn.json"):
+            shutil.copyfile(str(harness.FIXTURES / "cats" / "live" / name), str(raw / name))
+        seen = {}
+        for label, live in (("clean", clean), ("used", used)):
+            args = [a for tool in tools for a in ("--tool", tool)]
+            done = live.script(SECQA / "static_scan.py", "run", "--run", live.run_id, *args)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual({r["status"] for r in json.loads(done.stdout)["scanners"]}, {"ran"})
+            done = live.script(SECQA / "static_import.py", "candidates", "--run", live.run_id)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            found = json.loads((live.runs_dir() / "candidates" / "security-static.json").read_text())["candidates"]
+            seen[label] = sorted((c["tool"], c["rule_id"], c["route"]) for c in found)
+        self.assertTrue(seen["clean"])
+        self.assertEqual(seen["used"], seen["clean"])
+        self.assertFalse([row for row in seen["used"] if row[2].startswith(".deep-qa")])
 
     def test_offline_databases_on_read_only_mounts(self):                    # LEDGER:336
         live = harness.project(self, repo=True)

@@ -93,6 +93,24 @@ class Scan(unittest.TestCase):
         with self.assertRaises(ValueError):
             argv_of("semgrep", self.root)
 
+    def test_every_scanner_sees_an_empty_folder_where_the_state_folder_is(self):      # controller ruling C1
+        # `.deep-qa/` is the plugin's own state (runs, raw tool output, evidence): scanning it made Betterleaks report 35 results
+        # in a project that had run the API tools, against 3 in a clean copy. An empty memory folder hides it from every scanner.
+        self.assertTrue((self.root / ".deep-qa").is_dir())
+        for name in static_scan.SCANNERS:
+            argv = argv_of(name, self.root)
+            hidden = [w for w in argv if w.startswith("/src/.deep-qa:")]
+            self.assertEqual(len(hidden), 1, name)
+            self.assertEqual(argv[argv.index(hidden[0]) - 1], "--tmpfs", name)
+            self.assertIn("%s:/src:ro" % self.root, " ".join(argv), name)                  # the project itself stays read-only
+            self.assertNotIn(":/out:ro", " ".join(argv), name)
+
+    def test_nothing_is_hidden_when_the_project_has_no_state_folder(self):
+        # a memory folder cannot be mounted into a read-only mount that lacks the folder: the engine refuses to start
+        bare = make_project(self, {"app.py": "print(1)\n"})
+        for name in static_scan.SCANNERS:
+            self.assertFalse(any(".deep-qa" in w for w in argv_of(name, bare)), name)
+
     def test_update_db_needs_yes(self):
         calls = []
         with mock.patch.object(static_scan, "RUNNER", lambda argv, **kw: calls.append(argv) or (0, "", "")):
