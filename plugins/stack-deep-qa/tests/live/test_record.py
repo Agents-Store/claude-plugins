@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import unittest
 
@@ -56,6 +57,27 @@ class Recorder(unittest.TestCase):
     def test_rewriting_keeps_demo_values(self):
         sample = "http://shop.example.test:8080/a user@example.test 192.0.2.1 Alex Example docs.example.test"
         self.assertEqual(record.rewrite(sample), sample)
+
+    def test_a_licence_line_in_a_served_page_loses_the_name_of_its_holder(self):        # fix round 1, item 8
+        page = r"<!--\n  ~ Copyright (c) 2014-2026 Jane Q. Public & the Demo contributors\n  ~ SPDX-License-Identifier: MIT\n  -->"
+        out = record.rewrite(page)
+        self.assertEqual(out, r"<!--\n  ~ Copyright (c) 2014-2026" + record.COPYRIGHT_HOLDER + r"\n  ~ SPDX-License-Identifier: MIT\n  -->")
+        self.assertEqual(record.rewrite(out), out)
+        self.assertEqual(record.rewrite("(c) 2020 Alex Example\n\u00a9 2019 Alex Example"),
+                         "(c) 2020" + record.COPYRIGHT_HOLDER + "\n\u00a9 2019" + record.COPYRIGHT_HOLDER)
+        self.assertEqual(record.rewrite(r'<meta name=\"author\" content=\"Jane Q. Public\">'), r'<meta name=\"author\" content=\"Demo Author\">')
+        self.assertEqual(record.rewrite("copyright law"), "copyright law")                  # a word is not a notice
+
+    def test_no_committed_live_fixture_names_the_holder_of_a_copyright_notice(self):
+        notices = 0
+        for path in sorted(record.FIXTURES.glob("*/live/*")):
+            if not path.is_file():
+                continue
+            for found in re.finditer(r"(?i)(?:copyright|\(c\)|\u00a9)[ \t]*(?:\(c\)|\u00a9)?[ \t]*[0-9]{4}(?:[ \t]*[-\u2013][ \t]*[0-9]{4})?([^\"\\\n<>]*)",
+                                     path.read_text(encoding="utf-8")):
+                self.assertEqual(found.group(1), record.COPYRIGHT_HOLDER, str(path.relative_to(record.FIXTURES)))
+                notices += 1
+        self.assertGreater(notices, 0, "the recorded ZAP pages carry the demo app's licence line: the check must see it")
 
     def test_every_committed_live_fixture_is_already_rewritten(self):
         checked = 0

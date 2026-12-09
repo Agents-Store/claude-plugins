@@ -115,8 +115,25 @@ REDIRECTOR = (
     "h.HTTPServer(('', 8080), R).serve_forever()\n")
 
 
+# a tiny server inside the Compose file: it answers every request with a page and prints one line per request that says whether an
+# `Authorization` header came, its scheme and its length, and never the header itself (a log line must not hold a credential)
+HEADER_SERVER = (
+    "import http.server as h\n"
+    "class R(h.BaseHTTPRequestHandler):\n"
+    "    def reply(self):\n"
+    "        a = self.headers.get('Authorization')\n"
+    "        seen = 'absent' if a is None else 'present scheme=%s len=%d' % (a.split(' ')[0], len(a))\n"
+    "        print('REQ %s auth=%s' % (self.command, seen), flush=True)\n"
+    "        self.send_response(200); self.send_header('Content-Type', 'text/html'); self.end_headers()\n"
+    "        self.wfile.write(b'<html><body><a href=\"/a\">a</a> <a href=\"/b\">b</a></body></html>')\n"
+    "    do_GET = do_POST = do_PUT = do_HEAD = do_OPTIONS = do_DELETE = reply\n"
+    "    def log_message(self, *args):\n"
+    "        pass\n"
+    "h.HTTPServer(('', 8080), R).serve_forever()\n")
+
+
 def compose_text() -> str:
-    """The demo Compose file: Juice Shop, Mailpit and a redirector, all by digest, never pulled by Compose itself."""
+    """The demo Compose file: Juice Shop, Mailpit, a header-logging server and a redirector, all by digest, never pulled by Compose itself."""
     images = targets()["images"]
     shop, mail = images["juice-shop"], images["mailpit"]
     lock = provision.load_lock()
@@ -133,13 +150,20 @@ def compose_text() -> str:
         "    ports:\n"
         "      - \"%d\"\n"
         "      - \"%d\"\n"
+        "  headers:\n"
+        "    image: %s\n"
+        "    pull_policy: never\n"
+        "    command: [\"python3\", \"-c\", %s]\n"
+        "    ports:\n"
+        "      - \"8080\"\n"
         "  redirect:\n"
         "    image: %s\n"
         "    pull_policy: never\n"
         "    command: [\"python3\", \"-c\", %s]\n"
         "    ports:\n"
         "      - \"8080\"\n" % (image_ref("juice-shop"), shop["port"], image_ref("mailpit"), mail["http_port"],
-                                 mail["smtp_port"], provision.image_ref("python-slim", lock), json.dumps(REDIRECTOR)))
+                                 mail["smtp_port"], provision.image_ref("python-slim", lock), json.dumps(HEADER_SERVER),
+                                 provision.image_ref("python-slim", lock), json.dumps(REDIRECTOR)))
 
 
 SCOPE_TEXT = (

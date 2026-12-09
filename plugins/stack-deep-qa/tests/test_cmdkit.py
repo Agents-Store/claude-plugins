@@ -1,0 +1,111 @@
+"""`cmdkit`: the pieces every command wrapper shares."""
+from __future__ import annotations
+
+import argparse
+import io
+import os
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403
+import cmdkit
+import paths
+
+
+class FileArg(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {"spec/api.json": "{}", "big.json": "x" * 100, "bad name.json": "{}"})
+
+    def test_a_file_inside_the_project_is_taken(self):
+        for given in ("spec/api.json", "./spec/../spec/api.json", str(self.root / "spec/api.json")):
+            self.assertEqual(cmdkit.file_arg(self.root, given, "--spec", 50), (self.root / "spec/api.json").resolve(), given)
+
+    def test_a_file_outside_the_project_is_a_usage_error_that_says_why(self):
+        outside = make_project(self, {"o.json": "{}"})
+        (self.root / "link.json").symlink_to(outside / "o.json")
+        for given in (str(outside / "o.json"), "../" + outside.name + "/o.json", "link.json", os.path.join(os.sep + "et" + "c", "hostname")):
+            with self.assertRaises(cmdkit.Stop, msg=given) as raised:
+                cmdkit.file_arg(self.root, given, "--spec", 50)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("outside the project", raised.exception.message)
+
+    def test_a_missing_folder_or_big_file_is_refused(self):
+        for given, text in (("nope.json", "is not a file"), ("spec", "is not a file"), ("big.json", "larger than")):
+            with self.assertRaises(cmdkit.Stop, msg=given) as raised:
+                cmdkit.file_arg(self.root, given, "--spec", 50)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn(text, raised.exception.message)
+
+    def test_the_container_name(self):
+        self.assertEqual(cmdkit.container_name(self.root / "spec/api.json", "--spec"), "api.json")
+        with self.assertRaises(cmdkit.Stop):
+            cmdkit.container_name(self.root / "bad name.json", "--spec")
+
+
+class Skeleton(unittest.TestCase):
+    def parser(self, func):
+        def build():
+            p = argparse.ArgumentParser()
+            p.add_argument("--root")
+            p.set_defaults(func=func)
+            return p
+        return build
+
+    def run_main(self, func, *args, extra=None):
+        with mock.patch("sys.stderr", io.StringIO()) as err:
+            code = cmdkit.run_main(self.parser(func), list(args), extra)
+        return code, err.getvalue()
+
+    def test_every_failure_has_its_exit_code(self):
+        root = make_project(self, {})
+        (root / ".deep-qa").mkdir()
+
+        class Mine(Exception):
+            pass
+
+        def boom(exc):
+            def func(args, root, environ):
+                raise exc
+            return func
+        self.assertEqual(self.run_main(lambda a, r, e: 0, "--root", str(root))[0], 0)
+        self.assertEqual(self.run_main(boom(cmdkit.Stop(4, "no")), "--root", str(root)), (4, "no\n"))
+        self.assertEqual(self.run_main(boom(ValueError("v")), "--root", str(root))[0], 2)
+        self.assertEqual(self.run_main(boom(OSError()), "--root", str(root))[0], 5)
+        self.assertEqual(self.run_main(boom(Mine("m")), "--root", str(root), extra={Mine: 4})[0], 4)
+        with self.assertRaises(Mine):
+            self.run_main(boom(Mine("m")), "--root", str(root))
+        self.assertEqual(self.run_main(lambda a, r, e: 0, "--root", str(root / "missing"))[0], 2)
+        self.assertEqual(cmdkit.run_main(self.parser(lambda a, r, e: 0), ["--bogus"]), 2)
+
+    def test_the_scrub_is_active_inside_the_command(self):
+        import secrets_scrub
+        root = make_project(self, {})
+        seen = []
+
+        def func(args, root, environ):
+            seen.append(secrets_scrub.scrub("password=abcdef123456"))
+            return 0
+        self.assertEqual(self.run_main(func, "--root", str(root))[0], 0)
+        self.assertEqual(seen, ["password=***"])
+
+
+class Folders(unittest.TestCase):
+    def test_need_run_and_numbered_folders(self):
+        root = make_project(self, {})
+        run = "20261209-101500-abcd"
+        (root / ".deep-qa/runs" / run).mkdir(parents=True)
+        self.assertEqual(cmdkit.need_run(root, run), root / ".deep-qa/runs" / run)
+        for bad in ("../x", "nope", "20261209-101500-ffff"):
+            with self.assertRaises(cmdkit.Stop, msg=bad) as raised:
+                cmdkit.need_run(root, bad)
+            self.assertEqual(raised.exception.code, 2)
+        base = root / "base"
+        self.assertEqual(cmdkit.out_dir(base, False)[0], 1)
+        self.assertFalse(base.exists())
+        self.assertEqual(cmdkit.out_dir(base, True), (1, base / "1"))
+        self.assertEqual(cmdkit.out_dir(base, True)[0], 2)
+        (base / "x").mkdir()
+        self.assertEqual(cmdkit.out_dir(base, True)[0], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()

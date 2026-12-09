@@ -17,7 +17,7 @@ context, its OpenAPI import (`targetUrl` is the guarded target whatever the spec
   for `active-scan`, `egress.start` starts Squid for exactly those, the container joins `qa-<run>_egress_in` and the plan's
   `env.proxy` points at `qa-<run>-egress:3128`. The proxy and its networks are removed when the run ends, whatever its result.
 
-Pace: the scope's rate for the target (`common.rate_for`) sets the active scan's `threadPerHost` (1 or 2) and `delayInMs`
+Pace: the scope's rate for the target (`common.pace_for`) sets the active scan's `threadPerHost` (1 or 2) and `delayInMs`
 (never faster than the scope), and a global per-host cap of the Network add-on (`network.ratelimit`, whole requests per
 second) backs it for every job, the spiders and the OpenAPI import included. That cap cannot go below 1 request a second, so
 a target whose scope rate is under 1 a second is refused: exit 4, a ledger note `{"scanner": "zap", "status": "refused",
@@ -48,7 +48,6 @@ sys.dont_write_bytecode = True
 import argparse
 import contextlib
 import json
-import os
 import re
 import time
 from pathlib import Path
@@ -60,7 +59,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import Rate, guarded, paths, rate_for, role_token, write_json_atomic  # noqa: E402
+from common import Pace, guarded, pace_for, role_token, write_json_atomic  # noqa: E402
 from masking import mask_text, plain_text  # noqa: E402
 import dast_import  # noqa: E402
 import egress  # noqa: E402
@@ -70,6 +69,8 @@ import qa_guard  # noqa: E402
 import sandbox  # noqa: E402
 import secrets_scrub  # noqa: E402
 from secret_file import private_file  # noqa: E402
+import cmdkit  # noqa: E402
+from cmdkit import Stop, need_run as _need_run, need_scope as _scope, warn as _warn  # noqa: E402
 import static_scan  # noqa: E402
 
 ZAP_TOOL = "zap"
@@ -97,28 +98,19 @@ MAX_SPEC_BYTES = 16 * 1024 * 1024
 MAX_LOG_BYTES = 262144
 PLAN_EXIT_CODES = (0, 1, 2)             # ZAP: clean, an error in the plan, warnings
 GUARD_CODES = (124, 125, 126, 127)
+# exit code -> (status printed, status of the ledger note, why)
+GUARD_OUTCOMES = {124: ("timeout", "failed", "timed out"),
+                  125: ("refused", "refused", "refused by the guard, or the container could not be started"),
+                  126: ("failed", "failed", "the command could not be executed"),
+                  127: ("failed", "failed", "the command was not found")}
 
 RUNNER = provision.RUNNER               # patchable, as in provision.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
 
 _PATH_CHARS_RE = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*", re.ASCII)
 _HOST_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", re.ASCII)
-_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
 _PLAIN_RE = re.compile(r"[A-Za-z0-9_./-]+", re.ASCII)
 _RESERVED = frozenset(("true", "false", "null", "yes", "no", "on", "off", "y", "n"))
 _NUMBER_RE = re.compile(r"[-+]?[0-9][0-9._eE+-]*", re.ASCII)
-
-
-class Stop(Exception):
-    """A command that cannot go on: carries the exit code."""
-
-    def __init__(self, code: int, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-
-
-def _warn(text: str) -> None:
-    sys.stderr.write("%s\n" % text)
 
 
 # ---------------------------------------------------------------- URLs
@@ -207,7 +199,7 @@ def budget(mode: str, ajax: bool, minutes: Optional[int]) -> Dict[str, int]:
             "plan_seconds": (spent + PLAN_MARGIN_MINUTES) * 60}
 
 
-def pacing(rate: Rate) -> Tuple[int, int]:
+def pacing(rate: Pace) -> Tuple[int, int]:
     """`(threads, delay in ms)` of the active scan: each thread waits `delay` between its requests, so the pace is
     `threads * 60000 / delay` a minute and never above the rate."""
     threads = 1 if rate.per_minute < 120 else 2
@@ -226,7 +218,7 @@ def _proxy_parts(proxy: str) -> Tuple[str, int]:
     return parts.hostname, port
 
 
-def plan_yaml(targets: Sequence[str], *, mode: str, openapi: Optional[str], graphql: Optional[str], rate: Rate, auth: bool,
+def plan_yaml(targets: Sequence[str], *, mode: str, openapi: Optional[str], graphql: Optional[str], rate: Pace, auth: bool,
               proxy: Optional[str], ajax: bool = False, max_minutes: Optional[int] = None) -> str:
     """The Automation Framework plan for `targets`, which are URLs of one origin (ValueError for none or for several).
 
@@ -299,7 +291,7 @@ def plan_yaml(targets: Sequence[str], *, mode: str, openapi: Optional[str], grap
     return "\n".join(out.lines) + "\n"
 
 
-def rate_limit_args(host: str, rate: Rate) -> List[str]:
+def rate_limit_args(host: str, rate: Pace) -> List[str]:
     """`-config` pairs for the Network add-on's per-host cap: whole requests per second for every request ZAP sends to
     `host`, whatever the job. The add-on takes whole numbers only, so `cmd_zap` never runs a scope rate under 1 a second."""
     base = "network.ratelimit.rules.rule(0)."
@@ -311,7 +303,7 @@ def rate_limit_args(host: str, rate: Rate) -> List[str]:
     return args
 
 
-def zap_args(rate: Rate, host: str) -> List[str]:
+def zap_args(rate: Pace, host: str) -> List[str]:
     """The command inside the container: ZAP silent, without telemetry, on its own home folder (the image's user may have no
     passwd entry), running the plan; no add-on is installed or updated."""
     return ["zap.sh", HEAP, "-silent", "-notel", "-cmd", "-dir", HOME_DIR, *rate_limit_args(host, rate),
@@ -320,7 +312,7 @@ def zap_args(rate: Rate, host: str) -> List[str]:
 
 # ---------------------------------------------------------------- state, scope and the route
 
-def _per_second(rate: Rate) -> str:
+def _per_second(rate: Pace) -> str:
     return ("%.2f" % (rate.per_minute / 60.0)).rstrip("0").rstrip(".")
 
 
@@ -329,23 +321,6 @@ def _lock() -> dict:
         return provision.load_lock()
     except provision.IntegrityError as exc:
         raise Stop(5, "tools.lock.json: %s" % exc)
-
-
-def _need_run(root: Path, run_id: str) -> Path:
-    try:
-        folder = paths.run_dir(root, run_id)
-    except ValueError:
-        raise Stop(2, "invalid run id")
-    if not folder.is_dir():
-        raise Stop(2, "no such run: start one with state.py new-run")
-    return folder
-
-
-def _scope(root: Path):
-    try:
-        return qa_guard.need_scope(root)
-    except qa_guard.Exit as exc:
-        raise Stop(exc.code, exc.message or "scope.yml is not usable")
 
 
 def _judge(root: Path, run_id: str):
@@ -359,14 +334,10 @@ def _image_present(root: Path, lock: dict, environ: Mapping[str, str]) -> bool:
     return code == 0
 
 
-def _file_arg(root: Path, value: str) -> Path:
-    path = (root / value).resolve()
-    if not path.is_file():
-        raise Stop(2, "--openapi is not a file or an http(s) URL: %s" % plain_text(value, 80))
-    if path.stat().st_size > MAX_SPEC_BYTES:
-        raise Stop(2, "--openapi is larger than %d bytes" % MAX_SPEC_BYTES)
-    if _NAME_RE.fullmatch(path.name) is None:
-        raise Stop(2, "--openapi has a name the container cannot take: rename %s" % plain_text(path.name, 60))
+def _spec_file(root: Path, value: str) -> Path:
+    """The OpenAPI file of the project that `--openapi` names (inside the project, a plain name the container can carry)."""
+    path = cmdkit.file_arg(root, value, "--openapi", MAX_SPEC_BYTES)
+    cmdkit.container_name(path, "--openapi")
     return path
 
 
@@ -403,18 +374,7 @@ def _route(root: Path, run_id: str, scope: object, urls: Sequence[str]) -> _Rout
 
 def _out_dir(run_dir: Path, create: bool) -> Tuple[int, Path]:
     """The next `runs/<run>/dast/zap/<n>/`; created only when `create` is set."""
-    base = run_dir / "dast" / ZAP_TOOL
-    taken = [int(p.name) for p in base.iterdir() if p.name.isdigit()] if base.is_dir() else []
-    n = max(taken, default=0) + 1
-    if create:
-        os.makedirs(str(base), mode=0o755, exist_ok=True)
-        while True:
-            try:
-                os.mkdir(str(base / str(n)), 0o755)
-                break
-            except FileExistsError:
-                n += 1
-    return n, base / str(n)
+    return cmdkit.out_dir(run_dir / "dast" / ZAP_TOOL, create)
 
 
 def _labels(run_id: str) -> Dict[str, str]:
@@ -442,7 +402,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
                 openapi = _same_origin(args.openapi, target, "--openapi")
                 urls.append(openapi)
             else:
-                spec = _file_arg(root, args.openapi)
+                spec = _spec_file(root, args.openapi)
                 openapi = "%s/%s" % (SPEC_DIR, spec.name)
         if args.graphql is not None:
             graphql = _same_origin(args.graphql, target, "--graphql")
@@ -450,7 +410,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     except ValueError as exc:
         raise Stop(2, str(exc))
     scope = _scope(root)
-    rate = rate_for(scope, target)
+    rate = pace_for(scope, target)
     if rate.per_minute < MIN_PER_MINUTE:
         reason = ("the scope allows %s requests a second for %s, and ZAP's network rate limit holds whole requests per second: "
                   "below 1 a second the spiders and the OpenAPI import would outrun the scope. Instead, raise the rate of that target "
@@ -504,6 +464,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         "rate_per_minute": rate.per_minute})
     started = time.monotonic()
     proxy_started = False
+    code: Optional[int] = None
     try:
         network = route.network
         if route.kind == "staging":
@@ -518,10 +479,12 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             argv = build(env_file, network)
             code, out, err = RUNNER(argv, env=_guard_env(environ), cwd=str(root), timeout=runner_timeout)
     finally:
+        # A timeout (or a runner that raised) may leave the ZAP container running, and a network that a container still uses
+        # cannot be removed: the container goes first, by its labels, then the proxy and its networks.
+        if code is None or code == 124:
+            sandbox.remove_tool_containers(root, args.run, RUNNER, tool=ZAP_TOOL)
         if proxy_started:
             egress.stop(root, args.run, RUNNER)
-    if code == 124:                 # the guard or the runner timed out: whatever ZAP container of this run still stands goes
-        sandbox.remove_tool_containers(root, args.run, RUNNER, tool=ZAP_TOOL)
     seconds = round(time.monotonic() - started, 1)
     with secrets_scrub.active(root):
         cleaned = secrets_scrub.scrub_tree(folder, root)          # what the target echoed is hidden in ZAP's own files
@@ -530,12 +493,23 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     (folder / "run.log").write_bytes(log.encode("utf-8", "replace")[:MAX_LOG_BYTES])
     secrets_scrub.note_removed(root, args.run, SURFACE, ZAP_TOOL, cleaned)
     if code in GUARD_CODES:
-        if code == 125:
-            _warn("zap did not run (exit 125): the guard refused it, or the Docker engine could not start the container: %s"
-                  % mask_text(err_text.strip()[-300:]))
+        # every attempt is a note, so the report never shows ZAP as never tried: a timeout and a command that would not start
+        # failed, the guard's 125 (or the engine's, the same number) is a refusal
+        shown, note_status, why = GUARD_OUTCOMES[code]
+        tail = mask_text(err_text.strip()[-300:])
+        if code == 124:
+            _warn("zap timed out (exit 124): its container was removed")
+        elif code == 125:
+            _warn("zap did not run (exit 125): the guard refused it, or the Docker engine could not start the container: %s" % tail)
         else:
-            _warn("the guard did not run zap (exit %d): %s" % (code, mask_text(err_text.strip()[-300:])))
-        sys.stdout.write(json.dumps({"tool": ZAP_TOOL, "out": str(folder), "exit": code, "status": "not-run",
+            _warn("the guard did not run zap (exit %d): %s" % (code, tail))
+        refusal: Dict[str, object] = {"scanner": ZAP_TOOL, "status": note_status, "exit": code, "results": 0,
+                                      "seconds": seconds, "error": why + ("; " + tail if tail and code != 124 else "")}
+        try:
+            static_scan._note(root, args.run, refusal)
+        except static_scan.Stop as exc:
+            raise Stop(exc.code, exc.message)
+        sys.stdout.write(json.dumps({"tool": ZAP_TOOL, "out": str(folder), "exit": code, "status": shown,
                                      **cleaned.to_json()}) + "\n")
         return code
     reasons: List[str] = []
@@ -604,29 +578,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    try:
-        args = build_parser().parse_args(None if argv is None else list(argv))
-    except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
-    root = Path(args.root or ".").resolve()
-    try:
-        if not root.is_dir():
-            raise Stop(2, "--root is not a directory")
-        paths.check_state_dir(root)
-        with secrets_scrub.active(root):
-            return int(args.func(args, root, os.environ))
-    except Stop as exc:
-        _warn(exc.message)
-        return exc.code
-    except paths.StateDirError as exc:
-        _warn(str(exc))
-        return 5
-    except ValueError as exc:
-        _warn(str(exc))
-        return 2
-    except OSError as exc:
-        _warn("cannot read or write state: %s" % type(exc).__name__)
-        return 5
+    return cmdkit.run_main(build_parser, argv)
 
 
 if __name__ == "__main__":

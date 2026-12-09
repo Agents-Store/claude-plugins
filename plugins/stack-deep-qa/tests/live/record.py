@@ -50,6 +50,11 @@ _HOLDER_FIELD = re.compile(r'("(?:%s)"\s*:\s*)(\{(?:%s|[^{}"])*\})' % ("|".join(
 _HOLDER_TEXT = re.compile(r'("(?:text|markdown)"\s*:\s*)%s' % _STRING)
 _URL_HOST = re.compile(r"(https?://)([A-Za-z0-9.-]+)")
 _VENDOR_RULE = re.compile(r"(?i)\b(?:mistral|deepseek|gemini|claude|llama|gpt-?\d)[A-Za-z0-9.]*-api-key")
+# The licence line a demo app prints in a page it serves ("Copyright (c) 2014-2026 <the author> ...") names a real person: the years
+# stay, the rest of the line becomes "Demo Authors". Likewise the content of an author meta tag.
+_COPYRIGHT = re.compile(r"(?i)((?:copyright|\(c\)|\u00a9)[ \t]*(?:\(c\)|\u00a9)?[ \t]*[0-9]{4}(?:[ \t]*[-\u2013][ \t]*[0-9]{4})?)[^\"\\\n<>]*")
+COPYRIGHT_HOLDER = " Demo Authors"
+_AUTHOR_META = re.compile(r'(?i)(name=\\?"author\\?"[^>]*?content=\\?")[^"\\]*')
 _ABS_PATH = re.compile(r"(?:%s)(?:/[A-Za-z0-9._@+-]+)+" % _ROOTS)
 
 
@@ -86,6 +91,8 @@ def rewrite(text: str) -> str:
     text = _DESCRIPTION_FIELD.sub(lambda m: m.group(1) + json.dumps(PLACEHOLDER_DESCRIPTION), text)
     text = _HOLDER_FIELD.sub(lambda m: m.group(1) + _HOLDER_TEXT.sub(
         lambda t: t.group(1) + json.dumps(PLACEHOLDER_ADVISORY), m.group(2)), text)
+    text = _COPYRIGHT.sub(lambda m: m.group(1) + COPYRIGHT_HOLDER, text)
+    text = _AUTHOR_META.sub(lambda m: m.group(1) + "Demo Author", text)
     text = _BASE64.sub(_BASE64_DEMO, text)
     text = _URL_HOST.sub(_site, text)
     text = _VENDOR_RULE.sub("vendor-api-key", text)

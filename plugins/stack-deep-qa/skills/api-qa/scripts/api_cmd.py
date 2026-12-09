@@ -41,7 +41,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import guarded, paths, rate_for, role_token, write_json_atomic  # noqa: E402
+from common import guarded, paths, pace_for, role_token, write_json_atomic  # noqa: E402
 from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402,F401
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
@@ -50,6 +50,9 @@ import sandbox  # noqa: E402
 import targets  # noqa: E402
 from scope import TargetError  # noqa: E402
 from secret_file import private_file  # noqa: E402
+import cmdkit  # noqa: E402
+from cmdkit import Stop, container_name as _container_name, file_arg as _file_arg  # noqa: E402,F401
+from cmdkit import need_run as _need_run, need_scope as _scope, warn as _warn  # noqa: E402,F401
 import secrets_scrub  # noqa: E402
 
 # Every fuzzer of `cats list --fuzzers` at 15.6.0 whose name holds `VeryLarge`, or `Large` with `Headers`, `Values`
@@ -116,19 +119,6 @@ _TEMPLATE_LINE_RE = re.compile(r"(\s*-\s+)(['\"]?)ignore:(.*?)\2\s*")
 
 class Refused(Exception):
     """A Hurl file the guard's class model cannot cover: exit 4."""
-
-
-class Stop(Exception):
-    """A command that cannot go on: carries the exit code."""
-
-    def __init__(self, code: int, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-
-
-def _warn(text: str) -> None:
-    sys.stderr.write("%s\n" % text)
 
 
 # ---------------------------------------------------------------- Hurl files
@@ -257,13 +247,6 @@ def _sandbox_base(root: Path, run_id: str, service: str, port: int) -> str:
     return "http://%s:%d" % (sandbox.LOOPBACK, host)
 
 
-def _scope(root: Path):
-    try:
-        return qa_guard.need_scope(root)
-    except qa_guard.Exit as exc:
-        raise Stop(exc.code, exc.message or "scope.yml is not usable")
-
-
 def _role_token(scope, name: str, environ: Mapping[str, str]) -> str:
     """The token of the role `name` (`common.role_token`); Stop 2 names the role and the variable, never a value."""
     try:
@@ -273,48 +256,15 @@ def _role_token(scope, name: str, environ: Mapping[str, str]) -> str:
 
 
 def _per_minute(scope, base: str) -> int:
-    """Requests per minute a tool may send: the pace `common.rate_for` finds for `base` (the slowest covering target)."""
-    return rate_for(scope, base).per_minute
+    """Requests per minute a tool may send: the pace `common.pace_for` finds for `base` (the slowest covering target)."""
+    return pace_for(scope, base).per_minute
 
 
 # ---------------------------------------------------------------- files and folders
 
-def _file_arg(root: Path, value: str, what: str, limit: int) -> Path:
-    path = (root / value).resolve()
-    if not path.is_file():
-        raise Stop(2, "%s is not a file: %s" % (what, plain_text(value, 80)))
-    if path.stat().st_size > limit:
-        raise Stop(2, "%s is larger than %d bytes" % (what, limit))
-    return path
-
-
-def _container_name(path: Path, what: str) -> str:
-    if _NAME_RE.fullmatch(path.name) is None:
-        raise Stop(2, "%s has a name the container cannot take: rename %s" % (what, plain_text(path.name, 60)))
-    return path.name
-
-
-def _need_run(root: Path, run_id: str) -> Path:
-    folder = paths.run_dir(root, run_id)
-    if not folder.is_dir():
-        raise Stop(2, "no such run: start one with state.py new-run")
-    return folder
-
-
 def _out_dir(run_dir: Path, tool: str, create: bool) -> Tuple[int, Path]:
     """The next `runs/<run>/api/<tool>/<n>/`; created only when `create` is set."""
-    base = run_dir / "api" / tool
-    taken = [int(p.name) for p in base.iterdir() if p.name.isdigit()] if base.is_dir() else []
-    n = max(taken, default=0) + 1
-    if create:
-        os.makedirs(str(base), mode=0o755, exist_ok=True)
-        while True:
-            try:
-                os.mkdir(str(base / str(n)), 0o755)
-                break
-            except FileExistsError:
-                n += 1
-    return n, base / str(n)
+    return cmdkit.out_dir(run_dir / "api" / tool, create)
 
 
 def _write_invocation(folder: Path, tool: str, **names: object) -> None:
@@ -752,32 +702,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    try:
-        args = build_parser().parse_args(None if argv is None else list(argv))
-    except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
-    root = Path(args.root or ".").resolve()
-    try:
-        if not root.is_dir():
-            raise Stop(2, "--root is not a directory")
-        paths.check_state_dir(root)
-        with secrets_scrub.active(root):
-            return int(args.func(args, root, os.environ))
-    except Stop as exc:
-        _warn(exc.message)
-        return exc.code
-    except Refused as exc:
-        _warn(str(exc))
-        return 4
-    except paths.StateDirError as exc:
-        _warn(str(exc))
-        return 5
-    except ValueError as exc:
-        _warn(str(exc))
-        return 2
-    except OSError as exc:
-        _warn("cannot read or write state: %s" % type(exc).__name__)
-        return 5
+    return cmdkit.run_main(build_parser, argv, {Refused: 4})
 
 
 if __name__ == "__main__":

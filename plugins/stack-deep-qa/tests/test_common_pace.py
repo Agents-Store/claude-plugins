@@ -1,4 +1,4 @@
-"""`common.Rate`, `common.rate_for` and `common.guarded`: the pace a scope sets and the one guard command line."""
+"""`common.Pace`, `common.pace_for` and `common.guarded`: the pace a scope sets and the one guard command line."""
 from __future__ import annotations
 
 from helpers import *  # noqa: F401,F403
@@ -37,15 +37,15 @@ def scope_of(test):
     return root, qa_guard.need_scope(root)
 
 
-class RateFor(unittest.TestCase):
+class PaceFor(unittest.TestCase):
     def test_a_target_rate_is_requests_per_second_and_per_minute(self):
         _root, scope = scope_of(self)
-        rate = common.rate_for(scope, "http://shop.example.test/")
+        rate = common.pace_for(scope, "http://shop.example.test/")
         self.assertEqual((rate.rps, rate.per_minute, rate.delay_ms), (5, 300, 200))
 
     def test_a_fractional_scope_rate_never_rounds_up_to_a_faster_one(self):
         _root, scope = scope_of(self)
-        rate = common.rate_for(scope, "http://slow.example.test/")
+        rate = common.pace_for(scope, "http://slow.example.test/")
         self.assertEqual(rate.per_minute, 42)                  # int(0.7 * 60), as api_cmd always paced it
         self.assertEqual(rate.delay_ms, 1429)                  # ceil(60000 / 42)
         self.assertEqual(rate.rps, 1)                          # whole requests per second: at least 1, for tools that take no less
@@ -53,23 +53,23 @@ class RateFor(unittest.TestCase):
 
     def test_a_target_with_no_rate_gets_the_guards_default_and_an_unknown_one_too(self):
         _root, scope = scope_of(self)
-        self.assertEqual(common.rate_for(scope, "http://bare.example.test/").per_minute, 120)
-        self.assertEqual(common.rate_for(scope, "http://elsewhere.example.test/").per_minute, 120)
+        self.assertEqual(common.pace_for(scope, "http://bare.example.test/").per_minute, 120)
+        self.assertEqual(common.pace_for(scope, "http://elsewhere.example.test/").per_minute, 120)
 
     def test_the_slowest_covering_target_sets_the_pace(self):
         import qa_guard
         text = SCOPE.replace("match: bare.example.test", "match: shop.example.test")
         root = make_project(self, {".deep-qa/scope.yml": text})
         scope = qa_guard.need_scope(root)
-        self.assertEqual(common.rate_for(scope, "http://shop.example.test/").per_minute, 120)
+        self.assertEqual(common.pace_for(scope, "http://shop.example.test/").per_minute, 120)
 
     def test_a_rate_built_by_hand_has_whole_seconds(self):
-        rate = common.Rate(3)
+        rate = common.Pace(3)
         self.assertEqual((rate.rps, rate.per_minute, rate.delay_ms), (3, 180, 334))
         with self.assertRaises(ValueError):
-            common.Rate(0)
+            common.Pace(0)
         with self.assertRaises(ValueError):
-            common.Rate(True)
+            common.Pace(True)
 
 
 class Guarded(unittest.TestCase):

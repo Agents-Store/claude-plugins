@@ -22,7 +22,8 @@ TOKENS = {"DEEP_QA_ALICE_TOKEN": "tok-alice-example", "DEEP_QA_BOB_TOKEN": "tok-
 class Api(unittest.TestCase):
     def setUp(self):
         self.root = make_project(self, {".deep-qa/scope.yml": SCOPE,
-                                        "openapi.json": (API / "openapi.json").read_text()})
+                                        "openapi.json": (API / "openapi.json").read_text(),
+                                        **{name: (HURL / name).read_text() for name in ("ok.hurl", "post.hurl", "absolute.hurl")}})
         self.run_dir = self.root / ".deep-qa/runs" / RUN
         self.run_dir.mkdir(parents=True)
         (self.run_dir / "env.json").write_text(json.dumps({
@@ -188,7 +189,7 @@ class Api(unittest.TestCase):
         (self.root / "docs").mkdir()
         (self.root / "docs/api.json").write_text((API / "openapi.json").read_text())
         for given, recorded in (("openapi.json", "openapi.json"), ("docs/api.json", "docs/api.json"),
-                                ("./docs/../openapi.json", "openapi.json"), (far, far)):
+                                ("./docs/../openapi.json", "openapi.json")):
             before = sorted((self.run_dir / "api/schemathesis").glob("*")) if (self.run_dir / "api/schemathesis").exists() else []
             rc, _ = self.main(*self.st()[:-2], "--spec", given)
             self.assertEqual(rc, 0, given)
@@ -205,17 +206,22 @@ class Api(unittest.TestCase):
         self.assertEqual(info["spec_path"], "/openapi.json")
         self.assertNotIn("spec", info)
 
-    def test_cats_invocation_records_an_outside_spec_as_an_absolute_path(self):  # T10-c5
-        outside = make_project(self, {"openapi.json": (API / "openapi.json").read_text()})
-        far = str(outside / "openapi.json")
+    def test_a_file_outside_the_project_is_refused_for_every_file_option(self):      # fix round 1, item 6
+        outside = make_project(self, {"openapi.json": (API / "openapi.json").read_text(), "t.hurl": (HURL / "ok.hurl").read_text(),
+                                      "x.har": json.dumps({"log": {"entries": []}})})
+        link = self.root / "link.json"
+        link.symlink_to(outside / "openapi.json")                                   # a link that leads out does not count
         with mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")):
-            rc, _ = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", far)
-            self.assertEqual(rc, 0)
-            rc, _ = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json")
-            self.assertEqual(rc, 0)
-        self.assertEqual(json.loads((self.run_dir / "api/cats/1/invocation.json").read_text())["spec"], far)
-        self.assertEqual(json.loads((self.run_dir / "api/cats/2/invocation.json").read_text())["spec"], "openapi.json")
-        self.assertNotIn("spec_path", json.loads((self.run_dir / "api/cats/1/invocation.json").read_text()))
+            for command in (self.st()[:-2] + ("--spec", str(outside / "openapi.json")),
+                            self.st()[:-2] + ("--spec", "link.json"),
+                            ("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", str(outside / "openapi.json")),
+                            ("hurl", "--run", RUN, "--target", BASE + "/", "--file", str(outside / "t.hurl")),
+                            ("har2openapi", "--run", RUN, "--har", str(outside / "x.har"), "--prefix", "https://shop.example.test")):
+                self.seen.clear()
+                rc, _ = self.main(*command)
+                self.assertEqual(rc, 2, command)
+                self.assertEqual([a for a in self.seen if a[:2] == ["docker", "run"] or "qa_guard.py" in " ".join(a[:3])], [])
+        self.assertFalse((self.run_dir / "api").exists())
 
     def test_dry_run_creates_nothing_and_hides_private_paths(self):
         argv = self.dry(*self.st("--peers", "alice,bob"))
@@ -237,7 +243,7 @@ class Api(unittest.TestCase):
         self.assertEqual((rc, json.loads(out)["exit"]), (0, 1))
 
     def test_a_tools_own_exit_codes_1_to_4_are_results_not_guard_refusals(self):   # review Important 1
-        hurl = ("hurl", "--run", RUN, "--target", BASE + "/", "--file", str(HURL / "ok.hurl"))
+        hurl = ("hurl", "--run", RUN, "--target", BASE + "/", "--file", "ok.hurl")
         for code in (1, 2, 3, 4):                     # Hurl: 3 = runtime error, 4 = a failed assertion
             for command in (hurl, self.st()):
                 rc, out = self.main(*command, status=code)
@@ -542,7 +548,7 @@ class Api(unittest.TestCase):
         self.assertIn(["docker", "rm", "-f", "0123456789ab"], calls)
 
     def test_hurl_dry_run_for_a_sandbox_target(self):
-        argv = self.dry("hurl", "--run", RUN, "--target", BASE + "/", "--file", str(HURL / "post.hurl"), "--role", "alice")
+        argv = self.dry("hurl", "--run", RUN, "--target", BASE + "/", "--file", "post.hurl", "--role", "alice")
         sep = argv.index("--")
         self.assertEqual(argv[3:sep], ["--root", str(self.root), "run", "--target", BASE + "/", "--class", "mutate",
                                        "--run", RUN, "--surface", "api", "--timeout", "1770"])
@@ -556,7 +562,7 @@ class Api(unittest.TestCase):
         self.assertIn("<private>:/cfg/secrets.env:ro", tail)
 
     def hurl_args(self, *extra, target=BASE + "/"):
-        argv = self.dry("hurl", "--run", RUN, "--target", target, "--file", str(HURL / "ok.hurl"), *extra)
+        argv = self.dry("hurl", "--run", RUN, "--target", target, "--file", "ok.hurl", *extra)
         tail = argv[argv.index("--") + 1:]
         return tail[next(i for i, w in enumerate(tail) if w.startswith("ghcr.io/orange-opensource/hurl@")) + 1:]
 
@@ -581,14 +587,14 @@ class Api(unittest.TestCase):
         self.assertEqual(args[args.index("--delay") + 1], "200")
 
     def test_hurl_target_off_the_sandbox_uses_the_bridge_and_the_files_class(self):
-        argv = self.dry("hurl", "--run", RUN, "--target", "http://localhost/", "--file", str(HURL / "ok.hurl"))
+        argv = self.dry("hurl", "--run", RUN, "--target", "http://localhost/", "--file", "ok.hurl")
         tail = argv[argv.index("--") + 1:]
         self.assertEqual(tail[tail.index("--network") + 1], "bridge")
         self.assertEqual(argv[argv.index("--class") + 1], "observe")
         self.assertIn("base_url=http://localhost", tail)
 
     def test_hurl_run_checks_a_copy_and_keeps_the_secret_in_a_private_file(self):
-        rc, _ = self.main("hurl", "--run", RUN, "--target", BASE, "--file", str(HURL / "post.hurl"), "--role", "alice")
+        rc, _ = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "post.hurl", "--role", "alice")
         self.assertEqual(rc, 0)
         mode, text, path = self.private["secrets.env"]
         self.assertEqual((mode, text), (0o600, "token=tok-alice-example\n"))
@@ -601,11 +607,11 @@ class Api(unittest.TestCase):
         self.assertEqual(info["spec"], ["post.hurl"])
 
     def test_hurl_refuses_a_bad_file_before_anything_runs(self):
-        rc, _ = self.main("hurl", "--run", RUN, "--target", BASE, "--file", str(HURL / "absolute.hurl"))
+        rc, _ = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "absolute.hurl")
         self.assertEqual(rc, 4)
         self.assertEqual(self.seen, [])
         self.assertFalse((self.run_dir / "api").exists())
-        rc, _ = self.main("hurl", "--run", RUN, "--target", "http://user:pw@127.0.0.1/", "--file", str(HURL / "ok.hurl"),
+        rc, _ = self.main("hurl", "--run", RUN, "--target", "http://user:pw@127.0.0.1/", "--file", "ok.hurl",
                           "--dry-run")
         self.assertEqual(rc, 2)
 
@@ -613,7 +619,7 @@ class Api(unittest.TestCase):
         for args in (("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json"),
                      ("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json"),
                      ("hurl", "--run", RUN, "--target", "http://localhost/", "--file",
-                      str(PLUGIN / "tests/fixtures/hurl/ok.hurl"))):
+                      "ok.hurl")):
             argv = self.dry(*args)
             self.assertTrue(argv[2].endswith("qa_guard.py"), args)
             self.assertEqual(argv[3:6], ["--root", str(self.root), "run"], args)

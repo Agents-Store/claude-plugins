@@ -54,7 +54,7 @@ the lock's images are pulled only by `provision.py install --yes`.
 - A temporary project folder per test, with a scope that names only the sandbox's own loopback address, confirmed by the
   harness (it plays the human), and one run. Secrets for the secret scanners are generated into the temporary copy of the demo
   repo and never stored.
-- Containers: the demo Compose project (Juice Shop, Mailpit, a small redirector) and the tool containers, each capped at 4 CPUs
+- Containers: the demo Compose project (Juice Shop, Mailpit, a small redirector, and a small server that prints whether each request carried an `Authorization` header: its scheme and length, never its value) and the tool containers, each capped at 4 CPUs
   and 8 GB by `provision.docker_argv`. Scanners reach only the demo app. The Playwright browser and `playwright-cli` run on this
   machine and are pointed at the sandbox's loopback ports (and, for the negative probes, a loopback name).
 - Everything created carries the label `deep-qa.run=<run id>`. The cleanup of each test runs `sandbox.py down`, removes the

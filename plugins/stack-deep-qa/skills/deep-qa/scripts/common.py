@@ -53,11 +53,12 @@ def guarded(root: Path, target: str, cls: str, run_id: str, surface: str, timeou
 
 
 @dataclass(frozen=True)
-class Rate:
-    """How fast a tool may send requests to one target.
+class Pace:
+    """How fast a tool may send requests to one target. Not the guard's `targets.Rate` (the scope's declared rps and burst):
+    this is what a wrapper hands to a tool, computed from it by `pace_for`.
 
     `rps` is whole requests per second (at least 1) for a tool whose flag takes no less. `per_minute` is the exact pace:
-    `Rate(5)` is 300 a minute, `rate_for` of a scope target at 0.7 requests a second is 42 a minute, and a tool that
+    `Pace(5)` is 300 a minute, `pace_for` of a scope target at 0.7 requests a second is 42 a minute, and a tool that
     can pace itself by the minute or by a delay in milliseconds (`delay_ms`) uses those, so a rate below one request a
     second is never rounded up to a faster one."""
     rps: int
@@ -77,7 +78,7 @@ class Rate:
         return -(-60000 // self.per_minute)
 
 
-def rate_for(scope: object, url: str) -> Rate:
+def pace_for(scope: object, url: str) -> Pace:
     """The pace the scope sets for `url`: the slowest rate of the scope targets that cover it (the guard's default when none
     does). Requests per minute is `int(rps * 60)`, at least 1."""
     try:
@@ -85,7 +86,7 @@ def rate_for(scope: object, url: str) -> Rate:
     except TargetError:
         rates = []
     per_minute = max(1, int(min(rates or [DEFAULT_RATE.rps]) * 60))
-    return Rate(max(1, per_minute // 60), per_minute)
+    return Pace(max(1, per_minute // 60), per_minute)
 
 
 _ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", re.ASCII)

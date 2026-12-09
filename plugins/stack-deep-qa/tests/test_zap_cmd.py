@@ -62,7 +62,7 @@ roles:
 """
 OPENAPI = json.dumps({"openapi": "3.0.0", "info": {"title": "t", "version": "1"},
                       "servers": [{"url": "https://prod.example.test/api"}], "paths": {}})
-R5 = common.Rate(5)
+R5 = common.Pace(5)
 
 
 def plan(text):
@@ -127,20 +127,20 @@ class Plan(unittest.TestCase):
 
     def test_rate_comes_from_the_scope(self):
         # 5 rps: two threads, each waits 400 ms (2 x 2.5 requests a second = 5)
-        active = jobs(self.y(rate=common.Rate(5)), "activeScan")[0]["parameters"]
+        active = jobs(self.y(rate=common.Pace(5)), "activeScan")[0]["parameters"]
         self.assertEqual((active["threadPerHost"], active["delayInMs"]), (2, 400))
         # 1 rps: one thread, 1000 ms
-        active = jobs(self.y(rate=common.Rate(1)), "activeScan")[0]["parameters"]
+        active = jobs(self.y(rate=common.Pace(1)), "activeScan")[0]["parameters"]
         self.assertEqual((active["threadPerHost"], active["delayInMs"]), (1, 1000))
         # 0.5 rps (30 a minute): one thread, 2000 ms; never faster than the scope
-        active = jobs(self.y(rate=common.Rate(1, 30)), "activeScan")[0]["parameters"]
+        active = jobs(self.y(rate=common.Pace(1, 30)), "activeScan")[0]["parameters"]
         self.assertEqual((active["threadPerHost"], active["delayInMs"]), (1, 2000))
         for per_minute in (30, 42, 60, 120, 300, 600, 6000):
-            rate = common.Rate(max(1, per_minute // 60), per_minute)
+            rate = common.Pace(max(1, per_minute // 60), per_minute)
             p = jobs(self.y(rate=rate), "activeScan")[0]["parameters"]
             self.assertLessEqual(p["threadPerHost"], 2)
             self.assertLessEqual(p["threadPerHost"] * 60000.0 / p["delayInMs"], per_minute + 1e-9, per_minute)
-        spider = jobs(self.y(rate=common.Rate(1)), "spider")[0]["parameters"]
+        spider = jobs(self.y(rate=common.Pace(1)), "spider")[0]["parameters"]
         self.assertEqual(spider["threadCount"], 1)
         self.assertLessEqual(jobs(self.y(), "spider")[0]["parameters"]["threadCount"], 2)
 
@@ -152,6 +152,7 @@ class Plan(unittest.TestCase):
         total = caps["spider"]["maxDuration"] + caps["passiveScan-wait"]["maxDuration"] + caps["activeScan"]["maxScanDurationInMins"]
         self.assertLessEqual(total, 20)
         self.assertGreater(doc["env"]["parameters"]["maxDuration"], total * 60)       # a hard stop that never fires first
+        self.assertEqual(doc["env"]["parameters"]["maxDuration"], (total + zap_cmd.PLAN_MARGIN_MINUTES) * 60)   # seconds; the jobs' own caps are minutes
         self.assertTrue(doc["env"]["parameters"]["continueOnFailure"])
         self.assertFalse(doc["env"]["parameters"]["failOnError"])
         with self.assertRaises(ValueError):
@@ -232,6 +233,7 @@ class Zap(unittest.TestCase):
         self.notes = []
         self.private = {}
         self.egress_calls = []
+        self.order = []
         self.engine_rows = []
         self.guard_status = 0
         self.report = None
@@ -256,6 +258,7 @@ class Zap(unittest.TestCase):
         if argv[:3] == ["docker", "ps", "-a"]:
             return 0, "\n".join(json.dumps(r) for r in self.engine_rows) + "\n", ""
         if argv[:2] == ["docker", "rm"]:
+            self.order.append("rm")
             return 0, "", ""
         if any(w.endswith("qa_guard.py") for w in argv[:3]):
             for index, word in enumerate(argv):
@@ -264,6 +267,8 @@ class Zap(unittest.TestCase):
                     self.private["env"] = (stat.S_IMODE(path.stat().st_mode), path.read_text(), path)
             folder = next((Path(w.split(":")[0]) for w in argv if w.endswith(":/zap/work:rw")), None)
             self.folder = folder
+            if self.explode:
+                raise OSError("the runner broke")
             if folder is not None:
                 self.plan_text = (folder / "plan.yaml").read_text() if (folder / "plan.yaml").exists() else None
                 if self.report is not None and self.guard_status in (0, 1, 2):
@@ -272,13 +277,14 @@ class Zap(unittest.TestCase):
         return 0, "", ""
 
     image = True
+    explode = False
 
     def main(self, *args, env=None, dry=False):
         out = io.StringIO()
         fake_start = lambda root, run_id, allowed, **kw: (self.egress_calls.append(("start", run_id, list(allowed))) or
                                                           egress.Egress(egress.network_in(run_id), "http://%s:3128" % egress.proxy_name(run_id),
                                                                         egress.proxy_name(run_id)))
-        fake_stop = lambda root, run_id, runner=None: self.egress_calls.append(("stop", run_id)) or 0
+        fake_stop = lambda root, run_id, runner=None: (self.egress_calls.append(("stop", run_id)), self.order.append("stop")) and 0
         with mock.patch.object(zap_cmd, "RUNNER", self.runner), mock.patch.object(zap_cmd.egress, "start", fake_start), \
                 mock.patch.object(zap_cmd.egress, "stop", fake_stop), mock.patch.dict(os.environ, {**TOKENS, **(env or {})}), \
                 mock.patch.object(zap_cmd.static_scan, "_note", lambda root, run, detail: self.notes.append(dict(detail))), \
@@ -467,6 +473,15 @@ class Zap(unittest.TestCase):
         self.assertEqual(self.main(*self.zap("--graphql", "http://prod.example.test/graphql"), dry=True)[0], 2)
         self.assertEqual(self.main(*self.zap("--graphql", BASE + "/graphql"), dry=True)[0], 0)
 
+    def test_a_spec_outside_the_project_is_refused_and_nothing_starts(self):         # fix round 1, item 6
+        outside = make_project(self, {"openapi.json": OPENAPI})
+        (self.root / "link.json").symlink_to(outside / "openapi.json")
+        for given in (str(outside / "openapi.json"), "link.json", "../" + outside.name + "/openapi.json"):
+            rc, _ = self.main(*self.zap("--openapi", given))
+            self.assertEqual(rc, 2, given)
+        self.assertEqual([a for a in self.seen if a[:2] == ["docker", "run"] or "qa_guard.py" in " ".join(a[:3])], [])
+        self.assertFalse((self.run_dir / "dast").exists())
+
     def test_the_run_folder_holds_the_plan_the_invocation_and_nothing_secret(self):
         rc, out = self.main(*self.zap("--role", "alice", "--mode", "baseline"))
         self.assertEqual(rc, 0)
@@ -523,6 +538,33 @@ class Zap(unittest.TestCase):
         removals = [a for a in self.seen if a[:2] == ["docker", "rm"]]
         self.assertEqual(removals, [["docker", "rm", "-f", "0123456789ab"]])      # by id, from the label listing, never unfiltered
         self.assertTrue(all(len(a) == 4 for a in removals))
+
+    def test_staging_and_a_timeout_removes_the_container_before_the_proxy_goes(self):      # fix round 1, item 1
+        judge = mock.Mock()
+        judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
+        self.guard_status = 124
+        self.engine_rows = [{"ID": "0123456789ab", "Names": "x", "Labels": "deep-qa.run=%s,deep-qa.tool=zap" % RUN}]
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+            rc, _ = self.main(*self.zap(target="http://shop.example.test/"))
+        self.assertEqual(rc, 124)
+        self.assertEqual(self.order, ["rm", "stop"])                  # a network a container still uses cannot be removed
+
+    def test_a_runner_that_raises_still_removes_the_container_and_then_the_proxy(self):
+        judge = mock.Mock()
+        judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
+        self.explode = True
+        self.engine_rows = [{"ID": "0123456789ab", "Names": "x", "Labels": "deep-qa.run=%s,deep-qa.tool=zap" % RUN}]
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+            rc, _ = self.main(*self.zap(target="http://shop.example.test/"))
+        self.assertEqual(rc, 5)                                       # an OSError of the runner is a state error
+        self.assertEqual(self.order, ["rm", "stop"])
+
+    def test_a_normal_staging_run_removes_no_container_but_stops_the_proxy(self):
+        judge = mock.Mock()
+        judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+            self.main(*self.zap(target="http://shop.example.test/"))
+        self.assertEqual(self.order, ["stop"])
 
     def test_another_runs_container_is_never_removed(self):
         self.guard_status = 124
@@ -626,12 +668,21 @@ class Zap(unittest.TestCase):
         self.assertNotIn("tok-alice-example", text)
         self.assertIn("***", text)
 
-    def test_the_guard_refusal_codes_are_returned_and_explained(self):
-        for code in (125, 126, 127):
+    def test_every_attempt_leaves_a_ledger_note_and_its_own_status(self):          # fix round 1, item 2
+        want = {124: ("failed", "timeout", "timed out"), 125: ("refused", "refused", "refused"),
+                126: ("failed", "failed", "could not be executed"), 127: ("failed", "failed", "not found")}
+        for code, (note_status, shown_status, words) in want.items():
+            self.notes.clear()
             self.guard_status = code
-            rc, _ = self.main(*self.zap())
+            rc, out = self.main(*self.zap())
             self.assertEqual(rc, code)
-        self.assertEqual(self.notes, [])             # a scan that did not start leaves no result note
+            note = self.notes[-1]
+            self.assertEqual((note["scanner"], note["status"], note["exit"], note["results"]), ("zap", note_status, code, 0), code)
+            self.assertIsInstance(note["seconds"], float)
+            self.assertIn(words, note["error"], code)
+            self.assertEqual(set(note) - {"error"}, {"scanner", "status", "exit", "results", "seconds"})
+            summary = json.loads(out.strip().splitlines()[-1])
+            self.assertEqual((summary["status"], summary["exit"]), (shown_status, code), code)
 
     def test_zap_is_a_scan_network_tool_and_only_at_the_active_scan_class(self):
         self.assertIn("zap", provision.SCAN_NET_TOOLS)

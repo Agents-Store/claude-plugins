@@ -118,6 +118,15 @@ class Candidates(Project):
             self.assertEqual(c["location"]["method"], c["route"].split(" ")[0])
             self.assertTrue(c["location"]["uri"].startswith("http://shop.example.test/"))
 
+    def test_an_instance_without_a_parameter_or_a_note_has_none_not_the_word_none(self):
+        document = {"site": [{"alerts": [{"pluginid": "10038", "alert": "A", "riskcode": "1", "instances": [
+            {"uri": "http://shop.example.test/a", "method": "GET"}]}]}]}
+        self.put(text=json.dumps(document))
+        c = self.run_import()["candidates"][0]
+        self.assertEqual(c["signature"], "zap|zap-10038|GET|/a|-")
+        self.assertNotIn("parameter", c["location"])
+        self.assertNotIn("None", json.dumps(c))
+
     def test_the_invocation_holds_names_only(self):
         self.put()
         (self.folder / "invocation.json").write_text(json.dumps({
@@ -293,7 +302,9 @@ class Evidence(Project):
         self.put()
         for c in self.run_import()["candidates"]:
             path, document = self.evidence_of(c)
-            self.assertEqual(c["evidence"], ["evidence/dast/zap/%s.json" % sha16(c["signature"])])
+            key = "|".join(("zap", c["oracle"], c["route"].replace(" ", "|", 1), c["location"].get("parameter", "")))
+            self.assertEqual(c["evidence"], ["evidence/dast/zap/%s.json" % sha16(key)])
+            self.assertEqual(c["id"], "DAST-" + sha16(key)[:8])                        # the same string names both
             self.assertRegex(c["evidence"][0], findings.EVIDENCE_RE.pattern)
             self.assertEqual((document["tool"], document["oracle"], document["route"]), ("zap", c["oracle"], c["route"]))
         self.assertEqual(len(list((self.run_dir / "evidence/dast/zap").iterdir())), 6)
@@ -319,6 +330,26 @@ class Evidence(Project):
         for key in ("requestheader", "request-header", "requestbody", "request-body", "response-body"):
             self.assertNotIn(key, text)
         self.assertEqual(xss["location"]["uri"], "http://shop.example.test/search?q=zapprobe&access_token=***")
+
+    def test_two_requests_that_differ_only_where_the_signature_is_cut_keep_their_own_evidence(self):     # fix round 1, item 5
+        long_a = "/p/" + "a" * 210 + "X"
+        long_b = "/p/" + "a" * 210 + "Y"
+        document = {"site": [{"alerts": [{"pluginid": "10038", "alert": "A", "riskcode": "1", "instances": [
+            {"uri": "http://shop.example.test" + path, "method": "GET", "request-header": "GET http://shop.example.test%s HTTP/1.1\r\n" % path,
+             "response-header": "HTTP/1.1 200 OK\r\n", "response-body": "body of " + path[-3:]}
+            for path in (long_a, long_b, "/x|y", "/x_y")]}]}]}
+        self.put(text=json.dumps(document))
+        result = self.run_import()
+        self.assertEqual(len(result["candidates"]), 4)                         # four different requests, four candidates
+        self.assertEqual(len({c["id"] for c in result["candidates"]}), 4)
+        self.assertEqual(len({c["evidence"][0] for c in result["candidates"]}), 4)
+        self.assertEqual(len({c["signature"] for c in result["candidates"]}), 4)   # a finding's fingerprint follows it
+        for c in result["candidates"]:
+            evidence = json.loads((self.run_dir / c["evidence"][0]).read_text())
+            self.assertEqual(evidence["uri"], c["location"]["uri"])            # a candidate points at the evidence of its own request
+            self.assertEqual(c["evidence"][0], "evidence/dast/zap/%s.json" % sha16(
+                "zap|%s|GET|%s|%s" % (c["oracle"], c["route"].split(" ", 1)[1], "")))
+        self.assertEqual(len(list((self.run_dir / "evidence/dast/zap").iterdir())), 4)
 
     def test_a_response_excerpt_is_cut_at_two_thousand_characters_after_masking(self):
         document = json.loads((ZAP / "report.json").read_text())

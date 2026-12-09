@@ -122,6 +122,8 @@ def _field(node: Dict[str, Any], *names: str) -> Any:
 
 def _clip(text: object, limit: int = TEXT_CHARS) -> str:
     """One masked line of at most `limit` characters."""
+    if text is None:
+        return ""
     shown = secrets_scrub.scrub_values(str(text))
     return secrets_scrub.scrub(_SPACE.sub(" ", shown).strip())[:limit]
 
@@ -276,8 +278,16 @@ class _Builder:
         self.instances += 1
         path = norm_path(urlsplit(uri).path or "/")
         route = "%s %s" % (method, path)
+        # One string names the request: the id and the evidence file both come from its hash, so a candidate always points at
+        # the evidence of its own request. The signature is the readable form (no `|` or run of spaces inside a part, parts cut at
+        # 200 characters); when that changed anything, the hash is appended so that two requests never share a signature, and so
+        # a finding's fingerprint.
+        key = "%s|%s|%s|%s|%s" % (self.tool, oracle, method, path, param)
+        digest = _sha16(key)
         signature = "|".join((self.tool, oracle, method, _part(path), _part(param)))
-        cid = "DAST-" + _sha16("%s|%s|%s|%s|%s" % (self.tool, oracle, method, path, param))[:8]
+        if signature != "|".join((self.tool, oracle, method, path, param or "-")):
+            signature += "|" + digest
+        cid = "DAST-" + digest[:8]
         known = self.found.get(cid)
         if known is not None:
             if SEVERITY_RANK[severity] < SEVERITY_RANK[known["severity"]]:
@@ -292,7 +302,7 @@ class _Builder:
             fields["actual"] = actual
         if cwe:
             fields["cwe"] = cwe
-        fields["_sig16"] = _sha16(signature)
+        fields["_sig16"] = digest
         self.found[cid] = fields
         self.proof[cid] = proof
 

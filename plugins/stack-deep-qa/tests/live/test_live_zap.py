@@ -211,6 +211,53 @@ class ZapPace(unittest.TestCase):
         self.assertLessEqual(float(len(stamps)) / seconds, rps)
 
 
+class ZapAuth(unittest.TestCase):
+    """A scan that is silently unauthenticated would pass every other test: the same alerts come back. Here a tiny server in the
+    sandbox prints, per request, whether an `Authorization` header came (its scheme and length, never the value)."""
+
+    def setUp(self):
+        harness.require_live(self)
+        for tool in ("zap", "python-slim"):
+            harness.need_tool(tool)
+        self.live = harness.session(self)
+
+    def requests_seen(self, container):
+        done = subprocess.run(["docker", "logs", container], capture_output=True, text=True)
+        return [line for line in (done.stdout + done.stderr).splitlines() if line.startswith("REQ ")]
+
+    def test_the_role_token_reaches_the_target_and_a_run_without_a_role_sends_none(self):
+        live = self.live
+        with_rate(live, 2)
+        container = subprocess.run(["docker", "ps", "-a", "--filter", "label=com.docker.compose.project=qa-%s" % live.run_id,
+                                    "--filter", "label=com.docker.compose.service=headers", "--format", "{{.Names}}"],
+                                   capture_output=True, text=True).stdout.split()
+        self.assertEqual(len(container), 1, container)
+        target = live.url("headers", 8080) + "/"
+        token = live.env[harness.ROLE_TOKEN_ENV]
+        # without a role: requests come, none carries a credential
+        code, out, err = zap(live, "--target", target, "--mode", "baseline", "--max-minutes", "2")
+        self.assertEqual((code, out["status"]), (0, "ran"), err[-500:])
+        plain = self.requests_seen(container[0])
+        self.assertGreater(len(plain), 3, plain)
+        self.assertTrue(all(line.endswith("auth=absent") for line in plain), sorted(set(plain))[:5])
+        # with a role: every request carries `Authorization: Bearer <the role's token>` (one length: "Bearer " and the token)
+        code, out, err = zap(live, "--target", target, "--mode", "baseline", "--max-minutes", "2", "--role", "shopper")
+        self.assertEqual((code, out["status"]), (0, "ran"), err[-500:])
+        both = self.requests_seen(container[0])
+        authenticated = both[len(plain):]
+        self.assertGreater(len(authenticated), 3, authenticated)
+        expected = "auth=present scheme=Bearer len=%d" % len("Bearer " + token)
+        self.assertEqual({line.split(" ", 2)[2] for line in authenticated}, {expected}, sorted(set(authenticated))[:5])
+        print("auth header: %d requests without a role, none with one; %d with the role, all '%s'"
+              % (len(plain), len(authenticated), expected.replace(str(len("Bearer " + token)), "N")))
+        # the token is in no log line of the container and no file of the run
+        done = subprocess.run(["docker", "logs", container[0]], capture_output=True, text=True)
+        self.assertNotIn(token, done.stdout + done.stderr)
+        for path in live.runs_dir().rglob("*"):
+            if path.is_file():
+                self.assertNotIn(token, path.read_text(errors="replace"), path.name)
+
+
 class ZapAjax(unittest.TestCase):
     def setUp(self):
         harness.require_live(self)
