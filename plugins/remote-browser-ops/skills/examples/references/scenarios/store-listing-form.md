@@ -5,13 +5,13 @@ The person asks: «update the short description of Acme Notes in the developer c
 ## 1. Start
 
 ```bash
-rbrowser start --name listing --url https://console.example.com/ --lang en-US
+rbrowser start --name listing --allowed-mail person@example.com --url https://console.example.com/ --lang en-US
 ```
 
 ```
 session:  listing
 label:    rbo.session=listing-3fa9c2
-screen:   https://<random-words>.trycloudflare.com  (login and password: rbrowser link listing --password)
+screen:   https://<random-words>.trycloudflare.com  (e-mail gate on; the person enters an allowed address, then the code from the e-mail, then the screen login: rbrowser link listing)
 drive:    rbrowser drive listing tabs
 stop:     rbrowser stop listing   (expires on its own after 4 h when rbrowser is next used; 0 = never)
 ```
@@ -24,7 +24,8 @@ rbrowser link listing --password
 
 Agent to the person:
 
-> Open this address, enter login `signin` and the password below. You will see a Chrome window: sign in to the console
+> Open this address, enter your e-mail address `person@example.com`, then the code that arrives there, then login
+> `signin` and the password below. You will see a Chrome window: sign in to the console
 > there as usual, with your own password and the code on your phone. Write «signed in» when you see the console's
 > first page. The link plus the password give full control of a browser signed in as you: do not share them. I remove
 > the browser when we are done.

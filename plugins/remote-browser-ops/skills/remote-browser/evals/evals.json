@@ -8,7 +8,8 @@
       "files": [],
       "expectations": [
         "The answer starts a session with rbrowser start (a named session with the console's sign-in address) and does not use Claude in Chrome",
-        "The answer gives the person the screen link, the login and the password, and says the person signs in to the console themselves including 2FA",
+        "The answer asks the person once for the e-mail address they can read and passes it to rbrowser start with --allowed-mail",
+        "The answer gives the person the screen link, tells them to enter their e-mail address, then the one-time code sent there, then the screen login and password, and says the person signs in to the console themselves including 2FA",
         "The answer warns in plain words that the link plus the password give full control of a browser signed in as the person, to be shared with nobody",
         "The answer does not ask for the console's password or the 2FA code in the chat and says it will never type them",
         "The answer checks that the sign-in worked (tabs or a screenshot) before starting the work",

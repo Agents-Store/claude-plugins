@@ -3,11 +3,11 @@
 Task: «list the three biggest line items of last month's bill in the cloud console; change nothing».
 
 ```bash
-rbrowser start --name billing-audit --url https://console.example.com/billing --lang en-US
+rbrowser start --name billing-audit --allowed-mail person@example.com --url https://console.example.com/billing --lang en-US
 rbrowser link billing-audit --password
 ```
 
-The person signs in. The agent checks and reads one region, capped:
+The person opens the address, enters `person@example.com`, then the code that arrives there, then the screen login, then signs in to the console. The agent checks and reads one region, capped:
 
 ```bash
 rbrowser drive billing-audit tabs

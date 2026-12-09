@@ -13,7 +13,8 @@ reach the browser at `127.0.0.1` and no network of their own is created.
 | Random password | 28 letters and digits from `/dev/urandom`, per session | length, character set, two sessions differ |
 | Password never on a command line, in the env file or in `docker inspect` | written to `<session dir>/pw` (mode 0600), mounted read-only into the browser and read there by the image's `FILE__PASSWORD` support; the env file (also mode 0600, passed with `--env-file`) holds only the path; the local lock check feeds it to curl through stdin; `link` hides it unless `--password` | the password is in no argument of any docker or curl call, not in the env file, mounted read-only; `link` output |
 | The debugging port is never published or tunnelled | no `-p`, `--publish`, `-P`; the tunnel targets only the screen address; Chrome binds the debugging port to loopback | no publish flags; the tunnel call never mentions the port |
-| The screen refuses strangers, proven twice, fail closed | before any tunnel exists, `start` checks the screen on the loopback inside the browser's namespace (401 without the login, 200 with it, within 2 minutes); only then the tunnel starts, and the public address must answer 401 (within about 50 seconds). Any other result, including no answer, removes the tunnel and the whole session and exits non-zero; it never leaves a tunnel running with a warning. `status` repeats the public probe | a non-401 or non-200 local answer: no tunnel container is ever created; a public address stuck at 000, 404, 502 or 530 or answering 200: the session is removed |
+| A second lock in front of the screen: the e-mail gate | `start` refuses a tunnel session without `--allowed-mail` (or an explicit `--password-only`); each address is validated (an e-mail or `*@domain`, letters, digits and `. _ % + -` only) and passed to the tunnel as its own argument; the visitor must enter one of the addresses and the one-time code sent there before the screen is reachable at all | no flag: refused; bad values refused; the exact argument list of the tunnel call; `--password-only` and `--no-tunnel` need no address |
+| The screen refuses strangers, proven twice, fail closed | before any tunnel exists, `start` checks the screen on the loopback inside the browser's namespace (401 without the login, 200 with it, within 2 minutes); only then the tunnel starts, and the public address must answer with the gate (an HTTP 302 to the tunnel provider's sign-in page, observed on a real run; within about 50 seconds). With `--password-only` it must answer 401 instead. A bare 401 on a gated session means the gate is missing and counts as a failure. Any other result, including no answer, removes the tunnel and the whole session and exits non-zero; it never leaves a tunnel running with a warning. `status` repeats the public probe | a non-401 or non-200 local answer: no tunnel container is ever created; a public address stuck at 000, 404, 502 or 530, or answering 200, 401 or a 302 anywhere else: the session is removed |
 | Teardown by label only | `docker ps -aq --filter label=rbo.session=<id>`, then `docker rm -f -v` on those ids; never by name, never `kill`, never `prune` | look-alike names, another session's container and an unrelated container survive |
 | Session directory removal is guarded | `${dir:?}`, a path under the state root, a marker file; the session name is validated | bad names, a session without an id, a symlinked session |
 | No profile on disk | `/config` is tmpfs; the only mounts are the driver's work directory and the read-only password file | the tmpfs flag; the browser's only mount is the password file |
@@ -36,9 +37,14 @@ safer: the image already starts Chromium with it, which is one more reason to ke
 
 ## What remains your risk
 
-- **The link and the password are a key.** Anyone holding both controls a browser that is signed in as the person,
-  for as long as the session runs. The quick tunnel address is random but not secret by design; the password is the
-  lock. Send them only to the person, stop the session when the work is done.
+- **The link and the password are a key.** Anyone holding both and able to read an allowed mailbox controls a browser
+  that is signed in as the person, for as long as the session runs. The quick tunnel address is random but not secret
+  by design; the e-mail code and the password are the locks. A `*@domain` entry lets everyone with an address at that
+  domain through the gate, which leaves the password as the only lock against them. Send the link and the password
+  only to the person, stop the session when the work is done.
+- **The e-mail gate is the tunnel provider's service.** It runs on their edge, needs an interactive browser, has no
+  uptime guarantee, and the allowed addresses sit in the tunnel container's arguments (readable with `docker inspect`
+  by anyone with Docker access on the host, like the rest of the session). `--password-only` drops this lock on purpose.
 - **The password passes through the conversation** (the agent shows it to the person). It is not in `docker inspect`,
   but anyone with root or Docker access on the host can still read the 0600 file or the container. The host's
   administrators are inside the trust boundary.

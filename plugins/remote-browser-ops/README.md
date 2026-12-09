@@ -1,7 +1,7 @@
 # remote-browser-ops
 
-A throwaway Chrome for an agent on a remote Linux server. A person signs in to it through a password-protected screen
-link, then the agent (or a subagent) drives the signed-in browser over CDP and removes everything at the end.
+A throwaway Chrome for an agent on a remote Linux server. A person signs in to it through a screen link that asks for an e-mail
+one-time code first and a password second, then the agent (or a subagent) drives the signed-in browser over CDP and removes everything at the end.
 
 Built for consoles that only a person can sign in to: a store console, a cloud console, a SaaS admin panel. The agent
 runs on a server with no display, so Claude in Chrome (which needs the person's own Chrome) is not an option, and the
@@ -31,7 +31,7 @@ All three carry the label `rbo.session=<id>`; nothing is published with `-p`.
 
 | Command | Description |
 |---|---|
-| `/remote-browser-ops:start [--name N] [--url U] [--lang L] [--tz Z] [--ttl H] [--no-tunnel]` | Start a session, then hand the link to the person |
+| `/remote-browser-ops:start --allowed-mail ADDRESS [--name N] [--url U] [--lang L] [--tz Z] [--ttl H]` (or `--password-only`, or `--no-tunnel`) | Start a session, then hand the link to the person |
 | `/remote-browser-ops:status [name]` | Containers, time left, the screen address, a lock check |
 | `/remote-browser-ops:stop <name> \| --all-mine` | Remove the containers (by label) and the session directory; `--all-mine` is a cleanup that also ends other agents' sessions of the same user |
 
@@ -49,16 +49,20 @@ the options.
 
 ## Safety in short
 
+- **Two locks on the screen link.** By default the tunnel itself asks for an e-mail address from `--allowed-mail` and then a
+  one-time code sent there (Cloudflare Access, no account needed, an interactive browser); only then does the screen's
+  own login with a random password appear. A link without `--allowed-mail` is refused unless `--password-only` is
+  given on purpose; `start` fails closed when the public address does not show the gate.
 - The password is random, lives in a 0600 file mounted read-only into the browser (image `FILE__PASSWORD`; not in `docker inspect`, not in the env file), and is shown only when asked
   (`rbrowser link <name> --password`).
 - The debugging port is never published or tunnelled; the tunnel targets only the screen; `start` fails closed: the screen must prove its
-  login on the loopback before the tunnel starts and on the public address after, otherwise everything is removed.
+  login on the loopback before the tunnel starts, and the public address must show the e-mail gate after (the screen's 401 there means the gate is missing), otherwise everything is removed.
 - Teardown removes containers by the session label only; never by name, never `kill`, never `prune`.
 - The profile is tmpfs: nothing of the sign-in survives `stop`. Sessions also expire (`--ttl`, default 4 hours,
   enforced the next time `rbrowser` runs).
 - Images and `playwright-core` are pinned; no `seccomp=unconfined` by default.
-- **The link plus the password give full control of a browser signed in as the person.** Share them only with that
-  person; stop the session as soon as the work is done. Details: `skills/remote-browser/references/safety-model.md`.
+- **The link plus the password give full control of a browser signed in as the person.** The e-mail gate means a stranger
+  with the link also needs the person's mailbox. Share them only with that person; stop the session as soon as the work is done. Details: `skills/remote-browser/references/safety-model.md`.
 
 ## Prerequisites
 

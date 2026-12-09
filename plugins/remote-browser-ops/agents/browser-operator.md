@@ -65,7 +65,7 @@ name** and a **task**. Driving is mechanical: be exact, verify, and report.
 - Stop and report, without clicking, at any payment or purchase, any deletion, any legal consent ("I agree", terms,
   data processing) and anything that publishes, sends or cannot be undone, unless the task names that exact action and
   says it is approved. Include the screenshot path of the step.
-- Do not stop or start sessions and do not share the screen link or the password. The orchestrator owns the session.
+- Do not stop or start sessions and do not share the screen link, the allowed e-mail addresses or the password. The orchestrator owns the session.
   Use no `kill`, `pkill`, Docker commands or `rm` of your own.
 - Keep output small: use the default caps; raise `RB_N` for one call only when you need a long table.
 

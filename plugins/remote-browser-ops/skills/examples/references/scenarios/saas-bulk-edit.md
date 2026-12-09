@@ -5,13 +5,13 @@ Task: «rename 40 tags in the admin panel; I sign in twice, once per browser».
 Two sessions, because two subagents must not fight over one tab:
 
 ```bash
-rbrowser start --name admin-a --url https://console.example.com/tags
-rbrowser start --name admin-b --url https://console.example.com/tags
+rbrowser start --name admin-a --allowed-mail person@example.com --url https://console.example.com/tags
+rbrowser start --name admin-b --allowed-mail person@example.com --url https://console.example.com/tags
 rbrowser link admin-a --password
 rbrowser link admin-b --password
 ```
 
-The person signs in to both screens (two links, two passwords). The orchestrator dispatches two `browser-operator`
+The person signs in to both screens (two links, each with its own e-mail code and its own password). The orchestrator dispatches two `browser-operator`
 agents with a brief each:
 
 > Session `admin-a`. Task: rename the tags numbered 1 to 20 on the Tags page from the list below. Drive only through

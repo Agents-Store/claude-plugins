@@ -35,15 +35,19 @@ survives `stop`.
 ## The flow
 
 1. **Start.** Pick a short session name for the task (`play-listing`, `billing-audit`). The start address is the
-   console's sign-in page; `--lang` is the console language the person reads.
+   console's sign-in page; `--lang` is the console language the person reads. **Ask the person once for the e-mail
+   address they can read while they sign in** and pass it as `--allowed-mail` (repeatable; `*@example.com` allows a
+   whole domain, so use it only for a domain the person controls). Without it a screen link is refused; use
+   `--password-only` only when the person has said they want no e-mail gate.
 
    ```bash
-   ${CLAUDE_PLUGIN_ROOT}/scripts/rbrowser start --name billing-audit --url https://console.example.com/ --lang en-US
+   ${CLAUDE_PLUGIN_ROOT}/scripts/rbrowser start --name billing-audit --allowed-mail person@example.com --url https://console.example.com/ --lang en-US
    ```
 
    It pulls the pinned images the first time, creates the three containers, installs the pinned driver, waits until
    the screen answers and checks, before the tunnel exists, that the screen **refuses** a visitor without the login (401)
-   and accepts the right one (200); then it starts the tunnel and checks the public address the same way. If either
+   and accepts the right one (200); then it starts the tunnel (with the e-mail gate) and checks that the public address
+   shows the gate: anything else, a bare 401 from the screen included, means the gate is missing. If either
    check fails or times out it removes everything and exits with an error: it never leaves a tunnel running unchecked. It prints the session label (`rbo.session=<id>`).
    The first start pulls three images and installs the driver, which can take several minutes: run it with a Bash
    timeout of about 10 minutes (600000 ms), or pull the pinned images first. If a start was cut off by a timeout, run
@@ -55,7 +59,8 @@ survives `stop`.
    ${CLAUDE_PLUGIN_ROOT}/scripts/rbrowser link billing-audit --password
    ```
 
-   Tell the person: open the address, enter the login and password of the screen, then sign in to the console
+   Tell the person, in this order: open the address and enter their e-mail address (the one you passed), enter the
+   one-time code that arrives there, then enter the login and password of the screen, then sign in to the console
    inside it, with their own password and 2FA on their own phone. Ask them to write «signed in» when they see the
    account's first page. Do not ask for the console's password or any code in the chat, and never type them yourself.
 

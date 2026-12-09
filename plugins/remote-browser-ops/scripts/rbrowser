@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # rbrowser - a throwaway Chrome for an agent on a remote Linux server.
 #
-#   rbrowser start [--name N] [--url U] [--lang L] [--tz TZ] [--ttl HOURS] [--no-tunnel] [--seccomp-unconfined]
-#   rbrowser link N [--password]        the screen address and the login for the person (password only on request)
+#   rbrowser start --allowed-mail ADDRESS [--allowed-mail ...] [--name N] [--url U] [--lang L] [--tz TZ] [--ttl HOURS]
+#                  [--seccomp-unconfined]       the address is the person's own: it gets a one-time code by e-mail first
+#   rbrowser start --password-only ...          no e-mail gate: only on the person's explicit say-so
+#   rbrowser start --no-tunnel ...              no screen link at all (needs neither of the two)
+#   rbrowser link N [--password]        the screen address, the steps and the login for the person (password only on request)
 #   rbrowser drive N [--tab S] <cmd>    one browser action through the CDP driver (see: rbrowser drive N help)
 #   rbrowser status [N]                 sessions, containers, the screen address, a lock check
 #   rbrowser path N                     the work directory of a session (screenshots land in <dir>/shots)
@@ -11,7 +14,8 @@
 # A session is three containers that share one network namespace and carry one label:
 #   browser  a web-accessible Chromium; its screen (HTTP, basic auth) is the only thing ever tunnelled,
 #            its debugging port listens on the loopback address of the namespace and is never published
-#   tunnel   a quick tunnel to the screen (left out with --no-tunnel)
+#   tunnel   a quick tunnel to the screen (left out with --no-tunnel); with --allowed-mail the tunnel's edge asks
+#            for an e-mail one-time code before the screen's own login is even reachable
 #   driver   node with playwright-core, runs the commands of drive.mjs against the debugging port
 # Nothing is published with -p. The profile lives on tmpfs. Teardown selects containers by the session
 # label only. Everything the session needs (password, work dir) sits in a 0700 directory.
@@ -167,6 +171,29 @@ http_code() { # http_code <url> : status code without credentials, 000 when unre
   curl -s -o /dev/null -m 8 -w '%{http_code}' "$1" 2>/dev/null || true
 }
 
+# What an anonymous request to a gated public address gets. The tunnel's e-mail gate answers 302 to its own
+# sign-in page (observed on a real run); nothing else counts as the gate. Prints one word:
+#   gate     302 to the tunnel provider's sign-in page: the e-mail gate is in front of the screen
+#   wait     no answer yet, or the tunnel is not routed yet (000, 404, 502, 530)
+#   open     anything else, 401 included: the request reached the screen (or something unknown) without the gate
+GATE_LOCATION_RE='^https://login\.trycloudflare\.com/authorize\?'
+gate_state() { # gate_state <url>
+  local out code loc
+  out="$(curl -s -o /dev/null -m 8 -w '%{http_code} %{redirect_url}' "$1" 2>/dev/null || true)"
+  code="${out%% *}"
+  loc="${out#* }"
+  [ "$out" != "$code" ] || loc=""
+  if [ "$code" = 302 ] && [[ "$loc" =~ $GATE_LOCATION_RE ]]; then echo gate; return; fi
+  case "$code" in 000|404|502|530|"") echo wait ;; *) echo open ;; esac
+}
+
+# One allowed address: an e-mail or *@domain, letters, digits and . _ % + - only, no shell or flag syntax.
+valid_mail() { # valid_mail <value>
+  local m="${1:-}"
+  [ "${#m}" -le 254 ] || return 1
+  [[ "$m" =~ ^([A-Za-z0-9][A-Za-z0-9._%+-]{0,63}|\*)@[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]
+}
+
 # The screen's own lock, checked on the loopback of the browser's namespace before any tunnel exists:
 # 401 without the login, 200 with it. The password goes in through stdin (curl -K -), never as an argument.
 local_lock_check() { # local_lock_check <browser container> <session dir>
@@ -197,6 +224,7 @@ cleanup_failed_start() { # EXIT trap of `start`: a half-made session is removed 
 
 cmd_start() {
   local name="" url="about:blank" lang="en-US" tz="Etc/UTC" ttl="$DEFAULT_TTL_HOURS" tunnel=1 seccomp=0
+  local mails=() pwonly=0 m
   while [ $# -gt 0 ]; do
     case "$1" in
       --name) name="${2:?--name needs a value}"; shift 2 ;;
@@ -205,10 +233,23 @@ cmd_start() {
       --tz) tz="${2:?--tz needs a value}"; shift 2 ;;
       --ttl) ttl="${2:?--ttl needs hours}"; shift 2 ;;
       --no-tunnel) tunnel=0; shift ;;
+      --allowed-mail)
+        m="${2:?--allowed-mail needs an address}"
+        valid_mail "$m" || die "--allowed-mail must be one e-mail address such as name@example.com, or *@example.com for a whole domain (letters, digits and . _ % + - only; one address per flag)"
+        mails+=("$m"); shift 2 ;;
+      --password-only) pwonly=1; shift ;;
       --seccomp-unconfined) seccomp=1; shift ;;
       *) die "start: unknown option $1" ;;
     esac
   done
+  if [ "$tunnel" = 1 ]; then
+    if [ "${#mails[@]}" -gt 0 ] && [ "$pwonly" = 1 ]; then die "start: --allowed-mail and --password-only exclude each other"; fi
+    if [ "${#mails[@]}" -eq 0 ] && [ "$pwonly" = 0 ]; then
+      die "start: a screen link needs a second lock. Ask the person for the e-mail address they can read now and pass it as --allowed-mail ADDRESS (repeatable; *@example.com allows a whole domain). Use --password-only only when the person has said they want no e-mail gate. No session was started."
+    fi
+  else
+    if [ "${#mails[@]}" -gt 0 ]; then die "start: --allowed-mail has no use with --no-tunnel (there is no link to protect)"; fi
+  fi
   need_docker
   [ -n "$name" ] || name="browser-$(random_hex 2)"
   valid_name "$name" || die "bad session name \"$name\": use lowercase letters, digits and dashes (max 31)"
@@ -241,6 +282,17 @@ cmd_start() {
   meta_set "$dir" EXPIRES "$([ "$ttl" -gt 0 ] && echo $((now + ttl * 3600)) || echo 0)"
   meta_set "$dir" TUNNEL "$([ "$tunnel" = 1 ] && echo yes || echo no)"
   meta_set "$dir" START_URL "$url"
+  local gate_args=() mail_list=""
+  if [ "$tunnel" = 1 ]; then
+    if [ "${#mails[@]}" -gt 0 ]; then
+      for m in "${mails[@]}"; do gate_args+=(--allowed-mail "$m"); done
+      mail_list="$(IFS=,; echo "${mails[*]}")"
+      meta_set "$dir" GATE mail
+      meta_set "$dir" ALLOWED_MAILS "$mail_list"
+    else
+      meta_set "$dir" GATE password
+    fi
+  fi
 
   # Anything that fails from here on removes what this call created, by label, then the directory.
   START_OK=0 START_ID="$id" START_DIR="$dir" START_NAME="$name"
@@ -330,7 +382,7 @@ cmd_start() {
       --network "container:$browser" \
       --cap-drop ALL --security-opt no-new-privileges --read-only \
       --memory 256m --pids-limit 128 \
-      "$TUNNEL_IMAGE" tunnel --no-autoupdate --url "http://127.0.0.1:$SCREEN_PORT")"
+      "$TUNNEL_IMAGE" tunnel --no-autoupdate --url "http://127.0.0.1:$SCREEN_PORT" "${gate_args[@]+"${gate_args[@]}"}")"
     meta_set "$dir" TUNNEL_CONTAINER "$tunnel_c"
     local logs addr=""
     for _ in $(seq 1 45); do
@@ -341,19 +393,34 @@ cmd_start() {
     done
     [ -n "$addr" ] || die "the tunnel printed no address in 90 seconds; the session was removed"
     meta_set "$dir" SCREEN "$addr"
-    # 6. fail closed: the public address must answer 401 without the login, or the whole session goes
-    local code="000"
-    for _ in $(seq 1 25); do
-      code="$(http_code "$addr/")"
-      [ "$code" != "401" ] || break
-      case "$code" in 000|404|502|530) ;; *) break ;; esac   # not reachable yet: wait; any other answer: stop looking
-      nap
-    done
-    case "$code" in
-      401) ;;
-      000|404|502|530) die "the public screen address never confirmed its login (last answer $code); the tunnel and the session were removed" ;;
-      *) die "the screen answered $code without a login (expected 401): refusing to leave it open; the session was removed" ;;
-    esac
+    if [ "${#gate_args[@]}" -gt 0 ]; then
+      # 6. fail closed: the public address must show the e-mail gate; a 401 from the screen means the gate is missing
+      local state="wait"
+      for _ in $(seq 1 25); do
+        state="$(gate_state "$addr/")"
+        [ "$state" = wait ] || break
+        nap
+      done
+      case "$state" in
+        gate) ;;
+        wait) die "the public screen address never showed its e-mail gate; the tunnel and the session were removed" ;;
+        *) die "the public screen address answered without the e-mail gate (the screen's own login is not enough here): refusing to leave it reachable; the tunnel and the session were removed" ;;
+      esac
+    else
+      # 6. fail closed: the public address must answer 401 without the login, or the whole session goes
+      local code="000"
+      for _ in $(seq 1 25); do
+        code="$(http_code "$addr/")"
+        [ "$code" != "401" ] || break
+        case "$code" in 000|404|502|530) ;; *) break ;; esac   # not reachable yet: wait; any other answer: stop looking
+        nap
+      done
+      case "$code" in
+        401) ;;
+        000|404|502|530) die "the public screen address never confirmed its login (last answer $code); the tunnel and the session were removed" ;;
+        *) die "the screen answered $code without a login (expected 401): refusing to leave it open; the session was removed" ;;
+      esac
+    fi
   fi
 
   START_OK=1
@@ -361,7 +428,12 @@ cmd_start() {
   info "session:  $name"
   info "label:    $label"
   if [ "$tunnel" = 1 ]; then
-    info "screen:   $(meta_get "$dir" SCREEN)  (login and password: rbrowser link $name --password)"
+    if [ "${#mails[@]}" -gt 0 ]; then
+      info "screen:   $(meta_get "$dir" SCREEN)  (e-mail gate on; the person enters an allowed address, then the code from the e-mail, then the screen login: rbrowser link $name)"
+      case "$mail_list" in *'*@'*) info "warning:  a *@domain entry lets everyone with an address at that domain pass the e-mail gate; the screen password is the only lock left against them" ;; esac
+    else
+      info "screen:   $(meta_get "$dir" SCREEN)  (--password-only: no e-mail gate; login and password: rbrowser link $name --password)"
+    fi
   else
     info "screen:   none (--no-tunnel): nobody can sign in to this browser"
   fi
@@ -380,6 +452,13 @@ cmd_link() {
   [ -d "$dir" ] || die "no session named \"$name\""
   [ "$(meta_get "$dir" TUNNEL)" = yes ] || die "session \"$name\" runs with --no-tunnel: it has no screen link"
   echo "SCREEN   $(meta_get "$dir" SCREEN)"
+  if [ "$(meta_get "$dir" GATE)" = mail ]; then
+    echo "STEP 1   open the address in a normal browser and enter one of the allowed e-mail addresses: $(meta_get "$dir" ALLOWED_MAILS | sed 's/,/, /g')"
+    echo "STEP 2   enter the one-time code that arrives at that address (the gate needs an interactive browser)"
+    echo "STEP 3   then the screen's own login:"
+  else
+    echo "NOTE     no e-mail gate (--password-only): anyone who has the address reaches the screen login"
+  fi
   echo "LOGIN    $LOGIN_USER"
   if [ "$show" = 1 ]; then
     echo "PASSWORD $(cat "$dir/pw")"
@@ -454,11 +533,20 @@ cmd_status() {
       addr="$(meta_get "$d" SCREEN)"
       code="$(http_code "$addr/")"
       echo "  screen: $addr"
-      case "$code" in
-        401) echo "  lock check: OK, the screen asks for the login (401)" ;;
-        000) echo "  lock check: no answer from the screen address" ;;
-        *) echo "  lock check: WARNING the screen answered $code without a login" ;;
-      esac
+      if [ "$(meta_get "$d" GATE)" = mail ]; then
+        echo "  e-mail gate: allowed $(meta_get "$d" ALLOWED_MAILS | sed 's/,/, /g')"
+        case "$(gate_state "$addr/")" in
+          gate) echo "  lock check: OK, the address asks for an e-mail code first (the tunnel's sign-in)" ;;
+          wait) echo "  lock check: no answer from the screen address" ;;
+          *) echo "  lock check: WARNING the screen address answered without the e-mail gate" ;;
+        esac
+      else
+        case "$code" in
+          401) echo "  lock check: OK, the screen asks for the login (401)" ;;
+          000) echo "  lock check: no answer from the screen address" ;;
+          *) echo "  lock check: WARNING the screen answered $code without a login" ;;
+        esac
+      fi
     else
       echo "  screen: none (--no-tunnel)"
     fi

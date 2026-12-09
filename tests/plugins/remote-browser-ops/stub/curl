@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# A stand-in for curl: records its arguments and answers with the status code in $STUB_PROBE_CODE (default 401).
+# A stand-in for curl: records its arguments and answers with the status code in $STUB_PROBE_CODE (default 401); a probe that asks for the redirect address gets
+# "$STUB_GATE_CODE $STUB_GATE_LOC" (default: 302 to the tunnel's sign-in page).
 S="${STUB_DIR:?the test must set STUB_DIR}"
 US=$'\x1f'
 line="curl$US"
 for a in "$@"; do line="$line$a$US"; done
 printf '%s\n' "$line" >>"$S/calls.log"
-printf '%s' "${STUB_PROBE_CODE:-401}"
+case "$*" in
+  *redirect_url*) printf '%s %s' "${STUB_GATE_CODE:-302}" "${STUB_GATE_LOC-https://login.trycloudflare.com/authorize?hostname=stub-demo-words-here.trycloudflare.com&state=x}" ;;
+  *) printf '%s' "${STUB_PROBE_CODE:-401}" ;;
+esac
 exit 0
