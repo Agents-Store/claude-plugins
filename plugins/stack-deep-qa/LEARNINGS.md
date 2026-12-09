@@ -91,3 +91,17 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 - Plan 3 runs each of these live, none of which has run yet: CATS's native binary in `debian-slim` (shared libraries, `HOME`, the `--no-checkUpdate` spelling); Schemathesis under `--read-only` with `--workdir /out`; the importers on real Schemathesis NDJSON, CATS `Test*.json` and Hurl `report.json`; the twelve Opengrep rules on their bad and good samples; every scanner flag at its pin; the Trivy and OSV-Scanner offline databases on a read-only mount; `HOME=/tmp` with a read-only root; real SARIF and TruffleHog output through `scrub_secrets` and `static_import`.
 **Root cause:** Plan 2 may not run a tool against anything, so the first real run belongs to plan 3.
 **Severity:** Minor
+
+## 2026-12-09 — deep-qa: the first live run of the plan-2 tools (plan 3, task 3)
+
+**Problem:** Every tool of plan 2 had been wired from documentation and recorded fixtures; none had run. The live run on the demo app (OWASP Juice Shop and Mailpit, pinned by digest) found ten places where the code and the real tool disagreed.
+**Fix:**
+- ast-grep `payload-collection` also matched a Payload global and a block (both have a slug and fields): the rule now needs the collection type (`: CollectionConfig`, `satisfies`, `as`) or a place in the `collections` list.
+- The Opengrep `eval` bad sample was hidden by constant propagation (`const code = "1 + 1"; eval(code);`); the other eleven rules matched their samples.
+- Trivy's `update-db` filled the 512 MB `/tmp` with the Java database (now `TMPDIR=/cache/tmp`); zizmor read `/src/.github/workflows` and so named files `ci.yml` (now `/src`).
+- The importers: Opengrep rule ids come as `rules.dq-...`; Trivy's `DS-0002` (with a hyphen) was `sca`, not `iac`; Schemathesis wrote a 1.07 MB line for one failed scenario and the 1 MB line limit skipped exactly that line.
+- CATS empties its `-o` folder, which deleted `invocation.json`, so a CATS candidate could not be replayed (written again after the run); `docker run` exits 125 on an engine error, the guard's code, and the message blamed the guard (now names both causes).
+- Playwright empties its output folder at every run, so the screenshot of a failed flow was gone before `pw_results.py` copied it (`--output` per flow and attempt).
+- Confirmed unchanged: every flag of Schemathesis 4.34.4 (`--include-name`, `--auth-wfc`, the `[auth.wfc]` config, `--workdir /out` under `--read-only`), CATS 15.6.0 (native binary in `debian-slim`, `--no-checkUpdate`, the eight payload-bomb names), Hurl 8.1.0 (`--secrets-file`; the 48 option names equal the list in the code), mitmproxy2swagger 0.15.0, the scanner flags, the `scheme://host:*` origin form of playwright-cli, the resolver-rule block of a redirect hop, and `docker compose` with `HOME` dropped.
+**Root cause:** A fixture follows what the author read; only a run shows what the tool writes and what it does to the folder it is given.
+**Severity:** Major

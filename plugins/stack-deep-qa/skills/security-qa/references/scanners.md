@@ -2,8 +2,8 @@
 
 Seven tools, all read-only over the project, none with a network. Versions come only from `tools.lock.json`; nothing is
 installed or downloaded without the human's yes. Every flag below was read in the source or the documentation of the
-pinned tag (a shallow clone of the tag; no image was pulled and no binary was run). The first live run of every tool is
-the first task of plan 3, and what it must confirm is listed at the end.
+pinned tag (a shallow clone of the tag). The first live run of every tool was task 3 of plan 3; what it confirmed and what
+it changed is listed at the end.
 
 Every container gets `HOME=/tmp` (the root is read-only and a user without a passwd entry has `/` as its home) and
 `DO_NOT_TRACK=1`. `scanner_argv` builds each command; `static_scan.py plan` and `run` use it.
@@ -16,7 +16,7 @@ Every container gets `HOME=/tmp` (the root is read-only and a user without a pas
 | OSV-Scanner 2.7.1, Apache-2.0 | `scan source -r --offline --format sarif --output-file /out/osv.sarif /src` | `cmd/osv-scanner/internal/helper/flags.go` (`--offline` sets `offline-vulnerabilities` and `no-resolve`; `--format`; `--output-file`; the cache folder is `--local-db-path` or `OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY`), `internal/reporter/format.go` (`sarif`) |
 | Syft 1.57.2, Apache-2.0 | `scan dir:/src -o cyclonedx-json=/out/sbom.cdx.json` | `cmd/syft/internal/options/output.go` (`-o <format>=<file>`), `options/update_check.go` and `test/cli/utils_test.go` (`SYFT_CHECK_FOR_APP_UPDATE=false`) |
 | Trivy 0.69.3, Apache-2.0 | `fs --scanners vuln,misconfig,license --format sarif -o /out/trivy.sarif --cache-dir /cache --skip-db-update --skip-java-db-update --skip-check-update --offline-scan --disable-telemetry --skip-version-check /src` | `pkg/flag/db_flags.go`, `rego_flags.go`, `scan_flags.go`, `global_flags.go`, `report_flags.go`; `pkg/commands/app.go` (`fs` uses the memory cache) |
-| zizmor 1.33.1, MIT | `--offline --format sarif /src/.github/workflows` (the report is on standard output) | `crates/zizmor/src/cli.rs` (`--offline`, `--format`), `main.rs` (SARIF exits 0), `output/sarif.rs` |
+| zizmor 1.33.1, MIT | `--offline --format sarif /src` (the report is on standard output; zizmor finds `.github/workflows` itself and writes each path relative to its input) | `crates/zizmor/src/cli.rs` (`--offline`, `--format`), `main.rs` (SARIF exits 0), `output/sarif.rs` |
 | Betterleaks 1.10.1, MIT | `dir /src --report-format sarif --report-path /out/betterleaks.sarif --no-banner --redact=100` | `cmd/root.go` (persistent flags; `--redact` has a bare default of 100), `report/sarif.go` |
 | TruffleHog 3.100.1, AGPL-3.0 | `filesystem /src --json --no-verification --no-update` with `--entrypoint trufflehog` (the report is on standard output) | `main.go` (`--json`, `--no-verification`, `--no-update`), `pkg/output/json.go`, `entrypoint.sh` |
 
@@ -70,9 +70,17 @@ nothing else (its result properties are the rule's tags); TruffleHog puts it in 
 `StructuredData` and `SecretParts`; zizmor's `snippet` is the YAML text of the flagged key, which can hold a hard-coded
 password; Opengrep's `snippet`, `codeFlows` and `fixes` quote the matched code. All of them are dropped.
 
-## Unverified until the live run (plan 3)
+## Confirmed by the live run (plan 3, task 3)
 
 - Opengrep's release binary runs inside `debian-slim` with a read-only root, and loads all twelve rule files.
-- Trivy opens its database from a read-only mount; `--skip-check-update` uses the embedded checks.
-- The exact SARIF each tool prints for a real project (the fixtures follow the output code at the pins).
+- Trivy and OSV-Scanner read their databases from a read-only mount with no network; `--skip-check-update` uses the embedded
+  checks. The databases are about 3.4 GB (Trivy, with the Java database) and 250 MB (OSV-Scanner).
+- Every flag of the table above is accepted at its pin, with `HOME=/tmp` and a read-only root. What the run changed:
+  zizmor reads `/src`, not `/src/.github/workflows`, because it writes each path relative to its input; Trivy's `update-db`
+  unpacks into a `tmp` folder of the cache mount (`TMPDIR=/cache/tmp`), because the Java database does not fit the 512 MB `/tmp`;
+  the importer strips the `rules.` prefix of an Opengrep rule id and reads Trivy's `DS-0002` as `iac`.
+- The SARIF and NDJSON of the real tools are recorded as fixtures under `tests/fixtures/*/live/`.
+
+## Still open
+
 - A killed scan leaves its container running until `--rm` fires: the runner kills the `docker` client on a timeout.

@@ -21,7 +21,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" cats --run "$RUN
 | `-p/--paths` | comma-separated contract paths | `args/FilterArguments.java` |
 | `-o/--output`, `--reportFormat JUNIT` | the report folder `/out`; `JUNIT` writes `Test<N>.json` and `cats-summary-report.json`, and no JS assets (the XML is never parsed) | `args/ReportingArguments.java`; `report/TestCaseExporter.java` |
 | `-H Authorization=$$DQ_AUTH` | the token, expanded from the environment of the guard child (`DQ_AUTH=Bearer <token>`); CATS has no secrets file for headers | `dsl/CatsDSLParser.java` (`$$` prefix), `dsl/impl/EnvVariableParser.java`, `io/ServiceCaller.java` |
-| `--no-checkUpdate` | no release lookup; the `--no-` spelling is picocli's default negation of a negatable option and is unverified until the live run of plan 3 | `args/ReportingArguments.java` |
+| `--no-checkUpdate` | no release lookup; the `--no-` spelling is picocli's default negation of a negatable option, accepted by the binary (live run, plan 3 task 3) | `args/ReportingArguments.java` |
 
 ## Rulings
 
@@ -29,14 +29,16 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" cats --run "$RUN
   `Large` together with `Headers`, `Values` or `Strings`: `LargeNumberOfRandomAlphanumericHeaders`,
   `LargeNumberOfRandomHeaders`, `VeryLargeDecimalsInNumericFields`, `VeryLargeIntegersInNumericFields`,
   `VeryLargeStringsInFields`, `VeryLargeStringsInHeaders`, `VeryLargeUnicodeStringsInFields`,
-  `VeryLargeUnicodeStringsInHeaders`. The list comes from the source, not from `cats list --fuzzers` (no binary was run);
-  regenerate it at the next CATS pin.
+  `VeryLargeUnicodeStringsInHeaders`. The list comes from the source and `cats list -f` of the pinned binary shows the same eight names (live run, plan 3
+  task 3); regenerate it at the next CATS pin.
 - **Overflow fuzzers stay active.** `OverflowArraySizeFields` and `OverflowMapSizeFields` are size based but test whether the
   API enforces `maxItems`, which is a validation finding and not a payload bomb.
 - **Report format.** `HTML_ONLY`, `HTML_JS`, `HTML_JS_CLUSTERS` and `JUNIT` all write the summary and the test files. `WFC_REPORT`
   writes `report.json` and the test files but no summary, so it is not used.
-- **Not verified without running the binary** (plan 3's first task): the native binary inside `debian-slim` (shared libraries, an
-  unwritable home), the `--no-checkUpdate` spelling, and a Docker exit 125 that looks like the guard's own refusal.
+- **Verified on a live run** (plan 3, task 3): the native binary runs inside `debian-slim` as the caller's user with a read-only
+  root and no home (no shared library is missing), and `--no-checkUpdate` is accepted. CATS empties its `-o` folder when it starts,
+  so `api_cmd.py` writes `invocation.json` again when the run is over. A Docker exit 125 (the engine could not start the container)
+  has the guard's own code; the message of `api_cmd.py` names both causes and carries Docker's text.
 - A spec or a file outside the project is mounted read-only as given; a name must match `[A-Za-z0-9._-]` because it becomes a
   container path.
 

@@ -28,7 +28,7 @@ its schema (`/openapi.json`) and is recorded as `spec_path`, never beside `spec`
 | `--phases` | any of `examples`, `coverage`, `fuzzing`, `stateful` | `cli/commands/run/__init__.py` |
 | `--checks` | check names, such as `object_level_authorization` | `cli/options.py`; `docs/reference/checks.md` |
 | `--max-examples`, `--seed` | the size of the run and the seed a replay repeats | `cli/options.py` |
-| `--include-name 'METHOD /path'` | one operation by its path template (the `--operation` option; repeats are de-duplicated, as duplicates are a usage error) | `cli/commands/run/filters.py` (a hidden option, absent from `--help`) |
+| `--include-name 'METHOD /path'` | one operation by its path template (the `--operation` option; repeats are de-duplicated, as duplicates are a usage error) | `cli/commands/run/filters.py` (a hidden option, absent from `--help`; accepted by 4.34.4 on a live run) |
 | `--workdir /out` (docker) | a writable working folder under `--read-only`, because TraceCov writes `schema-coverage.html` into the cwd | `Dockerfile`; `docs/guides/coverage.md` |
 
 ## Rulings

@@ -163,7 +163,7 @@ Read these before trusting a run.
 - **The `playwright-cli` config is not a boundary.** Its `allowedOrigins` list does not cover redirects, as its own README says. The boundary is the guard wrapper around every call, the route policy of the spec fixture (origins, WebSockets, service workers) and the host-resolver rule. A bare `playwright-cli` call outside the guard is not logged, and in Claude Code the hook asks before it.
 - **Scanner request rate.** The guard's token bucket counts one action per wrapped run, not one per request. The rate of Schemathesis, CATS and Hurl comes from the tool's own flags, set from the slowest scope rate that covers the target, and nothing else slows a scanner down. They run only inside the sandbox; network-level limits for anything else arrive with plan 3.
 - **Consent inside a wrapper.** The hook recognises `--yes` only as one whole word in a plain command. It does not read it inside `qa_guard.py run -- ...` or `python3 -m codify`, so on those forms the rule in the skill (ask the human first) is the only barrier.
-- **Static scans are only as good as their rules.** Our twelve Opengrep rules have not run on a real binary yet, and every scanner flag was checked against upstream source, not against a live run. Treat a clean static scan as "nothing found by these rules", not as "no vulnerability".
+- **Static scans are only as good as their rules.** Our twelve Opengrep rules matched their samples on a real binary, but they are twelve rules, and every scanner flag was run live only against a small demo project. Treat a clean static scan as "nothing found by these rules", not as "no vulnerability".
 
 ## Environment variables
 

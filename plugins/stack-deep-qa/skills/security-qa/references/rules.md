@@ -38,5 +38,7 @@ every rule against that list. `metadata.cwe` is `CWE-<n>` and nothing else, so t
    installed (`provision.py install --tool opengrep --yes`) the same test also scans every sample.
 4. A rule that cannot be written with the operators above waits until the list is extended and checked at the pin.
 
-The rules were written without a binary on hand: none has been run yet. Plan 3's live run scans every sample, and a rule
-that misses its bad sample or hits its good one is fixed there.
+The rules were written without a binary on hand. The live run of plan 3 (task 3) scanned every sample with Opengrep 2.1.0 in
+`debian-slim`: all twelve match their bad sample and not their good one. Opengrep propagates constants, so a bad sample must
+not take its value from a literal in the same file (`const code = "1 + 1"; eval(code);` is `eval("1 + 1")` to `pattern-not`).
+Its findings name a rule after the config path (`rules.dq-...`); the importer strips that prefix.
