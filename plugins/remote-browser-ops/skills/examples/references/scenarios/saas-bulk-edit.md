@@ -27,7 +27,9 @@ orchestrator asks the person.
 When both have reported:
 
 ```bash
-rbrowser stop --all-mine
+rbrowser stop admin-a
+rbrowser stop admin-b
 ```
 
-removes both sessions and their directories.
+removes both sessions and their directories. Each session is stopped by name: `rbrowser stop --all-mine` would also end
+every other session of the same user, including those of other agents.

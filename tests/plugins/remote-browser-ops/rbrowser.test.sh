@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Safety tests of rbrowser: what it asks Docker to do, never a real container. Each block is one property of the
-# plugin's safety contract (the brief of STACKMAKER-112); the comment names it.
+# plugin's safety contract; the comment names it.
 set -u
 . "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
@@ -19,11 +19,18 @@ check "env file exists" test -f "$ENVF"
 assert_eq "env file mode is 600" 600 "$(stat -c %a "$ENVF")"
 assert_eq "session directory mode is 700" 700 "$(stat -c %a "$(sdir alpha)")"
 assert_eq "meta file mode is 600" 600 "$(stat -c %a "$(sdir alpha)/meta")"
-PW="$(sed -n 's/^PASSWORD=//p' "$ENVF")"
+PWF="$(sdir alpha)/pw"
+check "password file exists" test -f "$PWF"
+assert_eq "password file mode is 600" 600 "$(stat -c %a "$PWF")"
+PW="$(cat "$PWF")"
 check "password has 20 or more characters" test "${#PW}" -ge 20
 check "password is letters and digits only" bash -c "[[ '$PW' =~ ^[A-Za-z0-9]+$ ]]"
 BROWSER_RUN="$(run_call_for lscr.io/linuxserver/chromium)"
-check "the browser gets its secrets through --env-file" has_arg "$BROWSER_RUN" "$ENVF"
+check "the browser gets its settings through --env-file" has_arg "$BROWSER_RUN" "$ENVF"
+check_not "the password is not in the env file" grep -qF "$PW" "$ENVF"
+check_not "the env file has no PASSWORD key" grep -q '^PASSWORD=' "$ENVF"
+check "the env file points the image at the mounted password file" grep -qx 'FILE__PASSWORD=/tmp/rbo-password' "$ENVF"
+check "the password file is mounted read-only into the browser" has_arg "$BROWSER_RUN" "$PWF:/tmp/rbo-password:ro"
 check "the browser run uses the --env-file flag" has_arg "$BROWSER_RUN" "--env-file"
 check_not "the password is in no argument of any docker or curl call" grep -qF "$PW" "$CALLS"
 assert_not_contains "start does not print the password" "$OUT" "$PW"
@@ -36,7 +43,7 @@ run "$RBROWSER" link alpha --password
 assert_contains "link --password prints it on request" "$OUT" "PASSWORD $PW"
 reset_world
 start --name beta
-PW2="$(sed -n 's/^PASSWORD=//p' "$(sdir beta)/env")"
+PW2="$(cat "$(sdir beta)/pw")"
 check "two sessions get different passwords" test "$PW" != "$PW2"
 check "the env file carries the debugging flag and the language" grep -q '^CHROME_CLI=--remote-debugging-port=9222 --user-data-dir=/config/cdp-profile --lang=en-US about:blank$' "$(sdir beta)/env"
 
@@ -44,10 +51,10 @@ check "the env file carries the debugging flag and the language" grep -q '^CHROM
 reset_world
 start --name gamma
 ALL_RUNS="$(calls_of run)"
-check_not "no run call publishes a port (-p)" bash -c "grep -F '${US}-p${US}' <<<\"\$1\"" _ "$ALL_RUNS"
-check_not "no run call has --publish" bash -c "grep -E -- '${US}--publish(=[^${US}]*)?${US}' <<<\"\$1\"" _ "$ALL_RUNS"
-check_not "no run call has -P" bash -c "grep -F '${US}-P${US}' <<<\"\$1\"" _ "$ALL_RUNS"
-check_not "no run call has --publish-all" bash -c "grep -F '${US}--publish-all${US}' <<<\"\$1\"" _ "$ALL_RUNS"
+# every argument of every run call is looked at: -p..., --publish..., -P are all port publishing
+published_args() { awk -F"$US" '{ for (i = 1; i <= NF; i++) if ($i ~ /^-p/ || $i ~ /^--publish/ || $i == "-P") print $i }' <<<"$1"; }
+assert_eq "no run call has an argument that publishes a port" "" "$(published_args "$ALL_RUNS")"
+check "the publish detector sees -p8080:80" bash -c "[ -n \"\$(awk -F'$US' '{ for (i = 1; i <= NF; i++) if (\$i ~ /^-p/ || \$i ~ /^--publish/ || \$i == \"-P\") print \$i }' <<<'docker${US}run${US}-p8080:80${US}x')\" ]"
 TUNNEL_RUN="$(run_call_for cloudflare/cloudflared)"
 check "the tunnel call exists" test -n "$TUNNEL_RUN"
 check "the tunnel targets the screen address only" has_arg "$TUNNEL_RUN" "http://127.0.0.1:3000"
@@ -109,7 +116,7 @@ start --name eps
 BROWSER_RUN="$(run_call_for lscr.io/linuxserver/chromium)"
 check "the profile directory is a tmpfs" has_arg "$BROWSER_RUN" "/config:rw,size=3g"
 check "the tmpfs flag is --tmpfs" has_arg "$BROWSER_RUN" "--tmpfs"
-check_not "the browser has no volume or mount at all" grep -qE "${US}(-v|--volume|--mount)(=|${US})" <<<"$BROWSER_RUN"
+assert_eq "the browser's only mount is the read-only password file" 1 "$(grep -oE "${US}(-v|--volume|--mount)(=|${US})" <<<"$BROWSER_RUN" | wc -l | tr -d ' ')"
 check_not "the browser's configuration directory is no bind mount" grep -qE "/config:/|:/config" <<<"${BROWSER_RUN//\/config:rw,size=3g/}"
 DRIVER_RUN="$(run_call_for node:)"
 check "only the work directory is mounted into the driver" has_arg "$DRIVER_RUN" "$(sdir eps)/w:/w"
@@ -228,7 +235,7 @@ done
 reset_world
 run "$RBROWSER" start --name sigma
 assert_eq "a start with both checks passing succeeds" 0 "$RC"
-check_not "the password is in no argument of the local lock check" bash -c "grep -F \"127.0.0.1:3000\" \"$CALLS\" | grep -qF \"$(sed -n 's/^PASSWORD=//p' "$(sdir sigma)/env")\""
+check_not "the password is in no argument of the local lock check" bash -c "grep -F \"127.0.0.1:3000\" \"$CALLS\" | grep -qF \"$(cat "$(sdir sigma)/pw")\""
 reset_world
 STUB_PROBE_CODE=401 run "$RBROWSER" start --name omicron
 assert_eq "a locked screen (401) passes" 0 "$RC"
@@ -321,11 +328,129 @@ run "$RBROWSER" path drv
 assert_eq "path prints the work directory" "$(sdir drv)/w" "$OUT"
 check "the driver files are in the work directory" test -f "$(sdir drv)/w/drive.mjs" -a -f "$(sdir drv)/w/lib.mjs" -a -f "$(sdir drv)/w/package-lock.json"
 
-# ---- 16. the screen-lock hardening reaches the browser
+# ---- 16. the screen's hardening reaches the browser: no command channel, no sudo, uploads only
 reset_world
 start --name hard
-for v in DISABLE_SUDO=true DISABLE_TERMINALS=true SELKIES_ENABLE_SHARING=false CUSTOM_USER=signin; do
-  check "the env file sets $v" grep -qx "$v" "$(sdir hard)/env"
+HENV="$(sdir hard)/env"
+for v in HARDEN_DESKTOP=true DISABLE_SUDO=true DISABLE_TERMINALS=true DISABLE_OPEN_TOOLS=true SELKIES_COMMAND_ENABLED=false \
+         SELKIES_FILE_TRANSFERS=upload SELKIES_ENABLE_SHARING=false CUSTOM_USER=signin FILE__PASSWORD=/tmp/rbo-password; do
+  check "the env file sets $v" grep -qx "$v" "$HENV"
 done
+check_not "downloads to the person's machine are not enabled" grep -qE '^SELKIES_FILE_TRANSFERS=.*download' "$HENV"
+# exactly the expected keys: nothing from the caller's environment and nothing unreviewed
+EXPECTED_KEYS="CHROME_CLI CUSTOM_USER DISABLE_OPEN_TOOLS DISABLE_SUDO DISABLE_TERMINALS FILE__PASSWORD HARDEN_DESKTOP PGID PUID SELKIES_COMMAND_ENABLED SELKIES_ENABLE_SHARING SELKIES_FILE_TRANSFERS SELKIES_UI_SIDEBAR_SHOW_FILES TITLE TZ"
+assert_eq "the env file holds exactly the expected keys" "$EXPECTED_KEYS" "$(cut -d= -f1 "$HENV" | sort | tr '\n' ' ' | sed 's/ $//')"
+check_not "the caller's secret is not in the env file" grep -qF "$SECRET_ENV_VALUE" "$HENV"
+check_not "the caller's secret is in no file of the session" grep -rqF "$SECRET_ENV_VALUE" "$(sdir hard)"
+check_not "the password is in no env line" grep -qF "$(cat "$(sdir hard)/pw")" "$HENV"
+
+# ---- 17. the time limit is enforced by every command, and an expired session is not driven
+for cmd in "status" "path live" "link live" "stop live2" "start fresh"; do
+  reset_world
+  start --name old --ttl 1; start --name live; start --name live2
+  sed -i 's/^EXPIRES=.*/EXPIRES=1/' "$(sdir old)/meta"
+  # shellcheck disable=SC2086
+  run "$RBROWSER" $cmd
+  check "'$cmd' reaps the expired session (directory)" test ! -e "$(sdir old)"
+  assert_eq "'$cmd' reaps the expired session (containers)" 0 "$(grep -l "rbo.session=old-" "$STUB_DIR"/ct/* 2>/dev/null | wc -l | tr -d ' ')"
+  check "'$cmd' leaves the other sessions alone" test -d "$(sdir live)"
+done
+reset_world
+start --name old --ttl 1; start --name live
+sed -i 's/^EXPIRES=.*/EXPIRES=1/' "$(sdir old)/meta"
+run "$RBROWSER" stop old
+assert_eq "stop of an expired session by name still works" 0 "$RC"
+assert_contains "and says it was stopped" "$OUT" "stopped old"
+# an expired session whose containers survive is not driven
+reset_world
+start --name old --ttl 1
+sed -i 's/^EXPIRES=.*/EXPIRES=1/' "$(sdir old)/meta"
+export STUB_RM_KEEP="$(grep -l "rbo.session=old-" "$STUB_DIR"/ct/* | xargs -n1 basename | tr '\n' ' ')"
+: >"$CALLS"
+run "$RBROWSER" drive old tabs
+assert_eq "drive on an expired session fails" 1 "$RC"
+assert_contains "and says why" "$OUT" "ran out of time"
+check_not "the driver was not called" grep -qF "drive.mjs" "$CALLS"
+unset STUB_RM_KEEP
+
+# ---- 18. errors on the way out: survivors keep the directory, one failure does not stop the rest
+reset_world
+start --name keep1
+KEEP_IDS="$(grep -l "rbo.session=keep1-" "$STUB_DIR"/ct/* | xargs -n1 basename | tr '\n' ' ')"
+export STUB_RM_KEEP="$KEEP_IDS"
+run "$RBROWSER" stop keep1
+assert_eq "stop fails when containers survive" 1 "$RC"
+assert_contains "and says so" "$OUT" "survived"
+check "the directory is kept for another try" test -d "$(sdir keep1)"
+unset STUB_RM_KEEP
+run "$RBROWSER" stop keep1
+assert_eq "a second stop finishes the job" 0 "$RC"
+check "and removes the directory" test ! -e "$(sdir keep1)"
+# --all-mine goes on past a failing session
+reset_world
+start --name bad1; start --name good1
+export STUB_RM_KEEP="$(grep -l "rbo.session=bad1-" "$STUB_DIR"/ct/* | xargs -n1 basename | tr '\n' ' ')"
+run "$RBROWSER" stop --all-mine
+assert_eq "--all-mine exits non-zero when one session failed" 1 "$RC"
+check "--all-mine still stopped the next session (directory)" test ! -e "$(sdir good1)"
+assert_eq "--all-mine still stopped the next session (containers)" 0 "$(grep -l "rbo.session=good1-" "$STUB_DIR"/ct/* 2>/dev/null | wc -l | tr -d ' ')"
+check "the failing session is kept" test -d "$(sdir bad1)"
+unset STUB_RM_KEEP
+# the reaper does not die on a session it cannot stop
+reset_world
+start --name old --ttl 1; start --name live
+sed -i 's/^EXPIRES=.*/EXPIRES=1/' "$(sdir old)/meta"
+export STUB_RM_KEEP="$(grep -l "rbo.session=old-" "$STUB_DIR"/ct/* | xargs -n1 basename | tr '\n' ' ')"
+run "$RBROWSER" status live
+assert_eq "status still works when the reaper cannot stop an expired session" 0 "$RC"
+assert_contains "and still reports the live one" "$OUT" "SESSION  live"
+unset STUB_RM_KEEP
+# a failed start whose containers cannot be removed keeps its directory
+reset_world
+export STUB_RM_KEEP="$(printf 'c%063d' 1)"
+STUB_CDP_RC=1 run "$RBROWSER" start --name stuck
+assert_eq "a failed start fails" 1 "$RC"
+check "its directory is kept while a container survived" test -d "$(sdir stuck)"
+assert_contains "and it says how to finish" "$OUT" "rbrowser stop stuck"
+unset STUB_RM_KEEP
+run "$RBROWSER" stop stuck
+assert_eq "stop then cleans it" 0 "$RC"
+
+# ---- 19. the state directory: created 700 by the script, never chmod-ed, never a foreign one
+reset_world
+start --name root1
+assert_eq "a new state directory is created with mode 700" 700 "$(stat -c %a "$RBROWSER_STATE_DIR")"
+DECOY="$T_TMP/decoy-root"
+mkdir "$DECOY"; chmod 755 "$DECOY"
+RBROWSER_STATE_DIR="$DECOY" run "$RBROWSER" start --name own1
+assert_eq "an existing directory of mine is used" 0 "$RC"
+assert_eq "and its mode is left alone" 755 "$(stat -c %a "$DECOY")"
+rm -rf "${DECOY:?}"; mkdir "$DECOY"; chmod 755 "$DECOY"
+if [ "$(id -u)" = 0 ]; then
+  chown 12345 "$DECOY"
+  RBROWSER_STATE_DIR="$DECOY" run "$RBROWSER" start --name foreign1
+  assert_eq "a state directory owned by someone else is refused" 1 "$RC"
+  assert_contains "with a clear message" "$OUT" "not owned by you"
+  assert_eq "its mode is not touched" 755 "$(stat -c %a "$DECOY")"
+  check "no session was created in it" test -z "$(ls -A "$DECOY")"
+  RBROWSER_STATE_DIR="$DECOY" run "$RBROWSER" status
+  assert_eq "status refuses it too" 1 "$RC"
+else
+  ok "(skipped: the foreign-owner case needs root to chown a decoy)"
+fi
+rm -rf "${DECOY:?}"; mkdir "$T_TMP/real-root"; ln -s "$T_TMP/real-root" "$DECOY"
+RBROWSER_STATE_DIR="$DECOY" run "$RBROWSER" start --name link1
+assert_eq "a state directory that is a symbolic link is refused" 1 "$RC"
+check "nothing was created behind the link" test -z "$(ls -A "$T_TMP/real-root")"
+
+# ---- 20. pin check: the tag is what follows the colon in the last path segment
+reset_world
+RBROWSER_BROWSER_IMAGE="localhost:5000/chromium" run "$RBROWSER" start --name pin1
+assert_eq "an image with only a registry port is not pinned" 1 "$RC"
+assert_contains "and the refusal says so" "$OUT" "not pinned"
+RBROWSER_BROWSER_IMAGE="registry.example.com:5000/team/chromium:latest" run "$RBROWSER" start --name pin2
+assert_eq "a latest tag behind a registry port is refused" 1 "$RC"
+RBROWSER_BROWSER_IMAGE="localhost:5000/chromium:1.2.3-ls1" run "$RBROWSER" start --name pin3
+assert_eq "a registry port plus a version tag is accepted" 0 "$RC"
 
 t_summary

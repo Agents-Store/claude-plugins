@@ -63,7 +63,12 @@ case "$sub" in
     ;;
   rm)
     [ -z "${STUB_RM_FAIL:-}" ] || exit 1
-    for a in "$@"; do case "$a" in -*) ;; *) rm -f "$S/ct/$a" ;; esac; done
+    # STUB_RM_KEEP: ids that `rm` reports as done but that survive (a container that cannot be removed)
+    for a in "$@"; do
+      case "$a" in -*) continue ;; esac
+      case " ${STUB_RM_KEEP:-} " in *" $a "*) continue ;; esac
+      rm -f "$S/ct/$a"
+    done
     ;;
   exec)
     while [ $# -gt 0 ]; do

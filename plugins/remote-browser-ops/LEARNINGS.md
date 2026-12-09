@@ -1,3 +1,17 @@
+## 2026-12-09 — remote-browser: the screen of the base image accepts commands unless it is hardened
+
+**Problem:** The browser's screen was protected by a password but still accepted shell-like command messages from whoever held the link and the password: the base image's init script writes `SELKIES_COMMAND_ENABLED=true` unless `HARDEN_DESKTOP=true` is set or the variable is already set, and the first version set only `DISABLE_SUDO`, `DISABLE_TERMINALS`, `DISABLE_OPEN_TOOLS` and `SELKIES_ENABLE_SHARING`.
+**Fix:** The env file now sets `HARDEN_DESKTOP=true` and, explicitly, `SELKIES_COMMAND_ENABLED=false`. File transfers are decided on purpose: `SELKIES_FILE_TRANSFERS=upload` with the files sidebar shown (consoles ask for uploads), no download to the person's machine. A real run printed `false` for the command switch in the container's s6 environment directory.
+**Root cause:** Hardening switches were picked by name instead of read against the image's init scripts and its defaults table.
+**Severity:** Major
+
+## 2026-12-09 — remote-browser: pass the password as a file, not as an environment value
+
+**Problem:** The password sat in the env file and therefore in `docker inspect` of the browser container.
+**Fix:** The password lives in its own 0600 file, mounted read-only into the browser; the env file carries only `FILE__PASSWORD=<path>`, which the linuxserver base image reads at start. `docker inspect` no longer shows it, and the tunnel-lock check feeds it to curl through stdin. The mount path is under `/tmp` inside the container.
+**Root cause:** `--env-file` keeps the value off the command line but not out of the container's configuration.
+**Severity:** Minor
+
 ## 2026-12-09 — remote-browser: a tunnel whose lock was never proven must not stay up
 
 **Problem:** The first version accepted a 401 from the public tunnel address but, for 000, 404, 502 and 530, only printed a warning and left the session running, so a tunnel could stay open with its login never proven.

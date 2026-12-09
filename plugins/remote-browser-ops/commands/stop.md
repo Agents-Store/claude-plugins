@@ -14,6 +14,8 @@ containers. Copy anything you want to keep out of the work directory first (`rbr
 ${CLAUDE_PLUGIN_ROOT}/scripts/rbrowser stop $ARGUMENTS
 ```
 
-`--all-mine` ends every session of this user and also removes labelled containers whose session directory is gone.
+Stop the sessions you started by name. `--all-mine` is a cleanup: it ends every session of this user, including those
+that other agents started (on a server where every agent runs as one user, that means all of them), and also removes
+labelled containers whose session directory is gone. It goes on past a session it cannot stop and exits non-zero at the end.
 Afterwards `${CLAUDE_PLUGIN_ROOT}/scripts/rbrowser status` should say "no sessions". Tell the person the browser is
 gone.

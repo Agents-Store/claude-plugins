@@ -15,4 +15,5 @@ ${CLAUDE_PLUGIN_ROOT}/scripts/rbrowser status $ARGUMENTS
 ```
 
 Offer the next step only when it applies: a lock check that is not OK - `/remote-browser-ops:stop <name>` and report it;
-an ORPHAN line or a session nobody uses - `/remote-browser-ops:stop --all-mine`.
+an ORPHAN line - `/remote-browser-ops:stop --all-mine` (it ends every session of this user, other agents' too); a session
+nobody uses - `/remote-browser-ops:stop <name>`.

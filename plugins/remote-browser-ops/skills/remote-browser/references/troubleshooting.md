@@ -13,4 +13,4 @@
 | `drive` prints `ERROR ... Timeout` | the page is still loading, or a dialog is open | `drive <name> shot now`, look at it, then `waitfor` a text or press Escape |
 | `drive` prints `no tab whose address contains` | the person navigated away or the tab closed | `drive <name> tabs`, then pick another substring with `--tab` |
 | `status` shows fewer containers than expected | a container exited | `stop` the session and start a new one; the person has to sign in again |
-| Leftover containers after a crash | the session directory was deleted by hand | `rbrowser status` lists them as ORPHAN; `rbrowser stop --all-mine` removes them by label |
+| Leftover containers after a crash | the session directory was deleted by hand | `rbrowser status` lists them as ORPHAN; `rbrowser stop --all-mine` (which also ends your other sessions) removes them by label |

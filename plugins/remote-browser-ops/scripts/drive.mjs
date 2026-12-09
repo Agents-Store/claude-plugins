@@ -33,18 +33,19 @@
 //   wait <ms>                     pause
 //   waitfor <text>                wait until the text is visible
 //
-// Secrets: type, typekeys and fill refuse a password, one-time code, PIN or card field and exit with 3.
-// The person types those on the screen link. `eval` and `run` are explicit power tools and are not
-// filtered: the rules of the agent and the person watching the screen are the guard there.
+// Secrets: type, typekeys and fill refuse a password, one-time code, PIN, token, key or card field, and press
+// refuses a printable key while such a field has the focus (exit 3). The person types those on the screen link.
+// `eval` and `run` refuse code that reads cookies or browser storage (exit 3); otherwise they are power tools and
+// not filtered: the rules of the agent and the person watching the screen are the guard there.
+// A value is required for type, typekeys and fill (use "" to clear a field on purpose).
 //
 // Environment (all optional): RB_TAB, RB_N, RB_WAIT (settle pause in ms, default 1200), RB_TIMEOUT (whole
 // call, ms, default 90000), RB_ACTION_TIMEOUT (one action, ms, default 15000), RB_QUIET=1 (no URL line),
 // RB_HOST_W (the work dir as the host sees it, for the path printed by `shot`).
 
-import { chromium } from 'playwright-core';
 import fs from 'node:fs';
 import path from 'node:path';
-import { SAFE_URL, cap, compactAria, looksSecret } from './lib.mjs';
+import { FORBIDDEN_CODE, SAFE_URL, cap, compactAria, isPrintableKey, looksSecret } from './lib.mjs';
 
 const CDP_PORT = process.env.RB_CDP_PORT ?? '9222';
 const CDP = `http://127.0.0.1:${CDP_PORT}`; // loopback of the shared network namespace, never published
@@ -88,6 +89,34 @@ if (!cmd || cmd === 'help' || cmd === '--help') {
   process.exit(0);
 }
 
+// Checks that need no browser run first: a usage error or a refused snippet never touches the page.
+const REFUSED_CODE = (what) => `REFUSED: ${what} may not read cookies or browser storage (cookies, storageState, document.cookie, localStorage, sessionStorage, indexedDB).`;
+if (['type', 'typekeys', 'fill'].includes(cmd) && b === undefined) {
+  fail(2, `usage: ${cmd} <label> <value>  (pass "" as the value to clear a field on purpose)`);
+  process.exit(process.exitCode);
+}
+if (cmd === 'eval' && FORBIDDEN_CODE.test(a ?? '')) {
+  fail(3, REFUSED_CODE('eval'));
+  process.exit(process.exitCode);
+}
+let runCode = '';
+if (cmd === 'run') {
+  if (!a) {
+    fail(2, 'usage: run <file|->');
+    process.exit(process.exitCode);
+  }
+  if (a !== '-' && !path.resolve(W, a).startsWith(`${path.resolve(W)}${path.sep}`)) {
+    fail(2, 'run: the file must be inside the work directory');
+    process.exit(process.exitCode);
+  }
+  runCode = a === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(path.join(W, a), 'utf8');
+  if (FORBIDDEN_CODE.test(runCode)) {
+    fail(3, REFUSED_CODE('run'));
+    process.exit(process.exitCode);
+  }
+}
+
+const { chromium } = await import('playwright-core');
 const browser = await chromium.connectOverCDP(CDP);
 try {
   const ctx = browser.contexts()[0];
@@ -241,10 +270,31 @@ try {
       console.log(`OK selected "${b}"`);
       break;
     }
-    case 'press':
+    case 'press': {
+      if (!a) throw Object.assign(new Error('usage: press <key>'), { code: 2 });
+      if (isPrintableKey(a)) {
+        // a printable key goes into whatever field has the focus: never into a secret field
+        const info = await page.evaluate(() => {
+          let el = document.activeElement;
+          while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+          if (!el || el === document.body) return null;
+          const lab = (el.labels && el.labels[0] ? el.labels[0].innerText : '') || el.getAttribute('aria-label') || '';
+          return {
+            label: lab,
+            type: el.type ?? '',
+            ac: el.autocomplete ?? '',
+            attrs: [el.name, el.id, el.getAttribute('aria-label'), el.placeholder].filter(Boolean).join(' '),
+          };
+        }).catch(() => null);
+        if (info && looksSecret(info.label, info)) {
+          fail(3, 'REFUSED: the focused field looks like a password, code, PIN, token or card field. The person types it on the screen link.');
+          break;
+        }
+      }
       await page.keyboard.press(a);
       console.log(`OK pressed ${a}`);
       break;
+    }
     case 'aria': {
       const snap = await page.locator(a || 'body').first().ariaSnapshot();
       console.log(cap(process.env.RB_ARIA_RAW ? snap : compactAria(snap), ARIA_CAP));
@@ -267,7 +317,7 @@ try {
       console.log(cap(JSON.stringify(await page.evaluate(a)) ?? 'undefined', ARIA_CAP));
       break;
     case 'run': {
-      const code = a === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(path.join(W, a), 'utf8');
+      const code = runCode;
       const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
       const out = await new AsyncFunction('page', code)(page);
       console.log(cap(typeof out === 'string' ? out : (JSON.stringify(out) ?? 'undefined'), ARIA_CAP));

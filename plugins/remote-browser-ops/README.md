@@ -33,7 +33,7 @@ All three carry the label `rbo.session=<id>`; nothing is published with `-p`.
 |---|---|
 | `/remote-browser-ops:start [--name N] [--url U] [--lang L] [--tz Z] [--ttl H] [--no-tunnel]` | Start a session, then hand the link to the person |
 | `/remote-browser-ops:status [name]` | Containers, time left, the screen address, a lock check |
-| `/remote-browser-ops:stop <name> \| --all-mine` | Remove the containers (by label) and the session directory |
+| `/remote-browser-ops:stop <name> \| --all-mine` | Remove the containers (by label) and the session directory; `--all-mine` is a cleanup that also ends other agents' sessions of the same user |
 
 The script behind them: `scripts/rbrowser` (`start`, `link`, `drive`, `status`, `path`, `stop`). `rbrowser help` lists
 the options.
@@ -49,7 +49,7 @@ the options.
 
 ## Safety in short
 
-- The password is random, lives in a 0600 file, goes to Docker with `--env-file`, and is shown only when asked
+- The password is random, lives in a 0600 file mounted read-only into the browser (image `FILE__PASSWORD`; not in `docker inspect`, not in the env file), and is shown only when asked
   (`rbrowser link <name> --password`).
 - The debugging port is never published or tunnelled; the tunnel targets only the screen; `start` fails closed: the screen must prove its
   login on the loopback before the tunnel starts and on the public address after, otherwise everything is removed.

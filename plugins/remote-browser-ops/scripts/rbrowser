@@ -39,6 +39,8 @@ SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 STATE_ROOT="${RBROWSER_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/remote-browser-ops}"
 OWNER_ID="$(id -u)"
 
+PASS_MOUNT="/tmp/rbo-password"   # where the 0600 password file appears inside the browser container
+
 die() { echo "rbrowser: $*" >&2; exit 1; }
 warn() { echo "rbrowser: WARNING: $*" >&2; }
 info() { echo "$*"; }
@@ -49,6 +51,18 @@ usage() {
 
 # ---- small helpers -----------------------------------------------------------------------------------
 need_docker() { command -v docker >/dev/null 2>&1 || die "docker is not installed or not on PATH"; }
+
+file_owner() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1" 2>/dev/null; }
+
+# The state root is only ever created (mode 700) by this script. One that already exists must be a real
+# directory owned by the caller: its mode is left alone, and a foreign one is refused, because the reaper and
+# `stop` act on the session directories found in it.
+check_state_root() {
+  [ -e "$STATE_ROOT" ] || [ -L "$STATE_ROOT" ] || return 0
+  [ ! -L "$STATE_ROOT" ] || die "the state directory $STATE_ROOT is a symbolic link: refusing to use it"
+  [ -d "$STATE_ROOT" ] || die "the state path $STATE_ROOT is not a directory"
+  [ "$(file_owner "$STATE_ROOT")" = "$OWNER_ID" ] || die "the state directory $STATE_ROOT is not owned by you (uid $OWNER_ID): refusing to use it"
+}
 
 valid_name() { [[ "${1:-}" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]]; }
 
@@ -101,11 +115,14 @@ teardown_label() { # teardown_label <id> : remove every container that carries t
   local id="${1:?session id required}" ids=()
   mapfile -t ids < <(session_containers "$id")
   if [ "${#ids[@]}" -gt 0 ] && [ -n "${ids[0]}" ]; then
-    docker rm -f -v "${ids[@]}" >/dev/null
+    docker rm -f -v "${ids[@]}" >/dev/null 2>&1 || true
   fi
   local left
   left="$(session_containers "$id")"
-  [ -z "$left" ] || warn "containers of session $id are still present after removal: $left"
+  if [ -n "$left" ]; then
+    warn "containers of session $id are still present after removal: $(tr '\n' ' ' <<<"$left")"
+    return 1
+  fi
 }
 
 remove_session_dir() { # remove_session_dir <dir> : only a directory under the state root that holds our marker
@@ -121,14 +138,14 @@ stop_session() { # stop_session <name>
   [ -d "$dir" ] || die "no session named \"$1\" (see: rbrowser status)"
   id="$(meta_get "$dir" ID)"
   [ -n "$id" ] || die "session \"$1\" has no id in its meta file; remove $dir by hand after checking: docker ps -a --filter label=rbo.managed=1"
-  teardown_label "$id"
+  teardown_label "$id" || die "session \"$1\": containers survived the removal, so its directory was kept (look at: docker ps -a --filter label=rbo.session=$id)"
   remove_session_dir "$dir"
   info "stopped $1 ($id): containers removed, session directory deleted"
 }
 
-reap_expired() { # stop sessions whose time is up; runs whenever rbrowser is used
+reap_expired() { # reap_expired [skip-name] : stop sessions whose time is up; main runs it for every command
   [ -d "$STATE_ROOT" ] || return 0
-  local d name exp now
+  local skip="${1:-}" d name exp now
   now="$(date +%s)"
   for d in "$STATE_ROOT"/*/; do
     [ -f "${d}meta" ] || continue
@@ -137,8 +154,9 @@ reap_expired() { # stop sessions whose time is up; runs whenever rbrowser is use
     [[ "$exp" =~ ^[0-9]+$ ]] || continue
     if [ "$exp" -gt 0 ] && [ "$now" -ge "$exp" ]; then
       name="$(basename "$d")"
+      [ "$name" != "$skip" ] || continue
       info "session $name ran out of time (ttl), stopping it"
-      stop_session "$name" || true
+      ( stop_session "$name" ) || warn "could not stop the expired session $name; it stays listed (rbrowser status)"
     fi
   done
 }
@@ -153,7 +171,7 @@ http_code() { # http_code <url> : status code without credentials, 000 when unre
 # 401 without the login, 200 with it. The password goes in through stdin (curl -K -), never as an argument.
 local_lock_check() { # local_lock_check <browser container> <session dir>
   local browser="${1:?}" dir="${2:?}" pw noauth auth _
-  pw="$(sed -n 's/^PASSWORD=//p' "${dir:?}/env" | head -n 1)"
+  pw="$(cat "${dir:?}/pw")"
   for _ in $(seq 1 60); do
     noauth="$(docker exec "$browser" curl -s -o /dev/null -m 5 -w '%{http_code}' "http://127.0.0.1:$SCREEN_PORT/" 2>/dev/null || true)"
     auth="$(docker exec -i "$browser" curl -s -o /dev/null -m 5 -w '%{http_code}' -K - "http://127.0.0.1:$SCREEN_PORT/" 2>/dev/null <<<"user = \"$LOGIN_USER:$pw\"" || true)"
@@ -169,8 +187,11 @@ START_OK=0 START_ID="" START_DIR="" START_NAME=""
 cleanup_failed_start() { # EXIT trap of `start`: a half-made session is removed by label, then its directory
   if [ "$START_OK" != 1 ] && [ -n "$START_ID" ]; then
     echo "rbrowser: start failed, removing what was created for $START_NAME" >&2
-    teardown_label "$START_ID" || true
-    remove_session_dir "$START_DIR" || true
+    if teardown_label "$START_ID"; then
+      remove_session_dir "$START_DIR" || true
+    else
+      warn "containers of $START_NAME survived the removal; kept $START_DIR so that: rbrowser stop $START_NAME can finish the job"
+    fi
   fi
 }
 
@@ -197,14 +218,15 @@ cmd_start() {
   [[ "$ttl" =~ ^[0-9]+$ ]] || die "--ttl is a whole number of hours (0 = no limit)"
   local image
   for image in "$BROWSER_IMAGE" "$TUNNEL_IMAGE" "$DRIVER_IMAGE"; do
-    if [[ "$image" != *:* || "$image" == *:latest ]] && [ -z "${RBROWSER_ALLOW_UNPINNED:-}" ]; then
+    # the tag is what follows the colon in the last path segment (a registry port is not a tag)
+    local last="${image##*/}"
+    if [[ "$last" != *:* || "$last" == *:latest ]] && [ -z "${RBROWSER_ALLOW_UNPINNED:-}" ]; then
       die "image \"$image\" is not pinned to a version tag (set RBROWSER_ALLOW_UNPINNED=1 only for a test)"
     fi
   done
 
-  mkdir -p "$STATE_ROOT"
-  chmod 700 "$STATE_ROOT"
-  reap_expired
+  if [ ! -e "$STATE_ROOT" ]; then mkdir -p "$STATE_ROOT"; chmod 700 "$STATE_ROOT"; fi
+  check_state_root
 
   local dir id label pw now
   dir="${STATE_ROOT:?}/$name"
@@ -225,21 +247,32 @@ cmd_start() {
   trap cleanup_failed_start EXIT
   trap 'exit 130' INT TERM
 
-  # 1. password and env file (0600). Docker reads it; the password is never an argument of any command.
+  # 1. the password goes into its own 0600 file, mounted read-only into the browser and read there by the
+  #    image's FILE__PASSWORD support: it is in no command line, not in `docker inspect` and not in the env file.
   pw="$(random_password)"
+  : > "$dir/pw"
+  chmod 600 "$dir/pw"
+  printf '%s' "$pw" > "$dir/pw"
   : > "$dir/env"
   chmod 600 "$dir/env"
   {
     echo "CUSTOM_USER=$LOGIN_USER"
-    echo "PASSWORD=$pw"
+    echo "FILE__PASSWORD=$PASS_MOUNT"
     echo "PUID=1000"
     echo "PGID=1000"
     echo "TZ=$tz"
     echo "TITLE=Remote browser $name"
     echo "CHROME_CLI=--remote-debugging-port=$CDP_PORT --user-data-dir=/config/cdp-profile --lang=$lang $url"
+    # The base image enables a command channel on the screen (SELKIES_COMMAND_ENABLED=true) unless
+    # HARDEN_DESKTOP=true is set. Lock it down and decide the file transfers on purpose: a person can upload
+    # files into the browser (consoles ask for them), downloads to the person's machine stay off.
+    echo "HARDEN_DESKTOP=true"
     echo "DISABLE_SUDO=true"
     echo "DISABLE_TERMINALS=true"
     echo "DISABLE_OPEN_TOOLS=true"
+    echo "SELKIES_COMMAND_ENABLED=false"
+    echo "SELKIES_FILE_TRANSFERS=upload"
+    echo "SELKIES_UI_SIDEBAR_SHOW_FILES=true"
     echo "SELKIES_ENABLE_SHARING=false"
   } >> "$dir/env"
   unset pw
@@ -261,6 +294,7 @@ cmd_start() {
   browser="$(docker run -d --name "rbo-$id-browser" "${common_labels[@]}" \
     --shm-size=1g --tmpfs /config:rw,size=3g \
     --memory "$MEMORY" --memory-swap "$MEMORY" --pids-limit 2048 \
+    -v "$dir/pw:$PASS_MOUNT:ro" \
     "${sec_opts[@]}" --env-file "$dir/env" "$BROWSER_IMAGE")"
   meta_set "$dir" BROWSER "$browser"
 
@@ -348,7 +382,7 @@ cmd_link() {
   echo "SCREEN   $(meta_get "$dir" SCREEN)"
   echo "LOGIN    $LOGIN_USER"
   if [ "$show" = 1 ]; then
-    echo "PASSWORD $(sed -n 's/^PASSWORD=//p' "$dir/env" | head -n 1)"
+    echo "PASSWORD $(cat "$dir/pw")"
   else
     echo "PASSWORD (hidden; run: rbrowser link $name --password)"
   fi
@@ -366,6 +400,11 @@ cmd_drive() {
   local dir driver
   dir="$(session_dir "$name")"
   [ -d "$dir" ] || die "no session named \"$name\""
+  local exp
+  exp="$(meta_get "$dir" EXPIRES)"
+  if [[ "$exp" =~ ^[0-9]+$ ]] && [ "$exp" -gt 0 ] && [ "$(date +%s)" -ge "$exp" ]; then
+    die "session \"$name\" ran out of time (ttl) and may not be driven any more: rbrowser stop $name"
+  fi
   driver="$(meta_get "$dir" DRIVER)"
   [ -n "$driver" ] || die "session \"$name\" has no driver container"
   local args=() flag prev=""
@@ -385,7 +424,6 @@ cmd_drive() {
 # ---- status / path -------------------------------------------------------------------------------------
 cmd_status() {
   need_docker
-  reap_expired
   local want="${1:-}" d name id n_run n_all addr code known=""
   local dirs=()
   if [ -n "$want" ]; then
@@ -446,22 +484,22 @@ cmd_stop() {
   need_docker
   [ $# -gt 0 ] || die "stop: a session name or --all-mine is required"
   if [ "$1" = "--all-mine" ]; then
-    local d name known=""
+    local d name known="" failed=0
     if [ -d "$STATE_ROOT" ]; then
       for d in "$STATE_ROOT"/*/; do
         [ -f "${d}meta" ] || continue
         d="${d%/}"
         known="$known $(meta_get "$d" ID)"
-        stop_session "$(basename "$d")"
+        ( stop_session "$(basename "$d")" ) || { failed=1; warn "could not stop $(basename "$d"); going on with the others"; }
       done
     fi
     local lbl
     while IFS= read -r lbl; do
       [ -n "$lbl" ] || continue
       case " $known " in *" $lbl "*) continue ;; esac
-      teardown_label "$lbl"
-      info "removed orphan containers of $lbl"
+      if teardown_label "$lbl"; then info "removed orphan containers of $lbl"; else failed=1; fi
     done < <(docker ps -a --filter "label=rbo.managed=1" --filter "label=rbo.owner=$OWNER_ID" --format '{{.Label "rbo.session"}}' | sort -u)
+    [ "$failed" = 0 ] || die "some sessions could not be stopped completely (see the warnings above); run it again or look at: docker ps -a --filter label=rbo.managed=1"
     info "nothing of yours is left: docker ps -a --filter label=rbo.managed=1 shows other users' sessions only"
     return 0
   fi
@@ -472,6 +510,10 @@ cmd_stop() {
 main() {
   local sub="${1:-help}"
   shift || true
+  case "$sub" in
+    help|-h|--help) ;;
+    *) check_state_root; reap_expired "$([ "$sub" = stop ] && echo "${1:-}")" ;;
+  esac
   case "$sub" in
     start) cmd_start "$@" ;;
     link) cmd_link "$@" ;;

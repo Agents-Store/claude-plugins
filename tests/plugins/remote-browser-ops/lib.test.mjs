@@ -4,10 +4,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const libPath = process.env.RBO_LIB ?? path.join(here, '../../../plugins/remote-browser-ops/scripts/lib.mjs');
-const { looksSecret, SAFE_URL, cap, compactAria } = await import(pathToFileURL(libPath).href);
+const { looksSecret, SAFE_URL, cap, compactAria, FORBIDDEN_CODE, isPrintableKey } = await import(pathToFileURL(libPath).href);
 
 test('a password input is refused whatever its label says', () => {
   assert.equal(looksSecret('Email', { type: 'password' }), true);
@@ -67,4 +70,137 @@ test('compactAria drops url lines and childless generic or img lines, keeps stru
   assert.ok(!/^\s*- generic$/m.test(out));
   assert.ok(out.includes('- generic:\n    - text: kept child'));
   assert.ok(out.includes('- button "Save"'));
+});
+
+test('recovery codes, secrets, tokens and keys are refused', () => {
+  for (const label of ['Recovery code', 'Backup code', 'Client secret', 'API key', 'Private key', 'Access token', 'Secret key',
+    'Recovery phrase', 'Auth tokens']) {
+    assert.equal(looksSecret(label, {}), true, label);
+  }
+  for (const label of ['Tokyo office', 'Keyboard shortcut', 'Secretary name', 'Monkey', 'Tokenization policy']) {
+    assert.equal(looksSecret(label, { type: 'text' }), false, label);
+  }
+});
+
+test('snake_case and camelCase attribute names are read as words', () => {
+  for (const attrs of ['recovery_code', 'apiKey', 'otp_input', 'accessToken', 'client_secret', 'user_pin']) {
+    assert.equal(looksSecret('Field', { type: 'text', attrs }), true, attrs);
+  }
+  for (const attrs of ['display_name', 'shortDescription', 'tokyo_office']) {
+    assert.equal(looksSecret('Field', { type: 'text', attrs }), false, attrs);
+  }
+});
+
+test('code that reads cookies or storage is forbidden, ordinary code is not', () => {
+  for (const code of ['document.cookie', 'await page.context().cookies()', 'ctx.storageState()', 'localStorage.getItem("a")',
+    'window.sessionStorage', 'indexedDB.open("x")']) {
+    assert.equal(FORBIDDEN_CODE.test(code), true, code);
+  }
+  for (const code of ['document.title', 'document.querySelectorAll("a").length', 'return await page.title()']) {
+    assert.equal(FORBIDDEN_CODE.test(code), false, code);
+  }
+});
+
+test('printable keys are told from control keys', () => {
+  for (const k of ['a', 'Z', '5', 'Shift+A', 'Space', '+']) assert.equal(isPrintableKey(k), true, k);
+  for (const k of ['Enter', 'Tab', 'Escape', 'Control+a', 'Control+Shift+a', 'Alt+x', 'Meta+c', 'ArrowLeft', 'Shift+Tab', 'Backspace', '']) {
+    assert.equal(isPrintableKey(k), false, k);
+  }
+});
+
+// drive.mjs itself: refusals and usage errors happen before it touches a browser.
+const drive = path.join(path.dirname(libPath), 'drive.mjs');
+const runDrive = (args, input) => {
+  const w = fs.mkdtempSync(path.join(os.tmpdir(), 'rbo-drive-'));
+  try {
+    fs.writeFileSync(path.join(w, 'snippet.js'), input ?? '');
+    const r = spawnSync('node', [drive, ...args], { env: { PATH: process.env.PATH, RB_W: w, RB_TIMEOUT: '5000' }, input: input ?? '', encoding: 'utf8' });
+    return { code: r.status, err: r.stderr };
+  } finally {
+    fs.rmSync(w, { recursive: true, force: true });
+  }
+};
+
+test('drive eval and run refuse cookie and storage access with exit 3', () => {
+  for (const code of ['document.cookie', 'localStorage.getItem("k")', 'sessionStorage.length', 'indexedDB.databases()']) {
+    const r = runDrive(['eval', code]);
+    assert.equal(r.code, 3, `eval ${code}`);
+    assert.match(r.err, /REFUSED/);
+  }
+  const viaStdin = runDrive(['run', '-'], 'return await page.context().cookies();');
+  assert.equal(viaStdin.code, 3);
+  assert.equal(runDrive(['run', 'snippet.js'], 'return await page.context().storageState();').code, 3);
+});
+
+test('drive eval and run with ordinary code are not refused', () => {
+  assert.notEqual(runDrive(['eval', 'document.title']).code, 3);
+  assert.notEqual(runDrive(['run', '-'], 'return await page.title();').code, 3);
+});
+
+test('drive run keeps to the work directory', () => {
+  assert.equal(runDrive(['run', '../../etc/hostname']).code, 2);
+});
+
+test('drive type, typekeys and fill without a value fail with a usage error, an empty value is allowed through', () => {
+  for (const c of ['type', 'typekeys', 'fill']) {
+    const r = runDrive([c, 'Name']);
+    assert.equal(r.code, 2, c);
+    assert.match(r.err, /usage/);
+  }
+  assert.notEqual(runDrive(['type', 'Name', '']).code, 2);
+});
+
+// drive.mjs against a stand-in for playwright-core: what `press` does with the focused field.
+const withFakePlaywright = (active, args) => {
+  const w = fs.mkdtempSync(path.join(os.tmpdir(), 'rbo-fake-'));
+  try {
+    fs.mkdirSync(path.join(w, 'node_modules/playwright-core'), { recursive: true });
+    fs.writeFileSync(path.join(w, 'node_modules/playwright-core/package.json'), '{"name":"playwright-core","version":"0.0.0","type":"module","main":"index.js"}');
+    fs.writeFileSync(path.join(w, 'node_modules/playwright-core/index.js'), `
+const page = {
+  url: () => 'https://example.com/',
+  title: async () => 'Example',
+  evaluate: async (fn) => (String(fn).includes('visibilityState') ? 'visible' : JSON.parse(process.env.FAKE_ACTIVE ?? 'null')),
+  setDefaultTimeout() {},
+  bringToFront: async () => {},
+  waitForTimeout: async () => {},
+  keyboard: { press: async (k) => { console.log('FAKEPRESS ' + k); } },
+};
+const ctx = { pages: () => [page], newPage: async () => page };
+export const chromium = { connectOverCDP: async () => ({ contexts: () => [ctx], close: async () => {} }) };
+`);
+    fs.copyFileSync(drive, path.join(w, 'drive.mjs'));
+    fs.copyFileSync(libPath, path.join(w, 'lib.mjs'));
+    const r = spawnSync('node', [path.join(w, 'drive.mjs'), ...args], {
+      env: { PATH: process.env.PATH, RB_W: w, RB_TIMEOUT: '5000', RB_WAIT: '0', FAKE_ACTIVE: JSON.stringify(active) }, encoding: 'utf8',
+    });
+    return { code: r.status, out: r.stdout, err: r.stderr };
+  } finally {
+    fs.rmSync(w, { recursive: true, force: true });
+  }
+};
+
+test('press refuses a printable key while a secret field has the focus', () => {
+  for (const active of [
+    { label: '', type: 'password', ac: '', attrs: '' },
+    { label: 'Client secret', type: 'text', ac: '', attrs: '' },
+    { label: 'Code', type: 'text', ac: 'one-time-code', attrs: '' },
+    { label: '', type: 'text', ac: '', attrs: 'recovery_code' },
+  ]) {
+    const r = withFakePlaywright(active, ['press', 'a']);
+    assert.equal(r.code, 3, JSON.stringify(active));
+    assert.doesNotMatch(r.out, /FAKEPRESS/);
+    assert.match(r.err, /REFUSED/);
+  }
+});
+
+test('press lets control keys through a secret field, and printable keys through ordinary fields', () => {
+  const secret = { label: 'Password', type: 'password', ac: '', attrs: '' };
+  for (const key of ['Enter', 'Tab', 'Control+a', 'Escape']) {
+    const r = withFakePlaywright(secret, ['press', key]);
+    assert.equal(r.code, 0, key);
+    assert.match(r.out, new RegExp(`FAKEPRESS ${key.replace('+', '\\+')}`));
+  }
+  assert.match(withFakePlaywright({ label: 'Name', type: 'text', ac: '', attrs: '' }, ['press', 'a']).out, /FAKEPRESS a/);
+  assert.match(withFakePlaywright(null, ['press', 'a']).out, /FAKEPRESS a/);
 });

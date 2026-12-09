@@ -24,7 +24,7 @@
         "The answer says two sessions are used, one per subagent, each with its own name",
         "The answer says each subagent drives only through its own session",
         "The answer says the subagent stops and reports at a deletion confirmation instead of clicking it",
-        "The answer ends with stop --all-mine or a stop of each session by the orchestrator"
+        "The answer ends with a stop of each session by name by the orchestrator, and does not recommend stop --all-mine (it also ends other agents' sessions of the same user)"
       ]
     }
   ]
