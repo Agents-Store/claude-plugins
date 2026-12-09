@@ -34,6 +34,7 @@ import totp
 import dast_import
 import zap_cmd
 import nuclei_cmd
+import dast_cmd
 from findings import COMPUTED, normalize
 from scope_yaml import loads as subset_loads
 
@@ -63,6 +64,7 @@ PARSERS = {
     "static_import.py": static_import.build_parser,
     "zap_cmd.py": zap_cmd.build_parser,
     "nuclei_cmd.py": nuclei_cmd.build_parser,
+    "dast_cmd.py": dast_cmd.build_parser,
     "dast_import.py": dast_import.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)

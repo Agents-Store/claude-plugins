@@ -122,6 +122,19 @@ class Agents(unittest.TestCase):
             self.assertLess(stored[cid]["passed"], 2)
         self.assertTrue(all(entry["candidate"] not in stored for entry in document["blocked"]))
 
+    def test_the_verifier_replays_a_dast_candidate_by_one_command_and_counts_only_completed_attempts(self):
+        text = " ".join(body_of("verifier").split())
+        for needle in ("DAST-", "dast_cmd.py", "completed", "reproduced", "confirmation.md", "no sqlmap", "no exploit, no report",
+                       "Replay at least twice and at most three times"):
+            self.assertIn(needle, text, needle)
+        lines = [ln for ln in body_of("verifier").splitlines() if "dast_cmd.py" in ln and ln.startswith("python3")]
+        self.assertEqual(len(lines), 1)
+        self.assertIn(" replay --run ", lines[0])
+        self.assertNotIn("| python3 -c", lines[0])                       # the command runs the replay itself: nothing is piped into a program
+        self.assertIn("never count it as a non-reproduction", text)
+        self.assertIn("never run a scanner by hand", text.lower())
+        self.assertTrue((PLUGIN / "skills/security-qa/references/confirmation.md").is_file())
+
     def test_an_argv_replay_never_passes_through_a_shell(self):
         executor = 'subprocess.run(json.load(sys.stdin)["argv"]'
         docs = {"verifier.md": body_of("verifier"),

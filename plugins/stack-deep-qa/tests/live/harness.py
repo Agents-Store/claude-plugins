@@ -132,6 +132,29 @@ HEADER_SERVER = (
     "h.HTTPServer(('', 8080), R).serve_forever()\n")
 
 
+# a deliberately vulnerable demo service (task 8): `/raw?q=` writes the query parameter into the page as it came, `/safe?q=` writes the
+# same text HTML-escaped. It exists to show that dalfox confirms a reflected XSS on the first and finds nothing on the second; the
+# plugin's own files hold no payload, the tool brings its own. It prints one line per request (method, path), never a header.
+XSS_SERVER = (
+    "import html, http.server as h, urllib.parse as u\n"
+    "class R(h.BaseHTTPRequestHandler):\n"
+    "    def do_GET(self):\n"
+    "        parts = u.urlsplit(self.path)\n"
+    "        q = u.parse_qs(parts.query).get('q', [''])[0]\n"
+    "        if parts.path == '/raw':\n"
+    "            body = '<html><body><h1>Results</h1><p>You searched for: ' + q + '</p></body></html>'\n"
+    "        elif parts.path == '/safe':\n"
+    "            body = '<html><body><h1>Results</h1><p>You searched for: ' + html.escape(q) + '</p></body></html>'\n"
+    "        else:\n"
+    "            body = '<html><body><a href=\"/raw?q=a\">raw</a> <a href=\"/safe?q=a\">safe</a></body></html>'\n"
+    "        print('REQ GET ' + parts.path, flush=True)\n"
+    "        self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8'); self.end_headers()\n"
+    "        self.wfile.write(body.encode())\n"
+    "    def log_message(self, *args):\n"
+    "        pass\n"
+    "h.HTTPServer(('', 8080), R).serve_forever()\n")
+
+
 def compose_text() -> str:
     """The demo Compose file: Juice Shop, Mailpit, a header-logging server and a redirector, all by digest, never pulled by Compose itself."""
     images = targets()["images"]
@@ -161,9 +184,16 @@ def compose_text() -> str:
         "    pull_policy: never\n"
         "    command: [\"python3\", \"-c\", %s]\n"
         "    ports:\n"
+        "      - \"8080\"\n"
+        "  xss:\n"
+        "    image: %s\n"
+        "    pull_policy: never\n"
+        "    command: [\"python3\", \"-c\", %s]\n"
+        "    ports:\n"
         "      - \"8080\"\n" % (image_ref("juice-shop"), shop["port"], image_ref("mailpit"), mail["http_port"],
                                  mail["smtp_port"], provision.image_ref("python-slim", lock), json.dumps(HEADER_SERVER),
-                                 provision.image_ref("python-slim", lock), json.dumps(REDIRECTOR)))
+                                 provision.image_ref("python-slim", lock), json.dumps(REDIRECTOR),
+                                 provision.image_ref("python-slim", lock), json.dumps(XSS_SERVER)))
 
 
 SCOPE_TEXT = (
@@ -187,6 +217,19 @@ SCOPE_TEXT = (
 def with_rate(live: "LiveSession", rps: object, burst: int = 5) -> None:
     """The harness scope with another rate for the sandbox target, confirmed again (the confirmation is bound to the text)."""
     text = SCOPE_TEXT.replace("rate: {rps: 50, burst: 100}", "rate: {rps: %s, burst: %d}" % (rps, burst))
+    assert text != SCOPE_TEXT
+    (live.root / paths.STATE_DIR / "scope.yml").write_text(text, encoding="utf-8")
+    scope = qa_guard.need_scope(live.root)
+    confirmations.confirm(paths.approvals_dir(live.root), run_id=live.run_id, scope_sha256=scope.sha256,
+                          answer="yes, this scope is right (live harness plays the human)")
+
+
+def with_exploit(live: "LiveSession", rps: object = 50, burst: int = 100) -> None:
+    """The harness scope with the `exploit` class and capability level L2 for the sandbox target (dalfox is `exploit`), confirmed
+    again. The human's step, played by the harness, like `with_rate`."""
+    text = SCOPE_TEXT.replace("rate: {rps: 50, burst: 100}", "rate: {rps: %s, burst: %d}" % (rps, burst))
+    text = text.replace("capability_level: L0", "capability_level: L2").replace("classes: [observe, mutate, active-scan]",
+                                                                           "classes: [observe, mutate, active-scan, exploit]")
     assert text != SCOPE_TEXT
     (live.root / paths.STATE_DIR / "scope.yml").write_text(text, encoding="utf-8")
     scope = qa_guard.need_scope(live.root)

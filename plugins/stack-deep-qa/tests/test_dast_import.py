@@ -32,6 +32,7 @@ roles:
 TOKEN = "tok-alice-example"
 ZAP = PLUGIN / "tests/fixtures/zap"
 NUCLEI = PLUGIN / "tests/fixtures/nuclei"
+DALFOX = PLUGIN / "tests/fixtures/dalfox"
 LIVE = ZAP / "live"
 DESTINATION = SECQA / "dast_import.py"
 
@@ -510,7 +511,7 @@ class CommandLine(Project):
         self.assertEqual(done.returncode, 5)
         self.assertIn("did not report is not a pass", done.stderr)
         self.assertEqual(self.cli("candidates", "--run", "20260101-000000-ffff", "--tool", "zap", "--dir", str(self.folder)).returncode, 2)
-        self.assertEqual(self.cli("candidates", "--run", RUN, "--tool", "dalfox", "--dir", str(self.folder)).returncode, 2)
+        self.assertEqual(self.cli("candidates", "--run", RUN, "--tool", "sqlmap", "--dir", str(self.folder)).returncode, 2)
         self.assertEqual(self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.run_dir / "api")).returncode, 2)
 
 
@@ -861,6 +862,257 @@ class NucleiCommandLine(NucleiProject):
         self.assertEqual(done.returncode, 5)
         self.assertIn("did not report is not a pass", done.stderr)
         self.assertEqual(self.cli("candidates", "--run", RUN, "--tool", "nuclei", "--dir", str(self.run_dir / "api")).returncode, 2)
+
+
+class DalfoxProject(Project):
+    def setUp(self):
+        super().setUp()
+        self.folder = self.run_dir / "dast/dalfox/1"
+        self.folder.mkdir(parents=True)
+
+    def put(self, name="dalfox.json", source=None):
+        shutil.copyfile(str(source or DALFOX / "out.json"), str(self.folder / name))
+
+    def put_findings(self, *items, meta=None):
+        document = {"findings": list(items), "meta": meta or {"incomplete": False, "failed_requests": 0}}
+        (self.folder / "dalfox.json").write_text(json.dumps(document), encoding="utf-8")
+
+    def run_import(self, folder=None, **kw):
+        return dast_import.candidates("dalfox", folder or self.folder, run_dir=self.run_dir, **kw)
+
+
+def verified(**changes):
+    """One verified (`V`) finding of dalfox's JSON report, with demo values; `changes` replace keys."""
+    base = {"type": "V", "method": "GET", "param": "q", "data": "http://shop.example.test/search?q=%22%3E%3Cb%3Eprobe",
+            "payload": "\"><b>probe", "severity": "High", "cwe": "CWE-79", "location": "Query", "inject_type": "inHTML",
+            "evidence": "DOM verification successful for param q (DOM marker)", "detection_method": "reflection"}
+    base.update(changes)
+    return base
+
+
+class DalfoxCandidates(DalfoxProject):
+    def test_a_verified_finding_is_one_candidate_per_method_route_and_parameter(self):
+        self.put()
+        result = self.run_import()
+        self.assertEqual((result["files"], result["over_limit"]), (1, 0))
+        self.assertEqual(sorted((c["oracle"], c["route"], c["location"].get("parameter")) for c in result["candidates"]),
+                         [("dalfox-xss", "GET /search", "q"), ("dalfox-xss", "POST /comment", "body")])      # two payloads on q: one candidate
+        for c in result["candidates"]:
+            self.assertEqual((c["tool"], c["surface"], c["kind"], c["oracle_level"], c["cwe"], c["severity"]),
+                             ("dalfox", "security", "security", 1, "CWE-79", "high"))
+            self.assertEqual(c["reproductions"], {"passed": 1, "attempts": 1})
+            self.assertRegex(c["id"], r"^DAST-[0-9a-f]{8}$")
+
+    def test_only_verified_findings_are_candidates_and_the_rest_is_counted(self):
+        # a reflected payload (R), an AST flow (A) and an informational line (I) are not an exploit: no exploit, no report
+        self.put()
+        result = self.run_import()
+        self.assertEqual(result["skipped"], 3)
+        self.assertEqual(sorted(c["location"]["parameter"] for c in result["candidates"]), ["body", "q"])
+        self.assertEqual(dast_import.count_results("dalfox", self.folder), 6)               # the ledger's `results` counts every finding
+
+    def test_ids_come_from_tool_oracle_method_route_and_parameter(self):
+        self.put()
+        xss = next(c for c in self.run_import()["candidates"] if c["route"] == "GET /search")
+        self.assertEqual(xss["id"], "DAST-" + sha16("dalfox|dalfox-xss|GET|/search|q")[:8])
+
+    def test_every_candidate_is_a_finding_that_findings_accepts_once_confirmed(self):
+        self.put()
+        for c in self.run_import()["candidates"]:
+            with secrets_scrub.active(self.root):
+                twice = findings.normalize(findings.from_candidate(c, confidence="high", oracle_level=1, reproductions=2, attempts=2))
+                once = findings.normalize(findings.from_candidate(c, confidence="low", oracle_level=1, reproductions=1, attempts=1))
+            self.assertTrue(findings.is_confirmed(twice))
+            self.assertFalse(findings.is_confirmed(once))                                   # one scan is not two reproductions
+
+    def test_a_missing_cwe_is_cwe_79_and_a_severity_in_any_case_is_read(self):
+        self.put_findings(verified(cwe=None, severity="MEDIUM"), verified(param="p", cwe="CWE-80", severity="Low"))
+        got = {c["location"]["parameter"]: c for c in self.run_import()["candidates"]}
+        self.assertEqual((got["q"]["cwe"], got["q"]["severity"]), ("CWE-79", "medium"))
+        self.assertEqual((got["p"]["cwe"], got["p"]["severity"]), ("CWE-80", "low"))
+
+    def test_a_finding_without_a_usable_url_method_or_parameter_is_skipped_and_counted(self):
+        self.put_findings(verified(data="javascript:alert"), verified(method="TRACE"), verified(param=""), verified(data=None),
+                          verified(type=None), "not an object", 7)
+        result = self.run_import()
+        self.assertEqual((result["candidates"], result["skipped"]), ([], 7))
+
+    def test_the_recorded_live_output_gives_a_masked_candidate(self):
+        self.put(source=DALFOX / "live" / "dalfox.json")
+        result = self.run_import()
+        self.assertEqual((result["files"], result["skipped"], result["over_limit"]), (1, 0, 0))
+        self.assertEqual([(c["oracle"], c["severity"], c["route"], c["location"].get("parameter"), c["cwe"]) for c in result["candidates"]],
+                         [("dalfox-xss", "high", "GET /raw", "q", "CWE-79")])
+        self.assertEqual(dast_import.count_results("dalfox", self.folder), 1)
+        self.assertEqual(dast_import.run_state("dalfox", self.folder), {"incomplete": False, "failed_requests": 0})
+        self.assertTrue(result["candidates"][0]["location"]["uri"].startswith("http://shop.example.test:8080/raw?q="))
+        document = json.loads((self.run_dir / result["candidates"][0]["evidence"][0]).read_text())
+        self.assertTrue(document["request"]["line"].startswith("GET /raw?q="))
+        self.assertIn("Host", document["request"]["header_names"])
+        self.assertIsNone(document["response"]["status"])                          # dalfox keeps the response body, not its status line
+        self.assertIn("You searched for", document["response"]["raw"])             # the page that carried the payload
+        self.assertEqual((document["param"], document["position"]), ("q", "Query"))
+
+    def test_the_invocation_holds_names_only(self):
+        self.put()
+        (self.folder / "invocation.json").write_text(json.dumps({
+            "schema": "deep-qa/dast-invocation@1", "tool": "dalfox", "mode": "replay", "target": "http://shop.example.test/search", "route": "staging",
+            "role": "alice", "candidate": "DAST-0123abcd", "token": TOKEN, "Authorization": "Bearer " + TOKEN}))
+        invocation = self.run_import()["candidates"][0]["invocation"]
+        self.assertEqual((invocation["tool"], invocation["mode"], invocation["role"], invocation["candidate"]),
+                         ("dalfox", "replay", "alice", "DAST-0123abcd"))
+        self.assertNotIn("token", invocation)
+        self.assertNotIn(TOKEN, json.dumps(invocation))
+
+    def test_the_tool_is_the_argument_and_nothing_else(self):
+        self.put_findings(verified())
+        (self.folder / "invocation.json").write_text(json.dumps({"tool": "zap"}))
+        result = self.run_import()
+        self.assertEqual({c["tool"] for c in result["candidates"]}, {"dalfox"})
+        self.assertEqual({c["invocation"]["tool"] for c in result["candidates"]}, {"zap"})   # a name the run recorded, never trusted for the tool
+
+    def test_count_results_counts_findings_and_refuses_what_is_not_a_report(self):
+        self.put_findings(verified(), verified(type="R"))
+        self.assertEqual(dast_import.count_results("dalfox", self.folder), 2)
+        (self.folder / "dalfox.json").write_text(json.dumps({"meta": {}}))
+        with self.assertRaises(ValueError):
+            dast_import.count_results("dalfox", self.folder)
+        (self.folder / "dalfox.json").write_text("not json")
+        with self.assertRaises(ValueError):
+            dast_import.count_results("dalfox", self.folder)
+        (self.folder / "dalfox.json").unlink()
+        with self.assertRaises(ValueError):
+            dast_import.count_results("dalfox", self.folder)
+
+    def test_a_report_that_says_it_is_incomplete_is_listed_and_not_clean(self):
+        self.put_findings(verified(), meta={"incomplete": True, "failed_requests": 40})
+        result = self.run_import()
+        self.assertEqual(len(result["candidates"]), 1)
+        self.assertEqual(dast_import.run_state("dalfox", self.folder), {"incomplete": True, "failed_requests": 40})
+        self.put_findings(meta={"incomplete": False, "failed_requests": 0})
+        self.assertEqual(dast_import.run_state("dalfox", self.folder), {"incomplete": False, "failed_requests": 0})
+        (self.folder / "dalfox.json").write_text(json.dumps({"findings": []}))
+        self.assertIsNone(dast_import.run_state("dalfox", self.folder))                       # a report with no meta says nothing about its end
+
+
+class DalfoxEvidence(DalfoxProject):
+    def evidence_of(self, candidate):
+        self.assertEqual(candidate["evidence"], ["evidence/dast/dalfox/%s.json" % sha16(
+            "dalfox|%s|%s|%s|%s" % (candidate["oracle"], candidate["location"]["method"], candidate["route"].split(" ", 1)[1],
+                                    candidate["location"].get("parameter", "")))])
+        path = self.run_dir / candidate["evidence"][0]
+        self.assertTrue(path.is_file(), path)
+        return path, json.loads(path.read_text())
+
+    def test_dalfox_evidence_is_masked_and_keeps_the_payload_that_showed_the_issue(self):      # Review Focus 2
+        self.put()
+        result = self.run_import()
+        xss = next(c for c in result["candidates"] if c["route"] == "GET /search")
+        path, document = self.evidence_of(xss)
+        text = path.read_text()
+        for secret in (TOKEN, "demo-session-value", "Bearer tok"):
+            self.assertNotIn(secret, text)
+            self.assertNotIn(secret, json.dumps(result))
+        self.assertEqual(document["request"]["line"], "GET /search?q=%22%3E%3Cb%3Eprobe HTTP/1.1")
+        self.assertIn("Authorization", document["request"]["header_names"])                    # names, never values
+        self.assertIn("Set-Cookie", document["response"]["header_names"])
+        self.assertEqual(document["response"]["status"], 200)
+        self.assertIn("<b>probe", document["response"]["raw"])
+        self.assertIn("***", document["request"]["raw"])
+        self.assertEqual((document["param"], document["payload"], document["position"]), ("q", '"><b>probe', "Query"))
+        self.assertIn("DOM verification", document["match"])
+        self.assertEqual(xss["location"]["uri"], "http://shop.example.test/search?q=%22%3E%3Cb%3Eprobe")
+
+    def test_a_finding_without_raw_messages_still_has_a_request_line_and_says_so(self):
+        self.put_findings(verified())
+        _path, document = self.evidence_of(self.run_import()["candidates"][0])
+        self.assertEqual(document["request"]["line"], "GET /search?q=%22%3E%3Cb%3Eprobe HTTP/1.1")
+        self.assertNotIn("raw", document["request"])
+        self.assertIn("no raw request or response", document["note"])
+
+    def test_a_request_and_a_response_are_cut_after_masking(self):
+        cut = dast_import.EXCERPT_CHARS
+        self.put_findings(verified(request="GET /x HTTP/1.1\r\nHost: x\r\n\r\n" + "b" * 50000,
+                                   response="HTTP/1.1 200 OK\r\n\r\n" + "x" * (cut - 40) + " token=" + TOKEN + " end"))
+        _path, document = self.evidence_of(self.run_import()["candidates"][0])
+        self.assertEqual(len(document["request"]["raw"]), cut)
+        self.assertNotIn("tok-ali", document["response"]["raw"])
+        self.assertNotIn(TOKEN, document["response"]["raw"])
+
+    def test_a_secret_in_the_finding_text_is_masked_in_the_candidate_and_the_evidence(self):
+        self.put_findings(verified(evidence="password=hunter2-example " + TOKEN, message_str="x " + TOKEN,
+                                   data="http://shop.example.test/x?q=1&access_token=" + TOKEN, payload="p " + TOKEN))
+        result = self.run_import()
+        text = json.dumps(result) + "".join(p.read_text() for p in (self.run_dir / "evidence/dast/dalfox").iterdir())
+        self.assertNotIn(TOKEN, text)
+        self.assertNotIn("hunter2-example", text)
+
+    def test_replay_keeps_the_evidence_it_already_has(self):
+        self.put_findings(verified())
+        first = self.run_import()["candidates"][0]
+        path = self.run_dir / first["evidence"][0]
+        path.write_text('{"kept": true}')
+        self.run_import()
+        self.assertNotEqual(json.loads(path.read_text()), {"kept": True})                    # an ordinary import rewrites its own evidence
+        path.write_text('{"kept": true}')
+        again = self.run_import(keep_evidence=True)["candidates"][0]
+        self.assertEqual(again["evidence"], first["evidence"])
+        self.assertEqual(json.loads(path.read_text()), {"kept": True})                      # a replay's import never rewrites the original's
+
+    def test_no_evidence_is_written_for_a_finding_that_is_dropped(self):
+        self.put_findings(verified(severity="weird"), verified(type="R"))
+        self.assertEqual(self.run_import()["candidates"], [])
+        self.assertFalse((self.run_dir / "evidence").exists())
+
+
+class DalfoxHostile(DalfoxProject):
+    def test_a_flood_of_findings_is_capped(self):
+        many = [verified(data="http://shop.example.test/p%d?q=1" % n) for n in range(dast_import.LIMITS["alerts"] + 30)]
+        self.put_findings(*many)
+        result = self.run_import()
+        self.assertGreaterEqual(result["over_limit"], 30)
+        self.assertLessEqual(len(result["candidates"]), dast_import.MAX_CANDIDATES)
+
+    def test_a_file_that_is_too_deep_not_utf8_not_a_report_a_link_or_a_folder_is_not_read(self):
+        path = self.folder / "dalfox.json"
+        path.write_text("[" * 200 + "]" * 200)
+        self.assertEqual((self.run_import()["files"], self.run_import()["candidates"]), (0, []))
+        path.write_bytes(b'{"findings": [], "x": "\xff"}')
+        self.assertEqual(self.run_import()["files"], 0)
+        path.write_text(json.dumps({"findings": "not a list"}))
+        self.assertEqual(self.run_import()["files"], 0)
+        path.unlink()
+        path.symlink_to(self.run_dir / "plan.json")
+        self.assertEqual(self.run_import()["files"], 0)
+        path.unlink()
+        path.mkdir()
+        self.assertEqual(self.run_import()["files"], 0)
+
+    def test_hostile_text_never_reaches_a_name_or_a_path(self):
+        self.put_findings(verified(param="../../etc/x|y", data="http://shop.example.test/../../a|b?q=1", payload="a" * 10000))
+        result = self.run_import()
+        for c in result["candidates"]:
+            self.assertNotIn("|", c["id"])
+        for found in (self.run_dir / "evidence").rglob("*"):
+            self.assertTrue(found.resolve().is_relative_to((self.run_dir / "evidence").resolve()))
+
+
+class DalfoxCommandLine(DalfoxProject):
+    def cli(self, *args):
+        return run_py(DESTINATION, "--root", str(self.root), *args, cwd=self.root, env={"DEEP_QA_ALICE_TOKEN": TOKEN})
+
+    def test_the_command_writes_the_candidates_file_that_findings_reads(self):
+        self.put()
+        done = self.cli("candidates", "--run", RUN, "--tool", "dalfox", "--dir", str(self.folder))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        out = self.run_dir / "candidates" / "dast-dalfox.json"
+        cid = json.loads(out.read_text())["candidates"][0]["id"]
+        self.assertEqual(findings.find_candidate(self.run_dir, cid)["id"], cid)
+
+    def test_no_output_file_is_exit_5(self):
+        done = self.cli("candidates", "--run", RUN, "--tool", "dalfox", "--dir", str(self.folder))
+        self.assertEqual(done.returncode, 5)
+        self.assertIn("did not report is not a pass", done.stderr)
 
 
 if __name__ == "__main__":

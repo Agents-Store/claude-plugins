@@ -52,6 +52,7 @@ import json
 import re
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 _HERE = Path(__file__).resolve().parent
@@ -96,6 +97,7 @@ RUNNER = provision.RUNNER               # patchable, as in provision.py: runner(
 
 _PATH_CHARS_RE = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*", re.ASCII)
 _PLAIN_RE = re.compile(r"[A-Za-z0-9_./-]+", re.ASCII)
+_PLUGIN_ID_RE = re.compile(r"[0-9]{1,9}", re.ASCII)
 _RESERVED = frozenset(("true", "false", "null", "yes", "no", "on", "off", "y", "n"))
 _NUMBER_RE = re.compile(r"[-+]?[0-9][0-9._eE+-]*", re.ASCII)
 
@@ -157,6 +159,43 @@ def pacing(rate: Pace) -> Tuple[int, int]:
     return threads, -(-threads * 60000 // rate.per_minute)
 
 
+def _job(out: "_Out", kind: str, parameters: Mapping[str, object]) -> None:
+    out.add(1, "- type: %s" % _scalar(kind))
+    out.add(2, "parameters:")
+    out.mapping(3, parameters)
+
+
+def _plan_env(out: "_Out", urls: Sequence[str], *, auth: bool, proxy: Optional[str], plan_seconds: int) -> None:
+    """The `env` block every plan starts with: one context for `urls`, the plan's own limits, the egress proxy, and `jobs:`."""
+    out.add(0, "env:")
+    out.add(1, "contexts:")
+    out.add(2, "- name: %s" % _scalar(CONTEXT))
+    out.add(3, "urls:")
+    for url in urls:
+        out.add(4, "- %s" % _scalar(url))
+    out.add(3, "includePaths:")
+    for url in urls:
+        out.add(4, "- %s" % _scalar(re.escape(url) + ".*"))
+    if auth:
+        out.add(3, "authentication:")
+        out.add(4, "method: manual")
+    out.add(1, "parameters:")
+    out.mapping(2, {"failOnError": False, "failOnWarning": False, "continueOnFailure": True, "progressToStdout": True,
+                    "maxDuration": plan_seconds})
+    if proxy is not None:
+        host, port = cmdkit.proxy_parts(proxy)
+        out.add(1, "proxy:")
+        out.mapping(2, {"hostname": host, "port": port})
+    out.add(0, "jobs:")
+
+
+def _report_jobs(out: "_Out") -> None:
+    """The two reports every plan ends with: the JSON one with requests and responses, and the SARIF one."""
+    for template, name in (("traditional-json-plus", JSON_REPORT), ("sarif-json", SARIF_REPORT)):
+        _job(out, "report", {"template": template, "reportDir": WORK_DIR, "reportFile": name, "reportTitle": "deep-qa ZAP",
+                             "displayReport": False})
+
+
 def plan_yaml(targets: Sequence[str], *, mode: str, openapi: Optional[str], graphql: Optional[str], rate: Pace, auth: bool,
               proxy: Optional[str], ajax: bool = False, max_minutes: Optional[int] = None) -> str:
     """The Automation Framework plan for `targets`, which are URLs of one origin (ValueError for none or for several).
@@ -173,35 +212,11 @@ def plan_yaml(targets: Sequence[str], *, mode: str, openapi: Optional[str], grap
     for url in urls[1:]:
         _same_origin(url, urls[0], "a target")                  # one origin per plan, or the guard did not see the rest
     caps = budget(mode, ajax, max_minutes)
-    threads, delay = pacing(rate)
     spider_threads = 1 if rate.per_minute < 120 else 2
     full = mode == "full"
     out = _Out()
-    out.add(0, "env:")
-    out.add(1, "contexts:")
-    out.add(2, "- name: %s" % _scalar(CONTEXT))
-    out.add(3, "urls:")
-    for url in urls:
-        out.add(4, "- %s" % _scalar(url))
-    out.add(3, "includePaths:")
-    for url in urls:
-        out.add(4, "- %s" % _scalar(re.escape(url) + ".*"))
-    if auth:
-        out.add(3, "authentication:")
-        out.add(4, "method: manual")
-    out.add(1, "parameters:")
-    out.mapping(2, {"failOnError": False, "failOnWarning": False, "continueOnFailure": True, "progressToStdout": True,
-                    "maxDuration": caps["plan_seconds"]})
-    if proxy is not None:
-        host, port = cmdkit.proxy_parts(proxy)
-        out.add(1, "proxy:")
-        out.mapping(2, {"hostname": host, "port": port})
-    out.add(0, "jobs:")
-
-    def job(kind: str, parameters: Mapping[str, object]) -> None:
-        out.add(1, "- type: %s" % _scalar(kind))
-        out.add(2, "parameters:")
-        out.mapping(3, parameters)
+    _plan_env(out, urls, auth=auth, proxy=proxy, plan_seconds=caps["plan_seconds"])
+    job = lambda kind, parameters: _job(out, kind, parameters)
 
     if openapi is not None:
         if isinstance(openapi, str) and openapi.startswith("/"):
@@ -220,14 +235,57 @@ def plan_yaml(targets: Sequence[str], *, mode: str, openapi: Optional[str], grap
                            "browserId": "firefox-headless"})
     job("passiveScan-wait", {"maxDuration": caps["passive"]})
     if full:
-        job("activeScan", {"context": CONTEXT, "threadPerHost": threads, "delayInMs": delay,
-                           "maxRuleDurationInMins": min(5, caps["active"]), "maxScanDurationInMins": caps["active"],
-                           "maxAlertsPerRule": 25, "handleAntiCSRFTokens": False, "injectPluginIdInHeader": False,
-                           "scanHeadersAllRequests": False})
-    for template, name in (("traditional-json-plus", JSON_REPORT), ("sarif-json", SARIF_REPORT)):
-        job("report", {"template": template, "reportDir": WORK_DIR, "reportFile": name, "reportTitle": "deep-qa ZAP",
-                       "displayReport": False})
+        job("activeScan", _active_parameters(rate, caps["active"]))
+    _report_jobs(out)
     return "\n".join(out.lines) + "\n"
+
+
+def _active_parameters(rate: Pace, minutes: int) -> Dict[str, object]:
+    """The parameters of an active scan job: the scope's pace and a cap of `minutes` for the scan (a rule gets at most 5)."""
+    threads, delay = pacing(rate)
+    return {"context": CONTEXT, "threadPerHost": threads, "delayInMs": delay, "maxRuleDurationInMins": min(5, minutes),
+            "maxScanDurationInMins": minutes, "maxAlertsPerRule": 25, "handleAntiCSRFTokens": False,
+            "injectPluginIdInHeader": False, "scanHeadersAllRequests": False}
+
+
+def replay_plan_yaml(url: object, plugin: object, *, rate: Pace, auth: bool, proxy: Optional[str], minutes: object) -> str:
+    """The plan of a replay: one URL (with its query string), one request to it, and an active scan whose policy has every rule
+    off but `plugin`, the rule that raised the candidate (`defaultThreshold: Off`; the rule at `Medium`, the threshold of a default
+    scan, so it reports what the default scan would). No spider, no import, no AJAX spider: ZAP sends the one request that puts
+    the URL into its site tree and attacks that node. The passive scanner reads the response, as in any plan (its alerts are
+    other rules' and do not matter to a replay). The context holds the URL's path without its query string: ZAP's active scan finds
+    nothing to attack in a context whose URL regex ends in a query (checked live on 2026-12-09: the scan ended in 0 seconds with no
+    request, with the default policy too), while the requestor's one request, with the query, is in the tree under that path. `minutes` caps the run (1 to `MAX_MINUTES`; the passive wait takes 1 of them) and
+    the reports are the same two as a scan's. ValueError for a URL that is not one plain http(s) URL, a plugin id that is not 1 to
+    9 digits, a budget out of range or a bad proxy."""
+    scheme, host, port, path = _split(url, "the URL", query=True)
+    shown = _show(scheme, host, port, path)
+    bare = _show(scheme, host, port, urlsplit(path).path or "/")      # the context holds the URL without its query (see below)
+    if not isinstance(plugin, str) or _PLUGIN_ID_RE.fullmatch(plugin) is None:
+        raise ValueError("a ZAP rule is its plugin id, 1 to 9 digits")
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or not 1 <= minutes <= MAX_MINUTES:
+        raise ValueError("the time budget is 1 to %d minutes" % MAX_MINUTES)
+    active = max(1, minutes - 1)
+    out = _Out()
+    _plan_env(out, [bare], auth=auth, proxy=proxy, plan_seconds=(minutes + PLAN_MARGIN_MINUTES) * 60)
+    out.add(1, "- type: requestor")
+    out.add(2, "requests:")
+    out.add(3, "- url: %s" % _scalar(shown))
+    out.add(4, "method: GET")
+    _job(out, "passiveScan-wait", {"maxDuration": 1})
+    _job(out, "activeScan", _active_parameters(rate, active))
+    out.add(2, "policyDefinition:")
+    out.mapping(3, {"defaultStrength": "Medium", "defaultThreshold": "Off"})
+    out.add(3, "rules:")
+    out.mapping(4, {"id": int(plugin), "threshold": "Medium", "strength": "Medium"}, first_dash=True)
+    _report_jobs(out)
+    return "\n".join(out.lines) + "\n"
+
+
+def auth_env(token: str, host: str) -> bytes:
+    """The private environment file of a role run: ZAP reads its authentication header only from its process environment, and
+    sends it to the hosts whose name contains `host`."""
+    return ("%s=Bearer %s\n%s=%s\n" % (AUTH_VALUE_ENV, token, AUTH_SITE_ENV, host)).encode("utf-8")
 
 
 def rate_limit_args(host: str, rate: Pace) -> List[str]:
@@ -343,7 +401,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         mounts.insert(0, Mount(spec, openapi, "ro"))  # type: ignore[arg-type]
     private: Optional[bytes] = None
     if token is not None:
-        private = ("%s=Bearer %s\n%s=%s\n" % (AUTH_VALUE_ENV, token, AUTH_SITE_ENV, host)).encode("utf-8")
+        private = auth_env(token, host)
 
     def build(env_file: Optional[Path], network: str) -> List[str]:
         command = provision.docker_argv(ZAP_TOOL, zap_args(rate, host), lock=lock, network=network, mounts=mounts,

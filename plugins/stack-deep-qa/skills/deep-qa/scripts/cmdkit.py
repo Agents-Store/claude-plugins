@@ -1,7 +1,7 @@
 """What every command wrapper around a pinned tool needs, in one place: the exit-code exception, the run and scope lookups,
 a file argument that stays inside the project, the one tool-run folder numbering, and the `main` skeleton.
 
-`api_cmd.py`, `zap_cmd.py` and `nuclei_cmd.py` use it, and so will the wrappers that follow (dalfox). Exit codes: 0 ok, 2 usage,
+`api_cmd.py`, `zap_cmd.py`, `nuclei_cmd.py` and `dast_cmd.py` use it. Exit codes: 0 ok, 2 usage,
 3 ask, 4 deny or unavailable, 5 bad state, 124 timeout, 125-127 as the guard reports them.
 """
 from __future__ import annotations
@@ -28,6 +28,7 @@ _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
 _PATH_CHARS_RE = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*", re.ASCII)
 _QUERY_CHARS_RE = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*", re.ASCII)
 _HOST_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", re.ASCII)
+_CONTAINER_PATH_RE = re.compile(r"/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*", re.ASCII)
 
 
 class Stop(Exception):
@@ -139,6 +140,14 @@ def proxy_parts(proxy: str) -> Tuple[str, int]:
             or parts.query or parts.fragment or _HOST_RE.fullmatch(parts.hostname) is None:
         raise ValueError("the proxy is http://host:port")
     return parts.hostname, port
+
+
+def container_path(path: object, what: str) -> str:
+    """`path` as a plain absolute path inside a container (letters, digits, `.`, `_`, `-` and `/`, no `..`); ValueError otherwise."""
+    text = str(path)
+    if _CONTAINER_PATH_RE.fullmatch(text) is None or ".." in text.split("/"):
+        raise ValueError("%s is a plain absolute container path" % what)
+    return text
 
 
 def container_name(path: Path, what: str) -> str:

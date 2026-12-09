@@ -123,3 +123,5 @@ scan is never a clean one.
 - [scanners](references/scanners.md): each tool, its flags and where each flag was checked, licences, open points.
 - [triage](references/triage.md): accept, reject and known; how a secret is reported without its value.
 - [rules](references/rules.md): our twelve Opengrep rules and how to add one.
+- [confirmation](references/confirmation.md): how a dynamic `DAST-` candidate is replayed (`dast_cmd.py`), what dalfox confirms, and what
+  `completed` and `reproduced` mean.

@@ -24,7 +24,7 @@ A test that needs a tool that is not installed skips and names it. Install the t
 
 ```bash
 for tool in python-slim debian-slim squid zap yq schemathesis hurl trivy osv-scanner syft zizmor betterleaks trufflehog \
-            opengrep cats nuclei nuclei-templates ast-grep web-node playwright-chromium mitmproxy2swagger; do
+            opengrep cats nuclei nuclei-templates dalfox ast-grep web-node playwright-chromium mitmproxy2swagger; do
   python3 skills/deep-qa/scripts/provision.py install --tool "$tool" --yes
 done
 ```
@@ -43,6 +43,15 @@ the image is about 930 MB, Chromium included, and the templates unpack to 87 MB)
 runs `-dast` over a URL list and over an OpenAPI spec through `qa_guard.py run` and the forwarder (seconds each), proves with the
 header-logging server that a `--role` run delivers the token on every request and a run without a role sends none, and counts the requests
 per second at a scope rate of 0.5 and of 2 (two runs of one minute each, ended by their budget).
+
+`test_live_dalfox.py` runs the pinned dalfox image (`provision.py install --tool dalfox --yes`, about 43 MB) and the replay command
+`dast_cmd.py`: without a network it checks `--version` and that `scan --help` names every flag the wrapper passes; on the sandbox
+it confirms the demo `xss` service's `/raw` page (it writes the `q` parameter into the HTML as it came) and finds nothing on `/safe` (the
+same text escaped), through `qa_guard.py run` at class `exploit` and the forwarder; it shows that a role's token reaches dalfox on
+every request through the private config file and a replay without a role sends none; it counts the requests per second at a scope rate of 2
+and of 1.5; it replays a recorded Nuclei candidate (the Juice Shop error-based SQL injection) and a recorded ZAP candidate on Juice Shop
+with their one template and their one rule; and it replays an XSS candidate with ZAP at half a request a second, where dalfox cannot
+keep the pace. The harness scope for it (`with_exploit`) is level L2 with the class `exploit`: the human's step, played by the harness.
 
 `test_live_egress.py` runs the egress proxy: the pinned `squid` image, two tiny servers and a client from `python-slim`, all on
 two networks it creates for its own run. No traffic leaves Docker. The servers and the client are created by hand (labelled and

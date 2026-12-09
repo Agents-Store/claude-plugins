@@ -1,9 +1,9 @@
 """Dynamic scanner reports as finding candidates, with masked evidence.
 
 `candidates TOOL FOLDER` reads what `zap_cmd.py` left in `runs/<run>/dast/zap/<n>/` (the `traditional-json-plus` report
-`report.json`; when it cannot be read, the SARIF report `report.sarif.json`) or what `nuclei_cmd.py` left in
-`runs/<run>/dast/nuclei/<n>/` (`nuclei.jsonl`, one result per line) and returns `{candidates, skipped, files,
-over_limit}`. The tool of a result is the argument, never what a file says about itself. A candidate has the finding fields
+`report.json`; when it cannot be read, the SARIF report `report.sarif.json`), what `nuclei_cmd.py` left in
+`runs/<run>/dast/nuclei/<n>/` (`nuclei.jsonl`, one result per line) or what `dast_cmd.py` left of a dalfox run in
+`runs/<run>/dast/dalfox/<n>/` (`dalfox.json`) and returns `{candidates, skipped, files, over_limit}`. The tool of a result is the argument, never what a file says about itself. A candidate has the finding fields
 of `findings.CANDIDATE_FIELDS` plus `id` (`DAST-` and 8 hex digits of the sha16 of `tool|oracle|method|route|param`), `tool`,
 `oracle_level` 1, `reproductions` `{"passed": 1, "attempts": 1}` and an `invocation` of names only (the run's target, mode and
 role, never a credential). The oracle is `zap-<plugin id>`, the severity comes from ZAP's `riskcode` (3 high, 2 medium, 1 low,
@@ -11,6 +11,11 @@ role, never a credential). The oracle is `zap-<plugin id>`, the severity comes f
 `-`; an id that was rewritten or cut to 63 characters ends in `-` and 6 hex digits of its sha256, so two ids never share an oracle), its severity is `info.severity`, its CWE the first of `info.classification.cwe-id`, its method the
 one of the request it sent, its parameter `fuzzing_parameter`. One candidate stands for one rule, one method, one route and one
 parameter: the same alert on other query strings or other `{id}` values of a route is one candidate.
+
+A dalfox finding is a candidate only when dalfox verified it (type `V`: the payload reached an executable position of the page);
+a reflected payload (`R`), an AST flow (`A`) and an informational line (`I`) are no exploit and are counted in `skipped`. Its oracle is
+`dalfox-xss`, its severity and CWE come from the finding (CWE-79 when it names none), its method, route and parameter from the
+finding's `method`, `data` (the proof-of-concept URL) and `param`.
 
 A candidate that is seen once is only a candidate: it becomes a finding after two reproductions (`findings.is_confirmed`, spec
 section 8.7: no exploit, no report), and that needs its evidence. The evidence of a candidate is written as
@@ -53,7 +58,7 @@ from app_model import norm_path  # noqa: E402
 import findings  # noqa: E402
 import secrets_scrub  # noqa: E402
 
-TOOLS = ("zap", "nuclei")
+TOOLS = ("zap", "nuclei", "dalfox")
 MAX_CANDIDATES = 2000
 LIMITS = {"file_bytes": 64 * 1024 * 1024, "depth": 64, "alerts": 20000, "instances": 200, "invocation_bytes": 65536,
           "line_bytes": 8 * 1024 * 1024}
@@ -69,10 +74,11 @@ HEADER_NAMES = 60
 ID_RE = re.compile(r"DAST-[0-9a-f]{8}", re.ASCII)
 ZAP_JSON, ZAP_SARIF = "report.json", "report.sarif.json"
 NUCLEI_JSONL = "nuclei.jsonl"
+DALFOX_JSON = "dalfox.json"
 ORACLE_CHARS = 63
 MAX_PLAN_NOTES = 10
 PLAN_NOTE_CHARS = 200
-INVOCATION_KEYS = ("tool", "mode", "target", "route", "role", "openapi", "graphql", "ajax", "minutes", "input", "urls")
+INVOCATION_KEYS = ("tool", "mode", "target", "route", "role", "openapi", "graphql", "ajax", "minutes", "input", "urls", "candidate")
 
 _PLUGIN_RE = re.compile(r"[0-9]{1,9}", re.ASCII)
 _SPACE = re.compile(r"\s+")
@@ -82,6 +88,7 @@ _REQUEST_LINE = re.compile(r"([A-Za-z]+)\s+(\S+)(?:\s+(HTTP/[0-9.]+))?")
 _HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,80}")
 _RULE_ID = re.compile(r"([0-9]{1,9})(?:-[0-9]+)?")
 _TEMPLATE_CHARS = re.compile(r"[^a-z0-9-]+")
+_EVIDENCE_PATH = re.compile(r"evidence/dast/(zap|nuclei|dalfox)/[0-9a-f]{16}\.json", re.ASCII)
 
 
 class Exit(Exception):
@@ -274,8 +281,8 @@ def _evidence_document(tool: str, base: Dict[str, Any], instance: Dict[str, Any]
 class _Builder:
     """Collects candidates one per (oracle, method, route, parameter) and writes the evidence of the ones that stay."""
 
-    def __init__(self, tool: str, run_dir: Path, invocation: Dict[str, Any]) -> None:
-        self.tool, self.run_dir, self.invocation = tool, Path(run_dir), invocation
+    def __init__(self, tool: str, run_dir: Path, invocation: Dict[str, Any], keep_evidence: bool = False) -> None:
+        self.tool, self.run_dir, self.invocation, self.keep_evidence = tool, Path(run_dir), invocation, keep_evidence
         self.found: Dict[str, Dict[str, Any]] = {}
         self.proof: Dict[str, Dict[str, Any]] = {}
         self.invalid = 0
@@ -330,6 +337,8 @@ class _Builder:
         kept = built[:MAX_CANDIDATES]
         folder = self.run_dir / "evidence" / "dast" / self.tool
         for fields in kept:
+            if self.keep_evidence and (folder / (fields["_sig16"] + ".json")).exists():
+                continue                                    # a replay's import never rewrites the evidence of the candidate it replays
             os.makedirs(str(folder), mode=0o755, exist_ok=True)
             document = {"tool": self.tool, "oracle": fields["oracle"], "route": _clip(fields["route"], 200),
                         "signature": _clip(fields["signature"], 300)}
@@ -605,21 +614,97 @@ def _nuclei(builder: _Builder, folder: Path) -> Tuple[int, int]:
         return 0, 1
 
 
+# ---------------------------------------------------------------- dalfox
+
+def _dalfox_cwe(value: object) -> str:
+    """The CWE of a dalfox finding (`CWE-79`); XSS is CWE-79 when the finding names none."""
+    found = _CWE_TAG.search(value) if isinstance(value, str) else None
+    return "CWE-%d" % int(found.group(1)) if found else "CWE-79"
+
+
+def _dalfox_proof(base: Dict[str, Any], finding: Dict[str, Any], method: str, uri: str) -> Dict[str, Any]:
+    """The evidence of one verified finding: the request line, the names of the request headers, the status and header names of the
+    response and a masked excerpt of each message as dalfox kept them (it keeps them only when run with `--include-request` and
+    `--include-response`), the payload that showed the issue, the parameter, where it travels and why dalfox calls it verified."""
+    request, reply = _str(finding.get("request")), _str(finding.get("response"))
+    document: Dict[str, Any] = dict(base)
+    document["uri"], document["method"] = uri, method
+    document["request"] = {"line": _request_line(request, method, uri), "header_names": _header_names(request)}
+    if request or reply:
+        document["request"]["raw"] = _excerpt(request)
+        status = _STATUS_LINE.match(reply.strip()) if reply else None
+        document["response"] = {"status": int(status.group(1)) if status else None,
+                                "header_names": _header_names(reply) if status else [], "raw": _excerpt(reply)}
+    else:
+        document["note"] = "this finding carries no raw request or response: dalfox did not keep them"
+    found = _clip(finding.get("evidence"), 200)
+    if found:
+        document["match"] = found
+    document["param"] = _clip(finding.get("param"), 100)
+    payload = _clip(finding.get("payload"), 300)
+    if payload:
+        document["payload"] = payload
+    position = _clip(finding.get("location"), 40)
+    if position:
+        document["position"] = position
+    return document
+
+
+def _read_dalfox_json(builder: _Builder, document: Any) -> int:
+    """Findings of a `-f json` report. Returns the number skipped: those dalfox did not verify (type other than `V`) and those with
+    no usable URL, method, parameter or severity."""
+    items = _dict(document).get("findings")
+    if not isinstance(items, list):
+        raise ValueError("not a dalfox report: no findings list")
+    builder.over += max(0, len(items) - LIMITS["alerts"])
+    skipped = 0
+    for item in items[:LIMITS["alerts"]]:
+        finding = _dict(item)
+        method = _str(finding.get("method")).upper()
+        uri = _good_uri(finding.get("data"))
+        param = _clip(finding.get("param"), 100)
+        severity = _str(finding.get("severity")).lower()
+        if _str(finding.get("type")) != "V" or uri is None or method not in HTTP_METHODS or not param or severity not in SEVERITY_RANK:
+            skipped += 1
+            continue
+        inject = _clip(finding.get("inject_type"), 40) or "inHTML"
+        title = _clip("Cross-site scripting (%s) in parameter %s" % (inject, param), TITLE_CHARS)
+        cwe = _dalfox_cwe(finding.get("cwe"))
+        base = {"alert": title, "severity": severity, "cwe": cwe}
+        builder.add(oracle="dalfox-xss", title=title, severity=severity, method=method, uri=uri, param=param, cwe=cwe,
+                    actual=_clip(finding.get("evidence") or finding.get("message_str"), TEXT_CHARS) or title,
+                    proof=_dalfox_proof(base, finding, method, uri))
+    return skipped
+
+
+def _dalfox(builder: _Builder, folder: Path) -> Tuple[int, int]:
+    """`(files read, findings skipped)` of the folder's `dalfox.json`."""
+    path = folder / DALFOX_JSON
+    if not path.exists() and not path.is_symlink():
+        return 0, 0
+    try:
+        return 1, _read_dalfox_json(builder, _load(path))
+    except (ValueError, RecursionError):
+        return 0, 1
+
+
 # ---------------------------------------------------------------- public
 
-def candidates(tool: str, folder: Path, *, run_dir: Path) -> dict:
+def candidates(tool: str, folder: Path, *, run_dir: Path, keep_evidence: bool = False) -> dict:
     """The candidates of one tool folder: `{candidates, skipped, files, over_limit}`.
 
     `files` is the number of report files that were read, `skipped` the files and alerts that were not (too big, too deep, not
     UTF-8 JSON, not the shape, no usable URL or rule) and `over_limit` the alerts and candidates beyond the limits. Evidence is
-    written under `<run>/evidence/dast/<tool>/`. ValueError for an unknown tool or a folder outside `<run>/dast/`."""
+    written under `<run>/evidence/dast/<tool>/`; `keep_evidence` leaves a file that is already there as it is (what a replay's import
+    sets, so that reading a replay never rewrites the evidence of the candidate it replays). ValueError for an unknown tool or a
+    folder outside `<run>/dast/`."""
     if tool not in TOOLS:
         raise ValueError("tool must be one of %s" % ", ".join(TOOLS))
     run_dir = Path(run_dir)
     real = _inside_dast(folder, run_dir)
     with secrets_scrub.active(secrets_scrub.root_of(run_dir)):
-        builder = _Builder(tool, run_dir, _invocation(real))
-        files, skipped = _zap(builder, real) if tool == "zap" else _nuclei(builder, real)
+        builder = _Builder(tool, run_dir, _invocation(real), keep_evidence)
+        files, skipped = {"zap": _zap, "nuclei": _nuclei, "dalfox": _dalfox}[tool](builder, real)
         built = builder.build()
         return {"candidates": built, "skipped": skipped + builder.invalid, "files": files, "over_limit": builder.over}
 
@@ -631,6 +716,11 @@ def count_results(tool: str, folder: Path) -> int:
     if tool not in TOOLS:
         raise ValueError("tool must be one of %s" % ", ".join(TOOLS))
     folder = Path(folder)
+    if tool == "dalfox":
+        items = _dict(_load(folder / DALFOX_JSON)).get("findings")
+        if not isinstance(items, list):
+            raise ValueError("%s is not a dalfox report" % DALFOX_JSON)
+        return len(items)
     if tool == "nuclei":
         data = _read_regular(folder / NUCLEI_JSONL)
         if data is None:
@@ -658,6 +748,40 @@ def count_results(tool: str, folder: Path) -> int:
             raise ValueError("%s is not a SARIF report" % name)
         return sum(len(_list(_dict(r).get("results"))) for r in runs)
     raise ValueError("no ZAP report in the folder")
+
+
+def read_evidence(run_dir: Path, candidate: object) -> Optional[Dict[str, Any]]:
+    """The evidence document of a candidate (`evidence/dast/<tool>/<sig16>.json` of the run), or None when the candidate names
+    none, the path is not that shape, the file is not a regular file that is not a link, or it is not bounded UTF-8 JSON. A
+    replay reads the template a Nuclei candidate came from out of it. Nothing is written."""
+    listed = _dict(candidate).get("evidence")
+    name = listed[0] if isinstance(listed, list) and len(listed) == 1 else None
+    if not isinstance(name, str) or _EVIDENCE_PATH.fullmatch(name) is None:
+        return None
+    data = _read_regular(Path(run_dir) / name)
+    if data is None or len(data) > LIMITS["invocation_bytes"] * 16:
+        return None
+    try:
+        document = loads_bounded(data.decode("utf-8"), LIMITS["depth"])
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    return document if isinstance(document, dict) else None
+
+
+def run_state(tool: str, folder: Path) -> Optional[Dict[str, Any]]:
+    """How a dalfox run says it ended (`meta.incomplete`, `meta.failed_requests` of its JSON report): a run that found nothing and
+    is `incomplete` did not look at everything, so it is no clean result. None for another tool, for a report that cannot be read
+    and for one without a `meta` object. Nothing is written."""
+    if tool != "dalfox":
+        return None
+    try:
+        meta = _dict(_dict(_load(Path(folder) / DALFOX_JSON)).get("meta"))
+    except (ValueError, OSError, RecursionError):
+        return None
+    if not meta:
+        return None
+    failed = _int(meta.get("failed_requests"))
+    return {"incomplete": meta.get("incomplete") is True, "failed_requests": failed if failed is not None and failed >= 0 else 0}
 
 
 def plan_notes(tool: str, folder: Path) -> List[str]:

@@ -139,3 +139,15 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 - The oracle of a rewritten or cut template id ends in 6 hex digits of its sha256; a `#fragment` of a URL list is cut off and counted.
 **Root cause:** The wrapper was tested with specs written to pass, and the second copy of the end-of-run code was never compared with the first.
 **Severity:** Major
+
+## 2026-12-09 — security-qa: replay of a dynamic candidate, dalfox (plan 3, task 8)
+
+**Problem:** A dynamic candidate is one scan's claim. The first design printed a command for the verifier to run, which would have skipped the egress proxy's life cycle and the scrub after the run; ZAP attacked nothing in a context whose URL ended in a query; dalfox's pace flags do not mean what their names say; and dalfox confirmed more than one parameter.
+**Fix:**
+- `dast_cmd.py replay` runs the attempt itself through `scanrun` (route, one guarded run for the candidate's origin, cleanup, scrub, a ledger note with `"replay": true`) and prints `completed` and `reproduced`. Only a completed attempt counts in `--attempts`; dalfox exit 2 is a failure, never "clean".
+- The ZAP replay plan has a context of the URL's path (no query) and a `requestor` job for the full URL. With the query in the context ZAP's active scan ended in 0 seconds with no request, with the default policy too (checked live, 2026-12-09). The policy has `defaultThreshold: Off` and one rule.
+- dalfox: `-r` is whole requests a second and the only flag that holds a pace. One worker with `--delay 2000` still sent 7 requests in 6 seconds, so a scope under 1 request a second replays an XSS candidate with the scanner that found it. `--skip-mining` and the three `--skip-reflection-*` flags keep it on one parameter (21 requests against the demo page became 8; the others probed headers, cookies, the path and parameter names). A role goes through a private JSON config (`{"scan": {"headers": [...]}}`): dalfox has no other way to keep a header off the command line.
+- The flags `--check-internet`, `--update` and `--ignore-proxy` that the research notes list under sqlmap do not exist in dalfox; its third-party flags are `--remote-payloads`, `--remote-wordlists`, `-b`, `--blind-oob` and `--custom-blind-xss-payload`.
+- A candidate whose request is not a GET cannot be replayed: the evidence keeps a request line, header names and an excerpt, never a body.
+**Root cause:** The plan was written from the tool's documentation; each of these only showed against the running tool. The pace flag and the context were checked with the demo service's own request log.
+**Severity:** Major

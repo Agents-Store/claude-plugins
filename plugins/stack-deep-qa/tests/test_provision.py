@@ -18,9 +18,9 @@ LOCK = provision.load_lock()
 PINNED = {"web-node": "1.65.2", "ast-grep": "0.51.3", "mitmproxy2swagger": "0.15.0", "schemathesis": "4.34.4",
           "noir": "1.5.0", "osv-scanner": "2.7.1", "syft": "1.57.2", "trivy": "0.69.3", "zizmor": "1.33.1",
           "betterleaks": "1.10.1", "trufflehog": "3.100.1", "hurl": "8.1.0", "opengrep": "2.1.0", "cats": "15.6.0",
-          "zap": "2.17.1", "nuclei": "3.11.1", "nuclei-templates": "10.5.4"}
+          "zap": "2.17.1", "nuclei": "3.11.1", "nuclei-templates": "10.5.4", "dalfox": "3.3.0"}
 NEW_SCRIPTS = ("provision", "sandbox", "compose_read", "forwarder", "totp", "secret_file", "app_model", "flows", "codify", "origins",
-               "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import", "zap_cmd", "dast_import", "nuclei_cmd")
+               "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import", "zap_cmd", "dast_import", "nuclei_cmd", "dast_cmd")
 RUN = "20261204-101500-a1b2"
 
 
@@ -69,6 +69,30 @@ class Lock(unittest.TestCase):
         self.assertEqual(first["sha256"], "403b5f3f23386ff59f044f374206125f75d8f777af844c53af12e498a8dc88e2")
         self.assertEqual((first["archive"], first["path"]), ("tar.gz", "nuclei-templates-10.5.4"))
         self.assertIn("/v10.5.4.tar.gz", first["url"])
+
+    def test_dalfox_is_a_pinned_exploit_class_image_that_may_join_the_scanner_networks(self):
+        entry = LOCK["tools"]["dalfox"]
+        self.assertEqual((entry["source"], entry["class"], entry["license"], entry["version"]), ("docker", "exploit", "MIT", "3.3.0"))
+        self.assertEqual(provision.image_ref("dalfox", LOCK),
+                         "ghcr.io/hahwul/dalfox@sha256:d96c50f558c4162eb03d37cec226b4edb5765680f01a3a086ada140485702100")
+        self.assertEqual(entry["surfaces"], ["security"])
+        self.assertEqual(tools.TOOL_MIN_CLASS["dalfox"], "exploit")                    # the guard reads the same class
+        self.assertTrue(entry["home"].startswith("/") and not entry["home"].startswith("/" + "home"))
+        argv = provision.docker_argv("dalfox", ["dalfox", "--version"], lock=LOCK, network="container:qa-%s-fwd" % RUN)
+        text = " ".join(argv)
+        for part in ("--read-only", "--cap-drop ALL", "--network container:qa-%s-fwd" % RUN, "-e HOME=" + entry["home"]):
+            self.assertIn(part, text)
+        self.assertIn("dalfox", provision.SCAN_NET_TOOLS)
+        self.assertNotIn("dalfox", provision.BRIDGE_OK)
+        with self.assertRaises(ValueError):                                              # never `bridge`
+            provision.docker_argv("dalfox", [], lock=LOCK, network="bridge")
+        bad = json.loads(json.dumps(LOCK))
+        bad["tools"]["dalfox"]["class"] = "active-scan"                                   # the lock may not understate the guard's class
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lock.json"
+            path.write_text(json.dumps(bad))
+            with self.assertRaises(provision.IntegrityError):
+                provision.load_lock(path)
 
     def test_npm_lockfiles_match_the_pins(self):
         web = json.loads((provision.ASSETS / "npm/web-node/package-lock.json").read_text())
@@ -659,7 +683,7 @@ class Hardening(unittest.TestCase):
 
     def test_the_scan_networks_follow_explicit_sets(self):
         fwd = "qa-%s-fwd" % RUN
-        self.assertEqual(provision.SCAN_NET_TOOLS, frozenset({"schemathesis", "debian-slim", "hurl", "zap", "nuclei"}))
+        self.assertEqual(provision.SCAN_NET_TOOLS, frozenset({"schemathesis", "debian-slim", "hurl", "zap", "nuclei", "dalfox"}))
         self.assertEqual(provision.FORWARDER_TOOL, "python-slim")
         for name in provision.SCAN_NET_TOOLS:                    # Hurl and CATS (debian-slim) have class null and are allowed
             self.assertIn("--network container:" + fwd, " ".join(provision.docker_argv(name, [], lock=LOCK, network="container:" + fwd)))

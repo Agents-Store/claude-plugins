@@ -155,6 +155,42 @@ class Argv(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.argv(input_mode=bad)
 
+    def test_a_replay_runs_one_template_on_one_url(self):
+        url = "http://shop.example.test/rest/products/search?q=apple&lang=en"
+        a = nuclei_cmd.nuclei_argv(url=url, template_id="error-based-sqli", rate=R, proxy=None, secrets=None, out=Path("/out/nuclei.jsonl"))
+        self.assertEqual((a[a.index("-id") + 1], a[a.index("-u") + 1]), ("error-based-sqli", url))
+        for flag in ("-duc", "-ni", "-nc", "-nh", "-dast", "-pt", "-t", "-jsonl", "-rl", "-bulk-size"):
+            self.assertIn(flag, a)
+        self.assertEqual(a[a.index("-t") + 1], "/templates/dast")                          # the template is looked up in the pinned dast folder only
+        for flag in ("-l", "-im", "-s"):                                                    # no input list, no severity filter: the id picks the one template
+            self.assertNotIn(flag, a)
+        self.assertEqual(a.count("-id"), 1)
+        self.assertEqual(a.count("-u"), 1)
+        for never in ("-tags", "-etags", "-w", "-workflows", "-iserver", "-auth", "-turl"):
+            self.assertNotIn(never, a)
+        b = nuclei_cmd.nuclei_argv(url=url, template_id="error-based-sqli", rate=R, proxy="http://qa-%s-egress:3128" % RUN,
+                                   secrets=Path("/cfg/secrets.yaml"), out=Path("/out/nuclei.jsonl"))
+        self.assertEqual(b[b.index("-proxy") + 1], "http://qa-%s-egress:3128" % RUN)
+        self.assertEqual(b[b.index("-sf") + 1], "/cfg/secrets.yaml")
+
+    def test_a_replay_takes_a_plain_template_id_and_a_plain_url_and_not_both_modes(self):
+        url = "http://shop.example.test/a?q=1"
+        for bad in ("", "a,b", "a b", "a;b", "-x", "../x", "a/b", None, 7, "x" * 101, "a\n"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                nuclei_cmd.nuclei_argv(url=url, template_id=bad, rate=R, proxy=None, secrets=None, out=Path("/out/n.jsonl"))
+        for bad in ("ftp://x.example.test/", "http://u:p@x.example.test/", "http://x.example.test/a#f", "http://x.example.test/a b", "", None):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                nuclei_cmd.nuclei_argv(url=bad, template_id="demo", rate=R, proxy=None, secrets=None, out=Path("/out/n.jsonl"))
+        with self.assertRaises(ValueError):                                                 # a list and a URL are two inputs
+            nuclei_cmd.nuclei_argv(url=url, template_id="demo", inputs=Path("/in/u.txt"), input_mode="list", rate=R, proxy=None,
+                                   secrets=None, out=Path("/out/n.jsonl"))
+        with self.assertRaises(ValueError):                                                 # a URL needs its template; a template id needs its URL
+            nuclei_cmd.nuclei_argv(url=url, rate=R, proxy=None, secrets=None, out=Path("/out/n.jsonl"))
+        with self.assertRaises(ValueError):
+            nuclei_cmd.nuclei_argv(template_id="demo", rate=R, proxy=None, secrets=None, out=Path("/out/n.jsonl"))
+        with self.assertRaises(ValueError):
+            nuclei_cmd.nuclei_argv(rate=R, proxy=None, secrets=None, out=Path("/out/n.jsonl"))
+
     def test_the_container_paths_are_plain(self):
         for key, bad in (("inputs", Path("relative.json")), ("out", Path("/out/../etc/x")), ("secrets", Path("cfg/s.yaml")),
                          ("inputs", Path("/in/a b.json"))):

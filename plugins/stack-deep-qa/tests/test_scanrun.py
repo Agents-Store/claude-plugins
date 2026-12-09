@@ -163,6 +163,47 @@ class Finish(unittest.TestCase):
         self.assertEqual((summary["input"], summary["urls"], summary["plan_notes"], summary["status"]), ("list", 3, ["warning: from the plan"], "ran"))
         self.assertNotIn("plan_notes", self.notes[-1])
 
+    def test_note_fields_are_in_every_ledger_note_of_the_attempt_and_not_in_the_printed_extra(self):
+        mark = {"replay": True, "candidate": "DAST-0123abcd"}
+        for code in (0, 2, 124, 125, 126, 127):
+            rc, summary = self.finish(code, note_fields=mark)
+            note = self.notes[-1]
+            self.assertEqual((note["replay"], note["candidate"], note["scanner"]), (True, "DAST-0123abcd", "demo"), code)
+        self.assertNotIn("replay", summary)                                              # a note field is for the ledger; `summary_extra` is for the caller
+        self.finish(0)
+        self.assertNotIn("replay", self.notes[-1])                                       # an ordinary attempt has no marker
+        with self.assertRaises(ValueError):                                              # a marker may not override what finish reports
+            self.finish(0, note_fields={"status": "ran"})
+
+    def test_after_runs_once_the_folder_is_scrubbed_and_its_answer_reaches_the_printed_result(self):
+        seen = []
+
+        def after(ran):
+            seen.append((ran, (self.folder / "report.txt").read_text()))
+            return {"reproduced": ran, "candidates_file": "x"}
+        (self.folder / "leak.txt").write_text("the token is " + TOKEN)
+        rc, summary = self.finish(0, after=after)
+        self.assertEqual(seen, [(True, "report")])
+        self.assertNotIn(TOKEN, (self.folder / "leak.txt").read_text())                   # the folder was scrubbed first
+        self.assertEqual((summary["reproduced"], summary["candidates_file"], summary["status"]), (True, "x", "ran"))
+        for code in (2, 124, 125):                                                       # a failed attempt and a guard outcome both say `not ran`
+            seen.clear()
+            rc, summary = self.finish(code, after=after)
+            self.assertEqual((seen[0][0], summary["reproduced"]), (False, False), code)
+        seen.clear()
+        (self.folder / "report.txt").unlink()
+        self.finish(0, report=False, after=lambda ran: seen.append(ran) or {})
+        self.assertEqual(seen, [False])                                                   # no report: the tool did not run to its end
+
+    def test_after_never_runs_when_a_file_could_not_be_cleaned(self):
+        seen = []
+        report = scanrun.secrets_scrub.ScrubReport()
+        report.record("leak.txt", "failed")
+        with mock.patch.object(scanrun.secrets_scrub, "scrub_tree", lambda folder, root: report):
+            rc, summary = self.finish(0, after=lambda ran: seen.append(ran) or {"reproduced": True})
+        self.assertEqual((rc, seen), (5, []))                                            # the files may still hold a secret: nothing reads them
+        self.assertNotIn("reproduced", summary)
+
     def test_the_role_token_is_hidden_in_every_file_of_the_folder_and_in_the_log(self):
         (self.folder / "report.txt").write_text("echo %s" % TOKEN)
         rc, _ = self.finish(0, err="denied %s" % TOKEN, report=False)

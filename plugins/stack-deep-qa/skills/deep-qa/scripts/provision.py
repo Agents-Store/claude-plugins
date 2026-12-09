@@ -54,9 +54,9 @@ MARKER = ".installed.json"
 BRIDGE_OK = frozenset({"hurl", "trivy", "osv-scanner"})   # Hurl against a remote target (until the egress proxy); the two `update-db` runs
 FORWARDER_TOOL = "python-slim"        # the run's loopback forwarder: the only image on the `qa-<run>_qa_scan` network
 # Images that may share the forwarder's network namespace (`container:qa-<run>-fwd`) to reach the sandbox's own target.
-# `debian-slim` is the image the CATS binary runs in, `zap` is OWASP ZAP; later tasks add the other dynamic scanners. The same set may join the run's
-# internal `qa-<run>_egress_in` network to reach a staging host through the egress proxy.
-SCAN_NET_TOOLS = frozenset({"schemathesis", "debian-slim", "hurl", "zap", "nuclei"})
+# `debian-slim` is the image the CATS binary runs in, `zap` is OWASP ZAP, `nuclei` is Nuclei and `dalfox` confirms an XSS candidate. The same set may
+# join the run's internal `qa-<run>_egress_in` network to reach a staging host through the egress proxy.
+SCAN_NET_TOOLS = frozenset({"schemathesis", "debian-slim", "hurl", "zap", "nuclei", "dalfox"})
 RUN_LABEL = "deep-qa" + ".run"       # joined here: a dotted literal looks like a host name to the publication gate
 UNSCOPED_RUN = "unscoped"            # the label value of a container that no run owns (a database update, a spec reader)
 MAX_CPUS = "4"                        # owner limits, 2026-12-08: no tool container above 4 cores or 8 GB

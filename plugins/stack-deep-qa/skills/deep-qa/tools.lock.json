@@ -396,6 +396,28 @@
       },
       "note": "The tag archive of tag commit e7a2f7f0267cc447568b0463bf398a85685e6793, the same bytes for every platform; its sha256 equals the one in the release's own checksums file (nuclei-templates-10.5.4_checksums.txt), re-read on 2026-12-09. The archive holds 15966 members, more than the default cap. Mounted read-only at /templates; nuclei runs `-t /templates/dast`."
     },
+    "dalfox": {
+      "version": "3.3.0",
+      "source": "docker",
+      "license": "MIT",
+      "surfaces": [
+        "security"
+      ],
+      "class": "exploit",
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "hahwul/dalfox",
+        "pinned": "v3.3.0"
+      },
+      "image": "ghcr.io/hahwul/dalfox",
+      "tag": "v3.3.0",
+      "digest": "sha256:d96c50f558c4162eb03d37cec226b4edb5765680f01a3a086ada140485702100",
+      "note": "The digest is the multi-arch index of v3.3.0 on GHCR (amd64 and arm64); `v3.3.0` and `latest` both pointed at it when it was read from the registry's manifest endpoint (Docker-Content-Digest of ghcr.io/v2/hahwul/dalfox/manifests/v3.3.0, anonymous pull token) on 2026-12-09. The image has no entrypoint (its command is `./dalfox` in its working folder) and its USER is `app`, so the wrapper runs the binary by its full path with `scan ...` and passes `--user`. It confirms an XSS candidate on one URL and one parameter and never gets `--remote-payloads`, `--remote-wordlists`, `-b`/`--blind` or `--blind-oob`, which contact third parties; its `--proxy` is mandatory on the staging route (it ignores HTTP_PROXY).",
+      "memory": "2g",
+      "cpus": "2",
+      "home": "/dalfox-home"
+    },
     "opengrep": {
       "version": "2.1.0",
       "source": "release",

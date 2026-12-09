@@ -47,6 +47,7 @@ import static_scan  # noqa: E402
 LOOPBACK_NAMES = (sandbox.LOOPBACK, "localhost")
 MAX_LOG_BYTES = 262144
 GUARD_CODES = (124, 125, 126, 127)
+NOTE_KEYS = frozenset(("scanner", "status", "exit", "results", "seconds", "error"))      # what `finish` writes into a note itself
 # exit code -> (status printed, status of the ledger note, why)
 GUARD_OUTCOMES = {124: ("timeout", "failed", "timed out"),
                   125: ("refused", "refused", "refused by the guard, or the container could not be started"),
@@ -160,7 +161,8 @@ def note(root: Path, run_id: str, detail: Mapping[str, object]) -> None:
 def finish(root: Path, run_id: str, *, tool: str, label: str, surface: str, folder: Path, code: int, out: str, err: str,
            seconds: float, ok_codes: Sequence[int], count: Callable[[], int], reported: Callable[[Path, str], bool],
            missing_text: str, timeout_note: str, summary_extra: Optional[Mapping[str, object]] = None,
-           log_reasons: Optional[Callable[[str], List[str]]] = None, notes: Optional[Callable[[int], List[str]]] = None) -> int:
+           log_reasons: Optional[Callable[[str], List[str]]] = None, notes: Optional[Callable[[int], List[str]]] = None,
+           note_fields: Optional[Mapping[str, object]] = None, after: Optional[Callable[[bool], Mapping[str, object]]] = None) -> int:
     """The end of a wrapper's run, after the container ran and `session` cleaned up. Must be called inside
     `secrets_scrub.active(root)` (`cmdkit.run_main` does).
 
@@ -174,8 +176,14 @@ def finish(root: Path, run_id: str, *, tool: str, label: str, surface: str, fold
       problem: then `failed` with those reasons and the tail of stderr in `error`, and `results` 0.
 
     `summary_extra` is merged into the printed JSON; `notes(code)` returns lines (a plan's own errors) added to it as
-    `plan_notes` when it returns any. The result is the exit code: the guard's own, 0, or 5 when a file could not be cleaned or
+    `plan_notes` when it returns any. `note_fields` are merged into every ledger note of the attempt (a marker such as
+    `{"replay": true}`; a key that `finish` reports itself is a ValueError). `after(ran)` is called once the folder is clean,
+    with whether the tool ran to its end (the note's status is `ran`), and its answer is merged into the printed JSON; it is not
+    called when a file of the run could not be cleaned (exit 5: the files may still hold a secret, so nothing reads them). The result is the exit code: the guard's own, 0, or 5 when a file could not be cleaned or
     removed, whatever the tool reported (the file may still hold a secret)."""
+    marks = dict(note_fields or {})
+    if set(marks) & NOTE_KEYS:
+        raise ValueError("a note field may not be one of %s" % ", ".join(sorted(NOTE_KEYS)))
     cleaned = secrets_scrub.scrub_tree(folder, root)
     err_text = secrets_scrub.scrub(err)
     log = secrets_scrub.scrub("%s\n%s" % (out, err))
@@ -194,9 +202,10 @@ def finish(root: Path, run_id: str, *, tool: str, label: str, surface: str, fold
         else:
             warn("the guard did not run %s (exit %d): %s" % (tool, code, tail))
         refusal: Dict[str, object] = {"scanner": tool, "status": note_status, "exit": code, "results": 0, "seconds": seconds,
-                                      "error": why + ("; " + tail if tail and code != 124 else "")}
+                                      "error": why + ("; " + tail if tail and code != 124 else ""), **marks}
         note(root, run_id, refusal)
-        sys.stdout.write(json.dumps({"tool": tool, "out": str(folder), "exit": code, "status": shown, **extra,
+        later = dict(after(False)) if after is not None and cleaned.ok else {}
+        sys.stdout.write(json.dumps({"tool": tool, "out": str(folder), "exit": code, "status": shown, **extra, **later,
                                      **cleaned.to_json()}) + "\n")
         return _clean_exit(tool, cleaned, code)
     reasons: List[str] = []
@@ -218,8 +227,9 @@ def finish(root: Path, run_id: str, *, tool: str, label: str, surface: str, fold
     if failed:
         tail = secrets_scrub.scrub(err_text.strip()[-300:]) if err_text.strip() else ""
         done["error"] = "; ".join(reasons + ([tail] if tail else []))
-    note(root, run_id, done)
-    summary: Dict[str, object] = {"tool": tool, "out": str(folder), **done, **extra, **cleaned.to_json()}
+    note(root, run_id, {**done, **marks})
+    later = dict(after(not failed)) if after is not None and cleaned.ok else {}
+    summary: Dict[str, object] = {"tool": tool, "out": str(folder), **done, **extra, **later, **cleaned.to_json()}
     lines = notes(code) if notes is not None else []
     if lines:
         summary["plan_notes"] = lines

@@ -223,6 +223,83 @@ class Plan(unittest.TestCase):
         self.assertNotIn("exitStatus", y)                     # ZAP's exit code is plan health, never findings
 
 
+
+class ReplayPlan(unittest.TestCase):
+    """The plan of a replay: one URL, one rule (the plugin of the candidate), nothing else."""
+    URL = "http://shop.example.test/rest/products/search?q=apple&lang=en"
+
+    def y(self, **kw):
+        args = dict(url=self.URL, plugin="40018", rate=R5, auth=False, proxy=None, minutes=5)
+        args.update(kw)
+        return zap_cmd.replay_plan_yaml(**args)
+
+    def test_the_plan_has_one_url_one_request_and_no_crawl_import_or_ajax_job(self):
+        y = self.y()
+        doc = plan(y)
+        self.assertEqual(doc["env"]["contexts"][0]["urls"], ["http://shop.example.test/rest/products/search"])    # the path, never the query (see the docstring)
+        kinds = [j["type"] for j in doc["jobs"]]
+        self.assertEqual(kinds, ["requestor", "passiveScan-wait", "activeScan", "report", "report"])
+        for never in ("spider", "spiderAjax", "openapi", "graphql"):
+            self.assertNotIn(never, kinds)
+        request = jobs(y, "requestor")[0]["requests"]
+        self.assertEqual(request, [{"url": self.URL, "method": "GET"}])                    # the one request that puts the URL into the site tree
+        import re
+        urls = set(re.findall(r"https?://[^\s\"',)]+", y))
+        self.assertEqual({u for u in urls if not u.endswith(".*")}, {self.URL, "http://shop.example.test/rest/products/search"})   # no other URL anywhere
+        self.assertEqual(len([u for u in urls if u.endswith(".*")]), 1)                         # the context's one regex ends in .*
+        self.assertEqual(doc["env"]["contexts"][0]["includePaths"], ["http://shop\\.example\\.test/rest/products/search.*"])
+
+    def test_the_active_scan_policy_has_every_rule_off_but_the_candidates(self):
+        active = jobs(self.y(plugin="90021"), "activeScan")[0]
+        policy = active["policyDefinition"]
+        self.assertEqual((policy["defaultThreshold"], policy["defaultStrength"]), ("Off", "Medium"))
+        self.assertEqual(policy["rules"], [{"id": 90021, "threshold": "Medium", "strength": "Medium"}])
+        self.assertEqual(active["parameters"]["context"], "target")
+
+    def test_a_plugin_id_is_digits_and_nothing_else(self):
+        for bad in ("", "x", "40018,40012", "40018 ", "-1", "4001800000", None, 40018, "40018\n  - id: 1"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.y(plugin=bad)
+
+    def test_the_url_is_one_plain_http_url_with_its_query_and_nothing_hidden(self):
+        for bad in ("ftp://shop.example.test/", "http://u:p@shop.example.test/", "http://shop.example.test/a#frag",
+                    "http://shop.example.test/a b", 'http://shop.example.test/a"', "http://shop.example.test/a\\b", "", None, 7):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.y(url=bad)
+        shown = plan(self.y(url="http://shop.example.test:80/a?x=1"))
+        self.assertEqual(shown["env"]["contexts"][0]["urls"], ["http://shop.example.test/a"])
+        self.assertEqual(shown["jobs"][0]["requests"][0]["url"], "http://shop.example.test/a?x=1")
+
+    def test_the_pace_the_proxy_and_the_header_follow_the_scan_plan(self):
+        active = jobs(self.y(rate=common.Pace(5)), "activeScan")[0]["parameters"]
+        self.assertEqual((active["threadPerHost"], active["delayInMs"]), (2, 400))
+        self.assertEqual(plan(self.y(proxy="http://qa-%s-egress:3128" % RUN))["env"]["proxy"],
+                         {"hostname": "qa-%s-egress" % RUN, "port": 3128})
+        self.assertNotIn("proxy", plan(self.y())["env"])
+        self.assertEqual(plan(self.y(auth=True))["env"]["contexts"][0]["authentication"], {"method": "manual"})
+        self.assertNotIn("authentication", plan(self.y())["env"]["contexts"][0])
+        with self.assertRaises(ValueError):
+            self.y(proxy="http://u:p@x:3128")
+
+    def test_the_budget_caps_every_job_and_the_plan(self):
+        doc = plan(self.y(minutes=7))
+        self.assertEqual(doc["env"]["parameters"]["maxDuration"], (7 + zap_cmd.PLAN_MARGIN_MINUTES) * 60)
+        active = jobs(self.y(minutes=7), "activeScan")[0]["parameters"]
+        self.assertEqual((active["maxScanDurationInMins"], active["maxRuleDurationInMins"]), (6, 5))
+        self.assertEqual(jobs(self.y(minutes=7), "passiveScan-wait")[0]["parameters"]["maxDuration"], 1)
+        for bad in (0, -1, 241, True, "5", None):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.y(minutes=bad)
+
+    def test_it_reports_twice_in_the_two_formats_the_importer_reads(self):
+        reports = jobs(self.y(), "report")
+        self.assertEqual(sorted(r["parameters"]["template"] for r in reports), ["sarif-json", "traditional-json-plus"])
+        self.assertEqual(sorted(r["parameters"]["reportFile"] for r in reports), ["report", "report.sarif"])
+
+    def test_auth_environment_text_is_the_header_and_the_host_only(self):
+        text = zap_cmd.auth_env("tok-alice-example", "shop.example.test").decode()
+        self.assertEqual(text, "ZAP_AUTH_HEADER_VALUE=Bearer tok-alice-example\nZAP_AUTH_HEADER_SITE=shop.example.test\n")
+
 class Zap(unittest.TestCase):
     def setUp(self):
         self.root = make_project(self, {".deep-qa/scope.yml": SCOPE, "openapi.json": OPENAPI})

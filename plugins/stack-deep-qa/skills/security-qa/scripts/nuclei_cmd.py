@@ -106,7 +106,7 @@ HTTP_VERBS = ("get", "put", "post", "delete", "options", "head", "patch", "trace
 
 RUNNER = provision.RUNNER               # patchable, as in provision.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
 
-_CONTAINER_PATH_RE = re.compile(r"/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*", re.ASCII)
+_TEMPLATE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
 _TARGETS_RE = re.compile(r"Targets loaded for current scan: ([0-9]+)")
 _TEMPLATES_RE = re.compile(r"Templates loaded for current scan: ([0-9]+)")
 # a value for a parameter whose schema gives none, by format and then by type: Nuclei sends one request per operation with a value for
@@ -120,11 +120,7 @@ MAX_REF_DEPTH = 8
 
 # ---------------------------------------------------------------- the command inside the container
 
-def _container_path(path: object, what: str) -> str:
-    text = str(path)
-    if _CONTAINER_PATH_RE.fullmatch(text) is None or ".." in text.split("/"):
-        raise ValueError("%s is a plain absolute container path" % what)
-    return text
+_container_path = cmdkit.container_path
 
 
 def rate_flags(rate: Pace) -> List[str]:
@@ -137,14 +133,31 @@ def rate_flags(rate: Pace) -> List[str]:
     return ["-rl", "1", "-rld", "%dms" % rate.delay_ms]
 
 
-def nuclei_argv(*, inputs: Path, input_mode: str, rate: Pace, proxy: Optional[str], secrets: Optional[Path], out: Path) -> List[str]:
+def nuclei_argv(*, rate: Pace, proxy: Optional[str], secrets: Optional[Path], out: Path, inputs: Optional[Path] = None,
+                input_mode: Optional[str] = None, url: Optional[str] = None, template_id: Optional[str] = None) -> List[str]:
     """The arguments after the image (its entrypoint is `nuclei`). `inputs`, `secrets` and `out` are container paths; `proxy` is
-    `http://host:port` of the run's egress proxy, or None for the forwarder's namespace; `secrets` is None without a role."""
-    if input_mode not in INPUT_MODES:
-        raise ValueError("the input mode is one of %s (HAR and Postman are not inputs at 3.11.1)" % ", ".join(INPUT_MODES))
-    args = ["-duc", "-ni", "-nc", "-nh", "-dast", "-pt", "http", "-t", TEMPLATES_ARG, "-s", SEVERITIES,
-            "-c", "5", "-bulk-size", "5", "-pc", "5", "-timeout", "10", "-retries", "1", *rate_flags(rate),
-            "-l", _container_path(inputs, "the input file"), "-im", input_mode]
+    `http://host:port` of the run's egress proxy, or None for the forwarder's namespace; `secrets` is None without a role.
+
+    Two shapes: a scan (`inputs` and `input_mode`: a list of URLs or an OpenAPI/Swagger copy, every template of the pinned `dast`
+    folder at `SEVERITIES`) and a replay (`url` and `template_id`: one URL, with its query string, and the one template of that id,
+    whatever its severity). Anything else is a ValueError."""
+    scan = inputs is not None or input_mode is not None
+    replay = url is not None or template_id is not None
+    if scan == replay:
+        raise ValueError("a run is a scan (inputs and input_mode) or a replay (url and template_id), and not both")
+    args = ["-duc", "-ni", "-nc", "-nh", "-dast", "-pt", "http", "-t", TEMPLATES_ARG]
+    if scan:
+        if inputs is None or input_mode not in INPUT_MODES:
+            raise ValueError("the input mode is one of %s (HAR and Postman are not inputs at 3.11.1)" % ", ".join(INPUT_MODES))
+        args += ["-s", SEVERITIES]
+    tail = ["-c", "5", "-bulk-size", "5", "-pc", "5", "-timeout", "10", "-retries", "1", *rate_flags(rate)]
+    if scan:
+        args += tail + ["-l", _container_path(inputs, "the input file"), "-im", input_mode]
+    else:
+        if not isinstance(template_id, str) or _TEMPLATE_ID_RE.fullmatch(template_id) is None:
+            raise ValueError("a template id is 1 to 100 letters, digits, '.', '_' and '-'")
+        shown = cmdkit.show_url(*cmdkit.split_url(url, "the URL", query=True))
+        args += tail + ["-id", template_id, "-u", shown]
     if proxy is not None:
         host, port = cmdkit.proxy_parts(proxy)
         args += ["-proxy", "http://%s:%d" % (host, port)]
@@ -353,7 +366,7 @@ def _route(root: Path, run_id: str, scope: object, urls: Sequence[str]) -> scanr
     return scanrun.choose_route(root, run_id, scope, urls, ACTION_CLASS, _judge(root, run_id))
 
 
-def _templates_folder(lock: dict, environ: Mapping[str, str], dry: bool) -> Path:
+def templates_folder(lock: dict, environ: Mapping[str, str], dry: bool) -> Path:
     """The folder the pinned templates archive unpacked to (checked: the marker, the sha256 and the folder). A dry run only shows
     the command, so it takes the folder where the install would put it."""
     try:
@@ -437,7 +450,7 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     dry = args.dry_run
     if not dry and not scanrun.image_present(root, NUCLEI_TOOL, lock, environ, RUNNER):
         raise Stop(4, "the nuclei image is missing: run provision.py install --tool %s --yes (the human must agree)" % NUCLEI_TOOL)
-    templates = _templates_folder(lock, environ, dry)
+    templates = templates_folder(lock, environ, dry)
     n, folder = _out_dir(run_dir, create=not dry)
     mounts = [Mount(templates, TEMPLATES_DIR, "ro"), Mount(folder / input_name, "%s/%s" % (IN_DIR, input_name), "ro"),
               Mount(folder, OUT_DIR, "rw")]
