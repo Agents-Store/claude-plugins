@@ -62,8 +62,11 @@ names, which changed in 4.34.0. A check is any object with a `name` in the table
   case's method and path, else the scenario's label.
 - The status code is `interactions[<failing case id>].response.status_code`; the failing case of a BOLA failure is the
   peer's probe, the one in `failure.case_id`.
-- The seed is the `seed` of the `Initialize` line, kept for every candidate that follows. A candidate with a seed can be
-  replayed with the same `--seed`.
+- The seed is the `seed` of the `Initialize` line and of no other event, kept for every candidate that follows: a later event or
+  a nested object that carries a `seed` of its own does not replace it. A candidate with a seed can be replayed with the same
+  `--seed`.
+- A `bola` candidate carries `actor`, the `auth_identity` of the failing case (the peer that was served), when the failure names
+  that case in `failure.case_id`. Without it the candidate has no actor.
 - A flat object that carries its own `label`, `message`, `request` and `response` reads too.
 - Response and request bodies are `{"$base64": ...}`; only a masked prefix of the response goes into the evidence file.
 
@@ -91,4 +94,6 @@ credential to find.
 
 A replay of a Schemathesis candidate passes `--operation 'METHOD /path'`, `--seed` and `--checks` with the candidate's own check
 (`not_a_server_error`, `ignored_auth`, `object_level_authorization`, ...), plus `--peers` for `bola`. POST, PUT and PATCH candidates of
-`http-5xx`, `ignored-auth` and `bola` use this command instead of a body-less Hurl file.
+`http-5xx`, `ignored-auth` and `bola` use this command instead of a body-less Hurl file, and so does a `bola` candidate with no
+`actor`. A `bola` candidate that has an `actor` replays as a Hurl file run only as that role (`"roles": [actor]`): never as the
+object's owner, who is always served and would make every replay "reproduce".

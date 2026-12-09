@@ -605,6 +605,7 @@ class Api(unittest.TestCase):
         self.assertNotIn("tok-alice-example", json.dumps(self.seen))
         info = json.loads((self.run_dir / "api/hurl/1/invocation.json").read_text())
         self.assertEqual(info["spec"], ["post.hurl"])
+        self.assertEqual(info["paths"], ["post.hurl"])                       # LEDGER:312: the project path tells same-named files apart
 
     def test_hurl_refuses_a_bad_file_before_anything_runs(self):
         rc, _ = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "absolute.hurl")

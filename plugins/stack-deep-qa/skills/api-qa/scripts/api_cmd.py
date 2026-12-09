@@ -508,7 +508,7 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
 
 # ---------------------------------------------------------------- hurl
 
-def _hurl_target(value: str) -> Tuple[str, str, int]:
+def hurl_target(value: str) -> Tuple[str, str, int]:
     """`(base URL without a trailing slash, host, port)` of a Hurl target; Stop 2 for anything but a plain http(s)
     origin."""
     try:
@@ -522,10 +522,18 @@ def _hurl_target(value: str) -> Tuple[str, str, int]:
     return value.rstrip("/"), parts.hostname, port or (443 if parts.scheme == "https" else 80)
 
 
+def on_sandbox(root: Path, run_id: str, host: str, port: int) -> bool:
+    """Whether `host:port` is a published port of the run's own, running sandbox: a loopback host and one of the host ports of
+    `env.json`. Stop 5 when `env.json` is damaged. Writes against a target are allowed only when this is true."""
+    env_state = _sandbox(root, run_id)
+    return env_state is not None and host in (sandbox.LOOPBACK, "localhost") \
+        and port in {h for ports in _host_ports(env_state).values() for h in ports.values()}
+
+
 def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = _need_run(root, args.run)
     lock = _lock()
-    base, host, port = _hurl_target(args.target)
+    base, host, port = hurl_target(args.target)
     files: List[Tuple[Path, str, bytes]] = []
     cls = "observe"
     for item in args.file:
@@ -547,10 +555,7 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     scope = _scope(root)
     token = _role_token(scope, args.role, environ) if args.role else None
     delay_ms = -(-60000 // _per_minute(scope, base))               # Hurl waits this long before each request
-    env_state = _sandbox(root, args.run)
-    on_sandbox = env_state is not None and host in (sandbox.LOOPBACK, "localhost") \
-        and port in {h for ports in _host_ports(env_state).values() for h in ports.values()}
-    network = "container:" + sandbox.forwarder_name(args.run) if on_sandbox else "bridge"
+    network = "container:" + sandbox.forwarder_name(args.run) if on_sandbox(root, args.run, host, port) else "bridge"
     dry = args.dry_run
     n, folder = _out_dir(run_dir, HURL_TOOL, create=not dry)
     inputs = folder / "in"
@@ -575,7 +580,10 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
 
     if not dry:
         _need_image(root, HURL_TOOL, lock, environ)
+        # `paths` are the project paths of the files, in the order of `spec`: two flow files of one name in different folders get
+        # different candidate ids (`api_results` keys a failed assert by path and line)
         _write_invocation(folder, HURL_TOOL, service=None, port=None, spec=[name for _p, name, _d in files],
+                          paths=[_relative(root, path) for path, _n, _d in files],
                           role=args.role, peers=[], target=args.target, cls=cls)
     return _dispatch(_Run(root, args, HURL_TOOL, folder, _guard_env(environ), HURL_TIMEOUT), mounts, private, build)
 

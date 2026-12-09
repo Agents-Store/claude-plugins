@@ -11,7 +11,10 @@
   the request and the response; the seed is in the `Initialize` line. A flat check that carries its own `label`,
   `message`, `request` and `response` reads too.
 - CATS: every `Test<N>.json` (`result` `error` is a candidate, `warn` an observation, anything else is ignored).
-- Hurl: `report.json`, one candidate per failed assert, signature `<file>:<line>`.
+- Hurl: `report.json`, one candidate per failed assert, signature `<file>:<line>`, where `<file>` is the project path the
+  run's `invocation.json` records for the input (its name when a folder has none): two flow files of the same name in different
+  folders do not share an id.
+- Role matrix (`matrix_candidates`): what `role_matrix.py run` found, one candidate per denied cell that an actor was served.
 
 Each candidate has the finding fields of `findings.CANDIDATE_FIELDS` plus `id` (`API-` and 8 hex digits of the signature's
 sha16), `invocation` (what the folder's `invocation.json` says, names only), `oracle_level` 1, `reproductions`
@@ -21,7 +24,10 @@ auth, CATS authentication bypass and security headers) carries `evidence`: the m
 (header names only) in `evidence/api/<tool>/<sig16>.json` of the run.
 
 `replay` turns a candidate into the cheapest repeat that can reproduce it. A Hurl file `runs/<run>/api/replay/<id>.hurl` for
-`http-5xx`, `ignored-auth`, `bola` and `hurl-assert` (`{"hurl": path}`, plus `"roles"` for `bola`); a replay file names the
+`http-5xx`, `ignored-auth`, `bola` and `hurl-assert` (`{"hurl": path}`, plus `"roles"` for `bola`: only the candidate's `actor`,
+the role that was served, never the owner, who always gets a 2xx and would always "reproduce"; a `bola` candidate with no known
+actor replays as the seeded Schemathesis command, which compares both peers itself); a role-matrix candidate replays as
+`role_matrix.py check` for its cell; a replay file names the
 base URL as `{{base_url}}` and the credential as `{{token}}`, never holds a value, and passes `api_cmd.check_hurl` before it
 is written. Otherwise an `api_cmd.py` command line (`{"argv": [...]}`): a `cats` candidate (oracle `cats` or
 `invocation.tool` `cats`) replays as `cats ... --paths <its path>`, since only CATS has its fuzzers; an `http-5xx`,
@@ -84,8 +90,8 @@ CHECK_ORACLES = {
     "use_after_free": "use-after-free",
     "object_level_authorization": "bola",
 }
-SECURITY_CWE = {"ignored-auth": "CWE-287", "bola": "CWE-639"}
-SEVERITY = {"http-5xx": "high", "bola": "high", "ignored-auth": "high", "use-after-free": "medium",
+SECURITY_CWE = {"ignored-auth": "CWE-287", "bola": "CWE-639", "bfla": "CWE-285"}
+SEVERITY = {"http-5xx": "high", "bola": "high", "bfla": "high", "ignored-auth": "high", "use-after-free": "medium",
             "negative-data-accepted": "medium", "status-code": "low", "schema-violation": "low",
             "hurl-assert": "medium"}
 EXPECTED = {
@@ -96,6 +102,7 @@ EXPECTED = {
     "ignored-auth": "401 or 403 for a request without valid credentials",
     "use-after-free": "404 for a resource that was deleted",
     "bola": "no role reads an object that another role owns",
+    "bfla": "no role changes an object that another role owns",
 }
 MAX_CANDIDATES = 500
 # `line_bytes` and `nodes`: the line of a scenario that failed holds every case it generated (1.07 MB for 113 cases at
@@ -112,6 +119,9 @@ CHECK_NAMES = {oracle: check for check, oracle in CHECK_ORACLES.items()}
 FAILED = ("failure", "failed")
 SEVERITY_RANK = {name: n for n, name in enumerate(findings.SEVERITIES)}
 TOOLS = ("schemathesis", "cats", "hurl")
+MATRIX_TOOL = "role-matrix"
+MATRIX_ORACLES = ("bola", "bfla", "ignored-auth")
+_CELL_RE = re.compile(r"M-[0-9a-f]{8}", re.ASCII)
 TEXT_CHARS = 300
 TITLE_CHARS = 160
 EVIDENCE_TEXT = 2000
@@ -124,8 +134,9 @@ _ROLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", re.ASCII)
 _CATS_FILE = re.compile(r"Test[A-Za-z0-9_-]{0,60}\.json", re.ASCII)
 _NDJSON_FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}\.ndjson", re.ASCII)
 _CATS_PATH = re.compile(r"/[A-Za-z0-9._~!$&'()*+;=:@%/{}-]{0,300}", re.ASCII)
-_URL_TARGET = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@%/?-]{0,2000}", re.ASCII)
+_URL_TARGET = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@%/?\[\]-]{0,2000}", re.ASCII)   # `[]`: PHP-style `ids[]=1` (LEDGER:309)
 _FILE_CHARS = re.compile(r"[^A-Za-z0-9._-]")
+_PROJECT_PATH = re.compile(r"[A-Za-z0-9._][A-Za-z0-9._/-]{0,298}", re.ASCII)
 
 
 class _Skip(Exception):
@@ -342,7 +353,8 @@ class _Builder:
     def add(self, *, oracle: str, route: str, signature: str, kind: str, severity: str, title: str, expected: str,
             actual: str, cwe: Optional[str] = None, rule_id: Optional[str] = None, uri: Optional[str] = None,
             method: Optional[str] = None, file: Optional[str] = None, line: Optional[int] = None,
-            seed: Optional[int] = None, source: Optional[str] = None, proof: Optional[Dict[str, Any]] = None) -> None:
+            seed: Optional[int] = None, source: Optional[str] = None, proof: Optional[Dict[str, Any]] = None,
+            invocation: Optional[Dict[str, Any]] = None, extra: Optional[Dict[str, Any]] = None) -> None:
         key = (oracle, route, signature)
         if key in self.found:
             return
@@ -373,7 +385,8 @@ class _Builder:
             fields["seed"] = seed
         if source:
             fields["source"] = source
-        fields["invocation"] = self.invocation
+        fields["invocation"] = invocation if invocation is not None else self.invocation
+        fields.update(extra or {})
         self.found[key] = fields
         if proof is not None:
             self.proof[key] = proof
@@ -463,7 +476,16 @@ class _Schemathesis:
                 except (ValueError, RecursionError, _Skip):
                     self.skipped += 1
 
+    def initialize(self, root: object) -> None:
+        """The seed of the run: the `seed` of the `Initialize` event and of no other event (a later event, or an object nested in
+        one, that carries a `seed` of its own would otherwise replace it and give a replay the wrong `--seed`)."""
+        event = root.get("Initialize") if isinstance(root, dict) else None
+        seed = _int(event.get("seed")) if isinstance(event, dict) else None
+        if seed is not None and 0 <= seed < 2 ** 63:
+            self.seed = seed
+
     def walk(self, root: object) -> None:
+        self.initialize(root)
         handled: set = set()
         stack: List[Tuple[Any, Any]] = [(root, None)]
         visited = 0
@@ -473,9 +495,6 @@ class _Schemathesis:
             if visited > LIMITS["nodes"]:
                 raise _Skip("too many nodes")
             if isinstance(node, dict):
-                seed = _int(node.get("seed"))
-                if seed is not None and 0 <= seed < 2 ** 63:
-                    self.seed = seed
                 checks = node.get("checks")
                 if isinstance(checks, dict):
                     for case_id, items in checks.items():
@@ -528,11 +547,15 @@ class _Schemathesis:
                                  "header_names": _header_names(request.get("headers"))},
                      "response": {"status_code": status, "header_names": _header_names(response.get("headers")),
                                   "content": _content_text(response.get("content"))}}
+        # the peer that was served is the identity of the failing case, named by the failure itself: without `failure.case_id`
+        # the case is the owner's own, and a replay as the owner would always get its 2xx and always "reproduce"
+        identity = _str(case.get("auth_identity")) if _str(failure.get("case_id")) else ""
+        actor = {"actor": identity} if oracle == "bola" and _ROLE.fullmatch(identity) else None
         self.builder.add(
             oracle=oracle, route=route, signature="%s|%s|%s" % (oracle, route, _status_class(status)), kind=kind,
             severity=SEVERITY[oracle], title="%s: %s" % (oracle, route)[:TITLE_CHARS], rule_id=check["name"],
             expected=EXPECTED[oracle], actual=_clip("%s from %s%s" % (where, route, ": " + message if message else "")),
-            cwe=SECURITY_CWE.get(oracle), uri=uri, method=method, seed=self.seed, proof=proof)
+            cwe=SECURITY_CWE.get(oracle), uri=uri, method=method, seed=self.seed, proof=proof, extra=actor)
 
 
 # ---------------------------------------------------------------- CATS
@@ -606,6 +629,7 @@ def _read_cats(builder: _Builder, folder: Path) -> Tuple[int, int]:
 # ---------------------------------------------------------------- Hurl
 
 def _read_hurl(builder: _Builder, folder: Path, run_root: Path) -> Tuple[int, int]:
+    project_paths = _project_paths(builder.invocation)
     path = folder / "report.json"
     if not _regular(path):
         return 0, 0 if not os.path.lexists(str(path)) else 1
@@ -640,7 +664,7 @@ def _read_hurl(builder: _Builder, folder: Path, run_root: Path) -> Tuple[int, in
                 line = _int(assertion.get("line"))
                 if assertion.get("success") is not False or line is None or line < 1:
                     continue
-                signature = "%s:%d" % (name, line)
+                signature = "%s:%d" % (project_paths.get(name, name), line)
                 message = _clip(assertion.get("message") or "an assert failed")
                 builder.add(
                     oracle="hurl-assert", route=route or "UNKNOWN /", signature=signature, kind="bug",
@@ -648,6 +672,22 @@ def _read_hurl(builder: _Builder, folder: Path, run_root: Path) -> Tuple[int, in
                     expected="every assert of the entry holds", actual=message, uri=_good_uri(url),
                     method=method if method in HTTP_METHODS else None, file=name, line=line, source=source)
     return 1, skipped
+
+
+def _project_paths(invocation: Dict[str, Any]) -> Dict[str, str]:
+    """`{file name: project path}` from the `spec` and `paths` lists of a Hurl `invocation.json` (parallel lists), for the
+    entries whose path is a plain relative project path. Two flow files of one name in different folders have different
+    paths, so the signature, and with it the candidate id, keeps them apart; a folder with no `paths` falls back to the name."""
+    names, found = invocation.get("spec"), invocation.get("paths")
+    if not isinstance(names, list) or not isinstance(found, list) or len(names) != len(found):
+        return {}
+    out: Dict[str, str] = {}
+    for name, where in zip(names, found):
+        if isinstance(name, str) and isinstance(where, str) and (where == name or where.endswith("/" + name)) \
+                and _PROJECT_PATH.fullmatch(where) \
+                and ".." not in where.split("/"):
+            out[_FILE_CHARS.sub("_", name)[:100]] = where
+    return out
 
 
 def _hurl_source(folder: Path, run_root: Path, name: str) -> Optional[str]:
@@ -659,6 +699,47 @@ def _hurl_source(folder: Path, run_root: Path, name: str) -> Optional[str]:
         return str(copy.resolve().relative_to(run_root))
     except ValueError:
         return None
+
+
+def _stored_body(folder: Path, name: object) -> str:
+    """A masked excerpt (`EVIDENCE_TEXT` characters) of the response body that Hurl stored under `folder`, or "" when it names
+    no regular file inside `folder` (an absolute name, a `..`, a link and a missing file are all ignored)."""
+    if not isinstance(name, str) or not name or len(name) > 300 or name.startswith("/") or ".." in name.split("/") \
+            or _has_control(name):
+        return ""
+    handle = _open_regular(Path(folder) / name)
+    if handle is None:
+        return ""
+    with handle:
+        data = handle.read(EVIDENCE_TEXT * 4)
+    try:
+        inside = (Path(folder) / name).resolve().relative_to(Path(folder).resolve())
+    except ValueError:
+        return ""
+    return _content_text(data.decode("utf-8", "replace")) if inside.parts else ""
+
+
+def hurl_response(folder: Path) -> Dict[str, Any]:
+    """`{"status": int or None, "excerpt": text}` for the last request of a Hurl run folder (`report.json` and its stored body):
+    the response status, and a masked excerpt of at most `EVIDENCE_TEXT` characters of the body. `status` is None when the
+    report is missing, unreadable or holds no response (a refused connection), and the excerpt is then empty. The excerpt is
+    scrubbed of the project's secret values, so call this inside `secrets_scrub.active(root)`."""
+    nothing: Dict[str, Any] = {"status": None, "excerpt": ""}
+    path = Path(folder) / "report.json"
+    if not _regular(path):
+        return nothing
+    try:
+        document = read_bounded_json(path, LIMITS["hurl_bytes"], LIMITS["depth"])
+    except (ValueError, OSError, RecursionError):
+        return nothing
+    for result in reversed(_list(document)[:LIMITS["hurl_files"]]):
+        for entry in reversed(_list(_dict(result).get("entries"))[:LIMITS["hurl_entries"]]):
+            calls = _list(_dict(entry).get("calls"))
+            response = _dict(_dict(calls[-1]).get("response")) if calls else {}
+            status = _status(response.get("status"))
+            if status is not None:
+                return {"status": status, "excerpt": _stored_body(folder, response.get("body"))}
+    return nothing
 
 
 # ---------------------------------------------------------------- invocation.json
@@ -688,6 +769,11 @@ def _invocation(folder: Path) -> Dict[str, Any]:
         names = [_plain(x) for x in spec[:100]]
         if all(n is not None for n in names):
             out["spec"] = names
+        located = document.get("paths")
+        if isinstance(located, list) and len(located) == len(spec):
+            where = [_plain(x) for x in located[:100]]
+            if all(w is not None for w in where):
+                out["paths"] = where
     elif _plain(spec) is not None:
         out["spec"] = spec
     peers = document.get("peers")
@@ -819,13 +905,30 @@ def _replay_hurl(candidate: Dict[str, Any], cid: str, run_dir: Path) -> dict:
     if oracle not in ("hurl-assert", "bola") and TOKEN_REFERENCE in text:
         result["variables"] = ["token"]                       # the file reads {{token}}: run it with --role
     if oracle == "bola":
-        invocation = _dict(candidate.get("invocation"))
-        roles = invocation.get("peers") if isinstance(invocation.get("peers"), list) and invocation.get("peers") \
-            else ([candidate["role"]] if candidate.get("role") else [])
-        if not roles or any(not isinstance(r, str) or _ROLE.fullmatch(r) is None for r in roles):
-            raise ValueError("a bola replay needs the peer roles: invocation.peers or role")
-        result["roles"] = list(dict.fromkeys(roles))
+        result["roles"] = [_bola_actor(candidate)]
     return result
+
+
+def _bola_actor(candidate: Dict[str, Any]) -> str:
+    """The role a `bola` Hurl replay runs as: the candidate's own `actor`, the one that was served another role's object. It is
+    never taken from the run's peers or its `role`, which include the object's owner: the owner always gets a 2xx, so a replay
+    as the owner always fails its `status >= 400` assert and "reproduces". ValueError for an actor that is not a plain role
+    name or, when the candidate lists the run's peers, is not one of them."""
+    actor = candidate.get("actor")
+    if not isinstance(actor, str) or _ROLE.fullmatch(actor) is None:
+        raise ValueError("a bola replay needs the role that was served (actor): never the owner")
+    peers = _dict(candidate.get("invocation")).get("peers")
+    if isinstance(peers, list) and peers and actor not in peers:
+        raise ValueError("the actor of a bola candidate is one of the run's peers")
+    return actor
+
+
+def _has_actor(candidate: Dict[str, Any]) -> bool:
+    try:
+        _bola_actor(candidate)
+    except ValueError:
+        return False
+    return True
 
 
 def _hurl_original(candidate: Dict[str, Any], run_dir: Path) -> str:
@@ -966,11 +1069,73 @@ def replay(candidate: dict, *, run_dir: Path) -> dict:
     run_dir = Path(run_dir)
     if paths.RUN_ID_RE.fullmatch(run_dir.name) is None:
         raise ValueError("not a deep-qa run folder")
+    if _is_matrix(candidate):
+        return _replay_matrix(candidate, run_dir.name)
     if _is_cats(candidate):
         return _replay_cats(candidate, run_dir.name)
-    if oracle in HURL_ORACLES and not (oracle in BODY_ORACLES and _needs_the_body(candidate)):
+    if oracle in HURL_ORACLES and not (oracle in BODY_ORACLES and _needs_the_body(candidate)) \
+            and not (oracle == "bola" and not _has_actor(candidate)):
         return _replay_hurl(candidate, cid, run_dir)
     return _replay_argv(candidate, run_dir.name)
+
+
+def _is_matrix(candidate: Dict[str, Any]) -> bool:
+    return _dict(candidate.get("invocation")).get("tool") == MATRIX_TOOL
+
+
+def _replay_matrix(candidate: Dict[str, Any], run_id: str) -> dict:
+    """`role_matrix.py check` for the candidate's own cell: it runs the actor and the owner again and prints
+    `{"reproduced": ...}`. A write cell passes `--writes` (the check still refuses a base that is not the run's sandbox)."""
+    invocation = _dict(candidate.get("invocation"))
+    cell = invocation.get("cell")
+    if candidate.get("oracle") not in MATRIX_ORACLES or not isinstance(cell, str) or _CELL_RE.fullmatch(cell) is None:
+        raise ValueError("a role-matrix candidate names its oracle and its cell (M- and 8 hex digits)")
+    target = _need_text(invocation.get("target"), "invocation.target", 300)
+    try:
+        parts = urlsplit(target)
+        valid = parts.scheme in ("http", "https") and bool(parts.hostname) and parts.username is None \
+            and parts.path in ("", "/") and not parts.query and not parts.fragment
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("invocation.target is an http(s) origin")
+    method = _route_parts(candidate)[1]
+    argv = [sys.executable, "-B", str(_HERE / "role_matrix.py"), "check", "--run", run_id, "--base", target, "--cell", cell]
+    if method not in ("GET", "HEAD", "OPTIONS"):
+        argv.append("--writes")
+    return {"argv": argv}
+
+
+def matrix_candidates(run_dir: Path, hits: Sequence[Dict[str, Any]], *, cells: int) -> dict:
+    """The candidates of a role-matrix run, `{candidates, skipped, files, over_limit}` as `candidates` returns them (`files` is
+    the number of cell results that were read). A hit is a cell whose denied actor was served: `{cell, oracle, operation, method,
+    path, base, actor, owner, owner_status, actor_status, owner_excerpt, actor_excerpt}`. Its id is `API-` and 8 hex digits of
+    the signature `role-matrix|<oracle>|<cell>`, and the evidence file is named by the same hash, as the importers do. Every
+    text passes the value scrub; `oracle` is `bola` (a read), `bfla` (a write) or `ignored-auth` (anonymous)."""
+    run_dir = Path(run_dir)
+    with secrets_scrub.active(secrets_scrub.root_of(run_dir)):
+        builder = _Builder(MATRIX_TOOL, run_dir, {})
+        for hit in hits:
+            oracle, cell = hit["oracle"], hit["cell"]
+            if oracle not in MATRIX_ORACLES or _CELL_RE.fullmatch(cell) is None:
+                builder.invalid += 1
+                continue
+            actor, owner, route = hit["actor"], hit["owner"], hit["operation"]
+            builder.add(
+                oracle=oracle, route=route, signature="role-matrix|%s|%s" % (oracle, cell), kind="security",
+                severity=SEVERITY[oracle], rule_id=cell, cwe=SECURITY_CWE[oracle], method=hit["method"],
+                title=_clip("%s: %s as %s on an object of %s" % (oracle, route, actor, owner), TITLE_CHARS),
+                expected="a non-2xx answer for %s on an object that %s owns" % (actor, owner),
+                actual=_clip("HTTP %s for %s; the owner got HTTP %s" % (hit["actor_status"], actor, hit["owner_status"])),
+                uri=_good_uri(hit["base"].rstrip("/") + hit["path"]),
+                invocation={"tool": MATRIX_TOOL, "target": hit["base"].rstrip("/"), "cell": cell},
+                extra={"cell": cell, "actor": actor, "owner": owner},
+                proof={"cell": cell, "actor": actor, "owner": owner,
+                       "request": {"method": hit["method"], "path": hit["path"]},
+                       "owner_response": {"status": hit["owner_status"], "content": hit["owner_excerpt"]},
+                       "actor_response": {"status": hit["actor_status"], "content": hit["actor_excerpt"]}})
+        built = builder.build()
+    return {"candidates": built, "skipped": builder.invalid, "files": cells, "over_limit": builder.over}
 
 
 # ---------------------------------------------------------------- command line

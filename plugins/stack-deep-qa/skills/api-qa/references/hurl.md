@@ -51,8 +51,10 @@ and `entries`. Each entry has `index`, `line`, `calls` (request and response), `
    "asserts": [{"success": true, "line": 6}, {"success": false, "line": 7, "message": "Assert failure ..."}]}]}]
 ```
 
-Every assert with `"success": false` is a candidate: oracle `hurl-assert`, signature `<file name>:<line>` (the assert's own
-line), severity medium, route from the entry's last request. A runtime error with no assert (a refused connection) is not an
+Every assert with `"success": false` is a candidate: oracle `hurl-assert`, signature `<file>:<line>` (the assert's own
+line), severity medium, route from the entry's last request. `<file>` is the project path that the run's `invocation.json` records
+for the input (`paths`, parallel to `spec`), so two flow files of the same name in different folders (`flows/a/orders.hurl`,
+`flows/b/orders.hurl`) have different candidate ids; a folder written before `paths` existed falls back to the file name. A runtime error with no assert (a refused connection) is not an
 assert and gives no candidate; read the run log for it. The candidate records `source`, the checked input of the run.
 
 ## Replays
@@ -60,8 +62,9 @@ assert and gives no candidate; read the run log for it. The candidate records `s
 `api_results.py replay` writes `runs/<run>/api/replay/<id>.hurl`. For `http-5xx`, `ignored-auth` and `bola` it holds one request,
 `HTTP *` and an `[Asserts]` section (`status < 500`; `status >= 400` without credentials; `status >= 400` with
 `Authorization: Bearer {{token}}`), and nothing else: the host is `{{base_url}}`, only the path and query of the original request
-are kept, no body is kept, and the credential is `{{token}}`. A `bola` replay prints `"roles"`: run the file once per peer with
-`--role`. A POST, PUT or PATCH candidate with a Schemathesis invocation and a seed is not replayed as a Hurl file (no body is kept): it gets
+are kept (square brackets such as `ids[]=1` included), no body is kept, and the credential is `{{token}}`. A `bola` replay prints
+`"roles"`: only the candidate's `actor`, the role that was served another role's object. Run the file with that `--role` and never
+as the object's owner, who is always served and would always "reproduce". A POST, PUT or PATCH candidate with a Schemathesis invocation and a seed is not replayed as a Hurl file (no body is kept): it gets
 the seeded `schemathesis` command instead. For `hurl-assert` the replay is the checked input itself, so captures that earlier entries made still happen.
 
 ## Fixture

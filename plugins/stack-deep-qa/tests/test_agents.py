@@ -135,6 +135,16 @@ class Agents(unittest.TestCase):
         self.assertIn("never run a scanner by hand", text.lower())
         self.assertTrue((PLUGIN / "skills/security-qa/references/confirmation.md").is_file())
 
+    def test_the_verifier_checks_a_role_matrix_candidate_and_never_replays_a_bola_as_the_owner(self):
+        text = " ".join(body_of("verifier").split())
+        for needle in ("role_matrix.py check", "--writes", "`reproduced`", "`completed`", "never the object's owner",
+                       "no longer served is no finding"):
+            self.assertIn(needle, text, needle)
+        skill = " ".join((PLUGIN / "skills/api-qa/SKILL.md").read_text(encoding="utf-8").split())
+        for needle in ("role_matrix.py", "an anonymous cell sends no credential", "only read cells run", "coverage", "never the object's owner"):
+            self.assertIn(needle, skill, needle)
+        self.assertNotIn("once per role in `roles`", text)                  # the old rule ran the replay as the owner too
+
     def test_an_argv_replay_never_passes_through_a_shell(self):
         executor = 'subprocess.run(json.load(sys.stdin)["argv"]'
         docs = {"verifier.md": body_of("verifier"),

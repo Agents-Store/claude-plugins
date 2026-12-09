@@ -123,7 +123,7 @@ class Results(Base):
         self.assertIn("status < 500", text)
 
     def test_replay_never_writes_a_token(self):
-        cand = {"id": "API-5e6f7a8b", "oracle": "bola", "route": "GET /orders/{id}", "role": "bob",
+        cand = {"id": "API-5e6f7a8b", "oracle": "bola", "route": "GET /orders/{id}", "actor": "bob",
                 "location": {"method": "GET", "uri": "http://127.0.0.1:%d/orders/7" % 49153}}
         text = Path(api_results.replay(cand, run_dir=self.run_dir)["hurl"]).read_text()
         self.assertIn("Authorization: Bearer {{token}}", text)
@@ -160,6 +160,24 @@ class RealShapes(Base):
         self.assertEqual(got["bola"]["rule_id"], "object_level_authorization")
         self.assertEqual([c["severity"] for c in out["candidates"]], ["high", "high", "high"])
         self.assertNotIn("role", got["bola"])                              # M29: roles come from invocation.peers
+        self.assertEqual(got["bola"]["actor"], "bob")                      # the failing case's own identity, never the owner's
+
+    def test_seed_comes_from_the_initialize_event_only(self):          # LEDGER:310
+        lines = (FIX / "schemathesis/events.ndjson").read_text().splitlines()
+        later = json.dumps({"ScenarioStarted": {"seed": 99, "phase": "fuzzing", "label": "GET /orders"}})
+        flat = json.dumps({"seed": 98, "note": "a flat object with a seed"})
+        text = "\n".join([lines[0], later, flat] + lines[1:] + [later, flat]) + "\n"
+        out, _ = self.read(text=text)
+        self.assertEqual({c["seed"] for c in out["candidates"]}, {42})
+        without = "\n".join([later, flat] + lines[1:]) + "\n"
+        out, _ = self.read(text=without)
+        self.assertTrue(out["candidates"])
+        for c in out["candidates"]:
+            self.assertNotIn("seed", c)                                # no Initialize event: no seed is invented
+        for bad in (True, -1, 2 ** 63, "42"):
+            odd = json.dumps({"Initialize": {"seed": bad}})
+            out, _ = self.read(text="\n".join([odd] + lines[1:]) + "\n")
+            self.assertTrue(all("seed" not in c for c in out["candidates"]), bad)
 
     def test_ids_are_the_sha16_of_the_signature_and_candidates_are_valid_findings(self):
         out, _ = self.read()
@@ -334,6 +352,29 @@ class CatsAndHurl(Base):
         findings.normalize(findings.from_candidate(c, confidence="low", oracle_level=1, reproductions=1))
 
 
+    def test_hurl_candidate_ids_do_not_collide_across_folders(self):   # LEDGER:312
+        def run_in(number, project_path):
+            d = self.run_dir / "api/hurl" / str(number)
+            (d / "in").mkdir(parents=True)
+            (d / "report.json").write_text((FIX / "hurl/report.json").read_text())
+            (d / "in/orders.hurl").write_text("GET {{base_url}}/orders/8\nHTTP *\n")
+            if project_path is not None:
+                (d / "invocation.json").write_text(json.dumps({"tool": "hurl", "spec": ["orders.hurl"],
+                                                               "paths": [project_path], "port": None}))
+            return api_results.candidates("hurl", d, run_dir=self.run_dir)["candidates"][0]
+        a, b = run_in(1, "flows/a/orders.hurl"), run_in(2, "flows/b/orders.hurl")
+        again = run_in(3, "flows/a/orders.hurl")
+        self.assertNotEqual((a["id"], a["signature"]), (b["id"], b["signature"]))
+        self.assertEqual(a["signature"], "flows/a/orders.hurl:7")
+        self.assertEqual(a["id"], "API-" + findings._sha16(a["signature"])[:8])
+        self.assertEqual((again["id"], again["signature"]), (a["id"], a["signature"]))    # the same file, the same finding
+        old = run_in(4, None)                                                              # an older folder with no paths
+        self.assertEqual(old["signature"], "orders.hurl:7")
+        for hostile in ("../x.hurl", "a\nb.hurl", "x" * 400, "/abs/orders.hurl", "flows/c/other.hurl"):
+            odd = run_in(5 + len(hostile), hostile)
+            self.assertEqual(odd["signature"], "orders.hurl:7", hostile)                  # a path that is not plain is not used
+
+
 class Replays(Base):
     def cand(self, **kw):
         base = {"id": "API-1a2b3c4d", "oracle": "http-5xx", "route": "GET /orders/{id}",
@@ -343,7 +384,7 @@ class Replays(Base):
 
     def test_every_replay_file_passes_the_hurl_gate_and_holds_no_host(self):
         for oracle, asserts in (("http-5xx", "status < 500"), ("ignored-auth", "status >= 400"), ("bola", "status >= 400")):
-            out = api_results.replay(self.cand(oracle=oracle, role="bob"), run_dir=self.run_dir)
+            out = api_results.replay(self.cand(oracle=oracle, actor="bob"), run_dir=self.run_dir)
             text = Path(out["hurl"]).read_text()
             self.assertIn(asserts, text)
             self.assertIn("GET {{base_url}}/orders/7?a=1\n", text)
@@ -359,15 +400,43 @@ class Replays(Base):
                                  run_dir=self.run_dir)
         self.assertEqual(api_cmd.check_hurl(Path(out["hurl"]).read_text()), "mutate")
 
-    def test_only_a_bola_replay_names_roles_and_they_are_the_peers(self):
+    def test_bola_replay_never_runs_as_the_owner(self):               # Task 10: the owner always gets 2xx, so it always "reproduces"
         self.assertEqual(set(api_results.replay(self.cand(), run_dir=self.run_dir)), {"hurl"})
-        bola = self.cand(oracle="bola", invocation={"peers": ["alice", "bob"]}, role=None)
-        self.assertEqual(api_results.replay(bola, run_dir=self.run_dir)["roles"], ["alice", "bob"])
-        self.assertEqual(api_results.replay(self.cand(oracle="bola", role="bob"), run_dir=self.run_dir)["roles"], ["bob"])
+        both = {"peers": ["alice", "bob"]}
+        out = api_results.replay(self.cand(oracle="bola", invocation=both, actor="bob"), run_dir=self.run_dir)
+        self.assertEqual(out["roles"], ["bob"])                        # the peer that got in, not alice who owns the object
+        out = api_results.replay(self.cand(oracle="bola", invocation=both, actor="alice"), run_dir=self.run_dir)
+        self.assertEqual(out["roles"], ["alice"])
+        for kind in ({"role": "alice"}, {"role": "bob"}):              # the old fallback: the run's role may be the owner
+            with self.assertRaises(ValueError):
+                api_results.replay(self.cand(oracle="bola", **kind), run_dir=self.run_dir)
+        with self.assertRaises(ValueError):                            # an actor that is no peer of the run is not believed
+            api_results.replay(self.cand(oracle="bola", invocation=both, actor="mallory"), run_dir=self.run_dir)
+        for bad in ("-x", "a b", ["bob"], 7, ""):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                api_results.replay(self.cand(oracle="bola", invocation=both, actor=bad), run_dir=self.run_dir)
+
+    def test_a_bola_candidate_without_an_actor_replays_as_the_seeded_peer_command(self):
+        cand = self.cand(oracle="bola", seed=9, invocation=dict(self.ST, peers=["alice", "bob"]))
+        out = api_results.replay(cand, run_dir=self.run_dir)
+        self.assertEqual(set(out), {"argv"})                           # both peers are compared by Schemathesis itself
+        args = self.parsed(out)
+        self.assertEqual((args.command, args.peers, args.checks, args.seed),
+                         ("schemathesis", "alice,bob", "object_level_authorization", 9))
         with self.assertRaises(ValueError):
-            api_results.replay(self.cand(oracle="bola"), run_dir=self.run_dir)
-        with self.assertRaises(ValueError):
-            api_results.replay(self.cand(oracle="bola", invocation={"peers": ["-x", "y"]}), run_dir=self.run_dir)
+            api_results.replay(self.cand(oracle="bola", invocation=self.ST), run_dir=self.run_dir)       # no peers, no actor
+
+    def test_replay_carries_brackets_in_a_query(self):                 # LEDGER:309
+        for uri, tail in (("http://h.example.test/items?ids[]=1&ids[]=2", "/items?ids[]=1&ids[]=2"),
+                          ("http://h.example.test/a[0]/b?f[x][y]=3", "/a[0]/b?f[x][y]=3")):
+            out = api_results.replay(self.cand(location={"method": "GET", "uri": uri}), run_dir=self.run_dir)
+            text = Path(out["hurl"]).read_text()
+            self.assertIn("GET {{base_url}}%s\n" % tail, text)
+            self.assertEqual(api_cmd.check_hurl(text), "observe")
+            self.assertEqual(api_results.mask_text_keep_refs(text), text)
+        for uri in ("http://h.example.test/a?x={y}", "http://h.example.test/{id}", "http://h.example.test/a?x=\"1\""):
+            with self.assertRaises(ValueError, msg=uri):               # braces and quotes stay refused
+                api_results.replay(self.cand(location={"method": "GET", "uri": uri}), run_dir=self.run_dir)
 
     def test_untrusted_candidates_are_refused_and_nothing_is_written(self):
         bad = [self.cand(id="API-ABCDEF12"), self.cand(id="../x"), self.cand(id="API-1a2b3c4"),
@@ -482,9 +551,9 @@ class Replays(Base):
         self.assertEqual(set(out), {"hurl"})
         out = api_results.replay(self.cand(seed=3, **post), run_dir=self.run_dir)                          # no invocation
         self.assertEqual(set(out), {"hurl"})
-        out = api_results.replay(self.cand(oracle="bola", invocation=dict(self.ST, peers=["a", "b"]), **post),
+        out = api_results.replay(self.cand(oracle="bola", invocation=dict(self.ST, peers=["a", "b"]), actor="b", **post),
                                  run_dir=self.run_dir)
-        self.assertEqual((set(out), out["roles"]), ({"hurl", "roles"}, ["a", "b"]))
+        self.assertEqual((set(out), out["roles"]), ({"hurl", "roles"}, ["b"]))
         for method in ("GET", "HEAD", "DELETE", "OPTIONS"):                                                # no body: Hurl keeps it
             cand = self.cand(route="%s /orders/{id}" % method, seed=3, invocation=self.ST,
                              location={"method": method, "uri": "http://h.example.test/orders/7"})

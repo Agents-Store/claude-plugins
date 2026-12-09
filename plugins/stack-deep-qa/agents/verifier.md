@@ -119,8 +119,9 @@ python3 "$SKILLS/deep-qa/scripts/sandbox.py" --root "$ROOT" reset --run "$RUN"
 python3 "$SKILLS/api-qa/scripts/api_cmd.py" --root "$ROOT" hurl --run "$RUN" --target "$BASE" --file "$HURL"
 ```
 
-- For `bola` the replay runs once per role in `roles`, each with `--role "$ROLE"`; the attempt reproduced when any of those
-  runs failed.
+- For `bola` the replay prints `roles`: the one role that was served another role's object, never the object's owner (the owner is
+  always served, so a replay as the owner would always fail its assert and always "reproduce"). Run it with `--role "$ROLE"`; the
+  attempt reproduced when that run failed. A `bola` candidate with no known actor has an `argv` replay instead.
 - An `argv` replay is an `api_cmd.py` command held as a list. Its elements come from the target's spec and a tool's
   output, so they never pass through a shell: never paste one into a Bash command line as text, never retype or quote
   them by hand. Pipe the replay's JSON into a program that executes the list from the project root:
@@ -138,6 +139,14 @@ python3 "$SKILLS/api-qa/scripts/api_results.py" --root "$ROOT" candidates --run 
 
   The example reads a Schemathesis run; use `--tool cats` when the argv is a `cats` command. Exit 5 (no output could be read) is a tool problem, not a
   reproduction.
+
+- A role-matrix candidate (it has a `cell`; `bola`, `bfla` or `ignored-auth` from `role_matrix.py run`) also has an `argv` replay, and it is
+  `role_matrix.py check`: it sends the actor's request and the owner's again, and a write cell carries `--writes`. Run it through
+  the same executor. It prints one JSON object with `reproduced`, `completed`, `actor_status` and `owner_status`. An attempt that
+  `completed` counts; `reproduced` true means the actor was served again and the owner still is (an owner that is no longer
+  served is no finding). `completed` false is not an attempt: run it again once, then report it under `blocked`. The check resets
+  the sandbox after each write request itself, and refuses a write off the run's own sandbox (exit 4: report it under `blocked`).
+  There is no folder to read candidates from: the printed object is the result.
 
 Store the candidate with the numbers you counted, below the bar included (0 reproductions in 2 attempts is a valid pair).
 The example shows 2 reproductions in 3 attempts: write your own two numbers. `--confidence` is `high` when every attempt
