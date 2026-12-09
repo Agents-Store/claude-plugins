@@ -33,8 +33,8 @@ CONFIG_MAIL = json.dumps({
 class FakeDocker:
     """Answers the docker commands sandbox.py sends; records every argv."""
     def __init__(self, config=CONFIG_OK, version="2.29.1", host_port=49153, ls="[]", running=True,
-                 compose_ps="", mail_out="", image_ok=True, fail=(), raw=None, probe_keeps=True):
-        self.raw, self.envs, self.probe_keeps = raw, [], probe_keeps
+                 compose_ps="", mail_out="", image_ok=True, fail=(), raw=None, probe_keeps=True, probe_gateway=""):
+        self.raw, self.envs, self.probe_keeps, self.probe_gateway = raw, [], probe_keeps, probe_gateway
         self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
         self.compose_ps, self.mail_out, self.image_ok, self.fail = compose_ps, mail_out, image_ok, fail
 
@@ -57,7 +57,11 @@ class FakeDocker:
             return 0, self.ls, ""
         if argv[:3] == ["docker", "network", "inspect"]:               # the gateway-isolation probe network
             options = dict(provision.GATEWAY_ISOLATION) if self.probe_keeps else {}
-            return 0, json.dumps([{"Name": argv[-1], "Internal": True, "Options": options}]), ""
+            config = {"Subnet": "198.51.100.0/24"}
+            if self.probe_gateway:
+                config["Gateway"] = self.probe_gateway
+            return 0, json.dumps([{"Name": argv[-1], "Internal": True, "Options": options,
+                                   "IPAM": {"Driver": "default", "Config": [config]}}]), ""
         if "context inspect" in words:
             return 0, json.dumps([{"Endpoints": {"docker": {"Host": "unix:///tmp/docker.sock"}}}]), ""
         if "image inspect" in words:
@@ -139,7 +143,9 @@ class Sandbox(unittest.TestCase):
         self.assertLess(commands.index(create), next(i for i, c in enumerate(commands) if "compose" in c and " up " in c))
 
     def test_up_refuses_an_engine_that_cannot_isolate_the_gateway(self):
-        for fake in (FakeDocker(fail=("network create",)), FakeDocker(probe_keeps=False)):
+        # the options are echoed but the engine still gave the host a gateway address: the effect decides
+        for fake in (FakeDocker(fail=("network create",)), FakeDocker(probe_keeps=False),
+                     FakeDocker(probe_gateway="198.51.100.1")):
             rc, _out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
             self.assertEqual(rc, 4)
             self.assertIn("this Docker engine cannot isolate the gateway of an internal network", err)
@@ -148,6 +154,9 @@ class Sandbox(unittest.TestCase):
             self.assertFalse((self.root / ".deep-qa/runs" / RUN / "env.json").exists())
         # a probe that was created is removed even when the engine did not keep the options
         fake = FakeDocker(probe_keeps=False)
+        self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertTrue(any(c[:3] == ["docker", "network", "rm"] for c in fake.calls))
+        fake = FakeDocker(probe_gateway="198.51.100.1")                  # echoed options, gateway present: removed too
         self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
         self.assertTrue(any(c[:3] == ["docker", "network", "rm"] for c in fake.calls))
         fake = FakeDocker(fail=("network create",))                      # nothing was created, so nothing to remove

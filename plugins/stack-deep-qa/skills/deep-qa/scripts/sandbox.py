@@ -215,8 +215,12 @@ def _check_gateway_isolation(root: Path, run_id: str) -> None:
         try:
             described = json.loads(out)[0] if code == 0 else {}
             options = described.get("Options") or {}
-            kept = bool(described.get("Internal")) and all(options.get(key) == value
-                                                           for key, value in provision.GATEWAY_ISOLATION.items())
+            # `Options` is what the caller passed in, and a driver may ignore a key it does not know: the effect is
+            # what counts, so no IPAM entry may carry a gateway address either
+            configs = ((described.get("IPAM") or {}).get("Config")) or []
+            bare = isinstance(configs, list) and all(isinstance(c, dict) and not c.get("Gateway") for c in configs)
+            kept = bool(described.get("Internal")) and bare and all(
+                options.get(key) == value for key, value in provision.GATEWAY_ISOLATION.items())
         except (ValueError, LookupError, TypeError, AttributeError):
             kept = False
         if not kept:
