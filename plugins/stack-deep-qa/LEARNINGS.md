@@ -126,7 +126,7 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 - The pace is the scope's: `-rl N` for whole requests a second, else `-rl 1 -rld <ms>ms`. Nuclei's limiter (`projectdiscovery/ratelimit`) lets a window's whole count through at once, so a window of one request is what keeps a slow pace even. Measured on a tiny server in the run's sandbox: 0.5 a second gave 21 requests in 58 s, 2 a second gave 111. Unlike ZAP, no scope rate is refused.
 - The token reaches Nuclei in a mode-0600 secrets file (`static: [{type: bearertoken, domains: [host[:port]], token}]`), mounted read-only; Nuclei matches `domains` against the request's `host:port` with `:80` and `:443` cut off. The live suite shows the header on every request of a `--role` run and on none of a run without one.
 - `-bulk-size`, not `-bs`: the guard's ledger hides the word after `-b` (curl's cookie flag) and wrote `-b***` over the argument.
-- The route, the proxy, the cleanup order (the tool's container by its labels, then the proxy and its networks), the guard outcomes (124, 125, 126, 127) and the ledger note are shared with ZAP in `scanrun.py`; the URL helpers and the proxy check moved to `cmdkit.py`.
+- The route, the proxy, the cleanup order (the tool's container by its labels, then the proxy and its networks), the guard outcomes (124, 125, 126, 127) and the ledger note are shared with ZAP in `skills/deep-qa/scripts/scanrun.py`; the URL helpers and the proxy check moved to `cmdkit.py`.
 **Root cause:** The second wrapper would have copied the first one's route and cleanup code, and the fix of one would have missed the other.
 **Severity:** Minor
 

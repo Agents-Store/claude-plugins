@@ -1,4 +1,4 @@
-"""What the dynamic scanner wrappers (`zap_cmd.py`, `nuclei_cmd.py`) share: the route to a target, the container's cleanup, the
+"""What the dynamic scanner wrappers (`zap_cmd.py`, `nuclei_cmd.py`, `dast_cmd.py`, the API wrappers and the role matrix) share: the route to a target, the container's cleanup, the
 outcomes of a guarded run and the end of a run (`finish`: scrub, log, ledger note, printed result).
 
 Every scanner container gets exactly one route to a target:
@@ -30,10 +30,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
 _HERE = Path(__file__).resolve().parent
-for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
+for _folder in (_HERE, _HERE.parents[1] / "security-qa" / "scripts"):       # `static_scan` writes the ledger note
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
+import common  # noqa: E402,F401  (puts the guard's scripts on sys.path)
 from masking import mask_text, plain_text  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop, warn  # noqa: E402
