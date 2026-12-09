@@ -1,0 +1,70 @@
+# The live suite
+
+Tests that run the pinned tools of `stack-deep-qa` for real, on one machine, against a demo app that the suite starts itself.
+Every test starts with `harness.require_live`: without `DEEP_QA_LIVE=1`, or without a Docker engine that answers, it is
+skipped. The unit suite and CI never set the variable, so they never start a container here. Two modules
+(`test_harness_cleanup.py`, `test_record.py`) need no Docker and always run.
+
+## Run it
+
+```bash
+export DEEP_QA_TOOLS_DIR=<a folder you can delete afterwards>      # every install and database goes here
+DEEP_QA_LIVE=1 python3 -B -m unittest discover -s tests/live -v     # from the plugin folder
+```
+
+| Variable | Meaning |
+|---|---|
+| `DEEP_QA_LIVE=1` | runs the live tests. It is also the consent to pull the two demo images (see below) |
+| `DEEP_QA_TOOLS_DIR` | where the pinned tools and their databases live; set it, so nothing lands in `~/.cache` |
+| `DEEP_QA_LIVE_RECORD=1` | also rewrites the recorded fixtures under `tests/fixtures/<tool>/live/` from this run (through `record.py`); off by default |
+| `TMPDIR` | where the temporary project folders are made (default: the system temporary folder) |
+
+A test that needs a tool that is not installed skips and names it. Install the tools first, each with the human's yes
+(`DEEP_QA_LIVE=1` is not a consent for these):
+
+```bash
+for tool in python-slim debian-slim yq schemathesis hurl trivy osv-scanner syft zizmor betterleaks trufflehog \
+            opengrep cats ast-grep web-node playwright-chromium mitmproxy2swagger; do
+  python3 skills/deep-qa/scripts/provision.py install --tool "$tool" --yes
+done
+```
+
+The Trivy and OSV-Scanner vulnerability databases are downloaded by the first static-scanner test, through
+`static_scan.py update-db --yes`, the one step that uses the network from a container. All tools and databases together take
+about 5 GB (Trivy's databases alone are about 3.4 GB), the package-manager caches included: they stay in `<tools dir>/.cache/`.
+
+## The demo target and its consent
+
+`targets.json` pins OWASP Juice Shop (MIT) and Mailpit (MIT), each by digest with its tag, licence and source. They are not in
+`tools.lock.json`. The harness pulls them from Docker Hub, by digest only, when they are missing from the engine
+(`ensure_demo_images`): **`DEEP_QA_LIVE=1` is the consent for these two pulls.** No other image is ever pulled by the suite;
+the lock's images are pulled only by `provision.py install --yes`.
+
+## What a run starts, limits, what it leaves
+
+- A temporary project folder per test, with a scope that names only the sandbox's own loopback address, confirmed by the
+  harness (it plays the human), and one run. Secrets for the secret scanners are generated into the temporary copy of the demo
+  repo and never stored.
+- Containers: the demo Compose project (Juice Shop, Mailpit, a small redirector) and the tool containers, each capped at 4 CPUs
+  and 8 GB by `provision.docker_argv`. Scanners reach only the demo app. The Playwright browser and `playwright-cli` run on this
+  machine and are pointed at the sandbox's loopback ports (and, for the negative probes, a loopback name).
+- Everything created carries the label `deep-qa.run=<run id>`. The cleanup of each test runs `sandbox.py down`, removes the
+  run's tool containers, then anything still labelled with the run (containers, networks, volumes), then the temporary
+  folder, even when the test fails or the project could not be built.
+- Check afterwards, all three must print nothing:
+
+  ```bash
+  docker ps -a --filter label=deep-qa.run
+  docker network ls --filter label=deep-qa.run
+  docker volume ls --filter label=deep-qa.run
+  ```
+
+- What stays: the pulled images (the lock's ten and the two demo images) and `DEEP_QA_TOOLS_DIR`. Remove the folder to remove
+  every install and database; remove the images with `docker rmi <image>@<digest>` for the digests you pulled.
+
+## Recorded fixtures
+
+`record.py` turns a real tool output into a committed fixture: loopback addresses become `shop.example.test` with a placeholder
+port, absolute paths, run ids, UUIDs, mailboxes, tokens, long base64 bodies, real people's names and tool-owned web addresses
+become demo values. `test_record.py` fails when a committed live fixture is not already in that form. A recorded fixture still
+has to pass both scrub checks (`scripts/scrub-check.sh`) before it is committed.
