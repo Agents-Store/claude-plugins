@@ -66,8 +66,10 @@ if [ "$YES" -ne 1 ]; then
 fi
 
 [ ! -f "$LIST" ] || cp -p -- "$LIST" "$BACKUP"
-tmp="$(mktemp "$LIST.XXXXXX")"
-printf '%s\n' "$NEW" | jq '.' >"$tmp"
-mv -- "$tmp" "$LIST"
+tmp="$(mktemp "$LIST.XXXXXX")" && [ -n "$tmp" ] && [ -f "$tmp" ] || sh_die 1 "could not make a temporary file next to $LIST; the list was not changed"
+if ! printf '%s\n' "$NEW" | jq '.' >"$tmp" || ! mv -- "$tmp" "$LIST"; then
+  rm -f -- "$tmp"
+  sh_die 1 "could not write $LIST; the list was not changed"
+fi
 echo; echo "list updated: $LIST"
 exec "$HERE/skillhub-sync.sh" --dir "$PROJECT" --only "$ENTRY" --yes
