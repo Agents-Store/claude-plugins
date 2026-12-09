@@ -52,7 +52,6 @@ import re
 import time
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
-from urllib.parse import urlsplit
 
 _HERE = Path(__file__).resolve().parent
 for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
@@ -62,16 +61,13 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 from common import Pace, guarded, pace_for, role_token, write_json_atomic  # noqa: E402
 from masking import mask_text, plain_text  # noqa: E402
 import dast_import  # noqa: E402
-import egress  # noqa: E402
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
-import qa_guard  # noqa: E402
-import sandbox  # noqa: E402
+import scanrun  # noqa: E402
 import secrets_scrub  # noqa: E402
 from secret_file import private_file  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop, need_run as _need_run, need_scope as _scope, warn as _warn  # noqa: E402
-import static_scan  # noqa: E402
 
 ZAP_TOOL = "zap"
 SURFACE = "security"
@@ -90,24 +86,17 @@ CONTEXT = "target"
 INVOCATION_SCHEMA = "deep-qa/dast-invocation@1"
 AUTH_VALUE_ENV = "ZAP_AUTH_HEADER_VALUE"
 AUTH_SITE_ENV = "ZAP_AUTH_HEADER_SITE"
-LOOPBACK_NAMES = (sandbox.LOOPBACK, "localhost")
 MIN_PER_MINUTE = 60                     # the Network add-on's cap is whole requests per second: a slower scope is refused (ruling E1)
 PLAN_MARGIN_MINUTES = 5                 # the plan's hard stop is this long after its jobs' own caps
 RUNNER_MARGIN_SECONDS = 180.0           # the runner waits this long after the plan's hard stop
 MAX_SPEC_BYTES = 16 * 1024 * 1024
 MAX_LOG_BYTES = 262144
 PLAN_EXIT_CODES = (0, 1, 2)             # ZAP: clean, an error in the plan, warnings
-GUARD_CODES = (124, 125, 126, 127)
-# exit code -> (status printed, status of the ledger note, why)
-GUARD_OUTCOMES = {124: ("timeout", "failed", "timed out"),
-                  125: ("refused", "refused", "refused by the guard, or the container could not be started"),
-                  126: ("failed", "failed", "the command could not be executed"),
-                  127: ("failed", "failed", "the command was not found")}
+GUARD_CODES, GUARD_OUTCOMES = scanrun.GUARD_CODES, scanrun.GUARD_OUTCOMES
 
 RUNNER = provision.RUNNER               # patchable, as in provision.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
 
 _PATH_CHARS_RE = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*", re.ASCII)
-_HOST_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", re.ASCII)
 _PLAIN_RE = re.compile(r"[A-Za-z0-9_./-]+", re.ASCII)
 _RESERVED = frozenset(("true", "false", "null", "yes", "no", "on", "off", "y", "n"))
 _NUMBER_RE = re.compile(r"[-+]?[0-9][0-9._eE+-]*", re.ASCII)
@@ -115,43 +104,7 @@ _NUMBER_RE = re.compile(r"[-+]?[0-9][0-9._eE+-]*", re.ASCII)
 
 # ---------------------------------------------------------------- URLs
 
-def _split(url: object, what: str) -> Tuple[str, str, Optional[int], str]:
-    """`(scheme, host, port, path)` of a plain http(s) URL (user-info, query and fragment refused); ValueError otherwise.
-    The host is lower case, the port is None when it is the scheme's default, the path starts with `/`."""
-    if not isinstance(url, str) or not url or len(url) > 2000 or any(ord(c) < 33 or ord(c) > 126 for c in url) or "\"" in url \
-            or "\\" in url:
-        raise ValueError("%s is an http(s) URL of plain characters" % what)
-    try:
-        parts = urlsplit(url)
-        port = parts.port
-    except ValueError:
-        raise ValueError("%s is not a URL" % what) from None
-    host = parts.hostname or ""
-    if parts.scheme not in ("http", "https") or not host or parts.username is not None or parts.password is not None \
-            or parts.query or parts.fragment or "?" in url or "#" in url or "@" in parts.netloc \
-            or _HOST_RE.fullmatch(host) is None:
-        raise ValueError("%s is an http(s) URL with a host name or IPv4 address, and no user-info, query or fragment" % what)
-    path = parts.path or "/"
-    if _PATH_CHARS_RE.fullmatch(path) is None:
-        raise ValueError("%s has a path with characters a plan cannot carry" % what)
-    default = 443 if parts.scheme == "https" else 80
-    return parts.scheme, host.lower(), None if port in (None, default) else port, path
-
-
-def _origin(url: str, what: str) -> Tuple[str, str, int]:
-    scheme, host, port, _path = _split(url, what)
-    return scheme, host, port or (443 if scheme == "https" else 80)
-
-
-def _show(scheme: str, host: str, port: Optional[int], path: str) -> str:
-    return "%s://%s%s%s" % (scheme, host, ":%d" % port if port else "", path)
-
-
-def _same_origin(url: str, target: str, what: str) -> str:
-    """`url` normalised, when it is on the origin of `target`; ValueError otherwise."""
-    if _origin(url, what) != _origin(target, "the target"):
-        raise ValueError("%s must be on the target's own origin: the guard allows that origin and no other" % what)
-    return _show(*_split(url, what))
+_split, _origin, _show, _same_origin = cmdkit.split_url, cmdkit.origin_of, cmdkit.show_url, cmdkit.same_origin
 
 
 # ---------------------------------------------------------------- the plan
@@ -206,18 +159,6 @@ def pacing(rate: Pace) -> Tuple[int, int]:
     return threads, -(-threads * 60000 // rate.per_minute)
 
 
-def _proxy_parts(proxy: str) -> Tuple[str, int]:
-    try:
-        parts = urlsplit(proxy)
-        port = parts.port
-    except ValueError:
-        raise ValueError("the proxy is http://host:port") from None
-    if parts.scheme != "http" or not parts.hostname or port is None or parts.username is not None or parts.path not in ("", "/") \
-            or parts.query or parts.fragment or _HOST_RE.fullmatch(parts.hostname) is None:
-        raise ValueError("the proxy is http://host:port")
-    return parts.hostname, port
-
-
 def plan_yaml(targets: Sequence[str], *, mode: str, openapi: Optional[str], graphql: Optional[str], rate: Pace, auth: bool,
               proxy: Optional[str], ajax: bool = False, max_minutes: Optional[int] = None) -> str:
     """The Automation Framework plan for `targets`, which are URLs of one origin (ValueError for none or for several).
@@ -254,7 +195,7 @@ def plan_yaml(targets: Sequence[str], *, mode: str, openapi: Optional[str], grap
     out.mapping(2, {"failOnError": False, "failOnWarning": False, "continueOnFailure": True, "progressToStdout": True,
                     "maxDuration": caps["plan_seconds"]})
     if proxy is not None:
-        host, port = _proxy_parts(proxy)
+        host, port = cmdkit.proxy_parts(proxy)
         out.add(1, "proxy:")
         out.mapping(2, {"hostname": host, "port": port})
     out.add(0, "jobs:")
@@ -325,7 +266,7 @@ def _lock() -> dict:
 
 def _judge(root: Path, run_id: str):
     """The guard's own judge for this run: what it allows is what the egress proxy lets through."""
-    return qa_guard.Judge(root, qa_guard.load_state(root), run_id, None)
+    return scanrun.judge_for(root, run_id)
 
 
 def _image_present(root: Path, lock: dict, environ: Mapping[str, str]) -> bool:
@@ -341,33 +282,9 @@ def _spec_file(root: Path, value: str) -> Path:
     return path
 
 
-class _Route:
-    """How the container reaches the target: `sandbox` (the run's forwarder) or `staging` (the egress proxy)."""
-
-    def __init__(self, kind: str, network: str, proxy: Optional[str],
-                 allowed: Sequence["egress.Allowed"] = ()) -> None:
-        self.kind, self.network, self.proxy, self.allowed = kind, network, proxy, list(allowed)
-
-
-def _route(root: Path, run_id: str, scope: object, urls: Sequence[str]) -> _Route:
-    """Where `urls` (the target first, then the spec and GraphQL URLs, all on one origin) can be reached from: the sandbox
-    when the target is a loopback port of the run's own sandbox, else the egress proxy for exactly the pairs the guard allows.
-    Stop 4 when there is no route; a loopback address that is not the sandbox's is never reached (it would be this host's)."""
-    scheme, host, port = _origin(urls[0], "the target")
-    if host in LOOPBACK_NAMES:
-        try:
-            ports = sandbox.published_ports(root, run_id)
-        except sandbox.SandboxError as exc:
-            raise Stop(5, str(exc))
-        if ports is None or port not in ports:
-            raise Stop(4, "active scans of a loopback address run only against a port of the run's own sandbox "
-                          "(sandbox.py up first); this host's other services are not a target")
-        return _Route("sandbox", "container:" + sandbox.forwarder_name(run_id), None)
-    allowed = egress.allowed_for(scope, list(urls), ACTION_CLASS, _judge(root, run_id))
-    if not any(a.host == host and a.port == port for a in allowed):
-        raise Stop(4, "the guard does not allow %s for %s (an ownership proof, an approval or the scope's classes are "
-                      "missing), or it is an IP literal, which the proxy never serves" % (plain_text(host, 80), ACTION_CLASS))
-    return _Route("staging", egress.network_in(run_id), "http://%s:%d" % (egress.proxy_name(run_id), egress.PORT), allowed)
+def _route(root: Path, run_id: str, scope: object, urls: Sequence[str]) -> scanrun.Route:
+    """Where `urls` (the target first, then the spec and GraphQL URLs, all on one origin) can be reached from (`scanrun`)."""
+    return scanrun.choose_route(root, run_id, scope, urls, ACTION_CLASS, _judge(root, run_id))
 
 
 # ---------------------------------------------------------------- the run folder
@@ -378,7 +295,7 @@ def _out_dir(run_dir: Path, create: bool) -> Tuple[int, Path]:
 
 
 def _labels(run_id: str) -> Dict[str, str]:
-    return {sandbox.LABEL: run_id, sandbox.TOOL_LABEL: ZAP_TOOL}
+    return scanrun.labels(run_id, ZAP_TOOL)
 
 
 # ---------------------------------------------------------------- the command
@@ -417,10 +334,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
                   "in scope.yml to at least 1 request a second, or use Nuclei, which paces by the minute"
                   % (_per_second(rate), plain_text(host, 80)))
         if not args.dry_run:
-            try:
-                static_scan._note(root, args.run, {"scanner": ZAP_TOOL, "status": "refused", "skipped": reason})
-            except static_scan.Stop as exc:
-                raise Stop(exc.code, exc.message)
+            scanrun.note(root, args.run, {"scanner": ZAP_TOOL, "status": "refused", "skipped": reason})
         raise Stop(4, "zap refused: " + reason)
     token = None
     if args.role:
@@ -463,28 +377,12 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         "openapi": args.openapi, "graphql": graphql, "role": args.role, "ajax": args.ajax, "minutes": caps["total"],
         "rate_per_minute": rate.per_minute})
     started = time.monotonic()
-    proxy_started = False
-    code: Optional[int] = None
-    try:
-        network = route.network
-        if route.kind == "staging":
-            try:
-                started_proxy = egress.start(root, args.run, route.allowed, lock=lock, runner=RUNNER)
-            except egress.EgressError as exc:
-                raise Stop(4, "the egress proxy did not start: %s" % plain_text(str(exc), 300))
-            proxy_started = True
-            network = started_proxy.network
+    with scanrun.session(root, args.run, route, lock=lock, runner=RUNNER, tool=ZAP_TOOL) as live:
         with contextlib.ExitStack() as stack:
             env_file = stack.enter_context(private_file(private, suffix=".env")) if private is not None else None
-            argv = build(env_file, network)
-            code, out, err = RUNNER(argv, env=_guard_env(environ), cwd=str(root), timeout=runner_timeout)
-    finally:
-        # A timeout (or a runner that raised) may leave the ZAP container running, and a network that a container still uses
-        # cannot be removed: the container goes first, by its labels, then the proxy and its networks.
-        if code is None or code == 124:
-            sandbox.remove_tool_containers(root, args.run, RUNNER, tool=ZAP_TOOL)
-        if proxy_started:
-            egress.stop(root, args.run, RUNNER)
+            argv = build(env_file, live.network)
+            code, out, err = RUNNER(argv, env=scanrun.guard_env(environ), cwd=str(root), timeout=runner_timeout)
+            live.code = code
     seconds = round(time.monotonic() - started, 1)
     with secrets_scrub.active(root):
         cleaned = secrets_scrub.scrub_tree(folder, root)          # what the target echoed is hidden in ZAP's own files
@@ -505,10 +403,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             _warn("the guard did not run zap (exit %d): %s" % (code, tail))
         refusal: Dict[str, object] = {"scanner": ZAP_TOOL, "status": note_status, "exit": code, "results": 0,
                                       "seconds": seconds, "error": why + ("; " + tail if tail and code != 124 else "")}
-        try:
-            static_scan._note(root, args.run, refusal)
-        except static_scan.Stop as exc:
-            raise Stop(exc.code, exc.message)
+        scanrun.note(root, args.run, refusal)
         sys.stdout.write(json.dumps({"tool": ZAP_TOOL, "out": str(folder), "exit": code, "status": shown,
                                      **cleaned.to_json()}) + "\n")
         return code
@@ -531,10 +426,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     if failed:
         tail = secrets_scrub.scrub(err_text.strip()[-300:]) if err_text.strip() else ""
         done["error"] = "; ".join(reasons + ([tail] if tail else []))
-    try:
-        static_scan._note(root, args.run, done)
-    except static_scan.Stop as exc:
-        raise Stop(exc.code, exc.message)
+    scanrun.note(root, args.run, done)
     summary: Dict[str, object] = {"tool": ZAP_TOOL, "out": str(folder), **done, **cleaned.to_json()}
     if code in (1, 2):                                  # ZAP says what in the plan it did not like
         notes = dast_import.plan_notes(ZAP_TOOL, folder)
@@ -545,14 +437,6 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         _warn("zap left a file that could not be cleaned of a secret value: %s" % ", ".join(cleaned.failed[:3]))
         return 5
     return 0
-
-
-def _guard_env(environ: Mapping[str, str]) -> Dict[str, str]:
-    """The environment of the guard child: the caller's whole one, as the guard reads `${VAR}` of a scope `match` from it. The
-    container gets only what `docker_argv` and the private file name."""
-    env = dict(environ)
-    env["DO_NOT_TRACK"] = "1"
-    return env
 
 
 # ---------------------------------------------------------------- command line

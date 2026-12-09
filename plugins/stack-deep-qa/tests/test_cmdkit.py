@@ -40,6 +40,48 @@ class FileArg(unittest.TestCase):
             cmdkit.container_name(self.root / "bad name.json", "--spec")
 
 
+class Urls(unittest.TestCase):
+    def test_a_plain_url_is_split_and_the_default_port_left_out(self):
+        self.assertEqual(cmdkit.split_url("http://Shop.Example.test:80/a/b", "u"), ("http", "shop.example.test", None, "/a/b"))
+        self.assertEqual(cmdkit.split_url("https://shop.example.test:443", "u"), ("https", "shop.example.test", None, "/"))
+        self.assertEqual(cmdkit.split_url("http://203.0.113.5:8080/x", "u"), ("http", "203.0.113.5", 8080, "/x"))
+        self.assertEqual(cmdkit.show_url("http", "shop.example.test", 8080, "/a"), "http://shop.example.test:8080/a")
+
+    def test_a_query_is_kept_only_when_asked_for(self):
+        self.assertEqual(cmdkit.split_url("http://shop.example.test/s?q=a&b=%27", "u", query=True),
+                         ("http", "shop.example.test", None, "/s?q=a&b=%27"))
+        for refused in ("http://shop.example.test/s?q=a", "http://shop.example.test/?"):
+            with self.assertRaises(ValueError, msg=refused):
+                cmdkit.split_url(refused, "u")
+
+    def test_what_a_plan_a_list_or_a_command_line_could_not_carry_is_refused(self):
+        for bad in ("", "shop.example.test", "ftp://shop.example.test/", "http://u:p@shop.example.test/", "http://shop.example.test/#x",
+                    "http://", "http://shop.example.test/a b", 'http://shop.example.test/"', "http://shop.example.test/\\x",
+                    "http://shop.example.test/\n- x", "http://shop.example.test:99999/", "http://exa_mple.test/", None, 7,
+                    "http://shop.example.test/?q=\"x", "http://shop.example.test/?q=a b", "http://shop.example.test/?q=<x>"):
+            for query in (False, True):
+                with self.assertRaises(ValueError, msg=(bad, query)):
+                    cmdkit.split_url(bad, "u", query=query)
+
+    def test_origin_and_same_origin(self):
+        self.assertEqual(cmdkit.origin_of("http://shop.example.test/a", "u"), ("http", "shop.example.test", 80))
+        self.assertEqual(cmdkit.origin_of("https://shop.example.test:8443/a?x=1", "u", query=True), ("https", "shop.example.test", 8443))
+        target = "http://shop.example.test/"
+        self.assertEqual(cmdkit.same_origin("http://shop.example.test:80/spec.json", target, "u"), "http://shop.example.test/spec.json")
+        self.assertEqual(cmdkit.same_origin("http://shop.example.test/p?id=1", target, "u", query=True), "http://shop.example.test/p?id=1")
+        for other in ("https://shop.example.test/x", "http://shop.example.test:8080/x", "http://prod.example.test/x"):
+            with self.assertRaises(ValueError, msg=other):
+                cmdkit.same_origin(other, target, "u")
+
+    def test_a_proxy_is_http_host_and_port(self):
+        self.assertEqual(cmdkit.proxy_parts("http://qa-x-egress:3128"), ("qa-x-egress", 3128))
+        self.assertEqual(cmdkit.proxy_parts("http://qa-x-egress:3128/"), ("qa-x-egress", 3128))
+        for bad in ("qa-x-egress:3128", "http://qa-x-egress", "http://u:p@qa-x-egress:3128", "http://a b:3128", "socks5://x:1080",
+                    "http://x:3128/path", "http://x:3128?q=1", "http://x:3128#f"):
+            with self.assertRaises(ValueError, msg=bad):
+                cmdkit.proxy_parts(bad)
+
+
 class Skeleton(unittest.TestCase):
     def parser(self, func):
         def build():

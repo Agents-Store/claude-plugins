@@ -18,11 +18,8 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness  # noqa: E402
-import confirmations  # noqa: E402
 import dast_import  # noqa: E402
-import paths  # noqa: E402
 import provision  # noqa: E402
-import qa_guard  # noqa: E402
 import sandbox  # noqa: E402
 import zap_cmd  # noqa: E402
 
@@ -38,14 +35,7 @@ def zap_container(*args, timeout=300.0):
     return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
 
 
-def with_rate(live, rps):
-    """The harness scope with another rate for the sandbox target, confirmed again (the confirmation is bound to the text)."""
-    text = harness.SCOPE_TEXT.replace("rate: {rps: 50, burst: 100}", "rate: {rps: %s, burst: 5}" % rps)      # the burst is 5
-    assert text != harness.SCOPE_TEXT
-    (live.root / paths.STATE_DIR / "scope.yml").write_text(text, encoding="utf-8")
-    scope = qa_guard.need_scope(live.root)
-    confirmations.confirm(paths.approvals_dir(live.root), run_id=live.run_id, scope_sha256=scope.sha256,
-                          answer="yes, this scope is right (live harness plays the human)")
+with_rate = harness.with_rate
 
 
 def zap(live, *args, timeout=1800.0):

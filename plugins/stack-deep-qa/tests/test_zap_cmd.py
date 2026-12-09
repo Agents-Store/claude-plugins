@@ -14,8 +14,8 @@ from helpers import *  # noqa: F401,F403
 import common
 import egress
 import provision
+import scanrun
 import scope_yaml
-import static_scan
 import tools
 import zap_cmd
 
@@ -285,9 +285,9 @@ class Zap(unittest.TestCase):
                                                           egress.Egress(egress.network_in(run_id), "http://%s:3128" % egress.proxy_name(run_id),
                                                                         egress.proxy_name(run_id)))
         fake_stop = lambda root, run_id, runner=None: (self.egress_calls.append(("stop", run_id)), self.order.append("stop")) and 0
-        with mock.patch.object(zap_cmd, "RUNNER", self.runner), mock.patch.object(zap_cmd.egress, "start", fake_start), \
-                mock.patch.object(zap_cmd.egress, "stop", fake_stop), mock.patch.dict(os.environ, {**TOKENS, **(env or {})}), \
-                mock.patch.object(zap_cmd.static_scan, "_note", lambda root, run, detail: self.notes.append(dict(detail))), \
+        with mock.patch.object(zap_cmd, "RUNNER", self.runner), mock.patch.object(scanrun.egress, "start", fake_start), \
+                mock.patch.object(scanrun.egress, "stop", fake_stop), mock.patch.dict(os.environ, {**TOKENS, **(env or {})}), \
+                mock.patch.object(scanrun.static_scan, "_note", lambda root, run, detail: self.notes.append(dict(detail))), \
                 mock.patch("sys.stdout", out):
             rc = zap_cmd.main(["--root", str(self.root), *args, *(["--dry-run"] if dry else [])])
         return rc, out.getvalue()

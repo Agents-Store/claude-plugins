@@ -83,6 +83,14 @@ pinned = "cats-15.6.0"
 kind = "github-release"
 id = "zaproxy/zaproxy"
 pinned = "v2.17.1"
+[[upstream.source]]
+kind = "github-release"
+id = "projectdiscovery/nuclei"
+pinned = "v3.11.1"
+[[upstream.source]]
+kind = "github-release"
+id = "projectdiscovery/nuclei-templates"
+pinned = "v10.5.4"
 # Formats the skeleton writes and the hook contract it relies on.
 [[upstream.source]]
 kind = "docs"

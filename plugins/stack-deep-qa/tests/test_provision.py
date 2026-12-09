@@ -18,9 +18,9 @@ LOCK = provision.load_lock()
 PINNED = {"web-node": "1.65.2", "ast-grep": "0.51.3", "mitmproxy2swagger": "0.15.0", "schemathesis": "4.34.4",
           "noir": "1.5.0", "osv-scanner": "2.7.1", "syft": "1.57.2", "trivy": "0.69.3", "zizmor": "1.33.1",
           "betterleaks": "1.10.1", "trufflehog": "3.100.1", "hurl": "8.1.0", "opengrep": "2.1.0", "cats": "15.6.0",
-          "zap": "2.17.1"}
+          "zap": "2.17.1", "nuclei": "3.11.1", "nuclei-templates": "10.5.4"}
 NEW_SCRIPTS = ("provision", "sandbox", "compose_read", "forwarder", "totp", "secret_file", "app_model", "flows", "codify", "origins",
-               "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import", "zap_cmd", "dast_import")
+               "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import", "zap_cmd", "dast_import", "nuclei_cmd")
 RUN = "20261204-101500-a1b2"
 
 
@@ -56,6 +56,19 @@ class Lock(unittest.TestCase):
                 for key in ("linux-x86_64", "linux-aarch64"):
                     self.assertRegex(e["assets"][key]["sha256"], r"^[0-9a-f]{64}$", (name, key))
                     self.assertTrue(e["assets"][key]["url"].startswith("https://github.com/"), name)
+
+    def test_nuclei_is_a_pinned_image_and_its_templates_a_pinned_archive(self):
+        nuclei, templates = LOCK["tools"]["nuclei"], LOCK["tools"]["nuclei-templates"]
+        self.assertEqual((nuclei["source"], nuclei["class"], nuclei["license"]), ("docker", "active-scan", "MIT"))
+        self.assertEqual(provision.image_ref("nuclei", LOCK),
+                         "projectdiscovery/nuclei@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb")
+        self.assertTrue(nuclei["home"].startswith("/") and not nuclei["home"].startswith("/" + "home"))   # the gate refuses a path in a home folder
+        self.assertEqual((templates["source"], templates["class"], templates["extract"]), ("release", None, True))
+        first, second = (templates["assets"][key] for key in provision.PLATFORM_KEYS)
+        self.assertEqual(first, second)                                       # one archive for every platform
+        self.assertEqual(first["sha256"], "403b5f3f23386ff59f044f374206125f75d8f777af844c53af12e498a8dc88e2")
+        self.assertEqual((first["archive"], first["path"]), ("tar.gz", "nuclei-templates-10.5.4"))
+        self.assertIn("/v10.5.4.tar.gz", first["url"])
 
     def test_npm_lockfiles_match_the_pins(self):
         web = json.loads((provision.ASSETS / "npm/web-node/package-lock.json").read_text())
@@ -233,6 +246,109 @@ class Install(unittest.TestCase):
         binary = provision.release_path("cats", lock, self.env)
         self.assertEqual(binary.read_bytes(), b"bytes")
         self.assertEqual(os.stat(binary).st_mode & 0o777, 0o755)
+
+    def _templates_archive(self, extra_members=0):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for name, body in (("nuclei-templates-10.5.4/dast/vulnerabilities/xss/reflected.yaml", b"id: demo\n"),
+                               ("nuclei-templates-10.5.4/README.md", b"demo\n")):
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = len(body), 0o664
+                tar.addfile(info, io.BytesIO(body))
+            for n in range(extra_members):
+                info = tarfile.TarInfo("nuclei-templates-10.5.4/extra/%d.yaml" % n)
+                tar.addfile(info, io.BytesIO(b""))
+        return buf.getvalue()
+
+    def _templates_lock(self, data, **entry_changes):
+        lock = copy.deepcopy(LOCK)
+        entry = lock["tools"]["nuclei-templates"]
+        for key in provision.PLATFORM_KEYS:
+            entry["assets"][key]["sha256"] = hashlib.sha256(data).hexdigest()
+        entry.update(entry_changes)
+        return lock
+
+    def test_a_platform_independent_archive_is_extracted_marked_and_exposed_as_a_folder(self):
+        data = self._templates_archive()
+        lock = self._templates_lock(data)
+
+        def fake_download(url, dest, limit):
+            dest.write_bytes(data)
+        with mock.patch.object(provision, "DOWNLOAD", fake_download), mock.patch.object(provision, "load_lock", lambda *a, **k: lock):
+            self.assertEqual(provision.main(["install", "--tool", "nuclei-templates", "--yes"], environ=self.env), 0)
+            self.assertEqual(provision.main(["which", "--tool", "nuclei-templates"], environ=self.env), 0)
+        folder = provision.release_path("nuclei-templates", lock, self.env)
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(folder.name, "nuclei-templates-10.5.4")
+        self.assertEqual((folder / "dast/vulnerabilities/xss/reflected.yaml").read_bytes(), b"id: demo\n")
+        self.assertEqual(os.stat(folder / "README.md").st_mode & 0o777, 0o644)          # no executable bit, no chmod of the folder
+        marker = json.loads((folder.parent / ".installed.json").read_text())
+        self.assertEqual(marker["sha256"], hashlib.sha256(data).hexdigest())
+        rows = {r["name"]: r for r in provision.status(lock, self.env, lambda argv, **kw: (1, "", ""))}
+        self.assertTrue(rows["nuclei-templates"]["installed"])
+        with mock.patch.object(provision, "DOWNLOAD", lambda *a: self.fail("already installed: nothing is fetched again")), \
+                mock.patch.object(provision, "load_lock", lambda *a, **k: lock):
+            self.assertEqual(provision.main(["install", "--tool", "nuclei-templates", "--yes"], environ=self.env), 0)
+
+    def test_the_target_of_a_release_is_where_the_install_puts_it_installed_or_not(self):
+        target = provision.release_target("nuclei-templates", LOCK, self.env)
+        self.assertEqual(target, provision.install_dir("nuclei-templates", LOCK, self.env) / "nuclei-templates-10.5.4")
+        with self.assertRaises(provision.NotInstalled):
+            provision.release_path("nuclei-templates", LOCK, self.env)
+        with self.assertRaises(ValueError):
+            provision.release_target("zap", LOCK, self.env)                       # an image is not a release
+
+    def test_the_archive_does_not_depend_on_the_host_platform(self):
+        lock = self._templates_lock(self._templates_archive())
+        for machine in ("x86_64", "aarch64"):
+            with mock.patch("platform.system", lambda: "Linux"), mock.patch("platform.machine", lambda m=machine: m):
+                self.assertEqual(provision._asset("nuclei-templates", lock["tools"]["nuclei-templates"])["path"], "nuclei-templates-10.5.4")
+        with mock.patch("platform.system", lambda: "Darwin"), mock.patch("platform.machine", lambda: "arm64"):
+            self.assertEqual(provision._asset("nuclei-templates", lock["tools"]["nuclei-templates"])["archive"], "tar.gz")
+
+    def test_a_wrong_archive_is_refused_and_leaves_nothing(self):
+        lock = copy.deepcopy(LOCK)
+
+        def fake_download(url, dest, limit):
+            dest.write_bytes(self._templates_archive())
+        with mock.patch.object(provision, "DOWNLOAD", fake_download), mock.patch.object(provision, "load_lock", lambda *a, **k: lock):
+            self.assertEqual(provision.main(["install", "--tool", "nuclei-templates", "--yes"], environ=self.env), 5)
+        self.assertEqual([p for p in self.tools_dir.rglob("*") if p.is_file()], [])
+
+    def test_an_archive_without_its_folder_is_refused(self):
+        data = self._templates_archive()
+        lock = self._templates_lock(data)
+        lock["tools"]["nuclei-templates"]["assets"]["linux-x86_64"]["path"] = "nuclei-templates-9.9.9"
+        lock["tools"]["nuclei-templates"]["assets"]["linux-aarch64"]["path"] = "nuclei-templates-9.9.9"
+        with mock.patch.object(provision, "DOWNLOAD", lambda url, dest, limit: dest.write_bytes(data)), \
+                mock.patch.object(provision, "load_lock", lambda *a, **k: lock):
+            self.assertEqual(provision.main(["install", "--tool", "nuclei-templates", "--yes"], environ=self.env), 5)
+        self.assertEqual([p for p in self.tools_dir.rglob("*") if p.is_file()], [])
+
+    def test_the_member_cap_is_the_default_unless_the_lock_raises_it(self):
+        data = self._templates_archive(extra_members=provision.MAX_ARCHIVE_MEMBERS + 5)
+        with self.assertRaises(provision.IntegrityError):
+            provision.safe_extract(data, self.tools_dir / "default")
+        provision.safe_extract(data, self.tools_dir / "raised", max_members=provision.MAX_ARCHIVE_MEMBERS + 100)
+        self.assertTrue((self.tools_dir / "raised/nuclei-templates-10.5.4/extra/0.yaml").is_file())
+        lock = self._templates_lock(data, max_members=provision.MAX_ARCHIVE_MEMBERS + 100)
+        with mock.patch.object(provision, "DOWNLOAD", lambda url, dest, limit: dest.write_bytes(data)), \
+                mock.patch.object(provision, "load_lock", lambda *a, **k: lock):
+            self.assertEqual(provision.main(["install", "--tool", "nuclei-templates", "--yes"], environ=self.env), 0)
+
+    def test_an_archive_entry_in_the_lock_is_checked(self):
+        for name, change in (("only linux-x86_64 differs", lambda e: e["assets"]["linux-x86_64"].update(sha256="0" * 64)),
+                             ("another url", lambda e: e["assets"]["linux-aarch64"].update(url="https://github.com/x/y.tar.gz")),
+                             ("not an archive", lambda e: [a.update(archive=None) for a in e["assets"].values()]),
+                             ("extract is not true", lambda e: e.update(extract="yes")),
+                             ("cap too high", lambda e: e.update(max_members=10 ** 7)),
+                             ("cap is not a number", lambda e: e.update(max_members="many")),
+                             ("path leaves the folder", lambda e: [a.update(path="../x") for a in e["assets"].values()])):
+            bad = copy.deepcopy(LOCK)
+            change(bad["tools"]["nuclei-templates"])
+            path = make_project(self, {"lock.json": json.dumps(bad)}) / "lock.json"
+            with self.assertRaises(provision.IntegrityError, msg=name):
+                provision.load_lock(path)
 
     def test_archive_traversal_is_refused(self):
         for member in ("../escape", "/tmp/outside.txt", "link"):
@@ -543,7 +659,7 @@ class Hardening(unittest.TestCase):
 
     def test_the_scan_networks_follow_explicit_sets(self):
         fwd = "qa-%s-fwd" % RUN
-        self.assertEqual(provision.SCAN_NET_TOOLS, frozenset({"schemathesis", "debian-slim", "hurl", "zap"}))
+        self.assertEqual(provision.SCAN_NET_TOOLS, frozenset({"schemathesis", "debian-slim", "hurl", "zap", "nuclei"}))
         self.assertEqual(provision.FORWARDER_TOOL, "python-slim")
         for name in provision.SCAN_NET_TOOLS:                    # Hurl and CATS (debian-slim) have class null and are allowed
             self.assertIn("--network container:" + fwd, " ".join(provision.docker_argv(name, [], lock=LOCK, network="container:" + fwd)))

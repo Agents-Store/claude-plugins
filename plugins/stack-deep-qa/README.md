@@ -96,6 +96,8 @@ Every external engine is listed once in `skills/deep-qa/tools.lock.json`; a vers
 | `python-slim` | 3.12-slim | PSF-2.0 | runs the loopback forwarder |
 | `debian-slim` | trixie-slim | DFSG-free (mixed licences) | runs release binaries and ast-grep |
 | `zap` | 2.17.1 | Apache-2.0 | OWASP ZAP through its Automation Framework: crawl, passive and active scan of a running target |
+| `nuclei` | 3.11.1 | MIT | template-driven DAST (`-dast`) of a running target, on pinned offline templates |
+| `nuclei-templates` | 10.5.4 | MIT | the pinned templates archive Nuclei reads (a checksummed download, unpacked once and mounted read-only) |
 | `squid` | image tag 7.2-26.04 (the binary reports Squid 7.7) | GPL-2.0-or-later | the per-run egress allow-list proxy for targets outside the sandbox |
 
 Nothing of these tools is committed to the plugin; the plugin holds lockfiles, a requirements file and the lock. TruffleHog (AGPL-3.0) and Opengrep (LGPL-2.1) run only as separate downloaded processes or images, are never linked or imported, and none of their code is copied. Trivy is held at 0.69.3 on purpose: the March 2026 supply-chain advisory (GHSA-69fq-xp46-6x23) names 0.69.4 to 0.69.6 as compromised, 0.69.3 is the last clean release, and it is pinned by digest. No newer Trivy may be written into the lock without checking the advisory again, and the nightly refresh does not watch it.

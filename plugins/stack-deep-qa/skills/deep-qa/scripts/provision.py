@@ -49,13 +49,14 @@ COPYLEFT = ("AGPL", "GPL", "LGPL")
 MAX_DOWNLOAD_BYTES = 314572800
 MAX_EXTRACT_BYTES = 1073741824
 MAX_ARCHIVE_MEMBERS = 10000
+MAX_ARCHIVE_MEMBERS_CEILING = 100000    # what a lock entry may raise `max_members` to (the pinned Nuclei templates hold about 16000)
 MARKER = ".installed.json"
 BRIDGE_OK = frozenset({"hurl", "trivy", "osv-scanner"})   # Hurl against a remote target (until the egress proxy); the two `update-db` runs
 FORWARDER_TOOL = "python-slim"        # the run's loopback forwarder: the only image on the `qa-<run>_qa_scan` network
 # Images that may share the forwarder's network namespace (`container:qa-<run>-fwd`) to reach the sandbox's own target.
 # `debian-slim` is the image the CATS binary runs in, `zap` is OWASP ZAP; later tasks add the other dynamic scanners. The same set may join the run's
 # internal `qa-<run>_egress_in` network to reach a staging host through the egress proxy.
-SCAN_NET_TOOLS = frozenset({"schemathesis", "debian-slim", "hurl", "zap"})
+SCAN_NET_TOOLS = frozenset({"schemathesis", "debian-slim", "hurl", "zap", "nuclei"})
 RUN_LABEL = "deep-qa" + ".run"       # joined here: a dotted literal looks like a host name to the publication gate
 UNSCOPED_RUN = "unscoped"            # the label value of a container that no run owns (a database update, a spec reader)
 MAX_CPUS = "4"                        # owner limits, 2026-12-08: no tool container above 4 cores or 8 GB
@@ -159,7 +160,31 @@ def load_lock(path: Path = LOCK_PATH) -> dict:
                 asset = (entry.get("assets") or {}).get(key)
                 if not isinstance(asset, dict) or not _SHA256_RE.fullmatch(str(asset.get("sha256"))):
                     raise IntegrityError("tools.lock.json: %s has no sha256 asset for %s" % (name, key))
+            if "extract" in entry or "max_members" in entry:
+                _check_archive_entry(name, entry)
     return lock
+
+
+def _check_archive_entry(name: str, entry: dict) -> None:
+    """A release entry that is a platform-independent archive (`extract: true`, such as the Nuclei templates): it unpacks to a
+    folder, not a binary, and the one archive serves every platform, so both platform keys must name the same file, and that
+    file must be a tar.gz whose `path` is a folder of the archive. `max_members` may raise the member cap, up to a ceiling."""
+    if entry.get("extract") is not True:
+        raise IntegrityError("tools.lock.json: %s: extract is true or absent" % name)
+    first, second = (entry["assets"][key] for key in PLATFORM_KEYS)
+    for key in ("url", "sha256", "archive", "path"):
+        if first.get(key) != second.get(key):
+            raise IntegrityError("tools.lock.json: %s: an extract entry has one archive for every platform (%s differs)" % (name, key))
+    if first.get("archive") != "tar.gz" or not isinstance(first.get("url"), str):
+        raise IntegrityError("tools.lock.json: %s: an extract entry is a tar.gz with a url" % name)
+    try:
+        _safe_relative(first.get("path"))
+    except IntegrityError:
+        raise IntegrityError("tools.lock.json: %s: an extract entry's path is a folder inside the archive" % name) from None
+    limit = entry.get("max_members", MAX_ARCHIVE_MEMBERS)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not MAX_ARCHIVE_MEMBERS <= limit <= MAX_ARCHIVE_MEMBERS_CEILING:
+        raise IntegrityError("tools.lock.json: %s: max_members is a whole number from %d to %d"
+                             % (name, MAX_ARCHIVE_MEMBERS, MAX_ARCHIVE_MEMBERS_CEILING))
 
 
 def _entry(name: str, lock: dict) -> dict:
@@ -245,7 +270,8 @@ def _install_env(environ: Mapping[str, str], **extra: str) -> Dict[str, str]:
 
 
 def _asset(name: str, entry: dict) -> dict:
-    return entry["assets"][platform_key()]
+    """The asset of this host's platform; an `extract` archive is the same for every platform, so any host takes it."""
+    return entry["assets"][PLATFORM_KEYS[0] if entry.get("extract") else platform_key()]
 
 
 def _safe_relative(value: object) -> str:
@@ -270,7 +296,8 @@ def _file_state(name: str, entry: dict, lock: dict, environ: Mapping[str, str]) 
             asset = _asset(name, entry)
             if marker.get("sha256") != asset["sha256"]:
                 return False, "installed checksum differs from the pin"
-            if not (directory / _safe_relative(asset["path"])).is_file():
+            found = directory / _safe_relative(asset["path"])
+            if not (found.is_dir() if entry.get("extract") else found.is_file()):
                 return False, "files missing"
         elif source == "npm":
             if not (directory / "node_modules").is_dir():
@@ -330,15 +357,23 @@ def bin_path(name: str, bin_name: str, lock: dict, environ: Mapping[str, str]) -
     return path
 
 
+def release_target(name: str, lock: dict, environ: Mapping[str, str]) -> Path:
+    """Where the install of a release tool puts its binary (the unpacked folder of an `extract` archive), installed or not."""
+    entry = _entry(name, lock)
+    if entry["source"] != "release":
+        raise ValueError("%s is not a release binary" % name)
+    return install_dir(name, lock, environ) / _safe_relative(_asset(name, entry)["path"])
+
+
 def release_path(name: str, lock: dict, environ: Mapping[str, str]) -> Path:
-    """The installed binary of a release tool; NotInstalled when it is not there."""
+    """The installed binary of a release tool (the unpacked folder of an `extract` archive); NotInstalled when it is not there."""
     entry = _entry(name, lock)
     if entry["source"] != "release":
         raise ValueError("%s is not a release binary" % name)
     ok, detail = _file_state(name, entry, lock, environ)
     if not ok:
         raise NotInstalled("%s: %s" % (name, detail))
-    return install_dir(name, lock, environ) / _safe_relative(_asset(name, entry)["path"])
+    return release_target(name, lock, environ)
 
 
 # ---------------------------------------------------------------- the hardened container command
@@ -616,9 +651,10 @@ def _member_path(raw: str) -> Optional[Tuple[str, ...]]:
     return parts or None
 
 
-def safe_extract(data: bytes, dest: Path) -> None:
+def safe_extract(data: bytes, dest: Path, max_members: int = MAX_ARCHIVE_MEMBERS) -> None:
     """Unpack a tar.gz held in memory under `dest`; IntegrityError on an absolute or `..` name, a link, a device
-    or FIFO, a duplicate, or an archive that is too big. Modes are 0644 or 0755; nothing is setuid."""
+    or FIFO, a duplicate, or an archive that is too big (more than `max_members` members, which a lock entry may raise).
+    Modes are 0644 or 0755; nothing is setuid."""
     dest = Path(dest)
     if dest.is_symlink():
         raise IntegrityError("the extraction folder is a link")
@@ -631,7 +667,7 @@ def safe_extract(data: bytes, dest: Path) -> None:
             members = archive.getmembers()
         except (tarfile.TarError, OSError, EOFError) as exc:
             raise IntegrityError("the archive cannot be read: %s" % type(exc).__name__) from None
-        if len(members) > MAX_ARCHIVE_MEMBERS:
+        if len(members) > max_members:
             raise IntegrityError("the archive has too many members")
         plan = []
         declared = 0
@@ -833,16 +869,20 @@ def _install_release(name: str, entry: dict, lock: dict, environ: Mapping[str, s
         if found != asset["sha256"]:
             raise IntegrityError("%s: checksum %s does not match the pin" % (name, found))
         if asset.get("archive") == "tar.gz":
-            safe_extract(temp.read_bytes(), directory)
+            safe_extract(temp.read_bytes(), directory, entry.get("max_members", MAX_ARCHIVE_MEMBERS))
             temp.unlink()
         elif asset.get("archive") is None:
             os.replace(str(temp), str(directory / relative))
         else:
             raise IntegrityError("unknown archive kind %r" % (asset.get("archive"),))
         binary = directory / relative
-        if not binary.is_file():
-            raise IntegrityError("%s: %s is not in the download" % (name, relative))
-        os.chmod(str(binary), 0o755)
+        if entry.get("extract"):
+            if not binary.is_dir():
+                raise IntegrityError("%s: the folder %s is not in the download" % (name, relative))
+        else:
+            if not binary.is_file():
+                raise IntegrityError("%s: %s is not in the download" % (name, relative))
+            os.chmod(str(binary), 0o755)
         _write_marker(directory, name, entry, sha256=asset["sha256"])
     except BaseException:
         _discard(directory)

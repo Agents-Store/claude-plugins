@@ -1,7 +1,7 @@
 """What every command wrapper around a pinned tool needs, in one place: the exit-code exception, the run and scope lookups,
 a file argument that stays inside the project, the one tool-run folder numbering, and the `main` skeleton.
 
-`api_cmd.py` and `zap_cmd.py` use it, and so will the wrappers that follow (Nuclei, dalfox). Exit codes: 0 ok, 2 usage,
+`api_cmd.py`, `zap_cmd.py` and `nuclei_cmd.py` use it, and so will the wrappers that follow (dalfox). Exit codes: 0 ok, 2 usage,
 3 ask, 4 deny or unavailable, 5 bad state, 124 timeout, 125-127 as the guard reports them.
 """
 from __future__ import annotations
@@ -15,6 +15,7 @@ import os
 import re
 from pathlib import Path
 from typing import Callable, Mapping, Optional, Sequence, Tuple, Type
+from urllib.parse import urlsplit
 
 from common import paths
 from masking import plain_text
@@ -22,6 +23,9 @@ import qa_guard
 import secrets_scrub
 
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
+_PATH_CHARS_RE = re.compile(r"/[A-Za-z0-9._~!$&'()*+,;=:@%/-]*", re.ASCII)
+_QUERY_CHARS_RE = re.compile(r"[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*", re.ASCII)
+_HOST_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", re.ASCII)
 
 
 class Stop(Exception):
@@ -74,6 +78,65 @@ def file_arg(root: Path, value: str, what: str, limit: int) -> Path:
     if path.stat().st_size > limit:
         raise Stop(2, "%s is larger than %d bytes" % (what, limit))
     return path
+
+
+def split_url(url: object, what: str, query: bool = False) -> Tuple[str, str, Optional[int], str]:
+    """`(scheme, host, port, path)` of a plain http(s) URL; ValueError otherwise (the callers turn it into a usage error).
+
+    Refused: user-info, a fragment, a space or control character, a quote or backslash, a host that is not a name or an IPv4
+    address, a path or query with a character that a plan, a list or a command line could not carry as written. The query is
+    refused too unless `query` is set, and then it is kept, as written, at the end of `path` (a URL list of an app model has
+    them: they are what a fuzzer attacks). The host is lower case, the port is None when it is the scheme's default, the path
+    starts with `/`."""
+    if not isinstance(url, str) or not url or len(url) > 2000 or any(ord(c) < 33 or ord(c) > 126 for c in url) or "\"" in url \
+            or "\\" in url:
+        raise ValueError("%s is an http(s) URL of plain characters" % what)
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise ValueError("%s is not a URL" % what) from None
+    host = parts.hostname or ""
+    if parts.scheme not in ("http", "https") or not host or parts.username is not None or parts.password is not None \
+            or (parts.query and not query) or parts.fragment or (not query and "?" in url) or "#" in url \
+            or "@" in parts.netloc or _HOST_RE.fullmatch(host) is None:
+        raise ValueError("%s is an http(s) URL with a host name or IPv4 address, and no user-info%s or fragment"
+                         % (what, "" if query else ", query"))
+    path = parts.path or "/"
+    if _PATH_CHARS_RE.fullmatch(path) is None or _QUERY_CHARS_RE.fullmatch(parts.query) is None:
+        raise ValueError("%s has a path with characters a plan cannot carry" % what)
+    default = 443 if parts.scheme == "https" else 80
+    return parts.scheme, host.lower(), None if port in (None, default) else port, path + ("?" + parts.query if parts.query else "")
+
+
+def origin_of(url: str, what: str, query: bool = False) -> Tuple[str, str, int]:
+    """`(scheme, host, port)` of a URL, the port always set (80 or 443 for the default one)."""
+    scheme, host, port, _path = split_url(url, what, query)
+    return scheme, host, port or (443 if scheme == "https" else 80)
+
+
+def show_url(scheme: str, host: str, port: Optional[int], path: str) -> str:
+    return "%s://%s%s%s" % (scheme, host, ":%d" % port if port else "", path)
+
+
+def same_origin(url: str, target: str, what: str, query: bool = False) -> str:
+    """`url` normalised, when it is on the origin of `target`; ValueError otherwise."""
+    if origin_of(url, what, query) != origin_of(target, "the target"):
+        raise ValueError("%s must be on the target's own origin: the guard allows that origin and no other" % what)
+    return show_url(*split_url(url, what, query))
+
+
+def proxy_parts(proxy: str) -> Tuple[str, int]:
+    """`(host, port)` of an egress proxy `http://host:port`; ValueError for anything else (a path, user-info, a query)."""
+    try:
+        parts = urlsplit(proxy)
+        port = parts.port
+    except ValueError:
+        raise ValueError("the proxy is http://host:port") from None
+    if parts.scheme != "http" or not parts.hostname or port is None or parts.username is not None or parts.path not in ("", "/") \
+            or parts.query or parts.fragment or _HOST_RE.fullmatch(parts.hostname) is None:
+        raise ValueError("the proxy is http://host:port")
+    return parts.hostname, port
 
 
 def container_name(path: Path, what: str) -> str:

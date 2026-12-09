@@ -24,7 +24,7 @@ A test that needs a tool that is not installed skips and names it. Install the t
 
 ```bash
 for tool in python-slim debian-slim squid zap yq schemathesis hurl trivy osv-scanner syft zizmor betterleaks trufflehog \
-            opengrep cats ast-grep web-node playwright-chromium mitmproxy2swagger; do
+            opengrep cats nuclei nuclei-templates ast-grep web-node playwright-chromium mitmproxy2swagger; do
   python3 skills/deep-qa/scripts/provision.py install --tool "$tool" --yes
 done
 ```
@@ -37,6 +37,12 @@ about 5 GB (Trivy's databases alone are about 3.4 GB), the package-manager cache
 runs a baseline plan and a short, time-capped active scan through `qa_guard.py run` and the forwarder (a few minutes), and counts the
 requests that reach a tiny server per second to check the scope's pace. The ZAP image is about 1 GB and is pulled by
 `provision.py install --tool zap --yes`, like the others.
+
+`test_live_nuclei.py` runs the pinned Nuclei image on the pinned templates (`provision.py install --tool nuclei --yes` and `--tool nuclei-templates --yes`;
+the image is about 930 MB, Chromium included, and the templates unpack to 87 MB): without a network it validates the `dast` templates; on the sandbox it
+runs `-dast` over a URL list and over an OpenAPI spec through `qa_guard.py run` and the forwarder (seconds each), proves with the
+header-logging server that a `--role` run delivers the token on every request and a run without a role sends none, and counts the requests
+per second at a scope rate of 0.5 and of 2 (two runs of one minute each, ended by their budget).
 
 `test_live_egress.py` runs the egress proxy: the pinned `squid` image, two tiny servers and a client from `python-slim`, all on
 two networks it creates for its own run. No traffic leaves Docker. The servers and the client are created by hand (labelled and

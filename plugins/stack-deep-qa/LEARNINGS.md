@@ -116,3 +116,16 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 - A new wrapper takes its run lookup, scope lookup, file arguments, numbered output folder and `main` skeleton from `skills/deep-qa/scripts/cmdkit.py`; it does not copy them.
 **Root cause:** The first wrappers were written one at a time, each with its own file check, and the one that accepted outside files was copied.
 **Severity:** Major
+
+## 2026-12-09 — security-qa: Nuclei `-dast` on pinned templates (plan 3, task 7)
+
+**Problem:** Nuclei sends each request to the server its input names, a template archive is not a binary, and a rate flag that is only whole requests a second would have sped up a slow scope.
+**Fix:**
+- The wrapper never lets a spec choose the target: `--openapi` is a copy whose `servers` (Swagger 2: `host`, `basePath`, `schemes`) are exactly the guarded target, with the servers of every path and operation removed; `--urls` keeps only the target's own origin and counts the rest. The guard sees one origin per run, the network holds the rest.
+- The templates are a lock entry that is a platform-independent archive (`extract: true`, one sha256 for both platform keys, a member cap the entry may raise, up to 100000: the pinned archive has 15966 members and the default cap was 10000). `provision.py install --tool nuclei-templates --yes` unpacks it once; the wrapper mounts the folder read-only and passes `-t /templates/dast`.
+- The pace is the scope's: `-rl N` for whole requests a second, else `-rl 1 -rld <ms>ms`. Nuclei's limiter (`projectdiscovery/ratelimit`) lets a window's whole count through at once, so a window of one request is what keeps a slow pace even. Measured on a tiny server in the run's sandbox: 0.5 a second gave 21 requests in 58 s, 2 a second gave 111. Unlike ZAP, no scope rate is refused.
+- The token reaches Nuclei in a mode-0600 secrets file (`static: [{type: bearertoken, domains: [host[:port]], token}]`), mounted read-only; Nuclei matches `domains` against the request's `host:port` with `:80` and `:443` cut off. The live suite shows the header on every request of a `--role` run and on none of a run without one.
+- `-bulk-size`, not `-bs`: the guard's ledger hides the word after `-b` (curl's cookie flag) and wrote `-b***` over the argument.
+- The route, the proxy, the cleanup order (the tool's container by its labels, then the proxy and its networks), the guard outcomes (124, 125, 126, 127) and the ledger note are shared with ZAP in `scanrun.py`; the URL helpers and the proxy check moved to `cmdkit.py`.
+**Root cause:** The second wrapper would have copied the first one's route and cleanup code, and the fix of one would have missed the other.
+**Severity:** Minor

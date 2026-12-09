@@ -1,19 +1,24 @@
 """Dynamic scanner reports as finding candidates, with masked evidence.
 
 `candidates TOOL FOLDER` reads what `zap_cmd.py` left in `runs/<run>/dast/zap/<n>/` (the `traditional-json-plus` report
-`report.json`; when it cannot be read, the SARIF report `report.sarif.json`) and returns `{candidates, skipped, files,
+`report.json`; when it cannot be read, the SARIF report `report.sarif.json`) or what `nuclei_cmd.py` left in
+`runs/<run>/dast/nuclei/<n>/` (`nuclei.jsonl`, one result per line) and returns `{candidates, skipped, files,
 over_limit}`. The tool of a result is the argument, never what a file says about itself. A candidate has the finding fields
 of `findings.CANDIDATE_FIELDS` plus `id` (`DAST-` and 8 hex digits of the sha16 of `tool|oracle|method|route|param`), `tool`,
 `oracle_level` 1, `reproductions` `{"passed": 1, "attempts": 1}` and an `invocation` of names only (the run's target, mode and
 role, never a credential). The oracle is `zap-<plugin id>`, the severity comes from ZAP's `riskcode` (3 high, 2 medium, 1 low,
-0 info), the CWE from `cweid`. One candidate stands for one rule, one method, one route and one parameter: the same alert on
-other query strings or other `{id}` values of a route is one candidate.
+0 info), the CWE from `cweid`. A Nuclei result is `nuclei-<template id>` (lower case, every character outside a-z, 0-9 and `-` turned into
+`-`, cut to 63 characters), its severity is `info.severity`, its CWE the first of `info.classification.cwe-id`, its method the
+one of the request it sent, its parameter `fuzzing_parameter`. One candidate stands for one rule, one method, one route and one
+parameter: the same alert on other query strings or other `{id}` values of a route is one candidate.
 
 A candidate that is seen once is only a candidate: it becomes a finding after two reproductions (`findings.is_confirmed`, spec
 section 8.7: no exploit, no report), and that needs its evidence. The evidence of a candidate is written as
 `evidence/dast/<tool>/<sig16>.json`: the masked request line, the names of the request headers (never their values), the status
-and header names of the response, and a masked excerpt of at most 2000 characters of its body. What the report holds beyond
-that (cookies, authorization headers, the rest of the bodies) is never copied.
+and header names of the response, and a masked excerpt of at most 2000 characters of its body. A Nuclei result keeps instead the
+masked raw request and the masked raw response, each cut to 2000 characters (the payload that showed the issue is in them), beside
+the same line, names and status. What the report holds beyond that (cookies, authorization headers, the rest of the bodies) is
+never copied.
 
 Everything read here is untrusted: a file is a regular file that is not a link, at most 64 MiB of strict UTF-8, nested at most 64
 levels, with at most 20000 alerts and 200 instances of an alert; at most 2000 candidates are kept (the most severe). A file or
@@ -48,9 +53,10 @@ from app_model import norm_path  # noqa: E402
 import findings  # noqa: E402
 import secrets_scrub  # noqa: E402
 
-TOOLS = ("zap",)
+TOOLS = ("zap", "nuclei")
 MAX_CANDIDATES = 2000
-LIMITS = {"file_bytes": 64 * 1024 * 1024, "depth": 64, "alerts": 20000, "instances": 200, "invocation_bytes": 65536}
+LIMITS = {"file_bytes": 64 * 1024 * 1024, "depth": 64, "alerts": 20000, "instances": 200, "invocation_bytes": 65536,
+          "line_bytes": 8 * 1024 * 1024}
 HTTP_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
 SEVERITY_OF_RISK = {3: "high", 2: "medium", 1: "low", 0: "info"}
 SEVERITY_RANK = {name: n for n, name in enumerate(findings.SEVERITIES)}
@@ -62,9 +68,11 @@ EXCERPT_CHARS = 2000
 HEADER_NAMES = 60
 ID_RE = re.compile(r"DAST-[0-9a-f]{8}", re.ASCII)
 ZAP_JSON, ZAP_SARIF = "report.json", "report.sarif.json"
+NUCLEI_JSONL = "nuclei.jsonl"
+ORACLE_CHARS = 63
 MAX_PLAN_NOTES = 10
 PLAN_NOTE_CHARS = 200
-INVOCATION_KEYS = ("tool", "mode", "target", "route", "role", "openapi", "graphql", "ajax", "minutes")
+INVOCATION_KEYS = ("tool", "mode", "target", "route", "role", "openapi", "graphql", "ajax", "minutes", "input", "urls")
 
 _PLUGIN_RE = re.compile(r"[0-9]{1,9}", re.ASCII)
 _SPACE = re.compile(r"\s+")
@@ -73,6 +81,7 @@ _STATUS_LINE = re.compile(r"HTTP/[0-9.]+\s+([0-9]{3})")
 _REQUEST_LINE = re.compile(r"([A-Za-z]+)\s+(\S+)(?:\s+(HTTP/[0-9.]+))?")
 _HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,80}")
 _RULE_ID = re.compile(r"([0-9]{1,9})(?:-[0-9]+)?")
+_TEMPLATE_CHARS = re.compile(r"[^a-z0-9-]+")
 
 
 class Exit(Exception):
@@ -476,6 +485,114 @@ def _zap(builder: _Builder, folder: Path) -> Tuple[int, int]:
     return 0, skipped
 
 
+# ---------------------------------------------------------------- Nuclei
+
+def _nuclei_oracle(template_id: str) -> Optional[str]:
+    """`nuclei-<template id>` as an oracle id (`paths.ID_RE`: lower case, digits and hyphens, at most 63 characters); None when the
+    template id leaves nothing."""
+    clean = _TEMPLATE_CHARS.sub("-", template_id.lower()).strip("-")
+    return ("nuclei-" + clean)[:ORACLE_CHARS].rstrip("-") if clean else None
+
+
+def _nuclei_cwe(info: Dict[str, Any]) -> Optional[str]:
+    """The first CWE of `info.classification.cwe-id` (a list of `cwe-79` strings; a bare string or number is read too)."""
+    listed = _dict(info.get("classification")).get("cwe-id")
+    for item in (listed if isinstance(listed, list) else [listed]):
+        found = _CWE_TAG.search(item) if isinstance(item, str) else None
+        if found:
+            return "CWE-%d" % int(found.group(1))
+        number = _cwe(item) if not isinstance(item, str) else None
+        if number:
+            return number
+    return None
+
+
+def _nuclei_method(request: str, record: Dict[str, Any]) -> str:
+    first = _REQUEST_LINE.match(request.replace("\r", "").split("\n", 1)[0].strip()) if request else None
+    return (first.group(1) if first else _str(record.get("fuzzing_method"))).upper() or "GET"
+
+
+def _nuclei_proof(base: Dict[str, Any], record: Dict[str, Any], method: str, uri: str, request: str, response: str) -> Dict[str, Any]:
+    """The evidence of one result: the masked request and response as Nuclei kept them, each cut to `EXCERPT_CHARS`."""
+    document: Dict[str, Any] = dict(base)
+    document["uri"], document["method"] = uri, method
+    if request or response:
+        status = _STATUS_LINE.match(response.strip()) if response else None
+        document["request"] = {"line": _request_line(request, method, uri), "header_names": _header_names(request),
+                               "raw": _excerpt(request)}
+        document["response"] = {"status": int(status.group(1)) if status else None, "header_names": _header_names(response),
+                                "raw": _excerpt(response)}
+    else:
+        document["note"] = "this result carries no request or response: only the location of the issue"
+    found = _clip(record.get("matched-line") or record.get("matcher-name"), 200)
+    if found:
+        document["match"] = found
+    param = _clip(record.get("fuzzing_parameter"), 100)
+    if param:
+        document["param"] = param
+    position = _clip(record.get("fuzzing_position"), 40)
+    if position:
+        document["position"] = position
+    return document
+
+
+def _read_nuclei_jsonl(builder: _Builder, data: bytes) -> int:
+    """Results of a `-jsonl` file. Returns the number of lines skipped (too long, not a JSON object, not an HTTP result of a known
+    template and severity, no usable URL)."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("%s is not UTF-8" % NUCLEI_JSONL) from None
+    skipped = 0
+    lines = [line for line in text.split("\n") if line.strip()]
+    builder.over += max(0, len(lines) - LIMITS["alerts"])
+    for line in lines[:LIMITS["alerts"]]:
+        if len(line) > LIMITS["line_bytes"]:
+            skipped += 1
+            continue
+        try:
+            record = loads_bounded(line, LIMITS["depth"])
+        except (ValueError, RecursionError):
+            skipped += 1
+            continue
+        record = _dict(record)
+        info = _dict(record.get("info"))
+        template = _str(record.get("template-id"))
+        oracle = _nuclei_oracle(template[:200]) if template else None
+        severity = _str(info.get("severity")).lower()
+        kind = _str(record.get("type"))
+        request, response = _str(record.get("request")), _str(record.get("response"))
+        uri = _good_uri(record.get("matched-at"))
+        method = _nuclei_method(request, record)
+        if oracle is None or severity not in SEVERITY_RANK or uri is None or method not in HTTP_METHODS or kind not in ("", "http"):
+            skipped += 1
+            continue
+        title = _clip(info.get("name") or template, TITLE_CHARS)
+        cwe = _nuclei_cwe(info)
+        extracted = record.get("extracted-results")
+        actual = _clip(record.get("matcher-name") or (extracted[0] if isinstance(extracted, list) and extracted else None)
+                       or record.get("matched-line"), TEXT_CHARS) or title
+        base = {"alert": title, "template": _clip(template, 100), "severity": severity, "cwe": cwe}
+        builder.add(oracle=oracle, title=title, severity=severity, method=method, uri=uri,
+                    param=_clip(record.get("fuzzing_parameter"), 100), cwe=cwe, actual=actual,
+                    proof=_nuclei_proof(base, record, method, uri, request, response))
+    return skipped
+
+
+def _nuclei(builder: _Builder, folder: Path) -> Tuple[int, int]:
+    """`(files read, lines skipped)` of the folder's `nuclei.jsonl`."""
+    path = folder / NUCLEI_JSONL
+    if not path.exists() and not path.is_symlink():
+        return 0, 0
+    data = _read_regular(path)
+    if data is None:
+        return 0, 1
+    try:
+        return 1, _read_nuclei_jsonl(builder, data)
+    except ValueError:
+        return 0, 1
+
+
 # ---------------------------------------------------------------- public
 
 def candidates(tool: str, folder: Path, *, run_dir: Path) -> dict:
@@ -490,17 +607,30 @@ def candidates(tool: str, folder: Path, *, run_dir: Path) -> dict:
     real = _inside_dast(folder, run_dir)
     with secrets_scrub.active(secrets_scrub.root_of(run_dir)):
         builder = _Builder(tool, run_dir, _invocation(real))
-        files, skipped = _zap(builder, real)
+        files, skipped = _zap(builder, real) if tool == "zap" else _nuclei(builder, real)
         built = builder.build()
         return {"candidates": built, "skipped": skipped + builder.invalid, "files": files, "over_limit": builder.over}
 
 
 def count_results(tool: str, folder: Path) -> int:
-    """The number of alert instances a tool's report in `folder` holds (what the ledger note of a run calls `results`);
-    ValueError when no report can be read. Nothing is written."""
+    """The number of alert instances (ZAP) or result lines (Nuclei) a tool's report in `folder` holds (what the ledger note of a
+    run calls `results`); ValueError when no report can be read. An empty `nuclei.jsonl` is a scan that found nothing: 0. Nothing
+    is written."""
     if tool not in TOOLS:
         raise ValueError("tool must be one of %s" % ", ".join(TOOLS))
     folder = Path(folder)
+    if tool == "nuclei":
+        data = _read_regular(folder / NUCLEI_JSONL)
+        if data is None:
+            raise ValueError("%s is not a regular file within the limits" % NUCLEI_JSONL)
+        total = 0
+        for line in data.decode("utf-8", "replace").split("\n")[:LIMITS["alerts"]]:
+            if line.strip():
+                try:
+                    total += isinstance(_dict(loads_bounded(line, LIMITS["depth"])).get("template-id"), str)
+                except (ValueError, RecursionError):
+                    pass
+        return total
     for name in (ZAP_JSON, ZAP_SARIF):
         path = folder / name
         if not path.exists():
@@ -524,6 +654,8 @@ def plan_notes(tool: str, folder: Path) -> List[str]:
     there is no readable report. The caller is inside `secrets_scrub.active`."""
     if tool not in TOOLS:
         raise ValueError("tool must be one of %s" % ", ".join(TOOLS))
+    if tool != "zap":
+        return []                                   # only ZAP runs a plan that can have errors and warnings of its own
     try:
         document = _dict(_load(Path(folder) / ZAP_JSON))
     except (ValueError, OSError, RecursionError):

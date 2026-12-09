@@ -1,4 +1,4 @@
-"""`dast_import.py`: ZAP reports as `DAST-` candidates with masked evidence."""
+"""`dast_import.py`: ZAP reports and Nuclei results as `DAST-` candidates with masked evidence."""
 from __future__ import annotations
 
 import hashlib
@@ -31,6 +31,7 @@ roles:
 """
 TOKEN = "tok-alice-example"
 ZAP = PLUGIN / "tests/fixtures/zap"
+NUCLEI = PLUGIN / "tests/fixtures/nuclei"
 LIVE = ZAP / "live"
 DESTINATION = SECQA / "dast_import.py"
 
@@ -509,8 +510,327 @@ class CommandLine(Project):
         self.assertEqual(done.returncode, 5)
         self.assertIn("did not report is not a pass", done.stderr)
         self.assertEqual(self.cli("candidates", "--run", "20260101-000000-ffff", "--tool", "zap", "--dir", str(self.folder)).returncode, 2)
-        self.assertEqual(self.cli("candidates", "--run", RUN, "--tool", "nuclei", "--dir", str(self.folder)).returncode, 2)
+        self.assertEqual(self.cli("candidates", "--run", RUN, "--tool", "dalfox", "--dir", str(self.folder)).returncode, 2)
         self.assertEqual(self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.run_dir / "api")).returncode, 2)
+
+
+def record(**changes):
+    """One result line of Nuclei's `-jsonl` output, with demo values; `changes` replace top-level keys."""
+    base = {"template-id": "reflected-xss", "info": {"name": "Reflected XSS", "severity": "medium",
+                                                     "classification": {"cwe-id": ["cwe-79"]}},
+            "type": "http", "host": "http://shop.example.test", "matched-at": "http://shop.example.test/search?q=probe",
+            "request": "GET /search?q=probe HTTP/1.1\r\nHost: shop.example.test\r\n\r\n",
+            "response": "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\nprobe", "fuzzing_method": "GET",
+            "fuzzing_parameter": "q", "fuzzing_position": "query", "matcher-status": True}
+    base.update(changes)
+    return base
+
+
+class NucleiProject(Project):
+    def setUp(self):
+        super().setUp()
+        self.folder = self.run_dir / "dast/nuclei/1"
+        self.folder.mkdir(parents=True)
+
+    def put_lines(self, *items):
+        text = "\n".join(i if isinstance(i, str) else json.dumps(i) for i in items) + "\n"
+        (self.folder / "nuclei.jsonl").write_text(text, encoding="utf-8")
+
+    def run_import(self, folder=None):
+        return dast_import.candidates("nuclei", folder or self.folder, run_dir=self.run_dir)
+
+    def put(self, name="nuclei.jsonl", source=None):
+        shutil.copyfile(str(source or NUCLEI / "out.jsonl"), str(self.folder / name))
+
+
+class NucleiCandidates(NucleiProject):
+    def test_one_candidate_per_template_method_route_and_parameter(self):
+        self.put()
+        result = self.run_import()
+        self.assertEqual((result["files"], result["skipped"], result["over_limit"]), (1, 0, 0))
+        self.assertEqual(sorted((c["oracle"], c["route"]) for c in result["candidates"]),
+                         [("nuclei-error-based-sqli", "POST /api/login"), ("nuclei-missing-request", "GET /"),
+                          ("nuclei-open-redirect", "GET /redirect"), ("nuclei-reflected-xss", "GET /search")])    # two payloads, one candidate
+        order = [c["severity"] for c in result["candidates"]]
+        self.assertEqual(order, sorted(order, key=findings.SEVERITIES.index))                                    # the most severe first
+
+    def test_ids_come_from_tool_oracle_method_route_and_parameter(self):
+        self.put()
+        xss = next(c for c in self.run_import()["candidates"] if c["oracle"] == "nuclei-reflected-xss")
+        self.assertEqual(xss["id"], "DAST-" + sha16("nuclei|nuclei-reflected-xss|GET|/search|q")[:8])
+        self.assertEqual(xss["signature"], "nuclei|nuclei-reflected-xss|GET|/search|q")
+        self.assertRegex(xss["id"], r"^DAST-[0-9a-f]{8}$")
+        self.assertEqual([c["id"] for c in self.run_import()["candidates"]], [c["id"] for c in self.run_import()["candidates"]])
+        self.assertEqual(len({c["id"] for c in self.run_import()["candidates"]}), 4)
+
+    def test_severity_cwe_and_oracle_come_from_the_result(self):
+        self.put()
+        got = {c["oracle"]: c for c in self.run_import()["candidates"]}
+        self.assertEqual((got["nuclei-reflected-xss"]["severity"], got["nuclei-reflected-xss"]["cwe"]), ("medium", "CWE-79"))
+        self.assertEqual((got["nuclei-error-based-sqli"]["severity"], got["nuclei-error-based-sqli"]["cwe"]), ("high", "CWE-89"))
+        self.assertEqual(got["nuclei-open-redirect"]["severity"], "low")
+        self.assertNotIn("cwe", got["nuclei-open-redirect"])
+        self.assertEqual(got["nuclei-missing-request"]["severity"], "info")
+        self.assertEqual(got["nuclei-error-based-sqli"]["rule_id"], "nuclei-error-based-sqli")
+        self.assertEqual(got["nuclei-error-based-sqli"]["location"]["parameter"], "email")
+        self.assertEqual(got["nuclei-error-based-sqli"]["location"]["method"], "POST")
+
+    def test_the_oracle_is_the_template_id_cut_to_63_characters_and_kept_to_the_id_alphabet(self):
+        cases = {"CVE-2024-0001": "nuclei-cve-2024-0001", "Dast_Xss.Reflected": "nuclei-dast-xss-reflected",
+                 "a" * 80: ("nuclei-" + "a" * 80)[:63], "x" * 56 + "-" + "y" * 20: ("nuclei-" + "x" * 56 + "-" + "y" * 20)[:63]}
+        self.put_lines(*[record(**{"template-id": tid, "matched-at": "http://shop.example.test/p%d" % n}) for n, tid in enumerate(cases)])
+        found = sorted(c["oracle"] for c in self.run_import()["candidates"])
+        self.assertEqual(found, sorted(cases.values()))
+        for oracle in found:
+            self.assertRegex(oracle, r"^[a-z0-9][a-z0-9-]{0,62}$")
+            self.assertLessEqual(len(oracle), 63)
+        self.assertFalse(any(o.endswith("-") for o in found))
+        self.put_lines(record(**{"template-id": "---"}), record(**{"template-id": ""}), record(**{"template-id": 7}))
+        self.assertEqual(self.run_import()["candidates"], [])
+
+    def test_every_candidate_is_a_finding_that_findings_accepts_once_confirmed(self):
+        self.put()
+        for c in self.run_import()["candidates"]:
+            self.assertEqual((c["surface"], c["kind"], c["oracle_level"], c["tool"]), ("security", "security", 1, "nuclei"))
+            self.assertEqual(c["reproductions"], {"passed": 1, "attempts": 1})
+            with secrets_scrub.active(self.root):
+                finding = findings.normalize(findings.from_candidate(c, confidence="high", oracle_level=1, reproductions=2, attempts=2))
+            self.assertTrue(findings.is_confirmed(finding), c["id"])
+            self.assertEqual(c["location"]["method"], c["route"].split(" ")[0])
+            self.assertTrue(c["location"]["uri"].startswith("http://shop.example.test/"))
+
+    def test_the_method_is_the_one_of_the_request_that_was_sent(self):
+        self.put_lines(record(request="PUT /search?q=probe HTTP/1.1\r\nHost: x\r\n\r\n", fuzzing_method="GET"),
+                       record(request="", fuzzing_method="DELETE", **{"matched-at": "http://shop.example.test/d"}),
+                       record(request=None, response=None, fuzzing_method=None, **{"matched-at": "http://shop.example.test/e"}),
+                       record(request="BREW /p HTTP/1.1\r\n\r\n", **{"matched-at": "http://shop.example.test/f"}))
+        got = sorted(c["route"] for c in self.run_import()["candidates"])
+        self.assertEqual(got, ["DELETE /d", "GET /e", "PUT /search"])                    # a method that is no HTTP method is skipped
+
+    def test_a_result_without_a_usable_url_severity_or_type_is_skipped_and_counted(self):
+        self.put_lines(record(), record(**{"matched-at": "javascript:alert(1)"}), record(**{"matched-at": "http://u:p@shop.example.test/"}),
+                       record(info={"name": "x", "severity": "unknown"}), record(info={"name": "x", "severity": "weird"}),
+                       record(info=None), record(type="dns", **{"template-id": "dns-one"}), "not json", "[1,2]", "", record(**{"matched-at": None}))
+        result = self.run_import()
+        self.assertEqual(len(result["candidates"]), 1)
+        self.assertEqual(result["skipped"], 9)
+
+    def test_severity_is_read_in_any_case_and_critical_is_kept(self):
+        self.put_lines(record(info={"name": "x", "severity": "CRITICAL"}, **{"matched-at": "http://shop.example.test/c"}))
+        self.assertEqual(self.run_import()["candidates"][0]["severity"], "critical")
+
+    def test_the_cwe_is_the_first_valid_one(self):
+        for given, want in ((["cwe-79", "cwe-80"], "CWE-79"), ("CWE-89", "CWE-89"), ([89], "CWE-89"), (["nonsense", "cwe-22"], "CWE-22"),
+                            ([], None), (None, None), (["cwe-0"], None), ("cwe-9999999", None)):
+            self.put_lines(record(info={"name": "x", "severity": "low", "classification": {"cwe-id": given}}))
+            got = self.run_import()["candidates"][0].get("cwe")
+            self.assertEqual(got, want, given)
+
+    def test_the_invocation_holds_names_only(self):
+        (self.folder / "invocation.json").write_text(json.dumps({
+            "tool": "nuclei", "mode": "dast", "target": "http://shop.example.test/", "route": "staging", "role": "alice", "input": "list",
+            "urls": 3, "minutes": 20, "token": TOKEN, "authorization": "Bearer " + TOKEN, "rate_per_minute": 120}))
+        self.put()
+        invocation = self.run_import()["candidates"][0]["invocation"]
+        self.assertEqual(invocation, {"tool": "nuclei", "mode": "dast", "target": "http://shop.example.test/", "route": "staging",
+                                      "role": "alice", "input": "list", "urls": 3, "minutes": 20})
+        self.assertNotIn(TOKEN, json.dumps(invocation))
+
+    def test_count_results_counts_result_lines(self):
+        self.put()
+        self.assertEqual(dast_import.count_results("nuclei", self.folder), 5)
+        self.put_lines("not json", record(), "[1]", record(**{"template-id": 3}))
+        self.assertEqual(dast_import.count_results("nuclei", self.folder), 1)                    # a line that is no result is not one
+        (self.folder / "nuclei.jsonl").write_text("")
+        self.assertEqual(dast_import.count_results("nuclei", self.folder), 0)                    # an empty file: it ran and found nothing
+        self.assertEqual(self.run_import()["files"], 1)
+        (self.folder / "nuclei.jsonl").unlink()
+        with self.assertRaises(ValueError):
+            dast_import.count_results("nuclei", self.folder)
+        self.assertEqual(self.run_import(), {"candidates": [], "skipped": 0, "files": 0, "over_limit": 0})
+
+    def test_the_recorded_live_output_gives_masked_candidates(self):
+        for name in ("nuclei.jsonl", "nuclei-role.jsonl"):                 # one run without a role, one with: the same findings
+            self.put(source=NUCLEI / "live" / name)
+            result = self.run_import()
+            self.assertEqual((result["files"], result["skipped"], result["over_limit"]), (1, 0, 0), name)
+            self.assertEqual([(c["oracle"], c["severity"], c["route"], c["location"].get("parameter")) for c in result["candidates"]],
+                             [("nuclei-sqli-error-based", "critical", "GET /rest/products/search", "q"),
+                              ("nuclei-open-redirect", "medium", "GET /redirect", "to")], name)    # two redirect results are one candidate
+            for c in result["candidates"]:
+                self.assertTrue(c["location"]["uri"].startswith("http://shop.example.test:8080/"), c["location"]["uri"])
+                self.assertNotIn("cwe", c)                                       # these templates carry no classification
+            self.assertEqual(dast_import.count_results("nuclei", self.folder), 3, name)
+            text = json.dumps(result) + "".join(p.read_text() for p in (self.run_dir / "evidence/dast/nuclei").iterdir())
+            self.assertNotIn(TOKEN, text)
+            sqli = result["candidates"][0]
+            document = json.loads((self.run_dir / sqli["evidence"][0]).read_text())
+            self.assertEqual(document["request"]["line"], "GET /rest/products/search?q=apple' HTTP/1.1")
+            self.assertEqual((document["response"]["status"], document["param"], document["position"]), (500, "q", "query"))
+            self.assertIn("SQLITE_ERROR", document["response"]["raw"])
+            self.assertLessEqual(len(document["response"]["raw"]), 2000)
+            self.assertIn("Host", document["request"]["header_names"])
+
+    def test_the_recorded_role_run_shows_the_header_name_and_never_its_value(self):
+        self.put(source=NUCLEI / "live" / "nuclei-role.jsonl")
+        sqli = self.run_import()["candidates"][0]
+        document = json.loads((self.run_dir / sqli["evidence"][0]).read_text())
+        self.assertIn("Authorization", document["request"]["header_names"])
+        self.assertIn("Authorization: ***", document["request"]["raw"])
+        self.assertNotIn("Bearer", document["request"]["raw"])
+
+    def test_a_plan_has_no_notes_for_nuclei(self):
+        self.put()
+        self.assertEqual(dast_import.plan_notes("nuclei", self.folder), [])
+
+
+class NucleiEvidence(NucleiProject):
+    def evidence_of(self, candidate):
+        self.assertEqual(candidate["evidence"], ["evidence/dast/nuclei/%s.json" % sha16(
+            "nuclei|%s|%s|%s|%s" % (candidate["oracle"], candidate["location"]["method"], candidate["route"].split(" ", 1)[1],
+                                    candidate["location"].get("parameter", "")))])
+        path = self.run_dir / candidate["evidence"][0]
+        self.assertTrue(path.is_file(), path)
+        return path, json.loads(path.read_text())
+
+    def test_nuclei_raw_request_is_masked(self):                                     # Review Focus 2
+        self.put()
+        result = self.run_import()
+        xss = next(c for c in result["candidates"] if c["oracle"] == "nuclei-reflected-xss")
+        path, document = self.evidence_of(xss)
+        text = path.read_text()
+        for secret in (TOKEN, "demo-session-value", "Bearer tok"):
+            self.assertNotIn(secret, text)
+            self.assertNotIn(secret, json.dumps(result))
+        self.assertEqual(document["request"]["line"], "GET /search?q=%22%3E%3Cb%3Eprobe HTTP/1.1")
+        self.assertIn("Authorization", document["request"]["header_names"])              # names, never values
+        self.assertIn("Cookie", document["request"]["header_names"])
+        self.assertIn("Set-Cookie", document["response"]["header_names"])
+        self.assertEqual(document["response"]["status"], 200)
+        self.assertIn("***", document["request"]["raw"])
+        self.assertIn("***", document["response"]["raw"])                                # what the target echoed
+        self.assertIn("probe", document["request"]["raw"])                               # the payload that showed the issue stays
+        self.assertIn("<b>probe", document["response"]["raw"])
+        self.assertEqual((document["param"], document["position"], document["match"]), ("q", "query", "<b>probe"))
+        for key in ("curl-command", "curl"):
+            self.assertNotIn(key, text)                                                  # the curl command line holds the header too
+        self.assertEqual(xss["location"]["uri"], "http://shop.example.test/search?q=%22%3E%3Cb%3Eprobe")
+
+    def test_a_request_and_a_response_are_cut_to_two_thousand_characters_after_masking(self):
+        cut = 2000
+        pad = "a" * (cut - 3)
+        record_ = record(request="POST /p HTTP/1.1\r\nHost: x\r\n\r\n" + "b" * 50000,
+                         response="HTTP/1.1 200 OK\r\n\r\n" + pad + "Authorization: Bearer " + TOKEN + "\n" + "c" * 9000)
+        self.put_lines(record_)
+        _path, document = self.evidence_of(self.run_import()["candidates"][0])
+        self.assertEqual(len(document["request"]["raw"]), cut)
+        self.assertLessEqual(len(document["response"]["raw"]), cut)
+        self.assertNotIn(TOKEN[:8], document["response"]["raw"])                         # a value is never cut in half: masked first
+        self.put_lines(record(response="HTTP/1.1 200 OK\r\n\r\n" + "x" * (cut - 40) + " token=" + TOKEN + " end"))
+        _path, document = self.evidence_of(self.run_import()["candidates"][0])
+        self.assertNotIn("tok-ali", document["response"]["raw"])
+        self.assertNotIn(TOKEN, document["response"]["raw"])
+
+    def test_a_result_without_raw_messages_says_so(self):
+        self.put_lines(record(request=None, response=None))
+        _path, document = self.evidence_of(self.run_import()["candidates"][0])
+        self.assertNotIn("request", document)
+        self.assertIn("no request or response", document["note"])
+
+    def test_a_secret_in_the_result_text_is_masked_in_the_candidate(self):
+        self.put_lines(record(info={"name": "Leak of " + TOKEN, "severity": "low"}, **{"matcher-name": "password=hunter2-example " + TOKEN,
+                                                                                       "matched-at": "http://shop.example.test/x?access_token=" + TOKEN}))
+        result = self.run_import()
+        text = json.dumps(result) + "".join(p.read_text() for p in (self.run_dir / "evidence/dast/nuclei").iterdir())
+        self.assertNotIn(TOKEN, text)
+        self.assertNotIn("hunter2-example", text)
+
+    def test_each_candidate_has_its_own_evidence_file(self):
+        self.put()
+        files = set()
+        for c in self.run_import()["candidates"]:
+            path, document = self.evidence_of(c)
+            self.assertEqual((document["tool"], document["oracle"], document["route"], document["signature"]),
+                             ("nuclei", c["oracle"], c["route"], c["signature"]))
+            files.add(path)
+        self.assertEqual(len(files), 4)
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "evidence/dast/nuclei").iterdir()), sorted(f.name for f in files))
+
+    def test_no_evidence_is_written_for_a_result_that_is_dropped(self):
+        self.put_lines(record(info={"name": "x", "severity": "weird"}))
+        self.assertEqual(self.run_import()["candidates"], [])
+        self.assertFalse((self.run_dir / "evidence").exists())
+
+
+class NucleiHostile(NucleiProject):
+    def test_a_flood_of_results_is_capped(self):
+        many = [json.dumps(record(**{"matched-at": "http://shop.example.test/p%d" % n})) for n in range(dast_import.LIMITS["alerts"] + 30)]
+        self.put_lines(*many)
+        result = self.run_import()
+        self.assertGreaterEqual(result["over_limit"], 30)
+        self.assertLessEqual(len(result["candidates"]), dast_import.MAX_CANDIDATES)
+
+    def test_a_line_that_is_too_long_deep_or_not_utf8_is_skipped(self):
+        with mock.patch.dict(dast_import.LIMITS, {"line_bytes": 4000}):
+            self.put_lines(record(response="HTTP/1.1 200 OK\r\n\r\n" + "x" * 5000), record(**{"matched-at": "http://shop.example.test/ok"}))
+            result = self.run_import()
+            self.assertEqual((len(result["candidates"]), result["skipped"]), (1, 1))
+        self.put_lines("[" * 100 + "]" * 100, record())
+        result = self.run_import()
+        self.assertEqual((len(result["candidates"]), result["skipped"]), (1, 1))
+        (self.folder / "nuclei.jsonl").write_bytes(b'{"template-id": "\xff"}\n')
+        self.assertEqual(self.run_import(), {"candidates": [], "skipped": 1, "files": 0, "over_limit": 0})
+
+    def test_a_link_or_a_folder_is_not_a_report_and_a_big_file_is_refused(self):
+        (self.folder / "real.jsonl").write_text(json.dumps(record()) + "\n")
+        (self.folder / "nuclei.jsonl").symlink_to(self.folder / "real.jsonl")
+        self.assertEqual(self.run_import()["files"], 0)
+        with self.assertRaises(ValueError):
+            dast_import.count_results("nuclei", self.folder)
+        (self.folder / "nuclei.jsonl").unlink()
+        (self.folder / "nuclei.jsonl").mkdir()
+        self.assertEqual(self.run_import()["files"], 0)
+        (self.folder / "nuclei.jsonl").rmdir()
+        with mock.patch.dict(dast_import.LIMITS, {"file_bytes": 100}):
+            (self.folder / "nuclei.jsonl").write_text(json.dumps(record()) + "\n")
+            self.assertEqual(self.run_import()["files"], 0)
+
+    def test_hostile_text_never_reaches_a_name_or_a_path(self):
+        self.put_lines(record(**{"template-id": "../../etc/passwd", "matched-at": "http://shop.example.test/../../etc/x",
+                                 "fuzzing_parameter": "p\nq"}),
+                       record(**{"template-id": "ok", "matched-at": "http://shop.example.test/%s" % ("a" * 3000)}),
+                       record(**{"template-id": "ok2", "matched-at": "http://shop.example.test/ok", "fuzzing_parameter": "../../../x",
+                                 "info": {"name": "A\n\x1b[31mred", "severity": "low"}}))
+        result = self.run_import()
+        for c in result["candidates"]:
+            self.assertNotIn("\n", c["title"])
+            self.assertNotIn("..", c["evidence"][0])
+            self.assertRegex(c["evidence"][0], r"^evidence/dast/nuclei/[0-9a-f]{16}\.json$")
+            self.assertRegex(c["oracle"], r"^[a-z0-9][a-z0-9-]{0,62}$")
+        written = sorted(p.name for p in (self.run_dir / "evidence/dast/nuclei").iterdir())
+        self.assertEqual(len(written), len(result["candidates"]))
+
+
+class NucleiCommandLine(NucleiProject):
+    def cli(self, *args):
+        return run_py(DESTINATION, "--root", str(self.root), *args, cwd=self.root, env={"DEEP_QA_ALICE_TOKEN": TOKEN})
+
+    def test_the_command_writes_the_candidates_file_that_findings_reads(self):
+        self.put()
+        done = self.cli("candidates", "--run", RUN, "--tool", "nuclei", "--dir", str(self.folder))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        summary = json.loads(done.stdout)
+        out = self.run_dir / "candidates" / "dast-nuclei.json"
+        self.assertEqual((summary["out"], summary["candidates"], summary["skipped"], summary["files"]), (str(out), 4, 0, 1))
+        cid = json.loads(out.read_text())["candidates"][0]["id"]
+        self.assertEqual(findings.find_candidate(self.run_dir, cid)["id"], cid)
+        self.assertNotIn(TOKEN, out.read_text())
+
+    def test_no_output_file_is_exit_5_and_a_folder_of_another_tool_is_not_a_nuclei_folder(self):
+        done = self.cli("candidates", "--run", RUN, "--tool", "nuclei", "--dir", str(self.folder))
+        self.assertEqual(done.returncode, 5)
+        self.assertIn("did not report is not a pass", done.stderr)
+        self.assertEqual(self.cli("candidates", "--run", RUN, "--tool", "nuclei", "--dir", str(self.run_dir / "api")).returncode, 2)
 
 
 if __name__ == "__main__":

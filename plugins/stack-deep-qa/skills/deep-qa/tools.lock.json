@@ -340,6 +340,62 @@
       "memory": "6g",
       "home": "/zap-home"
     },
+    "nuclei": {
+      "version": "3.11.1",
+      "source": "docker",
+      "license": "MIT",
+      "surfaces": [
+        "security"
+      ],
+      "class": "active-scan",
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "projectdiscovery/nuclei",
+        "pinned": "v3.11.1"
+      },
+      "image": "projectdiscovery/nuclei",
+      "tag": "v3.11.1",
+      "digest": "sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb",
+      "note": "The digest is the multi-arch index of v3.11.1; `v3.11.1` and `latest` on Docker Hub both pointed at it when it was read from the registry on 2026-12-09. The image's entrypoint is `nuclei` and it has no USER line, so the wrapper passes `--user`. Runs `-duc -ni -dast -pt http` on the pinned templates only; never `-pd`, `-cup`, `-auth`, `-turl`, `-wurl`, `-ai` or `-headless`.",
+      "memory": "4g",
+      "cpus": "2",
+      "home": "/nuclei-home"
+    },
+    "nuclei-templates": {
+      "version": "10.5.4",
+      "source": "release",
+      "license": "MIT",
+      "surfaces": [
+        "security"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "projectdiscovery/nuclei-templates",
+        "pinned": "v10.5.4"
+      },
+      "extract": true,
+      "max_members": 20000,
+      "assets": {
+        "linux-x86_64": {
+          "url": "https://github.com/projectdiscovery/nuclei-templates/archive/refs/tags/v10.5.4.tar.gz",
+          "sha256": "403b5f3f23386ff59f044f374206125f75d8f777af844c53af12e498a8dc88e2",
+          "sha256_source": "recorded",
+          "archive": "tar.gz",
+          "path": "nuclei-templates-10.5.4"
+        },
+        "linux-aarch64": {
+          "url": "https://github.com/projectdiscovery/nuclei-templates/archive/refs/tags/v10.5.4.tar.gz",
+          "sha256": "403b5f3f23386ff59f044f374206125f75d8f777af844c53af12e498a8dc88e2",
+          "sha256_source": "recorded",
+          "archive": "tar.gz",
+          "path": "nuclei-templates-10.5.4"
+        }
+      },
+      "note": "The tag archive of tag commit e7a2f7f0267cc447568b0463bf398a85685e6793, the same bytes for every platform; its sha256 equals the one in the release's own checksums file (nuclei-templates-10.5.4_checksums.txt), re-read on 2026-12-09. The archive holds 15966 members, more than the default cap. Mounted read-only at /templates; nuclei runs `-t /templates/dast`."
+    },
     "opengrep": {
       "version": "2.1.0",
       "source": "release",

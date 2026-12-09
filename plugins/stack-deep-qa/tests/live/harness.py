@@ -184,6 +184,16 @@ SCOPE_TEXT = (
     "    token: ${%s}\n" % (LOOPBACK, ROLE_TOKEN_ENV, PEER_TOKEN_ENV))
 
 
+def with_rate(live: "LiveSession", rps: object, burst: int = 5) -> None:
+    """The harness scope with another rate for the sandbox target, confirmed again (the confirmation is bound to the text)."""
+    text = SCOPE_TEXT.replace("rate: {rps: 50, burst: 100}", "rate: {rps: %s, burst: %d}" % (rps, burst))
+    assert text != SCOPE_TEXT
+    (live.root / paths.STATE_DIR / "scope.yml").write_text(text, encoding="utf-8")
+    scope = qa_guard.need_scope(live.root)
+    confirmations.confirm(paths.approvals_dir(live.root), run_id=live.run_id, scope_sha256=scope.sha256,
+                          answer="yes, this scope is right (live harness plays the human)")
+
+
 class LiveSession:
     """A temporary project, one run, and (when asked) the demo sandbox of that run."""
 

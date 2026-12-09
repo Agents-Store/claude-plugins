@@ -88,6 +88,18 @@ class Recorder(unittest.TestCase):
                 checked += 1
         self.assertGreater(checked, 15)
 
+    def test_a_recorded_nuclei_result_names_no_template_author_and_no_tool_owned_address(self):
+        found = 0
+        for path in sorted(record.FIXTURES.glob("nuclei/live/*.jsonl")):
+            for document in documents(path):
+                for key, value in walk(document):
+                    self.assertNotIn(key, ("author", "authors", "tags", "metadata"), str(path))         # a template's author is a real person
+                    if isinstance(value, str):
+                        for host in re.findall(r"https?://([A-Za-z0-9.-]+)", value):
+                            self.assertTrue(host.endswith(".test") or host in ("example.com", "example.org"), (str(path), host))
+                found += 1
+        self.assertGreater(found, 3)
+
     def test_the_free_text_fields_of_every_committed_fixture_hold_placeholders(self):
         found = 0
         for path in sorted(record.FIXTURES.glob("*/live/*")):
