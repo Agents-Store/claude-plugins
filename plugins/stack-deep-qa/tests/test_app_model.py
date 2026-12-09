@@ -105,6 +105,29 @@ class Model(unittest.TestCase):
         self.cli("import-astgrep", str(FIX / "astgrep/payload.jsonl"))
         self.assertIn("api:GET:/api/products/{id}", self.nodes())
 
+    def test_payload_rule_names_the_collection_type(self):               # LEDGER:181, live: a global and a block matched too
+        rule = scope_yaml.loads((DEEPQA.parent / "assets/ast-grep/payload-collection.yml").read_text())
+        inside = rule["rule"]["inside"]
+        self.assertEqual(inside["kind"], "object")
+        text = json.dumps(inside)
+        # a Payload global or block has a slug and fields as well, and no REST route: only an object that is typed or placed
+        # as a collection counts
+        self.assertEqual(text.count("CollectionConfig"), 3)
+        self.assertIn("collections", text)
+        self.assertEqual(len(inside["all"][1]["any"]), 4)
+
+    def test_astgrep_live_output_gives_collections_only(self):           # recorded from ast-grep 0.51.3 on the live demo source
+        r = self.cli("import-astgrep", str(FIX / "astgrep/live/payload-collection.jsonl"))
+        self.assertEqual(json.loads(r.stdout), {"added": 20, "updated": 0, "skipped": 0})     # four collections, five routes each
+        r = self.cli("import-astgrep", str(FIX / "astgrep/live/directus-endpoint.jsonl"))
+        self.assertEqual(json.loads(r.stdout), {"added": 2, "updated": 0, "skipped": 0})
+        ids = set(self.nodes())
+        self.assertIn("api:POST:/loyalty/points", ids)
+        for slug in ("posts", "users", "media", "orders"):
+            self.assertIn("api:GET:/api/%s" % slug, ids)
+        for slug in ("header", "hero", "footer"):
+            self.assertNotIn("api:GET:/api/%s" % slug, ids)
+
     def test_astgrep_payload_routes_and_directus_mount(self):
         r = self.cli("import-astgrep", str(FIX / "astgrep/payload.jsonl"))
         self.assertEqual(json.loads(r.stdout), {"added": 6, "updated": 0, "skipped": 1})   # the slug that is a variable
