@@ -1,0 +1,87 @@
+openapi: 3.0.3
+info:
+  title: Demo shop API (a small part of OWASP Juice Shop)
+  version: 1.0.0
+servers:
+  - url: https://shop.example.test
+paths:
+  /api/Products:
+    get:
+      operationId: listProducts
+      summary: The product catalogue
+      responses:
+        "200":
+          description: The products
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  data:
+                    type: array
+                    items:
+                      type: object
+  /rest/products/search:
+    get:
+      operationId: searchProducts
+      summary: Search products by a text
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 40
+      responses:
+        "200":
+          description: The matching products
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  data:
+                    type: array
+                    items:
+                      type: object
+  /rest/admin/application-version:
+    get:
+      operationId: applicationVersion
+      summary: The version of the app
+      responses:
+        "200":
+          description: The version
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version:
+                    type: string
+  /rest/user/login:
+    post:
+      operationId: login
+      summary: Sign in
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  maxLength: 60
+                password:
+                  type: string
+                  maxLength: 40
+      responses:
+        "200":
+          description: Signed in
+        "401":
+          description: Wrong credentials

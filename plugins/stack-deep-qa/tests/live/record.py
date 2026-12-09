@@ -32,6 +32,10 @@ _BEARER = re.compile(r"(?i)\b(Bearer)(\s+)[A-Za-z0-9._~+/=-]{8,}")
 _ROLE_TOKEN = re.compile(r"live-demo-token[A-Za-z0-9-]*")
 # the folders a temporary project or a home folder lives in, joined from parts: a literal path reads as a deployment path to the gate
 _ROOTS = "|".join(re.escape("/" + name) for name in ("root", "tmp", "home", "var/folders", "Users"))
+# a long base64 run is a recorded response body (Schemathesis keeps the body of a failed response that way): the shape stays,
+# the text becomes "demo response body"
+_BASE64 = re.compile(r"(?<![A-Za-z0-9+/=])(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*[a-z])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=])")
+_BASE64_DEMO = "ZGVtbyByZXNwb25zZSBib2R5"
 _URL_HOST = re.compile(r"(https?://)([A-Za-z0-9.-]+)")
 _VENDOR_RULE = re.compile(r"(?i)\b(?:mistral|deepseek|gemini|claude|llama|gpt-?\d)[A-Za-z0-9.]*-api-key")
 _ABS_PATH = re.compile(r"(?:%s)(?:/[A-Za-z0-9._@+-]+)+" % _ROOTS)
@@ -67,6 +71,7 @@ def rewrite(text: str) -> str:
     text = _JWT.sub("eyJdemo.demo.demo", text)
     text = _BEARER.sub(r"\1\2demo-token", text)
     text = _ROLE_TOKEN.sub("demo-token", text)
+    text = _BASE64.sub(_BASE64_DEMO, text)
     text = _URL_HOST.sub(_site, text)
     text = _VENDOR_RULE.sub("vendor-api-key", text)
     text = _MAILBOX.sub("user@example.test", text)
