@@ -80,6 +80,32 @@ class PostizClientTest(unittest.TestCase):
         self.assertEqual(len(op.calls), 1)
 
 
+class UnclearAnswerTest(unittest.TestCase):
+    def test_no_answer_or_a_broken_answer_is_a_postiz_error(self):
+        import http.client
+        import urllib.error
+
+        def raising(err):
+            def opener(method, url, headers, body):
+                raise err
+            return opener
+
+        cases = [
+            (raising(urllib.error.URLError("timed out")), 0),
+            (raising(TimeoutError("timed out")), 0),
+            (raising(http.client.RemoteDisconnected("closed")), 0),
+            (FakeOpener([(200, "<html>proxy page</html>")]), 200),
+            (FakeOpener([(201, {"unexpected": True})]), 200),  # a 2xx without a postId
+        ]
+        for opener, status in cases:
+            with self.subTest(status=status):
+                client = postiz.PostizClient("https://postiz.example.com", "secret-key", opener=opener, environ={})
+                with self.assertRaises(postiz.PostizError) as ctx:
+                    client.create_post("fb1", "facebook", "2026-12-15T09:00:00Z", "Hi", [])
+                self.assertEqual(ctx.exception.status, status)
+                self.assertNotIn("secret-key", str(ctx.exception))
+
+
 class ChannelsCommandTest(unittest.TestCase):
     def test_channels_keeps_only_brand_customer(self):
         import social  # the CLI module
@@ -134,6 +160,55 @@ class CommandLineTest(unittest.TestCase):
             code = social.main(["--dir", "/nonexistent/social", "schedule", "w.json", "--yes"])
         self.assertEqual(code, 1)
         self.assertIn("needs a person", err.getvalue())
+
+    def run_cli(self, argv, environ):
+        import contextlib
+        import io
+        import os
+        from unittest import mock
+        import social
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, environ, clear=True), contextlib.redirect_stderr(err), \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = social.main(argv)
+        return code, err.getvalue()
+
+    def test_schedule_takes_the_workspace_of_the_week_file(self):
+        import os
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("POSTIZ_", "SOCIAL_"))}
+        with tempfile.TemporaryDirectory() as tmp:
+            for brand in ("putlive", "sumarket"):
+                ws = Path(tmp) / brand / "social"
+                (ws / "drafts").mkdir(parents=True)
+                (ws / "channels.json").write_text(json.dumps({"brand": brand, "channels": []}))
+            week_file = Path(tmp) / "putlive" / "social" / "drafts" / "2099-W01.json"
+            week_file.write_text(json.dumps({"brand": "putlive", "week": "2099-W01", "items": []}))
+            other = str(Path(tmp) / "sumarket" / "social")
+            for argv, environ in ((["--dir", other, "schedule", str(week_file)], clean),
+                                  (["schedule", str(week_file)], dict(clean, SOCIAL_DIR=other))):
+                with self.subTest(argv=argv):
+                    code, err = self.run_cli(argv, environ)
+                    self.assertEqual(code, 1)
+                    self.assertIn("another workspace", err)
+            stray = Path(tmp) / "2099-W01.json"
+            stray.write_text(week_file.read_text())
+            code, err = self.run_cli(["schedule", str(stray)], clean)
+            self.assertEqual(code, 1)
+            self.assertIn("drafts/", err)
+            code, _ = self.run_cli(["schedule", str(week_file)], clean)
+            self.assertEqual(code, 0)
+
+    def test_schedule_yes_needs_the_approval_code(self):
+        import os
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("POSTIZ_", "SOCIAL_"))}
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "social"
+            (ws / "drafts").mkdir(parents=True)
+            week_file = ws / "drafts" / "2099-W01.json"
+            week_file.write_text(json.dumps({"brand": "putlive", "week": "2099-W01", "items": []}))
+            code, err = self.run_cli(["schedule", str(week_file), "--yes"], clean)
+        self.assertEqual(code, 1)
+        self.assertIn("--expect", err)
 
     def test_abbreviated_yes_is_an_error(self):
         import social

@@ -38,8 +38,9 @@ same: the run ends with the drafts.
 
 ## Check
 
-1. `SOCIAL schedule social/drafts/YYYY-Www.json` (dry run) lists what would be scheduled and why a draft is
-   refused. Fix every refusal and run it again until nothing is refused.
+1. `SOCIAL schedule social/drafts/YYYY-Www.json` (dry run) prints every post that would be scheduled, with its
+   text, and why a draft is refused. Fix every refusal and run it again until nothing is refused. Its approval code
+   belongs to the person who approves the week (`approve`); never use it here.
 2. Write `social/drafts/YYYY-Www.md`: per post the date, network, channel name, text and pictures, as the person
    will read them.
 3. Tell the person the drafts are ready and that the `approve` skill schedules them.

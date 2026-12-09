@@ -5,11 +5,14 @@ wait for a person.
   social.py init                          create social/ in the current project
   social.py doctor                        keys present, Postiz answers
   social.py channels --customer <slug>    show the brand's channels; --yes writes social/channels.json
-  social.py schedule <week file> [--yes]  dry run, or schedule the approved drafts
+  social.py schedule <week file>          dry run: every text and the approval code, sends nothing
+  social.py schedule <week file> --yes --expect <code>
+                                          schedule exactly what the dry run showed
   social.py health                        stuck or failed posts, disconnected channels (exit 1 on a problem)
 """
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -78,10 +81,18 @@ def cmd_schedule(args) -> int:
     if args.yes and postiz.headless():
         print("error: scheduling needs a person; this is a run without one (SOCIAL_OPS_HEADLESS)", file=sys.stderr)
         return 1
-    ws = workspace.find_workspace(args.dir)
     path = Path(args.week)
+    ws = week.workspace_of(path)  # the week file's own workspace, never another brand's
+    named = args.dir or os.environ.get("SOCIAL_DIR")
+    if named and Path(named).resolve() != ws.resolve():
+        print(f"error: {path} belongs to another workspace than {named}", file=sys.stderr)
+        return 1
+    if args.yes and not args.expect:
+        print("error: --yes needs --expect <approval code> from the dry run the person read", file=sys.stderr)
+        return 1
     client = client_for(ws) if args.yes else None  # the dry run sends nothing and needs no keys
-    result = week.schedule_week(path, client, boundary.allowed_channels(ws), week.utcnow(), dry_run=not args.yes)
+    result = week.schedule_week(path, client, boundary.allowed_channels(ws), week.utcnow(), dry_run=not args.yes,
+                                brand=boundary.brand(ws), expect=args.expect)
     print(week.describe(result, dry_run=not args.yes))
     return 0 if not result.rejected else 2
 
@@ -96,6 +107,11 @@ def cmd_health(args) -> int:
     if not problems:
         print("ok   no stuck or failed posts, every channel connected")
     return 1 if problems else 0
+
+
+def week_errors():
+    from socialkit import week
+    return week.NotApproved, week.NotInDrafts
 
 
 def main(argv=None) -> int:
@@ -113,13 +129,14 @@ def main(argv=None) -> int:
     p = sub.add_parser("schedule", allow_abbrev=False)
     p.add_argument("week", help="social/drafts/YYYY-Www.json")
     p.add_argument("--yes", action="store_true", help="schedule for real (the guard asks a person)")
+    p.add_argument("--expect", help="the approval code the dry run printed")
     p.set_defaults(fn=cmd_schedule)
     sub.add_parser("health", allow_abbrev=False).set_defaults(fn=cmd_health)
     args = parser.parse_args(argv)
     try:
         return args.fn(args)
     except (envmod.MissingKey, envmod.UnsafeConfig, postiz.PostizError, postiz.HeadlessRefused,
-            boundary.ForeignChannel) as err:
+            boundary.ForeignChannel, *week_errors()) as err:
         print(f"error: {err}", file=sys.stderr)
         return 1
 

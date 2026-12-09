@@ -7,7 +7,11 @@ Shapes, read in the Postiz code (v2.26.2, apps/backend/src/public-api/routes/v1/
        → [{postId, integration}]; settings.__type is the channel's provider identifier
 - GET  /posts?startDate&endDate → {posts: [{id, content, publishDate, state, error, releaseURL, integration}]}
 The API key goes in the Authorization header as it is, without `Bearer`.
+
+Every failure is a PostizError: status 0 when no answer came (timeout, reset), the HTTP status otherwise, the status
+200 for a 2xx answer that is not what the API returns. Whether a write happened is the caller's question (week.py).
 """
+import http.client
 import json
 import mimetypes
 import os
@@ -70,14 +74,20 @@ class PostizClient:
         if isinstance(body, (dict, list)):
             body = json.dumps(body).encode()
             hdrs["Content-Type"] = "application/json"
-        status, raw = self._open(method, self.base + path, hdrs, body)
+        try:
+            status, raw = self._open(method, self.base + path, hdrs, body)
+        except (OSError, http.client.HTTPException) as err:  # URLError, timeouts and resets are OSErrors
+            raise PostizError(0, f"no answer ({type(err).__name__})") from None
         text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
         if status not in (200, 201):
-            excerpt = text[:300]
-            if self._key:
-                excerpt = excerpt.replace(self._key, "***")
-            raise PostizError(status, excerpt)
-        return json.loads(text) if text.strip() else None
+            raise PostizError(status, self._mask(text[:300]))
+        try:
+            return json.loads(text) if text.strip() else None
+        except ValueError:
+            raise PostizError(status, "the answer is not JSON: " + self._mask(text[:120])) from None
+
+    def _mask(self, text):
+        return text.replace(self._key, "***") if self._key else text
 
     def integrations(self) -> list:
         return self._request("GET", "/integrations") or []
@@ -112,7 +122,10 @@ class PostizClient:
             }],
         }
         answer = self._request("POST", "/posts", payload)
-        return answer[0]["postId"]
+        try:
+            return str(answer[0]["postId"])
+        except (TypeError, KeyError, IndexError):
+            raise PostizError(200, "the answer has no postId") from None
 
     def posts(self, start_iso: str, end_iso: str) -> list:
         query = urllib.parse.urlencode({"startDate": start_iso, "endDate": end_iso})

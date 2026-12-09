@@ -4,14 +4,18 @@
 PreToolUse hook for Bash and for the tools of this plugin's `postiz` MCP server. Reads the hook JSON on stdin,
 prints the decision JSON on stdout, always exits 0.
 
-- `social.py schedule … --yes` (or any prefix of --yes) asks the person; the reason names the week file when the
-  command is one plain call, and shows the whole command otherwise. `social.py channels … --yes` (it moves the brand
-  boundary) asks the same way. Both are denied when SOCIAL_OPS_HEADLESS=1, the scheduled runs, where nobody is
-  there to answer.
+- `social.py schedule … --yes` (or any prefix of --yes) asks the person; when the command is one plain call the
+  question names the brand, the week file, the number of posts and the approval code (social.py sends only when the
+  code still matches the texts the dry run showed), otherwise it shows the whole command. `social.py channels …
+  --yes` (it moves the brand boundary) asks the same way. Both are denied when SOCIAL_OPS_HEADLESS=1, the scheduled
+  runs, where nobody is there to answer.
 - In such a run a command that touches the Postiz key, the toolkit or the SOCIAL_OPS_HEADLESS flag is denied; with
   a person, a direct use of the toolkit asks. The Postiz client refuses writes in such a run by itself as well.
-- A command that writes to the Postiz API any other way (curl or wget with a body, a form or a write method) is
-  denied: scheduling goes through the week file and its checks only.
+- Outside social.py, a command that names the Postiz key is denied, one that writes to the Postiz API (curl or wget
+  with a body, a form or a write method, httpie with a write method) is denied, and any other one that names Postiz
+  (its address, its API paths) asks with the whole command shown; in a run without a person it is denied. Auto mode
+  sends everyday commands to a classifier, not to the person, so "asks" is what puts the person back in the loop.
+  This is a seatbelt: a script file that reads the key itself is not seen here.
 - Of the Postiz MCP tools only the reading ones pass; every other tool, including ones a later Postiz adds, is denied.
 - Input that cannot be read asks.
 """
@@ -41,8 +45,10 @@ WRITE_MARKERS = [
     r"(?:^|\s)-F(?:\s|['\"])",
     r"(?:^|\s)--form(?:-string)?\b",
     r"(?:^|\s)(?:-T|--upload-file)\b",
-    r"(?:^|\s)--(?:post-data|post-file|body-data|body-file|method)\b",
+    r"(?:^|\s)--(?:post-data|post-file|body-data|body-file|method|json)\b",
+    r"(?:^|\s)(?:POST|PUT|PATCH|DELETE)(?:\s|$)",   # httpie: http POST <url>
 ]
+KEY = re.compile(r"POSTIZ_API_KEY")
 
 
 def answer(kind, reason):
@@ -110,10 +116,29 @@ def reading(rest):
 
 
 def plain_week(rest):
-    if not rest or rest[0] != "schedule" or len(rest) != 3 or "--yes" not in rest[1:]:
+    """(week file, approval code) of `schedule <week> --yes --expect <code>` in any order, else None."""
+    if not rest or rest[0] != "schedule" or len(rest) != 5 or rest.count("--yes") != 1 or rest.count("--expect") != 1:
         return None
-    week = [t for t in rest[1:] if t != "--yes"]
-    return week[0] if len(week) == 1 and not week[0].startswith("-") else None
+    i = rest.index("--expect")
+    code = rest[i + 1] if i + 1 < len(rest) else ""
+    week = [t for j, t in enumerate(rest[1:], 1) if t != "--yes" and j not in (i, i + 1)]
+    if not re.fullmatch(r"[0-9a-f]{12}", code) or len(week) != 1 or week[0].startswith("-"):
+        return None
+    return week[0], code
+
+
+def week_summary(week, cwd):
+    """'brand putlive, 3 posts' from the week file, or a warning when it cannot be read."""
+    try:
+        path = week if os.path.isabs(week) else os.path.join(cwd or os.getcwd(), week)
+        if os.path.getsize(path) > 2_000_000:
+            raise ValueError("too large")
+        with open(path) as fh:
+            data = json.load(fh)
+        pending = [i for i in data.get("items", []) if i.get("status", "draft") not in ("scheduled", "rejected")]
+        return f"brand {data.get('brand')!s}, {len(pending)} posts"
+    except Exception:
+        return "the week file could not be read: check it before you approve"
 
 
 def plain_customer(rest):
@@ -129,7 +154,7 @@ def shown(command):
     return command if len(command) <= MAX_SHOWN else command[:MAX_SHOWN] + " …"
 
 
-def check_social(command, texts, environ):
+def check_social(command, texts, environ, cwd=None):
     """Any command that mentions social.py. Fails closed: only a verified plain call of a reading subcommand passes."""
     rest = plain_call(command)
     publish = any(re.search(r"\bschedule\b", t) and re.search(YES, t) for t in texts)
@@ -141,10 +166,12 @@ def check_social(command, texts, environ):
     if headless(environ):
         return answer("deny", f"social-ops: {what} needs a person, and this is a run without one "
                               "(SOCIAL_OPS_HEADLESS=1). Use plain reading calls of social.py only.")
-    week = plain_week(rest) if publish else None
-    if week:
-        return answer("ask", f"social-ops: schedule the approved drafts of {week} in Postiz? "
-                             "They will be published at their dates.")
+    plain = plain_week(rest) if publish else None
+    if plain:
+        week, code = plain
+        return answer("ask", f"social-ops: schedule {week} in Postiz ({week_summary(week, cwd)}, approval code "
+                             f"{code})? Only the texts of the dry run that printed this code are sent; they will be "
+                             "published at their dates.")
     customer = plain_customer(rest) if boundary and not publish else None
     if customer:
         return answer("ask", f"social-ops: write the Postiz channels of the group {customer} into this "
@@ -152,21 +179,28 @@ def check_social(command, texts, environ):
     return answer("ask", f"social-ops: this is {what}. Read all of it before you approve: {shown(command)}")
 
 
-def check_bash(command, environ):
+def check_bash(command, environ, cwd=None):
     texts = [command, unquoted(command)]
+    names_key = any(KEY.search(t) for t in texts)
+    postiz = names_key or any(mentions_postiz(t, environ) for t in texts)
     # The denies come first: mentioning social.py must never weaken them.
-    if any(mentions_postiz(t, environ) for t in texts) and \
-            any(re.search(p, t) for p in WRITE_MARKERS for t in texts):
+    if postiz and any(re.search(p, t) for p in WRITE_MARKERS for t in texts):
         return answer("deny", "social-ops: writes to Postiz go only through `social.py schedule <week file>`, "
                               "which checks the brand's channels and asks a person.")
-    if headless(environ) and any(TOOLKIT.search(t) or HEADLESS_ONLY.search(t) for t in texts):
-        return answer("deny", "social-ops: in a run without a person the Postiz key, the toolkit and the "
+    if names_key:
+        return answer("deny", "social-ops: the Postiz key is used by social.py only; a command that names it could "
+                              "post past the week file. Check the keys with `social.py doctor`.")
+    if headless(environ) and (postiz or any(TOOLKIT.search(t) or HEADLESS_ONLY.search(t) for t in texts)):
+        return answer("deny", "social-ops: in a run without a person Postiz, its key, the toolkit and the "
                               "SOCIAL_OPS_HEADLESS flag are not touched; use the social.py commands.")
     if any("social.py" in t for t in texts):
-        return check_social(command, texts, environ)
+        return check_social(command, texts, environ, cwd)
     if any(TOOLKIT.search(t) for t in texts):
         return answer("ask", "social-ops: this command uses the Postiz toolkit directly, past the week file and "
                              f"its checks. Read it before you approve: {shown(command)}")
+    if postiz:
+        return answer("ask", "social-ops: this command talks to Postiz past social.py and its checks. Read it before "
+                             f"you approve: {shown(command)}")
     return {}
 
 
@@ -182,7 +216,7 @@ def decide(payload, environ):
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input") or {}
     if tool_name == "Bash":
-        return check_bash(str(tool_input.get("command", "")), environ)
+        return check_bash(str(tool_input.get("command", "")), environ, payload.get("cwd"))
     if tool_name.startswith(MCP_PREFIX):
         return check_mcp(tool_name)
     return {}

@@ -16,10 +16,26 @@ def iso(dt):
 
 
 class FakeClient:
-    def __init__(self, fail_on_call=None):
+    """Postiz as seen by schedule_week. `fail` maps a create_post call number to the exception it raises;
+    `customers` maps a channel id to its Postiz group; `existing` is what posts() lists."""
+
+    def __init__(self, fail_on_call=None, fail=None, customers=None, existing=None):
         self.created = []
         self.uploads = []
-        self.fail_on_call = fail_on_call
+        self.fail = dict(fail or {})
+        if fail_on_call:
+            self.fail[fail_on_call] = postiz.PostizError(500, "boom")
+        self.customers = customers if customers is not None else {"fb1": "putlive", "ig1": "putlive"}
+        self.existing = list(existing or [])
+        self.windows = []
+
+    def integrations(self):
+        return [{"id": cid, "identifier": ALLOWED.get(cid, "facebook"), "customer": {"name": name}}
+                for cid, name in self.customers.items()]
+
+    def posts(self, start_iso, end_iso):
+        self.windows.append((start_iso, end_iso))
+        return list(self.existing)
 
     def upload(self, path):
         self.uploads.append(Path(path).name)
@@ -27,8 +43,8 @@ class FakeClient:
 
     def create_post(self, channel_id, identifier, date_iso, text, media):
         self.created.append((channel_id, identifier, date_iso, text, media))
-        if self.fail_on_call == len(self.created):
-            raise postiz.PostizError(500, "boom")
+        if len(self.created) in self.fail:
+            raise self.fail[len(self.created)]
         return f"post-{len(self.created)}"
 
 
@@ -55,8 +71,10 @@ class WeekTest(unittest.TestCase):
     def read(self):
         return json.loads(self.path.read_text())["items"]
 
-    def run_week(self, client, dry_run=False):
-        return week.schedule_week(self.path, client, ALLOWED, NOW, dry_run=dry_run)
+    def run_week(self, client, dry_run=False, allowed=ALLOWED):
+        # A real run carries the approval code of the dry run the person read.
+        code = None if dry_run else week.approval_code(self.path)
+        return week.schedule_week(self.path, client, allowed, NOW, dry_run=dry_run, brand="putlive", expect=code)
 
     def test_schedules_drafts_and_marks_them(self):
         self.write([self.item(1), self.item(2, hours=30),
@@ -137,13 +155,105 @@ class WeekTest(unittest.TestCase):
         self.assertEqual(result.scheduled, 1)
         self.assertEqual([r[0] for r in result.rejected], ["d2"])
 
-    def test_api_error_keeps_item_draft(self):
+    def test_clean_refusal_keeps_item_draft_and_a_retry_sends_it(self):
         self.write([self.item(1), self.item(2, hours=30), self.item(3, hours=40)])
-        result = self.run_week(FakeClient(fail_on_call=2))
+        result = self.run_week(FakeClient(fail={2: postiz.PostizError(400, "bad date")}))
         items = self.read()
         self.assertEqual([i["status"] for i in items], ["scheduled", "draft", "scheduled"])
-        self.assertIn("500", items[1]["error"])
+        self.assertIn("400", items[1]["error"])
         self.assertEqual(result.scheduled, 2)
+        client = FakeClient()
+        self.run_week(client)
+        self.assertEqual(len(client.created), 1)
+        self.assertEqual(self.read()[1]["status"], "scheduled")
+
+    def test_unclear_outcome_is_never_sent_twice(self):
+        for err in (postiz.PostizError(500, "boom"), postiz.PostizError(502, "bad gateway"),
+                    postiz.PostizError(499, "client closed"), postiz.PostizError(0, "no answer (timeout)"),
+                    postiz.PostizError(200, "the answer has no postId")):
+            with self.subTest(err=str(err)):
+                self.write([self.item(1)])
+                result = self.run_week(FakeClient(fail={1: err}))
+                self.assertEqual(self.read()[0]["status"], "sending")
+                self.assertIn("unclear", result.rejected[0][1])
+                again = FakeClient()  # Postiz shows nothing at that time: refused, not sent again
+                result = self.run_week(again)
+                self.assertEqual(again.created, [])
+                self.assertEqual(self.read()[0]["status"], "sending")
+                self.assertIn("Postiz calendar", result.rejected[0][1])
+
+    def test_unclear_send_found_in_postiz_is_marked_scheduled(self):
+        self.write([self.item(1), self.item(2, hours=30)])
+        self.run_week(FakeClient(fail={1: postiz.PostizError(502, "bad gateway")}))
+        when = NOW + timedelta(hours=24)
+        found = FakeClient(existing=[
+            {"id": "p-other", "publishDate": iso(when), "integration": {"id": "fb-x"}},
+            {"id": "p-saved", "publishDate": when.strftime("%Y-%m-%dT%H:%M:%S.000Z"), "integration": {"id": "fb1"}},
+        ])
+        result = self.run_week(found)
+        self.assertEqual(found.created, [])
+        items = self.read()
+        self.assertEqual((items[0]["status"], items[0]["postizId"]), ("scheduled", "p-saved"))
+        self.assertEqual(items[1]["status"], "scheduled")
+        self.assertEqual(result.rejected, [])
+
+    def test_crash_after_the_request_leaves_the_post_marked_sending(self):
+        self.write([self.item(1)])
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_week(FakeClient(fail={1: KeyboardInterrupt()}))
+        self.assertEqual(self.read()[0]["status"], "sending")
+
+    def test_real_run_needs_the_approval_code_of_the_texts_read(self):
+        self.write([self.item(1, text="Hello")])
+        code = week.approval_code(self.path)
+        for expect in (None, "", "0" * 12):
+            with self.subTest(expect=expect), self.assertRaises(week.NotApproved):
+                week.schedule_week(self.path, FakeClient(), ALLOWED, NOW, dry_run=False, brand="putlive",
+                                   expect=expect)
+        self.write([self.item(1, text="Hello, changed after the dry run")])
+        before = self.path.read_bytes()
+        client = FakeClient()
+        with self.assertRaises(week.NotApproved):
+            week.schedule_week(self.path, client, ALLOWED, NOW, dry_run=False, brand="putlive", expect=code)
+        self.assertEqual((client.created, self.path.read_bytes()), ([], before))
+
+    def test_approval_code_follows_texts_dates_channels_and_pictures(self):
+        img = ["media/2026-W51/a.png"]
+        self.write([self.item(1, network="instagram", channel="ig1", images=img)])
+        base = week.approval_code(self.path)
+        (self.ws / "media" / "2026-W51" / "a.png").write_bytes(b"another picture")
+        self.assertNotEqual(week.approval_code(self.path), base)
+        for change in ({"text": "Other"}, {"date": iso(NOW + timedelta(hours=25))}, {"channel": "fb1"}):
+            with self.subTest(change=change):
+                item = self.item(1, network="instagram", channel="ig1", images=img)
+                item.update(change)
+                self.write([item])
+                self.assertNotEqual(week.approval_code(self.path), base)
+
+    def test_dry_run_prints_every_text_and_the_code(self):
+        self.write([self.item(1, text="First line\nSecond line"), self.item(2, hours=30, text="Other post")])
+        result = self.run_week(FakeClient(), dry_run=True)
+        out = week.describe(result, dry_run=True)
+        for text in ("First line", "Second line", "Other post", "--expect " + week.approval_code(self.path)):
+            self.assertIn(text, out)
+
+    def test_channel_of_another_group_in_postiz_stops_the_week(self):
+        tampered = dict(ALLOWED, fb2="facebook")  # channels.json edited to hold another brand's channel
+        self.write([self.item(1), self.item(2, channel="fb2")])
+        before = self.path.read_bytes()
+        for customers in ({"fb1": "putlive", "fb2": "sumarket"}, {"fb1": "putlive"}):
+            with self.subTest(customers=customers):
+                client = FakeClient(customers=customers)
+                with self.assertRaises(boundary.ForeignChannel):
+                    self.run_week(client, allowed=tampered)
+                self.assertEqual((client.created, client.uploads), ([], []))
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_week_of_another_brand_is_refused(self):
+        self.path.write_text(json.dumps({"brand": "sumarket", "week": "2026-W51", "items": [self.item(1)]}))
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run), self.assertRaises(boundary.ForeignChannel):
+                self.run_week(FakeClient(), dry_run=dry_run)
 
     def test_rejected_by_person_is_skipped(self):
         self.write([self.item(1, status="rejected"), self.item(2)])
@@ -188,7 +298,7 @@ class WeekTest(unittest.TestCase):
         path2 = ws2 / "drafts" / "2026-W51.json"
         path2.write_text(json.dumps({"brand": "putlive", "week": "2026-W51", "items": [
             self.item(1, network="instagram", channel="ig1", images=["media/decoy.png"])]}))
-        result = week.schedule_week(path2, client, ALLOWED, NOW, dry_run=False)
+        result = week.schedule_week(path2, client, ALLOWED, NOW, dry_run=False, expect=week.approval_code(path2))
         self.assertEqual([r[0] for r in result.rejected], ["d1"])
         self.assertIn("link", result.rejected[0][1])
         self.assertEqual(client.uploads, [])
