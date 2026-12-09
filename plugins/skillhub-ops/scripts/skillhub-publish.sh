@@ -286,8 +286,9 @@ on_signal() { # a signal before the push puts the checkout back to where it was
   exit "$1"
 }
 trap 'on_signal 130' INT; trap 'on_signal 143' TERM; trap 'on_signal 129' HUP
-# A locked key must fail at once, never wait for a passphrase that nobody can type.
-export SSH_ASKPASS=/bin/false SSH_ASKPASS_REQUIRE=force GIT_TERMINAL_PROMPT=0
+# A locked signing key must fail at once, never wait for a passphrase that nobody can type. Only the steps that sign get
+# this: the fetch and the push keep their usual prompts (an ssh key passphrase, a new host key, https credentials).
+NOASK=(env SSH_ASKPASS=/bin/false SSH_ASKPASS_REQUIRE=force)
 rm -rf -- "$DEST"
 if ! cp -a -- "${WORK:?}/new" "$DEST"; then
   restore_checkout
@@ -301,7 +302,7 @@ if git -C "$CHECKOUT" diff --cached --quiet; then
 fi
 echo; git -C "$CHECKOUT" diff --cached --stat | sh_mask
 SIGN_CFG=(-c gpg.format=ssh -c "user.signingkey=$CFG_SIGNING_KEY" -c commit.gpgsign=true)
-if ! OUT="$(git -C "$CHECKOUT" "${SIGN_CFG[@]}" commit -S -q -m "$COMMIT_MSG" 2>&1)"; then
+if ! OUT="$("${NOASK[@]}" git -C "$CHECKOUT" "${SIGN_CFG[@]}" commit -S -q -m "$COMMIT_MSG" 2>&1)"; then
   restore_checkout
   sh_die 1 "the signed git commit failed (the checkout was restored; a locked private key must be held by ssh-agent, with its .pub file as signingKey): $OUT"
 fi
@@ -333,20 +334,26 @@ push_failed() {
   } | sh_mask >&2
   exit 1
 }
-if ! OUT="$(git -C "$CHECKOUT" push origin HEAD:main 2>&1)"; then
+if OUT="$(git -C "$CHECKOUT" push origin HEAD:main 2>&1)"; then
+  PUSHED=1
+else
   echo "push rejected; rebasing once onto the remote main ..."
   # The rebase writes the commit again: it is signed again, and checked again, before the second push.
-  if ! OUT="$(git -C "$CHECKOUT" "${SIGN_CFG[@]}" pull --rebase origin main 2>&1)"; then
+  if ! OUT="$(git -C "$CHECKOUT" fetch -q origin main 2>&1)"; then
+    push_failed "the remote main could not be fetched for the rebase: $(printf '%s' "$OUT" | tail -n 3)"
+  fi
+  if ! OUT="$("${NOASK[@]}" git -C "$CHECKOUT" "${SIGN_CFG[@]}" rebase -q FETCH_HEAD 2>&1)"; then
     git -C "$CHECKOUT" rebase --abort >/dev/null 2>&1 || true
     push_failed "the rebase was aborted (conflict or unreachable remote): $(printf '%s' "$OUT" | tail -n 3)"
   fi
   SHA="$(git -C "$CHECKOUT" rev-parse HEAD)"
   verify_signature "$SHA" || push_failed "the signature of the rebased commit does not verify ($(printf '%s' "$VERIFY_OUT" | tail -n 1))"
-  if ! OUT="$(git -C "$CHECKOUT" push origin HEAD:main 2>&1)"; then
+  if OUT="$(git -C "$CHECKOUT" push origin HEAD:main 2>&1)"; then
+    PUSHED=1
+  else
     push_failed "the push failed again after the rebase: $(printf '%s' "$OUT" | tail -n 3)"
   fi
 fi
-PUSHED=1
 echo "published: $SHELF/$NAME in commit ${SHA:0:12} (signed, key $SK_FPR)"
 echo "The registry gets the new version from the server within a few minutes."
 sh_block ROLLBACK "git -C $(sh_q "$CHECKOUT") -c gpg.format=ssh -c user.signingkey=$(sh_q "$CFG_SIGNING_KEY") revert -S --no-edit ${SHA:0:12} && git -C $(sh_q "$CHECKOUT") push origin HEAD:main" \

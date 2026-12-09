@@ -390,6 +390,25 @@ assert_contains "signed publish with a rejected push: rebased once" "$OUT" "reba
 check "the rebased tip is still signed and verifies" signed_ok main
 check "the other commit is kept" origin_has other/file.txt
 
+# -- the no-passphrase-prompt setting reaches only the signing steps, never the transport --------------------------------------
+new_env askenv
+"$PUB" "$SRC" >/dev/null 2>&1
+race_hook askenv "other/ask.txt"
+REAL_GIT="$(command -v git)"; mkdir -p "$T_TMP/gitshim"
+cat >"$T_TMP/gitshim/git" <<SH
+#!/usr/bin/env bash
+printf '%s|%s\n' "\$*" "\${SSH_ASKPASS_REQUIRE:-unset}" >>"$T_TMP/gitshim.log"
+exec "$REAL_GIT" "\$@"
+SH
+chmod +x "$T_TMP/gitshim/git"; : >"$T_TMP/gitshim.log"
+PATH="$T_TMP/gitshim:$PATH" run "$PUB" "$SRC" --yes
+assert_eq "askenv: published after one rebase" 0 "$RC"
+check "askenv: the signed commit ran without a passphrase prompt" grep -Eq ' commit -S .*\|force$' "$T_TMP/gitshim.log"
+check "askenv: the rebase that re-signs ran without a prompt" grep -Eq ' rebase .*\|force$' "$T_TMP/gitshim.log"
+check "askenv: a push may still prompt (ssh key passphrase, host key, credentials)" bash -c "grep ' push ' '$T_TMP/gitshim.log' | grep -q '|unset\$' && ! grep ' push ' '$T_TMP/gitshim.log' | grep -q '|force\$'"
+check "askenv: the fetch before the rebase may still prompt" bash -c "grep -E ' (fetch|pull) ' '$T_TMP/gitshim.log' | grep -q '|unset\$' && ! grep -E ' (fetch|pull) ' '$T_TMP/gitshim.log' | grep -q '|force\$'"
+check "askenv: the rebased tip verifies" signed_ok main
+
 # ===================================== review fixes (second round) ======================================================
 
 # -- I1: a temporary folder that cannot be made stops the script; nothing is written at the root, in the cwd or in TMPDIR -------------

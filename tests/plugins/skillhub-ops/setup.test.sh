@@ -50,6 +50,13 @@ PATH="$T_TMP/bin:$PATH" AGENTS_STORE_CLI=agents-store-not-installed run "$SETUP"
 assert_contains "npm installs a ranged version" "$(cat "$T_TMP/npm.log")" "install|-g|agents-store@^0.2.0|"
 assert_contains "npm uninstall is named separately" "$OUT" "npm uninstall -g agents-store"
 
+# -- --yes keeps the fields it does not manage (keyExpires, anything else) ------------------------------------------------
+printf '{"registry": "https://skills.example.com", "keyExpires": "2027-01-01", "teamNote": "x"}\n' >"$SKILLHUB_CONFIG"
+run "$SETUP" --registry https://skills.example.com --checkout "$T_TMP/co2" --yes
+assert_eq "setup --yes keeps keyExpires" "2027-01-01" "$(jq -r .keyExpires "$SKILLHUB_CONFIG")"
+assert_eq "setup --yes keeps a field it does not know" "x" "$(jq -r .teamNote "$SKILLHUB_CONFIG")"
+assert_eq "and still writes what it manages" "$T_TMP/co2" "$(jq -r .checkout "$SKILLHUB_CONFIG")"
+
 # -- the printed ROLLBACK line restores the previous config ----------------------------------------------------------------
 rm -f "$SKILLHUB_CONFIG"; rm -f "$SKILLHUB_CONFIG".bak.*
 run "$SETUP" --registry https://skills.example.com --skills-repo git@example.com:acme/one.git --yes
@@ -84,6 +91,13 @@ assert_eq "re-running without --signing-key keeps the key" "$SIGN_KEY" "$(jq -r 
 assert_contains "the key from the config is reported" "$OUT" "signing key: $SIGN_KEY (present)"
 assert_contains "the line is printed from the config too" "$OUT" "$EXPECTED_LINE"
 assert_eq "setup created no key file" "$before_keys" "$(ls -A "$KEYS" | tr '\n' ' ')"
+
+# a key comment with control characters cannot carry them into the printed line
+printf '%s %s %s\n' "$(cut -d' ' -f1 "$SIGN_KEY.pub")" "$(cut -d' ' -f2 "$SIGN_KEY.pub")" "$(printf 'evil\033[2Jname')" >"$KEYS/odd.pub"
+run "$SETUP" --registry https://skills.example.com --signing-key "$KEYS/odd.pub"
+assert_eq "no escape character in the printed line" 0 "$(printf '%s' "$OUT" | LC_ALL=C grep -c "$(printf '\033')")"
+assert_contains "the label keeps only safe characters" "$OUT" "evil2Jname namespaces=\"git\""
+rm -f "$KEYS/odd.pub"
 
 printf '{"registry": "https://skills.example.com", "skillsRepo": "", "checkout": "", "signingKey": "%s"}\n' "$KEYS/not-created" >"$SKILLHUB_CONFIG"
 run "$SETUP"

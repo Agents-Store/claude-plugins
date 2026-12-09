@@ -490,6 +490,24 @@ SCEOF
 assert_eq "sh_clean_text removes C1 controls" "ab" "$(printf 'a\xc2\x9bb' | bash "$SC" "$SCRIPTS")"
 assert_eq "sh_clean_text removes bidi overrides and isolates" "abcd" "$(printf 'a\xe2\x80\xaeb\xe2\x81\xa7c\xe2\x80\x8ed' | bash "$SC" "$SCRIPTS")"
 assert_eq "sh_clean_text keeps ordinary non-ASCII text" "café 日本" "$(printf 'café 日本' | bash "$SC" "$SCRIPTS")"
+nested_c1="$(printf 'a\xc2\xc2\x9b\x9b2Jb' | bash "$SC" "$SCRIPTS")"
+assert_eq "nested bytes cannot rebuild a C1 control" 0 "$(printf '%s' "$nested_c1" | LC_ALL=C grep -c "$(printf '\xc2\x9b')")"
+nested_bidi="$(printf 'a\xe2\xe2\x80\x8e\x80\x8eb' | bash "$SC" "$SCRIPTS")"
+assert_eq "nested bytes cannot rebuild a bidi control" 0 "$(printf '%s' "$nested_bidi" | LC_ALL=C grep -c "$(printf '\xe2\x80\x8e')")"
+assert_eq "an invalid byte is shown as a mark, not passed on" 0 "$(printf 'a\xffb' | bash "$SC" "$SCRIPTS" | LC_ALL=C grep -c "$(printf '\xff')")"
+assert_eq "zero-width and BOM characters are removed" "abc" "$(printf 'a\xe2\x80\x8bb\xef\xbb\xbfc' | bash "$SC" "$SCRIPTS")"
+assert_eq "a long line is cut by characters, not in the middle of one" "$(printf 'я%.0s' $(seq 300))" "$(printf 'я%.0s' $(seq 400) | bash "$SC" "$SCRIPTS")"
+assert_eq "without perl: ASCII only, every other byte a mark" "caf?? x" "$(printf 'caf\xc3\xa9 x' | SKILLHUB_NO_PERL=1 bash "$SC" "$SCRIPTS")"
+# the preview CLI is cut off when it hangs (a registry that never answers must not freeze the dry run)
+PC="$T_TMP/preview-cli.sh"
+cat >"$PC" <<'SCEOF'
+. "$1/lib.sh"
+SH_CLI=(bash -c 'sleep 30' _); PV_REG=https://r.test; PV_TOKEN=""; SKILLHUB_PREVIEW_TIMEOUT=1
+d="$(mktemp -d)"; sh_preview_cli "$d" "$d" x; rc=$?; rmdir "$d"; echo "rc=$rc"
+SCEOF
+t0=$(date +%s); pc_out="$(bash "$PC" "$SCRIPTS" 2>&1)"; t1=$(date +%s)
+assert_contains "a hanging preview download returns a failure" "$pc_out" "rc=124"
+check "and returns within a few seconds" test $((t1 - t0)) -lt 10
 VC="$T_TMP/version-of.sh"
 cat >"$VC" <<'SCEOF'
 . "$1/lib.sh"

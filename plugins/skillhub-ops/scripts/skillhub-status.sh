@@ -40,13 +40,14 @@ elif ! printf '%s' "$EXP_DAY" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' \
   echo "key expires:        unreadable (expected YYYY-MM-DD)"
 else
   left=$(( (exp_s - $(day_epoch "$(date -u +%F)")) / 86400 ))
+  case "$left" in 0) when="today"; days="0 days" ;; 1) when="in 1 day"; days="1 day" ;; *) when="in $left days"; days="$left days" ;; esac
   if [ "$left" -lt 0 ]; then
     echo "WARNING: the library key expired on $EXP_DAY: install the new one ('agents-store auth set <key>') or rotate it"
   elif [ "$left" -le 14 ]; then
-    echo "key expires:        $EXP_DAY ($left days left)"
-    echo "WARNING: the library key expires on $EXP_DAY, in $left days: rotate it before then (scripts/skills-keys-rotate.sh in the orchestrator)"
+    echo "key expires:        $EXP_DAY ($days left)"
+    echo "WARNING: the library key expires on $EXP_DAY, $when: rotate it before then (scripts/skills-keys-rotate.sh in the orchestrator)"
   else
-    echo "key expires:        $EXP_DAY ($left days left)"
+    echo "key expires:        $EXP_DAY ($days left)"
   fi
 fi
 

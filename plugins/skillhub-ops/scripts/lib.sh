@@ -183,6 +183,8 @@ sh_signing_key_info() {
   read -r type b64 comment <<<"$line"
   SK_PUB="$type $b64"
   comment="${comment%% *}"
+  # The label is only a name for the log; keep it to safe characters, so a key comment cannot carry a control sequence.
+  comment="$(printf '%s' "$comment" | LC_ALL=C tr -cd 'A-Za-z0-9._@+-')"
   [ -z "$comment" ] || SK_LABEL="$comment"
   SK_FPR="$(ssh-keygen -l -f /dev/stdin <<<"$SK_PUB" 2>/dev/null | awk '{print $2}')"
   [ -n "$SK_FPR" ] || return 1
@@ -219,11 +221,27 @@ TXT
 # Text that came from a downloaded skill is data, never a terminal command: control characters (the escape character
 # above all) are removed, long lines are cut, and anything shaped like a token is masked.
 sh_clean_text() {
-  # Control characters (C0, DEL), the C1 controls (U+0080-U+009F, which include the 8-bit CSI), the bidi controls
-  # (U+061C, U+200E-U+200F, U+202A-U+202E, U+2066-U+2069) are removed as UTF-8 byte sequences; then lines are cut and masked.
-  LC_ALL=C tr -d '\000-\010\013-\037\177' \
-    | LC_ALL=C sed -E -e 's/\xC2[\x80-\x9F]//g' -e 's/\xD8\x9C//g' -e 's/\xE2\x80[\x8E\x8F\xAA-\xAE]//g' -e 's/\xE2\x81[\xA6-\xA9]//g' \
-    | LC_ALL=C cut -b1-300 | sh_mask
+  # An allow-list, decoded once: the text is read as UTF-8 and every control character (C0 except tab and newline, DEL,
+  # C1 U+0080-U+009F with the 8-bit CSI) and every invisible format character (bidi marks, overrides and isolates,
+  # zero-width characters, the BOM) is dropped as a whole character, so no leftover bytes can join into a new one.
+  # Bytes that are not valid UTF-8 become "?". Lines are cut at 300 characters, then masked. Only perl built-ins are
+  # used (no modules, no Unicode tables). Without perl only printable ASCII passes and every other byte becomes "?".
+  # SKILLHUB_NO_PERL is a test hook for that fallback.
+  if [ -z "${SKILLHUB_NO_PERL:-}" ] && command -v perl >/dev/null 2>&1; then
+    LC_ALL=C perl -ne '
+      my $nl = s/\n\z//;
+      if (utf8::decode($_)) {
+        s/[\x{00}-\x{08}\x{0A}-\x{1F}\x{7F}-\x{9F}\x{061C}\x{180E}\x{200B}-\x{200F}\x{202A}-\x{202E}\x{2060}-\x{206F}\x{FEFF}\x{FFF9}-\x{FFFB}]//g;
+        $_ = substr($_, 0, 300);
+        utf8::encode($_);
+      } else {
+        s/[^\x09\x20-\x7E]/?/g;
+        $_ = substr($_, 0, 300);
+      }
+      print $_, ($nl ? "\n" : "");'
+  else
+    LC_ALL=C tr -c '\011\012\040-\176' '?' | LC_ALL=C cut -b1-300
+  fi | sh_mask
 }
 
 # Which key a CLI call would use, decided the way the CLI decides it (the registry from the environment or the CLI's own
@@ -265,7 +283,9 @@ sh_preview_cli() {
     export HOME="$h" AGENTS_STORE_REGISTRY="$PV_REG"
     unset SKILLHUB_REGISTRY SKILLHUB_TOKEN AGENTS_STORE_TOKEN
     [ -z "$PV_TOKEN" ] || export AGENTS_STORE_TOKEN="$PV_TOKEN"
-    exec "${SH_CLI[@]}" "$@" </dev/null 2>&1
+    # A registry that never answers must not freeze the dry run: cut it off (SKILLHUB_PREVIEW_TIMEOUT, default 120 s).
+    tmo=(); command -v timeout >/dev/null 2>&1 && tmo=(timeout "${SKILLHUB_PREVIEW_TIMEOUT:-120}")
+    exec ${tmo[@]+"${tmo[@]}"} "${SH_CLI[@]}" "$@" </dev/null 2>&1
   )" || rc=$?
   SH_OUT="$(printf '%s' "$SH_OUT" | sh_clean_text)"
   return "$rc"
