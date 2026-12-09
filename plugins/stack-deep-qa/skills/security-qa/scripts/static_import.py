@@ -57,7 +57,9 @@ LEVELS = {"error": "high", "warning": "medium", "note": "low", "none": "info"}
 SCHEMA = "deep-qa/static-triage@1"
 ID_RE = re.compile(r"SEC-[0-9a-f]{8}", re.ASCII)
 _CWE_TAG = re.compile(r"cwe-0*([1-9][0-9]{0,5})(?![0-9])", re.I | re.ASCII)
-_IAC_RULE = re.compile(r"(?:AVD-|DS[0-9]|KSV[0-9])")        # not `DSA-`, a Debian advisory
+_IAC_RULE = re.compile(r"(?:AVD-|DS-?[0-9]|KSV-?[0-9])")     # `DS-0002` (Trivy 0.69) and `DS002`; not `DSA-`, a Debian advisory
+# Opengrep names a rule after the config path it was given (`rules.dq-python-pickle-load` for `/rules/dq-python-pickle-load.json`)
+_OWN_RULE = re.compile(r"(?:[A-Za-z0-9_-]+\.)+(dq-[A-Za-z0-9-]+)")
 _SPACE = re.compile(r"\s+")
 
 
@@ -247,6 +249,9 @@ def _read_sarif(builder: _Builder, tool: str, data: bytes) -> None:
             index = _int(result.get("ruleIndex"))
             rule = by_id.get(rule_id) or (_dict(rules[index]) if index is not None and 0 <= index < len(rules) else {})
             rule_id = rule_id or _str(_dict(rule).get("id"))
+            if tool == "opengrep":
+                own = _OWN_RULE.fullmatch(rule_id)
+                rule_id = own.group(1) if own else rule_id
             if not rule_id:
                 builder.invalid += 1
                 continue

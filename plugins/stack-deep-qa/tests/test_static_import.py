@@ -11,6 +11,60 @@ FIX = PLUGIN / "tests/fixtures/sarif"
 FAKE = "fake-example-secret-value"
 
 
+LIVE = FIX / "live"                      # what the tools wrote on the live demo project (plan 3 task 3), rewritten for commit
+
+
+class LiveOutput(unittest.TestCase):
+    """The importer on real output of the pinned scanners: Opengrep 2.1.0, OSV-Scanner 2.7.1, Trivy 0.69.3, zizmor 1.33.1,
+    Betterleaks 1.10.1 and TruffleHog 3.100.1, as `static_scan.py` scrubbed it."""
+
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        for tool, folder, name in (("opengrep", LIVE, "opengrep.sarif"), ("osv-scanner", LIVE, "osv.sarif"),
+                                   ("trivy", LIVE, "trivy.sarif"), ("zizmor", LIVE, "zizmor.sarif"),
+                                   ("betterleaks", LIVE, "betterleaks.sarif"),
+                                   ("trufflehog", FIX.parent / "trufflehog" / "live", "out.ndjson")):
+            d = self.run_dir / "evidence/security" / tool
+            d.mkdir(parents=True)
+            target = "trufflehog.ndjson" if tool == "trufflehog" else name
+            (d / target).write_text((folder / name).read_text())
+        out = static_import.candidates(self.run_dir)
+        self.assertEqual(out["skipped"], 0)
+        self.found = out["candidates"]
+
+    def of(self, tool):
+        return [c for c in self.found if c["tool"] == tool]
+
+    def test_every_tool_gives_candidates(self):
+        self.assertEqual(sorted({c["tool"] for c in self.found}),
+                         ["betterleaks", "opengrep", "osv-scanner", "trivy", "trufflehog", "zizmor"])
+        for c in self.found:
+            self.assertRegex(c["id"], r"^SEC-[0-9a-f]{8}$")
+            self.assertTrue(c["route"] and not c["route"].startswith("/"), c["route"])         # a project path, never `/src/...`
+
+    def test_opengrep_rule_ids_are_ours_without_the_folder_prefix(self):      # Opengrep names a rule after its config path
+        self.assertEqual({c["rule_id"] for c in self.of("opengrep")},
+                         {"dq-python-subprocess-shell-true", "dq-python-yaml-unsafe-load"})
+        self.assertTrue(all(c["signature"].startswith("dq-") for c in self.of("opengrep")))
+        self.assertEqual({c["cwe"] for c in self.of("opengrep")}, {"CWE-78", "CWE-502"})
+
+    def test_a_dockerfile_misconfiguration_is_iac_not_a_package(self):        # Trivy writes `DS-0002`, with a hyphen
+        by_rule = {c["rule_id"]: c["oracle"] for c in self.of("trivy")}
+        self.assertEqual(by_rule["DS-0002"], "iac")
+        self.assertEqual({o for r, o in by_rule.items() if r.startswith("CVE-")}, {"sca"})
+
+    def test_zizmor_candidates_name_the_workflow_file_with_its_folder(self):
+        self.assertEqual({c["route"] for c in self.of("zizmor")}, {".github/workflows/ci.yml"})
+
+    def test_secret_candidates_carry_no_value(self):
+        for tool in ("betterleaks", "trufflehog"):
+            self.assertTrue(self.of(tool), tool)
+            for c in self.of(tool):
+                self.assertEqual(c["oracle"], "secrets")
+                self.assertNotRegex(json.dumps(c), r"gh" + r"p_[A-Za-z0-9]{20}")
+
+
 class Import(unittest.TestCase):
     def setUp(self):
         self.root = make_project(self, {})

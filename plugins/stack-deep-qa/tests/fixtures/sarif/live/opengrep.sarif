@@ -1,0 +1,376 @@
+{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "toolExecutionNotifications": []
+        }
+      ],
+      "results": [
+        {
+          "fingerprints": {
+            "matchBasedId/v1": "fea7105fdf55935902a7db649dac9d47646581b362fb47b2c48925ccafd4cf23f0f46362ebdaed12c9889b5e0d2475cef15bb369d15e695fc321f6a26ce06923_0"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/src/app.py",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "endColumn": 40,
+                  "endLine": 7,
+                  "startColumn": 5,
+                  "startLine": 7
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "subprocess is called with shell=True: a command built from input can run extra commands. Pass an argument list and leave shell off."
+          },
+          "properties": {},
+          "ruleId": "rules.dq-python-subprocess-shell-true"
+        },
+        {
+          "fingerprints": {
+            "matchBasedId/v1": "5f9639b95f2ae1fa5d5b07b9825473234fde2cbeca60ab3cf697c6b85863fe207e832a903cb2086757555f258d696c42a4c5f74484eaa5268fd5a120212e6341_0"
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "/src/app.py",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "endColumn": 27,
+                  "endLine": 8,
+                  "startColumn": 12,
+                  "startLine": 8
+                }
+              }
+            }
+          ],
+          "message": {
+            "text": "yaml.load without a safe loader can build arbitrary Python objects from the document: use yaml.safe_load."
+          },
+          "properties": {},
+          "ruleId": "rules.dq-python-yaml-unsafe-load"
+        }
+      ],
+      "tool": {
+        "driver": {
+          "name": "Opengrep",
+          "rules": [
+            {
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "fullDescription": {
+                "text": "child_process.exec runs its string in a shell, and the string is built from a variable: use execFile with an argument array."
+              },
+              "help": {
+                "markdown": "child_process.exec runs its string in a shell, and the string is built from a variable: use execFile with an argument array.",
+                "text": "child_process.exec runs its string in a shell, and the string is built from a variable: use execFile with an argument array."
+              },
+              "id": "rules.dq-js-child-process-exec-concat",
+              "name": "rules.dq-js-child-process-exec-concat",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-78",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Opengrep Finding: rules.dq-js-child-process-exec-concat"
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "cors allows any origin (origin * or true) together with credentials: true, so any site can read a signed-in user's responses. Name the allowed origins."
+              },
+              "help": {
+                "markdown": "cors allows any origin (origin * or true) together with credentials: true, so any site can read a signed-in user's responses. Name the allowed origins.",
+                "text": "cors allows any origin (origin * or true) together with credentials: true, so any site can read a signed-in user's responses. Name the allowed origins."
+              },
+              "id": "rules.dq-js-cors-credentials-wildcard",
+              "name": "rules.dq-js-cors-credentials-wildcard",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-942",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Opengrep Finding: rules.dq-js-cors-credentials-wildcard"
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "eval runs a string as code. With anything but a literal, input can become code: parse the data instead."
+              },
+              "help": {
+                "markdown": "eval runs a string as code. With anything but a literal, input can become code: parse the data instead.",
+                "text": "eval runs a string as code. With anything but a literal, input can become code: parse the data instead."
+              },
+              "id": "rules.dq-js-eval-non-literal",
+              "name": "rules.dq-js-eval-non-literal",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-95",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Opengrep Finding: rules.dq-js-eval-non-literal"
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "res.redirect sends the user to an address taken from the query string: anyone can build a link that lands on another site. Check the target against an allowlist."
+              },
+              "help": {
+                "markdown": "res.redirect sends the user to an address taken from the query string: anyone can build a link that lands on another site. Check the target against an allowlist.",
+                "text": "res.redirect sends the user to an address taken from the query string: anyone can build a link that lands on another site. Check the target against an allowlist."
+              },
+              "id": "rules.dq-js-express-redirect-query",
+              "name": "rules.dq-js-express-redirect-query",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-601",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Opengrep Finding: rules.dq-js-express-redirect-query"
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "fullDescription": {
+                "text": "jwt.verify accepts the none algorithm: a token without a signature passes. List the signing algorithms the service uses."
+              },
+              "help": {
+                "markdown": "jwt.verify accepts the none algorithm: a token without a signature passes. List the signing algorithms the service uses.",
+                "text": "jwt.verify accepts the none algorithm: a token without a signature passes. List the signing algorithms the service uses."
+              },
+              "id": "rules.dq-js-jwt-verify-none",
+              "name": "rules.dq-js-jwt-verify-none",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-347",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Opengrep Finding: rules.dq-js-jwt-verify-none"
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "dangerouslySetInnerHTML is given a variable: HTML that input can reach becomes cross-site scripting. Render text, or sanitise the HTML first."
+              },
+              "help": {
+                "markdown": "dangerouslySetInnerHTML is given a variable: HTML that input can reach becomes cross-site scripting. Render text, or sanitise the HTML first.",
+                "text": "dangerouslySetInnerHTML is given a variable: HTML that input can reach becomes cross-site scripting. Render text, or sanitise the HTML first."
+              },
+              "id": "rules.dq-js-react-dangerous-inner-html",
+              "name": "rules.dq-js-react-dangerous-inner-html",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-79",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Opengrep Finding: rules.dq-js-react-dangerous-inner-html"
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "run(debug=True) starts the Werkzeug debugger, which lets anyone who reaches the port run code: never enable it outside a developer machine."
+              },
+              "help": {
+                "markdown": "run(debug=True) starts the Werkzeug debugger, which lets anyone who reaches the port run code: never enable it outside a developer machine.",
+                "text": "run(debug=True) starts the Werkzeug debugger, which lets anyone who reaches the port run code: never enable it outside a developer machine."
+              },
+              "id": "rules.dq-python-flask-debug-true",
+              "name": "rules.dq-python-flask-debug-true",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-489",
+                  "MEDIUM CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Opengrep Finding: rules.dq-python-flask-debug-true"
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "pickle.load and pickle.loads run code that the data chooses: never unpickle data that does not come from a trusted writer."
+              },
+              "help": {
+                "markdown": "pickle.load and pickle.loads run code that the data chooses: never unpickle data that does not come from a trusted writer.",
+                "text": "pickle.load and pickle.loads run code that the data chooses: never unpickle data that does not come from a trusted writer."
+              },
+              "id": "rules.dq-python-pickle-load",
+              "name": "rules.dq-python-pickle-load",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-502",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Opengrep Finding: rules.dq-python-pickle-load"
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "fullDescription": {
+                "text": "TLS certificate verification is turned off in a requests call: the connection can be intercepted."
+              },
+              "help": {
+                "markdown": "TLS certificate verification is turned off in a requests call: the connection can be intercepted.",
+                "text": "TLS certificate verification is turned off in a requests call: the connection can be intercepted."
+              },
+              "id": "rules.dq-python-requests-verify-false",
+              "name": "rules.dq-python-requests-verify-false",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-295",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Opengrep Finding: rules.dq-python-requests-verify-false"
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "fullDescription": {
+                "text": "A SQL statement is built with %, .format or an f-string before execute(): use a parameterised query."
+              },
+              "help": {
+                "markdown": "A SQL statement is built with %, .format or an f-string before execute(): use a parameterised query.",
+                "text": "A SQL statement is built with %, .format or an f-string before execute(): use a parameterised query."
+              },
+              "id": "rules.dq-python-sql-string-build",
+              "name": "rules.dq-python-sql-string-build",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-89",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Opengrep Finding: rules.dq-python-sql-string-build"
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "fullDescription": {
+                "text": "subprocess is called with shell=True: a command built from input can run extra commands. Pass an argument list and leave shell off."
+              },
+              "help": {
+                "markdown": "subprocess is called with shell=True: a command built from input can run extra commands. Pass an argument list and leave shell off.",
+                "text": "subprocess is called with shell=True: a command built from input can run extra commands. Pass an argument list and leave shell off."
+              },
+              "id": "rules.dq-python-subprocess-shell-true",
+              "name": "rules.dq-python-subprocess-shell-true",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-78",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Opengrep Finding: rules.dq-python-subprocess-shell-true"
+              }
+            },
+            {
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "fullDescription": {
+                "text": "yaml.load without a safe loader can build arbitrary Python objects from the document: use yaml.safe_load."
+              },
+              "help": {
+                "markdown": "yaml.load without a safe loader can build arbitrary Python objects from the document: use yaml.safe_load.",
+                "text": "yaml.load without a safe loader can build arbitrary Python objects from the document: use yaml.safe_load."
+              },
+              "id": "rules.dq-python-yaml-unsafe-load",
+              "name": "rules.dq-python-yaml-unsafe-load",
+              "properties": {
+                "precision": "very-high",
+                "tags": [
+                  "CWE-502",
+                  "HIGH CONFIDENCE",
+                  "security"
+                ]
+              },
+              "shortDescription": {
+                "text": "Opengrep Finding: rules.dq-python-yaml-unsafe-load"
+              }
+            }
+          ],
+          "semanticVersion": "2.1.0"
+        }
+      }
+    }
+  ],
+  "$schema": "https://docs.example.test/sarif/sarif/v2.1.0/os/schemas/sarif-schema-2.1.0.json"
+}
