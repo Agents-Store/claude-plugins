@@ -29,6 +29,7 @@ if _HERE not in sys.path:
 
 from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
 import provision  # noqa: E402
+import sandbox  # noqa: E402
 from sandbox import MIN_COMPOSE  # noqa: E402
 from state import init_state  # noqa: E402
 
@@ -43,10 +44,14 @@ LEASES_HINT = "check the provider console for running machines"
 ENV_MAC, ENV_KVM, ENV_DOCKER = "DEEP_QA_MAC_SSH", "DEEP_QA_KVM_SSH", "DOCKER_HOST"
 ENV_SCW = ("SCW_ACCESS_KEY", "SCW_SECRET_KEY")
 SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": "api-qa", "mcp": "mcp-qa",
-            "cli": "cli-qa", "telegram": "telegram-qa", "security": "security-qa"}
+            "cli": "cli-qa", "telegram": "telegram-qa", "security-static": "security-qa", "security-dynamic": "security-qa"}
 MAX_MISSING_TOOLS = 10
-CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "kvm", "disk", "memory",
-             "mac_ssh", "kvm_ssh", "scaleway", "git", "state", "guard", "leases")
+CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "gateway_isolation", "zap", "nuclei",
+             "dalfox", "egress", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "scaleway", "git", "state", "guard", "leases")
+# the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
+DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
+FIREFOX_BINARY = "firefox-esr"
+FIREFOX_MEMORY, FIREFOX_CPUS = "512m", "1"
 RANK = {"ok": 2, "warn": 1}
 
 Runner = Callable[[List[str]], Tuple[int, str]]
@@ -192,14 +197,33 @@ def _uv_check(which: Callable[[str], Optional[str]]) -> Check:
     return _check("warn", "uv not found, the Python scanners and Schemathesis need it")
 
 
-def _tools_check(environ: Mapping[str, str], runner: Runner) -> Check:
-    """The pinned tools `provision.py install` provides; the doctor installs nothing."""
+def _load_lock() -> Optional[dict]:
+    try:
+        return provision.load_lock()
+    except (provision.IntegrityError, ValueError, OSError, KeyError):
+        return None
+
+
+def _tool_rows(lock: Optional[dict], which: Callable[[str], Optional[str]], runner: Runner,
+               environ: Mapping[str, str]) -> Optional[List[dict]]:
+    """The status row of every pinned tool; None when the lock cannot be read. The container images are read from ONE
+    `docker image ls` (not one inspect each), and not at all when docker is not installed."""
+    if lock is None:
+        return None
+
     def provision_runner(argv: List[str], timeout: float = 10.0) -> Tuple[int, str, str]:
         code, out = runner(argv)                        # run_cmd's own fixed timeout applies
         return code, out, ""
     try:
-        rows = provision.status(provision.load_lock(), environ, provision_runner)
+        listed = provision.image_listing(provision_runner) if which("docker") is not None else None
+        return provision.status(lock, environ, provision_runner, listed, use_listing=True)
     except (provision.IntegrityError, ValueError, OSError, KeyError):
+        return None
+
+
+def _tools_check(environ: Mapping[str, str], rows: Optional[List[dict]]) -> Check:
+    """The pinned tools `provision.py install` provides; the doctor installs nothing."""
+    if rows is None:
         return _check("warn", "the tools lock could not be read")
     where = "DEEP_QA_TOOLS_DIR %s" % ("set" if _value(environ, "DEEP_QA_TOOLS_DIR") else "unset")   # never the value
     missing = [row["name"] for row in rows if not row.get("installed")]
@@ -209,6 +233,72 @@ def _tools_check(environ: Mapping[str, str], runner: Runner) -> Check:
     more = " and %d more" % (len(missing) - MAX_MISSING_TOOLS) if len(missing) > MAX_MISSING_TOOLS else ""
     return _check("warn", "%d of %d provisioned tools not installed: %s%s (provision.py install; %s)"
                   % (len(missing), len(rows), shown, more, where))
+
+
+def _gateway_check(which: Callable[[str], Optional[str]], runner: Runner, environ: Mapping[str, str]) -> Check:
+    """Whether this engine can create the internal network with an isolated gateway that every scanner joins: the sandbox's own
+    probe (`sandbox.probe_gateway_isolation`), on a network named for this process and labelled `unscoped`, removed at once.
+    Only fixed phrases are reported (an engine's error text can name a host); a remote engine is not probed, as the sandbox
+    refuses it."""
+    if which("docker") is None:
+        return _check("missing", "docker not found")
+    host = _value(environ, ENV_DOCKER)
+    if host and not host.startswith("unix://"):
+        return _check("warn", "remote Docker engine: the sandbox refuses it, so the probe was not run")
+
+    def run(argv: Sequence[str], timeout: float) -> Tuple[int, str, str]:
+        code, out = runner(list(argv))
+        return code, (out if code == 0 else ""), ""            # the engine's text is never kept
+    name = "qa-doctor-%d_probe" % os.getpid()
+    problem, leftover = sandbox.probe_gateway_isolation(run, name, provision.UNSCOPED_RUN)
+    notes = []
+    if problem is not None:
+        kept = problem == sandbox.NOT_KEPT
+        notes.append(sandbox.ISOLATION_REFUSAL % (problem if kept else "the engine did not create the probe network"))
+    if leftover is not None:
+        notes.append("cannot remove the probe network %s" % name)
+    if notes:
+        return _check("warn", "; ".join(notes))
+    return _check("ok", "internal network with an isolated gateway works (probe network removed)")
+
+
+def _firefox_note(lock: dict, runner: Runner) -> str:
+    """Whether the pinned ZAP image holds Firefox, from one no-network `firefox-esr --version` run of that image (no scan, no
+    mount, no network, `--rm`; the run label is `unscoped`), as the sentence that tells the skill whether to pass `--ajax`."""
+    argv = provision.docker_argv("zap", ["--version"], lock=lock, network="none", entrypoint=FIREFOX_BINARY,
+                                 labels={provision.RUN_LABEL: provision.UNSCOPED_RUN}, memory=FIREFOX_MEMORY, cpus=FIREFOX_CPUS)
+    code, out = runner(argv)
+    found = re.search(r"Firefox (\d+)", out)
+    if code == 0 and found:
+        return "Firefox %s in the image: pass --ajax for the AJAX spider" % found.group(1)
+    if code in (1, 126, 127):
+        return "no Firefox in the image: do not pass --ajax"
+    return "Firefox in the image not known (the check did not finish): pass --ajax only after checking"
+
+
+def _dynamic_check(name: str, lock: Optional[dict], rows: Optional[List[dict]], which: Callable[[str], Optional[str]],
+                   runner: Runner) -> Check:
+    """The row of one dynamic tool: its pinned image (and, for Nuclei, its pinned templates) present, else what to install."""
+    if which("docker") is None:
+        return _check("missing", "docker not found")
+    if lock is None or rows is None:
+        return _check("warn", "the tools lock could not be read")
+    by_name = {row["name"]: row for row in rows}
+    lacking = []
+    for tool in DYNAMIC_TOOLS[name]:
+        row = by_name.get(tool)
+        if row is None or not row.get("installed"):
+            why = row.get("detail") if row else "not in the lock"
+            lacking.append("%s %s not ready (%s): provision.py install --tool %s"
+                           % (tool, row["version"] if row else "", why, tool))
+    if lacking:
+        return _check("missing", "; ".join(" ".join(part.split()) for part in lacking))
+    versions = ", ".join("%s %s" % (tool, by_name[tool]["version"]) for tool in DYNAMIC_TOOLS[name])
+    detail = {"zap": lambda: "%s image present; %s" % (versions, _firefox_note(lock, runner)),
+              "nuclei": lambda: "%s image and templates present" % versions,
+              "dalfox": lambda: "%s image present (confirms XSS candidates)" % versions,
+              "egress": lambda: "%s image present (the allow-list proxy for staging targets)" % versions}[name]()
+    return _check("ok", detail)
 
 
 def _kvm_check(host: Host) -> Check:
@@ -313,6 +403,8 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
     root = Path(root)
     host = host if host is not None else Host.detect(root)
     guard_check, guard_data = _guard_check(root, runner)
+    lock = _load_lock()
+    rows = _tool_rows(lock, which, runner, environ)
     checks: Dict[str, Check] = {
         "python": _python_check(),
         "tools_python": _tools_python_check(which, runner),
@@ -321,7 +413,9 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "docker": _docker_check(which, runner, environ),
         "compose": _compose_check(which, runner),
         "uv": _uv_check(which),
-        "tools": _tools_check(environ, runner),
+        "tools": _tools_check(environ, rows),
+        "gateway_isolation": _gateway_check(which, runner, environ),
+        **{name: _dynamic_check(name, lock, rows, which, runner) for name in DYNAMIC_TOOLS},
         "kvm": _kvm_check(host),
         "disk": _disk_check(host),
         "memory": _memory_check(host),
@@ -397,6 +491,19 @@ def _api(checks: dict) -> dict:
     return cap
 
 
+def _security_dynamic(checks: dict) -> dict:
+    """Scanning a running target needs an engine, the isolated scanner network, and the pinned images. Without the engine or the
+    network nothing runs; missing images can be installed (the human agrees), so that is `limited`, with the tools named."""
+    if checks["docker"]["status"] != "ok":
+        return _cap("unavailable", "docker: an engine is needed, every dynamic scanner runs in a container")
+    if checks["gateway_isolation"]["status"] != "ok":
+        return _cap("unavailable", "gateway_isolation: %s" % checks["gateway_isolation"]["detail"])
+    lacking = [name for name in DYNAMIC_TOOLS if checks[name]["status"] != "ok"]
+    if lacking:
+        return _cap("limited", "not ready: %s; provision.py install --tool NAME for each (the human must agree)" % ", ".join(lacking))
+    return _cap("ok", "docker, the isolated scanner network and the %s tools are ready" % ", ".join(DYNAMIC_TOOLS))
+
+
 def capabilities(checks: dict, environ: Mapping[str, str], skills_dir: Path) -> dict:
     """The surfaces this machine can test, derived from `checks`; `environ` says which remote hosts are configured."""
     env_of = {"mac_ssh": ENV_MAC, "kvm_ssh": ENV_KVM}
@@ -419,8 +526,9 @@ def capabilities(checks: dict, environ: Mapping[str, str], skills_dir: Path) -> 
         else _cap("limited", "no Docker"),
         "telegram": _cap("limited", "offline level only until plan 5") if checks["tools_python"]["status"] == "ok"
         else _cap("unavailable", "tools_python: python3 3.11+ needed"),
-        "security": _cap("ok", "docker available") if docker_ok
+        "security-static": _cap("ok", "docker available") if docker_ok
         else _cap("unavailable", "docker: engine needed for the scanners"),
+        "security-dynamic": _security_dynamic(checks),
     }
     for surface, cap in caps.items():
         cap["skill_installed"] = (Path(skills_dir) / SKILL_OF[surface] / "SKILL.md").is_file()
@@ -432,13 +540,13 @@ def capabilities(checks: dict, environ: Mapping[str, str], skills_dir: Path) -> 
 def render_text(result: dict) -> str:
     lines = ["Checks"]
     for check_id, c in result["checks"].items():
-        lines.append("  %-13s %-8s %s" % (check_id, c["status"], c["detail"]))
+        lines.append("  %-17s %-8s %s" % (check_id, c["status"], c["detail"]))
     lines.append("")
     lines.append("Capabilities")
     for surface, c in result["capabilities"].items():
         backends = ", ".join(c["backends"]) or "-"
         skill = "skill installed" if c["skill_installed"] else "skill not installed"
-        lines.append("  %-9s %-12s [%s] %s (%s)" % (surface, c["status"], backends, c["reason"], skill))
+        lines.append("  %-16s %-12s [%s] %s (%s)" % (surface, c["status"], backends, c["reason"], skill))
     return "\n".join(lines) + "\n"
 
 

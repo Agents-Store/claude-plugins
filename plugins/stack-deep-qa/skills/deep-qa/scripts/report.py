@@ -52,6 +52,8 @@ UNSAFE_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff
 _BREAKS_RE = re.compile(r"[\r\n\t]+")
 _MARKDOWN_RE = re.compile(r"([\\\[\]()!*_`#~|])")
 _STRIPPED_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
+DYNAMIC_SCANNERS = ("zap", "nuclei", "dalfox", "role-matrix")      # the scanners of the "Dynamic scanners" section; every other is static
+MAX_FAILED_NAMES = 5
 
 HEADINGS: Dict[str, Dict[str, str]] = {
     "en": {
@@ -72,10 +74,15 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "policy_blocked": "Blocked by policy", "policy_refused": "Refused actions", "policy_denied": "Denied checks",
         "ledger": "Ledger", "ledger_intact": "intact", "ledger_broken": "broken at entry",
         "flows": "Flows", "blocked_origins": "Blocked origins", "scanners": "Static scanners",
+        "dynamic_scanners": "Dynamic scanners",
         "th_count": "Flows", "th_origin": "Origin", "th_method": "Method", "th_scanner": "Scanner",
         "th_results": "Results", "th_seconds": "Seconds", "flows_unreadable": "flows.json is unreadable",
-        "scan_ran": "ran, exit", "scan_failed": "failed, exit", "scan_skipped": "skipped",
-        "dynamic_skipped": "dynamic security: not in this version (plan 3)",
+        "scan_ran": "ran, exit", "scan_failed": "failed, exit", "scan_refused": "refused, exit", "scan_skipped": "skipped",
+        "scan_replay_of": "replay of",
+        "r_scanners_failed": "every scanner failed:",
+        "limit_replay": "limit: a candidate whose request is not a GET cannot be replayed from its evidence in this version, so it is never confirmed and stays unconfirmed",
+        "limit_matrix": "role matrix: %d of %d operations have no cells (%d with several path parameters, %d with no owner recorded)",
+        "limit_matrix_unreadable": "role matrix could not be read: its cell counts are not shown",
         "redirect_risk": "residual risk, IP-literal redirect: the guard reads command lines, not responses, so only the browser's host-resolver rule and the sandbox network stop a redirect from an allowed host to an IP literal",
     },
     "ru": {
@@ -98,10 +105,15 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "policy_denied": "Отклонённые проверки",
         "ledger": "Журнал", "ledger_intact": "цел", "ledger_broken": "нарушен на записи",
         "flows": "Потоки", "blocked_origins": "Заблокированные источники", "scanners": "Статические сканеры",
+        "dynamic_scanners": "Динамические сканеры",
         "th_count": "Потоков", "th_origin": "Источник", "th_method": "Метод", "th_scanner": "Сканер",
         "th_results": "Результатов", "th_seconds": "Секунд", "flows_unreadable": "flows.json не читается",
-        "scan_ran": "выполнен, код", "scan_failed": "сбой, код", "scan_skipped": "пропущен",
-        "dynamic_skipped": "динамическая проверка безопасности: нет в этой версии (план 3)",
+        "scan_ran": "выполнен, код", "scan_failed": "сбой, код", "scan_refused": "отклонён, код", "scan_skipped": "пропущен",
+        "scan_replay_of": "повтор",
+        "r_scanners_failed": "все сканеры завершились сбоем:",
+        "limit_replay": "ограничение: кандидат, чей запрос не GET, в этой версии нельзя повторить по его доказательствам, поэтому он не подтверждается и остаётся неподтверждённым",
+        "limit_matrix": "матрица ролей: у %d из %d операций нет ячеек (%d с несколькими параметрами пути, %d без записанного владельца)",
+        "limit_matrix_unreadable": "матрицу ролей не удалось прочитать: числа ячеек не показаны",
         "redirect_risk": "остаточный риск, редирект на IP-адрес: охрана читает командные строки, а не ответы, поэтому редирект с разрешённого хоста на IP-адрес останавливают только правило разрешения имён браузера и сеть песочницы",
     },
 }
@@ -143,12 +155,24 @@ def _detected(root: Path) -> Set[str]:
 
 
 def _capabilities(root: Path) -> Optional[Dict[str, dict]]:
-    """The doctor's capability entries by surface; None when the cache is absent or malformed."""
+    """The doctor's capability entries by surface; None when the cache is absent or malformed.
+
+    The doctor reports the security surface as two entries, `security-static` and `security-dynamic`; the report has one
+    row for the surface, so they are folded: the surface is as capable as its static half, and `limited` when the dynamic half
+    is not ready (the dynamic reason is kept). A cache with a single `security` entry (an older doctor) is read as it is."""
     data = _cache(root, "doctor.json")
     caps = data.get("capabilities") if data else None
     if not isinstance(caps, dict):
         return None
-    return {k: v for k, v in caps.items() if isinstance(v, dict)}
+    found = {k: v for k, v in caps.items() if isinstance(v, dict)}
+    static, dynamic = found.pop("security-static", None), found.pop("security-dynamic", None)
+    if static is not None and "security" not in found:
+        folded = dict(static)
+        if static.get("status") == "ok" and isinstance(dynamic, dict) and dynamic.get("status") != "ok":
+            folded["status"] = "limited"
+            folded["reason"] = "dynamic: %s" % dynamic.get("reason") if isinstance(dynamic.get("reason"), str) else "dynamic: not ready"
+        found["security"] = folded
+    return found
 
 
 def _good_entries(path: Path, verified: "ledger.VerifyResult") -> List[dict]:
@@ -182,6 +206,35 @@ def _number(value: object) -> float:
 
 # ---------------------------------------------------------------- coverage
 
+def _scanner_note(entry: Mapping) -> Optional[Tuple[str, Mapping]]:
+    """`(scanner, detail)` of a ledger entry that is a scanner's note, else None."""
+    detail = entry.get("detail")
+    if entry.get("event") != "note" or not isinstance(detail, dict) or not isinstance(detail.get("scanner"), str):
+        return None
+    return detail["scanner"], detail
+
+
+def _failed_scanners(entries: List[dict], surface: str) -> List[str]:
+    """The scanners of `surface` when none of them produced a result and at least one failed or was refused, else `[]`.
+
+    The notes counted are the ones written on `surface` (the ledger entry's own surface), one per scanner: the latest, so a scan
+    that failed and was run again counts as it ended. A note that is `skipped` (the scanner did not apply or was not installed)
+    and a replay (`"replay": true`: it re-checks one candidate, it is not a scan of the surface) decide nothing. A note without a
+    `status` is one written before the field existed and counts as a run."""
+    latest: Dict[str, str] = {}
+    for entry in entries:
+        found = _scanner_note(entry)
+        if found is None or entry.get("surface") != surface:
+            continue
+        name, detail = found
+        if "skipped" in detail or detail.get("replay") is True:
+            continue
+        latest[name] = detail.get("status") if isinstance(detail.get("status"), str) else "ran"
+    if not latest or any(status not in ("failed", "refused") for status in latest.values()):
+        return []
+    return sorted(latest)
+
+
 def _coverage(root: Path, plan: Mapping, entries: List[dict], text: Mapping[str, str]) -> List[Dict[str, str]]:
     detected = _detected(root)
     caps = _capabilities(root)
@@ -196,7 +249,12 @@ def _coverage(root: Path, plan: Mapping, entries: List[dict], text: Mapping[str,
                "capability": status if status in ("ok", "limited", "unavailable") else text["unknown"]}
         done = any(t.get("status") == "done" for t in mine)
         if done:
-            row["status"], row["reason"] = "checked", ""
+            names = _failed_scanners(entries, surface)
+            if names:       # the task is done, but no scanner of the surface produced a result: that is no check
+                shown = ", ".join(_flat(n, 40) for n in names[:MAX_FAILED_NAMES]) + (", ..." if len(names) > MAX_FAILED_NAMES else "")
+                row["status"], row["reason"] = "failed", "%s %s" % (text["r_scanners_failed"], shown)
+            else:
+                row["status"], row["reason"] = "checked", ""
         elif surface in refused:
             row["status"], row["reason"] = "blocked", text["r_policy"]
         else:
@@ -257,26 +315,52 @@ def _blocked_origins(run: Path) -> List[Tuple[str, str]]:
     return sorted(found)[:MAX_BLOCKED]
 
 
-def _scanner_rows(entries: List[dict], text: Mapping[str, str]) -> List[Tuple[str, str, str, str]]:
-    """One row per ledger `note` that names a scanner: name, outcome, results, seconds."""
+def _scanner_rows(entries: List[dict], text: Mapping[str, str], dynamic: bool) -> List[Tuple[str, str, str, str]]:
+    """One row per ledger `note` that names a scanner: name, outcome, results, seconds. `dynamic` picks the notes of `DYNAMIC_SCANNERS`
+    (a replay shows as `replay of <scanner>`), else every other scanner's."""
     rows = []
     for e in entries:
-        detail = e.get("detail")
-        if e.get("event") != "note" or not isinstance(detail, dict) or not isinstance(detail.get("scanner"), str):
+        found = _scanner_note(e)
+        if found is None or (found[0] in DYNAMIC_SCANNERS) != dynamic:
             continue
+        name, detail = found
+        if detail.get("replay") is True:
+            name = "%s %s" % (text["scan_replay_of"], name)
         if "skipped" in detail:
-            rows.append((detail["scanner"], "%s: %s" % (text["scan_skipped"], detail["skipped"]), "-", "-"))
+            rows.append((name, "%s: %s" % (text["scan_skipped"], detail["skipped"]), "-", "-"))
             continue
-        if detail.get("status") == "failed":       # it did not scan: no results figure, and the reason after the exit code
+        status = detail.get("status")
+        if status in ("failed", "refused"):         # it did not scan: no results figure, and the reason after the exit code
             reason = detail.get("error")
-            outcome = "%s %s" % (text["scan_failed"], detail.get("exit"))
+            outcome = "%s %s" % (text["scan_failed" if status == "failed" else "scan_refused"], detail.get("exit"))
             if isinstance(reason, str) and reason:
                 outcome += ": " + reason
-            rows.append((detail["scanner"], outcome, "-", str(detail.get("seconds", "-"))))
+            rows.append((name, outcome, "-", str(detail.get("seconds", "-"))))
             continue
         outcome = "%s %s" % (text["scan_ran"], detail.get("exit"))
-        rows.append((detail["scanner"], outcome, str(detail.get("results", "-")), str(detail.get("seconds", "-"))))
+        rows.append((name, outcome, str(detail.get("results", "-")), str(detail.get("seconds", "-"))))
     return rows
+
+
+def _matrix_limit(run: Optional[Path], text: Mapping[str, str]) -> Optional[str]:
+    """The line about the role matrix's operations without cells, from the run's own matrix; None when the run has none."""
+    if run is None or not (run / "api" / "matrix" / "matrix.json").exists():
+        return None
+    try:
+        found = _role_matrix().coverage(_role_matrix().load(run))
+        total, without, several = int(found["operations"]), int(found["without_cells_total"]), int(found["multi_parameter"])
+    except Exception:                       # a matrix the report cannot read is said so; it never stops the report
+        return text["limit_matrix_unreadable"]
+    return text["limit_matrix"] % (without, total, several, without - several)
+
+
+def _role_matrix():
+    """The api skill's matrix module, imported only when a run has a matrix (the report does not need the API engines otherwise)."""
+    folder = str(Path(__file__).resolve().parents[2] / "api-qa" / "scripts")
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+    import role_matrix
+    return role_matrix
 
 
 def _scan_cell(value: object) -> str:
@@ -320,7 +404,7 @@ def _render(run_id: str, rows: List[Dict[str, str]], found: List[dict], entries:
     for r in rows:
         out.append("| %s | %s | %s | %s | %s |" % (r["surface"], r["detected"], r["capability"],
                                                    text["st_" + r["status"]], _md(r["reason"])))
-    out += ["", "- " + text["dynamic_skipped"], "- " + text["redirect_risk"]]
+    out += ["", "- " + text["redirect_risk"]]
 
     counts_by_status = _flow_counts(run) if run is not None else {}
     out += ["", "## " + text["flows"], ""]
@@ -340,14 +424,18 @@ def _render(run_id: str, rows: List[Dict[str, str]], found: List[dict], entries:
     else:
         out.append(none)
 
-    scanners = _scanner_rows(entries, text)
-    out += ["", "## " + text["scanners"], ""]
-    if scanners:
-        out += ["| %s | %s | %s | %s |" % tuple(text["th_" + k] for k in ("scanner", "status", "results", "seconds")),
-                "|---|---|---|---|"]
-        out += ["| %s |" % " | ".join(_scan_cell(c) for c in row) for row in scanners]
-    else:
-        out.append(none)
+    for heading, dynamic in (("scanners", False), ("dynamic_scanners", True)):
+        scanners = _scanner_rows(entries, text, dynamic)
+        out += ["", "## " + text[heading], ""]
+        if scanners:
+            out += ["| %s | %s | %s | %s |" % tuple(text["th_" + k] for k in ("scanner", "status", "results", "seconds")),
+                    "|---|---|---|---|"]
+            out += ["| %s |" % " | ".join(_scan_cell(c) for c in row) for row in scanners]
+        else:
+            out.append(none)
+        if dynamic:                                  # what a dynamic run cannot see past, stated whether or not a scanner ran
+            limits = [text["limit_replay"], _matrix_limit(run, text)]
+            out += [""] + ["- " + line for line in limits if line is not None]
 
     out += ["", "## " + text["findings"], ""]
     if confirmed:

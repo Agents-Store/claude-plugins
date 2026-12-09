@@ -30,9 +30,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
 _HERE = Path(__file__).resolve().parent
-for _folder in (_HERE, _HERE.parents[1] / "security-qa" / "scripts"):       # `static_scan` writes the ledger note
-    if str(_folder) not in sys.path:
-        sys.path.insert(0, str(_folder))
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
 
 import common  # noqa: E402,F401  (puts the guard's scripts on sys.path)
 from masking import mask_text, plain_text  # noqa: E402
@@ -43,7 +42,6 @@ import provision  # noqa: E402
 import qa_guard  # noqa: E402
 import sandbox  # noqa: E402
 import secrets_scrub  # noqa: E402
-import static_scan  # noqa: E402
 
 LOOPBACK_NAMES = (sandbox.LOOPBACK, "localhost")
 MAX_LOG_BYTES = 262144
@@ -151,11 +149,12 @@ def guard_env(environ: Mapping[str, str]) -> Dict[str, str]:
     return env
 
 
-def note(root: Path, run_id: str, detail: Mapping[str, object]) -> None:
-    """The ledger note of one attempt, written through the guard; Stop with the guard's own code when it cannot be written."""
+def note(root: Path, run_id: str, detail: Mapping[str, object], *, surface: str = "security") -> None:
+    """The ledger note of one attempt, written through the guard on `surface` (`security` for ZAP, Nuclei and dalfox, as for the static
+    scanners; the role matrix says `api`); Stop with the guard's own code when it cannot be written."""
     try:
-        static_scan._note(root, run_id, dict(detail))
-    except static_scan.Stop as exc:
+        common.note(root, run_id, dict(detail), surface=surface)
+    except common.LedgerNoteError as exc:
         raise Stop(exc.code, exc.message)
 
 
@@ -204,7 +203,7 @@ def finish(root: Path, run_id: str, *, tool: str, label: str, surface: str, fold
             warn("the guard did not run %s (exit %d): %s" % (tool, code, tail))
         refusal: Dict[str, object] = {"scanner": tool, "status": note_status, "exit": code, "results": 0, "seconds": seconds,
                                       "error": why + ("; " + tail if tail and code != 124 else ""), **marks}
-        note(root, run_id, refusal)
+        note(root, run_id, refusal, surface=surface)
         later = dict(after(False)) if after is not None and cleaned.ok else {}
         sys.stdout.write(json.dumps({"tool": tool, "out": str(folder), "exit": code, "status": shown, **extra, **later,
                                      **cleaned.to_json()}) + "\n")
@@ -228,7 +227,7 @@ def finish(root: Path, run_id: str, *, tool: str, label: str, surface: str, fold
     if failed:
         tail = secrets_scrub.scrub(err_text.strip()[-300:]) if err_text.strip() else ""
         done["error"] = "; ".join(reasons + ([tail] if tail else []))
-    note(root, run_id, {**done, **marks})
+    note(root, run_id, {**done, **marks}, surface=surface)
     later = dict(after(not failed)) if after is not None and cleaned.ok else {}
     summary: Dict[str, object] = {"tool": tool, "out": str(folder), **done, **extra, **later, **cleaned.to_json()}
     lines = notes(code) if notes is not None else []

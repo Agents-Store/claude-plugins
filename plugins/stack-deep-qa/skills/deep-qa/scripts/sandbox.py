@@ -28,7 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -203,19 +203,27 @@ def _probe_name(run_id: str) -> str:
     return project_name(run_id) + "_probe"
 
 
-def _check_gateway_isolation(root: Path, run_id: str) -> None:
-    """Exit 4 unless this engine creates an internal network with the gateway-isolation options and keeps them. A probe
-    network carries the run label and is removed at once, whatever the answer."""
-    name = _probe_name(run_id)
+ISOLATION_REFUSAL = "this Docker engine cannot isolate the gateway of an internal network: %s"
+NOT_KEPT = "the probe network did not keep the options"
+
+
+def probe_gateway_isolation(run: Callable[[Sequence[str], float], Tuple[int, str, str]], name: str,
+                            label: str) -> Tuple[Optional[str], Optional[str]]:
+    """Whether the engine behind `run(argv, timeout) -> (code, out, err)` creates an internal network with the gateway-isolation
+    options and keeps them: `(problem, leftover)`. `problem` is None when it does and the reason when it does not; `leftover` is
+    None, or the text of the failure to remove the probe network `name` (then it is still there). The probe network carries the
+    run label `label` and is removed at once, whatever the answer. The sandbox (`up`) and the doctor use this one probe."""
     argv = ["docker", "network", "create", "--internal"]
     for key, value in provision.GATEWAY_ISOLATION.items():
         argv += ["-o", "%s=%s" % (key, value)]
-    argv += ["--label", "%s=%s" % (LABEL, run_id), name]
-    code, _out, err = _run(root, argv, 60.0)
+    argv += ["--label", "%s=%s" % (LABEL, label), name]
+    code, _out, err = run(argv, 60.0)
     if code != 0:
-        raise Exit(4, "this Docker engine cannot isolate the gateway of an internal network: %s" % _brief(err))
+        return _brief(err), None
+    problem: Optional[str] = None
+    leftover: Optional[str] = None
     try:
-        code, out, _err = _run(root, ["docker", "network", "inspect", name], 60.0)
+        code, out, _err = run(["docker", "network", "inspect", name], 60.0)
         try:
             described = json.loads(out)[0] if code == 0 else {}
             options = described.get("Options") or {}
@@ -228,12 +236,22 @@ def _check_gateway_isolation(root: Path, run_id: str) -> None:
         except (ValueError, LookupError, TypeError, AttributeError):
             kept = False
         if not kept:
-            raise Exit(4, "this Docker engine cannot isolate the gateway of an internal network: "
-                          "the probe network did not keep the options")
+            problem = NOT_KEPT
     finally:
-        code, _out, err = _run(root, ["docker", "network", "rm", name], 60.0)
+        code, _out, err = run(["docker", "network", "rm", name], 60.0)
         if code != 0:
-            _warn("cannot remove the probe network %s: %s" % (name, _brief(err)))
+            leftover = "cannot remove the probe network %s: %s" % (name, _brief(err))
+    return problem, leftover
+
+
+def _check_gateway_isolation(root: Path, run_id: str) -> None:
+    """Exit 4 unless this engine creates an internal network with the gateway-isolation options and keeps them (see
+    `probe_gateway_isolation`); a probe network that could not be removed is warned about."""
+    problem, leftover = probe_gateway_isolation(lambda argv, timeout: _run(root, argv, timeout), _probe_name(run_id), run_id)
+    if leftover is not None:
+        _warn(leftover)
+    if problem is not None:
+        raise Exit(4, ISOLATION_REFUSAL % problem)
 
 
 def _need_image(root: Path, tool: str) -> Tuple[dict, str]:

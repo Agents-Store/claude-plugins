@@ -23,7 +23,7 @@ read the code or run locally without network (steps 1 and the static part of 4) 
 
 This version delivers the web, API and static security surfaces, so a run does every step above for them. The
 other surfaces (Android, iOS, MCP, CLI, Telegram) are marked `skipped` with the reason
-`no surface skill in this version`, and dynamic security scanning is listed in the report as not in this version.
+`no surface skill in this version`. The report lists the dynamic scanners in their own section.
 The capability check comes first: `doctor.py` runs the guard's own `doctor` under a fixed 10 second timeout like
 every command it starts, so a stuck guard shows as a failed check instead of a hang.
 
@@ -88,7 +88,8 @@ model joins the exploration only where the deterministic walk no longer adds any
 
 `report.py build` writes `report.md`, `findings.sarif` and `junit/deep-qa.xml`. The agent adds the verdict
 in the user's language. The report holds the verdict, the coverage table (checked, or skipped with the
-reason, and the lines that dynamic security is not in this version and that an IP-literal redirect is a residual risk), the flows by status, the origins the
-browser policy blocked, one row per static scanner, findings by severity with evidence, unconfirmed findings,
+reason; a surface whose scanners all failed is `failed`, not checked; and the line that an IP-literal redirect is a residual risk), the flows by status, the origins the
+browser policy blocked, one row per static scanner, one row per dynamic scanner (ZAP, Nuclei, dalfox, the role matrix; a replay shows as a replay of its scanner) with
+the limits the run cannot see past, findings by severity with evidence, unconfirmed findings,
 observations, generated tests, the cost and the cost per confirmed bug, and the policy counts (refusals, denied
 checks, ledger state).

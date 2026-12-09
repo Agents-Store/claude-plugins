@@ -37,7 +37,7 @@ SURFACE_LIMITS: Dict[str, Dict[str, int]] = {
     "mcp": {"actions": 300},
     "cli": {"actions": 300},
     "telegram": {"actions": 80},
-    "security": {},
+    "security": {"actions": 60},     # the dynamic scanners only: one guarded run each (ZAP, Nuclei, dalfox, a replay); static scans are not counted
 }
 STATUSES = ("pending", "running", "done", "skipped", "failed", "blocked")
 FINAL = {"done", "skipped", "failed", "blocked"}

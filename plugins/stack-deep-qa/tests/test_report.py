@@ -58,8 +58,34 @@ def make_run(test, findings=(BUG, UNCONFIRMED, OBSERVATION), cache=True):
     return root, rid, run
 
 
-def ledger_note(run, detail):
-    ledger.append(run / "ledger.jsonl", "note", {"detail": detail})
+def ledger_note(run, detail, surface=None):
+    fields = {"detail": detail} if surface is None else {"detail": detail, "surface": surface}
+    ledger.append(run / "ledger.jsonl", "note", fields)
+
+
+def section_of(text, heading, following):
+    return text.split("## %s" % heading)[1].split("## %s" % following)[0]
+
+
+def security_run(test, notes, surface="security"):
+    """A run whose security task is done and whose ledger holds `notes` (each a scanner's detail) on `surface`."""
+    root, rid, run = make_run(test)
+    state.plan_set(run, state.plan_add(run, surface, "Scan"), "done")
+    for detail in notes:
+        ledger_note(run, detail, surface=surface)
+    return root, rid, run
+
+
+def ran(scanner, **more):
+    return {"scanner": scanner, "status": "ran", "exit": 0, "results": 1, "seconds": 3, **more}
+
+
+def failed(scanner, **more):
+    return {"scanner": scanner, "status": "failed", "exit": 1, "results": 0, "seconds": 3, "error": "it broke", **more}
+
+
+def row_of(text, surface):
+    return next(line for line in text.splitlines() if line.startswith("| %s |" % surface))
 
 
 def render_run(root, rid, run, lang="en"):
@@ -103,15 +129,15 @@ class FlowsBlockedAndScanners(unittest.TestCase):
         text = render_run(root, rid, run)
         for needle in ("## Flows", "| passed | 1 |", "| failed | 1 |", "| blocked | 1 |", "## Blocked origins",
                        "https://tracker.example.com", "| POST |", "## Static scanners", "| opengrep | ran, exit 0 | 3 | 12 |",
-                       "| trufflehog | skipped: image not pulled | - | - |",
-                       "dynamic security: not in this version (plan 3)"):
+                       "| trufflehog | skipped: image not pulled | - | - |"):
             self.assertIn(needle, text)
+        self.assertNotIn("not in this version (plan 3)", text)
 
     def test_the_report_names_the_ip_literal_redirect_in_both_languages(self):   # Review Focus 1
         root, rid, run = make_run(self)
         english = render_run(root, rid, run)
         self.assertIn("residual risk, IP-literal redirect", english)
-        self.assertLess(english.index("dynamic security: not in this version"), english.index("IP-literal redirect"))
+        self.assertLess(english.index("## Coverage"), english.index("IP-literal redirect"))
         self.assertLess(english.index("IP-literal redirect"), english.index("## Flows"))
         russian = render_run(root, rid, run, lang="ru")
         self.assertIn("остаточный риск, редирект на IP-адрес", russian)
@@ -120,7 +146,7 @@ class FlowsBlockedAndScanners(unittest.TestCase):
     def test_empty_sections_say_none_and_a_broken_flows_file_does_not_stop_the_report(self):
         root, rid, run = make_run(self)
         text = render_run(root, rid, run)
-        for heading in ("Flows", "Blocked origins", "Static scanners"):
+        for heading in ("Flows", "Blocked origins", "Static scanners", "Dynamic scanners"):
             self.assertRegex(text, r"## %s\n\nnone\n" % heading)
         (run / "flows.json").write_text("{not json")
         self.assertIn("flows.json is unreadable", render_run(root, rid, run))
@@ -143,8 +169,9 @@ class FlowsBlockedAndScanners(unittest.TestCase):
     def test_russian_headings_for_the_new_sections(self):
         root, rid, run = make_run(self)
         text = render_run(root, rid, run, "ru")
-        for needle in ("## Потоки", "## Заблокированные источники", "## Статические сканеры", "план 3"):
+        for needle in ("## Потоки", "## Заблокированные источники", "## Статические сканеры", "## Динамические сканеры"):
             self.assertIn(needle, text)
+        self.assertNotIn("план 3", text)
 
     def test_untrusted_scanner_text_is_escaped(self):
         root, rid, run = make_run(self)
@@ -152,6 +179,190 @@ class FlowsBlockedAndScanners(unittest.TestCase):
         text = render_run(root, rid, run)
         self.assertNotIn("<b>", text)
         self.assertNotIn("[a](http", text)
+
+
+MATRIX_SPEC = {"paths": {
+    "/orders/{id}": {"get": {"responses": {}}, "delete": {"responses": {}}},
+    "/shops/{shop}/orders/{id}": {"get": {"responses": {}}},
+    "/files/{name}": {"get": {"responses": {}}},
+    "/health": {"get": {"responses": {}}}}}
+
+
+def write_matrix(run, owned=("/orders/{}",)):
+    """`api/matrix/matrix.json` of the run, built by the matrix's own code: three single-parameter operations, one with two."""
+    import role_matrix
+    operations, _counts = role_matrix.operations_of(MATRIX_SPEC)
+    owners = [{"object": key, "id": "1001", "role": "alice"} for key in owned]
+    role_matrix.save(run, role_matrix.assemble(operations, ["alice", "bob", "anonymous"], owners))
+
+
+class DynamicScanners(unittest.TestCase):
+    def test_dynamic_scanners_section_replaces_the_plan_3_line(self):
+        root, rid, run = security_run(self, [{"scanner": "zap", "status": "ran", "exit": 0, "results": 3, "seconds": 120}])
+        text = render_run(root, rid, run)
+        self.assertIn("## Dynamic scanners", text)
+        self.assertNotIn("not in this version", text.replace("no surface skill in this version", ""))
+        self.assertIn("| zap | ran, exit 0 | 3 | 120 |", section_of(text, "Dynamic scanners", "Findings"))
+
+    def test_static_and_dynamic_scanners_are_listed_apart(self):
+        notes = [ran("trivy"), ran("zap"), ran("opengrep"), ran("nuclei"), failed("dalfox", exit=124), ran("syft")]
+        root, rid, run = security_run(self, notes)
+        ledger_note(run, ran("role-matrix", results=2), surface="api")
+        text = render_run(root, rid, run)
+        static = section_of(text, "Static scanners", "Dynamic scanners")
+        dynamic = section_of(text, "Dynamic scanners", "Findings")
+        for name in ("trivy", "opengrep", "syft"):
+            self.assertIn("| %s |" % name, static)
+            self.assertNotIn("| %s |" % name, dynamic)
+        for name in ("zap", "nuclei", "dalfox", "role-matrix"):
+            self.assertIn("| %s |" % name, dynamic)
+            self.assertNotIn("| %s |" % name, static)
+        self.assertIn("| dalfox | failed, exit 124: it broke | - | 3 |", dynamic)
+
+    def test_a_replay_is_shown_as_a_replay_of_its_scanner_and_not_as_a_scan(self):
+        notes = [ran("zap"), ran("zap", replay=True, candidate="DAST-0a1b2c3d"), failed("nuclei", exit=124, replay=True),
+                 ran("role-matrix", replay=True)]
+        root, rid, run = security_run(self, notes)
+        dynamic = section_of(render_run(root, rid, run), "Dynamic scanners", "Findings")
+        self.assertIn("| zap | ran, exit 0 | 1 | 3 |", dynamic)
+        self.assertIn("| replay of zap | ran, exit 0 | 1 | 3 |", dynamic)
+        self.assertIn("| replay of nuclei | failed, exit 124: it broke | - | 3 |", dynamic)
+        self.assertIn("| replay of role-matrix |", dynamic)
+        self.assertEqual(sum(1 for line in dynamic.splitlines() if line.startswith("| zap |")), 1)
+        self.assertNotIn("DAST-0a1b2c3d", dynamic)                                  # the report names no candidate in a scanner row
+
+    def test_a_refused_scan_is_not_shown_as_a_run(self):
+        root, rid, run = security_run(self, [{"scanner": "zap", "status": "refused", "exit": 125, "results": 0, "seconds": 0.2,
+                                              "error": "refused by the guard"}])
+        row = next(line for line in render_run(root, rid, run).splitlines() if line.startswith("| zap |"))
+        self.assertIn("refused, exit 125: refused by the guard", row)
+        self.assertNotIn("ran", row)
+
+    def test_the_section_states_the_limits_the_run_cannot_see_past(self):
+        root, rid, run = security_run(self, [ran("zap")])
+        dynamic = section_of(render_run(root, rid, run), "Dynamic scanners", "Findings")
+        self.assertRegex(dynamic, r"(?i)request is not a GET cannot be replayed.*never confirmed")
+        self.assertNotIn("role matrix has no cells", dynamic)                      # no matrix in this run: no counts to give
+
+    def test_the_matrix_counts_of_operations_without_cells_come_from_the_matrix(self):
+        root, rid, run = security_run(self, [ran("zap")])
+        write_matrix(run)                          # /orders/{id}: owned, 2 ops; /files/{name}: no owner; /shops/.../{id}: two parameters
+        dynamic = section_of(render_run(root, rid, run), "Dynamic scanners", "Findings")
+        self.assertIn("role matrix: 2 of 4 operations have no cells (1 with several path parameters, 1 with no owner recorded)", dynamic)
+        write_matrix(run, owned=("/orders/{}", "/files/{}"))
+        dynamic = section_of(render_run(root, rid, run), "Dynamic scanners", "Findings")
+        self.assertIn("role matrix: 1 of 4 operations have no cells (1 with several path parameters, 0 with no owner recorded)", dynamic)
+
+    def test_a_damaged_matrix_does_not_stop_the_report(self):
+        root, rid, run = security_run(self, [ran("zap")])
+        (run / "api" / "matrix").mkdir(parents=True)
+        (run / "api" / "matrix" / "matrix.json").write_text("{not json")
+        dynamic = section_of(render_run(root, rid, run), "Dynamic scanners", "Findings")
+        self.assertIn("role matrix could not be read", dynamic)
+
+    def test_the_russian_section_and_limits(self):
+        root, rid, run = security_run(self, [ran("zap"), ran("zap", replay=True)])
+        write_matrix(run)
+        text = render_run(root, rid, run, "ru")
+        dynamic = section_of(text, "Динамические сканеры", "Находки")
+        for needle in ("| zap | выполнен, код 0 | 1 | 3 |", "| повтор zap | выполнен, код 0 | 1 | 3 |", "не GET", "матрица ролей"):
+            self.assertIn(needle, dynamic)
+        self.assertNotIn("Dynamic scanners", text)
+
+    def test_untrusted_dynamic_scanner_text_is_escaped(self):
+        root, rid, run = security_run(self, [failed("zap", error="<b>[a](http://x)</b>|"), ran("x|y")])
+        text = render_run(root, rid, run)
+        self.assertNotIn("<b>", text)
+        self.assertNotIn("[a](http", text)
+
+
+class CoverageOfFailedScanners(unittest.TestCase):                                  # LEDGER:476
+    def test_a_surface_whose_scanners_all_failed_is_not_checked(self):
+        root, rid, run = security_run(self, [failed("trivy"), failed("zap", exit=124), {"scanner": "nuclei", "status": "refused",
+                                                                                       "exit": 125, "results": 0, "seconds": 0}])
+        text = render_run(root, rid, run)
+        row = row_of(text, "security")
+        self.assertIn("| failed |", row)
+        self.assertIn("every scanner failed: nuclei, trivy, zap", row)
+        self.assertRegex(text.split("\n")[3], r"Not done: .*security")
+        self.assertNotRegex(text.split("\n")[3], r"Checked: [^.]*security")
+
+    def test_one_scanner_that_ran_keeps_the_surface_checked(self):
+        root, rid, run = security_run(self, [failed("trivy"), ran("syft")])
+        self.assertIn("| checked |", row_of(render_run(root, rid, run), "security"))
+
+    def test_the_latest_note_of_a_scanner_counts(self):
+        root, rid, run = security_run(self, [failed("trivy"), ran("trivy")])
+        self.assertIn("| checked |", row_of(render_run(root, rid, run), "security"))
+        root, rid, run = security_run(self, [ran("trivy"), failed("trivy")])
+        self.assertIn("| failed |", row_of(render_run(root, rid, run), "security"))
+
+    def test_skipped_scanners_and_replays_do_not_decide_the_surface(self):
+        root, rid, run = security_run(self, [{"scanner": "trufflehog", "skipped": "image not pulled"}, failed("zap", replay=True)])
+        self.assertIn("| checked |", row_of(render_run(root, rid, run), "security"))
+        root, rid, run = security_run(self, [failed("trivy"), {"scanner": "trufflehog", "skipped": "image not pulled"},
+                                             ran("zap", replay=True)])
+        self.assertIn("| failed |", row_of(render_run(root, rid, run), "security"))
+
+    def test_the_surface_of_the_note_decides_so_the_role_matrix_counts_for_api(self):
+        root, rid, run = security_run(self, [ran("trivy")])
+        state.plan_set(run, state.plan_add(run, "api", "Replay roles"), "done")
+        ledger_note(run, failed("role-matrix"), surface="api")
+        text = render_run(root, rid, run)
+        self.assertIn("| failed |", row_of(text, "api"))
+        self.assertIn("every scanner failed: role-matrix", row_of(text, "api"))
+        self.assertIn("| checked |", row_of(text, "security"))
+
+    def test_a_task_that_was_not_done_keeps_its_own_reason(self):
+        root, rid, run = make_run(self)
+        state.plan_set(run, state.plan_add(run, "security", "Scan"), "skipped", "owner asked to skip")
+        ledger_note(run, failed("trivy"), surface="security")
+        row = row_of(render_run(root, rid, run), "security")
+        self.assertIn("| skipped |", row)
+        self.assertIn("owner asked to skip", row)
+
+    def test_notes_without_a_surface_or_with_another_surface_are_not_counted(self):
+        root, rid, run = security_run(self, [])
+        ledger_note(run, failed("trivy"))                               # no surface field
+        ledger_note(run, failed("zap"), surface="web")
+        self.assertIn("| checked |", row_of(render_run(root, rid, run), "security"))
+
+    def test_the_failed_reason_is_flattened_and_escaped_in_russian_too(self):
+        root, rid, run = security_run(self, [failed("<i>x</i>")])
+        row = row_of(render_run(root, rid, run, "ru"), "security")
+        self.assertIn("| сбой |", row)
+        self.assertIn("все сканеры завершились сбоем", row)
+        self.assertNotIn("<i>", row)
+
+
+class SecurityCapabilityFold(unittest.TestCase):
+    """The doctor reports `security-static` and `security-dynamic`; the report's one `security` row folds them."""
+
+    def row(self, static, dynamic):
+        root, rid, run = make_run(self, cache=False)
+        write_cache(root, surfaces=("web",), doctor={"security-static": static, "security-dynamic": dynamic})
+        return row_of(render_run(root, rid, run), "security")
+
+    def test_both_ok_is_ok_and_the_static_half_alone_is_limited(self):
+        ok = {"status": "ok", "skill_installed": True}
+        self.assertIn("| security | yes | ok |", self.row(ok, ok))
+        row = self.row(ok, {"status": "limited", "skill_installed": True, "reason": "not ready: zap"})
+        self.assertIn("| security | yes | limited |", row)
+        row = self.row(ok, {"status": "unavailable", "skill_installed": True, "reason": "docker: an engine is needed"})
+        self.assertIn("| security | yes | limited |", row)
+
+    def test_no_static_half_means_unavailable_with_its_reason_when_the_task_did_not_run(self):
+        root, rid, run = make_run(self, cache=False)
+        write_cache(root, surfaces=("web",), doctor={
+            "security-static": {"status": "unavailable", "reason": "docker: engine needed", "skill_installed": True},
+            "security-dynamic": {"status": "unavailable", "reason": "docker: an engine is needed", "skill_installed": True}})
+        row = row_of(render_run(root, rid, run), "security")
+        self.assertIn("| security | yes | unavailable | not run | docker: engine needed |", row)
+
+    def test_an_older_cache_with_one_security_entry_still_reads(self):
+        root, rid, run = make_run(self, cache=False)
+        write_cache(root, surfaces=("web",), doctor={"security": {"status": "ok", "skill_installed": True}})
+        self.assertIn("| security | yes | ok |", row_of(render_run(root, rid, run), "security"))
 
 
 class Content(unittest.TestCase):

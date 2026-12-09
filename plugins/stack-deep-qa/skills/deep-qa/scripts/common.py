@@ -13,6 +13,7 @@ sys.dont_write_bytecode = True
 import json
 import os
 import re
+import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +37,38 @@ from scope import DEFAULT_RATE, TargetError, match_targets  # noqa: E402
 def guard_argv(*args: str) -> List[str]:
     """The command line that runs the guard with `args`."""
     return [sys.executable, "-B", str(GUARD_SCRIPTS / "qa_guard.py"), *args]
+
+
+NOTE_GUARD_TIMEOUT = 60.0     # the guard's own `ledger append` is local and quick: this only stops a hung child
+
+
+class LedgerNoteError(Exception):
+    """The guard did not write a ledger note. `code` is the exit code a command should end with (5: the ledger is state the
+    run cannot go on without); each caller turns this into its own stop type."""
+
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def note(root: Path, run_id: str, detail: Mapping[str, object], *, surface: str) -> None:
+    """Write one ledger `note` entry for `run_id`, through the guard, on `surface` (one of `paths.SURFACES`).
+
+    This is the one public way a scanner wrapper records what happened (`{"scanner", "status", "exit", "results", "seconds"}`
+    and `error`): the report reads these notes by their `surface` and `scanner`. The detail travels as one JSON argument, never
+    through a shell. ValueError for a surface that is not one of the plugin's; `LedgerNoteError` (code 5) when the guard cannot
+    be run, times out or refuses the entry."""
+    if not isinstance(surface, str) or surface not in paths.SURFACES:
+        raise ValueError("a ledger note names one of the surfaces: %s" % ", ".join(paths.SURFACES))
+    argv = guard_argv("--root", str(root), "ledger", "append", "--run", run_id, "--event", "note",
+                      "--surface", surface, "--detail", json.dumps(dict(detail)))
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=NOTE_GUARD_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LedgerNoteError(5, "the guard did not write the ledger note: %s" % type(exc).__name__)
+    if done.returncode != 0:
+        raise LedgerNoteError(5, "the guard refused the ledger note (exit %d): %s" % (done.returncode, done.stderr.strip()[-200:]))
 
 
 GUARD_SLACK = 30.0       # the guard's own timeout is this much under the runner's: the guard stops the tool, not the runner

@@ -501,6 +501,30 @@ class Install(unittest.TestCase):
         self.assertTrue(rows["hurl"]["installed"])
         self.assertFalse(rows["noir"]["installed"])
 
+    def test_one_image_listing_answers_every_docker_row_with_no_further_command(self):        # LEDGER:428
+        hurl, noir = provision.image_ref("hurl", LOCK), provision.image_ref("noir", LOCK)
+        other = noir.split("@")[0] + "@sha256:" + "0" * 64
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return 0, "\n".join([hurl, other, "unrelated@<none>", ""]), ""
+        listed = provision.image_listing(runner)
+        self.assertEqual(calls, [["docker", "image", "ls", "--digests", "--format", provision.IMAGE_LIST_FORMAT]])
+        self.assertEqual(listed, [hurl, other, "unrelated@<none>"])
+        rows = {r["name"]: r for r in provision.status(LOCK, self.env, runner, listed, use_listing=True)}
+        self.assertEqual(len(calls), 1)                                                       # status asked the engine for nothing more
+        self.assertEqual((rows["hurl"]["installed"], rows["hurl"]["detail"]), (True, "image present"))
+        self.assertEqual((rows["noir"]["installed"], rows["noir"]["detail"]), (False, "image present but not at the pinned digest"))
+        self.assertEqual((rows["trivy"]["installed"], rows["trivy"]["detail"]), (False, "image not pulled"))
+
+    def test_an_engine_that_does_not_answer_is_not_a_crash_and_not_a_pull(self):
+        self.assertIsNone(provision.image_listing(lambda argv, **kw: (1, "", "Cannot connect")))
+        rows = provision.status(LOCK, self.env, lambda argv, **kw: self.fail("no command expected"), None, use_listing=True)
+        docker_rows = [r for r in rows if r["source"] == "docker"]
+        self.assertTrue(docker_rows)
+        self.assertTrue(all(not r["installed"] and "did not list" in r["detail"] for r in docker_rows))
+
     def test_status_cli_filters_by_surface_and_prints_json(self):
         out = io.StringIO()
         with mock.patch.object(provision, "RUNNER", lambda argv, **kw: (1, "", "")), \

@@ -135,14 +135,25 @@ class _Out:
             self.add(depth, "%s%s: %s" % (lead, key, _scalar(value)))
 
 
-def budget(mode: str, ajax: bool, minutes: Optional[int]) -> Dict[str, int]:
-    """The caps of one plan, in minutes (`plan_seconds` in seconds): the jobs share `minutes`, and the plan's own hard stop
-    comes `PLAN_MARGIN_MINUTES` after them, so it is never what ends a normal run (reports are the last job)."""
+def min_minutes(mode: str, ajax: bool) -> int:
+    """The least time budget a plan can keep: every job it runs is capped at one minute at least (spider, passive-scan wait, the
+    AJAX spider with `--ajax`, the active scan in `full` mode), so a smaller budget would spend more than it says."""
     if mode not in MODES:
         raise ValueError("mode is one of %s" % ", ".join(MODES))
+    return 2 + (1 if ajax else 0) + (1 if mode == "full" else 0)
+
+
+def budget(mode: str, ajax: bool, minutes: Optional[int]) -> Dict[str, int]:
+    """The caps of one plan, in minutes (`plan_seconds` in seconds): the jobs share `minutes`, and the plan's own hard stop
+    comes `PLAN_MARGIN_MINUTES` after them, so it is never what ends a normal run (reports are the last job). A budget below
+    `min_minutes(mode, ajax)` is a ValueError naming that floor: the plan would spend the floor, not what was asked."""
+    floor = min_minutes(mode, ajax)
     total = DEFAULT_MINUTES[mode] if minutes is None else minutes
     if isinstance(total, bool) or not isinstance(total, int) or not 1 <= total <= MAX_MINUTES:
         raise ValueError("the time budget is 1 to %d minutes" % MAX_MINUTES)
+    if total < floor:
+        raise ValueError("the time budget of a %s plan%s is at least %d minutes (each job is capped at one minute at least), not %d"
+                         % (mode, " with the AJAX spider" if ajax else "", floor, total))
     spider = max(1, total // 5)
     ajax_minutes = max(1, total // 5) if ajax else 0
     passive = max(1, min(5, total // 10))
@@ -450,8 +461,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--role", help="a role of scope.yml: ZAP sends its token as a Bearer header to the target host only")
     p.add_argument("--mode", choices=MODES, default="full", help="baseline: no active scan; full (default): with one")
     p.add_argument("--ajax", action="store_true", help="also run the AJAX spider (needs Firefox in the image)")
-    p.add_argument("--max-minutes", type=int, metavar="N", help="time budget of the plan, 1 to %d (default %s)"
-                   % (MAX_MINUTES, ", ".join("%s %d" % kv for kv in DEFAULT_MINUTES.items())))
+    p.add_argument("--max-minutes", type=int, metavar="N",
+                   help="time budget of the plan, 1 to %d (default %s); below the floor of the jobs it is refused (exit 2): %s"
+                   % (MAX_MINUTES, ", ".join("%s %d" % kv for kv in DEFAULT_MINUTES.items()),
+                      ", ".join("%s %d" % (m, min_minutes(m, False)) for m in MODES) + ", one more with --ajax"))
     p.add_argument("--dry-run", action="store_true", help="print the guard command as JSON and create nothing")
     p.set_defaults(func=cmd_zap)
     return parser

@@ -583,7 +583,7 @@ class Running(Project):
         self.own("alice", "GET /orders/{id}", "1001")
         self.own("bob", "GET /orders/{id}", "1002")
         self.target = FakeTarget()
-        self.notes = []
+        self.notes, self.note_surfaces = [], []
         self.resets = []
         self.egress_calls = []
         judge = mock.Mock()                                              # the guard's own decision is tested in test_api_cmd.py
@@ -603,10 +603,14 @@ class Running(Project):
                       mock.patch.object(scanrun.egress, "start", fake_start),
                       mock.patch.object(scanrun.egress, "stop", lambda root, run_id, runner=None: self.egress_calls.append(("stop",)) or 0),
                       mock.patch.object(sandbox, "cmd_reset", reset),
-                      mock.patch.object(scanrun.static_scan, "_note", lambda root, run, detail: self.notes.append(dict(detail))),
+                      mock.patch.object(scanrun.common, "note", self.record_note),
                       mock.patch("sys.stderr", io.StringIO())):
             patch.start()
             self.addCleanup(patch.stop)
+
+    def record_note(self, root, run, detail, *, surface):
+        self.notes.append(dict(detail))
+        self.note_surfaces.append(surface)
 
     def run_cells(self, *args, base=BASE):
         out = io.StringIO()
@@ -1100,6 +1104,7 @@ class Sending(Running):
         self.assertEqual(set(note), {"scanner", "status", "exit", "results", "seconds"})
         self.assertEqual((note["scanner"], note["status"], note["exit"], note["results"]), ("role-matrix", "ran", 0, 0))
         self.assertIsInstance(note["seconds"], (int, float))
+        self.assertEqual(set(self.note_surfaces), {"api"})                # the matrix counts against the api surface
         self.target.served[("GET", "/orders/1001", "bob")] = 200
         self.run_cells()
         self.assertEqual(self.notes[-1]["results"], 1)                   # the number of candidates

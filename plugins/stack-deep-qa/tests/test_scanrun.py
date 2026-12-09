@@ -89,16 +89,20 @@ class Finish(unittest.TestCase):
         self.root = make_project(self, {".deep-qa/scope.yml": SCOPE})
         self.folder = self.root / ".deep-qa/runs" / RUN / "dast" / "demo" / "1"
         self.folder.mkdir(parents=True)
-        self.notes = []
+        self.notes, self.note_surfaces = [], []
         self.out = io.StringIO()
         self.err = io.StringIO()
-        for patch in (mock.patch.object(scanrun.static_scan, "_note", lambda root, run, detail: self.notes.append(dict(detail))),
+        for patch in (mock.patch.object(scanrun.common, "note", self.record_note),
                       mock.patch.dict(os.environ, {"DEEP_QA_ALICE_TOKEN": TOKEN}), mock.patch("sys.stdout", self.out),
                       mock.patch("sys.stderr", self.err)):
             patch.start()
             self.addCleanup(patch.stop)
         secrets_scrub.clear_cache()
         self.addCleanup(secrets_scrub.clear_cache)
+
+    def record_note(self, root, run, detail, *, surface):
+        self.notes.append(dict(detail))
+        self.note_surfaces.append(surface)
 
     def finish(self, code=0, *, out="out", err="err", count=lambda: 3, report=True, **kw):
         if report:
@@ -146,6 +150,12 @@ class Finish(unittest.TestCase):
         self.assertIn("[INF] nothing", seen[0])
         self.finish(err="[INF] fine", log_reasons=lambda log: [])
         self.assertEqual(self.notes[-1]["status"], "ran")
+
+    def test_the_notes_of_an_attempt_carry_the_surface_finish_was_given(self):
+        self.finish(0)
+        self.finish(125)
+        self.finish(0, surface="api")
+        self.assertEqual(self.note_surfaces, ["security", "security", "api"])
 
     def test_every_guard_outcome_is_a_note_and_its_own_status(self):
         want = {124: ("failed", "timeout", "timed out"), 125: ("refused", "refused", "refused"),

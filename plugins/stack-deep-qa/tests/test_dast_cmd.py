@@ -193,7 +193,7 @@ class Replay(unittest.TestCase):
         fake_stop = lambda root, run_id, runner=None: (self.egress_calls.append(("stop", run_id)), self.order.append("stop")) and 0
         patches = [mock.patch.object(dast_cmd, "RUNNER", self.runner), mock.patch.object(scanrun.egress, "start", fake_start),
                    mock.patch.object(scanrun.egress, "stop", fake_stop), mock.patch.dict(os.environ, {**TOKENS, **(env or {})}),
-                   mock.patch.object(scanrun.static_scan, "_note", lambda root, run, detail: self.notes.append(dict(detail))),
+                   mock.patch.object(scanrun.common, "note", lambda root, run, detail, *, surface: self.notes.append(dict(detail))),
                    mock.patch.object(provision, "release_path", lambda name, lock, environ: self.templates),
                    mock.patch("sys.stdout", out)]
         if judge is not None:

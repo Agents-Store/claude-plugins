@@ -32,7 +32,6 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import time
 from pathlib import Path
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
@@ -42,7 +41,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import guard_argv, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
+from common import LedgerNoteError, loads_bounded, note, paths, read_bounded_json, write_json_atomic  # noqa: E402
 from masking import mask_text  # noqa: E402
 import secrets_scrub  # noqa: E402
 import provision  # noqa: E402
@@ -61,7 +60,6 @@ MAX_ROWS = 200000
 TIMEOUTS = {"opengrep": 1800.0}
 DEFAULT_TIMEOUT = 900.0
 UPDATE_TIMEOUT = 1800.0
-GUARD_TIMEOUT = 60
 # a tool whose report is its standard output: `run` writes what it printed into the raw folder under this name
 STDOUT_REPORTS = {"zizmor": "zizmor.sarif", "trufflehog": "trufflehog.ndjson"}
 # the file each scanner always writes when it ran; TruffleHog prints nothing when it found nothing, so none is expected of it
@@ -388,14 +386,11 @@ def _image_present(root: Path, tool: str, lock: dict, environ: Mapping[str, str]
 
 
 def _note(root: Path, run_id: str, detail: Mapping[str, object]) -> None:
-    argv = guard_argv("--root", str(root), "ledger", "append", "--run", run_id, "--event", "note",
-                      "--surface", "security", "--detail", json.dumps(dict(detail)))
+    """The ledger note of a static scanner: surface `security`."""
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=GUARD_TIMEOUT)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Stop(5, "the guard did not write the ledger note: %s" % type(exc).__name__)
-    if done.returncode != 0:
-        raise Stop(5, "the guard refused the ledger note (exit %d): %s" % (done.returncode, done.stderr.strip()[-200:]))
+        note(root, run_id, detail, surface="security")
+    except LedgerNoteError as exc:
+        raise Stop(exc.code, exc.message)
 
 
 def _missing(name: str, root: Path, lock: dict, environ: Mapping[str, str]) -> List[Tuple[str, str]]:

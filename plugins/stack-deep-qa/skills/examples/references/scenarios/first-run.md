@@ -83,34 +83,40 @@ This laptop has Node 24 and Git, but no Docker, no `uv` and no pinned tool yet:
 ```console
 $ python3 "${CLAUDE_SKILL_DIR}/scripts/doctor.py" --save --format text
 Checks
-  python        ok       Python 3.12
-  tools_python  ok       python3 3.12
-  node          ok       node 24
-  java          missing  java not found
-  docker        missing  docker not found
-  compose       missing  docker not found
-  uv            warn     uv not found, the Python scanners and Schemathesis need it
-  tools         warn     18 of 18 provisioned tools not installed: web-node, playwright-chromium, ast-grep, mitmproxy2swagger, schemathesis, noir, osv-scanner, syft, trivy, zizmor and 8 more (provision.py install; DEEP_QA_TOOLS_DIR unset)
-  kvm           missing  KVM not present
-  disk          ok       245 GB free
-  memory        ok       24.1 GB available
-  mac_ssh       missing  DEEP_QA_MAC_SSH not set
-  kvm_ssh       missing  DEEP_QA_KVM_SSH not set
-  scaleway      missing  keys not set
-  git           ok       git found
-  state         ok       state folder writable
-  guard         ok       guard doctor ok
-  leases        ok       no leases recorded
+  python            ok       Python 3.12
+  tools_python      ok       python3 3.12
+  node              ok       node 24
+  java              missing  java not found
+  docker            missing  docker not found
+  compose           missing  docker not found
+  uv                warn     uv not found, the Python scanners and Schemathesis need it
+  tools             warn     18 of 18 provisioned tools not installed: web-node, playwright-chromium, ast-grep, mitmproxy2swagger, schemathesis, noir, osv-scanner, syft, trivy, zizmor and 8 more (provision.py install; DEEP_QA_TOOLS_DIR unset)
+  gateway_isolation missing  docker not found
+  zap               missing  docker not found
+  nuclei            missing  docker not found
+  dalfox            missing  docker not found
+  egress            missing  docker not found
+  kvm               missing  KVM not present
+  disk              ok       245 GB free
+  memory            ok       24.1 GB available
+  mac_ssh           missing  DEEP_QA_MAC_SSH not set
+  kvm_ssh           missing  DEEP_QA_KVM_SSH not set
+  scaleway          missing  keys not set
+  git               ok       git found
+  state             ok       state folder writable
+  guard             ok       guard doctor ok
+  leases            ok       no leases recorded
 
 Capabilities
-  web       ok           [-] node: node 24; the Compose sandbox needs docker and compose, exploring a running target does not (skill installed)
-  android   unavailable  [-] no emulator backend: local needs KVM, Java 17+; or set DEEP_QA_KVM_SSH or the Scaleway keys (skill not installed)
-  ios       limited      [static] iOS: static analysis only (skill not installed)
-  api       unavailable  [-] docker: an engine is needed, Schemathesis, CATS and Hurl run in containers (skill installed)
-  mcp       ok           [-] node: node 24 (skill not installed)
-  cli       limited      [-] no Docker (skill not installed)
-  telegram  limited      [-] offline level only until plan 5 (skill not installed)
-  security  unavailable  [-] docker: engine needed for the scanners (skill installed)
+  web              ok           [-] node: node 24; the Compose sandbox needs docker and compose, exploring a running target does not (skill installed)
+  android          unavailable  [-] no emulator backend: local needs KVM, Java 17+; or set DEEP_QA_KVM_SSH or the Scaleway keys (skill not installed)
+  ios              limited      [static] iOS: static analysis only (skill not installed)
+  api              unavailable  [-] docker: an engine is needed, Schemathesis, CATS and Hurl run in containers (skill installed)
+  mcp              ok           [-] node: node 24 (skill not installed)
+  cli              limited      [-] no Docker (skill not installed)
+  telegram         limited      [-] offline level only until plan 5 (skill not installed)
+  security-static  unavailable  [-] docker: engine needed for the scanners (skill installed)
+  security-dynamic unavailable  [-] docker: an engine is needed, every dynamic scanner runs in a container (skill installed)
 ```
 
 The web, API and static security skills are part of this version; the mobile, bot, MCP and CLI skills are not.
@@ -205,7 +211,6 @@ Confirmed: none. Observations: 0. Checked: none. Not done: web, android, ios, te
 | telegram | yes | limited | skipped | no surface skill in this version |
 | security | yes | unavailable | skipped | docker: engine needed for the scanners |
 
-- dynamic security: not in this version (plan 3)
 - residual risk, IP-literal redirect: the guard reads command lines, not responses, so only the browser's host-resolver rule and the sandbox network stop a redirect from an allowed host to an IP literal
 
 ## Flows
@@ -219,6 +224,12 @@ none
 ## Static scanners
 
 none
+
+## Dynamic scanners
+
+none
+
+- limit: a candidate whose request is not a GET cannot be replayed from its evidence in this version, so it is never confirmed and stays unconfirmed
 ```
 
 The coverage table is the point of this run: nothing was tested, and the report says so surface by

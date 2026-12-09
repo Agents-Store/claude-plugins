@@ -13,19 +13,25 @@ of regression tests (step 9). The tools are provisioned already.
 ```console
 $ python3 "${CLAUDE_SKILL_DIR}/scripts/doctor.py" --save --format text
 Checks
-  python        ok       Python 3.12
-  tools_python  ok       python3 3.12
-  node          ok       node 24
-  java          missing  java not found
-  docker        ok       engine 29.8.2
-  compose       ok       compose 2.40.3
-  uv            ok       uv found
-  tools         ok       all 18 provisioned tools installed
+  python            ok       Python 3.12
+  tools_python      ok       python3 3.12
+  node              ok       node 24
+  java              missing  java not found
+  docker            ok       engine 29.8.2
+  compose           ok       compose 2.40.3
+  uv                ok       uv found
+  tools             ok       all 18 provisioned tools installed
+  gateway_isolation ok       internal network with an isolated gateway works (probe network removed)
+  zap               ok       zap 2.17.1 image present; Firefox 128 in the image: pass --ajax for the AJAX spider
+  nuclei            ok       nuclei 3.11.1 image and templates present
+  dalfox            ok       dalfox 3.3.0 image present (confirms XSS candidates)
+  egress            ok       squid 7.2-26.04 image present (the allow-list proxy for staging targets)
   ...
 Capabilities
-  web       ok           [-] node: node 24 (skill installed)
-  api       ok           [-] node: node 24 (skill installed)
-  security  ok           [-] docker available (skill installed)
+  web              ok           [-] node: node 24 (skill installed)
+  api              ok           [-] node: node 24 (skill installed)
+  security-static  ok           [-] docker available (skill installed)
+  security-dynamic ok           [-] docker, the isolated scanner network and the zap, nuclei, dalfox, egress tools are ready (skill installed)
   ...
 $ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" status
 web-node             ...          npm                installed ...
@@ -199,10 +205,9 @@ $ python3 "${CLAUDE_SKILL_DIR}/scripts/report.py" build --run "$RUN" --lang en
 }
 ```
 
-The tables the three new sections add to `report.md`, after the coverage table and its closing line:
+The tables the four new sections add to `report.md`, after the coverage table and its closing line:
 
 ```markdown
-- dynamic security: not in this version (plan 3)
 - residual risk, IP-literal redirect: the guard reads command lines, not responses, so only the browser's host-resolver rule and the sandbox network stop a redirect from an allowed host to an IP literal
 
 ## Flows
@@ -225,6 +230,12 @@ The tables the three new sections add to `report.md`, after the coverage table a
 |---|---|---|---|
 | opengrep | ran, exit 1 | 2 | 14 |
 | trivy | skipped: database not downloaded | - | - |
+
+## Dynamic scanners
+
+none
+
+- limit: a candidate whose request is not a GET cannot be replayed from its evidence in this version, so it is never confirmed and stays unconfirmed
 ```
 
 The coverage table shows web, api and security as checked and every other surface as not run or skipped with

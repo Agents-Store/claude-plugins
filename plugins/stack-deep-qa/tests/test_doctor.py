@@ -6,6 +6,7 @@ from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
 import doctor
+import provision
 from doctor import Host, capabilities, render_text, run_checks, run_cmd
 
 DOCTOR_PY = DEEPQA / "doctor.py"
@@ -18,9 +19,34 @@ def make_which(present=ALL_TOOLS):
     return lambda name: ("fake-bin-" + name) if name in present else None
 
 
+LOCK = provision.load_lock()
+ALL_IMAGES = tuple(provision.image_ref(name, LOCK) for name, entry in LOCK["tools"].items() if entry["source"] == "docker")
+FIREFOX = (0, "Mozilla Firefox 128.5.0esr\n")
+
+
+def network_answers(kind):
+    """What `docker network create|inspect|rm` answer for the gateway-isolation probe: `ok`, `no-create`, `drops-options`,
+    `gateway` (the options echoed but a gateway address given), `rm-fails`."""
+    def answer(argv):
+        if argv[2] == "create":
+            return (1, "Error response from daemon: network driver does not support gateway_mode") if kind == "no-create" else (0, "net-id\n")
+        if argv[2] == "inspect":
+            options = {} if kind == "drops-options" else dict(provision.GATEWAY_ISOLATION)
+            config = {"Subnet": "198.51.100.0/24"}
+            if kind == "gateway":
+                config["Gateway"] = "198.51.100.1"
+            return 0, json.dumps([{"Internal": True, "Options": options, "IPAM": {"Config": [config]}}])
+        return (1, "Error: network is in use") if kind == "rm-fails" else (0, "")
+    return answer
+
+
 def make_runner(node="v24.1.0", java='openjdk version "17.0.2" 2022-01-18', python="Python 3.12.0", docker=(0, "27.0.1\n"),
-                ssh=(0, ""), guard=(0, GUARD_JSON), compose="2.30.0", calls=None, **_ignored):
-    """A runner that answers by command name; every call is recorded in `calls`."""
+                ssh=(0, ""), guard=(0, GUARD_JSON), compose="2.30.0", calls=None, images=(), network="ok", firefox=FIREFOX,
+                **_ignored):
+    """A runner that answers by command name; every call is recorded in `calls`. `images` are the `repository@digest` lines of
+    `docker image ls`; `network` is a `network_answers` kind; `firefox` is what the no-network `firefox-esr --version` run answers."""
+    answer_network = network_answers(network)
+
     def runner(argv):
         if calls is not None:
             calls.append(list(argv))
@@ -28,6 +54,12 @@ def make_runner(node="v24.1.0", java='openjdk version "17.0.2" 2022-01-18', pyth
             return guard
         if argv[:2] == ["docker", "compose"]:
             return 0, compose + "\n"
+        if argv[:3] == ["docker", "image", "ls"]:
+            return 0, "".join(line + "\n" for line in images)
+        if argv[:2] == ["docker", "network"]:
+            return answer_network(argv)
+        if argv[:2] == ["docker", "run"]:
+            return firefox
         return {"node": (0, node + "\n"), "java": (0, java + "\n"), "python3": (0, python + "\n"),
                 "docker": docker, "ssh": ssh}.get(argv[0], (127, ""))
     return runner
@@ -65,6 +97,137 @@ class Base(unittest.TestCase):
     def caps(self, all_tools, kvm, environ=None, **kw):
         present = ALL_TOOLS if all_tools else ("git",)
         return self.run_doctor(environ or {}, which=make_which(present), host=host("rw" if kvm else "absent"), **kw)["capabilities"]
+
+
+class Dynamic(Base):
+    """The rows of the dynamic scanners: the gateway-isolation probe, the pinned images and Firefox in ZAP's."""
+
+    def doctor_with(self, images=ALL_IMAGES, templates=True, **kw):
+        calls = kw.setdefault("calls", [])
+        runner = make_runner(images=images, **kw)
+        patches = [mock.patch.object(provision, "_file_state", lambda *a, **k: (templates, "installed" if templates else "not installed"))]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return self.run_doctor(runner=runner), calls
+
+    def test_doctor_reports_gateway_isolation_and_the_dynamic_images(self):
+        result, _calls = self.doctor_with()
+        checks = result["checks"]
+        self.assertEqual([checks[k]["status"] for k in ("gateway_isolation", "zap", "nuclei", "dalfox", "egress")], ["ok"] * 5)
+        self.assertIn("isolated", checks["gateway_isolation"]["detail"])
+        self.assertIn("2.17.1", checks["zap"]["detail"])
+        self.assertIn("3.11.1", checks["nuclei"]["detail"])
+        self.assertIn("templates", checks["nuclei"]["detail"])
+        self.assertIn("3.3.0", checks["dalfox"]["detail"])
+        self.assertIn("7.2", checks["egress"]["detail"])
+        none, _calls = self.doctor_with(images=())
+        for key in ("zap", "nuclei", "dalfox", "egress"):
+            self.assertEqual(none["checks"][key]["status"], "missing", key)
+            self.assertIn("provision.py install --tool", none["checks"][key]["detail"])
+
+    def test_doctor_lists_images_once(self):                                                       # LEDGER:428
+        _result, calls = self.doctor_with()
+        self.assertEqual(sum(1 for c in calls if c[:3] == ["docker", "image", "ls"]), 1)
+        self.assertEqual([c for c in calls if c[:3] == ["docker", "image", "inspect"]], [])
+
+    def test_an_image_at_another_digest_is_not_the_pinned_one(self):
+        other = ["%s@sha256:%s" % (provision.image_ref("zap", LOCK).split("@")[0], "0" * 64)]
+        result, _calls = self.doctor_with(images=other)
+        self.assertEqual(result["checks"]["zap"]["status"], "missing")
+        self.assertIn("pinned digest", result["checks"]["zap"]["detail"])
+
+    def test_nuclei_needs_its_pinned_templates_too(self):
+        result, _calls = self.doctor_with(templates=False)
+        self.assertEqual(result["checks"]["nuclei"]["status"], "missing")
+        self.assertIn("nuclei-templates", result["checks"]["nuclei"]["detail"])
+        self.assertEqual(result["checks"]["zap"]["status"], "ok")
+
+    def test_the_zap_row_says_whether_the_pinned_image_has_firefox_from_a_no_network_run(self):
+        result, calls = self.doctor_with()
+        zap = result["checks"]["zap"]["detail"]
+        self.assertIn("Firefox 128", zap)
+        self.assertIn("--ajax", zap)
+        runs = [c for c in calls if c[:2] == ["docker", "run"]]
+        self.assertEqual(len(runs), 1)
+        words = " ".join(runs[0])
+        for needle in ("--rm", "--pull never", "--network none", "--entrypoint firefox-esr", "--read-only", "--cap-drop ALL",
+                       "--label deep-qa.run=unscoped"):
+            self.assertIn(needle, words)
+        self.assertEqual(runs[0][-1], "--version")
+        self.assertEqual(runs[0][-2], provision.image_ref("zap", LOCK))
+        self.assertNotIn("-v", runs[0])                                           # nothing of the host is mounted
+        no_browser, _calls = self.doctor_with(firefox=(127, ""))
+        self.assertEqual(no_browser["checks"]["zap"]["status"], "ok")           # the scan itself needs no browser
+        self.assertIn("no Firefox", no_browser["checks"]["zap"]["detail"])
+        self.assertIn("do not pass --ajax", no_browser["checks"]["zap"]["detail"])
+        unknown, _calls = self.doctor_with(firefox=(124, ""))
+        self.assertIn("not known", unknown["checks"]["zap"]["detail"])
+
+    def test_no_container_runs_when_the_zap_image_is_not_there(self):
+        _result, calls = self.doctor_with(images=())
+        self.assertEqual([c for c in calls if c[:2] == ["docker", "run"]], [])
+
+    def test_the_probe_network_is_created_inspected_and_removed(self):
+        result, calls = self.doctor_with()
+        networks = [c for c in calls if c[:2] == ["docker", "network"]]
+        self.assertEqual([c[2] for c in networks], ["create", "inspect", "rm"])
+        name = networks[0][-1]
+        self.assertEqual(networks[1][-1], name)
+        self.assertEqual(networks[2][-1], name)
+        words = " ".join(networks[0])
+        self.assertIn("--internal", words)
+        self.assertIn("-o com.docker.network.bridge.gateway_mode_ipv4=isolated", words)
+        self.assertIn("--label deep-qa.run=unscoped", words)
+        self.assertRegex(name, r"^qa-doctor-[0-9]+_probe$")
+
+    def test_a_probe_that_fails_is_a_warning_and_leaves_nothing_behind(self):
+        for kind, created in (("no-create", False), ("drops-options", True), ("gateway", True)):
+            result, calls = self.doctor_with(network=kind)
+            check = result["checks"]["gateway_isolation"]
+            self.assertEqual(check["status"], "warn", kind)
+            self.assertIn("cannot isolate the gateway", check["detail"], kind)
+            kinds = [c[2] for c in calls if c[:2] == ["docker", "network"]]
+            self.assertEqual(kinds, ["create", "inspect", "rm"] if created else ["create"], kind)
+
+    def test_a_probe_network_that_cannot_be_removed_is_named(self):
+        result, calls = self.doctor_with(network="rm-fails")
+        check = result["checks"]["gateway_isolation"]
+        self.assertEqual(check["status"], "warn")
+        self.assertRegex(check["detail"], r"cannot remove the probe network qa-doctor-[0-9]+_probe")
+
+    def test_a_remote_engine_is_not_probed_and_no_engine_text_reaches_the_row(self):
+        calls = []
+        runner = make_runner(calls=calls, network="no-create")
+        result = self.run_doctor({"DOCKER_HOST": "ssh://sentinel-engine.example.test"}, runner=runner)
+        check = result["checks"]["gateway_isolation"]
+        self.assertEqual(check["status"], "warn")
+        self.assertIn("remote", check["detail"])
+        self.assertEqual([c for c in calls if c[:2] == ["docker", "network"]], [])
+        self.assertNotIn("sentinel", json.dumps(result))
+        local = self.run_doctor({}, runner=runner)["checks"]["gateway_isolation"]["detail"]       # a refusal says a fixed phrase only
+        self.assertNotIn("network driver does not support", local)
+        self.assertIn("cannot isolate the gateway", local)
+
+    def test_without_docker_the_dynamic_rows_are_missing_and_no_command_runs(self):
+        calls = []
+        result = self.run_doctor(which=make_which(("python3",)), runner=make_runner(calls=calls))
+        for key in ("gateway_isolation", "zap", "nuclei", "dalfox", "egress"):
+            self.assertEqual(result["checks"][key]["status"], "missing", key)
+        self.assertEqual([c for c in calls if c[0] == "docker"], [])
+
+    def test_an_engine_that_does_not_answer_is_a_warning_not_a_crash(self):
+        runner = make_runner(docker=(1, "Cannot connect to the Docker daemon"))
+
+        def offline(argv):
+            return (1, "Cannot connect") if argv[:2] in (["docker", "image"], ["docker", "network"], ["docker", "run"]) else runner(argv)
+        result = self.run_doctor(runner=offline)
+        self.assertEqual(result["checks"]["zap"]["status"], "missing")
+        self.assertEqual(result["checks"]["gateway_isolation"]["status"], "warn")
+
+    def test_no_value_of_the_environment_reaches_the_new_rows(self):
+        result, _calls = self.doctor_with()
+        self.assertNotIn("SECRET-VALUE", json.dumps(result))
 
 
 class Versions(Base):
@@ -124,6 +287,11 @@ class ComposeUvAndTools(Base):
         self.assertEqual(tuple(self.run_all()), doctor.CHECK_IDS)
         self.assertTrue({"compose", "uv", "tools"} <= set(doctor.CHECK_IDS))
 
+    def test_check_ids_gain_the_dynamic_security_rows(self):
+        ids = doctor.CHECK_IDS
+        self.assertTrue({"gateway_isolation", "zap", "nuclei", "dalfox", "egress"} <= set(ids))
+        self.assertEqual(ids[ids.index("tools") + 1:ids.index("tools") + 6], ("gateway_isolation", "zap", "nuclei", "dalfox", "egress"))
+
     def test_node_detail_recommends_24_below_it(self):
         self.assertIn("24", self.run_doctor(runner=make_runner(node="v22.12.0"))["checks"]["node"]["detail"])
 
@@ -149,7 +317,7 @@ class ComposeUvAndTools(Base):
     def test_tools_use_the_doctor_runner_not_a_new_subprocess(self):
         calls = []
         self.run_doctor(runner=make_runner(calls=calls))
-        self.assertTrue([c for c in calls if c[:3] == ["docker", "image", "inspect"]])
+        self.assertEqual(len([c for c in calls if c[:3] == ["docker", "image", "ls"]]), 1)   # one listing, not an inspect per image
 
 
 class Docker(Base):
@@ -373,20 +541,47 @@ class Capabilities(Base):
 
     def test_cli_security_telegram(self):
         caps = self.caps(True, True)
-        self.assertEqual((caps["cli"]["status"], caps["security"]["status"], caps["telegram"]["status"]), ("ok", "ok", "limited"))
+        self.assertEqual((caps["cli"]["status"], caps["security-static"]["status"], caps["telegram"]["status"]), ("ok", "ok", "limited"))
         self.assertIn("plan 5", caps["telegram"]["reason"])
-        # nothing in plan 1 builds an isolated network, so the doctor only says that docker is there (M8)
-        self.assertEqual((caps["cli"]["reason"], caps["security"]["reason"]), ("docker available", "docker available"))
-        self.assertNotIn("isolated", json.dumps(caps))
+        self.assertEqual((caps["cli"]["reason"], caps["security-static"]["reason"]), ("docker available", "docker available"))
+        self.assertNotIn("security", caps)                                            # split into the two below
         caps = self.caps(False, False)
-        self.assertEqual((caps["cli"]["status"], caps["security"]["status"], caps["telegram"]["status"]),
+        self.assertEqual((caps["cli"]["status"], caps["security-static"]["status"], caps["telegram"]["status"]),
                          ("limited", "unavailable", "unavailable"))
         self.assertIn("no Docker", caps["cli"]["reason"])
+
+    def dynamic_caps(self, images=ALL_IMAGES, templates=True, **kw):
+        with mock.patch.object(provision, "_file_state", lambda *a, **k: (templates, "installed" if templates else "not installed")):
+            return self.run_doctor(runner=make_runner(images=images, **kw))["capabilities"]["security-dynamic"]
+
+    def test_security_dynamic_follows_docker_the_isolated_network_and_the_pinned_images(self):
+        ready = self.dynamic_caps()
+        self.assertEqual(ready["status"], "ok")
+        self.assertIn("zap", ready["reason"])
+        some = self.dynamic_caps(images=[i for i in ALL_IMAGES if "zaproxy" in i])
+        self.assertEqual(some["status"], "limited")
+        for name in ("nuclei", "dalfox", "egress"):
+            self.assertIn(name, some["reason"])
+        self.assertNotIn("zap,", some["reason"].split("not ready")[1])
+        none = self.dynamic_caps(images=())
+        self.assertEqual(none["status"], "limited")
+        self.assertIn("provision.py install", none["reason"])
+        self.assertEqual(self.dynamic_caps(network="no-create")["status"], "unavailable")
+        self.assertIn("gateway_isolation", self.dynamic_caps(network="no-create")["reason"])
+        caps = self.caps(False, False)
+        self.assertEqual(caps["security-dynamic"]["status"], "unavailable")
+        self.assertIn("docker", caps["security-dynamic"]["reason"])
+
+    def test_both_security_capabilities_name_the_security_skill(self):
+        (self.skills / "security-qa").mkdir()
+        (self.skills / "security-qa/SKILL.md").write_text("---\nname: security-qa\n---\n")
+        caps = self.run_doctor()["capabilities"]
+        self.assertEqual((caps["security-static"]["skill_installed"], caps["security-dynamic"]["skill_installed"]), (True, True))
 
     def test_backends_only_for_mobile_surfaces(self):
         caps = self.caps(True, True)
         self.assertEqual([s for s, c in caps.items() if c["backends"]], ["android", "ios"])
-        self.assertEqual(sorted(caps), ["android", "api", "cli", "ios", "mcp", "security", "telegram", "web"])
+        self.assertEqual(sorted(caps), ["android", "api", "cli", "ios", "mcp", "security-dynamic", "security-static", "telegram", "web"])
 
     def test_skill_installed_flags(self):
         (self.skills / "web-qa").mkdir()
@@ -403,7 +598,7 @@ class Capabilities(Base):
         (self.skills / "deep-qa").mkdir()
         (self.skills / "deep-qa/SKILL.md").write_text("---\nname: deep-qa\n---\n")
         caps = self.run_doctor()["capabilities"]
-        self.assertEqual([c["skill_installed"] for c in caps.values()], [False] * 8)
+        self.assertEqual([c["skill_installed"] for c in caps.values()], [False] * 9)
 
     def test_the_real_skills_folder_holds_the_plugin_skills_the_doctor_can_see(self):      # I9
         # Plan 2 adds surface skills to this folder, so the real folder is checked for what plan 1 ships only:
@@ -483,7 +678,8 @@ class Cli(unittest.TestCase):
         text = render_text(run_checks(make_project(self, {}), {}, which=make_which(), runner=make_runner(), host=host(),
                                       skills_dir=make_project(self, {})))
         for word in ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "kvm", "disk", "memory",
-                     "mac_ssh", "kvm_ssh", "scaleway", "git", "state", "guard", "leases", "web", "android", "ios", "api", "mcp", "cli", "telegram", "security"):
+                     "mac_ssh", "kvm_ssh", "scaleway", "git", "state", "guard", "leases", "gateway_isolation", "zap", "nuclei", "dalfox",
+                     "egress", "web", "android", "ios", "api", "mcp", "cli", "telegram", "security-static", "security-dynamic"):
             self.assertIn(word, text)
 
 

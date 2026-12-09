@@ -205,7 +205,7 @@ codification, top-up) belongs to the surface skills. Set a task to `running` whe
 to `done` when it ends. This version has surface skills for `web`, `api` and the static half of `security`.
 A detected surface whose skill is not installed (the doctor reports `skill_installed`), or that this version does
 not cover (`android`, `ios`, `mcp`, `cli`, `telegram`), gets its task set to `skipped` with the reason
-`no surface skill in this version`. Dynamic security scanning is not in this version either; the report says so.
+`no surface skill in this version`. A done task whose scanners all failed is shown as `failed` in the report, not checked.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task "$TASK" --status skipped --reason "no surface skill in this version"
@@ -242,7 +242,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/report.py" build --run "$RUN" --lang en
 Use `--lang ru` for a Russian report; any other value falls back to English. This writes `report.md`,
 `findings.sarif` and `junit/deep-qa.xml` into the run folder. Besides coverage and findings, the report counts
 the flows by status, lists the origins the browser policy blocked and one row per static scanner (a skipped
-scanner is not a pass), and says that dynamic security is not in this version and that an IP-literal redirect is a residual risk. Replace the verdict marker (an HTML comment
+scanner is not a pass), one row per dynamic scanner under Dynamic scanners with the limits it cannot see past (a replay shows as a replay of its scanner), and says that an IP-literal redirect is a residual risk. Replace the verdict marker (an HTML comment
 at the top of `report.md`) with a short verdict in the user's language. Then check the ledger, take the
 sandbox down (step 11 of [Run](#run)) and close the run:
 

@@ -104,11 +104,11 @@ limit.
 
 ## cache/doctor.json
 
-Written by `doctor.py --save`. Shortened here to two checks and two surfaces; the real file has one entry
-for every check and every surface. Check statuses are `ok`, `warn`, `missing`, `fail` and `n/a`; a
+Written by `doctor.py --save`. Shortened here to two checks and three capabilities; the real file has one entry
+for every check and every capability (the security surface has two: `security-static` and `security-dynamic`). Check statuses are `ok`, `warn`, `missing`, `fail` and `n/a`; a
 capability is `ok`, `limited` or `unavailable`. `skill_installed` says whether the surface skill is
 present, which decides whether a task is skipped as "no surface skill in this version". Environment
-variables are reported as set or not set, never with their values.
+variables are reported as set or not set, never with their values. The report folds the two security capabilities into its one `security` row: the static half's status, `limited` when the dynamic half is not ready.
 
 ```json
 {
@@ -124,10 +124,16 @@ variables are reported as set or not set, never with their values.
       "reason": "no emulator backend: local needs KVM, Java 17+; or set DEEP_QA_KVM_SSH or the Scaleway keys",
       "skill_installed": false
     },
-    "security": {
+    "security-static": {
       "status": "ok",
       "backends": [],
       "reason": "docker available",
+      "skill_installed": false
+    },
+    "security-dynamic": {
+      "status": "limited",
+      "backends": [],
+      "reason": "not ready: zap, nuclei, dalfox, egress; provision.py install --tool NAME for each (the human must agree)",
       "skill_installed": false
     }
   },

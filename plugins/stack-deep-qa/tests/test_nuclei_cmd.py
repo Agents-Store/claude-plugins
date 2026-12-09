@@ -267,7 +267,7 @@ class Nuclei(unittest.TestCase):
         fake_stop = lambda root, run_id, runner=None: (self.egress_calls.append(("stop", run_id)), self.order.append("stop")) and 0
         patches = [mock.patch.object(nuclei_cmd, "RUNNER", self.runner), mock.patch.object(scanrun.egress, "start", fake_start),
                    mock.patch.object(scanrun.egress, "stop", fake_stop), mock.patch.dict(os.environ, {**TOKENS, **(env or {})}),
-                   mock.patch.object(scanrun.static_scan, "_note", lambda root, run, detail: self.notes.append(dict(detail))),
+                   mock.patch.object(scanrun.common, "note", lambda root, run, detail, *, surface: self.notes.append(dict(detail))),
                    mock.patch.object(provision, "release_path", lambda name, lock, environ: self.templates),
                    mock.patch("sys.stdout", out)]
         if judge is not None:
@@ -453,7 +453,7 @@ class Nuclei(unittest.TestCase):
                                 sha256=LOCK["tools"]["nuclei-templates"]["assets"]["linux-x86_64"]["sha256"])
         out = io.StringIO()
         with mock.patch.object(nuclei_cmd, "RUNNER", self.runner), mock.patch.dict(os.environ, {**TOKENS, **env}), mock.patch("sys.stdout", out), \
-                mock.patch.object(scanrun.static_scan, "_note", lambda root, run, detail: self.notes.append(dict(detail))):
+                mock.patch.object(scanrun.common, "note", lambda root, run, detail, *, surface: self.notes.append(dict(detail))):
             rc = nuclei_cmd.main(["--root", str(self.root), *self.nuclei()])
         self.assertEqual(rc, 0)
         self.assertIn(str(folder) + ":/templates:ro", self.guard_argv)
@@ -869,7 +869,7 @@ class Nuclei(unittest.TestCase):
         def noisy(argv, **kw):
             code, out, e = original(argv, **kw)
             return (code, out, "denied: Authorization: Bearer tok-alice-example") if code == 125 else (code, out, e)
-        with mock.patch.object(nuclei_cmd, "RUNNER", noisy), mock.patch.object(scanrun.static_scan, "_note", lambda r, i, d: self.notes.append(dict(d))), \
+        with mock.patch.object(nuclei_cmd, "RUNNER", noisy), mock.patch.object(scanrun.common, "note", lambda r, i, d, *, surface: self.notes.append(dict(d))), \
                 mock.patch.dict(os.environ, TOKENS), mock.patch("sys.stderr", err):
             nuclei_cmd.main(["--root", str(self.root), *self.nuclei("--role", "alice")])
         self.assertNotIn("tok-alice-example", err.getvalue())

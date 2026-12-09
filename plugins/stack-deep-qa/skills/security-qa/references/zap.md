@@ -26,8 +26,8 @@ Install needs the human's yes. `--dry-run` prints the guard command and creates 
 | `--openapi FILE` or `URL` | an OpenAPI file inside the project (a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`; it is mounted read-only) or a URL on the target's origin. The import's `targetUrl` is the target: the spec's own `servers` are ignored |
 | `--graphql URL` | a GraphQL endpoint on the target's origin (introspection) |
 | `--role ROLE` | the role's token goes to ZAP as `Authorization: Bearer ...`, for the target host only |
-| `--ajax` | add the AJAX spider (Firefox in the image); off by default, because it is slow and a plain crawl is enough for most APIs. It makes ZAP's home folder executable for that run (see below) |
-| `--max-minutes N` | time budget, 1 to 240 (baseline 10, full 30); every job is capped and the plan has a hard stop after them |
+| `--ajax` | add the AJAX spider (Firefox in the image: the doctor's `zap` row says whether the pinned image has it, from a no-network `firefox-esr --version` run, so pass `--ajax` only when it does); off by default, because it is slow and a plain crawl is enough for most APIs. It makes ZAP's home folder executable for that run (see below) |
+| `--max-minutes N` | time budget, 1 to 240 (baseline 10, full 30); every job is capped and the plan has a hard stop after them. Every job is capped at one minute at least, so a budget below the jobs' floor is refused with exit 2 and a message naming the floor (baseline 2, full 3, one more with `--ajax`): the plan would otherwise spend the floor, not the minutes you asked for |
 
 ## Where the traffic goes
 

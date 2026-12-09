@@ -17,6 +17,11 @@ Per-surface limits count guarded actions (`action.start` entries plus the `count
 entries in the run's ledger) and tokens. A dash means no limit. iOS takes Android's numbers
 (the author's call).
 
+The security budget of 60 actions counts the guarded dynamic runs only: one for each ZAP, Nuclei or dalfox run and
+one for each replay of a candidate (a candidate needs two reproductions, so 60 covers about twenty candidates and the
+scans around them). Static scanners and ledger notes are not actions. Like every number here it is a starting
+hypothesis for the pilots to calibrate.
+
 | Surface | Actions | Tokens |
 |---|---|---|
 | web | 150 | 2,000,000 |
@@ -26,4 +31,4 @@ entries in the run's ledger) and tokens. A dash means no limit. iOS takes Androi
 | mcp | 300 | — |
 | cli | 300 | — |
 | telegram | 80 | — |
-| security | — | — |
+| security | 60 | — |

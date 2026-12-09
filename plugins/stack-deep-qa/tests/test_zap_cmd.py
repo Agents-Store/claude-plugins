@@ -364,7 +364,7 @@ class Zap(unittest.TestCase):
         fake_stop = lambda root, run_id, runner=None: (self.egress_calls.append(("stop", run_id)), self.order.append("stop")) and 0
         with mock.patch.object(zap_cmd, "RUNNER", self.runner), mock.patch.object(scanrun.egress, "start", fake_start), \
                 mock.patch.object(scanrun.egress, "stop", fake_stop), mock.patch.dict(os.environ, {**TOKENS, **(env or {})}), \
-                mock.patch.object(scanrun.static_scan, "_note", lambda root, run, detail: self.notes.append(dict(detail))), \
+                mock.patch.object(scanrun.common, "note", lambda root, run, detail, *, surface: self.notes.append(dict(detail))), \
                 mock.patch("sys.stdout", out):
             rc = zap_cmd.main(["--root", str(self.root), *args, *(["--dry-run"] if dry else [])])
         return rc, out.getvalue()
@@ -591,6 +591,34 @@ class Zap(unittest.TestCase):
         self.assertEqual(self.main(*self.zap("--max-minutes", "0"), dry=True)[0], 2)
         self.assertEqual(self.main(*self.zap("--max-minutes", "9999"), dry=True)[0], 2)
         self.assertEqual(self.main(*self.zap("--mode", "exploit"), dry=True)[0], 2)
+
+    def test_a_budget_below_the_floor_of_the_jobs_is_refused_naming_the_floor(self):
+        # every job is capped at one minute at least, so a smaller budget would spend more than it says
+        floors = {("baseline", False): 2, ("baseline", True): 3, ("full", False): 3, ("full", True): 4}
+        for (mode, ajax), floor in floors.items():
+            self.assertEqual(zap_cmd.min_minutes(mode, ajax), floor, (mode, ajax))
+            self.assertEqual(zap_cmd.budget(mode, ajax, floor)["total"], floor)              # at the floor, the plan spends exactly it
+            with self.assertRaises(ValueError) as caught:
+                zap_cmd.budget(mode, ajax, floor - 1)
+            self.assertIn("at least %d minutes" % floor, str(caught.exception))
+            self.assertIn(mode, str(caught.exception))
+        for minutes in range(zap_cmd.min_minutes("full", True), 60):                           # never more than asked, from the floor up
+            for mode in zap_cmd.MODES:
+                for ajax in (False, True):
+                    if minutes >= zap_cmd.min_minutes(mode, ajax):
+                        self.assertLessEqual(zap_cmd.budget(mode, ajax, minutes)["total"], minutes, (mode, ajax, minutes))
+
+    def test_the_command_refuses_a_budget_below_the_floor_with_exit_2_and_creates_nothing(self):
+        for extra, floor in ((("--max-minutes", "1"), 3), (("--max-minutes", "2"), 3), (("--ajax", "--max-minutes", "3"), 4),
+                             (("--mode", "baseline", "--max-minutes", "1"), 2)):
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err):
+                rc, _out = self.main(*self.zap(*extra))
+            self.assertEqual(rc, 2, extra)
+            self.assertIn("at least %d minutes" % floor, err.getvalue(), extra)
+        self.assertFalse((self.run_dir / "dast").exists())
+        self.assertEqual([a for a in self.seen if "qa_guard.py" in " ".join(a[:3])], [])
+        self.assertEqual(self.main(*self.zap("--max-minutes", "3"), dry=True)[0], 0)             # the floor itself is allowed
 
     def test_the_runner_waits_longer_than_the_plan_and_the_guard_a_little_less(self):
         self.main(*self.zap("--max-minutes", "10"))

@@ -372,12 +372,32 @@ class Budget(unittest.TestCase):
         self.assertTrue(b["surfaces"]["android"]["exhausted"])
         self.assertFalse(b["run"]["exhausted"])
 
-    def test_a_surface_without_limits_is_never_exhausted(self):
+    def test_the_security_surface_has_a_dynamic_budget_of_guarded_runs(self):
+        self.assertEqual(SURFACE_LIMITS["security"], {"actions": 60})          # one action per ZAP, Nuclei or dalfox run and per replay
         _, run = self.run_dir()
-        for _ in range(500):
+        for _ in range(59):
             ledger.append(run / "ledger.jsonl", "action.start", {"surface": "security"})
         s = budget(run, "security")["surfaces"]["security"]
-        self.assertEqual((s["actions"], s["limit"], s["exhausted"]), (500, None, False))
+        self.assertEqual((s["actions"], s["limit"], s["exhausted"]), (59, 60, False))
+        ledger.append(run / "ledger.jsonl", "action.start", {"surface": "security"})
+        s = budget(run, "security")["surfaces"]["security"]
+        self.assertEqual((s["actions"], s["limit"], s["exhausted"]), (60, 60, True))
+        self.assertIsNone(s["token_limit"])                                    # the static scanners are not model work
+
+    def test_ledger_notes_do_not_spend_the_security_budget(self):
+        _, run = self.run_dir()
+        for _ in range(100):
+            ledger.append(run / "ledger.jsonl", "note", {"surface": "security", "detail": {"scanner": "trivy", "status": "ran"}})
+        self.assertFalse(budget(run, "security")["surfaces"]["security"]["exhausted"])
+
+    def test_a_surface_without_a_token_limit_is_never_exhausted_by_tokens(self):
+        _, run = self.run_dir()
+        for surface in ("api", "mcp", "cli", "telegram", "security"):
+            ledger.append(run / "ledger.jsonl", "model.stage", {"surface": surface, "tokens": 3_000_000})
+        for surface in ("api", "mcp", "cli", "telegram", "security"):
+            s = budget(run, surface)["surfaces"][surface]
+            self.assertIsNone(s["token_limit"])
+            self.assertFalse(s["exhausted"], surface)
 
     def test_unknown_surface_is_refused(self):
         _, run = self.run_dir()

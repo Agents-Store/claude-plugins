@@ -327,11 +327,40 @@ def _docker_state(name: str, entry: dict, runner: Runner) -> Tuple[bool, str]:
     return False, "image present but not at the pinned digest"
 
 
-def status(lock: dict, environ: Mapping[str, str], runner: Runner) -> List[dict]:
+IMAGE_LIST_FORMAT = "{{.Repository}}@{{.Digest}}"
+
+
+def image_listing(runner: Runner) -> Optional[List[str]]:
+    """Every image of the engine as `repository@digest`, from ONE `docker image ls` (None when the engine does not answer).
+
+    An image pulled by digest has no tag, and a tagged one keeps its manifest digest, so a pinned `image_ref` is in this list
+    exactly when `docker image inspect` would find it with that digest in `RepoDigests`. The doctor reads it once for all
+    the pinned images instead of inspecting each."""
+    code, out, _err = runner(["docker", "image", "ls", "--digests", "--format", IMAGE_LIST_FORMAT], timeout=60.0)
+    if code != 0:
+        return None
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def _listed_state(entry: dict, listed: Optional[Sequence[str]]) -> Tuple[bool, str]:
+    """`_docker_state` answered from an `image_listing` instead of one inspect per image."""
+    if listed is None:
+        return False, "the engine did not list its images"
+    if "%s@%s" % (entry["image"], entry["digest"]) in listed:
+        return True, "image present"
+    if any(item.startswith(entry["image"] + "@") for item in listed):
+        return False, "image present but not at the pinned digest"
+    return False, "image not pulled"
+
+
+def status(lock: dict, environ: Mapping[str, str], runner: Runner, listed: Optional[Sequence[str]] = None,
+           use_listing: bool = False) -> List[dict]:
+    """One row per pinned tool. A container image is read with one `docker image inspect` each, or, with `use_listing`, from
+    `listed` (an `image_listing`, None when the engine did not answer) with no further command."""
     rows = []
     for name, entry in lock["tools"].items():
         if entry["source"] == "docker":
-            installed, detail = _docker_state(name, entry, runner)
+            installed, detail = _listed_state(entry, listed) if use_listing else _docker_state(name, entry, runner)
         else:
             installed, detail = _file_state(name, entry, lock, environ)
         rows.append({"name": name, "version": entry["version"], "source": entry["source"],

@@ -81,7 +81,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 _HERE = Path(__file__).resolve().parent
-for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts", _HERE.parents[1] / "security-qa" / "scripts"):
+for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
@@ -110,6 +110,7 @@ MAX_CELLS = 40000
 MAX_ID_LEN = 128
 MAX_MATRIX_BYTES = 32 * 1024 * 1024
 MATRIX_PARTS = ("api", "matrix")
+NOTE_SURFACE = "api"            # the ledger surface of the matrix's notes: the report counts them against the api surface
 MATRIX_NAME = "matrix.json"
 RESULTS_NAME = "results.json"
 RESULTS_SCHEMA = "deep-qa/role-matrix-results@1"
@@ -865,7 +866,7 @@ def _record(root: Path, run_id: str, started: float, *, code: int, results: int,
         detail["error"] = secrets_scrub.scrub(error)[:300]
     if replay:
         detail["replay"] = True
-    scanrun.note(root, run_id, detail)
+    scanrun.note(root, run_id, detail, surface=NOTE_SURFACE)
 
 
 def _base_of(value: str) -> Tuple[str, str, int]:
