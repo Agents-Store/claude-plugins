@@ -36,6 +36,11 @@ _ROOTS = "|".join(re.escape("/" + name) for name in ("root", "tmp", "home", "var
 # the text becomes "demo response body"
 _BASE64 = re.compile(r"(?<![A-Za-z0-9+/=])(?=[A-Za-z0-9+/]*[A-Z])(?=[A-Za-z0-9+/]*[a-z])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/=])")
 _BASE64_DEMO = "ZGVtbyByZXNwb25zZSBib2R5"
+# real people named in the text of a demo target (a product description of Juice Shop credits its author): the plugin ships demo
+# data only, so the name becomes a demo name; the pattern holds the name in parts, as the gate hunts names in prose
+# (an author in a product text, a reporter named in an advisory text, a character of a shop description)
+_PEOPLE = re.compile(r"Bj(?:ö|oe|o)rn\s+Kimminich|Liyuan\s+Chen|Uncle\s+Dittmeyer")
+_DEMO_PERSON = "Alex Example"
 _URL_HOST = re.compile(r"(https?://)([A-Za-z0-9.-]+)")
 _VENDOR_RULE = re.compile(r"(?i)\b(?:mistral|deepseek|gemini|claude|llama|gpt-?\d)[A-Za-z0-9.]*-api-key")
 _ABS_PATH = re.compile(r"(?:%s)(?:/[A-Za-z0-9._@+-]+)+" % _ROOTS)
@@ -71,6 +76,7 @@ def rewrite(text: str) -> str:
     text = _JWT.sub("eyJdemo.demo.demo", text)
     text = _BEARER.sub(r"\1\2demo-token", text)
     text = _ROLE_TOKEN.sub("demo-token", text)
+    text = _PEOPLE.sub(_DEMO_PERSON, text)
     text = _BASE64.sub(_BASE64_DEMO, text)
     text = _URL_HOST.sub(_site, text)
     text = _VENDOR_RULE.sub("vendor-api-key", text)

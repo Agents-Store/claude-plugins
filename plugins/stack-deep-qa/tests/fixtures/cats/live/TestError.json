@@ -78,7 +78,7 @@
         {
           "id": 2,
           "name": "Orange Juice (1000ml)",
-          "description": "Made from oranges hand-picked by Uncle Dittmeyer.",
+          "description": "Made from oranges hand-picked by Alex Example.",
           "price": 2.99,
           "deluxePrice": 2.49,
           "image": "orange_juice.jpg",
@@ -750,7 +750,7 @@
         {
           "id": 32,
           "name": "Pwning OWASP Juice Shop",
-          "description": "<em>The official Companion Guide</em> by Björn Kimminich available <a href=\"https://docs.example.test/juice-shop\">for free on LeanPub</a> and also <a href=\"https://docs.example.test\">readable online</a>!",
+          "description": "<em>The official Companion Guide</em> by Alex Example available <a href=\"https://docs.example.test/juice-shop\">for free on LeanPub</a> and also <a href=\"https://docs.example.test\">readable online</a>!",
           "price": 5.99,
           "deluxePrice": 5.99,
           "image": "cover_small.jpg",
