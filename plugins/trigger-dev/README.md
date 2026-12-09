@@ -15,7 +15,7 @@ Trigger.dev development plugin for Agents Store. Comprehensive knowledge for dev
 | **realtime** | React hooks, streaming AI responses, wait tokens, live dashboards; handing a run token to a Next.js browser against a self-hosted server (`baseURL`, token lifetime, `refreshAccessToken`) |
 | **deployment** | Deploy to staging/prod/preview, CI/CD with a pinned CLI, version skew protection, self-hosted Docker (ClickHouse, s2, generated secrets) and Helm |
 | **cli-recipes** | CLI commands — dev server, deploy, profiles, env vars, runs, reports, `install-mcp`, `mcp`, agent skills |
-| **mcp-patterns** | All 41 MCP tools across 13 categories — tasks, runs, deploys, profiles, query/analytics, reports, dev server, managed prompts, agent chat, session channels, feedback; REST Management API |
+| **mcp-patterns** | All 55 MCP tools of CLI 4.9 across 15 categories — tasks, runs, deploys, profiles, query/analytics, reports, dev server, managed prompts, agent chat, session channels, alerts, hosted webhooks, feedback; REST Management API |
 | **observability** | TRQL queries (`runs`/`metrics`/`llm_metrics`), built-in + custom dashboards, automatic LLM cost tracking, span details |
 | **managed-prompts** | `prompts.define()` and `resolve()`, prompt versioning — promote code versions, create/update/remove dashboard overrides, reactivate historical versions |
 | **troubleshoot** | Common errors, self-hosted diagnostics, Docker debugging, TRQL limits |
@@ -61,10 +61,10 @@ Each environment has its own secret key. The three per-environment variables hol
 
 ## Key Technologies
 
-- **Platform**: Trigger.dev v4 self-hosted (Docker or Helm), baseline server 4.4.4; reference CLI/SDK 4.7.2
+- **Platform**: Trigger.dev v4 self-hosted (Docker or Helm), baseline server 4.4.4; reference CLI/SDK 4.9.4
 - **SDK**: `@trigger.dev/sdk` (import from `@trigger.dev/sdk`)
 - **CLI**: `npx trigger.dev@latest` (dev, deploy, promote, env, runs, projects, report, mcp, install-mcp, skills, whoami, list-profiles, switch, update)
-- **MCP**: Official MCP server — 41 tools; `--readonly` and `--dev-only` are flags of `trigger.dev mcp`; install it via `npx trigger.dev@latest install-mcp`
+- **MCP**: Official MCP server — 55 tools in CLI 4.9.4 (41 in 4.7.2); `--readonly` and `--dev-only` are flags of `trigger.dev mcp`; install it via `npx trigger.dev@latest install-mcp`
 - **React**: `@trigger.dev/react-hooks` (useRealtimeRun, useRealtimeStream)
 - **Agent skills**: `npx trigger.dev@latest skills` (5 official skills; `install-rules` is an alias) or `npx skills add triggerdotdev/skills`
 - **TRQL**: SQL-style query language over ClickHouse — tables `runs`, `metrics`, `llm_metrics`
@@ -75,7 +75,7 @@ Content built from official Trigger.dev documentation plus MCP tool-schema intro
 - https://trigger.dev/docs — Official documentation
 - https://trigger.dev/docs/skills — Official AI skills
 - https://trigger.dev/docs/mcp-introduction — MCP install (the page attributes `--readonly` to `install-mcp`; the CLI help shows it only on `mcp`)
-- https://trigger.dev/docs/mcp-tools — MCP tools reference (documents fewer tools than the 41 the server exposes; the plugin reference covers all 41)
+- https://trigger.dev/docs/mcp-tools — MCP tools reference (documents fewer tools than the CLI registers; the plugin covers all of them)
 - https://trigger.dev/docs/observability/query — TRQL
 - https://trigger.dev/docs/observability/dashboards — Dashboards
 - https://trigger.dev/changelog/v4-4-4 — 11 new MCP tools, TTL defaults, LLM cost tracking
@@ -86,5 +86,5 @@ Content built from official Trigger.dev documentation plus MCP tool-schema intro
 - https://trigger.dev/docs/ai/prompts — Managed prompts SDK
 - https://trigger.dev/docs/concurrency — Concurrency and named limits
 - https://github.com/triggerdotdev/skills — Official skills repository
-- MCP tool schemas — introspected from `npx trigger.dev@latest mcp` (41 tools)
-- `@trigger.dev/sdk`, `trigger.dev` and `@trigger.dev/build` 4.7.2 packages (docs ship inside `@trigger.dev/sdk`)
+- MCP tool schemas — introspected from `npx trigger.dev@latest mcp` (41 tools in CLI 4.7.2) and the tool registry of the `trigger.dev` 4.9.4 package (55 tools)
+- `@trigger.dev/sdk`, `trigger.dev` and `@trigger.dev/build` 4.7.2 packages (docs ship inside `@trigger.dev/sdk`); `trigger.dev` and `@trigger.dev/sdk` 4.9.4 for the 2026-12 refresh
