@@ -78,7 +78,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" cats --run "$RUN
 ```
 
 5. **Hurl flows** for what the spec cannot say: a login, then an order, then a check on the order. One file per flow;
-   the gate refuses a file that could leave the base URL. See [hurl](references/hurl.md).
+   the gate refuses a file that could leave the base URL. See [hurl](references/hurl.md). File bodies and file parts (`file,<path>;`) are refused: upload tests through the Hurl wrapper are not supported in this
+   version.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" hurl --run "$RUN" --target "$BASE" --file flows/orders.hurl --role alice

@@ -478,6 +478,61 @@ class Api(ApiBase):
             with self.assertRaises(api_cmd.Refused, msg=text):
                 api_cmd.check_hurl(text)
 
+    def test_file_bodies_and_file_parts_are_refused_everywhere(self):         # task 12 fix round, ruling 1
+        """Hurl 8.1.0 reads `file,<path>;` from disk and sends it (the pinned image is given no --file-root; it answered
+        "Unauthorized file access" for /etc/passwd only because of its own default): a file body or a file part must never reach a
+        run, wherever it stands, so a mounted file (the private role-token file) cannot leave."""
+        post, get = "POST {{base_url}}/x\n", "GET {{base_url}}/x\n"
+        for text in (post + "file,/etc/passwd;\nHTTP 201\n",
+                     post + "file,data.json;\nHTTP 201\n",
+                     post + "Content-Type: text/plain\nfile,/etc/passwd;\nHTTP 201\n",
+                     post + "[Multipart]\nf: file,/etc/passwd;\nHTTP 201\n",
+                     post + "[Multipart]\nf:file,x.png; image/png\nHTTP 201\n",
+                     post + "[Multipart]\nf:\tfile,/etc/passwd;\nHTTP 201\n",
+                     post + "[Multipart] # c\nf: file,{{path}};\nHTTP 201\n",
+                     post + "[Form]\nf: file,/etc/passwd;\nHTTP 201\n",
+                     post + "[Options]\ncompressed: true\nfile,/etc/passwd;\nHTTP 201\n",
+                     post + "[Cookies]\na: {{v}}\nfile,/etc/passwd;\nHTTP 201\n",
+                     post + "  file,/etc/passwd; # c\nHTTP 201\n",
+                     post + "FILE,/etc/passwd;\nHTTP 201\n",
+                     post + "file,{{path}};\nHTTP 201\n",
+                     get + "HTTP 200\nfile,/etc/passwd;\n",
+                     get + "HTTP 200\n[Asserts]\nstatus == 200\nfile,/etc/passwd;\n",
+                     get + "HTTP 200\n[Captures]\nid: jsonpath \"$.id\"\nfile,/etc/passwd;\n"):
+            with self.assertRaises(api_cmd.Refused, msg=text) as raised:
+                api_cmd.check_hurl(text)
+            self.assertIn("file bodies and file parts", str(raised.exception), text)
+            self.assertIn("not supported by the plugin's Hurl runs", str(raised.exception), text)
+        for text in (post + "[Multipart]\nfile: abc\nHTTP 201\n",                   # a field that is called `file` is no file part
+                     post + '{"a": "file,/etc/passwd;"}\nHTTP 201\n',                # text inside a JSON string is no body
+                     post + "[Form]\nnote: profile,x\nHTTP 201\n"):
+            self.assertEqual(api_cmd.check_hurl(text), "mutate", text)
+
+    def test_a_body_after_a_section_is_body_text_not_an_option(self):         # task 12 fix round, ruling 3
+        """Hurl 8.1.0 parses `[Options]` + `compressed: true` + `{"a": 1}` (with or without a blank line, and the same after
+        `[Cookies]` and `[BasicAuth]`) as options plus a JSON body, a backtick or XML body, a JSON string, `base64,` or `hex,`."""
+        post = "POST {{base_url}}/x\n"
+        for section in ("[Options]\ncompressed: true", "[Options] # c\ncompressed: true", "[Cookies]\nsid: {{v}}", "[BasicAuth]\nbob: {{pw}}",
+                        "[Options]\ncompressed: true\n# a note"):
+            for body in ('{"a": 1}', '  {"a": 1}', '{\n  "a": 1\n}', "```\nhello\n```", "`hello`", "<a>1</a>", "base64,AAEC;",
+                         "hex,0001;"):
+                for gap in ("", "\n"):
+                    text = post + section + "\n" + gap + body + "\nHTTP 200\n"
+                    self.assertEqual(api_cmd.check_hurl(text), "mutate", text)
+        # the body is not an option, but an option is still one: the gate keeps reading the entries that come before the body
+        for text in (post + "[Options]\nlocation: true\n{\"a\": 1}\nHTTP 200\n",
+                     post + "[Options]\ncompressed: true\n\nlocation: true\n{\"a\": 1}\nHTTP 200\n",
+                     post + "[Options]\ncompressed: true\n{\"a\": 1}\n[Options]\nlocation: true\nHTTP 200\n",     # a second header after the body
+                     post + "[Options]\ncompressed: true\n123\nHTTP 200\n",                   # not a body start the gate knows
+                     post + '[Options]\ncompressed: true\n"abc"\nHTTP 200\n',
+                     post + "[Cookies]\n{{n}}: abcdef0123456789\n{\"a\": 1}\nHTTP 200\n",        # `{{name}}` is a cookie in Hurl, not a body
+                     post + "[Cookies]\n{{n}}: abcdef0123456789\nHTTP 200\n",
+                     post + "[Cookies]\nsid: abcdef0123456789\n{\"a\": 1}\nHTTP 200\n",
+                     post + "[BasicAuth]\nbob: hunter2hunter2xx\n{\"a\": 1}\nHTTP 200\n"):
+            with self.assertRaises(api_cmd.Refused, msg=text):
+                api_cmd.check_hurl(text)
+        self.assertEqual(api_cmd.check_hurl(post + "[Options]\ncompressed: true\n\nmax-time: 10\n{\"a\": 1}\nHTTP 200\n"), "mutate")
+
     def test_a_json_array_body_does_not_end_the_header_rules(self):
         """A body line is not a header, so the lines under a body are read as before: a request line, a header-shaped line
         and a credential in a header still count (Hurl 8.1.0 starts a new entry at a request line after a body)."""

@@ -278,6 +278,13 @@ class DocumentedCommands(unittest.TestCase):
                        "Hurl against a running target"):
             self.assertIn(needle, run_section)
 
+    def test_the_hurl_reference_says_uploads_are_not_supported(self):         # task 12 fix round, ruling 1
+        text = " ".join((PLUGIN / "skills/api-qa/references/hurl.md").read_text(encoding="utf-8").split())
+        skill = " ".join((PLUGIN / "skills/api-qa/SKILL.md").read_text(encoding="utf-8").split())
+        for needle in ("file,<path>;", "not supported", "upload"):
+            self.assertIn(needle, text)
+        self.assertIn("upload tests through the Hurl wrapper are not supported", skill)
+
     def test_console_fences_parse(self):                                          # triage 258
         count = 0
         for path, line in console_lines():

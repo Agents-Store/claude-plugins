@@ -158,6 +158,15 @@ _HTTP_START_RE = re.compile(r"[ \t]*HTTP(?:[/ \t#]|$)")            # anything el
 # inside the brackets
 _SECTION_LINE_RE = re.compile(r"[ \t]*\[([A-Za-z0-9]+)\][ \t]*(?:#.*)?")
 _SECTION_OPENING_RE = re.compile(r"\s*\[\s*([A-Za-z0-9]+)")        # how a line that is no clean header may still open like one
+# A body of `file,<path>;` and a `name: file,<path>;` part of [Multipart] or [Form]: Hurl reads the file named (the pinned image is given no
+# --file-root, so it answers "Unauthorized file access" outside the file's own folder, and a file inside the run folder, the private role
+# token file included, would be sent to the target); the plugin's Hurl runs do not support file bodies at all
+_FILE_BODY_RE = re.compile(r"[ \t]*file[ \t]*,", re.I)
+_FILE_PART_RE = re.compile(r"[ \t]*[^:\s][^:]*:[ \t]*file[ \t]*,", re.I)
+# the first characters of a body that follows a section's entries (a JSON object, XML, a backtick string, `base64,` or `hex,`):
+# Hurl 8.1.0 tries a body before an entry, after `[Options]`, `[Cookies]` and `[BasicAuth]` too, with or without a blank line between.
+# `{{` is no body: Hurl reads `{{name}}: value` as a cookie, so it stays an entry and is checked as one
+_BODY_START_RE = re.compile(r"[ \t]*(?:\{(?!\{)|[<`]|(?:base64|hex)[ \t]*,)", re.I)
 _OPTION_LINE_RE = re.compile(r"[ \t]*([A-Za-z0-9._-]+)[ \t]*:(.*)")
 _REFERENCES_ONLY_RE = re.compile(r"\{\{[ \t]*[A-Za-z_][A-Za-z0-9_.-]*[ \t]*\}\}(?::\{\{[ \t]*[A-Za-z_][A-Za-z0-9_.-]*[ \t]*\}\})?")
 _CAPTURE_BASE_RE = re.compile(r"[ \t]*base_url[ \t]*:")
@@ -187,7 +196,9 @@ def check_hurl(text: str) -> str:
     open a line such as `[3]` is a body line, while `[3]` as the first line of a body is refused (Hurl refuses it too); a line
     that holds a section name stays a header wherever it stands. A request line is read wherever it stands, body or not (Hurl
     starts a new entry at one). The file may still be refused by Hurl itself (it parses a whole file before it sends the first
-    request); this function only decides what the plugin lets through.
+    request); this function only decides what the plugin lets through. A body of `file,<path>;` and a file part of `[Multipart]` or
+    `[Form]` are refused everywhere (the plugin's Hurl runs do not support file bodies). After the entries of `[Options]`, `[Cookies]` or
+    `[BasicAuth]` a line that starts a body (`_BODY_START_RE`) ends the entries instead of being read as one.
 
     An `[Options]` key outside `HURL_ALLOWED_OPTIONS`, a capture named `base_url`, a line that starts with `--` and a literal
     credential in a request header, `[BasicAuth]` or `[Cookies]` (every value there is a `{{name}}` reference, as the masker cannot
@@ -209,6 +220,9 @@ def check_hurl(text: str) -> str:
             raise Refused("%s holds a control character" % where)
         if line.strip().startswith("--"):
             raise Refused("%s looks like a command-line option: %s" % (where, plain_text(line.strip(), 60)))
+        if _FILE_BODY_RE.match(line) or (section in ("multipart", "form") and _FILE_PART_RE.match(line)):
+            raise Refused("%s: file bodies and file parts (file,<path>;) are not supported by the plugin's Hurl runs: %s"
+                          % (where, plain_text(line.strip(), 60)))
         request = _REQUEST_LINE_RE.fullmatch(line)
         if _RESPONSE_LINE_RE.fullmatch(line) is not None:
             section, headers, place, body = None, False, "response", False
@@ -241,6 +255,8 @@ def check_hurl(text: str) -> str:
                 raise Refused("%s: a line that starts with '[' is a section header or a body, and no request is open: %s"
                               % (where, plain_text(line.strip(), 60)))
             section, headers, body = None, False, True      # a body line (a JSON array): its lines are not options or headers
+        elif section in ("options", "basicauth", "cookies") and _BODY_START_RE.match(line) is not None:
+            section, headers, body = None, False, True     # the body that follows the section's entries, not one of them
         elif section == "options":
             if line.lstrip().startswith("#"):
                 continue

@@ -40,6 +40,16 @@ file must live inside the project (a file elsewhere is refused with exit 2: copy
   file the gate accepts can still be a parse error there (a section twice, an object body followed by a section, two lines in
   `[BasicAuth]`, `[1]x`), which ends with Hurl's exit 2 and no traffic. A line in a multi-line string (backticks) or XML body that
   looks like a request line, a header or an option is read as one and may be refused.
+- File bodies are refused everywhere: a line that starts with `file,` (a request or response body, in `[Options]`, `[Cookies]` or any
+  other place) and a `name: file,<path>;` part in `[Multipart]` or `[Form]`. Hurl 8.1.0 reads the named file and sends it, the run
+  gives it no `--file-root`, and a file mounted into the container (the private role-token file) must never reach a target, so upload
+  tests through the Hurl wrapper are not supported in this version; send an upload from your own test code. A text line that merely
+  contains `file,` inside a JSON string is no body and passes.
+- A body that follows a section's entries is body text, not an option: after `[Options]`, `[Cookies]` or `[BasicAuth]` (with or without a
+  blank line) a line that starts with `{` (not `{{`), `<`, a backtick, `base64,` or `hex,` ends the entries. Hurl 8.1.0 parses
+  `[Options]` + `compressed: true` + `{"a": 1}` as the option and a JSON body; `{{name}}: value` stays a cookie entry there and is
+  checked as one. A body that starts with a JSON string, a bare number, `true` or `null` after a section is refused (the gate does not know it as a
+  body start; a quoted cookie name is a parse error in Hurl anyway).
 - How these rules were checked: Hurl 8.1.0 has no dry-run option, so each case ran in the pinned image on a container with no network
   (`hurl --test --variable base_url=...`, and `hurlfmt --out json` for the parsed structure). Exit 2 is a parse error; exit 3 with
   "Could not resolve host" is a clean parse that found no route, so nothing was sent. Re-check a rule the same way after a Hurl bump.
