@@ -61,7 +61,10 @@ writes an `action.refused` entry, when:
   `http://`, `https://`, `ws://` or `wss://`, in any case, anywhere in an argument (`-uhttp://host` too);
   a scheme-relative `//host` counts at the start of an argument or right after an `=`. It runs to the
   next white space, quote or comma, or to where the next URL starts, and a candidate that does not
-  parse is refused. An IP literal, with or without a port, counts as a whole argument or after an `=`;
+  parse is refused. An IP literal, with or without a port, counts as a whole argument or after an `=`. One URL is never read as a
+  target: exactly `http://qa-<run>-egress:3128`, with at most one trailing `/`, where `<run>` is the run id of this guarded run. It is
+  the per-run egress proxy that a wrapper started, which a scanner's own proxy option names; another run's proxy, another port,
+  `https`, a path, user-info, a query, a fragment, a different case and a guarded run without a run id all stay targets;
 - the rate limit would make it wait longer than five minutes (`rate-limited`).
 
 Otherwise it takes a token from the target's bucket (`third-party` at the default rate for a

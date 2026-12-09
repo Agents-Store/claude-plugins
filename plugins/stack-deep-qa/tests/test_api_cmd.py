@@ -934,6 +934,25 @@ class Staging(ApiBase):
             self.assertEqual(rc, 0, (command, out))
             self.assertEqual(self.tail(json.loads(out))[self.tail(json.loads(out)).index("--network") + 1], EGRESS_IN)
 
+    def test_hurl_reads_of_a_declared_third_party_origin_run_through_the_proxy(self):       # ruling J2
+        (self.root / ".deep-qa/scope.yml").write_text(STAGING_SCOPE + "third_party:\n  - https://cdn.example.test\n")
+        confirm_scope(self.root, RUN)
+        rc, out = self.main("hurl", "--run", RUN, "--target", "https://cdn.example.test", "--file", "ok.hurl", "--dry-run")   # the real judge
+        self.assertEqual(rc, 0, out)
+        tail = self.tail(json.loads(out))
+        self.assertEqual(tail[tail.index("--network") + 1], EGRESS_IN)
+        self.assertNotIn("bridge", " ".join(tail))
+        rc, _ = self.main("hurl", "--run", RUN, "--target", "https://cdn.example.test", "--file", "ok.hurl")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.egress_calls[0][2], [egress.Allowed("cdn.example.test", 443)])
+        # the guard denies a third-party origin for anything but a read, so nothing else gets a route
+        (self.root / "post.hurl").write_text((HURL / "post.hurl").read_text())
+        self.egress_calls.clear()
+        self.assertEqual(self.main("hurl", "--run", RUN, "--target", "https://cdn.example.test", "--file", "post.hurl", "--dry-run")[0], 4)
+        for command in ("schemathesis", "cats"):
+            self.assertEqual(self.main(command, "--run", RUN, "--target", "https://cdn.example.test", "--spec", "openapi.json", "--dry-run")[0], 4)
+        self.assertEqual(self.egress_calls, [])
+
     def test_the_class_and_the_scope_still_decide_for_hurl(self):
         confirm_scope(self.root, RUN)
         (self.root / "post.hurl").write_text((HURL / "post.hurl").read_text())

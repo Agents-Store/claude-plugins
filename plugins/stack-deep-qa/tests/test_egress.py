@@ -596,10 +596,18 @@ class AllowedFor(unittest.TestCase):
                                          "https://www.example.test", "https://elsewhere.example.test",
                                          "https://cdn.example.test"], "active-scan", judge)
         # staging: allowed. api: the class `active-scan` is not in its classes. www: production needs approval (`ask`).
-        # elsewhere: not in the scope. cdn: a third party is observe-only, and has no target of its own.
+        # elsewhere: not in the scope. cdn: a third party is observe-only, so the guard denies it for an active scan.
         self.assertEqual(got, [egress.Allowed("staging.example.test", 443)])
         asked = [t for t, _ in judge.asked]
         self.assertIn("https://www.example.test", asked)           # the guard saw every target, not only the survivors
+
+    def test_a_third_party_origin_the_guard_allows_for_observe_keeps_its_pair(self):          # ruling J2
+        scope = staging_scope()
+        judge = Judge(scope)
+        got = egress.allowed_for(scope, ["https://cdn.example.test", "https://elsewhere.example.test"], "observe", judge)
+        self.assertEqual(got, [egress.Allowed("cdn.example.test", 443)])                    # the guard's `third-party-observe` allow
+        for cls in ("mutate", "active-scan", "exploit"):                                    # the guard denies it for anything else
+            self.assertEqual(egress.allowed_for(scope, ["https://cdn.example.test"], cls, Judge(scope)), [], cls)
 
     def test_the_class_of_the_action_decides(self):
         scope = staging_scope()

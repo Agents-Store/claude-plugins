@@ -382,6 +382,19 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 # ---------------------------------------------------------------- run
 
+EGRESS_PROXY_PORT = 3128
+
+
+def _own_egress_proxy(run_id: Optional[str]) -> Tuple[str, ...]:
+    """The two spellings of the egress proxy that the wrappers of this run start (`egress.py`): `http://qa-<run>-egress:3128`, with
+    or without one trailing slash, and nothing else (another run, another port, `https`, a path, user-info, a query and any other
+    case do not match). A tool's own proxy option names it on the command line; it is not a target and no scope can list it."""
+    if run_id is None or paths.RUN_ID_RE.fullmatch(run_id) is None:
+        return ()
+    base = "http://qa-%s-egress:%d" % (run_id, EGRESS_PROXY_PORT)
+    return (base, base + "/")
+
+
 def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Optional[Dict[str, Any]], Optional[Decision]]:
     """`(refusal, None)` when the command may not start, else `(None, the allowing decision)`."""
     if cls not in CLASSES:
@@ -399,7 +412,10 @@ def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Opti
     decision = judge.decide(target, cls)
     if decision.verdict != "allow":
         return decision.to_json(), None
+    own_proxy = _own_egress_proxy(judge.run_id)
     for index, candidate in _argv_targets(cmd):
+        if candidate in own_proxy:               # the run's own proxy is infrastructure the wrapper started, not a target
+            continue
         inner = judge.decide(candidate, cls)
         if inner.verdict != "allow":
             return {"verdict": "deny", "reason": "argv-out-of-scope", "argument": redact_text(candidate),

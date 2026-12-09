@@ -34,7 +34,8 @@ from `sandbox.py ports`). One run keeps its API files in `.deep-qa/runs/<run>/ap
   the proxy. Schemathesis and CATS are `active-scan`, so a staging host needs what the guard asks of any active scan (an ownership
   proof, the scope's classes, a confirmed scope); a production host also needs an approval. The wrapper never relaxes that: when the
   guard does not allow the host `api_cmd.py` exits 4 and starts nothing. A loopback address that is not a sandbox port, an IP literal,
-  a host outside the scope and a third-party host are refused (exit 4). No tool gets `bridge`.
+  and a host outside the scope are refused (exit 4). A third-party origin that the scope declares is observe-only: the guard allows a Hurl
+  read of it (class `observe`) and the proxy serves that one pair; every other action on it is denied. No tool gets `bridge`.
 - **A role is a `token: ${VAR}` reference in `scope.yml`.** The value is read from the environment and reaches a tool in
   a private file or in the guard child's environment, never on a command line, in a Hurl file or in a log. A Hurl file
   writes the credential as `{{token}}`.

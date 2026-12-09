@@ -195,8 +195,8 @@ def allowed_for(scope: Any, targets: Sequence[str], action_class: str, judge: An
     """The `host:port` pairs of `targets` that the guard allows for `action_class`: the pairs the proxy may let through.
 
     `judge` is the guard's own judge (`qa_guard.Judge`, anything with `decide(target, class)` returning a decision). A
-    target counts only when the verdict is `allow` and the target is one of the scope's own (a third-party origin is
-    observe-only and has none). A target with no host and port, an IP literal, or a name the proxy would refuse is skipped.
+    target counts only when the verdict is `allow`: one of the scope's own targets, or a third-party origin that the guard
+    allows (`third-party-observe`: only for `observe`; every other class is denied for it, so no other action gets its pair). A target with no host and port, an IP literal, or a name the proxy would refuse is skipped.
     Without a scope or a judge nothing is allowed."""
     if scope is None or judge is None or isinstance(targets, (str, bytes)):
         return []
@@ -213,7 +213,8 @@ def allowed_for(scope: Any, targets: Sequence[str], action_class: str, judge: An
             continue
         try:
             decision = judge.decide(target, action_class)
-            allowed = decision.verdict == "allow" and decision.target_id is not None
+            allowed = decision.verdict == "allow" and (decision.target_id is not None
+                                                       or getattr(decision, "reason", None) == "third-party-observe")
         except Exception:                      # a judge that cannot decide has not allowed anything
             allowed = False
         if not allowed:
