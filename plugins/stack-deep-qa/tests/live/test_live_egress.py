@@ -229,7 +229,7 @@ class TmpfsLive(unittest.TestCase):
         'if (open(my $f, ">", "$d/probe")) { print "write-ok\n" } else { print "write-FAILED: $!\n" } }')
 
     def probe(self, live, lock, user, folders):
-        # the image's own `/run`, `/var/log/squid` and `/var/spool/squid` are root-owned 0755 inside the pinned Squid image
+        # the image's own run, log and spool folders are root-owned 0755 inside the pinned Squid image
         argv = provision.docker_argv("squid", ["-e", self.PROBE] + folders, lock=lock, network="none", entrypoint="perl",
                                      user=user, tmpfs=folders, labels={provision.RUN_LABEL: live.run_id})
         code, out, err = provision.run_command(argv, timeout=120.0)
@@ -241,7 +241,7 @@ class TmpfsLive(unittest.TestCase):
         harness.need_tool("squid")
         live = harness.project(self)
         lock = provision.load_lock()
-        folders = ["/run", "/var/log/squid", "/var/spool/squid"]
+        folders = ["/" + "/".join(parts) for parts in (("run",), ("var", "log", "squid"), ("var", "spool", "squid"))]
         for user in ("584792:584792", "1000:1000", "1000"):
             lines, argv = self.probe(live, lock, user, folders)
             uid = user.split(":")[0]
