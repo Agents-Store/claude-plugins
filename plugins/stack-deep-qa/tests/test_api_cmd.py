@@ -284,6 +284,49 @@ class Api(unittest.TestCase):
         self.assertNotIn("tok-alice-example", json.dumps(self.seen))
         self.assertTrue((self.run_dir / "api/cats/1/invocation.json").is_file())
 
+    def test_cats_invocation_survives_a_tool_that_empties_its_report_folder(self):     # live: CATS 15.6.0 clears -o first
+        # CATS deletes what the report folder holds before it writes its own files, so `invocation.json`, which the importer
+        # and `replay` need, is written again when the tool is done (a candidate without it cannot be replayed)
+        folder = self.run_dir / "api/cats/1"
+
+        def tool_that_clears(argv, **kw):
+            if argv[:3] == ["docker", "image", "inspect"]:
+                return 0, "", ""
+            for child in folder.iterdir():
+                child.unlink()
+            (folder / "Test1.json").write_text("{}")
+            return 1, "", ""
+
+        with mock.patch.object(api_cmd, "RUNNER", tool_that_clears), \
+                mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats")), \
+                mock.patch("sys.stdout", io.StringIO()):
+            rc = api_cmd.main(["--root", str(self.root), "cats", "--run", RUN, "--service", "web", "--port", "3000",
+                               "--spec", "openapi.json"])
+        self.assertEqual(rc, 0)
+        info = json.loads((folder / "invocation.json").read_text())
+        self.assertEqual((info["tool"], info["service"], info["port"], info["spec"]), ("cats", "web", 3000, "openapi.json"))
+        self.assertEqual(stat.S_IMODE((folder / "invocation.json").stat().st_mode), 0o600)
+        self.assertTrue((folder / "Test1.json").is_file())
+
+    def test_exit_125_says_it_may_be_docker_and_not_the_guard(self):                  # live: docker run exits 125 on an engine error
+        # `docker run` itself exits 125 when the engine cannot start the container (here: the forwarder is gone), the same
+        # code the guard uses for a refusal, so the message must not say the guard refused and must carry Docker's text
+        error = "docker: Error response from daemon: joining network namespace of container: No such container: qa-x-fwd"
+        stderr = io.StringIO()
+
+        def engine_error(argv, **kw):
+            return (0, "", "") if argv[:3] == ["docker", "image", "inspect"] else (125, "", error)
+
+        with mock.patch.object(api_cmd, "RUNNER", engine_error), mock.patch("sys.stdout", io.StringIO()), \
+                mock.patch("sys.stderr", stderr):
+            rc = api_cmd.main(["--root", str(self.root), "schemathesis", "--run", RUN, "--service", "web", "--port", "3000",
+                               "--spec", "openapi.json"])
+        self.assertEqual(rc, 125)
+        text = stderr.getvalue()
+        self.assertIn("No such container", text)
+        self.assertIn("the guard refused it, or the Docker engine could not start the container", text)
+        self.assertNotIn("the guard did not run", text)
+
     def test_hurl_file_with_an_absolute_url_is_refused(self):                  # Review Focus 1
         self.assertEqual(api_cmd.check_hurl((HURL / "ok.hurl").read_text()), "observe")
         with self.assertRaises(api_cmd.Refused):

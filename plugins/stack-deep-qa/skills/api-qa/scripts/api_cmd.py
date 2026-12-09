@@ -381,7 +381,11 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
     (run.folder / "run.log").write_bytes(text.encode("utf-8", "replace")[:MAX_LOG_BYTES])
     sys.stdout.write(json.dumps({"tool": run.tool, "out": str(run.folder), "exit": code}) + "\n")
     if code in GUARD_CODES:
-        _warn("the guard did not run %s (exit %d): %s" % (run.tool, code, mask_text(err.strip()[-300:])))
+        if code == 125:       # the guard's refusal and `docker run`'s own exit for an engine error are the same number
+            _warn("%s did not run (exit 125): the guard refused it, or the Docker engine could not start the container: %s"
+                  % (run.tool, mask_text(err.strip()[-300:])))
+        else:
+            _warn("the guard did not run %s (exit %d): %s" % (run.tool, code, mask_text(err.strip()[-300:])))
         return code
     return 0
 
@@ -556,11 +560,15 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     env = _guard_env(environ)
     if token is not None and not dry:
         env[AUTH_ENV] = "Bearer " + token
+    names = dict(service=args.service, port=args.port, spec=_relative(root, spec), role=args.role, peers=[])
     if not dry:
         _need_image(root, CATS_IMAGE, lock, environ)
-        _write_invocation(folder, CATS_TOOL, service=args.service, port=args.port, spec=_relative(root, spec),
-                          role=args.role, peers=[])
-    return _dispatch(_Run(root, args, CATS_TOOL, folder, env, SCAN_TIMEOUT), mounts, [], build)
+        _write_invocation(folder, CATS_TOOL, **names)
+    code = _dispatch(_Run(root, args, CATS_TOOL, folder, env, SCAN_TIMEOUT), mounts, [], build)
+    if not dry and folder.is_dir():
+        # CATS empties its report folder before it writes its own files (live run, CATS 15.6.0): write the invocation again
+        _write_invocation(folder, CATS_TOOL, **names)
+    return code
 
 
 # ---------------------------------------------------------------- hurl
