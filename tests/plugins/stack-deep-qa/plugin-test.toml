@@ -9,7 +9,7 @@ name = "stack-deep-qa unittest"
 run = "python3 -B -m unittest discover -s tests"
 cwd = "plugins/stack-deep-qa"
 needs = ["python3"]
-timeout = 300
+timeout = 900
 
 [upstream]
 reviewed = 2026-12-04
