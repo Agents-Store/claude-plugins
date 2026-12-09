@@ -17,6 +17,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" which --tool web-node --bin p
 - `which` exits 4 when the tool is not installed; its other exit codes are the plugin-wide ones (2 usage, 5 integrity).
 - Installs land in `DEEP_QA_TOOLS_DIR` (default `$XDG_CACHE_HOME/deep-qa/tools`, else `~/.cache/deep-qa/tools`) as
   `<tools dir>/<name>/<version>`, never in the plugin or the project. Each holds `.installed.json`.
+  The package managers' caches (npm, uv, the managed Pythons of uv, `XDG_CACHE_HOME`) are kept in `<tools dir>/.cache/` too, so
+  removing the tools folder removes everything an install wrote and no cache of the user's own is touched.
 - Telemetry is off: `DO_NOT_TRACK=1` in every tool's environment. An installer sees only an allow-list of the
   caller's environment (path, home, cache, proxy and certificate variables), never a credential.
 
