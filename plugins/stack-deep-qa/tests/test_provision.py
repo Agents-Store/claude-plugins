@@ -296,6 +296,51 @@ class Install(unittest.TestCase):
             self.assertEqual(provision.main(["install", "--tool", "playwright-chromium", "--yes"], environ=self.env), 4)
         self.assertEqual(calls, [])
 
+    def test_installs_keep_every_package_manager_cache_in_the_tools_folder(self):         # controller ruling C2
+        # npm and uv wrote `~/.npm` and `~/.cache/uv` (caches the user and other work share) on the first live run; the plugin
+        # writes nothing of its own outside the tools folder, so removing that folder removes everything it installed
+        fake_bin = make_project(self, {})
+        uv = fake_bin / "uv"
+        uv.write_text("#!/bin/sh\n")
+        uv.chmod(0o755)
+        caller = dict(self.env, PATH=str(fake_bin), HOME="/nonexistent-home", npm_config_cache="/elsewhere/npm",
+                      NPM_CONFIG_CACHE="/elsewhere/npm-upper", UV_CACHE_DIR="/elsewhere/uv", XDG_CACHE_HOME="/elsewhere/xdg")
+        seen = []
+
+        def runner(argv, *, env=None, cwd=None, timeout=600.0):
+            seen.append((list(argv), dict(env or {})))
+            if argv[:2] == ["npm", "ci"]:
+                for pkg, version in LOCK["tools"]["web-node"]["packages"].items():
+                    target = Path(cwd) / "node_modules" / pkg
+                    target.mkdir(parents=True, exist_ok=True)
+                    (target / "package.json").write_text(json.dumps({"name": pkg, "version": version}))
+                (Path(cwd) / "node_modules" / ".bin").mkdir(parents=True, exist_ok=True)
+                (Path(cwd) / "node_modules" / ".bin" / "playwright").write_text("")
+            elif argv[-2:-1] == ["install"] or argv[-1] == "chromium":
+                (Path(env["PLAYWRIGHT_BROWSERS_PATH"]) / "chromium-1").mkdir(parents=True, exist_ok=True)
+            elif argv[1:2] == ["venv"]:
+                Path(argv[-1]).mkdir(parents=True, exist_ok=True)
+            elif argv[1:3] == ["pip", "install"]:
+                pass
+            else:
+                return 0, "0.15.0\n", ""                      # the version probe of the Python package
+            return 0, "", ""
+        with mock.patch.object(provision, "RUNNER", runner):
+            for tool in ("web-node", "playwright-chromium", "mitmproxy2swagger"):
+                provision.main(["install", "--tool", tool, "--yes"], environ=caller)
+        cache = self.tools_dir / ".cache"
+        installs = [(argv, env) for argv, env in seen if argv[0] in ("npm", str(uv)) or "install" in argv]
+        self.assertGreaterEqual(len(installs), 4)                         # npm ci, playwright install, uv venv, uv pip install
+        for argv, env in installs:
+            self.assertEqual(env["npm_config_cache"], str(cache / "npm"), argv)
+            self.assertEqual(env["NPM_CONFIG_CACHE"], str(cache / "npm"), argv)
+            self.assertEqual(env["UV_CACHE_DIR"], str(cache / "uv"), argv)
+            self.assertEqual(env["UV_PYTHON_INSTALL_DIR"], str(cache / "uv-python"), argv)
+            self.assertEqual(env["XDG_CACHE_HOME"], str(cache / "xdg"), argv)
+            for name in ("npm_config_cache", "UV_CACHE_DIR", "XDG_CACHE_HOME"):
+                self.assertNotIn("/elsewhere", env[name])
+        self.assertTrue(any(argv[0] == "npm" for argv, _ in installs) and any(argv[0] == str(uv) for argv, _ in installs))
+
     def test_pypi_install_without_uv_exits_4(self):
         env = dict(self.env, PATH=str(self.tools_dir))
         self.assertEqual(provision.main(["install", "--tool", "mitmproxy2swagger", "--yes"], environ=env), 4)

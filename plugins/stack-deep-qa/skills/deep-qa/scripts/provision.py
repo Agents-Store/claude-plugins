@@ -224,6 +224,20 @@ def _env(environ: Mapping[str, str], *, compose: bool = False, **extra: str) -> 
     return env
 
 
+CACHE_FOLDER = ".cache"      # inside the tools folder; a tool name never starts with a dot, so it cannot be an install
+
+
+def _install_env(environ: Mapping[str, str], **extra: str) -> Dict[str, str]:
+    """`_env` for an install that runs a package manager: every cache it would put in the user's home (npm, uv, its managed
+    Pythons, anything that follows `XDG_CACHE_HOME`) goes to `<tools folder>/.cache/` instead, whatever the caller's own
+    variables say, so removing the tools folder removes everything the plugin installed and no cache of the user is written."""
+    cache = tools_dir(environ) / CACHE_FOLDER
+    caches = {"npm_config_cache": str(cache / "npm"), "NPM_CONFIG_CACHE": str(cache / "npm"),
+              "UV_CACHE_DIR": str(cache / "uv"), "UV_PYTHON_INSTALL_DIR": str(cache / "uv-python"),
+              "XDG_CACHE_HOME": str(cache / "xdg")}
+    return _env(environ, **caches, **extra)
+
+
 def _asset(name: str, entry: dict) -> dict:
     return entry["assets"][platform_key()]
 
@@ -665,7 +679,7 @@ def _install_npm(name: str, entry: dict, lock: dict, environ: Mapping[str, str],
     for filename in ("package.json", "package-lock.json"):
         shutil.copyfile(source / filename, directory / filename)
     argv = ["npm", "ci", "--no-audit", "--no-fund"] + ([] if entry.get("npm_scripts") else ["--ignore-scripts"])
-    code, _out, err = runner(argv, env=_env(environ, npm_config_update_notifier="false"), cwd=str(directory),
+    code, _out, err = runner(argv, env=_install_env(environ, npm_config_update_notifier="false"), cwd=str(directory),
                              timeout=1800.0)
     if code != 0:
         _warn("npm ci failed: %s" % err.strip()[-300:])
@@ -695,7 +709,7 @@ def _install_browser(name: str, entry: dict, lock: dict, environ: Mapping[str, s
     directory = install_dir(name, lock, environ)
     directory.mkdir(parents=True, exist_ok=True)
     code, _out, err = runner([str(binary), "install", entry["browser"]],
-                             env=_env(environ, PLAYWRIGHT_BROWSERS_PATH=str(directory)), timeout=1800.0)
+                             env=_install_env(environ, PLAYWRIGHT_BROWSERS_PATH=str(directory)), timeout=1800.0)
     if code != 0:
         _warn("playwright install failed: %s" % err.strip()[-300:])
         _discard(directory)
@@ -716,7 +730,7 @@ def _install_pypi(name: str, entry: dict, lock: dict, environ: Mapping[str, str]
     directory.mkdir(parents=True, exist_ok=True)
     venv = directory / ".venv"
     requirements = SKILL_DIR / _safe_relative(entry["requirements"])
-    env = _env(environ)
+    env = _install_env(environ)
     steps = (
         [uv, "venv", "--python", entry["python"], str(venv)],
         [uv, "pip", "install", "--python", str(venv / "bin" / "python"), "--require-hashes", "--no-deps",
