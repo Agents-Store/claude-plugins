@@ -107,3 +107,24 @@ class ByValue(unittest.TestCase):                                              #
         self.assertEqual(mask_values_deep(node, value_forms(self.VALUE)), {"k": ["***", 1, None, True, {"***": "x ***"}]})
         self.assertIs(mask_values_deep(node, ()), node)
         self.assertEqual(node["k"][0], self.VALUE)                              # the input is not changed
+
+class AttachedCookieFlag(unittest.TestCase):                                  # task 14 review item 5
+    def test_an_attached_cookie_value_is_masked_in_free_text(self):
+        for raw, want in (("curl -bsid=abcdef123456 http://x.example.test/", "curl -b*** http://x.example.test/"),
+                          ('curl -b"sid=abcdef123456; a=b" http://x.example.test/', "curl -b*** http://x.example.test/"),
+                          ("curl -b'sid=abcdef123456' http://x.example.test/", "curl -b*** http://x.example.test/"),
+                          ("curl -bname.x-y=v http://x.example.test/", "curl -b*** http://x.example.test/"),
+                          ("curl -b sid=abcdef123456 http://x.example.test/", "curl -b *** http://x.example.test/"),
+                          ("curl -b=sid http://x.example.test/", "curl -b=*** http://x.example.test/"),
+                          ("a; curl -bsid=abc123456", "a; curl -b***")):
+            self.assertEqual(mask_text(raw), want, raw)
+            self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), raw)               # a fixed point
+            self.assertNotIn("abcdef123456", mask_text(raw))
+
+    def test_another_tools_b_flags_stay_untouched(self):
+        for raw in ("ffuf -bs 5 -mc all", "tool -b2 x", "tool -batch x", "tool -bs", "tool -b", "tool -b2", "ls -bh /tmp",
+                    "tool -bs 5 -batch", "x-b=1", "word-bsid=1", "a-b'c'"):
+            self.assertEqual(mask_text(raw), raw, raw)
+        self.assertEqual(mask_text("ffuf -bs 5 -mc all"), "ffuf -bs 5 -mc all")
+        self.assertEqual(mask_text("ffuf -bs 5 -b sid=abcdef123456"), "ffuf -bs 5 -b ***")
+

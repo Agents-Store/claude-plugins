@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import tempfile
+
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
 import tools
 from tools import CLASS_RANK, SHELLS, TOOL_MIN_CLASS, class_covers, required_class, tool_of
@@ -291,33 +294,62 @@ class Names(unittest.TestCase):                                                 
         self.assertEqual(required_class(["unknown-wrapper", "/tmp/bin/Cats", "-c", "x"]), "active-scan")
 
     def test_the_importers_arguments_are_data_not_scanners(self):                   # plan 3: importers are not scanners
+        sec, api, web = str(SECQA), str(APIQA), str(WEBQA)
         for tool in ("nuclei", "zap", "dalfox", "schemathesis", "cats", "opengrep"):
-            for script in ("dast_import.py", "static_import.py", "api_results.py"):
-                argv = ["python3", "/p/skills/x/scripts/" + script, "--root", ".", "candidates", "--run", "R", "--tool", tool,
-                        "--dir", ".deep-qa/runs/R/dast/" + tool]
+            for script in (sec + "/dast_import.py", sec + "/static_import.py", api + "/api_results.py"):
+                argv = ["python3", script, "--root", ".", "candidates", "--run", "R", "--tool", tool, "--dir", ".deep-qa/runs/R/dast/" + tool]
                 self.assertIsNone(required_class(argv), argv)
-        for argv in (["python3", "dast_import.py", "--tool=nuclei"], ["env", "A=1", "python3", "dast_import.py", "--tool", "zap"],
-                     ["uv", "run", "dast_import.py", "--tool", "dalfox"], ["python3", "-B", "dast_import.py", "--tool", "nuclei"],
-                     ["python3", "pw_results.py", "--flow", "zap"], ["python3", "heal_check.py", "nuclei"],
-                     ["/usr/bin/python3", "-I", "/x/DAST_IMPORT.PY", "--tool", "nuclei"]):
+        dast = sec + "/dast_import.py"
+        for argv in (["python3", dast, "--tool=nuclei"], ["env", "A=1", "python3", dast, "--tool", "zap"],
+                     ["uv", "run", dast, "--tool", "dalfox"], ["python3", "-B", dast, "--tool", "nuclei"],
+                     ["python3", web + "/pw_results.py", "--flow", "zap"], ["python3", web + "/heal_check.py", "nuclei"],
+                     ["/usr/bin/python3", "-I", dast, "--tool", "nuclei"]):
             self.assertIsNone(required_class(argv), argv)
+        with tempfile.TemporaryDirectory() as folder:                               # a link to the plugin's own script still is that script
+            link = os.path.join(folder, "dast_import.py")
+            os.symlink(dast, link)
+            self.assertIsNone(required_class(["python3", link, "--tool", "nuclei"]))
+
+    def test_a_script_of_the_same_name_elsewhere_is_not_an_importer(self):          # task 14 review item 4
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("dast_import.py", "static_import.py", "api_results.py", "pw_results.py", "heal_check.py"):
+                other = os.path.join(folder, name)
+                open(other, "w").close()
+                for argv in (["python3", other, "nuclei", "-u", "http://x.example.test/"], ["python3", other, "--tool", "nuclei"],
+                             ["python3", "-B", other, "--tool", "zap"], ["env", "A=1", "python3", other, "--tool", "dalfox"]):
+                    self.assertIn(required_class(argv), ("active-scan", "exploit"), argv)
+            copy = os.path.join(folder, "dast_import.py")
+            old = os.getcwd()
+            os.chdir(folder)
+            try:                                                                   # relative: resolved against where the command runs
+                self.assertEqual(required_class(["python3", "dast_import.py", "--tool", "nuclei"]), "active-scan")
+                self.assertEqual(required_class(["python3", "-m", "dast_import", "--tool", "nuclei"]), "active-scan")
+            finally:
+                os.chdir(old)
+            self.assertEqual(required_class(["python3", "/tmp/dast_import.py", "-u", "http://x.example.test/", "nuclei"]), "active-scan")
+            self.assertEqual(required_class(["python3", "/tmp/never-there/dast_import.py", "--tool", "nuclei"]), "active-scan")
+            self.assertEqual(required_class(["env", "X=" + copy, "python3", copy, "--tool", "nuclei"]), "active-scan")
+        # the first appearance is the program: a planted copy first, the real one after it, is not read as data
+        real = str(SECQA / "dast_import.py")
+        self.assertEqual(required_class(["python3", "/tmp/dast_import.py", real, "--tool", "nuclei"]), "active-scan")
 
     def test_a_scanner_next_to_an_importer_is_still_caught(self):                    # plan 3: narrow, not a general relaxation
-        self.assertEqual(required_class(["nuclei", "-u", "http://x.example.test/", "dast_import.py"]), "active-scan")
-        self.assertEqual(required_class(["python3", "dast_import.py", "--tool", "nuclei", ";", "nuclei"]), None)   # one program's own words
-        self.assertEqual(required_class(["env", "nuclei", "-u", "http://x.example.test/", "--tool", "dast_import.py"]), "active-scan")
-        self.assertEqual(required_class(["find", ".", "-exec", "python3", "dast_import.py", "--tool", "zap", "{}", ";",
+        dast = str(SECQA / "dast_import.py")
+        self.assertEqual(required_class(["nuclei", "-u", "http://x.example.test/", dast]), "active-scan")
+        self.assertEqual(required_class(["python3", dast, "--tool", "nuclei", ";", "nuclei"]), None)   # one program's own words
+        self.assertEqual(required_class(["env", "nuclei", "-u", "http://x.example.test/", "--tool", dast]), "active-scan")
+        self.assertEqual(required_class(["find", ".", "-exec", "python3", dast, "--tool", "zap", "{}", ";",
                                          "-exec", "nuclei", "-u", "http://x.example.test/", ";"]), "active-scan")
-        self.assertEqual(required_class(["find", ".", "-exec", "python3", "dast_import.py", "{}", ";", "-exec", "unknown-wrapper",
+        self.assertEqual(required_class(["find", ".", "-exec", "python3", dast, "{}", ";", "-exec", "unknown-wrapper",
                                          "hydra", "x", ";"]), "exploit")
         self.assertEqual(required_class(["xargs", "-n1", "nuclei", "-u"]), "active-scan")
         self.assertEqual(required_class(["python3", "report.py", "--label", "st"]), "active-scan")   # `report.py` is no importer
         self.assertEqual(required_class(["python3", "my_dast_import.py", "--tool", "nuclei"]), "active-scan")
         self.assertEqual(required_class(["python3", "dast_import.py.sh", "--tool", "nuclei"]), "active-scan")
-        self.assertEqual(required_class(["python3", "-c", "x", "dast_import.py", "--tool", "nuclei"]), "active-scan")
+        self.assertEqual(required_class(["python3", "-c", "x", dast, "--tool", "nuclei"]), "active-scan")
         # a hostile argument still reaches the guard's other checks: its URLs are scope-checked as before
         import cmdline
-        self.assertEqual([t for _i, t in cmdline.argv_targets(["python3", "dast_import.py", "--url", "http://evil.example.test/"])],
+        self.assertEqual([t for _i, t in cmdline.argv_targets(["python3", dast, "--url", "http://evil.example.test/"])],
                          ["http://evil.example.test/"])
 
     def test_every_importer_on_the_list_really_sends_nothing(self):                # the relaxation holds only while this does

@@ -159,7 +159,7 @@ Read these before trusting a run.
 - The hook reads command text only. A write reached through `cd`, a shell variable, a glob or brace expansion is not seen, and neither is a command assembled at run time.
 - **The class is declared by the agent.** The guard checks it only for the tools in its table, so `run --class observe -- curl -X DELETE <a staging URL>` is allowed.
 - **Unknown tools.** A tool that is not in the table runs at the declared class. Examples: `ab`, `hey`, `hping3`.
-- **Writable state.** Where the hook does not run, the agent can write every file under `.deep-qa/`, including the ownership cache, the rate-limit buckets and the plan. On Claude Code the hook asks for the scope, approvals, run ledgers, the ownership cache and the rate-limit buckets.
+- **Writable state.** Where the hook does not run, the agent can write every file under `.deep-qa/`, including the ownership cache, the rate-limit buckets and the plan. On Claude Code the hook asks for the scope, approvals, run ledgers, the ownership cache and the rate-limit buckets, and before the cache folder is removed or moved.
 - **Permission mode.** Whether Claude Code honours the hook's `ask` depends on its permission mode (bypass, auto, headless). That is not checked on this branch.
 - **Rate-limit state.** Rate-limit and back-off state is per run, in `.deep-qa/cache/buckets/<run>/`, where the hook asks before the agent writes (as for the ownership cache). Where the hook does not run, the agent can still delete or backdate it.
 - `run` checks the URLs and IP literals on the wrapped command line. It does not see bare host names, network ranges or target lists inside files that an argument names.

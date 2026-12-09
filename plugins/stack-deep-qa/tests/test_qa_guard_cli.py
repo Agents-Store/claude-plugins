@@ -862,7 +862,7 @@ class Redaction(unittest.TestCase):
             self.assertEqual(qa_guard.redact_argv([flag + "=s3cret"]), [flag + "=***"], flag)
 
     def test_b_is_a_secret_flag_only_as_a_whole_word(self):                         # plan 3: `-bs 5` is not a cookie
-        for argv in (["ffuf", "-bs", "5", "http://x.example.test/"], ["tool", "-bsize=4"], ["tool", "-batch", "x"], ["tool", "-b2", "x"]):
+        for argv in (["ffuf", "-bs", "5", "http://x.example.test/"], ["tool", "-batch", "x"], ["tool", "-b2", "x"]):
             self.assertEqual(qa_guard.redact_argv(argv), argv)
         self.assertEqual(qa_guard.redact_argv(["tool", "-bs", "5"]), ["tool", "-bs", "5"])
         self.assertEqual(qa_guard.redact_argv(["tool", "-batch", "x", "-b2"]), ["tool", "-batch", "x", "-b2"])

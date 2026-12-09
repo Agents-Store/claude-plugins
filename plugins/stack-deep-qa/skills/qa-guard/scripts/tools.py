@@ -10,7 +10,8 @@ starts (`command_names`) and as a whole argv word anywhere (a launcher this modu
 only inside a longer string is it prose.
 
 Two kinds of word are data and not a tool: every argument of the plugin's own read-only importers (`READ_ONLY_SCRIPTS`: they
-read files and send nothing, and `--tool nuclei` is only a label), and the value of a container's path option (`docker run -v
+read files and send nothing, and `--tool nuclei` is only a label; only the file of this plugin counts, found by its real path under
+its `skills/` folder, never a script of the same name elsewhere), and the value of a container's path option (`docker run -v
 DIR:/zap/wrk`, `-w`, `--mount`: ZAP's working folder is named like a load tool).
 
 A command that runs a command string `tool_of` cannot read (a container command that is a shell,
@@ -19,6 +20,7 @@ as a shell, so the guard refuses it as a shell wrapper instead of waving it thro
 """
 from __future__ import annotations
 
+import os
 import re
 from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 
@@ -438,6 +440,19 @@ def _named_class(word: str, at_command: bool = False) -> Optional[str]:
     return TOOL_MIN_CLASS[key]
 
 
+_SKILLS_DIR = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir))
+
+
+def _is_plugin_script(word: str) -> bool:
+    """Whether `word` names one of this plugin's own read-only scripts: a file whose real path (links followed, a relative name read
+    from the folder the command runs in) lies under this plugin's `skills/` folder and is named in `READ_ONLY_SCRIPTS`."""
+    try:
+        real = os.path.realpath(word)
+    except (OSError, ValueError):
+        return False
+    return (real.startswith(_SKILLS_DIR + os.sep) and os.path.basename(real) in READ_ONLY_SCRIPTS and os.path.isfile(real))
+
+
 def _data_words(words: List[str]) -> FrozenSet[int]:
     """The indexes of the words of `words` that are data and name no tool (see the module docstring).
 
@@ -449,7 +464,8 @@ def _data_words(words: List[str]) -> FrozenSet[int]:
     if program in READ_ONLY_SCRIPTS and not any(_base(word) == "find" for word in words):
         for index, word in enumerate(words):
             if _base(word) == program:
-                data.update(range(index + 1, len(words)))
+                if _is_plugin_script(word):               # a script of the same name anywhere else is just a program
+                    data.update(range(index + 1, len(words)))
                 break
     for index, word in enumerate(words):
         if _base(word) in ("docker", "podman"):

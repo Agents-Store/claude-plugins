@@ -193,7 +193,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 48)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 50)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -368,7 +368,7 @@ class HookGuard(unittest.TestCase):
                          ".deep-qa/cache//ownership.json"):
                 self.assertEqual(write_decision(tool_name, **{key: path}), "ask", (tool_name, path))
             for path in (".deep-qa/cache/ownership.json.bak", ".deep-qa/cache/other.json", ".deep-qa/ownership.json",
-                         ".deep-qa/cache/ownership.json/x", ".deep-qa/cache"):
+                         ".deep-qa/cache/ownership.json/x"):
                 self.assertIsNone(write_decision(tool_name, **{key: path}), (tool_name, path))
         self.assertIsNone(decision("cat .deep-qa/cache/ownership.json"))
 
@@ -380,8 +380,7 @@ class HookGuard(unittest.TestCase):
                          ".deep-qa/cache/buckets", ".deep-qa/cache/buckets/", ".DEEP-QA/Cache/BUCKETS/%s/x.json" % run,
                          "a/../.deep-qa/cache/buckets/%s/x.json" % run):
                 self.assertEqual(write_decision(tool_name, **{key: path}), "ask", (tool_name, path))
-            for path in (".deep-qa/cache/buckets-old/x.json", ".deep-qa/cache/notes/buckets/x.json", ".deep-qa/cache",
-                         ".deep-qa/buckets/x.json"):
+            for path in (".deep-qa/cache/buckets-old/x.json", ".deep-qa/cache/notes/buckets/x.json", ".deep-qa/buckets/x.json"):
                 self.assertIsNone(write_decision(tool_name, **{key: path}), (tool_name, path))
         for command in ("echo '{}' > .deep-qa/cache/buckets/%s/local.json" % run, "rm -rf .deep-qa/cache/buckets",
                         "rm .deep-qa/cache/buckets/%s/local.json" % run, "touch -d '2020-01-01' .deep-qa/cache/buckets/%s/x.json" % run,
@@ -862,6 +861,96 @@ class TokenizerSplit(unittest.TestCase):                                       #
 
 def hook_tokens():
     return guard._tokens
+
+
+class FixRound1(unittest.TestCase):                                             # task 14 review: the hook-side relaxations
+    SIZE = 1 << 17
+
+    def test_the_text_scan_relaxations_are_linear_on_hostile_input(self):          # C1
+        size = self.SIZE
+        cases = {
+            "dash v dots": "/" + "-v." * (size // 3) + " ; nuclei -u http://t.example.test",
+            "dash v dots, unclosed quote": "echo '" + "-v." * (size // 3),
+            "dash v with slashes after a docker run": "docker run " + "-v a/b " * (size // 7) + "img 'x",
+            "docker run options": "docker run " + "-v. " * (size // 4) + "img nuclei 'x",
+            "dash v dots after docker": "docker run -v" + ".-v" * (size // 3) + " 'x",
+            "importer words": "python3 dast_import.py " + "nuclei " * (size // 7) + "'x",
+            "importer repeated": "python3 dast_import.py x; " * (size // 25) + "nuclei 'x",
+            "importer names": "dast_import.py " * (size // 15) + "'x",
+            "docker repeated": "docker run -v a:/b img; " * (size // 24) + "'x",
+        }
+        for name, command in cases.items():
+            start = time.process_time()
+            guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
+            self.assertLess(time.process_time() - start, CPU_LIMIT, name)
+
+    def test_a_long_command_with_a_scanner_is_decided_inside_the_hooks_timeout(self):   # C1: the real hook, 10 s
+        command = "echo /" + "-v." * 40000 + " ; nuclei -u http://t.example.test"
+        event = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}})
+        start = time.monotonic()
+        done = subprocess.run([sys.executable, "-B", str(HOOKS / "guard.py")], input=event, text=True, capture_output=True, timeout=30)
+        self.assertLess(time.monotonic() - start, 5.0)
+        self.assertEqual(json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_the_importer_relaxation_belongs_to_the_program_that_runs(self):       # C2
+        for command in ("printf '%s\\n' dast_import.py 'nuclei -u http://t.example.test' | sh",
+                        "echo dast_import.py $'\\nnuclei -u http://t.example.test' | sh",
+                        "cat <<EOF | sh\nX=dast_import.py nuclei -u http://t.example.test\nEOF",
+                        "cat <<EOF | sh\necho dast_import.py; nuclei -u http://t.example.test\nEOF",
+                        "echo x dast_import.py nuclei | bash", "echo 'python3 -c x dast_import.py nuclei -u y' | bash",
+                        "cat <<EOF | sh\npython3 dast_import.py --tool zap\nnuclei -u http://t.example.test\nEOF"):
+            self.assertEqual(decision(command), "ask", command)
+        for command in ("python3 dast_import.py --tool nuclei --dir d | bash", "env A=1 python3 -B dast_import.py --tool zap | sh",
+                        "cat <<EOF\nuv run dast_import.py --tool nuclei\nEOF", "echo 'python3 dast_import.py --tool zap' >> notes"):
+            self.assertIsNone(decision(command), command)
+
+    def test_the_path_option_relaxation_is_for_docker_run_only(self):             # C2
+        for command in ("cat <<EOF | sh\n/usr/bin/time -v /usr/bin/nuclei -u http://t.example.test\nEOF",
+                        "cat <<EOF | sh\ntime -v /usr/bin/nuclei -u http://t.example.test\nEOF",
+                        "echo 'timeout -w x/y nuclei -u http://t.example.test' | sh",
+                        "echo 'echo docker run -v a nuclei' | sh", "echo '-v a/nuclei' | sh",
+                        "cat <<EOF | sh\ndocker ps -v /x/nuclei\nEOF",
+                        "cat <<EOF | sh\ndocker run img -v /x/nuclei\nEOF",           # after the image: the container's own argument
+                        "cat <<EOF | sh\ndocker run -v a:/b img; nuclei -u http://t.example.test\nEOF"):
+            self.assertEqual(decision(command), "ask", command)
+        for command in ('docker run -v /tmp/o:/zap/wrk:rw -w /zap/wrk --note "oops', "sudo docker run --volume=/o:/zap/wrk img true 'x",
+                        "docker run -v/o:/work/wrk:rw img \"y", "env A=1 podman run --mount type=bind,source=/o,target=/zap/wrk img true 'x"):
+            self.assertIsNone(decision(command), command)
+
+    def test_a_module_that_reads_standard_input_is_a_stdin_reader(self):           # C3
+        run = "import os; os.system('nuclei -u http://t.example.test')"
+        for command in ('echo "%s" | python3 -m code' % run, 'python3 -m code <<< "%s"' % run, 'echo "%s" | python3 -m pdb /dev/null' % run,
+                        'echo "%s" | python3 -m code -cfoo' % run, 'python3 -m code -cx <<< "%s"' % run,
+                        'echo "%s" | python3 -I -m code' % run, 'echo nuclei | python3 -m runpy x', 'printf nuclei | python3 -m provision status'):
+            self.assertEqual(decision(command), "ask", command)
+        for command in ("echo nuclei | python3 -m json.tool", "python3 -m json.tool <<< nuclei", "echo nuclei | python3 -m json.tool --indent 2",
+                        "echo nuclei | python3 -c 'print(1)'", "echo nuclei | python3 x.py", "echo nuclei | python3 -m JSON.TOOL"):
+            self.assertIsNone(decision(command), command)
+
+    def test_the_file_run_directly_is_a_driver(self):                              # item 6
+        root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
+        for cmd in ("./node_modules/@playwright/cli/playwright-cli.js open http://x", "/tmp/pw/playwright-cli.mjs snapshot",
+                    "env A=1 ./playwright-cli.cjs open x", "sudo -n ./playwright-cli.js open x", "PWDEBUG=1 ./Playwright-CLI.JS open x"):
+            out = decide_bash(cmd, cwd=root)
+            self.assertEqual((permission(out), reason(out)), ("ask", DRIVER_MESSAGE), cmd)
+        for cmd in ("cat playwright-cli.js", "ls ./node_modules/@playwright/cli/playwright-cli.js", "./my-playwright-cli.js open x",
+                    "./playwright-cli.json open x"):
+            self.assertIsNone(decide_bash(cmd, cwd=root), cmd)
+        self.assertIsNone(decide_bash("./playwright-cli.js open x", cwd=make_project(self, {})))
+
+    def test_the_cache_folder_cannot_be_removed_or_moved_without_asking(self):     # item 7
+        for command in ("rm -rf .deep-qa/cache", "rm -rf .deep-qa/cache/", "rm -rf .deep-qa/cache/b*", "rm -rf .deep-qa/cache/bucke?s",
+                        "rm -rf .deep-qa/cache/[b]uckets", "mv .deep-qa/cache /tmp/gone", "mv .deep-qa/cache/buckets /tmp/gone",
+                        "cd .deep-qa/cache && rm -rf buckets", "cd .deep-qa && rm -rf cache", "rm -rf '.deep-qa/cache'",
+                        "rm -rf ./.deep-qa/x/../cache", "rm -rf /tmp/p/.DEEP-QA/Cache", "find .deep-qa/cache -delete",
+                        "rm -rf .deep-qa", "mv .deep-qa /tmp/gone", "rm -rf .deep-qa/c*", "rm -rf .deep-qa/cache/o*",
+                        "git rm -r .deep-qa/cache", "ln -sfn /tmp/x .deep-qa/cache", "rsync -a --delete /tmp/empty/ .deep-qa/cache/"):
+            self.assertEqual(decision(command), "ask", command)
+        for command in ("ls .deep-qa/cache", "cat .deep-qa/cache/doctor.json", "grep x .deep-qa/cache/surfaces.json",
+                        "rm -rf .deep-qa/cache-old", "rm .deep-qa/cache/surfaces.json", "rm -rf .deep-qa/other", "ls .deep-qa/cache/buckets"):
+            self.assertIsNone(decision(command), command)
+        self.assertEqual(write_decision("Write", file_path=".deep-qa/cache"), "ask")
+        self.assertIsNone(write_decision("Write", file_path=".deep-qa/cache/doctor.json"))
 
 
 def decide_bash(command: str, cwd=None):

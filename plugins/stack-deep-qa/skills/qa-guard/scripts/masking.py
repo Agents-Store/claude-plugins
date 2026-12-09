@@ -133,6 +133,9 @@ _LONG_FLAGS = "|".join(re.escape(f) for f in sorted(SECRET_FLAGS_LONG - {"--head
 _ATTACHED_FLAGS = "|".join(re.escape(f) for f in sorted(SECRET_FLAGS_SHORT - {"-H", "-b"}))
 _LONG_FLAG_RE = re.compile(r"(?<![\w-])(%s)([ \t]+|=)(%s)" % (_LONG_FLAGS, _FLAG_VALUE), re.IGNORECASE)
 _SHORT_FLAG_RE = re.compile(r"(?<![\w-])(%s)((?:[ \t]*)(?:=[ \t]*)?)(%s)" % (_ATTACHED_FLAGS, _FLAG_VALUE))
+# curl also takes the cookie glued to the flag: `-bNAME=VALUE` or `-b"..."`. Only a value that looks like a cookie (`name=` or a quote) counts,
+# so another tool's `-bs 5` and `-b2` stay as they are.
+_ATTACHED_COOKIE_RE = re.compile(r"(?<![\w-])(-b)()(?=[A-Za-z0-9_.-]+=|[\"'])(%s)" % _FLAG_VALUE)
 _WORD_FLAG_RE = re.compile(r"(?<![\w-])(-b)((?:[ \t]+(?:=[ \t]*)?)|(?:=[ \t]*))(%s)" % _FLAG_VALUE)
 _STEM_RUN_RE = re.compile(r"(?<![\w.-])(?=[\w.-]*?%s)[\w.-]+" % _SENSITIVE, re.IGNORECASE)
 _AFTER_NAME_RE = re.compile(r"""(["']?)[ \t]*([:=])[ \t]*""")
@@ -260,6 +263,7 @@ def _mask_once(text: str, refs: bool = False) -> str:
     text = _LONG_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
     text = _SHORT_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
     text = _WORD_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
+    text = _ATTACHED_COOKIE_RE.sub(lambda m: _mask_flag(m, refs), text)
     return _mask_pairs(text, refs)
 
 

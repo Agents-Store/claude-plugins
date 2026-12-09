@@ -19,6 +19,7 @@ non-zero and prints either one JSON object or nothing.
 """
 from __future__ import annotations
 
+import fnmatch
 import importlib.util
 import json
 import os.path
@@ -83,6 +84,8 @@ CONSENT: Dict[str, str] = {"provision.py": "install", "static_scan.py": "update-
 _DRIVER_PROGRAM = "playwright-cli"
 _DRIVER_PACKAGE_RE = re.compile(r"@playwright/cli(@[^/]*)?", re.IGNORECASE)
 _DRIVER_FILE_RE = re.compile(r"playwright-cli\.[cm]?[jt]s", re.IGNORECASE)    # the package's entry file, run as `node .../playwright-cli.js`
+# Modules that never execute what they read from standard input (`json.tool` only parses JSON); any other `python -m MODULE` may.
+STDIN_SAFE_MODULES: FrozenSet[str] = frozenset(("json.tool",))
 _SCRIPT_RUNNERS = frozenset(("node", "nodejs", "bun", "deno", "tsx", "ts-node"))
 
 # The plugin's own scripts that read result files and send nothing (the same set as `tools.READ_ONLY_SCRIPTS`, held by a test): the
@@ -90,11 +93,14 @@ _SCRIPT_RUNNERS = frozenset(("node", "nodejs", "bun", "deno", "tsx", "ts-node"))
 # script up to the next shell separator; a script of another name is not skipped.
 READ_ONLY_SCRIPTS: FrozenSet[str] = frozenset(
     name + suffix for name in ("dast_import", "static_import", "api_results", "pw_results", "heal_check") for suffix in (".py", ""))
-_READ_ONLY_RE = re.compile(r"(?<![\w.-])(?:dast_import|static_import|api_results|pw_results|heal_check)\.py(?=[\s'\"]|$)[^;&|\n`()$]*",
-                           re.IGNORECASE)
-# The value of a container's path option (`-v DIR:/zap/wrk`, `-w /zap/wrk`, `--mount ...`): a folder, never a program.
-_PATH_OPTION_RE = re.compile(r"(?<![\w-])(?:-v|--volume|-w|--workdir|--mount|--tmpfs|--env-file|--device|--cidfile)(?:[ \t]+|=)?"
-                             r"[^\s;&|()<>`'\"$]*[/:][^\s;&|()<>`'\"$]*")
+# One command of a text the hook could not parse: the text up to the next shell separator (a quote is not honoured, which only makes
+# more words count).
+_ESCAPED_BREAK_RE = re.compile(r"\\[ntr0abfv]")        # `\n` typed inside `$'...'`: the shell turns it into a break between commands
+_TEXT_SEGMENT_RE = re.compile(r"[;&|\n`()]+")
+_PATH_OPTIONS = frozenset(("-v", "--volume", "--mount", "-w", "--workdir", "--tmpfs", "--env-file", "--device", "--cidfile"))
+_DATA_MARKERS = ("dast_import", "static_import", "api_results", "pw_results", "heal_check", "docker", "podman")
+_PREFIX_WORDS = frozenset(("env", "sudo", "doas", "nohup", "time", "uv", "run", "exec", "command"))
+_DURATION_RE = re.compile(r"[0-9.]+[smhd]?")
 
 _MAX_UNWRAP = 32
 _STATE_DIR = ".deep-qa"
@@ -318,7 +324,7 @@ def _drop_redirects(words: List[str]) -> List[str]:
 
 class _Peel:
     """What one segment really runs, after the wrappers."""
-    __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name")
+    __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name", "module")
 
     def __init__(self) -> None:
         self.name: Optional[str] = None            # lower-case basename of the program that runs
@@ -330,6 +336,7 @@ class _Peel:
         self.guard_args: Optional[List[str]] = None  # words after `qa_guard.py` when python runs it
         self.script_args: Optional[List[str]] = None  # words after the script (or the module) when python runs one
         self.consent_name: Optional[str] = None    # `provision.py` for `python -m provision` (the script a module stands for)
+        self.module: Optional[str] = None          # the module of `python -m MODULE`, as typed
 
 
 def _uv_run_command(words: List[str], i: int) -> Optional[int]:
@@ -447,6 +454,7 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
             p.name = program
             if script is not None:
                 p.script_args = words[script + 1:]
+                p.module = module
                 if module is not None:                           # `python -m codify write --yes` is `codify.py write --yes`
                     stem = module.rsplit(".", 1)[-1].lower()
                     if stem + ".py" in CONSENT:
@@ -576,16 +584,67 @@ def _scanner_word(word: str) -> bool:
     return name in ATTACK_TOOLS or name in ZAP_IMAGES
 
 
+def _prefix_word(word: str) -> bool:
+    """Whether `word` may stand before a program inside one command: an assignment, an option, a wrapper, a python, a duration."""
+    return (_is_assign(word) or word.startswith("-") or _base(word) in _PREFIX_WORDS or _PYTHON_RE.fullmatch(_base(word)) is not None
+            or _DURATION_RE.fullmatch(word) is not None)
+
+
+def _program_index(words: List[str], wanted: "FrozenSet[str]") -> Optional[int]:
+    """Index of the first word whose base name is in `wanted`, when every word before it can only be a prefix of the same command
+    (`env A=1 python3 -B dast_import.py`); None otherwise, so a word that is merely an argument of another program is not one."""
+    for index, word in enumerate(words):
+        if _base(word) in wanted:
+            return index
+        if not _prefix_word(word):
+            return None
+    return None
+
+
+def _importer_index(words: List[str]) -> Optional[int]:
+    """Index of the plugin's read-only importer that is the program of this command, else None. Its later words are data."""
+    return _program_index(words, READ_ONLY_SCRIPTS)
+
+
+def _container_path_values(words: List[str]) -> "FrozenSet[int]":
+    """Indexes of the values of the path options (`-v DIR:/zap/wrk`, `-w`, `--mount`) of a `docker|podman [container] run|create`
+    command that is the program of this command, up to its image: a folder is never a program. Nothing else is skipped."""
+    start = _program_index(words, frozenset(("docker", "podman")))
+    if start is None:
+        return frozenset()
+    j = _scan_options(words, start + 1, _DOCKER_GLOBAL_VALUE)[0]
+    if j < len(words) and words[j] == "container":
+        j += 1
+    if j >= len(words) or words[j] not in ("run", "create"):
+        return frozenset()
+    found = set()
+    for name, _value, first, after in _scan_options(words, j + 1, _DOCKER_VALUE)[1]:
+        if name in _PATH_OPTIONS:
+            found.update(range(first, after))
+    return frozenset(found)
+
+
+def _data_words(words: List[str]) -> List[str]:
+    """`words` of one command without the arguments of the importer that runs and the values of a container's path options."""
+    skip = set(_container_path_values(words))
+    importer = _importer_index(words)
+    if importer is not None:
+        skip.update(range(importer + 1, len(words)))
+    return [word for index, word in enumerate(words) if index not in skip]
+
+
 def _data_stripped(text: str) -> str:
-    """`text` without the arguments of the plugin's read-only importers and without the values of container path options."""
-    if "_import" not in text and "_results" not in text and "heal_check" not in text and "/" not in text and ":" not in text:
+    """`text` without the data words of each of its commands (`_data_words`): a read-only importer's arguments and a container's
+    path-option values, each only where that program is what the command runs. Linear: one split, one pass over each command."""
+    lowered = text.lower()
+    if not any(marker in lowered for marker in _DATA_MARKERS):
         return text
-    return _PATH_OPTION_RE.sub(" ", _READ_ONLY_RE.sub(" ", text))
+    return "\n".join(" ".join(_data_words(segment.split())) for segment in _TEXT_SEGMENT_RE.split(text))
 
 
 def _mentions_scanner(text: str) -> bool:
     """Whether a scanner name (an ambiguous one too) stands anywhere in `text`, apart from the importers' arguments and path options."""
-    return any(_scanner_word(word) for word in _NAMES_SPLIT_RE.split(_data_stripped(text)) if word)
+    return any(_scanner_word(word) for word in _NAMES_SPLIT_RE.split(_ESCAPED_BREAK_RE.sub(" ", _data_stripped(text))) if word)
 
 
 def _guarded_command(p: _Peel) -> Optional[List[str]]:
@@ -699,6 +758,8 @@ def _reads_script_from_stdin(peel: _Peel) -> bool:
     """Whether a segment is a shell, or `python`, that takes its program from standard input."""
     if peel.name in _SHELLS:
         return _reads_stdin(peel.words)
+    if peel.module is not None:                      # `python -m MODULE` runs the module; `code`, `pdb`, `runpy` and the like execute standard input
+        return peel.module.lower() not in STDIN_SAFE_MODULES
     if peel.name is not None and _PYTHON_RE.fullmatch(peel.name):
         return peel.script_args is None and not any(word.startswith("-c") and not word.startswith("--")
                                                     for word in peel.words[1:])
@@ -757,10 +818,9 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                 elif _reads_script_from_stdin(peeled[id(words)]):
                     result.scanner_line = result.scanner_line or chain_scanner
                     result.consent_line = result.consent_line or chain_consent
-                importer = False                               # the words of a read-only importer are data (the rest of the segment)
-                for word in words:
-                    importer = importer or _base(word) in READ_ONLY_SCRIPTS
-                    chain_scanner = chain_scanner or (not importer and _mentions_scanner(word))
+                importer_at = _importer_index(words)            # a read-only importer that is the program: its words are data
+                for position, word in enumerate(words):
+                    chain_scanner = chain_scanner or ((importer_at is None or position <= importer_at) and _mentions_scanner(word))
                     chain_consent = chain_consent or any(
                         _base(piece) in CONSENT for piece in _NAMES_SPLIT_RE.split(word) if piece)
             for body, owner in bodies:                        # a shell reads its script from its heredoc; others get text
@@ -810,6 +870,14 @@ def direct_attack(command: str) -> Optional[str]:
     return _direct_attack(_scan(command))
 
 
+_GUARDED_NAMES = ("scope.yml", "approvals", "runs", "cache")
+
+
+def _glob_names(component: str, names: Tuple[str, ...]) -> bool:
+    """Whether a path component with shell glob characters (`b*`, `bucke?s`, `[b]uckets`) matches one of `names`."""
+    return any(char in component for char in "*?[") and any(fnmatch.fnmatchcase(name, component) for name in names)
+
+
 def _rest_is_guarded(rest: List[str], whole: bool) -> bool:
     """Whether the components after `.deep-qa` name guarded state; `whole` also guards the folder itself.
 
@@ -818,14 +886,18 @@ def _rest_is_guarded(rest: List[str], whole: bool) -> bool:
     if not rest:
         return whole
     first = rest[0]
+    if first not in _GUARDED_NAMES and _glob_names(first, _GUARDED_NAMES):     # `.deep-qa/c*`: the shell expands it to the guarded names
+        return whole
     if first == "scope.yml":
         return len(rest) == 1
     if first == "approvals":
         return True
     if first == "runs":
         return whole if len(rest) == 1 else rest[-1] == "ledger.jsonl"
-    if first == "cache":                                     # the ownership proof and the rate-limit buckets; `cache` itself is not guarded
-        return len(rest) >= 2 and (rest[1] == "buckets" or (len(rest) == 2 and rest[1] == "ownership.json"))
+    if first == "cache":                                     # the ownership proof and the rate-limit buckets; `cache` itself as a whole path
+        if len(rest) == 1:
+            return whole
+        return rest[1] == "buckets" or (len(rest) == 2 and rest[1] == "ownership.json") or _glob_names(rest[1], ("buckets", "ownership.json"))
     return False
 
 
@@ -919,13 +991,13 @@ def touches_guarded_state(command: str) -> bool:
 
 def _names_a_scanner(text: str) -> bool:
     return any(name in ATTACK_TOOLS and name not in AMBIGUOUS_NAMES
-               for name in (_base(word) for word in _NAMES_SPLIT_RE.split(_data_stripped(text)) if word))
+               for name in (_base(word) for word in _NAMES_SPLIT_RE.split(_ESCAPED_BREAK_RE.sub(" ", _data_stripped(text))) if word))
 
 
 def _runs_driver(p: _Peel) -> bool:
     """Whether a segment starts `playwright-cli`, directly, as `npx|pnpm dlx|bunx [-y] playwright-cli|@playwright/cli`, or as
     `node .../playwright-cli.js` (the package's entry file under a script runner)."""
-    if p.name == _DRIVER_PROGRAM:
+    if p.name == _DRIVER_PROGRAM or (p.name is not None and _DRIVER_FILE_RE.fullmatch(p.name)):      # the entry file run directly too
         return True
     if p.name in _SCRIPT_RUNNERS and any(_DRIVER_FILE_RE.fullmatch(_base(word)) for word in p.words[1:]):
         return True
