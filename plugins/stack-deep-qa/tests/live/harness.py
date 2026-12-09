@@ -246,6 +246,7 @@ def project(test: unittest.TestCase, *, repo: bool = False, with_compose: bool =
     Compose file. Nothing is started."""
     require_live(test)
     root = Path(tempfile.mkdtemp(prefix="deep-qa-live-"))
+    test.addCleanup(shutil.rmtree, str(root), True)          # first of all: a failure below must not leave the folder behind
     os.chmod(str(root), 0o755)
     if repo:
         shutil.copytree(str(REPO), str(root), dirs_exist_ok=True)
