@@ -1,13 +1,13 @@
-# n8n: the plugin was verified against n8n 3.4.4 (the current stable release on the review date 2026-12-04; the publishing rules
+# n8n: the plugin was verified against n8n 3.5.5 (the current stable release on the review date 2026-12-09; the publishing rules
 # PUBLISH_FORBIDDEN from 2.39+, folders from 2.19+, the deprecated-node save block from 2.44+) and the external MCP n8n-mcp 2.106.0
-# (the latest release on the same date, built for n8n 3.x; 2.105.x is named in the plugin text for 2.x instances). The api.n8n.io
+# (the latest release on 2026-12-04, still current on 2026-12-09, built for n8n 3.x; 2.105.x is named in the plugin text for 2.x instances). The api.n8n.io
 # template catalog has no versions; the documentation describes it. The plugin has no vendored directories, so skip_paths is not needed.
 [upstream]
-reviewed = 2026-12-04
+reviewed = 2026-12-09
 [[upstream.source]]
 kind = "github-release"
 id = "n8n-io/n8n"
-pinned = "3.4.4"
+pinned = "3.5.5"
 [[upstream.source]]
 kind = "npm"
 id = "n8n-mcp"

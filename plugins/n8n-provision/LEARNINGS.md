@@ -21,3 +21,11 @@
 **Source:** n8n docs (3.0 breaking changes, API authentication, rate limits), n8n sources at tag `n8n@3.4.4`, n8n-mcp changelog and package 2.106.0, live checks of `api.n8n.io`, GitHub and the community sites (2026-12-04).
 **Root cause:** A pinned version moved across a major release, and counts and third-party sites were snapshots.
 **Severity:** Major
+
+## 2026-12-09 — refresh: n8n 3.5.5, stable image tag
+
+**Problem:** `instance-readiness` named 3.4.x as the current `n8nio/n8n:stable` image; the tag now points to 3.5.5.
+**Fix:** The example in the "Is the instance current?" row now says 3.5.x on 2026-12-09. The release notes for 3.5.0 to 3.5.5 hold no change to the Public API, template library, publish model or removed-node list that the plugin describes, so nothing else changed.
+**Source:** n8n GitHub releases `n8n@3.5.0` to `n8n@3.5.5` and the Docker Hub tag listing for `n8nio/n8n` (2026-12-09); n8n-mcp 2.106.0 is still the latest npm release.
+**Root cause:** A dated "current version" example moved with the stable line.
+**Severity:** Minor
