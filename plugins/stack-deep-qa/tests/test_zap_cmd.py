@@ -547,6 +547,54 @@ class Zap(unittest.TestCase):
         summary = json.loads(out.strip().splitlines()[-1])
         self.assertEqual((summary["tool"], summary["status"], summary["exit"]), ("zap", "ran", 2))
 
+    def set_local_rate(self, rps):
+        text = SCOPE.replace("match: 127.0.0.1\n    env: local\n    classes: [observe, mutate, active-scan]\n    rate: {rps: 5, burst: 10}",
+                             "match: 127.0.0.1\n    env: local\n    classes: [observe, mutate, active-scan]\n    rate: {rps: %s, burst: 10}" % rps)
+        self.assertNotEqual(text, SCOPE)
+        (self.root / ".deep-qa/scope.yml").write_text(text)
+
+    def test_a_scope_rate_under_one_request_a_second_is_refused_before_anything_starts(self):      # ruling E1
+        self.set_local_rate("0.5")
+        rc, _ = self.main(*self.zap())
+        self.assertEqual(rc, 4)
+        self.assertEqual([a for a in self.seen if a[:2] == ["docker", "run"] or "qa_guard.py" in " ".join(a[:3])], [])
+        self.assertFalse((self.run_dir / "dast").exists())                          # no plan, no folder
+        self.assertEqual(self.egress_calls, [])
+        note = self.notes[-1]
+        self.assertEqual((note["scanner"], note["status"]), ("zap", "refused"))
+        self.assertIn("whole requests per second", note["skipped"])
+        self.assertIn("Nuclei", note["skipped"])
+        self.assertIn("raise the rate", note["skipped"])
+        self.assertEqual(self.main(*self.zap(), dry=True)[0], 4)                    # a dry run says the same and writes no note
+        self.assertEqual(len(self.notes), 1)
+
+    def test_the_refusal_names_why_and_what_to_do_on_stderr(self):
+        self.set_local_rate("0.5")
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            self.main(*self.zap())
+        text = err.getvalue()
+        self.assertIn("whole requests per second", text)
+        self.assertIn("spider", text)
+        self.assertIn("raise the rate", text)
+
+    def test_a_scope_rate_of_exactly_one_request_a_second_runs(self):
+        self.set_local_rate("1")
+        rc, _ = self.main(*self.zap())
+        self.assertEqual(rc, 0)
+        active = jobs(self.plan_text, "activeScan")[0]["parameters"]
+        self.assertEqual((active["threadPerHost"], active["delayInMs"]), (1, 1000))
+        self.assertTrue(any("reqsPerSec=1" in w for w in self.zap_args(self.seen[-1])))
+        self.set_local_rate("1.5")
+        self.assertEqual(self.main(*self.zap())[0], 0)
+
+    def test_the_default_rate_of_a_target_without_one_is_not_refused(self):
+        # the guard's default is 2 requests a second
+        text = SCOPE.replace("    rate: {rps: 5, burst: 10}\n  - id: local-host", "  - id: local-host", 1)
+        self.assertNotEqual(text, SCOPE)
+        (self.root / ".deep-qa/scope.yml").write_text(text)
+        self.assertEqual(self.main(*self.zap(), dry=True)[0], 0)
+
     def test_the_plans_own_errors_are_shown_with_the_result(self):
         self.report = json.dumps({"site": [], "afPlanErrors": ["Job openapi failed: no spec"], "afPlanWarns": []})
         self.guard_status = 1

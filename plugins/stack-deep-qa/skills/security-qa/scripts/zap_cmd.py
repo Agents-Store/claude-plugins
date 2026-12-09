@@ -19,8 +19,9 @@ context, its OpenAPI import (`targetUrl` is the guarded target whatever the spec
 
 Pace: the scope's rate for the target (`common.rate_for`) sets the active scan's `threadPerHost` (1 or 2) and `delayInMs`
 (never faster than the scope), and a global per-host cap of the Network add-on (`network.ratelimit`, whole requests per
-second) backs it for every job. A scope rate under one request a second slows the active scan only: the spider has no delay
-setting, and the cap cannot go below 1 per second.
+second) backs it for every job, the spiders and the OpenAPI import included. That cap cannot go below 1 request a second, so
+a target whose scope rate is under 1 a second is refused: exit 4, a ledger note `{"scanner": "zap", "status": "refused",
+"skipped": reason}`, no plan and no container. Raise the rate of that target in scope.yml, or use Nuclei.
 
 Secrets: ZAP reads its authentication header only from its process environment. `--role ROLE` puts
 `ZAP_AUTH_HEADER_VALUE=Bearer <token>` and `ZAP_AUTH_HEADER_SITE=<target host>` into a private file (mode 0600, outside
@@ -89,6 +90,7 @@ INVOCATION_SCHEMA = "deep-qa/dast-invocation@1"
 AUTH_VALUE_ENV = "ZAP_AUTH_HEADER_VALUE"
 AUTH_SITE_ENV = "ZAP_AUTH_HEADER_SITE"
 LOOPBACK_NAMES = (sandbox.LOOPBACK, "localhost")
+MIN_PER_MINUTE = 60                     # the Network add-on's cap is whole requests per second: a slower scope is refused (ruling E1)
 PLAN_MARGIN_MINUTES = 5                 # the plan's hard stop is this long after its jobs' own caps
 RUNNER_MARGIN_SECONDS = 180.0           # the runner waits this long after the plan's hard stop
 MAX_SPEC_BYTES = 16 * 1024 * 1024
@@ -299,7 +301,7 @@ def plan_yaml(targets: Sequence[str], *, mode: str, openapi: Optional[str], grap
 
 def rate_limit_args(host: str, rate: Rate) -> List[str]:
     """`-config` pairs for the Network add-on's per-host cap: whole requests per second for every request ZAP sends to
-    `host`, whatever the job. Below one request a second the cap is still 1 (the add-on takes whole numbers only)."""
+    `host`, whatever the job. The add-on takes whole numbers only, so `cmd_zap` never runs a scope rate under 1 a second."""
     base = "network.ratelimit.rules.rule(0)."
     pairs = (("description", "deep-qa-scope-rate"), ("enabled", "true"), ("matchStr", host), ("regex", "false"),
              ("reqsPerSec", str(rate.rps)), ("groupBy", "HOST"))
@@ -317,6 +319,10 @@ def zap_args(rate: Rate, host: str) -> List[str]:
 
 
 # ---------------------------------------------------------------- state, scope and the route
+
+def _per_second(rate: Rate) -> str:
+    return ("%.2f" % (rate.per_minute / 60.0)).rstrip("0").rstrip(".")
+
 
 def _lock() -> dict:
     try:
@@ -445,6 +451,17 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         raise Stop(2, str(exc))
     scope = _scope(root)
     rate = rate_for(scope, target)
+    if rate.per_minute < MIN_PER_MINUTE:
+        reason = ("the scope allows %s requests a second for %s, and ZAP's network rate limit holds whole requests per second: "
+                  "below 1 a second the spiders and the OpenAPI import would outrun the scope. Instead, raise the rate of that target "
+                  "in scope.yml to at least 1 request a second, or use Nuclei, which paces by the minute"
+                  % (_per_second(rate), plain_text(host, 80)))
+        if not args.dry_run:
+            try:
+                static_scan._note(root, args.run, {"scanner": ZAP_TOOL, "status": "refused", "skipped": reason})
+            except static_scan.Stop as exc:
+                raise Stop(exc.code, exc.message)
+        raise Stop(4, "zap refused: " + reason)
     token = None
     if args.role:
         try:
