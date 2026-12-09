@@ -87,3 +87,11 @@ Format:
 - `access-control`, `collections`, `troubleshoot` — security checklist for 3.93 (block field read access enforced in queries, block rows limited to the field's configured types, `pasteURL` applied to remote-URL uploads) and a troubleshoot row.
 **Source:** releases v3.92.0, v3.93.0, v3.94.0 of payloadcms/payload; `payload@3.94.1` types and `dist/auth`; advisories GHSA-j4q6-g29w-5cmg and GHSA-wc63-5fg7-7r49; Payload authentication and field-access docs.
 **Severity:** Minor
+
+## 2026-12-09 — refresh: alignment vs Payload 3.95.0 (v1.5.2)
+
+**Problem:** The plugin was aligned to 3.94.1. 3.94.2 (2026-11-24) is a security release (scheduled-publish authorization, nested relationship filters and draft queries disclosing unreadable related documents, cloud-storage prefix overwrites, admin server-function metadata, MongoDB operator-key and relationship-sort bypasses) and changed the default access of framework collections to the `admin.user` collection. 3.95.0 (2026-12-08) added the `all` operator on Postgres and SQLite; the queries skill listed `all` without saying it threw on Drizzle adapters before.
+**Fix:** `deployment` — 3.94.2 security-release bullet; `queries` — `all` operator support by adapter; `troubleshoot` — rows for the `all` error on Drizzle and for narrower results after 3.94.2; README, `setup`, `nextjs-integration` — verified against 3.95.x (engines and `next` peer ranges unchanged from 3.94.1; template still pins Next 16.4.6).
+**Source:** GitHub releases v3.94.2 and v3.95.0 of payloadcms/payload; repository security advisories published 2026-11-24 and 2026-12-04; payload PR 20233; `payload@3.95.0` types and `npm view` engines and peer dependencies.
+**Not changed on purpose:** test files (no checked fact changed); `afterInit`/`afterHotReload` root hooks, the MCP plugin trailing-slash fix and the SDK `fallbackLocale` change are listed as proposals or minor fixes only.
+**Severity:** Major
