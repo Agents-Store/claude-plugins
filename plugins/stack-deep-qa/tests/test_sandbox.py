@@ -1375,7 +1375,7 @@ class PrivateFiles(unittest.TestCase):
         self.assertFalse(folder.exists())
 
 
-@unittest.skipUnless(os.environ.get("DEEP_QA_LIVE_DOCKER") == "1", "set DEEP_QA_LIVE_DOCKER=1 to start real containers")
+@unittest.skipUnless(os.environ.get("DEEP_QA_LIVE") == "1", "set DEEP_QA_LIVE=1 to start real containers")
 class LiveCompose(unittest.TestCase):
     def test_live_compose_round_trip(self):
         image = provision.image_ref("python-slim", provision.load_lock())
