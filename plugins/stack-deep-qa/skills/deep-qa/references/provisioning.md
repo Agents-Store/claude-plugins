@@ -42,6 +42,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" which --tool web-node --bin p
 | `yq` | image digest | 4.54.3 | MIT | reading and writing YAML |
 | `python-slim` | image digest | `python:3.12-slim` | PSF-2.0 | runs the loopback forwarder |
 | `debian-slim` | image digest | `debian:trixie-slim` | mixed, DFSG-free | runs release binaries and ast-grep |
+| `squid` | image digest | `ubuntu/squid:7.2-26.04` | GPL-2.0-or-later | the per-run egress allow-list proxy |
 | `opengrep` | release binary, sha256 | 2.1.0 | LGPL-2.1 | static rules |
 | `cats` | release archive, sha256 | 15.6.0 | Apache-2.0 | API fuzzing, class `active-scan` |
 
@@ -78,7 +79,7 @@ run, var/run and boot folders at the root) or anything under them. Every contain
 update, carries the value `unscoped`. The network is one of:
 
 - `none`, the default and the only choice of every static scanner;
-- `bridge`, only for `hurl` against a remote target (until it moves behind the egress proxy) and for the `update-db`
+- `bridge`, only for `hurl` against a remote target (until it moves behind the egress proxy, see `environment.md`) and for the `update-db`
   runs of `trivy` and `osv-scanner`;
 - `container:qa-<run id>-fwd`, to share the loopback forwarder of a run's sandbox, only for `schemathesis`,
   `debian-slim` (the CATS runtime) and `hurl`;
@@ -86,7 +87,17 @@ update, carries the value `unscoped`. The network is one of:
   (`python-slim`, named `qa-<run id>-fwd`). It is created with `internal: true` and the gateway modes `isolated`
   (an engine option that older engines lack; `sandbox.py up` probes it), so the host holds no address on it.
 
-A container name is only ever `qa-<run id>-fwd`. Anything else raises `ValueError`.
+- `qa-<run id>_egress_in`, the internal network of the egress proxy, only for the tools that may share the forwarder's
+  namespace (`schemathesis`, `debian-slim`, `hurl`): a scanner that reaches a staging host through the proxy;
+- `qa-<run id>_egress_out`, the proxy's outbound network, only for `squid`, only under the name `qa-<run id>-egress`.
+
+A container name is only ever `qa-<run id>-fwd`, or `qa-<run id>-egress` for `squid`. Anything else raises `ValueError`.
+Squid is GPL-2.0-or-later and runs only as the downloaded image; nothing of it is committed. Its lock entry carries `user`
+(`584792:584792`, the image's own unprivileged user: Squid refuses to run as root, and a session may be root) and caps of 1 GB
+and 2 cores. It has no `tmpfs` key: the image keeps its service manager's layers in a folder under its `var/lib`, which a memory folder
+there would hide, so the proxy starts from the Squid binary directly (`--entrypoint`) and needs only `/tmp`. On Docker 29 a
+tmpfs mounted over an image folder keeps that folder's owner and mode, so a non-root user can write only to `/tmp`, where the
+image's folder is world-writable.
 
 ## Rulings recorded with the pins
 

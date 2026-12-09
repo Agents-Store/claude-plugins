@@ -37,6 +37,7 @@ if _HERE not in sys.path:
 from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
 from masking import mask_text, plain_text  # noqa: E402
 import compose_read  # noqa: E402
+import egress  # noqa: E402
 from compose_read import REMOTE_CONTEXT_RE, outside_project, read_problem  # noqa: E402
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
@@ -661,6 +662,38 @@ def remove_tool_containers(root: Path, run_id: str, runner: Any = None) -> int:
     return removed
 
 
+def run_networks(root: Path, run_id: Optional[str] = None, runner: Any = None) -> List[dict]:
+    """The `docker network ls` rows that carry the run label (every run's with no `run_id`) and belong to a run by name
+    (`qa-<run>_...`): the egress networks, and a probe network that a killed `sandbox up` left. The Compose networks of a
+    project are not labelled, `compose down` owns them. The label value is checked on every row."""
+    ask = runner if runner is not None else RUNNER
+    label = LABEL if run_id is None else "%s=%s" % (LABEL, run_id)
+    code, out, _err = ask(["docker", "network", "ls", "--filter", "label=" + label, "--format", "{{json .}}"],
+                          cwd=str(root), timeout=60.0)
+    rows = []
+    for row in _json_rows(out) if code == 0 else []:
+        marked = [item.split("=", 1)[1] for item in str(row.get("Labels") or "").split(",") if item.startswith(LABEL + "=")]
+        name = str(row.get("Name") or "")
+        found = re.fullmatch(r"qa-(%s)_[a-z_]+" % provision._RUN_PART, name, re.ASCII)
+        if not marked or found is None or marked[0] != found.group(1) or (run_id is not None and marked[0] != run_id):
+            continue
+        rows.append(dict(row, _run=marked[0]))
+    return rows
+
+
+def remove_run_networks(root: Path, run_id: str, runner: Any = None) -> int:
+    """Remove every network that carries this run's label; the number removed. A network that cannot go is reported."""
+    ask = runner if runner is not None else RUNNER
+    removed = 0
+    for row in run_networks(root, run_id, ask):
+        code, _out, err = ask(["docker", "network", "rm", str(row["Name"])], cwd=str(root), timeout=60.0)
+        if code != 0:
+            _warn("cannot remove the network %s: %s" % (row["Name"], _brief(err)))
+        else:
+            removed += 1
+    return removed
+
+
 def _compose_down(root: Path, run_id: str) -> Tuple[int, str]:
     code, _out, err = _run(root, _compose(project_name(run_id), "down", "-v", "--remove-orphans"), 300.0)
     return code, err
@@ -775,7 +808,9 @@ def cmd_down(args: argparse.Namespace) -> int:
     _need_run(root, args.run)
     remove_tool_containers(root, args.run)
     _remove_forwarder(root, args.run)
+    egress.stop(root, args.run, runner=RUNNER)
     code, err = _compose_down(root, args.run)
+    remove_run_networks(root, args.run)          # every network with the run label: the egress ones, a probe left by a kill
     if code != 0:
         raise Exit(4, "docker compose down failed (exit %d): %s" % (code, _brief(err)))
     try:
@@ -901,6 +936,11 @@ def cmd_status(args: argparse.Namespace) -> int:
                      "state": "leftover" if _plan_ended(root, run_id) else
                      ("running" if str(row.get("State") or "").lower() == "running" else "dead"),
                      "status": plain_text(str(row.get("Status") or ""), 80), "kind": "tool"})
+    for row in run_networks(root) if ps_code == 0 else []:          # the egress networks (and a probe left by a killed `up`)
+        run_id = row["_run"]
+        rows.append({"project": plain_text(str(row["Name"]), 60), "run": run_id,
+                     "state": "leftover" if _plan_ended(root, run_id) else "running",
+                     "status": "network", "kind": "network"})
     if args.json:
         _say(json.dumps(rows, indent=2))
     else:

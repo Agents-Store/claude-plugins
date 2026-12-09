@@ -301,6 +301,23 @@
       "tag": "trixie-slim",
       "digest": "sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
     },
+    "squid": {
+      "version": "7.2-26.04",
+      "source": "docker",
+      "license": "GPL-2.0-or-later",
+      "surfaces": [
+        "security"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": null,
+      "image": "ubuntu/squid",
+      "tag": "7.2-26.04",
+      "digest": "sha256:51e524f1b8c72b5ce15c288ba0b1618771cee09dc1a317b0dd7d81dc4f441312",
+      "memory": "1g",
+      "cpus": "2",
+      "user": "584792:584792"
+    },
     "opengrep": {
       "version": "2.1.0",
       "source": "release",

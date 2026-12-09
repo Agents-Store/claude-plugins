@@ -53,7 +53,8 @@ MARKER = ".installed.json"
 BRIDGE_OK = frozenset({"hurl", "trivy", "osv-scanner"})   # Hurl against a remote target (until the egress proxy); the two `update-db` runs
 FORWARDER_TOOL = "python-slim"        # the run's loopback forwarder: the only image on the `qa-<run>_qa_scan` network
 # Images that may share the forwarder's network namespace (`container:qa-<run>-fwd`) to reach the sandbox's own target.
-# `debian-slim` is the image the CATS binary runs in; later tasks add the dynamic scanners.
+# `debian-slim` is the image the CATS binary runs in; later tasks add the dynamic scanners. The same set may join the run's
+# internal `qa-<run>_egress_in` network to reach a staging host through the egress proxy.
 SCAN_NET_TOOLS = frozenset({"schemathesis", "debian-slim", "hurl"})
 RUN_LABEL = "deep-qa" + ".run"       # joined here: a dotted literal looks like a host name to the publication gate
 UNSCOPED_RUN = "unscoped"            # the label value of a container that no run owns (a database update, a spec reader)
@@ -84,6 +85,10 @@ _RUN_PART = paths.RUN_ID_RE.pattern.strip("^$")
 _FWD_NAME_RE = re.compile(r"qa-(%s)-fwd" % _RUN_PART, re.ASCII)
 _SCAN_NET_RE = re.compile(r"qa-(%s)_qa_scan" % _RUN_PART, re.ASCII)
 _SHARED_NET_RE = re.compile(r"container:qa-(%s)-fwd" % _RUN_PART, re.ASCII)
+_EGRESS_NET_RE = re.compile(r"qa-(%s)_egress_in" % _RUN_PART, re.ASCII)       # the internal side: scanners join it
+_EGRESS_OUT_RE = re.compile(r"qa-(%s)_egress_out" % _RUN_PART, re.ASCII)      # the outbound side: the proxy alone joins it
+_EGRESS_NAME_RE = re.compile(r"qa-(%s)-egress" % _RUN_PART, re.ASCII)
+EGRESS_TOOL = "squid"
 _MEMORY_RE = re.compile(r"([1-9][0-9]{0,15})([bkmg]?)", re.ASCII | re.IGNORECASE)
 _CPUS_RE = re.compile(r"[0-9]{1,2}(\.[0-9]{1,3})?", re.ASCII)
 _USER_RE = re.compile(r"([0-9]{1,10}|[a-z_][a-z0-9_-]{0,31})(:([0-9]{1,10}|[a-z_][a-z0-9_-]{0,31}))?", re.ASCII)
@@ -395,9 +400,11 @@ def _check_limits(entry: Mapping[str, object]) -> None:
 
 
 def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
-    """A tool's network is `none`, or one of three named routes: `bridge` for `BRIDGE_OK`; the forwarder's namespace
+    """A tool's network is `none`, or one of five named routes: `bridge` for `BRIDGE_OK`; the forwarder's namespace
     (`container:qa-<run>-fwd`) for `SCAN_NET_TOOLS`; the run's internal `qa-<run>_qa_scan` for the forwarder alone, and
-    then only under its own name."""
+    then only under its own name; the run's internal `qa-<run>_egress_in` for `SCAN_NET_TOOLS` (a scanner that reaches a
+    staging host through the proxy); the run's outbound `qa-<run>_egress_out` for the egress proxy (`squid`) alone, and
+    then only under its own name `qa-<run>-egress`."""
     if network == "none":
         return
     if network == "bridge" and tool in BRIDGE_OK:
@@ -406,6 +413,13 @@ def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
         shared = _SHARED_NET_RE.fullmatch(network)
         if shared and tool in SCAN_NET_TOOLS:
             return
+        if _EGRESS_NET_RE.fullmatch(network) and tool in SCAN_NET_TOOLS:
+            return
+        outbound = _EGRESS_OUT_RE.fullmatch(network)
+        if outbound and tool == EGRESS_TOOL:
+            named = _EGRESS_NAME_RE.fullmatch(name) if isinstance(name, str) else None
+            if named and named.group(1) == outbound.group(1):
+                return
         scan = _SCAN_NET_RE.fullmatch(network)
         if scan and tool == FORWARDER_TOOL:
             named = _FWD_NAME_RE.fullmatch(name) if isinstance(name, str) else None
@@ -441,8 +455,10 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
                 user: Optional[str] = None, tmpfs: Sequence[str] = ()) -> List[str]:
     """The `docker run` command for a pinned image: no network of its own, read-only root, no capabilities,
     capped CPU and memory (swap included), nothing the caller did not name. `tool` is the lock entry; `name` is
-    the container name and must be the run's forwarder (`qa-<run>-fwd`); a network is `none`, `bridge` (only for
-    `BRIDGE_OK`), `container:qa-<run>-fwd` (only for `SCAN_NET_TOOLS`) or the forwarder's own `qa-<run>_qa_scan`.
+    the container name and must be the run's forwarder (`qa-<run>-fwd`) or, for `squid`, the run's proxy
+    (`qa-<run>-egress`); a network is `none`, `bridge` (only for `BRIDGE_OK`), `container:qa-<run>-fwd` or
+    `qa-<run>_egress_in` (only for `SCAN_NET_TOOLS`), the forwarder's own `qa-<run>_qa_scan` or the proxy's own
+    `qa-<run>_egress_out`.
     `memory` and `cpus` come from the call, else from the lock entry, else from `DEFAULT_MEMORY` and `MAX_CPUS`, and
     a value above the owner limit is a ValueError. `user` defaults to the lock entry's, then to the caller's uid:gid.
     `tmpfs` (container paths) and the entry's `tmpfs` and `home` are extra writable memory folders, `rw,noexec,nosuid`.
@@ -450,8 +466,8 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     ref = image_ref(tool, lock)
     entry = _entry(tool, lock)
     _check_network(tool, network, name)
-    if name is not None and not _FWD_NAME_RE.fullmatch(name):
-        raise ValueError("a container name is qa-<run id>-fwd")
+    if name is not None and not (_FWD_NAME_RE.fullmatch(name) or (tool == EGRESS_TOOL and _EGRESS_NAME_RE.fullmatch(name))):
+        raise ValueError("a container name is qa-<run id>-fwd, or qa-<run id>-egress for the egress proxy")
     memory_text = memory if memory is not None else entry.get("memory", DEFAULT_MEMORY)
     _memory_bytes(memory_text)
     cpus_text = _check_cpus(cpus if cpus is not None else entry.get("cpus", MAX_CPUS))

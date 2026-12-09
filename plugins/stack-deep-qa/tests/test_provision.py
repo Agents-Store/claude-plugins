@@ -528,9 +528,38 @@ class Hardening(unittest.TestCase):
                     dict(tool="hurl", network="qa-%s_qa_scan" % RUN, name=fwd),
                     dict(tool="python-slim", network="container:" + fwd),                         # the forwarder shares nothing
                     dict(tool="noir", network="container:" + fwd),
-                    dict(tool="schemathesis", network="qa-%s_egress_in" % RUN),                   # no egress network yet
-                    dict(tool="schemathesis", network="qa-%s_egress_out" % RUN),
+                    dict(tool="schemathesis", network="qa-%s_egress_out" % RUN),                  # the outbound side is the proxy's
                     dict(tool="schemathesis", network="host"), dict(tool="syft", network="bridge")):
+            kwargs = dict(bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                provision.docker_argv(kwargs.pop("tool"), [], lock=LOCK, **kwargs)
+
+    def test_the_egress_networks_follow_explicit_rules(self):
+        proxy, other = "qa-%s-egress" % RUN, "qa-20261204-101501-beef-egress"
+        # the internal side: exactly the tools that may share the forwarder's namespace, in their own run
+        for name in provision.SCAN_NET_TOOLS:
+            self.assertIn("--network qa-%s_egress_in" % RUN,
+                          " ".join(provision.docker_argv(name, [], lock=LOCK, network="qa-%s_egress_in" % RUN)))
+        # the outbound side: the proxy alone, under its own name, in its own run
+        argv = provision.docker_argv("squid", [], lock=LOCK, network="qa-%s_egress_out" % RUN, name=proxy, detach=True)
+        self.assertIn("--network qa-%s_egress_out" % RUN, " ".join(argv))
+        self.assertIn("--name " + proxy, " ".join(argv))
+        provision.docker_argv("squid", [], lock=LOCK, network="none")
+        for bad in (dict(tool="squid", network="qa-%s_egress_out" % RUN),                         # no name
+                    dict(tool="squid", network="qa-%s_egress_out" % RUN, name=other),             # another run's name
+                    dict(tool="squid", network="qa-%s_egress_out" % RUN, name="qa-%s-fwd" % RUN),
+                    dict(tool="squid", network="qa-%s_egress_in" % RUN, name=proxy),              # the proxy is joined to it afterwards
+                    dict(tool="squid", network="bridge"), dict(tool="squid", network="host"),
+                    dict(tool="squid", network="container:qa-%s-fwd" % RUN),
+                    dict(tool="python-slim", network="qa-%s_egress_in" % RUN),                    # the forwarder shares nothing else
+                    dict(tool="python-slim", network="qa-%s_egress_out" % RUN, name=proxy),
+                    dict(tool="syft", network="qa-%s_egress_in" % RUN),
+                    dict(tool="noir", network="qa-%s_egress_out" % RUN, name=proxy),
+                    dict(tool="schemathesis", network="qa-%s_egress_in " % RUN),
+                    dict(tool="schemathesis", network="qa-nope_egress_in"),
+                    dict(tool="schemathesis", network="qa-%s_egress_in2" % RUN),
+                    dict(tool="debian-slim", network="qa-%s_egress_in" % RUN, name="proxy"),
+                    dict(tool="debian-slim", network="qa-%s_egress_in" % RUN, name=proxy)):       # only squid may carry the proxy's name
             kwargs = dict(bad)
             with self.assertRaises(ValueError, msg=repr(bad)):
                 provision.docker_argv(kwargs.pop("tool"), [], lock=LOCK, **kwargs)

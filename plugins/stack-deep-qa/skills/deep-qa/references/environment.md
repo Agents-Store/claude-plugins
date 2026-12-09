@@ -144,6 +144,22 @@ on `qa_scan`. A scanner started with `--network container:qa-<run>-fwd` shares t
 uses the same URL as the host browser. The relay listens on loopback only, takes at most 256 connections per
 listener and drops a connection after 300 seconds without traffic.
 
+## Staging targets: the egress proxy
+
+A target outside the sandbox (a staging host) is reached only through a per-run Squid proxy (`egress.py`, the pinned
+`squid` image), never over `bridge`. The run gets two more networks, both labelled with the run: `qa-<run>_egress_in`,
+`internal` with the same isolated gateway as `qa_scan`, which the scanner joins, and `qa-<run>_egress_out`, an ordinary
+network with a route out, which only the proxy `qa-<run>-egress` joins. The proxy publishes no port. The scanner's own proxy
+setting points at `http://qa-<run>-egress:3128`; a tool that ignores that setting has no route and fails.
+
+The proxy allows exactly the `host:port` pairs the guard allowed for the action (`egress.allowed_for`): no other host, no
+other port on an allowed host, no IP-literal destination, CONNECT and plain HTTP only to a listed pair. **A second start
+in the same run replaces the first**: `egress.start` removes the proxy the run already has and starts one with exactly the
+pairs it is given, never the union, so a scanner that needs a staging host runs alone in its run. The configuration is
+written to `runs/<run>/egress/squid.conf` (folder mode 0700) and mounted read-only; Squid starts from its own binary as the
+image's unprivileged user, with its pid file in `/tmp` and its log on the container's output, so the root file system stays
+read-only. The proxy's log shows each refusal as `TCP_DENIED/403`.
+
 ## Seeds and reset
 
 `seed` runs a command inside a service (`docker compose exec -T`) and records `{service, argv}` in `env.json`. A
@@ -176,9 +192,15 @@ It also lists, with `"kind": "tool"`, every container that carries the label `de
 service nor the forwarder: the scanner and fuzzer containers that `api_cmd.py` and `static_scan.py` start (every one is
 labelled with its run). They remove themselves when they end; one that is still listed outlived its command.
 
+`status` also lists, with `"kind": "network"`, every network that carries the run label: `qa-<run>_egress_in`,
+`qa-<run>_egress_out` and `qa-<run>_probe`, the probe network that a `sandbox up` killed half way may leave. The egress
+proxy shows as a tool container.
+
 `down` first removes the tool containers of the run (the label value is checked on every row, the id must be hex), then
-removes the forwarder (only after `docker inspect` shows the label `deep-qa.run=<run>`), then runs
-`docker compose -p qa-<run> down -v --remove-orphans`, and sets `stopped_at`. It never prunes anything and never
+removes the forwarder (only after `docker inspect` shows the label `deep-qa.run=<run>`), then the egress proxy and its two
+networks (each only after its label is checked), then runs
+`docker compose -p qa-<run> down -v --remove-orphans`, then removes every network that still carries the run label (the
+probe network among them), and sets `stopped_at`. It never prunes anything and never
 names another project; a leftover of an ended run is removed with `down --run` of that run.
 
 ## Credentials for a tool
