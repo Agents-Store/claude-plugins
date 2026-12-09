@@ -58,7 +58,7 @@ _LABELS = {"include": "include path", "include-env": "include env_file", "includ
            "config": "config file", "build": "build path"}
 _REMOTE_CHECKED = ("include", "include-env", "include-dir", "extends")     # kinds Compose may fetch from a remote address
 _FOLLOWED = ("include", "extends")            # kinds whose target is itself a Compose file that the walk reads
-_VARIABLE_OK = ("env_file", "label_file", "secret", "config", "build")   # judged again on the interpolated `compose config`
+_PROJECT_RELATIVE = ("env_file", "label_file", "secret", "config", "build", "include-env")   # also resolved from a project_directory
 
 
 class ComposeReadError(Exception):
@@ -163,7 +163,11 @@ def read_yaml(path: Path, *, lock: dict, run_id: Optional[str], max_bytes: int, 
     if size > max_bytes:
         raise ComposeReadError("%s is larger than %d bytes" % (what, max_bytes))
     token = os.urandom(6).hex()
-    code, out, err = ask(yq_argv(Path(path), lock=lock, run_id=run_id, token=token), timeout=TIMEOUT)
+    try:
+        argv = yq_argv(Path(path), lock=lock, run_id=run_id, token=token)
+    except ValueError:                  # `provision` refuses a mount source with ':' or ',' in it, a refusal here and not a usage error
+        raise ComposeReadError("%s cannot be read: its path cannot be mounted into the yq container (a path with ':' or ',' in it)" % what)
+    code, out, err = ask(argv, timeout=TIMEOUT)
     if code == 124:
         _remove_container(ask, token)
     if code != 0:
@@ -309,8 +313,8 @@ def walk(root: Path, files: Sequence[str], *, lock: dict, run_id: Optional[str])
     reference (`references`) goes through `read_problem`: it resolves, as Compose joins it (lexically) and as links lead, to a
     regular file or folder inside the project. A relative `include` or `extends` path is resolved from the folder of the file
     that names it, any other path from that folder and from the `project_directory` an include entry gave; a remote path
-    (a URL, `oci://`, a git reference) and a variable in an include or extends path are refused (a variable in an
-    `env_file`, secret, config or build path is judged on the interpolated `compose config` afterwards). The `.env` of each
+    (a URL, `oci://`, a git reference) and a variable in any path are refused: `compose config` would read an `env_file` or
+    `label_file` that a variable points outside the project before the interpolated view could be judged. The `.env` of each
     folder involved must be a regular file inside the project. A file yq cannot read, a second document, a shape
     `references` cannot follow and more than `MAX_FILES` files are problems too. Same wording style for every problem."""
     problems: List[str] = []
@@ -347,9 +351,7 @@ def walk(root: Path, files: Sequence[str], *, lock: dict, run_id: Optional[str])
                 continue
             if ref.kind == "build" and REMOTE_CONTEXT_RE.match(value):
                 continue                                        # a remote build context is refused on the interpolated configuration
-            if "$" in value and ref.kind in _VARIABLE_OK:
-                continue
-            candidates = anchors if ref.kind not in _VARIABLE_OK + ("include-env",) else list(dict.fromkeys(anchors + list(item.bases)))
+            candidates = anchors if ref.kind not in _PROJECT_RELATIVE else list(dict.fromkeys(anchors + list(item.bases)))
             for anchor in candidates:
                 joined = os.path.join(anchor, os.path.expanduser(value))
                 for target in dict.fromkeys((os.path.normpath(joined), joined)):    # Compose cleans the path lexically; the OS follows links

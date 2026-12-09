@@ -171,18 +171,37 @@ class ComposeRead(unittest.TestCase):
             with self.assertRaises(compose_read.ComposeReadError, msg=doc):
                 compose_read.references(doc, file=Path("compose.yml"))
 
-    def test_a_variable_in_an_include_path_is_refused_and_in_an_env_file_is_left_to_the_config_check(self):
-        root = make_project(self, {"compose.yml": "x\n", "sub/inc.yml": "x\n"})
-        docs = {"compose.yml": {"include": ["${DIR}/inc.yml"], "services": {"web": {"image": "x"}}}}
-
-        def runner(argv, **kw):
-            return 0, json.dumps(docs["compose.yml"]), ""
-        with mock.patch.object(compose_read, "RUNNER", runner):
-            problems = compose_read.walk(root, ["compose.yml"], lock=LOCK, run_id=RUN)
-        self.assertIn("holds a variable", " ".join(problems))
-        docs["compose.yml"] = {"services": {"web": {"image": "x", "env_file": "${ENV_FILE:-.env}", "build": "${CTX}"}}}
-        with mock.patch.object(compose_read, "RUNNER", runner):
+    def test_a_variable_in_any_path_is_refused_before_compose_config(self):
+        root = make_project(self, {"compose.yml": "x\n"})
+        services = {"web": {"image": "x"}}
+        shapes = {
+            "include": {"include": ["${DIR}/inc.yml"], "services": services},
+            "include env_file": {"include": [{"path": "a.yml", "env_file": "${DIR}/e.env"}], "services": services},
+            "extends": {"services": {"web": {"extends": {"file": "${DIR}/b.yml", "service": "b"}}}},
+            "env_file": {"services": {"web": {"image": "x", "env_file": "${ENV_FILE:-.env}"}}},
+            "env_file entry": {"services": {"web": {"image": "x", "env_file": [{"path": "${P}/e.env", "required": False}]}}},
+            "label_file": {"services": {"web": {"image": "x", "label_file": ["${P}/l.env"]}}},
+            "secret": {"services": services, "secrets": {"k": {"file": "${P}/k"}}},
+            "config": {"services": services, "configs": {"c": {"file": "${P}/c"}}},
+            "build": {"services": {"web": {"build": "${CTX}"}}},
+        }
+        for label, doc in shapes.items():
+            with mock.patch.object(compose_read, "RUNNER", lambda argv, **kw: (0, json.dumps(doc), "")):
+                problems = compose_read.walk(root, ["compose.yml"], lock=LOCK, run_id=RUN)
+            self.assertIn("holds a variable", " ".join(problems), label)
+        with mock.patch.object(compose_read, "RUNNER", lambda argv, **kw: (0, json.dumps({"services": {"web": {"image": "x", "env_file": ".env"}}}), "")):
             self.assertEqual(compose_read.walk(root, ["compose.yml"], lock=LOCK, run_id=RUN), [])
+
+    def test_a_path_that_cannot_be_mounted_is_a_refusal_not_a_usage_error(self):
+        root = make_project(self, {"compose.yml": "services: {}\n", "a,b/compose.yml": "services: {}\n", "c:d/compose.yml": "services: {}\n"})
+        calls = []
+        with mock.patch.object(compose_read, "RUNNER", lambda argv, **kw: calls.append(argv) or (0, "{}", "")):
+            for name in ("a,b/compose.yml", "c:d/compose.yml"):
+                problems = compose_read.walk(root, [name], lock=LOCK, run_id=RUN)
+                self.assertIn("cannot be mounted into the yq container", " ".join(problems), name)
+                with self.assertRaises(compose_read.ComposeReadError):
+                    compose_read.parse(root / name, root=root, lock=LOCK, run_id=RUN)
+        self.assertEqual(calls, [])
 
     # ---- the container call itself
 

@@ -75,8 +75,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
      `project_directory`), `extends` `file`, `env_file`, `label_file`, secret and config `file` and the build context and
      Dockerfile. A relative `include` or `extends` path is resolved from the folder of the file that names it and must land
      inside the project, both as Compose joins it and as links lead; a remote path (a URL, `oci://`, a git reference) and a
-     variable in an include or extends path are refused, and so is an included or extended file that does any of this. A
-     variable in an `env_file`, secret, config or build path is judged on the interpolated `compose config` afterwards;
+     variable in any of these paths are refused (`compose config` would read an `env_file` that a variable points outside the
+     project before its output could be judged), and so is an included or extended file that does any of this;
    - the top-level keys of the configuration are `services`, `networks`, `volumes`, `secrets`, `configs`, `name` and `x-`
      fields, nothing else;
    - `build` has a `context`, `dockerfile` and `additional_contexts` inside the project (an additional context may also be

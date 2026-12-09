@@ -904,6 +904,24 @@ class Sandbox(unittest.TestCase):
         self.assertEqual(yq[yq.index("--network") + 1], "none")
         self.assertIn("deep-qa.run=" + RUN, yq)                                           # the container carries the run label
 
+    def test_a_project_whose_path_cannot_be_mounted_into_yq_is_refused_with_exit_4(self):    # a refusal is never exit 2
+        for name in ("a,b", "c:d"):
+            root = make_project(self, {name + "/compose.yml": "services:\n  s:\n    image: example/s\n",
+                                       ".deep-qa/.gitignore": "*\n"})
+            (root / ".deep-qa/runs" / RUN).mkdir(parents=True)
+            fake = FakeDocker()
+            rc, _, err = self._up_at(root, fake, name + "/compose.yml")
+            self.assertEqual(rc, 4, (name, err))
+            self.assertIn("cannot be mounted into the yq container", err)
+            self.assertFalse(any("config" in argv or "up" in argv for argv in fake.calls))
+
+    def _up_at(self, root, fake, compose):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sandbox, "RUNNER", fake), mock.patch.object(compose_read, "RUNNER", with_yq(fake)), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = sandbox.main(["--root", str(root), "up", "--run", RUN, "--compose", compose])
+        return rc, out.getvalue(), err.getvalue()
+
     def test_up_and_reset_need_the_yq_image(self):
         class NoYq(FakeDocker):
             def __call__(self, argv, **kw):
