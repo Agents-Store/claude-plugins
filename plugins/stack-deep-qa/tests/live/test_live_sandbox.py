@@ -17,7 +17,7 @@ class SandboxLive(unittest.TestCase):
         live = harness.session(self)
         project = sandbox.project_name(live.run_id)
         info = live.env_json()
-        self.assertEqual(sorted(info["services"]), ["mail", "shop"])
+        self.assertEqual(sorted(info["services"]), ["mail", "redirect", "shop"])
         self.assertEqual(info["project"], project)
         # the loopback ports answer, and the app is Juice Shop
         status, body = live.fetch(live.url("shop", 3000) + "/rest/admin/application-version")

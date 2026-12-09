@@ -102,10 +102,24 @@ def ensure_demo_images() -> None:
                 raise unittest.SkipTest("cannot pull %s: %s" % (ref, err.strip()[-200:]))
 
 
+# a tiny server inside the Compose file: `/go?to=URL` answers with a redirect to URL, anything else with `ok`
+REDIRECTOR = (
+    "import http.server as h, urllib.parse as u\n"
+    "class R(h.BaseHTTPRequestHandler):\n"
+    "    def do_GET(self):\n"
+    "        q = u.parse_qs(u.urlparse(self.path).query)\n"
+    "        if 'to' in q:\n"
+    "            self.send_response(302); self.send_header('Location', q['to'][0]); self.end_headers()\n"
+    "        else:\n"
+    "            self.send_response(200); self.end_headers(); self.wfile.write(b'ok')\n"
+    "h.HTTPServer(('', 8080), R).serve_forever()\n")
+
+
 def compose_text() -> str:
-    """The demo Compose file: Juice Shop and Mailpit, both by digest, never pulled by Compose itself."""
+    """The demo Compose file: Juice Shop, Mailpit and a redirector, all by digest, never pulled by Compose itself."""
     images = targets()["images"]
     shop, mail = images["juice-shop"], images["mailpit"]
+    lock = provision.load_lock()
     return (
         "services:\n"
         "  shop:\n"
@@ -118,7 +132,14 @@ def compose_text() -> str:
         "    pull_policy: never\n"
         "    ports:\n"
         "      - \"%d\"\n"
-        "      - \"%d\"\n" % (image_ref("juice-shop"), shop["port"], image_ref("mailpit"), mail["http_port"], mail["smtp_port"]))
+        "      - \"%d\"\n"
+        "  redirect:\n"
+        "    image: %s\n"
+        "    pull_policy: never\n"
+        "    command: [\"python3\", \"-c\", %s]\n"
+        "    ports:\n"
+        "      - \"8080\"\n" % (image_ref("juice-shop"), shop["port"], image_ref("mailpit"), mail["http_port"],
+                                 mail["smtp_port"], provision.image_ref("python-slim", lock), json.dumps(REDIRECTOR)))
 
 
 SCOPE_TEXT = (

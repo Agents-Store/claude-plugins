@@ -15,6 +15,41 @@ def body(obj):
     return base64.b64encode(json.dumps(obj).encode()).decode()
 
 
+class LiveReports(unittest.TestCase):
+    """The importer on the JSON reporter's own output (Playwright 1.65.2 on the live demo app), rewritten for commit."""
+
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        (self.run_dir / "web/project/results").mkdir(parents=True)
+
+    def candidates(self, name, flow="broken"):
+        path = self.run_dir / "web/project/results" / name
+        path.write_text((FIX / "live" / name).read_text())
+        return pw_results.candidates([path], run_dir=self.run_dir, flow=flow)
+
+    def test_a_failed_expect_gives_one_assertion_candidate_from_the_real_shape(self):
+        document = json.loads((FIX / "live/report-fail.json").read_text())
+        self.assertEqual(sorted(document), ["config", "errors", "stats", "suites"])
+        failed = document["suites"][0]["specs"][0]["tests"][0]["results"][0]
+        self.assertIn("\x1b[", failed["error"]["message"])                    # the real message carries colour codes
+        self.assertTrue(any(a["name"] == "screenshot" for a in failed["attachments"]))
+        out = self.candidates("report-fail.json")
+        self.assertEqual((out["skipped"], out["other"], out["heal"], out["attempts"]), (0, [], [], 1))
+        (candidate,) = out["candidates"]
+        self.assertEqual((candidate["oracle"], candidate["severity"], candidate["expected"], candidate["flow"]),
+                         ("assertion", "high", "visible", "broken"))
+        self.assertNotIn("\x1b", json.dumps(candidate))                         # colour codes never reach a finding
+        self.assertEqual(candidate["signature"], "Error: expect(locator).toBeVisible() failed | Expected: visible")
+        self.assertRegex(candidate["id"], r"^WEB-[0-9a-f]{8}$")
+
+    def test_a_passing_report_gives_nothing(self):
+        out = self.candidates("report-pass.json", "shop")
+        self.assertEqual((out["candidates"], out["blocked"], out["other"], out["skipped"]), ([], [], [], 0))
+        document = json.loads((FIX / "live/report-pass.json").read_text())
+        self.assertEqual((document["stats"]["expected"], document["stats"]["unexpected"]), (1, 0))
+
+
 class Results(unittest.TestCase):
     def setUp(self):
         self.root = make_project(self, {})
