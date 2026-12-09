@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness  # noqa: E402
@@ -14,6 +15,13 @@ import sandbox  # noqa: E402
 
 class SandboxLive(unittest.TestCase):
     def test_sandbox_live(self):
+        # plan 3 task 2: Compose runs without HOME, USER, LOGNAME and the proxy variables, and `up` and `down` still work
+        with mock.patch.dict(os.environ, {"HOME": os.environ.get("HOME", "/nonexistent"), "USER": "someone", "LOGNAME": "someone",
+                                          "HTTPS_PROXY": "http://proxy.example.test:3128"}):
+            composed = sandbox._compose_env()
+        for name in ("HOME", "USER", "LOGNAME", "HTTPS_PROXY"):
+            self.assertNotIn(name, composed)
+        self.assertIn("PATH", composed)
         live = harness.session(self)
         project = sandbox.project_name(live.run_id)
         info = live.env_json()

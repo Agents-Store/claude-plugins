@@ -100,7 +100,8 @@ class WebLive(unittest.TestCase):
             summary = json.loads(done.stdout.splitlines()[-1])
             out = json.loads(Path(summary["out"]).read_text())
             if flow == "broken":
-                self.assertEqual([c["oracle"] for c in out["candidates"]], ["assertion"], out)
+                # the failed expect, and perhaps a request that the page itself aborted while the spec ended (a low oracle)
+                self.assertEqual([c["oracle"] for c in out["candidates"] if c["oracle"] != "request-failed"], ["assertion"], out)
                 self.assertEqual(out["other"], [])
                 shots = list((live.runs_dir() / "evidence" / "web" / "broken").rglob("*.png"))
                 self.assertTrue(shots, "the screenshot of the failed spec is copied")
