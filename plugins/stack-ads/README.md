@@ -59,6 +59,7 @@ Research and creative generation:
 | OpenAI | `OPENAI_API_KEY` | images, voice-over, image analysis |
 | Gemini | `GEMINI_API_KEY` | images, video, voice-over, music, analysis |
 | fal.ai | `FAL_KEY` | catalogue of image, video, avatar and audio models |
+| ElevenLabs | `ELEVENLABS_API_KEY` | voice-over with a voice chosen to fit the ad; ads need a paid plan (commercial licence) |
 
 Ad platforms:
 
@@ -82,9 +83,9 @@ python3 ads/tools/ads.py doctor --live
 python3 ads/tools/ads.py launch plan --file ads/launch/NAME.json
 ```
 
-It covers setup (`init`, `keys`, `doctor`, `env sync-claude`), Google Ads and Search Console, Meta, TikTok, LinkedIn, creative generation (`models`, `image`, `video`, `speech`, `music`, `analyze`, `fal`), research (`firecrawl`, `apify`, `dataforseo`) and launch plans (`launch`, `ledger`). Reference: `skills/init-project/references/toolkit.md`.
+It covers setup (`init`, `keys`, `doctor`, `env sync-claude`), Google Ads and Search Console, Meta, TikTok, LinkedIn, creative generation (`models`, `image`, `video`, `speech`, `voices`, `music`, `analyze`, `fal`, `mux`), research (`firecrawl`, `apify`, `dataforseo`) and launch plans (`launch`, `ledger`). Reference: `skills/init-project/references/toolkit.md`.
 
-No model id is built in: `models --pick` asks each provider what exists today.
+No model id is built in: `models --pick` asks each provider what exists today. With an ElevenLabs key, `speech` uses it by default and picks a voice to fit the ad: `voices search` ranks the voices of the account and the public Voice Library for the language and tone, `voices pick` saves the choice per language, and `mux` puts the voice (and optional music) on a clip at social loudness. Ads need a paid ElevenLabs plan: the free plan has no commercial licence.
 
 ## How money is protected
 
