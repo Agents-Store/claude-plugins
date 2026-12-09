@@ -79,7 +79,7 @@ class Scan(unittest.TestCase):
         self.assertIn("SYFT_CHECK_FOR_APP_UPDATE=false", syft)
         self.assertEqual(syft[-3:], ["dir:/src", "-o", "cyclonedx-json=/out/sbom.cdx.json"])
         zizmor = argv_of("zizmor", self.root)
-        self.assertEqual(zizmor[-4:], ["--offline", "--format", "sarif", "/src/.github/workflows"])
+        self.assertEqual(zizmor[-4:], ["--offline", "--format", "sarif", "/src"])      # the whole project: the SARIF then names `.github/workflows/ci.yml`, not `ci.yml`
         betterleaks = argv_of("betterleaks", self.root)
         self.assertIn("--redact=100", betterleaks)
         self.assertEqual(betterleaks[betterleaks.index("dir"):betterleaks.index("dir") + 2], ["dir", "/src"])
@@ -128,6 +128,25 @@ class Scan(unittest.TestCase):
             self.assertEqual(argv[argv.index("--label") + 1], "deep-qa.run=unscoped")
             self.assertEqual(argv.count("--label"), 1)
         self.assertEqual(provision.UNSCOPED_RUN, "unscoped")
+
+    def test_trivy_downloads_unpack_in_the_cache_mount_not_in_memory(self):       # live: the Java database filled /tmp
+        # Trivy downloads an archive next to where it unpacks it; the container's /tmp is a 512 MB memory folder and the Java
+        # database is larger, so the temporary files go to a folder of the cache mount, which is gone when the run ends
+        seen = []
+
+        def runner(argv, **kw):
+            seen.append((argv, (self.tools / "trivy-db" / "tmp").is_dir()))
+            return 0, "", ""
+
+        with mock.patch.object(static_scan, "RUNNER", runner):
+            self.assertEqual(call(["--root", str(self.root), "update-db", "--tool", "trivy", "--yes"]), 0)
+            self.assertEqual(call(["--root", str(self.root), "update-db", "--tool", "osv-scanner", "--yes"]), 0)
+        runs = [(a, there) for a, there in seen if a[:2] == ["docker", "run"]]
+        for argv, there in runs[:2]:
+            self.assertIn("TMPDIR=/cache/tmp", argv)
+            self.assertTrue(there)
+        self.assertNotIn("TMPDIR=/cache/tmp", runs[2][0])
+        self.assertFalse((self.tools / "trivy-db" / "tmp").exists())
 
     def test_update_db_stops_when_the_image_is_missing(self):
         with mock.patch.object(static_scan, "RUNNER", lambda argv, **kw: (1, "", "no such image")):

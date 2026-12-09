@@ -168,7 +168,9 @@ def scanner_argv(name: str, *, root: Path, out: Path, lock: dict, environ: Mappi
                 "--cache-dir", "/cache", "--skip-db-update", "--skip-java-db-update", "--skip-check-update",
                 "--offline-scan", "--disable-telemetry", "--skip-version-check", "/src"]
     elif name == "zizmor":
-        args = ["--offline", "--format", "sarif", "/src/.github/workflows"]
+        # the whole project, not its workflows folder: zizmor writes each file's path relative to the input it was given, so
+        # `/src/.github/workflows` would name the file `ci.yml` and lose where it is (it finds the workflows itself)
+        args = ["--offline", "--format", "sarif", "/src"]
     elif name == "betterleaks":
         # `--redact=100` hides the value in the findings the report is built from; `scrub_secrets` does not rely on it
         args = ["dir", "/src", "--report-format", "sarif", "--report-path", "/out/betterleaks.sarif", "--no-banner",
@@ -512,22 +514,30 @@ def cmd_update_db(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     base = provision.tools_dir(environ) / DB_DIR[args.tool]
     os.makedirs(str(base), mode=0o755, exist_ok=True)
     env = _container_env(args.tool)
+    unpack = base / "tmp"
     if args.tool == "trivy":
+        # Trivy unpacks a downloaded archive next to its download, and the Java database is larger than the container's
+        # 512 MB memory folder: its temporary files go to a folder of the cache mount instead (live run, plan 3 task 3)
+        env["TMPDIR"] = "/cache/tmp"
+        os.makedirs(str(unpack), mode=0o755, exist_ok=True)
         common = ["image", "--cache-dir", "/cache", "--no-progress", "--disable-telemetry", "--skip-version-check"]
         commands = [(common[:1] + ["--download-db-only"] + common[1:], [Mount(base, "/cache", "rw")]),
                     (common[:1] + ["--download-java-db-only"] + common[1:], [Mount(base, "/cache", "rw")])]
     else:
         commands = [(["scan", "source", "--offline-vulnerabilities", "--download-offline-databases", "-r", "/src"],
                      [Mount(root, "/src", "ro"), Mount(base, "/db", "rw")])]
-    for command, mounts in commands:
-        # no run owns a database update: its label value is `unscoped`, so `docker ps --filter label=<run label>` still finds it
-        argv = _run_docker(args.tool, command, lock=lock, mounts=mounts, env=env, network="bridge",
-                           run=provision.UNSCOPED_RUN)
-        code, _out, err = RUNNER(argv, env=provision._env(environ), cwd=str(root), timeout=UPDATE_TIMEOUT)
-        # OSV-Scanner exits 1 when the project has a known vulnerability: the download itself worked
-        if code in (124, 125, 126, 127) or code not in (0, 1 if args.tool == "osv-scanner" else 0):
-            _warn("%s database download failed (exit %d): %s" % (args.tool, code, mask_text(err.strip()[-300:])))
-            return code if code in (124, 125, 126, 127) else 4
+    try:
+        for command, mounts in commands:
+            # no run owns a database update: its label value is `unscoped`, so `docker ps --filter label=<run label>` still finds it
+            argv = _run_docker(args.tool, command, lock=lock, mounts=mounts, env=env, network="bridge",
+                               run=provision.UNSCOPED_RUN)
+            code, _out, err = RUNNER(argv, env=provision._env(environ), cwd=str(root), timeout=UPDATE_TIMEOUT)
+            # OSV-Scanner exits 1 when the project has a known vulnerability: the download itself worked
+            if code in (124, 125, 126, 127) or code not in (0, 1 if args.tool == "osv-scanner" else 0):
+                _warn("%s database download failed (exit %d): %s" % (args.tool, code, mask_text(err.strip()[-300:])))
+                return code if code in (124, 125, 126, 127) else 4
+    finally:
+        shutil.rmtree(str(unpack), ignore_errors=True)
     sys.stdout.write(json.dumps({"tool": args.tool, "database": str(base)}) + "\n")
     return 0
 
