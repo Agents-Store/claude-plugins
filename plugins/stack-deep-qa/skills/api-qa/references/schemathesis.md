@@ -10,8 +10,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" schemathesis --r
 
 `--port` is the service's container port as `sandbox.py ports` lists it; the container joins the run's forwarder and
 reaches the app on the same loopback URL as the host. `--spec FILE` and `--spec-path PATH` are exclusive.
-`--spec` may name a file outside the project: it is mounted read-only and `invocation.json` records the path that a later
-`--spec` resolves to the same file (relative inside the project, absolute outside). `--spec-path` is where the app serves
+`--spec` names a file inside the project (a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`): it is mounted read-only and
+`invocation.json` records its path relative to the project, which a later `--spec` resolves to the same file. `--spec-path` is where the app serves
 its schema (`/openapi.json`) and is recorded as `spec_path`, never beside `spec`.
 
 ## Every flag `api_cmd.py` passes

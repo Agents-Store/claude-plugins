@@ -9,7 +9,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" hurl --run "$RUN
 
 The guard class follows the methods in the files: `observe` for GET, HEAD and OPTIONS only, otherwise `mutate`. The target must be
 a plain http(s) origin; a sandbox origin joins the run's forwarder network, any other target uses the bridge network. A
-file may live outside the project: it is checked and copied to `runs/<run>/api/hurl/<n>/in/`, and the copy is what runs.
+file must live inside the project (a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`): it is checked and copied to `runs/<run>/api/hurl/<n>/in/`, and the copy is what runs.
 
 ## The gate every file passes (`api_cmd.check_hurl`)
 

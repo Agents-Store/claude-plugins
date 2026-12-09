@@ -9,6 +9,7 @@ tokens, and a HAR never leaves `.deep-qa/`.
 python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" har2openapi --run "$RUN" --har "$HAR" --prefix "$BASE" --keep '^/api/'
 ```
 
+`--har` names a file inside the project (a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`).
 The command runs `mitmproxy2swagger` 0.15.0 in two passes and touches no network. The first pass lists every path it saw as an
 `ignore:` line under `x-path-templates`; `--keep` is a regular expression, and each path it matches is turned into a real
 template before the second pass writes the draft (`runs/<run>/api/openapi-from-har.yml`; the default keeps every path). It never

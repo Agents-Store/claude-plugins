@@ -22,7 +22,7 @@ class FileArg(unittest.TestCase):
     def test_a_file_outside_the_project_is_a_usage_error_that_says_why(self):
         outside = make_project(self, {"o.json": "{}"})
         (self.root / "link.json").symlink_to(outside / "o.json")
-        for given in (str(outside / "o.json"), "../" + outside.name + "/o.json", "link.json", os.path.join(os.sep + "et" + "c", "hostname")):
+        for given in (str(outside / "o.json"), "../" + outside.name + "/o.json", "link.json"):                  # files this test made
             with self.assertRaises(cmdkit.Stop, msg=given) as raised:
                 cmdkit.file_arg(self.root, given, "--spec", 50)
             self.assertEqual(raised.exception.code, 2)

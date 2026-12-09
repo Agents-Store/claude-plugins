@@ -6,6 +6,8 @@ reaches the app on the same loopback URL as the host. Staging and production com
 checks every file before it runs (`check_hurl`): a request may only address `{{base_url}}`, an `[Options]` key outside
 `HURL_ALLOWED_OPTIONS`, a redefinition of `base_url` and a method outside `HURL_METHODS` are refused, and the class of
 the guard call follows the methods. The checked bytes are copied into the run folder and that copy is mounted.
+Every file argument (`--spec`, `--file`, `--har`) must lie inside the project once its links are followed (`cmdkit.file_arg`; exit 2
+otherwise): a file from elsewhere is copied into the project first.
 `har2openapi` touches no network: it runs mitmproxy2swagger in two passes and never passes `-e`, `--examples` or
 `--headers`, which would copy bodies and headers that may hold tokens.
 
@@ -443,11 +445,8 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
 
 
 def _relative(root: Path, path: Path) -> str:
-    """The path as a later `--spec` reads it: relative to the project inside it, absolute outside it."""
-    try:
-        return path.relative_to(root.resolve()).as_posix()
-    except ValueError:
-        return str(path)
+    """The path as a later `--spec` reads it: relative to the project (`_file_arg` has already refused a file outside it)."""
+    return path.relative_to(root.resolve()).as_posix()
 
 
 # ---------------------------------------------------------------- cats

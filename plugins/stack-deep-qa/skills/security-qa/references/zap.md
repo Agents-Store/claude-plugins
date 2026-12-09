@@ -23,7 +23,7 @@ Install needs the human's yes. `--dry-run` prints the guard command and creates 
 | `--target URL` | the one origin to scan; the guard is asked about exactly this URL |
 | `--mode baseline` | OpenAPI and GraphQL imports, spider, passive-scan wait, reports. Form posts are off |
 | `--mode full` | the same plus an active scan (the default) |
-| `--openapi FILE` or `URL` | an OpenAPI file of the project (mounted read-only) or a URL on the target's origin. The import's `targetUrl` is the target: the spec's own `servers` are ignored |
+| `--openapi FILE` or `URL` | an OpenAPI file inside the project (a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`; it is mounted read-only) or a URL on the target's origin. The import's `targetUrl` is the target: the spec's own `servers` are ignored |
 | `--graphql URL` | a GraphQL endpoint on the target's origin (introspection) |
 | `--role ROLE` | the role's token goes to ZAP as `Authorization: Bearer ...`, for the target host only |
 | `--ajax` | add the AJAX spider (Firefox in the image); off by default, because it is slow and a plain crawl is enough for most APIs. It makes ZAP's home folder executable for that run (see below) |

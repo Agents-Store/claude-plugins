@@ -8,7 +8,7 @@ below are relative to the repository root at that tag.
 python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" cats --run "$RUN" --service "$SERVICE" --port 3000 --spec openapi.json --role alice --paths /orders,/orders/{orderId}
 ```
 
-`--spec` may name a file outside the project; it is mounted read-only. `--paths` narrows the run to contract paths.
+`--spec` names a file inside the project (a link that leads out does not count; a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`); it is mounted read-only. `--paths` narrows the run to contract paths.
 
 ## Every flag `api_cmd.py` passes
 
@@ -39,7 +39,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" cats --run "$RUN
   root and no home (no shared library is missing), and `--no-checkUpdate` is accepted. CATS empties its `-o` folder when it starts,
   so `api_cmd.py` writes `invocation.json` again when the run is over. A Docker exit 125 (the engine could not start the container)
   has the guard's own code; the message of `api_cmd.py` names both causes and carries Docker's text.
-- A spec or a file outside the project is mounted read-only as given; a name must match `[A-Za-z0-9._-]` because it becomes a
+- A spec is a file inside the project and is mounted read-only as given (a file outside it is refused with exit 2); a name must match `[A-Za-z0-9._-]` because it becomes a
   container path.
 
 ## What the reader takes from the per-test JSON
