@@ -167,6 +167,20 @@ class Finish(unittest.TestCase):
             self.assertIn(words, note["error"])
         self.assertIn("demo timed out", self.err.getvalue())
 
+    def test_a_tools_own_exit_inside_the_guards_range_is_a_failure_and_not_a_refusal(self):     # plan 3: `docker run` exits 125 on an engine error
+        self.assertEqual(scanrun.TOOL_RESERVED, 123)
+        self.assertNotIn(123, scanrun.GUARD_CODES)
+        rc, summary = self.finish(scanrun.TOOL_RESERVED, err="docker: Error response from daemon: No such container")
+        note = self.notes[-1]
+        self.assertEqual((rc, note["status"], note["exit"], summary["status"]), (0, "failed", 123, "failed"))
+        self.assertIn("exited with 123", note["error"])
+        self.assertIn("ledger has the real code", note["error"])
+        self.assertIn("No such container", note["error"])
+        self.assertNotIn("refused", note["error"])
+        self.finish(125)                                                                       # the guard's own 125 stays a refusal
+        self.assertEqual(self.notes[-1]["status"], "refused")
+        self.assertTrue(self.notes[-1]["error"].startswith("refused by the guard"))
+
     def test_summary_extra_and_notes_reach_the_printed_result(self):
         rc, summary = self.finish(2, ok_codes=(0, 1, 2), summary_extra={"input": "list", "urls": 3},
                                   notes=lambda code: ["warning: from the plan"] if code in (1, 2) else [])

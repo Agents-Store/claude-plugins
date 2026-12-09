@@ -116,5 +116,6 @@ Schema `deep-qa/role-matrix@1`. Every key below is required and no other key is 
 | `run` or `check` with a base that is not an http(s) origin, a role without a token, an unknown cell, a matrix with no cells; `check` of the owner's own cell or of a cell that expects `allow` | exit 2 |
 | a failed sandbox reset, a missing Hurl image, a refused Hurl file; `check` of a write cell without `--writes` or off the run's sandbox | exit 4 |
 | the guard did not run a cell (124 timeout, 125 refused, 126, 127) | results are written; the first such code is the exit code |
+| a cell's tool exited with 124 to 127 itself (`docker run` exits 125 on an engine error; the guard reports it as 123) | that cell is `failed` ("the target gave no response"); no class is blocked and the next cell is tried |
 
 An owner id is object data, not a secret. It still goes through the project's value scrub, and so does every text the command prints.

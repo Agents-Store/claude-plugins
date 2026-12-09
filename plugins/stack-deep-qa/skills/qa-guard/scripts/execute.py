@@ -2,7 +2,7 @@
 
 Standard library only. `execute` runs a command without a shell and returns its exit code (GNU
 `timeout` conventions) with extra fields for the `action.end` log line; `kill_group` stops the tool
-and everything it started. `qa_guard` re-exports `execute` as `execute`.
+and everything it started. `qa_guard` re-exports `execute` as `_execute`.
 """
 from __future__ import annotations
 

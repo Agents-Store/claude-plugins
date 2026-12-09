@@ -357,13 +357,13 @@ def secrets_yaml(token: str, target: str) -> bytes:
 
 # ---------------------------------------------------------------- state, scope and the route
 
-def _judge(root: Path, run_id: str):
+def _judge(root: Path, run_id: str, flow: Optional[str] = None):
     """The guard's own judge for this run: what it allows is what the egress proxy lets through."""
-    return scanrun.judge_for(root, run_id)
+    return scanrun.judge_for(root, run_id, flow)
 
 
-def _route(root: Path, run_id: str, scope: object, urls: Sequence[str]) -> scanrun.Route:
-    return scanrun.choose_route(root, run_id, scope, urls, ACTION_CLASS, _judge(root, run_id))
+def _route(root: Path, run_id: str, scope: object, urls: Sequence[str], flow: Optional[str] = None) -> scanrun.Route:
+    return scanrun.choose_route(root, run_id, scope, urls, ACTION_CLASS, _judge(root, run_id, flow))
 
 
 def templates_folder(lock: dict, environ: Mapping[str, str], dry: bool) -> Path:
@@ -406,6 +406,7 @@ def _out_dir(run_dir: Path, create: bool) -> Tuple[int, Path]:
 
 
 def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    flow = cmdkit.flow_arg(getattr(args, "flow", None))
     run_dir = _need_run(root, args.run)
     lock = scanrun.load_lock()
     try:
@@ -446,7 +447,7 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
             token = role_token(scope, args.role, environ)
         except ValueError as exc:
             raise Stop(2, plain_text(str(exc), 200))
-    route = _route(root, args.run, scope, [target])
+    route = _route(root, args.run, scope, [target], flow)
     dry = args.dry_run
     if not dry and not scanrun.image_present(root, NUCLEI_TOOL, lock, environ, RUNNER):
         raise Stop(4, "the nuclei image is missing: run provision.py install --tool %s --yes (the human must agree)" % NUCLEI_TOOL)
@@ -464,7 +465,7 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
                              secrets=Path(SECRETS_PATH) if secret_file is not None else None, out=Path("%s/%s" % (OUT_DIR, JSONL)))
         command = provision.docker_argv(NUCLEI_TOOL, inside, lock=lock, network=network, mounts=command_mounts,
                                         labels=scanrun.labels(args.run, NUCLEI_TOOL))
-        return guarded(root, target, ACTION_CLASS, args.run, SURFACE, minutes * 60 + GUARD_SLACK, command)
+        return guarded(root, target, ACTION_CLASS, args.run, SURFACE, minutes * 60 + GUARD_SLACK, command, flow)
 
     if dry:
         with private_file(b"", suffix=".yaml") as stand_in:        # an empty private file of the same kind, only to build the command
@@ -527,6 +528,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--role", help="a role of scope.yml: Nuclei sends its token as a Bearer header to the target's host only")
     p.add_argument("--max-minutes", type=int, default=DEFAULT_MINUTES, metavar="N",
                    help="time budget, 1 to %d (default %d); the guard stops the container after it" % (MAX_MINUTES, DEFAULT_MINUTES))
+    p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`); without a granted one a production run stays refused")
     p.add_argument("--dry-run", action="store_true", help="print the guard command as JSON and create nothing")
     p.set_defaults(func=cmd_nuclei)
     return parser

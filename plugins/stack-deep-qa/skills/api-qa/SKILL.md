@@ -32,7 +32,8 @@ from `sandbox.py ports`). One run keeps its API files in `.deep-qa/runs/<run>/ap
   forwarder. Any other host is reached only through the run's egress proxy, which carries exactly the `host:port` pairs the guard
   allowed for that action: the container joins an internal network with no other route and the tool's own proxy option points at
   the proxy. Schemathesis and CATS are `active-scan`, so a staging host needs what the guard asks of any active scan (an ownership
-  proof, the scope's classes, a confirmed scope); a production host also needs an approval. The wrapper never relaxes that: when the
+  proof, the scope's classes, a confirmed scope); a production host also needs an approval, which the human grants for one flow (`qa_guard.py approve grant --flow F`) and the run names with
+  `--flow F` (`schemathesis`, `cats`, `hurl`, and `role_matrix.py run|check`; no flow, or no granted approval for it, stays exit 4). The wrapper never relaxes that: when the
   guard does not allow the host `api_cmd.py` exits 4 and starts nothing. A loopback address that is not a sandbox port, an IP literal,
   and a host outside the scope are refused (exit 4). A third-party origin that the scope declares is observe-only: the guard allows a Hurl
   read of it (class `observe`) and the proxy serves that one pair; every other action on it is denied. No tool gets `bridge`.

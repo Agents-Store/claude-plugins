@@ -6,7 +6,12 @@ import subprocess
 import sys
 
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
+import bucket
+import guard
+import paths
 from bucket import RateLimitTimeout, backoff, parse_flood_wait, parse_retry_after, take
+
+RUN = "20261209-101500-abcd"
 
 
 class Clock:
@@ -22,6 +27,37 @@ class Clock:
     def sleep(self, seconds: float) -> None:
         self.waits.append(seconds)
         self.t += seconds
+
+
+class StateFolder(unittest.TestCase):
+    def test_bucket_state_lives_in_the_guarded_cache(self):                    # LEDGER:405 / README: the buckets are guarded state
+        root = make_project(self, {})
+        folder = bucket.state_dir(root, RUN)
+        self.assertEqual(folder, root / ".deep-qa" / "cache" / "buckets" / RUN)
+        self.assertEqual(folder, paths.cache_dir(root) / "buckets" / RUN)
+        take(folder, "prod", 2.0, 3)
+        self.assertTrue((folder / "prod.json").is_file())
+        self.assertFalse((root / ".deep-qa" / "runs").exists())                # nothing under the run folder any more
+        # the hook asks before the agent writes there, as it does for the ownership cache
+        self.assertTrue(guard.path_is_guarded(str(folder / "prod.json")))
+        self.assertTrue(guard.path_is_guarded(str(folder)))
+        self.assertTrue(guard.path_is_guarded(str(root / ".deep-qa" / "cache" / "ownership.json")))
+        self.assertFalse(guard.path_is_guarded(str(root / ".deep-qa" / "cache" / "notes.txt")))
+
+    def test_a_hostile_run_id_names_no_folder(self):
+        root = make_project(self, {})
+        for bad in ("", "../x", "20261209-101500-abcd/../..", "20261209-101500-abcd\n", "x", None, 7,
+                    "20261209-101500-ABCD", "/etc"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                bucket.state_dir(root, bad)  # type: ignore[arg-type]
+
+    def test_a_redirected_buckets_folder_is_refused_like_the_other_state_folders(self):
+        root = make_project(self, {})
+        elsewhere = make_project(self, {})
+        (root / ".deep-qa" / "cache").mkdir(parents=True)
+        (root / ".deep-qa" / "cache" / "buckets").symlink_to(elsewhere, target_is_directory=True)
+        with self.assertRaises(paths.StateDirError):
+            paths.check_state_dir(root)
 
 
 class Bucket(unittest.TestCase):

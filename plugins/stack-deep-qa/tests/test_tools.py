@@ -259,6 +259,22 @@ class DriverCode(unittest.TestCase):                                            
             self.assertIsNone(tools.driver_code_word(argv), argv)
 
 
+    def test_node_form_of_run_code_is_refused(self):                            # LEDGER:477
+        for argv in (["node", "/x/node_modules/@playwright/cli/playwright-cli.js", "run-code", "async page => 1"],
+                     ["node", "playwright-cli.js", "-s=qa", "run-code", "x"],
+                     ["nodejs", "./bin/playwright-cli.mjs", "run-code", "x"],
+                     ["node", "--no-warnings", "C:\\app\\PLAYWRIGHT-CLI.CJS", "screenshot", "--filename=a.png"],
+                     ["env", "A=1", "node", "playwright-cli.js", "run-code", "x"],
+                     ["bun", "run", "playwright-cli.ts", "run-code", "x"]):
+            self.assertIsNotNone(tools.driver_code_word(argv), argv)
+        self.assertEqual(tools.driver_code_word(["node", "playwright-cli.js", "run-code", "x"]), "run-code")
+        self.assertEqual(tools.driver_code_word(["node", "x/playwright-cli.js", "shot", "--filename=a.png"]), "--filename=a.png")
+        for argv in (["node", "playwright-cli.js", "snapshot"], ["node", "other.js", "run-code", "x"],
+                     ["node", "playwright-cli.json", "run-code"], ["node", "my-playwright-cli.js", "run-code"],
+                     ["node", "playwright-cli.js"], ["cat", "playwright-cli.js"]):
+            self.assertIsNone(tools.driver_code_word(argv), argv)
+
+
 class Names(unittest.TestCase):                                                 # triage 271, 281/M3
     def test_ordinary_words_do_not_raise_the_class(self):
         # an ambiguous name inside a longer string is prose; as a whole argv word it counts (security review H1)
@@ -273,6 +289,77 @@ class Names(unittest.TestCase):                                                 
         self.assertEqual(required_class(["printf", "%s", "strix"]), "exploit")
         self.assertEqual(required_class(["unknown-wrapper", "k6", "run", "x"]), "load")
         self.assertEqual(required_class(["unknown-wrapper", "/tmp/bin/Cats", "-c", "x"]), "active-scan")
+
+    def test_the_importers_arguments_are_data_not_scanners(self):                   # plan 3: importers are not scanners
+        for tool in ("nuclei", "zap", "dalfox", "schemathesis", "cats", "opengrep"):
+            for script in ("dast_import.py", "static_import.py", "api_results.py"):
+                argv = ["python3", "/p/skills/x/scripts/" + script, "--root", ".", "candidates", "--run", "R", "--tool", tool,
+                        "--dir", ".deep-qa/runs/R/dast/" + tool]
+                self.assertIsNone(required_class(argv), argv)
+        for argv in (["python3", "dast_import.py", "--tool=nuclei"], ["env", "A=1", "python3", "dast_import.py", "--tool", "zap"],
+                     ["uv", "run", "dast_import.py", "--tool", "dalfox"], ["python3", "-B", "dast_import.py", "--tool", "nuclei"],
+                     ["python3", "pw_results.py", "--flow", "zap"], ["python3", "heal_check.py", "nuclei"],
+                     ["/usr/bin/python3", "-I", "/x/DAST_IMPORT.PY", "--tool", "nuclei"]):
+            self.assertIsNone(required_class(argv), argv)
+
+    def test_a_scanner_next_to_an_importer_is_still_caught(self):                    # plan 3: narrow, not a general relaxation
+        self.assertEqual(required_class(["nuclei", "-u", "http://x.example.test/", "dast_import.py"]), "active-scan")
+        self.assertEqual(required_class(["python3", "dast_import.py", "--tool", "nuclei", ";", "nuclei"]), None)   # one program's own words
+        self.assertEqual(required_class(["env", "nuclei", "-u", "http://x.example.test/", "--tool", "dast_import.py"]), "active-scan")
+        self.assertEqual(required_class(["find", ".", "-exec", "python3", "dast_import.py", "--tool", "zap", "{}", ";",
+                                         "-exec", "nuclei", "-u", "http://x.example.test/", ";"]), "active-scan")
+        self.assertEqual(required_class(["find", ".", "-exec", "python3", "dast_import.py", "{}", ";", "-exec", "unknown-wrapper",
+                                         "hydra", "x", ";"]), "exploit")
+        self.assertEqual(required_class(["xargs", "-n1", "nuclei", "-u"]), "active-scan")
+        self.assertEqual(required_class(["python3", "report.py", "--label", "st"]), "active-scan")   # `report.py` is no importer
+        self.assertEqual(required_class(["python3", "my_dast_import.py", "--tool", "nuclei"]), "active-scan")
+        self.assertEqual(required_class(["python3", "dast_import.py.sh", "--tool", "nuclei"]), "active-scan")
+        self.assertEqual(required_class(["python3", "-c", "x", "dast_import.py", "--tool", "nuclei"]), "active-scan")
+        # a hostile argument still reaches the guard's other checks: its URLs are scope-checked as before
+        import cmdline
+        self.assertEqual([t for _i, t in cmdline.argv_targets(["python3", "dast_import.py", "--url", "http://evil.example.test/"])],
+                         ["http://evil.example.test/"])
+
+    def test_every_importer_on_the_list_really_sends_nothing(self):                # the relaxation holds only while this does
+        found = {}
+        for path in PLUGIN.glob("skills/*/scripts/*.py"):
+            found[path.name] = path
+        for name in sorted(n for n in tools.READ_ONLY_SCRIPTS if n.endswith(".py")):
+            self.assertIn(name, found, name)
+            source = found[name].read_text(encoding="utf-8")
+            for forbidden in ("import subprocess", "from subprocess", "import socket", "urlopen", "http.client", "import requests",
+                              "os.system", "os.exec", "os.spawn", "os.popen", "import ssl", "asyncio.create_subprocess"):
+                self.assertNotIn(forbidden, source, (name, forbidden))
+
+    def test_a_mount_path_is_not_a_tool(self):                                      # plan 3: `/zap/wrk` is ZAP's working folder
+        base = ["docker", "run", "--rm", "--network", "container:qa-R-fwd"]
+        self.assertEqual(required_class(base + ["-v", "/tmp/out:/zap/wrk:rw", "img", "zap.sh", "-cmd"]), "active-scan")
+        self.assertEqual(required_class(base + ["-v/tmp/out:/zap/wrk:rw", "img", "zap.sh", "-cmd"]), "active-scan")
+        self.assertEqual(required_class(base + ["--volume", "zap-data:/zap/wrk:rw", "img", "zap.sh"]), "active-scan")
+        self.assertEqual(required_class(base + ["--volume=/o:/zap/wrk", "-w", "/zap/wrk", "img", "zap.sh"]), "active-scan")
+        self.assertEqual(required_class(base + ["--workdir=/zap/wrk", "img", "zap.sh"]), "active-scan")
+        self.assertEqual(required_class(base + ["--mount", "type=bind,source=/o,target=/zap/wrk", "img", "zap.sh"]), "active-scan")
+        self.assertIsNone(required_class(base + ["-v", "/tmp/out:/zap/wrk:rw", "-w", "/zap/wrk", "debian:12", "ls"]))
+        self.assertIsNone(required_class(["podman", "run", "-v", "/o:/work/wrk:ro", "img", "true"]))
+        # the real command of the ZAP wrapper reads as the one scanner it runs
+        import provision
+        from provision import Mount
+        argv = provision.docker_argv("zap", ["zap.sh", "-cmd"], lock=provision.load_lock(), network="container:qa-20261209-101500-abcd-fwd",
+                                     mounts=[Mount(Path("/tmp/o"), "/zap/wrk", "rw")], workdir="/zap/wrk")
+        self.assertEqual(required_class(argv), "active-scan")
+
+    def test_a_path_that_is_executed_is_still_a_tool(self):                         # plan 3: command position and wrappers
+        self.assertEqual(required_class(["/usr/bin/wrk", "-t1", "http://x.example.test/"]), "load")
+        self.assertEqual(required_class(["/usr/local/bin/zap.sh", "-cmd"]), "active-scan")
+        self.assertEqual(required_class(["sudo", "-n", "/usr/local/bin/hydra", "x"]), "exploit")
+        self.assertEqual(required_class(["env", "A=1", "timeout", "9", "/usr/bin/wrk", "x"]), "load")
+        self.assertEqual(required_class(["docker", "run", "--entrypoint", "/usr/bin/wrk", "img", "-t1"]), "load")
+        self.assertEqual(required_class(["docker", "run", "-v", "/o:/zap/wrk", "img", "/usr/bin/wrk", "-t1"]), "load")
+        # a path as an argument of an unknown launcher keeps counting (no launcher list is complete, security review H1)
+        self.assertEqual(required_class(["unknown-wrapper", "/usr/bin/hydra", "x"]), "exploit")
+        self.assertEqual(required_class(["docker", "run", "-e", "X=/usr/bin/hydra", "img", "true"]), "exploit")
+        # a path option's value that is not a docker command's keeps counting too: `-v` and `-w` mean other things elsewhere
+        self.assertEqual(required_class(["grep", "-v", "/zap/wrk", "x"]), "load")
 
     def test_launchers_are_unwrapped(self):                                         # security review H1
         forms = {

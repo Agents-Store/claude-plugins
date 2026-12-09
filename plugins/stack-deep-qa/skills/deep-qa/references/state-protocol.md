@@ -18,12 +18,12 @@ file next to a state file is the lock, not data.
 ├── cache/
 │   ├── surfaces.json        written by `detect.py --write`
 │   ├── doctor.json          written by `doctor.py --save`
-│   └── ownership.json       ownership proofs, one per target id, written by `ownership verify`
+│   ├── ownership.json       ownership proofs, one per target id, written by `ownership verify`
+│   └── buckets/<run id>/    rate-limit state per target (`<target id>.json`), written by the guard; guarded state, like ownership.json
 └── runs/<run id>/
     ├── plan.json            tasks, statuses, token budget
     ├── ledger.jsonl         append-only, hash-chained; written through the guard
     ├── findings.jsonl       one finding per line, written by `findings.py add`
-    ├── buckets/             rate-limit state per target, written by the guard
     ├── evidence/            traces, screenshots, response bodies; referenced by findings
     ├── report.md            written by `report.py build`
     ├── findings.sarif       confirmed security findings, SARIF 2.1.0

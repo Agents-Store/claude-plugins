@@ -197,7 +197,7 @@ class Replay(unittest.TestCase):
                    mock.patch.object(provision, "release_path", lambda name, lock, environ: self.templates),
                    mock.patch("sys.stdout", out)]
         if judge is not None:
-            patches.append(mock.patch.object(dast_cmd, "_judge", lambda root, run: judge))
+            patches.append(mock.patch.object(dast_cmd, "_judge", lambda root, run, flow=None: judge))
         with contextlib.ExitStack() as stack:
             for patch in patches:
                 stack.enter_context(patch)

@@ -22,6 +22,7 @@ _IP6_PORT_RE = re.compile(r"\[([0-9A-Fa-f:.]+)\]:[0-9]{1,5}")
 _FLAG_STEM_RE = re.compile(r"token|secret|passw|key|auth|cookie|session|bearer", re.IGNORECASE)
 _USER_FLAGS = frozenset(("--user", "--proxy-user"))
 _CURL_SHORT = frozenset(("-U",))                       # curl's `--proxy-user`; short flags are tool-specific
+_WHOLE_WORD_ONLY = frozenset(("-b",))                  # curl's cookie flag; other tools use `-bs`, `-b2` and the like for other things
 
 
 def _secret_long_flag(name: str) -> bool:
@@ -33,14 +34,16 @@ def _secret_long_flag(name: str) -> bool:
 def redact_argv(argv: Sequence[str]) -> List[str]:
     """A copy of `argv` that is safe to write down.
 
-    Hidden: the value of a credential flag (the next word, or the text after `=`), that is `-H`, `-u`, `-b`,
-    `-U` for curl, `--user`, `--proxy-user` and every long flag whose name holds a sensitive stem (token,
+    Hidden: the value of a credential flag (the next word, or the text after `=`), that is `-H`, `-u`, `-b` (as a whole word:
+    `-bs` is another tool's flag; curl's `-bNAME=VALUE` too), `-U` for curl, `--user`, `--proxy-user` and every long flag whose name holds a sensitive stem (token,
     secret, passw, key, auth, cookie, session, bearer); a secret-named `NAME=value`; the word after a bare
     `Bearer` or `Basic`. Every other argument goes through the text masker (`masking.mask_text`): URL userinfo,
     `Bearer`/`Basic` credentials, secret-named query values, and the values of secret-sounding names in
     `NAME=value`, `NAME: value` and `"name": "value"` pairs such as a JSON body."""
     args = [str(raw) for raw in argv]
-    short = SECRET_FLAGS_SHORT | _CURL_SHORT if tools.tool_of(args) == "curl" else SECRET_FLAGS_SHORT
+    curl = tools.tool_of(args) == "curl"
+    short = SECRET_FLAGS_SHORT | _CURL_SHORT if curl else SECRET_FLAGS_SHORT
+    attached = short if curl else short - _WHOLE_WORD_ONLY      # `-bs 5` is no cookie, except as curl's `-bNAME=VALUE`
     shown: List[str] = []
     hide_next = False
     for arg in args:
@@ -52,7 +55,7 @@ def redact_argv(argv: Sequence[str]) -> List[str]:
             shown.append(arg)
             hide_next = True
         else:
-            if len(arg) > 2 and arg[:2] in short and arg[2] not in "-=":
+            if len(arg) > 2 and arg[:2] in attached and arg[2] not in "-=":
                 arg = arg[:2] + "***"            # `-uUSER:PASS`, `-HAuthorization: ...`
             m = _ASSIGN_RE.fullmatch(arg)
             if m is not None:

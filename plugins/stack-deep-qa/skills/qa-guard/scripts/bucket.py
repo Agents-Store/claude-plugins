@@ -1,7 +1,9 @@
 """An on-disk token bucket, one file per key, shared by every process that works on a target.
 
 State lives in `<state_dir>/<key>.json` as `tokens`, `updated` and `blocked_until` and is only
-read or written under `locking.locked`, so parallel subagents never double-spend a token. A
+read or written under `locking.locked`, so parallel subagents never double-spend a token. The folder is
+`state_dir(root, run_id)`, `.deep-qa/cache/buckets/<run>/`: guarded state like the ownership cache (the hook
+asks before the agent writes there), since an emptied or backdated bucket would lift the rate limit. A
 server's `Retry-After` or a Telegram flood wait is recorded with `backoff`; after the block the
 bucket is empty and refills at the normal rate. A missing state file starts full; one that is
 unreadable, oversized or malformed restarts empty (fail closed) and is overwritten.
@@ -20,7 +22,7 @@ from pathlib import Path
 from typing import Callable, Dict, Optional
 
 from locking import locked
-from paths import ID_RE
+from paths import ID_RE, RUN_ID_RE, cache_dir
 
 MAX_STATE_BYTES = 4096
 _EPSILON = 1e-9
@@ -32,6 +34,13 @@ _BAD = object()
 
 class RateLimitTimeout(RuntimeError):
     """The wait for a token would be longer than the caller is willing to wait."""
+
+
+def state_dir(root: Path, run_id: str) -> Path:
+    """`<root>/.deep-qa/cache/buckets/<run id>`, the folder of one run's buckets; ValueError unless `run_id` is exactly a run id."""
+    if not isinstance(run_id, str) or RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("invalid run id")
+    return cache_dir(Path(root)) / "buckets" / run_id
 
 
 def _check_key(key: str) -> None:

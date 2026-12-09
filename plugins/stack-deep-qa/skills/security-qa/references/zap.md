@@ -34,7 +34,8 @@ Install needs the human's yes. `--dry-run` prints the guard command and creates 
 A loopback target must be one of the ports the run's sandbox publishes (`sandbox.py up` first); the container then shares the
 forwarder's network (`container:qa-<run>-fwd`) and reaches the app as it is reached from the host. Any other host is reached
 only through the run's egress proxy, for exactly the `host:port` pairs the guard allows for `active-scan` (ownership proven for
-a staging host, an approval for production); the container's own network has no other route. A host that is an IP literal, or
+a staging host, an approval for production, which the human grants for one flow and the run names with `--flow F`; `nuclei_cmd.py` and
+`dast_cmd.py replay` take the same option); the container's own network has no other route. A host that is an IP literal, or
 that the guard does not allow, is refused with exit 4 before anything starts. The proxy and its two networks are removed when
 the run ends, even when it fails. A run that the guard stops at its timeout (exit 124) also removes the run's ZAP container, by
 the labels `deep-qa.run=<run>` and `deep-qa.tool=zap`, never by name or without a filter.

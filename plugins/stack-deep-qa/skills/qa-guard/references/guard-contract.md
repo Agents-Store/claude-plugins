@@ -17,8 +17,17 @@ directory is created.
 | 4 | deny, not proven, unknown target id |
 | 5 | integrity: invalid or missing scope where one is required, a broken or unwritable ledger |
 | 124 | the wrapped tool ran out of time (`--timeout`) and its process group was stopped |
+| 123 | `run`: the wrapped command itself exited with 124, 125, 126 or 127 (see below) |
 | 125 | `run` refused to start the tool |
 | 126, 127 | the tool was found but is not executable; not found (the ledger's `action.end` has an `error`) |
+
+Codes 124 to 127 are the guard's own answers, and a wrapped command can exit with them too: `docker run` exits 125 when the engine
+cannot start the container, 126 and 127 when the container's command cannot be run or is not found, and `timeout` exits 124. So that
+a caller never reads such an exit as the guard's, `run` reports a command's own exit of 124 to 127 as **123**. The guard's own
+answers are told apart by what the ledger has: a timeout is `action.end` with `timed_out`, 126 and 127 are `action.end` with `error`,
+and a refusal is `action.refused` with no `action.start`. A command's own 124 to 127 is `action.end` with `exit_code` the real code, `tool_exit_code`
+the same and `reported_exit` 123. Every other code (0 to 122, 128 and up) is the command's, unchanged; a command killed by a signal is 128
+plus the signal. A wrapper that reads 124 to 127 as the guard's answers is therefore right, and 123 means "the tool failed".
 
 ## Commands
 
@@ -68,9 +77,10 @@ writes an `action.refused` entry, when:
 - the rate limit would make it wait longer than five minutes (`rate-limited`).
 
 Otherwise it takes a token from the target's bucket (`third-party` at the default rate for a
-third-party origin; files in `.deep-qa/runs/<run>/buckets/`), writes `action.start`, runs the command
+third-party origin; files in `.deep-qa/cache/buckets/<run>/`, guarded state like the ownership cache), writes `action.start`, runs the command
 without a shell in its own process group with `DO_NOT_TRACK=1` added to the environment, passes
-stdout, stderr and stdin through, and writes `action.end`. The exit code is the tool's. A tool that
+stdout, stderr and stdin through, and writes `action.end`. The exit code is the tool's, except 124 to 127, which the guard keeps for
+itself (see Exit codes). A tool that
 is killed by a signal gives 128 plus the signal. A ledger that cannot be written stops the command
 before it starts (exit 5).
 

@@ -579,12 +579,13 @@ class _Cells:
     """The sending side of a run or a check: one guarded Hurl run per cell, a reset after each write cell."""
 
     def __init__(self, root: Path, run_dir: Path, run_id: str, matrix: Mapping[str, Any], base: str, host: str, port: int,
-                 environ: Mapping[str, str], writes: bool) -> None:
+                 environ: Mapping[str, str], writes: bool, flow: Optional[str] = None) -> None:
         self.root, self.run_dir, self.run_id, self.base, self.environ = root, run_dir, run_id, base, environ
         self.operations = {row["id"]: row for row in matrix["operations"]}
         self.owner_ids = {(o["object"], o["role"]): o["id"] for o in matrix["owners"]}
         self.on_sandbox = api_cmd.on_sandbox(root, run_id, host, port)
         self.writes_flag = writes
+        self.flow = flow                          # the flow whose granted approval the guard looks for; the cells' guard runs carry it
         self.blocked: Dict[str, int] = {}
         self.first_guard: Optional[int] = None
 
@@ -634,7 +635,7 @@ class _Cells:
         os.makedirs(str(folder), mode=0o755, exist_ok=True)
         path = folder / (cell["id"] + ".hurl")
         path.write_text(text, encoding="utf-8")
-        args = argparse.Namespace(run=self.run_id, target=self.base, file=[str(path)], role=role, dry_run=False)
+        args = argparse.Namespace(run=self.run_id, target=self.base, file=[str(path)], role=role, dry_run=False, flow=self.flow)
         answer: Dict[str, Any] = {"status": None, "excerpt": "", "folder": None}
         # from here a write may have been sent: whatever happens next (a Stop, an error), the reset still runs
         try:
@@ -884,7 +885,8 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     selected = _select(matrix, args.cell or [])
     if not selected:
         raise Stop(2, "the matrix has no cells: record the owners with own first (a foreign actor needs two roles)")
-    cells = _Cells(root, run_dir, args.run, matrix, base, host, port, environ, args.writes)
+    cells = _Cells(root, run_dir, args.run, matrix, base, host, port, environ, args.writes,
+                   cmdkit.flow_arg(getattr(args, "flow", None)))
     cells.need_tokens(selected)
     done = _Execution()
     writes = _writes_text(selected, cells)
@@ -943,7 +945,8 @@ def cmd_check(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
         raise Stop(2, "this cell expects the actor to be served (the operation has no security requirement): nothing to reproduce")
     owner_cell = next(c for c in matrix["cells"] if (c["operation"], c["owner"], c["actor"]) ==
                       (cell["operation"], cell["owner"], cell["owner"]))
-    cells = _Cells(root, run_dir, args.run, matrix, base, host, port, environ, args.writes)
+    cells = _Cells(root, run_dir, args.run, matrix, base, host, port, environ, args.writes,
+                   cmdkit.flow_arg(getattr(args, "flow", None)))
     blocked = cells.may_not_run(cell)
     if blocked is not None:
         raise Stop(4, blocked)
@@ -1047,6 +1050,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cell", action="append", metavar="M-ID", help="send only this cell (and its owner's cell); repeatable")
     p.add_argument("--writes", action="store_true", help="also send write cells (POST, PUT, PATCH, DELETE): the run's own sandbox only, "
                                                           "each followed by a sandbox reset")
+    p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`)")
     p.set_defaults(func=cmd_run)
     p = sub.add_parser("check", help="send the actor's cell and the owner's again; prints {\"reproduced\": bool, ...}",
                        allow_abbrev=False)
@@ -1054,6 +1058,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--base", required=True, metavar="URL")
     p.add_argument("--cell", required=True, metavar="M-ID")
     p.add_argument("--writes", action="store_true", help="needed for a write cell; the run's own sandbox only")
+    p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`)")
     p.set_defaults(func=cmd_check)
     return parser
 

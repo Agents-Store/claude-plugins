@@ -324,9 +324,9 @@ def _per_second(rate: Pace) -> str:
     return ("%.2f" % (rate.per_minute / 60.0)).rstrip("0").rstrip(".")
 
 
-def _judge(root: Path, run_id: str):
+def _judge(root: Path, run_id: str, flow: Optional[str] = None):
     """The guard's own judge for this run: what it allows is what the egress proxy lets through."""
-    return scanrun.judge_for(root, run_id)
+    return scanrun.judge_for(root, run_id, flow)
 
 
 def _spec_file(root: Path, value: str) -> Path:
@@ -336,9 +336,9 @@ def _spec_file(root: Path, value: str) -> Path:
     return path
 
 
-def _route(root: Path, run_id: str, scope: object, urls: Sequence[str]) -> scanrun.Route:
+def _route(root: Path, run_id: str, scope: object, urls: Sequence[str], flow: Optional[str] = None) -> scanrun.Route:
     """Where `urls` (the target first, then the spec and GraphQL URLs, all on one origin) can be reached from (`scanrun`)."""
-    return scanrun.choose_route(root, run_id, scope, urls, ACTION_CLASS, _judge(root, run_id))
+    return scanrun.choose_route(root, run_id, scope, urls, ACTION_CLASS, _judge(root, run_id, flow))
 
 
 # ---------------------------------------------------------------- the run folder
@@ -355,6 +355,7 @@ def _labels(run_id: str) -> Dict[str, str]:
 # ---------------------------------------------------------------- the command
 
 def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    flow = cmdkit.flow_arg(getattr(args, "flow", None))
     run_dir = _need_run(root, args.run)
     lock = scanrun.load_lock()
     try:
@@ -396,7 +397,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             token = role_token(scope, args.role, environ)
         except ValueError as exc:
             raise Stop(2, plain_text(str(exc), 200))
-    route = _route(root, args.run, scope, urls)
+    route = _route(root, args.run, scope, urls, flow)
     dry = args.dry_run
     if not dry and not scanrun.image_present(root, ZAP_TOOL, lock, environ, RUNNER):
         raise Stop(4, "the zap image is missing: run provision.py install --tool zap (the human must agree)")
@@ -418,7 +419,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         command = provision.docker_argv(ZAP_TOOL, zap_args(rate, host), lock=lock, network=network, mounts=mounts,
                                         labels=_labels(args.run), env_file=env_file,
                                         exec_tmpfs=[lock["tools"][ZAP_TOOL]["home"]] if args.ajax else ())
-        return guarded(root, target, ACTION_CLASS, args.run, SURFACE, runner_timeout, command)
+        return guarded(root, target, ACTION_CLASS, args.run, SURFACE, runner_timeout, command, flow)
 
     if dry:
         with private_file(b"", suffix=".env") as stand_in:         # an empty private file of the same kind, only to build the command
@@ -465,6 +466,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="time budget of the plan, 1 to %d (default %s); below the floor of the jobs it is refused (exit 2): %s"
                    % (MAX_MINUTES, ", ".join("%s %d" % kv for kv in DEFAULT_MINUTES.items()),
                       ", ".join("%s %d" % (m, min_minutes(m, False)) for m in MODES) + ", one more with --ajax"))
+    p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`); without a granted one a production run stays refused")
     p.add_argument("--dry-run", action="store_true", help="print the guard command as JSON and create nothing")
     p.set_defaults(func=cmd_zap)
     return parser

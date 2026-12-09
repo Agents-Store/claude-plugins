@@ -9,6 +9,7 @@ import threading
 import time
 
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
+import confirmations
 import ledger
 import paths
 import qa_guard
@@ -247,6 +248,56 @@ class Run(GuardCase):
         self.assertEqual(r.returncode, 7)
         self.assertEqual(ledger.read(self.ledger_path)[-1]["exit_code"], 7)
 
+    def fake(self, name, code):
+        """An executable named `name` that exits with `code`, in a folder of its own."""
+        folder = self.root / "fake-bin"
+        folder.mkdir(exist_ok=True)
+        path = folder / name
+        path.write_text("#!/bin/sh\nexit %d\n" % code)
+        path.chmod(0o755)
+        return str(path)
+
+    def test_a_wrapped_commands_own_125_is_not_a_refusal(self):                       # plan 3: `docker run` exits 125 on an engine error
+        docker = self.fake("docker", 125)
+        r = self.run_tool("http://localhost/", docker, "run", "--rm", "--network", "none", "some-image")
+        self.assertEqual(r.returncode, qa_guard.EXIT_TOOL_RESERVED, r.stderr)
+        self.assertEqual(r.returncode, 123)
+        self.assertEqual(self.events(), ["action.start", "action.end"])                 # it started: there is no `action.refused`
+        end = ledger.read(self.ledger_path)[-1]
+        self.assertEqual((end["exit_code"], end["tool_exit_code"], end["reported_exit"]), (125, 125, 123))
+        self.assertNotIn("error", end)
+        # the guard's own refusal is still 125, with a refusal line and `action.refused`
+        r = self.run_tool("http://localhost/", "nuclei", "-u", "http://localhost/")
+        self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "class-too-low"))
+        self.assertEqual(self.events()[-1], "action.refused")
+
+    def test_a_wrapped_commands_codes_inside_the_guards_range_are_mapped(self):      # 124, 125, 126 and 127 of the tool itself
+        for code in (124, 125, 126, 127):
+            r = self.run_tool("http://localhost/", self.fake("tool%d" % code, code))
+            self.assertEqual(r.returncode, 123, (code, r.stderr))
+            end = ledger.read(self.ledger_path)[-1]
+            self.assertEqual((end["event"], end["exit_code"], end["tool_exit_code"], end["reported_exit"]),
+                             ("action.end", code, code, 123))
+        for code in (0, 1, 2, 3, 4, 5, 123, 128, 130, 255):                            # every other code is the tool's, unchanged
+            r = self.run_tool("http://localhost/", self.fake("other", code))
+            self.assertEqual(r.returncode, code)
+            self.assertNotIn("tool_exit_code", ledger.read(self.ledger_path)[-1])
+
+    def test_the_guards_own_124_126_and_127_are_kept(self):
+        r = self.run_tool("http://localhost/", sys.executable, "-c", "import time; time.sleep(30)", extra=("--timeout", "1"))
+        self.assertEqual(r.returncode, 124)
+        end = ledger.read(self.ledger_path)[-1]
+        self.assertEqual((end["exit_code"], end["timed_out"]), (124, True))
+        self.assertNotIn("tool_exit_code", end)
+        r = self.run_tool("http://localhost/", str(self.root / "no-such-tool"))
+        self.assertEqual(r.returncode, 127)
+        self.assertEqual(ledger.read(self.ledger_path)[-1]["error"], "command not found")
+        plain = self.root / "plain-file"
+        plain.write_text("x")
+        r = self.run_tool("http://localhost/", str(plain))
+        self.assertEqual(r.returncode, 126)
+        self.assertEqual(ledger.read(self.ledger_path)[-1]["error"], "command not executable")
+
     def test_a_command_needs_the_double_dash(self):
         r = self.guard("run", "--target", "http://localhost/", *OBSERVE)
         self.assertEqual(r.returncode, 2)
@@ -290,7 +341,8 @@ class Run(GuardCase):
     def test_run_refuses_the_driver_commands_that_run_node_side_code(self):     # security review M3
         for tail in (("playwright-cli", "-s=qa-web", "run-code", "async page => 1"),
                      ("playwright-cli", "-s=qa-web", "screenshot", "--filename=a.png"),
-                     ("npx", "@playwright/cli", "run-code", "--filename=job.js")):
+                     ("npx", "@playwright/cli", "run-code", "--filename=job.js"),
+                     ("node", "/x/node_modules/@playwright/cli/playwright-cli.js", "run-code", "async page => 1")):   # LEDGER:477
             for cls in ("observe", "mutate"):
                 r = self.run_tool("http://localhost/", *tail, cls=cls)
                 body = json.loads(r.stderr)
@@ -417,7 +469,8 @@ class Run(GuardCase):
     def test_third_party_observe_uses_the_shared_bucket(self):
         r = self.run_tool("https://cdn.example.test/app.js", sys.executable, "-c", "pass")
         self.assertEqual(r.returncode, 0)
-        self.assertTrue((self.root / ".deep-qa/runs" / RUN / "buckets/third-party.json").is_file())
+        self.assertTrue((self.root / ".deep-qa/cache/buckets" / RUN / "third-party.json").is_file())
+        self.assertFalse((self.root / ".deep-qa/runs" / RUN / "buckets").exists())
         self.assertEqual(ledger.read(self.ledger_path)[0]["target_id"], None)
         r = self.run_tool("https://cdn.example.test/app.js", sys.executable, "-c", "pass", cls="mutate")
         self.assertEqual(json.loads(r.stderr)["reason"], "third-party-observe-only")
@@ -478,6 +531,28 @@ class Confirmation(GuardCase):                                                 #
         (self.root / ".deep-qa/scope.yml").write_text("version: 1\ntargets: nope\n")
         self.assertEqual(self.guard("scope", "confirm", "--run", RUN, "--answer", "yes").returncode, 5)
         self.assertEqual(list(self.root.glob(".deep-qa/approvals/confirm-*")), [])
+
+    def test_scope_confirm_rolls_back_when_the_ledger_refuses(self):                # LEDGER:79
+        confirm_file, sha = self.confirm_file()
+        counts = lambda: confirmations.is_confirmed(self.root / ".deep-qa/approvals", run_id=RUN, scope_sha256=sha)  # noqa: E731
+        self.ledger_path.mkdir()                          # a directory where the ledger should be: the entry cannot be written
+        r = self.guard("scope", "confirm", "--run", RUN, "--answer", "yes, this scope is right")
+        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assertIn("cannot write the ledger", r.stderr)
+        self.assertFalse(confirm_file.exists())           # a confirmation without its `scope.confirmed` entry is not left behind
+        self.assertEqual(list(self.root.glob(".deep-qa/approvals/*")), [])
+        self.assertFalse(counts())
+        # once the ledger is back, the same confirmation works and is logged
+        self.ledger_path.rmdir()
+        r = self.guard("scope", "confirm", "--run", RUN, "--answer", "yes, this scope is right")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(counts())
+        self.assertIn("scope.confirmed", self.events())
+        # a confirmation that already counted stays when a later confirm cannot be logged
+        self.ledger_path.unlink()
+        self.ledger_path.mkdir()
+        self.assertEqual(self.guard("scope", "confirm", "--run", RUN, "--answer", "yes again").returncode, 5)
+        self.assertTrue(confirm_file.is_file())
 
     def test_observe_needs_no_confirmation(self):
         self.assertEqual(self.reason("http://localhost/", "observe")[0], 0)
@@ -728,7 +803,7 @@ class LedgerAndBackoff(GuardCase):
         self.assertEqual((e["event"], e["seconds"], e["source"]), ("backoff", 2.0, "flood-wait"))
         self.assertEqual(self.guard("backoff", "--run", RUN, "--target-id", "third-party", "--retry-after", "5").returncode, 0)
         self.assertEqual(self.guard("backoff", "--run", RUN, "--target-id", "local", "--seconds", "1.5").returncode, 0)
-        self.assertTrue((self.root / ".deep-qa/runs" / RUN / "buckets/third-party.json").is_file())
+        self.assertTrue((self.root / ".deep-qa/cache/buckets" / RUN / "third-party.json").is_file())
 
     def test_backoff_rejects_unparseable_values(self):
         for flag, value in [("--seconds", "soon"), ("--seconds", "-3"), ("--seconds", "nan"),
@@ -785,6 +860,25 @@ class Redaction(unittest.TestCase):
                      "--cookie", "-b"]:
             self.assertEqual(qa_guard.redact_argv(["tool", flag, "s3cret", "next"]), ["tool", flag, "***", "next"], flag)
             self.assertEqual(qa_guard.redact_argv([flag + "=s3cret"]), [flag + "=***"], flag)
+
+    def test_b_is_a_secret_flag_only_as_a_whole_word(self):                         # plan 3: `-bs 5` is not a cookie
+        for argv in (["ffuf", "-bs", "5", "http://x.example.test/"], ["tool", "-bsize=4"], ["tool", "-batch", "x"], ["tool", "-b2", "x"]):
+            self.assertEqual(qa_guard.redact_argv(argv), argv)
+        self.assertEqual(qa_guard.redact_argv(["tool", "-bs", "5"]), ["tool", "-bs", "5"])
+        self.assertEqual(qa_guard.redact_argv(["tool", "-batch", "x", "-b2"]), ["tool", "-batch", "x", "-b2"])
+        # the cookie flag of curl and every `-b VALUE` or `-b=VALUE` is still hidden
+        self.assertEqual(qa_guard.redact_argv(["curl", "-b", "sid=abc", "http://x.example.test/"]), ["curl", "-b", "***", "http://x.example.test/"])
+        self.assertEqual(qa_guard.redact_argv(["tool", "-b", "sid=abc"]), ["tool", "-b", "***"])
+        self.assertEqual(qa_guard.redact_argv(["tool", "-b=sid"]), ["tool", "-b=***"])
+        self.assertEqual(qa_guard.redact_argv(["curl", "-bsid=abc", "http://x.example.test/"]), ["curl", "-b***", "http://x.example.test/"])
+        # in free text, too (`mask_text` is what the ledger and the reports use)
+        self.assertEqual(qa_guard.mask_text("ffuf -bs 5 -u http://x.example.test/"), "ffuf -bs 5 -u ***")
+        self.assertEqual(qa_guard.mask_text("tool -b2 x"), "tool -b2 x")
+        self.assertEqual(qa_guard.mask_text("curl -b sid=abc http://x.example.test/"), "curl -b *** http://x.example.test/")
+        self.assertEqual(qa_guard.mask_text("curl -b=sid http://x.example.test/"), "curl -b=*** http://x.example.test/")
+        self.assertEqual(qa_guard.mask_text("curl -b\tsid=abc"), "curl -b\t***")
+        self.assertEqual(qa_guard.mask_text(qa_guard.mask_text("ffuf -bs 5 -b sid=1")), qa_guard.mask_text("ffuf -bs 5 -b sid=1"))
+        self.assertEqual(qa_guard.mask_text("ffuf -bs 5 -b sid=1"), "ffuf -bs 5 -b ***")
 
     def test_assignments_bearer_basic_and_userinfo(self):
         self.assertEqual(qa_guard.redact_argv(["API_KEY=zzz", "SESSION_ID=1", "PATH=/bin", "--x-token=t"]),

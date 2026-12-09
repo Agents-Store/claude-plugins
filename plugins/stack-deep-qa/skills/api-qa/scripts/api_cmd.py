@@ -123,7 +123,8 @@ PROXY_FLAGS = {
     "cats": _host_port_flags,
     "hurl": lambda proxy: ["--proxy", proxy],
 }
-# `qa_guard.py run` refuses with 125 only, and its executor adds 124, 126 and 127; every other code is the tool's own
+# `qa_guard.py run` refuses with 125 only, and its executor adds 124, 126 and 127; every other code is the tool's own (a tool's own
+# 124 to 127, `docker run`'s 125 for an engine error among them, is reported as `scanrun.TOOL_RESERVED`, 123)
 # (Hurl: 3 a runtime error, 4 a failed assertion; Schemathesis, CATS: 1 failures found) and is a result, not a refusal
 GUARD_CODES = (124, 125, 126, 127)
 
@@ -344,9 +345,9 @@ def _sandbox_base(root: Path, run_id: str, service: str, port: int) -> str:
     return "http://%s:%d" % (sandbox.LOOPBACK, host)
 
 
-def _judge(root: Path, run_id: str):
+def _judge(root: Path, run_id: str, flow: Optional[str] = None):
     """The guard's own judge for this run: what it allows is what the egress proxy lets through (patchable in tests)."""
-    return scanrun.judge_for(root, run_id)
+    return scanrun.judge_for(root, run_id, flow)
 
 
 class Aim:
@@ -376,11 +377,11 @@ class Aim:
             raise Stop(5, "the egress proxy address is not usable: %s" % plain_text(str(exc), 120))
 
 
-def _aim_target(root: Path, run_id: str, scope, value: str, action_class: str) -> Aim:
+def _aim_target(root: Path, run_id: str, scope, value: str, action_class: str, flow: Optional[str] = None) -> Aim:
     """The route to `--target`: the run's sandbox (a loopback port it publishes) or the egress proxy for a host the guard allows
     for `action_class`. Stop 2 for a value that is no plain http(s) origin, 4 for a target with no route."""
     base, _host, _port = target_origin(value)
-    route = scanrun.choose_route(root, run_id, scope, [base + "/"], action_class, _judge(root, run_id))
+    route = scanrun.choose_route(root, run_id, scope, [base + "/"], action_class, _judge(root, run_id, flow))
     return Aim(base, route, target=value)
 
 
@@ -390,7 +391,7 @@ def _aim(root: Path, args: argparse.Namespace, scope, action_class: str) -> Aim:
     if target is not None:
         if args.port is not None:
             raise Stop(2, "--port goes with --service; --target is the whole address")
-        return _aim_target(root, args.run, scope, target, action_class)
+        return _aim_target(root, args.run, scope, target, action_class, cmdkit.flow_arg(getattr(args, "flow", None)))
     if args.service is None or args.port is None:
         raise Stop(2, "--service and --port go together (or pass --target URL)")
     base = _sandbox_base(root, args.run, args.service, args.port)
@@ -476,12 +477,14 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
         _warn("%s left a file that could not be cleaned of a secret value: %s" % (run.tool, ", ".join(cleaned.failed[:3])))
         return 5
     if code in GUARD_CODES:
-        if code == 125:       # the guard's refusal and `docker run`'s own exit for an engine error are the same number
-            _warn("%s did not run (exit 125): the guard refused it, or the Docker engine could not start the container: %s"
-                  % (run.tool, mask_text(err.strip()[-300:])))
+        if code == 125:       # the guard keeps 125 for its own refusal: `docker run`'s engine error arrives as 123
+            _warn("%s did not run (exit 125): the guard refused it: %s" % (run.tool, mask_text(err.strip()[-300:])))
         else:
             _warn("the guard did not run %s (exit %d): %s" % (run.tool, code, mask_text(err.strip()[-300:])))
         return code
+    if code == scanrun.TOOL_RESERVED:
+        _warn("%s exited with 123: the tool, or `docker run` (an engine error), exited with a code of 124 to 127, which the guard keeps for "
+              "itself; the ledger has the real code: %s" % (run.tool, mask_text(err.strip()[-300:])))
     return 0
 
 
@@ -508,9 +511,10 @@ def _run_of(run: "_Run") -> str:
     return str(getattr(run.args, "run"))
 
 
-def _guard(root: Path, target: str, cls: str, run_id: str, command: Sequence[str], timeout: float) -> List[str]:
+def _guard(root: Path, target: str, cls: str, run_id: str, command: Sequence[str], timeout: float,
+           flow: Optional[str] = None) -> List[str]:
     """The guard command for `command` on the `api` surface (`common.guarded`)."""
-    return guarded(root, target, cls, run_id, "api", timeout, command)
+    return guarded(root, target, cls, run_id, "api", timeout, command, cmdkit.flow_arg(flow))
 
 
 def _private_stand_ins(private: Sequence[Tuple[bytes, str, str]]) -> List[Mount]:
@@ -594,7 +598,7 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
     def build(all_mounts: Sequence[Mount], network: str) -> List[str]:
         command = provision.docker_argv(SCHEMATHESIS_TOOL, arguments, lock=lock, network=network, mounts=all_mounts,
                                         workdir=OUT_DIR, labels=_run_labels(args.run, SCHEMATHESIS_TOOL))
-        return _guard(root, base + "/", ACTIVE_SCAN, args.run, command, SCAN_TIMEOUT)
+        return _guard(root, base + "/", ACTIVE_SCAN, args.run, command, SCAN_TIMEOUT, getattr(args, "flow", None))
 
     if not dry:
         _need_image(root, SCHEMATHESIS_TOOL, lock, environ)
@@ -651,7 +655,7 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         command = provision.docker_argv(CATS_IMAGE, arguments, lock=lock, network=network, mounts=all_mounts,
                                         env_names=(AUTH_ENV,) if token is not None else (), workdir=OUT_DIR,
                                         labels=_run_labels(args.run, CATS_TOOL))
-        return _guard(root, base + "/", ACTIVE_SCAN, args.run, command, SCAN_TIMEOUT)
+        return _guard(root, base + "/", ACTIVE_SCAN, args.run, command, SCAN_TIMEOUT, getattr(args, "flow", None))
 
     env = _guard_env(environ)
     if token is not None and not dry:
@@ -714,7 +718,8 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         cls = "mutate" if kind == "mutate" else cls
         files.append((path, name, data))
     scope = _scope(root)
-    aim = _aim_target(root, args.run, scope, args.target, cls)     # the sandbox's forwarder or the egress proxy, never `bridge`
+    aim = _aim_target(root, args.run, scope, args.target, cls,
+                      cmdkit.flow_arg(getattr(args, "flow", None)))     # the sandbox's forwarder or the egress proxy, never `bridge`
     base = aim.base
     proxy_arguments = aim.proxy_arguments(HURL_TOOL)
     token = _role_token(scope, args.role, environ) if args.role else None
@@ -740,7 +745,7 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     def build(all_mounts: Sequence[Mount], network: str) -> List[str]:
         command = provision.docker_argv(HURL_TOOL, arguments, lock=lock, network=network, mounts=all_mounts,
                                         workdir=OUT_DIR, labels=_run_labels(args.run, HURL_TOOL))
-        return _guard(root, args.target, cls, args.run, command, HURL_TIMEOUT)
+        return _guard(root, args.target, cls, args.run, command, HURL_TIMEOUT, getattr(args, "flow", None))
 
     if not dry:
         _need_image(root, HURL_TOOL, lock, environ)
@@ -841,6 +846,7 @@ def build_parser() -> argparse.ArgumentParser:
                            "(reached through the egress proxy)")
         where.add_argument("--service", help="a service of the run's sandbox (with --port)")
         p.add_argument("--port", type=int, help="the service's container port, as sandbox.py ports lists it (with --service)")
+        p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`); without a granted one a production run stays refused")
 
     p = command("schemathesis", "property-based API tests against the sandbox or a staging host", cmd_schemathesis)
     aim_args(p)
@@ -868,6 +874,7 @@ def build_parser() -> argparse.ArgumentParser:
                    "sandbox, or a host the guard allows (reached through the egress proxy)")
     p.add_argument("--file", required=True, action="append", metavar="FILE", help="a Hurl file; repeat for several")
     p.add_argument("--role", help="a role of scope.yml: its token is {{token}} in the files")
+    p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`); without a granted one a production run stays refused")
     p.add_argument("--dry-run", action="store_true", help="print the guard command as JSON and create nothing")
 
     p = command("har2openapi", "an OpenAPI draft from a HAR file, with no examples or headers", cmd_har2openapi)

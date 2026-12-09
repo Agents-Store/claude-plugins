@@ -309,6 +309,7 @@ class Job:
 
 
 def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, route: scanrun.Route, folder: Path, minutes: int,
+              flow: Optional[str],
               token: Optional[str], environ: Mapping[str, str], dry: bool) -> Job:
     host = cmdkit.origin_of(plan.target, "the target")[1]
     labels = scanrun.labels(run_id, plan.tool)
@@ -323,7 +324,7 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
         def build_zap(secret: Optional[Path], network: str) -> List[str]:
             command = provision.docker_argv(zap_cmd.ZAP_TOOL, zap_cmd.zap_args(rate, host), lock=lock, network=network, mounts=mounts,
                                             labels=labels, env_file=secret)
-            return guarded(root, plan.target, SCANNER_CLASS, run_id, SURFACE, timeout, command)
+            return guarded(root, plan.target, SCANNER_CLASS, run_id, SURFACE, timeout, command, flow)
 
         return Job(tool="zap", label="ZAP", action_class=SCANNER_CLASS, files={zap_cmd.PLAN_NAME: text}, ok_codes=(0, 2), build=build_zap,
                    private=zap_cmd.auth_env(token, host) if token is not None else None, private_suffix=".env", timeout=timeout,
@@ -344,7 +345,7 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
                                             out=Path("%s/%s" % (nuclei_cmd.OUT_DIR, nuclei_cmd.JSONL)))
             command_mounts = list(mounts) + ([Mount(secret, SECRETS_PATH, "ro")] if secret is not None else [])
             command = provision.docker_argv(nuclei_cmd.NUCLEI_TOOL, inside, lock=lock, network=network, mounts=command_mounts, labels=labels)
-            return guarded(root, plan.target, SCANNER_CLASS, run_id, SURFACE, timeout, command)
+            return guarded(root, plan.target, SCANNER_CLASS, run_id, SURFACE, timeout, command, flow)
 
         return Job(tool="nuclei", label="Nuclei", action_class=SCANNER_CLASS, files={}, ok_codes=nuclei_cmd.RUN_EXIT_CODES, build=build_nuclei,
                    private=nuclei_cmd.secrets_yaml(token, plan.target) if token is not None else None, private_suffix=".yaml",
@@ -361,7 +362,7 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
                              config=Path(DALFOX_CONFIG) if secret is not None else None, out=Path(DALFOX_OUT), scan_seconds=scan_seconds)
         command_mounts = list(mounts) + ([Mount(secret, DALFOX_CONFIG, "ro")] if secret is not None else [])
         command = provision.docker_argv(DALFOX_TOOL, inside, lock=lock, network=network, mounts=command_mounts, labels=labels)
-        return guarded(root, plan.target, DALFOX_CLASS, run_id, SURFACE, timeout, command)
+        return guarded(root, plan.target, DALFOX_CLASS, run_id, SURFACE, timeout, command, flow)
 
     return Job(tool=DALFOX_TOOL, label="dalfox", action_class=DALFOX_CLASS, files={}, ok_codes=(0, 1), build=build_dalfox,
                private=dalfox_config(token) if token is not None else None, private_suffix=".json", timeout=timeout,
@@ -373,8 +374,8 @@ def _make_job(plan: Plan, *, root: Path, run_id: str, lock: dict, rate: Pace, ro
 
 # ---------------------------------------------------------------- the command
 
-def _judge(root: Path, run_id: str):
-    return scanrun.judge_for(root, run_id)
+def _judge(root: Path, run_id: str, flow: Optional[str] = None):
+    return scanrun.judge_for(root, run_id, flow)
 
 
 @dataclass
@@ -405,7 +406,7 @@ def _candidate(run_dir: Path, wanted: str) -> Dict[str, Any]:
 
 
 def prepare(root: Path, run_id: str, candidate: Mapping[str, Any], environ: Mapping[str, str], *, role: Optional[str] = None,
-            minutes: Optional[int] = None, dry: bool = False) -> Prepared:
+            minutes: Optional[int] = None, dry: bool = False, flow: Optional[str] = None) -> Prepared:
     """Everything one replay needs, decided and checked. `dry` writes nothing and only names the attempt's folder; otherwise the
     folder is reserved here, once, after every check has passed (a missing image included), and the job is built for that folder:
     the mounts, the plan and the result all name the same one, whatever another replay does at the same time. Stop 2 for a usage
@@ -440,12 +441,12 @@ def prepare(root: Path, run_id: str, candidate: Mapping[str, Any], environ: Mapp
         except ValueError as exc:
             raise Stop(2, plain_text(str(exc), 200))
     action_class = DALFOX_CLASS if plan.tool == DALFOX_TOOL else SCANNER_CLASS
-    route = scanrun.choose_route(root, run_id, scope, [plan.target], action_class, _judge(root, run_id))
+    route = scanrun.choose_route(root, run_id, scope, [plan.target], action_class, _judge(root, run_id, flow))
     if not dry and not scanrun.image_present(root, plan.tool, lock, environ, RUNNER):
         raise Stop(4, "the %s image is missing: run provision.py install --tool %s --yes (the human must agree)" % (plan.tool, plan.tool))
     n, folder = cmdkit.out_dir(run_dir / "dast" / plan.tool, create=not dry)
     try:
-        job = _make_job(plan, root=root, run_id=run_id, lock=lock, rate=rate, route=route, folder=folder, minutes=budget,
+        job = _make_job(plan, root=root, run_id=run_id, lock=lock, rate=rate, route=route, folder=folder, minutes=budget, flow=flow,
                         token=token, environ=environ, dry=dry)
     except BaseException:
         if not dry:
@@ -456,12 +457,12 @@ def prepare(root: Path, run_id: str, candidate: Mapping[str, Any], environ: Mapp
 
 
 def replay(candidate: Mapping[str, Any], *, run_dir: Path, role: Optional[str] = None, minutes: Optional[int] = None,
-           environ: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+           environ: Optional[Mapping[str, str]] = None, flow: Optional[str] = None) -> Dict[str, Any]:
     """What a replay of `candidate` would run, without running anything: `{"argv": [...], "tool", "replayer", "url", "target",
     "route", "fallback"}`. `argv` is the guarded command (`qa_guard.py run ...`) with a stand-in for the private file; nothing
     is written, no container is started and no network is asked. Raises `Stop` as the command does."""
     root, run_id = _layout(run_dir)
-    prepared = prepare(root, run_id, candidate, os.environ if environ is None else environ, role=role, minutes=minutes, dry=True)
+    prepared = prepare(root, run_id, candidate, os.environ if environ is None else environ, role=role, minutes=minutes, dry=True, flow=cmdkit.flow_arg(flow))
     return _shown(prepared)
 
 
@@ -475,9 +476,10 @@ def _shown(prepared: Prepared) -> Dict[str, Any]:
 
 
 def cmd_replay(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    flow = cmdkit.flow_arg(getattr(args, "flow", None))
     run_dir = _need_run(root, args.run)
     candidate = _candidate(run_dir, args.candidate)
-    prepared = prepare(root, args.run, candidate, environ, role=args.role, minutes=args.max_minutes, dry=args.dry_run)
+    prepared = prepare(root, args.run, candidate, environ, role=args.role, minutes=args.max_minutes, dry=args.dry_run, flow=flow)
     plan, job, route = prepared.plan, prepared.job, prepared.route
     if args.dry_run:
         sys.stdout.write(json.dumps(_shown(prepared)) + "\n")
@@ -551,6 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--role", help="a role of scope.yml, instead of the one the candidate was found with")
     p.add_argument("--max-minutes", type=int, metavar="N", help="time budget, 1 to %d (default %d); the guard stops the container after it"
                    % (MAX_MINUTES, DEFAULT_MINUTES))
+    p.add_argument("--flow", metavar="FLOW", help="the flow whose human approval lets a production target run (`qa_guard.py approve grant --flow`); without a granted one a production run stays refused")
     p.add_argument("--dry-run", action="store_true", help="print the guard command as JSON and run nothing")
     p.set_defaults(func=cmd_replay)
     return parser

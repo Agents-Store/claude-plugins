@@ -105,7 +105,7 @@ class ApiBase(unittest.TestCase):
                           mock.patch.dict(os.environ, {**TOKENS, **(env or {})}), mock.patch("sys.stdout", out)):
                 stack.enter_context(patch)
             if judge is not None:
-                stack.enter_context(mock.patch.object(api_cmd, "_judge", lambda root, run: judge))
+                stack.enter_context(mock.patch.object(api_cmd, "_judge", lambda root, run, flow=None: judge))
             rc = api_cmd.main(["--root", str(self.root), *args])
         return rc, out.getvalue()
 
@@ -376,24 +376,45 @@ class Api(ApiBase):
         self.assertEqual(stat.S_IMODE((folder / "invocation.json").stat().st_mode), 0o600)
         self.assertTrue((folder / "Test1.json").is_file())
 
-    def test_exit_125_says_it_may_be_docker_and_not_the_guard(self):                  # live: docker run exits 125 on an engine error
-        # `docker run` itself exits 125 when the engine cannot start the container (here: the forwarder is gone), the same
-        # code the guard uses for a refusal, so the message must not say the guard refused and must carry Docker's text
+    def test_an_engine_error_is_not_read_as_a_guard_refusal(self):                  # live: docker run exits 125 on an engine error
+        # `docker run` itself exits 125 when the engine cannot start the container (here: the forwarder is gone). The guard now
+        # reports a command's own 124 to 127 as 123, so what reaches the wrapper is 123: the tool failed, nothing was refused
         error = "docker: Error response from daemon: joining network namespace of container: No such container: qa-x-fwd"
         stderr = io.StringIO()
 
         def engine_error(argv, **kw):
-            return (0, "", "") if argv[:3] == ["docker", "image", "inspect"] else (125, "", error)
+            return (0, "", "") if argv[:3] == ["docker", "image", "inspect"] else (scanrun.TOOL_RESERVED, "", error)
 
         with mock.patch.object(api_cmd, "RUNNER", engine_error), mock.patch("sys.stdout", io.StringIO()), \
                 mock.patch("sys.stderr", stderr):
             rc = api_cmd.main(["--root", str(self.root), "schemathesis", "--run", RUN, "--service", "web", "--port", "3000",
                                "--spec", "openapi.json"])
-        self.assertEqual(rc, 125)
+        self.assertEqual(rc, 0)                                       # the tool ran as far as it could; its code is in the printed JSON
         text = stderr.getvalue()
         self.assertIn("No such container", text)
-        self.assertIn("the guard refused it, or the Docker engine could not start the container", text)
+        self.assertIn("exited with 123", text)
+        self.assertNotIn("the guard refused", text)
         self.assertNotIn("the guard did not run", text)
+
+    def test_exit_125_from_the_guard_is_a_refusal(self):
+        stderr = io.StringIO()
+
+        def refused(argv, **kw):
+            return (0, "", "") if argv[:3] == ["docker", "image", "inspect"] else (125, "", '{"verdict": "deny", "reason": "out-of-scope"}')
+
+        with mock.patch.object(api_cmd, "RUNNER", refused), mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", stderr):
+            rc = api_cmd.main(["--root", str(self.root), "schemathesis", "--run", RUN, "--service", "web", "--port", "3000",
+                               "--spec", "openapi.json"])
+        self.assertEqual(rc, 125)
+        self.assertIn("the guard refused it", stderr.getvalue())
+        self.assertNotIn("Docker engine", stderr.getvalue())
+
+    def test_the_guard_codes_are_the_guards_own_range(self):
+        import qa_guard
+        self.assertEqual(api_cmd.GUARD_CODES, qa_guard.GUARD_RANGE)
+        self.assertEqual(scanrun.GUARD_CODES, qa_guard.GUARD_RANGE)
+        self.assertEqual(scanrun.TOOL_RESERVED, 123)
+        self.assertNotIn(scanrun.TOOL_RESERVED, api_cmd.GUARD_CODES)
 
     def test_hurl_file_with_an_absolute_url_is_refused(self):                  # Review Focus 1
         self.assertEqual(api_cmd.check_hurl((HURL / "ok.hurl").read_text()), "observe")
@@ -1020,7 +1041,7 @@ class Staging(ApiBase):
         with mock.patch.object(scanrun.egress, "start", lambda root, run, allowed, **k: self.egress_calls.append("start") or started), \
                 mock.patch.object(scanrun.egress, "stop", lambda root, run, runner=None: self.order.append("stop")), \
                 mock.patch.object(api_cmd, "RUNNER", boom), mock.patch.object(api_cmd.sandbox, "RUNNER", boom), \
-                mock.patch.object(api_cmd, "_judge", lambda root, run: allow_all()), mock.patch("sys.stderr", io.StringIO()):
+                mock.patch.object(api_cmd, "_judge", lambda root, run, flow=None: allow_all()), mock.patch("sys.stderr", io.StringIO()):
             with self.assertRaises(OSError):
                 api_cmd.cmd_hurl(argparse_namespace(run=RUN, target=STAGING, file=[str(self.root / "ok.hurl")], role=None,
                                                     dry_run=False), self.root, os.environ)

@@ -13,6 +13,22 @@ class Split(unittest.TestCase):
         for name in ("CLASSES", "ENVS", "KINDS", "LEVELS", "Rate", "Ownership", "Target", "TargetError",
                      "DEFAULT_RATE"):
             self.assertIs(getattr(scope, name), getattr(targets, name), name)
+        for name in ("MAX_RPS", "MAX_BURST", "Parsed", "check_path", "effective_port", "is_ip", "is_local_match", "is_number",
+                     "norm_host", "parse_bare", "parse_ownership", "parse_rate", "parse_target", "parse_url", "reject_chars",
+                     "same_origin", "scope_parse", "target_matches", "validate_match"):
+            self.assertIs(getattr(scope, name), getattr(targets, name), name)               # LEDGER:62: every public name moved
+        for old_name, new_name in (("_SCHEMES", "_SCHEMES"), ("_Parsed", "Parsed"), ("_reject_chars", "reject_chars"),
+                                   ("_norm_host", "norm_host"), ("_check_path", "check_path"), ("_parse_url", "parse_url"),
+                                   ("_parse_bare", "parse_bare"), ("_parse_target", "parse_target"), ("_effective_port", "effective_port"),
+                                   ("_same_origin", "same_origin"), ("_scope_parse", "scope_parse"), ("_target_matches", "target_matches"),
+                                   ("_is_number", "is_number"), ("_validate_match", "validate_match"), ("_is_ip", "is_ip"),
+                                   ("_parse_rate", "parse_rate"), ("_parse_ownership", "parse_ownership")):
+            self.assertIs(getattr(scope, old_name), getattr(targets, new_name), old_name)
+        self.assertIs(scope._VAR_RE, scope.VAR_RE)
+        self.assertIs(qa_guard._argv_targets, cmdline.argv_targets)
+        self.assertIs(qa_guard._is_ip_literal, cmdline.is_ip_literal)
+        self.assertIs(qa_guard._guard_recursion, cmdline.guard_recursion)
+        self.assertIn("`_execute`", (execute.__doc__ or ""))
         self.assertIs(scope._parse_target, targets.parse_target)
         self.assertIs(scope._parse_rate, targets.parse_rate)
         self.assertIs(qa_guard._candidates, cmdline.candidates)

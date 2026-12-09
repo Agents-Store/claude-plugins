@@ -45,11 +45,12 @@ import secrets_scrub  # noqa: E402
 
 LOOPBACK_NAMES = (sandbox.LOOPBACK, "localhost")
 MAX_LOG_BYTES = 262144
-GUARD_CODES = (124, 125, 126, 127)
+GUARD_CODES = qa_guard.GUARD_RANGE                     # 124 timeout, 125 refusal, 126 not executable, 127 not found: the guard's own, nothing else
+TOOL_RESERVED = qa_guard.EXIT_TOOL_RESERVED            # 123: the wrapped command itself exited with 124 to 127 (an engine error of `docker run`)
 NOTE_KEYS = frozenset(("scanner", "status", "exit", "results", "seconds", "error"))      # what `finish` writes into a note itself
 # exit code -> (status printed, status of the ledger note, why)
 GUARD_OUTCOMES = {124: ("timeout", "failed", "timed out"),
-                  125: ("refused", "refused", "refused by the guard, or the container could not be started"),
+                  125: ("refused", "refused", "refused by the guard"),
                   126: ("failed", "failed", "the command could not be executed"),
                   127: ("failed", "failed", "the command was not found")}
 
@@ -76,9 +77,10 @@ def image_present(root: Path, tool: str, lock: dict, environ: Mapping[str, str],
     return code == 0
 
 
-def judge_for(root: Path, run_id: str):
-    """The guard's own judge for this run: what it allows is what the egress proxy lets through."""
-    return qa_guard.Judge(root, qa_guard.load_state(root), run_id, None)
+def judge_for(root: Path, run_id: str, flow: Optional[str] = None):
+    """The guard's own judge for this run: what it allows is what the egress proxy lets through. With `flow`, the judge finds the
+    human's approval of that flow (a production active scan or write needs one); without a granted approval it decides as before."""
+    return qa_guard.Judge(root, qa_guard.load_state(root), run_id, flow)
 
 
 def choose_route(root: Path, run_id: str, scope: object, urls: Sequence[str], action_class: str, judge: Any) -> Route:
@@ -192,13 +194,13 @@ def finish(root: Path, run_id: str, *, tool: str, label: str, surface: str, fold
     extra = dict(summary_extra or {})
     if code in GUARD_CODES:
         # every attempt is a note, so the report never shows a scanner as never tried: a timeout and a command that would not
-        # start failed, the guard's 125 (or the engine's, the same number) is a refusal
+        # start failed, the guard's 125 is a refusal (the guard keeps 124 to 127 for itself: the engine's own 125 arrives as 123)
         shown, note_status, why = GUARD_OUTCOMES[code]
         tail = mask_text(err_text.strip()[-300:])
         if code == 124:
             warn(timeout_note)
         elif code == 125:
-            warn("%s did not run (exit 125): the guard refused it, or the Docker engine could not start the container: %s" % (tool, tail))
+            warn("%s did not run (exit 125): the guard refused it: %s" % (tool, tail))
         else:
             warn("the guard did not run %s (exit %d): %s" % (tool, code, tail))
         refusal: Dict[str, object] = {"scanner": tool, "status": note_status, "exit": code, "results": 0, "seconds": seconds,
@@ -213,7 +215,8 @@ def finish(root: Path, run_id: str, *, tool: str, label: str, surface: str, fold
     if not reported(folder, log):
         reasons.append(missing_text)
     if code not in ok_codes:
-        reasons.append("%s exited with %d" % (label, code))
+        reasons.append("%s exited with %d%s" % (label, code, " (its own exit of 124 to 127, from the tool or from `docker run`; the ledger has the real code)"
+                                               if code == TOOL_RESERVED else ""))
     if not reasons:
         try:
             results = count()

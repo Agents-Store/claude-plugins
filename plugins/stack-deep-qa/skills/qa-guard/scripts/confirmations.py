@@ -10,13 +10,11 @@ from __future__ import annotations
 
 import calendar
 import json
-import os
-import tempfile
 import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from approvals import FUTURE_SKEW_S, MAX_FILE_BYTES, SHA256_RE, TIME_RE, _epoch
+from approvals import FUTURE_SKEW_S, MAX_FILE_BYTES, SHA256_RE, TIME_RE, epoch, publish_text
 from paths import RUN_ID_RE
 
 KIND = "scope-confirmation"
@@ -63,7 +61,7 @@ def is_confirmed(approvals_dir: Path, *, run_id: str, scope_sha256: str,
             return False
         if not isinstance(answer, str) or answer.strip() == "":
             return False
-        confirmed = _epoch(stamp)
+        confirmed = epoch(stamp)
     except (OSError, ValueError, RecursionError):
         return False
     return _run_started(run_id) <= confirmed <= clock() + FUTURE_SKEW_S
@@ -87,22 +85,9 @@ def confirm(approvals_dir: Path, *, run_id: str, scope_sha256: str, answer: str,
     directory = Path(approvals_dir)
     directory.mkdir(parents=True, exist_ok=True)
     target = _file(directory, run_id, scope_sha256)
-    fd, tmp_name = tempfile.mkstemp(dir=str(directory), prefix=".tmp-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(body)
-            f.flush()
-            os.fsync(f.fileno())
-        try:
-            os.link(tmp_name, str(target))               # O_EXCL semantics: never replaces an existing file
-        except FileExistsError:
-            if is_confirmed(directory, run_id=run_id, scope_sha256=scope_sha256, clock=clock):
-                return target
-            os.replace(tmp_name, str(target))            # the existing file does not count: take its place
-            return target
+    if publish_text(directory, target.name, body):
         return target
-    finally:
-        try:
-            os.unlink(tmp_name)
-        except FileNotFoundError:
-            pass
+    if is_confirmed(directory, run_id=run_id, scope_sha256=scope_sha256, clock=clock):
+        return target
+    publish_text(directory, target.name, body, replace=True)       # the existing file does not count: take its place
+    return target

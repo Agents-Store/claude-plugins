@@ -442,7 +442,7 @@ class Zap(unittest.TestCase):
     def test_staging_goes_through_the_egress_proxy(self):
         judge = mock.Mock()
         judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
-        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run, flow=None: judge):
             argv = self.dry(target="http://shop.example.test/")
             tail = self.tail(argv)
             self.assertEqual(tail[tail.index("--network") + 1], "qa-%s_egress_in" % RUN)
@@ -462,7 +462,7 @@ class Zap(unittest.TestCase):
         judge = mock.Mock()
         judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
         self.guard_status = 125
-        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run, flow=None: judge):
             rc, _ = self.main(*self.zap(target="http://shop.example.test/"))
         self.assertEqual(rc, 125)
         self.assertEqual([c[0] for c in self.egress_calls], ["start", "stop"])
@@ -470,7 +470,7 @@ class Zap(unittest.TestCase):
     def test_a_staging_target_the_guard_does_not_allow_is_refused_before_anything_starts(self):
         judge = mock.Mock()
         judge.decide.return_value = mock.Mock(verdict="deny", target_id=None)
-        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run, flow=None: judge):
             rc, _ = self.main(*self.zap(target="http://shop.example.test/"))
         self.assertEqual(rc, 4)
         self.assertEqual(self.egress_calls, [])
@@ -480,7 +480,7 @@ class Zap(unittest.TestCase):
     def test_an_ip_literal_or_an_unknown_host_has_no_route(self):
         judge = mock.Mock()
         judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
-        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run, flow=None: judge):
             self.assertEqual(self.main(*self.zap(target="http://192.0.2.10/"), dry=True)[0], 4)
         self.assertEqual(self.egress_calls, [])
 
@@ -513,7 +513,7 @@ class Zap(unittest.TestCase):
     def test_the_auth_header_is_bound_to_the_target_host_and_a_missing_role_is_refused(self):
         judge = mock.Mock()
         judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
-        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run, flow=None: judge):
             self.assertEqual(self.main(*self.zap("--role", "bob", target="http://shop.example.test/"))[0], 0)
         self.assertIn("ZAP_AUTH_HEADER_SITE=shop.example.test\n", self.private["env"][1])
         self.assertIn("ZAP_AUTH_HEADER_VALUE=Bearer tok-bob-example\n", self.private["env"][1])
@@ -649,7 +649,7 @@ class Zap(unittest.TestCase):
         judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
         self.guard_status = 124
         self.engine_rows = [{"ID": "0123456789ab", "Names": "x", "Labels": "deep-qa.run=%s,deep-qa.tool=zap" % RUN}]
-        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run, flow=None: judge):
             rc, _ = self.main(*self.zap(target="http://shop.example.test/"))
         self.assertEqual(rc, 124)
         self.assertEqual(self.order, ["rm", "stop"])                  # a network a container still uses cannot be removed
@@ -659,7 +659,7 @@ class Zap(unittest.TestCase):
         judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
         self.explode = True
         self.engine_rows = [{"ID": "0123456789ab", "Names": "x", "Labels": "deep-qa.run=%s,deep-qa.tool=zap" % RUN}]
-        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run, flow=None: judge):
             rc, _ = self.main(*self.zap(target="http://shop.example.test/"))
         self.assertEqual(rc, 5)                                       # an OSError of the runner is a state error
         self.assertEqual(self.order, ["rm", "stop"])
@@ -667,7 +667,7 @@ class Zap(unittest.TestCase):
     def test_a_normal_staging_run_removes_no_container_but_stops_the_proxy(self):
         judge = mock.Mock()
         judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
-        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run, flow=None: judge):
             self.main(*self.zap(target="http://shop.example.test/"))
         self.assertEqual(self.order, ["stop"])
 

@@ -599,7 +599,7 @@ class Running(Project):
             print("sandbox reset: qa-" + args.run)
             return 0
         for patch in (mock.patch.object(api_cmd, "RUNNER", self.target.runner),
-                      mock.patch.object(api_cmd, "_judge", lambda root, run: judge),
+                      mock.patch.object(api_cmd, "_judge", lambda root, run, flow=None: judge),
                       mock.patch.object(scanrun.egress, "start", fake_start),
                       mock.patch.object(scanrun.egress, "stop", lambda root, run_id, runner=None: self.egress_calls.append(("stop",)) or 0),
                       mock.patch.object(sandbox, "cmd_reset", reset),
@@ -791,6 +791,23 @@ class Rerunning(Running):
         code, _ = self.run_cells("--writes", "--cell", cell)
         self.assertEqual(code, 0)
         self.assert_kept(cell, "failed")                                     # the owner's cell was served, the actor's got nothing
+
+    def test_an_engine_error_of_a_cell_is_a_failed_cell_and_not_a_blocked_class(self):    # plan 3: 125 of `docker run` arrives as 123
+        cell = self.leak_cell()
+        self.target.exit_for["mutate"] = scanrun.TOOL_RESERVED
+        code, summary = self.run_cells("--writes", "--cell", cell)
+        self.assertEqual(code, 0)                                            # the matrix ran; the cell did not get an answer
+        self.assert_kept(cell, "failed")
+        self.assertEqual(self.rows(outcome="blocked"), [])
+        self.assertEqual(summary["this_run"].get("blocked", 0), 0)
+        # no class is blocked: the next write cell is tried, as it would be after any failed request
+        self.assertGreaterEqual(len([c for c in self.target.calls if c["class"] == "mutate"]), 1)
+        self.target.exit_for.clear()
+        before = len([c for c in self.target.calls if c["class"] == "mutate"])
+        code, _ = self.run_cells("--writes", "--cell", cell)
+        self.assertEqual(code, 0)
+        self.assertGreater(len([c for c in self.target.calls if c["class"] == "mutate"]), before)
+        self.assertEqual(self.rows(cell=cell)[0]["outcome"], "leak")
 
     def test_a_full_run_that_ends_blocked_merges_instead_of_replacing(self):
         cell = self.leak_cell()

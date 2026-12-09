@@ -46,6 +46,7 @@ class HookGuard(unittest.TestCase):
         self.assertEqual(guard.ATTACK_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
         self.assertEqual(guard.ZAP_IMAGES, frozenset(tools.ZAP_IMAGE_ALIASES))
         self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
+        self.assertEqual(guard.READ_ONLY_SCRIPTS, tools.READ_ONLY_SCRIPTS)
         for name in ("_NPX_VALUE", "_NPX_CALL", "_ENV_SPLIT", "_PIPX_VALUE", "_UVX_VALUE", "_PYTHON_VALUE",
                      "_DOCKER_VALUE", "_DOCKER_GLOBAL_VALUE", "_COMMAND_VALUE", "_UV_RUN_VALUE", "_POETRY_VALUE"):
             self.assertEqual(getattr(guard, name), getattr(tools, name), name)
@@ -116,8 +117,83 @@ class HookGuard(unittest.TestCase):
                         "cat /tmp/list.txt | bash -s; echo done"):
             self.assertIsNone(decision(command), command)
 
+    def test_consent_inside_a_guarded_run_asks(self):                              # LEDGER:405
+        run = "python3 qa_guard.py run --target http://localhost/ --class observe --run R --surface security -- "
+        for command in (run + "python3 provision.py install --tool zap --yes",
+                        run + "python3 static_scan.py --root . update-db --yes",
+                        run + "python3 codify.py write --run R --yes",
+                        run + "env A=1 python3 provision.py install --yes",
+                        run + "timeout 600 python3 provision.py --root . install --yes --tool nuclei",
+                        run + "python3 -m provision install --tool zap --yes",
+                        "python3 /tmp/qa/qa_guard.py --root . run --target http://localhost/ --class observe --run R "
+                        "--surface security -- python3 provision.py install --yes",
+                        "env A=1 python3 qa_guard.py run --target http://localhost/ --class observe --run R "
+                        "--surface security --timeout 60 -- python3 codify.py write --yes",
+                        "pipx run qa_guard.py run --target http://localhost/ --class observe --run R --surface web -- "
+                        "python3 provision.py install --yes",
+                        "./qa_guard.py run --target http://localhost/ --class observe --run R --surface web -- "
+                        "python3 provision.py install --yes",
+                        run + "python3 qa_guard.py run --target http://localhost/ --class observe --run R --surface web -- "
+                        "python3 provision.py install --yes",
+                        "bash -c '" + run + "python3 provision.py install --yes'"):
+            out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
+            self.assertEqual(out and out["hookSpecificOutput"]["permissionDecision"], "ask", command)
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], CONSENT_MESSAGE, command)
+        for command in (run + "python3 provision.py install --tool zap", run + "python3 provision.py status --yes",
+                        run + "python3 static_scan.py scan --yes", run + "echo provision.py install --yes",
+                        run + "python3 report.py build --yes", "python3 qa_guard.py check --target http://localhost/ --class observe --yes",
+                        "python3 qa_guard.py run --yes --target http://localhost/ --class observe --run R --surface web",
+                        run + "python3 -c 'pass' provision.py install --yes"):
+            self.assertIsNone(decision(command), command)
+
+    def test_python_dash_m_consent_asks(self):                                     # LEDGER:405
+        for command in ("python3 -m provision install --tool zap --yes", "python3 -m codify --root . write --run R --yes",
+                        "python3 -m static_scan update-db --yes", "python3 -mprovision install --yes",
+                        "python3 -m skills.deep.provision install --yes", "python3 -I -m codify write --yes",
+                        "env A=1 python3 -m provision install --yes", "uv run python -m codify write --yes",
+                        "sudo -n python3.12 -m static_scan update-db --yes", "bash -c 'python3 -m provision install --yes'",
+                        "echo x | python3 -m provision install --yes", "cd scripts && python3 -m provision install --yes"):
+            out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
+            self.assertEqual(out and out["hookSpecificOutput"]["permissionDecision"], "ask", command)
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], CONSENT_MESSAGE, command)
+        for command in ("python3 -m provision install", "python3 -m provision status --yes", "python3 -m codify plan --yes",
+                        "python3 -m pytest provision install --yes", "python3 -m http.server --yes", "python3 -m json.tool --yes",
+                        "python3 -m provisioning install --yes", "python3 -m other.provision.x install --yes"):
+            self.assertIsNone(decision(command), command)
+        # a module is not a script that reads standard input: `python3 -m json.tool` after a pipe names no scanner run
+        self.assertIsNone(decision("echo nuclei | python3 -m json.tool"))
+
+    def test_an_importers_arguments_ask_nothing(self):                             # plan 3: importers are not scanners
+        for command in ("cat <<EOF\npython3 dast_import.py --root . candidates --run R --tool nuclei --dir .deep-qa/runs/R/dast/nuclei\nEOF",
+                        'python3 dast_import.py --tool nuclei --note "oops', "python3 dast_import.py --tool zap --note 'oops",
+                        "cat <<'EOF' | cat\npython3 /p/skills/x/scripts/dast_import.py candidates --tool dalfox\nEOF",
+                        "echo 'python3 api_results.py candidates --tool schemathesis --dir d' >> notes.txt",
+                        "python3 static_import.py --tool nuclei | tee out.txt", "python3 pw_results.py --flow zap | cat",
+                        "python3 dast_import.py --tool nuclei | bash", "cat <<EOF\nuv run heal_check.py zap\nEOF"):
+            self.assertIsNone(decision(command), command)
+        # a scanner anywhere outside the importer's own words still asks or is denied
+        for command in ("python3 dast_import.py --tool nuclei; nuclei -u http://x.example.test/",
+                        "python3 dast_import.py --tool nuclei && st run x", "python3 dast_import.py --tool zap | nuclei -u x"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ('python3 dast_import.py --tool nuclei; nuclei -u "x', 'python3 dast_import.py --tool zap --note "oops $(nuclei -u x)',
+                        "cat <<EOF | bash\npython3 dast_import.py --tool nuclei\nnuclei -u http://x.example.test/\nEOF",
+                        "nuclei -u 'x dast_import.py --tool zap", "echo 'x dast_import.py'\"; nuclei -u y",
+                        "python3 my_dast_import.py --tool nuclei --note \"oops", "python3 dast_import.py.sh --tool nuclei --note \"oops",
+                        "echo dast_import.py; nuclei -u 'x"):
+            self.assertEqual(decision(command), "ask", command)
+
+    def test_a_mount_path_in_text_the_hook_cannot_read_asks_nothing(self):          # plan 3: `/zap/wrk` is no tool
+        for command in ('docker run -v /tmp/o:/zap/wrk:rw -w /zap/wrk --note "oops', "docker run --volume=/o:/zap/wrk img true 'x",
+                        "docker run -v/o:/work/wrk:rw img \"y", "docker run --mount type=bind,source=/o,target=/zap/wrk img true 'x"):
+            self.assertIsNone(decision(command), command)
+        for command in ('docker run -v /o:/zap/wrk img /usr/bin/wrk -t1 http://x.example.test/', "/usr/bin/wrk -t1 http://x.example.test/",
+                        "docker run -v /o:/zap/wrk --entrypoint /usr/bin/wrk img -t1"):
+            self.assertEqual(decision(command), "deny", command)
+        for command in ('docker run -v /o:/zap/wrk img true; hydra -l a "x', 'docker run -w /zap/wrk img unknown /usr/bin/hydra "x'):
+            self.assertEqual(decision(command), "ask", command)
+
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 44)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 48)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -295,6 +371,25 @@ class HookGuard(unittest.TestCase):
                          ".deep-qa/cache/ownership.json/x", ".deep-qa/cache"):
                 self.assertIsNone(write_decision(tool_name, **{key: path}), (tool_name, path))
         self.assertIsNone(decision("cat .deep-qa/cache/ownership.json"))
+
+    def test_writes_to_the_bucket_cache_ask(self):                                 # LEDGER:405, README: the rate limit is guarded state
+        run = "20261209-101500-abcd"
+        for tool_name, key in (("Write", "file_path"), ("Edit", "file_path"), ("MultiEdit", "file_path"),
+                               ("NotebookEdit", "notebook_path")):
+            for path in (".deep-qa/cache/buckets/%s/local.json" % run, "/tmp/p/.deep-qa/cache/buckets/%s/third-party.json" % run,
+                         ".deep-qa/cache/buckets", ".deep-qa/cache/buckets/", ".DEEP-QA/Cache/BUCKETS/%s/x.json" % run,
+                         "a/../.deep-qa/cache/buckets/%s/x.json" % run):
+                self.assertEqual(write_decision(tool_name, **{key: path}), "ask", (tool_name, path))
+            for path in (".deep-qa/cache/buckets-old/x.json", ".deep-qa/cache/notes/buckets/x.json", ".deep-qa/cache",
+                         ".deep-qa/buckets/x.json"):
+                self.assertIsNone(write_decision(tool_name, **{key: path}), (tool_name, path))
+        for command in ("echo '{}' > .deep-qa/cache/buckets/%s/local.json" % run, "rm -rf .deep-qa/cache/buckets",
+                        "rm .deep-qa/cache/buckets/%s/local.json" % run, "touch -d '2020-01-01' .deep-qa/cache/buckets/%s/x.json" % run,
+                        "cp /dev/null .deep-qa/cache/buckets/%s/local.json" % run,
+                        'python3 -c "open(\'.deep-qa/cache/buckets/%s/local.json\', \'w\')"' % run):
+            self.assertEqual(decision(command), "ask", command)
+        self.assertIsNone(decision("cat .deep-qa/cache/buckets/%s/local.json" % run))
+        self.assertIsNone(decision("ls .deep-qa/cache/buckets"))
 
     def test_guarded_paths_compare_lower_case_components(self):                    # M10
         for path in (".DEEP-QA/scope.yml", ".deep-qa/Approvals/x.json", ".Deep-QA/runs/r/LEDGER.JSONL",
@@ -701,6 +796,74 @@ class Readers(unittest.TestCase):
             self.assertLess(time.process_time() - start, CPU_LIMIT)
 
 
+class TokenizerSplit(unittest.TestCase):                                       # LEDGER:411
+    """The tokenizer is `hooks/hook_tokens.py`, loaded by its file path next to `guard.py`."""
+
+    def hook(self, files, command="nuclei -u http://x.example.test", cwd=None, env=None):
+        folder = make_project(self, {})
+        (folder / "hooks").mkdir()
+        for name in files:
+            shutil.copy(str(HOOKS / name), str(folder / "hooks" / name))
+        event = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}})
+        merged = dict(os.environ)
+        merged.update(env or {})
+        return subprocess.run([sys.executable, "-B", str(folder / "hooks/guard.py")], input=event, text=True, capture_output=True,
+                              cwd=str(cwd or folder), env=merged, timeout=30), folder
+
+    def test_the_split_files_work_together_from_any_folder(self):
+        done, folder = self.hook(("guard.py", "hook_tokens.py"), cwd=make_project(self, {}))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertEqual(done.stderr, "")
+
+    def test_a_missing_tokenizer_fails_open(self):
+        done, _folder = self.hook(("guard.py",))
+        self.assertEqual((done.returncode, done.stdout), (0, ""))
+        self.assertIn("could not load hook_tokens.py", done.stderr)
+
+    def test_a_damaged_tokenizer_fails_open(self):
+        for damage in ("def broken(:\n", "raise RuntimeError('x')\n", ""):
+            folder = make_project(self, {"hooks/hook_tokens.py": damage})
+            shutil.copy(str(HOOKS / "guard.py"), str(folder / "hooks/guard.py"))
+            event = json.dumps({"tool_name": "Bash", "tool_input": {"command": "nuclei -u http://x.example.test"}})
+            done = subprocess.run([sys.executable, "-B", str(folder / "hooks/guard.py")], input=event, text=True,
+                                  capture_output=True, timeout=30)
+            self.assertEqual((done.returncode, done.stdout), (0, ""), damage)
+            self.assertIn("allowing the call", done.stderr, damage)
+
+    def test_a_tokenizer_elsewhere_on_the_path_never_takes_its_place(self):
+        decoy = make_project(self, {"hook_tokens.py": "raise SystemExit(7)\n"})
+        done, _folder = self.hook(("guard.py", "hook_tokens.py"), cwd=decoy,
+                                  env={"PYTHONPATH": str(decoy), "PYTHONSAFEPATH": ""})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_the_hook_still_imports_nothing_from_the_plugin_and_is_in_shell_form(self):
+        text = (HOOKS / "guard.py").read_text()
+        for name in ("qa_guard", "tools", "masking", "cmdline", "provision", "scanrun"):
+            self.assertNotRegex(text, r"(?m)^\s*(import|from)\s+%s\b" % name)
+        for name in ("hook_tokens",):
+            self.assertNotRegex(text, r"(?m)^\s*(import|from)\s+%s\b" % name)       # loaded by path, not through sys.path
+        tokens = (HOOKS / "hook_tokens.py").read_text()
+        self.assertNotRegex(tokens, r"(?m)^\s*(import|from)\s+(?!re\b|typing\b|__future__\b)")
+        self.assertEqual(sorted(p.name for p in HOOKS.iterdir() if p.is_file()), ["guard.py", "hook_tokens.py", "hooks.json"])
+
+    def test_the_split_moves_no_behaviour(self):
+        words, extras, bodies, unclosed, rest = hook_tokens().split("A=1 env nuclei -u x; echo $(date) st <<EOF\nbody\nEOF\n", [10 ** 6])
+        self.assertEqual(words[0], ["A=1", "env", "nuclei", "-u", "x"])
+        self.assertEqual(bodies[0][0], "body\n")
+        self.assertEqual((unclosed, rest), (False, None))
+        self.assertEqual(hook_tokens().split_words("a 'b c' \"d e\" f\\ g"), ["a", "b c", "d e", "f g"])
+        with self.assertRaises(hook_tokens().Syntax):
+            hook_tokens().split_words("a 'b")
+        with self.assertRaises(hook_tokens().Budget):
+            hook_tokens().split("x" * 100, [10])
+
+
+def hook_tokens():
+    return guard._tokens
+
+
 def decide_bash(command: str, cwd=None):
     event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}}
     if cwd is not None:
@@ -738,6 +901,7 @@ class Consent(unittest.TestCase):
         for cmd in ("python3 codify.py --root=. write --run R --yes", "python3 codify.py --root . --root x write --yes",
                     'python3 codify.py write --run R "--yes"', "python3 codify.py write --run R '--yes'",
                     "python3 -u -W ignore -X dev codify.py write --yes", "python3.12 -B codify.py write --yes",
+                    "python3 -m codify write --yes",                                       # LEDGER:405: a module is its script
                     "/tmp/venv/bin/python -I /tmp/x/Provision.py install --tool t --yes", "py codify.py write --yes",
                     "sudo -n timeout 60 python3 codify.py write --yes", "nohup python3 provision.py install --yes &",
                     "python3 provision.py install --tool t --yes > /tmp/o 2>&1", "python3 codify.py --root . write 2>&1 --yes",
@@ -751,7 +915,7 @@ class Consent(unittest.TestCase):
                     "python3 provision.py status --yes", "python3 provision.py which --tool t --yes",
                     "python3 static_scan.py plan --yes", "python3 static_scan.py run --yes", "python3 codify.py --root . ",
                     "python3 other.py write --yes", "python3 -c 'print(1)' codify.py write --yes",
-                    "python3 -m codify write --yes", "cat codify.py write --yes", "grep -n yes codify.py", "ls provision.py",
+                    "cat codify.py write --yes", "grep -n yes codify.py", "ls provision.py",
                     "python3 codify.py write --run R", "python3 provision.py install --tool t",
                     "python3 qa_guard.py scope show --yes"):
             self.assertIsNone(decision(cmd), cmd)
@@ -830,7 +994,9 @@ class BrowserDriver(unittest.TestCase):
                     "sudo -n playwright-cli open x", "2>&1 playwright-cli open x", "playwright-cli open x 2>&1 | head",
                     "cd app && playwright-cli open x", "bash -c 'playwright-cli open x'", "sh -c \"npx playwright-cli open x\"",
                     "docker run --rm img playwright-cli open x", "ssh host playwright-cli open x",
-                    "bash <<EOF\nplaywright-cli open x\nEOF", "echo ok; playwright-cli open x"):
+                    "bash <<EOF\nplaywright-cli open x\nEOF", "echo ok; playwright-cli open x",
+                    "node ./node_modules/@playwright/cli/playwright-cli.js open x", "nodejs playwright-cli.mjs snapshot",
+                    "env A=1 node --no-warnings x/playwright-cli.js open x", "sudo -n node /tmp/pw/PLAYWRIGHT-CLI.CJS open x"):
             out = decide_bash(cmd, cwd=root)
             self.assertEqual(permission(out), "ask", cmd)
             self.assertEqual(reason(out), DRIVER_MESSAGE, cmd)
@@ -840,7 +1006,9 @@ class BrowserDriver(unittest.TestCase):
         for cmd in ("echo playwright-cli", "grep -n playwright-cli README.md", "npm install --save-dev @playwright/cli",
                     "npx playwright test", "npx playwright install chromium", "npx @playwright/test --help",
                     "cat node_modules/.bin/playwright-cli", "which playwright-cli", "command -v playwright-cli",
-                    "pnpm add -D @playwright/cli", "ls @playwright/cli", "playwrightcli open x",
+                    "pnpm add -D @playwright/cli", "ls @playwright/cli", "playwrightcli open x", "node server.js",
+                    "node playwright-cli.json open x", "cat node_modules/@playwright/cli/playwright-cli.js", "echo node playwright-cli.js",
+                    "node my-playwright-cli.js open x",
                     "python3 qa_guard.py run --target https://shop.example.test --class mutate --run R -- npx @playwright/cli click e1",
                     "sudo -n python3 qa_guard.py run --target https://shop.example.test --class observe --run R -- "
                     "playwright-cli open x"):

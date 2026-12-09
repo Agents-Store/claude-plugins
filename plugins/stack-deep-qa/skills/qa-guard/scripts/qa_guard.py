@@ -4,7 +4,7 @@ One command line for scope, decisions, approvals, rate limits and the ledger; se
 `references/guard-contract.md` in the skill for the contract. Exit codes: 0 ok or allow, 2 bad
 usage, 3 ask (a human must approve), 4 deny or not proven, 5 integrity failure (scope or ledger),
 124 the wrapped tool timed out, 125 `run` refused to start it, 126 found but not executable,
-127 not found. Standard library only.
+127 not found; 123 the wrapped tool itself exited with 124 to 127 (see `EXIT_TOOL_RESERVED`). Standard library only.
 """
 from __future__ import annotations
 
@@ -61,6 +61,8 @@ GUARD_EVENTS = ("action.check", "action.start", "action.end", "action.refused", 
 _UINT_RE = re.compile(r"[0-9]{1,15}", re.ASCII)
 
 VERDICT_EXIT = {"allow": 0, "ask": 3, "deny": 4}
+GUARD_RANGE = (124, 125, 126, 127)      # exit codes of `run` that are the guard's own: timeout, refusal, not executable, not found
+EXIT_TOOL_RESERVED = 123                # `run` reports the wrapped command's own 124 to 127 as this; the ledger keeps the real code
 MAX_TARGET_CHARS = 2048
 MAX_DETAIL_BYTES = 65536
 MAX_SECONDS = 10 ** 9
@@ -271,7 +273,7 @@ def _role_variables(role: Dict[str, Any]) -> List[str]:
     names: List[str] = []
     for value in role.values():
         if isinstance(value, str):
-            names.extend(m for m in scope_module._VAR_RE.findall(value) if m not in names)
+            names.extend(m for m in scope_module.VAR_RE.findall(value) if m not in names)
     return names
 
 
@@ -312,11 +314,20 @@ def cmd_scope_confirm(args: argparse.Namespace) -> int:
     run_dir = need_run(root, args.run)
     scope = need_scope(root)
     answer = mask_text(args.answer)
+    already = confirmations.is_confirmed(paths.approvals_dir(root), run_id=args.run, scope_sha256=scope.sha256)
     try:
-        confirmations.confirm(paths.approvals_dir(root), run_id=args.run, scope_sha256=scope.sha256, answer=answer)
+        written = confirmations.confirm(paths.approvals_dir(root), run_id=args.run, scope_sha256=scope.sha256, answer=answer)
     except ValueError as exc:
         raise Exit(2, str(exc))
-    log(run_dir, "scope.confirmed", scope_sha256=scope.sha256, answer=answer)
+    try:
+        log(run_dir, "scope.confirmed", scope_sha256=scope.sha256, answer=answer)
+    except Exit:
+        if not already:                          # as `approve grant`: no confirmation without its ledger entry (one that counted before stays)
+            try:
+                os.unlink(str(written))
+            except OSError:
+                pass
+        raise
     emit({"confirmed": True, "run_id": args.run, "scope_sha256": scope.sha256})
     return 0
 
@@ -457,7 +468,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         rate = next((t.rate for t in (scope.targets if scope else ()) if t.id == decision.target_id), DEFAULT_RATE)
         key = decision.target_id
     try:
-        bucket.take(run_dir / "buckets", key, rate.rps, rate.burst)
+        bucket.take(bucket.state_dir(root, args.run), key, rate.rps, rate.burst)
     except (bucket.RateLimitTimeout, LockTimeout) as exc:
         return _refuse(run_dir, base, {"verdict": "deny", "reason": "rate-limited", "target_id": decision.target_id,
                                        "detail": str(exc)})
@@ -465,12 +476,19 @@ def cmd_run(args: argparse.Namespace) -> int:
     start = log(run_dir, "action.start", approval=approval_id, target_id=decision.target_id, **base)
     began = time.monotonic()
     code, extra = _execute(cmd, timeout)
+    reported = code
+    if code in GUARD_RANGE and not extra.get("timed_out") and not extra.get("error"):
+        # The command itself exited with a number the guard keeps for its own answers: `docker run` exits 125 for an engine error
+        # (the same number as a refusal), 126 and 127 for a container command it could not run, and `timeout` 124. The guard's own
+        # 124, 126 and 127 carry `timed_out` or `error`; a refusal never gets here. The ledger keeps the real code.
+        extra = {"tool_exit_code": code, "reported_exit": EXIT_TOOL_RESERVED}
+        reported = EXIT_TOOL_RESERVED
     try:
         log(run_dir, "action.end", start_seq=start["seq"], exit_code=code,
             duration_s=round(time.monotonic() - began, 3), **extra)
     except Exit as exc:
         sys.stderr.write("qa_guard: %s\n" % exc.message)
-    return code
+    return reported
 
 
 # ---------------------------------------------------------------- approvals and ownership
@@ -554,7 +572,7 @@ def cmd_backoff(args: argparse.Namespace) -> int:
             raise Exit(2, "--flood-wait names no number of seconds")
         seconds, source = found, "flood-wait"
     seconds = min(seconds, float(MAX_SECONDS))
-    until = bucket.backoff(run_dir / "buckets", target_id, seconds)
+    until = bucket.backoff(bucket.state_dir(root, args.run), target_id, seconds)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(until))
     log(run_dir, "backoff", target_id=target_id, seconds=seconds, source=source, blocked_until=stamp)
     emit({"target_id": target_id, "seconds": seconds, "blocked_until": stamp})

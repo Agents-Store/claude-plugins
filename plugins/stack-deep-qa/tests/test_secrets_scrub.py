@@ -4,6 +4,8 @@ Demo values only: nothing here is a real credential, and nothing reads the proce
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
 import os
 import urllib.parse
@@ -203,6 +205,11 @@ class Values(unittest.TestCase):
 class Everywhere(unittest.TestCase):
     """Review Focus 2: a value the target echoes back reaches no candidate, evidence file, ledger line or report."""
 
+    def guard_main(self, *args):
+        """The guard's own `main` on this project, its JSON output captured (a test run ends with a clean stdout)."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            return qa_guard.main(["--root", str(self.root), *args])
+
     def setUp(self):
         self.root = project(self)
         self.rid = state.new_run(self.root, "standard")
@@ -249,8 +256,7 @@ class Everywhere(unittest.TestCase):
             stored = findings.from_candidate(api["candidates"][0], confidence="low", oracle_level=1, reproductions=2)
         findings.add(self.run_dir, {**stored, "actual": echoed})
         # the ledger: a note the agent wrote
-        qa_guard.main(["--root", str(self.root), "ledger", "append", "--run", self.rid, "--event", "note",
-                       "--detail", json.dumps({"saw": echoed})])
+        self.guard_main("ledger", "append", "--run", self.rid, "--event", "note", "--detail", json.dumps({"saw": echoed}))
         # a static scanner result
         sarif = {"runs": [{"tool": {"driver": {"name": "demo"}}, "results": [{
             "ruleId": "demo-rule", "message": {"text": "found " + echoed},
@@ -306,12 +312,12 @@ class Everywhere(unittest.TestCase):
             self.assertNotIn(DEMO_TOKEN, (self.run_dir / name).read_text(), name)
 
     def test_the_ledger_hides_a_value_in_every_field_the_guard_writes(self):
-        qa_guard.main(["--root", str(self.root), "ledger", "append", "--run", self.rid, "--event", "note",
-                       "--detail", json.dumps({"deep": {"list": ["x " + DEMO_PASS]}})])
+        self.guard_main("ledger", "append", "--run", self.rid, "--event", "note",
+                        "--detail", json.dumps({"deep": {"list": ["x " + DEMO_PASS]}}))
         text = (self.run_dir / "ledger.jsonl").read_text()
         self.assertNotIn(DEMO_PASS, text)
         self.assertIn("***", text)
-        self.assertEqual(qa_guard.main(["--root", str(self.root), "ledger", "verify", "--run", self.rid]), 0)
+        self.assertEqual(self.guard_main("ledger", "verify", "--run", self.rid), 0)
 
     def test_the_tools_own_copy_of_a_static_result_is_scrubbed_by_value(self):
         raw, dest = self.run_dir / "raw", self.run_dir / "dest"

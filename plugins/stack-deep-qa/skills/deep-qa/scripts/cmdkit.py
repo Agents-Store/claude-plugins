@@ -55,6 +55,15 @@ def need_run(root: Path, run_id: str) -> Path:
     return folder
 
 
+def flow_arg(value: Optional[str]) -> Optional[str]:
+    """The `--flow` of a wrapper: None when absent, else the flow name; Stop 2 for a name the guard would not accept."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or paths.FLOW_RE.fullmatch(value) is None:
+        raise Stop(2, "invalid flow: lower-case letters, digits, dots, dashes and underscores, as `qa_guard.py approve grant --flow` takes")
+    return value
+
+
 def need_scope(root: Path):
     """The project's parsed scope; Stop with the guard's own code when it is missing or invalid."""
     try:

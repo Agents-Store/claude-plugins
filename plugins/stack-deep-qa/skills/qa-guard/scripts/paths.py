@@ -37,11 +37,12 @@ def _need_real_dir(path: Path, label: str) -> None:
 
 def check_state_dir(root: Path) -> None:
     """Refuse a state folder that something else could redirect: StateDirError when `.deep-qa` or its
-    `approvals`, `runs` or `cache` exists and is a symlink or not a directory. A missing folder is fine."""
+    `approvals`, `runs`, `cache` or `cache/buckets` exists and is a symlink or not a directory. A missing folder is fine."""
     state = Path(root) / STATE_DIR
     _need_real_dir(state, STATE_DIR)
     for name in ("approvals", "runs", "cache"):
         _need_real_dir(state / name, "%s/%s" % (STATE_DIR, name))
+    _need_real_dir(state / "cache" / "buckets", "%s/cache/buckets" % STATE_DIR)
 
 
 def state_dir(root: Path) -> Path:

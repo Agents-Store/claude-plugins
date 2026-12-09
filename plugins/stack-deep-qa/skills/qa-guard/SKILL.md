@@ -22,7 +22,7 @@ when the current directory is not that project.
 | `scope confirm` | record the human's yes to the scope for one run | 0, 2, 5 |
 | `scope draft --surfaces FILE` | write `.deep-qa/scope.draft.yml` (or a new `.yml` under `.deep-qa/` with `--out`) for the human to review | 0, 2 |
 | `check` | decide one action, print the decision | 0 allow, 3 ask, 4 deny |
-| `run` | check, take a rate-limit token, run a command, log both ends | the command's code; 124 timeout, 125 refused, 126, 127 |
+| `run` | check, take a rate-limit token, run a command, log both ends | the command's code; 124 timeout, 125 refused, 126, 127; a command's own 124 to 127 is reported as 123 |
 | `approve grant` / `approve list` | record or list the human's approvals | 0, 2, 4, 5 |
 | `ownership verify` | prove the human controls a staging target | 0 proven, 4 not |
 | `backoff` | record a 429 or a flood wait | 0, 2 |

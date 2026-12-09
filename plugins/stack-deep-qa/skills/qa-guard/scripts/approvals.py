@@ -51,8 +51,12 @@ def _fmt(epoch: int) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
 
-def _epoch(stamp: str) -> int:
+def epoch(stamp: str) -> int:
+    """Seconds since 1970 of a `YYYY-MM-DDTHH:MM:SSZ` stamp (UTC); ValueError for anything else."""
     return calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+_epoch = epoch                      # the old private spelling
 
 
 def _match(pattern: "re.Pattern[str]", value: object) -> bool:
@@ -71,8 +75,8 @@ def _from_obj(obj: object) -> Optional[Approval]:
     if not ok:
         return None
     try:
-        _epoch(obj["granted_at"])
-        _epoch(obj["expires_at"])
+        if epoch(obj["expires_at"]) <= epoch(obj["granted_at"]):     # a grant always expires after it was given: this file was edited
+            return None
     except ValueError:
         return None
     return Approval(**{k: obj[k] for k in FIELDS})
@@ -136,19 +140,32 @@ def grant(approvals_dir: Path, *, run_id: str, target_id: str, action_class: str
 
 def _publish(directory: Path, approval: Approval) -> bool:
     """Write the approval atomically; False (nothing written) when its file name is already taken."""
+    return publish_text(directory, approval.id + ".json", json.dumps(approval.to_json(), sort_keys=True))
+
+
+def publish_text(directory: Path, name: str, body: str, *, replace: bool = False) -> bool:
+    """Write `body` to `directory/name` atomically: to a private temporary file in the folder first, then linked into place, so a
+    reader never sees half a file and an existing file is never replaced. False (nothing written) when `name` is taken; with
+    `replace` the file is taken over instead (`os.replace`) and the answer is True. The one writer of approvals and confirmations."""
     fd, tmp_name = tempfile.mkstemp(dir=str(directory), prefix=".tmp-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(approval.to_json(), sort_keys=True))
+            f.write(body)
             f.flush()
             os.fsync(f.fileno())
+        if replace:
+            os.replace(tmp_name, str(Path(directory) / name))
+            return True
         try:
-            os.link(tmp_name, str(directory / (approval.id + ".json")))  # never replaces an existing file
+            os.link(tmp_name, str(Path(directory) / name))      # never replaces an existing file
         except FileExistsError:
             return False
         return True
     finally:
-        os.unlink(tmp_name)
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:                                # `os.replace` moved it
+            pass
 
 
 def find_valid(approvals_dir: Path, *, run_id: str, target_id: str, action_class: str, flow: str,
@@ -164,7 +181,7 @@ def find_valid(approvals_dir: Path, *, run_id: str, target_id: str, action_class
         if (a.run_id, a.target_id, a.action_class, a.flow, a.scope_sha256) != \
                 (run_id, target_id, action_class, flow, scope_sha256):
             continue
-        granted, expires = _epoch(a.granted_at), _epoch(a.expires_at)
+        granted, expires = epoch(a.granted_at), epoch(a.expires_at)
         if expires - granted > MAX_TTL_MINUTES * 60 or granted > now + FUTURE_SKEW_S:
             continue                        # a hand-edited file: the cap and the clock hold at use, not only at grant
         if now < expires:

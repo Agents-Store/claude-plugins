@@ -75,14 +75,21 @@ GUARD_SLACK = 30.0       # the guard's own timeout is this much under the runner
 
 
 def guarded(root: Path, target: str, cls: str, run_id: str, surface: str, timeout: float,
-            command: Sequence[str]) -> List[str]:
+            command: Sequence[str], flow: Optional[str] = None) -> List[str]:
     """The guard command for `command`: `qa_guard.py run` at class `cls` for the one `target`, on `surface`.
 
     `--timeout` (a little under the runner's, `GUARD_SLACK`) makes the guard stop the process group, and so `docker run`
     forwards the stop to its container; killing the guard alone would leave the container scanning. Every wrapper that
-    aims a tool at a target builds its command here, so the guard is the one door."""
+    aims a tool at a target builds its command here, so the guard is the one door.
+
+    `flow` (a name that `paths.FLOW_RE` accepts, else ValueError) becomes `--flow FLOW`: the guard then looks for the human's approval of that
+    flow on that target and class, which a production active scan or write needs. It adds nothing else: without a granted approval the
+    guard still asks (and refuses to run)."""
+    if flow is not None and (not isinstance(flow, str) or paths.FLOW_RE.fullmatch(flow) is None):
+        raise ValueError("invalid flow")
     return guard_argv("--root", str(root), "run", "--target", target, "--class", cls, "--run", run_id,
-                      "--surface", surface, "--timeout", "%d" % max(1, int(timeout - GUARD_SLACK)), "--", *command)
+                      "--surface", surface, "--timeout", "%d" % max(1, int(timeout - GUARD_SLACK)),
+                      *(("--flow", flow) if flow is not None else ()), "--", *command)
 
 
 @dataclass(frozen=True)

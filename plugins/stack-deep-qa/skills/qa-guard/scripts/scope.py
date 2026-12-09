@@ -16,8 +16,11 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 import paths
 import scope_yaml
 import targets as _targets
-from targets import (CLASSES, DEFAULT_RATE, ENVS, KINDS, LEVELS, Ownership, Parsed, Rate, Target,  # noqa: F401
-                     TargetError)
+from targets import (CLASSES, DEFAULT_RATE, ENVS, KINDS, LEVELS, MAX_BURST, MAX_RPS, Ownership, Parsed, Rate,  # noqa: F401
+                     Target, TargetError)
+# the moved public helpers, under their old import path as well
+from targets import (check_path, effective_port, is_ip, is_local_match, is_number, norm_host, parse_bare, parse_ownership,  # noqa: F401
+                     parse_rate, parse_target, parse_url, reject_chars, same_origin, scope_parse, target_matches, validate_match)
 
 # The moved names keep their old private spellings here, so the code below reads as before.
 _SCHEMES = _targets._SCHEMES
@@ -38,7 +41,8 @@ _is_ip = _targets.is_ip
 _parse_rate = _targets.parse_rate
 _parse_ownership = _targets.parse_ownership
 
-_VAR_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
+VAR_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")      # `${NAME}` in a role field or a target match
+_VAR_RE = VAR_RE                                          # the old private spelling
 _VAR_ONLY_RE = re.compile(r"^\$\{[A-Z_][A-Z0-9_]*\}$")
 _TARGET_KEYS = frozenset(("id", "kind", "match", "env", "classes", "rate", "ownership"))
 _TOP_KEYS = frozenset(("version", "project", "capability_level", "lease_budget_eur", "targets",

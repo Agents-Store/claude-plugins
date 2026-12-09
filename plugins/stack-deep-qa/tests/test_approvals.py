@@ -165,6 +165,17 @@ class TtlAtUse(unittest.TestCase):                                              
         self._rewrite(a, expires_at=approvals._fmt(int(T0) + approvals.MAX_TTL_MINUTES * 60 + 60))
         self.assertIsNone(find_valid(self.d, clock=lambda: T0 + 60, **BOUND))
 
+    def test_approval_with_expiry_before_grant_is_refused(self):                    # LEDGER:67
+        a = grant(self.d, answer="yes, change prices", clock=lambda: T0 + 250, **BOUND)    # granted a little ahead: inside the skew
+        for expires in (T0 + 100, T0 + 250, T0 + 249):                                     # before the grant, at it, a second before
+            self._rewrite(a, expires_at=approvals._fmt(int(expires)))
+            self.assertIsNone(find_valid(self.d, clock=lambda: T0, **BOUND), expires)
+            self.assertIsNone(find_valid(self.d, clock=lambda: T0 + 250, **BOUND), expires)
+            self.assertEqual(list_all(self.d), [], expires)                                # not a well-formed approval at all
+        self._rewrite(a, expires_at=approvals._fmt(int(T0) + 250 + 60))                    # one minute after the grant is the least a grant writes
+        self.assertEqual(find_valid(self.d, clock=lambda: T0, **BOUND).id, a.id)
+        self.assertEqual([x.id for x in list_all(self.d)], [a.id])
+
     def test_approval_granted_in_the_future_is_ignored(self):
         grant(self.d, answer="yes, change prices", clock=lambda: T0 + 3600, **BOUND)
         self.assertIsNone(find_valid(self.d, clock=lambda: T0, **BOUND))

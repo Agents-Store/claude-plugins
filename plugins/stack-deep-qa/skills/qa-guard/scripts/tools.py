@@ -9,6 +9,10 @@ when none is named. A short name that is also an ordinary word (`AMBIGUOUS_NAMES
 starts (`command_names`) and as a whole argv word anywhere (a launcher this module does not know hides the command);
 only inside a longer string is it prose.
 
+Two kinds of word are data and not a tool: every argument of the plugin's own read-only importers (`READ_ONLY_SCRIPTS`: they
+read files and send nothing, and `--tool nuclei` is only a label), and the value of a container's path option (`docker run -v
+DIR:/zap/wrk`, `-w`, `--mount`: ZAP's working folder is named like a load tool).
+
 A command that runs a command string `tool_of` cannot read (a container command that is a shell,
 `npx -c`, an `env -S` string that does not parse, a wrapper chain past the unwrap cap) is reported
 as a shell, so the guard refuses it as a shell wrapper instead of waving it through.
@@ -403,6 +407,11 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
     return _UNREADABLE                       # a wrapper chain longer than the cap
 
 
+# The plugin's own scripts that read result files and send nothing. Their arguments name tools (`--tool nuclei`, `--dir .../nuclei`) as
+# labels and folders, never as programs to run. Every name here must stay a script that opens no socket and starts no process.
+READ_ONLY_SCRIPTS: FrozenSet[str] = frozenset(
+    name + suffix for name in ("dast_import", "static_import", "api_results", "pw_results", "heal_check") for suffix in (".py", ""))
+_CONTAINER_PATH_OPTIONS = frozenset(("-v", "--volume", "--mount", "-w", "--workdir", "--tmpfs", "--env-file", "--device", "--cidfile"))
 _URL_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _MIXED = "mixed"          # a load tool next to a scan tool: no declared class covers it
 _DIGEST = "@sha256:"
@@ -427,6 +436,32 @@ def _named_class(word: str, at_command: bool = False) -> Optional[str]:
     if key not in TOOL_MIN_CLASS or (key in AMBIGUOUS_NAMES and not at_command):
         return None
     return TOOL_MIN_CLASS[key]
+
+
+def _data_words(words: List[str]) -> FrozenSet[int]:
+    """The indexes of the words of `words` that are data and name no tool (see the module docstring).
+
+    The arguments of a read-only importer: the words after its first appearance, when it is the program that runs and the command
+    has no `find` (whose `-exec` commands are read one by one). The values of a container's path options after
+    `docker|podman [container] run|create`, and nothing else: `-v` and `-w` mean other things for other programs."""
+    data = set()
+    program = tool_of(words)
+    if program in READ_ONLY_SCRIPTS and not any(_base(word) == "find" for word in words):
+        for index, word in enumerate(words):
+            if _base(word) == program:
+                data.update(range(index + 1, len(words)))
+                break
+    for index, word in enumerate(words):
+        if _base(word) in ("docker", "podman"):
+            j = _skip_options(words, index + 1, _DOCKER_GLOBAL_VALUE)
+            if j < len(words) and words[j] == "container":
+                j += 1
+            if j < len(words) and words[j] in ("run", "create"):
+                for name, _value, first, after in _scan_options(words, j + 1, _DOCKER_VALUE)[1]:
+                    if name in _CONTAINER_PATH_OPTIONS:
+                        data.update(range(first, after))
+            break
+    return frozenset(data)
 
 
 def command_names(argv: Sequence[str]) -> List[str]:
@@ -465,7 +500,10 @@ def required_class(argv: Sequence[str]) -> Optional[str]:
     """
     words = [str(w) for w in argv]
     found = {cls for cls in (_named_class(name, True) for name in command_names(words)) if cls is not None}
-    for word in words:
+    data = _data_words(words)
+    for index, word in enumerate(words):
+        if index in data:
+            continue
         cls = _named_class(word, True)             # a whole argv word counts by any name: no launcher list is complete
         if cls is not None:
             found.add(cls)
@@ -482,6 +520,12 @@ def required_class(argv: Sequence[str]) -> Optional[str]:
 
 _DRIVER_PROGRAM = "playwright-cli"
 _DRIVER_PACKAGE_RE = re.compile(r"@playwright/cli(@[^/]*)?", re.IGNORECASE)
+_DRIVER_FILE_RE = re.compile(r"playwright-cli\.[cm]?[jt]s", re.IGNORECASE)   # the package's entry file: `node .../playwright-cli.js`
+
+
+def _is_driver_word(word: str) -> bool:
+    name = _base(word)
+    return name == _DRIVER_PROGRAM or _DRIVER_FILE_RE.fullmatch(name) is not None or _DRIVER_PACKAGE_RE.fullmatch(word) is not None
 
 
 def driver_code_word(argv: Sequence[str]) -> Optional[str]:
@@ -489,11 +533,12 @@ def driver_code_word(argv: Sequence[str]) -> Optional[str]:
 
     Those run a function or a script file in the driver's Node process, where `fetch` and `require` exist, so the browser's route
     list, WebSocket handler and resolver rule do not govern what they send. The driver is any word whose basename is
-    `playwright-cli` or the package `@playwright/cli`; the words after it are looked at. Linear.
+    `playwright-cli`, the package's entry file (`playwright-cli.js`, `.mjs`, `.cjs`, so `node .../playwright-cli.js
+    run-code` too) or the package `@playwright/cli`; the words after it are looked at. Linear.
     """
     words = [str(w) for w in argv]
     for index, word in enumerate(words):
-        if _base(word) == _DRIVER_PROGRAM or _DRIVER_PACKAGE_RE.fullmatch(word):
+        if _is_driver_word(word):
             for later in words[index + 1:]:
                 if later == "run-code" or later == "--filename" or later.startswith("--filename="):
                     return later

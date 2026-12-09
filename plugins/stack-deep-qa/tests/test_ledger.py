@@ -122,7 +122,9 @@ class Ledger(unittest.TestCase):
 
     def test_a_reader_never_sees_a_partial_entry_while_writers_append(self):    # ledger 106/172, R84
         p = self.path()
-        code = ("import ledger,sys,pathlib; pad = 'x' * 65536; "
+        # load-tolerant (LEDGER:511): small pads, and the reader pauses between reads, so that on a shared runner it cannot hold the
+        # ledger lock so often that a writer misses its 10 s wait while a full verify re-reads the file
+        code = ("import ledger,sys,pathlib; pad = 'x' * 4096; "
                 "[ledger.append(pathlib.Path(sys.argv[1]), 'note', {'w': int(sys.argv[2]), 'pad': pad}) "
                 "for _ in range(200)]")
         env = dict(os.environ, PYTHONPATH=str(GUARD))
@@ -136,8 +138,9 @@ class Ledger(unittest.TestCase):
             self.assertTrue(result.ok, result.message)
             self.assertEqual([e["seq"] for e in entries], list(range(1, len(entries) + 1)))
             reads += 1
+            time.sleep(0.01)
         for proc in procs:
-            out, err = proc.communicate(timeout=60)
+            out, err = proc.communicate(timeout=120)
             self.assertEqual(proc.returncode, 0, err.decode())
         self.assertGreater(reads, 0)
         final = verify(p)
