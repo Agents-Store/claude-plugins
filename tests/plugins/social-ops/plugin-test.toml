@@ -1,0 +1,19 @@
+# social-ops: one MCP server (a self-hosted Postiz, needs a real instance and key: never started by a test),
+# a dependency-free toolkit and one PreToolUse guard hook with their own unit tests. The hook fixtures next to this
+# file check the wiring in hooks.json (matcher, command, JSON answer).
+[mcp.postiz]
+start = "never"
+
+[[unit]]
+name = "social-ops toolkit and guard unittest"
+run = "python3 -B -m unittest discover -s tests"
+cwd = "plugins/social-ops"
+needs = ["python3"]
+timeout = 120
+
+# Upstream. Written on 2026-12-08 against Postiz v2.26.2 (public API v1 and its MCP server).
+[upstream]
+reviewed = 2026-12-08
+[[upstream.source]]
+kind = "docs"
+url = "https://docs.postiz.com/public-api"
