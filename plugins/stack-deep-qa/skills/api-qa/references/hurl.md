@@ -41,10 +41,12 @@ file must live inside the project (a file elsewhere is refused with exit 2: copy
   `[BasicAuth]`, `[1]x`), which ends with Hurl's exit 2 and no traffic. A line in a multi-line string (backticks) or XML body that
   looks like a request line, a header or an option is read as one and may be refused.
 - File bodies are refused everywhere: a line that starts with `file,` (a request or response body, in `[Options]`, `[Cookies]` or any
-  other place) and a `name: file,<path>;` part in `[Multipart]` or `[Form]`. Hurl 8.1.0 reads the named file and sends it, the run
+  other place) and, in `[Multipart]`, `[Form]`, `[Asserts]` and `[Captures]`, any `file,<path>;` value whatever the key spelling (a key may hold an
+  escaped colon, `a\:b: file,/x;`, so the match is on the value, not on a key shape), a predicate value such as `body == file,/x;`
+  included. Hurl 8.1.0 reads the named file and sends it, the run
   gives it no `--file-root`, and a file mounted into the container (the private role-token file) must never reach a target, so upload
-  tests through the Hurl wrapper are not supported in this version; send an upload from your own test code. A text line that merely
-  contains `file,` inside a JSON string is no body and passes.
+  tests through the Hurl wrapper are not supported in this version; send an upload from your own test code. A field called `file`, `profile,x` and a quoted string such as `"file,x"` or a JSON string containing `file,` are no file
+  values and pass.
 - A body that follows a section's entries is body text, not an option: after `[Options]`, `[Cookies]` or `[BasicAuth]` (with or without a
   blank line) a line that starts with `{` (not `{{`), `<`, a backtick, `base64,` or `hex,` ends the entries. Hurl 8.1.0 parses
   `[Options]` + `compressed: true` + `{"a": 1}` as the option and a JSON body; `{{name}}: value` stays a cookie entry there and is

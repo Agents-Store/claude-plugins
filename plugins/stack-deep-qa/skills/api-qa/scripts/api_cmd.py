@@ -158,11 +158,14 @@ _HTTP_START_RE = re.compile(r"[ \t]*HTTP(?:[/ \t#]|$)")            # anything el
 # inside the brackets
 _SECTION_LINE_RE = re.compile(r"[ \t]*\[([A-Za-z0-9]+)\][ \t]*(?:#.*)?")
 _SECTION_OPENING_RE = re.compile(r"\s*\[\s*([A-Za-z0-9]+)")        # how a line that is no clean header may still open like one
-# A body of `file,<path>;` and a `name: file,<path>;` part of [Multipart] or [Form]: Hurl reads the file named (the pinned image is given no
-# --file-root, so it answers "Unauthorized file access" outside the file's own folder, and a file inside the run folder, the private role
-# token file included, would be sent to the target); the plugin's Hurl runs do not support file bodies at all
+# A body of `file,<path>;`, a `name: file,<path>;` part of [Multipart] or [Form] and a `file,<path>;` predicate value in [Asserts]: Hurl reads
+# the file named (the pinned image is given no --file-root, so it answers "Unauthorized file access" outside the file's own folder, and a
+# file inside the run folder, the private role token file included, would be sent to the target); the plugin's Hurl runs do not support
+# file values at all. A key may hold an escaped colon (`a\:b: file,...`), so the part and the predicate are matched anywhere in the line
+# of those sections, not after one key shape; a quote or a word character before `file` (a JSON string, `profile,`) is no file value
 _FILE_BODY_RE = re.compile(r"[ \t]*file[ \t]*,", re.I)
-_FILE_PART_RE = re.compile(r"[ \t]*[^:\s][^:]*:[ \t]*file[ \t]*,", re.I)
+_FILE_VALUE_RE = re.compile(r"(?<![\w\"'`])file[ \t]*,", re.I)
+_FILE_SECTIONS = ("multipart", "form", "asserts", "captures")
 # the first characters of a body that follows a section's entries (a JSON object, XML, a backtick string, `base64,` or `hex,`):
 # Hurl 8.1.0 tries a body before an entry, after `[Options]`, `[Cookies]` and `[BasicAuth]` too, with or without a blank line between.
 # `{{` is no body: Hurl reads `{{name}}: value` as a cookie, so it stays an entry and is checked as one
@@ -196,8 +199,8 @@ def check_hurl(text: str) -> str:
     open a line such as `[3]` is a body line, while `[3]` as the first line of a body is refused (Hurl refuses it too); a line
     that holds a section name stays a header wherever it stands. A request line is read wherever it stands, body or not (Hurl
     starts a new entry at one). The file may still be refused by Hurl itself (it parses a whole file before it sends the first
-    request); this function only decides what the plugin lets through. A body of `file,<path>;` and a file part of `[Multipart]` or
-    `[Form]` are refused everywhere (the plugin's Hurl runs do not support file bodies). After the entries of `[Options]`, `[Cookies]` or
+    request); this function only decides what the plugin lets through. A body of `file,<path>;`, a `file,<path>;` value in `[Multipart]`,
+    `[Form]`, `[Asserts]` or `[Captures]` (whatever the key spelling) are refused everywhere (the plugin's Hurl runs do not support file bodies). After the entries of `[Options]`, `[Cookies]` or
     `[BasicAuth]` a line that starts a body (`_BODY_START_RE`) ends the entries instead of being read as one.
 
     An `[Options]` key outside `HURL_ALLOWED_OPTIONS`, a capture named `base_url`, a line that starts with `--` and a literal
@@ -220,7 +223,7 @@ def check_hurl(text: str) -> str:
             raise Refused("%s holds a control character" % where)
         if line.strip().startswith("--"):
             raise Refused("%s looks like a command-line option: %s" % (where, plain_text(line.strip(), 60)))
-        if _FILE_BODY_RE.match(line) or (section in ("multipart", "form") and _FILE_PART_RE.match(line)):
+        if _FILE_BODY_RE.match(line) or (section in _FILE_SECTIONS and _FILE_VALUE_RE.search(line)):
             raise Refused("%s: file bodies and file parts (file,<path>;) are not supported by the plugin's Hurl runs: %s"
                           % (where, plain_text(line.strip(), 60)))
         request = _REQUEST_LINE_RE.fullmatch(line)

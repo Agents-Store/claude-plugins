@@ -498,15 +498,32 @@ class Api(ApiBase):
                      post + "file,{{path}};\nHTTP 201\n",
                      get + "HTTP 200\nfile,/etc/passwd;\n",
                      get + "HTTP 200\n[Asserts]\nstatus == 200\nfile,/etc/passwd;\n",
-                     get + "HTTP 200\n[Captures]\nid: jsonpath \"$.id\"\nfile,/etc/passwd;\n"):
+                     get + "HTTP 200\n[Captures]\nid: jsonpath \"$.id\"\nfile,/etc/passwd;\n",
+                     # a key with an escaped colon, a tab, other key spellings: Hurl 8.1.0 reads the file in all of them
+                     post + "[Multipart]\na\\:b: file,/etc/passwd;\nHTTP 201\n",
+                     post + "[Multipart]\n\\:a: file,/etc/passwd;\nHTTP 201\n",
+                     post + "[Multipart]\na\\:b:\tfile,/etc/passwd;\nHTTP 201\n",
+                     post + "[Multipart]\n a\\:b\\:c :  file ,/etc/passwd;\nHTTP 201\n",
+                     post + "[Form]\na\\:b: file,/etc/passwd;\nHTTP 201\n",
+                     post + "[Form]\n\\:a: file,/etc/passwd;\nHTTP 201\n",
+                     # a predicate value or a capture that names a file
+                     get + "HTTP 200\n[Asserts]\nbody == file,/etc/passwd;\n",
+                     get + "HTTP 200\n[Asserts]\njsonpath \"$.a\" == file,/etc/passwd;\n",
+                     get + "HTTP 200\n[Asserts]\nstatus == 200\nheader \"X-A\" == file,x;\n",
+                     get + "HTTP 200\n[Captures]\nx: jsonpath \"$.a\" file,/etc/passwd;\n"):
             with self.assertRaises(api_cmd.Refused, msg=text) as raised:
                 api_cmd.check_hurl(text)
             self.assertIn("file bodies and file parts", str(raised.exception), text)
             self.assertIn("not supported by the plugin's Hurl runs", str(raised.exception), text)
         for text in (post + "[Multipart]\nfile: abc\nHTTP 201\n",                   # a field that is called `file` is no file part
                      post + '{"a": "file,/etc/passwd;"}\nHTTP 201\n',                # text inside a JSON string is no body
-                     post + "[Form]\nnote: profile,x\nHTTP 201\n"):
-            self.assertEqual(api_cmd.check_hurl(text), "mutate", text)
+                     post + "[Form]\nnote: profile,x\nHTTP 201\n",
+                     post + "[Multipart]\nnote: a\\:profile,x\nHTTP 201\n",
+                     post + "[Multipart]\nname: \"file,x\"\nHTTP 201\n",
+                     get + 'HTTP 200\n[Asserts]\njsonpath "$.profile,x" exists\n',
+                     get + 'HTTP 200\n[Asserts]\njsonpath "$.file" == "ok"\n',
+                     get + "HTTP 200\n[Asserts]\nbody contains \"file: x\"\n"):
+            self.assertEqual(api_cmd.check_hurl(text), "observe" if text.startswith("GET") else "mutate", text)
 
     def test_a_body_after_a_section_is_body_text_not_an_option(self):         # task 12 fix round, ruling 3
         """Hurl 8.1.0 parses `[Options]` + `compressed: true` + `{"a": 1}` (with or without a blank line, and the same after
