@@ -1,13 +1,21 @@
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import io
 import json
 import os
 import stat
+import time
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
 import api_cmd
+import egress
+import ownership
+import paths
+import provision
+import scanrun
 import tools
 
 RUN = "20261204-101500-abcd"
@@ -17,11 +25,38 @@ API = PLUGIN / "tests/fixtures/api"
 HURL = PLUGIN / "tests/fixtures/hurl"
 SCOPE = (API / "scope.yml").read_text()
 TOKENS = {"DEEP_QA_ALICE_TOKEN": "tok-alice-example", "DEEP_QA_BOB_TOKEN": "tok-bob-example"}
+OWNER_TOKEN = "deep-qa-example-token"
+STAGING = "http://shop.example.test"
+PROXY = "http://qa-%s-egress:3128" % RUN
+EGRESS_IN = "qa-%s_egress_in" % RUN
+# the fixture scope plus a staging host that must be proven before an active scan (the guard's own rule)
+STAGING_SCOPE = SCOPE.replace("roles:\n", """  - id: staging
+    kind: host
+    match: shop.example.test
+    env: staging
+    classes: [observe, mutate, active-scan]
+    rate: {rps: 2, burst: 4}
+    ownership: {method: well-known, token: %s}
+roles:
+""" % OWNER_TOKEN)
 
 
-class Api(unittest.TestCase):
+def argparse_namespace(**kw):
+    import argparse
+    return argparse.Namespace(**kw)
+
+
+def allow_all():
+    judge = mock.Mock()
+    judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
+    return judge
+
+
+class ApiBase(unittest.TestCase):
+    scope = SCOPE
+
     def setUp(self):
-        self.root = make_project(self, {".deep-qa/scope.yml": SCOPE,
+        self.root = make_project(self, {".deep-qa/scope.yml": self.scope,
                                         "openapi.json": (API / "openapi.json").read_text(),
                                         **{name: (HURL / name).read_text() for name in ("ok.hurl", "post.hurl", "absolute.hurl")}})
         self.run_dir = self.root / ".deep-qa/runs" / RUN
@@ -31,15 +66,22 @@ class Api(unittest.TestCase):
             "services": {"web": {"3000": PORT}}}))
         self.seen = []
         self.private = {}
+        self.egress_calls = []
+        self.order = []
         for stream in ("sys.stderr", "sys.stdout"):          # refusals and summaries; a test that reads them patches again
             quiet = mock.patch(stream, io.StringIO())
             quiet.start()
             self.addCleanup(quiet.stop)
 
-    def main(self, *args, env=None, status=0, image=0):
+    def main(self, *args, env=None, status=0, image=0, judge=None, rows=()):
         def fake(argv, **kw):
             self.seen.append(list(argv))
             self.kw = kw
+            if argv[:2] == ["docker", "ps"]:
+                return 0, "\n".join(json.dumps(r) for r in rows), ""
+            if argv[:2] == ["docker", "rm"]:
+                self.order.append("rm")
+                return 0, "", ""
             for word in argv:                                   # look at private files while they exist
                 if word.endswith(":ro"):
                     src = Path(word.split(":")[0])
@@ -47,9 +89,23 @@ class Api(unittest.TestCase):
                         if word.endswith("/" + name + ":ro") and src.exists():
                             self.private[name] = (stat.S_IMODE(src.stat().st_mode), src.read_text(), src)
             return (image if argv[:3] == ["docker", "image", "inspect"] else status), "", ""
+        def fake_start(root, run_id, allowed, **kw):
+            self.egress_calls.append(("start", run_id, list(allowed)))
+            return egress.Egress(egress.network_in(run_id), "http://%s:3128" % egress.proxy_name(run_id), egress.proxy_name(run_id))
+
+        def fake_stop(root, run_id, runner=None):
+            self.egress_calls.append(("stop", run_id))
+            self.order.append("stop")
+            return 0
+
         out = io.StringIO()
-        with mock.patch.object(api_cmd, "RUNNER", fake), mock.patch.dict(os.environ, {**TOKENS, **(env or {})}), \
-                mock.patch("sys.stdout", out):
+        with contextlib.ExitStack() as stack:
+            for patch in (mock.patch.object(api_cmd, "RUNNER", fake), mock.patch.object(api_cmd.sandbox, "RUNNER", fake),
+                          mock.patch.object(scanrun.egress, "start", fake_start), mock.patch.object(scanrun.egress, "stop", fake_stop),
+                          mock.patch.dict(os.environ, {**TOKENS, **(env or {})}), mock.patch("sys.stdout", out)):
+                stack.enter_context(patch)
+            if judge is not None:
+                stack.enter_context(mock.patch.object(api_cmd, "_judge", lambda root, run: judge))
             rc = api_cmd.main(["--root", str(self.root), *args])
         return rc, out.getvalue()
 
@@ -65,6 +121,8 @@ class Api(unittest.TestCase):
     def st(self, *extra):
         return ("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json", *extra)
 
+
+class Api(ApiBase):
     def test_schemathesis_argv_for_the_sandbox(self):
         argv = self.dry("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json")
         sep = argv.index("--")
@@ -109,15 +167,19 @@ class Api(unittest.TestCase):
         self.assertEqual(tools.tool_of(tail), "cats")
         self.assertEqual(tools.required_class(tail), "active-scan")
 
-    def test_active_scans_outside_the_sandbox_need_plan_3(self):
-        self.assertEqual(self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "8080",
-                                   "--spec", "openapi.json", "--dry-run")[0], 4)
-        self.assertEqual(self.main("schemathesis", "--run", RUN, "--service", "api", "--port", "3000",
-                                   "--spec", "openapi.json", "--dry-run")[0], 4)
-        (self.run_dir / "env.json").unlink()
-        rc, out = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json")
+    def test_a_service_port_outside_the_sandbox_is_refused_and_says_what_to_pass_instead(self):
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err):
+            self.assertEqual(self.main("schemathesis", "--run", RUN, "--service", "web", "--port", "8080",
+                                       "--spec", "openapi.json", "--dry-run")[0], 4)
+            self.assertEqual(self.main("schemathesis", "--run", RUN, "--service", "api", "--port", "3000",
+                                       "--spec", "openapi.json", "--dry-run")[0], 4)
+            (self.run_dir / "env.json").unlink()
+            rc, out = self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json")
         self.assertEqual(rc, 4)
         self.assertEqual(self.seen, [])
+        self.assertIn("--target", err.getvalue())
+        self.assertNotIn("plan 3", err.getvalue())
 
     def test_a_damaged_or_stopped_sandbox_is_not_a_scan_target(self):
         (self.run_dir / "env.json").write_text("{}")
@@ -570,7 +632,7 @@ class Api(unittest.TestCase):
         args = self.hurl_args()
         self.assertEqual(args[args.index("--delay") + 1], "200")
         self.assertEqual(args.count("--delay"), 1)
-        args = self.hurl_args(target="http://localhost/")
+        args = self.hurl_args(target="http://localhost:%d/" % PORT)
         self.assertEqual(args[args.index("--delay") + 1], "200")
 
     def test_hurl_delay_rounds_up_and_follows_the_slowest_covering_target(self):
@@ -579,19 +641,20 @@ class Api(unittest.TestCase):
         self.assertNotEqual(slow, SCOPE)
         (self.root / ".deep-qa/scope.yml").write_text(slow)
         # 0.7 rps = int(42.0) or 41/min; the delay is ceil(60000 / per_minute)
-        per_minute = api_cmd._per_minute(api_cmd._scope(self.root), "http://localhost")
-        args = self.hurl_args(target="http://localhost/")
+        per_minute = api_cmd._per_minute(api_cmd._scope(self.root), "http://localhost:%d" % PORT)
+        args = self.hurl_args(target="http://localhost:%d/" % PORT)
         self.assertEqual(args[args.index("--delay") + 1], str(-(-60000 // per_minute)))
         self.assertGreater(int(args[args.index("--delay") + 1]), 200)
         args = self.hurl_args()                                                  # the 127.0.0.1 target is still 5 rps
         self.assertEqual(args[args.index("--delay") + 1], "200")
 
-    def test_hurl_target_off_the_sandbox_uses_the_bridge_and_the_files_class(self):
-        argv = self.dry("hurl", "--run", RUN, "--target", "http://localhost/", "--file", "ok.hurl")
+    def test_a_sandbox_hurl_target_gets_the_files_class_and_the_forwarder(self):
+        argv = self.dry("hurl", "--run", RUN, "--target", "http://localhost:%d/" % PORT, "--file", "ok.hurl")
         tail = argv[argv.index("--") + 1:]
-        self.assertEqual(tail[tail.index("--network") + 1], "bridge")
+        self.assertEqual(tail[tail.index("--network") + 1], "container:qa-%s-fwd" % RUN)
         self.assertEqual(argv[argv.index("--class") + 1], "observe")
-        self.assertIn("base_url=http://localhost", tail)
+        self.assertIn("base_url=http://localhost:%d" % PORT, tail)
+        self.assertNotIn("--proxy", tail)
 
     def test_hurl_run_checks_a_copy_and_keeps_the_secret_in_a_private_file(self):
         rc, _ = self.main("hurl", "--run", RUN, "--target", BASE, "--file", "post.hurl", "--role", "alice")
@@ -619,7 +682,7 @@ class Api(unittest.TestCase):
     def test_every_command_runs_through_the_guard(self):
         for args in (("schemathesis", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json"),
                      ("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json"),
-                     ("hurl", "--run", RUN, "--target", "http://localhost/", "--file",
+                     ("hurl", "--run", RUN, "--target", "http://localhost:%d/" % PORT, "--file",
                       "ok.hurl")):
             argv = self.dry(*args)
             self.assertTrue(argv[2].endswith("qa_guard.py"), args)
@@ -684,6 +747,304 @@ class Api(unittest.TestCase):
                                        "--prefix", "ftp://shop.example.test"]), 2)
         self.assertEqual(api_cmd.main(["--root", str(self.root), "har2openapi", "--run", RUN, "--har",
                                        str(self.root / "none.har"), "--prefix", "https://shop.example.test"]), 2)
+
+
+class Staging(ApiBase):
+    """A staging target: the container joins the run's internal network and the tool's own proxy flag names the egress proxy."""
+    scope = STAGING_SCOPE
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(api_cmd.provision, "release_path", lambda *a, **k: Path("/tmp/deep-qa-cats-test/cats"))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def tail(argv):
+        return argv[argv.index("--") + 1:]
+
+    @staticmethod
+    def after_image(argv, prefix):
+        tail = argv[argv.index("--") + 1:]
+        return tail[next(i for i, w in enumerate(tail) if w.startswith(prefix)) + 1:]
+
+    def guard_of(self):
+        return next(a for a in self.seen if any(w.endswith("qa_guard.py") for w in a[:3]))
+
+    def st_dry(self, target=STAGING, *extra, judge=None):
+        rc, out = self.main("schemathesis", "--run", RUN, "--target", target, "--spec", "openapi.json", *extra, "--dry-run",
+                            judge=judge or allow_all())
+        self.assertEqual(rc, 0, out)
+        return json.loads(out)
+
+    def cats_dry(self, target=STAGING, *extra, judge=None):
+        rc, out = self.main("cats", "--run", RUN, "--target", target, "--spec", "openapi.json", *extra, "--dry-run",
+                            judge=judge or allow_all())
+        self.assertEqual(rc, 0, out)
+        return json.loads(out)
+
+    def hurl_dry(self, target=STAGING, *extra, files=("ok.hurl",), judge=None):
+        files = [w for f in files for w in ("--file", f)]
+        rc, out = self.main("hurl", "--run", RUN, "--target", target, *files, *extra, "--dry-run", judge=judge or allow_all())
+        self.assertEqual(rc, 0, out)
+        return json.loads(out)
+
+    # ---- the routes
+
+    def test_schemathesis_and_cats_accept_a_staging_target_through_the_proxy(self):
+        argv = self.st_dry(STAGING, "--role", "alice")
+        tail = self.tail(argv)
+        self.assertEqual(tail[tail.index("--network") + 1], EGRESS_IN)
+        self.assertEqual(argv[argv.index("--target") + 1], STAGING + "/")
+        self.assertEqual(argv[argv.index("--class") + 1], "active-scan")
+        args = self.after_image(argv, "ghcr.io/schemathesis/schemathesis@")
+        self.assertEqual(args[args.index("--proxy") + 1], PROXY)                      # Schemathesis 4.34.4: the tool's own proxy option
+        self.assertEqual(args[args.index("-u") + 1], STAGING)
+        self.assertEqual(args[args.index("--rate-limit") + 1], "120/m")               # the staging target's 2 rps, not a local one
+        self.assertLess(args.index("run"), args.index("--proxy"))
+        self.assertNotIn("container:", " ".join(argv))
+        self.assertNotIn("bridge", " ".join(argv))
+        argv = self.cats_dry(STAGING, "--role", "alice")
+        tail = self.tail(argv)
+        self.assertEqual(tail[tail.index("--network") + 1], EGRESS_IN)
+        args = self.after_image(argv, "debian@") if any(w.startswith("debian@") for w in tail) else tail[tail.index("/tools/cats/cats"):]
+        self.assertEqual(args[args.index("--proxyHost") + 1], "qa-%s-egress" % RUN)       # CATS 15.6.0: --proxyHost and --proxyPort
+        self.assertEqual(args[args.index("--proxyPort") + 1], "3128")
+        self.assertEqual(args[args.index("-s") + 1], STAGING)
+        self.assertEqual(args[args.index("--maxRequestsPerMinute") + 1], "120")
+        self.assertNotIn("container:", " ".join(argv))
+        self.assertEqual(self.egress_calls, [])                                          # a dry run starts nothing
+        self.assertFalse((self.run_dir / "api").exists())
+
+    def test_a_staging_run_starts_the_proxy_for_the_allowed_pair_and_stops_it(self):
+        for target, port in ((STAGING, 80), ("https://shop.example.test", 443), ("http://shop.example.test:8080/", 8080)):
+            self.egress_calls.clear()
+            self.order.clear()
+            self.seen.clear()
+            scope = STAGING_SCOPE
+            rc, out = self.main("schemathesis", "--run", RUN, "--target", target, "--spec-path", "/openapi.json", judge=allow_all())
+            self.assertEqual(rc, 0, out)
+            self.assertEqual([c[0] for c in self.egress_calls], ["start", "stop"], target)
+            self.assertEqual(self.egress_calls[0][2], [egress.Allowed("shop.example.test", port)], target)
+            guard = self.guard_of()
+            self.assertEqual(guard[guard.index("--network") + 1], EGRESS_IN)
+            self.assertIn(target.rstrip("/") + "/openapi.json", guard)                  # the schema is fetched through the proxy too
+            self.assertEqual(self.order, ["stop"])
+        rc, _ = self.main("cats", "--run", RUN, "--target", STAGING, "--spec", "openapi.json", judge=allow_all())
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.egress_calls[-2][0], "start")
+        self.assertEqual(self.egress_calls[-1], ("stop", RUN))
+
+    def test_the_proxy_goes_even_when_the_run_fails_and_after_the_container(self):
+        rows = [{"ID": "0123456789ab", "Names": "x", "Labels": "deep-qa.run=%s,deep-qa.tool=schemathesis" % RUN}]
+        for code, listing in ((125, ()), (124, rows)):
+            self.egress_calls.clear()
+            self.order.clear()
+            rc, _ = self.main("schemathesis", "--run", RUN, "--target", STAGING, "--spec", "openapi.json", status=code,
+                              judge=allow_all(), rows=listing)
+            self.assertEqual(rc, code)
+            self.assertEqual([c[0] for c in self.egress_calls], ["start", "stop"])
+            self.assertEqual(self.order[-1], "stop")                                        # a network a container still uses cannot go
+            if listing:
+                self.assertEqual(self.order, ["rm", "rm", "stop"][:len(self.order)])
+                self.assertLess(self.order.index("rm"), self.order.index("stop"))
+
+    def test_a_runner_that_raises_still_removes_the_container_and_the_proxy(self):
+        rows = [{"ID": "0123456789ab", "Names": "x", "Labels": "deep-qa.run=%s,deep-qa.tool=hurl" % RUN}]
+        def boom(argv, **kw):
+            if argv[:3] == ["docker", "image", "inspect"]:
+                return 0, "", ""
+            if argv[:2] == ["docker", "ps"]:
+                return 0, json.dumps(rows[0]), ""
+            if argv[:2] == ["docker", "rm"]:
+                self.order.append("rm")
+                return 0, "", ""
+            raise OSError("the runner broke")
+        started = egress.Egress(egress.network_in(RUN), PROXY, egress.proxy_name(RUN))
+        with mock.patch.object(scanrun.egress, "start", lambda root, run, allowed, **k: self.egress_calls.append("start") or started), \
+                mock.patch.object(scanrun.egress, "stop", lambda root, run, runner=None: self.order.append("stop")), \
+                mock.patch.object(api_cmd, "RUNNER", boom), mock.patch.object(api_cmd.sandbox, "RUNNER", boom), \
+                mock.patch.object(api_cmd, "_judge", lambda root, run: allow_all()), mock.patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(OSError):
+                api_cmd.cmd_hurl(argparse_namespace(run=RUN, target=STAGING, file=[str(self.root / "ok.hurl")], role=None,
+                                                    dry_run=False), self.root, os.environ)
+        self.assertEqual(self.order, ["rm", "stop"])
+
+    def test_a_target_that_is_the_sandbox_takes_the_sandbox_route_with_no_proxy_flag(self):
+        for target in (BASE, "http://localhost:%d/" % PORT):
+            for command, prefix in (("schemathesis", "ghcr.io/schemathesis/schemathesis@"), ("hurl", "ghcr.io/orange-opensource/hurl@")):
+                extra = ("--spec", "openapi.json") if command == "schemathesis" else ("--file", "ok.hurl")
+                rc, out = self.main(command, "--run", RUN, "--target", target, *extra, "--dry-run", judge=allow_all())
+                self.assertEqual(rc, 0, out)
+                argv = json.loads(out)
+                tail = self.tail(argv)
+                self.assertEqual(tail[tail.index("--network") + 1], "container:qa-%s-fwd" % RUN, (command, target))
+                self.assertNotIn("--proxy", tail)
+        self.assertEqual(self.egress_calls, [])
+
+    def test_a_loopback_target_that_is_not_the_sandbox_is_refused_for_every_tool(self):
+        for target in ("http://127.0.0.1:1/", "http://localhost:80/", "http://127.0.0.1:%d/" % (PORT + 1)):
+            for command, extra in (("schemathesis", ("--spec", "openapi.json")), ("cats", ("--spec", "openapi.json")),
+                                   ("hurl", ("--file", "ok.hurl"))):
+                self.seen.clear()
+                rc, _ = self.main(command, "--run", RUN, "--target", target, *extra, judge=allow_all())
+                self.assertEqual(rc, 4, (command, target))
+                self.assertEqual([a for a in self.seen if a[:2] == ["docker", "run"] or "qa_guard.py" in " ".join(a[:3])], [])
+        self.assertEqual(self.egress_calls, [])
+        self.assertFalse((self.run_dir / "api").exists())
+
+    def test_an_ip_literal_has_no_route_even_when_the_guard_allows_it(self):
+        for target, codes in (("http://192.0.2.10/", (4,)), ("http://[2001:db8::1]/", (2, 4))):
+            rc, _ = self.main("schemathesis", "--run", RUN, "--target", target, "--spec", "openapi.json", "--dry-run", judge=allow_all())
+            self.assertIn(rc, codes, target)
+
+    def test_the_target_and_the_service_are_exclusive_and_one_is_required(self):
+        for args in (("--service", "web", "--port", "3000", "--target", STAGING), ()):
+            for command in ("schemathesis", "cats"):
+                rc, _ = self.main(command, "--run", RUN, *args, "--spec", "openapi.json", "--dry-run", judge=allow_all())
+                self.assertEqual(rc, 2, (command, args))
+        for bad in ("ftp://shop.example.test/", "http://user:pw@shop.example.test/", "http://shop.example.test/?a=1", "shop.example.test"):
+            rc, _ = self.main("schemathesis", "--run", RUN, "--target", bad, "--spec", "openapi.json", "--dry-run", judge=allow_all())
+            self.assertEqual(rc, 2, bad)
+
+    # ---- the guard decides
+
+    def test_staging_runs_need_ownership_proof_like_any_active_scan(self):
+        """The decision is the guard's own (`qa_guard.Judge`): the wrapper adds nothing and relaxes nothing."""
+        confirm_scope(self.root, RUN)
+        for command, extra in (("schemathesis", ("--spec", "openapi.json")), ("cats", ("--spec", "openapi.json"))):
+            self.seen.clear()
+            rc, _ = self.main(command, "--run", RUN, "--target", STAGING, *extra)                    # no judge patch: the real one
+            self.assertEqual(rc, 4, command)                                                          # ownership-unproven
+            self.assertEqual(self.egress_calls, [])
+            self.assertEqual([a for a in self.seen if a[:2] == ["docker", "run"] or "qa_guard.py" in " ".join(a[:3])], [])
+        self.assertFalse((self.run_dir / "api").exists())
+        judge = scanrun.judge_for(self.root, RUN)
+        self.assertEqual((judge.decide(STAGING + "/", "active-scan").verdict, judge.decide(STAGING + "/", "active-scan").reason),
+                         ("deny", "ownership-unproven"))
+        # a Hurl read does not need the proof: the guard's class for GET is observe
+        rc, out = self.main("hurl", "--run", RUN, "--target", STAGING, "--file", "ok.hurl", "--dry-run")
+        self.assertEqual(rc, 0, out)
+        # the proof arrives the way the guard records it: now the same command is allowed
+        proof = ownership.Proof(target_id="staging", method="well-known", ok=True, checked_at=time.time(), match="shop.example.test",
+                                token_sha256=ownership._sha256(OWNER_TOKEN), detail="test")
+        ownership.save_proof(paths.cache_dir(self.root) / "ownership.json", proof)
+        for command in ("schemathesis", "cats"):
+            rc, out = self.main(command, "--run", RUN, "--target", STAGING, "--spec", "openapi.json", "--dry-run")
+            self.assertEqual(rc, 0, (command, out))
+            self.assertEqual(self.tail(json.loads(out))[self.tail(json.loads(out)).index("--network") + 1], EGRESS_IN)
+
+    def test_the_class_and_the_scope_still_decide_for_hurl(self):
+        confirm_scope(self.root, RUN)
+        (self.root / "post.hurl").write_text((HURL / "post.hurl").read_text())
+        rc, _ = self.main("hurl", "--run", RUN, "--target", STAGING, "--file", "post.hurl", "--dry-run")
+        self.assertEqual(rc, 0)                                                                      # mutate is in the target's classes
+        (self.root / ".deep-qa/scope.yml").write_text(STAGING_SCOPE.replace("classes: [observe, mutate, active-scan]\n    rate: {rps: 2",
+                                                                              "classes: [observe]\n    rate: {rps: 2"))
+        confirm_scope(self.root, RUN)
+        rc, _ = self.main("hurl", "--run", RUN, "--target", STAGING, "--file", "post.hurl", "--dry-run")
+        self.assertEqual(rc, 4)
+        rc, _ = self.main("hurl", "--run", RUN, "--target", "http://other.example.test", "--file", "ok.hurl", "--dry-run")
+        self.assertEqual(rc, 4)                                                                      # out of scope: never through the proxy
+        self.assertEqual(self.egress_calls, [])
+
+    def test_a_staging_target_the_guard_does_not_allow_is_refused_before_anything_starts(self):
+        judge = mock.Mock()
+        judge.decide.return_value = mock.Mock(verdict="deny", target_id=None)
+        for command, extra in (("schemathesis", ("--spec", "openapi.json")), ("cats", ("--spec", "openapi.json")),
+                               ("hurl", ("--file", "ok.hurl"))):
+            rc, _ = self.main(command, "--run", RUN, "--target", STAGING, *extra, judge=judge)
+            self.assertEqual(rc, 4, command)
+        self.assertEqual(self.egress_calls, [])
+        self.assertEqual([a for a in self.seen if a[:2] == ["docker", "run"] or "qa_guard.py" in " ".join(a[:3])], [])
+        self.assertFalse((self.run_dir / "api").exists())
+
+    # ---- Hurl never gets the bridge
+
+    def test_hurl_never_gets_the_bridge_network(self):
+        tails = []
+        for target in (STAGING, BASE, "http://localhost:%d/" % PORT, "https://shop.example.test"):
+            tails.append(" ".join(self.tail(self.hurl_dry(target, "--role", "alice"))))
+        tails.append(" ".join(self.tail(self.hurl_dry(STAGING, files=("ok.hurl", "post.hurl")))))
+        for text in tails:
+            self.assertNotIn("--network bridge", text)
+            self.assertNotIn("bridge", text)
+        self.assertIn("--network " + EGRESS_IN, tails[0])
+        self.assertIn("--network container:qa-%s-fwd" % RUN, tails[1])
+        # a target that the run's sandbox does not publish is refused instead of falling back to bridge
+        for target in ("http://localhost/", "http://127.0.0.1:1/", "http://[::1]:%d/" % PORT):
+            self.seen.clear()
+            rc, _ = self.main("hurl", "--run", RUN, "--target", target, "--file", "ok.hurl", judge=allow_all())
+            self.assertIn(rc, (2, 4), target)
+            self.assertEqual([a for a in self.seen if a[:2] == ["docker", "run"] or "qa_guard.py" in " ".join(a[:3])], [])
+        with self.assertRaises(ValueError):
+            provision.docker_argv("hurl", [], lock=provision.load_lock(), network="bridge")
+        self.assertEqual(provision.BRIDGE_OK, frozenset({"trivy", "osv-scanner"}))
+
+    def test_hurl_on_staging_uses_the_proxy_flag_and_the_internal_network(self):
+        argv = self.hurl_dry(STAGING, "--role", "alice")
+        args = self.after_image(argv, "ghcr.io/orange-opensource/hurl@")
+        self.assertEqual(args[args.index("--proxy") + 1], PROXY)                              # Hurl 8.1.0: -x, --proxy
+        self.assertEqual(args[args.index("--variable") + 1], "base_url=" + STAGING)
+        self.assertEqual(args[args.index("--delay") + 1], "500")                              # the staging target's 2 rps
+        self.assertEqual(argv[argv.index("--class") + 1], "observe")
+        self.assertEqual(argv[argv.index("--target") + 1], STAGING)
+        rc, out = self.main("hurl", "--run", RUN, "--target", STAGING, "--file", "ok.hurl", "--role", "alice", judge=allow_all())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([c[0] for c in self.egress_calls], ["start", "stop"])
+        self.assertEqual(self.egress_calls[0][2], [egress.Allowed("shop.example.test", 80)])
+        info = json.loads((self.run_dir / "api/hurl/1/invocation.json").read_text())
+        self.assertEqual(info["target"], STAGING)
+        self.assertNotIn("tok-alice-example", json.dumps(self.seen))
+
+    # ---- a tool with no proxy flag
+
+    def test_a_tool_without_a_proxy_flag_is_refused_for_staging(self):
+        for tool, command, extra in (("cats", "cats", ("--spec", "openapi.json")), ("schemathesis", "schemathesis", ("--spec", "openapi.json")),
+                                     ("hurl", "hurl", ("--file", "ok.hurl"))):
+            flags = {k: v for k, v in api_cmd.PROXY_FLAGS.items() if k != tool}
+            err = io.StringIO()
+            self.seen.clear()
+            with mock.patch.dict(api_cmd.PROXY_FLAGS, flags, clear=True), mock.patch("sys.stderr", err):
+                rc, _ = self.main(command, "--run", RUN, "--target", STAGING, *extra, judge=allow_all())
+            self.assertEqual(rc, 4, tool)
+            self.assertIn(tool, err.getvalue())
+            self.assertIn("proxy", err.getvalue())
+            self.assertEqual(self.egress_calls, [], tool)                                   # nothing started: the refusal comes first
+            self.assertEqual([a for a in self.seen if a[:2] == ["docker", "run"] or "qa_guard.py" in " ".join(a[:3])], [], tool)
+            self.assertFalse((self.run_dir / "api").exists(), tool)
+        # the run's own sandbox needs no proxy, so the same table entry is not needed there
+        with mock.patch.dict(api_cmd.PROXY_FLAGS, {}, clear=True):
+            self.assertEqual(self.main("cats", "--run", RUN, "--service", "web", "--port", "3000", "--spec", "openapi.json", "--dry-run")[0], 0)
+            self.assertEqual(self.main("schemathesis", "--run", RUN, "--target", BASE, "--spec", "openapi.json", "--dry-run",
+                                       judge=allow_all())[0], 0)
+
+    def test_every_tool_that_can_run_on_staging_has_a_proxy_flag_with_a_cited_source(self):
+        self.assertEqual(set(api_cmd.PROXY_FLAGS), {"schemathesis", "cats", "hurl"})
+        self.assertEqual(api_cmd.PROXY_FLAGS["schemathesis"]("http://p.example.test:3128"), ["--proxy", "http://p.example.test:3128"])
+        self.assertEqual(api_cmd.PROXY_FLAGS["hurl"]("http://p.example.test:3128"), ["--proxy", "http://p.example.test:3128"])
+        self.assertEqual(api_cmd.PROXY_FLAGS["cats"]("http://p.example.test:3128"), ["--proxyHost", "p.example.test", "--proxyPort", "3128"])
+
+    # ---- what a run leaves
+
+    def test_the_invocation_records_the_target_and_no_service(self):
+        for command, extra, tool in (("schemathesis", ("--spec-path", "/openapi.json"), "schemathesis"),
+                                     ("cats", ("--spec", "openapi.json", "--role", "alice"), "cats")):
+            rc, out = self.main(command, "--run", RUN, "--target", STAGING + "/", *extra, judge=allow_all())
+            self.assertEqual(rc, 0, out)
+            info = json.loads((self.run_dir / "api" / tool / "1/invocation.json").read_text())
+            self.assertEqual((info["target"], info["service"], info["port"]), (STAGING + "/", None, None), tool)
+            self.assertNotIn("tok-", json.dumps(info))
+        info = json.loads((self.run_dir / "api/cats/1/invocation.json").read_text())
+        self.assertEqual((info["spec"], info["role"]), ("openapi.json", "alice"))
+
+    def test_the_container_of_a_staging_run_is_labelled_for_its_tool(self):
+        for command, extra, tool in (("schemathesis", ("--spec", "openapi.json"), "schemathesis"), ("cats", ("--spec", "openapi.json"), "cats"),
+                                     ("hurl", ("--file", "ok.hurl"), "hurl")):
+            tail = self.tail(json.loads(self.main(command, "--run", RUN, "--target", STAGING, *extra, "--dry-run", judge=allow_all())[1]))
+            labels = [tail[i + 1] for i, w in enumerate(tail) if w == "--label"]
+            self.assertIn("deep-qa.run=" + RUN, labels)
+            self.assertIn("deep-qa.tool=" + tool, labels)
 
 
 if __name__ == "__main__":

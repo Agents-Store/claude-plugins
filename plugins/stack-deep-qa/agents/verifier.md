@@ -40,7 +40,8 @@ The orchestrator's message gives you:
 - What to verify: for the web surface a flow id `FLOW`, whose candidates are in `candidates/web-$FLOW.json` with ids such as
   `WEB-1a2b3c4d`; for the API surface candidate ids such as `API-1a2b3c4d`; for dynamic security candidate ids such as
   `DAST-1a2b3c4d`.
-- For an API replay that is a Hurl file, `BASE`, the origin of the run's sandbox service.
+- For an API replay that is a Hurl file, `BASE`: the origin the replay prints as `target` when it prints one (a staging host), else the origin
+  of the run's sandbox service.
 
 Each Bash call starts in a fresh shell. Put `SKILLS=...`, `ROOT=...` and `RUN=...` at the top of every command. If one of
 them or what to verify is missing, stop and say so. A `SEC-` candidate is a static one: it belongs to the triager, not to
@@ -101,7 +102,7 @@ command line, and never build a JSON object from it in a shell variable.
 python3 "$SKILLS/api-qa/scripts/api_results.py" --root "$ROOT" replay --run "$RUN" --candidate "$ID"
 ```
 
-The answer is `{"hurl": path}` (plus `"roles"` for `bola`) or `{"argv": [...]}`. Before each attempt of a replay that is
+The answer is `{"hurl": path}` (plus `"target"` when the run recorded one, and `"roles"` for `bola`) or `{"argv": [...]}`. Before each attempt of a replay that is
 not a plain GET, return the sandbox to its first state, and stop and report if that fails:
 
 ```bash

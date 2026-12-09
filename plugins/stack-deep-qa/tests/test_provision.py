@@ -544,7 +544,8 @@ class Hardening(unittest.TestCase):
                 provision.docker_argv("noir", [], lock=LOCK, **bad)
         with self.assertRaises(ValueError):                                  # a scanner never gets a network
             provision.docker_argv("schemathesis", [], lock=LOCK, network="bridge")
-        self.assertIn("--network bridge", " ".join(provision.docker_argv("hurl", [], lock=LOCK, network="bridge")))
+        with self.assertRaises(ValueError):                                  # Hurl reaches a staging host through the proxy, never `bridge`
+            provision.docker_argv("hurl", [], lock=LOCK, network="bridge")
 
     def test_every_container_has_cpu_and_memory_caps(self):
         argv = provision.docker_argv("syft", ["--version"], lock=LOCK)
@@ -743,8 +744,12 @@ class Hardening(unittest.TestCase):
             argv = provision.docker_argv("noir", [], lock=LOCK, mounts=[provision.Mount(Path("/tmp/src"), "/s", mode)])
             self.assertIn("/tmp/src:/s:" + mode, argv)
 
-    def test_bridge_is_for_hurl_and_the_database_updates_only(self):
-        self.assertEqual(provision.BRIDGE_OK, frozenset({"hurl", "trivy", "osv-scanner"}))
+    def test_bridge_is_for_the_database_updates_only(self):
+        self.assertEqual(provision.BRIDGE_OK, frozenset({"trivy", "osv-scanner"}))
+        self.assertNotIn("hurl", provision.BRIDGE_OK)
+        self.assertIn("hurl", provision.SCAN_NET_TOOLS)                              # its two routes: the forwarder and the egress network
+        for network in ("container:qa-%s-fwd" % RUN, "qa-%s_egress_in" % RUN):
+            self.assertIn("--network " + network, " ".join(provision.docker_argv("hurl", [], lock=LOCK, network=network)))
         for name in LOCK["tools"]:
             if LOCK["tools"][name]["source"] != "docker":
                 continue

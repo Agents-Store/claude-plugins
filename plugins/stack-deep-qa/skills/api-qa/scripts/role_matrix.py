@@ -869,7 +869,7 @@ def _record(root: Path, run_id: str, started: float, *, code: int, results: int,
 
 
 def _base_of(value: str) -> Tuple[str, str, int]:
-    base, host, port = api_cmd.hurl_target(value)
+    base, host, port = api_cmd.target_origin(value)
     if urlsplit(base).path:
         raise Stop(2, "--base is an http(s) origin: no path")
     return base, host, port

@@ -1,9 +1,18 @@
 """The command layer of the api-qa surface: Schemathesis, CATS, Hurl, and HAR to OpenAPI.
 
-`schemathesis` and `cats` run only against the run's local Compose sandbox in this version: `--service` and `--port`
-must name a port in `runs/<run>/env.json`, the container joins the run's forwarder (`container:qa-<run>-fwd`) and
-reaches the app on the same loopback URL as the host. Staging and production come with plan 3 (exit 4). `hurl`
-checks every file before it runs (`check_hurl`): a request may only address `{{base_url}}`, an `[Options]` key outside
+`schemathesis` and `cats` take `(--service S --port P | --target URL)`. `--service` and `--port` name a port in
+`runs/<run>/env.json` of the run's own Compose sandbox. `--target` is an http(s) origin: the run's own sandbox when it is one of
+that sandbox's published loopback ports, otherwise a host the guard allows for the action (`active-scan`), which is reached only
+through the run's egress proxy (`scanrun.choose_route`). Every scanner container gets exactly one route to its target:
+
+- the run's sandbox: `--network container:qa-<run>-fwd`, the app at the same loopback URL as the host, no proxy;
+- a staging or production host: `--network qa-<run>_egress_in` (an internal network, no route and no host-side gateway) and the
+  tool's own proxy option (`PROXY_FLAGS`), pointing at `qa-<run>-egress:3128`; Squid allows the `host:port` pairs the guard allowed
+  and nothing else. A tool with no such option is refused for staging (exit 4) before anything starts. No tool gets `bridge`.
+
+`hurl` takes `--target` the same way: the run's sandbox through the forwarder, anything else through the proxy. A loopback address
+that is not a port of the sandbox is refused (exit 4), as is a host the guard does not allow. `hurl` checks every file before it runs
+(`check_hurl`): a request may only address `{{base_url}}`, an `[Options]` key outside
 `HURL_ALLOWED_OPTIONS`, a redefinition of `base_url` and a method outside `HURL_METHODS` are refused, and the class of
 the guard call follows the methods. The checked bytes are copied into the run folder and that copy is mounted.
 Every file argument (`--spec`, `--file`, `--har`) must lie inside the project once its links are followed (`cmdkit.file_arg`; exit 2
@@ -11,18 +20,21 @@ otherwise): a file from elsewhere is copied into the project first.
 `har2openapi` touches no network: it runs mitmproxy2swagger in two passes and never passes `-e`, `--examples` or
 `--headers`, which would copy bodies and headers that may hold tokens.
 
-Every network action is `qa_guard.py run` at the class it needs. Roles come from `scope.yml`: only the `token`
+Every network action is `qa_guard.py run` at the class it needs, so ownership proof, approvals and the scope's classes are the
+guard's decision and nothing here relaxes them. Roles come from `scope.yml`: only the `token`
 reference is read there and its value comes from the environment, never from a file in the project. The value
 reaches a tool in a mode-0600 file outside `.deep-qa/` (WFC auth file, Hurl secrets file), or, for CATS, in the
 environment of the guard child; argv, `invocation.json` and every log carry names only. Each real run writes into
-`runs/<run>/api/<tool>/<n>/` and starts with `invocation.json`. `--dry-run` prints the guard command as a JSON list
-and creates nothing.
+`runs/<run>/api/<tool>/<n>/` and starts with `invocation.json` (`service` and `port`, or `target`). `--dry-run` prints the guard
+command as a JSON list and creates and starts nothing.
 
-Every tool container carries the run label (`deep-qa.run=<run>`, as `sandbox.py` labels its own), the guard gets `--timeout` a
-little under the runner's so a timeout stops the container, and a run that ends in exit 124 removes the run's tool containers.
+Every tool container carries the run and tool labels (`deep-qa.run=<run>`, `deep-qa.tool=<tool>`, as `sandbox.py` labels its own), the
+guard gets `--timeout` a little under the runner's so a timeout stops the container, and a run that ends in exit 124, or in which the
+runner raised, removes the run's container of that tool before the egress proxy and its networks go (`scanrun.session`).
 
 Exit codes: 0 the tool ran (its own exit code is in the printed JSON), 2 usage, 3 / 4 / 124 / 125 / 126 / 127 the
-guard did not run the tool, 4 also a refused Hurl file, an installed tool or sandbox that is missing, 5 bad state.
+guard did not run the tool, 4 also a refused Hurl file, a target with no route, a tool with no proxy option, an installed tool or
+sandbox that is missing, 5 bad state.
 """
 from __future__ import annotations
 
@@ -47,8 +59,9 @@ from common import guarded, paths, pace_for, role_token, write_json_atomic  # no
 from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402,F401
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
-import qa_guard  # noqa: E402
+import qa_guard  # noqa: E402,F401
 import sandbox  # noqa: E402
+import scanrun  # noqa: E402
 import targets  # noqa: E402
 from scope import TargetError  # noqa: E402
 from secret_file import private_file  # noqa: E402
@@ -81,8 +94,30 @@ HURL_ALLOWED_OPTIONS = (
     "compressed", "connect-timeout", "fail-with-body", "http1.0", "http1.1", "http2", "http2-prior-knowledge", "http3",
     "ipv4", "ipv6", "limit-rate", "max-redirs", "max-time", "no-header", "no-jsonpath-coercion", "skip", "tls-max", "tls-min")
 HURL_REFUSED_OPTIONS = tuple(key for key in HURL_ALL_OPTIONS if key not in HURL_ALLOWED_OPTIONS)
-SANDBOX_ONLY = "active scans run in the local sandbox in this version; staging and production come with plan 3"
+NO_SANDBOX_PORT = ("the run's own sandbox publishes no such service port (sandbox.py up, then sandbox.py ports); "
+                   "a staging or production host is passed as --target URL")
+ACTIVE_SCAN = "active-scan"
 PHASES = ("examples", "coverage", "fuzzing", "stateful")
+
+
+def _host_port_flags(proxy: str) -> List[str]:
+    host, port = cmdkit.proxy_parts(proxy)
+    return ["--proxyHost", host, "--proxyPort", str(port)]
+
+
+# The proxy option of each tool that may run against a host that is not the run's sandbox: the arguments that point it at the egress
+# proxy `http://qa-<run>-egress:3128`. Read at the pins (see the references):
+# - Schemathesis 4.34.4: `--proxy URL`, "Set the proxy for all network requests" (`src/schemathesis/cli/options.py` `PROXY`); the schema
+#   fetch takes it too (`config/_projects.py` `schema_request_kwargs`, `proxies`).
+# - CATS 15.6.0: `--proxyHost` and `--proxyPort` (`src/main/java/com/endava/cats/args/AuthArguments.java`; an HTTP `Proxy` handed to the
+#   OkHttp client in `io/ServiceCaller.java`).
+# - Hurl 8.1.0: `-x, --proxy <[PROTOCOL://]HOST[:PORT]>` (`docs/manual/hurl.md`; `packages/hurl/src/cli/options/commands.rs` `proxy()`).
+# A tool that is not in this table has no proxy option and is refused for staging: the internal network gives it no route anyway.
+PROXY_FLAGS = {
+    "schemathesis": lambda proxy: ["--proxy", proxy],
+    "cats": _host_port_flags,
+    "hurl": lambda proxy: ["--proxy", proxy],
+}
 # `qa_guard.py run` refuses with 125 only, and its executor adds 124, 126 and 127; every other code is the tool's own
 # (Hurl: 3 a runtime error, 4 a failed assertion; Schemathesis, CATS: 1 failures found) and is a result, not a refusal
 GUARD_CODES = (124, 125, 126, 127)
@@ -245,8 +280,61 @@ def _sandbox_base(root: Path, run_id: str, service: str, port: int) -> str:
     env = _sandbox(root, run_id)
     host = _host_ports(env).get(service, {}).get(str(port)) if env is not None else None
     if host is None:
-        raise Stop(4, SANDBOX_ONLY)
+        raise Stop(4, NO_SANDBOX_PORT)
     return "http://%s:%d" % (sandbox.LOOPBACK, host)
+
+
+def _judge(root: Path, run_id: str):
+    """The guard's own judge for this run: what it allows is what the egress proxy lets through (patchable in tests)."""
+    return scanrun.judge_for(root, run_id)
+
+
+class Aim:
+    """Where one tool run is pointed: the URL the tool is given (`base`, no trailing slash), the route its container takes to it
+    (`scanrun.Route`: the run's forwarder, or the egress proxy), and what `invocation.json` records (`service` and `port`, or `target`)."""
+
+    def __init__(self, base: str, route: "scanrun.Route", service: Optional[str] = None, port: Optional[int] = None,
+                 target: Optional[str] = None) -> None:
+        self.base, self.route, self.service, self.port, self.target = base, route, service, port, target
+
+    @property
+    def names(self) -> Dict[str, object]:
+        return {"service": self.service, "port": self.port, "target": self.target}
+
+    def proxy_arguments(self, tool: str) -> List[str]:
+        """The tool's own arguments that point it at the egress proxy: none for the run's sandbox, `PROXY_FLAGS[tool]` for a
+        staging route. Stop 4 for a tool with no proxy option (refused before anything starts)."""
+        if self.route.proxy is None:
+            return []
+        flags = PROXY_FLAGS.get(tool)
+        if flags is None:
+            raise Stop(4, "%s has no proxy option, so it cannot be sent to a host outside the run's sandbox: its container would have "
+                          "no route (use the run's own sandbox, or another tool)" % tool)
+        try:
+            return list(flags(self.route.proxy))
+        except ValueError as exc:
+            raise Stop(5, "the egress proxy address is not usable: %s" % plain_text(str(exc), 120))
+
+
+def _aim_target(root: Path, run_id: str, scope, value: str, action_class: str) -> Aim:
+    """The route to `--target`: the run's sandbox (a loopback port it publishes) or the egress proxy for a host the guard allows
+    for `action_class`. Stop 2 for a value that is no plain http(s) origin, 4 for a target with no route."""
+    base, _host, _port = target_origin(value)
+    route = scanrun.choose_route(root, run_id, scope, [base + "/"], action_class, _judge(root, run_id))
+    return Aim(base, route, target=value)
+
+
+def _aim(root: Path, args: argparse.Namespace, scope, action_class: str) -> Aim:
+    """Where `schemathesis` and `cats` aim: `--service` and `--port` (the run's sandbox) or `--target`."""
+    target = getattr(args, "target", None)
+    if target is not None:
+        if args.port is not None:
+            raise Stop(2, "--port goes with --service; --target is the whole address")
+        return _aim_target(root, args.run, scope, target, action_class)
+    if args.service is None or args.port is None:
+        raise Stop(2, "--service and --port go together (or pass --target URL)")
+    base = _sandbox_base(root, args.run, args.service, args.port)
+    return Aim(base, scanrun.Route("sandbox", "container:" + sandbox.forwarder_name(args.run), None), args.service, args.port)
 
 
 def _role_token(scope, name: str, environ: Mapping[str, str]) -> str:
@@ -301,8 +389,10 @@ class _Run:
         self.root, self.args, self.tool, self.folder, self.env, self.timeout = root, args, tool, folder, env, timeout
 
 
-def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, str, str]], build) -> int:
-    """Create the private files, run the guard command `build(all mounts)`, remove the files, print the result."""
+def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, str, str]], build,
+            live: Optional["scanrun.Session"] = None) -> int:
+    """Create the private files, run the guard command `build(all mounts)`, remove the files, print the result. `live` is the
+    session of the run's route: it learns the guard's exit code, so a runner that raised leaves the container to be removed."""
     import contextlib
     with contextlib.ExitStack() as stack:
         extra = []
@@ -310,6 +400,8 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
             extra.append(Mount(stack.enter_context(private_file(content, suffix=suffix)), dst, "ro"))
         argv = build(list(mounts) + extra)
         code, out, err = RUNNER(argv, env=run.env, cwd=str(run.root), timeout=run.timeout)
+        if live is not None:
+            live.code = code
     if code == 124:                       # the guard or the runner timed out: whatever container of this run still stands goes
         sandbox.remove_tool_containers(run.root, _run_of(run), RUNNER)
     with secrets_scrub.active(run.root):
@@ -346,9 +438,10 @@ def _guard_env(environ: Mapping[str, str], **extra: str) -> Dict[str, str]:
     return env
 
 
-def _run_labels(run_id: str) -> Dict[str, str]:
-    """The label every tool container carries, as `sandbox.py` labels its own: `status` lists it and `down` removes it."""
-    return {sandbox.LABEL: run_id}
+def _run_labels(run_id: str, tool: str) -> Dict[str, str]:
+    """The labels every tool container carries, as `sandbox.py` labels its own: `status` lists it, `down` removes it, and the tool
+    label lets `scanrun.session` remove this tool's container alone."""
+    return scanrun.labels(run_id, tool)
 
 
 def _run_of(run: "_Run") -> str:
@@ -364,11 +457,16 @@ def _private_stand_ins(private: Sequence[Tuple[bytes, str, str]]) -> List[Mount]
     return [Mount(Path(_PRIVATE), dst, "ro") for _content, dst, _suffix in private]
 
 
-def _dispatch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, str, str]], build) -> int:
+def _dispatch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, str, str]], build, route: "scanrun.Route",
+              lock: dict) -> int:
+    """A dry run shows the command; a real run starts the egress proxy of a staging route, runs it with the route's network,
+    and cleans up whatever the result (`scanrun.session`: the tool's container first, then the proxy and its networks).
+    `build(all mounts, network)` is the guard command for that network."""
     if run.args.dry_run:
-        _show(build(list(mounts) + _private_stand_ins(private)))
+        _show(build(list(mounts) + _private_stand_ins(private), route.network))
         return 0
-    return _launch(run, mounts, private, build)
+    with scanrun.session(run.root, _run_of(run), route, lock=lock, runner=RUNNER, tool=run.tool) as live:
+        return _launch(run, mounts, private, lambda all_mounts: build(all_mounts, live.network), live)
 
 
 # ---------------------------------------------------------------- schemathesis
@@ -376,8 +474,10 @@ def _dispatch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes,
 def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = _need_run(root, args.run)
     lock = _lock()
-    base = _sandbox_base(root, args.run, args.service, args.port)
     scope = _scope(root)
+    aim = _aim(root, args, scope, ACTIVE_SCAN)
+    base = aim.base
+    proxy_arguments = aim.proxy_arguments(SCHEMATHESIS_TOOL)
     peers = [p for p in (args.peers or "").split(",") if p]
     if args.peers is not None and (len(peers) < 2 or len(set(peers)) != len(peers)):
         raise Stop(2, "--peers names at least two different roles")
@@ -429,19 +529,18 @@ def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str,
             arguments += [flag, str(value)]
     for operation in operations:
         arguments += ["--include-name", operation]
-    network = "container:" + sandbox.forwarder_name(args.run)
+    arguments += proxy_arguments
 
-    def build(all_mounts: Sequence[Mount]) -> List[str]:
+    def build(all_mounts: Sequence[Mount], network: str) -> List[str]:
         command = provision.docker_argv(SCHEMATHESIS_TOOL, arguments, lock=lock, network=network, mounts=all_mounts,
-                                        workdir=OUT_DIR, labels=_run_labels(args.run))
-        return _guard(root, base + "/", "active-scan", args.run, command, SCAN_TIMEOUT)
+                                        workdir=OUT_DIR, labels=_run_labels(args.run, SCHEMATHESIS_TOOL))
+        return _guard(root, base + "/", ACTIVE_SCAN, args.run, command, SCAN_TIMEOUT)
 
     if not dry:
         _need_image(root, SCHEMATHESIS_TOOL, lock, environ)
-        _write_invocation(folder, SCHEMATHESIS_TOOL, service=args.service, port=args.port, **where,
-                          role=args.role, peers=peers)
+        _write_invocation(folder, SCHEMATHESIS_TOOL, **aim.names, **where, role=args.role, peers=peers)
     return _dispatch(_Run(root, args, SCHEMATHESIS_TOOL, folder, _guard_env(environ), SCAN_TIMEOUT),
-                     mounts, private, build)
+                     mounts, private, build, aim.route, lock)
 
 
 def _relative(root: Path, path: Path) -> str:
@@ -464,8 +563,10 @@ def _cats_dir(lock: dict, environ: Mapping[str, str], dry: bool) -> Path:
 def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = _need_run(root, args.run)
     lock = _lock()
-    base = _sandbox_base(root, args.run, args.service, args.port)
     scope = _scope(root)
+    aim = _aim(root, args, scope, ACTIVE_SCAN)
+    base = aim.base
+    proxy_arguments = aim.proxy_arguments(CATS_TOOL)
     token = _role_token(scope, args.role, environ) if args.role else None
     spec = _file_arg(root, args.spec, "--spec", MAX_SPEC_BYTES)
     name = _container_name(spec, "--spec")
@@ -484,22 +585,22 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         arguments += ["--paths", ",".join(paths_list)]
     if token is not None:
         arguments += ["-H", "Authorization=$$" + AUTH_ENV]
-    network = "container:" + sandbox.forwarder_name(args.run)
+    arguments += proxy_arguments
 
-    def build(all_mounts: Sequence[Mount]) -> List[str]:
+    def build(all_mounts: Sequence[Mount], network: str) -> List[str]:
         command = provision.docker_argv(CATS_IMAGE, arguments, lock=lock, network=network, mounts=all_mounts,
                                         env_names=(AUTH_ENV,) if token is not None else (), workdir=OUT_DIR,
-                                        labels=_run_labels(args.run))
-        return _guard(root, base + "/", "active-scan", args.run, command, SCAN_TIMEOUT)
+                                        labels=_run_labels(args.run, CATS_TOOL))
+        return _guard(root, base + "/", ACTIVE_SCAN, args.run, command, SCAN_TIMEOUT)
 
     env = _guard_env(environ)
     if token is not None and not dry:
         env[AUTH_ENV] = "Bearer " + token
-    names = dict(service=args.service, port=args.port, spec=_relative(root, spec), role=args.role, peers=[])
+    names = dict(**aim.names, spec=_relative(root, spec), role=args.role, peers=[])
     if not dry:
         _need_image(root, CATS_IMAGE, lock, environ)
         _write_invocation(folder, CATS_TOOL, **names)
-    code = _dispatch(_Run(root, args, CATS_TOOL, folder, env, SCAN_TIMEOUT), mounts, [], build)
+    code = _dispatch(_Run(root, args, CATS_TOOL, folder, env, SCAN_TIMEOUT), mounts, [], build, aim.route, lock)
     if not dry and folder.is_dir():
         # CATS empties its report folder before it writes its own files (live run, CATS 15.6.0): write the invocation again
         _write_invocation(folder, CATS_TOOL, **names)
@@ -508,8 +609,8 @@ def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
 
 # ---------------------------------------------------------------- hurl
 
-def hurl_target(value: str) -> Tuple[str, str, int]:
-    """`(base URL without a trailing slash, host, port)` of a Hurl target; Stop 2 for anything but a plain http(s)
+def target_origin(value: str) -> Tuple[str, str, int]:
+    """`(base URL without a trailing slash, host, port)` of a `--target`; Stop 2 for anything but a plain http(s)
     origin."""
     try:
         parts = urlsplit(value)
@@ -533,7 +634,7 @@ def on_sandbox(root: Path, run_id: str, host: str, port: int) -> bool:
 def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = _need_run(root, args.run)
     lock = _lock()
-    base, host, port = hurl_target(args.target)
+    target_origin(args.target)
     files: List[Tuple[Path, str, bytes]] = []
     cls = "observe"
     for item in args.file:
@@ -553,9 +654,11 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         cls = "mutate" if kind == "mutate" else cls
         files.append((path, name, data))
     scope = _scope(root)
+    aim = _aim_target(root, args.run, scope, args.target, cls)     # the sandbox's forwarder or the egress proxy, never `bridge`
+    base = aim.base
+    proxy_arguments = aim.proxy_arguments(HURL_TOOL)
     token = _role_token(scope, args.role, environ) if args.role else None
     delay_ms = -(-60000 // _per_minute(scope, base))               # Hurl waits this long before each request
-    network = "container:" + sandbox.forwarder_name(args.run) if on_sandbox(root, args.run, host, port) else "bridge"
     dry = args.dry_run
     n, folder = _out_dir(run_dir, HURL_TOOL, create=not dry)
     inputs = folder / "in"
@@ -571,21 +674,23 @@ def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     if token is not None:
         private.append((("token=%s\n" % token).encode("utf-8"), CONFIG_DIR + "/secrets.env", ".env"))
         arguments += ["--secrets-file", CONFIG_DIR + "/secrets.env"]
+    arguments += proxy_arguments
     arguments += ["%s/%s" % (IN_DIR, name) for _path, name, _data in files]
 
-    def build(all_mounts: Sequence[Mount]) -> List[str]:
+    def build(all_mounts: Sequence[Mount], network: str) -> List[str]:
         command = provision.docker_argv(HURL_TOOL, arguments, lock=lock, network=network, mounts=all_mounts,
-                                        workdir=OUT_DIR, labels=_run_labels(args.run))
+                                        workdir=OUT_DIR, labels=_run_labels(args.run, HURL_TOOL))
         return _guard(root, args.target, cls, args.run, command, HURL_TIMEOUT)
 
     if not dry:
         _need_image(root, HURL_TOOL, lock, environ)
         # `paths` are the project paths of the files, in the order of `spec`: two flow files of one name in different folders get
         # different candidate ids (`api_results` keys a failed assert by path and line)
-        _write_invocation(folder, HURL_TOOL, service=None, port=None, spec=[name for _p, name, _d in files],
+        _write_invocation(folder, HURL_TOOL, **aim.names, spec=[name for _p, name, _d in files],
                           paths=[_relative(root, path) for path, _n, _d in files],
-                          role=args.role, peers=[], target=args.target, cls=cls)
-    return _dispatch(_Run(root, args, HURL_TOOL, folder, _guard_env(environ), HURL_TIMEOUT), mounts, private, build)
+                          role=args.role, peers=[], cls=cls)
+    return _dispatch(_Run(root, args, HURL_TOOL, folder, _guard_env(environ), HURL_TIMEOUT), mounts, private, build,
+                     aim.route, lock)
 
 
 # ---------------------------------------------------------------- HAR to OpenAPI
@@ -670,12 +775,15 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(func=func)
         return p
 
-    def sandbox_args(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--service", required=True, help="a service of the run's sandbox")
-        p.add_argument("--port", required=True, type=int, help="the service's container port, as sandbox.py ports lists it")
+    def aim_args(p: argparse.ArgumentParser) -> None:
+        where = p.add_mutually_exclusive_group(required=True)
+        where.add_argument("--target", metavar="URL", help="an http(s) origin: a port of the run's sandbox, or a host the guard allows "
+                           "(reached through the egress proxy)")
+        where.add_argument("--service", help="a service of the run's sandbox (with --port)")
+        p.add_argument("--port", type=int, help="the service's container port, as sandbox.py ports lists it (with --service)")
 
-    p = command("schemathesis", "property-based API tests against the sandbox", cmd_schemathesis)
-    sandbox_args(p)
+    p = command("schemathesis", "property-based API tests against the sandbox or a staging host", cmd_schemathesis)
+    aim_args(p)
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument("--spec", metavar="FILE", help="an OpenAPI file, relative to the project")
     group.add_argument("--spec-path", metavar="PATH", help="where the app serves its schema, such as /openapi.json")
@@ -688,15 +796,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--operation", action="append", metavar="NAME", help="'METHOD /path'; repeat for several")
     p.add_argument("--dry-run", action="store_true", help="print the guard command as JSON and create nothing")
 
-    p = command("cats", "CATS contract fuzzing against the sandbox", cmd_cats)
-    sandbox_args(p)
+    p = command("cats", "CATS contract fuzzing against the sandbox or a staging host", cmd_cats)
+    aim_args(p)
     p.add_argument("--spec", required=True, metavar="FILE", help="an OpenAPI file, relative to the project")
     p.add_argument("--role", help="a role of scope.yml: every request carries its token")
     p.add_argument("--paths", metavar="LIST", help="only these contract paths, comma-separated")
     p.add_argument("--dry-run", action="store_true", help="print the guard command as JSON and create nothing")
 
-    p = command("hurl", "run checked Hurl files", cmd_hurl)
-    p.add_argument("--target", required=True, metavar="URL", help="the origin the files call as {{base_url}}")
+    p = command("hurl", "run checked Hurl files against the sandbox or a staging host", cmd_hurl)
+    p.add_argument("--target", required=True, metavar="URL", help="the origin the files call as {{base_url}}: a port of the run's "
+                   "sandbox, or a host the guard allows (reached through the egress proxy)")
     p.add_argument("--file", required=True, action="append", metavar="FILE", help="a Hurl file; repeat for several")
     p.add_argument("--role", help="a role of scope.yml: its token is {{token}} in the files")
     p.add_argument("--dry-run", action="store_true", help="print the guard command as JSON and create nothing")

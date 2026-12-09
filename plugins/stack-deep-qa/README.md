@@ -39,7 +39,7 @@ Each surface skill runs only through the guard, and each leaves finding candidat
 | Surface | Skill | What it runs | Where |
 |---|---|---|---|
 | Web | `web-qa` | `playwright-cli` explores the app as a user; flows become Playwright specs; specs run under a fixture that enforces the scope's origins; failures become candidates; a healer may change locators and waits, never an assertion | the project's Compose app in the sandbox, or a target the scope lists |
-| API | `api-qa` | an OpenAPI spec (found, or drafted from a HAR with `mitmproxy2swagger`); Schemathesis and CATS against the sandbox; Hurl flows for replays and role checks | Schemathesis and CATS only on the sandbox; Hurl on the sandbox or a listed target |
+| API | `api-qa` | an OpenAPI spec (found, or drafted from a HAR with `mitmproxy2swagger`); Schemathesis and CATS against the sandbox or a staging host; Hurl flows for replays and role checks | the sandbox, or a host the guard allows (an ownership proof for an active scan), reached only through the run's egress proxy |
 | Security (static) | `security-qa` | twelve Opengrep rules of our own, OSV-Scanner, Syft, Trivy, zizmor, Betterleaks and TruffleHog, then triage | the project's files, offline, in containers with no network, a read-only root and the source mounted read-only; no scope needed |
 
 Dynamic security (scanners against a running target) is not in this version.
@@ -164,10 +164,10 @@ Read these before trusting a run.
 - **Rate-limit state.** Rate-limit and back-off state is per run, and the agent can delete it. Plan 3 moves it.
 - `run` checks the URLs and IP literals on the wrapped command line. It does not see bare host names, network ranges or target lists inside files that an argument names.
 - The hash chain detects accidental and naive edits: an edited or removed entry in the middle of a ledger. It does not show a cut-off tail. An actor who can write the file can recompute every hash. On Claude Code, the hook's `ask` on ledger writes is what protects it.
-- **IP-literal redirect.** The guard reads command lines, not responses, so it cannot see a target in scope answering with a redirect to an IP literal (a private or metadata address). The browser's host-resolver rule lists every scope host, IP literals included, and sends every other name or address nowhere, so a hop out of the scope fails there; Hurl files may not set `location` or `location-trusted`. A tool that follows redirects by itself is held only by the sandbox's internal network, which is why Schemathesis and CATS run only against the sandbox in this version. A scope that lists an IP-literal host lets the browser reach that address on purpose.
+- **IP-literal redirect.** The guard reads command lines, not responses, so it cannot see a target in scope answering with a redirect to an IP literal (a private or metadata address). The browser's host-resolver rule lists every scope host, IP literals included, and sends every other name or address nowhere, so a hop out of the scope fails there; Hurl files may not set `location` or `location-trusted`. A tool that follows redirects by itself is held only by the network: its container joins an internal network, and a redirect to a host or port the guard did not allow gets nothing from the egress proxy, which carries only the allowed `host:port` pairs. A scope that lists an IP-literal host lets the browser reach that address on purpose.
 - **MCP tools the plugin does not wrap.** The plugin adds no MCP server, and the guard cannot see MCP calls. A Playwright or browser MCP server that the human configured acts outside the guard and its ledger; `web-qa` allows it only as an observe-only fallback with `--isolated` and the scope's origins, and those origin lists are a convenience, not a control.
 - **The `playwright-cli` config is not a boundary.** Its `allowedOrigins` list does not cover redirects, as its own README says. The boundary is the guard wrapper around every call, the route policy of the spec fixture (origins, WebSockets, service workers) and the host-resolver rule. A bare `playwright-cli` call outside the guard is not logged, and in Claude Code the hook asks before it.
-- **Scanner request rate.** The guard's token bucket counts one action per wrapped run, not one per request. The rate of Schemathesis, CATS and Hurl comes from the tool's own flags, set from the slowest scope rate that covers the target, and nothing else slows a scanner down. They run only inside the sandbox; network-level limits for anything else arrive with plan 3.
+- **Scanner request rate.** The guard's token bucket counts one action per wrapped run, not one per request. The rate of Schemathesis, CATS and Hurl comes from the tool's own flags, set from the slowest scope rate that covers the target, and nothing else slows a scanner down. They run against the run's own sandbox, or against a host the guard allows: that host is reached only through the run's egress proxy, on an internal network with no other route, with the tool's own proxy option (never `bridge`).
 - **Consent inside a wrapper.** The hook recognises `--yes` only as one whole word in a plain command. It does not read it inside `qa_guard.py run -- ...` or `python3 -m codify`, so on those forms the rule in the skill (ask the human first) is the only barrier.
 - **Static scans are only as good as their rules.** Our twelve Opengrep rules matched their samples on a real binary, but they are twelve rules, and every scanner flag was run live only against a small demo project. Treat a clean static scan as "nothing found by these rules", not as "no vulnerability".
 
@@ -199,10 +199,11 @@ Release-binary tools (Opengrep and CATS) install on Linux hosts only (x86_64 and
 exits 4 and says so, and an image-based tool needs only Docker. On macOS with Docker Desktop the Docker-based tools run, but those two
 do not install.
 
-Without a Compose file in the project, `sandbox.py up` exits 2 and Schemathesis and CATS exit 4 (they run only against the Compose
-sandbox in this version). Still available: the web surface and Hurl against a running target that the scope lists (the web explorer
-and `api_cmd.py hurl --target URL`), the static scanners, and the report. Not available: Schemathesis, CATS and any flow that needs
-the project's app started and reset by the sandbox.
+Without a Compose file in the project, `sandbox.py up` exits 2 and Schemathesis and CATS exit 4 when given `--service` and `--port`
+(there is no sandbox port). Still available: the web surface and Hurl against a running target that the scope lists (the web explorer
+and `api_cmd.py hurl --target URL`), Schemathesis and CATS with `--target URL` against a host the guard allows (through the egress proxy,
+with the guard's ownership proof for an active scan), the static scanners, and the report. Not available: any flow that needs the
+project's app started and reset by the sandbox.
 
 The doctor reports these, plus Java, KVM, disk, memory and the remote hosts, as capabilities of each surface and installs nothing.
 

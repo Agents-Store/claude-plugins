@@ -1,12 +1,12 @@
 ---
 name: api-qa
-description: "API QA of a local sandbox: find or make an OpenAPI spec, run Schemathesis, CATS and Hurl flows behind the guard, turn their output into finding candidates, replay them. Use for 'fuzz my API', 'run Schemathesis', 'test BOLA between two roles'."
+description: "API QA of the run's sandbox or a staging host: find or make an OpenAPI spec, run Schemathesis, CATS and Hurl flows behind the guard, turn their output into finding candidates, replay them. Use for 'fuzz my API', 'run Schemathesis', 'test BOLA between two roles'."
 ---
 
 # api-qa
 
 The API surface of a deep QA run. It runs Schemathesis (property-based tests from an OpenAPI spec), CATS (contract
-fuzzing) and Hurl flows against the run's local Compose sandbox, turns what they report into finding candidates, and
+fuzzing) and Hurl flows against the run's local Compose sandbox or a staging host, turns what they report into finding candidates, and
 writes the cheapest replay of each candidate for the verifier. The orchestrator is [deep-qa](../deep-qa/SKILL.md); the
 guard ([qa-guard](../qa-guard/SKILL.md)) is the only door to the network.
 
@@ -18,7 +18,7 @@ from `sandbox.py ports`). One run keeps its API files in `.deep-qa/runs/<run>/ap
 
 | Path | What it is |
 |---|---|
-| `<tool>/<n>/` | one tool run (`schemathesis`, `cats`, `hurl`): `invocation.json`, the tool's own output, a masked `run.log` |
+| `<tool>/<n>/` | one tool run (`schemathesis`, `cats`, `hurl`): `invocation.json` (`service` and `port`, or `target`), the tool's own output, a masked `run.log` |
 | `hurl/<n>/in/` | the Hurl files exactly as they were checked and run |
 | `replay/<id>.hurl` | a replay of one candidate |
 | `matrix/` | the role matrix (`matrix.json`), its cell files (`hurl/<cell>.hurl`) and what `run` found (`results.json`) |
@@ -26,9 +26,15 @@ from `sandbox.py ports`). One run keeps its API files in `.deep-qa/runs/<run>/ap
 
 ## Rules
 
-- **Active scans stay in the sandbox.** `schemathesis` and `cats` send hostile input; in this version they run only
-  against a port of the run's own Compose sandbox (`sandbox.py up`, then `sandbox.py ports`), and `api_cmd.py` exits 4
-  for anything else. A staging or production target is never scanned from here.
+- **One route to the target, and the guard decides.** `schemathesis` and `cats` send hostile input; `hurl` sends what its files
+  say. Each takes the run's own Compose sandbox (`--service` and `--port`, as `sandbox.py ports` lists them, or `--target` of one of its
+  loopback ports) or a host the guard allows (`--target https://staging.example.test`). The sandbox is reached through the run's
+  forwarder. Any other host is reached only through the run's egress proxy, which carries exactly the `host:port` pairs the guard
+  allowed for that action: the container joins an internal network with no other route and the tool's own proxy option points at
+  the proxy. Schemathesis and CATS are `active-scan`, so a staging host needs what the guard asks of any active scan (an ownership
+  proof, the scope's classes, a confirmed scope); a production host also needs an approval. The wrapper never relaxes that: when the
+  guard does not allow the host `api_cmd.py` exits 4 and starts nothing. A loopback address that is not a sandbox port, an IP literal,
+  a host outside the scope and a third-party host are refused (exit 4). No tool gets `bridge`.
 - **A role is a `token: ${VAR}` reference in `scope.yml`.** The value is read from the environment and reaches a tool in
   a private file or in the guard child's environment, never on a command line, in a Hurl file or in a log. A Hurl file
   writes the credential as `{{token}}`.
@@ -40,8 +46,8 @@ from `sandbox.py ports`). One run keeps its API files in `.deep-qa/runs/<run>/ap
 
 1. **Spec.** Use the app's own OpenAPI file, or the path where the app serves it (`--spec-path`). Without one, build a
    draft from a HAR the web exploration recorded: see [no-spec](references/no-spec.md).
-2. **Sandbox and tools.** The sandbox is up, the scope covers the sandbox URL, the roles have tokens. Install each tool
-   after the human agreed:
+2. **Sandbox and tools.** The sandbox is up (or, for a staging host, the scope covers it and the guard has its ownership proof),
+   the scope covers the URL, the roles have tokens. Install each tool after the human agreed:
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/sandbox.py" --root "$ROOT" up --run "$RUN"
@@ -57,6 +63,13 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" schemathesis --r
 python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" schemathesis --run "$RUN" --service "$SERVICE" --port 3000 --spec openapi.json --peers alice,bob --checks object_level_authorization
 ```
 
+   Against a staging host pass `--target` instead of `--service` and `--port`; everything else is the same. The run starts the
+   egress proxy for that host and removes it with its networks when the tool ends:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" schemathesis --run "$RUN" --target https://staging.example.test --spec openapi.json --role alice --max-examples 50 --seed 1
+```
+
 4. **CATS**, one contract at a time, after Schemathesis. See [cats](references/cats.md).
 
 ```bash
@@ -69,6 +82,9 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" cats --run "$RUN
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" hurl --run "$RUN" --target "$BASE" --file flows/orders.hurl --role alice
 ```
+
+   `$BASE` is the sandbox's loopback origin, or a staging origin the guard allows: Hurl reaches the first through the forwarder and the
+   second through the proxy (`--proxy`), never over `bridge`.
 
 6. **Candidates.** Read each tool folder; `--dir` must be inside `runs/<run>/api/`:
 
@@ -85,7 +101,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_results.py" --root "$ROOT" replay --run
 ```
 
 A Hurl replay prints `{"hurl": path}` (and `"roles"` for `bola`: the one role that was served, never the object's owner; run the file with
-`api_cmd.py hurl --file <path> --role <role>`). Any other replay prints `{"argv": [...]}`, an `api_cmd.py` command with its arguments as a list. Its elements come from the target's
+`api_cmd.py hurl --file <path> --role <role>`). When the run recorded a `target` the replay prints it too (`"target"`): run the file with
+`--target` of that origin, so it takes the same route again. Any other replay prints `{"argv": [...]}`, an `api_cmd.py` command with its arguments as a list. Its elements come from the target's
 spec and a tool's output, so the list never goes through a shell and is never pasted into a command line as text (a path may hold
 `$`, `(`, `;`, `&`, `'` or `*`). A program executes the list from the project root; the replay's JSON is piped straight into it:
 
@@ -96,7 +113,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_results.py" --root "$ROOT" replay --run
 A `cats` candidate replays as `cats ... --paths <its path>` (only CATS has its fuzzers); an `http-5xx`,
 `ignored-auth` or `bola` candidate on POST, PUT or PATCH with a Schemathesis invocation and a seed replays as the seeded
 `schemathesis` command (with `--peers` for `bola`), because a Hurl file keeps no body; all other oracles replay as
-`schemathesis`. Every `schemathesis` replay passes `--checks` with the candidate's own check. A `bola` candidate with no known `actor`
+`schemathesis`. A command that repeats a run of a staging host carries the same `--target`, not `--service` and `--port`. Every `schemathesis` replay passes `--checks` with the candidate's own check. A `bola` candidate with no known `actor`
 also replays as the seeded `schemathesis` command, which compares both peers itself. A role-matrix candidate (step 8) replays as
 `role_matrix.py check` for its cell; it prints `{"reproduced": ...}` (and `completed`) instead of a tool folder.
 
@@ -156,7 +173,7 @@ candidate is not replayed, because a role token in it would not reproduce the re
 
 | Script | 0 | 2 | 3 | 4 | 5 | 125 |
 |---|---|---|---|---|---|---|
-| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file | the guard asks for an approval | not a sandbox port, tool or image missing, a refused Hurl file | bad state | the guard refused to start |
+| `api_cmd.py` | the tool ran (its own exit code is in the printed JSON) | usage, bad role or file, bad `--target` | the guard asks for an approval | no route to the target (not a sandbox port, the guard does not allow the host, an IP literal), a tool with no proxy option for a staging host, tool or image missing, a refused Hurl file, the egress proxy did not start | bad state | the guard refused to start |
 | `api_results.py candidates` | written | usage, folder outside `api/` | | | no input could be read | |
 | `api_results.py replay` | printed | usage, a candidate that cannot be replayed safely | | | | |
 | `role_matrix.py` | built, recorded, shown, run, checked | usage, no cell, a base or role that cannot be used | | a failed reset, a missing image, a write check off the sandbox | a damaged matrix | the guard's code for a cell (124-127) |

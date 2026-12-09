@@ -1,8 +1,8 @@
 # Schemathesis
 
 Schemathesis 4.34.4 (tag `v4.34.4` of `schemathesis/schemathesis`, pinned in `tools.lock.json`) runs from its container
-image, behind the guard at class `active-scan`, against a port of the run's sandbox. Source paths below are relative to the
-repository root at that tag.
+image, behind the guard at class `active-scan`, against a port of the run's sandbox or a staging host. Source paths below are
+relative to the repository root at that tag.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" schemathesis --run "$RUN" --service "$SERVICE" --port 3000 --spec-path /openapi.json --role alice --operation "GET /orders/{orderId}" --seed 7
@@ -10,6 +10,13 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" schemathesis --r
 
 `--port` is the service's container port as `sandbox.py ports` lists it; the container joins the run's forwarder and
 reaches the app on the same loopback URL as the host. `--spec FILE` and `--spec-path PATH` are exclusive.
+
+`--target URL` replaces `--service` and `--port` (the two forms are exclusive, one is required). A loopback origin that is one of the
+sandbox's published ports takes the route above. Any other host goes through `scanrun.choose_route`: the guard must allow it for
+`active-scan` (an ownership proof, the scope's classes, a confirmed scope; for production also an approval), the run starts its Squid
+egress proxy for exactly that `host:port`, and the container joins `qa-<run>_egress_in` with `--proxy http://qa-<run>-egress:3128`. The
+schema fetched by `--spec-path` goes through the same proxy. The proxy and its two networks are removed when the run ends, after the
+tool's container. `--dry-run` shows the command and starts nothing.
 `--spec` names a file inside the project (a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`): it is mounted read-only and
 `invocation.json` records its path relative to the project, which a later `--spec` resolves to the same file. `--spec-path` is where the app serves
 its schema (`/openapi.json`) and is recorded as `spec_path`, never beside `spec`.
@@ -20,7 +27,8 @@ its schema (`/openapi.json`) and is recorded as `spec_path`, never beside `spec`
 |---|---|---|
 | `--config-file PATH` (before `run`) | a `schemathesis.toml` written in the run folder, only when `--peers` is given | `cli/commands/__init__.py` |
 | `run LOCATION` | the mounted spec, or the base URL plus `--spec-path` | `cli/commands/run/__init__.py` |
-| `-u/--url` | the sandbox's loopback base URL | `cli/options.py` BASE_URL |
+| `-u/--url` | the sandbox's loopback base URL, or the `--target` origin | `cli/options.py` BASE_URL |
+| `--proxy URL` | only for a staging host: `http://qa-<run>-egress:3128`. "Set the proxy for all network requests"; the schema fetch (`schema_request_kwargs`, `proxies`) and every test request take it, so no request leaves outside the proxy | `cli/options.py` `PROXY`; `config/_projects.py` `schema_request_kwargs`, `proxy_for` (read at the tag `v4.34.4`) |
 | `--report json,ndjson,junit` and `--report-dir /out` | the report files; the NDJSON is the one `api_results.py` reads | `cli/options.py`; `config/_report.py` (`ReportFormat`, files are `<format>-<timestamp>.<ext>`) |
 | `--rate-limit N/m` | `N` is the scope target's requests per second times 60; the slowest covering target wins, the default rate when none covers it | `cli/options.py`; `core/rate_limit.py` |
 | `--auth-wfc FILE`, `--auth-wfc-user NAME` | the role's token as a `Bearer` header in a private mode-0600 JSON file mounted at `/cfg/auth.json`; the user is `--role` | `cli/options.py`; `docs/guides/auth.md` |
@@ -91,6 +99,9 @@ from a real run: ids are short placeholders, and request headers are unsanitized
 credential to find.
 
 ## Replays
+
+A run with `--target` records `target` (and `service` and `port` as null) in `invocation.json`; its replay passes `--target` with the
+same value, so the same route is chosen again. A run of `--service` and `--port` replays with those.
 
 A replay of a Schemathesis candidate passes `--operation 'METHOD /path'`, `--seed` and `--checks` with the candidate's own check
 (`not_a_server_error`, `ignored_auth`, `object_level_authorization`, ...), plus `--peers` for `bola`. POST, PUT and PATCH candidates of

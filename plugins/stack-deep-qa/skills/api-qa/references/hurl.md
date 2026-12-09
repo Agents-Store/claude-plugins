@@ -8,7 +8,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" hurl --run "$RUN
 ```
 
 The guard class follows the methods in the files: `observe` for GET, HEAD and OPTIONS only, otherwise `mutate`. The target must be
-a plain http(s) origin; a sandbox origin joins the run's forwarder network, any other target uses the bridge network. A
+a plain http(s) origin. A port of the run's sandbox joins the run's forwarder network. Any other host must be one the guard allows for the
+files' class (a host that is in the scope; a third-party origin is not served): the run starts its egress proxy for that `host:port`,
+the container joins `qa-<run>_egress_in` and Hurl gets `--proxy http://qa-<run>-egress:3128`. Hurl never gets the `bridge` network, and a
+loopback address that is not a sandbox port is refused with exit 4 (it would be this host's own service). A
 file must live inside the project (a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`): it is checked and copied to `runs/<run>/api/hurl/<n>/in/`, and the copy is what runs.
 
 ## The gate every file passes (`api_cmd.check_hurl`)
@@ -36,6 +39,7 @@ file must live inside the project (a file elsewhere is refused with exit 2: copy
 |---|---|---|
 | `--test`, `--jobs 1` | test mode, one file at a time | `packages/hurl/src/cli/options/commands.rs` |
 | `--variable base_url=URL` | the target origin | same |
+| `-x, --proxy URL` | only for a host outside the sandbox: `http://qa-<run>-egress:3128`. "Use the specified proxy" (it also reads `http_proxy`, `https_proxy` and `all_proxy`, which the container does not have); `proxy` in a file's `[Options]` stays refused by the gate | `docs/manual/hurl.md` (`#proxy`); `packages/hurl/src/cli/options/commands.rs` `proxy()`, read at the tag `8.1.0` |
 | `--delay MS` | milliseconds before each request: 60000 divided by the scope's requests per minute, rounded up | `commands.rs` `delay()`; `docs/manual/hurl.md` |
 | `--report-json /out` | writes `report.json` and `store/` into the run folder | `commands.rs`; `packages/hurl/src/report/json/mod.rs` |
 | `--secrets-file /cfg/secrets.env` | `token=<value>` in a private mode-0600 file mounted read-only; the value is redacted from reports | `commands.rs`; `docs/manual/hurl.md` |
@@ -63,6 +67,8 @@ assert and gives no candidate; read the run log for it. The candidate records `s
 `HTTP *` and an `[Asserts]` section (`status < 500`; `status >= 400` without credentials; `status >= 400` with
 `Authorization: Bearer {{token}}`), and nothing else: the host is `{{base_url}}`, only the path and query of the original request
 are kept (square brackets such as `ids[]=1` included), no body is kept, and the credential is `{{token}}`. A `bola` replay prints
+`"target"` when the run's `invocation.json` recorded one: run the file with `hurl --target` of that origin and it takes the same route again.
+A `bola` replay prints
 `"roles"`: only the candidate's `actor`, the role that was served another role's object. Run the file with that `--role` and never
 as the object's owner, who is always served and would always "reproduce". A POST, PUT or PATCH candidate with a Schemathesis invocation and a seed is not replayed as a Hurl file (no body is kept): it gets
 the seeded `schemathesis` command instead. For `hurl-assert` the replay is the checked input itself, so captures that earlier entries made still happen.

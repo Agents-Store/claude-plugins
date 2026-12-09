@@ -81,8 +81,8 @@ run, var/run and boot folders at the root) or anything under them. Every contain
 update, carries the value `unscoped`. The network is one of:
 
 - `none`, the default and the only choice of every static scanner;
-- `bridge`, only for `hurl` against a remote target (until it moves behind the egress proxy, see `environment.md`) and for the `update-db`
-  runs of `trivy` and `osv-scanner`;
+- `bridge`, only for the `update-db` runs of `trivy` and `osv-scanner` (`provision.BRIDGE_OK`); no scanner and not Hurl, which reaches a
+  remote target through the egress proxy (see `environment.md`);
 - `container:qa-<run id>-fwd`, to share the loopback forwarder of a run's sandbox, only for `schemathesis`,
   `debian-slim` (the CATS runtime) and `hurl`;
 - `qa-<run id>_qa_scan`, the internal network of that run's Compose project, only for the forwarder container

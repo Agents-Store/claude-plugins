@@ -14,7 +14,7 @@ description: |
   Context: The run has a local Compose sandbox and an OpenAPI spec, and the plan has an API task.
   user: "Explore the API surface. ROOT, RUN and SKILLS as before, SERVICE is web, PORT is 3000, SPEC is openapi.json, roles alice and bob."
   assistant: "I'll dispatch the explorer for the API surface; it will run the API tools behind the guard and write api candidates."
-  <commentary>The API explorer works only against the run's own sandbox and writes candidates under the run folder, for the verifier to replay.</commentary>
+  <commentary>The API explorer works against the run's own sandbox, or a target the guard allows, and writes candidates under the run folder, for the verifier to replay.</commentary>
   </example>
 tools: Bash, Read, Grep, Glob, Write, Edit
 color: cyan
@@ -86,7 +86,8 @@ python3 "$SKILLS/web-qa/scripts/pw_project.py" --root "$ROOT" test --run "$RUN" 
 python3 "$SKILLS/web-qa/scripts/pw_results.py" --root "$ROOT" candidates --run "$RUN" --flow "$FLOW" --report "$PROJECT"/results/"$FLOW"-*.json
 ```
 
-   For `api`, in the sandbox only: `api_cmd.py` for Schemathesis, CATS and Hurl flows, then one reading per tool folder
+   For `api`: `api_cmd.py` for Schemathesis, CATS and Hurl flows (the sandbox's service and port, or `--target` of a host the guard
+   allows), then one reading per tool folder
    (`--tool` is `schemathesis`, `cats` or `hurl`; the example reads the first Schemathesis run):
 
 ```bash
@@ -108,7 +109,8 @@ python3 "$SKILLS/qa-guard/scripts/qa_guard.py" --root "$ROOT" ledger append --ru
 
 - Every command that sends traffic to a target goes through the guard: you call `qa_guard.py run` yourself for the
   browser tool, and the scripts `pw_project.py` and `api_cmd.py` wrap it. The class is what the action does; when
-  unsure, use the higher one. API scans run only against the run's own sandbox.
+  unsure, use the higher one. API scans run against the run's own sandbox, or against a target the guard allows, which they reach
+  only through the run's egress proxy; when the guard does not allow it, stop that tool and report it.
 - You never write `scope.yml`, anything under `approvals/`, a confirmation, or the ledger file. The one ledger path is
   the `ledger append` command of the skills.
 - You never pass `--yes`, install a tool or approve anything: the human agrees, not you. A step that needs it goes to

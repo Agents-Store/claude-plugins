@@ -24,7 +24,8 @@ auth, CATS authentication bypass and security headers) carries `evidence`: the m
 (header names only) in `evidence/api/<tool>/<sig16>.json` of the run.
 
 `replay` turns a candidate into the cheapest repeat that can reproduce it. A Hurl file `runs/<run>/api/replay/<id>.hurl` for
-`http-5xx`, `ignored-auth`, `bola` and `hurl-assert` (`{"hurl": path}`, plus `"roles"` for `bola`: only the candidate's `actor`,
+`http-5xx`, `ignored-auth`, `bola` and `hurl-assert` (`{"hurl": path}`, plus `"target"` when the run's `invocation.json` recorded
+one (a staging host, or a sandbox port given as a URL: run it with `api_cmd.py hurl --target` of that origin), plus `"roles"` for `bola`: only the candidate's `actor`,
 the role that was served, never the owner, who always gets a 2xx and would always "reproduce"; a `bola` candidate with no known
 actor replays as the seeded Schemathesis command, which compares both peers itself); a role-matrix candidate replays as
 `role_matrix.py check` for its cell; a replay file names the
@@ -33,7 +34,9 @@ is written. Otherwise an `api_cmd.py` command line (`{"argv": [...]}`): a `cats`
 `invocation.tool` `cats`) replays as `cats ... --paths <its path>`, since only CATS has its fuzzers; an `http-5xx`,
 `ignored-auth` or `bola` candidate on POST, PUT or PATCH that has a Schemathesis invocation and a seed replays as the seeded
 `schemathesis` command (a Hurl file would carry no body), with `--peers` from `invocation.peers` for `bola`; every other
-oracle replays as `schemathesis`. Every `schemathesis` command passes `--checks` with the candidate's own check name.
+oracle replays as `schemathesis`. Every `schemathesis` command passes `--checks` with the candidate's own check name. A command
+carries `--service` and `--port` when the run recorded a sandbox service, `--target` (the same value) when it recorded a target; an
+invocation with both, or with a target that is not a plain http(s) origin, is refused.
 
 Everything read here is untrusted: tool output and candidate files are bounded in size, nesting, line length and number
 of results, strict UTF-8, read only from regular files that are not symlinks, and every text passes `secrets_scrub.scrub` (`masking.mask_text` plus the role and target secret values).
@@ -899,9 +902,12 @@ def _replay_hurl(candidate: Dict[str, Any], cid: str, run_dir: Path) -> dict:
         check_hurl(text)
     except Refused as exc:
         raise ValueError("the replay file is refused by the Hurl gate: %s" % exc) from None
+    target = _invocation_target(_dict(candidate.get("invocation")))
     out = Path(run_dir) / "api" / "replay" / (cid + ".hurl")
     _write_text(out, text)
     result: Dict[str, Any] = {"hurl": str(out)}
+    if target is not None:
+        result["target"] = target                           # the origin the run used: `api_cmd.py hurl --target` repeats it, route included
     if oracle not in ("hurl-assert", "bola") and TOKEN_REFERENCE in text:
         result["variables"] = ["token"]                       # the file reads {{token}}: run it with --role
     if oracle == "bola":
@@ -955,28 +961,57 @@ def _hurl_original(candidate: Dict[str, Any], run_dir: Path) -> str:
         raise ValueError("the Hurl input is not UTF-8") from None
 
 
+def _invocation_target(invocation: Dict[str, Any]) -> Optional[str]:
+    """The `target` an `invocation.json` recorded (the `--target` of the run), or None when the run used a sandbox service. It must
+    still be a plain http(s) origin (no user-info, query or fragment, no white space, not an option); ValueError otherwise, so a
+    damaged value never reaches a command line."""
+    target = invocation.get("target")
+    if target is None:
+        return None
+    text = _need_text(target, "invocation.target", 300)
+    try:
+        parts = urlsplit(text)
+        parts.port
+    except ValueError:
+        raise ValueError("invocation.target is an http(s) origin") from None
+    if (parts.scheme not in ("http", "https") or not parts.hostname or parts.username is not None or parts.password is not None
+            or parts.query or parts.fragment or not text.isascii() or any(c.isspace() for c in text)):
+        raise ValueError("invocation.target is an http(s) origin")
+    return text
+
+
 def _invocation_args(candidate: Dict[str, Any], run_id: str, command: str, *, file_only: bool) -> List[str]:
-    """`api_cmd.py <command> --run --service --port (--spec | --spec-path) [--role]`, every value validated.
+    """`api_cmd.py <command> --run (--service --port | --target) (--spec | --spec-path) [--role]`, every value validated.
+
+    A run of the sandbox recorded `service` and `port`; a run of a staging or production host (or of a sandbox port given as a URL)
+    recorded `target`, and its replay passes the same `--target`, so the route is chosen again from the same origin. Both at once, or
+    neither, is refused.
 
     `file_only`: the command takes a spec file only (`cats`), so `spec_path` is refused."""
     invocation = _dict(candidate.get("invocation"))
     if not invocation:
         raise ValueError("the candidate carries no invocation to repeat")
-    service = invocation.get("service")
-    if not isinstance(service, str) or _NAME.fullmatch(service) is None:
-        raise ValueError("invocation.service is not a service name")
-    port = invocation.get("port")
-    if isinstance(port, str) and port.isascii() and port.isdigit():
-        port = int(port)
-    if _int(port) is None or not 0 < port < 65536:
-        raise ValueError("invocation.port is not a port number")
+    target = _invocation_target(invocation)
+    argv = [sys.executable, "-B", str(_HERE / "api_cmd.py"), command, "--run", run_id]
+    if target is not None:
+        if invocation.get("service") is not None or invocation.get("port") is not None:
+            raise ValueError("invocation names a target and a sandbox service")
+        argv += ["--target", target]
+    else:
+        service = invocation.get("service")
+        if not isinstance(service, str) or _NAME.fullmatch(service) is None:
+            raise ValueError("invocation.service is not a service name")
+        port = invocation.get("port")
+        if isinstance(port, str) and port.isascii() and port.isdigit():
+            port = int(port)
+        if _int(port) is None or not 0 < port < 65536:
+            raise ValueError("invocation.port is not a port number")
+        argv += ["--service", service, "--port", str(port)]
     has_spec, has_path = "spec" in invocation, "spec_path" in invocation
     if has_spec == has_path:
         raise ValueError("invocation names either spec or spec_path")
     if file_only and has_path:
         raise ValueError("this command takes a spec file, not a served spec path")
-    argv = [sys.executable, "-B", str(_HERE / "api_cmd.py"), command, "--run", run_id, "--service", service,
-            "--port", str(port)]
     if has_spec:
         argv += ["--spec", _need_text(invocation["spec"], "invocation.spec")]
     else:

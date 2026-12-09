@@ -15,6 +15,7 @@ from helpers import *  # noqa: F401,F403
 import api_cmd
 import api_results
 import app_model
+import egress
 import findings
 import role_matrix
 import sandbox
@@ -584,6 +585,13 @@ class Running(Project):
         self.target = FakeTarget()
         self.notes = []
         self.resets = []
+        self.egress_calls = []
+        judge = mock.Mock()                                              # the guard's own decision is tested in test_api_cmd.py
+        judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
+
+        def fake_start(root, run_id, allowed, **kw):
+            self.egress_calls.append(("start", list(allowed)))
+            return egress.Egress(egress.network_in(run_id), "http://%s:3128" % egress.proxy_name(run_id), egress.proxy_name(run_id))
 
         def reset(args):
             self.resets.append((args.root_path, args.run))
@@ -591,6 +599,9 @@ class Running(Project):
             print("sandbox reset: qa-" + args.run)
             return 0
         for patch in (mock.patch.object(api_cmd, "RUNNER", self.target.runner),
+                      mock.patch.object(api_cmd, "_judge", lambda root, run: judge),
+                      mock.patch.object(scanrun.egress, "start", fake_start),
+                      mock.patch.object(scanrun.egress, "stop", lambda root, run_id, runner=None: self.egress_calls.append(("stop",)) or 0),
                       mock.patch.object(sandbox, "cmd_reset", reset),
                       mock.patch.object(scanrun.static_scan, "_note", lambda root, run, detail: self.notes.append(dict(detail))),
                       mock.patch("sys.stderr", io.StringIO())):
@@ -1045,6 +1056,13 @@ class Sending(Running):
         self.assertEqual(code, 0, summary)
         self.assertEqual([c for c in self.target.calls if c["method"] != "GET"], [])           # not the run's own sandbox
         self.assertTrue(self.target.calls and all(c["target"] == STAGING for c in self.target.calls))
+        for argv in self.target.argvs[-len(self.target.calls):]:                          # every read cell goes through the egress proxy
+            tail = argv[argv.index("--") + 1:]
+            self.assertEqual(tail[tail.index("--network") + 1], "qa-%s_egress_in" % RUN)
+            self.assertEqual(tail[tail.index("--proxy") + 1], "http://qa-%s-egress:3128" % RUN)
+            self.assertNotIn("bridge", " ".join(tail))
+        self.assertEqual([c[0] for c in self.egress_calls], ["start", "stop"] * len(self.target.calls))
+        self.assertTrue(all(c[1] == [egress.Allowed("staging.example.test", 443)] for c in self.egress_calls if c[0] == "start"))
         self.assertEqual(self.resets, [])
         self.assertIn("read cells only", summary["writes"])
         self.assertIn("sandbox", self.rows(outcome="skipped")[0]["reason"])

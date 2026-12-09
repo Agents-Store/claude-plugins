@@ -510,6 +510,85 @@ class Replays(Base):
         del no_role["role"]
         self.assertNotIn("--role", api_results.replay(dict(cand, invocation=no_role), run_dir=self.run_dir)["argv"])
 
+    # ---- Task 11: a staging target replays to the same origin, through the same route
+
+    TARGET = "https://shop.example.test"
+    ST_TARGET = {"tool": "schemathesis", "service": None, "port": None, "target": TARGET, "spec": "docs/openapi.json", "role": "bob"}
+    CATS_TARGET = {"tool": "cats", "service": None, "port": None, "target": TARGET, "spec": "docs/openapi.json", "role": "bob"}
+
+    def test_replay_of_a_staging_candidate_targets_the_same_origin(self):
+        cand = self.cand(oracle="schema-violation", seed=7, invocation=self.ST_TARGET)
+        out = api_results.replay(cand, run_dir=self.run_dir)
+        self.assertEqual(set(out), {"argv"})
+        args = self.parsed(out)
+        self.assertEqual((args.command, args.target, args.service, args.port, args.spec, args.role, args.seed),
+                         ("schemathesis", self.TARGET, None, None, "docs/openapi.json", "bob", 7))
+        for flag in ("--service", "--port"):
+            self.assertNotIn(flag, out["argv"])                          # the same route again: choose_route decides it from the target
+        # a path on the origin, a served schema, a CATS contract and a seeded body-carrying candidate all keep the target as recorded
+        for invocation in (dict(self.ST_TARGET, target=self.TARGET + "/api/v2"), dict(self.ST_TARGET, target="http://shop.example.test:8080/")):
+            args = self.parsed(api_results.replay(dict(cand, invocation=invocation), run_dir=self.run_dir))
+            self.assertEqual(args.target, invocation["target"])
+        no_spec = {k: v for k, v in self.ST_TARGET.items() if k != "spec"}
+        args = self.parsed(api_results.replay(dict(cand, invocation=dict(no_spec, spec_path="/openapi.json")), run_dir=self.run_dir))
+        self.assertEqual((args.target, args.spec_path, args.spec), (self.TARGET, "/openapi.json", None))
+        cats = api_results.replay(self.cand(oracle="cats", route="GET /orders/{id}", rule_id="CheckSecurityHeadersFuzzer", seed=7,
+                                            invocation=self.CATS_TARGET), run_dir=self.run_dir)
+        args = self.parsed(cats)
+        self.assertEqual((args.command, args.target, args.service, args.spec, args.paths), ("cats", self.TARGET, None, "docs/openapi.json", "/orders/{id}"))
+        post = self.cand(oracle="http-5xx", route="POST /orders", seed=3, invocation=self.ST_TARGET,
+                         location={"method": "POST", "uri": "https://shop.example.test/orders"})
+        args = self.parsed(api_results.replay(post, run_dir=self.run_dir))
+        self.assertEqual((args.command, args.target, args.checks), ("schemathesis", self.TARGET, "not_a_server_error"))
+        both = self.cand(oracle="bola", seed=9, invocation=dict(self.ST_TARGET, peers=["alice", "bob"]))
+        args = self.parsed(api_results.replay(both, run_dir=self.run_dir))
+        self.assertEqual((args.target, args.peers), (self.TARGET, "alice,bob"))
+
+    def test_a_candidate_read_from_a_staging_run_replays_to_that_origin(self):
+        d = self.folder({"events.ndjson": (FIX / "schemathesis/events.ndjson").read_text(),
+                         "invocation.json": json.dumps({"schema": "deep-qa/api-invocation@1", "tool": "schemathesis", "service": None,
+                                                        "port": None, "target": self.TARGET, "spec": "openapi.json", "role": "alice",
+                                                        "peers": []})}, tool="schemathesis")
+        found = api_results.candidates("schemathesis", d, run_dir=self.run_dir)["candidates"]
+        self.assertTrue(found)
+        for c in found:
+            self.assertEqual(c["invocation"]["target"], self.TARGET)
+            self.assertNotIn("service", c["invocation"])
+            if c["oracle"] in ("schema-violation", "status-code", "use-after-free", "negative-data-accepted"):
+                self.assertEqual(self.parsed(api_results.replay(c, run_dir=self.run_dir)).target, self.TARGET)
+            elif c["oracle"] in ("http-5xx", "ignored-auth") and c["location"]["method"] in ("GET", "HEAD", "DELETE", "OPTIONS"):
+                out = api_results.replay(c, run_dir=self.run_dir)
+                self.assertEqual(out["target"], self.TARGET)                       # the Hurl file runs with `hurl --target` of the same origin
+                self.assertNotIn("shop.example", Path(out["hurl"]).read_text())
+
+    def test_a_hurl_replay_names_the_origin_the_run_used_and_an_old_invocation_names_none(self):
+        d = self.run_dir / "api/hurl/1"
+        (d / "in").mkdir(parents=True)
+        (d / "report.json").write_text((FIX / "hurl/report.json").read_text())
+        (d / "in/orders.hurl").write_text((FIX / "hurl/ok.hurl").read_text())
+        (d / "invocation.json").write_text(json.dumps({"schema": "deep-qa/api-invocation@1", "tool": "hurl", "service": None, "port": None,
+                                                       "spec": ["orders.hurl"], "paths": ["orders.hurl"], "role": None, "peers": [],
+                                                       "target": self.TARGET, "cls": "observe"}))
+        cand = api_results.candidates("hurl", d, run_dir=self.run_dir)["candidates"][0]
+        self.assertEqual(api_results.replay(cand, run_dir=self.run_dir)["target"], self.TARGET)
+        old = self.cand(invocation={"tool": "schemathesis", "service": "web", "port": 3000, "spec": "openapi.json"})
+        self.assertEqual(set(api_results.replay(old, run_dir=self.run_dir)), {"hurl"})        # a sandbox run: the caller names the base
+
+    def test_a_replay_refuses_a_target_that_is_not_a_plain_origin_or_that_has_a_sandbox_service_too(self):
+        base = self.cand(oracle="schema-violation", seed=7)
+        for patch in ({"target": "-x"}, {"target": "ftp://shop.example.test"}, {"target": "http://u:p@shop.example.test"},
+                      {"target": "https://shop.example.test/?a=1"}, {"target": "https://shop.example.test/#x"}, {"target": "shop.example.test"},
+                      {"target": ["https://shop.example.test"]}, {"target": "https://shop.example.test/a b"}, {"target": "https://"},
+                      {"target": "https://shop.example.test\nx"}, {"service": "web", "port": 3000}, {"service": "web"}, {"port": 3000}):
+            with self.assertRaises(ValueError, msg=str(patch)):
+                api_results.replay(dict(base, invocation=dict(self.ST_TARGET, **patch)), run_dir=self.run_dir)
+        with self.assertRaises(ValueError):
+            api_results.replay(self.cand(invocation=dict(self.ST_TARGET, target="-x")), run_dir=self.run_dir)        # nor in a Hurl replay
+        for bad in ({"target": "https://shop.example.test", "spec": ["a.hurl"]},):
+            with self.assertRaises(ValueError):                                                                  # a Hurl run cannot replay as Schemathesis
+                api_results.replay(dict(base, invocation=dict(self.ST_TARGET, **bad)), run_dir=self.run_dir)
+        self.assertFalse((self.run_dir / "api/replay").exists())
+
     def test_a_cats_candidate_is_recognised_by_its_invocation_tool_too(self):
         cand = self.cand(oracle="http-5xx", invocation=self.CATS)
         self.assertEqual(self.parsed(api_results.replay(cand, run_dir=self.run_dir)).command, "cats")

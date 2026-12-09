@@ -1,12 +1,16 @@
 # CATS
 
 CATS 15.6.0 (tag `cats-15.6.0` of `Endava/cats`, pinned in `tools.lock.json`) is a native binary that the guard runs inside a
-`debian-slim` container, mounted read-only at `/tools/cats`, at class `active-scan`, against a sandbox port. Source paths
-below are relative to the repository root at that tag.
+`debian-slim` container, mounted read-only at `/tools/cats`, at class `active-scan`, against a sandbox port or a staging host. Source
+paths below are relative to the repository root at that tag.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" cats --run "$RUN" --service "$SERVICE" --port 3000 --spec openapi.json --role alice --paths /orders,/orders/{orderId}
 ```
+
+`--target URL` replaces `--service` and `--port` (exclusive; one is required): a loopback port of the sandbox takes the forwarder, any
+other host must be one the guard allows for `active-scan` and is reached through the run's egress proxy (`qa-<run>_egress_in` and the
+two proxy options below). See [schemathesis](schemathesis.md) for the route.
 
 `--spec` names a file inside the project (a link that leads out does not count; a file elsewhere is refused with exit 2: copy it into the project first, for example under `.deep-qa/`); it is mounted read-only. `--paths` narrows the run to contract paths.
 
@@ -14,7 +18,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/api_cmd.py" --root "$ROOT" cats --run "$RUN
 
 | Flag | Meaning | Source |
 |---|---|---|
-| `-c/--contract`, `-s/--server` | the mounted spec and the sandbox base URL | `args/ApiArguments.java` |
+| `-c/--contract`, `-s/--server` | the mounted spec and the sandbox base URL, or the `--target` origin | `args/ApiArguments.java` |
+| `--proxyHost H`, `--proxyPort P` | only for a staging host: `qa-<run>-egress` and `3128`. CATS builds an HTTP `Proxy` from the two and gives it to its OkHttp client, so every request goes to the proxy (the contract is a local file, so nothing is fetched). CATS has no `--proxy` URL option and ignores `HTTP_PROXY` | `args/AuthArguments.java` (`isProxySupplied`, `getProxy`); `io/ServiceCaller.java` (`.proxy(authArguments.getProxy())`), read at the tag `cats-15.6.0` |
 | `--maxRequestsPerMinute` | the scope target's rate times 60 | `args/ApiArguments.java` |
 | `--profile security` | the security fuzzers | `args/FilterArguments.java`; `src/main/resources/fuzzer-profiles.yml` |
 | `--skipFuzzers A,B` | the payload-bomb fuzzers below (names are class names without `Fuzzer`) | `args/FilterArguments.java`; `util/ConsoleUtils.java` |

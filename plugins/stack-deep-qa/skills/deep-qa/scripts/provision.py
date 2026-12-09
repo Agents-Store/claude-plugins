@@ -51,7 +51,7 @@ MAX_EXTRACT_BYTES = 1073741824
 MAX_ARCHIVE_MEMBERS = 10000
 MAX_ARCHIVE_MEMBERS_CEILING = 100000    # what a lock entry may raise `max_members` to (the pinned Nuclei templates hold about 16000)
 MARKER = ".installed.json"
-BRIDGE_OK = frozenset({"hurl", "trivy", "osv-scanner"})   # Hurl against a remote target (until the egress proxy); the two `update-db` runs
+BRIDGE_OK = frozenset({"trivy", "osv-scanner"})            # the two `update-db` runs (database downloads); no scanner and no Hurl
 FORWARDER_TOOL = "python-slim"        # the run's loopback forwarder: the only image on the `qa-<run>_qa_scan` network
 # Images that may share the forwarder's network namespace (`container:qa-<run>-fwd`) to reach the sandbox's own target.
 # `debian-slim` is the image the CATS binary runs in, `zap` is OWASP ZAP, `nuclei` is Nuclei and `dalfox` confirms an XSS candidate. The same set may
