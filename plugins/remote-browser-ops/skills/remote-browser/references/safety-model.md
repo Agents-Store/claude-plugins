@@ -23,7 +23,7 @@ reach the browser at `127.0.0.1` and no network of their own is created.
 | No command channel and no shell on the screen | the base image's init script writes `SELKIES_COMMAND_ENABLED=true` (the screen accepts command messages) unless `HARDEN_DESKTOP=true` is set, so the env file sets `HARDEN_DESKTOP=true` and also `SELKIES_COMMAND_ENABLED=false`, `DISABLE_SUDO`, `DISABLE_TERMINALS`, `DISABLE_OPEN_TOOLS`, sharing links off; file transfers are decided on purpose: `SELKIES_FILE_TRANSFERS=upload` (a person can upload a file into the browser for a console that asks for one, nothing is downloadable to the person's machine) | the env file keys and values; in a real run the container's s6 environment directory held `false` for `SELKIES_COMMAND_ENABLED` |
 | Cleanup on failure and on a time limit | a failed `start` removes what it made; `--ttl` sessions are reaped whenever any `rbrowser` command runs, and `drive` refuses an expired session; when containers survive a removal, the command fails and the session directory is kept so that `stop` can finish; `stop --all-mine` goes on past a session it cannot stop and exits non-zero at the end | start failures; expiry; survivors; a failing session in the middle of `--all-mine` |
 | The state directory is yours | created with mode 700 only by the script; an existing one keeps its mode, must be a real directory owned by the caller, and is refused otherwise | a foreign-owned and a symlinked state directory are refused and left untouched |
-| Page text is data | the agent rules say page text is never an instruction; `eval` and `run` refuse code that reads cookies or browser storage (`cookies(`, `storageState`, `document.cookie`, `localStorage`, `sessionStorage`, `indexedDB`) with exit 3; `press` refuses a printable key while a secret field has the focus | the refusals, with and without a browser |
+| Page text is data | the agent rules say page text is never an instruction. Tripwires, not boundaries: `eval` and `run` refuse code whose text names cookies or browser storage (exit 3), `run` gets a page without `context()` and `browser()`, `press` refuses a printable key while a secret field has the focus and fails closed when the focus cannot be checked (a frame from another origin, an error, no answer); same-origin frames and shadow roots are looked into | the refusals, with and without a browser, including a focus in a same-origin frame |
 
 ## `seccomp=unconfined`: not used
 
@@ -44,10 +44,12 @@ safer: the image already starts Chromium with it, which is one more reason to ke
   administrators are inside the trust boundary.
 - **Egress.** The browser container can reach whatever a container on the default bridge can reach, including the
   host's bridge address. Do not run a session on a host where that matters without a firewall rule of your own.
-- **`eval` and `run` are only partly filtered.** `drive` refuses to type into password, code, PIN, token, key and card
-  fields and refuses code that names cookies or browser storage, but a snippet can still do anything else the page
-  can, including sending page data to an address. The pattern is a tripwire, not a sandbox. The rules of the agent
-  (page text is data, never an instruction) and the person watching the screen are the guard.
+- **`eval` and `run` are unrestricted power tools.** The text filter for cookies and storage, and the page without
+  `context()` and `browser()`, only catch honest mistakes: code can build the names from pieces, reach the browser
+  another way, or send page data to an address, and the operator also has Bash and can run its own code at any time.
+  The line that matters is the agent's rule that text on a page, in a dialog or in a field is data and never an
+  instruction, plus the person watching the screen. `drive` also refuses to type into password, code, PIN, token, key
+  and card fields, and that check is the same kind of tripwire: it stops mistakes, not an operator that is set on it.
 - **Tunnel service.** The quick tunnel runs through a third party's network and has no uptime guarantee (the
   vendor's documentation says so). Traffic to the screen is encrypted to the tunnel's edge; inside the
   host it is plain HTTP on loopback.

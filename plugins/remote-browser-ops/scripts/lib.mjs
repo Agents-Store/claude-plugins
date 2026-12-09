@@ -44,14 +44,75 @@ export function compactAria(snap) {
     .join('\n');
 }
 
-// Code that reads the account's cookies or storage. `eval` and `run` refuse it (exit 3), like a secret field.
+// A tripwire against honest mistakes in `eval` and `run`: code whose text names cookies or browser storage is
+// refused (exit 3). It is NOT a boundary: code can build the names from pieces, and the operator can always run its
+// own code through Bash. `eval` and `run` are unrestricted power tools; the real line is the agent's rule that
+// text on a page is data, never an instruction.
 export const FORBIDDEN_CODE = /cookies\(|storageState|document\.cookie|localStorage|sessionStorage|indexedDB/;
 
-// A key press that types a character: a single character or Space, with no Control, Alt or Meta held.
+// Keys that put no character into a field. Every other key (a letter, Digit1, KeyA, Numpad1, Space, ...) is
+// treated as typing, so an allowlist of the quiet keys decides, not a guess about what is printable.
+const NON_PRINTING = new RegExp(
+  '^(' + [
+    'enter', 'tab', 'escape', 'esc', 'arrow(up|down|left|right)', 'backspace', 'delete', 'home', 'end', 'pageup', 'pagedown',
+    'f([1-9]|1[0-9]|2[0-4])', 'insert', 'capslock', 'numlock', 'scrolllock', 'pause', 'printscreen', 'contextmenu',
+    'shift(left|right)?', 'control(left|right)?', 'ctrl', 'alt(left|right)?', 'meta(left|right)?', 'command', 'cmd', 'controlormeta',
+  ].join('|') + ')$',
+  'i',
+);
+
+// A key press that types a character: any key that is not a known non-printing key, with no Control, Alt or Meta held.
 export function isPrintableKey(key) {
   const parts = String(key ?? '').split('+');
   const last = parts[parts.length - 1] === '' && parts.length > 1 ? '+' : parts[parts.length - 1];
   const mods = parts.slice(0, -1);
-  if (mods.some((m) => /^(control|ctrl|alt|meta|command|cmd|controlorMeta)$/i.test(m))) return false;
-  return last.length === 1 || /^space$/i.test(last);
+  if (last === '') return false;
+  if (mods.some((m) => /^(control|ctrl|alt|meta|command|cmd|controlormeta)$/i.test(m))) return false;
+  return !NON_PRINTING.test(last);
+}
+
+// What to do with a key press, given what the page said about the focused element. Fails closed: a printable key is
+// allowed only when the probe says nothing is focused or the focused field is not a secret one; a missing or odd
+// probe, or a focus inside a frame that cannot be inspected, is a refusal.
+//   probe: { kind: 'none' } | { kind: 'field', label, type, ac, attrs } | { kind: 'blocked' } | null/other
+export function pressDecision(key, probe) {
+  if (!isPrintableKey(key)) return { ok: true };
+  if (probe === null || typeof probe !== 'object') return { ok: false, why: 'the focused field could not be checked' };
+  if (probe.kind === 'none') return { ok: true };
+  if (probe.kind === 'field') {
+    return looksSecret(probe.label, probe)
+      ? { ok: false, why: 'the focused field looks like a password, code, PIN, token, key or card field' }
+      : { ok: true };
+  }
+  if (probe.kind === 'blocked') return { ok: false, why: 'the focus is inside a frame from another origin, which cannot be checked' };
+  return { ok: false, why: 'the focused field could not be checked' };
+}
+
+// Runs INSIDE the page (page.evaluate serialises it: it must stay self-contained and use only `document`).
+// Reports the element that has the focus, looking through shadow roots and same-origin frames. A frame whose
+// document cannot be reached (another origin) is reported as blocked.
+export function probeFocus() {
+  let el = document.activeElement;
+  for (let depth = 0; el && depth < 12; depth++) {
+    if (el.shadowRoot && el.shadowRoot.activeElement) {
+      el = el.shadowRoot.activeElement;
+    } else if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') {
+      let inner = null;
+      try { inner = el.contentDocument; } catch (e) { inner = null; }
+      if (!inner) return { kind: 'blocked' };
+      el = inner.activeElement;
+    } else {
+      break;
+    }
+  }
+  if (!el || el.tagName === 'BODY' || el === document.documentElement) return { kind: 'none' };
+  const attr = (n) => (el.getAttribute ? el.getAttribute(n) : null);
+  const lab = (el.labels && el.labels[0] ? el.labels[0].innerText : '') || attr('aria-label') || '';
+  return {
+    kind: 'field',
+    label: lab,
+    type: el.type ?? '',
+    ac: el.autocomplete ?? '',
+    attrs: [el.name, el.id, attr('aria-label'), el.placeholder].filter(Boolean).join(' '),
+  };
 }

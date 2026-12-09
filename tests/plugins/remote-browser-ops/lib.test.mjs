@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 
 const here = path.dirname(new URL(import.meta.url).pathname);
 const libPath = process.env.RBO_LIB ?? path.join(here, '../../../plugins/remote-browser-ops/scripts/lib.mjs');
-const { looksSecret, SAFE_URL, cap, compactAria, FORBIDDEN_CODE, isPrintableKey } = await import(pathToFileURL(libPath).href);
+const { looksSecret, SAFE_URL, cap, compactAria, FORBIDDEN_CODE, isPrintableKey, pressDecision, probeFocus } = await import(pathToFileURL(libPath).href);
 
 test('a password input is refused whatever its label says', () => {
   assert.equal(looksSecret('Email', { type: 'password' }), true);
@@ -102,10 +102,66 @@ test('code that reads cookies or storage is forbidden, ordinary code is not', ()
 });
 
 test('printable keys are told from control keys', () => {
-  for (const k of ['a', 'Z', '5', 'Shift+A', 'Space', '+']) assert.equal(isPrintableKey(k), true, k);
-  for (const k of ['Enter', 'Tab', 'Escape', 'Control+a', 'Control+Shift+a', 'Alt+x', 'Meta+c', 'ArrowLeft', 'Shift+Tab', 'Backspace', '']) {
+  for (const k of ['a', 'Z', '5', 'Shift+A', 'Space', '+', 'Digit1', 'KeyA', 'Numpad1', 'Shift+KeyA', 'Shift+Digit1', 'Minus', 'Unidentified']) {
+    assert.equal(isPrintableKey(k), true, k);
+  }
+  for (const k of ['Enter', 'Tab', 'Escape', 'Control+a', 'Control+Shift+KeyA', 'Alt+x', 'Meta+c', 'ControlOrMeta+KeyA', 'ArrowLeft', 'ArrowDown',
+    'Shift+Tab', 'Backspace', 'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'F1', 'F12', 'Shift', 'Control', 'Alt', 'Meta', 'ShiftLeft', '']) {
     assert.equal(isPrintableKey(k), false, k);
   }
+});
+
+test('a press is decided from the probe, and anything unclear is a refusal', () => {
+  const field = (extra) => ({ kind: 'field', label: 'Name', type: 'text', ac: '', attrs: '', ...extra });
+  assert.equal(pressDecision('a', { kind: 'none' }).ok, true);
+  assert.equal(pressDecision('KeyA', field()).ok, true);
+  assert.equal(pressDecision('a', field({ type: 'password' })).ok, false);
+  assert.equal(pressDecision('a', field({ label: 'Recovery code' })).ok, false);
+  for (const probe of [null, undefined, 'x', 42, {}, { kind: 'blocked' }, { kind: 'weird' }]) {
+    assert.equal(pressDecision('a', probe).ok, false, JSON.stringify(probe));
+  }
+  // a control key never needs the probe
+  for (const probe of [null, { kind: 'blocked' }, field({ type: 'password' })]) assert.equal(pressDecision('Enter', probe).ok, true);
+});
+
+// probeFocus runs in the page; here it runs against small stand-ins for the DOM.
+const el = (props) => ({ tagName: 'INPUT', type: 'text', autocomplete: '', name: '', id: '', placeholder: '', getAttribute: () => null, ...props });
+const withDocument = (doc, fn) => {
+  globalThis.document = doc;
+  try { return fn(); } finally { delete globalThis.document; }
+};
+const body = { tagName: 'BODY' };
+
+test('probeFocus reports nothing focused, a field, and looks through shadow roots', () => {
+  const root = { tagName: 'HTML' };
+  assert.deepEqual(withDocument({ activeElement: body, documentElement: root }, probeFocus), { kind: 'none' });
+  assert.deepEqual(withDocument({ activeElement: null, documentElement: root }, probeFocus), { kind: 'none' });
+  const r = withDocument({ activeElement: el({ type: 'password', id: 'p' }), documentElement: root }, probeFocus);
+  assert.equal(r.kind, 'field');
+  assert.equal(r.type, 'password');
+  const inner = el({ type: 'password' });
+  const host = el({ tagName: 'DIV', shadowRoot: { activeElement: inner } });
+  assert.equal(withDocument({ activeElement: host, documentElement: root }, probeFocus).type, 'password');
+});
+
+test('probeFocus descends into same-origin frames and blocks on other origins', () => {
+  const root = { tagName: 'HTML' };
+  const inner = el({ type: 'password' });
+  const same = { tagName: 'IFRAME', contentDocument: { activeElement: inner } };
+  assert.equal(withDocument({ activeElement: same, documentElement: root }, probeFocus).type, 'password');
+  const nested = { tagName: 'IFRAME', contentDocument: { activeElement: { tagName: 'IFRAME', contentDocument: { activeElement: inner } } } };
+  assert.equal(withDocument({ activeElement: nested, documentElement: root }, probeFocus).type, 'password');
+  const emptyFrame = { tagName: 'IFRAME', contentDocument: { activeElement: body } };
+  assert.deepEqual(withDocument({ activeElement: emptyFrame, documentElement: root }, probeFocus), { kind: 'none' });
+  const cross = { tagName: 'IFRAME', contentDocument: null };
+  assert.deepEqual(withDocument({ activeElement: cross, documentElement: root }, probeFocus), { kind: 'blocked' });
+  const throwing = { tagName: 'FRAME', get contentDocument() { throw new Error('SecurityError'); } };
+  assert.deepEqual(withDocument({ activeElement: throwing, documentElement: root }, probeFocus), { kind: 'blocked' });
+});
+
+test('probeFocus stays self-contained: it survives being serialised the way page.evaluate does', () => {
+  const rebuilt = new Function(`return (${probeFocus.toString()})`)();
+  assert.deepEqual(withDocument({ activeElement: body, documentElement: {} }, rebuilt), { kind: 'none' });
 });
 
 // drive.mjs itself: refusals and usage errors happen before it touches a browser.
@@ -151,7 +207,7 @@ test('drive type, typekeys and fill without a value fail with a usage error, an 
 });
 
 // drive.mjs against a stand-in for playwright-core: what `press` does with the focused field.
-const withFakePlaywright = (active, args) => {
+const withFakePlaywright = (active, args, extraEnv = {}, input = undefined) => {
   const w = fs.mkdtempSync(path.join(os.tmpdir(), 'rbo-fake-'));
   try {
     fs.mkdirSync(path.join(w, 'node_modules/playwright-core'), { recursive: true });
@@ -160,7 +216,15 @@ const withFakePlaywright = (active, args) => {
 const page = {
   url: () => 'https://example.com/',
   title: async () => 'Example',
-  evaluate: async (fn) => (String(fn).includes('visibilityState') ? 'visible' : JSON.parse(process.env.FAKE_ACTIVE ?? 'null')),
+  evaluate: async (fn) => {
+    if (String(fn).includes('visibilityState')) return 'visible';
+    if (process.env.FAKE_THROW) throw new Error('evaluation failed');
+    return JSON.parse(process.env.FAKE_ACTIVE ?? 'null');
+  },
+  context: () => ctx,
+  browser: () => ctx,
+  mainFrame: () => ({}),
+  title2: async () => 'x',
   setDefaultTimeout() {},
   bringToFront: async () => {},
   waitForTimeout: async () => {},
@@ -172,7 +236,7 @@ export const chromium = { connectOverCDP: async () => ({ contexts: () => [ctx], 
     fs.copyFileSync(drive, path.join(w, 'drive.mjs'));
     fs.copyFileSync(libPath, path.join(w, 'lib.mjs'));
     const r = spawnSync('node', [path.join(w, 'drive.mjs'), ...args], {
-      env: { PATH: process.env.PATH, RB_W: w, RB_TIMEOUT: '5000', RB_WAIT: '0', FAKE_ACTIVE: JSON.stringify(active) }, encoding: 'utf8',
+      env: { PATH: process.env.PATH, RB_W: w, RB_TIMEOUT: '5000', RB_WAIT: '0', FAKE_ACTIVE: JSON.stringify(active), ...extraEnv }, input, encoding: 'utf8',
     });
     return { code: r.status, out: r.stdout, err: r.stderr };
   } finally {
@@ -180,27 +244,56 @@ export const chromium = { connectOverCDP: async () => ({ contexts: () => [ctx], 
   }
 };
 
+const F = (extra) => ({ kind: 'field', label: 'Name', type: 'text', ac: '', attrs: '', ...extra });
+
 test('press refuses a printable key while a secret field has the focus', () => {
   for (const active of [
-    { label: '', type: 'password', ac: '', attrs: '' },
-    { label: 'Client secret', type: 'text', ac: '', attrs: '' },
-    { label: 'Code', type: 'text', ac: 'one-time-code', attrs: '' },
-    { label: '', type: 'text', ac: '', attrs: 'recovery_code' },
+    F({ label: '', type: 'password' }),
+    F({ label: 'Client secret' }),
+    F({ label: 'Code', ac: 'one-time-code' }),
+    F({ label: '', attrs: 'recovery_code' }),
   ]) {
-    const r = withFakePlaywright(active, ['press', 'a']);
-    assert.equal(r.code, 3, JSON.stringify(active));
-    assert.doesNotMatch(r.out, /FAKEPRESS/);
-    assert.match(r.err, /REFUSED/);
+    for (const key of ['a', 'KeyA', 'Digit1', 'Numpad1', 'Shift+KeyA']) {
+      const r = withFakePlaywright(active, ['press', key]);
+      assert.equal(r.code, 3, `${key} ${JSON.stringify(active)}`);
+      assert.doesNotMatch(r.out, /FAKEPRESS/);
+      assert.match(r.err, /REFUSED/);
+    }
   }
 });
 
-test('press lets control keys through a secret field, and printable keys through ordinary fields', () => {
-  const secret = { label: 'Password', type: 'password', ac: '', attrs: '' };
-  for (const key of ['Enter', 'Tab', 'Control+a', 'Escape']) {
-    const r = withFakePlaywright(secret, ['press', key]);
-    assert.equal(r.code, 0, key);
-    assert.match(r.out, new RegExp(`FAKEPRESS ${key.replace('+', '\\+')}`));
+test('press fails closed: a focus inside another origin, an error or no answer refuses a printable key', () => {
+  for (const active of [{ kind: 'blocked' }, null, {}, 'oops']) {
+    const r = withFakePlaywright(active, ['press', 'KeyA']);
+    assert.equal(r.code, 3, JSON.stringify(active));
+    assert.doesNotMatch(r.out, /FAKEPRESS/);
   }
-  assert.match(withFakePlaywright({ label: 'Name', type: 'text', ac: '', attrs: '' }, ['press', 'a']).out, /FAKEPRESS a/);
-  assert.match(withFakePlaywright(null, ['press', 'a']).out, /FAKEPRESS a/);
+  const thrown = withFakePlaywright(F(), ['press', 'a'], { FAKE_THROW: '1' });
+  assert.equal(thrown.code, 3);
+  assert.doesNotMatch(thrown.out, /FAKEPRESS/);
+});
+
+test('press lets control keys through whatever the probe says, and printable keys through ordinary fields', () => {
+  const secret = F({ label: 'Password', type: 'password' });
+  for (const key of ['Enter', 'Tab', 'Control+a', 'Escape', 'ArrowLeft', 'Shift+Tab']) {
+    for (const active of [secret, { kind: 'blocked' }, null]) {
+      const r = withFakePlaywright(active, ['press', key], active === null ? { FAKE_THROW: '1' } : {});
+      assert.equal(r.code, 0, key);
+      assert.match(r.out, new RegExp(`FAKEPRESS ${key.replace('+', '\\+')}`));
+    }
+  }
+  assert.match(withFakePlaywright(F(), ['press', 'a']).out, /FAKEPRESS a/);
+  assert.match(withFakePlaywright({ kind: 'none' }, ['press', 'KeyA']).out, /FAKEPRESS KeyA/);
+});
+
+test('run gets a page without context() and browser(), the rest works', () => {
+  const a = withFakePlaywright({ kind: 'none' }, ['run', '-'], {}, "return await page['con' + 'text']().pages().length;");
+  assert.notEqual(a.code, 0);
+  assert.match(a.err, /not available in run snippets/);
+  const c = withFakePlaywright({ kind: 'none' }, ['run', '-'], {}, "return page['bro' + 'wser']() === null;");
+  assert.notEqual(c.code, 0);
+  assert.match(c.err, /not available in run snippets/);
+  const b = withFakePlaywright({ kind: 'none' }, ['run', '-'], {}, "return page.url() + ' ' + (await page.title());");
+  assert.equal(b.code, 0);
+  assert.match(b.out, /https:\/\/example\.com\/ Example/);
 });

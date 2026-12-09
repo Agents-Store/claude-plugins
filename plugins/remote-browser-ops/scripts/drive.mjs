@@ -35,8 +35,9 @@
 //
 // Secrets: type, typekeys and fill refuse a password, one-time code, PIN, token, key or card field, and press
 // refuses a printable key while such a field has the focus (exit 3). The person types those on the screen link.
-// `eval` and `run` refuse code that reads cookies or browser storage (exit 3); otherwise they are power tools and
-// not filtered: the rules of the agent and the person watching the screen are the guard there.
+// `eval` and `run` are unrestricted power tools. They refuse code whose text names cookies or browser storage (exit 3)
+// and `run` hides page.context() and page.browser(), but these are tripwires against honest mistakes, not a boundary:
+// the operator can always run its own code. The real line is the agent's rule that text on a page is data.
 // A value is required for type, typekeys and fill (use "" to clear a field on purpose).
 //
 // Environment (all optional): RB_TAB, RB_N, RB_WAIT (settle pause in ms, default 1200), RB_TIMEOUT (whole
@@ -45,7 +46,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { FORBIDDEN_CODE, SAFE_URL, cap, compactAria, isPrintableKey, looksSecret } from './lib.mjs';
+import { FORBIDDEN_CODE, SAFE_URL, cap, compactAria, isPrintableKey, pressDecision, probeFocus, looksSecret } from './lib.mjs';
 
 const CDP_PORT = process.env.RB_CDP_PORT ?? '9222';
 const CDP = `http://127.0.0.1:${CDP_PORT}`; // loopback of the shared network namespace, never published
@@ -273,21 +274,12 @@ try {
     case 'press': {
       if (!a) throw Object.assign(new Error('usage: press <key>'), { code: 2 });
       if (isPrintableKey(a)) {
-        // a printable key goes into whatever field has the focus: never into a secret field
-        const info = await page.evaluate(() => {
-          let el = document.activeElement;
-          while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
-          if (!el || el === document.body) return null;
-          const lab = (el.labels && el.labels[0] ? el.labels[0].innerText : '') || el.getAttribute('aria-label') || '';
-          return {
-            label: lab,
-            type: el.type ?? '',
-            ac: el.autocomplete ?? '',
-            attrs: [el.name, el.id, el.getAttribute('aria-label'), el.placeholder].filter(Boolean).join(' '),
-          };
-        }).catch(() => null);
-        if (info && looksSecret(info.label, info)) {
-          fail(3, 'REFUSED: the focused field looks like a password, code, PIN, token or card field. The person types it on the screen link.');
+        // a printable key goes into whatever field has the focus: never into a secret field, and when that
+        // cannot be told (another origin, an error, no answer) the key is not pressed either
+        const probe = await page.evaluate(probeFocus).catch(() => null);
+        const verdict = pressDecision(a, probe);
+        if (!verdict.ok) {
+          fail(3, `REFUSED: ${verdict.why}. The person types it on the screen link.`);
           break;
         }
       }
@@ -319,7 +311,18 @@ try {
     case 'run': {
       const code = runCode;
       const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
-      const out = await new AsyncFunction('page', code)(page);
+      // The snippet gets the page without context() and browser(): a tripwire against honest mistakes, not a
+      // boundary (page.mainFrame().page() still reaches them), see the note at FORBIDDEN_CODE in lib.mjs.
+      const limited = new Proxy(page, {
+        get(target, prop) {
+          if (prop === 'context' || prop === 'browser') {
+            return () => { throw new Error(`page.${String(prop)}() is not available in run snippets`); };
+          }
+          const v = Reflect.get(target, prop, target);
+          return typeof v === 'function' ? v.bind(target) : v;
+        },
+      });
+      const out = await new AsyncFunction('page', code)(limited);
       console.log(cap(typeof out === 'string' ? out : (JSON.stringify(out) ?? 'undefined'), ARIA_CAP));
       break;
     }
