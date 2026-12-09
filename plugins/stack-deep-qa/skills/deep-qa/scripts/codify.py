@@ -39,6 +39,7 @@ import pw_project  # noqa: E402
 from app_model import Exit  # noqa: E402
 from common import guard_argv, paths, read_bounded_json  # noqa: E402
 from masking import mask_text, mask_text_keep_refs  # noqa: E402
+import secrets_scrub  # noqa: E402
 
 BRANCH_PREFIX = "deep-qa/"
 HURL_DIR = "tests/hurl/deep-qa"
@@ -299,7 +300,7 @@ def _read_sources(run_dir: Path, files: Sequence[Dict[str, str]]) -> Dict[str, b
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             raise Exit(4, "%s is not UTF-8" % mask_text(src)) from None
-        if mask_text_keep_refs(text) != text:
+        if mask_text_keep_refs(text) != text or secrets_scrub.holds_value(text, secrets_scrub.root_of(run_dir)):
             raise Exit(4, "%s holds a value that looks like a secret; write a reference such as ${VAR} instead"
                        % mask_text(src))
         if src.endswith("/" + FIXTURE):

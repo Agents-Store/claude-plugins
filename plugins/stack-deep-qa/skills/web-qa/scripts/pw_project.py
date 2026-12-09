@@ -22,6 +22,8 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import base64
+import binascii
 import json
 import os
 import posixpath
@@ -38,9 +40,10 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
 import flows  # noqa: E402
-from masking import mask_text  # noqa: E402
+from masking import mask_text  # noqa: E402,F401
 import origins  # noqa: E402
 import provision  # noqa: E402
+import secrets_scrub  # noqa: E402
 
 ASSETS = _HERE.parent / "assets"
 ASSET_FILES = ("playwright.config.ts", "deep-qa-fixture.ts", "policy.ts")
@@ -491,8 +494,60 @@ def _spec_filter(spec: str) -> str:
 
 
 def _save_log(path: Path, out: str, err: str) -> None:
-    text = mask_text("%s\n%s" % (out, err))
+    text = secrets_scrub.scrub("%s\n%s" % (out, err))
     path.write_bytes(text.encode("utf-8", "replace")[:MAX_LOG_BYTES])
+
+
+MAX_REPORT_BYTES = 32 * 1024 * 1024
+
+
+def _scrub_bodies(node: object, changed: List[bool]) -> object:
+    """The JSON of a Playwright report with the value pass applied inside every base64 `body` (an attachment such as the
+    fixture's `deep-qa-oracles` carries its JSON that way, so a value in it never matches in the report's own text)."""
+    if isinstance(node, list):
+        return [_scrub_bodies(item, changed) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for key, value in node.items():
+        if key == "body" and isinstance(value, str) and value:
+            try:
+                text = base64.b64decode("".join(value.split()), validate=True).decode("utf-8")
+            except (binascii.Error, ValueError):
+                text = None
+            if text is not None:
+                hidden = secrets_scrub.scrub_values(text)
+                if hidden != text:
+                    changed.append(True)
+                    value = base64.b64encode(hidden.encode("utf-8")).decode("ascii")
+        out[key] = _scrub_bodies(value, changed)
+    return out
+
+
+def scrub_attempt(project: Path, flow: str, n: int, root: Path, run_id: str) -> "secrets_scrub.ScrubReport":
+    """Hide the role and target secret values in what attempt `n` of `flow` left in the spec project: the JSON report (also
+    inside its base64 bodies), the other files of `results/` and the attempt's own `test-results/<flow>-<n>/` (screenshots, the
+    HAR the fixture records). A text file that holds a value is rewritten with `***`; a binary file that holds one, or a file too
+    large to scrub, is removed and recorded as a ledger note of the run."""
+    project = Path(project)
+    with secrets_scrub.active(root):
+        report_file = project / "results" / ("%s-%d.json" % (flow, n))
+        try:
+            if report_file.is_file() and not report_file.is_symlink() and report_file.stat().st_size <= MAX_REPORT_BYTES:
+                document = json.loads(report_file.read_text(encoding="utf-8"))
+                changed: List[bool] = []
+                document = _scrub_bodies(document, changed)
+                if changed:
+                    write_json_atomic(report_file, document)
+        except (ValueError, OSError, RecursionError):
+            pass                                                # the generic pass below still hides the plain-text values
+        done = secrets_scrub.scrub_tree(project / "results", root)
+        more = secrets_scrub.scrub_tree(project / "test-results" / ("%s-%d" % (flow, n)), root)
+    done.scrubbed += more.scrubbed
+    done.removed += more.removed
+    done.failed += more.failed
+    secrets_scrub.note_removed(root, run_id, "web", "playwright %s attempt %d" % (flow, n), done)
+    return done
 
 
 def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
@@ -532,7 +587,7 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         if n > 1 and cls != "observe" and sandboxed:
             reset_code, _out, err = RUNNER(reset, env=dict(environ), cwd=str(root), timeout=ATTEMPT_TIMEOUT)
             if reset_code != 0:
-                _warn("sandbox reset failed (exit %d): %s" % (reset_code, mask_text(err.strip()[-300:])))
+                _warn("sandbox reset failed (exit %d): %s" % (reset_code, secrets_scrub.scrub(err.strip()[-300:])))
                 code = 4
                 break
         report = project / "results" / ("%s-%d.json" % (args.flow, n))
@@ -548,9 +603,14 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         status, out, err = RUNNER(argv, env=env, cwd=str(project), timeout=ATTEMPT_TIMEOUT)
         log = project / "results" / ("%s-%d.log" % (args.flow, n))
         _save_log(log, out, err)
+        cleaned = scrub_attempt(project, args.flow, n, root, args.run)
         done.append({"n": n, "exit": status, "report": str(report) if report.is_file() else None, "log": str(log)})
+        if not cleaned.ok:
+            _warn("could not hide a secret value in %s: stopping" % ", ".join(cleaned.failed[:3]))
+            code = 5
+            break
         if status in GUARD_CODES:
-            _warn("the guard did not run the spec (exit %d): %s" % (status, mask_text(err.strip()[-300:])))
+            _warn("the guard did not run the spec (exit %d): %s" % (status, secrets_scrub.scrub(err.strip()[-300:])))
             code = status
             break
     sys.stdout.write(json.dumps({"attempts": done}, indent=2) + "\n")
@@ -586,7 +646,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not root.is_dir():
             raise Refused("--root is not a directory")
         paths.check_state_dir(root)
-        return int(args.func(args, os.environ))
+        with secrets_scrub.active(root):
+            return int(args.func(args, os.environ))
     except Refused as exc:
         _warn(str(exc))
         return exc.code

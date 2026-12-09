@@ -9,12 +9,20 @@ this module imports nothing from the plugin, so the guard never depends on deep-
 
 Every pattern is linear on hostile text of up to a megabyte: it starts only where a run of its characters
 starts and a failed scan consumes what it scanned.
+
+Secrets are also masked by value: `secret_values` collects the values behind the `${VAR}` references of a scope's
+roles and of its targets' ownership tokens (and their URL-encoded, base64 and JSON-escaped forms), and `mask_values`
+hides every occurrence of them in a text. The guard owns the values, so the guard's own ledger fields and the
+deep-qa scripts share one definition of what a secret value is.
 """
 from __future__ import annotations
 
+import base64
+import json
 import re
 import unicodedata
-from typing import Callable, List, Optional, Tuple
+import urllib.parse
+from typing import Any, Callable, FrozenSet, Iterable, List, Mapping, Optional, Set, Tuple
 
 SECRET_FLAGS_SHORT = frozenset(("-H", "-u", "-b"))
 SECRET_FLAGS_LONG = frozenset(("--header", "--user", "--password", "--pass", "--token", "--api-key",
@@ -271,3 +279,78 @@ def mask_text_keep_refs(text: str) -> str:
     and is masked whole. `mask_text_keep_refs(text) == text` therefore reads "this text holds no secret value":
     credentials in configuration are references, never values. The result is a fixed point."""
     return _stable(_mask_once_keep_refs, text)
+
+
+# ---------------------------------------------------------------- masking by value
+
+MIN_SECRET_LEN = 6
+_VAR_NAME_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
+_PERCENT_RE = re.compile(r"%[0-9A-F]{2}")
+
+
+def _json_forms(text: str) -> Set[str]:
+    """`text` as the inside of a JSON string, with and without `\\uXXXX` escapes and with the escaped slash some servers write."""
+    forms = {json.dumps(text)[1:-1], json.dumps(text, ensure_ascii=False)[1:-1]}
+    forms |= {form.replace("/", "\\/") for form in forms if "/" in form}
+    return forms
+
+
+def value_forms(value: str) -> FrozenSet[str]:
+    """Every spelling of one secret value that a target is likely to echo: the value, its URL-encoded forms (`quote`,
+    `quote_plus` and the lower-case hex of each), its base64 forms (standard and URL-safe, with and without padding), and
+    each of those as the inside of a JSON string. A value shorter than `MIN_SECRET_LEN` has no forms."""
+    if not isinstance(value, str) or len(value) < MIN_SECRET_LEN:
+        return frozenset()
+    raw = value.encode("utf-8")
+    encoded = base64.b64encode(raw).decode("ascii")
+    urlsafe = base64.urlsafe_b64encode(raw).decode("ascii")
+    quoted = {urllib.parse.quote(value, safe=""), urllib.parse.quote(value), urllib.parse.quote_plus(value)}
+    quoted |= {_PERCENT_RE.sub(lambda m: m.group(0).lower(), form) for form in quoted}
+    bases = {value, encoded, encoded.rstrip("="), urlsafe, urlsafe.rstrip("=")} | quoted
+    forms: Set[str] = set(bases)
+    for base in bases:
+        forms |= _json_forms(base)
+    return frozenset(form for form in forms if len(form) >= MIN_SECRET_LEN and form.strip("*"))
+
+
+def _referenced(text: object, environ: Mapping[str, str]) -> List[str]:
+    """The environment values behind the `${VAR}` references in `text`; a variable that is unset or empty gives none."""
+    if not isinstance(text, str):
+        return []
+    return [environ[name] for name in _VAR_NAME_RE.findall(text) if environ.get(name)]
+
+
+def secret_values(scope: Any, environ: Mapping[str, str]) -> FrozenSet[str]:
+    """The secret values of a scope, as they must be hidden: for every role, the value behind each `${VAR}` of each of its
+    fields; for every target, its `ownership.token` (and the values behind any `${VAR}` in it). Each value comes with its
+    `value_forms`; a value shorter than `MIN_SECRET_LEN` is left out. `scope` is read by its `roles` (a sequence of
+    mappings) and `targets` (objects with an optional `ownership` that has a `token`), so this module imports nothing
+    from the scope code. The result never lists a variable name and holds no value that is not a secret."""
+    values: List[str] = []
+    for role in getattr(scope, "roles", None) or ():
+        if isinstance(role, Mapping):
+            for field in role.values():
+                values += _referenced(field, environ)
+    for target in getattr(scope, "targets", None) or ():
+        token = getattr(getattr(target, "ownership", None), "token", None)
+        if isinstance(token, str):
+            values += _referenced(token, environ)
+            if "${" not in token:
+                values.append(token)
+    found: Set[str] = set()
+    for value in values:
+        found |= value_forms(value)
+    return frozenset(found)
+
+
+def mask_values(text: str, values: Iterable[str]) -> str:
+    """`text` with every occurrence of each of `values` replaced by `***`, longest value first so that a value inside a
+    longer one never leaves the rest of the longer one visible. A value shorter than `MIN_SECRET_LEN` is ignored (it
+    would hide ordinary words). The result is a fixed point."""
+    if not isinstance(text, str) or not text:
+        return text
+    present = sorted({v for v in values if isinstance(v, str) and len(v) >= MIN_SECRET_LEN and v in text},
+                     key=lambda v: (-len(v), v))
+    for value in present:
+        text = text.replace(value, MASK)
+    return text

@@ -95,6 +95,12 @@ carries a secret. The words `true`, `false` and `null` stay. Masking is repeatab
 changes nothing. The masked text is what is stored, reported and exported, and the fingerprint is computed
 from it.
 
+Next to the shapes, the values themselves are hidden: the value behind every `${VAR}` of a role in `scope.yml` and of a
+target's `ownership.token` is replaced by `***` wherever text that a tool produced is written (findings, candidates,
+evidence, ledger fields, the report, SARIF and JUnit), in its plain, URL-encoded, base64 and JSON-escaped spelling. A value
+shorter than six characters is not hidden (it would hide ordinary words). A token the target echoes back in an error body
+therefore never reaches a finding.
+
 So name a secret by its variable (`$API_TOKEN`), never by its value. A pasted value is replaced by `***`,
 and the recorded step no longer reproduces. A harmless value after a name that merely sounds secret can be
 masked too; word the step differently if the value matters.

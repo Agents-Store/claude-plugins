@@ -1,0 +1,334 @@
+"""Secrets of roles and targets hidden by value wherever text that a tool produced is written.
+
+`masking.mask_text` hides a credential by its shape: a `Bearer` header, a secret-named field, a secret flag. A token that a
+target echoes back in a 401 body (`Invalid token: <the token>`) has no such shape, so the writers of tool-derived text also
+hide the values themselves. The values come from the guard (`masking.secret_values`): the value behind every `${VAR}` of the
+scope's roles and of a target's `ownership.token`, each in its URL-encoded, base64 and JSON-escaped forms. A value shorter than
+`masking.MIN_SECRET_LEN` is ignored.
+
+- `values_of(scope, environ)` is the guard's `secret_values`; `values_for(root)` reads `<root>/.deep-qa/scope.yml` and the
+  process environment (cached until either changes).
+- `scrub(text, root)` is `mask_text` plus `mask_values`; `scrub_values` is the value pass alone (for text whose shape matters, such as
+  a Markdown report); `scrub_json` is the value pass over every string of a JSON document.
+- `root_of(run_dir)` is the project of a run folder; `active(root)` makes `root` the project of every `scrub(text)` call without a root inside the block, so a writer deep in a parser
+  needs no extra argument. Outside a block, and for a project without a scope or roles, `scrub` is `mask_text` alone.
+- `scrub_tree(folder, root)` rewrites the raw output of a tool in place: a text file that holds a value is rewritten atomically with
+  `***`; a binary file that holds one, or a file too large to scrub, is removed and listed. Nothing a scrub could not clean stays
+  behind: a file that can be neither rewritten nor removed is listed as failed and the caller must stop.
+- `file_holds_value(path, root)` reads a file in blocks and says whether it holds a value (for files that are copied as they are,
+  such as screenshots).
+
+Standard library only.
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import contextlib
+import hashlib
+import os
+import re
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Tuple
+
+from common import guard_argv, paths  # noqa: E402  (also puts the guard's scripts on sys.path)
+import masking  # noqa: E402
+from masking import MASK, MIN_SECRET_LEN, mask_text, mask_text_keep_refs, mask_values  # noqa: E402,F401
+from scope import ScopeError, parse_scope  # noqa: E402
+
+MAX_SCRUB_BYTES = 64 * 1024 * 1024        # a raw file larger than this is removed, never kept unscrubbed
+MAX_SCOPE_BYTES = 1024 * 1024
+BLOCK = 1 << 20
+GUARD_TIMEOUT_S = 60.0
+_VAR_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
+
+_cache: Dict[str, Tuple[str, Tuple[str, ...], Tuple[Optional[str], ...], FrozenSet[str]]] = {}
+_stack: List[FrozenSet[str]] = []
+
+
+# ---------------------------------------------------------------- the values
+
+def values_of(scope: Any, environ: Mapping[str, str]) -> FrozenSet[str]:
+    """The secret values of a scope with their forms: the guard's `masking.secret_values`, nothing added here."""
+    return masking.secret_values(scope, environ)
+
+
+def values_for(root: Path, environ: Optional[Mapping[str, str]] = None) -> FrozenSet[str]:
+    """The secret values of the scope of the project at `root`, read from `.deep-qa/scope.yml` and `environ` (default: the
+    process environment). Empty when there is no scope, it cannot be read, or no role holds a value. The result is cached per
+    project; it is read again when the scope text or the value of a variable it names changes."""
+    environ = os.environ if environ is None else environ
+    key = os.path.abspath(str(root))
+    try:
+        with open(str(paths.scope_file(Path(root))), "rb") as handle:
+            raw = handle.read(MAX_SCOPE_BYTES + 1)
+    except OSError:
+        return frozenset()
+    if len(raw) > MAX_SCOPE_BYTES:
+        return frozenset()
+    digest = hashlib.sha256(raw).hexdigest()
+    names = tuple(sorted(set(_VAR_RE.findall(raw.decode("utf-8", "replace")))))
+    seen = tuple(environ.get(name) for name in names)
+    hit = _cache.get(key)
+    if hit is not None and hit[0] == digest and hit[1] == names and hit[2] == seen:
+        return hit[3]
+    try:
+        scope = parse_scope(raw.decode("utf-8"), environ)
+    except (ScopeError, UnicodeDecodeError, RecursionError):
+        return frozenset()
+    values = values_of(scope, environ)
+    _cache[key] = (digest, names, seen, values)
+    return values
+
+
+def clear_cache() -> None:
+    _cache.clear()
+
+
+def root_of(run_dir: Path) -> Optional[Path]:
+    """The project of a run folder `<root>/.deep-qa/runs/<run id>`; None for any other folder."""
+    run_dir = Path(run_dir)
+    try:
+        root = run_dir.parents[2]
+    except IndexError:
+        return None
+    return root if run_dir.parent == paths.runs_dir(root) else None
+
+
+@contextlib.contextmanager
+def active(root: Optional[Path], environ: Optional[Mapping[str, str]] = None) -> Iterator[FrozenSet[str]]:
+    """Inside the block, `scrub(text)` without a root hides the secret values of the project at `root` (None: none)."""
+    values = values_for(root, environ) if root is not None else frozenset()
+    _stack.append(values)
+    try:
+        yield values
+    finally:
+        _stack.pop()
+
+
+def _values(root: Optional[Path]) -> FrozenSet[str]:
+    if root is not None:
+        return values_for(root)
+    return _stack[-1] if _stack else frozenset()
+
+
+# ---------------------------------------------------------------- text
+
+def scrub(text: str, root: Optional[Path] = None, *, keep_refs: bool = False) -> str:
+    """`text` with every secret value, then every credential shape, replaced by `***`.
+
+    `root` is the project; without it the project of the innermost `active` block (none: shapes only). `keep_refs` leaves a
+    sensitive value that is exactly one `${NAME}` or `{{name}}` reference visible, as `masking.mask_text_keep_refs` does."""
+    values = _values(root)
+    text = mask_values(text, values)
+    text = (mask_text_keep_refs if keep_refs else mask_text)(text)
+    return mask_values(text, values) if values else text
+
+
+def scrub_values(text: str, root: Optional[Path] = None) -> str:
+    """Only the value pass of `scrub`, for text whose shape must stay (a Markdown report, a JUnit file)."""
+    return mask_values(text, _values(root))
+
+
+def scrub_json(value: Any, root: Optional[Path] = None) -> Any:
+    """A copy of a JSON value with the value pass applied to every string, keys included."""
+    values = _values(root)
+    if not values:
+        return value
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, str):
+            return mask_values(node, values)
+        if isinstance(node, list):
+            return [walk(item) for item in node]
+        if isinstance(node, dict):
+            return {(mask_values(k, values) if isinstance(k, str) else k): walk(v) for k, v in node.items()}
+        return node
+
+    return walk(value)
+
+
+def holds_value(text: str, root: Optional[Path] = None) -> bool:
+    """Whether `text` holds a secret value."""
+    return any(v in text for v in _values(root))
+
+
+# ---------------------------------------------------------------- files
+
+class ScrubReport:
+    """What `scrub_tree` did: files rewritten (`scrubbed`), files removed with the reason (`removed`) and files it could
+    neither rewrite nor remove (`failed`), all as paths relative to the folder."""
+
+    def __init__(self) -> None:
+        self.scrubbed: List[str] = []
+        self.removed: List[Tuple[str, str]] = []
+        self.failed: List[str] = []
+
+    @property
+    def ok(self) -> bool:
+        return not self.failed
+
+    def to_json(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        if self.scrubbed:
+            out["scrubbed"] = len(self.scrubbed)
+        if self.removed:
+            out["removed"] = [{"file": name, "reason": why} for name, why in self.removed]
+        if self.failed:
+            out["failed"] = list(self.failed)
+        return out
+
+
+def _write_atomic(path: Path, data: bytes, mode: int) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _open_plain(path: Path) -> Optional[Any]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+    except OSError:
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb")
+
+
+def _scrub_one(path: Path, values: FrozenSet[str], limit: int) -> Tuple[str, str]:
+    """`(outcome, reason)` for one file: `clean`, `scrubbed`, `removed`, `failed` or `skipped` (not a plain file)."""
+    try:
+        info = os.lstat(str(path))
+    except OSError:
+        return "skipped", ""
+    if not stat.S_ISREG(info.st_mode):
+        return "skipped", ""
+    if info.st_size > limit:
+        return _remove(path, "larger than %d bytes, too large to scrub" % limit)
+    handle = _open_plain(path)
+    if handle is None:
+        return "skipped", ""
+    with handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        return _remove(path, "larger than %d bytes, too large to scrub" % limit)
+    needles = [v.encode("utf-8") for v in values]
+    if not any(n in data for n in needles):
+        return "clean", ""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return _remove(path, "a binary file that holds a secret value")
+    try:
+        _write_atomic(path, mask_values(text, values).encode("utf-8"), stat.S_IMODE(info.st_mode))
+    except OSError:
+        return _remove(path, "could not be rewritten")
+    return "scrubbed", ""
+
+
+def _remove(path: Path, reason: str) -> Tuple[str, str]:
+    try:
+        os.unlink(str(path))
+    except OSError:
+        return "failed", reason
+    return "removed", reason
+
+
+def scrub_file(path: Path, root: Optional[Path] = None, *, limit: int = MAX_SCRUB_BYTES) -> Tuple[str, str]:
+    """Scrub one file in place by value; `(outcome, reason)` as in `scrub_tree`. A project with no secret value touches nothing."""
+    values = _values(root)
+    if not values:
+        return "clean", ""
+    return _scrub_one(Path(path), values, limit)
+
+
+def scrub_tree(folder: Path, root: Optional[Path] = None, *, limit: int = MAX_SCRUB_BYTES) -> ScrubReport:
+    """Scrub every plain file below `folder` in place by value (a link is neither followed nor touched). A project with no secret
+    value touches nothing. The report lists what was rewritten, removed or failed."""
+    report = ScrubReport()
+    values = _values(root)
+    base = Path(folder)
+    if not values or not base.is_dir() or base.is_symlink():
+        return report
+    for here, dirs, files in os.walk(str(base), followlinks=False):
+        dirs.sort()
+        for name in sorted(files):
+            path = Path(here) / name
+            outcome, reason = _scrub_one(path, values, limit)
+            shown = path.relative_to(base).as_posix()
+            if outcome == "scrubbed":
+                report.scrubbed.append(shown)
+            elif outcome == "removed":
+                report.removed.append((shown, reason))
+            elif outcome == "failed":
+                report.failed.append(shown)
+    return report
+
+
+def file_holds_value(path: Path, root: Optional[Path] = None) -> bool:
+    """Whether the file holds a secret value, read in blocks so that a large file costs no memory. A file that cannot be read
+    counts as holding one."""
+    values = _values(root)
+    if not values:
+        return False
+    needles = [v.encode("utf-8") for v in values]
+    keep = max(len(n) for n in needles) - 1
+    handle = _open_plain(Path(path))
+    if handle is None:
+        return True
+    carry = b""
+    try:
+        with handle:
+            while True:
+                block = handle.read(BLOCK)
+                if not block:
+                    return False
+                data = carry + block
+                if any(n in data for n in needles):
+                    return True
+                carry = data[-keep:] if keep > 0 else b""
+    except OSError:
+        return True
+
+
+# ---------------------------------------------------------------- the ledger note
+
+def note_removed(root: Path, run_id: str, surface: str, source: str, report: ScrubReport) -> None:
+    """Record, as a ledger note of the run, every file a scrub removed or could not clean. Best effort: the removal has
+    happened either way, and a refusal of the guard is printed, not raised."""
+    if not report.removed and not report.failed:
+        return
+    import json
+    detail = {"scrub": source, "removed": [{"file": name, "reason": why} for name, why in report.removed][:50],
+              "failed": report.failed[:50]}
+    argv = guard_argv("--root", str(root), "ledger", "append", "--run", run_id, "--event", "note", "--surface", surface,
+                      "--detail", json.dumps(detail))
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, timeout=GUARD_TIMEOUT_S)
+        problem = None if done.returncode == 0 else "the guard refused the note (exit %d)" % done.returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        problem = "the guard did not run: %s" % type(exc).__name__
+    if problem is not None:
+        sys.stderr.write("secrets_scrub: %s; the removal is listed in the command's output\n" % problem)

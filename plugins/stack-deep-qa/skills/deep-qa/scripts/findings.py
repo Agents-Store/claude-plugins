@@ -34,6 +34,7 @@ from common import guard_argv, paths, read_bounded_json  # noqa: E402
 from locking import locked  # noqa: E402
 # the masker is shared with the guard (it lives in the guard's folder) and is never copied here
 from masking import MASK, _mask_once, _stable, mask_text, redact_text  # noqa: E402,F401
+import secrets_scrub  # noqa: E402
 
 SCHEMA = "deep-qa/finding@1"
 KINDS = ("bug", "security", "observation")
@@ -65,17 +66,19 @@ DRIVE_RE = re.compile(r"[A-Za-z]:")
 # ---------------------------------------------------------------- masking
 
 def _masked(raw: Mapping) -> Dict[str, Any]:
-    """A copy of `raw` with the free-text fields masked; values of the wrong type are left for validation."""
+    """A copy of `raw` with the free-text fields masked, by shape and by the value of every role and target secret of the
+    project (`secrets_scrub`, inside `secrets_scrub.active`); values of the wrong type are left for validation."""
+    scrub = secrets_scrub.scrub
     out: Dict[str, Any] = dict(raw)
     for key in ("title", "signature", "route", "expected", "actual", "rule_id"):
         if isinstance(out.get(key), str):
-            out[key] = mask_text(out[key])
+            out[key] = scrub(out[key])
     if isinstance(out.get("steps"), list):
-        out["steps"] = [mask_text(s) if isinstance(s, str) else s for s in out["steps"]]
+        out["steps"] = [scrub(s) if isinstance(s, str) else s for s in out["steps"]]
     if isinstance(out.get("env"), dict):
-        out["env"] = {k: mask_text(v) if isinstance(v, str) else v for k, v in out["env"].items()}
+        out["env"] = {k: scrub(v) if isinstance(v, str) else v for k, v in out["env"].items()}
     if isinstance(out.get("location"), dict) and isinstance(out["location"].get("uri"), str):
-        out["location"] = dict(out["location"], uri=_stable(redact_text, out["location"]["uri"]))
+        out["location"] = dict(out["location"], uri=secrets_scrub.scrub_values(_stable(redact_text, out["location"]["uri"])))
     return out
 
 
@@ -408,7 +411,8 @@ def _guard_added(root: Path, run_id: str, finding: Mapping) -> None:
 def add(run_dir: Path, raw: Mapping) -> Tuple[dict, bool]:
     """Store a finding unless its fingerprint is already there; returns `(finding, created)`."""
     root, run_id = _layout(run_dir)
-    finding = normalize(raw)
+    with secrets_scrub.active(root):
+        finding = normalize(raw)
     path = _findings_path(run_dir)
     with locked(path):
         try:
@@ -533,15 +537,16 @@ def _candidate_finding(args: argparse.Namespace, run: Path) -> Mapping:
 
 
 def cmd_add(args: argparse.Namespace) -> int:
-    _, run = resolve_run(args)
-    if args.candidate is not None:
-        raw = _candidate_finding(args, run)
-    else:
-        stray = [name for name in VERDICT_OPTIONS if getattr(args, name) is not None]
-        if stray:
-            raise Exit(2, "--%s goes with --candidate only" % stray[0].replace("_", "-"))
-        raw = _read_object(args)
-    finding, created = add(run, raw)
+    root, run = resolve_run(args)
+    with secrets_scrub.active(root):
+        if args.candidate is not None:
+            raw = _candidate_finding(args, run)
+        else:
+            stray = [name for name in VERDICT_OPTIONS if getattr(args, name) is not None]
+            if stray:
+                raise Exit(2, "--%s goes with --candidate only" % stray[0].replace("_", "-"))
+            raw = _read_object(args)
+        finding, created = add(run, raw)
     emit({"id": finding["id"], "created": created})
     return 0
 

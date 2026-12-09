@@ -833,8 +833,8 @@ class RedactionByName(unittest.TestCase):                           # I6, R83
         import masking
         self.assertIs(findings.mask_text, masking.mask_text)
         self.assertIs(qa_guard.redact_text, masking.redact_text)
-        imported = set(re.findall(r"^(?:from|import) ([a-z_]+)", Path(masking.__file__).read_text(encoding="utf-8"), re.M))
-        self.assertEqual(imported, {"__future__", "re", "typing", "unicodedata"})            # the guard never imports deep-qa
+        imported = set(re.findall(r"^(?:from|import) ([a-z_0-9]+)", Path(masking.__file__).read_text(encoding="utf-8"), re.M))
+        self.assertEqual(imported, {"__future__", "base64", "json", "re", "typing", "unicodedata", "urllib"})   # stdlib only: the guard never imports deep-qa
 
 
 def doc_commands(path):

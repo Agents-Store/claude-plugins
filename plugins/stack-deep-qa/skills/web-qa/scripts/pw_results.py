@@ -12,14 +12,15 @@ attempt) and returns `{candidates, heal, blocked, skipped, refused_paths, other}
 - `heal`: failures to find an element outside an `expect` (a locator timeout, a strict-mode violation) with the
   spec file and line; the healer works on these, they are never candidates.
 - `blocked`: the browser requests the origin policy blocked, as `{origin, method}`.
-- `skipped`: the reports that were not read (too big, not UTF-8 JSON, nested too deep, too many tests, wrong shape).
+- `skipped`: the reports that were not read (too big, not UTF-8 JSON, nested too deep, too many tests, wrong shape) and the
+  evidence files that were not copied because they hold a secret value or would take the run's evidence over `MAX_EVIDENCE_BYTES`.
 - `refused_paths`: distinct attachment paths that were not copied (outside `web/project/`, a symlink, not a regular
   file, over `copy_bytes`).
 - `other`: failures that are neither (a test timeout, a navigation timeout, `axe canary failed`) and candidates that
   did not validate, so that nothing disappears silently.
 
 Reports are tool output and so untrusted: bounded size, strict UTF-8, bounded nesting, bounded test count; every text
-goes through `masking.mask_text`. Evidence files (screenshots only: `.png`, `.jpg`, `.jpeg`; a trace or a video holds the typed
+goes through `secrets_scrub.scrub` (`masking.mask_text` plus the value of every role and target secret). Evidence files (screenshots only: `.png`, `.jpg`, `.jpeg`; a trace or a video holds the typed
 passwords and the request headers, so no other attachment is ever copied) are copied from the project folder to
 `evidence/web/<flow>/<signature>/` of the run and nowhere else. Exit codes: 0 ok, 2 usage, 5 no report could be read.
 """
@@ -47,13 +48,14 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 from common import confine_out, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
-from masking import mask_text  # noqa: E402
+import secrets_scrub  # noqa: E402
 
 LIMITS = {"bytes": 33554432, "depth": 64, "tests": 5000, "attachments": 200, "copy_bytes": 104857600}
 BODY_BYTES = 1048576
 MAX_ENTRIES = 1000
 MAX_CANDIDATES = 1000
 MAX_EVIDENCE = 12
+MAX_EVIDENCE_BYTES = 200 * 1024 ** 2             # every evidence file of the run, as copies, together
 EVIDENCE_SUFFIXES = (".png", ".jpg", ".jpeg")      # a trace or a video holds typed values and request headers: never evidence
 SIGNATURE_CHARS = 200
 TITLE_CHARS = 120
@@ -122,7 +124,7 @@ def signature(oracle: str, text: str) -> str:
     """A stable signature of a failure: the first line of `text`, plus its `Expected:` and `Received:` lines for an
     assertion, with ANSI codes stripped, URLs cut to their path (`{id}` for id segments), and times, numbers, hex ids
     and UUIDs written as N (quoted values stay). Cut to 200 characters and masked."""
-    lines = [mask_text(line.strip()) for line in _ANSI.sub("", text).split("\n")]
+    lines = [secrets_scrub.scrub(line.strip()) for line in secrets_scrub.scrub_values(_ANSI.sub("", text)).split("\n")]
     lines = [line for line in lines if line]
     if not lines:
         return "empty"
@@ -130,11 +132,12 @@ def signature(oracle: str, text: str) -> str:
     if oracle == "assertion":
         picked += [line for line in lines[1:] if line.startswith(("Expected:", "Received:")) and line not in picked]
     joined = " | ".join(re.sub(r"\s+", " ", _normalise(line)) for line in picked)
-    return mask_text(joined[:SIGNATURE_CHARS])
+    return secrets_scrub.scrub(joined[:SIGNATURE_CHARS])
 
 
 def _clip(text: object, limit: int = TEXT_CHARS) -> str:
-    return mask_text(re.sub(r"\s+", " ", _ANSI.sub("", str(text))).strip())[:limit]
+    shown = secrets_scrub.scrub_values(_ANSI.sub("", str(text)))
+    return secrets_scrub.scrub(re.sub(r"\s+", " ", shown).strip())[:limit]
 
 
 # ---------------------------------------------------------------- small readers of untrusted JSON
@@ -235,6 +238,23 @@ def _attachment_json(project: Path, attachment: Dict[str, Any], refused: Set[str
     return parsed if isinstance(parsed, dict) else None
 
 
+def _tree_bytes(folder: Path, skip: Optional[Path] = None) -> int:
+    """The size of the plain files below `folder`, not counting `skip` and never following a link."""
+    total = 0
+    for here, dirs, files in os.walk(str(folder), followlinks=False):
+        if skip is not None and Path(here) == skip:
+            dirs[:] = []
+            continue
+        for name in files:
+            try:
+                info = os.lstat(os.path.join(here, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
+    return total
+
+
 def _copy(source: Path, target: Path) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(source), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -277,7 +297,7 @@ def _route_of(message: str, title: str) -> str:
     if found:
         path = _url_path(found)
         if path:
-            return mask_text(path)[:200]
+            return secrets_scrub.scrub(path)[:200]
     return _clip(title, 200) or "unknown"
 
 
@@ -315,6 +335,8 @@ class _Collector:
         self.blocked: Set[Tuple[str, str]] = set()
         self.refused: Set[str] = set()
         self.reports = 0
+        self.evidence_skipped = 0
+        self.evidence_bytes = _tree_bytes(run_dir / "evidence" / "web", skip=run_dir / "evidence" / "web" / flow)
 
     def note(self, key: Tuple[str, str, str], fields: Dict[str, Any], files: List[Path], here: Set) -> None:
         if len(self.seen) >= MAX_CANDIDATES and key not in self.seen:
@@ -445,7 +467,12 @@ class _Collector:
                 n += 1
                 name = "%d-%s" % (n, stem)
             try:
+                size = os.lstat(str(source)).st_size
+                if self.evidence_bytes + size > MAX_EVIDENCE_BYTES or secrets_scrub.file_holds_value(source):
+                    self.evidence_skipped += 1                    # over the cap, or a secret value inside: never copied
+                    continue
                 _copy(source, base / name)
+                self.evidence_bytes += size
             except OSError:
                 continue
             taken.add(name)
@@ -481,15 +508,17 @@ class _Collector:
 
 def candidates(reports: List[Path], *, run_dir: Path, flow: str) -> dict:
     """The candidates, heal list and blocked requests of the reports of one flow; see the module docstring."""
-    collector = _Collector(Path(run_dir), flow)
+    run_dir = Path(run_dir)
+    collector = _Collector(run_dir, flow)
     skipped = 0
-    for report in reports:
-        try:
-            collector.read(Path(report))
-        except (_Skip, ValueError, OSError, RecursionError):
-            skipped += 1
-    out = collector.build()
-    out["skipped"] = skipped
+    with secrets_scrub.active(secrets_scrub.root_of(run_dir)):
+        for report in reports:
+            try:
+                collector.read(Path(report))
+            except (_Skip, ValueError, OSError, RecursionError):
+                skipped += 1
+        out = collector.build()
+    out["skipped"] = skipped + collector.evidence_skipped
     out["attempts"] = collector.reports
     return out
 

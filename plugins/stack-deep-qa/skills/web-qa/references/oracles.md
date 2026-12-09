@@ -50,6 +50,13 @@ file type is ever copied. A screenshot is copied to `evidence/web/<flow>/<id>/` 
 a regular file inside `web/project/`, reached without a symlink, and at most 100 MiB. Any other path (outside the project,
 a symlink, too big) is not read and is counted in `refused_paths`; a nonzero count means a report named a file it should
 not have, which is worth a look. Candidates list the copies as `evidence/web/...` paths, up to 12 per candidate. A security
-finding needs evidence; a web bug is stronger with the screenshot. Masking evidence by the value of a role's secret is not done yet.
+finding needs evidence; a web bug is stronger with the screenshot.
 
-Everything that goes into a candidate passes `masking.mask_text`, and a secret in an error message appears as `***`.
+A screenshot that holds the value of a role or target secret in its bytes (a metadata chunk, say) is not copied, and all copies of a
+run together may take at most 200 MiB (`MAX_EVIDENCE_BYTES`); a file that is not copied for either reason is counted in `skipped`.
+What a screenshot shows on screen cannot be scrubbed by value: do not type a real password into a flow that is screenshotted.
+
+Everything that goes into a candidate passes `secrets_scrub.scrub` (`masking.mask_text` plus the value of every role and target secret),
+and a secret in an error message appears as `***`. After each attempt `pw_project.py test` scrubs the attempt's own files in place the
+same way (the JSON report, also inside its base64 attachment bodies, and the HAR the fixture records); a binary file that holds a
+value, or a file over 64 MiB, is removed and the removal is a ledger note.

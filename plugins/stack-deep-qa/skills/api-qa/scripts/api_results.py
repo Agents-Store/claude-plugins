@@ -30,7 +30,7 @@ is written. Otherwise an `api_cmd.py` command line (`{"argv": [...]}`): a `cats`
 oracle replays as `schemathesis`. Every `schemathesis` command passes `--checks` with the candidate's own check name.
 
 Everything read here is untrusted: tool output and candidate files are bounded in size, nesting, line length and number
-of results, strict UTF-8, read only from regular files that are not symlinks, and every text passes `masking.mask_text`.
+of results, strict UTF-8, read only from regular files that are not symlinks, and every text passes `secrets_scrub.scrub` (`masking.mask_text` plus the role and target secret values).
 `candidates --dir` must resolve inside `runs/<run>/api/`.
 
 Exit codes: 0 ok, 2 usage (a folder outside the run's `api/`, a bad id, a candidate that cannot be replayed), 5 no input
@@ -65,7 +65,11 @@ from api_cmd import Refused, check_hurl  # noqa: E402
 from app_model import norm_path  # noqa: E402
 from common import confine_out, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
-from masking import mask_text, mask_text_keep_refs  # noqa: E402
+from masking import _NAME_RE, mask_text_keep_refs  # noqa: E402
+import secrets_scrub  # noqa: E402
+
+TOKEN_REFERENCE = "{{token}}"
+_TOKEN_QUERY_VALUE = re.compile(r"=\{\{token\}\}(?=&|$)")
 
 CHECK_ORACLES = {
     "not_a_server_error": "http-5xx",
@@ -149,7 +153,8 @@ def _status(value: object) -> Optional[int]:
 
 def _clip(text: object, limit: int = TEXT_CHARS) -> str:
     """One masked line of at most `limit` characters."""
-    return mask_text(re.sub(r"\s+", " ", _ANSI.sub("", str(text))).strip())[:limit]
+    shown = secrets_scrub.scrub_values(_ANSI.sub("", str(text)))
+    return secrets_scrub.scrub(re.sub(r"\s+", " ", shown).strip())[:limit]
 
 
 def _sha16(text: str) -> str:
@@ -252,7 +257,22 @@ def _good_uri(uri: object) -> Optional[str]:
         return None
     if parts.scheme.lower() not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
         return None
-    return mask_text(uri)
+    return secrets_scrub.scrub(_query_references(uri), keep_refs=True)
+
+
+def _query_references(uri: str) -> str:
+    """`uri` with the value of every secret-named query parameter replaced by `{{token}}`, the reference a Hurl replay
+    resolves from the role (`api_cmd.py hurl --role`). The candidate must not hold the value, and a replay must not send
+    `***`: the masked URI of the finding keeps `***`, the candidate keeps the reference."""
+    base, fragment = uri.split("#", 1) if "#" in uri else (uri, None)
+    path, query = base.split("?", 1) if "?" in base else (base, None)
+    if query is None:
+        return uri
+    pairs = []
+    for pair in query.split("&"):
+        name, equals, value = pair.partition("=")
+        pairs.append("%s=%s" % (name, TOKEN_REFERENCE) if equals and value and _NAME_RE.search(name) else pair)
+    return path + "?" + "&".join(pairs) + ("#" + fragment if fragment is not None else "")
 
 
 def _status_class(code: Optional[int]) -> str:
@@ -285,7 +305,7 @@ def _content_text(value: object) -> str:
             text = ""
     elif isinstance(value, (dict, list)):
         text = json.dumps(value, separators=(",", ":"))[:EVIDENCE_TEXT * 4]
-    return mask_text(text)[:EVIDENCE_TEXT]
+    return secrets_scrub.scrub(text)[:EVIDENCE_TEXT]
 
 
 def _mask_deep(value: Any, depth: int = 0) -> Any:
@@ -691,6 +711,11 @@ def candidates(tool: str, folder: Path, *, run_dir: Path) -> dict:
         raise ValueError("tool must be one of %s" % ", ".join(TOOLS))
     run_dir = Path(run_dir)
     real = _inside_api(folder, run_dir)
+    with secrets_scrub.active(secrets_scrub.root_of(run_dir)):
+        return _candidates(tool, real, run_dir)
+
+
+def _candidates(tool: str, real: Path, run_dir: Path) -> dict:
     builder = _Builder(tool, run_dir, _invocation(real))
     skipped = 0
     opened = 0
@@ -738,8 +763,11 @@ def _target(candidate: Dict[str, Any]) -> Tuple[str, str]:
     except ValueError:
         raise ValueError("the request URL is not a URL") from None
     target = (parts.path or "/") + ("?" + parts.query if parts.query else "")
-    if (_URL_TARGET.fullmatch(target) is None or not target.startswith("/") or "{{" in target or "}}" in target
-            or "{" in target or "}" in target):
+    if "***" in target:
+        raise ValueError("the request URL holds a masked value (***): a replay cannot send it")
+    plain = _TOKEN_QUERY_VALUE.sub("=x", target)              # a whole query value may be the role's token reference
+    if (_URL_TARGET.fullmatch(plain) is None or not plain.startswith("/") or "{{" in plain or "}}" in plain
+            or "{" in plain or "}" in plain):
         raise ValueError("the request path or query holds a character a replay does not carry")
     return method, target
 
@@ -783,6 +811,8 @@ def _replay_hurl(candidate: Dict[str, Any], cid: str, run_dir: Path) -> dict:
     out = Path(run_dir) / "api" / "replay" / (cid + ".hurl")
     _write_text(out, text)
     result: Dict[str, Any] = {"hurl": str(out)}
+    if oracle not in ("hurl-assert", "bola") and TOKEN_REFERENCE in text:
+        result["variables"] = ["token"]                       # the file reads {{token}}: run it with --role
     if oracle == "bola":
         invocation = _dict(candidate.get("invocation"))
         roles = invocation.get("peers") if isinstance(invocation.get("peers"), list) and invocation.get("peers") \

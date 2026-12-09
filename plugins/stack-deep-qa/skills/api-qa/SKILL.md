@@ -125,6 +125,13 @@ be read: a scan that did not report is not a pass) and `over_limit` (candidates 
 A security candidate carries `evidence`: the masked check, request and response, with header names and no values, under
 `evidence/api/<tool>/`. No exploit, no report: a security finding needs it.
 
+The value of every role and target secret is hidden by value, not only by shape: after each tool run (`api_cmd.py`) the tool's
+own folder under `runs/<run>/api/<tool>/<n>/` is scrubbed in place, because a target can repeat the token in its 401 body and
+CATS `Test*.json` and Hurl's `report.json` and `store/` keep it. A text file that holds a value is rewritten with `***`; a
+binary file that holds one, or a file over 64 MiB, is removed and the removal is a ledger note and a key of the command's
+output (`removed`). A secret-named query parameter is stored as `name={{token}}` in the candidate and replayed with the role's
+token (`api_cmd.py hurl --role`), never as `***`.
+
 ## Exit codes
 
 | Script | 0 | 2 | 3 | 4 | 5 | 125 |

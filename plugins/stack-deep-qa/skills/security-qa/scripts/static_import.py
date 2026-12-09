@@ -10,7 +10,7 @@ the scanner's message, which some scanners fill with the match. A found secret i
 
 Everything read here is untrusted: files are regular files that are not links, at most 32 MiB of strict UTF-8, nested at
 most 64 levels, at most 50000 results per file and 2000 candidates in all (the most severe are kept); a file or line
-that breaks a limit is skipped and counted, and every text passes `masking.mask_text`.
+that breaks a limit is skipped and counted, and every text passes `secrets_scrub.scrub` (`masking.mask_text` plus the value of every role and target secret).
 
 `add` takes the triage decisions, `{"<candidate id>": {"decision": "accept|reject|known", "reason": TEXT}}`: `accept`
 stores a finding with status `new` (through `findings.from_candidate` and `findings.add`), `known` stores one with
@@ -41,7 +41,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 from common import confine_out, loads_bounded, paths, read_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
-from masking import mask_text  # noqa: E402
+import secrets_scrub  # noqa: E402
 
 ORACLE_OF = {"opengrep": "sast", "osv-scanner": "sca", "trivy": "sca", "zizmor": "iac", "betterleaks": "secrets",
              "trufflehog": "secrets"}                       # trivy: the default; `oracle_of` tells its IaC rules apart
@@ -143,7 +143,7 @@ def _int(value: object) -> Optional[int]:
 
 
 def _clip(text: str, limit: int) -> str:
-    return _SPACE.sub(" ", mask_text(text)).strip()[:limit]
+    return _SPACE.sub(" ", secrets_scrub.scrub(secrets_scrub.scrub_values(text))).strip()[:limit]
 
 
 def _part(text: str) -> str:
@@ -296,6 +296,11 @@ def candidates(run_dir: Path) -> dict:
     """The candidates of every scanner folder of `runs/<run>/evidence/security/`: `{candidates, skipped, files,
     over_limit}`. `files` is the number of input files that were read, `skipped` the files and lines that were not,
     `over_limit` the results beyond the limits."""
+    with secrets_scrub.active(secrets_scrub.root_of(Path(run_dir))):
+        return _candidates(Path(run_dir))
+
+
+def _candidates(run_dir: Path) -> dict:
     base = Path(run_dir).joinpath(*("evidence", "security"))
     builder = _Builder()
     skipped = files = 0
@@ -395,11 +400,16 @@ def _check_decisions(document: Dict[str, Any], known: Dict[str, Dict[str, Any]])
         if not isinstance(reason, str) or not reason.strip() or len(reason) > REASON_CHARS or \
                 any(ord(c) < 32 and c not in "\n\t" for c in reason):
             raise Exit(2, "%s: reason is 1 to %d characters of text" % (cid, REASON_CHARS))
-        checked[cid] = (decision, mask_text(reason.strip()))
+        checked[cid] = (decision, secrets_scrub.scrub(reason.strip()))
     return checked
 
 
 def cmd_add(args: argparse.Namespace) -> int:
+    with secrets_scrub.active(args.root_path):
+        return _add(args)
+
+
+def _add(args: argparse.Namespace) -> int:
     run_dir = _run(args.root_path, args.run)
     known = {c["id"]: c for c in candidates(run_dir)["candidates"]}
     decisions = _check_decisions(_read_decisions(args.decisions), known)

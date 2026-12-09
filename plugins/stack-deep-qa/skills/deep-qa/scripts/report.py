@@ -35,7 +35,7 @@ from common import paths, read_bounded_json, read_json, write_json_atomic  # noq
 import findings  # noqa: E402
 import flows  # noqa: E402
 import ledger  # noqa: E402
-from masking import mask_text  # noqa: E402
+import secrets_scrub  # noqa: E402
 import sarif  # noqa: E402
 import state  # noqa: E402
 from findings import Exit, SEVERITIES, emit, is_confirmed, resolve_run  # noqa: E402
@@ -253,7 +253,7 @@ def _blocked_origins(run: Path) -> List[Tuple[str, str]]:
         for item in listed if isinstance(listed, list) else []:
             if isinstance(item, dict) and isinstance(item.get("origin"), str):
                 method = item.get("method")
-                found.add((mask_text(item["origin"]), mask_text(method) if isinstance(method, str) else ""))
+                found.add((secrets_scrub.scrub(item["origin"]), secrets_scrub.scrub(method) if isinstance(method, str) else ""))
     return sorted(found)[:MAX_BLOCKED]
 
 
@@ -451,6 +451,11 @@ def _write_text(path: Path, text: str) -> None:
 
 
 def _build(root: Path, run_id: str, lang: str) -> Tuple[Dict[str, str], "ledger.VerifyResult"]:
+    with secrets_scrub.active(root):
+        return _build_scrubbed(root, run_id, lang)
+
+
+def _build_scrubbed(root: Path, run_id: str, lang: str) -> Tuple[Dict[str, str], "ledger.VerifyResult"]:
     run = paths.run_dir(root, run_id)
     text = HEADINGS.get(lang, HEADINGS["en"])
     plan = state.load_plan(run)
@@ -459,8 +464,9 @@ def _build(root: Path, run_id: str, lang: str) -> Tuple[Dict[str, str], "ledger.
     verified = ledger.verify(ledger_path)
     entries = _good_entries(ledger_path, verified)
     report = _render(run_id, _coverage(root, plan, entries, text), found, entries, verified, text, run)
-    document = sarif.findings_to_sarif(found, tool_version=TOOL_VERSION)
-    junit = junit_xml(plan, found)
+    document = secrets_scrub.scrub_json(sarif.findings_to_sarif(found, tool_version=TOOL_VERSION))
+    junit = secrets_scrub.scrub_values(junit_xml(plan, found))
+    report = secrets_scrub.scrub_values(report)         # a finding stored before a role got its value still loses it here
 
     (run / "junit").mkdir(exist_ok=True)
     _write_text(run / "report.md", report)

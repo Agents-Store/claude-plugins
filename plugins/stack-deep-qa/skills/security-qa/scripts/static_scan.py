@@ -44,6 +44,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 from common import guard_argv, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
 from masking import mask_text  # noqa: E402
+import secrets_scrub  # noqa: E402
 import provision  # noqa: E402
 import sandbox  # noqa: E402
 from provision import Mount  # noqa: E402
@@ -197,7 +198,7 @@ def _scrub_node(node: object) -> object:
             if key in DROP_KEYS:
                 continue
             if key in MASKED_TEXT_HOLDERS and isinstance(value, dict):
-                value = {k: mask_text(v) if k in ("text", "markdown") and isinstance(v, str) else v
+                value = {k: secrets_scrub.scrub(v) if k in ("text", "markdown") and isinstance(v, str) else v
                          for k, v in value.items()}
             out[key] = _scrub_node(value)
         return out
@@ -210,7 +211,7 @@ def _scrub_sarif(path: Path, dest: Path) -> int:
     document = read_bounded_json(path, MAX_OUTPUT_BYTES, MAX_DEPTH)
     if not isinstance(document, dict) or not isinstance(document.get("runs"), list):
         raise ValueError("%s is not a SARIF document with a runs list" % path.name)
-    clean = _scrub_node(document)
+    clean = secrets_scrub.scrub_json(_scrub_node(document))          # every other string loses a role's secret value too
     write_json_atomic(dest / path.name, clean)
     return sum(len(run["results"]) for run in clean["runs"]  # type: ignore[index]
                if isinstance(run, dict) and isinstance(run.get("results"), list))
@@ -231,7 +232,7 @@ def _trufflehog_row(row: object) -> Optional[dict]:
     for key in TRUFFLEHOG_KEEP:
         value = row.get(key)
         if isinstance(value, str):
-            kept[key] = mask_text(value)
+            kept[key] = secrets_scrub.scrub(value)
         elif isinstance(value, (bool, int)):
             kept[key] = value
     location: Dict[str, object] = {"file": file}
@@ -272,7 +273,8 @@ def _copy_sbom(path: Path, dest: Path) -> int:
     components = document.get("components") if isinstance(document, dict) else None
     if not isinstance(components, list):
         raise ValueError("%s is not a CycloneDX document" % path.name)
-    shutil.copyfile(str(path), str(dest / path.name))
+    text = Path(path).read_text(encoding="utf-8")
+    (dest / path.name).write_text(secrets_scrub.scrub_values(text), encoding="utf-8")
     return len(components)
 
 
@@ -453,12 +455,17 @@ def _scan(name: str, root: Path, run_dir: Path, lock: dict, environ: Mapping[str
     done = {"scanner": name, "status": "failed" if failed else "ran", "exit": code, "results": results,
             "seconds": seconds, "_skipped": skipped}
     if failed:
-        tail = mask_text(err.strip()[-300:])
+        tail = secrets_scrub.scrub(err.strip()[-300:])
         done["error"] = "; ".join(reasons + ([tail] if tail else []))
     return done
 
 
 def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    with secrets_scrub.active(root, environ):
+        return _run_scanners(args, root, environ)
+
+
+def _run_scanners(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = _need_run(root, args.run)
     names = args.tool or []
     for name in names:

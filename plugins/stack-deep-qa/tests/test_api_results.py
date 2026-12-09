@@ -374,7 +374,7 @@ class Replays(Base):
                self.cand(location={"method": "GET", "uri": "http://h.example.test/a b"}),
                self.cand(location={"method": "GET", "uri": "http://h.example.test/a\r\nHost: x"}),
                self.cand(location={"method": "GET", "uri": "http://h.example.test/a/{{base_url}}"}),
-               self.cand(location={"method": "GET", "uri": "http://h.example.test/a?x={{token}}"}),
+               self.cand(location={"method": "GET", "uri": "http://h.example.test/a?x=a{{token}}"}),     # only a whole query value may be the reference
                self.cand(location={"method": "GET", "uri": "http://h.example.test/a\x00b"}),
                self.cand(location={"method": "GET", "uri": "http://h.example.test/a\tb"}),
                self.cand(location={"method": "GET", "uri": "http://h.example.test/%s" % ("a" * 2100)}),

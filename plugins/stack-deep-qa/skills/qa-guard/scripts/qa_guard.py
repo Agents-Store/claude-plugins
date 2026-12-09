@@ -41,7 +41,8 @@ from cmdline import redact_argv  # noqa: E402,F401  (public: findings and the te
 from locking import LockTimeout, locked  # noqa: E402
 # the masker lives in its own module so that deep-qa can share it without importing this one's CLI
 from masking import (  # noqa: E402,F401  (re-exported: findings and the tests read them from here)
-    SECRET_FLAGS_LONG, SECRET_FLAGS_SHORT, _NAME_RE, _SCHEME_AUTH_RE, _SENSITIVE, mask_text, plain_text, redact_text)
+    SECRET_FLAGS_LONG, SECRET_FLAGS_SHORT, _NAME_RE, _SCHEME_AUTH_RE, _SENSITIVE, mask_text, mask_values, plain_text,
+    redact_text, secret_values)
 from scope import CLASSES, DEFAULT_RATE, Decision, Scope, ScopeError, Target, decide, draft_text, load_scope, public_view  # noqa: E402
 from targets import is_local_match  # noqa: E402
 
@@ -228,8 +229,35 @@ class Judge:
         return True
 
 
+def _hide_values(node: Any, values: Any) -> Any:
+    """`node` with the value pass of `masking.mask_values` applied to every string and every key."""
+    if isinstance(node, str):
+        return mask_values(node, values)
+    if isinstance(node, list):
+        return [_hide_values(item, values) for item in node]
+    if isinstance(node, dict):
+        return {(mask_values(k, values) if isinstance(k, str) else k): _hide_values(v, values) for k, v in node.items()}
+    return node
+
+
+def ledger_values(run_dir: Path) -> Any:
+    """The secret values of the scope of the project that owns `run_dir` (`<root>/.deep-qa/runs/<run>`): the values behind
+    the `${VAR}` of its roles and ownership tokens, with their forms. Empty when there is no readable scope."""
+    try:
+        state = load_state(run_dir.parents[2])
+    except (IndexError, OSError):
+        return frozenset()
+    return secret_values(state.scope, os.environ) if state.scope is not None else frozenset()
+
+
 def log(run_dir: Path, event: str, **fields: Any) -> dict:
-    """Append one entry to the run's ledger; a ledger that cannot be written stops the command (exit 5)."""
+    """Append one entry to the run's ledger; a ledger that cannot be written stops the command (exit 5).
+
+    Every string of the entry has the secret values of the scope's roles and ownership tokens replaced by `***` first: a
+    ledger line is never a place a value the human gave a role can end up (`--detail` is text the agent wrote)."""
+    values = ledger_values(run_dir)
+    if values:
+        fields = _hide_values(fields, values)
     try:
         return ledger.append(run_dir / "ledger.jsonl", event, fields)
     except (ValueError, OSError, LockTimeout) as exc:

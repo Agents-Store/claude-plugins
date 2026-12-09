@@ -42,7 +42,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
         sys.path.insert(0, str(_folder))
 
 from common import guard_argv, paths, write_json_atomic  # noqa: E402
-from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402
+from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402,F401
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
 import qa_guard  # noqa: E402
@@ -50,6 +50,7 @@ import sandbox  # noqa: E402
 from scope import DEFAULT_RATE, TargetError, match_targets  # noqa: E402
 import targets  # noqa: E402
 from secret_file import private_file  # noqa: E402
+import secrets_scrub  # noqa: E402
 
 # Every fuzzer of `cats list --fuzzers` at 15.6.0 whose name holds `VeryLarge`, or `Large` with `Headers`, `Values`
 # or `Strings`: they send payloads whose size is the attack, not the input.
@@ -377,9 +378,17 @@ def _launch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes, s
         code, out, err = RUNNER(argv, env=run.env, cwd=str(run.root), timeout=run.timeout)
     if code == 124:                       # the guard or the runner timed out: whatever container of this run still stands goes
         sandbox.remove_tool_containers(run.root, _run_of(run), RUNNER)
-    text = mask_text("%s\n%s" % (out, err))
+    with secrets_scrub.active(run.root):
+        # what the target echoed (CATS and Hurl keep the token a 401 body repeats) is hidden in the tool's own files first
+        cleaned = secrets_scrub.scrub_tree(run.folder, run.root)
+        text = secrets_scrub.scrub("%s\n%s" % (out, err))
+        err = secrets_scrub.scrub(err)
     (run.folder / "run.log").write_bytes(text.encode("utf-8", "replace")[:MAX_LOG_BYTES])
-    sys.stdout.write(json.dumps({"tool": run.tool, "out": str(run.folder), "exit": code}) + "\n")
+    secrets_scrub.note_removed(run.root, _run_of(run), "api", run.tool, cleaned)
+    sys.stdout.write(json.dumps({"tool": run.tool, "out": str(run.folder), "exit": code, **cleaned.to_json()}) + "\n")
+    if not cleaned.ok:
+        _warn("%s left a file that could not be cleaned of a secret value: %s" % (run.tool, ", ".join(cleaned.failed[:3])))
+        return 5
     if code in GUARD_CODES:
         if code == 125:       # the guard's refusal and `docker run`'s own exit for an engine error are the same number
             _warn("%s did not run (exit 125): the guard refused it, or the Docker engine could not start the container: %s"
@@ -700,11 +709,16 @@ def cmd_har2openapi(args: argparse.Namespace, root: Path, environ: Mapping[str, 
     for number in (1, 2):
         code, _stdout, err = RUNNER(command, env=env, cwd=str(out_dir), timeout=HAR_TIMEOUT)
         if code != 0 or not out.is_file():
-            _warn("mitmproxy2swagger failed (exit %d) in pass %d: %s" % (code, number, mask_text(err.strip()[-300:])))
+            _warn("mitmproxy2swagger failed (exit %d) in pass %d: %s" % (code, number, secrets_scrub.scrub(err.strip()[-300:])))
             return 5
         if number == 1:
             text, kept, ignored = _keep_templates(out.read_text(encoding="utf-8"), keep)
             out.write_text(text, encoding="utf-8")
+    outcome, _why = secrets_scrub.scrub_file(out, root)         # the draft names paths only, but a path may hold a value
+    if outcome in ("removed", "failed"):
+        _warn("the OpenAPI draft held a secret value and was removed" if outcome == "removed"
+              else "the OpenAPI draft holds a secret value that could not be removed")
+        return 5
     sys.stdout.write(json.dumps({"tool": HAR_TOOL, "out": str(out), "kept": kept, "ignored": ignored}) + "\n")
     return 0
 
@@ -770,7 +784,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not root.is_dir():
             raise Stop(2, "--root is not a directory")
         paths.check_state_dir(root)
-        return int(args.func(args, root, os.environ))
+        with secrets_scrub.active(root):
+            return int(args.func(args, root, os.environ))
     except Stop as exc:
         _warn(exc.message)
         return exc.code
