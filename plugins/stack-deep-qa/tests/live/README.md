@@ -23,7 +23,7 @@ A test that needs a tool that is not installed skips and names it. Install the t
 (`DEEP_QA_LIVE=1` is not a consent for these):
 
 ```bash
-for tool in python-slim debian-slim squid yq schemathesis hurl trivy osv-scanner syft zizmor betterleaks trufflehog \
+for tool in python-slim debian-slim squid zap yq schemathesis hurl trivy osv-scanner syft zizmor betterleaks trufflehog \
             opengrep cats ast-grep web-node playwright-chromium mitmproxy2swagger; do
   python3 skills/deep-qa/scripts/provision.py install --tool "$tool" --yes
 done
@@ -32,6 +32,11 @@ done
 The Trivy and OSV-Scanner vulnerability databases are downloaded by the first static-scanner test, through
 `static_scan.py update-db --yes`, the one step that uses the network from a container. All tools and databases together take
 about 5 GB (Trivy's databases alone are about 3.4 GB), the package-manager caches included: they stay in `<tools dir>/.cache/`.
+
+`test_live_zap.py` runs the pinned ZAP image: without a network it lists the add-ons and checks `-notel`; on the demo app in the run's sandbox it
+runs a baseline plan and a short, time-capped active scan through `qa_guard.py run` and the forwarder (a few minutes), and counts the
+requests that reach a tiny server per second to check the scope's pace. The ZAP image is about 1 GB and is pulled by
+`provision.py install --tool zap --yes`, like the others.
 
 `test_live_egress.py` runs the egress proxy: the pinned `squid` image, two tiny servers and a client from `python-slim`, all on
 two networks it creates for its own run. No traffic leaves Docker. The servers and the client are created by hand (labelled and

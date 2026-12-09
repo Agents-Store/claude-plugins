@@ -319,6 +319,27 @@
       "cpus": "2",
       "user": "584792:584792"
     },
+    "zap": {
+      "version": "2.17.1",
+      "source": "docker",
+      "license": "Apache-2.0",
+      "surfaces": [
+        "security"
+      ],
+      "class": "active-scan",
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "zaproxy/zaproxy",
+        "pinned": "v2.17.1"
+      },
+      "image": "ghcr.io/zaproxy/zaproxy",
+      "tag": "2.17.1",
+      "digest": "sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c",
+      "note": "The digest is the multi-arch index of 2.17.1; `stable`, `2.17.1` and zap-stable on Docker Hub all pointed at it when it was read from the registry on 2026-12-09. Runs `zap.sh -silent -notel -cmd -autorun`; never `-addonupdate` or `-addoninstall`.",
+      "memory": "6g",
+      "home": "/zap-home"
+    },
     "opengrep": {
       "version": "2.1.0",
       "source": "release",

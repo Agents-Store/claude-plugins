@@ -1071,6 +1071,43 @@ class Sandbox(unittest.TestCase):
         ps = [c for c in fake.calls if c[:2] == ["docker", "ps"]]
         self.assertTrue(ps and "label=deep-qa.run=%s" % RUN in " ".join(ps[0]))
 
+    def test_a_tool_filter_lists_and_removes_only_that_tools_containers(self):
+        rows = "\n".join(json.dumps(r) for r in (
+            {"ID": "0123456789ab", "Names": "a", "Labels": "deep-qa.run=%s,deep-qa.tool=zap" % RUN},
+            {"ID": "0123456789cd", "Names": "b", "Labels": "deep-qa.run=%s,deep-qa.tool=hurl" % RUN},
+            {"ID": "0123456789ef", "Names": "c", "Labels": "deep-qa.run=%s" % RUN},
+            {"ID": "0123456789aa", "Names": "d", "Labels": "deep-qa.run=%s,deep-qa.tool=zap" % RUN2}))
+        calls = []
+
+        def ask(argv, **kw):
+            calls.append(list(argv))
+            return (0, rows, "") if argv[:2] == ["docker", "ps"] else (0, "", "")
+        got = sandbox.tool_containers(self.root, RUN, ask, tool="zap")
+        self.assertEqual([r["ID"] for r in got], ["0123456789ab"])
+        self.assertIn("label=deep-qa.tool=zap", calls[0])
+        self.assertEqual(sandbox.remove_tool_containers(self.root, RUN, ask, tool="zap"), 1)
+        self.assertEqual([c for c in calls if c[:2] == ["docker", "rm"]], [["docker", "rm", "-f", "0123456789ab"]])
+        self.assertEqual(len(sandbox.tool_containers(self.root, RUN, ask)), 3)        # no filter: every tool of the run
+        for bad in ("", "Zap", "a b", "../x", "zap=1"):
+            with self.assertRaises(ValueError, msg=bad):
+                sandbox.tool_containers(self.root, RUN, ask, tool=bad)
+
+    def test_published_ports_of_a_running_sandbox(self):
+        self.up(FakeDocker())
+        self.assertIsNotNone(sandbox.published_ports(self.root, RUN))
+        self.assertIsInstance(sandbox.published_ports(self.root, RUN), frozenset)
+        env = self.env_json()
+        ports = {int(h) for svc in env["services"].values() for h in svc.values()}
+        self.assertEqual(sandbox.published_ports(self.root, RUN), frozenset(ports))
+        sandbox._write_env(self.root, RUN, dict(env, stopped_at="2026-12-09T10:00:00Z"))
+        self.assertIsNone(sandbox.published_ports(self.root, RUN))                      # a stopped sandbox has none
+        (self.root / ".deep-qa/runs" / RUN / "env.json").unlink()
+        self.assertIsNone(sandbox.published_ports(self.root, RUN))
+        (self.root / ".deep-qa/runs" / RUN / "env.json").write_text("{}")
+        with self.assertRaises(sandbox.SandboxError) as raised:
+            sandbox.published_ports(self.root, RUN)
+        self.assertEqual(raised.exception.code, 5)
+
     def test_a_row_with_an_odd_id_is_never_removed(self):
         rows = json.dumps({"ID": "--force-all", "Names": "x", "State": "running", "Labels": "deep-qa.run=" + RUN})
         fake = self.with_ps(rows)()

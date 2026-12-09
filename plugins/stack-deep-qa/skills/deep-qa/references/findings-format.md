@@ -12,7 +12,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" list --run "$RUN" --status new
 ```
 
 `add` takes the object as a file (`--file`; `--json` exists for a small object you wrote yourself), at most 1 MiB, or a
-candidate of the run by id (`--candidate`, an `API-`, `SEC-` or `WEB-` id: the candidate's fields, your numbers). Text that came
+candidate of the run by id (`--candidate`, an `API-`, `SEC-`, `DAST-` or `WEB-` id: the candidate's fields, your numbers). Text that came
 from a page, a tool or a target never goes on a command line, so write the object with a file tool and pass the file, or pass the
 id. `add` prints
 `{"id": ..., "created": true}`; a finding with the same fingerprint is stored once and answers

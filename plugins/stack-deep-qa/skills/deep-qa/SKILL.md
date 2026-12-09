@@ -124,7 +124,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/flows.py" list --run "$RUN" --json
    leave candidates; [security-qa](../security-qa/SKILL.md) scans the code and leaves static candidates. Set each
    task `running`, then `done`; check the budget before each batch (see [Plan and budget](#plan-and-budget)).
 8. **Verification.** Every candidate is replayed from its evidence, up to three times, and stored with the numbers
-   that really reproduced. A candidate of any surface has an id (`API-`, `SEC-` or `WEB-`):
+   that really reproduced. A candidate of any surface has an id (`API-`, `SEC-`, `DAST-` or `WEB-`):
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --candidate "$ID" --reproductions 2 --attempts 3 --confidence medium --oracle-level 1
@@ -220,7 +220,7 @@ Record every finding with `findings.py add` (format: [findings-format](reference
 python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --file "$FINDING"
 ```
 
-A finding made from a candidate (`API-`, `SEC-` or `WEB-` id) is stored with `--candidate` instead (step 8 of [Run](#run)).
+A finding made from a candidate (`API-`, `SEC-`, `DAST-` or `WEB-` id) is stored with `--candidate` instead (step 8 of [Run](#run)).
 
 - A bug counts only after it reproduces from a clean state at least 2 times out of 3. Record the real
   numbers in `reproductions`. A finding below that stays unconfirmed and out of the counts.

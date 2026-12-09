@@ -12,9 +12,11 @@ sys.dont_write_bytecode = True
 
 import json
 import os
+import re
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Mapping, Optional, Sequence
 
 GUARD_SCRIPTS = Path(__file__).resolve().parents[2] / "qa-guard" / "scripts"
 MAX_JSON_BYTES = 16 * 1024 * 1024
@@ -28,11 +30,86 @@ if str(GUARD_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(GUARD_SCRIPTS))
 
 import paths  # noqa: E402,F401  (re-exported)
+from scope import DEFAULT_RATE, TargetError, match_targets  # noqa: E402
 
 
 def guard_argv(*args: str) -> List[str]:
     """The command line that runs the guard with `args`."""
     return [sys.executable, "-B", str(GUARD_SCRIPTS / "qa_guard.py"), *args]
+
+
+GUARD_SLACK = 30.0       # the guard's own timeout is this much under the runner's: the guard stops the tool, not the runner
+
+
+def guarded(root: Path, target: str, cls: str, run_id: str, surface: str, timeout: float,
+            command: Sequence[str]) -> List[str]:
+    """The guard command for `command`: `qa_guard.py run` at class `cls` for the one `target`, on `surface`.
+
+    `--timeout` (a little under the runner's, `GUARD_SLACK`) makes the guard stop the process group, and so `docker run`
+    forwards the stop to its container; killing the guard alone would leave the container scanning. Every wrapper that
+    aims a tool at a target builds its command here, so the guard is the one door."""
+    return guard_argv("--root", str(root), "run", "--target", target, "--class", cls, "--run", run_id,
+                      "--surface", surface, "--timeout", "%d" % max(1, int(timeout - GUARD_SLACK)), "--", *command)
+
+
+@dataclass(frozen=True)
+class Rate:
+    """How fast a tool may send requests to one target.
+
+    `rps` is whole requests per second (at least 1) for a tool whose flag takes no less. `per_minute` is the exact pace:
+    `Rate(5)` is 300 a minute, `rate_for` of a scope target at 0.7 requests a second is 42 a minute, and a tool that
+    can pace itself by the minute or by a delay in milliseconds (`delay_ms`) uses those, so a rate below one request a
+    second is never rounded up to a faster one."""
+    rps: int
+    per_minute: int = 0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.rps, bool) or not isinstance(self.rps, int) or self.rps < 1:
+            raise ValueError("a rate is a whole number of requests per second, at least 1")
+        if self.per_minute == 0:
+            object.__setattr__(self, "per_minute", self.rps * 60)
+        if isinstance(self.per_minute, bool) or not isinstance(self.per_minute, int) or self.per_minute < 1:
+            raise ValueError("requests per minute is a whole number, at least 1")
+
+    @property
+    def delay_ms(self) -> int:
+        """The wait between two requests of one sender, rounded up so that the pace is never exceeded."""
+        return -(-60000 // self.per_minute)
+
+
+def rate_for(scope: object, url: str) -> Rate:
+    """The pace the scope sets for `url`: the slowest rate of the scope targets that cover it (the guard's default when none
+    does). Requests per minute is `int(rps * 60)`, at least 1."""
+    try:
+        rates = [t.rate.rps for t in match_targets(scope, url)]  # type: ignore[arg-type]
+    except TargetError:
+        rates = []
+    per_minute = max(1, int(min(rates or [DEFAULT_RATE.rps]) * 60))
+    return Rate(max(1, per_minute // 60), per_minute)
+
+
+_ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", re.ASCII)
+_VAR_REF_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}", re.ASCII)
+
+
+def role_token(scope: object, name: str, environ: Mapping[str, str]) -> str:
+    """The token of the role `name`: the `${VAR}` reference is read from the scope, the value from `environ`.
+    ValueError (the command layers turn it into a usage error) names the role and the variable, never a value."""
+    if _ROLE_RE.fullmatch(name) is None:
+        raise ValueError("a role name holds letters, digits, '.', '_' and '-' only")
+    role = next((r for r in scope.roles if r.get("name") == name), None)  # type: ignore[attr-defined]
+    if role is None:
+        raise ValueError("scope.yml has no role %s" % name[:60])
+    reference = role.get("token")
+    found = _VAR_REF_RE.fullmatch(reference) if isinstance(reference, str) else None
+    if found is None:
+        raise ValueError("role %s has no token: add token: ${VAR} to it in scope.yml" % name)
+    value = environ.get(found.group(1), "")
+    if not value:
+        raise ValueError("role %s: the environment variable %s is not set" % (name, found.group(1)))
+    if any(c in value for c in "\r\n\x00"):
+        raise ValueError("role %s: %s holds a line break, which no header or file can carry" % (name, found.group(1)))
+    return value
 
 
 OUT_FOLDERS = ("candidates", "verify")

@@ -696,6 +696,29 @@ class CandidateSource(unittest.TestCase):
     def stored(self):
         return json.loads(fp(self.root, "list", "--run", self.rid).stdout)
 
+    def test_dast_candidate_ids_are_stored_by_find_candidate(self):
+        dast = {"id": "DAST-0a1b2c3d", "title": "Content Security Policy (CSP) Header Not Set", "surface": "security",
+                "kind": "security", "severity": "medium", "oracle": "zap-10038", "route": "GET /", "signature": "zap|10038|GET|/|-",
+                "cwe": "CWE-693", "oracle_level": 1, "tool": "zap", "reproductions": {"passed": 1, "attempts": 1},
+                "evidence": ["evidence/dast/zap/0123456789abcdef.json"], "location": {"method": "GET", "uri": "http://shop.example.test/"}}
+        self.write("dast-zap.json", dast)
+        self.assertEqual(findings_module.find_candidate(self.run, "DAST-0a1b2c3d")["oracle"], "zap-10038")
+        for bad in ("DAST-0A1B2C3D", "DAST-0a1b2c3", "DAST-0a1b2c3d4", "DAS-0a1b2c3d", "dast-0a1b2c3d", "DAST_0a1b2c3d"):
+            with self.assertRaises(ValueError, msg=bad):
+                findings_module.find_candidate(self.run, bad)
+        r = self.add("DAST-0a1b2c3d")                                   # two reproductions, as a dynamic oracle needs
+        self.assertEqual(r.returncode, 0, r.stderr)
+        stored = self.stored()
+        self.assertEqual(len(stored), 1)
+        self.assertEqual((stored[0]["oracle"], stored[0]["evidence"]), ("zap-10038", ["evidence/dast/zap/0123456789abcdef.json"]))
+        self.assertEqual(stored[0]["reproductions"], {"passed": 2, "attempts": 3})
+        self.assertTrue(findings_module.is_confirmed(stored[0]))
+        # one reproduction is a candidate that was seen once: a dynamic finding is not confirmed by it
+        self.assertFalse(findings_module.is_confirmed({**stored[0], "reproductions": {"passed": 1, "attempts": 1}}))
+        # a dynamic security candidate without evidence is not stored: no exploit, no report
+        self.write("dast-zap.json", {k: v for k, v in dast.items() if k != "evidence"})
+        self.assertNotEqual(self.add("DAST-0a1b2c3d").returncode, 0)
+
     def test_an_api_candidate_is_stored_without_its_bookkeeping_and_with_the_real_numbers(self):
         self.write("api-schemathesis.json", CANDIDATE)
         r = self.add("API-1a2b3c4d")

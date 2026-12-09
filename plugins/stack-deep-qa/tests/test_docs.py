@@ -31,6 +31,8 @@ import state
 import static_import
 import static_scan
 import totp
+import dast_import
+import zap_cmd
 from findings import COMPUTED, normalize
 from scope_yaml import loads as subset_loads
 
@@ -58,6 +60,8 @@ PARSERS = {
     "api_results.py": api_results.build_parser,
     "static_scan.py": static_scan.build_parser,
     "static_import.py": static_import.build_parser,
+    "zap_cmd.py": zap_cmd.build_parser,
+    "dast_import.py": dast_import.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)

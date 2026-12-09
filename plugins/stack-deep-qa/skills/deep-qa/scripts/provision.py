@@ -53,15 +53,16 @@ MARKER = ".installed.json"
 BRIDGE_OK = frozenset({"hurl", "trivy", "osv-scanner"})   # Hurl against a remote target (until the egress proxy); the two `update-db` runs
 FORWARDER_TOOL = "python-slim"        # the run's loopback forwarder: the only image on the `qa-<run>_qa_scan` network
 # Images that may share the forwarder's network namespace (`container:qa-<run>-fwd`) to reach the sandbox's own target.
-# `debian-slim` is the image the CATS binary runs in; later tasks add the dynamic scanners. The same set may join the run's
+# `debian-slim` is the image the CATS binary runs in, `zap` is OWASP ZAP; later tasks add the other dynamic scanners. The same set may join the run's
 # internal `qa-<run>_egress_in` network to reach a staging host through the egress proxy.
-SCAN_NET_TOOLS = frozenset({"schemathesis", "debian-slim", "hurl"})
+SCAN_NET_TOOLS = frozenset({"schemathesis", "debian-slim", "hurl", "zap"})
 RUN_LABEL = "deep-qa" + ".run"       # joined here: a dotted literal looks like a host name to the publication gate
 UNSCOPED_RUN = "unscoped"            # the label value of a container that no run owns (a database update, a spec reader)
 MAX_CPUS = "4"                        # owner limits, 2026-12-08: no tool container above 4 cores or 8 GB
 MAX_MEMORY_BYTES = 8 * 1024 ** 3
 DEFAULT_MEMORY = "4g"
 TMPFS_OPTIONS = "rw,noexec,nosuid,size=512m"
+EXEC_TMPFS_OPTIONS = "rw,exec,nosuid,size=512m"       # only for a folder the caller names in `exec_tmpfs`; never setuid
 # Bridge-driver options of the engine (documented for Docker Engine 29; `sandbox.py up` probes them): an internal network
 # created with them has no address on the host side, so a container on it cannot reach the host's own services through
 # the bridge address either.
@@ -368,15 +369,16 @@ def _check_user(value: object) -> str:
     return value  # type: ignore[return-value]
 
 
-def _tmpfs_options(user: str) -> str:
+def _tmpfs_options(user: str, executable: bool = False) -> str:
     """The options of a tmpfs that the container user must write. On Docker 29 a tmpfs mounted over an image folder keeps
     that folder's owner and mode (root, 0755 for many folders), so the folder is made the user's: `uid` and `gid` of a numeric
     `--user` (a bare uid sets the uid only). A user that is a name cannot be turned into numbers without the image, so its
     folder is world-writable (`mode=1777`, what Docker documents as the default) instead."""
+    base = EXEC_TMPFS_OPTIONS if executable else TMPFS_OPTIONS
     found = re.fullmatch(r"([0-9]+)(?::([0-9]+))?", user, re.ASCII)
     if found is None:
-        return TMPFS_OPTIONS + ",mode=1777"
-    return TMPFS_OPTIONS + ",uid=%s" % found.group(1) + (",gid=%s" % found.group(2) if found.group(2) else "")
+        return base + ",mode=1777"
+    return base + ",uid=%s" % found.group(1) + (",gid=%s" % found.group(2) if found.group(2) else "")
 
 
 def _check_tmpfs_path(path: object) -> str:
@@ -439,6 +441,25 @@ def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
     raise ValueError("network %r is not allowed for %s" % (network, tool))
 
 
+def _check_env_file(path: object) -> str:
+    """The path of a file that holds `NAME=value` lines for a container (`docker run --env-file`): an absolute path to a
+    regular file (a link is refused) that the caller owns and nobody else can read or write (mode exactly 0600). A path
+    with `:`, `,` or a line break is refused as for a mount. ValueError otherwise."""
+    import stat as _stat
+    text = os.fspath(path) if isinstance(path, (str, os.PathLike)) else ""
+    if not text or not os.path.isabs(text) or any(c in text for c in ":,\n\r\x00"):
+        raise ValueError("an env file is an absolute path without ':', ',' or a line break")
+    try:
+        info = os.lstat(text)
+    except OSError:
+        raise ValueError("the env file cannot be read") from None
+    if not _stat.S_ISREG(info.st_mode):
+        raise ValueError("an env file is a regular file, not a link, folder or device")
+    if _stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.getuid():
+        raise ValueError("an env file belongs to the caller and has mode 0600: it holds a credential")
+    return text
+
+
 def _check_mount(mount: Mount) -> str:
     src = str(mount.src)
     if mount.mode not in ("ro", "rw"):
@@ -463,7 +484,8 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
                 env_names: Sequence[str] = (), workdir: Optional[str] = None, entrypoint: Optional[str] = None,
                 labels: Optional[Mapping[str, str]] = None, name: Optional[str] = None,
                 detach: bool = False, memory: Optional[str] = None, cpus: Optional[str] = None,
-                user: Optional[str] = None, tmpfs: Sequence[str] = ()) -> List[str]:
+                user: Optional[str] = None, tmpfs: Sequence[str] = (), exec_tmpfs: Sequence[str] = (),
+                env_file: Optional[Path] = None) -> List[str]:
     """The `docker run` command for a pinned image: no network of its own, read-only root, no capabilities,
     capped CPU and memory (swap included), nothing the caller did not name. `tool` is the lock entry; `name` is
     the container name and must be the run's forwarder (`qa-<run>-fwd`) or, for `squid`, the run's proxy
@@ -473,8 +495,12 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     `memory` and `cpus` come from the call, else from the lock entry, else from `DEFAULT_MEMORY` and `MAX_CPUS`, and
     a value above the owner limit is a ValueError. `user` defaults to the lock entry's, then to the caller's uid:gid.
     `tmpfs` (container paths) and the entry's `tmpfs` and `home` are extra writable memory folders, `rw,noexec,nosuid`, owned
-    by the container user (`_tmpfs_options`).
-    Environment variables are passed by name only."""
+    by the container user (`_tmpfs_options`). Every memory folder is `noexec`; the ones named in `exec_tmpfs` (each must be one
+    of the folders above, never `/tmp`) may execute files, still without `suid`: a tool that unpacks a helper binary at run
+    time (ZAP's browser driver) needs it, and no other folder gets it.
+    Environment variables are passed by name only. A credential that a tool reads only from its environment (ZAP's
+    authentication header) goes in `env_file`: a private file of `NAME=value` lines that `docker run --env-file`
+    reads (`_check_env_file`); the value is never on the command line."""
     ref = image_ref(tool, lock)
     entry = _entry(tool, lock)
     _check_network(tool, network, name)
@@ -490,6 +516,11 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
         if path not in folders:
             folders.append(path)
     owned = _tmpfs_options(user_text)
+    executable = [_check_tmpfs_path(path) for path in exec_tmpfs]
+    for path in executable:
+        if path not in folders or path == "/tmp":
+            raise ValueError("an executable memory folder is one of the tool's own folders and never /tmp: %r" % (path,))
+    owned_exec = _tmpfs_options(user_text, executable=True)
     mount_args: List[str] = []
     for mount in mounts:
         mount_args += ["-v", _check_mount(mount)]
@@ -506,6 +537,8 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
         if not _LABEL_KEY_RE.fullmatch(str(key)) or not _LABEL_VALUE_RE.fullmatch(str(value)):
             raise ValueError("bad label %r" % (key,))
         label_args += ["--label", "%s=%s" % (key, value)]
+    if env_file is not None:
+        env_args = ["--env-file", _check_env_file(env_file)] + env_args
     if workdir is not None and not _CONTAINER_PATH_RE.fullmatch(workdir):
         raise ValueError("a workdir is an absolute container path")
     argv = ["docker", "run", "--rm"] + (["-d"] if detach else []) + ["--pull", "never"]
@@ -514,7 +547,7 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     argv += ["--network", network, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
              "--pids-limit", "512", "--cpus", cpus_text, "--memory", memory_text, "--memory-swap", memory_text]
     for folder in folders:
-        argv += ["--tmpfs", "%s:%s" % (folder, TMPFS_OPTIONS if folder == "/tmp" else owned)]
+        argv += ["--tmpfs", "%s:%s" % (folder, TMPFS_OPTIONS if folder == "/tmp" else (owned_exec if folder in executable else owned))]
     argv += ["--user", user_text, "-e", "DO_NOT_TRACK=1"]
     argv += env_args + mount_args + label_args
     if workdir is not None:

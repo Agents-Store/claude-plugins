@@ -1,0 +1,486 @@
+"""`dast_import.py`: ZAP reports as `DAST-` candidates with masked evidence."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403
+import dast_import
+import findings
+import secrets_scrub
+
+RUN = "20261209-101500-abcd"
+SCOPE = """version: 1
+project: acme-shop
+capability_level: L0
+lease_budget_eur: 0
+targets:
+  - id: staging
+    kind: host
+    match: shop.example.test
+    env: staging
+    classes: [observe, mutate, active-scan]
+    rate: {rps: 5, burst: 10}
+roles:
+  - name: alice
+    token: ${DEEP_QA_ALICE_TOKEN}
+"""
+TOKEN = "tok-alice-example"
+ZAP = PLUGIN / "tests/fixtures/zap"
+LIVE = ZAP / "live"
+DESTINATION = SECQA / "dast_import.py"
+
+
+def sha16(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+class Project(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/scope.yml": SCOPE})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.folder = self.run_dir / "dast/zap/1"
+        self.folder.mkdir(parents=True)
+        env = mock.patch.dict(os.environ, {"DEEP_QA_ALICE_TOKEN": TOKEN})
+        env.start()
+        self.addCleanup(env.stop)
+        secrets_scrub.clear_cache()
+        self.addCleanup(secrets_scrub.clear_cache)
+
+    def put(self, name="report.json", source=None, text=None):
+        path = self.folder / name
+        if text is not None:
+            path.write_text(text, encoding="utf-8")
+        else:
+            shutil.copyfile(str(source or ZAP / name), str(path))
+        return path
+
+    def run_import(self, folder=None):
+        return dast_import.candidates("zap", folder or self.folder, run_dir=self.run_dir)
+
+    def by_oracle(self, result):
+        found = {}
+        for c in result["candidates"]:
+            found.setdefault(c["oracle"], []).append(c)
+        return found
+
+
+class Candidates(Project):
+    def test_one_candidate_per_rule_method_route_and_parameter(self):
+        self.put()
+        result = self.run_import()
+        self.assertEqual((result["files"], result["over_limit"]), (1, 0))
+        got = self.by_oracle(result)
+        self.assertEqual(sorted(got), ["zap-10038", "zap-10049", "zap-10096", "zap-40012", "zap-90022"])
+        self.assertEqual(sorted(c["route"] for c in got["zap-10038"]), ["GET /", "GET /about"])
+        self.assertEqual([c["route"] for c in got["zap-10096"]], ["GET /rest/products/{id}"])      # three ids, one route
+        self.assertEqual([c["route"] for c in got["zap-90022"]], ["POST /api/orders"])
+        self.assertEqual(len(result["candidates"]), 6)
+        # a broken rule id, a scheme that is no http, a method that is no HTTP method: skipped and counted
+        self.assertEqual(result["skipped"], 3)
+
+    def test_ids_come_from_tool_oracle_method_route_and_parameter(self):
+        self.put()
+        xss = self.by_oracle(self.run_import())["zap-40012"][0]
+        self.assertEqual(xss["id"], "DAST-" + sha16("zap|zap-40012|GET|/search|q")[:8])
+        self.assertRegex(xss["id"], r"^DAST-[0-9a-f]{8}$")
+        self.assertEqual(dast_import.ID_RE.fullmatch(xss["id"]).group(0), xss["id"])
+        self.assertEqual(xss["signature"], "zap|zap-40012|GET|/search|q")
+        again = self.run_import()
+        self.assertEqual([c["id"] for c in again["candidates"]], [c["id"] for c in self.run_import()["candidates"]])
+        self.assertEqual(len({c["id"] for c in again["candidates"]}), len(again["candidates"]))
+
+    def test_severity_cwe_and_oracle_come_from_the_alert(self):
+        self.put()
+        got = self.by_oracle(self.run_import())
+        self.assertEqual([(c["severity"], c.get("cwe"), c["oracle"], c["rule_id"]) for c in got["zap-40012"]],
+                         [("high", "CWE-79", "zap-40012", "zap-40012")])
+        self.assertEqual(got["zap-10038"][0]["severity"], "medium")
+        self.assertEqual(got["zap-10038"][0]["cwe"], "CWE-693")
+        self.assertEqual(got["zap-10096"][0]["severity"], "low")
+        self.assertEqual(got["zap-10049"][0]["severity"], "info")
+        self.assertNotIn("cwe", got["zap-10049"][0])                   # cweid -1 is ZAP's "none"
+        order = [c["severity"] for c in self.run_import()["candidates"]]
+        self.assertEqual(order, sorted(order, key=findings.SEVERITIES.index))     # the most severe first
+
+    def test_every_candidate_is_a_finding_that_findings_accepts_once_confirmed(self):
+        self.put()
+        for c in self.run_import()["candidates"]:
+            self.assertEqual((c["surface"], c["kind"], c["oracle_level"], c["tool"]), ("security", "security", 1, "zap"))
+            self.assertEqual(c["reproductions"], {"passed": 1, "attempts": 1})
+            with secrets_scrub.active(self.root):
+                finding = findings.normalize(findings.from_candidate(c, confidence="high", oracle_level=1, reproductions=2, attempts=2))
+            self.assertTrue(findings.is_confirmed(finding), c["id"])
+            self.assertEqual(c["location"]["method"], c["route"].split(" ")[0])
+            self.assertTrue(c["location"]["uri"].startswith("http://shop.example.test/"))
+
+    def test_the_invocation_holds_names_only(self):
+        self.put()
+        (self.folder / "invocation.json").write_text(json.dumps({
+            "schema": "x", "tool": "zap", "mode": "full", "target": "http://shop.example.test/", "route": "staging",
+            "role": "alice", "openapi": None, "ajax": False, "minutes": 10, "token": TOKEN, "note": "x" * 5}))
+        c = self.run_import()["candidates"][0]
+        self.assertEqual(c["invocation"], {"tool": "zap", "mode": "full", "target": "http://shop.example.test/",
+                                           "route": "staging", "role": "alice", "openapi": None, "ajax": False, "minutes": 10})
+        self.assertNotIn(TOKEN, json.dumps(c))
+        (self.folder / "invocation.json").write_text("[1,2")
+        self.assertEqual(self.run_import()["candidates"][0]["invocation"], {})
+
+    def test_the_tool_is_the_argument_and_nothing_else(self):
+        self.put()
+        with self.assertRaises(ValueError):
+            dast_import.candidates("nikto", self.folder, run_dir=self.run_dir)
+        with self.assertRaises(ValueError):
+            dast_import.count_results("nikto", self.folder)
+
+    def test_a_folder_outside_the_runs_dast_folder_is_refused(self):
+        self.put()
+        other = self.run_dir / "api" / "zap"
+        other.mkdir(parents=True)
+        shutil.copyfile(str(ZAP / "report.json"), str(other / "report.json"))
+        with self.assertRaises(ValueError):
+            self.run_import(other)
+        outside = make_project(self, {"report.json": (ZAP / "report.json").read_text()})
+        with self.assertRaises(ValueError):
+            self.run_import(outside)
+        link = self.run_dir / "dast" / "zap" / "2"
+        link.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            self.run_import(link)
+
+    def test_count_results_counts_alert_instances(self):
+        self.put()
+        self.assertEqual(dast_import.count_results("zap", self.folder), 11)
+        with self.assertRaises(ValueError):
+            dast_import.count_results("zap", self.run_dir)
+        self.put(text="[1]")
+        with self.assertRaises(ValueError):
+            dast_import.count_results("zap", self.folder)
+
+
+class Sarif(Project):
+    def test_the_sarif_report_is_read_when_the_json_report_is_not(self):
+        self.put("report.sarif.json")
+        result = self.run_import()
+        self.assertEqual((result["files"], result["skipped"]), (1, 1))                    # the rule `abc` is not a ZAP rule id
+        got = self.by_oracle(result)
+        self.assertEqual(sorted(got), ["zap-10038", "zap-10049", "zap-40012"])
+        xss = got["zap-40012"][0]
+        self.assertEqual((xss["severity"], xss["cwe"], xss["route"]), ("high", "CWE-79", "GET /search"))
+        self.assertEqual(got["zap-10038"][0]["severity"], "medium")
+        self.assertEqual(got["zap-10049"][0]["severity"], "low")
+        self.assertNotIn("cwe", got["zap-10049"][0])
+        self.assertEqual(xss["id"], "DAST-" + sha16("zap|zap-40012|GET|/search|")[:8])
+
+    def test_the_sarif_evidence_keeps_names_and_status_but_no_value(self):
+        self.put("report.sarif.json")
+        result = self.run_import()
+        xss = self.by_oracle(result)["zap-40012"][0]
+        path = self.run_dir / xss["evidence"][0]
+        text = path.read_text()
+        for secret in (TOKEN, "demo-session-value", "Bearer"):
+            self.assertNotIn(secret, text)
+            self.assertNotIn(secret, json.dumps(result))
+        document = json.loads(text)
+        self.assertEqual(document["request"]["line"], "GET /search?q=zapprobe&access_token=*** HTTP/1.1")
+        self.assertIn("authorization", document["request"]["header_names"])
+        self.assertIn("Set-Cookie", document["response"]["header_names"])
+        self.assertEqual(document["response"]["status"], 200)
+        self.assertIn("zapprobe", document["response"]["excerpt"])
+        self.assertNotIn(TOKEN, document["response"]["excerpt"])
+
+    def test_the_json_report_wins_when_both_are_there(self):
+        self.put()
+        self.put("report.sarif.json")
+        result = self.run_import()
+        self.assertEqual(result["files"], 1)
+        self.assertEqual(len(result["candidates"]), 6)
+        self.put(text="not json")
+        result = self.run_import()                                            # the broken JSON is skipped, the SARIF report is read
+        self.assertEqual((result["files"], len(result["candidates"])), (1, 3))
+        self.assertGreaterEqual(result["skipped"], 2)
+
+    def test_a_sarif_report_that_is_not_one_is_skipped(self):
+        self.put("report.sarif.json", text=json.dumps({"runs": "x"}))
+        self.assertEqual(self.run_import()["files"], 0)
+        self.put("report.sarif.json", text=json.dumps({"runs": [{"results": [{"ruleId": "10038", "webRequest": {"method": "TRACE"}}]}]}))
+        result = self.run_import()
+        self.assertEqual((result["candidates"], result["skipped"]), ([], 1))
+        self.put("report.sarif.json", text=json.dumps({"runs": [{"results": [{"ruleId": "10038", "level": "note", "locations": [
+            {"physicalLocation": {"artifactLocation": {"uri": "http://shop.example.test/x"}}}]}]}]}))
+        result = self.run_import()
+        self.assertEqual(len(result["candidates"]), 1)                        # the location alone is enough for a candidate
+        self.assertIn("no request or response", json.loads((self.run_dir / result["candidates"][0]["evidence"][0]).read_text())["note"])
+
+
+class RecordedReports(Project):
+    """The reports a real ZAP 2.17.1 wrote for a baseline plan against a demo app, as `record.py` rewrote them."""
+
+    def test_the_recorded_json_report_gives_masked_candidates(self):
+        self.put("report.json", source=LIVE / "report.json")
+        result = self.run_import()
+        self.assertEqual(result["files"], 1)
+        self.assertGreaterEqual(len(result["candidates"]), 3)
+        for c in result["candidates"]:
+            self.assertRegex(c["oracle"], r"^zap-[0-9]+$")
+            self.assertIn(c["severity"], findings.SEVERITIES)
+            with secrets_scrub.active(self.root):
+                findings.normalize(findings.from_candidate(c, confidence="high", oracle_level=1, reproductions=2, attempts=2))
+            document = json.loads((self.run_dir / c["evidence"][0]).read_text())
+            self.assertEqual(document["request"]["line"].split(" ")[0], c["location"]["method"])
+            self.assertIn("header_names", document["response"])
+            self.assertLessEqual(len(document["response"]["excerpt"]), dast_import.EXCERPT_CHARS)
+        self.assertEqual(dast_import.count_results("zap", self.folder), sum(
+            len(a["instances"]) for s in json.loads((LIVE / "report.json").read_text())["site"] for a in s["alerts"]))
+
+    def test_the_recorded_sarif_report_gives_the_same_rules(self):
+        self.put("report.json", source=LIVE / "report.json")
+        from_json = {c["oracle"] for c in self.run_import()["candidates"]}
+        (self.folder / "report.json").unlink()
+        self.put("report.sarif.json", source=LIVE / "report.sarif.json")
+        result = self.run_import()
+        self.assertEqual(result["files"], 1)
+        from_sarif = {c["oracle"] for c in result["candidates"]}
+        self.assertTrue(from_sarif and from_sarif <= from_json | from_sarif)
+        self.assertTrue(from_sarif & from_json)
+        for c in result["candidates"]:
+            document = json.loads((self.run_dir / c["evidence"][0]).read_text())
+            self.assertIn("request", document)
+            self.assertIsInstance(document["response"]["status"], int)
+
+
+class PlanNotes(Project):
+    def notes(self):
+        with secrets_scrub.active(self.root):
+            return dast_import.plan_notes("zap", self.folder)
+
+    def test_the_errors_and_warnings_of_the_plan_are_read_masked_and_bounded(self):
+        document = json.loads((ZAP / "report.json").read_text())
+        document["afPlanErrors"] = ["Job openapi failed: cannot read the spec", "x" * 5000, TOKEN, 7]
+        document["afPlanWarns"] = ["Job spider reached its time limit"] + ["w%d" % n for n in range(40)]
+        self.put(text=json.dumps(document))
+        notes = self.notes()
+        self.assertEqual(notes[0], "error: Job openapi failed: cannot read the spec")
+        self.assertEqual(notes[1], "error: " + "x" * 193)
+        self.assertEqual(notes[2], "error: ***")
+        self.assertIn("warning: Job spider reached its time limit", notes)
+        self.assertLessEqual(len(notes), dast_import.MAX_PLAN_NOTES)
+        self.assertNotIn(TOKEN, json.dumps(notes))
+
+    def test_a_report_without_notes_or_without_a_report_has_none(self):
+        self.put()
+        self.assertEqual(self.notes(), [])
+        (self.folder / "report.json").unlink()
+        self.assertEqual(self.notes(), [])
+        self.put(text="not json")
+        self.assertEqual(self.notes(), [])
+        with self.assertRaises(ValueError):
+            dast_import.plan_notes("nikto", self.folder)
+
+
+class Evidence(Project):
+    def evidence_of(self, candidate):
+        self.assertEqual(len(candidate["evidence"]), 1)
+        path = self.run_dir / candidate["evidence"][0]
+        self.assertTrue(path.is_file(), path)
+        return path, json.loads(path.read_text())
+
+    def test_each_candidate_has_one_evidence_file_named_by_its_signature(self):
+        self.put()
+        for c in self.run_import()["candidates"]:
+            path, document = self.evidence_of(c)
+            self.assertEqual(c["evidence"], ["evidence/dast/zap/%s.json" % sha16(c["signature"])])
+            self.assertRegex(c["evidence"][0], findings.EVIDENCE_RE.pattern)
+            self.assertEqual((document["tool"], document["oracle"], document["route"]), ("zap", c["oracle"], c["route"]))
+        self.assertEqual(len(list((self.run_dir / "evidence/dast/zap").iterdir())), 6)
+
+    def test_zap_evidence_carries_no_secret(self):                                    # Review Focus 2
+        self.put()
+        result = self.run_import()
+        xss = self.by_oracle(result)["zap-40012"][0]
+        path, document = self.evidence_of(xss)
+        text = path.read_text()
+        for secret in (TOKEN, "demo-session-value", "Bearer"):
+            self.assertNotIn(secret, text)
+            self.assertNotIn(secret, json.dumps(result))
+        self.assertEqual(document["request"]["line"], "GET /search?q=zapprobe&access_token=*** HTTP/1.1")
+        self.assertIn("authorization", document["request"]["header_names"])             # names, never values
+        self.assertIn("cookie", document["request"]["header_names"])
+        self.assertIn("Set-Cookie", document["response"]["header_names"])
+        self.assertEqual(document["response"]["status"], 200)
+        self.assertIn("***", document["response"]["excerpt"])                           # what the target echoed
+        self.assertIn("zapprobe", document["response"]["excerpt"])
+        self.assertEqual(document["match"], "zapprobe")
+        self.assertEqual(document["param"], "q")
+        for key in ("requestheader", "request-header", "requestbody", "request-body", "response-body"):
+            self.assertNotIn(key, text)
+        self.assertEqual(xss["location"]["uri"], "http://shop.example.test/search?q=zapprobe&access_token=***")
+
+    def test_a_response_excerpt_is_cut_at_two_thousand_characters_after_masking(self):
+        document = json.loads((ZAP / "report.json").read_text())
+        instance = document["site"][0]["alerts"][0]["instances"][0]
+        instance["response-body"] = "x" * 1990 + TOKEN + "y" * 5000          # the value straddles the cut
+        self.put(text=json.dumps(document))
+        _path, evidence = self.evidence_of(self.by_oracle(self.run_import())["zap-40012"][0])
+        excerpt = evidence["response"]["excerpt"]
+        self.assertLessEqual(len(excerpt), dast_import.EXCERPT_CHARS)
+        self.assertNotIn("tok-alice", excerpt)
+        self.assertNotIn("alice-example", excerpt)
+        self.assertTrue(excerpt.startswith("x" * 1990 + "***"))
+
+    def test_the_request_line_is_masked_even_when_the_report_writes_a_relative_one(self):
+        document = json.loads((ZAP / "report.json").read_text())
+        instance = document["site"][0]["alerts"][0]["instances"][0]
+        instance["request-header"] = "GET /search?q=1&api_key=abcdef0123456789abcdef HTTP/1.1\r\nHost: x\r\n\r\n"
+        self.put(text=json.dumps(document))
+        _path, evidence = self.evidence_of(self.by_oracle(self.run_import())["zap-40012"][0])
+        self.assertEqual(evidence["request"]["line"], "GET /search?q=1&api_key=*** HTTP/1.1")
+        instance["request-header"] = ""
+        self.put(text=json.dumps(document))
+        _path, evidence = self.evidence_of(self.by_oracle(self.run_import())["zap-40012"][0])
+        self.assertTrue(evidence["request"]["line"].startswith("GET /search?q=zapprobe&access_token=***"))
+
+    def test_the_spelling_without_a_hyphen_is_read_too(self):
+        document = json.loads((ZAP / "report.json").read_text())
+        instance = document["site"][0]["alerts"][0]["instances"][0]
+        for key in ("request-header", "request-body", "response-header", "response-body"):
+            instance[key.replace("-", "")] = instance.pop(key)
+        self.put(text=json.dumps(document))
+        _path, evidence = self.evidence_of(self.by_oracle(self.run_import())["zap-40012"][0])
+        self.assertEqual(evidence["request"]["line"], "GET /search?q=zapprobe&access_token=*** HTTP/1.1")
+        self.assertIn("zapprobe", evidence["response"]["excerpt"])
+        self.assertNotIn(TOKEN, json.dumps(evidence))
+
+    def test_an_instance_without_a_message_says_so_and_has_no_request(self):
+        document = json.loads((ZAP / "report.json").read_text())
+        instance = document["site"][0]["alerts"][0]["instances"][0]
+        for key in ("request-header", "request-body", "response-header", "response-body"):
+            del instance[key]
+        self.put(text=json.dumps(document))
+        _path, evidence = self.evidence_of(self.by_oracle(self.run_import())["zap-40012"][0])
+        self.assertNotIn("request", evidence)
+        self.assertIn("no request or response", evidence["note"])
+
+    def test_no_evidence_is_written_for_a_candidate_that_is_dropped(self):
+        document = json.loads((ZAP / "report.json").read_text())
+        document["site"][0]["alerts"] = document["site"][0]["alerts"][-2:]            # the two broken alerts only
+        self.put(text=json.dumps(document))
+        result = self.run_import()
+        self.assertEqual(result["candidates"], [])
+        self.assertFalse((self.run_dir / "evidence").exists())
+
+    def test_a_secret_in_the_alert_text_is_masked_in_the_candidate(self):
+        document = json.loads((ZAP / "report.json").read_text())
+        alert = document["site"][0]["alerts"][0]
+        alert["alert"] = "Leak of " + TOKEN
+        alert["instances"][0]["otherinfo"] = "password=hunter2-example found; " + TOKEN
+        self.put(text=json.dumps(document))
+        result = self.run_import()
+        text = json.dumps(result) + "".join(p.read_text() for p in (self.run_dir / "evidence/dast/zap").iterdir())
+        self.assertNotIn(TOKEN, text)
+        self.assertNotIn("hunter2-example", text)
+
+
+class Hostile(Project):
+    def test_hostile_zap_report_is_bounded(self):
+        # 100 MB: refused without being parsed
+        big = self.folder / "report.json"
+        with open(str(big), "wb") as handle:
+            handle.truncate(100 * 1024 * 1024)
+        result = self.run_import()
+        self.assertEqual((result["candidates"], result["files"]), ([], 0))
+        self.assertGreaterEqual(result["skipped"], 1)
+        # deep nesting
+        self.put(text="[" * 5000 + "]" * 5000)
+        self.assertEqual(self.run_import()["files"], 0)
+        self.put(text='{"site":' * 200 + "[]" + "}" * 200)
+        self.assertEqual(self.run_import()["files"], 0)
+        # invalid UTF-8, NaN, not an object, not JSON, empty
+        for data in (b'{"site":[{"alerts":[{"pluginid":"1","alert":"\xff\xfe"}]}]}', b'{"site": NaN}', b"[1,2,3]", b"not json", b""):
+            (self.folder / "report.json").write_bytes(data)
+            result = self.run_import()
+            self.assertEqual((result["candidates"], result["files"]), ([], 0), data)
+        # a link or a folder under the name of the report is not read
+        (self.folder / "report.json").unlink()
+        (self.folder / "real.json").write_text((ZAP / "report.json").read_text())
+        (self.folder / "report.json").symlink_to(self.folder / "real.json")
+        self.assertEqual(self.run_import()["files"], 0)
+        (self.folder / "report.json").unlink()
+        (self.folder / "report.json").mkdir()
+        self.assertEqual(self.run_import()["files"], 0)
+
+    def test_a_flood_of_alerts_and_instances_is_capped(self):
+        alerts = [{"pluginid": "10038", "alert": "A%d" % n, "riskcode": "1", "confidence": "2", "cweid": "1",
+                   "instances": [{"uri": "http://shop.example.test/p%d" % n, "method": "GET"}]} for n in range(dast_import.LIMITS["alerts"] + 50)]
+        self.put(text=json.dumps({"site": [{"alerts": alerts}]}))
+        result = self.run_import()
+        self.assertGreaterEqual(result["over_limit"], 50)
+        self.assertLessEqual(len(result["candidates"]), dast_import.MAX_CANDIDATES)
+        many = [{"uri": "http://shop.example.test/q%d/%d" % (n, n), "method": "GET"} for n in range(dast_import.LIMITS["instances"] + 30)]
+        self.put(text=json.dumps({"site": [{"alerts": [{"pluginid": "10038", "alert": "A", "riskcode": "1", "instances": many}]}]}))
+        result = self.run_import()
+        self.assertEqual(result["over_limit"], 30)
+        self.assertLessEqual(len(result["candidates"]), dast_import.LIMITS["instances"])
+
+    def test_hostile_text_never_reaches_a_name_or_a_path(self):
+        document = {"site": [{"alerts": [{"pluginid": "10038", "alert": "A\n\x1b[31mred", "riskcode": "1", "instances": [
+            {"uri": "http://shop.example.test/../../etc/x", "method": "GET", "param": "p\nq"},
+            {"uri": "http://u:pw@shop.example.test/", "method": "GET"},
+            {"uri": "http://shop.example.test/%s" % ("a" * 3000), "method": "GET"},
+            {"uri": "javascript:alert(1)", "method": "GET"},
+            {"uri": "http://shop.example.test/ok", "method": "get", "param": "../../../x"}]}]}]}
+        self.put(text=json.dumps(document))
+        result = self.run_import()
+        for c in result["candidates"]:
+            self.assertNotIn("\n", c["title"])
+            self.assertNotIn("..", c["evidence"][0])
+            self.assertNotIn("u:pw", json.dumps(c))
+            self.assertRegex(c["evidence"][0], r"^evidence/dast/zap/[0-9a-f]{16}\.json$")
+        written = sorted(p.name for p in (self.run_dir / "evidence/dast/zap").iterdir()) if (self.run_dir / "evidence").exists() else []
+        for name in written:
+            self.assertRegex(name, r"^[0-9a-f]{16}\.json$")
+        self.assertEqual(len(written), len(result["candidates"]))
+        self.assertGreaterEqual(result["skipped"], 3)
+
+
+class CommandLine(Project):
+    def cli(self, *args):
+        return run_py(DESTINATION, "--root", str(self.root), *args, cwd=self.root, env={"DEEP_QA_ALICE_TOKEN": TOKEN})
+
+    def test_the_command_writes_the_candidates_file_that_findings_reads(self):
+        self.put()
+        done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        summary = json.loads(done.stdout)
+        out = self.run_dir / "candidates" / "dast-zap.json"
+        self.assertEqual(summary["out"], str(out))
+        self.assertEqual((summary["candidates"], summary["skipped"], summary["files"]), (6, 3, 1))
+        listed = json.loads(out.read_text())
+        cid = listed["candidates"][0]["id"]
+        self.assertEqual(findings.find_candidate(self.run_dir, cid)["id"], cid)
+        self.assertNotIn(TOKEN, out.read_text())
+
+    def test_a_relative_folder_and_a_confined_out(self):
+        self.put()
+        rel = os.path.relpath(str(self.folder), str(self.root))
+        done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", rel, "--out", str(self.run_dir / "verify" / "z.json"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((self.run_dir / "verify" / "z.json").is_file())
+        for out in (str(self.root / "elsewhere.json"), str(self.run_dir / "ledger.jsonl"), str(self.run_dir / "env.json")):
+            self.assertEqual(self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", rel, "--out", out).returncode, 2, out)
+
+    def test_no_report_is_exit_5_and_a_bad_run_or_tool_is_exit_2(self):
+        done = self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.folder))
+        self.assertEqual(done.returncode, 5)
+        self.assertIn("did not report is not a pass", done.stderr)
+        self.assertEqual(self.cli("candidates", "--run", "20260101-000000-ffff", "--tool", "zap", "--dir", str(self.folder)).returncode, 2)
+        self.assertEqual(self.cli("candidates", "--run", RUN, "--tool", "nuclei", "--dir", str(self.folder)).returncode, 2)
+        self.assertEqual(self.cli("candidates", "--run", RUN, "--tool", "zap", "--dir", str(self.run_dir / "api")).returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

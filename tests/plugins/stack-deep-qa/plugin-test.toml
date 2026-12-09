@@ -79,6 +79,10 @@ pinned = "v2.1.0"
 kind = "github-release"
 id = "Endava/cats"
 pinned = "cats-15.6.0"
+[[upstream.source]]
+kind = "github-release"
+id = "zaproxy/zaproxy"
+pinned = "v2.17.1"
 # Formats the skeleton writes and the hook contract it relies on.
 [[upstream.source]]
 kind = "docs"

@@ -17,9 +17,10 @@ import tools
 LOCK = provision.load_lock()
 PINNED = {"web-node": "1.65.2", "ast-grep": "0.51.3", "mitmproxy2swagger": "0.15.0", "schemathesis": "4.34.4",
           "noir": "1.5.0", "osv-scanner": "2.7.1", "syft": "1.57.2", "trivy": "0.69.3", "zizmor": "1.33.1",
-          "betterleaks": "1.10.1", "trufflehog": "3.100.1", "hurl": "8.1.0", "opengrep": "2.1.0", "cats": "15.6.0"}
+          "betterleaks": "1.10.1", "trufflehog": "3.100.1", "hurl": "8.1.0", "opengrep": "2.1.0", "cats": "15.6.0",
+          "zap": "2.17.1"}
 NEW_SCRIPTS = ("provision", "sandbox", "compose_read", "forwarder", "totp", "secret_file", "app_model", "flows", "codify", "origins",
-               "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import")
+               "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import", "zap_cmd", "dast_import")
 RUN = "20261204-101500-a1b2"
 
 
@@ -542,7 +543,7 @@ class Hardening(unittest.TestCase):
 
     def test_the_scan_networks_follow_explicit_sets(self):
         fwd = "qa-%s-fwd" % RUN
-        self.assertEqual(provision.SCAN_NET_TOOLS, frozenset({"schemathesis", "debian-slim", "hurl"}))
+        self.assertEqual(provision.SCAN_NET_TOOLS, frozenset({"schemathesis", "debian-slim", "hurl", "zap"}))
         self.assertEqual(provision.FORWARDER_TOOL, "python-slim")
         for name in provision.SCAN_NET_TOOLS:                    # Hurl and CATS (debian-slim) have class null and are allowed
             self.assertIn("--network container:" + fwd, " ".join(provision.docker_argv(name, [], lock=LOCK, network="container:" + fwd)))
@@ -661,6 +662,82 @@ class Hardening(unittest.TestCase):
             text = script.read_text()
             self.assertNotIn("shell=True", text, name)
             self.assertNotRegex(text, r"[\"'](ba|z|da)?sh[\"']\s*,\s*[\"']-c[\"']", name)
+
+
+class EnvFile(unittest.TestCase):
+    """`docker_argv(env_file=...)`: a credential that a tool reads only from its environment travels in a private file."""
+
+    def private(self, mode=0o600, name="secret.env", content=b"NAME=value\n"):
+        folder = make_project(self, {})
+        path = folder / name
+        path.write_bytes(content)
+        os.chmod(str(path), mode)
+        return path
+
+    def test_a_private_regular_file_is_passed_by_path(self):
+        path = self.private()
+        argv = provision.docker_argv("zap", ["zap.sh"], lock=LOCK, env_file=path)
+        self.assertEqual(argv[argv.index("--env-file") + 1], str(path))
+        self.assertLess(argv.index("--env-file"), argv.index(provision.image_ref("zap", LOCK)))   # an option, not an argument
+        self.assertNotIn("--env-file", provision.docker_argv("zap", ["zap.sh"], lock=LOCK))
+
+    def test_a_file_that_others_can_read_is_refused(self):
+        for mode in (0o644, 0o640, 0o660, 0o604, 0o700, 0o400, 0o666):
+            with self.assertRaises(ValueError, msg=oct(mode)):
+                provision.docker_argv("zap", [], lock=LOCK, env_file=self.private(mode))
+
+    def test_only_a_plain_file_of_the_caller_is_taken(self):
+        path = self.private()
+        link = path.parent / "link.env"
+        link.symlink_to(path)
+        for bad in (link, path.parent, path.parent / "missing.env", Path("relative.env"), Path("/dev/null")):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                provision.docker_argv("zap", [], lock=LOCK, env_file=bad)
+        with mock.patch.object(provision.os, "getuid", return_value=os.getuid() + 1):
+            with self.assertRaises(ValueError):
+                provision.docker_argv("zap", [], lock=LOCK, env_file=path)
+
+    def test_a_path_that_would_split_the_argument_is_refused(self):
+        folder = make_project(self, {})
+        for name in ("a,b.env", "a b.env", "a:b.env"):
+            path = folder / name
+            path.write_bytes(b"A=b\n")
+            os.chmod(str(path), 0o600)
+            for candidate in (path,):
+                if " " in name:                     # a space is one argv word: allowed
+                    provision.docker_argv("zap", [], lock=LOCK, env_file=candidate)
+                else:
+                    with self.assertRaises(ValueError, msg=name):
+                        provision.docker_argv("zap", [], lock=LOCK, env_file=candidate)
+
+    def test_the_value_inside_the_file_never_reaches_the_command(self):
+        path = self.private(content=b"ZAP_AUTH_HEADER_VALUE=Bearer demo-token-0123456789\n")
+        argv = provision.docker_argv("zap", [], lock=LOCK, env_file=path)
+        self.assertNotIn("demo-token-0123456789", " ".join(argv))
+
+
+class ExecutableTmpfs(unittest.TestCase):
+    """A memory folder is `noexec` unless the caller names it in `exec_tmpfs`: ZAP's AJAX spider unpacks a browser driver
+    into its home folder and runs it from there (live run, plan 3 task 6: with `noexec` it finds no URL and says nothing)."""
+
+    @staticmethod
+    def options(argv):
+        return {argv[i + 1].split(":", 1)[0]: argv[i + 1].split(":", 1)[1] for i, w in enumerate(argv) if w == "--tmpfs"}
+
+    def test_a_named_folder_may_execute_and_the_rest_may_not(self):
+        got = self.options(provision.docker_argv("zap", [], lock=LOCK, tmpfs=["/extra"], exec_tmpfs=["/zap-home"], user="7:8"))
+        self.assertEqual(got["/zap-home"], "rw,exec,nosuid,size=512m,uid=7,gid=8")
+        self.assertEqual(got["/extra"], "rw,noexec,nosuid,size=512m,uid=7,gid=8")
+        self.assertEqual(got["/tmp"], "rw,noexec,nosuid,size=512m")
+        default = self.options(provision.docker_argv("zap", [], lock=LOCK))
+        self.assertEqual(default["/zap-home"], "rw,noexec,nosuid,size=512m,uid=%d,gid=%d" % (os.getuid(), os.getgid()))
+
+    def test_exec_is_never_setuid_and_never_the_fixed_tmp(self):
+        for folder in ("/tmp", "/not-a-tmpfs", "rel", "/", "/a/../b"):
+            with self.assertRaises(ValueError, msg=folder):
+                provision.docker_argv("zap", [], lock=LOCK, exec_tmpfs=[folder])
+        for option in self.options(provision.docker_argv("zap", [], lock=LOCK, exec_tmpfs=["/zap-home"])).values():
+            self.assertIn("nosuid", option)
 
 
 class ConsentFlag(unittest.TestCase):

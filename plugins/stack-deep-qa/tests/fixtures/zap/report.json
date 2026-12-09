@@ -1,0 +1,274 @@
+{
+  "@programName": "ZAP",
+  "@version": "2.17.1",
+  "@generated": "Tue, 1 Dec 2026 10:00:00",
+  "created": "2026-12-01T10:00:00Z",
+  "site": [
+    {
+      "@name": "http://shop.example.test",
+      "@host": "shop.example.test",
+      "@port": "80",
+      "@ssl": "false",
+      "alerts": [
+        {
+          "pluginid": "40012",
+          "alertRef": "40012-1",
+          "alert": "Cross Site Scripting (Reflected)",
+          "name": "Cross Site Scripting (Reflected)",
+          "riskcode": "3",
+          "confidence": "2",
+          "riskdesc": "High (Medium)",
+          "desc": "<p>Demo description.</p>",
+          "instances": [
+            {
+              "id": "1",
+              "uri": "http://shop.example.test/search?q=zapprobe&access_token=tok-alice-example",
+              "method": "GET",
+              "param": "q",
+              "attack": "zapprobe",
+              "evidence": "zapprobe",
+              "otherinfo": "",
+              "request-header": "GET http://shop.example.test/search?q=zapprobe&access_token=tok-alice-example HTTP/1.1\r\nhost: shop.example.test\r\nuser-agent: Mozilla/5.0 (compatible)\r\naccept: */*\r\nauthorization: Bearer tok-alice-example\r\ncookie: session=demo-session-value; language=en\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 120\r\nSet-Cookie: session=demo-session-value; Path=/; HttpOnly\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n",
+              "response-body": "<html><body>You searched for zapprobe. Invalid token: tok-alice-example</body></html>",
+              "nodeName": "http://shop.example.test/search?q=zapprobe&access_token=tok-alice-example"
+            }
+          ],
+          "count": "1",
+          "solution": "<p>Demo solution.</p>",
+          "otherinfo": "",
+          "reference": "<p>https://docs.example.test/alerts/40012/</p>",
+          "cweid": "79",
+          "wascid": "8",
+          "sourceid": "3"
+        },
+        {
+          "pluginid": "10038",
+          "alertRef": "10038-1",
+          "alert": "Content Security Policy (CSP) Header Not Set",
+          "name": "Content Security Policy (CSP) Header Not Set",
+          "riskcode": "2",
+          "confidence": "3",
+          "riskdesc": "Medium (High)",
+          "desc": "<p>Demo description.</p>",
+          "instances": [
+            {
+              "id": "2",
+              "uri": "http://shop.example.test/",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "",
+              "otherinfo": "",
+              "request-header": "GET http://shop.example.test/ HTTP/1.1\r\nhost: shop.example.test\r\nuser-agent: Mozilla/5.0 (compatible)\r\naccept: */*\r\nauthorization: Bearer tok-alice-example\r\ncookie: session=demo-session-value; language=en\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 120\r\nSet-Cookie: session=demo-session-value; Path=/; HttpOnly\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n",
+              "response-body": "<html><head><title>Demo Shop</title></head><body>Hello</body></html>",
+              "nodeName": "http://shop.example.test/"
+            },
+            {
+              "id": "3",
+              "uri": "http://shop.example.test/about",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "",
+              "otherinfo": "",
+              "request-header": "GET http://shop.example.test/about HTTP/1.1\r\nhost: shop.example.test\r\nuser-agent: Mozilla/5.0 (compatible)\r\naccept: */*\r\nauthorization: Bearer tok-alice-example\r\ncookie: session=demo-session-value; language=en\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 120\r\nSet-Cookie: session=demo-session-value; Path=/; HttpOnly\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n",
+              "response-body": "<html><head><title>Demo Shop</title></head><body>Hello</body></html>",
+              "nodeName": "http://shop.example.test/about"
+            }
+          ],
+          "count": "2",
+          "solution": "<p>Demo solution.</p>",
+          "otherinfo": "",
+          "reference": "<p>https://docs.example.test/alerts/10038/</p>",
+          "cweid": "693",
+          "wascid": "15",
+          "sourceid": "3"
+        },
+        {
+          "pluginid": "10096",
+          "alertRef": "10096-1",
+          "alert": "Timestamp Disclosure - Unix",
+          "name": "Timestamp Disclosure - Unix",
+          "riskcode": "1",
+          "confidence": "1",
+          "riskdesc": "Low (Low)",
+          "desc": "<p>Demo description.</p>",
+          "instances": [
+            {
+              "id": "4",
+              "uri": "http://shop.example.test/rest/products/1",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "1700000000",
+              "otherinfo": "1700000000, which evaluates to: 2023-11-14 22:13:20",
+              "request-header": "GET http://shop.example.test/rest/products/1 HTTP/1.1\r\nhost: shop.example.test\r\nuser-agent: Mozilla/5.0 (compatible)\r\naccept: */*\r\nauthorization: Bearer tok-alice-example\r\ncookie: session=demo-session-value; language=en\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 120\r\nSet-Cookie: session=demo-session-value; Path=/; HttpOnly\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n",
+              "response-body": "<html><head><title>Demo Shop</title></head><body>Hello</body></html>",
+              "nodeName": "http://shop.example.test/rest/products/1"
+            },
+            {
+              "id": "5",
+              "uri": "http://shop.example.test/rest/products/2",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "1700000001",
+              "otherinfo": "",
+              "request-header": "GET http://shop.example.test/rest/products/2 HTTP/1.1\r\nhost: shop.example.test\r\nuser-agent: Mozilla/5.0 (compatible)\r\naccept: */*\r\nauthorization: Bearer tok-alice-example\r\ncookie: session=demo-session-value; language=en\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 120\r\nSet-Cookie: session=demo-session-value; Path=/; HttpOnly\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n",
+              "response-body": "<html><head><title>Demo Shop</title></head><body>Hello</body></html>",
+              "nodeName": "http://shop.example.test/rest/products/2"
+            },
+            {
+              "id": "6",
+              "uri": "http://shop.example.test/rest/products/3",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "1700000002",
+              "otherinfo": "",
+              "request-header": "GET http://shop.example.test/rest/products/3 HTTP/1.1\r\nhost: shop.example.test\r\nuser-agent: Mozilla/5.0 (compatible)\r\naccept: */*\r\nauthorization: Bearer tok-alice-example\r\ncookie: session=demo-session-value; language=en\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 120\r\nSet-Cookie: session=demo-session-value; Path=/; HttpOnly\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n",
+              "response-body": "<html><head><title>Demo Shop</title></head><body>Hello</body></html>",
+              "nodeName": "http://shop.example.test/rest/products/3"
+            }
+          ],
+          "count": "3",
+          "solution": "<p>Demo solution.</p>",
+          "otherinfo": "",
+          "reference": "<p>https://docs.example.test/alerts/10096/</p>",
+          "cweid": "200",
+          "wascid": "13",
+          "sourceid": "3"
+        },
+        {
+          "pluginid": "10049",
+          "alertRef": "10049-1",
+          "alert": "Storable and Cacheable Content",
+          "name": "Storable and Cacheable Content",
+          "riskcode": "0",
+          "confidence": "2",
+          "riskdesc": "Informational (Medium)",
+          "desc": "<p>Demo description.</p>",
+          "instances": [
+            {
+              "id": "7",
+              "uri": "http://shop.example.test/assets/app.js",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "",
+              "otherinfo": "",
+              "request-header": "GET http://shop.example.test/assets/app.js HTTP/1.1\r\nhost: shop.example.test\r\nuser-agent: Mozilla/5.0 (compatible)\r\naccept: */*\r\nauthorization: Bearer tok-alice-example\r\ncookie: session=demo-session-value; language=en\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 120\r\nSet-Cookie: session=demo-session-value; Path=/; HttpOnly\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n",
+              "response-body": "<html><head><title>Demo Shop</title></head><body>Hello</body></html>",
+              "nodeName": "http://shop.example.test/assets/app.js"
+            }
+          ],
+          "count": "1",
+          "solution": "<p>Demo solution.</p>",
+          "otherinfo": "",
+          "reference": "<p>https://docs.example.test/alerts/10049/</p>",
+          "cweid": "-1",
+          "wascid": "13",
+          "sourceid": "3"
+        },
+        {
+          "pluginid": "90022",
+          "alertRef": "90022-1",
+          "alert": "Application Error Disclosure",
+          "name": "Application Error Disclosure",
+          "riskcode": "1",
+          "confidence": "2",
+          "riskdesc": "Low (Medium)",
+          "desc": "<p>Demo description.</p>",
+          "instances": [
+            {
+              "id": "8",
+              "uri": "http://shop.example.test/api/orders",
+              "method": "POST",
+              "param": "",
+              "attack": "",
+              "evidence": "",
+              "otherinfo": "",
+              "request-header": "POST http://shop.example.test/api/orders HTTP/1.1\r\nhost: shop.example.test\r\nuser-agent: Mozilla/5.0 (compatible)\r\naccept: */*\r\nauthorization: Bearer tok-alice-example\r\ncookie: session=demo-session-value; language=en\r\n\r\n",
+              "request-body": "{\"item\":1}",
+              "response-header": "HTTP/1.1 500 OK\r\nContent-Type: text/html\r\nContent-Length: 120\r\nSet-Cookie: session=demo-session-value; Path=/; HttpOnly\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n",
+              "response-body": "<html><body>Error: unexpected token at line 3</body></html>",
+              "nodeName": "http://shop.example.test/api/orders"
+            }
+          ],
+          "count": "1",
+          "solution": "<p>Demo solution.</p>",
+          "otherinfo": "",
+          "reference": "<p>https://docs.example.test/alerts/90022/</p>",
+          "cweid": "200",
+          "wascid": "13",
+          "sourceid": "3"
+        },
+        {
+          "pluginid": "not-a-number",
+          "alert": "Broken alert",
+          "riskcode": "2",
+          "confidence": "2",
+          "instances": [
+            {
+              "id": "9",
+              "uri": "http://shop.example.test/x",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "",
+              "otherinfo": "",
+              "request-header": "GET http://shop.example.test/x HTTP/1.1\r\nhost: shop.example.test\r\nuser-agent: Mozilla/5.0 (compatible)\r\naccept: */*\r\nauthorization: Bearer tok-alice-example\r\ncookie: session=demo-session-value; language=en\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 120\r\nSet-Cookie: session=demo-session-value; Path=/; HttpOnly\r\nDate: Tue, 01 Dec 2026 10:00:00 GMT\r\n\r\n",
+              "response-body": "<html><head><title>Demo Shop</title></head><body>Hello</body></html>",
+              "nodeName": "http://shop.example.test/x"
+            }
+          ],
+          "cweid": "0"
+        },
+        {
+          "pluginid": "10020",
+          "alertRef": "10020-1",
+          "alert": "Missing Anti-clickjacking Header",
+          "name": "Missing Anti-clickjacking Header",
+          "riskcode": "2",
+          "confidence": "2",
+          "riskdesc": "Medium (Medium)",
+          "desc": "<p>Demo description.</p>",
+          "instances": [
+            {
+              "uri": "ftp://shop.example.test/",
+              "method": "GET"
+            },
+            {
+              "uri": "http://shop.example.test/y",
+              "method": "TRACE",
+              "nodeName": "http://shop.example.test/y"
+            }
+          ],
+          "count": "2",
+          "solution": "<p>Demo solution.</p>",
+          "otherinfo": "",
+          "reference": "<p>https://docs.example.test/alerts/10020/</p>",
+          "cweid": "1021",
+          "wascid": "15",
+          "sourceid": "3"
+        }
+      ]
+    }
+  ]
+}

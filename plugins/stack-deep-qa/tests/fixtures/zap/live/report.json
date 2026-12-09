@@ -1,0 +1,240 @@
+{
+  "@programName": "ZAP",
+  "@version": "2.17.1",
+  "@generated": "Wed, 9 Dec 2026 14:39:35",
+  "created": "2026-12-09T14:39:35.468802330Z",
+  "site": [
+    {
+      "@name": "http://shop.example.test:8080",
+      "@host": "shop.example.test",
+      "@port": "33258",
+      "@ssl": "false",
+      "alerts": [
+        {
+          "pluginid": "10038",
+          "alertRef": "10038-1",
+          "alert": "Content Security Policy (CSP) Header Not Set",
+          "name": "Content Security Policy (CSP) Header Not Set",
+          "riskcode": "2",
+          "confidence": "3",
+          "riskdesc": "Medium (High)",
+          "desc": "<p>Content Security Policy (CSP) is an added layer of security that helps to detect and mitigate certain types of attacks, including Cross Site Scripting (XSS) and data injection attacks. These attacks are used for everything from data theft to site defacement or distribution of malware. CSP provides a set of standard HTTP headers that allow website owners to declare approved sources of content that browsers should be allowed to load on that page \u2014 covered types are JavaScript, CSS, HTML frames, fonts, images and embeddable objects such as Java applets, ActiveX, audio and video files.</p>",
+          "instances": [
+            {
+              "id": "0",
+              "uri": "http://shop.example.test:8080/",
+              "nodeName": "http://shop.example.test:8080/",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "",
+              "otherinfo": "",
+              "request-header": "GET http://shop.example.test:8080/ HTTP/1.1\r\nhost: shop.example.test:8080\r\nuser-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/192.0.2.1 Safari/537.36\r\npragma: no-cache\r\ncache-control: no-cache\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nPermissions-Policy: payment=(self)\r\nX-Recruiting: /#/jobs\r\nAccept-Ranges: bytes\r\nCache-Control: public, max-age=0\r\nLast-Modified: Sat, 28 Nov 2026 22:27:22 GMT\r\nETag: W/\"2700-1a224452910\"\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: 9984\r\nVary: Accept-Encoding\r\nDate: Wed, 09 Dec 2026 14:38:28 GMT\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n",
+              "response-body": "<!--\n  ~ Copyright (c) 2014-2026 Bjoern Kimminich & the OWASP Juice Shop contributors.\n  ~ SPDX-License-Identifier: MIT\n  -->\n\n<!doctype html>\n<html lang=\"en\" data-beasties-container>\n<head>\n  <meta charset=\"utf-8\">\n  <title>OWASP Juice Shop</title>\n  <meta name=\"description\" content=\"Probably the most modern and sophisticated insecure web application\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"preconnect\" href=\"https://docs.example.test\">\n  <link rel=\"preconnect\" href=\"https://docs.example.test\" crossorigin>\n  <style>@font-face{font-family:'VT323';font-style:normal;font-weight:400;font-display:swap;src:url(https://docs.example.test/s/vt323/v18/px"
+            },
+            {
+              "id": "19",
+              "uri": "http://shop.example.test:8080/ftp",
+              "nodeName": "http://shop.example.test:8080/ftp",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "",
+              "otherinfo": "",
+              "request-header": "GET http://shop.example.test:8080/ftp HTTP/1.1\r\nhost: shop.example.test:8080\r\nuser-agent: \r\npragma: no-cache\r\ncache-control: no-cache\r\nreferer: http://shop.example.test:8080/robots.txt\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nPermissions-Policy: payment=(self)\r\nX-Recruiting: /#/jobs\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 11339\r\nVary: Accept-Encoding\r\nDate: Wed, 09 Dec 2026 14:38:41 GMT\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n",
+              "response-body": "<!DOCTYPE html>\n<html>\n  <head>\n    <meta charset='utf-8'> \n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no\" />\n    <title>listing directory /ftp</title>\n    <style>* {\n  margin: 0;\n  padding: 0;\n  outline: 0;\n}\n\nbody {\n  padding: 80px 100px;\n  font: 13px \"Helvetica Neue\", \"Lucida Grande\", \"Arial\";\n  background: #ECE9E9 -webkit-gradient(linear, 0% 0%, 0% 100%, from(#fff), to(#ECE9E9));\n  background: #ECE9E9 -moz-linear-gradient(top, #fff, #ECE9E9);\n  background-repeat: no-repeat;\n  color: #555;\n  -webkit-font-smoothing: antialiased;\n}\nh1, h2, h3 {\n  font-size: 22px;\n  color: #343434;\n}\nh1 em, h2 em {\n  padding: 0 5px;\n  font-weigh"
+            }
+          ],
+          "count": "5",
+          "systemic": true,
+          "solution": "<p>Ensure that your web server, application server, load balancer, etc. is configured to set the Content-Security-Policy header.</p>",
+          "otherinfo": "",
+          "reference": "<p>https://docs.example.test/en-US/docs/Web/HTTP/Guides/CSP</p><p>https://docs.example.test/cheatsheets/Content_Security_Policy_Cheat_Sheet.html</p><p>https://docs.example.test/TR/CSP/</p><p>https://docs.example.test/webappsec-csp/</p><p>https://docs.example.test/articles/csp</p><p>https://docs.example.test/#feat=contentsecuritypolicy</p><p>https://docs.example.test/</p>",
+          "cweid": "693",
+          "wascid": "15",
+          "sourceid": "1",
+          "tags": [
+            {
+              "tag": "OWASP_2021_A05",
+              "link": "https://docs.example.test/2021/A05_2021-Security_Misconfiguration/"
+            },
+            {
+              "tag": "POLICY_QA_STD",
+              "link": ""
+            },
+            {
+              "tag": "POLICY_PENTEST",
+              "link": ""
+            },
+            {
+              "tag": "SYSTEMIC",
+              "link": "https://docs.example.test/docs/desktop/addons/common-library/alerttags/#systemic"
+            },
+            {
+              "tag": "CWE-693",
+              "link": "https://docs.example.test/data/definitions/693.html"
+            },
+            {
+              "tag": "OWASP_2017_A06",
+              "link": "https://docs.example.test/www-project-top-ten/2017/A6_2017-Security_Misconfiguration.html"
+            },
+            {
+              "tag": "OWASP_2025_A02",
+              "link": "https://docs.example.test/2025/A02_2025-Security_Misconfiguration/"
+            }
+          ]
+        },
+        {
+          "pluginid": "10098",
+          "alertRef": "10098",
+          "alert": "Cross-Domain Misconfiguration",
+          "name": "Cross-Domain Misconfiguration",
+          "riskcode": "2",
+          "confidence": "2",
+          "riskdesc": "Medium (Medium)",
+          "desc": "<p>Web browser data loading may be possible, due to a Cross Origin Resource Sharing (CORS) misconfiguration on the web server.</p>",
+          "instances": [
+            {
+              "id": "1",
+              "uri": "http://shop.example.test:8080/",
+              "nodeName": "http://shop.example.test:8080/",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "Access-Control-Allow-Origin: *",
+              "otherinfo": "The CORS misconfiguration on the web server permits cross-domain read requests from arbitrary third party domains, using unauthenticated APIs on this domain. Web browser implementations do not permit arbitrary third parties to read the response from authenticated APIs, however. This reduces the risk somewhat. This misconfiguration could be used by an attacker to access data that is available in an unauthenticated manner, but which uses some other form of security, such as IP address white-listing.",
+              "request-header": "GET http://shop.example.test:8080/ HTTP/1.1\r\nhost: shop.example.test:8080\r\nuser-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/192.0.2.1 Safari/537.36\r\npragma: no-cache\r\ncache-control: no-cache\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nPermissions-Policy: payment=(self)\r\nX-Recruiting: /#/jobs\r\nAccept-Ranges: bytes\r\nCache-Control: public, max-age=0\r\nLast-Modified: Sat, 28 Nov 2026 22:27:22 GMT\r\nETag: W/\"2700-1a224452910\"\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: 9984\r\nVary: Accept-Encoding\r\nDate: Wed, 09 Dec 2026 14:38:28 GMT\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n",
+              "response-body": "<!--\n  ~ Copyright (c) 2014-2026 Bjoern Kimminich & the OWASP Juice Shop contributors.\n  ~ SPDX-License-Identifier: MIT\n  -->\n\n<!doctype html>\n<html lang=\"en\" data-beasties-container>\n<head>\n  <meta charset=\"utf-8\">\n  <title>OWASP Juice Shop</title>\n  <meta name=\"description\" content=\"Probably the most modern and sophisticated insecure web application\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"preconnect\" href=\"https://docs.example.test\">\n  <link rel=\"preconnect\" href=\"https://docs.example.test\" crossorigin>\n  <style>@font-face{font-family:'VT323';font-style:normal;font-weight:400;font-display:swap;src:url(https://docs.example.test/s/vt323/v18/px"
+            },
+            {
+              "id": "7",
+              "uri": "http://shop.example.test:8080/assets/public/favicon_js.ico",
+              "nodeName": "http://shop.example.test:8080/assets/public/favicon_js.ico",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "Access-Control-Allow-Origin: *",
+              "otherinfo": "The CORS misconfiguration on the web server permits cross-domain read requests from arbitrary third party domains, using unauthenticated APIs on this domain. Web browser implementations do not permit arbitrary third parties to read the response from authenticated APIs, however. This reduces the risk somewhat. This misconfiguration could be used by an attacker to access data that is available in an unauthenticated manner, but which uses some other form of security, such as IP address white-listing.",
+              "request-header": "GET http://shop.example.test:8080/assets/public/favicon_js.ico HTTP/1.1\r\nhost: shop.example.test:8080\r\nuser-agent: \r\npragma: no-cache\r\ncache-control: no-cache\r\nreferer: http://shop.example.test:8080/\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nPermissions-Policy: payment=(self)\r\nX-Recruiting: /#/jobs\r\nAccept-Ranges: bytes\r\nCache-Control: public, max-age=0\r\nLast-Modified: Sat, 28 Nov 2026 22:26:00 GMT\r\nETag: W/\"3aee-1a22443e8c0\"\r\nContent-Type: image/x-icon\r\nContent-Length: 15086\r\nVary: Accept-Encoding\r\nDate: Wed, 09 Dec 2026 14:38:32 GMT\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n",
+              "response-body": "\\x0000\\x0000\\x0001\\x0000\\x0003\\x000000\\x0000\\x0000\\x0001\\x0000 \\x0000\u00a8%\\x0000\\x00006\\x0000\\x0000\\x0000  \\x0000\\x0000\\x0001\\x0000 \\x0000\u00a8\\x0010\\x0000\\x0000\u00de%\\x0000\\x0000\\x0010\\x0010\\x0000\\x0000\\x0001\\x0000 \\x0000h\\x0004\\x0000\\x0000\u00866\\x0000\\x0000(\\x0000\\x0000\\x00000\\x0000\\x0000\\x0000`\\x0000\\x0000\\x0000\\x0001\\x0000 \\x0000\\x0000\\x0000\\x0000\\x0000\\x0000$\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\x0000\\"
+            }
+          ],
+          "count": "5",
+          "systemic": true,
+          "solution": "<p>Ensure that sensitive data is not available in an unauthenticated manner (using IP address white-listing, for instance).</p><p>Configure the \"Access-Control-Allow-Origin\" HTTP header to a more restrictive set of domains, or remove all CORS headers entirely, to allow the web browser to enforce the Same Origin Policy (SOP) in a more restrictive manner.</p>",
+          "otherinfo": "<p>The CORS misconfiguration on the web server permits cross-domain read requests from arbitrary third party domains, using unauthenticated APIs on this domain. Web browser implementations do not permit arbitrary third parties to read the response from authenticated APIs, however. This reduces the risk somewhat. This misconfiguration could be used by an attacker to access data that is available in an unauthenticated manner, but which uses some other form of security, such as IP address white-listing.</p>",
+          "reference": "<p>https://docs.example.test/en/detail?category=HTML5&subcategory=Overly%20Permissive%20CORS%20Policy</p>",
+          "cweid": "264",
+          "wascid": "14",
+          "sourceid": "1",
+          "tags": [
+            {
+              "tag": "OWASP_2021_A01",
+              "link": "https://docs.example.test/2021/A01_2021-Broken_Access_Control/"
+            },
+            {
+              "tag": "POLICY_QA_STD",
+              "link": ""
+            },
+            {
+              "tag": "POLICY_PENTEST",
+              "link": ""
+            },
+            {
+              "tag": "SYSTEMIC",
+              "link": "https://docs.example.test/docs/desktop/addons/common-library/alerttags/#systemic"
+            },
+            {
+              "tag": "OWASP_2025_A01",
+              "link": "https://docs.example.test/2025/A01_2025-Broken_Access_Control/"
+            },
+            {
+              "tag": "OWASP_2017_A05",
+              "link": "https://docs.example.test/www-project-top-ten/2017/A5_2017-Broken_Access_Control.html"
+            },
+            {
+              "tag": "CWE-264",
+              "link": "https://docs.example.test/data/definitions/264.html"
+            }
+          ]
+        },
+        {
+          "pluginid": "10109",
+          "alertRef": "10109",
+          "alert": "Modern Web Application",
+          "name": "Modern Web Application",
+          "riskcode": "0",
+          "confidence": "2",
+          "riskdesc": "Informational (Medium)",
+          "desc": "<p>The application appears to be a modern web application. If you need to explore it automatically then the Client Spider may well be more effective than the standard one.</p>",
+          "instances": [
+            {
+              "id": "2",
+              "uri": "http://shop.example.test:8080/",
+              "nodeName": "http://shop.example.test:8080/",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "<script>\n    window.addEventListener(\"load\", function(){\n      window.cookieconsent.initialise({\n        \"palette\": {\n          \"popup\": { \"background\": \"var(--theme-primary)\", \"text\": \"var(--theme-text)\" },\n          \"button\": { \"background\": \"var(--theme-accent)\", \"text\": \"var(--theme-text)\" }\n        },\n        \"theme\": \"classic\",\n        \"position\": \"bottom-right\",\n        \"content\": { \"message\": \"This website uses fruit cookies to ensure you get the juiciest tracking experience.\", \"dismiss\": \"Me want it!\", \"link\": \"But me wait!\", \"href\": \"https://docs.example.test/watch?v=9PnbKL3wuH4\" }\n      })});\n  </script>",
+              "otherinfo": "No links have been found while there are scripts, which is an indication that this is a modern web application.",
+              "request-header": "GET http://shop.example.test:8080/ HTTP/1.1\r\nhost: shop.example.test:8080\r\nuser-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/192.0.2.1 Safari/537.36\r\npragma: no-cache\r\ncache-control: no-cache\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nPermissions-Policy: payment=(self)\r\nX-Recruiting: /#/jobs\r\nAccept-Ranges: bytes\r\nCache-Control: public, max-age=0\r\nLast-Modified: Sat, 28 Nov 2026 22:27:22 GMT\r\nETag: W/\"2700-1a224452910\"\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Length: 9984\r\nVary: Accept-Encoding\r\nDate: Wed, 09 Dec 2026 14:38:28 GMT\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n",
+              "response-body": "<!--\n  ~ Copyright (c) 2014-2026 Bjoern Kimminich & the OWASP Juice Shop contributors.\n  ~ SPDX-License-Identifier: MIT\n  -->\n\n<!doctype html>\n<html lang=\"en\" data-beasties-container>\n<head>\n  <meta charset=\"utf-8\">\n  <title>OWASP Juice Shop</title>\n  <meta name=\"description\" content=\"Probably the most modern and sophisticated insecure web application\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <link rel=\"preconnect\" href=\"https://docs.example.test\">\n  <link rel=\"preconnect\" href=\"https://docs.example.test\" crossorigin>\n  <style>@font-face{font-family:'VT323';font-style:normal;font-weight:400;font-display:swap;src:url(https://docs.example.test/s/vt323/v18/px"
+            },
+            {
+              "id": "42",
+              "uri": "http://shop.example.test:8080/ftp/",
+              "nodeName": "http://shop.example.test:8080/ftp/",
+              "method": "GET",
+              "param": "",
+              "attack": "",
+              "evidence": "<a href=\"\">ftp</a>",
+              "otherinfo": "Links have been found that do not have traditional href attributes, which is an indication that this is a modern web application.",
+              "request-header": "GET http://shop.example.test:8080/ftp/ HTTP/1.1\r\nhost: shop.example.test:8080\r\nuser-agent: \r\npragma: no-cache\r\ncache-control: no-cache\r\nreferer: http://shop.example.test:8080/ftp/quarantine\r\n\r\n",
+              "request-body": "",
+              "response-header": "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nPermissions-Policy: payment=(self)\r\nX-Recruiting: /#/jobs\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 11343\r\nVary: Accept-Encoding\r\nDate: Wed, 09 Dec 2026 14:39:03 GMT\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\n\r\n",
+              "response-body": "<!DOCTYPE html>\n<html>\n  <head>\n    <meta charset='utf-8'> \n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no\" />\n    <title>listing directory /ftp/</title>\n    <style>* {\n  margin: 0;\n  padding: 0;\n  outline: 0;\n}\n\nbody {\n  padding: 80px 100px;\n  font: 13px \"Helvetica Neue\", \"Lucida Grande\", \"Arial\";\n  background: #ECE9E9 -webkit-gradient(linear, 0% 0%, 0% 100%, from(#fff), to(#ECE9E9));\n  background: #ECE9E9 -moz-linear-gradient(top, #fff, #ECE9E9);\n  background-repeat: no-repeat;\n  color: #555;\n  -webkit-font-smoothing: antialiased;\n}\nh1, h2, h3 {\n  font-size: 22px;\n  color: #343434;\n}\nh1 em, h2 em {\n  padding: 0 5px;\n  font-weig"
+            }
+          ],
+          "count": "5",
+          "systemic": true,
+          "solution": "<p>This is an informational alert and so no changes are required.</p>",
+          "otherinfo": "<p>No links have been found while there are scripts, which is an indication that this is a modern web application.</p>",
+          "reference": "",
+          "cweid": "-1",
+          "wascid": "-1",
+          "sourceid": "1",
+          "tags": [
+            {
+              "tag": "POLICY_QA_STD",
+              "link": ""
+            },
+            {
+              "tag": "POLICY_PENTEST",
+              "link": ""
+            },
+            {
+              "tag": "SYSTEMIC",
+              "link": "https://docs.example.test/docs/desktop/addons/common-library/alerttags/#systemic"
+            },
+            {
+              "tag": "POLICY_DEV_STD",
+              "link": ""
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "afPlanErrors": [],
+  "afPlanWarns": []
+}

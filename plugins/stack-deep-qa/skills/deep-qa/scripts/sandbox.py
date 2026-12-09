@@ -625,14 +625,28 @@ _COMPOSE_LABEL = "com.docker.compose.project="
 _CONTAINER_ID_RE = re.compile(r"[0-9a-f]{12,64}", re.ASCII)
 
 
-def tool_containers(root: Path, run_id: Optional[str] = None, runner: Any = None) -> List[dict]:
+_TOOL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}", re.ASCII)
+TOOL_LABEL = "deep-qa" + ".tool"         # joined here: a dotted literal looks like a host name to the publication gate
+
+
+def _tool_filter(tool: Optional[str]) -> List[str]:
+    if tool is None:
+        return []
+    if not isinstance(tool, str) or _TOOL_RE.fullmatch(tool) is None:
+        raise ValueError("a tool label is lower-case letters, digits and '-'")
+    return ["--filter", "label=%s=%s" % (TOOL_LABEL, tool)]
+
+
+def tool_containers(root: Path, run_id: Optional[str] = None, runner: Any = None, tool: Optional[str] = None) -> List[dict]:
     """The `docker ps` rows of the tool containers that carry the run label: the scanner and fuzzer containers that
-    `api_cmd.py` and `static_scan.py` start (`provision.docker_argv` with `labels={LABEL: run}`). The Compose services
-    (`compose down` removes those) and the forwarder (named, removed on its own) are not among them. With `run_id` only that
-    run's rows; the label value is checked on every row, whatever the filter returned."""
+    `api_cmd.py`, `zap_cmd.py` and `static_scan.py` start (`provision.docker_argv` with `labels={LABEL: run}`). The Compose
+    services (`compose down` removes those) and the forwarder (named, removed on its own) are not among them. With `run_id` only
+    that run's rows; with `tool` only the containers that also carry `deep-qa.tool=<tool>` (a wrapper that stops its own
+    container at a timeout asks for that tool alone). The label values are checked on every row, whatever the filter returned."""
     ask = runner if runner is not None else RUNNER
     label = LABEL if run_id is None else "%s=%s" % (LABEL, run_id)
-    code, out, _err = ask(["docker", "ps", "-a", "--filter", "label=" + label, "--format", "{{json .}}"],
+    extra = _tool_filter(tool)
+    code, out, _err = ask(["docker", "ps", "-a", "--filter", "label=" + label, *extra, "--format", "{{json .}}"],
                           cwd=str(root), timeout=60.0)
     rows = []
     for row in _json_rows(out) if code == 0 else []:
@@ -640,17 +654,19 @@ def tool_containers(root: Path, run_id: Optional[str] = None, runner: Any = None
         marked = [item.split("=", 1)[1] for item in labels if item.startswith(LABEL + "=")]
         if not marked or (run_id is not None and marked[0] != run_id):
             continue
+        if tool is not None and (TOOL_LABEL + "=" + tool) not in labels:
+            continue
         if any(item.startswith(_COMPOSE_LABEL) for item in labels) or str(row.get("Names") or "").endswith("-fwd"):
             continue
         rows.append(dict(row, _run=marked[0]))
     return rows
 
 
-def remove_tool_containers(root: Path, run_id: str, runner: Any = None) -> int:
+def remove_tool_containers(root: Path, run_id: str, runner: Any = None, tool: Optional[str] = None) -> int:
     """Remove this run's tool containers (see `tool_containers`); the number removed. An id that is not hex is skipped."""
     ask = runner if runner is not None else RUNNER
     removed = 0
-    for row in tool_containers(root, run_id, ask):
+    for row in tool_containers(root, run_id, ask, tool):
         ident = str(row.get("ID") or "")
         if _CONTAINER_ID_RE.fullmatch(ident) is None:
             continue
@@ -660,6 +676,29 @@ def remove_tool_containers(root: Path, run_id: str, runner: Any = None) -> int:
         else:
             removed += 1
     return removed
+
+
+def published_ports(root: Path, run_id: str) -> Optional[frozenset]:
+    """The host ports the run's running sandbox publishes (every service port of `env.json`), or None when the run has no
+    sandbox or it is stopped. SandboxError (code 5) when `env.json` is damaged. A scanner that is told to reach a loopback
+    port checks it against this set: only the sandbox's own ports are reachable through its forwarder."""
+    try:
+        env = load_env(root, run_id)
+    except SandboxError as exc:
+        if exc.code == 5:
+            raise
+        return None
+    if env.get("stopped_at"):
+        return None
+    found = set()
+    for ports in env["services"].values():
+        if not isinstance(ports, dict):
+            raise SandboxError("env.json: the ports of a service are not a mapping", 5)
+        for host in ports.values():
+            if isinstance(host, bool) or not isinstance(host, int) or not 0 < host < 65536:
+                raise SandboxError("env.json: a published port is not a port number", 5)
+            found.add(host)
+    return frozenset(found)
 
 
 def run_networks(root: Path, run_id: Optional[str] = None, runner: Any = None) -> List[dict]:

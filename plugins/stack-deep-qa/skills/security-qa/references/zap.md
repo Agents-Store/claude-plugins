@@ -1,0 +1,71 @@
+# ZAP
+
+OWASP ZAP 2.17.1 (Apache-2.0), the pinned image `ghcr.io/zaproxy/zaproxy`, run through its Automation Framework by
+`zap_cmd.py`. It is the one dynamic scanner that crawls and attacks a running target on its own, so it is always class
+`active-scan` for the guard, even for a plan that only crawls and watches.
+
+## Run it
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool zap --yes
+python3 "${CLAUDE_SKILL_DIR}/scripts/zap_cmd.py" --root "$ROOT" zap --run "$RUN" --target "http://shop.example.test/" --mode baseline --dry-run
+python3 "${CLAUDE_SKILL_DIR}/scripts/zap_cmd.py" --root "$ROOT" zap --run "$RUN" --target "http://shop.example.test/" --mode full --openapi openapi.json --role alice --max-minutes 20
+python3 "${CLAUDE_SKILL_DIR}/scripts/dast_import.py" --root "$ROOT" candidates --run "$RUN" --tool zap --dir ".deep-qa/runs/$RUN/dast/zap/1"
+```
+
+Install needs the human's yes. `--dry-run` prints the guard command and creates nothing. Each run writes
+`runs/<run>/dast/zap/<n>/` (the plan, `invocation.json`, the two reports, `run.log`), one ledger note
+`{"scanner": "zap", "status", "exit", "results", "seconds"}`, and prints the same as JSON. `candidates` turns the report into
+`DAST-` candidates (`candidates/dast-zap.json`) with evidence under `evidence/dast/zap/`.
+
+| Option | Meaning |
+|---|---|
+| `--target URL` | the one origin to scan; the guard is asked about exactly this URL |
+| `--mode baseline` | OpenAPI and GraphQL imports, spider, passive-scan wait, reports. Form posts are off |
+| `--mode full` | the same plus an active scan (the default) |
+| `--openapi FILE` or `URL` | an OpenAPI file of the project (mounted read-only) or a URL on the target's origin. The import's `targetUrl` is the target: the spec's own `servers` are ignored |
+| `--graphql URL` | a GraphQL endpoint on the target's origin (introspection) |
+| `--role ROLE` | the role's token goes to ZAP as `Authorization: Bearer ...`, for the target host only |
+| `--ajax` | add the AJAX spider (Firefox in the image); off by default, because it is slow and a plain crawl is enough for most APIs. It makes ZAP's home folder executable for that run (see below) |
+| `--max-minutes N` | time budget, 1 to 240 (baseline 10, full 30); every job is capped and the plan has a hard stop after them |
+
+## Where the traffic goes
+
+A loopback target must be one of the ports the run's sandbox publishes (`sandbox.py up` first); the container then shares the
+forwarder's network (`container:qa-<run>-fwd`) and reaches the app as it is reached from the host. Any other host is reached
+only through the run's egress proxy, for exactly the `host:port` pairs the guard allows for `active-scan` (ownership proven for
+a staging host, an approval for production); the container's own network has no other route. A host that is an IP literal, or
+that the guard does not allow, is refused with exit 4 before anything starts. The proxy and its two networks are removed when
+the run ends, even when it fails. A run that the guard stops at its timeout (exit 124) also removes the run's ZAP container, by
+the labels `deep-qa.run=<run>` and `deep-qa.tool=zap`, never by name or without a filter.
+
+## Facts checked at the pin
+
+| What | Value |
+|---|---|
+| Image | `ghcr.io/zaproxy/zaproxy@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c`, the multi-arch index of 2.17.1 (`stable`, `2.17.1` and `zaproxy/zap-stable` on Docker Hub pointed at it on 2026-12-09). The image has no entrypoint; its user is `zap` (uid 1000), `HOME=/zap-home/` |
+| Command | `zap.sh -Xmx3g -silent -notel -cmd -dir /zap-home/.ZAP -autorun /zap/work/plan.yaml`. `-notel` is a real option (a bogus one is refused, exit 1); `-silent` stops the update check and the call-home add-on. `-addonupdate`, `-addoninstall` and `-addoninstallall` are never passed |
+| `-Xmx` | the image's `zap.sh` takes a quarter of the host's memory (from `/proc/meminfo`), not of the container's limit; a fixed `-Xmx3g` keeps the heap inside the 6 GB limit |
+| `-dir` | the container user need not have a passwd entry (the caller's uid), so ZAP's home is the memory folder `/zap-home` explicitly |
+| Add-ons present | automation 0.62.0, spider 0.20.0, spiderAjax 23.33.0, pscan 0.6.0, openapi 58.0.0, graphql 0.35.0, reports 0.46.0, network 0.33.0 (plus authhelper, callhome, client, oast and others the plans do not use); Firefox ESR is in the image |
+| Reports | the two report jobs write `report.json` (`traditional-json-plus`) and `report.sarif.json` (`sarif-json`); ZAP appends `.json` to the `reportFile`, so the names must differ |
+| Exit codes | with `-cmd -autorun`: 0 clean, 1 an error in the plan, 2 warnings. Plan health, not findings; the plan has no `exitStatus` job. The report's `afPlanErrors` and `afPlanWarns` say which |
+| Authentication | ZAP reads `ZAP_AUTH_HEADER_VALUE` and `ZAP_AUTH_HEADER_SITE` (the header goes only to hosts whose name contains it) from the process environment, not from the plan: they are written to a mode-0600 file that `docker run --env-file` reads, removed after the run |
+| Pace | the active scan's `threadPerHost` (1 for a scope rate under 2 requests a second, else 2) and `delayInMs` (`threads * 60000 / requests a minute`, rounded up), plus the Network add-on's per-host cap, `network.ratelimit.rules.rule(0)` through `-config` (whole requests per second, at least 1). The spider has no delay setting |
+| AJAX spider | the spider unpacks a browser driver into ZAP's home folder and runs it from there. With the memory folder `noexec` that every container gets, it starts, finds 0 URLs and reports no error (live check, 2026-12-09); with `--ajax` the home folder is mounted `exec` (never `suid`), and the same page gives its links |
+| Mount folder | `/zap/work`, not `/zap/wrk`: the guard reads the word `wrk` in a command line as the load tool of that name and refuses the run as mixed |
+
+## What a report holds, and what is kept
+
+`traditional-json-plus` is `{site: [{alerts: [{pluginid, alert, riskcode, confidence, cweid, instances: [{uri, method, param,
+attack, evidence, otherinfo, request-header, request-body, response-header, response-body}]}]}], afPlanErrors, afPlanWarns,
+insights, statistics}`: every request and response in full. `sarif-json` has the rule, the level, `webRequest` and `webResponse`.
+`dast_import.py` reads the first when it can and the second otherwise, and keeps only: the oracle `zap-<plugin id>`, the severity
+from `riskcode` (3 high, 2 medium, 1 low, 0 info), the CWE, the method, the route (numeric and UUID path segments become
+`{id}`), the parameter, a masked request line, header names (never values), the response status, and a masked excerpt of the
+response body (2000 characters). Cookies, the `Authorization` header and every other header value are not copied. The raw
+folder keeps the full reports with the role and target secret values hidden by value (`secrets_scrub.scrub_tree`); a header
+secret the target never echoed is not a value the plugin knows, so treat the raw folder as sensitive.
+
+A candidate is a candidate: the same alert seen once is not a finding. It becomes one after two reproductions
+(`findings.is_confirmed`), by the confirmation step, which re-runs ZAP on the single URL with the single rule.

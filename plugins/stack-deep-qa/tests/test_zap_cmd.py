@@ -1,0 +1,609 @@
+"""`zap_cmd.py`: OWASP ZAP through its Automation Framework, behind the guard and the scanner network.
+
+No test here touches a real Docker engine or a real ZAP: a scripted runner answers every command, and the egress proxy's
+`start` and `stop` are replaced by recorders."""
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403
+import common
+import egress
+import provision
+import scope_yaml
+import static_scan
+import tools
+import zap_cmd
+
+RUN = "20261209-101500-abcd"
+PORT = 49153
+BASE = "http://127.0.0.1:%d" % PORT
+TOKENS = {"DEEP_QA_ALICE_TOKEN": "tok-alice-example", "DEEP_QA_BOB_TOKEN": "tok-bob-example"}
+LOCK = provision.load_lock()
+ZAP_REF = provision.image_ref("zap", LOCK)
+SCOPE = """version: 1
+project: acme-shop
+capability_level: L0
+lease_budget_eur: 0
+targets:
+  - id: local-ip
+    kind: host
+    match: 127.0.0.1
+    env: local
+    classes: [observe, mutate, active-scan]
+    rate: {rps: 5, burst: 10}
+  - id: local-host
+    kind: host
+    match: localhost
+    env: local
+    classes: [observe, mutate, active-scan]
+    rate: {rps: 5, burst: 10}
+  - id: slow
+    kind: host
+    match: slow.example.test
+    env: staging
+    classes: [observe, mutate, active-scan]
+    rate: {rps: 0.5, burst: 2}
+  - id: staging
+    kind: host
+    match: shop.example.test
+    env: staging
+    classes: [observe, mutate, active-scan]
+    rate: {rps: 5, burst: 10}
+roles:
+  - name: alice
+    token: ${DEEP_QA_ALICE_TOKEN}
+  - name: bob
+    token: ${DEEP_QA_BOB_TOKEN}
+"""
+OPENAPI = json.dumps({"openapi": "3.0.0", "info": {"title": "t", "version": "1"},
+                      "servers": [{"url": "https://prod.example.test/api"}], "paths": {}})
+R5 = common.Rate(5)
+
+
+def plan(text):
+    """The plan as Python values: the plugin's own strict YAML subset parser reads it, so a plan that needs more is refused."""
+    return scope_yaml.loads(text)
+
+
+def jobs(text, kind=None):
+    found = plan(text)["jobs"]
+    return [j for j in found if kind is None or j["type"] == kind]
+
+
+class Plan(unittest.TestCase):
+    def y(self, **kw):
+        args = dict(targets=["http://shop.example.test/"], mode="full", openapi=None, graphql=None, rate=R5, auth=False,
+                    proxy=None)
+        args.update(kw)
+        return zap_cmd.plan_yaml(**args)
+
+    def test_plan_targets_only_the_guarded_url_and_reports_twice(self):
+        y = self.y()
+        doc = plan(y)
+        self.assertIn("type: activeScan", y)
+        self.assertIn("template: traditional-json-plus", y)
+        self.assertIn("template: sarif-json", y)
+        self.assertEqual(y.count("reportFile:"), 2)                    # distinct names: they would overwrite each other
+        names = [j["parameters"]["reportFile"] for j in jobs(y, "report")]
+        self.assertEqual(len(set(names)), 2)
+        self.assertEqual(doc["env"]["contexts"][0]["urls"], ["http://shop.example.test/"])
+        self.assertEqual(doc["env"]["contexts"][0]["includePaths"], ["http://shop\\.example\\.test/.*"])
+        for job in jobs(y, "report"):
+            self.assertEqual(job["parameters"]["reportDir"], "/zap/work")
+        # no other URL appears anywhere in the plan
+        import re
+        urls = {u.replace("\\\\", "\\") for u in re.findall(r"https?://[^\s\"',)]+", y)}      # the plan escapes a backslash
+        self.assertEqual(urls, {"http://shop.example.test/", "http://shop\\.example\\.test/.*"})
+
+    def test_the_default_port_is_left_out_of_the_context_and_another_one_stays(self):
+        self.assertEqual(plan(self.y(targets=["http://shop.example.test:80/"]))["env"]["contexts"][0]["urls"],
+                         ["http://shop.example.test/"])
+        self.assertEqual(plan(self.y(targets=["https://shop.example.test:443/app/"]))["env"]["contexts"][0]["urls"],
+                         ["https://shop.example.test/app/"])
+        ctx = plan(self.y(targets=[BASE + "/"]))["env"]["contexts"][0]
+        self.assertEqual(ctx["urls"], [BASE + "/"])
+
+    def test_baseline_has_no_active_scan(self):
+        y = self.y(mode="baseline")
+        kinds = [j["type"] for j in plan(y)["jobs"]]
+        self.assertNotIn("activeScan", kinds)
+        self.assertEqual(kinds, ["spider", "passiveScan-wait", "report", "report"])
+        self.assertEqual(self.y(mode="full") and [j["type"] for j in plan(self.y(mode="full"))["jobs"]],
+                         ["spider", "passiveScan-wait", "activeScan", "report", "report"])
+        with self.assertRaises(ValueError):
+            self.y(mode="exploit")
+
+    def test_the_ajax_spider_is_opt_in(self):
+        self.assertNotIn("spiderAjax", [j["type"] for j in plan(self.y())["jobs"]])
+        kinds = [j["type"] for j in plan(self.y(ajax=True))["jobs"]]
+        self.assertEqual(kinds[:3], ["spider", "spiderAjax", "passiveScan-wait"])
+        ajax = jobs(self.y(ajax=True), "spiderAjax")[0]["parameters"]
+        self.assertEqual((ajax["numberOfBrowsers"], ajax["inScopeOnly"], ajax["browserId"]), (1, True, "firefox-headless"))
+
+    def test_rate_comes_from_the_scope(self):
+        # 5 rps: two threads, each waits 400 ms (2 x 2.5 requests a second = 5)
+        active = jobs(self.y(rate=common.Rate(5)), "activeScan")[0]["parameters"]
+        self.assertEqual((active["threadPerHost"], active["delayInMs"]), (2, 400))
+        # 1 rps: one thread, 1000 ms
+        active = jobs(self.y(rate=common.Rate(1)), "activeScan")[0]["parameters"]
+        self.assertEqual((active["threadPerHost"], active["delayInMs"]), (1, 1000))
+        # 0.5 rps (30 a minute): one thread, 2000 ms; never faster than the scope
+        active = jobs(self.y(rate=common.Rate(1, 30)), "activeScan")[0]["parameters"]
+        self.assertEqual((active["threadPerHost"], active["delayInMs"]), (1, 2000))
+        for per_minute in (30, 42, 60, 120, 300, 600, 6000):
+            rate = common.Rate(max(1, per_minute // 60), per_minute)
+            p = jobs(self.y(rate=rate), "activeScan")[0]["parameters"]
+            self.assertLessEqual(p["threadPerHost"], 2)
+            self.assertLessEqual(p["threadPerHost"] * 60000.0 / p["delayInMs"], per_minute + 1e-9, per_minute)
+        spider = jobs(self.y(rate=common.Rate(1)), "spider")[0]["parameters"]
+        self.assertEqual(spider["threadCount"], 1)
+        self.assertLessEqual(jobs(self.y(), "spider")[0]["parameters"]["threadCount"], 2)
+
+    def test_the_budget_caps_every_job_and_the_plan(self):
+        doc = plan(self.y(max_minutes=20))
+        caps = {j["type"]: j["parameters"] for j in doc["jobs"] if j["type"] != "report"}
+        self.assertGreaterEqual(caps["spider"]["maxDuration"], 1)
+        self.assertGreaterEqual(caps["activeScan"]["maxScanDurationInMins"], 1)
+        total = caps["spider"]["maxDuration"] + caps["passiveScan-wait"]["maxDuration"] + caps["activeScan"]["maxScanDurationInMins"]
+        self.assertLessEqual(total, 20)
+        self.assertGreater(doc["env"]["parameters"]["maxDuration"], total * 60)       # a hard stop that never fires first
+        self.assertTrue(doc["env"]["parameters"]["continueOnFailure"])
+        self.assertFalse(doc["env"]["parameters"]["failOnError"])
+        with self.assertRaises(ValueError):
+            self.y(max_minutes=0)
+
+    def test_the_spec_cannot_move_the_target(self):
+        y = self.y(openapi="/spec/openapi.json")
+        job = jobs(y, "openapi")[0]["parameters"]
+        self.assertEqual(job["apiFile"], "/spec/openapi.json")
+        self.assertEqual(job["targetUrl"], "http://shop.example.test/")      # whatever the spec's `servers` say
+        self.assertEqual(job["context"], "target")
+        self.assertNotIn("prod.example.test", y)
+        job = jobs(self.y(openapi="http://shop.example.test/openapi.json"), "openapi")[0]["parameters"]
+        self.assertEqual((job["apiUrl"], job["targetUrl"]), ("http://shop.example.test/openapi.json", "http://shop.example.test/"))
+        for elsewhere in ("http://prod.example.test/openapi.json", "https://shop.example.test/openapi.json",
+                          "http://shop.example.test:8080/openapi.json", "http://u:p@shop.example.test/o.json",
+                          "http://shop.example.test/o.json?key=abc", "relative.json", "ftp://shop.example.test/o"):
+            with self.assertRaises(ValueError, msg=elsewhere):
+                self.y(openapi=elsewhere)
+
+    def test_graphql_is_the_targets_own_endpoint(self):
+        job = jobs(self.y(graphql="http://shop.example.test/graphql"), "graphql")[0]["parameters"]
+        self.assertEqual(job["endpoint"], "http://shop.example.test/graphql")
+        self.assertNotIn("schemaUrl", job)
+        for elsewhere in ("http://prod.example.test/graphql", "http://shop.example.test/graphql?x=1", "/graphql"):
+            with self.assertRaises(ValueError, msg=elsewhere):
+                self.y(graphql=elsewhere)
+
+    def test_the_imports_run_before_the_spider(self):
+        kinds = [j["type"] for j in plan(self.y(openapi="/spec/o.json", graphql="http://shop.example.test/graphql"))["jobs"]]
+        self.assertEqual(kinds[:3], ["openapi", "graphql", "spider"])
+        self.assertLess(kinds.index("spider"), kinds.index("passiveScan-wait"))
+        self.assertLess(kinds.index("passiveScan-wait"), kinds.index("activeScan"))
+
+    def test_one_origin_per_plan(self):
+        with self.assertRaises(ValueError):
+            self.y(targets=["http://shop.example.test/", "http://slow.example.test/"])
+        with self.assertRaises(ValueError):
+            self.y(targets=["http://shop.example.test/", "https://shop.example.test/"])
+        with self.assertRaises(ValueError):
+            self.y(targets=[])
+        # two paths of one origin are two URLs of one context
+        doc = plan(self.y(targets=["http://shop.example.test/a/", "http://shop.example.test/b/"]))
+        self.assertEqual(doc["env"]["contexts"][0]["urls"], ["http://shop.example.test/a/", "http://shop.example.test/b/"])
+
+    def test_a_target_is_a_plain_http_origin(self):
+        for bad in ("shop.example.test", "ftp://shop.example.test/", "http://u:p@shop.example.test/", "http://shop.example.test/?a=1",
+                    "http://shop.example.test/#x", "http://", "http://shop.example.test/\n  - type: exitStatus", 'http://shop.example.test/"'):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.y(targets=[bad])
+
+    def test_the_proxy_and_the_authentication_are_in_the_plan_when_asked(self):
+        doc = plan(self.y(proxy="http://qa-%s-egress:3128" % RUN, auth=True))
+        self.assertEqual(doc["env"]["proxy"], {"hostname": "qa-%s-egress" % RUN, "port": 3128})
+        self.assertEqual(doc["env"]["contexts"][0]["authentication"], {"method": "manual"})
+        bare = plan(self.y())
+        self.assertNotIn("proxy", bare["env"])
+        self.assertNotIn("authentication", bare["env"]["contexts"][0])
+        for bad in ("qa-x-egress:3128", "http://qa-x-egress", "http://u:p@qa-x-egress:3128", "http://a b:3128"):
+            with self.assertRaises(ValueError, msg=bad):
+                self.y(proxy=bad)
+
+    def test_no_secret_and_no_payload_is_written_in_the_plan(self):
+        y = self.y(auth=True, openapi="/spec/o.json")
+        self.assertNotIn("Bearer", y)
+        self.assertNotIn("password", y.lower())
+        self.assertNotIn("addOns", y)
+        self.assertNotIn("exitStatus", y)                     # ZAP's exit code is plan health, never findings
+
+
+class Zap(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/scope.yml": SCOPE, "openapi.json": OPENAPI})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.run_dir.mkdir(parents=True)
+        self.write_env(stopped=False)
+        self.seen = []
+        self.notes = []
+        self.private = {}
+        self.egress_calls = []
+        self.engine_rows = []
+        self.guard_status = 0
+        self.report = None
+        for stream in ("sys.stderr", "sys.stdout"):
+            quiet = mock.patch(stream, io.StringIO())
+            quiet.start()
+            self.addCleanup(quiet.stop)
+
+    def write_env(self, stopped):
+        doc = {"schema": "deep-qa/env@1", "project": "qa-" + RUN, "compose_files": ["compose.yaml"], "seeds": [],
+               "services": {"web": {"3000": PORT}}}
+        if stopped:
+            doc["stopped_at"] = "2026-12-09T10:00:00Z"
+        (self.run_dir / "env.json").write_text(json.dumps(doc))
+
+    def runner(self, argv, **kw):
+        argv = list(argv)
+        self.seen.append(argv)
+        self.kw = kw
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return (0 if self.image else 1), "", ""
+        if argv[:3] == ["docker", "ps", "-a"]:
+            return 0, "\n".join(json.dumps(r) for r in self.engine_rows) + "\n", ""
+        if argv[:2] == ["docker", "rm"]:
+            return 0, "", ""
+        if any(w.endswith("qa_guard.py") for w in argv[:3]):
+            for index, word in enumerate(argv):
+                if word == "--env-file":
+                    path = Path(argv[index + 1])
+                    self.private["env"] = (stat.S_IMODE(path.stat().st_mode), path.read_text(), path)
+            folder = next((Path(w.split(":")[0]) for w in argv if w.endswith(":/zap/work:rw")), None)
+            self.folder = folder
+            if folder is not None:
+                self.plan_text = (folder / "plan.yaml").read_text() if (folder / "plan.yaml").exists() else None
+                if self.report is not None and self.guard_status in (0, 1, 2):
+                    (folder / "report.json").write_text(self.report)
+            return self.guard_status, "out", "err"
+        return 0, "", ""
+
+    image = True
+
+    def main(self, *args, env=None, dry=False):
+        out = io.StringIO()
+        fake_start = lambda root, run_id, allowed, **kw: (self.egress_calls.append(("start", run_id, list(allowed))) or
+                                                          egress.Egress(egress.network_in(run_id), "http://%s:3128" % egress.proxy_name(run_id),
+                                                                        egress.proxy_name(run_id)))
+        fake_stop = lambda root, run_id, runner=None: self.egress_calls.append(("stop", run_id)) or 0
+        with mock.patch.object(zap_cmd, "RUNNER", self.runner), mock.patch.object(zap_cmd.egress, "start", fake_start), \
+                mock.patch.object(zap_cmd.egress, "stop", fake_stop), mock.patch.dict(os.environ, {**TOKENS, **(env or {})}), \
+                mock.patch.object(zap_cmd.static_scan, "_note", lambda root, run, detail: self.notes.append(dict(detail))), \
+                mock.patch("sys.stdout", out):
+            rc = zap_cmd.main(["--root", str(self.root), *args, *(["--dry-run"] if dry else [])])
+        return rc, out.getvalue()
+
+    def zap(self, *extra, target=BASE + "/"):
+        return ("zap", "--run", RUN, "--target", target, *extra)
+
+    def dry(self, *extra, target=BASE + "/"):
+        rc, out = self.main(*self.zap(*extra, target=target), dry=True)
+        self.assertEqual(rc, 0, out)
+        return json.loads(out)
+
+    @staticmethod
+    def tail(argv):
+        return argv[argv.index("--") + 1:]
+
+    def zap_args(self, argv):
+        tail = self.tail(argv)
+        return tail[tail.index(ZAP_REF) + 1:]
+
+    # ---- the command
+
+    def test_command_is_silent_and_guarded(self):
+        argv = self.dry()
+        sep = argv.index("--")
+        self.assertTrue(argv[2].endswith("qa_guard.py"))
+        self.assertEqual(argv[3:6], ["--root", str(self.root), "run"])
+        self.assertEqual(argv[argv.index("--class") + 1], "active-scan")
+        self.assertEqual(argv[argv.index("--surface") + 1], "security")
+        self.assertEqual(argv[argv.index("--target") + 1], BASE + "/")
+        args = self.zap_args(argv)
+        self.assertEqual(args[0], "zap.sh")
+        for flag in ("-silent", "-notel", "-cmd"):
+            self.assertIn(flag, args)
+        self.assertEqual(args[args.index("-autorun") + 1], "/zap/work/plan.yaml")
+        self.assertEqual(args[args.index("-dir") + 1], "/zap-home/.ZAP")
+        self.assertTrue(any(a.startswith("-Xmx") for a in args))
+        for never in ("-addonupdate", "-addoninstall", "-addoninstallall", "-daemon", "-host", "-port"):
+            self.assertNotIn(never, args)
+        # the guard reads ZAP as the active-scan tool it is
+        self.assertEqual(tools.tool_of(self.tail(argv)), "zap.sh")
+        self.assertEqual(tools.required_class(self.tail(argv)), "active-scan")
+
+    def test_the_container_is_hardened_and_labelled(self):
+        tail = " ".join(self.tail(self.dry()))
+        for part in ("--read-only", "--cap-drop ALL", "--security-opt no-new-privileges", "--cpus 4", "--memory 6g",
+                     "--memory-swap 6g", "--label deep-qa.run=" + RUN, "--label deep-qa.tool=zap", "--pull never",
+                     "-e DO_NOT_TRACK=1", "-e HOME=/zap-home", ":/zap/work:rw", "/zap-home:rw,noexec,nosuid"):
+            self.assertIn(part, tail)
+        self.assertNotIn("--privileged", tail)
+        self.assertNotIn("--network bridge", tail)
+        self.assertNotIn("--network host", tail)
+
+    def test_the_home_folder_may_execute_only_for_the_ajax_spider(self):
+        self.assertIn("/zap-home:rw,noexec,nosuid", " ".join(self.tail(self.dry())))
+        shown = " ".join(self.tail(self.dry("--ajax")))
+        self.assertIn("/zap-home:rw,exec,nosuid", shown)
+        self.assertEqual(shown.count("--tmpfs"), 2)                                  # /tmp stays noexec
+
+    def test_local_goes_through_the_forwarder(self):
+        tail = self.tail(self.dry())
+        self.assertEqual(tail[tail.index("--network") + 1], "container:qa-%s-fwd" % RUN)
+        doc = plan(self.run_plan_text())
+        self.assertNotIn("proxy", doc["env"])
+        self.assertEqual(self.egress_calls, [])
+        # a loopback name of the sandbox works too; a port that is not the sandbox's does not
+        self.assertEqual(self.main(*self.zap(target="http://localhost:%d/" % PORT), dry=True)[0], 0)
+        self.assertEqual(self.main(*self.zap(target="http://127.0.0.1:1/"), dry=True)[0], 4)
+
+    def run_plan_text(self, *extra, target=BASE + "/"):
+        rc, _ = self.main(*self.zap(*extra, target=target))
+        self.assertEqual(rc, 0)
+        return self.plan_text
+
+    def test_staging_goes_through_the_egress_proxy(self):
+        judge = mock.Mock()
+        judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+            argv = self.dry(target="http://shop.example.test/")
+            tail = self.tail(argv)
+            self.assertEqual(tail[tail.index("--network") + 1], "qa-%s_egress_in" % RUN)
+            self.assertEqual(self.egress_calls, [])                                   # a dry run starts nothing
+            rc, _ = self.main(*self.zap(target="http://shop.example.test/"))
+            self.assertEqual(rc, 0)
+        self.assertEqual([c[0] for c in self.egress_calls], ["start", "stop"])
+        self.assertEqual(self.egress_calls[0][2], [egress.Allowed("shop.example.test", 80)])
+        doc = plan(self.plan_text)
+        self.assertEqual(doc["env"]["proxy"], {"hostname": "qa-%s-egress" % RUN, "port": 3128})
+        guard = self.seen[-1]
+        self.assertEqual(guard[guard.index("--target") + 1], "http://shop.example.test/")
+        self.assertEqual(guard[guard.index("--network") + 1], "qa-%s_egress_in" % RUN)
+        self.assertNotIn("container:", " ".join(guard))
+
+    def test_the_proxy_goes_even_when_the_run_fails(self):
+        judge = mock.Mock()
+        judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
+        self.guard_status = 125
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+            rc, _ = self.main(*self.zap(target="http://shop.example.test/"))
+        self.assertEqual(rc, 125)
+        self.assertEqual([c[0] for c in self.egress_calls], ["start", "stop"])
+
+    def test_a_staging_target_the_guard_does_not_allow_is_refused_before_anything_starts(self):
+        judge = mock.Mock()
+        judge.decide.return_value = mock.Mock(verdict="deny", target_id=None)
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+            rc, _ = self.main(*self.zap(target="http://shop.example.test/"))
+        self.assertEqual(rc, 4)
+        self.assertEqual(self.egress_calls, [])
+        self.assertFalse([a for a in self.seen if "qa_guard.py" in " ".join(a[:3])])
+        self.assertFalse((self.run_dir / "dast").exists())
+
+    def test_an_ip_literal_or_an_unknown_host_has_no_route(self):
+        judge = mock.Mock()
+        judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+            self.assertEqual(self.main(*self.zap(target="http://192.0.2.10/"), dry=True)[0], 4)
+        self.assertEqual(self.egress_calls, [])
+
+    def test_a_loopback_target_that_is_not_the_sandbox_is_never_scanned(self):
+        (self.run_dir / "env.json").unlink()
+        self.assertEqual(self.main(*self.zap(), dry=True)[0], 4)
+        self.write_env(stopped=True)
+        self.assertEqual(self.main(*self.zap(), dry=True)[0], 4)
+        (self.run_dir / "env.json").write_text("{}")
+        self.assertEqual(self.main(*self.zap(), dry=True)[0], 5)
+        self.assertEqual([a for a in self.seen if a[:2] == ["docker", "run"]], [])
+
+    # ---- the token
+
+    def test_token_reaches_zap_through_a_private_env_file(self):
+        rc, _ = self.main(*self.zap("--role", "alice"))
+        self.assertEqual(rc, 0)
+        mode, text, path = self.private["env"]
+        self.assertEqual(mode, 0o600)
+        self.assertEqual(text, "ZAP_AUTH_HEADER_VALUE=Bearer tok-alice-example\nZAP_AUTH_HEADER_SITE=127.0.0.1\n")
+        self.assertFalse(path.exists())                                 # removed when the run ends
+        self.assertFalse(Path(path).parent.exists())
+        self.assertNotIn("tok-alice-example", json.dumps(self.seen))     # on no command line
+        self.assertNotIn("tok-alice-example", self.plan_text)
+        for found in self.folder.rglob("*"):
+            if found.is_file():
+                self.assertNotIn("tok-alice-example", found.read_text(errors="replace"), found.name)
+        self.assertEqual(plan(self.plan_text)["env"]["contexts"][0]["authentication"], {"method": "manual"})
+
+    def test_the_auth_header_is_bound_to_the_target_host_and_a_missing_role_is_refused(self):
+        judge = mock.Mock()
+        judge.decide.return_value = mock.Mock(verdict="allow", target_id="staging")
+        with mock.patch.object(zap_cmd, "_judge", lambda root, run: judge):
+            self.assertEqual(self.main(*self.zap("--role", "bob", target="http://shop.example.test/"))[0], 0)
+        self.assertIn("ZAP_AUTH_HEADER_SITE=shop.example.test\n", self.private["env"][1])
+        self.assertIn("ZAP_AUTH_HEADER_VALUE=Bearer tok-bob-example\n", self.private["env"][1])
+        self.private.clear()
+        self.assertEqual(self.main(*self.zap("--role", "nobody"))[0], 2)
+        self.assertEqual(self.main(*self.zap("--role", "alice"), env={"DEEP_QA_ALICE_TOKEN": ""})[0], 2)
+        self.assertEqual(self.private, {})
+
+    def test_without_a_role_no_credential_file_exists(self):
+        self.main(*self.zap())
+        self.assertNotIn("env", self.private)
+        self.assertNotIn("--env-file", " ".join(self.seen[-1]))
+
+    def test_a_dry_run_shows_the_private_file_as_a_stand_in(self):
+        argv = self.dry("--role", "alice")
+        shown = json.dumps(argv)
+        self.assertIn("<private>", shown)
+        self.assertNotIn("tok-alice-example", shown)
+        self.assertEqual(self.private, {})
+
+    # ---- files, spec and folders
+
+    def test_a_spec_file_is_mounted_read_only_and_the_url_of_the_target_wins(self):
+        text = self.run_plan_text("--openapi", "openapi.json")
+        job = jobs(text, "openapi")[0]["parameters"]
+        self.assertEqual((job["apiFile"], job["targetUrl"]), ("/spec/openapi.json", BASE + "/"))
+        self.assertIn(str(self.root / "openapi.json") + ":/spec/openapi.json:ro", self.seen[-1])
+        self.assertNotIn("prod.example.test", text)
+
+    def test_a_spec_that_is_not_a_file_is_refused_and_a_spec_url_must_be_the_targets_own(self):
+        self.assertEqual(self.main(*self.zap("--openapi", "missing.json"), dry=True)[0], 2)
+        self.assertEqual(self.main(*self.zap("--openapi", "http://prod.example.test/openapi.json"), dry=True)[0], 2)
+        self.assertEqual(self.main(*self.zap("--openapi", BASE + "/openapi.json"), dry=True)[0], 0)
+        self.assertEqual(self.main(*self.zap("--graphql", "http://prod.example.test/graphql"), dry=True)[0], 2)
+        self.assertEqual(self.main(*self.zap("--graphql", BASE + "/graphql"), dry=True)[0], 0)
+
+    def test_the_run_folder_holds_the_plan_the_invocation_and_nothing_secret(self):
+        rc, out = self.main(*self.zap("--role", "alice", "--mode", "baseline"))
+        self.assertEqual(rc, 0)
+        folder = self.run_dir / "dast" / "zap" / "1"
+        self.assertEqual(self.folder, folder)
+        invocation = json.loads((folder / "invocation.json").read_text())
+        self.assertEqual((invocation["tool"], invocation["mode"], invocation["target"], invocation["role"], invocation["route"]),
+                         ("zap", "baseline", BASE + "/", "alice", "sandbox"))
+        self.assertNotIn("activeScan", (folder / "plan.yaml").read_text())
+        self.main(*self.zap())
+        self.assertTrue((self.run_dir / "dast" / "zap" / "2" / "plan.yaml").is_file())
+        self.assertEqual(json.loads(out.strip().splitlines()[-1])["out"], str(folder))
+
+    def test_a_dry_run_creates_nothing(self):
+        self.dry()
+        self.assertFalse((self.run_dir / "dast").exists())
+        self.assertEqual([a for a in self.seen if a[:3] == ["docker", "image", "inspect"]], [])
+        self.assertEqual(self.notes, [])
+
+    def test_a_missing_image_is_a_clear_exit_4(self):
+        self.image = False
+        rc, _ = self.main(*self.zap())
+        self.assertEqual(rc, 4)
+        self.assertEqual([a for a in self.seen if "qa_guard.py" in " ".join(a[:3])], [])
+        self.assertFalse((self.run_dir / "dast").exists())
+
+    def test_ajax_and_minutes_reach_the_plan(self):
+        text = self.run_plan_text("--ajax", "--max-minutes", "15")
+        self.assertIn("spiderAjax", [j["type"] for j in plan(text)["jobs"]])
+        self.assertEqual(self.main(*self.zap("--max-minutes", "0"), dry=True)[0], 2)
+        self.assertEqual(self.main(*self.zap("--max-minutes", "9999"), dry=True)[0], 2)
+        self.assertEqual(self.main(*self.zap("--mode", "exploit"), dry=True)[0], 2)
+
+    def test_the_runner_waits_longer_than_the_plan_and_the_guard_a_little_less(self):
+        self.main(*self.zap("--max-minutes", "10"))
+        guard = self.seen[-1]
+        plan_seconds = plan(self.plan_text)["env"]["parameters"]["maxDuration"]
+        guard_timeout = int(guard[guard.index("--timeout") + 1])
+        self.assertGreater(guard_timeout, plan_seconds)
+        self.assertGreater(self.kw["timeout"], guard_timeout)
+        self.assertEqual(self.kw["timeout"] - guard_timeout, int(common.GUARD_SLACK))
+
+    # ---- what happens after
+
+    def test_a_zap_timeout_removes_its_container(self):                          # Review Focus 5
+        self.guard_status = 124
+        self.engine_rows = [{"ID": "0123456789ab", "Names": "quirky_zap", "Labels": "deep-qa.run=%s,deep-qa.tool=zap" % RUN}]
+        rc, _ = self.main(*self.zap())
+        self.assertEqual(rc, 124)
+        listing = [a for a in self.seen if a[:3] == ["docker", "ps", "-a"]]
+        self.assertEqual(len(listing), 1)
+        self.assertIn("label=deep-qa.run=%s" % RUN, listing[0])
+        self.assertIn("label=deep-qa.tool=zap", listing[0])
+        removals = [a for a in self.seen if a[:2] == ["docker", "rm"]]
+        self.assertEqual(removals, [["docker", "rm", "-f", "0123456789ab"]])      # by id, from the label listing, never unfiltered
+        self.assertTrue(all(len(a) == 4 for a in removals))
+
+    def test_another_runs_container_is_never_removed(self):
+        self.guard_status = 124
+        self.engine_rows = [{"ID": "aaaaaaaaaaaa", "Names": "x", "Labels": "deep-qa.run=20261209-101501-beef,deep-qa.tool=zap"}]
+        self.main(*self.zap())
+        self.assertEqual([a for a in self.seen if a[:2] == ["docker", "rm"]], [])
+
+    def test_a_normal_run_does_not_touch_other_containers(self):
+        self.main(*self.zap())
+        self.assertEqual([a for a in self.seen if a[:2] == ["docker", "rm"] or a[:3] == ["docker", "ps", "-a"]], [])
+
+    def test_the_ledger_note_of_a_run(self):
+        self.report = json.dumps({"@programName": "ZAP", "site": [{"@name": BASE, "alerts": [
+            {"pluginid": "10038", "alert": "CSP", "riskcode": "2", "instances": [{"uri": BASE + "/", "method": "GET"}] * 3}]}]})
+        self.guard_status = 2                       # ZAP: no errors, warnings
+        rc, out = self.main(*self.zap())
+        self.assertEqual(rc, 0)
+        note = self.notes[-1]
+        self.assertEqual(set(note), {"scanner", "status", "exit", "results", "seconds"})
+        self.assertEqual((note["scanner"], note["status"], note["exit"], note["results"]), ("zap", "ran", 2, 3))
+        self.assertIsInstance(note["seconds"], float)
+        summary = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual((summary["tool"], summary["status"], summary["exit"]), ("zap", "ran", 2))
+
+    def test_the_plans_own_errors_are_shown_with_the_result(self):
+        self.report = json.dumps({"site": [], "afPlanErrors": ["Job openapi failed: no spec"], "afPlanWarns": []})
+        self.guard_status = 1
+        rc, out = self.main(*self.zap())
+        self.assertEqual(rc, 0)
+        summary = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual((summary["status"], summary["exit"]), ("ran", 1))
+        self.assertEqual(summary["plan_notes"], ["error: Job openapi failed: no spec"])
+        self.assertNotIn("plan_notes", self.notes[-1])                       # the ledger note keeps its five fields
+
+    def test_a_run_with_no_report_or_a_crash_is_failed_and_says_why(self):
+        self.report = None
+        rc, out = self.main(*self.zap())
+        self.assertEqual(rc, 0)
+        self.assertEqual((self.notes[-1]["status"], self.notes[-1]["results"]), ("failed", 0))
+        self.assertIn("no report", self.notes[-1]["error"])
+        self.report = json.dumps({"site": []})
+        self.guard_status = 137                     # not a code ZAP uses for a finished plan
+        self.main(*self.zap())
+        self.assertEqual(self.notes[-1]["status"], "failed")
+        self.assertEqual(self.notes[-1]["exit"], 137)
+
+    def test_a_secret_value_in_a_report_is_scrubbed_in_place(self):
+        self.report = json.dumps({"site": [{"alerts": [{"pluginid": "1", "instances": [
+            {"responsebody": "Invalid token: tok-alice-example"}]}]}]})
+        rc, _ = self.main(*self.zap("--role", "alice"))
+        self.assertEqual(rc, 0)
+        text = (self.run_dir / "dast/zap/1/report.json").read_text()
+        self.assertNotIn("tok-alice-example", text)
+        self.assertIn("***", text)
+
+    def test_the_guard_refusal_codes_are_returned_and_explained(self):
+        for code in (125, 126, 127):
+            self.guard_status = code
+            rc, _ = self.main(*self.zap())
+            self.assertEqual(rc, code)
+        self.assertEqual(self.notes, [])             # a scan that did not start leaves no result note
+
+    def test_zap_is_a_scan_network_tool_and_only_at_the_active_scan_class(self):
+        self.assertIn("zap", provision.SCAN_NET_TOOLS)
+        self.assertEqual(LOCK["tools"]["zap"]["class"], "active-scan")
+        for argv in (self.dry(), self.dry("--mode", "baseline")):
+            self.assertEqual(argv[argv.index("--class") + 1], "active-scan")      # a passive plan still crawls
+
+    def test_every_run_goes_through_the_guard(self):
+        for extra in ((), ("--mode", "baseline"), ("--ajax",), ("--openapi", "openapi.json"), ("--role", "alice")):
+            argv = self.dry(*extra)
+            self.assertTrue(argv[2].endswith("qa_guard.py"), extra)
+            self.assertEqual(argv[3:6], ["--root", str(self.root), "run"], extra)
+            self.assertEqual(argv[argv.index("--target") + 1], BASE + "/")
+
+    def test_the_rate_of_the_target_reaches_the_plan(self):
+        text = self.run_plan_text()
+        active = jobs(text, "activeScan")[0]["parameters"]
+        self.assertEqual((active["threadPerHost"], active["delayInMs"]), (2, 400))     # 5 rps in the scope
+        self.assertTrue(any("ratelimit" in w for w in self.zap_args(self.seen[-1])), "a global per-host cap backs the pace")
+
+
+if __name__ == "__main__":
+    unittest.main()

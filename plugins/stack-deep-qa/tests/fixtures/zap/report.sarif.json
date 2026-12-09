@@ -1,0 +1,310 @@
+{
+  "$schema": "https://docs.example.test/sarif-schema-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "ZAP",
+          "informationUri": "https://docs.example.test/",
+          "semanticVersion": "2.17.1",
+          "rules": [
+            {
+              "id": "10038",
+              "name": "Content Security Policy (CSP) Header Not Set",
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "properties": {
+                "confidence": "high",
+                "solution": {
+                  "text": "Demo solution."
+                },
+                "references": [
+                  "https://docs.example.test/csp"
+                ]
+              },
+              "relationships": [
+                {
+                  "kinds": [
+                    "superset"
+                  ],
+                  "target": {
+                    "guid": "id-0004",
+                    "id": "693",
+                    "toolComponent": {
+                      "guid": "id-0001",
+                      "name": "CWE"
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "id": "40012",
+              "name": "Cross Site Scripting (Reflected)",
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "properties": {
+                "confidence": "medium",
+                "solution": {
+                  "text": "Demo solution."
+                },
+                "references": []
+              },
+              "relationships": [
+                {
+                  "kinds": [
+                    "superset"
+                  ],
+                  "target": {
+                    "guid": "id-0005",
+                    "id": "79",
+                    "toolComponent": {
+                      "guid": "id-0001",
+                      "name": "CWE"
+                    }
+                  }
+                }
+              ]
+            },
+            {
+              "id": "10049",
+              "name": "Storable and Cacheable Content",
+              "defaultConfiguration": {
+                "level": "note"
+              },
+              "shortDescription": {
+                "text": "Demo advisory text."
+              },
+              "fullDescription": {
+                "text": "Demo advisory text."
+              },
+              "properties": {
+                "confidence": "medium",
+                "solution": {
+                  "text": "Demo solution."
+                },
+                "references": []
+              },
+              "relationships": []
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "level": "error",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "http://shop.example.test/search?q=zapprobe&access_token=tok-alice-example"
+                },
+                "region": {
+                  "startLine": 1,
+                  "snippet": {
+                    "text": ""
+                  }
+                }
+              },
+              "properties": {
+                "attack": ""
+              }
+            }
+          ],
+          "message": {
+            "text": "Demo advisory text."
+          },
+          "ruleId": "40012",
+          "webRequest": {
+            "protocol": "HTTP",
+            "version": "1.1",
+            "target": "http://shop.example.test/search?q=zapprobe&access_token=tok-alice-example",
+            "method": "GET",
+            "headers": {
+              "host": "shop.example.test",
+              "user-agent": "Mozilla/5.0 (compatible)",
+              "authorization": "Bearer tok-alice-example",
+              "cookie": "session=demo-session-value"
+            },
+            "body": {}
+          },
+          "webResponse": {
+            "statusCode": 200,
+            "reasonPhrase": "OK",
+            "protocol": "HTTP",
+            "version": "1.1",
+            "headers": {
+              "Content-Type": "text/html",
+              "Set-Cookie": "session=demo-session-value; Path=/; HttpOnly",
+              "X-Frame-Options": "SAMEORIGIN"
+            },
+            "body": {
+              "text": "You searched for zapprobe. Invalid token: tok-alice-example"
+            }
+          }
+        },
+        {
+          "level": "warning",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "http://shop.example.test/"
+                },
+                "region": {
+                  "startLine": 1,
+                  "snippet": {
+                    "text": ""
+                  }
+                }
+              },
+              "properties": {
+                "attack": ""
+              }
+            }
+          ],
+          "message": {
+            "text": "Demo advisory text."
+          },
+          "ruleId": "10038",
+          "webRequest": {
+            "protocol": "HTTP",
+            "version": "1.1",
+            "target": "http://shop.example.test/",
+            "method": "GET",
+            "headers": {
+              "host": "shop.example.test",
+              "user-agent": "Mozilla/5.0 (compatible)",
+              "authorization": "Bearer tok-alice-example",
+              "cookie": "session=demo-session-value"
+            },
+            "body": {}
+          },
+          "webResponse": {
+            "statusCode": 200,
+            "reasonPhrase": "OK",
+            "protocol": "HTTP",
+            "version": "1.1",
+            "headers": {
+              "Content-Type": "text/html",
+              "Set-Cookie": "session=demo-session-value; Path=/; HttpOnly",
+              "X-Frame-Options": "SAMEORIGIN"
+            },
+            "body": {
+              "text": "<html>Demo Shop</html>"
+            }
+          }
+        },
+        {
+          "level": "note",
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "http://shop.example.test/assets/app.js"
+                },
+                "region": {
+                  "startLine": 1,
+                  "snippet": {
+                    "text": ""
+                  }
+                }
+              },
+              "properties": {
+                "attack": ""
+              }
+            }
+          ],
+          "message": {
+            "text": "Demo advisory text."
+          },
+          "ruleId": "10049",
+          "webRequest": {
+            "protocol": "HTTP",
+            "version": "1.1",
+            "target": "http://shop.example.test/assets/app.js",
+            "method": "GET",
+            "headers": {
+              "host": "shop.example.test",
+              "user-agent": "Mozilla/5.0 (compatible)",
+              "authorization": "Bearer tok-alice-example",
+              "cookie": "session=demo-session-value"
+            },
+            "body": {}
+          },
+          "webResponse": {
+            "statusCode": 200,
+            "reasonPhrase": "OK",
+            "protocol": "HTTP",
+            "version": "1.1",
+            "headers": {
+              "Content-Type": "text/html",
+              "Set-Cookie": "session=demo-session-value; Path=/; HttpOnly",
+              "X-Frame-Options": "SAMEORIGIN"
+            },
+            "body": {
+              "text": "console.log(1)"
+            }
+          }
+        },
+        {
+          "level": "warning",
+          "ruleId": "abc",
+          "message": {
+            "text": "x"
+          },
+          "locations": []
+        }
+      ],
+      "taxonomies": [
+        {
+          "downloadUri": "https://docs.example.test/data/xml/cwec_v4.8.xml.zip",
+          "guid": "id-0001",
+          "informationUri": "https://docs.example.test/data/published/cwe_v4.8.pdf",
+          "isComprehensive": true,
+          "language": "en",
+          "ZGVtbyByZXNwb25zZSBib2R5": "4.8",
+          "name": "CWE",
+          "organization": "MITRE",
+          "releaseDateUtc": "2022-06-28",
+          "shortDescription": {
+            "text": "Demo advisory text."
+          },
+          "taxa": [
+            {
+              "guid": "id-0002",
+              "helpUri": "https://docs.example.test/data/definitions/-1.html",
+              "id": "-1"
+            },
+            {
+              "guid": "id-0003",
+              "helpUri": "https://docs.example.test/data/definitions/264.html",
+              "id": "264"
+            },
+            {
+              "guid": "id-0004",
+              "helpUri": "https://docs.example.test/data/definitions/693.html",
+              "id": "693"
+            }
+          ],
+          "version": "4.8"
+        }
+      ]
+    }
+  ]
+}

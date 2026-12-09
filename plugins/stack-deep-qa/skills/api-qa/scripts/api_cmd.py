@@ -41,14 +41,14 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import guard_argv, paths, write_json_atomic  # noqa: E402
+from common import guarded, paths, rate_for, role_token, write_json_atomic  # noqa: E402
 from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402,F401
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
 import qa_guard  # noqa: E402
 import sandbox  # noqa: E402
-from scope import DEFAULT_RATE, TargetError, match_targets  # noqa: E402
 import targets  # noqa: E402
+from scope import TargetError  # noqa: E402
 from secret_file import private_file  # noqa: E402
 import secrets_scrub  # noqa: E402
 
@@ -99,8 +99,6 @@ _PRIVATE = "/tmp/<private>"          # shown as <private> by --dry-run; never a 
 RUNNER = provision.RUNNER            # patchable, as in provision.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
 
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
-_ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", re.ASCII)
-_VAR_REF_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}", re.ASCII)
 _CHECKS_RE = re.compile(r"(?:all|[a-z][a-z0-9_]*(?:,[a-z][a-z0-9_]*)*)", re.ASCII)
 _OPERATION_RE = re.compile(r"[A-Z]+ /[^\s]{0,298}", re.ASCII)
 _SPEC_PATH_RE = re.compile(r"/[^\s#]{0,300}", re.ASCII)
@@ -267,32 +265,16 @@ def _scope(root: Path):
 
 
 def _role_token(scope, name: str, environ: Mapping[str, str]) -> str:
-    """The token of the role `name`: the `${VAR}` reference is read from the scope, the value from the environment.
-    Stop 2 names the role and the variable, never a value."""
-    if _ROLE_RE.fullmatch(name) is None:
-        raise Stop(2, "a role name holds letters, digits, '.', '_' and '-' only")
-    role = next((r for r in scope.roles if r.get("name") == name), None)
-    if role is None:
-        raise Stop(2, "scope.yml has no role %s" % plain_text(name, 60))
-    reference = role.get("token")
-    found = _VAR_REF_RE.fullmatch(reference) if isinstance(reference, str) else None
-    if found is None:
-        raise Stop(2, "role %s has no token: add token: ${VAR} to it in scope.yml" % name)
-    value = environ.get(found.group(1), "")
-    if not value:
-        raise Stop(2, "role %s: the environment variable %s is not set" % (name, found.group(1)))
-    if any(c in value for c in "\r\n\x00"):
-        raise Stop(2, "role %s: %s holds a line break, which no header or file can carry" % (name, found.group(1)))
-    return value
+    """The token of the role `name` (`common.role_token`); Stop 2 names the role and the variable, never a value."""
+    try:
+        return role_token(scope, name, environ)
+    except ValueError as exc:
+        raise Stop(2, plain_text(str(exc), 200))
 
 
 def _per_minute(scope, base: str) -> int:
-    """Requests per minute a tool may send: the slowest rate of the scope targets that cover `base`."""
-    try:
-        rates = [t.rate.rps for t in match_targets(scope, base)]
-    except TargetError:
-        rates = []
-    return max(1, int(min(rates or [DEFAULT_RATE.rps]) * 60))
+    """Requests per minute a tool may send: the pace `common.rate_for` finds for `base` (the slowest covering target)."""
+    return rate_for(scope, base).per_minute
 
 
 # ---------------------------------------------------------------- files and folders
@@ -421,14 +403,9 @@ def _run_of(run: "_Run") -> str:
     return str(getattr(run.args, "run"))
 
 
-GUARD_SLACK = 30.0       # the guard's own timeout is this much under the runner's: the guard stops the tool, not the runner
-
-
 def _guard(root: Path, target: str, cls: str, run_id: str, command: Sequence[str], timeout: float) -> List[str]:
-    """The guard command for `command`. `--timeout` (a little under the runner's) makes the guard stop the process group,
-    and so `docker run` forwards the stop to its container; killing the guard alone would leave the container scanning."""
-    return guard_argv("--root", str(root), "run", "--target", target, "--class", cls, "--run", run_id,
-                      "--surface", "api", "--timeout", "%d" % max(1, int(timeout - GUARD_SLACK)), "--", *command)
+    """The guard command for `command` on the `api` surface (`common.guarded`)."""
+    return guarded(root, target, cls, run_id, "api", timeout, command)
 
 
 def _private_stand_ins(private: Sequence[Tuple[bytes, str, str]]) -> List[Mount]:
