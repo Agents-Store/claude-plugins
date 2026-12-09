@@ -150,3 +150,4 @@ On guard exit 3 ask the human as [qa-guard](../qa-guard/SKILL.md) says; on 4 or 
 - [cats](references/cats.md): flags, skipped fuzzers, the per-test JSON shape.
 - [hurl](references/hurl.md): the gate, flags, the JSON report shape, replays.
 - [no-spec](references/no-spec.md): an OpenAPI draft from the HAR the web exploration recorded.
+- [role-matrix](references/role-matrix.md): operations, owners and the cells of the role x operation x foreign-object replay.

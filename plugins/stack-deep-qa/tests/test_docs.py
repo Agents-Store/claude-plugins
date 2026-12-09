@@ -12,6 +12,7 @@ from typing import Iterator, List, Optional, Tuple
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
 import api_cmd
 import api_results
+import role_matrix
 import app_model
 import codify
 import detect
@@ -60,6 +61,7 @@ PARSERS = {
     "forwarder.py": forwarder.build_parser,
     "api_cmd.py": api_cmd.build_parser,
     "api_results.py": api_results.build_parser,
+    "role_matrix.py": role_matrix.build_parser,
     "static_scan.py": static_scan.build_parser,
     "static_import.py": static_import.build_parser,
     "zap_cmd.py": zap_cmd.build_parser,

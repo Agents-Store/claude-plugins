@@ -1,0 +1,63 @@
+openapi: 3.0.3
+info:
+  title: Demo Shop API
+  version: 1.0.0
+security:
+  - bearerAuth: []
+paths:
+  /health:
+    get:
+      operationId: health
+      security: []
+      responses:
+        "200": {description: ok}
+  /orders:
+    get:
+      operationId: listOrders
+      responses:
+        "200": {description: ok}
+    post:
+      operationId: createOrder
+      responses:
+        "201": {description: created}
+  /orders/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: integer}
+    get:
+      operationId: getOrder
+      responses:
+        "200": {description: ok}
+    delete:
+      operationId: deleteOrder
+      responses:
+        "204": {description: gone}
+  /orders/{id}/invoice:
+    get:
+      operationId: getInvoice
+      responses:
+        "200": {description: ok}
+  /products/{sku}:
+    get:
+      operationId: getProduct
+      security: []
+      responses:
+        "200": {description: ok}
+  /notes/{id}:
+    get:
+      operationId: getNote
+      security:
+        - bearerAuth: []
+        - {}
+      responses:
+        "200": {description: ok}
+  /users/{userId}/orders/{orderId}:
+    get:
+      operationId: getUserOrder
+      responses:
+        "200": {description: ok}
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer}
