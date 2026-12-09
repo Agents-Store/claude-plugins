@@ -50,6 +50,7 @@ CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv"
              "dalfox", "egress", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "scaleway", "git", "state", "guard", "leases")
 # the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
 DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
+PROBE_LEFT = ": remove it with docker network rm"       # ends the gateway row when only the probe's removal failed
 FIREFOX_BINARY = "firefox-esr"
 FIREFOX_MEMORY, FIREFOX_CPUS = "512m", "1"
 RANK = {"ok": 2, "warn": 1}
@@ -205,20 +206,22 @@ def _load_lock() -> Optional[dict]:
 
 
 def _tool_rows(lock: Optional[dict], which: Callable[[str], Optional[str]], runner: Runner,
-               environ: Mapping[str, str]) -> Optional[List[dict]]:
-    """The status row of every pinned tool; None when the lock cannot be read. The container images are read from ONE
-    `docker image ls` (not one inspect each), and not at all when docker is not installed."""
+               environ: Mapping[str, str]) -> Tuple[Optional[List[dict]], bool]:
+    """`(rows, engine_answered)`: the status row of every pinned tool (None when the lock cannot be read), and whether the
+    engine answered the image listing (True too when docker is not installed: that is another row's answer). The container
+    images are read from ONE `docker image ls` (not one inspect each), and not at all when docker is not installed."""
     if lock is None:
-        return None
+        return None, True
 
     def provision_runner(argv: List[str], timeout: float = 10.0) -> Tuple[int, str, str]:
         code, out = runner(argv)                        # run_cmd's own fixed timeout applies
         return code, out, ""
     try:
-        listed = provision.image_listing(provision_runner) if which("docker") is not None else None
-        return provision.status(lock, environ, provision_runner, listed, use_listing=True)
+        docker_found = which("docker") is not None
+        listed = provision.image_listing(provision_runner) if docker_found else None
+        return provision.status(lock, environ, provision_runner, listed, use_listing=True), listed is not None or not docker_found
     except (provision.IntegrityError, ValueError, OSError, KeyError):
-        return None
+        return None, True
 
 
 def _tools_check(environ: Mapping[str, str], rows: Optional[List[dict]]) -> Check:
@@ -256,9 +259,11 @@ def _gateway_check(which: Callable[[str], Optional[str]], runner: Runner, enviro
         kept = problem == sandbox.NOT_KEPT
         notes.append(sandbox.ISOLATION_REFUSAL % (problem if kept else "the engine did not create the probe network"))
     if leftover is not None:
-        notes.append("cannot remove the probe network %s" % name)
-    if notes:
+        notes.append("the probe network %s could not be removed" % name)
+    if problem is not None:
         return _check("warn", "; ".join(notes))
+    if leftover is not None:              # isolation itself works; only the clean-up failed, which the row says
+        return _check("ok", "internal network with an isolated gateway works, but %s%s" % (notes[0], PROBE_LEFT))
     return _check("ok", "internal network with an isolated gateway works (probe network removed)")
 
 
@@ -276,13 +281,16 @@ def _firefox_note(lock: dict, runner: Runner) -> str:
     return "Firefox in the image not known (the check did not finish): pass --ajax only after checking"
 
 
-def _dynamic_check(name: str, lock: Optional[dict], rows: Optional[List[dict]], which: Callable[[str], Optional[str]],
-                   runner: Runner) -> Check:
-    """The row of one dynamic tool: its pinned image (and, for Nuclei, its pinned templates) present, else what to install."""
+def _dynamic_check(name: str, lock: Optional[dict], rows: Optional[List[dict]], answered: bool,
+                   which: Callable[[str], Optional[str]], runner: Runner) -> Check:
+    """The row of one dynamic tool: its pinned image (and, for Nuclei, its pinned templates) present, else what to install. An
+    engine that did not answer says so, and installing nothing would help."""
     if which("docker") is None:
         return _check("missing", "docker not found")
     if lock is None or rows is None:
         return _check("warn", "the tools lock could not be read")
+    if not answered:
+        return _check("warn", "the Docker engine did not answer, so the image is not known: start the engine and run the doctor again")
     by_name = {row["name"]: row for row in rows}
     lacking = []
     for tool in DYNAMIC_TOOLS[name]:
@@ -404,7 +412,7 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
     host = host if host is not None else Host.detect(root)
     guard_check, guard_data = _guard_check(root, runner)
     lock = _load_lock()
-    rows = _tool_rows(lock, which, runner, environ)
+    rows, answered = _tool_rows(lock, which, runner, environ)
     checks: Dict[str, Check] = {
         "python": _python_check(),
         "tools_python": _tools_python_check(which, runner),
@@ -415,7 +423,7 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "uv": _uv_check(which),
         "tools": _tools_check(environ, rows),
         "gateway_isolation": _gateway_check(which, runner, environ),
-        **{name: _dynamic_check(name, lock, rows, which, runner) for name in DYNAMIC_TOOLS},
+        **{name: _dynamic_check(name, lock, rows, answered, which, runner) for name in DYNAMIC_TOOLS},
         "kvm": _kvm_check(host),
         "disk": _disk_check(host),
         "memory": _memory_check(host),
@@ -501,7 +509,10 @@ def _security_dynamic(checks: dict) -> dict:
     lacking = [name for name in DYNAMIC_TOOLS if checks[name]["status"] != "ok"]
     if lacking:
         return _cap("limited", "not ready: %s; provision.py install --tool NAME for each (the human must agree)" % ", ".join(lacking))
-    return _cap("ok", "docker, the isolated scanner network and the %s tools are ready" % ", ".join(DYNAMIC_TOOLS))
+    reason = "docker, the isolated scanner network and the %s tools are ready" % ", ".join(DYNAMIC_TOOLS)
+    if checks["gateway_isolation"]["detail"].endswith(PROBE_LEFT):         # isolation works; say what is left behind
+        reason += "; warning: " + checks["gateway_isolation"]["detail"].split(", but ", 1)[1]
+    return _cap("ok", reason)
 
 
 def capabilities(checks: dict, environ: Mapping[str, str], skills_dir: Path) -> dict:

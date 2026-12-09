@@ -304,14 +304,32 @@ class CoverageOfFailedScanners(unittest.TestCase):                              
                                              ran("zap", replay=True)])
         self.assertIn("| failed |", row_of(render_run(root, rid, run), "security"))
 
-    def test_the_surface_of_the_note_decides_so_the_role_matrix_counts_for_api(self):
+    def test_a_failed_role_matrix_does_not_make_a_done_api_surface_failed(self):
         root, rid, run = security_run(self, [ran("trivy")])
         state.plan_set(run, state.plan_add(run, "api", "Replay roles"), "done")
         ledger_note(run, failed("role-matrix"), surface="api")
         text = render_run(root, rid, run)
-        self.assertIn("| failed |", row_of(text, "api"))
-        self.assertIn("every scanner failed: role-matrix", row_of(text, "api"))
-        self.assertIn("| checked |", row_of(text, "security"))
+        self.assertIn("| checked |", row_of(text, "api"))                 # Schemathesis, CATS and Hurl write no notes: one engine is not all
+        self.assertNotIn("every scanner failed", row_of(text, "api"))
+        self.assertRegex(text.split("\n")[3], r"Checked: [^.]*api")
+        self.assertIn("| role-matrix | failed, exit 1: it broke | - | 3 |", section_of(text, "Dynamic scanners", "Findings"))
+
+    def test_the_notes_of_another_scanner_on_the_api_surface_still_decide_it(self):
+        root, rid, run = security_run(self, [ran("trivy")])
+        state.plan_set(run, state.plan_add(run, "api", "Scan"), "done")
+        ledger_note(run, failed("role-matrix"), surface="api")
+        ledger_note(run, failed("hurl"), surface="api")
+        self.assertIn("every scanner failed: hurl", row_of(render_run(root, rid, run), "api"))
+
+    def test_the_role_matrix_module_is_put_last_on_the_path(self):
+        import sys
+        folder = str(APIQA)
+        saved = list(sys.path)
+        self.addCleanup(lambda: sys.path.__setitem__(slice(None), saved))
+        sys.path[:] = [p for p in sys.path if p != folder]
+        import report
+        report._role_matrix()
+        self.assertEqual(sys.path[-1], folder)
 
     def test_a_task_that_was_not_done_keeps_its_own_reason(self):
         root, rid, run = make_run(self)

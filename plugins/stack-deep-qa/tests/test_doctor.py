@@ -29,6 +29,8 @@ def network_answers(kind):
     `gateway` (the options echoed but a gateway address given), `rm-fails`."""
     def answer(argv):
         if argv[2] == "create":
+            if kind == "create-timeout":
+                return 124, ""
             return (1, "Error response from daemon: network driver does not support gateway_mode") if kind == "no-create" else (0, "net-id\n")
         if argv[2] == "inspect":
             options = {} if kind == "drops-options" else dict(provision.GATEWAY_ISOLATION)
@@ -188,13 +190,34 @@ class Dynamic(Base):
             self.assertEqual(check["status"], "warn", kind)
             self.assertIn("cannot isolate the gateway", check["detail"], kind)
             kinds = [c[2] for c in calls if c[:2] == ["docker", "network"]]
-            self.assertEqual(kinds, ["create", "inspect", "rm"] if created else ["create"], kind)
+            self.assertEqual(kinds, ["create", "inspect", "rm"] if created else ["create", "rm"], kind)    # a failed create still tries one removal
 
-    def test_a_probe_network_that_cannot_be_removed_is_named(self):
+    def test_a_create_that_timed_out_is_followed_by_one_removal_of_the_same_name(self):
+        result, calls = self.doctor_with(network="create-timeout")
+        networks = [c for c in calls if c[:2] == ["docker", "network"]]
+        self.assertEqual([c[2] for c in networks], ["create", "rm"])
+        self.assertEqual(networks[0][-1], networks[1][-1])
+        self.assertEqual(result["checks"]["gateway_isolation"]["status"], "warn")
+        self.assertEqual(result["capabilities"]["security-dynamic"]["status"], "unavailable")
+
+    def test_a_probe_network_that_cannot_be_removed_is_named_but_isolation_still_works(self):
         result, calls = self.doctor_with(network="rm-fails")
         check = result["checks"]["gateway_isolation"]
-        self.assertEqual(check["status"], "warn")
-        self.assertRegex(check["detail"], r"cannot remove the probe network qa-doctor-[0-9]+_probe")
+        self.assertEqual(check["status"], "ok")                          # the isolation worked; only the clean-up did not
+        self.assertRegex(check["detail"], r"works, but the probe network qa-doctor-[0-9]+_probe could not be removed: remove it with docker network rm")
+        cap = result["capabilities"]["security-dynamic"]
+        self.assertEqual(cap["status"], "ok")
+        self.assertRegex(cap["reason"], r"warning: the probe network qa-doctor-[0-9]+_probe could not be removed")
+        clean, _calls = self.doctor_with()
+        self.assertNotIn("warning", clean["capabilities"]["security-dynamic"]["reason"])
+
+    def test_a_failed_probe_with_a_failed_removal_is_still_unavailable(self):
+        def both(argv):
+            return 1, "refused"
+        runner = make_runner(images=ALL_IMAGES)
+        result = self.run_doctor(runner=lambda argv: both(argv) if argv[:2] == ["docker", "network"] else runner(argv))
+        self.assertEqual(result["checks"]["gateway_isolation"]["status"], "warn")
+        self.assertEqual(result["capabilities"]["security-dynamic"]["status"], "unavailable")
 
     def test_a_remote_engine_is_not_probed_and_no_engine_text_reaches_the_row(self):
         calls = []
@@ -222,8 +245,15 @@ class Dynamic(Base):
         def offline(argv):
             return (1, "Cannot connect") if argv[:2] in (["docker", "image"], ["docker", "network"], ["docker", "run"]) else runner(argv)
         result = self.run_doctor(runner=offline)
-        self.assertEqual(result["checks"]["zap"]["status"], "missing")
         self.assertEqual(result["checks"]["gateway_isolation"]["status"], "warn")
+        for key in ("zap", "nuclei", "dalfox", "egress"):
+            check = result["checks"][key]
+            self.assertEqual(check["status"], "warn", key)                            # not "missing": nothing is known
+            self.assertIn("engine did not answer", check["detail"], key)
+            self.assertNotIn("provision.py install", check["detail"], key)           # installing would not help
+        self.assertEqual(result["capabilities"]["security-dynamic"]["status"], "unavailable")
+        up = self.run_doctor(runner=make_runner(images=()))
+        self.assertIn("provision.py install", up["checks"]["zap"]["detail"])          # an answering engine without the image: install
 
     def test_no_value_of_the_environment_reaches_the_new_rows(self):
         result, _calls = self.doctor_with()

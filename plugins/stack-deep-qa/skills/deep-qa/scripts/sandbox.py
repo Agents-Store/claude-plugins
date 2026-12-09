@@ -210,7 +210,8 @@ NOT_KEPT = "the probe network did not keep the options"
 def probe_gateway_isolation(run: Callable[[Sequence[str], float], Tuple[int, str, str]], name: str,
                             label: str) -> Tuple[Optional[str], Optional[str]]:
     """Whether the engine behind `run(argv, timeout) -> (code, out, err)` creates an internal network with the gateway-isolation
-    options and keeps them: `(problem, leftover)`. `problem` is None when it does and the reason when it does not; `leftover` is
+    options and keeps them: `(problem, leftover)`. When the create fails, one `network rm` of the probe name follows, in case the
+    daemon made the network after the client gave up. `problem` is None when it does and the reason when it does not; `leftover` is
     None, or the text of the failure to remove the probe network `name` (then it is still there). The probe network carries the
     run label `label` and is removed at once, whatever the answer. The sandbox (`up`) and the doctor use this one probe."""
     argv = ["docker", "network", "create", "--internal"]
@@ -219,6 +220,9 @@ def probe_gateway_isolation(run: Callable[[Sequence[str], float], Tuple[int, str
     argv += ["--label", "%s=%s" % (LABEL, label), name]
     code, _out, err = run(argv, 60.0)
     if code != 0:
+        # a create that timed out on the client side may still have made the network in the daemon: one removal, best effort
+        # (it fails harmlessly when there is nothing to remove)
+        run(["docker", "network", "rm", name], 60.0)
         return _brief(err), None
     problem: Optional[str] = None
     leftover: Optional[str] = None

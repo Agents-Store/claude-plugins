@@ -53,6 +53,7 @@ _BREAKS_RE = re.compile(r"[\r\n\t]+")
 _MARKDOWN_RE = re.compile(r"([\\\[\]()!*_`#~|])")
 _STRIPPED_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
 DYNAMIC_SCANNERS = ("zap", "nuclei", "dalfox", "role-matrix")      # the scanners of the "Dynamic scanners" section; every other is static
+COVERAGE_EXEMPT = ("role-matrix",)             # scanners whose notes never decide a surface: the other engines of that surface write none
 MAX_FAILED_NAMES = 5
 
 HEADINGS: Dict[str, Dict[str, str]] = {
@@ -220,14 +221,16 @@ def _failed_scanners(entries: List[dict], surface: str) -> List[str]:
     The notes counted are the ones written on `surface` (the ledger entry's own surface), one per scanner: the latest, so a scan
     that failed and was run again counts as it ended. A note that is `skipped` (the scanner did not apply or was not installed)
     and a replay (`"replay": true`: it re-checks one candidate, it is not a scan of the surface) decide nothing. A note without a
-    `status` is one written before the field existed and counts as a run."""
+    `status` is one written before the field existed and counts as a run. The role matrix (`COVERAGE_EXEMPT`) is one check among
+    the API engines (Schemathesis, CATS, Hurl), which write no notes yet, so its failure cannot say that "every scanner" of the
+    `api` surface failed: it keeps its row under Dynamic scanners and decides nothing here."""
     latest: Dict[str, str] = {}
     for entry in entries:
         found = _scanner_note(entry)
         if found is None or entry.get("surface") != surface:
             continue
         name, detail = found
-        if "skipped" in detail or detail.get("replay") is True:
+        if "skipped" in detail or detail.get("replay") is True or name in COVERAGE_EXEMPT:
             continue
         latest[name] = detail.get("status") if isinstance(detail.get("status"), str) else "ran"
     if not latest or any(status not in ("failed", "refused") for status in latest.values()):
@@ -358,7 +361,7 @@ def _role_matrix():
     """The api skill's matrix module, imported only when a run has a matrix (the report does not need the API engines otherwise)."""
     folder = str(Path(__file__).resolve().parents[2] / "api-qa" / "scripts")
     if folder not in sys.path:
-        sys.path.insert(0, folder)
+        sys.path.append(folder)                 # last: it must never shadow a deep-qa module that a later import looks for
     import role_matrix
     return role_matrix
 

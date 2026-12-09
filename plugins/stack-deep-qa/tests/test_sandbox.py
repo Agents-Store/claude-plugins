@@ -178,9 +178,29 @@ class Sandbox(unittest.TestCase):
         fake = FakeDocker(probe_gateway="198.51.100.1")                  # echoed options, gateway present: removed too
         self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
         self.assertTrue(any(c[:3] == ["docker", "network", "rm"] for c in fake.calls))
-        fake = FakeDocker(fail=("network create",))                      # nothing was created, so nothing to remove
+        fake = FakeDocker(fail=("network create",))                      # the create failed: one best-effort removal of the same name
         self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
-        self.assertFalse(any(c[:3] == ["docker", "network", "rm"] for c in fake.calls))
+        removals = [c for c in fake.calls if c[:3] == ["docker", "network", "rm"]]
+        self.assertEqual(removals, [["docker", "network", "rm", "qa-%s_probe" % RUN]])
+        self.assertFalse(any(c[:3] == ["docker", "network", "inspect"] for c in fake.calls))
+
+    def test_a_create_that_timed_out_may_have_made_the_network_so_it_is_removed(self):
+        calls = []
+
+        def run(argv, timeout):
+            calls.append(list(argv))
+            return (124, "", "timed out") if argv[2] == "create" else (0, "", "")
+        problem, leftover = sandbox.probe_gateway_isolation(run, "qa-probe-demo", "demo")
+        self.assertEqual([c[2] for c in calls], ["create", "rm"])
+        self.assertEqual(calls[1][-1], calls[0][-1])
+        self.assertIsNotNone(problem)
+        self.assertIsNone(leftover)
+        for code in (1, 125):                                            # whatever the failure, and a removal that finds nothing
+            calls.clear()
+            problem, leftover = sandbox.probe_gateway_isolation(
+                lambda argv, timeout: (calls.append(list(argv)) or (code, "", "no such network")), "qa-probe-demo", "demo")
+            self.assertEqual([c[2] for c in calls], ["create", "rm"])
+            self.assertIsNone(leftover)                                  # nothing to remove is not a leftover
 
     def test_the_forwarder_label_and_the_run_label_share_one_name(self):
         self.assertEqual(sandbox.LABEL, provision.RUN_LABEL)
