@@ -1,0 +1,9 @@
+{
+  "name": "remote-browser-ops-driver",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pinned dependency of the remote-browser-ops driver: playwright-core only, no browser download.",
+  "dependencies": {
+    "playwright-core": "1.65.2"
+  }
+}

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# A stand-in for curl: records its arguments and answers with the status code in $STUB_PROBE_CODE (default 401).
+S="${STUB_DIR:?the test must set STUB_DIR}"
+US=$'\x1f'
+line="curl$US"
+for a in "$@"; do line="$line$a$US"; done
+printf '%s\n' "$line" >>"$S/calls.log"
+printf '%s' "${STUB_PROBE_CODE:-401}"
+exit 0

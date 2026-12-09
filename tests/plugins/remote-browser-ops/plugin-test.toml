@@ -1,0 +1,34 @@
+# remote-browser-ops: a bash script that drives Docker, a node driver, no MCP server. The behaviour is code, so each
+# suite is a unit test. rbrowser.test.sh puts stand-ins for docker and curl first on PATH (no container, no network);
+# lib.test.mjs tests the driver's pure helpers with node:test (no browser).
+[[unit]]
+name = "remote-browser-ops rbrowser safety"
+run = "bash tests/plugins/remote-browser-ops/rbrowser.test.sh"
+cwd = "."                      # relative to the repository root
+needs = ["bash", "jq", "od", "base64"]
+timeout = 300
+
+[[unit]]
+name = "remote-browser-ops driver helpers"
+run = "node --test tests/plugins/remote-browser-ops/lib.test.mjs"
+cwd = "."
+needs = ["node"]
+timeout = 120
+
+# Upstream. Written on 2026-12-09 against the versions pinned in scripts/rbrowser and scripts/driver/package.json.
+[upstream]
+reviewed = 2026-12-09
+[[upstream.source]]
+kind = "npm"
+id = "playwright-core"
+pinned = "1.65.2"
+[[upstream.source]]
+kind = "github-release"
+id = "cloudflare/cloudflared"
+pinned = "2026.12.0"
+[[upstream.source]]
+kind = "docker"
+id = "linuxserver/chromium"
+[[upstream.source]]
+kind = "docs"
+url = "https://docs.linuxserver.io/selkies/user-guide/security/"
