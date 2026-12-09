@@ -108,3 +108,24 @@ def yq_from_text(argv, **_kw):
     except Exception as exc:                       # a YAML error of any kind: yq exits 1
         return 1, "", "Error: bad file: %s" % type(exc).__name__
     return 0, "".join(json.dumps(doc, indent=2, default=str) + "\n" for doc in documents), ""
+
+
+# ---------------------------------------------------------------- the project a writer scrubs for
+
+def module_scrub_scope():
+    """`(setUpModule, tearDownModule)` for a test module that calls a writer's helper (`findings.normalize`, `pw_results.signature`,
+    ...) directly. The writers refuse to scrub without a project (`secrets_scrub.NoProject`); this names an empty one (a folder with
+    no scope, so no secret value), which is the honest setting for a test that has no roles."""
+    held = {}
+
+    def up():
+        import secrets_scrub
+        held["tmp"] = tempfile.TemporaryDirectory()
+        held["cm"] = secrets_scrub.active(Path(held["tmp"].name))
+        held["cm"].__enter__()
+
+    def down():
+        held["cm"].__exit__(None, None, None)
+        held["tmp"].cleanup()
+
+    return up, down

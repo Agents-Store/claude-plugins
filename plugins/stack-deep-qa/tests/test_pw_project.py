@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import base64
 import contextlib
 import io
 import json
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
+import ledger
 import pw_project
+import secrets_scrub
 
 RUN = "20261204-101500-abcd"
 
@@ -410,3 +413,96 @@ class SpecRefusal(ProjectCase):
         self.assertEqual(code, 2)
         self.assertIn("specs/helpers/login.ts", err)
         self.assertIn("fetch(", err)
+
+
+DEMO_PASS = "Sh0p-demo-pass"                           # a demo role password, never a real one
+
+
+class Scrubbing(ProjectCase):
+    """After an attempt the spec project's own files lose the role secret values; what cannot be cleaned is removed and listed."""
+
+    def setUp(self):
+        super().setUp()
+        scope = self.root / ".deep-qa/scope.yml"
+        scope.write_text(scope.read_text() + "roles:\n  - name: shopper\n    password: ${DQ_DEMO_PASSWORD}\n")
+        patcher = mock.patch.dict(os.environ, {"DQ_DEMO_PASSWORD": DEMO_PASS})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        secrets_scrub.clear_cache()
+        self.addCleanup(secrets_scrub.clear_cache)
+        self.write_flow("observe")
+        self.project = self.root / ".deep-qa/runs" / RUN / "web/project"
+
+    def attempt(self, runner):
+        out = io.StringIO()
+        with mock.patch.object(pw_project, "RUNNER", runner), mock.patch.dict(os.environ, self.env), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()) as err:
+            code = pw_project.main(["--root", str(self.root), "test", "--run", RUN, "--flow", "checkout", "--attempts", "1"])
+        return code, json.loads(out.getvalue())["attempts"][0], err.getvalue()
+
+    def notes(self):
+        path = self.root / ".deep-qa/runs" / RUN / "ledger.jsonl"
+        return [e for e in ledger.read(path) if e["event"] == "note" and e["detail"].get("scrub")]
+
+    def test_a_removal_is_in_the_command_output_and_in_a_ledger_note(self):
+        def runner(argv, **kw):
+            (self.project / "test-results/checkout-1").mkdir(parents=True)
+            (self.project / "test-results/checkout-1/shot.png").write_bytes(b"\x89PNG\xff" + DEMO_PASS.encode())
+            (self.project / "test-results/checkout-1/network.har").write_text('{"h": "%s"}' % DEMO_PASS)
+            return 1, "", ""
+        code, attempt, _err = self.attempt(runner)
+        self.assertEqual(code, 0)
+        self.assertEqual([item["file"] for item in attempt["removed"]], ["shot.png"])
+        self.assertEqual(attempt["scrubbed"], 1)
+        self.assertFalse((self.project / "test-results/checkout-1/shot.png").exists())
+        self.assertNotIn(DEMO_PASS, (self.project / "test-results/checkout-1/network.har").read_text())
+        (note,) = self.notes()
+        self.assertEqual([item["file"] for item in note["detail"]["removed"]], ["shot.png"])
+        self.assertEqual(note["surface"], "web")
+
+    def test_a_report_whose_bodies_cannot_be_scrubbed_is_removed_never_kept(self):      # fix round 1, item 5
+        report = self.project / "results/checkout-1.json"
+        cases = {"not json": lambda: report.write_text("not json " + DEMO_PASS),
+                 "too big": lambda: report.write_text(json.dumps({"x": DEMO_PASS})),
+                 "write fails": lambda: report.write_text(json.dumps({"suites": [{"body": base64.b64encode(DEMO_PASS.encode()).decode()}]}))}
+        for name, plant in cases.items():
+            with self.subTest(name):
+                def runner(argv, **kw):
+                    plant()
+                    return 1, "", ""
+                patches = []
+                if name == "too big":
+                    patches.append(mock.patch.object(pw_project, "MAX_REPORT_BYTES", 5))
+                if name == "write fails":
+                    patches.append(mock.patch.object(pw_project, "write_json_atomic", side_effect=OSError("disk full")))
+                with contextlib.ExitStack() as stack:
+                    for patch in patches:
+                        stack.enter_context(patch)
+                    code, attempt, _err = self.attempt(runner)
+                self.assertEqual(code, 0)
+                self.assertFalse(report.exists())
+                self.assertEqual(attempt["report"], None)
+                self.assertEqual([item["file"] for item in attempt["removed"]], ["results/checkout-1.json"])
+
+    def test_a_report_that_cannot_be_removed_stops_the_attempts_with_exit_5(self):
+        def runner(argv, **kw):
+            (self.project / "results/checkout-1.json").write_text("not json " + DEMO_PASS)
+            return 1, "", ""
+        with mock.patch.object(secrets_scrub, "remove", return_value=("failed", "could not be deleted")):
+            code, attempt, err = self.attempt(runner)
+        self.assertEqual((code, attempt["failed"]), (5, ["results/checkout-1.json"]))
+        self.assertIn("could not hide a secret value", err)
+
+    def test_a_clean_report_is_left_alone_and_a_project_without_roles_touches_nothing(self):
+        report = self.project / "results/checkout-1.json"
+
+        def runner(argv, **kw):
+            report.write_text("not json at all")
+            return 1, "", ""
+        scope = self.root / ".deep-qa/scope.yml"
+        scope.write_text(scope.read_text().split("roles:")[0])
+        secrets_scrub.clear_cache()
+        code, attempt, _err = self.attempt(runner)
+        self.assertEqual(code, 0)
+        self.assertTrue(report.exists())
+        self.assertNotIn("removed", attempt)

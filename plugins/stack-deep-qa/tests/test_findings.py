@@ -15,6 +15,8 @@ import qa_guard
 from findings import FindingError, STATIC_ORACLES, add, is_confirmed, load, mask_text, normalize
 from state import new_run
 
+setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
+
 FINDINGS_PY = DEEPQA / "findings.py"
 
 BUG = {"title": "Checkout throws on an empty cart", "surface": "web", "kind": "bug", "severity": "high",

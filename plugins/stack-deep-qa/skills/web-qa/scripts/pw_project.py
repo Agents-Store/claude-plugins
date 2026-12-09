@@ -528,24 +528,28 @@ def scrub_attempt(project: Path, flow: str, n: int, root: Path, run_id: str) -> 
     """Hide the role and target secret values in what attempt `n` of `flow` left in the spec project: the JSON report (also
     inside its base64 bodies), the other files of `results/` and the attempt's own `test-results/<flow>-<n>/` (screenshots, the
     HAR the fixture records). A text file that holds a value is rewritten with `***`; a binary file that holds one, or a file too
-    large to scrub, is removed and recorded as a ledger note of the run."""
+    large to scrub, is removed and recorded as a ledger note of the run. A report whose bodies cannot be scrubbed (not JSON,
+    over `MAX_REPORT_BYTES`, or a rewrite that failed) is removed too, never kept: a value inside a base64 body is the one
+    case the plain-text pass cannot reach. A file that cannot be removed is in `failed`, and the caller stops."""
     project = Path(project)
     with secrets_scrub.active(root):
+        done = secrets_scrub.ScrubReport()
         report_file = project / "results" / ("%s-%d.json" % (flow, n))
-        try:
-            if report_file.is_file() and not report_file.is_symlink() and report_file.stat().st_size <= MAX_REPORT_BYTES:
+        if secrets_scrub.values_for(root) and report_file.is_file() and not report_file.is_symlink():
+            try:
+                if report_file.stat().st_size > MAX_REPORT_BYTES:
+                    raise ValueError("larger than %d bytes" % MAX_REPORT_BYTES)
                 document = json.loads(report_file.read_text(encoding="utf-8"))
                 changed: List[bool] = []
                 document = _scrub_bodies(document, changed)
                 if changed:
                     write_json_atomic(report_file, document)
-        except (ValueError, OSError, RecursionError):
-            pass                                                # the generic pass below still hides the plain-text values
-        done = secrets_scrub.scrub_tree(project / "results", root)
-        more = secrets_scrub.scrub_tree(project / "test-results" / ("%s-%d" % (flow, n)), root)
-    done.scrubbed += more.scrubbed
-    done.removed += more.removed
-    done.failed += more.failed
+                    done.record("results/%s" % report_file.name, "scrubbed")
+            except (ValueError, OSError, RecursionError):
+                outcome, why = secrets_scrub.remove(report_file, "its attachment bodies could not be scrubbed")
+                done.record("results/%s" % report_file.name, outcome, why)
+        done.extend(secrets_scrub.scrub_tree(project / "results", root))
+        done.extend(secrets_scrub.scrub_tree(project / "test-results" / ("%s-%d" % (flow, n)), root))
     secrets_scrub.note_removed(root, run_id, "web", "playwright %s attempt %d" % (flow, n), done)
     return done
 
@@ -604,7 +608,8 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
         log = project / "results" / ("%s-%d.log" % (args.flow, n))
         _save_log(log, out, err)
         cleaned = scrub_attempt(project, args.flow, n, root, args.run)
-        done.append({"n": n, "exit": status, "report": str(report) if report.is_file() else None, "log": str(log)})
+        done.append({"n": n, "exit": status, "report": str(report) if report.is_file() else None, "log": str(log),
+                     **cleaned.to_json()})
         if not cleaned.ok:
             _warn("could not hide a secret value in %s: stopping" % ", ".join(cleaned.failed[:3]))
             code = 5

@@ -6,6 +6,8 @@ from helpers import *  # noqa: F401,F403
 import findings
 import static_import
 
+setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
+
 RUN = "20261204-101500-abcd"
 FIX = PLUGIN / "tests/fixtures/sarif"
 FAKE = "fake-example-secret-value"

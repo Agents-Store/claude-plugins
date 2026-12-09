@@ -13,6 +13,8 @@ from findings import add
 from report import HEADINGS, TOOL_VERSION, build, junit_xml
 from test_findings import BUG, SEC
 
+setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
+
 REPORT_PY = DEEPQA / "report.py"
 OBSERVATION = {**BUG, "kind": "observation", "oracle": "llm-judgement", "oracle_level": 3, "route": "/pricing",
                "signature": "price looks odd", "title": "Pricing page wording is odd",

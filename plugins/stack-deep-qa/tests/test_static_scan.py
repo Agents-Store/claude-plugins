@@ -11,6 +11,8 @@ from helpers import *  # noqa: F401,F403
 import provision
 import static_scan
 
+setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
+
 RUN = "20261204-101500-abcd"
 LOCK = provision.load_lock()
 FAKE = "fake-example-secret-value"

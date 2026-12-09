@@ -65,10 +65,14 @@ from api_cmd import Refused, check_hurl  # noqa: E402
 from app_model import norm_path  # noqa: E402
 from common import confine_out, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
-from masking import _NAME_RE, mask_text_keep_refs  # noqa: E402
+from masking import mask_text_keep_refs  # noqa: E402
 import secrets_scrub  # noqa: E402
 
 TOKEN_REFERENCE = "{{token}}"
+# Query parameters that carry the caller's credential, by exact name: a replay sends the role's token as their value. Any other
+# parameter whose name merely sounds secret (`sort_key`, `author`) is masked to `***` and is not replayed: a role token in it would
+# not reproduce the request.
+CREDENTIAL_PARAMETERS = frozenset(("token", "access_token", "id_token", "refresh_token", "api_key", "apikey", "auth", "jwt"))
 _TOKEN_QUERY_VALUE = re.compile(r"=\{\{token\}\}(?=&|$)")
 
 CHECK_ORACLES = {
@@ -261,9 +265,10 @@ def _good_uri(uri: object) -> Optional[str]:
 
 
 def _query_references(uri: str) -> str:
-    """`uri` with the value of every secret-named query parameter replaced by `{{token}}`, the reference a Hurl replay
-    resolves from the role (`api_cmd.py hurl --role`). The candidate must not hold the value, and a replay must not send
-    `***`: the masked URI of the finding keeps `***`, the candidate keeps the reference."""
+    """`uri` with the value of every credential query parameter (`CREDENTIAL_PARAMETERS`, by exact name, any case) replaced by
+    `{{token}}`, the reference a Hurl replay resolves from the role (`api_cmd.py hurl --role`). The candidate must not hold
+    the value, and a replay must not send `***`: the masked URI of the finding keeps `***`, the candidate keeps the reference.
+    Another parameter with a secret-sounding name is left for `mask_text`, which turns its value into `***`."""
     base, fragment = uri.split("#", 1) if "#" in uri else (uri, None)
     path, query = base.split("?", 1) if "?" in base else (base, None)
     if query is None:
@@ -271,7 +276,7 @@ def _query_references(uri: str) -> str:
     pairs = []
     for pair in query.split("&"):
         name, equals, value = pair.partition("=")
-        pairs.append("%s=%s" % (name, TOKEN_REFERENCE) if equals and value and _NAME_RE.search(name) else pair)
+        pairs.append("%s=%s" % (name, TOKEN_REFERENCE) if equals and value and name.lower() in CREDENTIAL_PARAMETERS else pair)
     return path + "?" + "&".join(pairs) + ("#" + fragment if fragment is not None else "")
 
 
@@ -1060,7 +1065,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not root.is_dir():
             raise Exit(2, "--root is not a directory")
         paths.check_state_dir(root)
-        return int(args.func(args))
+        with secrets_scrub.active(root):
+            return int(args.func(args))
     except Exit as exc:
         sys.stderr.write("%s\n" % exc.message)
         return exc.code

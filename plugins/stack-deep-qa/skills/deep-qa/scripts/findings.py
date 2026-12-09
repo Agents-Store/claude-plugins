@@ -377,11 +377,12 @@ def load(run_dir: Path) -> List[dict]:
     except FileNotFoundError:
         return []
     found = []
-    for number, raw in enumerate(_lines(data), 1):
-        try:
-            found.append(_parse_line(raw))
-        except ValueError as exc:
-            raise ValueError("line %d: %s" % (number, exc)) from None
+    with secrets_scrub.active(secrets_scrub.root_of(Path(run_dir))):
+        for number, raw in enumerate(_lines(data), 1):
+            try:
+                found.append(_parse_line(raw))
+            except ValueError as exc:
+                raise ValueError("line %d: %s" % (number, exc)) from None
     return found
 
 

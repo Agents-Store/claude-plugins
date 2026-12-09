@@ -59,4 +59,5 @@ What a screenshot shows on screen cannot be scrubbed by value: do not type a rea
 Everything that goes into a candidate passes `secrets_scrub.scrub` (`masking.mask_text` plus the value of every role and target secret),
 and a secret in an error message appears as `***`. After each attempt `pw_project.py test` scrubs the attempt's own files in place the
 same way (the JSON report, also inside its base64 attachment bodies, and the HAR the fixture records); a binary file that holds a
-value, or a file over 64 MiB, is removed and the removal is a ledger note.
+value, or a file over 64 MiB, is removed; so is a JSON report whose base64 attachment bodies could not be scrubbed (not JSON, too big,
+rewrite failed). A removal is a ledger note and is listed under `removed` in the attempt's entry of the command's output.

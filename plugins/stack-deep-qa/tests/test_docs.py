@@ -34,6 +34,8 @@ import totp
 from findings import COMPUTED, normalize
 from scope_yaml import loads as subset_loads
 
+setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
+
 PARSERS = {
     "qa_guard.py": qa_guard.build_parser,
     "state.py": state.build_parser,

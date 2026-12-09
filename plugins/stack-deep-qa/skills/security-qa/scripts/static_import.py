@@ -478,7 +478,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not root.is_dir():
             raise Exit(2, "--root is not a directory")
         paths.check_state_dir(root)
-        return int(args.func(args))
+        with secrets_scrub.active(root):
+            return int(args.func(args))
     except Exit as exc:
         sys.stderr.write("%s\n" % exc.message)
         return exc.code

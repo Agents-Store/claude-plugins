@@ -129,8 +129,10 @@ The value of every role and target secret is hidden by value, not only by shape:
 own folder under `runs/<run>/api/<tool>/<n>/` is scrubbed in place, because a target can repeat the token in its 401 body and
 CATS `Test*.json` and Hurl's `report.json` and `store/` keep it. A text file that holds a value is rewritten with `***`; a
 binary file that holds one, or a file over 64 MiB, is removed and the removal is a ledger note and a key of the command's
-output (`removed`). A secret-named query parameter is stored as `name={{token}}` in the candidate and replayed with the role's
-token (`api_cmd.py hurl --role`), never as `***`.
+output (`removed`). A query parameter that carries the caller's credential (`token`, `access_token`, `id_token`, `refresh_token`, `api_key`,
+`apikey`, `auth`, `jwt`, by exact name) is stored as `name={{token}}` in the candidate and replayed with the role's token
+(`api_cmd.py hurl --role`), never as `***`; any other parameter with a secret-sounding name (`sort_key`) stays `***` and its
+candidate is not replayed, because a role token in it would not reproduce the request.
 
 ## Exit codes
 

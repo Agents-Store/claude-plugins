@@ -238,13 +238,19 @@ def _attachment_json(project: Path, attachment: Dict[str, Any], refused: Set[str
     return parsed if isinstance(parsed, dict) else None
 
 
-def _tree_bytes(folder: Path, skip: Optional[Path] = None) -> int:
-    """The size of the plain files below `folder`, not counting `skip` and never following a link."""
+def _plain_size(path: Path) -> int:
+    """The size of a regular file, 0 for anything else (missing, a link, a folder)."""
+    try:
+        info = os.lstat(str(path))
+    except OSError:
+        return 0
+    return info.st_size if stat.S_ISREG(info.st_mode) else 0
+
+
+def _tree_bytes(folder: Path) -> int:
+    """The size of the plain files below `folder`, never following a link."""
     total = 0
     for here, dirs, files in os.walk(str(folder), followlinks=False):
-        if skip is not None and Path(here) == skip:
-            dirs[:] = []
-            continue
         for name in files:
             try:
                 info = os.lstat(os.path.join(here, name))
@@ -336,7 +342,7 @@ class _Collector:
         self.refused: Set[str] = set()
         self.reports = 0
         self.evidence_skipped = 0
-        self.evidence_bytes = _tree_bytes(run_dir / "evidence" / "web", skip=run_dir / "evidence" / "web" / flow)
+        self.evidence_bytes = _tree_bytes(run_dir / "evidence" / "web")      # everything already kept, every flow, every call
 
     def note(self, key: Tuple[str, str, str], fields: Dict[str, Any], files: List[Path], here: Set) -> None:
         if len(self.seen) >= MAX_CANDIDATES and key not in self.seen:
@@ -468,11 +474,12 @@ class _Collector:
                 name = "%d-%s" % (n, stem)
             try:
                 size = os.lstat(str(source)).st_size
-                if self.evidence_bytes + size > MAX_EVIDENCE_BYTES or secrets_scrub.file_holds_value(source):
+                kept = _plain_size(base / name)                   # a copy that is overwritten is not counted twice
+                if self.evidence_bytes - kept + size > MAX_EVIDENCE_BYTES or secrets_scrub.file_holds_value(source):
                     self.evidence_skipped += 1                    # over the cap, or a secret value inside: never copied
                     continue
                 _copy(source, base / name)
-                self.evidence_bytes += size
+                self.evidence_bytes += size - kept
             except OSError:
                 continue
             taken.add(name)
@@ -569,7 +576,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args.root_path = root
     try:
         paths.check_state_dir(root)
-        return int(args.func(args))
+        with secrets_scrub.active(root):
+            return int(args.func(args))
     except paths.StateDirError as exc:
         sys.stderr.write("%s\n" % exc)
         return 5

@@ -7,6 +7,8 @@ import api_cmd
 import api_results
 import findings
 
+setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
+
 FIX = PLUGIN / "tests/fixtures"
 RUN = "20261204-101500-abcd"
 

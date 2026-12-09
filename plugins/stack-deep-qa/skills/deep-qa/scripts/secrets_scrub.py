@@ -10,8 +10,13 @@ scope's roles and of a target's `ownership.token`, each in its URL-encoded, base
   process environment (cached until either changes).
 - `scrub(text, root)` is `mask_text` plus `mask_values`; `scrub_values` is the value pass alone (for text whose shape matters, such as
   a Markdown report); `scrub_json` is the value pass over every string of a JSON document.
-- `root_of(run_dir)` is the project of a run folder; `active(root)` makes `root` the project of every `scrub(text)` call without a root inside the block, so a writer deep in a parser
-  needs no extra argument. Outside a block, and for a project without a scope or roles, `scrub` is `mask_text` alone.
+- Which project's values apply is never guessed. A call with an explicit `root` uses that project (a project with no scope or no
+  roles has no values, so `scrub` is `mask_text` alone, as it should be). A call without `root` uses the innermost `active(root)`
+  block, so a writer deep in a parser needs no extra argument; with neither, it raises `NoProject` (a `ValueError`: the
+  CLIs report it as a usage error) instead of falling back to shape-only masking, so a new writer that forgot the block fails
+  its first test instead of looking scrubbed. `active(None)` (a run folder that is not `<root>/.deep-qa/runs/<id>`) keeps the
+  values of the enclosing block, and raises when there is none.
+- `root_of(run_dir)` is the project of a run folder.
 - `scrub_tree(folder, root)` rewrites the raw output of a tool in place: a text file that holds a value is rewritten atomically with
   `***`; a binary file that holds one, or a file too large to scrub, is removed and listed. Nothing a scrub could not clean stays
   behind: a file that can be neither rewritten nor removed is listed as failed and the caller must stop.
@@ -86,6 +91,10 @@ def values_for(root: Path, environ: Optional[Mapping[str, str]] = None) -> Froze
     return values
 
 
+class NoProject(ValueError):
+    """A scrub was asked for with no project: no `root` argument and no enclosing `active` block."""
+
+
 def clear_cache() -> None:
     _cache.clear()
 
@@ -102,8 +111,14 @@ def root_of(run_dir: Path) -> Optional[Path]:
 
 @contextlib.contextmanager
 def active(root: Optional[Path], environ: Optional[Mapping[str, str]] = None) -> Iterator[FrozenSet[str]]:
-    """Inside the block, `scrub(text)` without a root hides the secret values of the project at `root` (None: none)."""
-    values = values_for(root, environ) if root is not None else frozenset()
+    """Inside the block, `scrub(text)` without a root hides the secret values of the project at `root`. `root=None` keeps
+    the values of the enclosing block; NoProject when there is none."""
+    if root is None:
+        if not _stack:
+            raise NoProject("no project to scrub for: the run folder is not <root>/.deep-qa/runs/<id> and no enclosing block names one")
+        values = _stack[-1]
+    else:
+        values = values_for(root, environ)
     _stack.append(values)
     try:
         yield values
@@ -111,10 +126,18 @@ def active(root: Optional[Path], environ: Optional[Mapping[str, str]] = None) ->
         _stack.pop()
 
 
+def require_project() -> None:
+    """NoProject unless a block is active: for a writer that would otherwise meet the error inside a `try` that counts it as a skip."""
+    if not _stack:
+        raise NoProject("scrubbing needs a project: call inside secrets_scrub.active(root)")
+
+
 def _values(root: Optional[Path]) -> FrozenSet[str]:
     if root is not None:
         return values_for(root)
-    return _stack[-1] if _stack else frozenset()
+    if not _stack:
+        raise NoProject("scrubbing needs a project: pass root, or call inside secrets_scrub.active(root)")
+    return _stack[-1]
 
 
 # ---------------------------------------------------------------- text
@@ -136,21 +159,8 @@ def scrub_values(text: str, root: Optional[Path] = None) -> str:
 
 
 def scrub_json(value: Any, root: Optional[Path] = None) -> Any:
-    """A copy of a JSON value with the value pass applied to every string, keys included."""
-    values = _values(root)
-    if not values:
-        return value
-
-    def walk(node: Any) -> Any:
-        if isinstance(node, str):
-            return mask_values(node, values)
-        if isinstance(node, list):
-            return [walk(item) for item in node]
-        if isinstance(node, dict):
-            return {(mask_values(k, values) if isinstance(k, str) else k): walk(v) for k, v in node.items()}
-        return node
-
-    return walk(value)
+    """A copy of a JSON value with the value pass applied to every string, keys included (`masking.mask_values_deep`)."""
+    return masking.mask_values_deep(value, _values(root))
 
 
 def holds_value(text: str, root: Optional[Path] = None) -> bool:
@@ -168,6 +178,20 @@ class ScrubReport:
         self.scrubbed: List[str] = []
         self.removed: List[Tuple[str, str]] = []
         self.failed: List[str] = []
+
+    def record(self, name: str, outcome: str, reason: str = "") -> None:
+        """Add one `(outcome, reason)` of `scrub_file`, `scrub_tree`'s own steps or `remove` under the file's name."""
+        if outcome == "scrubbed":
+            self.scrubbed.append(name)
+        elif outcome == "removed":
+            self.removed.append((name, reason))
+        elif outcome == "failed":
+            self.failed.append(name)
+
+    def extend(self, other: "ScrubReport") -> None:
+        self.scrubbed += other.scrubbed
+        self.removed += other.removed
+        self.failed += other.failed
 
     @property
     def ok(self) -> bool:
@@ -226,29 +250,30 @@ def _scrub_one(path: Path, values: FrozenSet[str], limit: int) -> Tuple[str, str
     if not stat.S_ISREG(info.st_mode):
         return "skipped", ""
     if info.st_size > limit:
-        return _remove(path, "larger than %d bytes, too large to scrub" % limit)
+        return remove(path, "larger than %d bytes, too large to scrub" % limit)
     handle = _open_plain(path)
     if handle is None:
         return "skipped", ""
     with handle:
         data = handle.read(limit + 1)
     if len(data) > limit:
-        return _remove(path, "larger than %d bytes, too large to scrub" % limit)
+        return remove(path, "larger than %d bytes, too large to scrub" % limit)
     needles = [v.encode("utf-8") for v in values]
     if not any(n in data for n in needles):
         return "clean", ""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        return _remove(path, "a binary file that holds a secret value")
+        return remove(path, "a binary file that holds a secret value")
     try:
         _write_atomic(path, mask_values(text, values).encode("utf-8"), stat.S_IMODE(info.st_mode))
     except OSError:
-        return _remove(path, "could not be rewritten")
+        return remove(path, "could not be rewritten")
     return "scrubbed", ""
 
 
-def _remove(path: Path, reason: str) -> Tuple[str, str]:
+def remove(path: Path, reason: str) -> Tuple[str, str]:
+    """Delete a file that cannot be cleaned: `("removed", reason)`, or `("failed", reason)` when it cannot be deleted either."""
     try:
         os.unlink(str(path))
     except OSError:
@@ -256,15 +281,15 @@ def _remove(path: Path, reason: str) -> Tuple[str, str]:
     return "removed", reason
 
 
-def scrub_file(path: Path, root: Optional[Path] = None, *, limit: int = MAX_SCRUB_BYTES) -> Tuple[str, str]:
+def scrub_file(path: Path, root: Optional[Path] = None, *, limit: Optional[int] = None) -> Tuple[str, str]:
     """Scrub one file in place by value; `(outcome, reason)` as in `scrub_tree`. A project with no secret value touches nothing."""
     values = _values(root)
     if not values:
         return "clean", ""
-    return _scrub_one(Path(path), values, limit)
+    return _scrub_one(Path(path), values, MAX_SCRUB_BYTES if limit is None else limit)
 
 
-def scrub_tree(folder: Path, root: Optional[Path] = None, *, limit: int = MAX_SCRUB_BYTES) -> ScrubReport:
+def scrub_tree(folder: Path, root: Optional[Path] = None, *, limit: Optional[int] = None) -> ScrubReport:
     """Scrub every plain file below `folder` in place by value (a link is neither followed nor touched). A project with no secret
     value touches nothing. The report lists what was rewritten, removed or failed."""
     report = ScrubReport()
@@ -276,14 +301,8 @@ def scrub_tree(folder: Path, root: Optional[Path] = None, *, limit: int = MAX_SC
         dirs.sort()
         for name in sorted(files):
             path = Path(here) / name
-            outcome, reason = _scrub_one(path, values, limit)
-            shown = path.relative_to(base).as_posix()
-            if outcome == "scrubbed":
-                report.scrubbed.append(shown)
-            elif outcome == "removed":
-                report.removed.append((shown, reason))
-            elif outcome == "failed":
-                report.failed.append(shown)
+            outcome, reason = _scrub_one(path, values, MAX_SCRUB_BYTES if limit is None else limit)
+            report.record(path.relative_to(base).as_posix(), outcome, reason)
     return report
 
 

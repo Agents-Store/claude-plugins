@@ -22,6 +22,7 @@ import secrets_scrub
 import state
 import static_import
 import static_scan
+import ledger
 
 FIX = PLUGIN / "tests/fixtures"
 RUN = "20261204-101500-abcd"
@@ -122,9 +123,81 @@ class Values(unittest.TestCase):
         self.assertEqual(once, "a *** b *** c")
         self.assertEqual(masking.mask_values(once, values), once)
 
-    def test_scrub_without_a_project_is_the_shape_masker(self):
-        self.assertNotIn("abc123xyz", secrets_scrub.scrub("Authorization: Bearer abc123xyz"))
-        self.assertEqual(secrets_scrub.scrub("plain words"), "plain words")
+    def test_scrubbing_without_a_project_raises_instead_of_masking_by_shape_alone(self):
+        for call in (lambda: secrets_scrub.scrub("Authorization: Bearer abc123xyz"),
+                     lambda: secrets_scrub.scrub_values("text"), lambda: secrets_scrub.scrub_json({"a": "b"}),
+                     lambda: secrets_scrub.holds_value("text"), lambda: secrets_scrub.scrub_tree(PLUGIN, None),
+                     lambda: secrets_scrub.file_holds_value(PLUGIN / "README.md")):
+            with self.assertRaises(secrets_scrub.NoProject):
+                call()
+        self.assertTrue(issubclass(secrets_scrub.NoProject, ValueError))              # the CLIs report it as a usage error
+        with self.assertRaises(secrets_scrub.NoProject):
+            with secrets_scrub.active(None):                                           # nothing to inherit
+                pass
+
+    def test_an_explicit_root_with_no_scope_masks_by_shape_alone(self):
+        empty = make_project(self, {})
+        self.assertNotIn("abc123xyz", secrets_scrub.scrub("Authorization: Bearer abc123xyz", empty))
+        self.assertEqual(secrets_scrub.scrub("plain words", empty), "plain words")
+        self.assertEqual(secrets_scrub.scrub_values("a %s b" % DEMO_PASS, empty), "a %s b" % DEMO_PASS)    # no roles, no values
+
+    def test_active_none_keeps_the_values_of_the_enclosing_block(self):
+        root = project(self)
+        with secrets_scrub.active(root):
+            with secrets_scrub.active(None):
+                self.assertEqual(secrets_scrub.scrub_values("x %s y" % DEMO_PASS), "x *** y")
+            self.assertEqual(secrets_scrub.scrub_values("x %s y" % DEMO_PASS), "x *** y")
+        with self.assertRaises(secrets_scrub.NoProject):
+            secrets_scrub.scrub_values("x")                                            # the block is closed again
+
+    def test_a_writer_outside_a_block_and_outside_the_run_layout_refuses_to_scrub(self):
+        """Every public writer of tool text: with no project to name it raises NoProject, it never falls back to shape-only."""
+        loose = make_project(self, {})                              # not <root>/.deep-qa/runs/<id>
+        run = loose / "run"
+        (run / "api/cats").mkdir(parents=True)
+        (run / "evidence/security/opengrep").mkdir(parents=True)
+        (run / "evidence/security/opengrep/opengrep.sarif").write_text("{}")
+        (loose / "raw").mkdir()
+        (loose / "raw/opengrep.sarif").write_text(json.dumps({"runs": [{"results": [{"message": {"text": "x"}}]}]}))
+        (run / "web/project/results").mkdir(parents=True)
+        (run / "web/project/results/a-1.json").write_text("{}")
+        raw = {"title": "t", "surface": "api", "kind": "bug", "severity": "high", "confidence": "high", "oracle": "http-5xx",
+               "oracle_level": 1, "route": "GET /a", "signature": "s", "reproductions": {"passed": 2, "attempts": 2}}
+        for name, call in (
+                ("api_results.candidates", lambda: api_results.candidates("cats", run / "api/cats", run_dir=run)),
+                ("pw_results.candidates", lambda: pw_results.candidates([run / "web/project/results/a-1.json"],
+                                                                        run_dir=run, flow="a")),
+                ("static_import.candidates", lambda: static_import.candidates(run)),
+                ("findings.normalize", lambda: findings.normalize(raw)),
+                ("findings.from_candidate", lambda: findings.from_candidate(raw, confidence="low", oracle_level=1,
+                                                                            reproductions=1)),
+                ("static_scan.scrub_dir", lambda: static_scan.scrub_dir("opengrep", loose / "raw", loose / "dest"))):
+            with self.subTest(name):
+                with self.assertRaises(secrets_scrub.NoProject):
+                    call()
+
+    def test_a_writer_on_a_loose_run_folder_inside_a_cli_block_still_scrubs(self):
+        root = project(self)
+        run = make_project(self, {}) / "run"                         # a run folder that is not in the standard layout
+        (run / "api/cats").mkdir(parents=True)
+        cats = json.loads((FIX / "cats/live/TestError.json").read_text())
+        cats["response"]["jsonBody"] = {"error": "Invalid token: " + DEMO_TOKEN}
+        (run / "api/cats/TestError.json").write_text(json.dumps(cats))
+        with secrets_scrub.active(root):                              # what `main` of the CLI does
+            out = api_results.candidates("cats", run / "api/cats", run_dir=run)
+        self.assertTrue(out["candidates"])
+        self.assertNotIn(DEMO_TOKEN, json.dumps(out))
+        evidence = [p.read_text() for p in (run / "evidence").rglob("*.json")]
+        self.assertTrue(evidence)
+        self.assertTrue(all(DEMO_TOKEN not in text for text in evidence))
+        self.assertTrue(any("***" in text for text in evidence))
+
+    def test_deep_masking_is_one_function_in_the_guard(self):
+        values = masking.value_forms(DEMO_PASS)
+        node = {"a": ["x " + DEMO_PASS, {DEMO_PASS: 3}], "b": 1, "c": None}
+        self.assertEqual(masking.mask_values_deep(node, values), {"a": ["x ***", {"***": 3}], "b": 1, "c": None})
+        self.assertEqual(secrets_scrub.scrub_json(node, project(self)), masking.mask_values_deep(node, masking.secret_values(self.scope(), ENV)))
+        self.assertIs(masking.mask_values_deep(node, ()), node)
 
 
 class Everywhere(unittest.TestCase):
@@ -172,9 +245,9 @@ class Everywhere(unittest.TestCase):
         self.assertTrue(api["candidates"])
         (self.run_dir / "candidates/api-cats.json").write_text(json.dumps(api))
         # a finding stored from a candidate, and one written by the agent
-        findings.add(self.run_dir, {**findings.from_candidate(api["candidates"][0], confidence="low", oracle_level=1,
-                                                              reproductions=2),
-                                    "actual": echoed})
+        with secrets_scrub.active(self.root):
+            stored = findings.from_candidate(api["candidates"][0], confidence="low", oracle_level=1, reproductions=2)
+        findings.add(self.run_dir, {**stored, "actual": echoed})
         # the ledger: a note the agent wrote
         qa_guard.main(["--root", str(self.root), "ledger", "append", "--run", self.rid, "--event", "note",
                        "--detail", json.dumps({"saw": echoed})])
@@ -222,9 +295,10 @@ class Everywhere(unittest.TestCase):
             self.assertFalse(any(form in text for text in evidence))
 
     def test_the_report_hides_a_value_that_an_older_findings_file_kept(self):
-        raw = {**findings.normalize({"title": "t", "surface": "api", "kind": "bug", "severity": "high",
-                                     "confidence": "high", "oracle": "http-5xx", "oracle_level": 1, "route": "GET /a",
-                                     "signature": "s", "reproductions": {"passed": 2, "attempts": 2}})}
+        with secrets_scrub.active(self.root):
+            raw = {**findings.normalize({"title": "t", "surface": "api", "kind": "bug", "severity": "high",
+                                         "confidence": "high", "oracle": "http-5xx", "oracle_level": 1, "route": "GET /a",
+                                         "signature": "s", "reproductions": {"passed": 2, "attempts": 2}})}
         raw["actual"] = "stored before the scrub: " + DEMO_TOKEN
         (self.run_dir / "findings.jsonl").write_text(json.dumps(raw) + "\n")
         report.build(self.root, self.rid)
@@ -338,6 +412,48 @@ class RawFolders(unittest.TestCase):
         printed = "".join(call.args[0] for call in out.write.call_args_list)
         self.assertEqual(json.loads(printed)["scrubbed"], 1)
 
+    def _launch(self, runner):
+        run = api_cmd._Run(self.root, mock.Mock(run=self.rid, dry_run=False), "cats", self.run_dir / "api/cats/1", {}, 10.0)
+        run.folder.mkdir(parents=True)
+        out = mock.Mock()
+        with mock.patch.object(api_cmd, "RUNNER", runner), mock.patch("sys.stdout", out), \
+                mock.patch("sys.stderr", mock.Mock()) as err:
+            code = api_cmd._launch(run, [], [], lambda mounts: ["guard"])
+        printed = "".join(call.args[0] for call in out.write.call_args_list)
+        return code, json.loads(printed), run, "".join(call.args[0] for call in err.write.call_args_list)
+
+    def test_a_removal_inside_an_api_run_is_listed_noted_and_the_file_is_gone(self):      # fix round 1, item 4
+        def runner(argv, **_kw):
+            run_folder = self.run_dir / "api/cats/1"
+            (run_folder / "big.log").write_text("y" * 150 + DEMO_TOKEN)                  # over the patched limit
+            (run_folder / "shot.bin").write_bytes(b"\xff\xfe" + DEMO_TOKEN.encode())       # binary: cannot be rewritten
+            (run_folder / "TestError.json").write_text('{"b": "%s"}' % DEMO_TOKEN)
+            return 0, "", ""
+        with mock.patch.object(secrets_scrub, "MAX_SCRUB_BYTES", 100):
+            code, printed, run, _err = self._launch(runner)
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(p.name for p in run.folder.iterdir()), ["TestError.json", "run.log"])
+        self.assertEqual(sorted(item["file"] for item in printed["removed"]), ["big.log", "shot.bin"])
+        self.assertEqual(printed["scrubbed"], 1)
+        notes = [e for e in ledger.read(self.run_dir / "ledger.jsonl") if e["event"] == "note" and e["detail"].get("scrub")]
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(sorted(item["file"] for item in notes[0]["detail"]["removed"]), ["big.log", "shot.bin"])
+        self.assertEqual(notes[0]["surface"], "api")
+        self.assertNotIn(DEMO_TOKEN, (self.run_dir / "ledger.jsonl").read_text())
+
+    def test_a_file_that_can_be_neither_rewritten_nor_removed_makes_the_run_exit_5(self):
+        def runner(argv, **_kw):
+            (self.run_dir / "api/cats/1/TestError.json").write_text('{"b": "%s"}' % DEMO_TOKEN)
+            return 0, "", ""
+        with mock.patch.object(secrets_scrub, "_write_atomic", side_effect=OSError("read-only")), \
+                mock.patch.object(secrets_scrub, "remove", return_value=("failed", "could not be rewritten")):
+            code, printed, _run, err = self._launch(runner)
+        self.assertEqual(code, 5)
+        self.assertEqual(printed["failed"], ["TestError.json"])
+        self.assertIn("could not be cleaned", err)
+        notes = [e for e in ledger.read(self.run_dir / "ledger.jsonl") if e["event"] == "note" and e["detail"].get("scrub")]
+        self.assertEqual(notes[0]["detail"]["failed"], ["TestError.json"])
+
     def test_a_playwright_attempt_scrubs_its_results_and_the_bodies_inside_them(self):
         project_dir = self.run_dir / "web/project"
         (project_dir / "results").mkdir(parents=True)
@@ -387,6 +503,18 @@ class Replay(unittest.TestCase):
         self.assertIn("GET {{base_url}}/api/Products?access_token={{token}}&page=2", text)
         self.assertNotIn("***", text)
         self.assertEqual(out["variables"], ["token"])
+
+    def test_only_a_credential_parameter_becomes_the_token_reference(self):          # fix round 1, item 6
+        for name in ("token", "access_token", "id_token", "refresh_token", "api_key", "apikey", "auth", "jwt", "API_KEY", "Token"):
+            cand = self.candidate("?%s=some-demo-value&page=2" % name)
+            self.assertEqual(cand["location"]["uri"],
+                             "http://shop.example.test:8080/api/Products?%s={{token}}&page=2" % name, name)
+        for name in ("sort_key", "author", "keyword", "session_sort"):
+            cand = self.candidate("?%s=price&page=2" % name)
+            self.assertEqual(cand["location"]["uri"], "http://shop.example.test:8080/api/Products?%s=***&page=2" % name, name)
+            self.assertNotIn("{{token}}", cand["location"]["uri"])
+            with self.assertRaises(ValueError):                                   # a masked value is never sent, nor a token in its place
+                api_results.replay(dict(cand, oracle="ignored-auth"), run_dir=self.run_dir)
 
     def test_a_query_value_that_was_masked_to_stars_is_not_replayed(self):
         cand = self.candidate("?page=2")
@@ -439,6 +567,23 @@ class EvidenceCap(unittest.TestCase):
         self.assertEqual(out["skipped"], 1)
         self.assertEqual(sum(1 for c in out["candidates"] for e in c.get("evidence", [])), 2)
 
+    def test_two_calls_for_one_flow_share_one_total(self):                          # fix round 1, item 1
+        for name in ("a.png", "b.png", "c.png"):
+            (self.shots / name).write_bytes(b"x" * 60)
+        with mock.patch.object(pw_results, "MAX_EVIDENCE_BYTES", 130):
+            first = self.candidates(["a.png", "b.png"])
+            self.assertEqual((first["skipped"], self.copied()), (0, ["a.png", "b.png"]))
+            again = self.candidates(["a.png", "b.png"])                              # the same report: the same files, replaced
+            self.assertEqual((again["skipped"], self.copied()), (0, ["a.png", "b.png"]))
+            doc = json.loads((self.run_dir / "web/project/results/a-1.json").read_text())
+            result = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]
+            result["errors"][0]["message"] += "\nReceived: hidden"                  # a new signature is a new folder
+            result["attachments"] = [{"name": "c.png", "contentType": "image/png", "path": str(self.shots / "c.png")}]
+            (self.run_dir / "web/project/results/a-1.json").write_text(json.dumps(doc))
+            later = pw_results.candidates([self.run_dir / "web/project/results/a-1.json"], run_dir=self.run_dir, flow="checkout")
+        self.assertEqual(later["skipped"], 1)                                        # 120 kept + 60 would be 180
+        self.assertEqual(self.copied(), ["a.png", "b.png"])
+
     def test_evidence_of_other_flows_counts_towards_the_cap(self):
         other = self.run_dir / "evidence/web/cart/abc"
         other.mkdir(parents=True)
@@ -455,18 +600,6 @@ class EvidenceCap(unittest.TestCase):
         out = self.candidates(["clean.png", "leak.png"])
         self.assertEqual(self.copied(), ["clean.png"])
         self.assertEqual(out["skipped"], 1)
-
-
-class Writers(unittest.TestCase):
-    def test_no_writer_masks_tool_text_by_shape_alone(self):
-        """A writer that calls `mask_text` itself skips the value scrub: the files below route through `secrets_scrub`."""
-        import re
-        for name, folder in (("api_results.py", APIQA), ("pw_results.py", WEBQA), ("static_import.py", SECQA),
-                             ("report.py", DEEPQA)):
-            text = (folder / name).read_text()
-            calls = [line for line in text.splitlines() if re.search(r"(?<![\w.])mask_text\(", line)
-                     and not line.lstrip().startswith(("#", "def ", "from "))]
-            self.assertEqual(calls, [], "%s calls mask_text directly" % name)
 
 
 if __name__ == "__main__":

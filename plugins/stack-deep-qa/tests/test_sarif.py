@@ -8,6 +8,8 @@ from findings import normalize
 from sarif import LEVEL, SECURITY_SEVERITY, findings_to_sarif, merge, result_key
 from test_findings import BUG, SEC
 
+setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
+
 FIX = PLUGIN / "tests" / "fixtures" / "sarif"
 
 

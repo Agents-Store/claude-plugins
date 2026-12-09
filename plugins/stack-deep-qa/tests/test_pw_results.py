@@ -7,6 +7,8 @@ import os
 from helpers import *  # noqa: F401,F403
 import pw_results
 
+setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
+
 FIX = PLUGIN / "tests/fixtures/playwright"
 RUN = "20261204-101500-abcd"
 

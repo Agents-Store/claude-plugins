@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 
 from helpers import *  # noqa: F401,F403
-from masking import mask_text, mask_text_keep_refs, plain_text
+from masking import mask_text, mask_text_keep_refs, mask_values, mask_values_deep, plain_text, value_forms
 
 
 class ObjectValues(unittest.TestCase):                                         # triage 238
@@ -86,3 +86,24 @@ class PlainText(unittest.TestCase):
     def test_other_types_are_printed_as_text(self):
         self.assertEqual(plain_text(None), "None")
         self.assertEqual(plain_text(7), "7")
+
+
+class ByValue(unittest.TestCase):                                              # plan 3 task 5
+    VALUE = "Sh0p-demo-pass"                                                   # a demo value
+
+    def test_every_spelling_of_a_value_is_hidden_and_a_short_value_never(self):
+        import base64
+        import urllib.parse
+        forms = value_forms(self.VALUE)
+        for spelling in (self.VALUE, urllib.parse.quote(self.VALUE, safe=""), base64.b64encode(self.VALUE.encode()).decode(),
+                         base64.urlsafe_b64encode(self.VALUE.encode()).decode().rstrip("=")):
+            self.assertIn(spelling, forms)
+            self.assertEqual(mask_values("a %s b" % spelling, forms), "a *** b")
+        self.assertEqual(value_forms("abc12"), frozenset())
+        self.assertEqual(mask_values("abc12", {"abc12"}), "abc12")
+
+    def test_mask_values_deep_walks_lists_dicts_and_keys_and_keeps_other_types(self):
+        node = {"k": [self.VALUE, 1, None, True, {self.VALUE: "x " + self.VALUE}]}
+        self.assertEqual(mask_values_deep(node, value_forms(self.VALUE)), {"k": ["***", 1, None, True, {"***": "x ***"}]})
+        self.assertIs(mask_values_deep(node, ()), node)
+        self.assertEqual(node["k"][0], self.VALUE)                              # the input is not changed

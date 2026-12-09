@@ -354,3 +354,22 @@ def mask_values(text: str, values: Iterable[str]) -> str:
     for value in present:
         text = text.replace(value, MASK)
     return text
+
+
+def mask_values_deep(node: Any, values: Iterable[str]) -> Any:
+    """A copy of a JSON-shaped value (lists, dicts, strings, numbers) with `mask_values` applied to every string and every
+    dict key. The one recursive walk the guard's ledger and the deep-qa scripts share."""
+    values = frozenset(values)
+    if not values:
+        return node
+
+    def walk(item: Any) -> Any:
+        if isinstance(item, str):
+            return mask_values(item, values)
+        if isinstance(item, list):
+            return [walk(x) for x in item]
+        if isinstance(item, dict):
+            return {(mask_values(k, values) if isinstance(k, str) else k): walk(v) for k, v in item.items()}
+        return item
+
+    return walk(node)

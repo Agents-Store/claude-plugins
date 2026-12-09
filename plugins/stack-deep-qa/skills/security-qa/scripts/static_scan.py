@@ -278,10 +278,15 @@ def _copy_sbom(path: Path, dest: Path) -> int:
     return len(components)
 
 
-def scrub_dir(tool: str, raw_dir: Path, dest: Path) -> Tuple[int, int]:
+def scrub_dir(tool: str, raw_dir: Path, dest: Path, root: Optional[Path] = None) -> Tuple[int, int]:
     """Copy what `tool` wrote into `raw_dir` to `dest`, without anything that can hold a secret value: returns
     `(results kept, files or rows skipped)`. A file that is a link, too large, too deep or not what its name says is
-    skipped; nothing of it is copied."""
+    skipped; nothing of it is copied. The secret values of the project are hidden in the copy: pass its `root`, or call
+    inside `secrets_scrub.active(root)` (`NoProject` otherwise)."""
+    if root is not None:
+        with secrets_scrub.active(root):
+            return scrub_dir(tool, raw_dir, dest)
+    secrets_scrub.require_project()
     raw_dir = Path(raw_dir)
     kept = skipped = 0
     created = False
