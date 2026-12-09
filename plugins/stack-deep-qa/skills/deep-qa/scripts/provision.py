@@ -368,6 +368,17 @@ def _check_user(value: object) -> str:
     return value  # type: ignore[return-value]
 
 
+def _tmpfs_options(user: str) -> str:
+    """The options of a tmpfs that the container user must write. On Docker 29 a tmpfs mounted over an image folder keeps
+    that folder's owner and mode (root, 0755 for many folders), so the folder is made the user's: `uid` and `gid` of a numeric
+    `--user` (a bare uid sets the uid only). A user that is a name cannot be turned into numbers without the image, so its
+    folder is world-writable (`mode=1777`, what Docker documents as the default) instead."""
+    found = re.fullmatch(r"([0-9]+)(?::([0-9]+))?", user, re.ASCII)
+    if found is None:
+        return TMPFS_OPTIONS + ",mode=1777"
+    return TMPFS_OPTIONS + ",uid=%s" % found.group(1) + (",gid=%s" % found.group(2) if found.group(2) else "")
+
+
 def _check_tmpfs_path(path: object) -> str:
     """A path inside the container: absolute, already normal, no `..`, never `/`. It is not a host path, so the
     host-folder refusals of `_check_mount` do not apply to it (the egress proxy needs a tmpfs in its run folder)."""
@@ -461,7 +472,8 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     `qa-<run>_egress_out`.
     `memory` and `cpus` come from the call, else from the lock entry, else from `DEFAULT_MEMORY` and `MAX_CPUS`, and
     a value above the owner limit is a ValueError. `user` defaults to the lock entry's, then to the caller's uid:gid.
-    `tmpfs` (container paths) and the entry's `tmpfs` and `home` are extra writable memory folders, `rw,noexec,nosuid`.
+    `tmpfs` (container paths) and the entry's `tmpfs` and `home` are extra writable memory folders, `rw,noexec,nosuid`, owned
+    by the container user (`_tmpfs_options`).
     Environment variables are passed by name only."""
     ref = image_ref(tool, lock)
     entry = _entry(tool, lock)
@@ -472,11 +484,12 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     _memory_bytes(memory_text)
     cpus_text = _check_cpus(cpus if cpus is not None else entry.get("cpus", MAX_CPUS))
     user_text = _check_user(user if user is not None else entry.get("user", "%d:%d" % (os.getuid(), os.getgid())))
-    folders = ["/tmp"]
+    folders = ["/tmp"]        # the image's own /tmp is world-writable (1777) in every image the lock pins: no owner needed
     for path in list(entry.get("tmpfs") or []) + list(tmpfs) + ([entry["home"]] if "home" in entry else []):
         path = _check_tmpfs_path(path)
         if path not in folders:
             folders.append(path)
+    owned = _tmpfs_options(user_text)
     mount_args: List[str] = []
     for mount in mounts:
         mount_args += ["-v", _check_mount(mount)]
@@ -501,7 +514,7 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     argv += ["--network", network, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
              "--pids-limit", "512", "--cpus", cpus_text, "--memory", memory_text, "--memory-swap", memory_text]
     for folder in folders:
-        argv += ["--tmpfs", "%s:%s" % (folder, TMPFS_OPTIONS)]
+        argv += ["--tmpfs", "%s:%s" % (folder, TMPFS_OPTIONS if folder == "/tmp" else owned)]
     argv += ["--user", user_text, "-e", "DO_NOT_TRACK=1"]
     argv += env_args + mount_args + label_args
     if workdir is not None:

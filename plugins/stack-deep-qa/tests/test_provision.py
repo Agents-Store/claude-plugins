@@ -441,8 +441,8 @@ class Hardening(unittest.TestCase):
 
     def test_tmpfs_paths_and_user_override(self):
         argv = provision.docker_argv("syft", [], lock=LOCK, tmpfs=[at("zap")], user="1000:1000")
-        self.assertIn(at("zap") + ":rw,noexec,nosuid,size=512m", argv)
-        self.assertIn("/tmp:rw,noexec,nosuid,size=512m", argv)
+        self.assertIn(at("zap") + ":rw,noexec,nosuid,size=512m,uid=1000,gid=1000", argv)
+        self.assertIn("/tmp:rw,noexec,nosuid,size=512m", argv)            # the fixed /tmp is world-writable in every image
         self.assertEqual(argv[argv.index("--user") + 1], "1000:1000")
         self.assertEqual(provision.docker_argv("syft", [], lock=LOCK)[provision.docker_argv("syft", [], lock=LOCK).index("--user") + 1],
                          "%d:%d" % (os.getuid(), os.getgid()))
@@ -456,15 +456,15 @@ class Hardening(unittest.TestCase):
 
     def test_tmpfs_entries_are_container_paths_not_host_paths(self):
         # the run folder is a refused host folder but an ordinary tmpfs inside a container (the egress proxy needs one)
-        self.assertIn(at("run") + ":rw,noexec,nosuid,size=512m",
+        self.assertIn(at("run") + ":rw,noexec,nosuid,size=512m,uid=%d,gid=%d" % (os.getuid(), os.getgid()),
                       provision.docker_argv("syft", [], lock=LOCK, tmpfs=[at("run")]))
 
     def test_the_lock_entry_adds_tmpfs_user_and_a_home(self):
         lock = copy.deepcopy(LOCK)
         lock["tools"]["syft"].update(tmpfs=["/work"], user="13:13", home=at("tool", "syft"))
         argv = provision.docker_argv("syft", [], lock=lock, tmpfs=["/extra"])
-        for part in ("/work:rw,noexec,nosuid,size=512m", "/extra:rw,noexec,nosuid,size=512m",
-                     at("tool", "syft") + ":rw,noexec,nosuid,size=512m"):
+        for part in ("/work:rw,noexec,nosuid,size=512m,uid=13,gid=13", "/extra:rw,noexec,nosuid,size=512m,uid=13,gid=13",
+                     at("tool", "syft") + ":rw,noexec,nosuid,size=512m,uid=13,gid=13"):
             self.assertIn(part, argv)
         self.assertEqual(argv[argv.index("--user") + 1], "13:13")
         self.assertEqual(argv[[i for i, w in enumerate(argv) if w == "-e" and argv[i + 1].startswith("HOME=")][0] + 1],
@@ -472,6 +472,32 @@ class Hardening(unittest.TestCase):
         self.assertEqual(provision.docker_argv("syft", [], lock=lock, user="7")[
             provision.docker_argv("syft", [], lock=lock, user="7").index("--user") + 1], "7")
         self.assertFalse([w for w in provision.docker_argv("syft", [], lock=LOCK) if w.startswith("HOME=")])
+
+    def test_a_tmpfs_belongs_to_the_container_user(self):
+        """On Docker 29 a tmpfs over an image folder keeps that folder's owner and mode (root, 0755 for many), so the user
+        of the container could not write it: every tmpfs but the fixed `/tmp` is created with the user's uid and gid."""
+        def options(argv):
+            return {argv[i + 1].split(":", 1)[0]: argv[i + 1].split(":", 1)[1] for i, w in enumerate(argv) if w == "--tmpfs"}
+        lock = copy.deepcopy(LOCK)
+        lock["tools"]["syft"].update(tmpfs=["/work"], home=at("tool", "syft"))
+        # the three sources of a tmpfs: the lock's list, the caller's argument and the `home` key
+        got = options(provision.docker_argv("syft", [], lock=lock, tmpfs=["/extra"], user="584792:584792"))
+        self.assertEqual(sorted(got), sorted(["/tmp", "/work", "/extra", at("tool", "syft")]))
+        for path in ("/work", "/extra", at("tool", "syft")):
+            self.assertEqual(got[path], "rw,noexec,nosuid,size=512m,uid=584792,gid=584792", path)
+        self.assertEqual(got["/tmp"], "rw,noexec,nosuid,size=512m")
+        # the default user is the caller's own
+        default = options(provision.docker_argv("syft", [], lock=lock, tmpfs=["/extra"]))
+        self.assertTrue(default["/extra"].endswith(",uid=%d,gid=%d" % (os.getuid(), os.getgid())))
+        # the lock's user wins over the default, the call's over the lock's
+        lock["tools"]["syft"]["user"] = "13:14"
+        self.assertTrue(options(provision.docker_argv("syft", [], lock=lock, tmpfs=["/extra"]))["/extra"].endswith(",uid=13,gid=14"))
+        self.assertTrue(options(provision.docker_argv("syft", [], lock=lock, tmpfs=["/extra"], user="7:8"))["/extra"].endswith(",uid=7,gid=8"))
+        # a bare uid sets the uid only; a user that is a name cannot be turned into numbers here, so the folder is world-writable
+        self.assertTrue(options(provision.docker_argv("syft", [], lock=lock, tmpfs=["/extra"], user="7"))["/extra"].endswith(",uid=7"))
+        for named in ("nobody", "nobody:nogroup", "7:nogroup", "app:8"):
+            self.assertTrue(options(provision.docker_argv("syft", [], lock=lock, tmpfs=["/extra"], user=named))["/extra"]
+                            .endswith(",mode=1777"), named)
 
     def test_mount_sources_are_normalised_and_system_paths_refused(self):      # LEDGER:131, 139
         refused = (at("run"), at("var", "run"), "/proc", "/sys", "/tmp/../" + "run", at("run", "user", "1000"),

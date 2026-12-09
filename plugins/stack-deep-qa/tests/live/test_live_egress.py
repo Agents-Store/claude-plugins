@@ -220,5 +220,41 @@ class EgressLive(unittest.TestCase):
         print("after down: nothing carries the label %s=%s" % (provision.RUN_LABEL, run))
 
 
+class TmpfsLive(unittest.TestCase):
+    """Controller ruling D1: a tmpfs that `docker_argv` mounts over an image folder belongs to the container user, so a user
+    that is not root can write it (on Docker 29 it stays root:0755 without `uid` and `gid`)."""
+
+    PROBE = (
+        'for my $d (@ARGV) { my @s = stat($d); printf "%s %04o uid=%d gid=%d ", $d, $s[2] & 07777, $s[4], $s[5]; '
+        'if (open(my $f, ">", "$d/probe")) { print "write-ok\n" } else { print "write-FAILED: $!\n" } }')
+
+    def probe(self, live, lock, user, folders):
+        # the image's own `/run`, `/var/log/squid` and `/var/spool/squid` are root-owned 0755 inside the pinned Squid image
+        argv = provision.docker_argv("squid", ["-e", self.PROBE] + folders, lock=lock, network="none", entrypoint="perl",
+                                     user=user, tmpfs=folders, labels={provision.RUN_LABEL: live.run_id})
+        code, out, err = provision.run_command(argv, timeout=120.0)
+        self.assertEqual(code, 0, err[-400:])
+        return out.strip().splitlines(), argv
+
+    def test_a_tmpfs_is_writable_by_a_user_that_is_not_root(self):
+        harness.require_live(self)
+        harness.need_tool("squid")
+        live = harness.project(self)
+        lock = provision.load_lock()
+        folders = ["/run", "/var/log/squid", "/var/spool/squid"]
+        for user in ("584792:584792", "1000:1000", "1000"):
+            lines, argv = self.probe(live, lock, user, folders)
+            uid = user.split(":")[0]
+            tmpfs = [argv[i + 1] for i, w in enumerate(argv) if w == "--tmpfs" and not argv[i + 1].startswith("/tmp:")]
+            for line in lines:
+                print("user %-12s %s" % (user, line))
+            self.assertEqual(len(lines), 3)
+            for line in lines:
+                self.assertIn("write-ok", line)
+                self.assertIn("uid=" + uid, line)
+            self.assertTrue(all(("uid=" + uid) in t for t in tmpfs), tmpfs)
+        self.assertEqual(live.labelled(), {"containers": [], "networks": [], "volumes": []})
+
+
 if __name__ == "__main__":
     unittest.main()

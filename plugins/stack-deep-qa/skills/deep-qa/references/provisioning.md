@@ -72,7 +72,9 @@ list below, `--read-only --cap-drop ALL --security-opt no-new-privileges`, `--pi
 the caller's own `--user`, and `-e DO_NOT_TRACK=1`. The owner's limits are 4 cores and 8 GB: `memory` and `cpus` come
 from the call, else from the tool's lock entry, else from those defaults, and a value above the limit is refused.
 Optional lock keys per tool: `memory`, `cpus`, `user`, `tmpfs` (container paths, each `rw,noexec,nosuid,size=512m`)
-and `home` (a container path that becomes a tmpfs and `HOME`). Environment variables go by name only (`-e NAME`), so
+and `home` (a container path that becomes a tmpfs and `HOME`). Every tmpfs but the fixed `/tmp` is owned by the container's user
+(`uid=` and `gid=` of a numeric `--user`; a user given by name gets `mode=1777`): on Docker 29 a tmpfs over an image folder
+otherwise keeps that folder's root owner and mode, and a user that is not root could not write it. Environment variables go by name only (`-e NAME`), so
 a value never appears in a command line; `DO_NOT_TRACK` and `HOME` cannot be passed. A mount source is normalised
 and may not be the root folder, a Docker socket, or the kernel's and the engine's own folders (the proc, sys, dev,
 run, var/run and boot folders at the root) or anything under them. Every container carries the run label (`label=<run label>=<run id>`); a container no run owns, a database
@@ -95,9 +97,8 @@ A container name is only ever `qa-<run id>-fwd`, or `qa-<run id>-egress` for `sq
 Squid is GPL-2.0-or-later and runs only as the downloaded image; nothing of it is committed. Its lock entry carries `user`
 (`584792:584792`, the image's own unprivileged user: Squid refuses to run as root, and a session may be root) and caps of 1 GB
 and 2 cores. It has no `tmpfs` key: the image keeps its service manager's layers in a folder under its `var/lib`, which a memory folder
-there would hide, so the proxy starts from the Squid binary directly (`--entrypoint`) and needs only `/tmp`. On Docker 29 a
-tmpfs mounted over an image folder keeps that folder's owner and mode, so a non-root user can write only to `/tmp`, where the
-image's folder is world-writable.
+there would hide, so the proxy starts from the Squid binary directly (`--entrypoint`); with its pid file and core folder in
+`/tmp` and its log on the container's output it needs no other writable folder.
 
 ## Rulings recorded with the pins
 
