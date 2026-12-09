@@ -42,8 +42,9 @@ survives `stop`.
    ```
 
    It pulls the pinned images the first time, creates the three containers, installs the pinned driver, waits until
-   the screen answers and checks that the screen **refuses** a visitor without the login (401). If the check fails
-   it removes everything and exits. It prints the session label (`rbo.session=<id>`).
+   the screen answers and checks, before the tunnel exists, that the screen **refuses** a visitor without the login (401)
+   and accepts the right one (200); then it starts the tunnel and checks the public address the same way. If either
+   check fails or times out it removes everything and exits with an error: it never leaves a tunnel running unchecked. It prints the session label (`rbo.session=<id>`).
 
 2. **Hand over the link.** Show the person the screen address and the login, and the password in the same message:
 

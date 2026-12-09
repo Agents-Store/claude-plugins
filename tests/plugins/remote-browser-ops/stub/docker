@@ -76,6 +76,13 @@ case "$sub" in
     shift # the container
     case "$*" in
       curl*json/version*) exit "${STUB_CDP_RC:-0}" ;;
+      curl*127.0.0.1:3000*)
+        # the screen's own lock on the loopback: 401 without credentials, 200 with them (-K - reads them from stdin)
+        case "$*" in
+          *\ -K\ -*) printf '%s' "${STUB_LOCAL_AUTH:-200}" ;;
+          *) printf '%s' "${STUB_LOCAL_NOAUTH:-401}" ;;
+        esac
+        exit 0 ;;
       npm\ ci*) exit "${STUB_NPM_RC:-0}" ;;
       node\ /w/drive.mjs*) echo "OK stub"; echo "URL https://example.com/"; exit 0 ;;
     esac

@@ -3,8 +3,9 @@
 | Symptom | Likely cause | What to do |
 |---|---|---|
 | `start` says the debugging port did not open in 2 minutes | the browser image is still starting on a loaded host, or the host kernel blocks a syscall under the default profile | read the browser container's log (`docker logs` on the id from `docker ps -a --filter label=rbo.session=<id> -q`); on an old kernel try once with `--seccomp-unconfined` and note why |
-| `start` fails with "refusing to leave it open" | the screen answered without a login | do not use the session; stop it; report it, because it means the basic auth did not engage (an image or variable change) |
-| `start` warns the screen address did not answer yet | the quick tunnel's name has not propagated | wait a minute and run `rbrowser status <name>`; if it stays at "no answer", stop and start again |
+| `start` fails with "did not prove its login inside the container" | the screen did not answer 401 without the login and 200 with it on the loopback within 2 minutes (the image is slow to start, or the basic auth did not engage after an image or variable change) | nothing was exposed: no tunnel was started and the session was removed; retry once on a quiet host, then report it with the browser container's log |
+| `start` fails with "refusing to leave it open" | the public address answered without a login | the session was removed; report it, because it means the basic auth is not in front of the tunnel |
+| `start` fails with "never confirmed its login" | the quick tunnel's name did not come up (000, 404, 502 or 530) within about 50 seconds | the tunnel and the session were removed; start again; if it repeats, check the host's outbound access to the tunnel service |
 | The person cannot open the link | a corporate proxy blocks the tunnel's domain, or the address was cut when copied | give the address on a line of its own; ask them to try a phone network; a new `start` gives a new address |
 | The person sees the screen but the page is blank or slow | the screen streams video; a weak connection | ask them to close other tabs; the browser is capped at 4 GB and `--shm-size=1g` |
 | `drive` prints `NOT FOUND` | the name is not the accessible name | run `drive <name> aria <region>` and read the real name; do not guess twice |

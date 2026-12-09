@@ -149,6 +149,21 @@ http_code() { # http_code <url> : status code without credentials, 000 when unre
   curl -s -o /dev/null -m 8 -w '%{http_code}' "$1" 2>/dev/null || true
 }
 
+# The screen's own lock, checked on the loopback of the browser's namespace before any tunnel exists:
+# 401 without the login, 200 with it. The password goes in through stdin (curl -K -), never as an argument.
+local_lock_check() { # local_lock_check <browser container> <session dir>
+  local browser="${1:?}" dir="${2:?}" pw noauth auth _
+  pw="$(sed -n 's/^PASSWORD=//p' "${dir:?}/env" | head -n 1)"
+  for _ in $(seq 1 60); do
+    noauth="$(docker exec "$browser" curl -s -o /dev/null -m 5 -w '%{http_code}' "http://127.0.0.1:$SCREEN_PORT/" 2>/dev/null || true)"
+    auth="$(docker exec -i "$browser" curl -s -o /dev/null -m 5 -w '%{http_code}' -K - "http://127.0.0.1:$SCREEN_PORT/" 2>/dev/null <<<"user = \"$LOGIN_USER:$pw\"" || true)"
+    if [ "$noauth" = 401 ] && [ "$auth" = 200 ]; then pw=""; return 0; fi
+    nap
+  done
+  pw=""
+  return 1
+}
+
 # ---- start ---------------------------------------------------------------------------------------------
 START_OK=0 START_ID="" START_DIR="" START_NAME=""
 cleanup_failed_start() { # EXIT trap of `start`: a half-made session is removed by label, then its directory
@@ -274,8 +289,9 @@ cmd_start() {
     nap 3
   done
 
-  # 5. tunnel to the screen only
+  # 5. the tunnel is exposed only after the screen has proven its lock on the loopback of the namespace
   if [ "$tunnel" = 1 ]; then
+    local_lock_check "$browser" "$dir" || die "the screen did not prove its login inside the container in 2 minutes (expected 401 without the login and 200 with it); no tunnel was started"
     tunnel_c="$(docker run -d --name "rbo-$id-tunnel" "${common_labels[@]}" \
       --network "container:$browser" \
       --cap-drop ALL --security-opt no-new-privileges --read-only \
@@ -289,19 +305,20 @@ cmd_start() {
       [ -z "$addr" ] || break
       nap
     done
-    [ -n "$addr" ] || die "the tunnel printed no address in 90 seconds"
+    [ -n "$addr" ] || die "the tunnel printed no address in 90 seconds; the session was removed"
     meta_set "$dir" SCREEN "$addr"
-    # 6. lock check: the screen must refuse a visitor without the login
+    # 6. fail closed: the public address must answer 401 without the login, or the whole session goes
     local code="000"
-    for _ in $(seq 1 15); do
+    for _ in $(seq 1 25); do
       code="$(http_code "$addr/")"
-      [ "$code" = "000" ] || [ "$code" = "404" ] || [ "$code" = "502" ] || [ "$code" = "530" ] || break
+      [ "$code" != "401" ] || break
+      case "$code" in 000|404|502|530) ;; *) break ;; esac   # not reachable yet: wait; any other answer: stop looking
       nap
     done
     case "$code" in
       401) ;;
-      000|404|502|530) warn "the screen address did not answer yet (code $code); check it with: rbrowser status $name" ;;
-      *) die "the screen answered $code without a login (expected 401): refusing to leave it open" ;;
+      000|404|502|530) die "the public screen address never confirmed its login (last answer $code); the tunnel and the session were removed" ;;
+      *) die "the screen answered $code without a login (expected 401): refusing to leave it open; the session was removed" ;;
     esac
   fi
 

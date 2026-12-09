@@ -205,6 +205,30 @@ STUB_PROBE_CODE=200 run "$RBROWSER" start --name xi
 assert_eq "start refuses a screen that answers 200 without a login" 1 "$RC"
 assert_contains "the refusal is explained" "$OUT" "without a login"
 assert_eq "the open screen is torn down" 0 "$(count_containers)"
+# fail closed, step 1: the screen must prove its lock on the loopback BEFORE any tunnel container exists
+for case_ in "noauth-200:STUB_LOCAL_NOAUTH=200" "noauth-000:STUB_LOCAL_NOAUTH=000" "auth-401:STUB_LOCAL_AUTH=401" "auth-000:STUB_LOCAL_AUTH=000"; do
+  reset_world
+  RC=0; OUT="$(env "${case_#*:}" "$RBROWSER" start --name pi 2>&1)" || RC=$?
+  assert_eq "local lock check (${case_%%:*}) fails the start" 1 "$RC"
+  assert_contains "local lock check (${case_%%:*}) says no tunnel was started" "$OUT" "no tunnel was started"
+  assert_eq "local lock check (${case_%%:*}): no tunnel container was ever created" 0 "$(calls_of run | grep -c 'cloudflared' || true)"
+  assert_eq "local lock check (${case_%%:*}): nothing is left" 0 "$(count_containers)"
+done
+# fail closed, step 2: a public address that never answers 401 takes the tunnel and the session down
+for code in 000 404 502 530; do
+  reset_world
+  STUB_PROBE_CODE=$code run "$RBROWSER" start --name rho
+  assert_eq "a public address stuck at $code fails the start" 1 "$RC"
+  assert_contains "the $code failure says the tunnel was removed" "$OUT" "the tunnel and the session were removed"
+  assert_eq "the tunnel container is gone after $code" 0 "$(count_containers)"
+  check "the session directory is gone after $code" test ! -e "$(sdir rho)"
+  check "the tunnel was removed through docker rm (by id)" bash -c "grep -qF \"docker${US}rm${US}-f${US}-v${US}\" \"$CALLS\""
+done
+# the local check passes the password to curl through stdin, never as an argument
+reset_world
+run "$RBROWSER" start --name sigma
+assert_eq "a start with both checks passing succeeds" 0 "$RC"
+check_not "the password is in no argument of the local lock check" bash -c "grep -F \"127.0.0.1:3000\" \"$CALLS\" | grep -qF \"$(sed -n 's/^PASSWORD=//p' "$(sdir sigma)/env")\""
 reset_world
 STUB_PROBE_CODE=401 run "$RBROWSER" start --name omicron
 assert_eq "a locked screen (401) passes" 0 "$RC"

@@ -51,8 +51,8 @@ the options.
 
 - The password is random, lives in a 0600 file, goes to Docker with `--env-file`, and is shown only when asked
   (`rbrowser link <name> --password`).
-- The debugging port is never published or tunnelled; the tunnel targets only the screen; `start` fails closed if the
-  screen answers without the login.
+- The debugging port is never published or tunnelled; the tunnel targets only the screen; `start` fails closed: the screen must prove its
+  login on the loopback before the tunnel starts and on the public address after, otherwise everything is removed.
 - Teardown removes containers by the session label only; never by name, never `kill`, never `prune`.
 - The profile is tmpfs: nothing of the sign-in survives `stop`. Sessions also expire (`--ttl`, default 4 hours,
   enforced the next time `rbrowser` runs).
