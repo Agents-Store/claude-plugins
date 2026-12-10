@@ -143,7 +143,7 @@ DOCKER_RUN_VALUE_OPTIONS = (
     "--pids-limit", "--platform", "--publish", "--pull", "--restart", "--runtime", "--security-opt", "--shm-size", "--stop-signal", "--stop-timeout",
     "--storage-opt", "--sysctl", "--tmpfs", "--ulimit", "--umask", "--user", "--userns", "--uts", "--volume", "--volume-driver", "--volumes-from",
     "--workdir", "-a", "-c", "-e", "-h", "-l", "-m", "-p", "-u", "-v", "-w",
-    "--net", "--net-alias", "--kernel-memory", "--secret", "--pod", "--cgroup-conf", "--hooks-dir", "--image-volume", "--passwd-entry", "--rootfs",
+    "--net", "--net-alias", "--kernel-memory", "--secret", "--pod", "--cgroup-conf", "--hooks-dir", "--image-volume", "--passwd-entry",
     "--seccomp-policy", "--subuidname", "--subgidname", "--timeout", "--tz", "--unsetenv", "--chrootdirs", "--gidmap", "--uidmap", "--sdnotify",
     "--systemd", "--personality", "--requires", "--retry", "--retry-delay", "--authfile", "--cert-dir", "--creds", "--arch", "--os", "--variant",
     "--pidfile", "--conmon-pidfile", "--init-path", "--env-merge", "--decryption-key", "--cpu-rt-runtime", "--cgroup-manager", "--ipfs-address")
@@ -184,6 +184,31 @@ class DockerOptions(unittest.TestCase):                                        #
         for command in ("docker run --brand-new x alpine sh -c 'nuclei -u %s'" % self.URL, "docker run --brand-new x alpine echo cats",
                         "docker run --brand-new x alpine python3 -c 'import os; os.system(\"nuclei -u x\")'"):
             self.assertIn(verdict(command), ("deny", "ask"), command)
+
+    # booleans of `run`/`create` in docker, podman and nerdctl (from their help texts): none may stand in the value table, or the reader swallows
+    # the next word and takes the real command for the image (extra round, item 1)
+    BOOLEANS = ("--rootfs", "--rm", "--replace", "--privileged", "--read-only", "--read-only-tmpfs", "--sig-proxy", "--tty", "--interactive", "--detach",
+                "--init", "--oom-kill-disable", "--no-healthcheck", "--no-hosts", "--publish-all", "--env-host", "--http-proxy", "--disable-content-trust",
+                "--quiet", "--use-api-socket", "-d", "-i", "-t", "-q", "-P")
+
+    def test_a_boolean_flag_is_not_a_value_option_in_either_table(self):
+        import tools
+        for flag in self.BOOLEANS:
+            self.assertNotIn(flag, guard._DOCKER_VALUE, flag)
+            self.assertNotIn(flag, tools._DOCKER_VALUE, flag)
+            self.assertIn(flag, guard._DOCKER_FLAGS)
+
+    def test_rootfs_does_not_hide_the_command(self):
+        for engine in ("podman run", "nerdctl run", "docker run", "docker create", "podman create", "sudo podman run", "podman container run"):
+            for command in ("sh -c 'nuclei -u %s'" % self.URL, "timeout 5 nuclei -u " + self.URL, "env A=1 nuclei -u " + self.URL,
+                            "/usr/bin/nuclei -u " + self.URL, "nuclei -u " + self.URL, "bash -c 'sqlmap -u %s'" % self.URL):
+                for given in ("--rootfs /r", "--rm --rootfs /r", "--rootfs=/r"):
+                    text = "%s %s %s" % (engine, given, command)
+                    if "=" in given:                     # a value given to a flag: malformed, so the reader looks at every word (deny, or ask for text)
+                        self.assertIn(verdict(text), ("deny", "ask"), text)
+                    else:
+                        self.assertEqual(verdict(text), "deny", text)
+        self.assertIsNone(verdict("podman run --rootfs /r echo hi"))
 
     def test_ordinary_docker_runs_stay_silent(self):
         for command in ("docker run --rm --net host alpine echo hi", "docker run -d -p 80:80 nginx", "docker run --rm -it -v /a:/b ubuntu bash",

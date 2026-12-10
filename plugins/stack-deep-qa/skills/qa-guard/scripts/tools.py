@@ -156,7 +156,7 @@ _DOCKER_VALUE = frozenset((
     "--health-timeout", "--ip", "--ip6", "--isolation", "--label-file", "--link", "--link-local-ip", "--log-opt", "--mac-address",
     "--memory-reservation", "--memory-swappiness", "--net", "--network-alias", "--net-alias", "--oom-score-adj", "--runtime", "--stop-signal",
     "--stop-timeout", "--storage-opt", "--sysctl", "--umask", "--userns", "--uts", "--volume-driver", "--volumes-from", "--kernel-memory",
-    "--secret", "--pod", "--cgroup-conf", "--hooks-dir", "--image-volume", "--passwd-entry", "--rootfs", "--seccomp-policy", "--subuidname",
+    "--secret", "--pod", "--cgroup-conf", "--hooks-dir", "--image-volume", "--passwd-entry", "--seccomp-policy", "--subuidname",
     "--subgidname", "--timeout", "--tz", "--unsetenv", "--chrootdirs", "--gidmap", "--uidmap", "--sdnotify", "--systemd", "--personality",
     "--requires", "--retry", "--retry-delay", "--authfile", "--cert-dir", "--creds", "--arch", "--os", "--variant", "--pidfile",
     "--conmon-pidfile", "--init-path", "--env-merge", "--decryption-key", "--cgroup-manager", "--ipfs-address"))

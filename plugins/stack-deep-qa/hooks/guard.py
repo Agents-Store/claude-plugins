@@ -246,7 +246,7 @@ _DOCKER_VALUE = frozenset((
     "--health-timeout", "--ip", "--ip6", "--isolation", "--label-file", "--link", "--link-local-ip", "--log-opt", "--mac-address",
     "--memory-reservation", "--memory-swappiness", "--net", "--network-alias", "--net-alias", "--oom-score-adj", "--runtime", "--stop-signal",
     "--stop-timeout", "--storage-opt", "--sysctl", "--umask", "--userns", "--uts", "--volume-driver", "--volumes-from", "--kernel-memory",
-    "--secret", "--pod", "--cgroup-conf", "--hooks-dir", "--image-volume", "--passwd-entry", "--rootfs", "--seccomp-policy", "--subuidname",
+    "--secret", "--pod", "--cgroup-conf", "--hooks-dir", "--image-volume", "--passwd-entry", "--seccomp-policy", "--subuidname",
     "--subgidname", "--timeout", "--tz", "--unsetenv", "--chrootdirs", "--gidmap", "--uidmap", "--sdnotify", "--systemd", "--personality",
     "--requires", "--retry", "--retry-delay", "--authfile", "--cert-dir", "--creds", "--arch", "--os", "--variant", "--pidfile",
     "--conmon-pidfile", "--init-path", "--env-merge", "--decryption-key", "--cgroup-manager", "--ipfs-address"))
@@ -260,7 +260,7 @@ _DOCKER_GLOBAL_VALUE = frozenset((
 _DOCKER_FLAGS = frozenset((
     "-d", "--detach", "-i", "--interactive", "-P", "--publish-all", "-q", "--quiet", "-t", "--tty", "--help", "--init", "--no-healthcheck",
     "--oom-kill-disable", "--privileged", "--read-only", "--rm", "--sig-proxy", "--use-api-socket", "--replace", "--read-only-tmpfs", "--no-hosts",
-    "--rmi", "--env-host", "--disable-content-trust", "--http-proxy", "--no-tty", "--no-TTY", "-T", "--build", "--no-build", "--no-deps",
+    "--rmi", "--rootfs", "--env-host", "--disable-content-trust", "--http-proxy", "--no-tty", "--no-TTY", "-T", "--build", "--no-build", "--no-deps",
     "--service-ports", "--use-aliases", "--remove-orphans", "--quiet-pull", "--interactive", "--detach"))
 _ENGINES = frozenset(("docker", "podman", "nerdctl"))
 _EXEC_VALUE = frozenset(("-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "--detach-keys", "--index"))
@@ -652,6 +652,8 @@ def _walk_options(words: List[str], i: int, value_opts: FrozenSet[str], flag_opt
         if word.startswith("--"):
             name, eq, value = word.partition("=")
             known = name in value_opts or name in flag_opts
+            if eq and name not in value_opts and value.lower() not in ("true", "false"):
+                known = False                                 # a value given to an option that takes none: the reader cannot place what follows
             unknown = unknown or not known
             if eq:
                 found.append((name, value, i, i + 1))
