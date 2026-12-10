@@ -13,7 +13,39 @@ import provision  # noqa: E402
 import sandbox  # noqa: E402
 
 
+# runs inside a `python-slim` client container on the run's scan network: what a name resolves to there, or why it does not
+DNS_CLIENT = (
+    "import socket, sys, time\n"
+    "for name in sys.argv[1:]:\n"
+    "    start = time.monotonic()\n"
+    "    try:\n"
+    "        found = sorted({a[4][0] for a in socket.getaddrinfo(name, None)})\n"
+    "        print(name + ' | resolved | ' + ','.join(found) + ' | %.1f' % (time.monotonic() - start))\n"
+    "    except OSError as exc:\n"
+    "        print(name + ' | failed | ' + type(exc).__name__ + ' | %.1f' % (time.monotonic() - start))\n")
+
+
 class SandboxLive(unittest.TestCase):
+    def resolve_from(self, live, network, names):
+        """`{name: (outcome, detail, seconds)}` for the names looked up from a labelled, capped `python-slim` client on `network`."""
+        lock = provision.load_lock()
+        folder = live.root / "dns"
+        folder.mkdir(mode=0o755, exist_ok=True)
+        (folder / "dns.py").write_text(DNS_CLIENT, encoding="utf-8")
+        os.chmod(str(folder / "dns.py"), 0o644)
+        argv = ["docker", "run", "--rm", "--pull", "never", "--network", network, "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--cpus", "1", "--memory", "256m", "--memory-swap", "256m", "--pids-limit", "64",
+                "--user", "1000:1000", "--label", "%s=%s" % (provision.RUN_LABEL, live.run_id), "-v", "%s:/c:ro" % folder.resolve(),
+                "-e", "PYTHONDONTWRITEBYTECODE=1", "--entrypoint", "python3", provision.image_ref("python-slim", lock), "/c/dns.py", *names]
+        code, out, err = provision.run_command(argv, timeout=180.0)
+        self.assertEqual(code, 0, err[-500:])
+        rows = {}
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(" | ")]
+            if len(parts) == 4:
+                rows[parts[0]] = (parts[1], parts[2], float(parts[3]))
+        return rows
+
     def test_sandbox_live(self):
         # plan 3 task 2: Compose runs without HOME, USER, LOGNAME and the proxy variables, and `up` and `down` still work
         with mock.patch.dict(os.environ, {"HOME": os.environ.get("HOME", "/nonexistent"), "USER": "someone", "LOGNAME": "someone",
@@ -56,6 +88,18 @@ class SandboxLive(unittest.TestCase):
         self.assertIn("subject: Confirm your address", done.stdout)
         self.assertIn("link: https://shop.example.test/confirm?id=42", done.stdout)
         self.assertIn("code: 483920", done.stdout)
+        # C4 (security lead 3): from the run's internal scan network an external name does not resolve (the embedded resolver does not
+        # forward there, so a name cannot leave as a one-way channel past the proxy), and the forwarder and a service resolve by name
+        self.assertTrue(info["forwarder"])
+        scan = sandbox._scan_network(live.run_id)
+        external = "example.com"                    # an IANA name that resolves on an ordinary network (a lookup of it never leaves a bridge here)
+        answers = self.resolve_from(live, scan, [external, info["forwarder"], "shop"])
+        for name, answer in sorted(answers.items()):
+            print("scan network lookup of %-26s %s" % (name, answer))
+        self.assertEqual(answers[external][0], "failed", answers)
+        self.assertLess(answers[external][2], 10.0, "the lookup hung instead of failing: %s" % (answers[external],))
+        self.assertEqual(answers[info["forwarder"]][0], "resolved", answers)
+        self.assertEqual(answers["shop"][0], "resolved", answers)
         done = live.sandbox("status", "--json")
         self.assertEqual(done.returncode, 0, done.stderr)
         mine = [r for r in json.loads(done.stdout) if r["run"] == live.run_id]

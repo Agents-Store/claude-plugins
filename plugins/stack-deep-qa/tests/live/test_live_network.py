@@ -27,6 +27,7 @@ import provision  # noqa: E402
 API = harness.APIQA
 LIVE = harness.FIXTURES / "live"
 STAGING_PORT = 3000
+DENIED = re.compile(r"TCP_DENIED(?:_ABORTED)?/403")       # a refusal; `_ABORTED` when the client hung up before Squid finished the error page
 
 
 def api(live, *args, timeout=1800.0):
@@ -200,7 +201,7 @@ class Network(unittest.TestCase):
         self.assertNotEqual(code, 0, "a request that bypassed the proxy succeeded: %s" % out[-300:])
         self.assertIn("(6) Could not resolve host: %s" % harness.STAGING_HOST, out)           # the scanner network has no name for it either
         lines = self.proxy_lines(live, ["TCP_MISS/200", "other.example.test", staging_ip, ":8080"])
-        denied = [l for l in lines if "TCP_DENIED/403" in l]
+        denied = [l for l in lines if DENIED.search(l)]
         for needle in (harness.OTHER_HOST, staging_ip, harness.STAGING_HOST + ":8080"):
             self.assertTrue(any(needle in l for l in denied), (needle, lines))
         self.assertTrue(any("TCP_MISS/200" in l and harness.STAGING_HOST in l for l in lines), lines)
@@ -215,8 +216,8 @@ class Network(unittest.TestCase):
             self.assertEqual(code, 0, out[-600:])
         lines = self.proxy_lines(live, ["TCP_MISS/302", "TCP_DENIED"], seconds=10.0)
         self.assertTrue(any("TCP_MISS/302" in l and harness.OTHER_HOST in l for l in lines), lines)
-        self.assertTrue(any("TCP_DENIED/403" in l and harness.STAGING_HOST in l for l in lines), lines)
-        self.assertTrue(any("TCP_DENIED/403" in l and staging_ip in l for l in lines), lines)
+        self.assertTrue(any(DENIED.search(l) and harness.STAGING_HOST in l for l in lines), lines)
+        self.assertTrue(any(DENIED.search(l) and staging_ip in l for l in lines), lines)
         for label, code in sorted(results.items()):
             print("%-52s hurl exit %d" % (label, code))
         for line in [l for l in lines if "TCP_DENIED" in l or "TCP_MISS/302" in l][:6]:

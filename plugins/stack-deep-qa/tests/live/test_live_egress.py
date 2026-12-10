@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 import unittest
@@ -120,12 +121,20 @@ class EgressLive(unittest.TestCase):
         self.assertEqual(code, 0, err[-600:])
         return {line.split(" | ")[0]: line.split(" | ")[1:] for line in out.splitlines() if " | " in line}
 
-    def proxy_log(self, live, wanted, seconds=15.0):
+    # A refusal is `TCP_DENIED/403`, or `TCP_DENIED_ABORTED/403` when the client closed the connection before Squid had written its whole error
+    # page (a CONNECT that was answered 403 and dropped at once, which is what the test's client does under load). Both are a denial.
+    DENIED = re.compile(r"TCP_DENIED(?:_ABORTED)?/403")
+
+    def proxy_log(self, live, denied, served, seconds=20.0):
+        """The proxy's access-log lines, read until every needle of `denied` stands in a denial line and every needle of `served` in some line
+        (Squid writes a line when its transaction ends, which can be after the client has its answer), or until `seconds` have passed."""
         deadline = time.monotonic() + seconds
         while True:
             _code, out, err = harness.docker("logs", egress.proxy_name(live.run_id), timeout=60.0)
             lines = [l for l in (out + err).splitlines() if "TCP_" in l]
-            if all(any(w in l for l in lines) for w in wanted) or time.monotonic() > deadline:
+            complete = (all(any(w in l and self.DENIED.search(l) for l in lines) for w in denied)
+                        and all(any(w in l for l in lines) for w in served))
+            if complete or time.monotonic() > deadline:
                 return lines
             time.sleep(0.5)
 
@@ -184,12 +193,11 @@ class EgressLive(unittest.TestCase):
         self.assertEqual(len([l for l in got if l.startswith("DIRECT")]), 2)
 
         # the proxy's own log shows the refusals and the one answer
-        lines = self.proxy_log(live, ["CONNECT other.example.test:80", "CONNECT allowed.example.test:443", "http://[fd00::1]/",
-                                      "http://%s/" % ip, "TCP_MISS/200"])
-        denied = [l for l in lines if "TCP_DENIED/403" in l]
-        for needle in ("http://other.example.test/", "http://%s/" % ip, "http://[fd00::1]/", "allowed.example.test:443",
-                       "other.example.test:80"):
-            self.assertTrue(any(needle in l for l in denied), (needle, denied))
+        refused = ["http://other.example.test/", "http://%s/" % ip, "http://[fd00::1]/", "allowed.example.test:443", "other.example.test:80"]
+        lines = self.proxy_log(live, refused, ["TCP_MISS/200"])
+        denied = [l for l in lines if self.DENIED.search(l)]
+        for needle in refused:
+            self.assertTrue(any(needle in l for l in denied), (needle, denied, lines))
         self.assertTrue(any("TCP_MISS/200" in l and "http://allowed.example.test/" in l for l in lines), lines)
         for line in denied:
             print("proxy log: " + line)

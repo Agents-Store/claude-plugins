@@ -282,7 +282,7 @@ class Doctor(unittest.TestCase):
         self.assertRegex(checks["zap"]["detail"], r"Firefox [0-9]+ in the image")
         missing = checks["tools"]["detail"]
         print("doctor tools: %s" % missing)
-        names = re.findall(r"[a-z0-9-]+", missing.split("not installed:", 1)[1].split("(provision.py")[0])
+        names = harness.tools_not_installed(missing)
         for tool in ("zap", "squid", "python-slim", "nuclei", "dalfox", "hurl"):
             self.assertNotIn(tool, names, "the doctor lists %s as not installed" % tool)
         self.assertEqual(checks["gateway_isolation"]["status"], "ok", checks["gateway_isolation"])

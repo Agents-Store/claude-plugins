@@ -74,6 +74,14 @@ def require_live(test: unittest.TestCase) -> None:
         raise unittest.SkipTest("no Docker engine answers")
 
 
+def tools_not_installed(detail: str) -> List[str]:
+    """The tool names in the doctor's `tools` row ("N of M provisioned tools not installed: a, b (provision.py install; ...)"); an empty list when
+    the row has no "not installed:" part, which is what every tool installed looks like."""
+    if "not installed:" not in detail:
+        return []
+    return re.findall(r"[a-z0-9-]+", detail.split("not installed:", 1)[1].split("(provision.py")[0])
+
+
 def need_tool(name: str) -> None:
     """Skip unless the pinned tool `name` is installed (`provision.py install --tool NAME --yes`, with the human's yes)."""
     lock = provision.load_lock()
