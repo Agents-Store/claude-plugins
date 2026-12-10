@@ -182,6 +182,41 @@ _WRAPPERS: Dict[str, Tuple[FrozenSet[str], int]] = {
     "nsenter": (frozenset(("-t", "--target", "-S", "--setuid", "-G", "--setgid")), 0),
     "unshare": (frozenset(("--propagation", "-S", "--setuid", "-G", "--setgid", "--map-user", "--map-group",
                            "--map-users", "--map-groups", "--monotonic", "--boottime", "-R", "--root", "-w", "--wd")), 0),
+    # more launchers (final fix wave A4, security review M1): each runs the command that follows its own options and positional words
+    "proxychains": (frozenset(("-f",)), 0),
+    "proxychains4": (frozenset(("-f",)), 0),
+    "torsocks": (frozenset(("-a", "--address", "-P", "--port", "-u", "--user", "-p", "--pass")), 0),
+    "parallel": (frozenset(("-j", "--jobs", "-n", "--max-args", "-N", "-a", "--arg-file", "--arg-file-sep", "-S", "--sshlogin", "--sshloginfile",
+                            "--slf", "-d", "--delimiter", "-E", "--eof", "-I", "-L", "-l", "--max-lines", "--timeout", "--retries", "--results",
+                            "--joblog", "--tmpdir", "--colsep", "-C", "--load", "--memfree", "--delay", "--halt", "--sqlmaster", "--wd",
+                            "--workdir", "--env")), 0),
+    "systemd-run": (frozenset(("--unit", "-u", "-p", "--property", "--description", "--slice", "--uid", "--gid", "-E", "--setenv", "--working-directory",
+                               "--nice", "--service-type", "-M", "--machine", "-H", "--host", "--on-active", "--on-boot", "--on-startup",
+                               "--on-unit-active", "--on-unit-inactive", "--on-calendar", "--timer-property", "--root-directory")), 0),
+    "builtin": (frozenset(), 0),
+    "runuser": (frozenset(("-u", "--user", "-g", "--group", "-G", "--supp-group", "-s", "--shell")), 0),
+    "gdb": (frozenset(("-ex", "--eval-command", "-x", "--command", "-d", "--directory", "-cd", "--cd", "-s", "--symbols", "-e", "--exec", "-c", "--core",
+                       "-p", "--pid", "-iex", "-ix", "--init-eval-command", "--init-command", "-D", "--data-directory", "-l", "-b")), 0),
+    "valgrind": (frozenset(), 0),
+    "ltrace": (frozenset(("-o", "--output", "-e", "-p", "-u", "-s", "-n", "-a", "-l", "-A", "-F", "-w")), 0),
+    "perf": (frozenset(("-o", "--output", "-e", "--event", "-F", "--freq", "-p", "--pid", "-t", "--tid", "-C", "--cpu", "-G", "--cgroup", "-r", "--repeat",
+                        "-D", "--delay", "-j", "--field-separator")), 1),
+    "sshpass": (frozenset(("-p", "-f", "-d", "-P")), 0),
+    "fakeroot": (frozenset(("-l", "--lib", "-f", "--faked", "-i", "-s")), 0),
+    "eatmydata": (frozenset(), 0),
+    "catchsegv": (frozenset(), 0),
+    "faketime": (frozenset(("-f",)), 1),
+    "cgexec": (frozenset(("-g",)), 0),
+    "screen": (frozenset(("-S", "-t", "-c", "-p", "-e", "-s", "-T", "-h")), 0),
+    "firejail": (frozenset(), 0),
+    "xvfb-run": (frozenset(("-n", "--server-num", "-s", "--server-args", "-f", "--auth-file", "-e", "--error-file")), 0),
+    "trickle": (frozenset(("-d", "-u", "-w", "-t", "-l", "-n", "-L")), 0),
+    "dumb-init": (frozenset(("-r", "--rewrite")), 0),
+    "tini": (frozenset(("-e", "-p")), 0),
+    "toybox": (frozenset(), 0),
+    "chronic": (frozenset(), 0),
+    "ssh-agent": (frozenset(("-a", "-E", "-P", "-t")), 0),
+    "dbus-launch": (frozenset(), 0),
 }
 _NPX_VALUE = frozenset(("-p", "--package"))
 _NPX_CALL = _NPX_VALUE | frozenset(("-c", "--call"))
@@ -202,8 +237,38 @@ _DOCKER_VALUE = frozenset((
     "--workdir", "--user", "--volume", "--publish",
     "--add-host", "--cap-add", "--cap-drop", "--cpus", "-m", "--memory", "--memory-swap", "--hostname", "-h", "--label", "-l",
     "--pull", "--restart", "--security-opt", "--tmpfs", "--ulimit", "--device", "--dns", "--group-add",
-    "--cidfile", "--log-driver", "--pid", "--ipc", "--shm-size", "--gpus", "--pids-limit"))
-_DOCKER_GLOBAL_VALUE = frozenset(("-H", "--host", "--context", "-c", "--config", "-l", "--log-level"))
+    "--cidfile", "--log-driver", "--pid", "--ipc", "--shm-size", "--gpus", "--pids-limit",
+    # the rest of `docker run --help` (engine 29.8.2), `docker create`, their hidden aliases, and the value options of podman and nerdctl
+    "--annotation", "-a", "--attach", "--blkio-weight", "--blkio-weight-device", "--cgroup-parent", "--cgroupns", "--cpu-period", "--cpu-quota",
+    "--cpu-rt-period", "--cpu-rt-runtime", "-c", "--cpu-shares", "--cpuset-cpus", "--cpuset-mems", "--detach-keys", "--device-cgroup-rule",
+    "--device-read-bps", "--device-read-iops", "--device-write-bps", "--device-write-iops", "--dns-option", "--dns-search", "--domainname",
+    "--env", "--expose", "--health-cmd", "--health-interval", "--health-retries", "--health-start-interval", "--health-start-period",
+    "--health-timeout", "--ip", "--ip6", "--isolation", "--label-file", "--link", "--link-local-ip", "--log-opt", "--mac-address",
+    "--memory-reservation", "--memory-swappiness", "--net", "--network-alias", "--net-alias", "--oom-score-adj", "--runtime", "--stop-signal",
+    "--stop-timeout", "--storage-opt", "--sysctl", "--umask", "--userns", "--uts", "--volume-driver", "--volumes-from", "--kernel-memory",
+    "--secret", "--pod", "--cgroup-conf", "--hooks-dir", "--image-volume", "--passwd-entry", "--rootfs", "--seccomp-policy", "--subuidname",
+    "--subgidname", "--timeout", "--tz", "--unsetenv", "--chrootdirs", "--gidmap", "--uidmap", "--sdnotify", "--systemd", "--personality",
+    "--requires", "--retry", "--retry-delay", "--authfile", "--cert-dir", "--creds", "--arch", "--os", "--variant", "--pidfile",
+    "--conmon-pidfile", "--init-path", "--env-merge", "--decryption-key", "--cgroup-manager", "--ipfs-address"))
+_DOCKER_GLOBAL_VALUE = frozenset((
+    "-H", "--host", "--context", "-c", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey",
+    # podman and nerdctl
+    "--root", "--runroot", "--storage-driver", "--storage-opt", "--url", "--connection", "--identity", "--cgroup-manager", "--conmon",
+    "--events-backend", "--hooks-dir", "--namespace", "-n", "--address", "--snapshotter", "--data-root", "--cni-path", "--cni-netconfpath",
+    "--imagestore", "--tmpdir", "--runtime", "--network-cmd-path", "--network-config-dir", "--module", "--ssh"))
+# options of `docker|podman|nerdctl run|create|exec` that take no value (an option in neither table is unknown: the reader then looks at every word, see `_distrust`)
+_DOCKER_FLAGS = frozenset((
+    "-d", "--detach", "-i", "--interactive", "-P", "--publish-all", "-q", "--quiet", "-t", "--tty", "--help", "--init", "--no-healthcheck",
+    "--oom-kill-disable", "--privileged", "--read-only", "--rm", "--sig-proxy", "--use-api-socket", "--replace", "--read-only-tmpfs", "--no-hosts",
+    "--rmi", "--env-host", "--disable-content-trust", "--http-proxy", "--no-tty", "--no-TTY", "-T", "--build", "--no-build", "--no-deps",
+    "--service-ports", "--use-aliases", "--remove-orphans", "--quiet-pull", "--interactive", "--detach"))
+_ENGINES = frozenset(("docker", "podman", "nerdctl"))
+_EXEC_VALUE = frozenset(("-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "--detach-keys", "--index"))
+_COMPOSE_VALUE = frozenset(("-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory", "--ansi", "--parallel",
+                            "--progress"))
+_COMPOSE_RUN_VALUE = _DOCKER_VALUE | frozenset(("--env-from-file", "--index"))
+_KUBECTL_WORDS = frozenset(("exec", "run", "debug", "attach"))
+_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _SSH_VALUE = frozenset(("-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p",
                         "-Q", "-R", "-S", "-W", "-w"))
 
@@ -256,6 +321,10 @@ def _scan_options(words: List[str], i: int, value_opts: FrozenSet[str]
             else:
                 found.append((name, None, i, i + 1))
                 i += 1
+            continue
+        if word in value_opts:                            # a single-dash long option (`-ex`, `-cd`): the whole word is the option
+            found.append((word, words[i + 1] if i + 1 < len(words) else None, i, i + 2))
+            i += 2
             continue
         for k in range(1, len(word)):
             letter = "-" + word[k]
@@ -376,7 +445,7 @@ def _drop_redirects(words: List[str]) -> List[str]:
 
 class _Peel:
     """What one segment really runs, after the wrappers."""
-    __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name", "module")
+    __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name", "module", "suspect")
 
     def __init__(self) -> None:
         self.name: Optional[str] = None            # lower-case basename of the program that runs
@@ -389,6 +458,7 @@ class _Peel:
         self.script_args: Optional[List[str]] = None  # words after the script (or the module) when python runs one
         self.consent_name: Optional[str] = None    # `provision.py` for `python -m provision` (the script a module stands for)
         self.module: Optional[str] = None          # the module of `python -m MODULE`, as typed
+        self.suspect = False                       # an option the reader does not know stands before words that name an ambiguous scanner: ask
 
 
 def _uv_run_command(words: List[str], i: int) -> Optional[int]:
@@ -469,6 +539,8 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
                     return p
             else:
                 j, _options = _scan_options(words, i + 1, value_opts)
+                if name == "runuser":                                       # `runuser -l USER -c STRING` runs a shell string, `-u USER COMMAND` a command
+                    p.strings.extend(_command_strings(words, i + 1))
             if name == "command" and any(words[k] in ("-v", "-V") for k in range(i + 1, j)):
                 p.name, p.words = "command", words[i:]
                 return p
@@ -537,15 +609,19 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
                         p.guard_args = words[script + 1:]
                 elif _base(words[script]) == "qa_guard.py":
                     p.guard_args = words[script + 1:]
-        elif name in ("docker", "podman"):
+        elif name in _ENGINES:
             _container(words, i, p)
+        elif name in ("docker-compose", "podman-compose"):
+            _compose(words, i + 1, p)
+        elif name in ("kubectl", "oc"):
+            _kubectl(words, i, p)
         elif name in _SHELLS:
             string = _shell_string(words, i)
             if string is not None:
                 p.strings.append(string)
         elif name == "find":                                    # `find ... -exec CMD ;`: each CMD is a command
             p.children.extend(_exec_commands(words, i + 1))
-        elif name in ("su", "script"):                          # `-c STRING`, `--command=STRING`: a shell string
+        elif name in ("su", "script", "sg"):                    # `-c STRING`, `--command=STRING`: a shell string
             p.strings.extend(_command_strings(words, i + 1))
         elif name == _HOLE or name == "$":                      # the program is whatever a substitution printed
             p.unreadable = " ".join(words[i:])
@@ -561,26 +637,149 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
     return p
 
 
-def _container(words: List[str], i: int, p: _Peel) -> None:
-    """`docker|podman [options] [container] run|create [options] IMAGE [COMMAND...]`."""
-    j, _options = _scan_options(words, i + 1, _DOCKER_GLOBAL_VALUE)
-    if j < len(words) and words[j] == "container":
-        j += 1
-    if j >= len(words) or words[j] not in ("run", "create"):
-        return
-    j, options = _scan_options(words, j + 1, _DOCKER_VALUE)
+def _walk_options(words: List[str], i: int, value_opts: FrozenSet[str], flag_opts: FrozenSet[str]
+                  ) -> Tuple[int, List[Tuple[str, Optional[str], int, int]], bool]:
+    """Leading options of `words[i:]` as `_scan_options` reads them, and whether one was met that is in neither table (a long option, or a letter
+    of a short cluster). The caller does not trust what follows an unknown option. Linear."""
+    found: List[Tuple[str, Optional[str], int, int]] = []
+    unknown = False
+    while i < len(words):
+        word = words[i]
+        if word == "--":
+            return i + 1, found, unknown
+        if not word.startswith("-") or word == "-":
+            return i, found, unknown
+        if word.startswith("--"):
+            name, eq, value = word.partition("=")
+            known = name in value_opts or name in flag_opts
+            unknown = unknown or not known
+            if eq:
+                found.append((name, value, i, i + 1))
+                i += 1
+            elif name in value_opts:
+                found.append((name, words[i + 1] if i + 1 < len(words) else None, i, i + 2))
+                i += 2
+            else:
+                found.append((name, None, i, i + 1))
+                i += 1
+            continue
+        if word in value_opts:
+            found.append((word, words[i + 1] if i + 1 < len(words) else None, i, i + 2))
+            i += 2
+            continue
+        for k in range(1, len(word)):
+            letter = "-" + word[k]
+            if letter in value_opts:
+                if k + 1 < len(word):
+                    found.append((letter, word[k + 1:], i, i + 1))
+                    i += 1
+                else:
+                    found.append((letter, words[i + 1] if i + 1 < len(words) else None, i, i + 2))
+                    i += 2
+                break
+            unknown = unknown or letter not in flag_opts
+        else:
+            i += 1
+    return i, found, unknown
+
+
+def _image_name(word: str) -> str:
+    """The last path component of a container image reference, without its `@digest` and `:tag`, lower case."""
+    return word.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0].lower()
+
+
+def _distrust(p: _Peel, words: List[str]) -> None:
+    """A container command whose options the reader could not place (an option that no table lists, a subcommand out of reach): look at every word.
+
+    A word that is a scanner's name, or an image of one (`name:tag`, `@digest`, any registry path), makes the segment start that scanner: denied
+    for a distinctive name, asked about for an ordinary word (`st`, `k6`); a text that names a distinctive scanner anywhere asks. Linear."""
+    text = " ".join(words)
+    p.unreadable = text if p.unreadable is None else p.unreadable + "\n" + text
+    for word in words:
+        if _URL_RE.match(word):
+            continue
+        for name in (_base(word), _image_name(word)):
+            if name in ATTACK_TOOLS or name in ZAP_IMAGES:
+                if name in AMBIGUOUS_NAMES:
+                    p.suspect = True
+                elif p.image not in ATTACK_TOOLS and p.image not in ZAP_IMAGES:
+                    p.image = name
+
+
+def _engine_run(words: List[str], start: int, p: _Peel, value_opts: FrozenSet[str], flag_opts: FrozenSet[str]) -> None:
+    """`[options] IMAGE [COMMAND...]` of `run`/`create` (and of `compose run`, where the image is the service)."""
+    j, options, unknown = _walk_options(words, start, value_opts, flag_opts)
     entrypoint = None
     for option, value, _first, _after in options:
         if option == "--entrypoint" and value:
             entrypoint = value
+    if j < len(words):
+        p.image = _image_name(words[j])
+        command = words[j + 1:]
+        if entrypoint:
+            p.children.append([entrypoint] + command)
+        if command:
+            p.children.append(command)
+    if unknown:
+        _distrust(p, words[start:])
+
+
+def _engine_exec(words: List[str], start: int, p: _Peel) -> None:
+    """`exec [options] CONTAINER COMMAND [ARG...]` (and `compose exec [options] SERVICE COMMAND...`): the command is read like any other."""
+    j, _options, unknown = _walk_options(words, start, _EXEC_VALUE, _DOCKER_FLAGS)
+    if j + 1 < len(words):
+        p.children.append(words[j + 1:])
+    if unknown:
+        _distrust(p, words[start:])
+
+
+def _compose(words: List[str], start: int, p: _Peel) -> None:
+    """`compose [options] run|exec ...` (after `docker`, or `docker-compose` as the program)."""
+    j, _options = _scan_options(words, start, _COMPOSE_VALUE)
+    if j < len(words) and words[j] == "run":
+        _engine_run(words, j + 1, p, _COMPOSE_RUN_VALUE, _DOCKER_FLAGS)
+    elif j < len(words) and words[j] == "exec":
+        _engine_exec(words, j + 1, p)
+    elif any(word in ("run", "exec") for word in words[j:]):
+        _distrust(p, words[j:])
+
+
+def _container(words: List[str], i: int, p: _Peel) -> None:
+    """`docker|podman|nerdctl [options] [container] run|create|exec|compose ...`."""
+    j, _options = _scan_options(words, i + 1, _DOCKER_GLOBAL_VALUE)
+    if j < len(words) and words[j] == "container":
+        j += 1
     if j >= len(words):
         return
-    p.image = words[j].split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0].lower()
-    command = words[j + 1:]
-    if entrypoint:
-        p.children.append([entrypoint] + command)
-    if command:
-        p.children.append(command)
+    sub = words[j]
+    if sub in ("run", "create"):
+        _engine_run(words, j + 1, p, _DOCKER_VALUE, _DOCKER_FLAGS)
+    elif sub == "exec":
+        _engine_exec(words, j + 1, p)
+    elif sub == "compose":
+        _compose(words, j + 1, p)
+    elif any(word in ("run", "create", "exec", "compose") for word in words[j:]):      # a global option the table lacks put the subcommand out of reach
+        _distrust(p, words[j:])
+
+
+def _kubectl(words: List[str], i: int, p: _Peel) -> None:
+    """`kubectl|oc ... exec|run|debug|attach ... [--image IMAGE] -- COMMAND`: the command after `--` and the image are read."""
+    rest = words[i + 1:]
+    if not any(word in _KUBECTL_WORDS for word in rest):
+        return
+    if "--" in rest:
+        cut = i + 1 + rest.index("--")
+        if cut + 1 < len(words):
+            p.children.append(words[cut + 1:])
+        head = words[i + 1:cut]
+    else:
+        head = rest
+        if "exec" in head:                                    # the old form without `--`: the command is not marked, so every word counts
+            _distrust(p, head)
+    for index, word in enumerate(head):
+        image = word[len("--image="):] if word.startswith("--image=") else (head[index + 1] if word == "--image" and index + 1 < len(head) else None)
+        if image:
+            p.image = _image_name(image)
 
 
 def _command_option(word: str) -> Optional[str]:
@@ -1107,7 +1306,7 @@ def _decide_scanned(event: Dict[str, object], scan: _Scan) -> Optional[Dict[str,
     """The answer for a Bash command once it is read and starts no scanner."""
     if _touches(scan):
         return _output("ask", SCOPE_MESSAGE)
-    if scan.scanner_line or any(_names_a_scanner(text) for text in scan.unreadable):
+    if scan.scanner_line or any(_names_a_scanner(text) for text in scan.unreadable) or any(peel.suspect for peel in scan.peels):
         return _output("ask", UNREADABLE_MESSAGE)
     if scan.consent_line or any(_consent_command(peel) for peel in scan.peels):
         return _output("ask", CONSENT_MESSAGE)

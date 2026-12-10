@@ -89,6 +89,41 @@ _WRAPPERS = {
     "nsenter": (frozenset(("-t", "--target", "-S", "--setuid", "-G", "--setgid")), 0),
     "unshare": (frozenset(("--propagation", "-S", "--setuid", "-G", "--setgid", "--map-user", "--map-group",
                            "--map-users", "--map-groups", "--monotonic", "--boottime", "-R", "--root", "-w", "--wd")), 0),
+    # more launchers (final fix wave A4, security review M1): each runs the command that follows its own options and positional words
+    "proxychains": (frozenset(("-f",)), 0),
+    "proxychains4": (frozenset(("-f",)), 0),
+    "torsocks": (frozenset(("-a", "--address", "-P", "--port", "-u", "--user", "-p", "--pass")), 0),
+    "parallel": (frozenset(("-j", "--jobs", "-n", "--max-args", "-N", "-a", "--arg-file", "--arg-file-sep", "-S", "--sshlogin", "--sshloginfile",
+                            "--slf", "-d", "--delimiter", "-E", "--eof", "-I", "-L", "-l", "--max-lines", "--timeout", "--retries", "--results",
+                            "--joblog", "--tmpdir", "--colsep", "-C", "--load", "--memfree", "--delay", "--halt", "--sqlmaster", "--wd",
+                            "--workdir", "--env")), 0),
+    "systemd-run": (frozenset(("--unit", "-u", "-p", "--property", "--description", "--slice", "--uid", "--gid", "-E", "--setenv", "--working-directory",
+                               "--nice", "--service-type", "-M", "--machine", "-H", "--host", "--on-active", "--on-boot", "--on-startup",
+                               "--on-unit-active", "--on-unit-inactive", "--on-calendar", "--timer-property", "--root-directory")), 0),
+    "builtin": (frozenset(), 0),
+    "runuser": (frozenset(("-u", "--user", "-g", "--group", "-G", "--supp-group", "-s", "--shell")), 0),
+    "gdb": (frozenset(("-ex", "--eval-command", "-x", "--command", "-d", "--directory", "-cd", "--cd", "-s", "--symbols", "-e", "--exec", "-c", "--core",
+                       "-p", "--pid", "-iex", "-ix", "--init-eval-command", "--init-command", "-D", "--data-directory", "-l", "-b")), 0),
+    "valgrind": (frozenset(), 0),
+    "ltrace": (frozenset(("-o", "--output", "-e", "-p", "-u", "-s", "-n", "-a", "-l", "-A", "-F", "-w")), 0),
+    "perf": (frozenset(("-o", "--output", "-e", "--event", "-F", "--freq", "-p", "--pid", "-t", "--tid", "-C", "--cpu", "-G", "--cgroup", "-r", "--repeat",
+                        "-D", "--delay", "-j", "--field-separator")), 1),
+    "sshpass": (frozenset(("-p", "-f", "-d", "-P")), 0),
+    "fakeroot": (frozenset(("-l", "--lib", "-f", "--faked", "-i", "-s")), 0),
+    "eatmydata": (frozenset(), 0),
+    "catchsegv": (frozenset(), 0),
+    "faketime": (frozenset(("-f",)), 1),
+    "cgexec": (frozenset(("-g",)), 0),
+    "screen": (frozenset(("-S", "-t", "-c", "-p", "-e", "-s", "-T", "-h")), 0),
+    "firejail": (frozenset(), 0),
+    "xvfb-run": (frozenset(("-n", "--server-num", "-s", "--server-args", "-f", "--auth-file", "-e", "--error-file")), 0),
+    "trickle": (frozenset(("-d", "-u", "-w", "-t", "-l", "-n", "-L")), 0),
+    "dumb-init": (frozenset(("-r", "--rewrite")), 0),
+    "tini": (frozenset(("-e", "-p")), 0),
+    "toybox": (frozenset(), 0),
+    "chronic": (frozenset(), 0),
+    "ssh-agent": (frozenset(("-a", "-E", "-P", "-t")), 0),
+    "dbus-launch": (frozenset(), 0),
 }
 
 # package runners -> options that take a value
@@ -110,11 +145,27 @@ _PYTHON_VALUE = frozenset(("-W", "-X", "--check-hash-based-pycs"))
 _DOCKER_VALUE = frozenset((
     "-e", "-v", "-p", "-w", "-u", "--name", "--network", "--entrypoint", "--env-file", "--mount", "--platform",
     "--workdir", "--user", "--volume", "--publish",
-    # not in the decided list, but each takes a value and would otherwise be read as the image
     "--add-host", "--cap-add", "--cap-drop", "--cpus", "-m", "--memory", "--memory-swap", "--hostname", "-h", "--label", "-l",
     "--pull", "--restart", "--security-opt", "--tmpfs", "--ulimit", "--device", "--dns", "--group-add",
-    "--cidfile", "--log-driver", "--pid", "--ipc", "--shm-size", "--gpus", "--pids-limit"))
-_DOCKER_GLOBAL_VALUE = frozenset(("-H", "--host", "--context", "-c", "--config", "-l", "--log-level"))
+    "--cidfile", "--log-driver", "--pid", "--ipc", "--shm-size", "--gpus", "--pids-limit",
+    # the rest of `docker run --help` (engine 29.8.2), `docker create`, their hidden aliases, and the value options of podman and nerdctl
+    "--annotation", "-a", "--attach", "--blkio-weight", "--blkio-weight-device", "--cgroup-parent", "--cgroupns", "--cpu-period", "--cpu-quota",
+    "--cpu-rt-period", "--cpu-rt-runtime", "-c", "--cpu-shares", "--cpuset-cpus", "--cpuset-mems", "--detach-keys", "--device-cgroup-rule",
+    "--device-read-bps", "--device-read-iops", "--device-write-bps", "--device-write-iops", "--dns-option", "--dns-search", "--domainname",
+    "--env", "--expose", "--health-cmd", "--health-interval", "--health-retries", "--health-start-interval", "--health-start-period",
+    "--health-timeout", "--ip", "--ip6", "--isolation", "--label-file", "--link", "--link-local-ip", "--log-opt", "--mac-address",
+    "--memory-reservation", "--memory-swappiness", "--net", "--network-alias", "--net-alias", "--oom-score-adj", "--runtime", "--stop-signal",
+    "--stop-timeout", "--storage-opt", "--sysctl", "--umask", "--userns", "--uts", "--volume-driver", "--volumes-from", "--kernel-memory",
+    "--secret", "--pod", "--cgroup-conf", "--hooks-dir", "--image-volume", "--passwd-entry", "--rootfs", "--seccomp-policy", "--subuidname",
+    "--subgidname", "--timeout", "--tz", "--unsetenv", "--chrootdirs", "--gidmap", "--uidmap", "--sdnotify", "--systemd", "--personality",
+    "--requires", "--retry", "--retry-delay", "--authfile", "--cert-dir", "--creds", "--arch", "--os", "--variant", "--pidfile",
+    "--conmon-pidfile", "--init-path", "--env-merge", "--decryption-key", "--cgroup-manager", "--ipfs-address"))
+_DOCKER_GLOBAL_VALUE = frozenset((
+    "-H", "--host", "--context", "-c", "--config", "-l", "--log-level", "--tlscacert", "--tlscert", "--tlskey",
+    # podman and nerdctl
+    "--root", "--runroot", "--storage-driver", "--storage-opt", "--url", "--connection", "--identity", "--cgroup-manager", "--conmon",
+    "--events-backend", "--hooks-dir", "--namespace", "-n", "--address", "--snapshotter", "--data-root", "--cni-path", "--cni-netconfpath",
+    "--imagestore", "--tmpdir", "--runtime", "--network-cmd-path", "--network-config-dir", "--module", "--ssh"))
 
 
 def _base(word: str) -> str:
@@ -150,6 +201,10 @@ def _scan_options(words: List[str], i: int, value_opts: FrozenSet[str]) -> Tuple
             else:
                 found.append((name, None, i, i + 1))
                 i += 1
+            continue
+        if word in value_opts:                            # a single-dash long option (`-ex`, `-cd`): the whole word is the option
+            found.append((word, words[i + 1] if i + 1 < len(words) else None, i, i + 2))
+            i += 2
             continue
         for k in range(1, len(word)):
             letter = "-" + word[k]

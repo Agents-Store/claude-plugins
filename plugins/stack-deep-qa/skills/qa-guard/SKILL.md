@@ -119,8 +119,10 @@ the human before any change to `scope.yml`, an approval, a run's ledger or the c
 (`.deep-qa/cache/ownership.json`), and before any command that holds the words `approve grant` or `scope confirm`, wrapped
 in `run` or not. `run` itself refuses a wrapped command that runs this guard, grants an approval or confirms the scope. It lets the guard's own commands through, asks when it cannot read a command that names a scanner, and
 fails open when its own input is unreadable. It sees command text only, so a command assembled at run
-time slips past it, and so does a scanner behind a wrapper it does not know (`xargs`, `setsid`,
-`find -exec`, `su -c` ...); through `run` the guard's class check still applies to those.
+time slips past it, and so does a scanner behind a launcher outside its table. The table covers `env`, `sudo`, `nohup`, `timeout`, `xargs`, `setsid`,
+`find -exec`, `su -c`, `proxychains`, `torsocks`, `parallel`, `systemd-run`, `builtin`, `exec`, `runuser`, `gdb --args`, `valgrind`, `screen` and the others of its `_WRAPPERS`, the
+`run`, `create` and `exec` of `docker`, `podman` and `nerdctl`, `compose run|exec`, and `kubectl exec ... -- COMMAND`; it does not cover `tmux`, `at`, `bwrap`, `socat EXEC:` or a script that starts a
+scanner. Through `run` the guard's class check still applies to all of those.
 The hook also asks before text that a shell reads from a pipe or a here-string and that shows a scanner word, as typed and as
 decoded the way `echo -e`, `printf` and `$'...'` decode it, and it asks, unread, before a command text longer than 256 KiB. Shorter texts are read under the hook's own 5 s clock: a command it cannot finish reading in time asks with "too complex to read", because a hook that Claude Code times out counts as no decision. It has
 no exemption for the importers. The guard's class rule ignores a scanner name only in the arguments of the plugin's five importers

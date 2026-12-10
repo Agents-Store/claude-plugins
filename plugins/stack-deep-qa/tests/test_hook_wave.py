@@ -125,6 +125,142 @@ class HookTime(unittest.TestCase):                                             #
         self.assertEqual(done, "ask")
 
 
+def verdict(command: str, cwd=None):
+    out = guard.decide(hook_event(command, cwd))
+    return out["hookSpecificOutput"]["permissionDecision"] if out else None
+
+
+# every value-taking option of `docker run` / `docker create` (engine 29.8.2, `docker run --help`), plus the hidden aliases and the podman and nerdctl extras
+DOCKER_RUN_VALUE_OPTIONS = (
+    "--add-host", "--annotation", "--attach", "--blkio-weight", "--blkio-weight-device", "--cap-add", "--cap-drop", "--cgroup-parent", "--cgroupns",
+    "--cidfile", "--cpu-period", "--cpu-quota", "--cpu-rt-period", "--cpu-rt-runtime", "--cpu-shares", "--cpus", "--cpuset-cpus", "--cpuset-mems",
+    "--detach-keys", "--device", "--device-cgroup-rule", "--device-read-bps", "--device-read-iops", "--device-write-bps", "--device-write-iops",
+    "--dns", "--dns-option", "--dns-search", "--domainname", "--entrypoint", "--env", "--env-file", "--expose", "--gpus", "--group-add", "--health-cmd",
+    "--health-interval", "--health-retries", "--health-start-interval", "--health-start-period", "--health-timeout", "--hostname", "--ip", "--ip6",
+    "--ipc", "--isolation", "--label", "--label-file", "--link", "--link-local-ip", "--log-driver", "--log-opt", "--mac-address", "--memory",
+    "--memory-reservation", "--memory-swap", "--memory-swappiness", "--mount", "--name", "--network", "--network-alias", "--oom-score-adj", "--pid",
+    "--pids-limit", "--platform", "--publish", "--pull", "--restart", "--runtime", "--security-opt", "--shm-size", "--stop-signal", "--stop-timeout",
+    "--storage-opt", "--sysctl", "--tmpfs", "--ulimit", "--umask", "--user", "--userns", "--uts", "--volume", "--volume-driver", "--volumes-from",
+    "--workdir", "-a", "-c", "-e", "-h", "-l", "-m", "-p", "-u", "-v", "-w",
+    "--net", "--net-alias", "--kernel-memory", "--secret", "--pod", "--cgroup-conf", "--hooks-dir", "--image-volume", "--passwd-entry", "--rootfs",
+    "--seccomp-policy", "--subuidname", "--subgidname", "--timeout", "--tz", "--unsetenv", "--chrootdirs", "--gidmap", "--uidmap", "--sdnotify",
+    "--systemd", "--personality", "--requires", "--retry", "--retry-delay", "--authfile", "--cert-dir", "--creds", "--arch", "--os", "--variant",
+    "--pidfile", "--conmon-pidfile", "--init-path", "--env-merge", "--decryption-key", "--cpu-rt-runtime", "--cgroup-manager", "--ipfs-address")
+
+
+class DockerOptions(unittest.TestCase):                                        # A3: security H1
+    URL = "http://203.0.113.9"
+
+    def test_the_reports_exploits_are_denied(self):
+        for command in (
+                "docker run --rm --net host ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t " + self.URL,
+                "docker run --rm --net host projectdiscovery/nuclei:latest -u " + self.URL,
+                "docker run --net host alpine sqlmap -u %s --batch" % self.URL,
+                "sudo docker run --rm --net host alpine nuclei -u " + self.URL,
+                "docker run --rm --userns host softwaresecurityproject/zap-stable zap-full-scan.py -t http://x.example.test",
+                "docker run --net host alpine nuclei -u " + self.URL,
+                "docker run --ip 10.0.0.2 alpine nuclei -u " + self.URL):
+            self.assertEqual(verdict(command), "deny", command)
+
+    def test_no_value_option_of_docker_run_or_create_hides_the_image_or_the_command(self):
+        for verb in ("run", "create"):
+            for option in DOCKER_RUN_VALUE_OPTIONS:
+                for form in ("%s VALUE", "%s=VALUE"):
+                    given = form % option
+                    for tail, label in (("alpine nuclei -u " + self.URL, "command"), ("projectdiscovery/nuclei:latest -u " + self.URL, "image"),
+                                        ("ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t " + self.URL, "zap")):
+                        command = "docker %s --rm %s %s" % (verb, given.replace("VALUE", "x1"), tail)
+                        self.assertEqual(verdict(command), "deny", command)
+
+    def test_an_option_the_hook_has_never_heard_of_fails_closed(self):
+        for command in ("docker run --brand-new-option x alpine nuclei -u " + self.URL,
+                        "docker run --brand-new-option x projectdiscovery/nuclei -u " + self.URL,
+                        "docker run --brand-new-option=x projectdiscovery/nuclei -u " + self.URL,
+                        "docker run -itZ alpine nuclei -u " + self.URL, "podman run --brand-new alpine sqlmap -u " + self.URL,
+                        "nerdctl run --brand-new x --rm ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t " + self.URL,
+                        "docker run --brand-new x alpine zap-baseline.py -t " + self.URL):
+            self.assertEqual(verdict(command), "deny", command)
+        for command in ("docker run --brand-new x alpine sh -c 'nuclei -u %s'" % self.URL, "docker run --brand-new x alpine echo cats",
+                        "docker run --brand-new x alpine python3 -c 'import os; os.system(\"nuclei -u x\")'"):
+            self.assertIn(verdict(command), ("deny", "ask"), command)
+
+    def test_ordinary_docker_runs_stay_silent(self):
+        for command in ("docker run --rm --net host alpine echo hi", "docker run -d -p 80:80 nginx", "docker run --rm -it -v /a:/b ubuntu bash",
+                        "docker run --brand-new x alpine echo hello", "docker run --userns host --rm alpine ls -l", "docker create --name web nginx",
+                        "docker run --rm --net host alpine curl http://t.example.test/nuclei", "docker run --rm -e A=nuclei alpine env",
+                        "docker run --rm alpine grep nuclei /etc/hosts", "docker pull projectdiscovery/nuclei", "docker images", "docker ps -a"):
+            self.assertIsNone(verdict(command), command)
+
+
+# launchers the hook did not read (security review M1)
+LAUNCHED = (
+    "docker compose run --rm zap zap-baseline.py -t URL", "docker compose run --rm nuclei -u URL", "docker-compose run --rm nuclei -u URL",
+    "docker compose -f ci.yml -p demo run --rm -e A=1 zap zap-baseline.py -t URL", "docker compose --profile x run -T --no-deps nuclei -u URL",
+    "docker compose run --rm app nuclei -u URL", "docker compose exec app nuclei -u URL", "docker compose exec -T -u root app sqlmap -u URL",
+    "docker exec c nuclei -u URL", "docker exec -it -e A=1 -w /tmp c nuclei -u URL", "docker container exec c nuclei -u URL",
+    "docker --context other exec c nuclei -u URL", "docker -H tcp://203.0.113.5:2375 exec c nuclei -u URL", "sudo docker exec c nuclei -u URL",
+    "podman exec c sqlmap -u URL", "podman container exec c nuclei -u URL", "podman run --rm projectdiscovery/nuclei -u URL",
+    "podman --remote exec c nuclei -u URL", "nerdctl run --rm projectdiscovery/nuclei -u URL", "nerdctl exec c nuclei -u URL",
+    "nerdctl compose run --rm nuclei -u URL", "kubectl exec pod -- nuclei -u URL", "kubectl --namespace n exec -it pod -c c -- nuclei -u URL",
+    "kubectl exec pod -c c -- sh -c 'nuclei -u URL'", "oc exec pod -- sqlmap -u URL", "kubectl run x --image=projectdiscovery/nuclei -- -u URL",
+    "kubectl run x --rm -it --image projectdiscovery/nuclei -- -u URL", "kubectl debug pod --image=alpine -- nuclei -u URL",
+    "proxychains nuclei -u URL", "proxychains4 nuclei -u URL", "proxychains4 -q -f /tmp/pc.conf nuclei -u URL", "torsocks nuclei -u URL",
+    "torsocks -a 127.0.0.2 -P 9050 nuclei -u URL", "parallel nuclei -u ::: URL", "parallel -j4 --colsep ' ' nuclei -u ::: URL",
+    "systemd-run --user --wait nuclei -u URL", "systemd-run --unit=x --collect -p MemoryMax=1G nuclei -u URL", "systemd-run --pty -E A=1 nuclei -u URL",
+    "builtin exec nuclei -u URL", "builtin command nuclei -u URL", "exec nuclei -u URL", "exec -a x nuclei -u URL", "runuser -u nobody -- nuclei -u URL",
+    "runuser -u nobody nuclei -u URL", "gdb --args nuclei -u URL", "gdb -batch -ex run --args nuclei -u URL", "valgrind nuclei -u URL",
+    "ltrace -f nuclei -u URL", "perf stat nuclei -u URL", "sshpass -p x ssh h nuclei -u URL", "fakeroot nuclei -u URL", "eatmydata nuclei -u URL",
+    "faketime '2020-01-01' nuclei -u URL", "cgexec -g cpu:x nuclei -u URL", "screen -dmS s nuclei -u URL", "firejail nuclei -u URL",
+    "xvfb-run -a nuclei -u URL", "trickle -d 10 nuclei -u URL", "dumb-init nuclei -u URL", "tini -- nuclei -u URL", "catchsegv nuclei -u URL",
+    "sg wheel -c 'nuclei -u URL'", "runuser -l nobody -c 'nuclei -u URL'", "toybox nuclei -u URL", "chronic nuclei -u URL",
+    "ssh-agent nuclei -u URL", "sudo proxychains4 nuclei -u URL", "env A=1 torsocks nuclei -u URL", "nohup parallel nuclei ::: URL",
+    "timeout 60 systemd-run nuclei -u URL")
+
+SILENT = ("docker exec c ls", "docker exec -it c bash", "docker compose run --rm app pytest", "docker compose up -d", "docker compose exec app ls",
+          "docker-compose logs nuclei", "kubectl get pods", "kubectl exec pod -- ls", "kubectl exec -it pod -- bash", "kubectl logs nuclei-pod",
+          "parallel echo ::: a b", "proxychains4 curl http://t.example.test", "torsocks curl http://t.example.test", "systemd-run --user echo hi",
+          "gdb --args ls", "runuser -u nobody -- ls", "valgrind ls", "perf stat ls", "podman ps", "nerdctl ps", "builtin cd /tmp", "exec ls",
+          "screen -ls", "firejail ls", "sshpass -p x ssh h ls", "fakeroot ls")
+
+
+class Launchers(unittest.TestCase):                                            # A4: security M1
+    def test_a_scanner_behind_a_launcher_or_an_exec_form_is_denied(self):
+        for template in LAUNCHED:
+            command = template.replace("URL", "http://203.0.113.9")
+            self.assertIn(verdict(command), ("deny", "ask"), command)
+
+    def test_the_certain_ones_are_denied_not_just_asked(self):
+        for template in LAUNCHED:
+            if any(mark in template for mark in ("sh -c", "-c 'nuclei", "sg wheel")):
+                continue
+            command = template.replace("URL", "http://203.0.113.9")
+            self.assertEqual(verdict(command), "deny", command)
+
+    def test_the_same_forms_through_the_guard_are_not_denied(self):
+        for template in ("docker exec c nuclei -u URL", "proxychains4 nuclei -u URL", "kubectl exec pod -- nuclei -u URL"):
+            command = "python3 skills/qa-guard/scripts/qa_guard.py run --class active-scan --target URL -- " + template.replace("URL", "http://203.0.113.9")
+            self.assertIsNone(verdict(command), command)
+
+    def test_the_guards_class_rule_names_a_class_for_every_launched_form(self):          # the guard and the hook agree
+        import shlex
+        import tools
+        for template in LAUNCHED:
+            argv = shlex.split(template.replace("URL", "http://203.0.113.9"))
+            self.assertIn(tools.required_class(argv), ("active-scan", "exploit"), argv)
+
+    def test_the_wrapper_and_docker_tables_stay_equal_to_the_guards(self):
+        import tools
+        self.assertEqual(guard._WRAPPERS, tools._WRAPPERS)
+        self.assertEqual(guard._DOCKER_VALUE, tools._DOCKER_VALUE)
+        self.assertEqual(guard._DOCKER_GLOBAL_VALUE, tools._DOCKER_GLOBAL_VALUE)
+        for name in ("proxychains", "proxychains4", "torsocks", "parallel", "systemd-run", "builtin", "exec", "runuser", "gdb"):
+            self.assertIn(name, guard._WRAPPERS)
+
+    def test_ordinary_commands_stay_silent(self):
+        for command in SILENT:
+            self.assertIsNone(verdict(command), command)
+
+
 def subprocess_main(event: dict):
     """Run `guard.main()` in-process on `event` with its patched internals; the decision it printed."""
     import io
