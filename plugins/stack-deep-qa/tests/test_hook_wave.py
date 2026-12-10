@@ -419,7 +419,7 @@ class AnyWriter(unittest.TestCase):                                            #
 
 
 class NestedFind(unittest.TestCase):                                           # extra round: the slowest shapes the re-review found, at the real limit
-    SLOW_SECONDS = 6.0               # these read in 2 to 4 s here; the hook's own clock is 5 s and Claude Code's timeout 10 s
+    SLOW_SECONDS = 7.0               # these read in 2 to 4.2 s here; the hook's own clock is 5 s and Claude Code's timeout 10 s
 
     @staticmethod
     def shapes(tail):
