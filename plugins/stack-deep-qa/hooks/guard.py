@@ -1271,6 +1271,38 @@ def _write_targets(peel: _Peel) -> List[Tuple[str, bool]]:
     return found
 
 
+# Programs whose arguments are never opened for writing: the read-only commands of `READ_ONLY`, and a few that print or change directory.
+_QUIET: FrozenSet[str] = READ_ONLY | frozenset(("echo", "printf", "cd", "pwd", "true", "false", "test", "[", "which", "type", "whoami", "date", "sleep",
+                                                 "tree", "du", "df", "id", "uname", "basename", "dirname", "realpath", "readlink"))
+_QUOTED_PATH_RE = re.compile(r"""['"]([^'"\s$`*?\[{]{1,4096})['"]""")
+_SHAPE_BAD_RE = re.compile(r"[\s$`*?\[{(){}<>|&;]")
+_MAX_QUOTED = 8
+
+
+def _generic_paths(peel: _Peel) -> List[Tuple[str, bool]]:
+    """The path-shaped words of a command that is not read-only and not in the writer table: a program of any kind may write what its operands
+    name (`curl -o`, `wget -O`, `sort -o`, `yq -i`, `sponge`, `ed`, `git checkout --`, `mkdir`, `split`, a script), so every operand counts, a
+    `--option=PATH` value too, and a quoted path inside a word (`python3 -c "open('PATH', 'w')"`, at most eight a word). A word with whitespace, `$`,
+    a glob or a bracket is not a path the hook can read, a URL is not one, and a word over 4096 characters cannot name anything."""
+    found: List[Tuple[str, bool]] = []
+    for word in peel.words[1:]:
+        if len(word) > _MAX_PATH_WORD or "://" in word:
+            continue
+        if word.startswith("-"):
+            _name, eq, value = word.partition("=")
+            if eq and value and _SHAPE_BAD_RE.search(value) is None:
+                found.append((value, False))
+            continue
+        if _SHAPE_BAD_RE.search(word) is None:
+            found.append((word, False))
+        elif "'" in word or '"' in word:
+            for count, quoted in enumerate(_QUOTED_PATH_RE.findall(word)):
+                if count >= _MAX_QUOTED:
+                    break
+                found.append((quoted, False))
+    return found
+
+
 def _redirect_targets(words: List[str]) -> List[Tuple[str, bool]]:
     """The words after a `>`, `>>`, `&>` or `>|` of a segment."""
     found: List[Tuple[str, bool]] = []
@@ -1371,6 +1403,10 @@ def _writes_guarded_state(scan: "_Scan", event: Dict[str, object]) -> bool:
         targets.extend(_redirect_targets(words))
         if peel.name in _WRITERS:
             targets.extend(_write_targets(peel))
+            if peel.name in ("tar", "unzip"):            # an archive is written or read through any operand, `-C` or not
+                targets.extend(_generic_paths(peel))
+        elif peel.name is not None and peel.name not in _QUIET and not _is_read_only(peel):
+            targets.extend(_generic_paths(peel))
     for word, whole in targets:
         if whole and _ancestor_text(word):
             return True

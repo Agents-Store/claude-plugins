@@ -379,6 +379,45 @@ class Links(unittest.TestCase):                                                #
         self.assertLess(seconds, SECONDS_ALLOWED)
 
 
+class AnyWriter(unittest.TestCase):                                            # extra round, item 4: no closed list of writers
+    """Every path-shaped word of a command that is not read-only is resolved, so a link operand of any program that writes asks."""
+    setUp = Links.setUp                                                         # the same temp project with its links
+    WRITERS = (
+        "curl -o docs/notes.md http://t.example.test/x", "curl --output docs/notes.md http://t.example.test/x", "curl --output=docs/notes.md http://t.example.test/x",
+        "wget -O docs/notes.md http://t.example.test/x", "sort -o docs/notes.md /tmp/x", "yq -i .a=1 docs/notes.md", "awk -i inplace 1 docs/notes.md",
+        "sponge docs/notes.md", "ed docs/notes.md", "git apply docs/notes.md", "git checkout -- docs/notes.md", "mkdir docs/notes.md", "mkfifo docs/notes.md",
+        "split /tmp/x docs/notes.md", "python3 -c \"open('docs/notes.md', 'w')\"", "python3 write.py docs/own.md", "node script.js docs/own.md",
+        "sudo curl -o docs/a.json http://t.example.test/x", "env A=1 wget -O docs/notes.md http://t.example.test/x", "git restore docs/notes.md",
+        "tar -cf docs/notes.md /tmp/x", "gzip -c /tmp/x docs/notes.md", "xz docs/notes.md", "myeditor docs/appr/x.json", "unknowntool --out=docs/own.md",
+        "pandoc -o docs/notes.md /tmp/x.md", "convert a.png docs/notes.md", "ffmpeg -i a.mp4 docs/notes.md", "jq . /tmp/x > docs/notes.md")
+    QUIET = ("cat docs/notes.md", "grep x docs/own.md", "ls -l docs/appr", "git status", "git diff docs/notes.md", "git log -- docs/notes.md", "head docs/notes.md",
+             "wc -l docs/notes.md", "stat docs/own.md", "diff docs/notes.md /tmp/x", "echo docs/notes.md", "cd docs", "file docs/notes.md",
+             "curl -o docs/other.md http://t.example.test/x", "python3 script.py docs/other.md", "git checkout -- docs/other.md", "mkdir docs/new",
+             "python3 -c \"print('docs/other.md')\"", "readlink docs/notes.md", "realpath docs/notes.md")
+
+    def test_a_link_operand_of_any_writer_asks(self):
+        for command in self.WRITERS:
+            self.assertEqual(permission(event_for("Bash", self.proj, command=command)), "ask", command)
+
+    def test_read_only_programs_and_ordinary_paths_stay_silent(self):
+        for command in self.QUIET:
+            self.assertIsNone(permission(event_for("Bash", self.proj, command=command)), command)
+
+    def test_the_caps_apply_to_the_new_words_too(self):
+        many = "tool " + " ".join("d/f%d" % n for n in range(65))
+        self.assertEqual(permission(event_for("Bash", self.proj, command=many)), "ask")
+        self.assertIsNone(permission(event_for("Bash", self.proj, command="tool " + " ".join("d/f%d" % n for n in range(64)))))
+        self.assertIsNone(permission(event_for("Bash", self.empty, command=many)))            # no project: nothing is resolved
+        import unittest.mock
+        with unittest.mock.patch.object(os, "readlink", side_effect=AssertionError("a path call on a very long word")):
+            self.assertEqual(permission(event_for("Bash", self.proj, command="tool > " + "a/" * 2500)), "ask")
+            self.assertIsNone(permission(event_for("Bash", self.proj, command="tool " + "a/" * 2500)))        # over 4096 characters: names nothing, skipped
+
+    def test_a_maze_among_generic_words_is_decided_in_time(self):
+        # the generic words go through the same bounded resolver (see LinkMaze); here a plain program names three of them
+        self.assertIsNone(permission(event_for("Bash", self.proj, command="tool docs/x docs/y docs/z")))
+
+
 class LinkMaze(unittest.TestCase):                                             # extra round, item 2: a repository full of tiny links
     URL = "http://203.0.113.9"
 

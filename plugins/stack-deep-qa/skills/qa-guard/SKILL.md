@@ -122,7 +122,10 @@ fails open when its own input is unreadable. It sees command text only, so a com
 time slips past it, and so does a scanner behind a launcher outside its table. The table covers `env`, `sudo`, `nohup`, `timeout`, `xargs`, `setsid`,
 `find -exec`, `su -c`, `proxychains`, `torsocks`, `parallel`, `systemd-run`, `builtin`, `exec`, `runuser`, `gdb --args`, `valgrind`, `screen` and the others of its `_WRAPPERS`, the
 `run`, `create` and `exec` of `docker`, `podman` and `nerdctl`, `compose run|exec`, and `kubectl exec ... -- COMMAND`; it does not cover `tmux`, `at`, `bwrap`, the program address of `socat` or a script that starts a
-scanner. Through `run` the guard's class check still applies to all of those.
+scanner. Reviews also found these unread: `ctr run`, `crictl exec`, `lxc` and `incus exec`, `lxc-attach`, `machinectl shell`, `systemd-nspawn`, `oc rsh`,
+`podman machine ssh`, `pkexec`, `coproc`, `perf record -o FILE COMMAND`, a scanner started by `kubectl create job --image=...`, `docker compose up SERVICE` or
+`docker stack deploy` (the image is in a file), and scanner text fed to a container's shell (`docker run -i alpine sh <<< 'nuclei ...'`). That list is what has been
+found, not a proof that nothing else is missing. Through `run` the guard's class check still applies to all of those.
 The hook also asks before text that a shell reads from a pipe or a here-string and that shows a scanner word, as typed and as
 decoded the way `echo -e`, `printf` and `$'...'` decode it, and it asks, unread, before a command text longer than 256 KiB. Shorter texts are read under the hook's own 5 s clock: a command it cannot finish reading in time asks with "too complex to read", because a hook that Claude Code times out counts as no decision. It has
 no exemption for the importers. The guard's class rule ignores a scanner name only in the arguments of the plugin's five importers
