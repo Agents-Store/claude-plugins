@@ -156,6 +156,42 @@ class AttachedCookieFlag(unittest.TestCase):                                  # 
         for raw in ("ffuf -bs 5", "ffuf -bs 5 -mc all", "ls -4lb x", "tool -#b x", "tool -LSsvkfsb x", "curl -4sb cookies.txt", "tool -sbs 5"):
             self.assertEqual(mask_text(raw), raw, raw)
 
+    def test_cookie_names_with_punctuation_after_a_grouped_flag(self):                # fix round 4, O1
+        for raw, want in (("curl -sb a+b=S1234567 http://x.example.test/", "curl -sb *** http://x.example.test/"),
+                          ("curl -vfba+b=S1234567 http://x.example.test/", "curl -vfb*** http://x.example.test/"),
+                          ("curl -sb sid[0]=S1234567", "curl -sb ***"), ("curl -sba+b=S1234567", "curl -sb***"),
+                          ("curl -sb x!y=S1234567", "curl -sb ***"), ("curl -sb a~b=S1234567", "curl -sb ***"),
+                          ("curl -sb a*b=S1234567", "curl -sb ***"), ("curl -sb a^b=S1234567", "curl -sb ***"),
+                          ("curl -sb a|b=S1234567", "curl -sb ***"), ("curl -sb a&b=S1234567", "curl -sb ***"),
+                          ("curl -sb a$b=S1234567", "curl -sb ***"), ("curl -4sb sid]=S1234567", "curl -4sb ***"),
+                          ("curl -sbsid[0]=S1234567", "curl -sb***"), ("curl -sbx!y=S1234567", "curl -sb***"),
+                          ("curl -Lba~b=S1234567", "curl -Lb***")):
+            self.assertEqual(mask_text(raw), want, raw)
+            self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), raw)
+            self.assertNotIn("S1234567", mask_text(raw))
+        for raw in ("ffuf -bs 5", "ls -4lb x", "tool -sb a+b", "tool -sb x[0]", "tool -sb! x"):         # no cookie shape: left alone
+            self.assertEqual(mask_text(raw), raw, raw)
+
+    def test_a_bare_glued_b_masks_a_name_with_percent_slash_or_colon(self):          # fix round 4, O1
+        for raw, want in (("curl -bsid%5B0%5D=S1234567 http://x.example.test/", "curl -b*** http://x.example.test/"),
+                          ("curl -ba/b:c=S1234567", "curl -b***"), ("curl -bs:1=S1234567", "curl -b***"),
+                          ("curl -b/x=S1234567", "curl -b***"), ("curl -bs%3A1=S1234567 -v", "curl -b*** -v"),
+                          ("curl -ba+b=S1234567", "curl -b***"), ("curl -bsid[0]=S1234567", "curl -b***"),
+                          ("curl -bsid=S1234567", "curl -b***"), ('curl -b"sid=S1234567"', "curl -b***"), ("curl -b'sid=S1234567'", "curl -b***")):
+            self.assertEqual(mask_text(raw), want, raw)
+            self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), raw)
+            self.assertNotIn("S1234567", mask_text(raw))
+        for raw in ("ffuf -bs 5", "ls -4lb x", "ffuf -bs 5 -mc all", "tool -bs:1 x", "tool -b/x y", "tool -b", "tool -bs", "x-b/x=1", "tool -b2 5"):
+            self.assertEqual(mask_text(raw), raw, raw)
+
+    def test_the_cookie_name_runs_are_masked_in_linear_time(self):                   # fix round 4: the name set grew, the cost must not
+        import time
+        for text in ("-b/" * (1 << 16), "-b/-b/" * (1 << 15) + "=", ("-b" + "a" * 63 + "/") * (1 << 11), "-sb" + "[" * (1 << 17), "-sb " + "a+" * (1 << 16),
+                     "-bsid" + "%5B" * (1 << 15), "-b+" * (1 << 16) + "x=1", ("-b!" + "=") * (1 << 15), "-" + "b" * (1 << 17) + "/=", " -b/" * (1 << 15)):
+            start = time.process_time()
+            mask_text(text)
+            self.assertLess(time.process_time() - start, 10.0, text[:12])
+
     def test_a_long_flag_run_is_masked_in_linear_time(self):
         import time
         for text in ("-" + "b" * (1 << 17), "-" + "sb" * (1 << 16) + " x=1", "-sb " + "sid=a " * (1 << 14), " -sb" * (1 << 15), "-" + "4" * (1 << 17) + "b x=1",

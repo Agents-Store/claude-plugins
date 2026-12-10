@@ -10,8 +10,8 @@ starts (`command_names`) and as a whole argv word anywhere (a launcher this modu
 only inside a longer string is it prose.
 
 Two kinds of word are data and not a tool: every argument of the plugin's own read-only importers (`READ_ONLY_SCRIPTS`: they
-read files and send nothing, and `--tool nuclei` is only a label; only the file of this plugin counts, found by its real path under
-its `skills/` folder, never a script of the same name elsewhere), and the value of a container's path option (`docker run -v
+read files and send nothing, and `--tool nuclei` is only a label; only the file of this plugin counts, found by its real path and matched against the five exact paths under
+the plugin root (`IMPORTER_PATHS`), never a script of the same name elsewhere, not even under `skills/`), and the value of a container's path option (`docker run -v
 DIR:/zap/wrk`, `-w`, `--mount`: ZAP's working folder is named like a load tool).
 
 A command that runs a command string `tool_of` cannot read (a container command that is a shell,
@@ -440,17 +440,25 @@ def _named_class(word: str, at_command: bool = False) -> Optional[str]:
     return TOOL_MIN_CLASS[key]
 
 
-_SKILLS_DIR = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir))
+_PLUGIN_ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir, os.pardir))
+# The five importers by their exact path under the plugin root: a file of the same name anywhere else under `skills/` is just a script.
+IMPORTER_PATHS: FrozenSet[str] = frozenset((
+    "skills/security-qa/scripts/dast_import.py", "skills/security-qa/scripts/static_import.py", "skills/api-qa/scripts/api_results.py",
+    "skills/web-qa/scripts/pw_results.py", "skills/web-qa/scripts/heal_check.py"))
+_MAX_PATH_WORD = 4096          # `realpath` takes quadratic time on a long word: a longer one is never looked at
 
 
 def _is_plugin_script(word: str) -> bool:
-    """Whether `word` names one of this plugin's own read-only scripts: a file whose real path (links followed, a relative name read
-    from the folder the command runs in) lies under this plugin's `skills/` folder and is named in `READ_ONLY_SCRIPTS`."""
+    """Whether `word` names one of this plugin's five read-only importers: a file whose real path (links followed, a relative name read from the
+    folder the command runs in) is one of `IMPORTER_PATHS` under the plugin root. A word longer than `_MAX_PATH_WORD` characters is no importer."""
+    if len(word) > _MAX_PATH_WORD:
+        return False
     try:
         real = os.path.realpath(word)
     except (OSError, ValueError):
         return False
-    return (real.startswith(_SKILLS_DIR + os.sep) and os.path.basename(real) in READ_ONLY_SCRIPTS and os.path.isfile(real))
+    root = _PLUGIN_ROOT + os.sep
+    return real.startswith(root) and real[len(root):].replace(os.sep, "/") in IMPORTER_PATHS and os.path.isfile(real)
 
 
 def _data_words(words: List[str]) -> FrozenSet[int]:

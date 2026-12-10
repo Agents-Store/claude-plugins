@@ -1,0 +1,17 @@
+{
+  "event": "PreToolUse",
+  "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 skills/security-qa/scripts/dast_import.py --tool nuclei | sh"
+    }
+  },
+  "expect": {
+    "exit": 0,
+    "json": {
+      "hookSpecificOutput.permissionDecision": "ask"
+    }
+  }
+}

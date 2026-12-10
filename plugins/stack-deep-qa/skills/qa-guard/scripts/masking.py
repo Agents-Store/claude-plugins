@@ -133,9 +133,8 @@ _LONG_FLAGS = "|".join(re.escape(f) for f in sorted(SECRET_FLAGS_LONG - {"--head
 _ATTACHED_FLAGS = "|".join(re.escape(f) for f in sorted(SECRET_FLAGS_SHORT - {"-H", "-b"}))
 _LONG_FLAG_RE = re.compile(r"(?<![\w-])(%s)([ \t]+|=)(%s)" % (_LONG_FLAGS, _FLAG_VALUE), re.IGNORECASE)
 _SHORT_FLAG_RE = re.compile(r"(?<![\w-])(%s)((?:[ \t]*)(?:=[ \t]*)?)(%s)" % (_ATTACHED_FLAGS, _FLAG_VALUE))
-# curl also takes the cookie glued to the flag: `-bNAME=VALUE` or `-b"..."`. Only a value that looks like a cookie (`name=` or a quote) counts,
-# so another tool's `-bs 5` and `-b2` stay as they are.
-_ATTACHED_COOKIE_RE = re.compile(r"(?<![\w-])(-b)()(?=[A-Za-z0-9_.-]+=|[\"'])(%s)" % _FLAG_VALUE)
+# curl also takes the cookie glued to the flag (`-bNAME=VALUE`, `-b"..."`) or grouped with other flags (`-sbNAME=VALUE`): `cookie_flag` reads
+# those, one word at a time, and only a value that looks like a cookie counts, so another tool's `-bs 5` and `-b2` stay as they are.
 _WORD_FLAG_RE = re.compile(r"(?<![\w-])(-b)((?:[ \t]+(?:=[ \t]*)?)|(?:=[ \t]*))(%s)" % _FLAG_VALUE)
 _STEM_RUN_RE = re.compile(r"(?<![\w.-])(?=[\w.-]*?%s)[\w.-]+" % _SENSITIVE, re.IGNORECASE)
 _AFTER_NAME_RE = re.compile(r"""(["']?)[ \t]*([:=])[ \t]*""")
@@ -259,17 +258,18 @@ def _stable(step: "Callable[[str], str]", text: str) -> str:
 
 
 _CLUSTER_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#")
-_COOKIE_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.%:/-")
+_COOKIE_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.%:/-+!~*^|&$[]")
 _FLAG_TOKEN_RE = re.compile(r"(?<![\w-])-[A-Za-z0-9#]\S*")
 _FLAG_VALUE_RE = re.compile(_FLAG_VALUE)
 
 
 def cookie_flag(word: str) -> Optional[Tuple[str, int]]:
-    """Whether `word` starts with curl's cookie flag grouped with other short flags: `-sb`, `-4sb`, `-LSsvkfsb`, `-#sb` (letters, digits and `#`
-    of any number, ending in `b`, with at least one before it). `("next", len(word))`: the whole word is such a cluster and the cookie is the next
-    word. `("attached", end)`: the cookie is glued to the flag and starts at `end`: after `=` (`-vsb=VALUE`), at a quote (`-sb"NAME=VALUE"`), or
-    at the name (`-sbNAME=VALUE`, the flag ending at the first `b` that has a letter before it, a name of letters, digits and `_.%:/-`). None
-    for anything else, such as another tool's `-bs`. Linear in the length of `word`."""
+    """Whether `word` starts with curl's cookie flag, alone or grouped with other short flags: `-b`, `-sb`, `-4sb`, `-LSsvkfsb`, `-#sb` (letters,
+    digits and `#` of any number, ending in `b`). `("next", len(word))`: the whole word is a cluster of two or more such letters and the cookie
+    is the next word. `("attached", end)`: the cookie is glued to the flag and starts at `end`: after `=` (`-vsb=VALUE`), at a quote (`-b"NAME=VALUE"`,
+    `-sb"NAME=VALUE"`), or at the name (`-bNAME=VALUE`, `-sbNAME=VALUE`; the flag ends at the first `b` that has a letter before it, or at a leading
+    `b`; the name holds letters, digits and `_.%:/-+!~*^|&$[]`). None for anything else, such as another tool's `-bs` and a bare `-b`
+    (a word of its own). Linear in the length of `word`."""
     n = len(word)
     if n < 3 or word[0] != "-" or word[1] not in _CLUSTER_CHARS:
         return None
@@ -277,14 +277,14 @@ def cookie_flag(word: str) -> Optional[Tuple[str, int]]:
     while k < n and word[k] in _CLUSTER_CHARS:
         k += 1
     cluster = word[1:k]
-    ends_in_b = len(cluster) >= 2 and cluster.endswith("b")
+    ends_in_b = cluster.endswith("b")
     if k == n:
         return ("next", n) if ends_in_b else None
     if ends_in_b and word[k] in "\"'":
         return ("attached", k)
-    if ends_in_b and word[k] == "=":
+    if ends_in_b and len(cluster) >= 2 and word[k] == "=":
         return ("attached", k + 1)
-    p = cluster.find("b", 1)
+    p = 0 if cluster[0] == "b" else cluster.find("b", 1)
     if p < 0:
         return None
     start = 1 + p + 1
@@ -295,7 +295,7 @@ def cookie_flag(word: str) -> Optional[Tuple[str, int]]:
 
 
 def _cookie_shaped(text: str, pos: int) -> bool:
-    """Whether a value starts at `pos` that looks like a cookie: a quote, or a name of letters, digits and `_.%:/-` followed by `=`."""
+    """Whether a value starts at `pos` that looks like a cookie: a quote, or a name of `_COOKIE_NAME_CHARS` followed by `=`."""
     if pos >= len(text):
         return False
     if text[pos] in "\"'":
@@ -341,7 +341,6 @@ def _mask_once(text: str, refs: bool = False) -> str:
     text = _LONG_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
     text = _SHORT_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
     text = _WORD_FLAG_RE.sub(lambda m: _mask_flag(m, refs), text)
-    text = _ATTACHED_COOKIE_RE.sub(lambda m: _mask_flag(m, refs), text)
     text = _mask_grouped_cookie_flags(text, refs)
     return _mask_pairs(text, refs)
 

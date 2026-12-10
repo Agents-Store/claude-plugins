@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
 import tools
@@ -332,6 +333,39 @@ class Names(unittest.TestCase):                                                 
         # the first appearance is the program: a planted copy first, the real one after it, is not read as data
         real = str(SECQA / "dast_import.py")
         self.assertEqual(required_class(["python3", "/tmp/dast_import.py", real, "--tool", "nuclei"]), "active-scan")
+
+    def test_only_the_five_importers_at_their_exact_paths_are_trusted(self):        # fix round 4, Important 3b
+        import unittest.mock
+        self.assertEqual(tools.IMPORTER_PATHS, frozenset((
+            "skills/security-qa/scripts/dast_import.py", "skills/security-qa/scripts/static_import.py", "skills/api-qa/scripts/api_results.py",
+            "skills/web-qa/scripts/pw_results.py", "skills/web-qa/scripts/heal_check.py")))
+        for path in sorted(tools.IMPORTER_PATHS):                                   # every listed path is a file of this plugin
+            self.assertTrue((PLUGIN / path).is_file(), path)
+            self.assertTrue(tools._is_plugin_script(str(PLUGIN / path)), path)
+        with tempfile.TemporaryDirectory() as root:
+            for rel in sorted(tools.IMPORTER_PATHS) + ["skills/zz/dast_import.py", "skills/security-qa/dast_import.py", "skills/security-qa/scripts/x/dast_import.py",
+                                                       "skills/api-qa/scripts/dast_import.py", "skills/security-qa/scripts/api_results.py"]:
+                path = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                open(path, "w").close()
+            with unittest.mock.patch.object(tools, "_PLUGIN_ROOT", os.path.realpath(root)):
+                for rel in sorted(tools.IMPORTER_PATHS):
+                    self.assertTrue(tools._is_plugin_script(os.path.join(root, rel)), rel)
+                for rel in ("skills/zz/dast_import.py", "skills/security-qa/dast_import.py", "skills/security-qa/scripts/x/dast_import.py",
+                            "skills/api-qa/scripts/dast_import.py", "skills/security-qa/scripts/api_results.py"):
+                    self.assertFalse(tools._is_plugin_script(os.path.join(root, rel)), rel)       # a name from the list, anywhere else under skills/
+                    self.assertEqual(required_class(["python3", os.path.join(root, rel), "--tool", "nuclei"]), "active-scan", rel)
+                self.assertIsNone(required_class(["python3", os.path.join(root, "skills/security-qa/scripts/dast_import.py"), "--tool", "nuclei"]))
+
+    def test_no_path_call_runs_on_a_very_long_word(self):                           # fix round 4, ruling 2
+        import unittest.mock
+        with unittest.mock.patch.object(os.path, "realpath", side_effect=AssertionError("realpath on a long word")):
+            self.assertFalse(tools._is_plugin_script("/tmp/" + "a/" * 3000 + "dast_import.py"))
+            self.assertEqual(required_class(["python3", "/tmp/" + "a/" * 3000 + "dast_import.py", "--tool", "nuclei"]), "active-scan")
+        start = time.process_time()
+        for pad in ("/tmp/" + "a/" * 300000, "../" * 200000, "./" * 300000):
+            self.assertEqual(required_class(["python3", pad + "dast_import.py", "--tool", "nuclei"]), "active-scan")
+        self.assertLess(time.process_time() - start, 5.0)
 
     def test_a_scanner_next_to_an_importer_is_still_caught(self):                    # plan 3: narrow, not a general relaxation
         dast = str(SECQA / "dast_import.py")

@@ -895,6 +895,17 @@ class Redaction(unittest.TestCase):
         self.assertEqual(qa_guard.redact_argv(["tool", "-sb", "x"]), ["tool", "-sb", "x"])
         self.assertEqual(qa_guard.redact_argv(["curl", "-4s", "x"]), ["curl", "-4s", "x"])
 
+    def test_cookie_names_with_punctuation_are_hidden_in_argv(self):                  # fix round 4, O1
+        for glued, shown in (("-sba+b=abc123456", "-sb***"), ("-vfba+b=abc123456", "-vfb***"), ("-sbsid[0]=abc123456", "-sb***"),
+                             ("-sbx!y=abc123456", "-sb***"), ("-sba~b=abc123456", "-sb***"), ("-sba*b=abc123456", "-sb***"),
+                             ("-Lba^b=abc123456", "-Lb***"), ("-sba|b=abc123456", "-sb***"), ("-sba&b=abc123456", "-sb***"),
+                             ("-4sba$b=abc123456", "-4sb***"), ("-sbsid%5B0%5D=abc123456", "-sb***"), ("-sba/b:c=abc123456", "-sb***")):
+            self.assertEqual(qa_guard.redact_argv(["curl", glued, "http://x.example.test/"]), ["curl", shown, "http://x.example.test/"], glued)
+        self.assertEqual(qa_guard.redact_argv(["curl", "-sb", "sid[0]=abc123456"]), ["curl", "-sb", "***"])
+        self.assertEqual(qa_guard.redact_argv(["curl", "-bsid%5B0%5D=abc123456"]), ["curl", "-b***"])
+        self.assertEqual(qa_guard.redact_argv(["ffuf", "-bs", "5"]), ["ffuf", "-bs", "5"])
+        self.assertEqual(qa_guard.redact_argv(["ls", "-4lb", "x"]), ["ls", "-4lb", "x"])
+
     def test_assignments_bearer_basic_and_userinfo(self):
         self.assertEqual(qa_guard.redact_argv(["API_KEY=zzz", "SESSION_ID=1", "PATH=/bin", "--x-token=t"]),
                          ["API_KEY=***", "SESSION_ID=***", "PATH=/bin", "--x-token=***"])

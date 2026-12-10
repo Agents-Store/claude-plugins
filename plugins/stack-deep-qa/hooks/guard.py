@@ -14,8 +14,9 @@ converted for another agent and its scripts move. Its tokenizer is `hook_tokens.
 that holds this file (the converter copies every file under `hooks/`). Every pattern here runs in linear time on
 hostile input (no unbounded run before something that can fail), the command text is read by a
 tokenizer of its own because `shlex` takes quadratic time on a long word, and a work budget bounds
-the nested command strings, container commands and wrapper chains it unpacks. The hook never exits
-non-zero and prints either one JSON object or nothing.
+the nested command strings, container commands and wrapper chains it unpacks. A command text longer than `MAX_COMMAND_CHARS` is not
+read at all: the hook asks at once, because a decision that outlasts Claude Code's 10 s timeout counts as no decision. No path function runs
+on a word of the command. The hook never exits non-zero and prints either one JSON object or nothing.
 """
 from __future__ import annotations
 
@@ -78,6 +79,8 @@ UNREADABLE_MESSAGE = ("stack-deep-qa: could not read this command; confirm it do
 CONSENT_MESSAGE = ("stack-deep-qa: --yes is the human's consent to install, download or write into the project; "
                    "the human confirms it.")
 DRIVER_MESSAGE = "stack-deep-qa: drive the browser through qa_guard.py run, so scope, rate limit and ledger apply."
+TOO_LONG_MESSAGE = "stack-deep-qa: this command is too long to read; confirm it does not run a scanner around the guard."
+MAX_COMMAND_CHARS = 1 << 20                  # a longer command text asks at once, unread (the hook's own timeout is 10 s)
 
 # script basename -> the subcommand whose `--yes` is the human's consent (the three commands the skills document)
 CONSENT: Dict[str, str] = {"provision.py": "install", "static_scan.py": "update-db", "codify.py": "write"}
@@ -88,26 +91,24 @@ _DRIVER_FILE_RE = re.compile(r"playwright-cli\.[cm]?[jt]s", re.IGNORECASE)    # 
 STDIN_SAFE_MODULES: FrozenSet[str] = frozenset(("json.tool",))
 _SCRIPT_RUNNERS = frozenset(("node", "nodejs", "bun", "deno", "tsx", "ts-node"))
 
-# The plugin's own scripts that read result files and send nothing (the same set as `tools.READ_ONLY_SCRIPTS`, held by a test): the
-# scanner names in their arguments (`--tool nuclei`, `--dir .../nuclei`) are labels and folders. The pipeline-to-shell check skips them
-# in a command the tokenizer parsed from the typed text, when the importer is the program that runs; nowhere else.
-READ_ONLY_SCRIPTS: FrozenSet[str] = frozenset(
-    name + suffix for name in ("dast_import", "static_import", "api_results", "pw_results", "heal_check") for suffix in (".py", ""))
-# One backslash escape as `$'...'`, `printf` and `echo -e` read it: `\xH`/`\xHH`, `\uH`..`\uHHHH`, `\UH`..`\UHHHHHHHH`, an octal number (`\nnn`, 1 to 3
-# digits for printf and `$'...'`; echo takes `\0` and up to 3 more digits), or any other single character. Each match consumes at least two characters.
-_ESCAPE_RES = (
-    re.compile(r"\\(?:x(?P<x>[0-9a-fA-F]{1,2})|u(?P<u>[0-9a-fA-F]{1,4})|U(?P<U>[0-9a-fA-F]{1,8})|(?P<o>0[0-7]{0,3})|(?P<c>.))", re.DOTALL),   # echo -e
-    re.compile(r"\\(?:x(?P<x>[0-9a-fA-F]{1,2})|u(?P<u>[0-9a-fA-F]{1,4})|U(?P<U>[0-9a-fA-F]{1,8})|(?P<o>[0-7]{1,3})|(?P<c>.))", re.DOTALL),     # printf, $'...'
-)
+# One backslash escape as `$'...'`, `printf`, `printf %b` and `echo -e` read it: `\xH`/`\xHH`, `\uH`..`\uHHHH`, `\UH`..`\UHHHHHHHH`, an octal number, or any other
+# single character. The octal forms differ: `printf` and `$'...'` take `\nnn` (1 to 3 digits); `echo -e` takes `\0` and up to 3 more digits; `printf %b` (and
+# the `echo` of dash, which has no `-e`) takes both in one text, `\0nnn` and `\nnn`. Each match consumes at least two characters.
+_ESCAPE_HEAD = r"\\(?:x(?P<x>[0-9a-fA-F]{1,2})|u(?P<u>[0-9a-fA-F]{1,4})|U(?P<U>[0-9a-fA-F]{1,8})|(?P<o>%s)|(?P<c>.))"
+_ESCAPE_RES = {
+    "echo": re.compile(_ESCAPE_HEAD % "0[0-7]{0,3}", re.DOTALL),
+    "printf": re.compile(_ESCAPE_HEAD % "[0-7]{1,3}", re.DOTALL),
+    "b": re.compile(_ESCAPE_HEAD % "0[0-7]{0,3}|[1-7][0-7]{0,2}", re.DOTALL),
+}
 _ESCAPE_CHARS = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\",
                  "'": "'", '"': '"', "?": "?"}
 
 
-def _decode_escapes(text: str, echo: bool) -> str:
-    """`text` with its backslash escapes decoded the way a shell would (`echo -e` when `echo`, else `printf` and `$'...'`): a character
-    that has no escape stays as typed, a decoded NUL or a code above U+10FFFF becomes a space, and everything else is the character the shell
-    would produce, so that a typed `\\n`, `\\x0a`, `\\012`, `\\u0a` or `\\073` is a break and `\\nuclei` is a newline and `uclei`. The caller scans
-    the typed text as well: a decoder never replaces what was written. Linear: every match consumes at least two characters."""
+def _decode_escapes(text: str, style: str) -> str:
+    """`text` with its backslash escapes decoded the way a shell would (`style`: `echo` for `echo -e`, `printf` for `printf` and `$'...'`, `b` for
+    `printf %b`): a character that has no escape stays as typed, a decoded NUL or a code above U+10FFFF becomes a space, and everything else is the
+    character the shell would produce, so that a typed `\\n`, `\\x0a`, `\\012`, `\\u0a` or `\\073` is a break and `\\nuclei` is a newline and `uclei`. The caller
+    scans the typed text as well: a decoder never replaces what was written. Linear: every match consumes at least two characters."""
     if "\\" not in text:
         return text
 
@@ -117,14 +118,22 @@ def _decode_escapes(text: str, echo: bool) -> str:
             return _ESCAPE_CHARS.get(value, match.group(0))
         code = int(value, 8 if kind == "o" else 16)
         return " " if code == 0 or code > 0x10FFFF else chr(code)
-    return _ESCAPE_RES[0 if echo else 1].sub(one, text)
+    return _ESCAPE_RES[style].sub(one, text)
 
 
 def _text_variants(text: str) -> Tuple[str, ...]:
-    """The text as typed, then as `echo -e` and as `printf` decode it (the same text when it has no backslash)."""
+    """The text as typed, then as `echo -e`, `printf` and `printf %b` decode it; a view that equals an earlier one is dropped (the text has no
+    backslash, or the styles agree on it), so it is scanned once."""
     if "\\" not in text:
         return (text,)
-    return (text, _decode_escapes(text, True), _decode_escapes(text, False))
+    views = [text]
+    for style in ("echo", "printf", "b"):
+        view = _decode_escapes(text, style)
+        if view not in views:
+            views.append(view)
+    return tuple(views)
+
+
 _MAX_UNWRAP = 32
 _STATE_DIR = ".deep-qa"
 _SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"))
@@ -643,40 +652,6 @@ def _scanner_word(word: str) -> bool:
     return name in ATTACK_TOOLS or name in ZAP_IMAGES
 
 
-# The plugin's `skills/` folder, from this file's own place (`<plugin>/hooks/guard.py`): the only place a read-only importer may be.
-_SKILLS_DIR = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "skills"))
-
-
-def _is_plugin_script(word: str, cwd: Optional[str]) -> bool:
-    """Whether `word` is one of the plugin's read-only importers by its real path: links followed, a relative name read from `cwd` (the
-    working directory the hook is told about, else the hook's own), the file under the plugin's `skills/` folder and named in `READ_ONLY_SCRIPTS`."""
-    try:
-        real = os.path.realpath(os.path.join(cwd, word) if cwd else word)
-    except (OSError, ValueError):
-        return False
-    return real.startswith(_SKILLS_DIR + os.sep) and os.path.basename(real) in READ_ONLY_SCRIPTS and os.path.isfile(real)
-
-
-def _importer_words(words: List[str], cwd: Optional[str] = None) -> int:
-    """How many trailing words of the command `words` are the arguments of one of the plugin's read-only importers that the command
-    runs (`python3 dast_import.py ARGS`, behind any wrapper `_peel` unwraps); 0 when the program is anything else, when the script is not the
-    plugin's own file (`_is_plugin_script`: a script of the same name elsewhere, `python3 -m dast_import`), or when the command has a redirection
-    (a here-string would feed text to it). Only a command the tokenizer parsed is read this way: a word in a string that is handed to a shell is
-    text, and any scanner name in it asks."""
-    if any(_is_redirect(word) for word in words):
-        return 0
-    try:
-        peel = _peel(words, [4 * len(words) + 4096])
-    except _Budget:
-        return 0
-    if peel.name not in READ_ONLY_SCRIPTS or peel.children or peel.strings:
-        return 0
-    for index, word in enumerate(words):                                 # the first word of that name is the script the command runs
-        if _base(word) == peel.name:
-            return len(words) - index - 1 if _is_plugin_script(word, cwd) else 0
-    return 0
-
-
 def _mentions_scanner(text: str) -> bool:
     """Whether a scanner name (an ambiguous one too) stands anywhere in `text`; a typed escape of a line break or a semicolon (`\\n`,
     `\\x0a`, `\\012`, `\\u000a`, `\\073`) counts as one."""
@@ -802,7 +777,7 @@ def _reads_script_from_stdin(peel: _Peel) -> bool:
     return False
 
 
-def _scan(command: str, net: bool = True, blind: bool = False, cwd: Optional[str] = None) -> _Scan:
+def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
     """Read `command`. With `net`, a text the tokenizer stops on (an unclosed quote, group or trailing backslash) is
     also read line by line like a heredoc text body, comments ignored: a line that starts with a scanner asks (ruling T4-r6)."""
     result = _Scan()
@@ -854,10 +829,9 @@ def _scan(command: str, net: bool = True, blind: bool = False, cwd: Optional[str
                 elif _reads_script_from_stdin(peeled[id(words)]):
                     result.scanner_line = result.scanner_line or chain_scanner
                     result.consent_line = result.consent_line or chain_consent
-                # a read-only importer's arguments are data, in a command the tokenizer parsed from the text the agent typed (depth 0) and
-                # nowhere else: a string, heredoc or here-string that reaches a shell is text, and any scanner name in it asks
-                shown = words[:len(words) - _importer_words(words, cwd)] if depth == 0 and kind == "text" else words
-                for word in shown:
+                # every word counts, the plugin's own importers included: nothing that a pipe feeds to a shell is data (the words of a
+                # parsed command are never what decides it; only this pipeline-to-shell check and the unreadable texts read them as text)
+                for word in words:
                     chain_scanner = chain_scanner or _mentions_scanner(word)
                     chain_consent = chain_consent or any(
                         _base(piece) in CONSENT for piece in _NAMES_SPLIT_RE.split(word) if piece)
@@ -1084,8 +1058,9 @@ def decide(event: object) -> Optional[Dict[str, object]]:
         command = tool_input.get("command")
         if not isinstance(command, str) or not command:
             return None
-        cwd = event.get("cwd")
-        scan = _scan(command, cwd=cwd if isinstance(cwd, str) and cwd else None)
+        if len(command) > MAX_COMMAND_CHARS:                    # fail closed: a text this long is not read, and reading it must never outlast the 10 s timeout
+            return _output("ask", TOO_LONG_MESSAGE)
+        scan = _scan(command)
         found = _direct_attack(scan)
         if found is not None:
             return _output("deny", DENY_MESSAGE.format(found))
