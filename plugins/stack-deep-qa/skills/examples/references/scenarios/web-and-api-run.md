@@ -6,7 +6,7 @@ works from the project root (the guard hook looks for `.deep-qa/` in the session
 `--root` is needed. Demo data only; outputs are abbreviated and `...` marks what is left out. The scope is already
 saved as `.deep-qa/scope.yml` with a `sandbox-host` target for the loopback host and one role per test account,
 each a `${VAR}` reference. This scenario has two confirmations from the human: the scope (step 3) and the branch
-of regression tests (step 9). The tools are provisioned already.
+of regression tests (step 10). The tools are provisioned already.
 
 ## 1. Doctor and the provisioned tools
 

@@ -24,7 +24,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/role_matrix.py" --root "$ROOT" check --run 
    earlier list, `--no-privileged` clears it.
 2. `own` records, once per role and object, which object that role owns: the object the operation addresses and its id. The id comes
    from the sandbox seed or from an object a flow created (read it from the flow's own response, never guess). Recording the same
-   role and object again replaces the id. Do this for at least two roles; one role gives no foreign actor.
+   role and object again replaces the id. Do this for at least two roles: with one role the only foreign actor is `anonymous`, so a run covers no role against another role. Anonymous is always a foreign actor, because it owns nothing.
 3. `show` prints the roles, operations, owners and counts, and `coverage` (see below); `--cells` adds every cell.
 4. `run` sends the cells. `check` sends one cell's actor and owner again.
 
@@ -96,6 +96,10 @@ Schema `deep-qa/role-matrix@1`. Every key below is required and no other key is 
   foreign cells expect `allow`, so an admin that reads or changes other roles' objects is not a leak, while every other role and
   anonymous still expect `deny`. Name the privileged roles when you build: without it every admin cell is a `leak` and its
   candidate replays "reproduce" trivially. The list is validated on read like the rest, and the cells stay derived from it.
+  **Privilege is per role, not per operation.** A role that is privileged for reads is expected to be served every operation on
+  other roles' objects, writes included, so its write cells expect `allow` and a write that it should not be allowed (a support role
+  that may read orders but not delete them) is not reported as `bfla`. Name a role privileged only when it may do all of it, and say in the report
+  that the privileged roles' write access was not tested.
 - A cell id is `M-` and 8 hex digits of the sha256 of `operation|actor|object|owner`: it does not change when an owner's id changes.
 - Only an operation with exactly one path parameter has cells (one id fills one parameter). An operation with several is a row
   that never has a cell; `build` counts them as `multi_parameter_rows_without_cells`, and `own` refuses them with exit 2.

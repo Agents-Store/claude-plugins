@@ -1,9 +1,10 @@
 # Scanners
 
-Seven tools, all read-only over the project, none with a network. Versions come only from `tools.lock.json`; nothing is
+Seven static tools, all read-only over the project, none with a network, then the dynamic scanners of
+[Dynamic scanners](#dynamic-scanners) at the end. Versions come only from `tools.lock.json`; nothing is
 installed or downloaded without the human's yes. Every flag below was read in the source or the documentation of the
-pinned tag (a shallow clone of the tag). The first live run of every tool was task 3 of plan 3; what it confirmed and what
-it changed is listed at the end.
+pinned tag (a shallow clone of the tag). The first live run of every static tool was task 3 of plan 3; what it confirmed and what
+it changed is listed at the end of the static part.
 
 Every container gets `HOME=/tmp` (the root is read-only and a user without a passwd entry has `/` as its home) and
 `DO_NOT_TRACK=1`. `scanner_argv` builds each command; `static_scan.py plan` and `run` use it.
@@ -87,3 +88,21 @@ password; Opengrep's `snippet`, `codeFlows` and `fixes` quote the matched code. 
 ## Still open
 
 - A killed scan leaves its container running until `--rm` fires: the runner kills the `docker` client on a timeout.
+
+## Dynamic scanners
+
+They send traffic to a running target, so each one is class `active-scan` or higher for the guard, runs in a container whose only
+network is the run's forwarder or its internal egress network ([network](network.md)), and leaves `DAST-` candidates
+(`dast_import.py`) that a replay must reproduce twice before they are findings. Each has its own reference with the flags, the
+facts checked at the pin and what the live runs showed; none of them is a static scanner, and none is installed without the human's yes.
+
+| Tool (pin, licence) | Lock entry | Guard class | What it does | Reference |
+|---|---|---|---|---|
+| ZAP 2.17.1, Apache-2.0, image by digest | `zap` | `active-scan`, always | Automation Framework plan: OpenAPI and GraphQL imports, spider, passive scan, active scan; two reports | [zap](zap.md) |
+| Nuclei 3.11.1, MIT, image by digest, with nuclei-templates 10.5.4, MIT | `nuclei`, `nuclei-templates` | `active-scan` | `-dast` templates on a spec's or a list's requests, offline, no callback server | [nuclei](nuclei.md) |
+| dalfox 3.3.0, MIT, image by digest | `dalfox` | `exploit`, with `capability_level: L2` | confirms a reflected-XSS candidate on its one URL and parameter; no remote payloads, no blind callbacks | [confirmation](confirmation.md) |
+| Squid 7.2 (image tag; the binary reports 7.7), GPL-2.0-or-later, image by digest | `squid` | none: it is not a scanner | the per-run egress allow-list proxy of a target outside the sandbox | [network](network.md) |
+
+Squid is GPL software that runs only as a downloaded image; nothing of it is committed. No sqlmap and no Strix: a SQL injection is
+confirmed by re-running the scanner that found it, on the single URL with the single rule. Telemetry and update checks are off for
+every one of them (`-silent -notel` for ZAP, `-duc` for Nuclei; dalfox contacts only the target).

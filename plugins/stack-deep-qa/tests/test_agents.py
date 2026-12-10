@@ -173,5 +173,44 @@ class Agents(unittest.TestCase):
             self.assertNotIn(script, text, script)
 
 
+    def test_agent_descriptions_fit_the_converter_limit(self):             # ledger 450: at most 1024 characters, still two examples
+        for name in TOOLS:
+            meta, _body = frontmatter(AGENTS / (name + ".md"))
+            description = meta["description"]
+            self.assertLessEqual(len(description), 1024, "%s: %d characters" % (name, len(description)))
+            self.assertGreaterEqual(description.count("<example>"), 2, name)
+            self.assertEqual(description.count("<example>"), description.count("</example>"), name)
+            for example in re.findall(r"<example>(.*?)</example>", description, re.S):
+                self.assertIn("user:", example, name)
+                self.assertIn("assistant:", example, name)
+
+    def test_the_explorer_runs_the_dynamic_scanners_and_leaves_candidates_only(self):
+        text = " ".join(body_of("explorer").split())
+        for needle in ("`security`", "zap_cmd.py", "nuclei_cmd.py", "dast_import.py", "role_matrix.py", "--target", "active-scan",
+                       "candidates only", "needs the human's yes", "`DAST-`"):
+            self.assertIn(needle, text, needle)
+        self.assertNotIn("dast_cmd.py", text)                                 # replaying and confirming is the verifier's
+        self.assertNotIn("findings.py", text)
+        self.assertNotIn("static_import.py", text)
+        for line in re.findall(r"^python3 .*$", body_of("explorer"), re.M):
+            if "zap_cmd.py" in line or "nuclei_cmd.py" in line:
+                self.assertIn("--target", line)
+        self.assertIn("The `security` surface is the dynamic half", text)
+
+    def test_the_verifier_names_everything_it_reads_and_how_a_refused_replay_looks(self):     # ledger 385, 389, 393
+        text = " ".join(body_of("verifier").split())
+        for needle in ("the replay's own output", "the Hurl file the replay wrote", "`report.json`",
+                       "one attempt at a time", "runs all three attempts in one call", "hides the replay's own exit code",
+                       "run the replay command alone"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_triager_keeps_its_scope_and_leaves_dynamic_candidates_to_the_verifier(self):
+        text = " ".join(body_of("triager").split())
+        self.assertIn("security-static.json", text)
+        self.assertNotIn("DAST-", text)
+        self.assertNotIn("dast_cmd.py", text)
+        self.assertNotIn("zap_cmd.py", text)
+
+
 if __name__ == "__main__":
     unittest.main()

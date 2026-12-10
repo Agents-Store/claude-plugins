@@ -6,8 +6,8 @@ description: "Deep QA and security testing of a whole application, as a careful 
 # deep-qa
 
 Runs one deep QA pass over a project: finds its surfaces, drafts a scope for the human, checks what
-this machine can test, plans the run, drives the web, API and static security surfaces in a local sandbox,
-verifies what they find, records findings and writes the report. The human writes the scope; the guard
+this machine can test, plans the run, drives the web, API and security surfaces (static and dynamic) in a local sandbox
+or against a staging host, verifies what they find, records findings and writes the report. The human writes the scope; the guard
 ([qa-guard](../qa-guard/SKILL.md)) enforces it for every action above `observe`. The steps in order are in
 [Run](#run).
 
@@ -124,7 +124,23 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/flows.py" list --run "$RUN" --json
 7. **Surfaces.** [web-qa](../web-qa/SKILL.md) and [api-qa](../api-qa/SKILL.md) drive the sandbox through the guard and
    leave candidates; [security-qa](../security-qa/SKILL.md) scans the code and leaves static candidates. Set each
    task `running`, then `done`; check the budget before each batch (see [Plan and budget](#plan-and-budget)).
-8. **Verification.** Every candidate is replayed from its evidence, up to three times, and stored with the numbers
+8. **Dynamic security.** After the surfaces and before verification, when a target is running: the run's sandbox, or a staging
+   host that the scope lists. ZAP and Nuclei scan one origin per run through the guard at class `active-scan`, in a container that
+   reaches only that origin (the sandbox through the forwarder, a staging host through the egress proxy), and leave `DAST-`
+   candidates; the role matrix of [api-qa](../api-qa/SKILL.md) leaves `API-` ones. Installing a scanner needs the human's yes
+   (step 4). The commands, the routes and the rules are in [security-qa](../security-qa/SKILL.md):
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../security-qa/scripts/zap_cmd.py" zap --run "$RUN" --target "$BASE" --mode baseline
+python3 "${CLAUDE_SKILL_DIR}/../security-qa/scripts/nuclei_cmd.py" nuclei --run "$RUN" --target "$BASE" --urls urls.txt
+python3 "${CLAUDE_SKILL_DIR}/../security-qa/scripts/dast_import.py" candidates --run "$RUN" --tool zap --dir "$OUT"
+python3 "${CLAUDE_SKILL_DIR}/../api-qa/scripts/role_matrix.py" run --run "$RUN" --base "$BASE"
+```
+
+   A project without a Compose file has no sandbox, so there is no local target to scan: a dynamic scan then needs a
+   `--target` of a staging host that the guard allows (an ownership proof, `active-scan` in the scope), and with none the
+   dynamic task is a skipped task with the reason `no running target`. Say so in the report; a scan that did not run is not a pass.
+9. **Verification.** Every candidate is replayed from its evidence, up to three times, and stored with the numbers
    that really reproduced. A candidate of any surface has an id (`API-`, `SEC-`, `DAST-` or `WEB-`):
 
 ```bash
@@ -133,7 +149,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --candidate "
 
    A web candidate is stored the same way, by its `WEB-` id and the numbers the verifier measured; no text of the page goes
    on a command line. Static candidates go through the triage of `security-qa`.
-9. **Codify.** Show the human `plan`, ask once whether to create the local branch with those regression tests, and
+10. **Codify.** Show the human `plan`, ask once whether to create the local branch with those regression tests, and
    run `write --yes` only after a yes:
 
 ```bash
@@ -141,19 +157,20 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/codify.py" plan --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/codify.py" write --run "$RUN" --yes
 ```
 
-10. **Report.** `report.py build` (see [Report](#report)): coverage, flows, blocked origins, static scanners, findings.
-11. **Sandbox down.** Removes this run's containers, volumes and forwarder, and nothing else:
+11. **Report.** `report.py build` (see [Report](#report)): coverage, flows, blocked origins, static scanners, findings.
+12. **Sandbox down.** Removes this run's containers, volumes and forwarder, and nothing else:
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
 ```
 
-12. **End.** `state.py end-run --run "$RUN"` after `ledger verify` (see [Report](#report)).
+13. **End.** `state.py end-run --run "$RUN"` after `ledger verify` (see [Report](#report)).
 
-**In Claude Code**, steps 6 to 8 use the plugin's agents. Dispatch one `explorer` per surface (web and api) in
-parallel; each gets `ROOT` (the project root), `RUN`, `SKILLS`, its `SURFACE` and that surface's facts (the base URL;
-for api the service, its container port, the spec and the roles). When the explorers are done, dispatch one `verifier`
-for the web flows and one for the API candidate ids; each gets `ROOT`, `RUN`, `SKILLS`, the flow or the candidate ids
+**In Claude Code**, steps 6 to 9 use the plugin's agents. Dispatch one `explorer` per surface (web, api and, when step 8 applies,
+security) in parallel; each gets `ROOT` (the project root), `RUN`, `SKILLS`, its `SURFACE` and that surface's facts (the base URL;
+for api the service, its container port, the spec and the roles; for security the target `BASE`, the spec or the URL list and the
+roles). When the explorers are done, dispatch one `verifier`
+for the web flows, one for the API candidate ids and one for the `DAST-` candidate ids; each gets `ROOT`, `RUN`, `SKILLS`, the flow or the candidate ids
 and `BASE`, the base URL its Hurl replays target (the forwarded API address from `sandbox.py ports`, or the scope's
 target outside the sandbox). The verifier is told which candidates to check, never what the explorer concluded.
 Dispatch the `triager` with `ROOT`, `RUN` and `SKILLS` once `static_scan.py` and `static_import.py candidates` have run.
@@ -202,7 +219,7 @@ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger append --ru
 
 The pipeline of a surface ([pipeline](references/pipeline.md): app model, flows, execution, verification,
 codification, top-up) belongs to the surface skills. Set a task to `running` when its surface starts and
-to `done` when it ends. This version has surface skills for `web`, `api` and the static half of `security`.
+to `done` when it ends. This version has surface skills for `web`, `api` and `security` (static and dynamic).
 A detected surface whose skill is not installed (the doctor reports `skill_installed`), or that this version does
 not cover (`android`, `ios`, `mcp`, `cli`, `telegram`), gets its task set to `skipped` with the reason
 `no surface skill in this version`. A done task whose scanners all failed is shown as `failed` in the report, not checked.
@@ -221,7 +238,7 @@ Record every finding with `findings.py add` (format: [findings-format](reference
 python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --file "$FINDING"
 ```
 
-A finding made from a candidate (`API-`, `SEC-`, `DAST-` or `WEB-` id) is stored with `--candidate` instead (step 8 of [Run](#run)).
+A finding made from a candidate (`API-`, `SEC-`, `DAST-` or `WEB-` id) is stored with `--candidate` instead (step 9 of [Run](#run)).
 
 - A bug counts only after it reproduces from a clean state at least 2 times out of 3. Record the real
   numbers in `reproductions`. A finding below that stays unconfirmed and out of the counts.
@@ -244,7 +261,7 @@ Use `--lang ru` for a Russian report; any other value falls back to English. Thi
 the flows by status, lists the origins the browser policy blocked and one row per static scanner (a skipped
 scanner is not a pass), one row per dynamic scanner under Dynamic scanners with the limits it cannot see past (a replay shows as a replay of its scanner), and says that an IP-literal redirect is a residual risk. Replace the verdict marker (an HTML comment
 at the top of `report.md`) with a short verdict in the user's language. Then check the ledger, take the
-sandbox down (step 11 of [Run](#run)) and close the run:
+sandbox down (step 12 of [Run](#run)) and close the run:
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger verify --run "$RUN"

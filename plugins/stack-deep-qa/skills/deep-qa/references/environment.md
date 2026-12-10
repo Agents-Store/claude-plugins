@@ -28,7 +28,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
 1. Docker Compose 2.24.4 or newer. The override below uses the `!override` and `!reset` tags, which older
    versions do not know.
 2. A Docker engine on this machine. A `DOCKER_HOST` that is not `unix://`, or a current context whose endpoint is
-   neither `unix://` nor `npipe://`, exits 4 with `remote Docker engine: needs plan 3`. Until plan 3 the sandbox
+   neither `unix://` nor `npipe://`, exits 4 with `remote Docker engine: needs plan 6`. Until plan 6 the sandbox
    never drives an engine on another host.
 3. The pinned `python-slim` image, which runs the forwarder. When it is missing, `up` exits 4 and names
    `provision.py install --tool python-slim`; installing it needs the human's yes.

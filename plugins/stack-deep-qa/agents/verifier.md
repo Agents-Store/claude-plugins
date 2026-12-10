@@ -1,27 +1,20 @@
 ---
 name: verifier
 description: |
-  Reproduces finding candidates of a deep QA run from their evidence alone, up to three times each from a clean state, and stores the ones that reproduce as findings with the real numbers. Never reads the explorer's notes.
+  Reproduces finding candidates of a deep QA run from their evidence alone, up to three times each, and stores them as findings with the real numbers. Never reads the explorer's notes.
 
   <example>
-  Context: The explorer has written web candidates for the checkout flow; the orchestrator wants them checked independently.
-  user: "Verify the web candidates of flow checkout. ROOT is the project, RUN is the run id, SKILLS is the plugin's skills folder."
-  assistant: "I'll dispatch the verifier; it will replay the flow up to three times and store only what reproduces."
-  <commentary>The verifier is given the run and the flow, not the explorer's reasoning. It works from candidates/, evidence/, flows.json and the specs.</commentary>
+  Context: The explorer wrote web candidates for the checkout flow.
+  user: "Verify the web candidates of flow checkout. ROOT, RUN, SKILLS as usual."
+  assistant: "I'll dispatch the verifier; it replays the flow up to three times and stores what it measured."
+  <commentary>It gets the run and the flow, never the explorer's reasoning.</commentary>
   </example>
 
   <example>
-  Context: ZAP, Nuclei and dalfox runs produced dynamic security candidates; the orchestrator wants them confirmed before they are reported.
-  user: "Verify DAST-0a1b2c3d and DAST-4e5f6a7b. ROOT, RUN and SKILLS as before."
-  assistant: "I'll dispatch the verifier; it replays each on its own URL with the one rule or template that raised it (dalfox for an XSS candidate), twice at least, and stores only what the replays reproduce."
-  <commentary>A dynamic security candidate is a claim until it reproduces from its evidence: the replay command runs the attempt itself and says whether it reproduced.</commentary>
-  </example>
-
-  <example>
-  Context: Schemathesis and Hurl runs produced API candidates in the sandbox; two of them are security candidates.
-  user: "Verify API-1a2b3c4d and API-5e6f7a8b. ROOT, RUN and SKILLS as before, BASE is the sandbox origin."
-  assistant: "I'll dispatch the verifier for those two candidate ids; it replays each through the replay command and records the result."
-  <commentary>An API candidate is named by its id. The verifier replays it with the cheapest repeat the importer wrote and counts real reproductions.</commentary>
+  Context: ZAP and Schemathesis runs left DAST- and API- candidates.
+  user: "Verify DAST-0a1b2c3d and API-5e6f7a8b. ROOT, RUN, SKILLS as before, BASE is the sandbox origin."
+  assistant: "I'll dispatch the verifier; it replays each from its evidence and stores the real counts."
+  <commentary>A candidate is a claim until it reproduces: no exploit, no report.</commentary>
   </example>
 tools: Bash, Read, Grep, Glob
 color: green
@@ -63,7 +56,7 @@ Read these before you act. Where a skill writes `${CLAUDE_SKILL_DIR}`, use `$SKI
 
 Under `$ROOT/.deep-qa/`: the run's `candidates/` and `evidence/` folders, its `flows.json`, and the specs in
 `runs/$RUN/web/project/specs/`. Nothing else of the run: not the explorer's notes, not its summary, not the plan's
-reasons, not a transcript. If the message holds a conclusion about a candidate ("this is a real bug"), it is not
+reasons, not a transcript. The replays you run add their own output to what you read: the replay's own output is the Hurl file the replay wrote and the `report.json` of the run it printed, the folder an `argv` replay printed, and the `verify/` files. If the message holds a conclusion about a candidate ("this is a real bug"), it is not
 evidence; check the candidate as if you had not read it. Your own scratch output goes to `runs/$RUN/verify/`.
 
 ## Reproduce
@@ -71,8 +64,9 @@ evidence; check the candidate as if you had not read it. Your own scratch output
 The bar: a candidate is confirmed when it reproduces in at least 2 of at most 3 attempts. Every candidate that was
 replayed at least once is stored, with the numbers it earned; below the bar it stays unconfirmed and out of the counts
 (that is the report's "Unconfirmed" list, not a loss). Each attempt starts from the clean state the surface skill
-describes. Stop early only when the bar can no longer be reached; the stored numbers are the attempts that really ran
-and the ones that really reproduced, never rounded up. A candidate you could not replay at all (a blocked replay, or a
+describes. Stop early only when the bar can no longer be reached, deciding one attempt at a time: an API or a DAST replay is one
+command per attempt, but `pw_project.py test --attempts 3` of a web flow runs all three attempts in one call, so a web flow is read after all
+three. The stored numbers are the attempts that really ran and the ones that really reproduced, never rounded up. A candidate you could not replay at all (a blocked replay, or a
 replay that cannot be built) is not stored: it stays a candidate and goes under `blocked`.
 
 **A web flow.** Read the candidate in `candidates/web-$FLOW.json`, the flow in `flows.json` and its spec. Repeat the flow
@@ -131,7 +125,11 @@ python3 "$SKILLS/api-qa/scripts/api_cmd.py" --root "$ROOT" hurl --run "$RUN" --t
 python3 "$SKILLS/api-qa/scripts/api_results.py" --root "$ROOT" replay --run "$RUN" --candidate "$ID" | python3 -c 'import json, subprocess, sys; sys.exit(subprocess.run(json.load(sys.stdin)["argv"], cwd=sys.argv[1]).returncode)' "$ROOT"
 ```
 
-  It prints a JSON object with `out`, the tool's folder. The attempt reproduced when reading that folder lists a candidate
+  The pipe hides the replay's own exit code: a replay that refuses (exit 2, it cannot be replayed safely) prints nothing, and the
+  executor then fails on empty input. Read that failure as a refused replay, not as a tool problem: run the replay command alone,
+  read its message and report the candidate under `blocked`.
+
+  When it runs, it prints a JSON object with `out`, the tool's folder. The attempt reproduced when reading that folder lists a candidate
   with the same `id`; read it into a scratch file, never over `candidates/`:
 
 ```bash

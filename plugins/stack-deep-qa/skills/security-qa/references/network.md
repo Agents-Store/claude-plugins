@@ -1,0 +1,87 @@
+# Where a dynamic scanner's traffic goes
+
+A dynamic scanner sends hostile input to a running target, and the guard reads command lines, not what a tool builds inside
+its own plan or input file. So the network is the control and the guard is the door: the guard allows or refuses an origin before
+anything starts, and the scanner's container has exactly one route, which leads to the origins the guard allowed and nowhere else.
+This page says what that route is, what holds it, and what neither the guard nor the network can see.
+
+## The two routes
+
+A scanner container never gets `bridge`. `provision.docker_argv` accepts one of these networks for a tool and refuses every
+other (`BRIDGE_OK`, the two database downloads of Trivy and OSV-Scanner, is the only tool list that may use `bridge`; the dynamic
+scanners are in `SCAN_NET_TOOLS`).
+
+| Target | Network of the container | The tool's proxy setting | Reached by |
+|---|---|---|---|
+| a port the run's sandbox publishes on the loopback address (`sandbox.py ports`) | `container:qa-<run>-fwd`, the forwarder's own network namespace | none | the same URL the host browser uses |
+| any other host: a staging host, a production host the human approved | `qa-<run>_egress_in`, an internal network | the tool's own option, pointing at `http://qa-<run>-egress:3128` | the run's egress proxy |
+
+A loopback address that is not one of the sandbox's ports is refused (exit 4), and so is any IP literal: a staging target is a
+DNS name. One scan names one origin, so a second origin is a second run: the wrappers pass each origin to `qa_guard.py run
+--target` (one guarded run per origin) and build a ZAP plan or a Nuclei input only from what the guard allowed. Nothing a tool prints
+is read as a new target.
+
+| Tool | How it is pointed at the proxy |
+|---|---|
+| ZAP | `env.proxy` in the plan |
+| Nuclei | `-proxy`, with `-pt http` (the other protocols do not use an HTTP proxy) and `-ni` (no interactsh callback server leaves Docker) |
+| dalfox | `--proxy`: dalfox ignores `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` for scan traffic, so the flag is mandatory on this route |
+| Schemathesis, Hurl | `--proxy` |
+| CATS | `--proxyHost` and `--proxyPort` |
+
+A tool must fail, not route around: the container's network has no other route, so a tool that ignores its proxy setting gets no
+connection at all. A tool with no proxy option is refused for a staging host before anything starts (exit 4).
+
+## The egress proxy
+
+The proxy is Squid from the pinned image, started per run by `egress.py` and removed with its networks when the scan ends,
+whatever its result.
+
+- It sits on two networks, both carrying the run label: `qa-<run>_egress_in`, internal, which the scanner joins, and
+  `qa-<run>_egress_out`, an ordinary network with a route out, which only the proxy `qa-<run>-egress` joins. It listens on port 3128 and
+  publishes no port on the host.
+- It allows exactly the `host:port` pairs the guard allowed for that action (`egress.allowed_for`): no other host, no other port
+  on an allowed host, no IP-literal destination (Squid would fall back to a reverse lookup for those), CONNECT and plain HTTP only
+  to a listed pair. A refusal shows in its log as `TCP_DENIED/403`.
+- A redirect from an allowed host to another host, or to an IP literal, finds the same refusal: the proxy does not follow the
+  scanner's idea of where it should go. A tool that follows redirects by itself is held by this and by nothing else.
+- A second start in the same run replaces the first: `egress.start` removes the proxy the run already has and starts one with
+  exactly the pairs it is given, never a union. Scanners that need a staging host therefore run one at a time per run.
+- The configuration is written to `runs/<run>/egress/squid.conf` (folder mode 0700) and mounted read-only; Squid starts from its
+  own binary as the image's unprivileged user and logs to the container's output, so the root file system stays read-only.
+
+## Gateway isolation
+
+Every network a scanner joins is created `internal` with the bridge driver's gateway modes set to `isolated` (IPv4 and IPv6):
+nothing on it reaches the outside, and the host holds no address on its bridge, so a container on it cannot reach the host's own
+ports either. The sandbox's `qa_scan` network and the proxy's `qa-<run>_egress_in` are built this way. An engine that keeps the
+option name but drops the effect would hide a hole, so `sandbox.py up` and the doctor's `gateway_isolation` row create a labelled
+probe network, read its driver options back and its address configuration, and refuse (exit 4, a row that is not `ok`) unless the
+options are kept and no address configuration carries a gateway. The doctor reports the dynamic capability as `unavailable`
+without it. A probe network that a killed process left behind is listed by `sandbox.py status` and removed by `sandbox.py down`.
+
+Every container and network of the run carries the label `deep-qa.run=<run>`, and a timed-out scan removes its own container by
+that label and the tool's label before the proxy goes. `sandbox.py status` lists what is left; `sandbox.py down` removes it, and nothing
+that does not carry the label.
+
+## What the guard cannot see
+
+The guard reads the URLs and IP literals on a wrapped command line. It does not read:
+
+- the requests inside a ZAP plan, a Nuclei list or a spec, which the wrapper builds only from allowed origins but a tool may
+  extend (a spider follows a link to another host, a spec names another server, a template redirects);
+- a host name that stands alone, a network range or a target list inside a file an argument names;
+- a response: a redirect from an allowed host to an IP literal is invisible to it.
+
+Those are what the network holds, and it holds them by having no route, not by reading anything. What stays outside both:
+
+- **Requests to an allowed origin.** The proxy allows a pair, not a path or a method: a scanner may send any request to a host the
+  guard allowed, and the scope's class and rate are the only limit on what it does there. The class is the one the agent declares,
+  checked only for the tools in the guard's table.
+- **Scanner pace.** The guard counts one action per wrapped run, not one per request. ZAP, Nuclei and dalfox take the scope's rate
+  as their own pace flags; see each tool's reference for how it was measured and what it cannot hold.
+- **The target itself.** A scan changes what the target stores (a form posted by ZAP's active scan, a payload that a replay sends
+  again). Scan a sandbox or a staging copy; the class `active-scan` is what says that is allowed.
+- **A container started outside the guard.** The hook asks before a scanner named in a command line, and the guard's class rule
+  counts only the tools of its table; an agent without the hook can still run `docker run` by hand. The network limits above hold for
+  the plugin's own containers, not for one the agent starts itself.

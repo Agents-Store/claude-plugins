@@ -186,7 +186,7 @@ def _preflight(root: Path) -> None:
     host = os.environ.get("DOCKER_HOST")
     if host:
         if not host.startswith("unix://"):
-            raise Exit(4, "remote Docker engine: needs plan 3")
+            raise Exit(4, "remote Docker engine: needs plan 6")
         return
     code, out, _err = _run(root, ["docker", "context", "inspect"], 60.0)
     if code != 0:
@@ -196,7 +196,7 @@ def _preflight(root: Path) -> None:
     except (ValueError, LookupError, TypeError):
         return
     if not isinstance(endpoint, str) or not endpoint.startswith(("unix://", "npipe://")):
-        raise Exit(4, "remote Docker engine: needs plan 3")
+        raise Exit(4, "remote Docker engine: needs plan 6")
 
 
 def _probe_name(run_id: str) -> str:

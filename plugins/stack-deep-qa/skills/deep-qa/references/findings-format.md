@@ -101,6 +101,11 @@ evidence, ledger fields, the report, SARIF and JUnit), in its plain, URL-encoded
 shorter than six characters is not hidden (it would hide ordinary words). A token the target echoes back in an error body
 therefore never reaches a finding.
 
+The limit is on length, not on meaning: a role value that is an ordinary word of six or more characters (a demo password such
+as `sunshine`) is rewritten to `***` wherever it appears, in prose and in route text too. The fingerprint is computed from the
+masked text, so two findings that differed only by that word can merge into one through the masked fingerprint, and a finding
+can read oddly where the word was an ordinary one. Give a role a value that is not a word.
+
 So name a secret by its variable (`$API_TOKEN`), never by its value. A pasted value is replaced by `***`,
 and the recorded step no longer reproduces. A harmless value after a name that merely sounds secret can be
 masked too; word the step differently if the value matters.
@@ -184,9 +189,10 @@ ledger. It stops without writing when a stored finding is invalid, and writes th
 5) when the ledger chain is broken, noting the break in the report.
 
 **report.md.** The verdict marker, a one-line summary, the coverage table (every surface: detected,
-capability, status, and the reason when it was not checked) with the line that dynamic security is not in this
-version and the line naming the IP-literal redirect as a residual risk, the flows by status, the blocked origins (at most 50, from `candidates/web-*.json`), one row per
-static scanner (from the ledger notes), confirmed findings by severity with evidence links, unconfirmed
+capability, status, and the reason when it was not checked) with the line naming the IP-literal redirect as a residual risk,
+the flows by status, the blocked origins (at most 50, from `candidates/web-*.json`), one row per
+static scanner and one row per dynamic scanner (ZAP, Nuclei, dalfox and the role matrix; a replay shows as a replay of its scanner),
+both from the ledger notes, with the limits a dynamic run cannot see past, confirmed findings by severity with evidence links, unconfirmed
 findings, observations, generated tests, the cost and the policy counts. Text from
 findings is flattened to one line, escaped and cut to 200 characters.
 

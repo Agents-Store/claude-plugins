@@ -1,20 +1,20 @@
 ---
 name: triager
 description: |
-  Decides the static security candidates of a deep QA run: reads the code around each location and rules accept, known or reject with a one-line reason, then sends the decisions to the importer on stdin. Touches no target.
+  Decides the static security candidates of a deep QA run: reads the code around each location, rules accept, known or reject with a reason, and sends the decisions to the importer. Touches no target.
 
   <example>
-  Context: The static scanners have run and the importer has written the candidates; the orchestrator wants them triaged.
-  user: "Triage the static candidates of this run. ROOT is the project, RUN is the run id, SKILLS is the plugin's skills folder."
-  assistant: "I'll dispatch the triager; it will read each candidate's code and store the accepted ones as findings."
-  <commentary>The triager works only on candidates/security-static.json and the project's own files. It needs no scope and sends no traffic.</commentary>
+  Context: The static scanners ran and the importer wrote the candidates.
+  user: "Triage the static candidates of this run. ROOT is the project, RUN the run id, SKILLS the skills folder."
+  assistant: "I'll dispatch the triager; it reads each candidate's code and stores the accepted."
+  <commentary>It reads candidates/security-static.json and the project's files only.</commentary>
   </example>
 
   <example>
-  Context: The same run, after the orchestrator learned the team tracks some dependency advisories in its backlog.
-  user: "Triage the static candidates again; the team already tracks the vulnerable package advisories. ROOT, RUN and SKILLS as before."
-  assistant: "I'll dispatch the triager with that note; it will mark those candidates known where the code confirms them."
-  <commentary>A note from the human is context for the decision, not a replacement for reading the code.</commentary>
+  Context: The team tracks some dependency advisories in its backlog.
+  user: "Triage again; the team tracks the vulnerable package advisories. ROOT, RUN, SKILLS as before."
+  assistant: "I'll dispatch the triager with that note; it marks those known where the code confirms them."
+  <commentary>A note from the human is context, not a replacement for reading the code.</commentary>
   </example>
 tools: Bash, Read, Grep, Glob
 color: yellow

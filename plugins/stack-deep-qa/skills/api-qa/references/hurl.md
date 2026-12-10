@@ -47,6 +47,10 @@ file must live inside the project (a file elsewhere is refused with exit 2: copy
   gives it no `--file-root`, and a file mounted into the container (the private role-token file) must never reach a target, so upload
   tests through the Hurl wrapper are not supported in this version; send an upload from your own test code. A field called `file`, `profile,x` and a quoted string such as `"file,x"` or a JSON string containing `file,` are no file
   values and pass.
+- **Free text is refused too.** The gate matches the text, not Hurl's grammar, so this is an over-refusal on purpose: free text that holds
+  `file,` (`see file, then`) in a `[Multipart]` or `[Form]` value, in an `[Asserts]` predicate or in a `[Captures]` query is refused
+  with exit 4, like a real file value. Only a quote, a backtick or a word character directly before `file` exempts a value; reword the
+  text or quote it.
 - A body that follows a section's entries is body text, not an option: after `[Options]`, `[Cookies]` or `[BasicAuth]` (with or without a
   blank line) a line that starts with `{` (not `{{`), `<`, a backtick, `base64,` or `hex,` ends the entries. Hurl 8.1.0 parses
   `[Options]` + `compressed: true` + `{"a": 1}` as the option and a JSON body; `{{name}}: value` stays a cookie entry there and is

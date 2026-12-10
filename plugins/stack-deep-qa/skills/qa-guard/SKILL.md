@@ -121,6 +121,12 @@ in `run` or not. `run` itself refuses a wrapped command that runs this guard, gr
 fails open when its own input is unreadable. It sees command text only, so a command assembled at run
 time slips past it, and so does a scanner behind a wrapper it does not know (`xargs`, `setsid`,
 `find -exec`, `su -c` ...); through `run` the guard's class check still applies to those.
+The hook also asks before text that a shell reads from a pipe or a here-string and that shows a scanner word, as typed and as
+decoded the way `echo -e`, `printf` and `$'...'` decode it, and it asks, unread, before a command text longer than 256 KiB. It has
+no exemption for the importers. The guard's class rule ignores a scanner name only in the arguments of the plugin's five importers
+(`static_import.py`, `dast_import.py`, `api_results.py`, `pw_results.py` and `heal_check.py`), which it finds by their exact path
+under the plugin root: a script of the same name anywhere else is judged like any other command, and `--tool nuclei` after
+`dast_import.py` is a label and not a scanner. The README's residual risks list what the hook and the class rule still miss.
 The guard also does not know what an action really does: the class is the one the agent declares, and
 it is checked only for the tools in the guard's table, so `run --class observe -- curl -X DELETE <a
 staging URL>` is allowed. A tool outside the table runs at the declared class. Where the hook does not

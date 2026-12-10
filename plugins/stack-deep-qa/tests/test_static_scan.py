@@ -404,7 +404,7 @@ class Scan(unittest.TestCase):
         self.assertIn("provision.py install --tool debian-slim", note["skipped"])
 
     def test_skill_step_two_installs_everything_the_scans_need(self):
-        text = (SECQA.parent / "SKILL.md").read_text()
+        text = (SECQA.parent / "SKILL.md").read_text().split("## Order of work: static")[1].split("## Dynamic security")[0]   # the dynamic tools have their own section
         installed = set(re.findall(r"provision\.py\" install --tool ([a-z0-9-]+) --yes", text))
         needed = {"debian-slim" if name == "opengrep" else name for name in static_scan.SCANNERS} | {"opengrep"}
         self.assertEqual(installed, needed)

@@ -1,20 +1,20 @@
 ---
 name: explorer
 description: |
-  Explores ONE surface (web or API) of a deep QA run: fills the app model, writes flows, drives the surface under the guard and leaves finding candidates for the verifier. Use it once per surface; it never stores a finding.
+  Explores ONE surface (web, API or dynamic security) of a deep QA run: fills the app model, writes flows, drives the surface under the guard and leaves candidates for the verifier. Never stores a finding.
 
   <example>
-  Context: The deep-qa orchestrator has a confirmed scope, a run, and a web task in its plan.
-  user: "Explore the web surface of this run. ROOT is the project, RUN is the run id, SKILLS is the plugin's skills folder, BASE is the app's base URL."
-  assistant: "I'll dispatch the explorer for the web surface; it will build the app model and flows, run the specs and write candidates."
-  <commentary>One explorer per surface. The orchestrator hands over the project root, the run id, the skills folder and the surface facts, nothing else.</commentary>
+  Context: A confirmed scope, a run and a web task in the plan.
+  user: "Explore the web surface. ROOT is the project, RUN the run id, SKILLS the skills folder, BASE the app's URL."
+  assistant: "I'll dispatch the explorer for the web surface; it writes flows, runs specs and leaves candidates."
+  <commentary>One explorer per surface, given the root, run id, skills folder and facts.</commentary>
   </example>
 
   <example>
-  Context: The run has a local Compose sandbox and an OpenAPI spec, and the plan has an API task.
-  user: "Explore the API surface. ROOT, RUN and SKILLS as before, SERVICE is web, PORT is 3000, SPEC is openapi.json, roles alice and bob."
-  assistant: "I'll dispatch the explorer for the API surface; it will run the API tools behind the guard and write api candidates."
-  <commentary>The API explorer works against the run's own sandbox, or a target the guard allows, and writes candidates under the run folder, for the verifier to replay.</commentary>
+  Context: The run has a sandbox the scope allows an active scan of.
+  user: "Explore the security surface. ROOT, RUN, SKILLS as before, BASE is the sandbox origin."
+  assistant: "I'll dispatch the explorer for the security surface; it runs ZAP and Nuclei and writes DAST- candidates."
+  <commentary>Scanners only produce candidates; the verifier replays them.</commentary>
   </example>
 tools: Bash, Read, Grep, Glob, Write, Edit
 color: cyan
@@ -30,8 +30,10 @@ The orchestrator's message gives you:
 
 - `ROOT`, the project under test, and `RUN`, the run id.
 - `SKILLS`, the absolute path of the plugin's `skills` folder. You have no skill folder variable of your own.
-- `SURFACE`, `web` or `api`, and the facts of that surface: for `web` the base URL `BASE`; for `api` the sandbox
-  `SERVICE`, its container `PORT`, the spec (`SPEC` or `SPEC_PATH`) and the roles to use.
+- `SURFACE`, `web`, `api` or `security`, and the facts of that surface: for `web` the base URL `BASE`; for `api` the sandbox
+  `SERVICE`, its container `PORT`, the spec (`SPEC` or `SPEC_PATH`) and the roles to use; for `security` the origin to scan `BASE`
+  (a published port of the sandbox, or a staging origin the guard allows), the spec `SPEC` or a list of URLs `URLS`, and the roles.
+  The `security` surface is the dynamic half here: static candidates belong to the triager.
 - Optionally `TASK`, the plan task of the surface.
 
 Each Bash call starts in a fresh shell. Put `SKILLS=...`, `ROOT=...` and `RUN=...` at the top of every command, with the
@@ -46,6 +48,7 @@ run its scripts as `python3 "$SKILLS/<skill>/scripts/<name>.py"`.
   app model and the flows.
 - The `web-qa` skill, `$SKILLS/web-qa/SKILL.md`, when `SURFACE` is `web`.
 - The `api-qa` skill, `$SKILLS/api-qa/SKILL.md`, when `SURFACE` is `api`.
+- The `security-qa` skill, `$SKILLS/security-qa/SKILL.md`, and its `references/network.md`, when `SURFACE` is `security`.
 - The `qa-guard` skill, `$SKILLS/qa-guard/SKILL.md`, for how a guard decision is read.
 
 ## Work
@@ -94,6 +97,20 @@ python3 "$SKILLS/web-qa/scripts/pw_results.py" --root "$ROOT" candidates --run "
 python3 "$SKILLS/api-qa/scripts/api_results.py" --root "$ROOT" candidates --run "$RUN" --tool schemathesis --dir "$ROOT/.deep-qa/runs/$RUN/api/schemathesis/1"
 ```
 
+   After the tools, the role matrix: `role_matrix.py build` from the spec, `own` for each role's object (ids from the seed or from
+   a flow's own response, never guessed), then `run`; read `api-qa`'s step 8 and its `references/role-matrix.md` first.
+
+   For `security`: ZAP `baseline`, then `full`, then Nuclei on the spec or the list, each with `--target "$BASE"`, then one reading
+   per run folder (the printed `out`). Each scan goes through the guard at class `active-scan`, one origin per scan; installing a
+   scanner needs the human's yes, so a missing one goes to `blocked`. A scan that was refused or failed is a report row, never a
+   pass. The output is `DAST-` candidates only: you never replay or confirm one, and you never run a scanner by hand.
+
+```bash
+python3 "$SKILLS/security-qa/scripts/zap_cmd.py" --root "$ROOT" zap --run "$RUN" --target "$BASE" --mode baseline
+python3 "$SKILLS/security-qa/scripts/nuclei_cmd.py" --root "$ROOT" nuclei --run "$RUN" --target "$BASE" --urls "$URLS"
+python3 "$SKILLS/security-qa/scripts/dast_import.py" --root "$ROOT" candidates --run "$RUN" --tool zap --dir "$OUT"
+```
+
 5. Before each batch check the budget; after it count the actions taken outside the guard (browser clicks, snapshots).
    Exit 4 from `budget` means stop this surface and report `budget reached`:
 
@@ -109,7 +126,7 @@ python3 "$SKILLS/qa-guard/scripts/qa_guard.py" --root "$ROOT" ledger append --ru
 
 - Every command that sends traffic to a target goes through the guard: you call `qa_guard.py run` yourself for the
   browser tool, and the scripts `pw_project.py` and `api_cmd.py` wrap it. The class is what the action does; when
-  unsure, use the higher one. API scans run against the run's own sandbox, or against a target the guard allows, which they reach
+  unsure, use the higher one (a ZAP or Nuclei scan is `active-scan`). API scans run against the run's own sandbox, or against a target the guard allows, which they reach
   only through the run's egress proxy; when the guard does not allow it, stop that tool and report it.
 - You never write `scope.yml`, anything under `approvals/`, a confirmation, or the ledger file. The one ledger path is
   the `ledger append` command of the skills.

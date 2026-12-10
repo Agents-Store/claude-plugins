@@ -327,5 +327,210 @@ class DocumentedCommands(unittest.TestCase):
         self.assertIn("--reproduced-by", verifier)
 
 
+def flat(path) -> str:
+    """The text of a file with every run of white space as one space, so a needle is not broken by a line wrap."""
+    return " ".join(path.read_text(encoding="utf-8").split())
+
+
+def option_strings(parser) -> Iterator[str]:
+    """Every long option of a parser and of the sub-parsers under it, `--help` left out."""
+    import argparse
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sub in action.choices.values():
+                yield from option_strings(sub)
+        for option in action.option_strings:
+            if option.startswith("--") and option != "--help":
+                yield option
+
+
+DYNAMIC_SCRIPTS = {"zap_cmd.py": zap_cmd, "nuclei_cmd.py": nuclei_cmd, "dast_cmd.py": dast_cmd, "dast_import.py": dast_import,
+                   "role_matrix.py": role_matrix}
+
+
+class DynamicSecurityDocs(unittest.TestCase):                            # plan 3, task 15
+    SEC = PLUGIN / "skills/security-qa"
+    API = PLUGIN / "skills/api-qa"
+    DEEP = PLUGIN / "skills/deep-qa"
+
+    def has(self, text, needle):
+        """`needle` is in `text`; a failure names the needle and not the whole document."""
+        if needle not in text:
+            self.fail("missing: %s" % needle)
+
+    def test_every_dynamic_command_in_the_docs_parses(self):
+        """Each dynamic script has a documented command that its own parser accepts, and every option its parser defines is named somewhere."""
+        seen = {}
+        for where, number, line in documented_commands():
+            name, _rest = parse_arguments(line)
+            seen.setdefault(name, []).append((where, number, line))
+        for name, module in DYNAMIC_SCRIPTS.items():
+            self.assertTrue(seen.get(name), "%s has no documented command" % name)
+            for where, number, line in seen[name]:
+                self.assertTrue(parses(line), "%s:%d %s" % (where, number, line))
+            documented_in = {where for where, _n, _l in seen[name]}
+            self.assertTrue(documented_in & {"skills/security-qa/SKILL.md", "skills/api-qa/SKILL.md"}, (name, documented_in))
+        subcommands = {line.split(" --run ")[0].split()[-1] if " --run " in line else None
+                       for rows in seen.values() for _w, _n, line in rows}
+        for word in ("zap", "nuclei", "replay", "candidates", "build", "own", "show", "run", "check"):
+            self.assertIn(word, subcommands, word)
+        docs = " ".join(flat(path) for path in markdown_files())
+        missing = sorted({"%s %s" % (name, option) for name, module in DYNAMIC_SCRIPTS.items()
+                          for option in option_strings(module.build_parser()) if option not in docs})
+        self.assertEqual(missing, [], "options no document names")
+
+    def test_no_doc_says_plan_3_is_missing(self):
+        offences = []
+        for path in markdown_files():
+            for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+                if re.search(r"(needs|until|reserved for|arriv\w+ in|awaits|waits for|comes with) plan 3|plan 3 (adds it|will|arrives|brings)|"
+                             r"plan 3\)? (is|are) (missing|not)", line, re.I):
+                    offences.append("%s:%d %s" % (path.relative_to(PLUGIN), number, line.strip()[:100]))
+                if re.search(r"dynamic security[^.]*not in this version|not in this version \(plan 3\)", line, re.I):
+                    offences.append("%s:%d %s" % (path.relative_to(PLUGIN), number, line.strip()[:100]))
+        self.assertEqual(offences, [])
+        readme = (PLUGIN / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("Dynamic security (scanners against a running target) is not in this version", readme)
+        self.assertNotIn("until plan 3", readme)
+        self.assertNotIn("arriving in plan 3", readme)
+        self.assertNotIn("(plan 3); the doctor", readme)
+        surface_table = readme.split("## The three surfaces")[1].split("## How a run goes")[0]
+        row = next((r for r in surface_table.splitlines() if r.startswith("| Security (dynamic) |")), "")
+        for needle in ("`security-qa`", "ZAP", "Nuclei", "dalfox", "role matrix", "egress proxy", "sandbox"):
+            self.has(row, needle)
+
+    def test_plan_numbers_follow_the_owner_decision_of_2026_12_08(self):         # rented machines and the remote engine are plan 6
+        state = flat(self.DEEP / "references/state-protocol.md")
+        self.assertIn("leases.json reserved for plan 6 (rented machines)", state)
+        self.assertIn("`lease.created`, `lease.deleted` | reserved for plan 6", state)
+        env = flat(self.DEEP / "references/environment.md")
+        self.assertIn("`remote Docker engine: needs plan 6`", env)
+        self.assertNotIn("plan 3", env)
+        pipeline = (self.DEEP / "references/pipeline.md").read_text(encoding="utf-8")
+        environment_row = next(r for r in pipeline.splitlines() if r.startswith("| 3. Environment"))
+        self.assertIn("plan 6 adds remote Docker hosts and leased machines", environment_row)
+        for row in (r for r in pipeline.splitlines() if r.startswith("| 6. Execution") or r.startswith("| 7. Verification")):
+            self.assertIn("plan 3", row)                                         # dynamic security is delivered by plan 3
+        self.assertIn("ZAP", pipeline)
+        readme = flat(PLUGIN / "README.md")
+        self.assertIn("refuses a non-local engine until plan 6", readme)
+        self.assertIn("used only for rented machines (plan 6)", readme)
+        self.assertIn("A remote Docker engine is refused until plan 6.", readme)
+
+    def test_the_security_skill_covers_the_dynamic_half(self):
+        text = flat(self.SEC / "SKILL.md")
+        self.assertNotIn("plan 3 adds it", text)
+        self.assertNotIn("The static half of the security surface", text)
+        self.assertNotIn("(scanners against a running target on a leased machine)", text)
+        self.assertIn("## Dynamic security", self.SEC.joinpath("SKILL.md").read_text(encoding="utf-8"))
+        for needle in ("`active-scan`", "`exploit`", "`capability_level: L2`", "sandbox", "staging", "egress proxy",
+                       "references/network.md", "ZAP", "Nuclei", "dalfox", "no exploit, no report", "two reproductions",
+                       "`DAST-`", "a candidate is not a finding", "no sqlmap",
+                       "zap_cmd.py", "nuclei_cmd.py", "dast_import.py", "dast_cmd.py", "provision.py", "--tool zap", "--tool nuclei",
+                       "--tool nuclei-templates", "--tool dalfox", "--tool squid"):
+            self.has(text, needle)
+        # L181: the raw folders get the value pass only
+        for needle in ("value pass only", "`Basic` header", "base64", "minted by a login flow", "stay in the raw files",
+                       "treat `dast/` as sensitive"):
+            self.has(text, needle)
+        description = yaml_or_subset(self.SEC / "SKILL.md")["description"]
+        for needle in ("ZAP", "Nuclei", "static"):
+            self.has(description, needle)
+        # its exit codes are in the table next to the static ones
+        for script in ("zap_cmd.py", "nuclei_cmd.py", "dast_cmd.py", "dast_import.py"):
+            self.assertRegex(text, r"\| `%s` \|" % re.escape(script))
+
+    def test_the_dynamic_rules_state_what_the_scanner_network_and_the_guard_each_hold(self):
+        text = flat(self.SEC / "SKILL.md")
+        for needle in ("never gets `bridge`", "one guarded run per origin", "an IP literal", "exactly the `host:port` pairs",
+                       "one at a time per run", "`sandbox.py down`", "a replay is a GET", "does not prove"):
+            self.has(text, needle)
+
+    def test_the_network_reference_names_the_two_routes_the_proxy_and_what_the_guard_cannot_see(self):
+        text = flat(self.SEC / "references/network.md")
+        for heading in ("## The two routes", "## The egress proxy", "## Gateway isolation", "## What the guard cannot see"):
+            self.has(text, heading)
+        for needle in ("`container:qa-<run>-fwd`", "`qa-<run>_egress_in`", "`qa-<run>_egress_out`", "`qa-<run>-egress`", "3128",
+                       "IP-literal", "`bridge`", "`BRIDGE_OK`", "`-ni`", "`-pt http`", "`--proxy`", "`SCAN_NET_TOOLS`",
+                       "host:port", "a redirect", "the network is the control", "the guard is the door",
+                       "`sandbox.py status`", "`sandbox.py down`", "a tool that ignores its proxy setting"):
+            self.has(text, needle)
+        scanners = flat(self.SEC / "references/scanners.md")
+        for needle in ("## Dynamic scanners", "`zap`", "`nuclei`", "`dalfox`", "`squid`", "references/zap.md",
+                       "references/nuclei.md", "references/confirmation.md", "references/network.md"):
+            self.has(scanners, needle.replace("references/", ""))
+        self.assertIn("references/network.md", flat(self.SEC / "SKILL.md"))
+        self.assertIn("(references/network.md)", flat(self.SEC / "SKILL.md"))
+
+    def test_the_zap_reference_says_a_killed_wrapper_leaves_its_env_file(self):                 # ledger 210
+        text = flat(self.SEC / "references/zap.md")
+        for needle in ("SIGKILL", "temporary folder", "mode-0600 file"):
+            self.has(text, needle)
+
+    def test_findings_format_matches_the_report_and_the_value_scrub(self):                      # ledger 183 and 352
+        text = flat(self.DEEP / "references/findings-format.md")
+        self.assertNotIn("dynamic security is not in this", text)
+        for needle in ("one row per dynamic scanner", "an ordinary word", "merge", "masked fingerprint"):
+            self.has(text, needle)
+
+    def test_the_role_matrix_docs_name_anonymous_and_the_privilege_limit(self):                 # ledger 285 and 307
+        reference = flat(self.API / "references/role-matrix.md")
+        skill = flat(self.API / "SKILL.md")
+        self.assertNotIn("one role gives no foreign actor", reference)
+        self.assertIn("Anonymous is always a foreign actor", reference)
+        for text in (reference, skill):
+            for needle in ("per role, not per operation", "--privileged", "bfla"):
+                self.has(text, needle)
+        self.assertIn("not reported", reference)
+        self.assertIn("`role_matrix.py`", skill)
+        rows = [r for r in self.API.joinpath("SKILL.md").read_text(encoding="utf-8").splitlines() if r.startswith("| `role_matrix.py` |")]
+        self.assertEqual(len(rows), 1)
+
+    def test_the_hurl_reference_says_free_text_with_file_comma_is_refused(self):                # ledger 341
+        text = flat(self.API / "references/hurl.md")
+        for needle in ("free text", "over-refusal", "directly before `file`", "[Multipart]", "[Form]", "[Asserts]", "[Captures]"):
+            self.has(text, needle)
+
+    def test_the_web_skill_names_every_refused_name_and_stores_by_candidate_id(self):          # ledger 479
+        text = flat(PLUGIN / "skills/web-qa/SKILL.md")
+        for needle in ("`process` (other than `process.env`)", "`module`", "`eval`", "`Function`", "`getBuiltinModule`", "`binding`",
+                       "`createRequire`", "`import.meta`", "`findings.py add --candidate`"):
+            self.has(text, needle)
+        self.assertNotIn("findings.py add --file", text)
+
+    def test_the_run_section_has_a_dynamic_step_between_the_surfaces_and_the_verification(self):   # final review minor 6
+        skill = (self.DEEP / "SKILL.md").read_text(encoding="utf-8")
+        run = skill.split("## Run")[1].split("## Plan and budget")[0]
+        steps = {int(m.group(1)): m.group(2) for m in re.finditer(r"^(\d+)\. \*\*([^*]+)\*\*", run, re.M)}
+        self.assertEqual([steps[n] for n in range(7, 11)], ["Surfaces.", "Dynamic security.", "Verification.", "Codify."])
+        self.assertEqual(steps[13], "End.")
+        dynamic = " ".join(run.split("8. **Dynamic security.**")[1].split("9. **Verification.**")[0].split())
+        for needle in ("zap_cmd.py", "nuclei_cmd.py", "dast_import.py", "role_matrix.py", "`DAST-`", "active-scan",
+                       "A project without a Compose file", "`--target` of a staging host", "skipped task", "needs the human's yes"):
+            self.has(dynamic, needle)
+        flat_skill = " ".join(skill.split())
+        for needle in ("(step 9 of [Run](#run))", "(step 12 of [Run](#run))", "steps 6 to 9 use the plugin's agents",
+                       "security surfaces (static and dynamic)", "`security` (static and dynamic)"):
+            self.has(flat_skill, needle)
+        self.assertNotIn("the static half of `security`", flat_skill)
+        scenario = flat(PLUGIN / "skills/examples/references/scenarios/web-and-api-run.md")
+        self.assertIn("regression tests (step 10)", scenario)
+        self.assertIn("thirteen ordered steps", flat(PLUGIN / "README.md"))
+
+    def test_no_eval_still_says_a_staging_scan_is_refused_for_lack_of_a_version(self):          # staging runs through the egress proxy now
+        text = flat(self.API / "evals/evals.json")
+        self.assertNotIn("in this version", text)
+        self.assertNotIn("run only against a port of the run's own Compose sandbox", text)
+        evals = flat(self.SEC / "evals/evals.json")
+        self.assertNotIn("not in this version", evals)
+        self.assertNotIn("leased machine", evals)
+
+    def test_the_guard_skill_describes_the_hook_and_the_class_rule_as_they_are_now(self):
+        text = flat(PLUGIN / "skills/qa-guard/SKILL.md")
+        for needle in ("256 KiB", "decoded", "no exemption for the importers", "five importers", "exact path"):
+            self.has(text, needle)
+        self.assertNotIn("fixed in", text)
+
+
 if __name__ == "__main__":
     unittest.main()

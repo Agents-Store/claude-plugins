@@ -119,6 +119,8 @@ A spec follows these rules; `pw_project.py test` refuses a spec that breaks the 
   and `context`. No `request` fixture, `browser`, `playwright`, `@playwright/test` or other package; no network or
   process builtin (`http`, `net`, `child_process`, ...); no dynamic `require` or `import`; no Node-side `fetch`,
   `XMLHttpRequest` or `WebSocket` (inside a `page.evaluate`-style argument they are fine).
+  Nor does it name `process` (other than `process.env`), `module`, `eval`, `Function`, `getBuiltinModule`, `binding`,
+  `createRequire` or `import.meta`: each reaches Node itself, and the refusal is exit 2 before anything runs.
 - It never saves `storageState` and never holds a credential: roles come from `${VAR}` names in the scope, read as
   `process.env.NAME`.
 - It states what must be true with `expect`. It never weakens an assertion to make a test pass: a failing `expect` is a
@@ -154,7 +156,7 @@ that flow and report it; do not re-declare a lower class.
 
 `pw_results.py` writes `.deep-qa/runs/<run>/candidates/web-<flow>.json`: `candidates` (finding objects at oracle level 1,
 with `reproductions`, `flow`, `evidence` and `env`), `heal`, `blocked`, `skipped`, `refused_paths` and `other`. A
-candidate is not a finding until it is stored; store the confirmed ones with `findings.py add --file`. Say in the report
+candidate is not a finding until it is stored; store each one by its `WEB-` id with `findings.py add --candidate` and the numbers the verifier measured (no text of the page goes on a command line). Say in the report
 what is in `blocked` (requests the policy stopped, a hint for the human to widen the scope or to fix a leaking page),
 `skipped` (reports that were not read) and `other` (failures that are neither a bug nor a heal, such as `axe canary
 failed`: a scan that did not run is not a pass).

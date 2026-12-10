@@ -14,7 +14,7 @@ file next to a state file is the lock, not data.
 ├── scope.draft.yml          written by `detect.py --draft` for the human to review
 ├── approvals/               apr-<8 hex>.json by `qa_guard.py approve grant` only; confirm-<run>-<16 hex>.json by `scope confirm` only
 ├── app-model.json           the app model; its schema is defined by plan 2
-├── leases.json              reserved for plan 3 (rented machines); the doctor reads it if present
+├── leases.json              reserved for plan 6 (rented machines); the doctor reads it if present
 ├── cache/
 │   ├── surfaces.json        written by `detect.py --write`
 │   ├── doctor.json          written by `doctor.py --save`
@@ -159,7 +159,7 @@ there. Field lists of the guard's events: [guard-contract](../../qa-guard/refere
 | `budget.stop` | the agent | `surface`, `detail` |
 | `finding.added` | `findings.py add` | `surface`, `detail` (id, kind, severity) |
 | `test.generated` | the agent | `surface`, `detail.path` |
-| `lease.created`, `lease.deleted` | reserved for plan 3 | |
+| `lease.created`, `lease.deleted` | reserved for plan 6 | |
 | `note` | the agent | `detail` |
 
 `surface`, `model`, `tokens`, `count` (non-negative integers), `usd` and `eur` (not negative) and `detail`

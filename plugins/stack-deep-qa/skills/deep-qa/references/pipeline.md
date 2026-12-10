@@ -12,16 +12,16 @@ read the code or run locally without network (steps 1 and the static part of 4) 
 |---|---|---|---|
 | 1. Detect surfaces | manifests, dependency files, compose files | `cache/surfaces.json` | plan 1 (`detect.py`) |
 | 2. Scope | `cache/surfaces.json` | `scope.draft.yml`, then `scope.yml` by the human | plan 1 (draft, guard) |
-| 3. Environment | `scope.yml` | nothing in the project; an ephemeral test environment | plan 2 (local compose project or the URL the human gives); plan 3 adds remote Docker hosts and leased machines |
+| 3. Environment | `scope.yml` | nothing in the project; an ephemeral test environment | plan 2 (local compose project or the URL the human gives); plan 3 adds the scanner networks and the egress proxy for a staging host; plan 6 adds remote Docker hosts and leased machines |
 | 4. App model | code, schemas, the live interface | `app-model.json` | plan 2 (schema); later plans add surfaces |
 | 5. Flows | `app-model.json`, `scope.yml` roles | flows in the plan and in the model | plan 2 for web and API; plan 4 mobile; plan 5 MCP, CLI, Telegram |
-| 6. Execution | flows, `scope.yml` | `evidence/`, ledger entries, `junit/` | the surface skills, same plans as step 5 |
-| 7. Verification | evidence of a candidate finding | `findings.jsonl` | plan 1 (format and rules); plan 2 (verifier agent) |
+| 6. Execution | flows, `scope.yml` | `evidence/`, ledger entries, `junit/` | the surface skills, same plans as step 5; plan 3 adds the dynamic scanners (ZAP, Nuclei) and the role matrix |
+| 7. Verification | evidence of a candidate finding | `findings.jsonl` | plan 1 (format and rules); plan 2 (verifier agent); plan 3 (replay of `DAST-` and role-matrix candidates, dalfox) |
 | 8. Codification | confirmed flows and bugs | regression tests in a branch of the project | plan 2 |
 | 9. Top-up | coverage, ledger | new flows | plan 2; plan 6 calibrates the limits |
 | 10. Report | plan, findings, ledger, caches | `report.md`, `findings.sarif`, `junit/deep-qa.xml` | plan 1 (`report.py`) |
 
-This version delivers the web, API and static security surfaces, so a run does every step above for them. The
+This version delivers the web, API and security surfaces (static and dynamic), so a run does every step above for them. The
 other surfaces (Android, iOS, MCP, CLI, Telegram) are marked `skipped` with the reason
 `no surface skill in this version`. The report lists the dynamic scanners in their own section.
 The capability check comes first: `doctor.py` runs the guard's own `doctor` under a fixed 10 second timeout like
