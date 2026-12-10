@@ -38,6 +38,7 @@ SANDBOX = scanrun.Route("sandbox", "container:qa-%s-fwd" % RUN, None)
 class Session(unittest.TestCase):
     def setUp(self):
         self.root = make_project(self, {})
+        (self.root / ".deep-qa/runs" / RUN).mkdir(parents=True)
         self.calls = []
         fake_start = lambda root, run_id, allowed, **kw: (self.calls.append("start"), egress.Egress(egress.network_in(run_id), "http://x:3128", "x"))[1]
         fake_stop = lambda root, run_id, runner=None: self.calls.append("stop") or 0
@@ -50,6 +51,63 @@ class Session(unittest.TestCase):
         with scanrun.session(self.root, RUN, route, lock=LOCK, runner=None, tool="zap") as live:
             self.calls.append("run:" + live.network)
             live.code = code
+
+    def test_a_second_staging_session_in_the_same_run_is_refused_and_leaves_the_first_alone(self):      # final fix wave C1 (security M4)
+        with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="zap") as first:
+            self.assertEqual(self.calls, ["start"])
+            with self.assertRaises(cmdkit.Stop) as caught:
+                with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="nuclei"):
+                    self.fail("the second session must not start")
+            self.assertEqual(caught.exception.code, 4)
+            message = str(caught.exception)
+            self.assertIn("another tool", message)
+            self.assertIn("zap", message)                                                # it names the session that holds the proxy
+            self.assertIn("one at a time", message)
+            self.assertEqual(self.calls, ["start"])                                      # no second proxy start, no removal, no stop under the first scanner
+            first.code = 0
+        self.assertEqual(self.calls, ["start", "stop"])
+        with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="nuclei") as later:    # the lock ends with the session
+            later.code = 0
+        self.assertEqual(self.calls, ["start", "stop", "start", "stop"])
+
+    def test_the_lock_ends_with_a_session_that_raised_and_is_per_run_and_staging_only(self):
+        with self.assertRaises(RuntimeError):
+            with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="zap"):
+                raise RuntimeError("boom")
+        with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="zap") as again:
+            again.code = 0
+        other = "20261209-101500-beef"
+        (self.root / ".deep-qa/runs" / other).mkdir(parents=True)
+        with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="zap") as one:
+            with scanrun.session(self.root, other, scanrun.Route("staging", egress.network_in(other), "http://x:3128",
+                                                                 [egress.Allowed("shop.example.test", 80)]), lock=LOCK, runner=None, tool="nuclei") as two:
+                two.code = 0
+            with scanrun.session(self.root, RUN, SANDBOX, lock=LOCK, runner=None, tool="dalfox") as sandbox_one:   # no proxy, no lock
+                sandbox_one.code = 0
+            one.code = 0
+
+    def test_a_lock_held_by_another_process_refuses_the_session(self):
+        import subprocess
+        import sys
+        import textwrap
+        path = self.root / ".deep-qa/runs" / RUN / "egress.lock"
+        code = textwrap.dedent("""
+            import fcntl, os, sys, time
+            fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.write(fd, b"hurl 4242\\n")
+            print("held", flush=True)
+            time.sleep(60)
+        """)
+        holder = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE, text=True)
+        self.addCleanup(holder.kill)
+        self.assertEqual(holder.stdout.readline().strip(), "held")
+        with self.assertRaises(cmdkit.Stop) as caught:
+            with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="zap"):
+                self.fail("must not start")
+        self.assertEqual(caught.exception.code, 4)
+        self.assertIn("hurl", str(caught.exception))
+        self.assertEqual(self.calls, [])
 
     def test_a_normal_staging_run_stops_the_proxy_and_removes_no_container(self):
         self.run_session(STAGING, 0)

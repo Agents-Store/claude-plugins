@@ -167,8 +167,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
 13. **End.** `state.py end-run --run "$RUN"` after `ledger verify` (see [Report](#report)).
 
 **In Claude Code**, steps 6 to 9 use the plugin's agents. Dispatch one `explorer` for web and one for api in parallel, and when
-step 8 applies one for security after the web and api explorers have finished: a second start of the egress proxy replaces the
-first, so everything that goes through the run's egress proxy (`api_cmd.py`, `zap_cmd.py`, `nuclei_cmd.py`, `dast_cmd.py`, and the role matrix, which sends its cells through `api_cmd.py`'s Hurl run) runs one at a time per run, and a ZAP full scan changes the state that web flows reset between attempts. The web explorer and verifier do not use the proxy. Each explorer gets `ROOT` (the project root), `RUN`, `SKILLS`, its `SURFACE` and that surface's facts (the base URL;
+step 8 applies one for security after the web and api explorers have finished: a second start of the egress proxy would replace the
+first, so the wrapper refuses it (exit 4, a lock on the run), and everything that goes through the run's egress proxy (`api_cmd.py`, `zap_cmd.py`, `nuclei_cmd.py`, `dast_cmd.py`, and the role matrix, which sends its cells through `api_cmd.py`'s Hurl run) runs one at a time per run, and a ZAP full scan changes the state that web flows reset between attempts. The web explorer and verifier do not use the proxy. Each explorer gets `ROOT` (the project root), `RUN`, `SKILLS`, its `SURFACE` and that surface's facts (the base URL;
 for api the service, its container port, the spec and the roles; for security the target `BASE`, the spec or the URL list and the
 roles). When the explorers are done, dispatch one `verifier`
 for the web flows, one for the API candidate ids and one for the `DAST-` candidate ids, the last two one after the other (their replays use the proxy); each gets `ROOT`, `RUN`, `SKILLS`, the flow or the candidate ids

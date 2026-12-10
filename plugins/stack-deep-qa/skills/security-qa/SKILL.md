@@ -135,8 +135,8 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool squ
    (`sandbox.py up` first); for a staging host it is the origin the guard allows. A loopback address that is not a sandbox port, an
    IP literal and a host outside the scope are refused with exit 4 before anything starts. One scan names one origin, so another
    origin is another run, and a wrapper never aims at a host it reads from a spec or from tool output. Everything that goes through the egress
-   proxy (`api_cmd.py`, `zap_cmd.py`, `nuclei_cmd.py`, `dast_cmd.py`) runs one at a time per run, because a second start replaces the
-   first proxy instead of adding to it, and the `security` explorer starts only after the web and api explorers have finished. The two routes and what
+   proxy (`api_cmd.py`, `zap_cmd.py`, `nuclei_cmd.py`, `dast_cmd.py`) runs one at a time per run: `scanrun.session` holds a lock on `runs/<run>/egress.lock`, and a
+   second wrapper started while another holds it exits 4 and names the other tool (a second start would replace the first proxy under a running scanner), and the `security` explorer starts only after the web and api explorers have finished. The two routes and what
    holds them: [network](references/network.md).
 3. **ZAP.** Start with `baseline` (no active scan), then `full`. `--openapi` takes a spec inside the project, `--role` a role of
    `scope.yml` (its token goes to the target host only), `--dry-run` prints the guarded command and starts nothing:

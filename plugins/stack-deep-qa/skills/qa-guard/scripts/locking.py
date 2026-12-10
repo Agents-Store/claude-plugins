@@ -10,7 +10,7 @@ import contextlib
 import os
 import time
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Optional
 
 try:  # POSIX
     import fcntl
@@ -62,5 +62,22 @@ def locked(path: Path, timeout_s: float = 10.0) -> Iterator[None]:
             yield
         finally:
             _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def try_hold(path: Path) -> "Optional[int]":
+    """Open `path` (created 0600, not truncated) and take a non-blocking exclusive lock on it for as long as the returned descriptor is open:
+    the descriptor, or None when another holder has it. The caller closes it with `release`; the kernel releases it at process exit."""
+    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    if _try_lock(fd):
+        return fd
+    os.close(fd)
+    return None
+
+
+def release(fd: int) -> None:
+    try:
+        _unlock(fd)
     finally:
         os.close(fd)

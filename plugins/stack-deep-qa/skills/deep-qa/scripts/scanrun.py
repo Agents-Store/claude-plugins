@@ -26,6 +26,7 @@ sys.dont_write_bytecode = True
 
 import contextlib
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence
 
@@ -34,6 +35,8 @@ if str(_HERE) not in sys.path:
     sys.path.insert(0, str(_HERE))
 
 import common  # noqa: E402,F401  (puts the guard's scripts on sys.path)
+import locking  # noqa: E402
+import paths  # noqa: E402
 from masking import mask_text, plain_text  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop, warn  # noqa: E402
@@ -104,6 +107,32 @@ def choose_route(root: Path, run_id: str, scope: object, urls: Sequence[str], ac
     return Route("staging", egress.network_in(run_id), "http://%s:%d" % (egress.proxy_name(run_id), egress.PORT), allowed)
 
 
+PROXY_LOCK = "egress.lock"          # `runs/<run>/egress.lock`: held for the whole of a staging session
+
+
+def _hold_proxy(root: Path, run_id: str, tool: str) -> int:
+    """The run's proxy lock, held by the calling process: an exclusive non-blocking lock on `runs/<run>/egress.lock` that the kernel drops with the
+    process, whatever ends it. Stop 4 when another session of this run holds it (it names that session: its tool and process)."""
+    run_dir = paths.run_dir(root, run_id)
+    if not run_dir.is_dir():
+        raise Stop(4, "no such run: %s" % plain_text(run_id, 80))
+    path = run_dir / PROXY_LOCK
+    fd = locking.try_hold(path)
+    if fd is None:
+        try:
+            holder = path.read_text(encoding="utf-8", errors="replace").strip().split()
+        except OSError:
+            holder = []
+        who = "%s, process %s" % (plain_text(holder[0], 40), plain_text(holder[1], 20)) if len(holder) >= 2 else "unknown"
+        raise Stop(4, "another tool (%s) is using this run's proxy; run them one at a time, then start this one again" % who)
+    try:
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, ("%s %d\n" % (tool, os.getpid())).encode("ascii", "replace"), 0)
+    except OSError:
+        pass                                         # the lock is held; only the name of the holder could not be written
+    return fd
+
+
 class Session:
     """The network a scanner container joins, and the exit code of its guarded run once it ended (None until then)."""
 
@@ -121,6 +150,7 @@ def session(root: Path, run_id: str, route: Route, *, lock: dict, runner: Any, t
     cannot be removed); then the proxy and its networks go, whatever the result."""
     current = Session(route.network)
     proxy_started = False
+    held = _hold_proxy(root, run_id, tool) if route.kind == "staging" else None       # before anything starts: a refused session cleans up nothing
     try:
         if route.kind == "staging":
             try:
@@ -135,8 +165,12 @@ def session(root: Path, run_id: str, route: Route, *, lock: dict, runner: Any, t
             if current.code is None or current.code == 124:
                 sandbox.remove_tool_containers(root, run_id, runner, tool=tool)
         finally:                                       # the proxy and its networks go even when the listing above raised
-            if proxy_started:
-                egress.stop(root, run_id, runner)
+            try:
+                if proxy_started:
+                    egress.stop(root, run_id, runner)
+            finally:
+                if held is not None:
+                    locking.release(held)
 
 
 def labels(run_id: str, tool: str) -> Dict[str, str]:

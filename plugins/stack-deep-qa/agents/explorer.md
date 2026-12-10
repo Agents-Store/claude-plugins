@@ -128,7 +128,7 @@ python3 "$SKILLS/qa-guard/scripts/qa_guard.py" --root "$ROOT" ledger append --ru
   browser tool, and the scripts `pw_project.py`, `api_cmd.py`, `role_matrix.py`, `zap_cmd.py` and `nuclei_cmd.py` wrap it. The class is what the action does; when
   unsure, use the higher one (a ZAP or Nuclei scan is `active-scan`). API scans run against the run's own sandbox, or against a target the guard allows, which they reach
   only through the run's egress proxy; when the guard does not allow it, stop that tool and report it.
-- Everything that uses the egress proxy runs one at a time per run (a second start replaces the first proxy), and the `security`
+- Everything that uses the egress proxy runs one at a time per run (`scanrun.session` holds a lock for the whole session: a second wrapper started meanwhile exits 4 and names the first), and the `security`
   explorer starts only after the web and api explorers have finished; if another explorer of the run is still working, wait.
 - You never write `scope.yml`, anything under `approvals/`, a confirmation, or the ledger file. The one ledger path is
   the `ledger append` command of the skills.

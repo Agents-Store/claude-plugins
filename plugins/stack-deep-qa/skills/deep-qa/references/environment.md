@@ -155,7 +155,7 @@ setting points at `http://qa-<run>-egress:3128`; a tool that ignores that settin
 The proxy allows exactly the `host:port` pairs the guard allowed for the action (`egress.allowed_for`): no other host, no
 other port on an allowed host, no IP-literal destination, CONNECT and plain HTTP only to a listed pair. **A second start
 in the same run replaces the first**: `egress.start` removes the proxy the run already has and starts one with exactly the
-pairs it is given, never the union, so a scanner that needs a staging host runs alone in its run. The configuration is
+pairs it is given, never the union, so a scanner that needs a staging host runs alone in its run; `scanrun.session` enforces that with a lock on `runs/<run>/egress.lock` (a second wrapper exits 4). The configuration is
 written to `runs/<run>/egress/squid.conf` (folder mode 0700) and mounted read-only; Squid starts from its own binary as the
 image's unprivileged user, with its pid file in `/tmp` and its log on the container's output, so the root file system stays
 read-only. The proxy's log shows each refusal as `TCP_DENIED/403`.
