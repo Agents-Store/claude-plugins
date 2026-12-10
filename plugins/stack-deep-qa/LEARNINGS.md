@@ -299,3 +299,14 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 **Root cause:** Each was a reading of the hook against the bar its own earlier round set (bounded time, fail closed, never weaker): a table entry copied from the wrong help text, a library call used where the bound mattered, a lock opened as a data file would be, and a list closed where the risk is open.
 **Severity:** Major
 
+## 2026-12-10 — plan 3: the closing fix of the extra round
+
+**Problem:** The re-review of the extra round found that one word with more than 40 links ended the whole resolution loop outside a project under test, so every later path in the command went unresolved (a regression against the first wave), that a value glued to a short option (`curl -oPATH`) was skipped, that ordinary multi-file commands (`git add`, `pytest` on 70 files) now asked, and a README line that said "link text" for what the code counts as path and link text.
+**Fix:**
+- A word the hook cannot judge is skipped outside a project under test and the next word is still resolved, with a budget of its own; inside a project it still asks; the other `except` clauses around loops (`_scan`'s work budget, `_consent_command`, the body readers) end in an ask or in the text rule, not in silence.
+- A value glued to a short option is resolved when what follows holds a `/` (every start within the first 16 characters, because `-outPATH` does not say where the option ends) or names something that exists in the working directory.
+- The 64-word cap is gone: the budget (256 KiB of path and link text for a command) and the deadline bound the work, and a command past either asks inside a project; 70 and 500 ordinary files are silent.
+- The README says what the budget counts, path and link text.
+**Root cause:** A `try` placed around a loop instead of inside it, a skip rule written for `--option=value` only, and a word cap that was meant for time and was also counting ordinary arguments.
+**Severity:** Major
+

@@ -209,6 +209,11 @@ class DockerOptions(unittest.TestCase):                                        #
                     else:
                         self.assertEqual(verdict(text), "deny", text)
         self.assertIsNone(verdict("podman run --rootfs /r echo hi"))
+        # options after the rootfs path, and the older reading of the word as an option value, are read too (nothing the first wave denied is lost)
+        for text in ("podman run --rootfs /r --net host alpine nuclei -u " + self.URL, "docker run --rootfs /r --net host grafana/k6 sh -c 'nuclei -u %s'" % self.URL,
+                     "podman run --rootfs=/r grafana/k6 ls", "nerdctl run --rootfs /r --privileged alpine nmap -u " + self.URL,
+                     "podman run --rootfs /a --rootfs /b grafana/k6 ls", "docker run --rootfs /r --net=host ghcr.io/zaproxy/zaproxy:stable echo cats"):
+            self.assertEqual(verdict(text), "deny", text)
 
     def test_ordinary_docker_runs_stay_silent(self):
         for command in ("docker run --rm --net host alpine echo hi", "docker run -d -p 80:80 nginx", "docker run --rm -it -v /a:/b ubuntu bash",
@@ -358,9 +363,8 @@ class Links(unittest.TestCase):                                                #
         import unittest.mock
         with unittest.mock.patch.object(os.path, "realpath", side_effect=AssertionError("realpath on an oversized command")):
             self.assertEqual(permission(event_for("Bash", self.proj, command="echo x > " + "a" * 5000)), "ask")
-            self.assertEqual(permission(event_for("Bash", self.proj, command="touch " + " ".join("f%d" % n for n in range(65)))), "ask")
             self.assertEqual(permission(event_for("Write", self.proj, file_path="a" * 5000)), "ask")
-        self.assertIsNone(permission(event_for("Bash", self.proj, command="touch " + " ".join("f%d" % n for n in range(64)))))
+        self.assertIsNone(permission(event_for("Bash", self.proj, command="touch " + " ".join("f%d" % n for n in range(500)))))     # no word cap any more
         self.assertIsNone(permission(event_for("Bash", self.proj, command="echo x > " + ("a" * 100 + "/") * 40)))        # 4,040 characters, all short components
         self.assertEqual(permission(event_for("Bash", self.proj, command="echo x > " + "a" * 4096)), "ask")             # a component longer than any file system allows
 
@@ -369,9 +373,9 @@ class Links(unittest.TestCase):                                                #
         got, _reason, seconds = run_hook_process(event_for("Bash", self.proj, command=command))
         self.assertIsNone(got)
         self.assertLess(seconds, SECONDS_ALLOWED)
-        command = "touch " + " ".join(("a" * 60 + "/") * 60 + str(n) for n in range(64))       # more link and path text than the hook reads for one command: ask
+        command = "touch " + " ".join(("a" * 60 + "/") * 60 + str(n) for n in range(64))       # 64 words of 3,660 characters: resolved, in time, silent
         got, _reason, seconds = run_hook_process(event_for("Bash", self.proj, command=command))
-        self.assertEqual(got, "ask")
+        self.assertIsNone(got)
         self.assertLess(seconds, SECONDS_ALLOWED)
         command = "touch " + " ".join("d%d/../docs/notes.md" % n for n in range(60))
         got, _reason, seconds = run_hook_process(event_for("Bash", self.proj, command=command))
@@ -403,11 +407,10 @@ class AnyWriter(unittest.TestCase):                                            #
         for command in self.QUIET:
             self.assertIsNone(permission(event_for("Bash", self.proj, command=command)), command)
 
-    def test_the_caps_apply_to_the_new_words_too(self):
-        many = "tool " + " ".join("d/f%d" % n for n in range(65))
-        self.assertEqual(permission(event_for("Bash", self.proj, command=many)), "ask")
-        self.assertIsNone(permission(event_for("Bash", self.proj, command="tool " + " ".join("d/f%d" % n for n in range(64)))))
-        self.assertIsNone(permission(event_for("Bash", self.empty, command=many)))            # no project: nothing is resolved
+    def test_the_bounds_apply_to_the_new_words_too(self):
+        many = "tool " + " ".join("d/f%d" % n for n in range(500))
+        self.assertIsNone(permission(event_for("Bash", self.proj, command=many)))              # no word cap: the text budget and the deadline bound it
+        self.assertIsNone(permission(event_for("Bash", self.empty, command=many)))
         import unittest.mock
         with unittest.mock.patch.object(os, "readlink", side_effect=AssertionError("a path call on a very long word")):
             self.assertEqual(permission(event_for("Bash", self.proj, command="tool > " + "a/" * 2500)), "ask")
@@ -438,6 +441,81 @@ class NestedFind(unittest.TestCase):                                           #
                 self.assertLess(seconds, self.SLOW_SECONDS, (name, bool(tail), seconds))
                 if tail:
                     self.assertIn(got, ("deny", "ask"), (name, reason))
+
+
+class ClosingFix(unittest.TestCase):                                           # extra round, closing fix: one complex word must not hide the rest
+    """The reviewer's regression: outside a project under test, one word with more than 40 links ended the whole loop and every later path
+    went unresolved. The working directory here is a folder that holds no `.deep-qa`; the guarded link lives in another folder."""
+    URL = "http://203.0.113.9"
+
+    def setUp(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(os.path.realpath(tmp.name))
+        self.proj = base / "proj"
+        (self.proj / ".deep-qa").mkdir(parents=True)
+        (self.proj / "docs").mkdir()
+        (self.proj / ".deep-qa/scope.yml").write_text("targets: []\n")
+        os.symlink("../.deep-qa/scope.yml", self.proj / "docs/notes.md")
+        self.out = base / "outside"                                              # no `.deep-qa` here or above
+        self.out.mkdir()
+        (self.out / "plain.txt").write_text("x")
+        for i in range(42):                                                      # LINK is 43 follows deep: past the 40 the hook follows
+            os.symlink("k%d" % (i + 1) if i < 41 else "plain.txt", self.out / ("k%d" % i))
+        os.symlink("k0", self.out / "LINK")
+        self.guarded = str(self.proj / "docs/notes.md")
+        self.root_chain = "/proc/self/root/" * 41 + "tmp"
+
+    def ask(self, command, cwd=None, **kw):
+        return permission(event_for("Bash", cwd or self.out, command=command))
+
+    def test_a_complex_word_does_not_hide_a_later_guarded_link_outside_a_project(self):
+        for command in ("echo y >> %s ; rm %s" % (self.root_chain, self.guarded), "echo y >> LINK ; rm %s" % self.guarded,
+                        "echo y >> LINK ; echo z >> %s" % self.guarded, "tee LINK %s" % self.guarded, "tee %s LINK" % self.guarded,
+                        "echo y >> %s >> %s" % (self.root_chain, self.guarded), "curl -o LINK -o %s http://t.example.test/x" % self.guarded,
+                        "tool LINK %s" % self.guarded, "tool %s LINK" % self.guarded):
+            self.assertEqual(self.ask(command), "ask", command)
+            got, _reason, seconds = run_hook_process(event_for("Bash", self.out, command=command))
+            self.assertEqual(got, "ask", command)
+            self.assertLess(seconds, SECONDS_ALLOWED, command)
+
+    def test_the_complex_word_alone_outside_a_project_stays_silent_and_inside_it_asks(self):
+        self.assertIsNone(self.ask("echo y >> LINK"))
+        self.assertIsNone(self.ask("echo y >> %s" % self.root_chain))
+        (self.out / ".deep-qa").mkdir()
+        self.assertEqual(self.ask("echo y >> LINK"), "ask")
+
+    def test_a_budget_spent_by_one_word_does_not_hide_the_next_outside_a_project(self):
+        import unittest.mock
+        with unittest.mock.patch.object(guard, "_MAX_LINK_CHARS", 300):
+            self.assertEqual(self.ask("echo y >> %s ; echo z >> %s" % ("a/" * 200, self.guarded)), "ask")
+
+    # --- item 2: a value glued to a short option ---
+    def test_a_value_glued_to_a_short_option_is_resolved(self):
+        proj = self.proj
+        for command in ("curl -odocs/notes.md http://t.example.test/x", "sort -odocs/notes.md f", "wget -Odocs/notes.md http://t.example.test/x",
+                        "openssl enc -in a -outdocs/notes.md", "tool -o%s" % self.guarded):
+            self.assertEqual(permission(event_for("Bash", proj, command=command)), "ask", command)
+        for command in ("curl -odocs/other.md http://t.example.test/x", "tool -xvf", "tool -n5 -lm", "tool -o", "cat -odocs/notes.md", "grep -ndocs/notes.md x"):
+            self.assertIsNone(permission(event_for("Bash", proj, command=command)), command)
+        (proj / "notes.link").write_text("x")                                       # a glued bare name that exists in the working directory
+        os.symlink(".deep-qa/scope.yml", proj / "mylink")
+        self.assertEqual(permission(event_for("Bash", proj, command="curl -omylink http://t.example.test/x")), "ask")
+        self.assertIsNone(permission(event_for("Bash", proj, command="curl -onotes.link http://t.example.test/x")))
+
+    # --- item 3: ordinary multi-file commands are silent ---
+    def test_seventy_and_five_hundred_ordinary_files_are_silent_and_a_spent_budget_asks(self):
+        (self.proj / "src").mkdir()
+        for count in (70, 500):
+            files = " ".join("src/f%d.py" % n for n in range(count))
+            for program in ("git add", "pytest", "eslint", "python3 script.py", "mytool"):
+                self.assertIsNone(permission(event_for("Bash", self.proj, command="%s %s" % (program, files))), (program, count))
+        import unittest.mock
+        with unittest.mock.patch.object(guard, "_MAX_LINK_CHARS", 2000):
+            self.assertEqual(permission(event_for("Bash", self.proj, command="mytool " + " ".join("src/f%d.py" % n for n in range(500)))), "ask")
+        with unittest.mock.patch.object(guard, "DEADLINE_SECONDS", 0.0):
+            self.assertEqual(permission(event_for("Bash", self.proj, command="mytool " + " ".join("src/f%d.py" % n for n in range(500)))), "ask")
 
 
 class LinkMaze(unittest.TestCase):                                             # extra round, item 2: a repository full of tiny links

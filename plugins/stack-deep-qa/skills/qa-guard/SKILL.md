@@ -141,7 +141,7 @@ buckets and the plan. Whether Claude Code honours the hook's `ask` depends on it
 (bypass, auto, headless), which was not checked in this version. The hook's path reading also misses
 globs and brace expansion, `cd` and shell variables. For the paths it does judge (a `Write` or `Edit` target, the target of a redirect, and the
 operands of `tee`, `mv`, `cp`, `rm`, `ln`, `sed -i` and the like) it follows links, relative to the event's working directory, so a link in the
-repository that leads into `.deep-qa/` asks like the file itself; in a project with a `.deep-qa/` folder a path word over 4096 characters or
-more than 64 path words in one command ask unresolved. It also asks before a command that removes, moves, overwrites or links the state folder,
+repository that leads into `.deep-qa/` asks like the file itself; in a project with a `.deep-qa/` folder a path word over 4096 characters, or a command whose path and
+link text passes 256 KiB, asks unresolved (so does a deadline that passes). It also asks before a command that removes, moves, overwrites or links the state folder,
 `.deep-qa/runs` or a run's folder, or the project folder that holds them.
 Other agents have no hook: for them the rules above are the only barrier.

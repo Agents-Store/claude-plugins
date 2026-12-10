@@ -709,7 +709,7 @@ def _distrust(p: _Peel, words: List[str]) -> None:
                     p.image = name
 
 
-def _engine_run(words: List[str], start: int, p: _Peel, value_opts: FrozenSet[str], flag_opts: FrozenSet[str]) -> None:
+def _engine_run(words: List[str], start: int, p: _Peel, value_opts: FrozenSet[str], flag_opts: FrozenSet[str], nested: bool = False) -> None:
     """`[options] IMAGE [COMMAND...]` of `run`/`create` (and of `compose run`, where the image is the service)."""
     j, options, unknown = _walk_options(words, start, value_opts, flag_opts)
     entrypoint = None
@@ -717,12 +717,22 @@ def _engine_run(words: List[str], start: int, p: _Peel, value_opts: FrozenSet[st
         if option == "--entrypoint" and value:
             entrypoint = value
     if j < len(words):
-        p.image = _image_name(words[j])
+        image = _image_name(words[j])
+        if not (p.image in ATTACK_TOOLS or p.image in ZAP_IMAGES) or image in ATTACK_TOOLS or image in ZAP_IMAGES:
+            p.image = image                          # another reading of the same command (see `--rootfs`) never hides a scanner image already found
         command = words[j + 1:]
         if entrypoint:
             p.children.append([entrypoint] + command)
         if command:
             p.children.append(command)
+    rootfs = [after for option, _value, _first, after in options if option == "--rootfs"]
+    if rootfs and not nested:
+        # podman and nerdctl: `--rootfs` is a flag, and the word after it is the root file system, where options stop. Docker has no such flag,
+        # and the first wave read that word as the option's value: every such reading is kept (the word skipped, the rest read as options,
+        # image and command), so a form that was denied stays denied, and every word after it is looked at as well.
+        for after in rootfs[:8]:
+            _engine_run(words, after + 1, p, value_opts, flag_opts, True)
+        _distrust(p, words[start:])
     if unknown:
         _distrust(p, words[start:])
 
@@ -1169,7 +1179,6 @@ def path_is_guarded(file_path: str) -> bool:
 
 
 _MAX_PATH_WORD = 4096          # a longer word is never resolved (a path call takes time that grows with its length): the hook asks
-_MAX_PATH_WORDS = 64           # more path words than this in one command are not resolved either: the hook asks
 _STATE_LEVELS = 64
 _SOURCES_TOO = frozenset(("rm", "rmdir", "unlink", "shred", "truncate", "mv"))      # every operand is removed, moved or overwritten
 _DESTINATION_ONLY = frozenset(("cp", "ln", "rsync", "install"))                     # the last operand (or the `-t` value) is written
@@ -1279,10 +1288,32 @@ _SHAPE_BAD_RE = re.compile(r"[\s$`*?\[{(){}<>|&;]")
 _MAX_QUOTED = 8
 
 
-def _generic_paths(peel: _Peel) -> List[Tuple[str, bool]]:
+_MAX_GLUED = 16                    # starting points tried in one glued option word
+
+
+def _glued_values(word: str, cwd: object) -> List[Tuple[str, bool]]:
+    """The paths that a value glued to a short option may be: for `-oPATH` and `-outPATH` every suffix that starts within the first
+    `_MAX_GLUED` characters and holds a `/` (the option's own letters are not told apart from the path's first ones), and the one after
+    the first letter when it names something that exists in `cwd` (`-onotes`). A suffix with whitespace, `$`, a glob or a bracket is no path."""
+    found: List[Tuple[str, bool]] = []
+    if "/" in word:
+        slash = word.index("/")
+        for start in range(2, min(slash, 2 + _MAX_GLUED) + 1):
+            tail = word[start:]
+            if tail and _SHAPE_BAD_RE.search(tail) is None:
+                found.append((tail, False))
+    elif isinstance(cwd, str) and os.path.isabs(cwd):
+        tail = word[2:]
+        if _SHAPE_BAD_RE.search(tail) is None and os.path.lexists(os.path.join(cwd, tail)):
+            found.append((tail, False))
+    return found
+
+
+def _generic_paths(peel: _Peel, cwd: object = None) -> List[Tuple[str, bool]]:
     """The path-shaped words of a command that is not read-only and not in the writer table: a program of any kind may write what its operands
     name (`curl -o`, `wget -O`, `sort -o`, `yq -i`, `sponge`, `ed`, `git checkout --`, `mkdir`, `split`, a script), so every operand counts, a
-    `--option=PATH` value too, and a quoted path inside a word (`python3 -c "open('PATH', 'w')"`, at most eight a word). A word with whitespace, `$`,
+    `--option=PATH` value too, a value glued to a short option (`-oPATH`, `-outPATH`) when what follows looks like a path (it holds a `/`, or names
+    something that exists in `cwd`), and a quoted path inside a word (`python3 -c "open('PATH', 'w')"`, at most eight a word). A word with whitespace, `$`,
     a glob or a bracket is not a path the hook can read, a URL is not one, and a word over 4096 characters cannot name anything."""
     found: List[Tuple[str, bool]] = []
     for word in peel.words[1:]:
@@ -1292,6 +1323,8 @@ def _generic_paths(peel: _Peel) -> List[Tuple[str, bool]]:
             _name, eq, value = word.partition("=")
             if eq and value and _SHAPE_BAD_RE.search(value) is None:
                 found.append((value, False))
+            elif not eq and not word.startswith("--") and len(word) > 2:
+                found.extend(_glued_values(word, cwd))
             continue
         if _SHAPE_BAD_RE.search(word) is None:
             found.append((word, False))
@@ -1318,7 +1351,7 @@ def _redirect_targets(words: List[str]) -> List[Tuple[str, bool]]:
 
 
 _MAX_FOLLOWS = 40                  # links followed for one word: the kernel's own limit, so a legitimate path never needs more
-_MAX_LINK_CHARS = 1 << 16          # link-target text read for the whole command
+_MAX_LINK_CHARS = 1 << 18          # path and link-target text read for the whole command (a project under test), or for one word (anywhere else)
 
 
 class _TooComplex(Exception):
@@ -1394,8 +1427,9 @@ def _writes_guarded_state(scan: "_Scan", event: Dict[str, object]) -> bool:
     """Whether a writing command of `scan` changes guarded state through a link, or removes, moves, overwrites or links a folder above it.
 
     Only the words a writing command changes are looked at (redirect targets, and the operands of `tee`, `mv`, `cp`, `rm`, `ln`, `sed -i`, ...),
-    relative to the event's `cwd`. In a project under test (a `.deep-qa` folder at or above `cwd`) a word over 4096 characters, or more than 64 such
-    words in one command, is not resolved: the hook asks. Without a project nothing is resolved past the text rule. Linear in the words."""
+    relative to the event's `cwd`. In a project under test (a `.deep-qa` folder at or above `cwd`) a word over 4096 characters, or more path and link
+    text than `_MAX_LINK_CHARS` in one command, is not resolved: the hook asks; so does a deadline that passes. Anywhere else a word that cannot be
+    judged is skipped and the next one is still resolved, with a budget of its own. Linear in the words."""
     cwd = event.get("cwd")
     root = _state_root(cwd)
     targets: List[Tuple[str, bool]] = []
@@ -1404,25 +1438,26 @@ def _writes_guarded_state(scan: "_Scan", event: Dict[str, object]) -> bool:
         if peel.name in _WRITERS:
             targets.extend(_write_targets(peel))
             if peel.name in ("tar", "unzip"):            # an archive is written or read through any operand, `-C` or not
-                targets.extend(_generic_paths(peel))
+                targets.extend(_generic_paths(peel, cwd))
         elif peel.name is not None and peel.name not in _QUIET and not _is_read_only(peel):
-            targets.extend(_generic_paths(peel))
+            targets.extend(_generic_paths(peel, cwd))
     for word, whole in targets:
         if whole and _ancestor_text(word):
             return True
-    if root is not None and (len(targets) > _MAX_PATH_WORDS or any(len(word) > _MAX_PATH_WORD for word, _whole in targets)):
+    if root is not None and any(len(word) > _MAX_PATH_WORD for word, _whole in targets):
         return True
-    if len(targets) > _MAX_PATH_WORDS:
-        return False
-    budget = _link_budget()
-    try:
-        for word, whole in targets:
-            _check_deadline()
-            if len(word) <= _MAX_PATH_WORD and _resolves_into_guarded(word, cwd, root, whole, budget):
+    shared = _link_budget()                          # a project under test: one budget for the command, and a command past it asks
+    for word, whole in targets:
+        _check_deadline()
+        if len(word) > _MAX_PATH_WORD:
+            continue
+        try:
+            if _resolves_into_guarded(word, cwd, root, whole, shared if root is not None else _link_budget()):
                 return True
-    except _TooComplex:
-        if root is not None:
-            raise                                    # a project under test: the links cannot be judged in time, so the human is asked
+        except _TooComplex:
+            if root is not None:
+                raise                                # the links cannot be judged in time, so the human is asked
+            # no project under test: this word cannot be judged, the next one still is (its budget is its own)
     return False
 
 
