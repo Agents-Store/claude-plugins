@@ -32,7 +32,8 @@ same: the run ends with the drafts.
 - `text`: written for that network, in the brand's language and voice. Instagram: up to 2200 characters, a picture
   is required, hashtags (3 to 8) at the end, no links in the text. Facebook: a link to the page the idea points to.
   X: up to 280 characters as X counts them (a link, with or without https://, is 23, an emoji or a CJK character
-  is 2), one link at most, no more than 2 hashtags, a picture optional.
+  is 2), one link at most with a space or line break after it, no more than 2 hashtags; pictures optional, at
+  most 4, a GIF only alone. `&` counts 5 (Postiz escapes it): write "and".
 - `images`: paths inside `social/media/` only (png, jpg, gif, webp). In a scheduled run take them from
   `social/media/library/` (see `setup-brand`); with a person, new product screenshots or images from an image
   generator available in the session go to `social/media/YYYY-Www/`. No personal data, no other company's marks.
