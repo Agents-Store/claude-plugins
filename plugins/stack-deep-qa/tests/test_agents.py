@@ -197,6 +197,15 @@ class Agents(unittest.TestCase):
                 self.assertIn("--target", line)
         self.assertIn("The `security` surface is the dynamic half", text)
 
+    def test_the_explorer_rules_name_every_script_that_wraps_the_guard(self):                 # task 15, fix round 1
+        text = " ".join(body_of("explorer").split())
+        rules = text.split("## Rules")[1].split("## Return")[0]
+        for script in ("pw_project.py", "api_cmd.py", "role_matrix.py", "zap_cmd.py", "nuclei_cmd.py"):
+            self.assertIn("`%s`" % script, rules, script)
+        self.assertNotIn("dast_cmd.py", rules)                                       # the explorer never replays
+        self.assertIn("one at a time", text)
+        self.assertIn("after the web and api explorers have finished", text)
+
     def test_the_verifier_names_everything_it_reads_and_how_a_refused_replay_looks(self):     # ledger 385, 389, 393
         text = " ".join(body_of("verifier").split())
         for needle in ("the replay's own output", "the Hurl file the replay wrote", "`report.json`",

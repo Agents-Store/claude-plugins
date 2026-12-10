@@ -46,7 +46,8 @@ whatever its result.
 - A redirect from an allowed host to another host, or to an IP literal, finds the same refusal: the proxy does not follow the
   scanner's idea of where it should go. A tool that follows redirects by itself is held by this and by nothing else.
 - A second start in the same run replaces the first: `egress.start` removes the proxy the run already has and starts one with
-  exactly the pairs it is given, never a union. Scanners that need a staging host therefore run one at a time per run.
+  exactly the pairs it is given, never a union. The one caller of `egress.start` is `scanrun.session`, which `api_cmd.py`, `zap_cmd.py`,
+  `nuclei_cmd.py` and `dast_cmd.py` use (and the role matrix through `api_cmd.py`'s Hurl run), so everything that goes through the run's egress proxy (`api_cmd.py`, `zap_cmd.py`, `nuclei_cmd.py`, `dast_cmd.py`, and the role matrix, which sends its cells through `api_cmd.py`'s Hurl run) runs one at a time per run; the web surface never starts it. The `security` explorer is dispatched after the web and api explorers have finished, because a full scan changes what web flows reset.
 - The configuration is written to `runs/<run>/egress/squid.conf` (folder mode 0700) and mounted read-only; Squid starts from its
   own binary as the image's unprivileged user and logs to the container's output, so the root file system stays read-only.
 

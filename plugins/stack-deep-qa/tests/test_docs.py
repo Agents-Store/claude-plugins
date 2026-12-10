@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import pathlib
 import re
 import shlex
 import unittest
@@ -524,6 +525,34 @@ class DynamicSecurityDocs(unittest.TestCase):                            # plan 
         evals = flat(self.SEC / "evals/evals.json")
         self.assertNotIn("not in this version", evals)
         self.assertNotIn("leased machine", evals)
+
+    def test_everything_that_uses_the_egress_proxy_runs_one_at_a_time_and_security_comes_last(self):   # task 15, fix round 1
+        """`egress.start` has one caller, `scanrun.session`, and `scanrun.session` is called by api_cmd, zap_cmd, nuclei_cmd and dast_cmd
+        (the role matrix sends its cells through api_cmd's Hurl run); the web surface never starts the proxy. A second start replaces the
+        first, so those never run together, and the security explorer starts after the web and api explorers have finished."""
+        import subprocess
+        callers = subprocess.run(["grep", "-rlE", r"scanrun\.session\(|with scanrun\.session", str(PLUGIN / "skills")],
+                                 capture_output=True, text=True).stdout.split()
+        self.assertEqual(sorted(pathlib.Path(c).name for c in callers if c.endswith(".py")),
+                         ["api_cmd.py", "dast_cmd.py", "nuclei_cmd.py", "zap_cmd.py"])
+        rule_files = {"deep-qa SKILL": flat(self.DEEP / "SKILL.md"), "network.md": flat(self.SEC / "references/network.md"),
+                      "security-qa SKILL": flat(self.SEC / "SKILL.md"), "README": flat(PLUGIN / "README.md")}
+        for name, text in rule_files.items():
+            self.has(text, "one at a time per run")
+            self.has(text, "after the web and api explorers have finished")
+            for script in ("`api_cmd.py`", "`zap_cmd.py`", "`nuclei_cmd.py`", "`dast_cmd.py"):
+                self.has(text, script)
+            self.assertNotIn("security) in parallel", text, name)
+        self.assertNotIn("(web, api and, when step 8 applies, security)", rule_files["deep-qa SKILL"])
+        self.has(rule_files["deep-qa SKILL"], "The web explorer and verifier do not use the proxy")
+
+    def test_the_residual_risk_line_does_not_say_the_networks_close_a_docker_run_by_hand(self):
+        text = flat(PLUGIN / "README.md")
+        line = text.split("An agent can still start `docker run` or a script outside the guard.")[1].split(" - The hook is a second layer")[0]
+        self.has(line, "network limits do not close this risk")
+        self.has(line, "test accounts without extra rights")
+        self.assertNotIn("they hold the plugin's own containers, not one the agent starts itself", line)
+        self.has(flat(self.SEC / "references/network.md"), "an agent without the hook can still run `docker run` by hand")
 
     def test_the_guard_skill_describes_the_hook_and_the_class_rule_as_they_are_now(self):
         text = flat(PLUGIN / "skills/qa-guard/SKILL.md")
