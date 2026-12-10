@@ -1,6 +1,6 @@
 """The week file `social/drafts/YYYY-Www.json` and its batch scheduling.
 
-{"brand": str, "week": "2026-W51", "items": [{"id", "network": "facebook"|"instagram", "channel", "date": ISO-8601
+{"brand": str, "week": "2026-W51", "items": [{"id", "network": "facebook"|"instagram"|"x", "channel", "date": ISO-8601
 UTC, "text", "images": [paths relative to social/], "status": "draft"|"rejected"|"sending"|"scheduled", "postizId",
 "error"}]}
 
@@ -19,7 +19,9 @@ there is no draft in Postiz that could publish by itself.
 import hashlib
 import json
 import os
+import re
 import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,8 +29,32 @@ from pathlib import Path
 from . import boundary
 from .postiz import HeadlessRefused, PostizError
 
-NETWORKS = {"facebook": 63206, "instagram": 2200}  # this stage's networks and their text limits
+NETWORKS = {"facebook": 63206, "instagram": 2200, "x": 280}  # this stage's networks and their text limits
 NEEDS_IMAGE = {"instagram"}
+MAX_IMAGES = {"x": 4}  # and a GIF goes alone
+# Lengths as Postiz counts them before it accepts a post, so a refusal comes here and not at publish time:
+# - every network: the text after HTML escaping (& is 5, < and > are 4, a no-break space is 6); Facebook and
+#   Instagram take its JavaScript length (an emoji is 2);
+# - X: twitter-text v3 weights, a character outside X_SINGLE is 2, a link is 23 (X shortens it).
+# Where X's own rules are not followed here exactly, the count is higher, never lower: a text may be refused that
+# X would take, but one X refuses is never sent.
+POSTIZ_ESCAPES = {"&": 5, "<": 4, ">": 4, " ": 6}
+X_LINK = 23
+X_SINGLE = ((0x0000, 0x10FF), (0x2000, 0x200D), (0x2010, 0x201F), (0x2032, 0x2037))
+# A word that is exactly one link, maybe in brackets or quotes and followed by punctuation, counts 23 plus that
+# punctuation. Its host must end in a top-level domain listed here; a country domain without https:// or a path is
+# not a link on X. Any other word with a dot before two letters may hold links X sees: it counts its characters
+# plus 23 for every such dot.
+X_GTLDS = frozenset("com net org info biz dev app page store pro tech site online cloud website link xyz blog shop "
+                    "news live media studio agency digital email space today world".split())
+X_CCTLDS = frozenset("io ai co me tv gg sh so to fm ly uk de fr es it nl pl se no fi dk be at ch cz ua us ca au nz "
+                     "in jp kr br mx ar eu".split())
+X_CLEAN_LINK = re.compile(
+    r"(?P<lead>[(\[«\"'“‘]*)"
+    r"(?P<scheme>https?://)?(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?P<tld>[a-z]{2,})(?::[0-9]{1,5})?"
+    r"(?P<path>/(?:[a-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]*[a-z0-9=_#/+\-])?)?"
+    r"(?P<trail>[.,;:!?)\]»\"'”’]*)", re.I)
+X_LINKISH_DOT = re.compile(r"\.[^\W\d_]{2}")
 MIN_LEAD = timedelta(minutes=10)
 MAX_LEAD = timedelta(days=30)  # Facebook refuses a scheduled post further out
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
@@ -118,15 +144,42 @@ def picture_path(ws: Path, img: str):
     return full, None
 
 
+def _char_weight(network: str, ch: str) -> int:
+    if ch in POSTIZ_ESCAPES:
+        return POSTIZ_ESCAPES[ch]
+    if network == "x":
+        return 1 if any(lo <= ord(ch) <= hi for lo, hi in X_SINGLE) else 2
+    return 2 if ord(ch) > 0xFFFF else 1  # a JavaScript string holds it as two units
+
+
+def _x_word(word: str) -> int:
+    chars = sum(_char_weight("x", ch) for ch in word)
+    clean = X_CLEAN_LINK.fullmatch(word)
+    if clean:
+        tld = clean.group("tld").lower()
+        if tld in X_GTLDS or (tld in X_CCTLDS and (clean.group("scheme") or clean.group("path"))):
+            return sum(_char_weight("x", ch) for ch in clean.group("lead") + clean.group("trail")) + X_LINK
+    return chars + X_LINK * len(X_LINKISH_DOT.findall(word))
+
+
+def text_length(network: str, text: str) -> int:
+    """The length Postiz counts for the network before it accepts the post (X: never less than X counts)."""
+    if network != "x":
+        return sum(_char_weight(network, ch) for ch in text)
+    text = unicodedata.normalize("NFC", text)
+    return sum(_x_word(part) if part.strip() else sum(_char_weight("x", ch) for ch in part)
+               for part in re.split(r"(\s+)", text) if part)
+
+
 def validate(item: dict, allowed: dict, now: datetime, ws: Path = None) -> list:
     """Reasons this draft cannot be scheduled; empty when it can."""
     reasons = []
     network = item.get("network")
     if network not in NETWORKS:
-        reasons.append(f"network {network!r} is not scheduled in this stage (facebook, instagram)")
+        reasons.append(f"network {network!r} is not scheduled in this stage ({', '.join(NETWORKS)})")
     channel = item.get("channel")
     identifier = allowed.get(channel, "")
-    if network in NETWORKS and identifier and not identifier.startswith(network):
+    if network in NETWORKS and identifier and not (identifier == network or identifier.startswith(network + "-")):
         reasons.append(f"channel {channel} is a {identifier} channel, not {network}")
     try:
         when = parse_date(item.get("date"))
@@ -138,8 +191,14 @@ def validate(item: dict, allowed: dict, now: datetime, ws: Path = None) -> list:
         reasons.append(f"date {item.get('date')!r} is not an ISO-8601 time with a zone")
     text = item.get("text") or ""
     images = item.get("images") or []
-    if network in NETWORKS and len(text) > NETWORKS[network]:
-        reasons.append(f"text has {len(text)} characters, {network} takes {NETWORKS[network]}")
+    length = text_length(network, text) if network in NETWORKS else 0
+    if network in NETWORKS and length > NETWORKS[network]:
+        reasons.append(f"text has {length} characters as {network} counts them, "
+                       f"{network} takes {NETWORKS[network]}")
+    if network in MAX_IMAGES and len(images) > MAX_IMAGES[network]:
+        reasons.append(f"{network} takes at most {MAX_IMAGES[network]} pictures")
+    if network == "x" and len(images) > 1 and any(str(img).lower().endswith(".gif") for img in images):
+        reasons.append("x takes a GIF only alone, without other pictures")
     if network in NEEDS_IMAGE and not images:
         reasons.append(f"{network} needs a picture")
     if not text and not images:

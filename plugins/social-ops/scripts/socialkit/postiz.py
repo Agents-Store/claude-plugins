@@ -52,6 +52,9 @@ def provider_settings(identifier: str) -> dict:
     settings = {"__type": identifier}
     if identifier.startswith("instagram"):
         settings["post_type"] = "post"
+    if identifier == "x":
+        settings["who_can_reply_post"] = "everyone"
+        settings["post_type"] = "post"
     return settings
 
 

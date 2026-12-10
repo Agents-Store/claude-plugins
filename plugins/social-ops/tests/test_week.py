@@ -8,7 +8,7 @@ import helpers  # noqa: F401
 from socialkit import boundary, postiz, week
 
 NOW = datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc)
-ALLOWED = {"ig1": "instagram", "fb1": "facebook"}
+ALLOWED = {"ig1": "instagram", "fb1": "facebook", "x1": "x"}
 
 
 def iso(dt):
@@ -131,8 +131,92 @@ class WeekTest(unittest.TestCase):
         self.assertEqual([r[0] for r in result.rejected], ["d1"])
         self.assertEqual(len(client.created), 1)
 
+    def test_x_text_is_counted_the_way_x_counts_it(self):
+        # X counts a link as 23 characters and an emoji or a CJK character as 2.
+        link = "https://example.com/" + "a" * 60
+        self.write([self.item(1, network="x", channel="x1", text="x" * 280),
+                    self.item(2, network="x", channel="x1", text="x" * 281),
+                    self.item(3, network="x", channel="x1", text="x" * 255 + " " + link + "."),
+                    self.item(4, network="x", channel="x1", text="x" * 256 + " " + link + "."),
+                    self.item(5, network="x", channel="x1", text="\U0001F600" * 140),
+                    self.item(6, network="x", channel="x1", text="\U0001F600" * 141),
+                    self.item(7, network="x", channel="x1", text="x" * 255 + " example.com."),
+                    self.item(8, network="x", channel="x1", text="x" * 256 + " example.com.")])
+        client = FakeClient(customers={"x1": "putlive"})
+        result = self.run_week(client)
+        self.assertEqual([r[0] for r in result.rejected], ["d2", "d4", "d6", "d8"])
+        self.assertEqual(len(client.created), 4)
+        self.assertEqual({c[1] for c in client.created}, {"x"})
+
+    # Lengths X itself counts (twitter-text 3.1.0, run by the review of PR #125); Postiz counts the text after HTML
+    # escaping (& is 5). EXACT: the check must give this number. AT_LEAST: the check may count more, never less.
+    X_EXACT = [
+        ("x" * 280, 280),
+        ("\U0001F600" * 140, 280),
+        ("x" * 255 + " https://example.com/" + "a" * 60 + ".", 280),
+        ("x" * 255 + " example.com.", 280),
+        ("\u0416" * 255 + " \u00abhttps://example.com/a\u00bb", 281),
+        ("Q&A " + "x" * 276, 284),
+    ]
+    X_AT_LEAST = [
+        ("\u65b0\u6a5f\u80fd https://example.com/blog" + "\u3092\u516c\u958b\u3057\u307e\u3057\u305f\u3002" * 12, 222),
+        ("x" * 230 + " https://example.com/a" + "\U0001F680" * 20, 294),
+        ("x" * 256 + " https://example.com/a\u2026", 282),
+        ("x" * 250 + " https://example.com/page\u2014check it", 283),
+        ("x" * 256 + " https://example.com/a~", 281),
+        ("x" * 256 + " docker-compose.override.yml", 284),
+        ("x" * 256 + " http://localhost:3000/dashboard/settings", 297),
+        ("x" * 256 + " www." + "a" * 40, 301),
+        ("https://example.notatld/" + "a" * 60, 84),
+        ("x" + "https://example.com/" + "a" * 60, 81),
+        ("\u095b" * 141, 282),  # one code point that X decomposes (NFC) into two
+        ("my-very-long-example-name.co.uk", 31),
+        ("\u8a73\u3057\u304f\u306fexample.com", 31),
+        ("a.com,b.com", 47),
+    ]
+
+    def test_x_length_matches_x_or_counts_more(self):
+        for text, expected in self.X_EXACT:
+            with self.subTest(text=text[-40:]):
+                self.assertEqual(week.text_length("x", text), expected)
+        for text, at_least in self.X_AT_LEAST:
+            with self.subTest(text=text[-40:]):
+                self.assertGreaterEqual(week.text_length("x", text), at_least)
+
+    def test_facebook_and_instagram_count_like_postiz(self):
+        # Postiz counts JavaScript string length after HTML escaping: an emoji is 2, & is 5, a link is its length.
+        self.assertEqual(week.text_length("instagram", "\U0001F600" * 1100), 2200)
+        self.assertEqual(week.text_length("facebook", "Q&A <3"), 13)
+        self.assertEqual(week.text_length("facebook", "https://example.com/" + "a" * 60), 80)
+        self.assertEqual(week.text_length("instagram", "x\u00a0y"), 8)
+
+    def test_x_takes_four_pictures_and_a_gif_alone(self):
+        media = self.ws / "media" / "2026-W51"
+        for name in ("b.png", "c.png", "d.png", "e.png", "f.gif"):
+            (media / name).write_bytes(b"img")
+        pics = [f"media/2026-W51/{n}" for n in ("a.png", "b.png", "c.png", "d.png", "e.png")]
+        self.write([self.item(1, network="x", channel="x1", images=pics[:4]),
+                    self.item(2, network="x", channel="x1", images=pics),
+                    self.item(3, network="x", channel="x1", images=["media/2026-W51/f.gif"]),
+                    self.item(4, network="x", channel="x1", images=["media/2026-W51/f.gif", pics[0]])])
+        client = FakeClient(customers={"x1": "putlive"})
+        result = self.run_week(client)
+        self.assertEqual([r[0] for r in result.rejected], ["d2", "d4"])
+        self.assertEqual(len(client.created), 2)
+
+    def test_channel_of_a_network_that_only_starts_like_x_is_refused(self):
+        self.write([self.item(1, network="x", channel="xing1")])
+        result = self.run_week(FakeClient(customers={"xing1": "putlive"}), allowed={"xing1": "xing"})
+        self.assertEqual([r[0] for r in result.rejected], ["d1"])
+
+    def test_x_needs_no_picture(self):
+        self.write([self.item(1, network="x", channel="x1", text="Hello", images=[])])
+        client = FakeClient(customers={"x1": "putlive"})
+        self.assertEqual(self.run_week(client).rejected, [])
+        self.assertEqual(len(client.created), 1)
+
     def test_network_outside_stage_rejected(self):
-        self.write([self.item(1, network="x", channel="fb1")])
+        self.write([self.item(1, network="tiktok", channel="fb1")])
         result = self.run_week(FakeClient())
         self.assertEqual([r[0] for r in result.rejected], ["d1"])
 
