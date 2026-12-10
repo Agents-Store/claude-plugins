@@ -1,11 +1,14 @@
 """An ephemeral Docker Compose environment per run: the project's own app, brought up under its own project name.
 
 `up` reads each Compose file through the pinned yq (`compose_read.py`: full YAML semantics, every file it names must lie inside
-the project), then reads the merged configuration with `docker compose config`, refuses what would reach outside the sandbox (an allow-list over the
-merged configuration: bind mounts only inside the project, no added capability, device, unconfined profile or host
-namespace, no host or external network; see `_refusals`; and a remote engine), writes an override that publishes every port on
-127.0.0.1 only and joins every service to an internal `qa_scan` network, brings the project up and starts a
-forwarder container on that network. Scanner containers join the forwarder's network namespace, so they use
+the project), then reads the merged configuration with `docker compose config`, refuses what would give a service a hold on the host or on
+the sandbox's own scan network (an allow-list over the merged configuration: bind mounts only inside the project, no added capability,
+device, unconfined profile or host namespace, no host or external network, no network of the scan network's name; see `_refusals`; and a
+remote engine), writes an override that publishes every port on 127.0.0.1 only and joins every service to an internal `qa_scan` network,
+brings the project up, checks that the scan network that exists is internal and has no gateway, and starts a forwarder container on that
+network. It does NOT cut the services off from the world: each service keeps the networks its own project gave it, with the internet and the
+host's gateway address that a default bridge has, so the app under test can fetch from outside (a scanner's SSRF payload can make it).
+Only the scanner containers are held by the network; a repository you do not trust belongs on another machine. Scanner containers join the forwarder's network namespace, so they use
 the same loopback URL as the host browser. `reset` rebuilds the environment on the same ports and replays the
 recorded seeds; `down` removes only what this run created. State is `runs/<run>/env.json`
 (`deep-qa/env@1`) and the override under `runs/<run>/sandbox/`. The Compose `config` output holds environment
@@ -207,6 +210,21 @@ ISOLATION_REFUSAL = "this Docker engine cannot isolate the gateway of an interna
 NOT_KEPT = "the probe network did not keep the options"
 
 
+def network_isolated(inspect_output: str) -> bool:
+    """Whether the `docker network inspect` text describes an internal network that kept the gateway-isolation options and whose IPAM
+    entries carry no gateway address. `Options` is what the caller passed in, and a driver may ignore a key it does not know: the effect is
+    what counts, so no IPAM entry may carry a gateway address either. Anything else, an unreadable answer included, is no."""
+    try:
+        described = json.loads(inspect_output)[0]
+        options = described.get("Options") or {}
+        configs = ((described.get("IPAM") or {}).get("Config")) or []
+        bare = isinstance(configs, list) and all(isinstance(c, dict) and not c.get("Gateway") for c in configs)
+        return bool(described.get("Internal")) and bare and all(
+            options.get(key) == value for key, value in provision.GATEWAY_ISOLATION.items())
+    except (ValueError, LookupError, TypeError, AttributeError):
+        return False
+
+
 def probe_gateway_isolation(run: Callable[[Sequence[str], float], Tuple[int, str, str]], name: str,
                             label: str) -> Tuple[Optional[str], Optional[str]]:
     """Whether the engine behind `run(argv, timeout) -> (code, out, err)` creates an internal network with the gateway-isolation
@@ -228,18 +246,7 @@ def probe_gateway_isolation(run: Callable[[Sequence[str], float], Tuple[int, str
     leftover: Optional[str] = None
     try:
         code, out, _err = run(["docker", "network", "inspect", name], 60.0)
-        try:
-            described = json.loads(out)[0] if code == 0 else {}
-            options = described.get("Options") or {}
-            # `Options` is what the caller passed in, and a driver may ignore a key it does not know: the effect is
-            # what counts, so no IPAM entry may carry a gateway address either
-            configs = ((described.get("IPAM") or {}).get("Config")) or []
-            bare = isinstance(configs, list) and all(isinstance(c, dict) and not c.get("Gateway") for c in configs)
-            kept = bool(described.get("Internal")) and bare and all(
-                options.get(key) == value for key, value in provision.GATEWAY_ISOLATION.items())
-        except (ValueError, LookupError, TypeError, AttributeError):
-            kept = False
-        if not kept:
+        if not network_isolated(out if code == 0 else ""):
             problem = NOT_KEPT
     finally:
         code, _out, err = run(["docker", "network", "rm", name], 60.0)
@@ -256,6 +263,16 @@ def _check_gateway_isolation(root: Path, run_id: str) -> None:
         _warn(leftover)
     if problem is not None:
         raise Exit(4, ISOLATION_REFUSAL % problem)
+
+
+def _check_scan_network(root: Path, run_id: str) -> None:
+    """Exit 4 unless the run's real scan network (the one Compose made, merged over whatever the project said) is internal, kept the
+    gateway-isolation options and carries no IPAM gateway: what the probe checks on a fresh network, checked on the one that counts."""
+    name = _scan_network(run_id)
+    code, out, err = _run(root, ["docker", "network", "inspect", name], 60.0)
+    if code != 0 or not network_isolated(out):
+        raise Exit(4, "refused: the scan network %s is not internal, did not keep the gateway-isolation options or has a gateway address%s"
+                   % (name, "" if code == 0 else " (it could not be inspected: %s)" % _brief(err)))
 
 
 def _need_image(root: Path, tool: str) -> Tuple[dict, str]:
@@ -440,6 +457,12 @@ def _build_problems(build: Any, root: Path, services: Mapping[str, Any], secrets
     return why
 
 
+def _is_scan_network_name(name: str) -> bool:
+    """Whether a network key or `name:` is the sandbox's scan network: `qa_scan` itself or a name that ends in `_qa_scan` (`<project>_qa_scan`)."""
+    lowered = name.lower()
+    return lowered == SCAN_NETWORK or lowered.endswith("_" + SCAN_NETWORK)
+
+
 def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
     """Why the project's Compose configuration may not run in the sandbox; an allow-list over `compose config`.
 
@@ -503,11 +526,16 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
             target = parts[1] if parts[0] == "service" and len(parts) > 1 else parts[0]
             if parts[0] == "container" or target not in services:
                 why.append("takes volumes from %s, which is not a service of this project" % plain_text(entry, 60))
+        joined = service.get("networks")
+        if any(_is_scan_network_name(str(member)) for member in (joined if isinstance(joined, (dict, list)) else [])):
+            why.append("joins the network %s, which only the sandbox may define" % SCAN_NETWORK)
         problems.extend("service %s %s" % (name, reason) for reason in why)
     for name, network in (config.get("networks") or {}).items():
         network = network if isinstance(network, dict) else {}
         called = str(network.get("name") or name).lower()
-        if _set(network.get("external")):
+        if _is_scan_network_name(name) or _is_scan_network_name(called):
+            problems.append("network %s is named like the sandbox's own scan network (%s), which only the sandbox may define" % (name, SCAN_NETWORK))
+        elif _set(network.get("external")):
             problems.append("network %s is external" % name)
         elif name.lower() in _HOST_NETWORKS or called in _HOST_NETWORKS:
             problems.append("network %s is a host-level network" % name)
@@ -795,6 +823,7 @@ def _bring_up(root: Path, run_id: str, files: Sequence[str],
                                               files=list(files) + [str(override.resolve())]), UP_TIMEOUT)
         if code != 0:
             raise Exit(4, "docker compose up failed (exit %d): %s" % (code, _brief(err)))
+        _check_scan_network(root, run_id)
         ports = _read_ports(root, project, targets)
         for service, by_target in pinned.items():
             for target, host_port in by_target.items():

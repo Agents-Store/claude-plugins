@@ -34,8 +34,9 @@ CONFIG_MAIL = json.dumps({
 class FakeDocker:
     """Answers the docker commands sandbox.py sends; records every argv."""
     def __init__(self, config=CONFIG_OK, version="2.29.1", host_port=49153, ls="[]", running=True,
-                 compose_ps="", mail_out="", image_ok=True, fail=(), raw=None, probe_keeps=True, probe_gateway=""):
+                 compose_ps="", mail_out="", image_ok=True, fail=(), raw=None, probe_keeps=True, probe_gateway="", scan_inspect=None):
         self.raw, self.envs, self.probe_keeps, self.probe_gateway = raw, [], probe_keeps, probe_gateway
+        self.scan_inspect = scan_inspect                                  # the recorded `docker network inspect` of the run's scan network
         self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
         self.compose_ps, self.mail_out, self.image_ok, self.fail = compose_ps, mail_out, image_ok, fail
 
@@ -56,6 +57,8 @@ class FakeDocker:
             return 0, "127.0.0.1:%d" % self.port, ""
         if "compose ls" in words:
             return 0, self.ls, ""
+        if argv[:3] == ["docker", "network", "inspect"] and argv[-1].endswith("_qa_scan") and self.scan_inspect is not None:
+            return 0, json.dumps([self.scan_inspect]), ""
         if argv[:3] == ["docker", "network", "inspect"]:               # the gateway-isolation probe network
             options = dict(provision.GATEWAY_ISOLATION) if self.probe_keeps else {}
             config = {"Subnet": "198.51.100.0/24"}
@@ -385,6 +388,57 @@ class Sandbox(unittest.TestCase):
                          {"n": {"external": "true"}}):
             self.assertTrue(self.refusals(networks=networks), networks)
         self.assertEqual(self.refusals(networks={"default": {"name": "shop_default"}, "back": {"driver": "bridge"}}), [])
+
+    def test_a_project_network_named_like_the_scan_network_is_refused(self):          # final fix wave C2 (security lead 1)
+        for networks in ({"qa_scan": {}}, {"QA_SCAN": {}}, {"scan": {"name": "qa_scan"}}, {"n": {"name": "qa-%s_qa_scan" % RUN}},
+                         {"qa_scan": {"ipam": {"config": [{"subnet": "198.51.100.0/24", "gateway": "198.51.100.1"}]}}}):
+            problems = self.refusals(networks=networks)
+            self.assertTrue(any("qa_scan" in problem.lower() and "sandbox" in problem for problem in problems), (networks, problems))
+        problems = self.refusals({"networks": {"qa_scan": None}})                         # a service that joins it by name, defined or not
+        self.assertTrue(any("qa_scan" in problem for problem in problems), problems)
+        problems = self.refusals({"networks": ["default", "qa_scan"]})
+        self.assertTrue(any("qa_scan" in problem for problem in problems), problems)
+        self.assertEqual(self.refusals(networks={"default": {}, "back": {}, "scan": {}, "qa_scanner": {}}), [])
+
+    def test_up_refuses_a_project_that_defines_the_scan_network_before_anything_starts(self):
+        cfg = json.loads(CONFIG_OK)
+        cfg["networks"] = {"qa_scan": {"ipam": {"config": [{"subnet": "198.51.100.0/24", "gateway": "198.51.100.1"}]}}}
+        fake = FakeDocker(config=json.dumps(cfg))
+        rc, _out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertIn("qa_scan", err)
+        self.assertFalse(any(" up " in " ".join(c) and "compose" in c for c in fake.calls))
+
+    GOOD_SCAN = {"Name": "x", "Internal": True, "Options": dict(provision.GATEWAY_ISOLATION),
+                 "IPAM": {"Driver": "default", "Config": [{"Subnet": "198.51.100.0/24"}]}}
+
+    def test_up_inspects_the_real_scan_network_and_tears_down_when_it_is_not_internal_or_has_a_gateway(self):
+        bad = {"not internal": dict(self.GOOD_SCAN, Internal=False),
+               "a gateway": dict(self.GOOD_SCAN, IPAM={"Driver": "default", "Config": [{"Subnet": "198.51.100.0/24", "Gateway": "198.51.100.1"}]}),
+               "options lost": dict(self.GOOD_SCAN, Options={}),
+               "no config at all": {"unexpected": "shape"}}
+        for label, doc in bad.items():
+            fake = FakeDocker(scan_inspect=doc)
+            rc, _out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+            self.assertEqual(rc, 4, label)
+            self.assertIn("scan network", err, label)
+            commands = [" ".join(c) for c in fake.calls]
+            self.assertTrue(any("compose" in c and " down " in c for c in commands), label)                        # torn down
+            self.assertFalse(any(c[:2] == ["docker", "run"] and sandbox.forwarder_name(RUN) in c for c in fake.calls), label)   # no forwarder started
+            self.assertFalse((self.root / ".deep-qa/runs" / RUN / "env.json").exists(), label)
+        fake = FakeDocker(scan_inspect=self.GOOD_SCAN)
+        rc, _out, _err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 0)
+        inspected = [c for c in fake.calls if c[:3] == ["docker", "network", "inspect"] and c[-1] == sandbox._scan_network(RUN)]
+        self.assertEqual(len(inspected), 1)
+
+    def test_reset_checks_the_scan_network_again(self):
+        fake = FakeDocker(scan_inspect=self.GOOD_SCAN)
+        self.assertEqual(self.up(fake), 0)
+        fake.scan_inspect = dict(self.GOOD_SCAN, Internal=False)
+        rc, _out, err = self.run_cmd(fake, "reset", "--run", RUN)
+        self.assertEqual(rc, 4)
+        self.assertIn("scan network", err)
 
     def test_a_service_key_outside_the_compose_allow_list_is_refused_by_name(self):    # residual round, FR-4
         for key, value in (("use_api_socket", True), ("use_api_socket", False), ("provider", {"type": "x"}),
