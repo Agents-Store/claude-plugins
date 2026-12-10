@@ -122,11 +122,18 @@ class PlanThreeRelease(unittest.TestCase):                                      
     def test_residual_risk_tool_containers_run_as_the_callers_uid(self):
         text = " ".join(self.residual().split())
         self.assertRegex(text, r"uid:gid of the caller[^.]*0:0 \(root\)")
+        self.assertIn("Every tool container except Squid", text)
+        self.assertIn("`584792:584792`", text)                                       # the user the lock pins for Squid
+        self.assertEqual(provision.load_lock()["tools"]["squid"]["user"], "584792:584792")
 
     def test_residual_risk_the_value_scrub_matches_exact_strings(self):
         text = " ".join(self.residual().split())
-        for needle in ("exact strings", "split or re-encoded value", "screenshot of a typed password"):
+        for needle in ("exact strings", "split or re-encoded value", "screenshot of a typed password",
+                       "a value under six characters is not scrubbed at all"):
             self.assertIn(needle, text, needle)
+        import masking
+        self.assertEqual(masking.MIN_SECRET_LEN, 6)                                  # the limit the README states
+        self.assertEqual(masking.value_forms("a" * 5), set())
 
     def test_residual_risk_a_post_only_issue_is_not_confirmed(self):
         text = " ".join(self.residual().split())
@@ -135,8 +142,9 @@ class PlanThreeRelease(unittest.TestCase):                                      
 
     def test_residual_risk_dynamic_scanners_do_not_verify_tls(self):
         text = " ".join(self.residual().split())
-        for needle in ("do not verify TLS", "private-CA", "ZAP, Nuclei and dalfox"):
+        for needle in ("do not verify TLS", "private-CA", "Nuclei and dalfox accept any certificate", "ZAP is left at the image's default"):
             self.assertIn(needle, text, needle)
+        self.assertNotIn("ZAP, Nuclei and dalfox accept", text)                      # ZAP's own default was not verified
 
     def test_residual_risk_hurl_uploads_are_refused(self):
         text = " ".join(self.residual().split())
@@ -153,10 +161,12 @@ class PlanThreeRelease(unittest.TestCase):                                      
         cats = " ".join((PLUGIN / "skills/api-qa/references/cats.md").read_text(encoding="utf-8").split())
         self.assertRegex(cats, r"PURGE[^.]*403[^.]*one request")
 
-    def test_the_readme_does_not_describe_the_final_review_fixes(self):          # decoys, here-string timing, cookie names with spaces
+    def test_the_readme_does_not_say_the_final_review_items_are_fixed(self):     # decoys, here-string timing, cookie names with spaces
         flat = FLAT_README.lower()
-        for needle in ("decoy", "quadratic", "cookie name with", "cookie names with", "timing"):
-            self.assertNotIn(needle, flat, needle)
+        for phrase in ("guard decoys are fixed", "decoys are closed", "decoy-proof", "here-string loop", "here-string timing",
+                       "quadratic", "cookie names with whitespace", "cookie names with spaces", "cookie name with whitespace",
+                       "cookie name with a space"):
+            self.assertNotIn(phrase, flat, phrase)
 
     def test_learnings_carry_the_plan_rulings_one_line_each(self):
         section = LEARNINGS.split("## 2026-12-10 — plan 3: the process rulings")[1].split("\n## ")[0]
@@ -166,11 +176,69 @@ class PlanThreeRelease(unittest.TestCase):                                      
             if line.startswith("- "):
                 self.assertLessEqual(len(line), 600, line[:60])                  # one line, not an essay
 
-    def test_learnings_carry_the_task_rulings_that_change_behaviour(self):
+    TASK_RULING_PINS = [
+        'holding `:` or `,`',
+        "never see the project's `.deep-qa/`",
+        'Package-manager caches of every install',
+        'reaches every raw tool folder',
+        "Exit 125 stays the guard's own refusal",
+        'removes its temporary project folder',
+        "rewrites the target's free text",
+        '`bkimminich/juice-shop` in',
+        'carries `uid=<uid>,gid=<gid>`',
+        'record what the Squid binary reports',
+        'swallowed error that keeps unscrubbed text',
+        'credential parameter name from a short exact list',
+        'scope rate under 1 request a second',
+        'hash the same string',
+        'share one helper module, `cmdkit.py`',
+        '`common.Rate` was renamed `Pace`',
+        'strips the upstream copyright line',
+        'must lie inside the project, for every wrapper alike',
+        'makes a temporary one',
+        'LEARNINGS is a dated log',
+        'placeholder example for every required parameter',
+        'Five Nuclei and `scanrun` leftovers',
+        'runs the attempt itself through `scanrun`',
+        '`zap-40014` (persistent XSS) replays with ZAP',
+        'counts as completed only when the one warning',
+        'keeps its default TLS behaviour',
+        "cells run in-process through `api_cmd`'s Hurl path",
+        'owner request fails, and an owner or optional-auth mismatch',
+        'failed reset after a write cell',
+        'multi-parameter routes get no cells',
+        'denied cell answered with a 5xx',
+        '`scanrun.py` moved to `skills/deep-qa/scripts/`',
+        "skips exactly the run's own egress proxy origin",
+        '`third-party-observe`',
+        'refuses a `file,` body and a file part',
+        'That refusal holds in every section',
+        'A body after `[Options]`',
+        'ignores role-matrix notes',
+        'probe network that a timed-out create left',
+        '`[[unit]]` timeout in `plugin-test.toml`',
+        'A path is not a tool',
+        'executed directly and not only through node',
+        'No data-word relaxation applies inside text',
+        'scans text that a shell reads as typed and as decoded',
+        'A pipe into a shell never gets the importer relaxation',
+        'python3 -Bmjson.tool',
+        'found with the wrapper and interpreter option tables',
+        "explorer's list of scripts that wrap the guard",
+        "role JWTs are absent from the run's files",
+        'own `--internal` network',
+        'No sqlmap (owner, 2026-12-09)',
+    ]
+
+    def test_learnings_carry_one_line_per_task_ruling_that_changed_behaviour(self):
         section = LEARNINGS.split("## 2026-12-10 — plan 3: task rulings that changed behaviour")[1].split("\n## ")[0]
-        for needle in ("`.deep-qa/`", "uid=", "ZAP's network limiter", "Squid", "value scrub", "privileged", "inconclusive",
-                       "`file,`", "256 KiB", "internal"):
-            self.assertIn(needle, section, needle)
+        lines = [line for line in section.splitlines() if line.startswith("- ")]
+        self.assertEqual(len(lines), len(self.TASK_RULING_PINS))                       # one line each, none extra
+        for pin in self.TASK_RULING_PINS:
+            self.assertEqual(len([line for line in lines if pin in line]), 1, pin)      # each pin names exactly one line
+        for line in lines:
+            self.assertEqual(len([pin for pin in self.TASK_RULING_PINS if pin in line]), 1, line[:70])
+            self.assertLessEqual(len(line), 700, line[:70])
 
     def test_the_fixture_repo_carries_no_real_manifest_names(self):                 # GitHub raises dependency alerts on them after a merge
         repo = FIXTURES / "live" / "repo"

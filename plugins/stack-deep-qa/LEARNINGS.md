@@ -209,32 +209,57 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 
 ## 2026-12-10 — plan 3: task rulings that changed behaviour
 
-**Problem:** Reviews and live runs of plan 3 turned up behaviour that the plan did not describe; each ruling below is code or docs that now depend on it.
+**Problem:** Reviews and live runs of plan 3 turned up behaviour, docs and tests that the plan did not describe; each line below is one ruling of the plan's record that changed the plugin, its docs or its tests (rulings about review rounds and who builds what are left out, and so are the three parked hook and guard items, which get their lines with the final fix wave).
 **Fix:**
-- Static scanners never see the project's `.deep-qa/` (the plugin's own state made Betterleaks report 35 results instead of 3): an empty tmpfs masks it at its container path, or the scanner's own exclude flag does.
-- Package-manager caches of every install stay inside `DEEP_QA_TOOLS_DIR`, so removing that folder removes everything the plugin installed.
-- A tmpfs from `docker_argv` carries `uid=<uid>,gid=<gid>` of the resolved `--user`; on this engine a tmpfs over an image folder stays root:0755 and a non-root caller could not write ZAP's or Nuclei's home.
 - A project path holding `:` or `,` is a refusal (exit 4) of `sandbox up`, never a usage error (exit 2); a variable in a Compose path is refused and an unmountable path is a `ComposeReadError`.
+- Static scanners never see the project's `.deep-qa/` (the plugin's own state made Betterleaks report 35 results instead of 3): an empty tmpfs masks it at its container path, or the scanner's own exclude flag does.
+- Package-manager caches of every install stay inside `DEEP_QA_TOOLS_DIR`, so the plugin never writes the user's own caches and removing that folder removes everything it installed.
+- The value scrub reaches every raw tool folder after each run (CATS `Test*.json` kept a role token from a 401; Hurl `store/` kept bodies), as `static_scan.scrub_dir` does for the static scanners.
+- Exit 125 stays the guard's own refusal; a wrapped command's 125 (docker's engine error) is mapped like Hurl's 3 and 4 and reported as 123.
+- The live harness removes its temporary project folder even when building the project fails, so a live run leaves no folder behind.
+- `record.py` rewrites the target's free text in known fields (product descriptions, advisory credits, help text) to demo placeholders instead of matching names, so no real person's name is in any committed fixture or in the code.
+- `bkimminich/juice-shop` in `tests/live/targets.json` stays: it is the image's official Docker Hub namespace, which the pull-by-digest reference needs.
+- A tmpfs from `docker_argv` carries `uid=<uid>,gid=<gid>` of the resolved `--user`; on this engine a tmpfs over an image folder stays root:0755 and a non-root caller could not write ZAP's or Nuclei's home.
 - The lock and the docs record what the Squid binary reports (7.7) beside the image tag (7.2-26.04), because the tag's number is not the binary's.
-- The value scrub reaches every raw tool folder after each run (CATS `Test*.json` kept a role token from a 401; Hurl `store/` kept bodies); a swallowed error that keeps unscrubbed text is a fail-open, so the file is removed and the step is `failed`.
+- A swallowed error that keeps unscrubbed text is a fail-open: when a Playwright report cannot be rewritten the file goes to `failed` and is removed.
 - `{{token}}` replaces only a credential parameter name from a short exact list; any other secret-shaped query name becomes `***`, or the replay would send the role token as an unrelated parameter and never reproduce.
 - A scope rate under 1 request a second is refused by `zap_cmd` with exit 4 and a reason: ZAP's network limiter holds whole requests a second, so only the active scan would slow down and the spiders and the import would outrun the scope. Nuclei has no such limit.
 - A candidate id and its evidence file name hash the same string, so two candidates never share one evidence file.
+- The ZAP, Nuclei and dalfox wrappers share one helper module, `cmdkit.py` (run and scope lookup, file arguments, numbered output folder, `main` skeleton), instead of each copying `api_cmd`'s.
+- `common.Rate` was renamed `Pace` before the other wrappers imported it, so it does not shadow the guard's `targets.Rate`.
+- `record.py` strips the upstream copyright line from recorded response bodies, and `test_record` covers the ZAP fixtures.
+- The file arguments of every wrapper (`--spec`, `--file`, `--har`, `--openapi`, `--graphql`) must lie inside the project, for every wrapper alike, so a prompt-injected agent cannot hand a tool an arbitrary local file to send to a target.
+- A test that needs a file outside the project root makes a temporary one; no test depends on a file that only some hosts have.
+- LEARNINGS is a dated log: a later entry supersedes an earlier statement and marks the old line superseded; history is not rewritten.
+- Nuclei's copy of the spec fills a placeholder example for every required parameter and drops `security`, so the private secrets file alone supplies the header; a run in which Nuclei skipped or sent nothing is noted `failed` with the reason, never `ran`.
+- Five Nuclei and `scanrun` leftovers are closed: the proxy is removed in an inner `finally`, an unscrubbed file after guard exit 124 to 127 is removed or exit 5, SIGTERM and SIGHUP end the run through `SystemExit`, a rewritten or cut template id gets a short hash suffix, and a `#/route` URL is cut and counted instead of refusing the list.
+- `dast_cmd.py replay` runs the attempt itself through `scanrun` instead of printing an argv, because a printed argv would skip the proxy's life cycle and the scrub after the run; dalfox joined `SCAN_NET_TOOLS`.
 - `zap-40014` (persistent XSS) replays with ZAP like a SQL injection; dalfox confirms reflected XSS only, and a finding records which oracle reproduced it (`findings.py add --reproduced-by`).
-- A ZAP replay with exit 2 counts as completed only when the one warning is "Unrecognised active scan rule ID" for the plugin's own rule and something reproduced; a candidate with no readable evidence file is refused before an attempt is spent.
-- dalfox keeps its default TLS behaviour, like ZAP and Nuclei 3.11.1; a private-CA staging host is therefore not checked (README, residual risks).
-- A role that may legitimately see every object is declared with `role_matrix.py build --privileged ROLE`, and its foreign cells expect allow; without it every admin read would be a `bola` candidate.
-- A denied matrix cell answered with a 5xx is inconclusive with its status, never ok; `check` refuses with exit 2 a candidate whose evidence path differs from the cell's derived path.
+- A ZAP replay with exit 2 counts as completed only when the one warning is "Unrecognised active scan rule ID" for the plugin's own rule and something reproduced; a candidate with no readable evidence file is refused before an attempt is spent; the docs say a replay re-sends the original payload.
+- dalfox keeps its default TLS behaviour, like Nuclei 3.11.1 (no flag) and ZAP (the image's default, not checked); a private-CA staging host is therefore not checked (README, residual risks).
+- Role-matrix cells run in-process through `api_cmd`'s Hurl path, so the guard, the proxy and the scrub apply to a cell as to any Hurl run.
+- A cell whose owner request fails, and an owner or optional-auth mismatch of the expectation model, is inconclusive and never a candidate.
+- A failed reset after a write cell stops the matrix run with exit 4, because the next cell would otherwise judge changed state.
+- The matrix's run output, `show` and `references/role-matrix.md` state that multi-parameter routes get no cells, so a green matrix is not read as full coverage.
+- A denied cell answered with a 5xx is inconclusive with its status, never ok; `check` refuses with exit 2 a candidate whose evidence path differs from the cell's derived path; a role that may see every object is declared with `role_matrix.py build --privileged ROLE`, and its foreign cells expect allow.
+- `scanrun.py` moved to `skills/deep-qa/scripts/` before the API wrappers used it, so no skill imports another skill's private module.
 - The guard's argv-target check skips exactly the run's own egress proxy origin, `http://qa-<run>-egress:3128` with the guarded run's id, and nothing near it (another run, port, scheme, path, user-info).
 - `egress.allowed_for` keeps a pair the guard allows with reason `third-party-observe`; every other class is denied by the guard for a third-party origin.
-- `check_hurl` refuses a `file,` body and a file part everywhere (request, `[Multipart]`, `[Form]`, `[Asserts]`, `[Captures]`, a predicate value), whatever the key spelling, so a mounted file, the role-token file included, never reaches an origin; upload tests through Hurl are not supported.
-- The coverage rule ignores role-matrix notes until the other API engines write notes; a probe network that a timed-out create left is removed; an engine that does not answer gets its own doctor row.
-- Exit 125 stays the guard's own refusal; a wrapped command's 125 (docker's engine error) is mapped like Hurl's 3 and 4 (reported as 123).
+- `check_hurl` refuses a `file,` body and a file part, so a mounted file, the role-token file included, never reaches an origin; upload tests through Hurl are not supported.
+- That refusal holds in every section (`[Multipart]`, `[Form]`, `[Asserts]`, `[Captures]`) whatever the key spelling, escaped colons included, and for a predicate value.
+- A body after `[Options]`, `[Cookies]` or `[BasicAuth]` (a JSON object, a backtick string, an XML body) ends the entries, because Hurl 8.1.0 parses such a file; a body line that opens like a header is still refused, and `references/hurl.md` says so.
+- The coverage rule ignores role-matrix notes until the other API engines write notes of their own.
+- A probe network that a timed-out create left is removed, an engine that does not answer gets its own doctor row, `gateway_isolation` is not reported unavailable when only the probe's removal failed, and the report appends `api-qa/scripts` to `sys.path` instead of inserting it first.
+- The `[[unit]]` timeout in `plugin-test.toml` is 900 s: the suite ran 376 s under load and the old 300 s limit failed the gate.
 - A path is not a tool: only container path-option values (`-v`, `-w`, `--mount`) are exempt in the guard's tool reader; a bare tool-named path outside docker options still reads as that tool.
-- The hook scans text that a shell reads as typed and as decoded (bash `$'…'`, `printf`, `printf %b`, `echo -e`), with a real escape decoder, and asks if either view shows a scanner word; no relaxation applies inside such text, the plugin's own importers included.
-- The guard relaxes a scanner word only for the plugin's five importer scripts by exact path, found by the wrapper and interpreter option tables of `tools._resolve`; no path function runs on a word longer than 4096 characters.
-- A command text over 256 KiB asks at once without being read (the slowest shape takes about 0.5 s), so the hook never runs into its 10 s timeout, which Claude Code reads as no decision.
-- Masking of a cookie flag (`-b`, grouped clusters, glued names) works on one linear pass over the words and masks the value whatever characters the name holds; the hook asks before `.deep-qa/cache` is removed or moved, because deleting bucket state lifts the rate limit.
+- The hook asks when `playwright-cli.js` is executed directly and not only through node, and before `.deep-qa/cache` or anything under it is removed or moved; `mask_text` masks curl's attached cookie forms (`-bNAME=VALUE`, `-b"..."`) while `-bs 5` stays.
+- No data-word relaxation applies inside text a shell reads; a glob component over 64 characters or with an unmatched `[` counts as matching the guarded names; python's grouped short flags ending in `m` and `uv run -m` read stdin; every escaped newline or semicolon spelling breaks a text scan; grouped `-b` cookie flags are masked.
+- The hook scans text that a shell reads as typed and as decoded (bash `$'...'`, `printf`, `echo -e`) with a real escape decoder, and the importer relaxation needs the plugin's own script path.
+- A pipe into a shell never gets the importer relaxation; `printf %b` gets a third, hybrid decoding view; no path function runs on a word longer than 4096 characters; cookie names with `+ ! ~ * ^ | & $ [ ]` and glued `-b` names with `% / :` are masked.
+- `echo nuclei | python3 -Bmjson.tool` (and `-I`, `-uB` clusters) stays unasked, like the ruled spaced form `python3 -m json.tool`, because json.tool parses its input and never runs it.
+- The guard relaxes a scanner word only when the program word, found with the wrapper and interpreter option tables of `tools._resolve`, is an importer by exact plugin path; the hook asks at once for a command text over 256 KiB (about 0.5 s for the slowest shape) so it never meets its 10 s timeout, which Claude Code reads as no decision; a glued or grouped `-b` cookie value is masked whatever characters its name holds.
+- The explorer's list of scripts that wrap the guard names every dynamic wrapper (`role_matrix.py`, `zap_cmd.py`, `nuclei_cmd.py`), because an agent instruction must name every wrapper the explorer is told to use.
+- The live role-matrix test asserts that the role JWTs are absent from the run's files and prints no evidence excerpt, the host-port listener binds only the probed host address and not `0.0.0.0`, and the `--noproxy` and `host.hurl` assertions check the specific failure and not any non-zero exit.
 - The fake staging hosts of the live suite sit on their own `--internal` network; the run's proxy is the only container with both a route out and a leg on it, and its allow list names only the fake hosts.
 - No sqlmap (owner, 2026-12-09): a SQL injection candidate is confirmed by re-running ZAP or Nuclei on the one URL; Strix waits for the pilots.
 **Root cause:** Each item was found by a reviewer or a live run, not by the plan: the first design was written from documentation and from tests that used a fake judge, runner or spec.
