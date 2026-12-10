@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import fnmatch
 import importlib.util
+import errno
 import json
 import os.path
 import posixpath
@@ -1284,7 +1285,56 @@ def _redirect_targets(words: List[str]) -> List[Tuple[str, bool]]:
     return found
 
 
-def _resolves_into_guarded(path: str, cwd: object, root: Optional[str], whole: bool) -> bool:
+_MAX_FOLLOWS = 40                  # links followed for one word: the kernel's own limit, so a legitimate path never needs more
+_MAX_LINK_CHARS = 1 << 16          # link-target text read for the whole command
+
+
+class _TooComplex(Exception):
+    """A path has more links than the kernel follows, or the command's links hold more text than the hook reads: it cannot be judged in time."""
+
+
+def _link_budget() -> List[int]:
+    return [_MAX_LINK_CHARS]
+
+
+def _bounded_realpath(path: str, budget: List[int]) -> str:
+    """`os.path.realpath` of an absolute path with a bound on the work: at most `_MAX_FOLLOWS` links followed, link text counted against `budget`
+    (the whole command's), the deadline looked at on every follow. `_TooComplex` beyond that, and for any error but "not a link" and "not there".
+    A component that does not exist is kept as written, as `realpath` keeps it; `..` is applied to the resolved path, after the link before it."""
+    _check_deadline()
+    budget[0] -= len(path)
+    if budget[0] < 0:
+        raise _TooComplex()
+    pending = path.split("/")[::-1]
+    resolved = "/"
+    follows = 0
+    while pending:
+        part = pending.pop()
+        if not part or part == ".":
+            continue
+        if part == "..":
+            resolved = posixpath.dirname(resolved)
+            continue
+        candidate = resolved + part if resolved == "/" else resolved + "/" + part
+        try:
+            target = os.readlink(candidate)
+        except OSError as exc:
+            if exc.errno in (errno.EINVAL, errno.ENOENT, errno.ENOTDIR):
+                resolved = candidate
+                continue
+            raise _TooComplex()
+        follows += 1
+        budget[0] -= len(target) + 1
+        if follows > _MAX_FOLLOWS or budget[0] < 0:
+            raise _TooComplex()
+        _check_deadline()
+        if target.startswith("/"):
+            resolved = "/"
+        pending.extend(target.split("/")[::-1])
+    return resolved
+
+
+def _resolves_into_guarded(path: str, cwd: object, root: Optional[str], whole: bool, budget: List[int]) -> bool:
     """Whether `path`, with every link in it followed (relative to `cwd`), is guarded state; with `whole`, also a folder above it, or above
     the state folder itself. A path it cannot resolve (`$`, a glob, no `cwd` for a relative one) keeps the text rule."""
     if any(char in path for char in "$`*?[{") or "\x00" in path:
@@ -1294,10 +1344,7 @@ def _resolves_into_guarded(path: str, cwd: object, root: Optional[str], whole: b
         if not isinstance(cwd, str) or not os.path.isabs(cwd):
             return False
         path = os.path.join(cwd, path)
-    try:
-        real = os.path.realpath(path)
-    except (OSError, ValueError):
-        return False
+    real = _bounded_realpath(path, budget)
     if path_is_guarded(real):
         return True
     if not whole:
@@ -1331,9 +1378,15 @@ def _writes_guarded_state(scan: "_Scan", event: Dict[str, object]) -> bool:
         return True
     if len(targets) > _MAX_PATH_WORDS:
         return False
-    for word, whole in targets:
-        if len(word) <= _MAX_PATH_WORD and _resolves_into_guarded(word, cwd, root, whole):
-            return True
+    budget = _link_budget()
+    try:
+        for word, whole in targets:
+            _check_deadline()
+            if len(word) <= _MAX_PATH_WORD and _resolves_into_guarded(word, cwd, root, whole, budget):
+                return True
+    except _TooComplex:
+        if root is not None:
+            raise                                    # a project under test: the links cannot be judged in time, so the human is asked
     return False
 
 
@@ -1345,7 +1398,12 @@ def _tool_path_guarded(path: str, event: Dict[str, object]) -> bool:
     root = _state_root(cwd)
     if len(path) > _MAX_PATH_WORD:
         return root is not None
-    return _resolves_into_guarded(path, cwd, root, False)
+    try:
+        return _resolves_into_guarded(path, cwd, root, False, _link_budget())
+    except _TooComplex:
+        if root is not None:
+            raise
+        return False
 
 
 def _embedded_guarded(text: str) -> bool:
@@ -1478,17 +1536,26 @@ def decide(event: object) -> Optional[Dict[str, object]]:
         finally:
             _DEADLINE[0] = 0.0
     if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
-        for key in ("file_path", "notebook_path"):
-            path = tool_input.get(key)
-            if isinstance(path, str) and _tool_path_guarded(path, event):
-                return _output("ask", SCOPE_MESSAGE)
+        _DEADLINE[0] = time.monotonic() + DEADLINE_SECONDS
+        try:
+            for key in ("file_path", "notebook_path"):
+                path = tool_input.get(key)
+                if isinstance(path, str) and _tool_path_guarded(path, event):
+                    return _output("ask", SCOPE_MESSAGE)
+        except (_TooComplex, _Deadline):
+            return _output("ask", TOO_COMPLEX_MESSAGE)
+        finally:
+            _DEADLINE[0] = 0.0
     return None
 
 
 def _decide_scanned(event: Dict[str, object], scan: _Scan) -> Optional[Dict[str, object]]:
     """The answer for a Bash command once it is read and starts no scanner."""
-    if _touches(scan) or _writes_guarded_state(scan, event):
-        return _output("ask", SCOPE_MESSAGE)
+    try:
+        if _touches(scan) or _writes_guarded_state(scan, event):
+            return _output("ask", SCOPE_MESSAGE)
+    except (_TooComplex, _Deadline):                 # the links of the command could not be judged within their bounds
+        return _output("ask", TOO_COMPLEX_MESSAGE)
     if scan.scanner_line or any(_names_a_scanner(text) for text in scan.unreadable) or any(peel.suspect for peel in scan.peels):
         return _output("ask", UNREADABLE_MESSAGE)
     if scan.consent_line or any(_consent_command(peel) for peel in scan.peels):

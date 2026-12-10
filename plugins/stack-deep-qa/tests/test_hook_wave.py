@@ -361,17 +361,104 @@ class Links(unittest.TestCase):                                                #
             self.assertEqual(permission(event_for("Bash", self.proj, command="touch " + " ".join("f%d" % n for n in range(65)))), "ask")
             self.assertEqual(permission(event_for("Write", self.proj, file_path="a" * 5000)), "ask")
         self.assertIsNone(permission(event_for("Bash", self.proj, command="touch " + " ".join("f%d" % n for n in range(64)))))
-        self.assertIsNone(permission(event_for("Bash", self.proj, command="echo x > " + "a" * 4096)))
+        self.assertIsNone(permission(event_for("Bash", self.proj, command="echo x > " + ("a" * 100 + "/") * 40)))        # 4,040 characters, all short components
+        self.assertEqual(permission(event_for("Bash", self.proj, command="echo x > " + "a" * 4096)), "ask")             # a component longer than any file system allows
 
     def test_the_largest_resolvable_command_is_decided_in_time_by_the_real_hook(self):
-        command = "touch " + " ".join(("a" * 4090) + str(n) for n in range(64))
+        command = "touch " + " ".join(("a" * 60 + "/") * 60 + str(n) for n in range(14))
         got, _reason, seconds = run_hook_process(event_for("Bash", self.proj, command=command))
         self.assertIsNone(got)
+        self.assertLess(seconds, SECONDS_ALLOWED)
+        command = "touch " + " ".join(("a" * 60 + "/") * 60 + str(n) for n in range(64))       # more link and path text than the hook reads for one command: ask
+        got, _reason, seconds = run_hook_process(event_for("Bash", self.proj, command=command))
+        self.assertEqual(got, "ask")
         self.assertLess(seconds, SECONDS_ALLOWED)
         command = "touch " + " ".join("d%d/../docs/notes.md" % n for n in range(60))
         got, _reason, seconds = run_hook_process(event_for("Bash", self.proj, command=command))
         self.assertEqual(got, "ask")
         self.assertLess(seconds, SECONDS_ALLOWED)
+
+
+class LinkMaze(unittest.TestCase):                                             # extra round, item 2: a repository full of tiny links
+    URL = "http://203.0.113.9"
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.proj = Path(os.path.realpath(cls._tmp.name)) / "proj"
+        for rel in (".deep-qa/approvals", ".deep-qa/runs/R", "docs", "maze"):
+            (cls.proj / rel).mkdir(parents=True)
+        (cls.proj / ".deep-qa/scope.yml").write_text("targets: []\n")
+        os.symlink("../.deep-qa/scope.yml", cls.proj / "docs/notes.md")
+        # a chain of 800 links that each point at their own folder, and a link to that chain: 801 follows for one short word
+        for i in range(800):
+            os.symlink(".", cls.proj / "maze" / ("a%d" % i))
+        os.symlink("maze/" + "/".join("a%d" % i for i in range(800)), cls.proj / "MAZE")
+        # the reviewer's shape: 300 links that each point at the whole chain, and one word that walks through all of them (240,000 follows)
+        for i in range(300):
+            os.symlink("/".join("a%d" % j for j in range(800)), cls.proj / "maze" / ("c%d" % i))
+        os.symlink("maze/" + "/".join("c%d" % i for i in range(300)), cls.proj / "BIG")
+        # exponential: x_k points at x_{k-1}/x_{k-1}, so one word is 2^22 follows
+        os.symlink(".", cls.proj / "maze" / "x0")
+        for k in range(1, 23):
+            os.symlink("x%d/x%d" % (k - 1, k - 1), cls.proj / "maze" / ("x%d" % k))
+        os.symlink("maze/x22", cls.proj / "EXP")
+        # a long target: one link whose text is 3,500 characters
+        os.symlink("/".join(["."] * 1750), cls.proj / "LONG")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    def timed(self, command, tool="Bash", **ti):
+        event = event_for(tool, self.proj, **(ti or {"command": command}))
+        got, reason, seconds = run_hook_process(event, timeout=40.0)
+        self.assertNotEqual(got, "TIMEOUT", command[:80])
+        self.assertLess(seconds, SECONDS_ALLOWED, (command[:80], seconds))
+        return got, reason
+
+    def test_a_few_maze_words_are_decided_in_time_and_ask(self):
+        for word in ("MAZE", "EXP", "LONG", "BIG"):
+            for count in (1, 5, 24):
+                command = "echo x" + (" >> %s" % word) * count + " >> docs/notes.md"
+                got, _reason = self.timed(command)
+                self.assertEqual(got, "ask", command[:80])
+
+    def test_a_maze_before_a_scanner_still_denies_in_time(self):
+        for word in ("MAZE", "EXP", "BIG"):
+            command = "echo x" + (" >> %s" % word) * 24 + " ; nuclei -u " + self.URL
+            got, _reason = self.timed(command)
+            self.assertEqual(got, "deny", command[:80])
+
+    def test_a_write_tool_path_that_is_a_maze_asks_in_time(self):
+        for word in ("MAZE", "EXP", "BIG"):
+            got, _reason = self.timed("", "Write", file_path=word)
+            self.assertEqual(got, "ask", word)
+
+    def test_more_than_forty_follows_ask_and_forty_resolve(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(os.path.realpath(tmp)) / "p"
+            (root / ".deep-qa").mkdir(parents=True)
+            (root / "plain.txt").write_text("x")
+            for count, want in ((39, None), (40, None), (41, "ask")):
+                for i in range(count):
+                    target = "plain.txt" if i == count - 1 else "k%d" % (i + 1)
+                    link = root / ("k%d" % i)
+                    if link.is_symlink():
+                        link.unlink()
+                    os.symlink(target, link)
+                for i in range(count, 45):
+                    if (root / ("k%d" % i)).is_symlink():
+                        (root / ("k%d" % i)).unlink()
+                self.assertEqual(permission(event_for("Bash", root, command="echo x > k0")), want, count)
+
+    def test_the_deadline_is_checked_between_link_words(self):
+        import unittest.mock
+        with unittest.mock.patch.object(guard, "DEADLINE_SECONDS", 0.0):
+            out = guard.decide(event_for("Bash", self.proj, command="echo x" + " >> docs/n%d" * 1 % 0 + " >> docs/other.md"))
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
 
 
 class RunFolders(unittest.TestCase):                                           # A6: security M3
