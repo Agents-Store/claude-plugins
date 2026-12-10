@@ -302,11 +302,12 @@ class Names(unittest.TestCase):                                                 
                 argv = ["python3", script, "--root", ".", "candidates", "--run", "R", "--tool", tool, "--dir", ".deep-qa/runs/R/dast/" + tool]
                 self.assertIsNone(required_class(argv), argv)
         dast = sec + "/dast_import.py"
-        for argv in (["python3", dast, "--tool=nuclei"], ["env", "A=1", "python3", dast, "--tool", "zap"],
-                     ["uv", "run", dast, "--tool", "dalfox"], ["python3", "-B", dast, "--tool", "nuclei"],
+        for argv in (["python3", dast, "--tool=nuclei"], ["python3", "-B", dast, "--tool", "nuclei"],
                      ["python3", web + "/pw_results.py", "--flow", "zap"], ["python3", web + "/heal_check.py", "nuclei"],
-                     ["/usr/bin/python3", "-I", dast, "--tool", "nuclei"]):
+                     ["/usr/bin/python3", "-I", dast, "--tool", "nuclei"], [dast, "--tool", "nuclei"]):
             self.assertIsNone(required_class(argv), argv)
+        for argv in (["env", "A=1", "python3", dast, "--tool", "zap"], ["uv", "run", dast, "--tool", "dalfox"]):    # A2: a wrapper keeps the base class
+            self.assertIn(required_class(argv), ("active-scan", "exploit"), argv)
         with tempfile.TemporaryDirectory() as folder:                               # a link to the plugin's own script still is that script
             link = os.path.join(folder, "dast_import.py")
             os.symlink(dast, link)
@@ -375,20 +376,75 @@ class Names(unittest.TestCase):                                                 
                          "python3 -c x {r} nuclei -u http://x.example.test/", "stdbuf -o {r} python3 {f} nuclei -u http://x.example.test/"):
             argv = shlex.split(template.format(r=real, f=self.DECOY))
             self.assertEqual(required_class(argv), "active-scan", argv)
-        # the real importers stay relaxed where they are the program that runs
+        # the real importers stay relaxed only in the closed model (A2): python, plain flags, the importer's exact path; or the importer itself
         for name, folder in (("dast_import.py", SECQA), ("static_import.py", SECQA), ("api_results.py", APIQA), ("pw_results.py", WEBQA), ("heal_check.py", WEBQA)):
             path = str(folder / name)
             for argv in (["python3", path, "candidates", "--run", "R", "--tool", "nuclei", "--dir", ".deep-qa/runs/R/dast/nuclei"],
-                         ["python3", "-B", path, "--tool", "nuclei"], ["env", "-u", "X", "python3", path, "--tool", "nuclei"],
-                         ["sudo", "-u", "qa", "python3", path, "--tool", "zap"], ["timeout", "-k", "5", "60", "python3", path, "--tool", "nuclei"],
-                         ["timeout", "60", "python3", path, "--tool", "nuclei"], ["uv", "run", path, "--tool", "nuclei"],
-                         ["uv", "run", "--with", "x", path, "--tool", "nuclei"], ["nice", "-n", "5", "python3", path, "--tool", "nuclei"],
-                         ["FOO=1", "python3", path, "--tool", "dalfox"], ["time", "-f", "x", "python3", path, "--tool", "nuclei"],
-                         ["python3", "-W", "ignore", path, "--tool", "nuclei"], ["python3", "-X", "dev", path, "--tool", "nuclei"],
-                         ["env", "A=1", "sudo", "-n", "python3", path, "--tool", "nuclei"]):
+                         ["python3", "-B", path, "--tool", "nuclei"], [path, "--tool", "nuclei"], ["python3", "-IB", path, "--tool", "dalfox"]):
                 self.assertIsNone(required_class(argv), argv)
+            for argv in (["env", "-u", "X", "python3", path, "--tool", "nuclei"], ["sudo", "-u", "qa", "python3", path, "--tool", "zap"],
+                         ["timeout", "-k", "5", "60", "python3", path, "--tool", "nuclei"], ["timeout", "60", "python3", path, "--tool", "nuclei"],
+                         ["uv", "run", path, "--tool", "nuclei"], ["uv", "run", "--with", "x", path, "--tool", "nuclei"],
+                         ["nice", "-n", "5", "python3", path, "--tool", "nuclei"], ["FOO=1", "python3", path, "--tool", "dalfox"],
+                         ["time", "-f", "x", "python3", path, "--tool", "nuclei"], ["python3", "-W", "ignore", path, "--tool", "nuclei"],
+                         ["python3", "-X", "dev", path, "--tool", "nuclei"], ["env", "A=1", "sudo", "-n", "python3", path, "--tool", "nuclei"]):
+                self.assertIn(required_class(argv), ("active-scan", "exploit"), argv)      # base class: no wrapper, prefix or value flag is relaxed
         # an argument of the real importer that is itself a fake importer is still data of the real one
         self.assertIsNone(required_class(["python3", real, self.DECOY, "nuclei"]))
+
+    def test_the_importer_relaxation_is_a_closed_model(self):                       # final fix wave A2 (final I2, ledger L398)
+        real, f = str(SECQA / "dast_import.py"), self.DECOY
+        tail = "nuclei -u http://x.example.test/"
+        decoys = [
+            "python3 -BW {r} {f} {t}", "python3 -IW {r} {f} {t}", "python3 -OOX {r} {f} {t}", "python3 -BX {r} {f} {t}",
+            "python3 -Bc x {r} {t}", "python3 -Bm {r} {t}", "python3 --check-hash-based-pycs {r} {f} {t}", "python3 --foo=1 {r} {t}",
+            "PYTHONPATH=/tmp/evil python3 {r} {t}", "PYTHONPATH=/tmp/evil {r} {t}", "env -u {r} python3 {f} {t}",
+            "env -C /tmp/elsewhere python3 dast_import.py {t}", "env -a {r} python3 {f} {t}", "env python3 {r} {t}", "env A=1 python3 {r} {t}",
+            "strace --env {r} python3 {f} {t}", "strace --output {r} python3 {f} {t}", "strace python3 {r} {t}",
+            "uv run --allow-insecure-host {r} {f} {t}", "uv run --directory /tmp/x dast_import.py {t}", "uv run {r} {t}", "uv run --with x {r} {t}",
+            "unshare --setgroups {r} python3 {f} {t}", "sudo -D /tmp/x python3 dast_import.py {t}", "sudo python3 {r} {t}", "sudo -u qa python3 {r} {t}",
+            "time python3 {r} {t}", "nice -n 5 python3 {r} {t}", "timeout 60 python3 {r} {t}", "nohup python3 {r} {t}", "doas python3 {r} {t}",
+            "FOO=1 python3 {r} {t}", "python3 -W ignore {r} {t}", "python3 -X dev {r} {t}", "python3 -u -W ignore {r} {t}",
+            "python3 {f} {t}", "python3 -B {f} {t}", "python3 -m dast_import {t}", "python3 - {r} {t}", "python3 -- {r} {t}",
+            "pythonw {r} {t}", "py {r} {t}", "python3 -B -- {r} {t}", "bash {r} {t}", "sh -c {r} {t}", "xargs python3 {r} {t}",
+            "python3 -B dast_import.py.sh {t}", "poetry run python3 {r} {t}", "pipx run {r} {t}", "env -S 'python3 {r} {t}'",
+        ]
+        for template in decoys:
+            argv = shlex.split(template.format(r=real, f=f, t=tail))
+            self.assertEqual(required_class(argv), "active-scan", argv)
+        # the same decoys as tools.tool_of reads them are not importer programs either
+        for name, folder in (("dast_import.py", SECQA), ("static_import.py", SECQA), ("api_results.py", APIQA), ("pw_results.py", WEBQA),
+                             ("heal_check.py", WEBQA)):
+            path = str(folder / name)
+            for argv in (["python3", path, "--tool", "nuclei"], ["python3", "-B", path, "--tool", "nuclei"], ["python3", "-IB", path, "--tool", "nuclei"],
+                         ["python3", "-BIOqsSuvE", path, "--tool", "nuclei"], ["python3.12", "-B", path, "--tool", "nuclei"],
+                         ["/usr/bin/python3", "-I", path, "--tool", "nuclei"], ["python", "-B", path, "--tool", "zap"], [path, "--tool", "nuclei"],
+                         ["python3", path, "candidates", "--run", "R", "--tool", "nuclei", "--dir", ".deep-qa/runs/R/dast/nuclei"]):
+                self.assertIsNone(required_class(argv), argv)
+
+    def test_every_documented_importer_call_keeps_its_class(self):                  # final fix wave A2: nothing legitimate is lost
+        import re
+        shown = {"${CLAUDE_SKILL_DIR}": None, "$SKILLS": str(PLUGIN / "skills")}
+        line_re = re.compile(r'^\s*python3 "((?:\$\{CLAUDE_SKILL_DIR\}|\$SKILLS)[^"]*/(?:dast_import|static_import|api_results|pw_results|heal_check)\.py)"(.*)$')
+        found = 0
+        files = [path for pattern in ("skills/*/SKILL.md", "skills/*/references/**/*.md", "agents/*.md", "README.md") for path in PLUGIN.glob(pattern)]
+        for path in sorted(set(files)):
+            skill_dir = path.parent if path.name == "SKILL.md" else next((p for p in path.parents if p.parent.name == "skills"), PLUGIN)
+            for line in path.read_text(encoding="utf-8").splitlines():
+                match = line_re.match(line)
+                if not match:
+                    continue
+                script = match.group(1).replace("${CLAUDE_SKILL_DIR}", str(skill_dir)).replace("$SKILLS", str(PLUGIN / "skills"))
+                rest = match.group(2)
+                for cut in ("|", "<<", ">", " && ", ";"):
+                    rest = rest.split(cut, 1)[0] if cut in rest else rest
+                try:
+                    argv = ["python3", script] + shlex.split(rest)
+                except ValueError:
+                    continue
+                found += 1
+                self.assertIsNone(required_class(argv), (str(path), line))
+        self.assertGreaterEqual(found, 15)
 
     def test_no_path_call_runs_on_a_very_long_word(self):                           # fix round 4, ruling 2
         import unittest.mock

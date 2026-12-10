@@ -125,7 +125,8 @@ The hook also asks before text that a shell reads from a pipe or a here-string a
 decoded the way `echo -e`, `printf` and `$'...'` decode it, and it asks, unread, before a command text longer than 256 KiB. Shorter texts are read under the hook's own 5 s clock: a command it cannot finish reading in time asks with "too complex to read", because a hook that Claude Code times out counts as no decision. It has
 no exemption for the importers. The guard's class rule ignores a scanner name only in the arguments of the plugin's five importers
 (`static_import.py`, `dast_import.py`, `api_results.py`, `pw_results.py` and `heal_check.py`), which it finds by their exact path
-under the plugin root: a script of the same name anywhere else is judged like any other command, and `--tool nuclei` after
+under the plugin root and only in the plain forms `python3 [-B] <importer> ...` or the importer run directly (a wrapper, an `env`
+or `NAME=value` prefix, or a python flag that takes a value such as `-W` and `-X` is judged like any other command): a script of the same name anywhere else is judged like any other command, and `--tool nuclei` after
 `dast_import.py` is a label and not a scanner. The README's residual risks list what the hook and the class rule still miss.
 The guard also does not know what an action really does: the class is the one the agent declares, and
 it is checked only for the tools in the guard's table, so `run --class observe -- curl -X DELETE <a

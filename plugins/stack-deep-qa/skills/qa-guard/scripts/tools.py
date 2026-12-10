@@ -11,7 +11,8 @@ only inside a longer string is it prose.
 
 Two kinds of word are data and not a tool: every argument of the plugin's own read-only importers (`READ_ONLY_SCRIPTS`: they
 read files and send nothing, and `--tool nuclei` is only a label; only the file of this plugin counts, found by its real path and matched against the five exact paths under
-the plugin root (`IMPORTER_PATHS`), never a script of the same name elsewhere, not even under `skills/`), and the value of a container's path option (`docker run -v
+the plugin root (`IMPORTER_PATHS`), never a script of the same name elsewhere, not even under `skills/`; and only in a closed form: the importer run directly, or
+`python[3] [plain flags] IMPORTER ...` with no wrapper, no `NAME=value` prefix, no flag that takes a value and no `--option`), and the value of a container's path option (`docker run -v
 DIR:/zap/wrk`, `-w`, `--mount`: ZAP's working folder is named like a load tool).
 
 A command that runs a command string `tool_of` cannot read (a container command that is a shell,
@@ -480,18 +481,42 @@ def _is_plugin_script(word: str) -> bool:
     return real.startswith(root) and real[len(root):].replace(os.sep, "/") in IMPORTER_PATHS and os.path.isfile(real)
 
 
+# The closed model of the importer relaxation: an importer is data-only when the command is, word for word, `[python|python3|python3.N]
+# [flags made only of the letters below] <the importer's exact path> ARGS...` or the importer run directly. No wrapper, no `NAME=value` prefix, no
+# flag that takes a value (`-W`, `-X`, `-c`, `-m`, alone or at the end of a cluster), no `--option`: each of those lets another file run while this
+# model reads the importer as the program.
+_PYTHON_PROGRAM_RE = re.compile(r"python[0-9]*(?:\.[0-9]+)?")
+_PYTHON_PLAIN_FLAGS = frozenset("BbdEIiOPqRsSuvx")
+
+
+def _importer_at(words: List[str]) -> Optional[int]:
+    """The index of the importer word when `words` is exactly an importer call of the closed model (see above), else None."""
+    if not words:
+        return None
+    at = 0
+    if _PYTHON_PROGRAM_RE.fullmatch(_base(words[0])):
+        at = 1
+        while at < len(words):
+            word = words[at]
+            if len(word) > 1 and word[0] == "-" and word[1] != "-" and all(letter in _PYTHON_PLAIN_FLAGS for letter in word[1:]):
+                at += 1
+                continue
+            break
+    if at >= len(words) or _base(words[at]) not in READ_ONLY_SCRIPTS or not _is_plugin_script(words[at]):
+        return None
+    return at
+
+
 def _data_words(words: List[str]) -> FrozenSet[int]:
     """The indexes of the words of `words` that are data and name no tool (see the module docstring).
 
-    The arguments of a read-only importer: the words after the word that names the program (found with the wrappers' and the interpreter's
-    option arities, as `tool_of` does, never the first word of the same name), when that word is one of the plugin's own importers and the command
-    has no `find` (whose `-exec` commands are read one by one). The values of a container's path options after
-    `docker|podman [container] run|create`, and nothing else: `-v` and `-w` mean other things for other programs."""
+    The arguments of a read-only importer, when the command is an importer call of the closed model (`_importer_at`) and has no `find`. The
+    values of a container's path options after `docker|podman [container] run|create`, and nothing else: `-v` and `-w` mean other things for
+    other programs."""
     data = set()
-    program, at, rewritten = _resolve(words)
-    if program in READ_ONLY_SCRIPTS and at is not None and not rewritten and not any(_base(word) == "find" for word in words):
-        if _is_plugin_script(words[at]):                  # the word that names the program, not the first word of its name: the plugin's own file
-            data.update(range(at + 1, len(words)))
+    at = _importer_at(words)
+    if at is not None and not any(_base(word) == "find" for word in words):
+        data.update(range(at + 1, len(words)))
     for index, word in enumerate(words):
         if _base(word) in ("docker", "podman"):
             j = _skip_options(words, index + 1, _DOCKER_GLOBAL_VALUE)

@@ -316,7 +316,15 @@ class Run(GuardCase):
                      ("sudo", "-u", real, "python3", fake, "nuclei", "-u", "http://localhost/"),
                      ("env", "FOO=" + real, "python3", fake, "nuclei", "-u", "http://localhost/"),
                      ("nice", "-n", "5", "python3", fake, "nuclei", "-u", "http://localhost/"),
-                     ("python3", "skills/zz/dast_import.py", "nuclei", "-u", "http://localhost/")):
+                     ("python3", "skills/zz/dast_import.py", "nuclei", "-u", "http://localhost/"),
+                     # final fix wave A2: the closed model (clusters ending in a value letter, prefixes, wrappers, option tables with gaps)
+                     ("python3", "-BW", real, fake, "nuclei", "-u", "http://localhost/"), ("python3", "-IW", real, fake, "nuclei", "-u", "http://localhost/"),
+                     ("python3", "-OOX", real, fake, "nuclei", "-u", "http://localhost/"),
+                     ("env", "PYTHONPATH=/tmp/evil", "python3", real, "nuclei", "-u", "http://localhost/"),
+                     ("env", "-u", real, "python3", fake, "nuclei", "-u", "http://localhost/"),
+                     ("strace", "--env", real, "python3", fake, "nuclei", "-u", "http://localhost/"),
+                     ("uv", "run", "--allow-insecure-host", real, fake, "nuclei", "-u", "http://localhost/"),
+                     ("env", "-C", "/tmp/elsewhere", "python3", "dast_import.py", "nuclei", "-u", "http://localhost/")):
             r = self.run_tool("http://localhost/", *tail)
             body = json.loads(r.stderr)
             self.assertEqual((r.returncode, body["reason"], body["required_class"]), (125, "class-too-low", "active-scan"), tail)
