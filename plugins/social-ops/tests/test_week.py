@@ -170,7 +170,7 @@ class WeekTest(unittest.TestCase):
         ("https://example.notatld/" + "a" * 60, 84),
         ("x" + "https://example.com/" + "a" * 60, 81),
         ("\u095b" * 141, 282),  # one code point that X decomposes (NFC) into two
-        ("my-very-long-company-name.co.uk", 31),
+        ("my-very-long-example-name.co.uk", 31),
         ("\u8a73\u3057\u304f\u306fexample.com", 31),
         ("a.com,b.com", 47),
     ]
