@@ -15,7 +15,8 @@ that holds this file (the converter copies every file under `hooks/`). Every pat
 hostile input (no unbounded run before something that can fail), the command text is read by a
 tokenizer of its own because `shlex` takes quadratic time on a long word, and a work budget bounds
 the nested command strings, container commands and wrapper chains it unpacks. A command text longer than `MAX_COMMAND_CHARS` is not
-read at all: the hook asks at once, because a decision that outlasts Claude Code's 10 s timeout counts as no decision. No path function runs
+read at all: the hook asks at once, because a decision that outlasts Claude Code's 10 s timeout counts as no decision. For the same reason
+the hook keeps its own clock (`DEADLINE_SECONDS`): a read that is not done in time ends as an `ask`, and an internal error in a judged call asks too. No path function runs
 on a word of the command. The hook never exits non-zero and prints either one JSON object or nothing.
 """
 from __future__ import annotations
@@ -27,6 +28,7 @@ import os.path
 import posixpath
 import re
 import sys
+import time
 from collections import deque
 from typing import Any, Deque, Dict, FrozenSet, List, Optional, Tuple
 
@@ -52,6 +54,7 @@ try:
     _tokens: Any = _load_tokens()
     _Syntax, _Fd, _Piped, _Budget = _tokens.Syntax, _tokens.Fd, _tokens.Piped, _tokens.Budget
     _charge, _split, _split_words = _tokens.charge, _tokens.split, _tokens.split_words
+    _Deadline, _check_deadline, _DEADLINE = _tokens.Deadline, _tokens.check_deadline, _tokens.DEADLINE
     _FD_RE, _KEYWORDS, _HOLE = _tokens.FD_RE, _tokens.KEYWORDS, _tokens.HOLE
     TOKENS_ERROR: Optional[str] = None
 except Exception as _exc:                                      # a missing, damaged or incomplete file: fail open
@@ -80,6 +83,9 @@ CONSENT_MESSAGE = ("stack-deep-qa: --yes is the human's consent to install, down
                    "the human confirms it.")
 DRIVER_MESSAGE = "stack-deep-qa: drive the browser through qa_guard.py run, so scope, rate limit and ledger apply."
 TOO_LONG_MESSAGE = "stack-deep-qa: this command is too long to read; confirm it does not run a scanner around the guard."
+TOO_COMPLEX_MESSAGE = ("stack-deep-qa: this command was too complex to read in time; confirm it does not run a scanner "
+                       "around the guard.")
+DEADLINE_SECONDS = 5.0                       # the hook's own wall-clock limit for one decision (Claude Code's timeout is 10 s and counts a timed-out hook as no decision)
 MAX_COMMAND_CHARS = 1 << 18                  # 256 KiB: a longer command text asks at once, unread (the hook's own timeout is 10 s)
 
 # script basename -> the subcommand whose `--yes` is the human's consent (the three commands the skills document)
@@ -781,10 +787,11 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
     """Read `command`. With `net`, a text the tokenizer stops on (an unclosed quote, group or trailing backslash) is
     also read line by line like a heredoc text body, comments ignored: a line that starts with a scanner asks (ruling T4-r6)."""
     result = _Scan()
-    budget = [4 * len(command) + 4096]
+    budget = [8 * len(command) + 4096]
     queue: Deque[Tuple[str, object, int]] = deque([("text", command, 0)])
     try:
         while queue:
+            _check_deadline()
             kind, payload, depth = queue.popleft()
             if depth > _MAX_UNWRAP:
                 result.unreadable.append(payload if isinstance(payload, str) else " ".join(payload))  # type: ignore[arg-type]
@@ -804,6 +811,25 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
             else:
                 found, bodies = [payload], []                 # type: ignore[list-item]
             peeled: Dict[int, _Peel] = {}
+            reads_stdin: Dict[int, bool] = {}                  # per segment, computed once: what the here-strings and pipes ask
+            reads_shell: Dict[int, bool] = {}
+
+            def stdin_script(words: List[str]) -> bool:
+                """Whether the segment is a shell or `python` that takes its program from standard input (once per segment, charged)."""
+                key = id(words)
+                if key not in reads_stdin:
+                    _charge(budget, len(words) + 1)
+                    peel = peeled.get(key)
+                    reads_stdin[key] = peel is not None and _reads_script_from_stdin(peel)
+                return reads_stdin[key]
+
+            def stdin_shell(words: List[str]) -> bool:
+                key = id(words)
+                if key not in reads_shell:
+                    _charge(budget, len(words) + 1)
+                    peel = peeled.get(key)
+                    reads_shell[key] = peel is not None and peel.name in _SHELLS and _reads_stdin(peel.words)
+                return reads_shell[key]
             for words in found:
                 _charge(budget, len(words) + 1)
                 peel = _peel(words, budget)
@@ -818,26 +844,24 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                     queue.append(("text", string, depth + 1))
             for words in found:                                # a here-string is a body that follows its `<<<`
                 for index in range(len(words) - 1):
-                    if words[index] == "<<<" and isinstance(words[index + 1], str):
-                        owner_peel = peeled.get(id(words))
-                        if owner_peel is not None and _reads_script_from_stdin(owner_peel):
-                            bodies.append((words[index + 1], words))
+                    if words[index] == "<<<" and isinstance(words[index + 1], str) and stdin_script(words):
+                        bodies.append((words[index + 1], words))
             chain_scanner = chain_consent = False              # what the pipeline to the left of a `|` names (linear: one pass)
             for words in found:                                # a stdin-reading shell or python at the end of a pipe
                 if not isinstance(words, _Piped):
                     chain_scanner = chain_consent = False
-                elif _reads_script_from_stdin(peeled[id(words)]):
+                elif stdin_script(words):
                     result.scanner_line = result.scanner_line or chain_scanner
                     result.consent_line = result.consent_line or chain_consent
                 # every word counts, the plugin's own importers included: nothing that a pipe feeds to a shell is data (the words of a
                 # parsed command are never what decides it; only this pipeline-to-shell check and the unreadable texts read them as text)
+                _charge(budget, len(words) + 1)
                 for word in words:
                     chain_scanner = chain_scanner or _mentions_scanner(word)
                     chain_consent = chain_consent or any(
                         _base(piece) in CONSENT for piece in _NAMES_SPLIT_RE.split(word) if piece)
             for body, owner in bodies:                        # a shell reads its script from its heredoc; others get text
-                owner_peel = peeled.get(id(owner))
-                if owner_peel is not None and owner_peel.name in _SHELLS and _reads_stdin(owner_peel.words):
+                if stdin_shell(owner):
                     queue.append(("text", body, depth + 1))
                 else:
                     result.unreadable.append(body)            # not run, but read for scanner names
@@ -1060,25 +1084,41 @@ def decide(event: object) -> Optional[Dict[str, object]]:
             return None
         if len(command) > MAX_COMMAND_CHARS:                    # fail closed: a text this long is not read, and reading it must never outlast the 10 s timeout
             return _output("ask", TOO_LONG_MESSAGE)
-        scan = _scan(command)
-        found = _direct_attack(scan)
-        if found is not None:
-            return _output("deny", DENY_MESSAGE.format(found))
-        if _touches(scan):
-            return _output("ask", SCOPE_MESSAGE)
-        if scan.scanner_line or any(_names_a_scanner(text) for text in scan.unreadable):
-            return _output("ask", UNREADABLE_MESSAGE)
-        if scan.consent_line or any(_consent_command(peel) for peel in scan.peels):
-            return _output("ask", CONSENT_MESSAGE)
-        if any(_runs_driver(peel) and not _guard_run(peel) for peel in scan.peels) and _project_under_test(event):
-            return _output("ask", DRIVER_MESSAGE)
-        return None
+        _DEADLINE[0] = time.monotonic() + DEADLINE_SECONDS      # the hook bounds its own time: a decision that outlasts 10 s counts as none
+        try:
+            scan = _scan(command)
+            found = _direct_attack(scan)
+            if found is not None:
+                return _output("deny", DENY_MESSAGE.format(found))
+            if time.monotonic() > _DEADLINE[0]:
+                return _output("ask", TOO_COMPLEX_MESSAGE)
+            return _decide_scanned(event, scan)
+        finally:
+            _DEADLINE[0] = 0.0
     if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         for key in ("file_path", "notebook_path"):
             path = tool_input.get(key)
             if isinstance(path, str) and path_is_guarded(path):
                 return _output("ask", SCOPE_MESSAGE)
     return None
+
+
+def _decide_scanned(event: Dict[str, object], scan: _Scan) -> Optional[Dict[str, object]]:
+    """The answer for a Bash command once it is read and starts no scanner."""
+    if _touches(scan):
+        return _output("ask", SCOPE_MESSAGE)
+    if scan.scanner_line or any(_names_a_scanner(text) for text in scan.unreadable):
+        return _output("ask", UNREADABLE_MESSAGE)
+    if scan.consent_line or any(_consent_command(peel) for peel in scan.peels):
+        return _output("ask", CONSENT_MESSAGE)
+    if any(_runs_driver(peel) and not _guard_run(peel) for peel in scan.peels) and _project_under_test(event):
+        return _output("ask", DRIVER_MESSAGE)
+    return None
+
+
+def _judged(event: object) -> bool:
+    """Whether `event` is a call the hook judges (a command, or a file the tool writes)."""
+    return isinstance(event, dict) and event.get("tool_name") in ("Bash", "Write", "Edit", "MultiEdit", "NotebookEdit")
 
 
 def main() -> int:
@@ -1092,9 +1132,9 @@ def main() -> int:
         return 0
     try:
         out = decide(event)
-    except Exception as exc:                                    # never fail the call because the hook broke
-        print("stack-deep-qa guard: internal error (%s); allowing the call" % type(exc).__name__, file=sys.stderr)
-        return 0
+    except Exception as exc:                                    # the hook broke on a command or a path it had to judge: ask, never allow
+        print("stack-deep-qa guard: internal error (%s)" % type(exc).__name__, file=sys.stderr)
+        out = _output("ask", UNREADABLE_MESSAGE) if _judged(event) else None
     if out is not None:
         sys.stdout.write(json.dumps(out) + "\n")
     return 0

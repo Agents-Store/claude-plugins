@@ -9,6 +9,7 @@ work budget (`charge`) bounds what the callers unpack.
 from __future__ import annotations
 
 import re
+import time
 from typing import List, Optional, Tuple
 
 KEYWORDS = frozenset(("if", "then", "else", "elif", "while", "until", "do", "!", "{", "}"))
@@ -44,10 +45,23 @@ class Budget(Exception):
     """The work budget for one command is spent."""
 
 
+class Deadline(Budget):
+    """The hook's wall-clock deadline for one decision has passed (`DEADLINE`)."""
+
+
+DEADLINE: List[float] = [0.0]       # `time.monotonic()` value after which every `charge` raises `Deadline`; 0 means none
+
+
+def check_deadline() -> None:
+    if DEADLINE[0] and time.monotonic() > DEADLINE[0]:
+        raise Deadline()
+
+
 def charge(budget: List[int], amount: int) -> None:
     budget[0] -= amount
     if budget[0] < 0:
         raise Budget()
+    check_deadline()
 
 
 def read_bodies(text: str, start: int, pending: List[Tuple[str, bool, bool, List[str]]],
@@ -151,7 +165,11 @@ def split(text: str, budget: List[int], comments: bool = True
         current, placed = [], False
         seg_start = pos
 
+    steps = 0
     while pos < size:
+        steps += 1
+        if not steps & 1023:                                 # the wall clock is looked at every thousand steps
+            check_deadline()
         char = text[pos]
         if char in " \t\r\f\v":
             if started:

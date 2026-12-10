@@ -874,7 +874,7 @@ class TokenizerSplit(unittest.TestCase):                                       #
         for name in ("hook_tokens",):
             self.assertNotRegex(text, r"(?m)^\s*(import|from)\s+%s\b" % name)       # loaded by path, not through sys.path
         tokens = (HOOKS / "hook_tokens.py").read_text()
-        self.assertNotRegex(tokens, r"(?m)^\s*(import|from)\s+(?!re\b|typing\b|__future__\b)")
+        self.assertNotRegex(tokens, r"(?m)^\s*(import|from)\s+(?!re\b|time\b|typing\b|__future__\b)")
         self.assertEqual(sorted(p.name for p in HOOKS.iterdir() if p.is_file()), ["guard.py", "hook_tokens.py", "hooks.json"])
 
     def test_the_split_moves_no_behaviour(self):

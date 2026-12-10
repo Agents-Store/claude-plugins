@@ -122,7 +122,7 @@ fails open when its own input is unreadable. It sees command text only, so a com
 time slips past it, and so does a scanner behind a wrapper it does not know (`xargs`, `setsid`,
 `find -exec`, `su -c` ...); through `run` the guard's class check still applies to those.
 The hook also asks before text that a shell reads from a pipe or a here-string and that shows a scanner word, as typed and as
-decoded the way `echo -e`, `printf` and `$'...'` decode it, and it asks, unread, before a command text longer than 256 KiB. It has
+decoded the way `echo -e`, `printf` and `$'...'` decode it, and it asks, unread, before a command text longer than 256 KiB. Shorter texts are read under the hook's own 5 s clock: a command it cannot finish reading in time asks with "too complex to read", because a hook that Claude Code times out counts as no decision. It has
 no exemption for the importers. The guard's class rule ignores a scanner name only in the arguments of the plugin's five importers
 (`static_import.py`, `dast_import.py`, `api_results.py`, `pw_results.py` and `heal_check.py`), which it finds by their exact path
 under the plugin root: a script of the same name anywhere else is judged like any other command, and `--tool nuclei` after
