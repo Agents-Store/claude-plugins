@@ -321,3 +321,18 @@
 **Root cause:** The balance check trusted one field written for accounts with their own balance; the removal log used one word for two actions.
 **Severity:** Minor
 
+
+## 2026-12-09 — ad-creatives: voice-over now comes from ElevenLabs, with a ranked voice choice
+
+**Problem:** The voice-over came from Gemini, OpenAI or a generic fal.ai voice model, with one fixed voice name and no way to find a voice that fits an ad. ElevenLabs has no endpoint that recommends a voice for a brief, and its default voice ids expire on 2026-12-31.
+**Fix:** A new `adskit/elevenlabs.py` searches the voices of the account and the public Voice Library (`GET /v2/voices`, `GET /v1/shared-voices`), relaxes the filters in a fixed order when too few voices match, ranks the rest client-side with a `why` per row and saves the choice per language in `ads/config.json` (`voices pick`). `speech` uses ElevenLabs by default when its key is set, picks the speech model from `GET /v1/models` (no id is built in), sends no `style` or `speed` to the v4 family and can write an `.srt` from the word timings. `voices design` and `voices save` are the fallback and `mux` puts the voice and optional music on a clip at -14 LUFS. The free plan has no commercial licence and no library voices through the API, so `doctor --live` warns about it.
+**Root cause:** The first provider set was chosen for breadth of media, not for voice quality, and a voice was treated as a constant instead of as something a brief selects.
+**Severity:** Minor
+
+## 2026-12-09 — ad-creatives: ElevenLabs voice-overs ran live
+
+**Problem:** The ElevenLabs integration was written from the documentation, which left open whether a Voice Library voice can speak before it is added to the account. On the first live search for a Russian voice, three voices of the account that were only verified for Russian (`verified_languages`) satisfied the minimum hit count, so the search never relaxed its filters and no native Russian library voice was listed.
+**Fix:** Live on a paid plan: `doctor --live --only elevenlabs`, `voices search` with previews in English and Russian, `speech --voice auto --captions` on the newest v4 model with a library voice that was not added (it spoke; docs now say adding is optional), and `mux` with burned captions onto a 16-second 9:16 clip (integrated loudness about -15.5 LUFS over the clip, peak -1.5 dBFS). The relaxation now counts library hits only, and a voice of the account gets a smaller bonus, with a test.
+**Root cause:** The hit count mixed the account's voices, which are always ranked anyway, with the library results the relaxation exists for.
+**Severity:** Minor
+
