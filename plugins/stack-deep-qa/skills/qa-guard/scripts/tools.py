@@ -243,25 +243,31 @@ def _package_tool(spec: str) -> str:
     return _base(_VERSION_SPLIT_RE.sub("", spec))
 
 
-def _python(words: List[str], i: int) -> str:
+def _python_at(words: List[str], i: int) -> Tuple[str, Optional[int]]:
+    """What `python ...` at `words[i]` runs (its basename), and the index of the script word when it runs a script (None for a module,
+    `-c` code, standard input and the interpreter itself)."""
     name = _base(words[i])
     j = i + 1
     while j < len(words):
         word = words[j]
         if word == "-m" and j + 1 < len(words):
-            return _base(words[j + 1].split(".", 1)[0])
+            return _base(words[j + 1].split(".", 1)[0]), None
         if word.startswith("-m") and not word.startswith("--") and len(word) > 2:
-            return _base(word[2:].split(".", 1)[0])
+            return _base(word[2:].split(".", 1)[0]), None
         if word.startswith("-c") and not word.startswith("--"):
-            return name
+            return name, None
         if word == "--":
-            return _base(words[j + 1]) if j + 1 < len(words) else name
+            return (_base(words[j + 1]), j + 1) if j + 1 < len(words) else (name, None)
         if word == "-":
-            return name                      # the script comes from standard input
+            return name, None                # the script comes from standard input
         if not word.startswith("-"):
-            return _base(word)               # a script: `python3 ./bin/zap-baseline.py`
+            return _base(word), j            # a script: `python3 ./bin/zap-baseline.py`
         j += 2 if word in _PYTHON_VALUE else 1
-    return name
+    return name, None
+
+
+def _python(words: List[str], i: int) -> str:
+    return _python_at(words, i)[0]
 
 
 def _docker(words: List[str], i: int) -> str:
@@ -330,13 +336,24 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
     None only when `argv` has no command word (empty, or nothing but `NAME=value` words). A command
     string that cannot be read gives a shell name (see the module docstring), never None.
     """
-    words = [str(w) for w in argv]
+    return _resolve([str(w) for w in argv])[0]
+
+
+def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
+    """`(tool_of(words), the index in words of the word that names the program, whether words were rewritten on the way)`.
+
+    The index is that of the program word itself (a script word for `python SCRIPT`, the word after `uv run`'s options, ...), found with the
+    option arities of the wrappers and the interpreter, never by looking for a word of the same name; None when the program is not a word
+    of `words` (a module, `-c` code, a package, a container command, an unreadable string). `env -S STRING` rewrites the words: the index
+    then belongs to a list the caller does not have, and the flag says so."""
+    words = list(words)
+    rewritten = False
     i = 0
     for _ in range(_MAX_UNWRAP):
         while i < len(words) and _ENV_ASSIGN_RE.fullmatch(words[i]):
             i += 1
         if i >= len(words):
-            return None
+            return None, None, rewritten
         name = _base(words[i])
         if name in _WRAPPERS:
             value_opts, positional = _WRAPPERS[name]
@@ -348,49 +365,50 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
                     try:
                         words = words[:first] + _split_words(string) + words[after:]
                     except ValueError:
-                        return _UNREADABLE
+                        return _UNREADABLE, None, rewritten
+                    rewritten = True
                     continue
             elif name == "flock":                 # `flock FILE -c STRING` and `flock -c STRING FILE` run a string
                 j, options = _scan_options(words, i + 1, value_opts | _COMMAND_VALUE)
                 if any(o[0] in _COMMAND_VALUE for o in options) or (
                         j + 1 < len(words) and _command_option(words[j + 1]) is not None):
-                    return _UNREADABLE
+                    return _UNREADABLE, None, rewritten
             else:
                 j = _skip_options(words, i + 1, value_opts)
             if name == "command" and any(w in ("-v", "-V") for w in words[i + 1:j]):
-                return name
+                return name, i, rewritten
             j += positional
             if j >= len(words):
-                return name
+                return name, i, rewritten
             i = j
             continue
         if name == "find":                       # `find ... -exec CMD`: CMD is what runs
             k = _first_exec(words, i + 1)
             if k < 0 or k + 1 >= len(words):
-                return name
+                return name, i, rewritten
             i = k + 1
             continue
         if name in ("su", "script") and _has_command_option(words, i + 1, len(words)):
-            return _UNREADABLE
+            return _UNREADABLE, None, rewritten
         if name in ("npx", "bunx"):
             j, options = _scan_options(words, i + 1, _NPX_CALL)
             if any(o[0] in ("-c", "--call") for o in options):    # options of npx itself, not of the tool it runs
-                return _UNREADABLE
-            return _package_tool(words[j]) if j < len(words) else name
+                return _UNREADABLE, None, rewritten
+            return (_package_tool(words[j]) if j < len(words) else name), None, rewritten
         if name in ("pnpm", "yarn"):
             if i + 1 < len(words) and (words[i + 1] == "dlx" or (name == "pnpm" and words[i + 1] == "exec")):
                 j = _skip_options(words, i + 2, _NPX_VALUE)
-                return _package_tool(words[j]) if j < len(words) else name
-            return name
+                return (_package_tool(words[j]) if j < len(words) else name), None, rewritten
+            return name, i, rewritten
         if name == "pipx" and i + 1 < len(words) and words[i + 1] == "run":
             j = _skip_options(words, i + 2, _PIPX_VALUE)
-            return _package_tool(words[j]) if j < len(words) else name
+            return (_package_tool(words[j]) if j < len(words) else name), None, rewritten
         if name == "uv" and i + 1 < len(words):                  # `uv run [options] COMMAND ...` runs COMMAND
             j = _skip_options(words, i + 1, _UV_RUN_VALUE)
             if j < len(words) and words[j] == "run":
                 k = _skip_options(words, j + 1, _UV_RUN_VALUE)
                 if k >= len(words):
-                    return name
+                    return name, i, rewritten
                 i = k
                 continue
         if name == "poetry" and i + 1 < len(words):             # `poetry run COMMAND ...`
@@ -400,13 +418,14 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
                 continue
         if name == "uvx" or (name == "uv" and words[i + 1:i + 3] == ["tool", "run"]):
             j = _skip_options(words, i + (1 if name == "uvx" else 3), _UVX_VALUE)
-            return _package_tool(words[j]) if j < len(words) else name
+            return (_package_tool(words[j]) if j < len(words) else name), None, rewritten
         if _PYTHON_RE.fullmatch(name):
-            return _python(words, i)
+            program, script = _python_at(words, i)
+            return program, script, rewritten
         if name in ("docker", "podman"):
-            return _docker(words, i)
-        return name
-    return _UNREADABLE                       # a wrapper chain longer than the cap
+            return _docker(words, i), None, rewritten
+        return name, i, rewritten
+    return _UNREADABLE, None, rewritten      # a wrapper chain longer than the cap
 
 
 # The plugin's own scripts that read result files and send nothing. Their arguments name tools (`--tool nuclei`, `--dir .../nuclei`) as
@@ -464,17 +483,15 @@ def _is_plugin_script(word: str) -> bool:
 def _data_words(words: List[str]) -> FrozenSet[int]:
     """The indexes of the words of `words` that are data and name no tool (see the module docstring).
 
-    The arguments of a read-only importer: the words after its first appearance, when it is the program that runs and the command
+    The arguments of a read-only importer: the words after the word that names the program (found with the wrappers' and the interpreter's
+    option arities, as `tool_of` does, never the first word of the same name), when that word is one of the plugin's own importers and the command
     has no `find` (whose `-exec` commands are read one by one). The values of a container's path options after
     `docker|podman [container] run|create`, and nothing else: `-v` and `-w` mean other things for other programs."""
     data = set()
-    program = tool_of(words)
-    if program in READ_ONLY_SCRIPTS and not any(_base(word) == "find" for word in words):
-        for index, word in enumerate(words):
-            if _base(word) == program:
-                if _is_plugin_script(word):               # a script of the same name anywhere else is just a program
-                    data.update(range(index + 1, len(words)))
-                break
+    program, at, rewritten = _resolve(words)
+    if program in READ_ONLY_SCRIPTS and at is not None and not rewritten and not any(_base(word) == "find" for word in words):
+        if _is_plugin_script(words[at]):                  # the word that names the program, not the first word of its name: the plugin's own file
+            data.update(range(at + 1, len(words)))
     for index, word in enumerate(words):
         if _base(word) in ("docker", "podman"):
             j = _skip_options(words, index + 1, _DOCKER_GLOBAL_VALUE)

@@ -80,7 +80,7 @@ CONSENT_MESSAGE = ("stack-deep-qa: --yes is the human's consent to install, down
                    "the human confirms it.")
 DRIVER_MESSAGE = "stack-deep-qa: drive the browser through qa_guard.py run, so scope, rate limit and ledger apply."
 TOO_LONG_MESSAGE = "stack-deep-qa: this command is too long to read; confirm it does not run a scanner around the guard."
-MAX_COMMAND_CHARS = 1 << 20                  # a longer command text asks at once, unread (the hook's own timeout is 10 s)
+MAX_COMMAND_CHARS = 1 << 18                  # 256 KiB: a longer command text asks at once, unread (the hook's own timeout is 10 s)
 
 # script basename -> the subcommand whose `--yes` is the human's consent (the three commands the skills document)
 CONSENT: Dict[str, str] = {"provision.py": "install", "static_scan.py": "update-db", "codify.py": "write"}

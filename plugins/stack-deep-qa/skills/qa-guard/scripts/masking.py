@@ -258,9 +258,9 @@ def _stable(step: "Callable[[str], str]", text: str) -> str:
 
 
 _CLUSTER_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#")
-_COOKIE_NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.%:/-+!~*^|&$[]")
 _FLAG_TOKEN_RE = re.compile(r"(?<![\w-])-[A-Za-z0-9#]\S*")
 _FLAG_VALUE_RE = re.compile(_FLAG_VALUE)
+_SPACE_RE = re.compile(r"\s")
 
 
 def cookie_flag(word: str) -> Optional[Tuple[str, int]]:
@@ -268,7 +268,7 @@ def cookie_flag(word: str) -> Optional[Tuple[str, int]]:
     digits and `#` of any number, ending in `b`). `("next", len(word))`: the whole word is a cluster of two or more such letters and the cookie
     is the next word. `("attached", end)`: the cookie is glued to the flag and starts at `end`: after `=` (`-vsb=VALUE`), at a quote (`-b"NAME=VALUE"`,
     `-sb"NAME=VALUE"`), or at the name (`-bNAME=VALUE`, `-sbNAME=VALUE`; the flag ends at the first `b` that has a letter before it, or at a leading
-    `b`; the name holds letters, digits and `_.%:/-+!~*^|&$[]`). None for anything else, such as another tool's `-bs` and a bare `-b`
+    `b`; the name is anything but whitespace before the first `=`). None for anything else, such as another tool's `-bs` and a bare `-b`
     (a word of its own). Linear in the length of `word`."""
     n = len(word)
     if n < 3 or word[0] != "-" or word[1] not in _CLUSTER_CHARS:
@@ -289,19 +289,19 @@ def cookie_flag(word: str) -> Optional[Tuple[str, int]]:
         return None
     start = 1 + p + 1
     eq = word.find("=", start)
-    if eq <= start or any(char not in _COOKIE_NAME_CHARS for char in word[start:eq]):
+    if eq <= start or _SPACE_RE.search(word, start, eq) is not None:
         return None
     return ("attached", start)
 
 
 def _cookie_shaped(text: str, pos: int) -> bool:
-    """Whether a value starts at `pos` that looks like a cookie: a quote, or a name of `_COOKIE_NAME_CHARS` followed by `=`."""
+    """Whether a value starts at `pos` that looks like a cookie: a quote, or a name (anything but whitespace) followed by `=`."""
     if pos >= len(text):
         return False
     if text[pos] in "\"'":
         return True
     end = pos
-    while end < len(text) and text[end] in _COOKIE_NAME_CHARS:
+    while end < len(text) and text[end] != "=" and not text[end].isspace():
         end += 1
     return end > pos and end < len(text) and text[end] == "="
 

@@ -31,6 +31,19 @@ def real(name):
 
 
 CPU_LIMIT = 20.0      # seconds of process time per hostile command; a linear pass needs a small part of it
+REAL_LIMIT = guard.MAX_COMMAND_CHARS
+
+
+def setUpModule():
+    """The hostile-input tests read texts above the hook's own command limit (`FixRound4` restores it): they test the passes, not the limit."""
+    global _UNBOUNDED
+    import unittest.mock
+    _UNBOUNDED = unittest.mock.patch.object(guard, "MAX_COMMAND_CHARS", 1 << 40)
+    _UNBOUNDED.start()
+
+
+def tearDownModule():
+    _UNBOUNDED.stop()
 
 
 def decision(command: str):
@@ -1138,21 +1151,35 @@ def run_hook(command: str, cwd=None, folder=None, timeout: float = 30.0):
 
 
 class FixRound4(unittest.TestCase):                                             # task 14 re-review 3: timing, decoys, %b, no relaxation in a pipe
-    LIMIT = 1 << 20
+    LIMIT = 1 << 18                                                                 # 256 KiB (fix round 5, ruling 2)
     TOO_LONG = "stack-deep-qa: this command is too long to read; confirm it does not run a scanner around the guard."
     FAKE = "/tmp/fake/dast_import.py"
+    def setUp(self):
+        import unittest.mock
+        patcher = unittest.mock.patch.object(guard, "MAX_COMMAND_CHARS", REAL_LIMIT)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     SUBPROCESS_SECONDS = 5.0                    # the hook's own timeout is 10 s; a test needs real headroom on a slow machine
 
     # --- Critical 1: the decision never takes longer than the hook's timeout ---
 
     def test_a_long_path_word_before_an_importer_is_decided_inside_the_timeout(self):    # C1: realpath on the importer word, quadratic
-        pads = {"slashes": "/tmp/" + "a/" * 300000, "dot dot": "../" * 200000, "dot": "./" * 300000, "one word": "/tmp/" + "a" * 600000 + "/"}
+        self.assertEqual(guard.MAX_COMMAND_CHARS, 1 << 18)
+        pads = {"slashes": "/tmp/" + "a/" * 110000, "dot dot": "../" * 70000, "dot": "./" * 110000, "one word": "/tmp/" + "a" * 220000 + "/"}
         for name, pad in pads.items():
             for tail, want in ((" ; nuclei -u http://t.example.test", "deny"), (" 'nuclei -u t' | sh", "ask"), ("; nuclei -u 'x", "ask")):
                 command = "python3 " + pad + "dast_import.py --tool x" + tail
+                self.assertLessEqual(len(command), self.LIMIT, name)
                 got, seconds, _out = run_hook(command)
                 self.assertEqual(got, want, (name, tail))
                 self.assertLess(seconds, self.SUBPROCESS_SECONDS, (name, tail))
+        for kb in (400, 600, 800):                                   # the shapes of the round-3 re-review, now over the limit: asked at once
+            command = "python3 /tmp/" + "a/" * (kb * 500) + "dast_import.py --tool x ; nuclei -u http://t.example.test"
+            got, seconds, out = run_hook(command)
+            self.assertEqual(got, "ask", kb)
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], self.TOO_LONG)
+            self.assertLess(seconds, 2.0, kb)
 
     def test_the_hook_never_calls_a_path_function_on_a_word_of_the_command(self):
         import unittest.mock
@@ -1162,7 +1189,7 @@ class FixRound4(unittest.TestCase):                                             
                             "python3 " + "a/" * 5000 + "dast_import.py --tool x ; nuclei -u t", "env -C /tmp python3 dast_import.py nuclei | sh"):
                 self.assertIn(decision(command), ("ask", "deny"), command[:60])
 
-    def test_a_command_longer_than_one_mebibyte_asks_at_once_without_scanning(self):   # ruling 2: fail closed, never time out
+    def test_a_command_longer_than_the_limit_asks_at_once_without_scanning(self):   # ruling 2: fail closed, never time out
         import unittest.mock
         with unittest.mock.patch.object(guard, "_scan", side_effect=AssertionError("scanned")):
             for command in ("echo " + "a" * self.LIMIT, "nuclei -u http://t.example.test ; " + "a" * self.LIMIT, "x" * (self.LIMIT + 1),
@@ -1170,14 +1197,14 @@ class FixRound4(unittest.TestCase):                                             
                 out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
                 self.assertEqual((permission(out), reason(out)), ("ask", self.TOO_LONG), command[:30])
         self.assertEqual(guard.TOO_LONG_MESSAGE, self.TOO_LONG)
-        # the limit counts characters: the command of exactly one mebibyte is read as before
+        # the limit counts characters: a command of exactly 256 KiB is read as before
         command = "nuclei -u http://t.example.test ; echo " + "a" * (self.LIMIT - 39)
         self.assertEqual(len(command), self.LIMIT)
         self.assertEqual(decision(command), "deny")
         self.assertEqual(decision("nuclei -u http://t.example.test ; echo " + "a" * (self.LIMIT - 38)), "ask")
 
     def test_the_real_hook_asks_about_a_command_over_the_limit_quickly(self):
-        for command in ("python3 " + "a/" * (self.LIMIT // 2) + "dast_import.py --tool x ; nuclei -u http://t", "a" * (2 * self.LIMIT)):
+        for command in ("python3 " + "a/" * (self.LIMIT // 2) + "dast_import.py --tool x ; nuclei -u http://t", "a" * (4 * self.LIMIT)):
             got, seconds, out = run_hook(command)
             self.assertEqual(got, "ask")
             self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], self.TOO_LONG)

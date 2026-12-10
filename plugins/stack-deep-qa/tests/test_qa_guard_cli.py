@@ -308,6 +308,20 @@ class Run(GuardCase):
         r = self.run_tool("http://localhost/", "nuclei", "-u", "http://localhost/")
         self.assertEqual((r.returncode, json.loads(r.stderr)["reason"]), (125, "class-too-low"))
 
+    def test_a_decoy_importer_path_does_not_lower_the_class_a_scanner_needs(self):   # fix round 5: the real importer's path as an option value
+        real = str(SECQA / "dast_import.py")
+        fake = "/tmp/fake/dast_import.py"
+        for tail in (("python3", "-W", real, fake, "nuclei", "-u", "http://localhost/"), ("python3", "-X", real, fake, "nuclei", "-u", "http://localhost/"),
+                     ("env", "-u", real, "python3", fake, "nuclei", "-u", "http://localhost/"),
+                     ("sudo", "-u", real, "python3", fake, "nuclei", "-u", "http://localhost/"),
+                     ("env", "FOO=" + real, "python3", fake, "nuclei", "-u", "http://localhost/"),
+                     ("nice", "-n", "5", "python3", fake, "nuclei", "-u", "http://localhost/"),
+                     ("python3", "skills/zz/dast_import.py", "nuclei", "-u", "http://localhost/")):
+            r = self.run_tool("http://localhost/", *tail)
+            body = json.loads(r.stderr)
+            self.assertEqual((r.returncode, body["reason"], body["required_class"]), (125, "class-too-low", "active-scan"), tail)
+            self.assertEqual(self.events()[-1], "action.refused", tail)
+
     def test_run_refuses_a_scanner_behind_a_wrapper_it_does_not_know(self):     # R77
         for tail in (("setsid", "nmap", "http://localhost/"), ("xargs", "nmap", "http://localhost/"),
                      ("find", ".", "-exec", "nmap", "http://localhost/", ";"),
@@ -905,6 +919,19 @@ class Redaction(unittest.TestCase):
         self.assertEqual(qa_guard.redact_argv(["curl", "-bsid%5B0%5D=abc123456"]), ["curl", "-b***"])
         self.assertEqual(qa_guard.redact_argv(["ffuf", "-bs", "5"]), ["ffuf", "-bs", "5"])
         self.assertEqual(qa_guard.redact_argv(["ls", "-4lb", "x"]), ["ls", "-4lb", "x"])
+
+    def test_a_cookie_name_may_hold_any_character_but_whitespace_in_argv(self):       # fix round 5, ruling 3
+        for char in "#;<>?@,(){}'\"\\`+!~*^|&$[]%/:.-_":
+            for glued, shown in (("-sba%sb=abc123456" % char, "-sb***"), ("-vfba%sb=abc123456" % char, "-vfb***"), ("-4sbs%sd=abc123456" % char, "-4sb***"),
+                                 ("-bs%sd=abc123456" % char, "-b***")):
+                got = qa_guard.redact_argv(["curl", glued, "http://x.example.test/"])
+                self.assertNotIn("abc123456", " ".join(got), (char, glued))
+                if char != "#":                                  # `#` is a letter of the flag cluster (`-#sb`): the value after `=` is hidden, the name stays
+                    self.assertEqual(got, ["curl", shown, "http://x.example.test/"], (char, glued))
+        for glued in ("-vfba;b=abc123456", "-vfba@b=abc123456"):
+            self.assertNotIn("abc123456", " ".join(qa_guard.redact_argv(["curl", glued])))
+        for argv in (["ffuf", "-bs", "5"], ["ls", "-4lb", "x"], ["curl", "-bs:1", "x"], ["curl", "-b/x", "y"]):
+            self.assertEqual(qa_guard.redact_argv(argv)[0], argv[0])
 
     def test_assignments_bearer_basic_and_userinfo(self):
         self.assertEqual(qa_guard.redact_argv(["API_KEY=zzz", "SESSION_ID=1", "PATH=/bin", "--x-token=t"]),

@@ -184,9 +184,29 @@ class AttachedCookieFlag(unittest.TestCase):                                  # 
         for raw in ("ffuf -bs 5", "ls -4lb x", "ffuf -bs 5 -mc all", "tool -bs:1 x", "tool -b/x y", "tool -b", "tool -bs", "x-b/x=1", "tool -b2 5"):
             self.assertEqual(mask_text(raw), raw, raw)
 
+    PUNCT = "#;<>?@,(){}'\"\\`+!~*^|&$[]%/:.-_"                                          # every kind of character a cookie name may hold
+
+    def test_a_cookie_name_may_hold_any_character_but_whitespace(self):                # fix round 5, ruling 3: a closed class, not a list
+        for char in self.PUNCT:
+            for raw, want in (("curl -sb a%sb=S1234567 http://x.example.test/" % char, "curl -sb *** http://x.example.test/"),
+                              ("curl -vfba%sb=S1234567 http://x.example.test/" % char, "curl -vfb*** http://x.example.test/"),
+                              ("curl -bs%sd=S1234567 -v" % char, "curl -b*** -v"), ("curl -4sbs%sd=S1234567" % char, "curl -4sb***"),
+                              ("curl -sb %sx=S1234567" % char, "curl -sb ***")):
+                if char != "#":                                  # `#` is a letter of the flag cluster (`-#sb`): the value after `=` is hidden, the name stays
+                    self.assertEqual(mask_text(raw), want, (char, raw))
+                self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), (char, raw))
+                self.assertNotIn("S1234567", mask_text(raw))
+        for raw, want in (("curl -sb a#b=S1234567", "curl -sb ***"), ("curl -vfba@b=S1234567", "curl -vfb***"), ("curl -bsid{x}=S1234567", "curl -b***"),
+                          ("curl -sb a,b=S1234567 x", "curl -sb *** x"), ("curl -sb (a)=S1234567", "curl -sb ***"), ("curl -sb a`b`=S1234567", "curl -sb ***")):
+            self.assertEqual(mask_text(raw), want, raw)
+        for raw in ("ffuf -bs 5", "ls -4lb x", "tool -bs:1 x", "tool -b/x y", "tool -b", "tool -b2 5", "tool -sb a+b", "tool -sb a b=1", "tool -b# x",
+                    "tool -sb ;x", "tool -bs,x y"):
+            self.assertEqual(mask_text(raw), raw, raw)
+
     def test_the_cookie_name_runs_are_masked_in_linear_time(self):                   # fix round 4: the name set grew, the cost must not
         import time
-        for text in ("-b/" * (1 << 16), "-b/-b/" * (1 << 15) + "=", ("-b" + "a" * 63 + "/") * (1 << 11), "-sb" + "[" * (1 << 17), "-sb " + "a+" * (1 << 16),
+        for text in ("-b;" * (1 << 16), "-b'" * (1 << 16), '-b"' * (1 << 16), "-sb " + "a'" * (1 << 16), "-sb " + "'a" * (1 << 16), "-b#" * (1 << 16) + "=",
+                     "-b/" * (1 << 16), "-b/-b/" * (1 << 15) + "=", ("-b" + "a" * 63 + "/") * (1 << 11), "-sb" + "[" * (1 << 17), "-sb " + "a+" * (1 << 16),
                      "-bsid" + "%5B" * (1 << 15), "-b+" * (1 << 16) + "x=1", ("-b!" + "=") * (1 << 15), "-" + "b" * (1 << 17) + "/=", " -b/" * (1 << 15)):
             start = time.process_time()
             mask_text(text)

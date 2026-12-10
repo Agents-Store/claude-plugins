@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import tempfile
 import time
 
@@ -356,6 +357,38 @@ class Names(unittest.TestCase):                                                 
                     self.assertFalse(tools._is_plugin_script(os.path.join(root, rel)), rel)       # a name from the list, anywhere else under skills/
                     self.assertEqual(required_class(["python3", os.path.join(root, rel), "--tool", "nuclei"]), "active-scan", rel)
                 self.assertIsNone(required_class(["python3", os.path.join(root, "skills/security-qa/scripts/dast_import.py"), "--tool", "nuclei"]))
+
+    DECOY = "/tmp/fake/dast_import.py"
+
+    def test_the_importer_is_the_program_the_wrappers_leave_not_the_first_word_of_its_name(self):     # fix round 5, Critical 2 (guard side)
+        real = str(SECQA / "dast_import.py")
+        for template in ("python3 -W {r} {f} nuclei -u http://x.example.test/", "python3 -X {r} {f} nuclei -u http://x.example.test/",
+                         "env -u {r} python3 {f} nuclei -u http://x.example.test/", "sudo -u {r} python3 {f} nuclei -u http://x.example.test/",
+                         "sudo -g {r} python3 {f} nuclei -u http://x.example.test/", "FOO={r} python3 {f} nuclei -u http://x.example.test/",
+                         "nice -n 5 python3 {f} nuclei -u http://x.example.test/", "time -o {r} python3 {f} nuclei -u http://x.example.test/",
+                         "time -f {r} python3 {f} nuclei -u http://x.example.test/", "timeout -k {r} 5 python3 {f} nuclei -u http://x.example.test/",
+                         "timeout -s {r} 5 python3 {f} nuclei -u http://x.example.test/", "doas -u {r} python3 {f} nuclei -u http://x.example.test/",
+                         "exec -a {r} python3 {f} nuclei -u http://x.example.test/", "env -C {r} python3 {f} nuclei -u http://x.example.test/",
+                         "uv run --with {r} {f} nuclei -u http://x.example.test/", "uv run --python {r} {f} nuclei -u http://x.example.test/",
+                         "python3 {f} nuclei -u http://x.example.test/", "python3 skills/zz/dast_import.py nuclei -u http://x.example.test/",
+                         "env -S 'python3 {r} --tool nuclei'", "python3 -m dast_import nuclei -u http://x.example.test/",
+                         "python3 -c x {r} nuclei -u http://x.example.test/", "stdbuf -o {r} python3 {f} nuclei -u http://x.example.test/"):
+            argv = shlex.split(template.format(r=real, f=self.DECOY))
+            self.assertEqual(required_class(argv), "active-scan", argv)
+        # the real importers stay relaxed where they are the program that runs
+        for name, folder in (("dast_import.py", SECQA), ("static_import.py", SECQA), ("api_results.py", APIQA), ("pw_results.py", WEBQA), ("heal_check.py", WEBQA)):
+            path = str(folder / name)
+            for argv in (["python3", path, "candidates", "--run", "R", "--tool", "nuclei", "--dir", ".deep-qa/runs/R/dast/nuclei"],
+                         ["python3", "-B", path, "--tool", "nuclei"], ["env", "-u", "X", "python3", path, "--tool", "nuclei"],
+                         ["sudo", "-u", "qa", "python3", path, "--tool", "zap"], ["timeout", "-k", "5", "60", "python3", path, "--tool", "nuclei"],
+                         ["timeout", "60", "python3", path, "--tool", "nuclei"], ["uv", "run", path, "--tool", "nuclei"],
+                         ["uv", "run", "--with", "x", path, "--tool", "nuclei"], ["nice", "-n", "5", "python3", path, "--tool", "nuclei"],
+                         ["FOO=1", "python3", path, "--tool", "dalfox"], ["time", "-f", "x", "python3", path, "--tool", "nuclei"],
+                         ["python3", "-W", "ignore", path, "--tool", "nuclei"], ["python3", "-X", "dev", path, "--tool", "nuclei"],
+                         ["env", "A=1", "sudo", "-n", "python3", path, "--tool", "nuclei"]):
+                self.assertIsNone(required_class(argv), argv)
+        # an argument of the real importer that is itself a fake importer is still data of the real one
+        self.assertIsNone(required_class(["python3", real, self.DECOY, "nuclei"]))
 
     def test_no_path_call_runs_on_a_very_long_word(self):                           # fix round 4, ruling 2
         import unittest.mock
