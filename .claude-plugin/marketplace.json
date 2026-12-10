@@ -1190,7 +1190,7 @@
       "name": "stack-deep-qa",
       "source": "./plugins/stack-deep-qa",
       "description": "Deep autonomous QA and security testing of any application: web, Android, iOS, APIs, MCP servers, CLIs and Telegram bots. Derives user flows from the code and the live interface, runs them as a user would, tests security inside a human-written scope, and leaves plain regression tests behind. Open-source engines; every action above observing is checked, rate-limited and logged by a stdlib guard.",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "author": {
         "name": "AGENTS.STORE"
       },

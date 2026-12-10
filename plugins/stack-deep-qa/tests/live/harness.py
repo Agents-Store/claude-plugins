@@ -503,6 +503,17 @@ class LiveSession:
         shutil.rmtree(str(self.root), ignore_errors=True)
 
 
+FIXTURE_SUFFIX = ".fixture"
+
+
+def copy_repo(root: Path) -> None:
+    """Copy the demo repo into `root`. Its manifests are stored as `<name>.fixture` so that GitHub's dependency graph does not
+    read the old Flask and lodash pins as the plugin's own; the copy gets the real names back, which the scanners need."""
+    shutil.copytree(str(REPO), str(root), dirs_exist_ok=True)
+    for stored in sorted(root.rglob("*" + FIXTURE_SUFFIX)):
+        stored.rename(stored.with_name(stored.name[:-len(FIXTURE_SUFFIX)]))
+
+
 def project(test: unittest.TestCase, *, repo: bool = False, with_compose: bool = False) -> LiveSession:
     """A temporary project with a confirmed scope and one run; `repo` copies the demo repo (plus the secrets that the
     secret scanners must find, generated now, never stored in the plugin) into its top folder, which the scanners then read; `with_compose` writes the demo
@@ -512,7 +523,7 @@ def project(test: unittest.TestCase, *, repo: bool = False, with_compose: bool =
     test.addCleanup(shutil.rmtree, str(root), True)          # first of all: a failure below must not leave the folder behind
     os.chmod(str(root), 0o755)
     if repo:
-        shutil.copytree(str(REPO), str(root), dirs_exist_ok=True)
+        copy_repo(root)
         write_secrets(root)
     if with_compose:
         (root / "compose.yml").write_text(compose_text(), encoding="utf-8")

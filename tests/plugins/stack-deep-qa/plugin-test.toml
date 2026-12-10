@@ -12,9 +12,10 @@ needs = ["python3"]
 timeout = 900
 
 [upstream]
-reviewed = 2026-12-04
+reviewed = 2026-12-10
 # One source per pinned tool of skills/deep-qa/tools.lock.json, each npm package of web-node its own.
-# Trivy (held at 0.69.3 on purpose) and the base images are not sources: see LEARNINGS.md, manual checklist.
+# Trivy (held at 0.69.3 on purpose), Squid (Canonical's image, pinned by tag and digest) and the base images are not sources:
+# see LEARNINGS.md, manual checklist.
 [[upstream.source]]
 kind = "npm"
 id = "@playwright/test"

@@ -88,7 +88,8 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 - Trivy: before any change of its pin, read the March 2026 advisory (GHSA-69fq-xp46-6x23) again and read the digest from GHCR, Docker Hub and ECR Public; the owner decides, and 0.69.4, 0.69.5 and 0.69.6 are never written into the lock.
 - Base images `python:3.12-slim` and `debian:trixie-slim`: at each refresh read the new index digest with `docker buildx imagetools inspect` and check the base image's security notes; no mutable tag.
 - Betterleaks stays on 1.x while 2.0 exists only as release candidates.
-- Plan 3 runs each of these live, none of which has run yet: CATS's native binary in `debian-slim` (shared libraries, `HOME`, the `--no-checkUpdate` spelling); Schemathesis under `--read-only` with `--workdir /out`; the importers on real Schemathesis NDJSON, CATS `Test*.json` and Hurl `report.json`; the twelve Opengrep rules on their bad and good samples; every scanner flag at its pin; the Trivy and OSV-Scanner offline databases on a read-only mount; `HOME=/tmp` with a read-only root; real SARIF and TruffleHog output through `scrub_secrets` and `static_import`.
+- Squid (image `ubuntu/squid`, Canonical's build, GPL-2.0-or-later, image only): at each refresh read the new index digest with `docker buildx imagetools inspect`, record the version that the binary reports (`squid -v`, 7.7 for the tag 7.2-26.04) beside the tag, and re-run `tests/live/test_live_egress.py`; no upstream release is a source because the image tag is not Squid's own release number.
+- Plan 3 ran each of these live (done 2026-12-09, see the entry "the first live run of the plan-2 tools" below); the list is kept as it was written: CATS's native binary in `debian-slim` (shared libraries, `HOME`, the `--no-checkUpdate` spelling); Schemathesis under `--read-only` with `--workdir /out`; the importers on real Schemathesis NDJSON, CATS `Test*.json` and Hurl `report.json`; the twelve Opengrep rules on their bad and good samples; every scanner flag at its pin; the Trivy and OSV-Scanner offline databases on a read-only mount; `HOME=/tmp` with a read-only root; real SARIF and TruffleHog output through `scrub_secrets` and `static_import`.
 **Root cause:** Plan 2 may not run a tool against anything, so the first real run belongs to plan 3.
 **Severity:** Minor
 
@@ -176,4 +177,65 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 **Root cause:** The wrappers were written for the sandbox and kept a stop-gap (`bridge` for Hurl) until the proxy existed.
 **Guard (ruling J1, same task):** `qa_guard._gate` read every URL on the wrapped argv through `judge.decide`, and the run's own proxy URL `http://qa-<run>-egress:3128` (named by Schemathesis `--proxy`, Hurl `--proxy`, Nuclei `-proxy`, dalfox `--proxy`) is out of scope, so the real guard answered `argv-out-of-scope` (exit 125) to every staging command. All wrapper tests used a fake judge or runner, so none saw it. The argv-target loop now skips exactly that URL of the run in `--run` (at most one trailing `/`); `tests/test_guard_own_proxy.py` feeds real dry-run commands of the four tools through the real `_gate` and checks that near misses (another run, another port, `https`, a path, user-info, a query, another case) stay refused. A scheme-less `host:port` would not have worked (requests reads `qa-<run>-egress` as the scheme).
 **Egress (ruling J2):** `egress.allowed_for` kept only targets with a `target_id`, so Hurl reads of a declared third-party origin (which the guard allows for `observe`) were refused. It now keeps a pair the guard allows with reason `third-party-observe`; every other class is denied by the guard for such an origin, so none gets a pair.
+**Severity:** Major
+
+## 2026-12-10 — plan 3: the process rulings
+
+**Problem:** Plan 3 settled twenty-one questions while it was built that no code line explains: a set, a reader, an import direction, a cap. The next plan must keep or consciously reverse them.
+**Fix:**
+- Subagents are dispatched without a model parameter; the owner's CLAUDE.md overrides the skill's model choice (P1).
+- `_check_network` uses explicit sets: `none` for every tool, `bridge` only for `BRIDGE_OK`, `container:qa-<run>-fwd` only for `SCAN_NET_TOOLS`, the two egress networks only for the proxy; surfaces and classes never decide a network (P2).
+- `BRIDGE_OK` kept `hurl` until the staging route existed (Task 11), then shrank to `{"trivy", "osv-scanner"}` (P3).
+- `docker_argv` reads an optional lock key `home`: a tmpfs at that absolute container path and `HOME` set to it, because a lock cannot hold `$HOME` and the home of an arbitrary `--user` is `/` or missing (P4).
+- `compose_read` never imports `sandbox`; the path rule moved into it and `sandbox` imports it, so the reader has no circular import (P5).
+- One hardened yq call (anchors exploded, file operators off, size cap, timeout, memory and CPU caps) is the only YAML reader, OpenAPI specs included, with its own 8 MiB cap for specs (P6).
+- `egress.start` replaces a proxy the run already has instead of adding to it, so staging scanners run one at a time per run (P7).
+- The values for the value scrub come from qa-guard: `masking.secret_values(scope, environ)`; the guard never imports from deep-qa and `secrets_scrub.values_of` delegates to it (P8).
+- `common.rate_for(scope, url)` is the one pace for ZAP, Nuclei and dalfox, taken from the logic `api_cmd` used for Hurl; its class was renamed `Pace` so it does not shadow the guard's `Rate` (P9).
+- Every scanner writes the same ledger note (`scanner`, `status`, `exit`, `results`, `seconds`) with the shared helper; the report's coverage rule reads those notes (P10).
+- A secret reaches a container through a private env file of mode 0600 (`docker_argv(env_file=...)`), removed when the run ends, never on argv (P11).
+- A spec never chooses a scanner's target: ZAP's `targetUrl` and Nuclei's copy of the spec carry exactly the guarded target (P12).
+- A task that adds a command-line script adds it to `tests/test_docs.py` `PARSERS` in the same task, because the docs test skips unknown names (P13).
+- A later task checks, and never rewrites, what an earlier task put into `agents/verifier.md` and `skills/api-qa/SKILL.md`; every agent description stays at or under 1,024 characters (P14).
+- api-qa has no OpenAPI reader of its own: it uses `app_model.yaml_to_json` and `app_model.openapi_nodes` (P15).
+- The hook loads `hooks/hook_tokens.py` by its file path next to `guard.py`; a load failure fails open as the hook does, and the converter copies every file under `hooks/` (P16).
+- The fake staging host of the live suite runs a pinned image only (the lock's `python-slim` or the pinned Juice Shop digest) (P17).
+- A live run's containers, networks, volumes and temporary folders are removed and checked empty by run label after each run; pulled images and offline databases stay until the plan ends (P18).
+- A test the plan names with an empty body gets assertions that exercise the named behaviour; an assertion-free test is a defect (P19).
+- A `tmpfs` of a lock or a caller is checked as a container path (absolute, normalised, no `..`, not `/`), not against the host-path mount rules; Squid's own run folder was the first case, and its lock entry ended with no tmpfs at all (P20).
+- Each task that adds a tool also adds that tool's live smoke test and runs it once within the owner's limits, so a wrong flag shows in its own task and not in the last one (P21).
+**Root cause:** A plan written before the code cannot know which of two reasonable shapes the code will need; each ruling picked one and recorded the cost of being wrong.
+**Severity:** Minor
+
+## 2026-12-10 — plan 3: task rulings that changed behaviour
+
+**Problem:** Reviews and live runs of plan 3 turned up behaviour that the plan did not describe; each ruling below is code or docs that now depend on it.
+**Fix:**
+- Static scanners never see the project's `.deep-qa/` (the plugin's own state made Betterleaks report 35 results instead of 3): an empty tmpfs masks it at its container path, or the scanner's own exclude flag does.
+- Package-manager caches of every install stay inside `DEEP_QA_TOOLS_DIR`, so removing that folder removes everything the plugin installed.
+- A tmpfs from `docker_argv` carries `uid=<uid>,gid=<gid>` of the resolved `--user`; on this engine a tmpfs over an image folder stays root:0755 and a non-root caller could not write ZAP's or Nuclei's home.
+- A project path holding `:` or `,` is a refusal (exit 4) of `sandbox up`, never a usage error (exit 2); a variable in a Compose path is refused and an unmountable path is a `ComposeReadError`.
+- The lock and the docs record what the Squid binary reports (7.7) beside the image tag (7.2-26.04), because the tag's number is not the binary's.
+- The value scrub reaches every raw tool folder after each run (CATS `Test*.json` kept a role token from a 401; Hurl `store/` kept bodies); a swallowed error that keeps unscrubbed text is a fail-open, so the file is removed and the step is `failed`.
+- `{{token}}` replaces only a credential parameter name from a short exact list; any other secret-shaped query name becomes `***`, or the replay would send the role token as an unrelated parameter and never reproduce.
+- A scope rate under 1 request a second is refused by `zap_cmd` with exit 4 and a reason: ZAP's network limiter holds whole requests a second, so only the active scan would slow down and the spiders and the import would outrun the scope. Nuclei has no such limit.
+- A candidate id and its evidence file name hash the same string, so two candidates never share one evidence file.
+- `zap-40014` (persistent XSS) replays with ZAP like a SQL injection; dalfox confirms reflected XSS only, and a finding records which oracle reproduced it (`findings.py add --reproduced-by`).
+- A ZAP replay with exit 2 counts as completed only when the one warning is "Unrecognised active scan rule ID" for the plugin's own rule and something reproduced; a candidate with no readable evidence file is refused before an attempt is spent.
+- dalfox keeps its default TLS behaviour, like ZAP and Nuclei 3.11.1; a private-CA staging host is therefore not checked (README, residual risks).
+- A role that may legitimately see every object is declared with `role_matrix.py build --privileged ROLE`, and its foreign cells expect allow; without it every admin read would be a `bola` candidate.
+- A denied matrix cell answered with a 5xx is inconclusive with its status, never ok; `check` refuses with exit 2 a candidate whose evidence path differs from the cell's derived path.
+- The guard's argv-target check skips exactly the run's own egress proxy origin, `http://qa-<run>-egress:3128` with the guarded run's id, and nothing near it (another run, port, scheme, path, user-info).
+- `egress.allowed_for` keeps a pair the guard allows with reason `third-party-observe`; every other class is denied by the guard for a third-party origin.
+- `check_hurl` refuses a `file,` body and a file part everywhere (request, `[Multipart]`, `[Form]`, `[Asserts]`, `[Captures]`, a predicate value), whatever the key spelling, so a mounted file, the role-token file included, never reaches an origin; upload tests through Hurl are not supported.
+- The coverage rule ignores role-matrix notes until the other API engines write notes; a probe network that a timed-out create left is removed; an engine that does not answer gets its own doctor row.
+- Exit 125 stays the guard's own refusal; a wrapped command's 125 (docker's engine error) is mapped like Hurl's 3 and 4 (reported as 123).
+- A path is not a tool: only container path-option values (`-v`, `-w`, `--mount`) are exempt in the guard's tool reader; a bare tool-named path outside docker options still reads as that tool.
+- The hook scans text that a shell reads as typed and as decoded (bash `$'…'`, `printf`, `printf %b`, `echo -e`), with a real escape decoder, and asks if either view shows a scanner word; no relaxation applies inside such text, the plugin's own importers included.
+- The guard relaxes a scanner word only for the plugin's five importer scripts by exact path, found by the wrapper and interpreter option tables of `tools._resolve`; no path function runs on a word longer than 4096 characters.
+- A command text over 256 KiB asks at once without being read (the slowest shape takes about 0.5 s), so the hook never runs into its 10 s timeout, which Claude Code reads as no decision.
+- Masking of a cookie flag (`-b`, grouped clusters, glued names) works on one linear pass over the words and masks the value whatever characters the name holds; the hook asks before `.deep-qa/cache` is removed or moved, because deleting bucket state lifts the rate limit.
+- The fake staging hosts of the live suite sit on their own `--internal` network; the run's proxy is the only container with both a route out and a leg on it, and its allow list names only the fake hosts.
+- No sqlmap (owner, 2026-12-09): a SQL injection candidate is confirmed by re-running ZAP or Nuclei on the one URL; Strix waits for the pilots.
+**Root cause:** Each item was found by a reviewer or a live run, not by the plan: the first design was written from documentation and from tests that used a fake judge, runner or spec.
 **Severity:** Major

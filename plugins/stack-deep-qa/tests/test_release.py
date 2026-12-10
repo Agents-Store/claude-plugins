@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import json
 import re
+import sys
+import tempfile
+from pathlib import Path
 
 from helpers import *  # noqa: F401,F403
 import provision
 import report
 
 TOML = (REPO / "tests/plugins/stack-deep-qa/plugin-test.toml").read_text(encoding="utf-8")
+README = (PLUGIN / "README.md").read_text(encoding="utf-8")
+LEARNINGS = (PLUGIN / "LEARNINGS.md").read_text(encoding="utf-8")
+FLAT_README = " ".join(README.split())
 
 
 class Release(unittest.TestCase):
@@ -15,7 +21,7 @@ class Release(unittest.TestCase):
         plugin = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text())["version"]
         market = [p for p in json.loads((REPO / ".claude-plugin/marketplace.json").read_text())["plugins"]
                   if p["name"] == "stack-deep-qa"][0]["version"]
-        self.assertEqual({plugin, market, report.TOOL_VERSION}, {"0.2.0"})
+        self.assertEqual({plugin, market, report.TOOL_VERSION}, {"0.3.0"})
 
     def test_readme_names_the_ip_literal_redirect(self):                        # Review Focus 1
         text = (PLUGIN / "README.md").read_text(encoding="utf-8")
@@ -51,3 +57,132 @@ class Release(unittest.TestCase):
         text = (PLUGIN / "README.md").read_text(encoding="utf-8")
         self.assertRegex(text, r"(?m)^\|\s*`trufflehog`.*AGPL-3\.0")
         self.assertRegex(text, r"(?m)^\|\s*`opengrep`.*LGPL-2\.1")
+
+
+class PlanThreeRelease(unittest.TestCase):                                      # Task 17 of plan 3
+    def checklist(self):
+        return LEARNINGS.split("manual checklist (tools the refresh does not watch)")[1].split("\n## ")[0]
+
+    def test_a_pin_with_no_upstream_source_is_on_the_manual_checklist(self):
+        aliases = {"python-slim": "python:3.12-slim", "debian-slim": "debian:trixie-slim"}
+        text = self.checklist().lower()
+        for name, entry in provision.load_lock()["tools"].items():
+            if entry["upstream"] is None:
+                self.assertIn(aliases.get(name, name).lower(), text, name)
+
+    def test_the_dynamic_tools_are_upstream_sources_and_squid_is_not(self):
+        for source in ("zaproxy/zaproxy", "projectdiscovery/nuclei", "projectdiscovery/nuclei-templates", "hahwul/dalfox"):
+            self.assertIn('id = "%s"' % source, TOML, source)
+        self.assertNotRegex(TOML, r'(?m)^id = ".*squid')                          # an image the refresh does not watch
+        self.assertRegex(TOML, r"(?m)^#.*Squid")                                  # the comment points to the checklist
+
+    def test_licences_of_the_new_tools_in_the_readme(self):
+        for pattern in (r"`zap`.*Apache-2\.0", r"`nuclei`.*MIT", r"`nuclei-templates`.*MIT", r"`dalfox`.*MIT", r"`squid`.*GPL-2\.0-or-later"):
+            self.assertRegex(README, r"(?m)^\|\s*" + pattern)
+
+    def test_the_copyleft_sentences_name_squid(self):
+        self.assertRegex(FLAT_README, r"TruffleHog \(AGPL-3\.0\), Opengrep \(LGPL-2\.1\) and Squid \(GPL-2\.0-or-later\)[^.]*image")
+        provisioning = " ".join((PLUGIN / "skills/deep-qa/references/provisioning.md").read_text(encoding="utf-8").split())
+        self.assertRegex(provisioning, r"TruffleHog, Opengrep and Squid\) run only as downloaded processes or images")
+
+    def test_the_status_says_what_plan_3_built_and_where_it_ran(self):
+        status = README.split("## Status")[1].split("## The three surfaces")[0]
+        flat = " ".join(status.split())
+        self.assertIn("Pre-release 0.3.0, plan 3 of 6", flat)
+        self.assertNotIn("0.2.0", flat)
+        self.assertNotIn("none has run against a live target yet", flat)
+        self.assertNotIn("first job of plan 3", flat)
+        self.assertIn("a Docker host with tool containers capped at 4 CPUs and 8 GB", flat)
+        self.assertIn("demo apps", flat)
+        for needle in ("ZAP", "Nuclei", "dalfox", "role matrix", "egress proxy"):
+            self.assertIn(needle, flat, needle)
+
+    def test_the_plan_table_moves_rented_machines_and_the_remote_engine_to_plan_6(self):
+        rows = {r.split("|")[1].strip(): r for r in README.split("What arrives with which plan:")[1].split("\n\n")[1].splitlines()
+                if r.startswith("| ") and r.split("|")[1].strip().isdigit()}
+        self.assertEqual(sorted(rows), ["3", "4", "5", "6"])
+        three = rows["3"].lower()
+        self.assertNotIn("rented", three)
+        self.assertNotIn("remote docker", three)
+        self.assertNotIn("first live run", three)
+        for needle in ("dynamic security", "done", "zap", "nuclei", "role matrix"):
+            self.assertIn(needle, three, needle)
+        six = rows["6"].lower()
+        for needle in ("rented machines", "remote docker", "scan server", "strix"):
+            self.assertIn(needle, six, needle)
+
+    def test_the_owners_decisions_are_in_the_readme(self):
+        self.assertIn("no sqlmap", FLAT_README.lower())
+        self.assertRegex(FLAT_README, r"SQL injection is confirmed by running ZAP or Nuclei again on the one URL")
+        self.assertRegex(FLAT_README, r"Strix waits for the pilots")
+
+    def residual(self):
+        return README.split("### Residual risks")[1].split("\n## ")[0]
+
+    def test_residual_risk_tool_containers_run_as_the_callers_uid(self):
+        text = " ".join(self.residual().split())
+        self.assertRegex(text, r"uid:gid of the caller[^.]*0:0 \(root\)")
+
+    def test_residual_risk_the_value_scrub_matches_exact_strings(self):
+        text = " ".join(self.residual().split())
+        for needle in ("exact strings", "split or re-encoded value", "screenshot of a typed password"):
+            self.assertIn(needle, text, needle)
+
+    def test_residual_risk_a_post_only_issue_is_not_confirmed(self):
+        text = " ".join(self.residual().split())
+        for needle in ("non-GET", "POST-only", "never confirmed"):
+            self.assertIn(needle, text, needle)
+
+    def test_residual_risk_dynamic_scanners_do_not_verify_tls(self):
+        text = " ".join(self.residual().split())
+        for needle in ("do not verify TLS", "private-CA", "ZAP, Nuclei and dalfox"):
+            self.assertIn(needle, text, needle)
+
+    def test_residual_risk_hurl_uploads_are_refused(self):
+        text = " ".join(self.residual().split())
+        for needle in ("`file,`", "upload tests", "not supported"):
+            self.assertIn(needle, text, needle)
+
+    def test_residual_risk_names_every_hook_gap(self):
+        text = " ".join(self.residual().split())
+        for needle in ("rm -rf .deep-qa/{cache,x}", "python3 -c", "node -e", "| node", "| perl", "| ruby", "| php", "| bash -",
+                       "| bash /dev/stdin", "source /dev/stdin", "xargs sh -c", "exec(input())", "process substitution"):
+            self.assertIn(needle, text, needle)
+
+    def test_residual_risk_squid_answers_purge_with_403_in_cats_reference(self):
+        cats = " ".join((PLUGIN / "skills/api-qa/references/cats.md").read_text(encoding="utf-8").split())
+        self.assertRegex(cats, r"PURGE[^.]*403[^.]*one request")
+
+    def test_the_readme_does_not_describe_the_final_review_fixes(self):          # decoys, here-string timing, cookie names with spaces
+        flat = FLAT_README.lower()
+        for needle in ("decoy", "quadratic", "cookie name with", "cookie names with", "timing"):
+            self.assertNotIn(needle, flat, needle)
+
+    def test_learnings_carry_the_plan_rulings_one_line_each(self):
+        section = LEARNINGS.split("## 2026-12-10 — plan 3: the process rulings")[1].split("\n## ")[0]
+        for number in range(1, 22):
+            self.assertEqual(len(re.findall(r"\(P%d\)\.$" % number, section, re.M)), 1, "P%d" % number)
+        for line in section.splitlines():
+            if line.startswith("- "):
+                self.assertLessEqual(len(line), 600, line[:60])                  # one line, not an essay
+
+    def test_learnings_carry_the_task_rulings_that_change_behaviour(self):
+        section = LEARNINGS.split("## 2026-12-10 — plan 3: task rulings that changed behaviour")[1].split("\n## ")[0]
+        for needle in ("`.deep-qa/`", "uid=", "ZAP's network limiter", "Squid", "value scrub", "privileged", "inconclusive",
+                       "`file,`", "256 KiB", "internal"):
+            self.assertIn(needle, section, needle)
+
+    def test_the_fixture_repo_carries_no_real_manifest_names(self):                 # GitHub raises dependency alerts on them after a merge
+        repo = FIXTURES / "live" / "repo"
+        for name in ("package.json", "package-lock.json", "requirements.txt"):
+            self.assertFalse((repo / name).exists(), name)
+            self.assertTrue((repo / (name + ".fixture")).is_file(), name)
+
+    def test_the_live_copy_restores_the_real_names(self):
+        sys.path.insert(0, str(PLUGIN / "tests/live"))
+        import harness
+        with tempfile.TemporaryDirectory() as tmp:
+            harness.copy_repo(Path(tmp))
+            for name in ("package.json", "package-lock.json", "requirements.txt", "Dockerfile", "app.py"):
+                self.assertTrue((Path(tmp) / name).is_file(), name)
+            self.assertEqual(sorted(p.name for p in Path(tmp).rglob("*.fixture")), [])

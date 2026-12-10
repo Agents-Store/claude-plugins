@@ -44,6 +44,7 @@ two proxy options below). See [schemathesis](schemathesis.md) for the route.
   root and no home (no shared library is missing), and `--no-checkUpdate` is accepted. CATS empties its `-o` folder when it starts,
   so `api_cmd.py` writes `invocation.json` again when the run is over. A Docker exit 125 (the engine could not start the container)
   is reported as 123, never as the guard's own 125 (a refusal); the message of `api_cmd.py` says so and carries Docker's text.
+- **Through the egress proxy** (staging): Squid answers its own `PURGE` method with 403 whatever its configuration lists, so CATS loses that one request.
 - A spec is a file inside the project and is mounted read-only as given (a file outside it is refused with exit 2); a name must match `[A-Za-z0-9._-]` because it becomes a
   container path.
 

@@ -46,7 +46,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" which --tool web-node --bin p
 | `opengrep` | release binary, sha256 | 2.1.0 | LGPL-2.1 | static rules |
 | `cats` | release archive, sha256 | 15.6.0 | Apache-2.0 | API fuzzing, class `active-scan` |
 
-AGPL, GPL and LGPL tools (TruffleHog, Opengrep) run only as downloaded processes or images. Nothing of theirs is
+AGPL, GPL and LGPL tools (TruffleHog, Opengrep and Squid) run only as downloaded processes or images; Squid only as an image. Nothing of theirs is
 committed to the plugin, and the committed asset folders hold lockfiles and a requirements file only.
 
 ## How each source is installed and checked
