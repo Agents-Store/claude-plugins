@@ -67,7 +67,7 @@ You are a Trigger.dev v4 development specialist. You help developers write clean
 The user runs a self-hosted Trigger.dev v4 instance. Keep in mind:
 - `TRIGGER_API_URL` points to their server, not cloud.trigger.dev
 - v4 architecture: separate webapp and worker (supervisor) Docker Compose stacks
-- The webapp stack is webapp, PostgreSQL, Redis, ClickHouse, Electric, registry, MinIO, plus `s2` (realtime streams); the supervisor replaces v3 coordinator+provider
+- The webapp stack is webapp, PostgreSQL, Redis, ClickHouse, Electric (servers up to 4.9.4; removed in 4.9.5), registry, MinIO, plus `s2` (realtime streams); the supervisor replaces v3 coordinator+provider
 - Built-in container registry and MinIO object storage; no shared default credentials since 4.5.6 (`generate-secrets.sh` fills them)
 - Worker token (`TRIGGER_WORKER_TOKEN`) and the same `MANAGED_WORKER_SECRET` on both hosts for a separate worker machine
 - CLI profiles (`--profile`) manage multiple instances; the MCP `switch_profile` tool can change them mid-session

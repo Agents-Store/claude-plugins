@@ -111,3 +111,10 @@
 **Fix:** Tool counts and `--readonly` lists corrected everywhere; the 14 newer tools summarized in `mcp-patterns` (full parameter docs left as a proposal); `ttl` default, `env` secret behaviour, `--env`/key matching, `--prod`, `bun-1.4`, the subscription end and the token-minting path rewritten; upgrade-notes table extended to 4.9.x; a "redeploy after a runtime security release" note in `deployment`; image tag examples moved to v4.9.4. The realtime eval's token expectation follows the new minting path.
 **Source:** https://github.com/triggerdotdev/trigger.dev/releases (v4.7.3–v4.9.4); `trigger.dev` and `@trigger.dev/sdk` 4.9.4 packages (MCP tool registry, CLI `--help`, `apiClient`).
 **Severity:** Major
+
+## 2026-12-10 — refresh: Trigger.dev 4.9.4 → 4.9.6
+
+**Problem:** 4.9.5 removed the Electric service from self-hosted installs (the webapp serves realtime itself, `ELECTRIC_ORIGIN`, `REALTIME_BACKEND_NATIVE_ENABLED` and `REALTIME_BACKEND_DEFAULT` are no longer read) and made several features follow environment variables only; 4.9.6 is a runtime security release (December 2026 Node.js fixes for node-22, node-24 and node-26) and makes `deploy` use a short-lived deploy-only key when logged in. The plugin still listed Electric as part of the stack, pinned image tag v4.9.4 and named 4.9.4 as the latest security release.
+**Fix:** Electric marked as present up to 4.9.4 in the stack lists; upgrade-notes table gained 4.9.5 and 4.9.6 rows and 4.9.6 joined the security releases; the redeploy note names 4.9.6; image tag examples moved to v4.9.6; the deploy auth section describes the two-hour deploy key. MCP tool count (55) and the `--readonly` list (23 tools) re-checked against the 4.9.6 package and unchanged.
+**Source:** https://github.com/triggerdotdev/trigger.dev/releases (v4.9.5, v4.9.6); `trigger.dev` 4.9.6 package (MCP tool registry).
+**Severity:** Major

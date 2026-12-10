@@ -1,22 +1,22 @@
 # trigger.dev: the plugin was verified against Trigger.dev 4.7.2 (LEARNINGS 2026-10-03: the freshness pass, 41 MCP tools
-# taken from the live schemas and the CLI sources) and refreshed to 4.9.4 on 2026-12-08 (55 MCP tools, CLI help, release notes).
+# taken from the live schemas and the CLI sources) and refreshed to 4.9.6 on 2026-12-10 (4.9.4 on 2026-12-08) (55 MCP tools, CLI help, release notes).
 # The sources are the `trigger.dev` CLI and the `@trigger.dev/sdk` SDK (they share versions) and the monorepo releases.
 # No vendored paths: skip_paths is empty.
 [upstream]
-reviewed = 2026-12-08
+reviewed = 2026-12-10
 skip_paths = []
 [[upstream.source]]
 kind = "npm"
 id = "trigger.dev"
-pinned = "4.9.4"
+pinned = "4.9.6"
 [[upstream.source]]
 kind = "npm"
 id = "@trigger.dev/sdk"
-pinned = "4.9.4"
+pinned = "4.9.6"
 [[upstream.source]]
 kind = "github-release"
 id = "triggerdotdev/trigger.dev"
-pinned = "4.9.4"
+pinned = "4.9.6"
 [[upstream.source]]
 kind = "docs"
 url = "https://trigger.dev/docs"
