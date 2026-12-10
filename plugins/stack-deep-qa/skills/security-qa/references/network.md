@@ -86,3 +86,16 @@ Those are what the network holds, and it holds them by having no route, not by r
 - **A container started outside the guard.** The hook asks before a scanner named in a command line, and the guard's class rule
   counts only the tools of its table; an agent without the hook can still run `docker run` by hand. The network limits above hold for
   the plugin's own containers, not for one the agent starts itself.
+
+## Verified on a live run (plan 3, task 16)
+
+Run with the pinned images, on fake hosts that exist only inside Docker:
+
+- The listed staging host answers through the proxy; an unlisted host, an IP literal, another port of the listed host, and a redirect from
+  a listed host to an unlisted host or to an IP literal are each `TCP_DENIED/403` in the proxy's log. The proxy also answers Squid's own
+  cache-management method `PURGE` with a 403 whatever it lists, so CATS' unusual methods lose that one request.
+- Hurl with its proxy switched off (`--noproxy`) has no connection at all: the scanner network has no default route.
+- A connection from a scanner network to this host's address, to the default bridge's address or to the first address of the scanner
+  network's own subnet never reaches a listener of the test: the first two fail at once with "Network is unreachable". The first address
+  of the subnet is held by the first container on the network (Docker keeps no gateway address back), not by the host.
+- Schemathesis, Hurl and CATS, ZAP, Nuclei and dalfox each scan the fake staging host through the proxy, one at a time.

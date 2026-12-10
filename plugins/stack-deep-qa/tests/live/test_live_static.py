@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness  # noqa: E402
 import provision  # noqa: E402
 import secret_file  # noqa: E402
+import secrets_scrub  # noqa: E402
 import static_scan  # noqa: E402
 from provision import Mount  # noqa: E402
 
@@ -202,7 +203,8 @@ class ScannersLive(unittest.TestCase):
                     self.assertTrue(any(v in text for v in values), "TruffleHog's own output carries the value")
                 clean = live.root / ("scrubbed-" + name)
                 clean.mkdir()
-                kept, _skipped = static_scan.scrub_dir(name, raw, clean)
+                with secrets_scrub.active(live.root):             # the value scrub needs the project (plan 3, task 5)
+                    kept, _skipped = static_scan.scrub_dir(name, raw, clean)
                 self.assertGreater(kept, 0, name)
                 for path in clean.iterdir():
                     for value in values:

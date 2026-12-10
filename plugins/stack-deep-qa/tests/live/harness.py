@@ -34,6 +34,7 @@ for _folder in (str(TESTS), str(HERE)):
 from helpers import DEEPQA, GUARD, APIQA, SECQA, WEBQA, FIXTURES  # noqa: E402  (puts every script folder on sys.path)
 
 import confirmations  # noqa: E402
+import egress  # noqa: E402
 import paths  # noqa: E402
 import provision  # noqa: E402
 import qa_guard  # noqa: E402
@@ -235,6 +236,152 @@ def with_exploit(live: "LiveSession", rps: object = 50, burst: int = 100) -> Non
     scope = qa_guard.need_scope(live.root)
     confirmations.confirm(paths.approvals_dir(live.root), run_id=live.run_id, scope_sha256=scope.sha256,
                           answer="yes, this scope is right (live harness plays the human)")
+
+
+STAGING_COMPOSE = HERE / "fake_staging" / "compose.yml"
+STAGING_HOST = "staging.example.test"          # the fake staging host: Juice Shop, port 3000
+XSS_HOST = "xss.example.test"                  # a tiny reflecting page, port 8080
+OTHER_HOST = "other.example.test"              # a host that no scope lists: it redirects on `/go?to=`, port 8080
+STAGING_BASE = "http://%s:3000" % STAGING_HOST
+
+
+def with_staging(live: "LiveSession", *, env: str = "local", classes: Sequence[str] = ("observe", "mutate", "active-scan"),
+                 hosts: Sequence[str] = (STAGING_HOST,), rps: object = 50, burst: int = 100, exploit: bool = False) -> None:
+    """The harness scope plus one target for the fake staging `hosts`, confirmed again (the human's step, played by the harness).
+
+    `env: local` is what a `.test` name reads as when it is left to the guard; `env: staging` needs an ownership proof for every
+    class that scans, which a fake host cannot give (the guard asks the host's own DNS), so it is used with `observe` and `mutate` only.
+    The route does not depend on `env`: any host that is not one of the sandbox's own loopback ports goes through the egress proxy."""
+    text = SCOPE_TEXT.replace("roles:\n", "".join(
+        "  - id: %s\n    kind: host\n    match: %s\n    env: %s\n    classes: [%s]\n    rate: {rps: %s, burst: %d}\n"
+        % ("fake-" + host.split(".")[0], host, env, ", ".join(classes), rps, burst) for host in hosts) + "roles:\n", 1)
+    if exploit:
+        text = text.replace("capability_level: L0", "capability_level: L2")
+    assert text != SCOPE_TEXT
+    (live.root / paths.STATE_DIR / "scope.yml").write_text(text, encoding="utf-8")
+    scope = qa_guard.need_scope(live.root)
+    confirmations.confirm(paths.approvals_dir(live.root), run_id=live.run_id, scope_sha256=scope.sha256,
+                          answer="yes, this scope is right (live harness plays the human)")
+
+
+class Staging:
+    """The fake staging hosts of `fake_staging/compose.yml`, started on the run's outbound network (`qa-<run>_egress_out`, created
+    here with the run label exactly as the egress proxy would create it, so the proxy reuses it) and removed by `down`.
+
+    A real staging host is not attached to the proxy's network, but a fake one has to be: the proxy's own route out leads to it.
+    The network therefore outlives each scan's `egress.stop` (which cannot remove a network that a container still uses and says so
+    on stderr); `down` removes the hosts first, so that the run's `sandbox.py down` can remove the network."""
+
+    def __init__(self, live: "LiveSession") -> None:
+        self.live = live
+        self.project = "qa-%s-staging" % live.run_id
+        self.network = egress.network_out(live.run_id)
+
+    def env(self) -> Dict[str, str]:
+        lock = provision.load_lock()
+        return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "DQ_RUN": self.live.run_id, "DQ_NET_OUT": self.network,
+                "DQ_JUICE_IMAGE": image_ref("juice-shop"), "DQ_PY_IMAGE": provision.image_ref("python-slim", lock),
+                "DQ_XSS_CODE": XSS_SERVER, "DQ_REDIRECT_CODE": REDIRECTOR}
+
+    def compose(self, *args: str, timeout: float = 600.0) -> Tuple[int, str, str]:
+        return provision.run_command(["docker", "compose", "-p", self.project, "-f", str(STAGING_COMPOSE), *args], env=self.env(),
+                                     cwd=str(self.live.root), timeout=timeout)
+
+    def up(self) -> None:
+        ensure_demo_images()
+        code, _out, err = docker("network", "create", "--label", "%s=%s" % (provision.RUN_LABEL, self.live.run_id), self.network)
+        if code != 0:
+            raise AssertionError("cannot create %s: %s" % (self.network, err.strip()[-300:]))
+        self.live.test.addCleanup(self.down)
+        code, _out, err = self.compose("up", "-d", "--quiet-pull")
+        if code != 0:
+            raise AssertionError("the fake staging hosts did not start: %s" % err.strip()[-600:])
+        deadline = time.monotonic() + 180.0
+        while time.monotonic() < deadline:
+            if self.get(STAGING_BASE + "/rest/admin/application-version")[0] == 200:
+                return
+            time.sleep(2.0)
+        raise AssertionError("the fake staging host did not answer within 180 seconds")
+
+    def down(self) -> None:
+        self.compose("down", "-v", "--remove-orphans", timeout=300.0)
+
+    def get(self, url: str, *, network: Optional[str] = None) -> Tuple[int, str]:
+        """GET `url` from a labelled, capped `python-slim` client on the outbound network (or `network`): `(status, body)`, status 0 on
+        no answer. It is the harness's own client, never a scanner."""
+        lock = provision.load_lock()
+        code = ("import sys, urllib.request, urllib.error\n"
+                "try:\n"
+                "    r = urllib.request.urlopen(sys.argv[1], timeout=8); print(r.status); print(r.read(2000).decode('latin-1'))\n"
+                "except urllib.error.HTTPError as e:\n"
+                "    print(e.code); print(e.read(2000).decode('latin-1'))\n"
+                "except Exception as e:\n"
+                "    print(0); print(type(e).__name__)\n")
+        argv = ["docker", "run", "--rm", "--pull", "never", "--network", network or self.network, "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--cpus", "1", "--memory", "256m", "--memory-swap", "256m",
+                "--pids-limit", "64", "--user", "1000:1000", "--label", "%s=%s" % (provision.RUN_LABEL, self.live.run_id),
+                "-e", "PYTHONDONTWRITEBYTECODE=1", "--entrypoint", "python3", provision.image_ref("python-slim", lock),
+                "-c", code, url]
+        status, out, _err = provision.run_command(argv, timeout=60.0)
+        lines = out.splitlines()
+        return (int(lines[0]) if status == 0 and lines and lines[0].isdigit() else 0), "\n".join(lines[1:])
+
+
+class ProxyLog:
+    """The access log of the run's egress proxy, followed while a wrapper runs: the wrapper removes the proxy when its scan ends, and
+    a removed container has no log. Each proxy container (a second `start` replaces the first) is followed once, by its id."""
+
+    def __init__(self, run_id: str) -> None:
+        import threading
+        self.name = egress.proxy_name(run_id)
+        self.lines: List[str] = []
+        self._stop = threading.Event()
+        self._seen: set = set()
+        self._procs: List["subprocess.Popen[str]"] = []
+        self._threads: List[threading.Thread] = []
+        self._thread = threading.Thread(target=self._watch, daemon=True)
+
+    def _follow(self, ident: str) -> None:
+        proc = subprocess.Popen(["docker", "logs", "-f", ident], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                errors="replace")
+        self._procs.append(proc)
+        try:
+            for line in proc.stdout:                              # type: ignore[union-attr]
+                if "TCP_" in line:
+                    self.lines.append(line.rstrip("\n"))
+        finally:
+            proc.stdout.close()                                   # type: ignore[union-attr]
+            proc.wait()
+
+    def _watch(self) -> None:
+        import threading
+        while not self._stop.is_set():
+            code, out, _err = docker("inspect", "--format", "{{.Id}}", self.name, timeout=20.0)
+            ident = out.strip()
+            if code == 0 and ident and ident not in self._seen:
+                self._seen.add(ident)
+                thread = threading.Thread(target=self._follow, args=(ident,), daemon=True)
+                thread.start()
+                self._threads.append(thread)
+            self._stop.wait(0.3)
+
+    def __enter__(self) -> "ProxyLog":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._stop.set()
+        self._thread.join(timeout=10.0)
+        for thread in self._threads:
+            thread.join(timeout=5.0)            # a removed proxy ends its own stream
+        for proc in self._procs:
+            if proc.poll() is None:
+                proc.terminate()
+        for thread in self._threads:
+            thread.join(timeout=10.0)
+
+    def matching(self, *needles: str) -> List[str]:
+        return [line for line in self.lines if all(n in line for n in needles)]
 
 
 class LiveSession:

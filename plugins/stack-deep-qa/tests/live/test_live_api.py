@@ -119,12 +119,12 @@ class ApiLive(unittest.TestCase):
         found, _ = candidates(live, "hurl", hurl)
         self.assertEqual([(c["oracle"], c["signature"]) for c in found["candidates"]], [("hurl-assert", "catalogue.hurl:15")])
         self.assertFalse(any("runtime-error" in c["signature"] for c in found["candidates"]))
-        # ---- docker's own exit 125 (an engine error) reads as a refusal of the guard: it names the Docker message
+        # ---- docker's own exit 125 (an engine error) arrives as 123, so it is never read as a refusal of the guard
         subprocess.run(["docker", "stop", "qa-%s-fwd" % live.run_id], capture_output=True, timeout=60)
         code, out, err = api(live, "hurl", "--run", live.run_id, "--target", self.base, "--file", "catalogue.hurl")
-        self.assertEqual(code, 125)
+        self.assertEqual((code, out["exit"]), (0, 123), err)
         self.assertIn("No such container", err)
-        self.assertIn("Docker engine could not start the container", err)     # the message says it may be the engine
+        self.assertIn("exited with 123", err)                                 # the message names the cause and carries Docker's text
 
     def test_hurl_option_allow_list_matches_the_binary(self):                  # LEDGER:480
         live = self.live

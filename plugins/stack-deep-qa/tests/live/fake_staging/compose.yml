@@ -1,0 +1,66 @@
+# Three fake hosts for the live suite, each reachable only by name on the run's outbound network (`qa-<run>_egress_out`, which
+# the harness creates first and names in DQ_NET_OUT). None of them publishes a port: the proxy of the run is the only way in.
+#
+#   staging.example.test:3000  OWASP Juice Shop, pinned by digest  (the staging host the scanners are asked to test)
+#   xss.example.test:8080      the harness's tiny reflecting page   (python-slim; /raw writes `q` as it came, /safe escapes it)
+#   other.example.test:8080    a page that redirects on `/go?to=`   (python-slim; a host that is never listed)
+#
+# Images are the pinned Juice Shop digest and the lock's `python-slim`, never pulled here. Every service carries the run label,
+# so the harness's cleanup finds it. The values come from the environment of `docker compose` (set by `harness.Staging`).
+services:
+  staging:
+    image: ${DQ_JUICE_IMAGE}
+    pull_policy: never
+    cpus: 2
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 512
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    labels:
+      deep-qa.run: ${DQ_RUN}
+    networks:
+      out:
+        aliases: [staging.example.test]
+  xss:
+    image: ${DQ_PY_IMAGE}
+    pull_policy: never
+    command: ["python3", "-c", "${DQ_XSS_CODE}"]
+    user: "1000:1000"
+    read_only: true
+    cpus: 1
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 64
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    labels:
+      deep-qa.run: ${DQ_RUN}
+    networks:
+      out:
+        aliases: [xss.example.test]
+  other:
+    image: ${DQ_PY_IMAGE}
+    pull_policy: never
+    command: ["python3", "-c", "${DQ_REDIRECT_CODE}"]
+    user: "1000:1000"
+    read_only: true
+    cpus: 1
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 64
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    labels:
+      deep-qa.run: ${DQ_RUN}
+    networks:
+      out:
+        aliases: [other.example.test]
+networks:
+  out:
+    external: true
+    name: ${DQ_NET_OUT}

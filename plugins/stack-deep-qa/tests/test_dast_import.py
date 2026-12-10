@@ -248,6 +248,15 @@ class RecordedReports(Project):
         self.assertEqual(dast_import.count_results("zap", self.folder), sum(
             len(a["instances"]) for s in json.loads((LIVE / "report.json").read_text())["site"] for a in s["alerts"]))
 
+    def test_the_recorded_full_scan_report_gives_masked_candidates(self):                   # task 16, live: a 7.5 minute active scan
+        self.put("report.json", source=LIVE / "report-full.json")
+        result = self.run_import()
+        self.assertGreaterEqual(len(result["candidates"]), 3)
+        for c in result["candidates"]:
+            self.assertRegex(c["oracle"], r"^zap-[0-9]+$")
+            document = json.loads((self.run_dir / c["evidence"][0]).read_text())
+            self.assertIn("header_names", document["response"])
+
     def test_the_recorded_sarif_report_gives_the_same_rules(self):
         self.put("report.json", source=LIVE / "report.json")
         from_json = {c["oracle"] for c in self.run_import()["candidates"]}
@@ -281,6 +290,17 @@ class PlanNotes(Project):
         self.assertIn("warning: Job spider reached its time limit", notes)
         self.assertLessEqual(len(notes), dast_import.MAX_PLAN_NOTES)
         self.assertNotIn(TOKEN, json.dumps(notes))
+
+    def test_the_recorded_replay_of_a_passive_rule_carries_the_unknown_rule_warning(self):         # LEDGER task 8, live in task 16
+        """What a real ZAP 2.17.1 wrote for a replay plan that named a passive rule (10038) as an active one."""
+        import dast_cmd
+        self.put(source=LIVE / "replay-passive.json")
+        self.assertEqual(self.notes(), ["warning: Unrecognised active scan rule ID for job activeScan : 10038"])
+        with secrets_scrub.active(self.root):
+            self.assertEqual(dast_cmd.zap_plan_reasons(self.folder, "10038"), [])             # the replay still counts as completed
+            self.assertEqual(len(dast_cmd.zap_plan_reasons(self.folder, "40014")), 1)         # a warning about another rule does not
+            self.assertTrue(dast_cmd._zap_unknown_rule_warned(self.folder, "10038"))
+            self.assertFalse(dast_cmd._zap_unknown_rule_warned(self.folder, "40014"))
 
     def test_a_report_without_notes_or_without_a_report_has_none(self):
         self.put()

@@ -43,7 +43,7 @@ two proxy options below). See [schemathesis](schemathesis.md) for the route.
 - **Verified on a live run** (plan 3, task 3): the native binary runs inside `debian-slim` as the caller's user with a read-only
   root and no home (no shared library is missing), and `--no-checkUpdate` is accepted. CATS empties its `-o` folder when it starts,
   so `api_cmd.py` writes `invocation.json` again when the run is over. A Docker exit 125 (the engine could not start the container)
-  has the guard's own code; the message of `api_cmd.py` names both causes and carries Docker's text.
+  is reported as 123, never as the guard's own 125 (a refusal); the message of `api_cmd.py` says so and carries Docker's text.
 - A spec is a file inside the project and is mounted read-only as given (a file outside it is refused with exit 2); a name must match `[A-Za-z0-9._-]` because it becomes a
   container path.
 

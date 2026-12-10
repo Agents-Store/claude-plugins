@@ -57,6 +57,19 @@ keep the pace. The harness scope for it (`with_exploit`) is level L2 with the cl
 two networks it creates for its own run. No traffic leaves Docker. The servers and the client are created by hand (labelled and
 capped) because `python-slim` may not join the egress networks through `docker_argv`.
 
+`test_live_dynamic.py` runs the dynamic tools as a whole on Juice Shop in the run's sandbox: a ten-minute ZAP full scan with its container sampled
+(peak CPU and memory, and the used space of its home memory folder), Nuclei `-dast`, a dalfox confirmation and a ZAP replay of a passive
+rule and of a stored-XSS candidate, the role x operation x foreign-object matrix on two real Juice Shop users (reads, then writes with
+the sandbox reset), Schemathesis with two peers on a description with and without an OpenAPI link, and the doctor on the real engine.
+
+`test_live_network.py` runs the scanner network with the real tools on fake hosts that exist only inside Docker
+(`fake_staging/compose.yml`: the pinned Juice Shop as `staging.example.test`, a reflecting page `xss.example.test` and a redirecting
+`other.example.test`, on the run's outbound network): the proxy lets the listed host through and refuses an unlisted host, an IP literal,
+another port and a redirect to either; a tool with its proxy switched off has no route; no scanner network reaches a port of this host (the
+test opens its own listener on an ephemeral port); Schemathesis, Hurl, CATS, ZAP, Nuclei and dalfox each scan the fake staging host
+through the proxy; and `sandbox.py down` leaves nothing with the run label. The proxy of a staging run is removed when its scan ends, so the
+harness follows its access log while a wrapper runs (`harness.ProxyLog`).
+
 ## The demo target and its consent
 
 `targets.json` pins OWASP Juice Shop (MIT) and Mailpit (MIT), each by digest with its tag, licence and source. They are not in
