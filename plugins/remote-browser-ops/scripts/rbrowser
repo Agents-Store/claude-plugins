@@ -1,0 +1,617 @@
+#!/usr/bin/env bash
+# rbrowser - a throwaway Chrome for an agent on a remote Linux server.
+#
+#   rbrowser start --allowed-mail ADDRESS [--allowed-mail ...] [--name N] [--url U] [--lang L] [--tz TZ] [--ttl HOURS]
+#                  [--seccomp-unconfined]       the address is the person's own: it gets a one-time code by e-mail first
+#   rbrowser start --password-only ...          no e-mail gate: only on the person's explicit say-so
+#   rbrowser start --no-tunnel ...              no screen link at all (needs neither of the two)
+#   rbrowser link N [--password]        the screen address, the steps and the login for the person (password only on request)
+#   rbrowser drive N [--tab S] <cmd>    one browser action through the CDP driver (see: rbrowser drive N help)
+#   rbrowser status [N]                 sessions, containers, the screen address, a lock check
+#   rbrowser path N                     the work directory of a session (screenshots land in <dir>/shots)
+#   rbrowser stop N | --all-mine        remove the containers of the session and its directory
+#
+# A session is three containers that share one network namespace and carry one label:
+#   browser  a web-accessible Chromium; its screen (HTTP, basic auth) is the only thing ever tunnelled,
+#            its debugging port listens on the loopback address of the namespace and is never published
+#   tunnel   a quick tunnel to the screen (left out with --no-tunnel); with --allowed-mail the tunnel's edge asks
+#            for an e-mail one-time code before the screen's own login is even reachable
+#   driver   node with playwright-core, runs the commands of drive.mjs against the debugging port
+# Nothing is published with -p. The profile lives on tmpfs. Teardown selects containers by the session
+# label only. Everything the session needs (password, work dir) sits in a 0700 directory.
+
+set -euo pipefail
+umask 077
+
+# ---- pinned versions (how to bump them: skills/remote-browser/references/bumping-pins.md) --------------
+BROWSER_IMAGE="${RBROWSER_BROWSER_IMAGE:-lscr.io/linuxserver/chromium:227704bc-ls67}"
+TUNNEL_IMAGE="${RBROWSER_TUNNEL_IMAGE:-cloudflare/cloudflared:2026.12.0}"
+DRIVER_IMAGE="${RBROWSER_DRIVER_IMAGE:-node:26.15.0-alpine3.25}"
+
+SCREEN_PORT=3000      # the browser's HTTP screen inside its namespace; the only thing the tunnel targets
+CDP_PORT=9222         # the debugging port, loopback only inside the namespace
+MEMORY="${RBROWSER_MEMORY:-4g}"
+DEFAULT_TTL_HOURS="${RBROWSER_TTL_HOURS:-4}"
+LOGIN_USER="signin"
+
+SELF="${BASH_SOURCE[0]}"
+while [ -L "$SELF" ]; do
+  link_target="$(readlink "$SELF")"
+  case "$link_target" in /*) SELF="$link_target" ;; *) SELF="$(dirname "$SELF")/$link_target" ;; esac
+done
+SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+STATE_ROOT="${RBROWSER_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/remote-browser-ops}"
+OWNER_ID="$(id -u)"
+
+PASS_MOUNT="/tmp/rbo-password"   # where the 0600 password file appears inside the browser container
+
+die() { echo "rbrowser: $*" >&2; exit 1; }
+warn() { echo "rbrowser: WARNING: $*" >&2; }
+info() { echo "$*"; }
+
+usage() {
+  sed -n "2,17p" "$SELF" | sed 's/^# \{0,1\}//'
+}
+
+# ---- small helpers -----------------------------------------------------------------------------------
+need_docker() { command -v docker >/dev/null 2>&1 || die "docker is not installed or not on PATH"; }
+
+file_owner() { stat -c %u "$1" 2>/dev/null || stat -f %u "$1" 2>/dev/null; }
+
+# The state root is only ever created (mode 700) by this script. One that already exists must be a real
+# directory owned by the caller: its mode is left alone, and a foreign one is refused, because the reaper and
+# `stop` act on the session directories found in it.
+check_state_root() {
+  [ -e "$STATE_ROOT" ] || [ -L "$STATE_ROOT" ] || return 0
+  [ ! -L "$STATE_ROOT" ] || die "the state directory $STATE_ROOT is a symbolic link: refusing to use it"
+  [ -d "$STATE_ROOT" ] || die "the state path $STATE_ROOT is not a directory"
+  [ "$(file_owner "$STATE_ROOT")" = "$OWNER_ID" ] || die "the state directory $STATE_ROOT is not owned by you (uid $OWNER_ID): refusing to use it"
+}
+
+valid_name() { [[ "${1:-}" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]]; }
+
+session_dir() {
+  local name="${1:-}"
+  valid_name "$name" || die "bad session name \"$name\": use lowercase letters, digits and dashes (max 31)"
+  echo "${STATE_ROOT:?}/$name"
+}
+
+meta_get() { # meta_get <dir> <KEY>
+  local f="${1:?}/meta"
+  [ -f "$f" ] || return 0
+  sed -n "s/^${2:?}=//p" "$f" | head -n 1
+}
+
+meta_set() { # meta_set <dir> <KEY> <value>   (values never contain a newline: callers validate)
+  local f="${1:?}/meta" key="${2:?}" val="${3-}"
+  [[ "$val" != *$'\n'* ]] || die "internal: newline in meta value"
+  if [ -f "$f" ] && grep -q "^${key}=" "$f"; then
+    local tmp
+    tmp="$(mktemp "${1:?}/meta.XXXXXX")"
+    grep -v "^${key}=" "$f" > "$tmp" || true
+    printf '%s=%s\n' "$key" "$val" >> "$tmp"
+    mv "$tmp" "$f"
+  else
+    printf '%s=%s\n' "$key" "$val" >> "$f"
+  fi
+  chmod 600 "$f"
+}
+
+random_hex() { # random_hex <bytes>
+  head -c "${1:-3}" /dev/urandom | od -An -tx1 | tr -d ' \n'
+}
+
+random_password() { # at least 20 characters, letters and digits
+  local pw=""
+  while [ "${#pw}" -lt 28 ]; do
+    pw="$(head -c 96 /dev/urandom | base64 -w0 | tr -dc 'A-Za-z0-9')"
+  done
+  echo "${pw:0:28}"
+}
+
+# Containers of one session, selected by its label and nothing else.
+session_containers() { # session_containers <id>
+  local id="${1:?session id required}"
+  docker ps -aq --filter "label=rbo.session=${id}"
+}
+
+teardown_label() { # teardown_label <id> : remove every container that carries this session's label
+  local id="${1:?session id required}" ids=()
+  mapfile -t ids < <(session_containers "$id")
+  if [ "${#ids[@]}" -gt 0 ] && [ -n "${ids[0]}" ]; then
+    docker rm -f -v "${ids[@]}" >/dev/null 2>&1 || true
+  fi
+  local left
+  left="$(session_containers "$id")"
+  if [ -n "$left" ]; then
+    warn "containers of session $id are still present after removal: $(tr '\n' ' ' <<<"$left")"
+    return 1
+  fi
+}
+
+remove_session_dir() { # remove_session_dir <dir> : only a directory under the state root that holds our marker
+  local dir="${1:?}"
+  case "$dir" in "${STATE_ROOT:?}"/?*) ;; *) die "refusing to remove a path outside the state directory: $dir" ;; esac
+  [ -f "${dir:?}/meta" ] || [ -f "${dir:?}/.rbo-session" ] || die "refusing to remove $dir: no session marker"
+  rm -rf "${dir:?}"
+}
+
+stop_session() { # stop_session <name>
+  local dir id
+  dir="$(session_dir "$1")"
+  [ -d "$dir" ] || die "no session named \"$1\" (see: rbrowser status)"
+  id="$(meta_get "$dir" ID)"
+  [ -n "$id" ] || die "session \"$1\" has no id in its meta file; remove $dir by hand after checking: docker ps -a --filter label=rbo.managed=1"
+  teardown_label "$id" || die "session \"$1\": containers survived the removal, so its directory was kept (look at: docker ps -a --filter label=rbo.session=$id)"
+  remove_session_dir "$dir"
+  info "stopped $1 ($id): containers removed, session directory deleted"
+}
+
+reap_expired() { # reap_expired [skip-name] : stop sessions whose time is up; main runs it for every command
+  [ -d "$STATE_ROOT" ] || return 0
+  local skip="${1:-}" d name exp now
+  now="$(date +%s)"
+  for d in "$STATE_ROOT"/*/; do
+    [ -f "${d}meta" ] || continue
+    d="${d%/}"
+    exp="$(meta_get "$d" EXPIRES)"
+    [[ "$exp" =~ ^[0-9]+$ ]] || continue
+    if [ "$exp" -gt 0 ] && [ "$now" -ge "$exp" ]; then
+      name="$(basename "$d")"
+      [ "$name" != "$skip" ] || continue
+      info "session $name ran out of time (ttl), stopping it"
+      ( stop_session "$name" ) || warn "could not stop the expired session $name; it stays listed (rbrowser status)"
+    fi
+  done
+}
+
+nap() { sleep "${RBROWSER_POLL_SLEEP:-${1:-2}}"; } # pause between polls; tests set RBROWSER_POLL_SLEEP=0
+
+http_code() { # http_code <url> : status code without credentials, 000 when unreachable
+  curl -s -o /dev/null -m 8 -w '%{http_code}' "$1" 2>/dev/null || true
+}
+
+# What an anonymous request to a gated public address gets. The tunnel's e-mail gate answers 302 to its own
+# sign-in page (observed on a real run); nothing else counts as the gate. Prints one word:
+#   gate     302 to the tunnel provider's sign-in page: the e-mail gate is in front of the screen
+#   wait     no answer yet, or the tunnel is not routed yet (000, 404, 502, 530)
+#   open     anything else, 401 included: the request reached the screen (or something unknown) without the gate
+GATE_LOCATION_RE='^https://login\.trycloudflare\.com/authorize\?'
+gate_state() { # gate_state <url>
+  local out code loc
+  out="$(curl -s -o /dev/null -m 8 -w '%{http_code} %{redirect_url}' "$1" 2>/dev/null || true)"
+  code="${out%% *}"
+  loc="${out#* }"
+  [ "$out" != "$code" ] || loc=""
+  if [ "$code" = 302 ] && [[ "$loc" =~ $GATE_LOCATION_RE ]]; then echo gate; return; fi
+  case "$code" in 000|404|502|530|"") echo wait ;; *) echo open ;; esac
+}
+
+# One allowed address: an e-mail or *@domain, letters, digits and . _ % + - only, no shell or flag syntax.
+valid_mail() { # valid_mail <value>
+  local m="${1:-}"
+  [ "${#m}" -le 254 ] || return 1
+  [[ "$m" =~ ^([A-Za-z0-9][A-Za-z0-9._%+-]{0,63}|\*)@[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]
+}
+
+# The screen's own lock, checked on the loopback of the browser's namespace before any tunnel exists:
+# 401 without the login, 200 with it. The password goes in through stdin (curl -K -), never as an argument.
+local_lock_check() { # local_lock_check <browser container> <session dir>
+  local browser="${1:?}" dir="${2:?}" pw noauth auth _
+  pw="$(cat "${dir:?}/pw")"
+  for _ in $(seq 1 60); do
+    noauth="$(docker exec "$browser" curl -s -o /dev/null -m 5 -w '%{http_code}' "http://127.0.0.1:$SCREEN_PORT/" 2>/dev/null || true)"
+    auth="$(docker exec -i "$browser" curl -s -o /dev/null -m 5 -w '%{http_code}' -K - "http://127.0.0.1:$SCREEN_PORT/" 2>/dev/null <<<"user = \"$LOGIN_USER:$pw\"" || true)"
+    if [ "$noauth" = 401 ] && [ "$auth" = 200 ]; then pw=""; return 0; fi
+    nap
+  done
+  pw=""
+  return 1
+}
+
+# ---- start ---------------------------------------------------------------------------------------------
+START_OK=0 START_ID="" START_DIR="" START_NAME=""
+cleanup_failed_start() { # EXIT trap of `start`: a half-made session is removed by label, then its directory
+  if [ "$START_OK" != 1 ] && [ -n "$START_ID" ]; then
+    echo "rbrowser: start failed, removing what was created for $START_NAME" >&2
+    if teardown_label "$START_ID"; then
+      remove_session_dir "$START_DIR" || true
+    else
+      warn "containers of $START_NAME survived the removal; kept $START_DIR so that: rbrowser stop $START_NAME can finish the job"
+    fi
+  fi
+}
+
+cmd_start() {
+  local name="" url="about:blank" lang="en-US" tz="Etc/UTC" ttl="$DEFAULT_TTL_HOURS" tunnel=1 seccomp=0
+  local mails=() pwonly=0 m
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --name) name="${2:?--name needs a value}"; shift 2 ;;
+      --url) url="${2:?--url needs a value}"; shift 2 ;;
+      --lang) lang="${2:?--lang needs a value}"; shift 2 ;;
+      --tz) tz="${2:?--tz needs a value}"; shift 2 ;;
+      --ttl) ttl="${2:?--ttl needs hours}"; shift 2 ;;
+      --no-tunnel) tunnel=0; shift ;;
+      --allowed-mail)
+        m="${2:?--allowed-mail needs an address}"
+        valid_mail "$m" || die "--allowed-mail must be one e-mail address such as name@example.com, or *@example.com for a whole domain (letters, digits and . _ % + - only; one address per flag)"
+        mails+=("$m"); shift 2 ;;
+      --password-only) pwonly=1; shift ;;
+      --seccomp-unconfined) seccomp=1; shift ;;
+      *) die "start: unknown option $1" ;;
+    esac
+  done
+  if [ "$tunnel" = 1 ]; then
+    if [ "${#mails[@]}" -gt 0 ] && [ "$pwonly" = 1 ]; then die "start: --allowed-mail and --password-only exclude each other"; fi
+    if [ "${#mails[@]}" -eq 0 ] && [ "$pwonly" = 0 ]; then
+      die "start: a screen link needs a second lock. Ask the person for the e-mail address they can read now and pass it as --allowed-mail ADDRESS (repeatable; *@example.com allows a whole domain). Use --password-only only when the person has said they want no e-mail gate. No session was started."
+    fi
+  else
+    if [ "${#mails[@]}" -gt 0 ]; then die "start: --allowed-mail has no use with --no-tunnel (there is no link to protect)"; fi
+  fi
+  need_docker
+  [ -n "$name" ] || name="browser-$(random_hex 2)"
+  valid_name "$name" || die "bad session name \"$name\": use lowercase letters, digits and dashes (max 31)"
+  [[ "$url" =~ ^(https?://[^[:space:]]+|about:blank)$ ]] || die "--url must be an http(s) address or about:blank"
+  [[ "$lang" =~ ^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*$ ]] || die "--lang must look like en-US or ru"
+  [[ "$tz" =~ ^[A-Za-z][A-Za-z0-9_+/-]{1,40}$ ]] || die "--tz must be an IANA zone such as Etc/UTC or Europe/Berlin"
+  [[ "$ttl" =~ ^[0-9]+$ ]] || die "--ttl is a whole number of hours (0 = no limit)"
+  local image
+  for image in "$BROWSER_IMAGE" "$TUNNEL_IMAGE" "$DRIVER_IMAGE"; do
+    # the tag is what follows the colon in the last path segment (a registry port is not a tag)
+    local last="${image##*/}"
+    if [[ "$last" != *:* || "$last" == *:latest ]] && [ -z "${RBROWSER_ALLOW_UNPINNED:-}" ]; then
+      die "image \"$image\" is not pinned to a version tag (set RBROWSER_ALLOW_UNPINNED=1 only for a test)"
+    fi
+  done
+
+  if [ ! -e "$STATE_ROOT" ]; then mkdir -p "$STATE_ROOT"; chmod 700 "$STATE_ROOT"; fi
+  check_state_root
+
+  local dir id label pw now
+  dir="${STATE_ROOT:?}/$name"
+  mkdir -m 700 "$dir" 2>/dev/null || die "session \"$name\" already exists (rbrowser stop $name, or pick another --name)"
+  : > "$dir/.rbo-session"
+  id="${name}-$(random_hex 3)"
+  label="rbo.session=$id"
+  now="$(date +%s)"
+  meta_set "$dir" NAME "$name"
+  meta_set "$dir" ID "$id"
+  meta_set "$dir" STARTED "$now"
+  meta_set "$dir" EXPIRES "$([ "$ttl" -gt 0 ] && echo $((now + ttl * 3600)) || echo 0)"
+  meta_set "$dir" TUNNEL "$([ "$tunnel" = 1 ] && echo yes || echo no)"
+  meta_set "$dir" START_URL "$url"
+  local gate_args=() mail_list=""
+  if [ "$tunnel" = 1 ]; then
+    if [ "${#mails[@]}" -gt 0 ]; then
+      for m in "${mails[@]}"; do gate_args+=(--allowed-mail "$m"); done
+      mail_list="$(IFS=,; echo "${mails[*]}")"
+      meta_set "$dir" GATE mail
+      meta_set "$dir" ALLOWED_MAILS "$mail_list"
+    else
+      meta_set "$dir" GATE password
+    fi
+  fi
+
+  # Anything that fails from here on removes what this call created, by label, then the directory.
+  START_OK=0 START_ID="$id" START_DIR="$dir" START_NAME="$name"
+  trap cleanup_failed_start EXIT
+  trap 'exit 130' INT TERM
+
+  # 1. the password goes into its own 0600 file, mounted read-only into the browser and read there by the
+  #    image's FILE__PASSWORD support: it is in no command line, not in `docker inspect` and not in the env file.
+  pw="$(random_password)"
+  : > "$dir/pw"
+  chmod 600 "$dir/pw"
+  printf '%s' "$pw" > "$dir/pw"
+  : > "$dir/env"
+  chmod 600 "$dir/env"
+  {
+    echo "CUSTOM_USER=$LOGIN_USER"
+    echo "FILE__PASSWORD=$PASS_MOUNT"
+    echo "PUID=1000"
+    echo "PGID=1000"
+    echo "TZ=$tz"
+    echo "TITLE=Remote browser $name"
+    echo "CHROME_CLI=--remote-debugging-port=$CDP_PORT --user-data-dir=/config/cdp-profile --lang=$lang $url"
+    # The base image enables a command channel on the screen (SELKIES_COMMAND_ENABLED=true) unless
+    # HARDEN_DESKTOP=true is set. Lock it down and decide the file transfers on purpose: a person can upload
+    # files into the browser (consoles ask for them), downloads to the person's machine stay off.
+    echo "HARDEN_DESKTOP=true"
+    echo "DISABLE_SUDO=true"
+    echo "DISABLE_TERMINALS=true"
+    echo "DISABLE_OPEN_TOOLS=true"
+    echo "SELKIES_COMMAND_ENABLED=false"
+    echo "SELKIES_FILE_TRANSFERS=upload"
+    echo "SELKIES_UI_SIDEBAR_SHOW_FILES=true"
+    echo "SELKIES_ENABLE_SHARING=false"
+  } >> "$dir/env"
+  unset pw
+
+  # 2. the work dir of the driver, with the driver files and the pinned dependency list
+  mkdir -m 700 "$dir/w"
+  cp "$SCRIPT_DIR/drive.mjs" "$SCRIPT_DIR/lib.mjs" "$SCRIPT_DIR/driver/package.json" "$SCRIPT_DIR/driver/package-lock.json" "$dir/w/"
+
+  for image in "$BROWSER_IMAGE" "$TUNNEL_IMAGE" "$DRIVER_IMAGE"; do
+    docker image inspect "$image" >/dev/null 2>&1 || docker pull -q "$image" >/dev/null
+  done
+
+  local common_labels=(--label "rbo.managed=1" --label "$label" --label "rbo.owner=$OWNER_ID")
+  local browser tunnel_c driver
+  local sec_opts=(--security-opt no-new-privileges)
+  if [ "$seccomp" = 1 ]; then sec_opts+=(--security-opt seccomp=unconfined); fi
+
+  # 3. browser: no -p, profile on tmpfs, resource caps so a runaway page cannot starve the host
+  browser="$(docker run -d --name "rbo-$id-browser" "${common_labels[@]}" \
+    --shm-size=1g --tmpfs /config:rw,size=3g \
+    --memory "$MEMORY" --memory-swap "$MEMORY" --pids-limit 2048 \
+    -v "$dir/pw:$PASS_MOUNT:ro" \
+    "${sec_opts[@]}" --env-file "$dir/env" "$BROWSER_IMAGE")"
+  meta_set "$dir" BROWSER "$browser"
+
+  local up=0
+  for _ in $(seq 1 60); do
+    if docker exec "$browser" curl -sf -m 3 "http://127.0.0.1:$CDP_PORT/json/version" >/dev/null 2>&1; then up=1; break; fi
+    nap
+  done
+  [ "$up" = 1 ] || die "the browser did not open its debugging port in 2 minutes; see: docker logs <container of $id>"
+
+  # 4. driver: same namespace, runs as the calling user, no capabilities, read-only root
+  driver="$(docker run -d --name "rbo-$id-driver" "${common_labels[@]}" \
+    --network "container:$browser" --user "$(id -u):$(id -g)" \
+    --cap-drop ALL --security-opt no-new-privileges --read-only \
+    --memory 512m --pids-limit 256 --tmpfs /tmp:rw,size=256m \
+    -e HOME=/tmp -e npm_config_cache=/tmp/.npm \
+    -v "$dir/w:/w" -w /w "$DRIVER_IMAGE" sleep infinity)"
+  meta_set "$dir" DRIVER "$driver"
+  local tries=0 npm_out
+  until npm_out="$(docker exec "$driver" npm ci --ignore-scripts --no-audit --no-fund --loglevel=error 2>&1)"; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 3 ]; then
+      printf '%s\n' "$npm_out" | tail -n 5 >&2
+      die "could not install the pinned playwright-core in the driver (3 tries)"
+    fi
+    nap 3
+  done
+
+  # 5. the tunnel is exposed only after the screen has proven its lock on the loopback of the namespace
+  if [ "$tunnel" = 1 ]; then
+    local_lock_check "$browser" "$dir" || die "the screen did not prove its login inside the container in 2 minutes (expected 401 without the login and 200 with it); no tunnel was started"
+    tunnel_c="$(docker run -d --name "rbo-$id-tunnel" "${common_labels[@]}" \
+      --network "container:$browser" \
+      --cap-drop ALL --security-opt no-new-privileges --read-only \
+      --memory 256m --pids-limit 128 \
+      "$TUNNEL_IMAGE" tunnel --no-autoupdate --url "http://127.0.0.1:$SCREEN_PORT" "${gate_args[@]+"${gate_args[@]}"}")"
+    meta_set "$dir" TUNNEL_CONTAINER "$tunnel_c"
+    local logs addr=""
+    for _ in $(seq 1 45); do
+      logs="$(docker logs "$tunnel_c" 2>&1 || true)"
+      addr="$(grep -m1 -oE 'https://[a-z0-9-]+\.trycloudflare\.com' <<<"$logs" || true)"
+      [ -z "$addr" ] || break
+      nap
+    done
+    [ -n "$addr" ] || die "the tunnel printed no address in 90 seconds; the session was removed"
+    meta_set "$dir" SCREEN "$addr"
+    if [ "${#gate_args[@]}" -gt 0 ]; then
+      # 6. fail closed: the public address must show the e-mail gate; a 401 from the screen means the gate is missing
+      local state="wait"
+      for _ in $(seq 1 25); do
+        state="$(gate_state "$addr/")"
+        [ "$state" = wait ] || break
+        nap
+      done
+      case "$state" in
+        gate) ;;
+        wait) die "the public screen address never showed its e-mail gate; the tunnel and the session were removed" ;;
+        *) die "the public screen address answered without the e-mail gate (the screen's own login is not enough here): refusing to leave it reachable; the tunnel and the session were removed" ;;
+      esac
+    else
+      # 6. fail closed: the public address must answer 401 without the login, or the whole session goes
+      local code="000"
+      for _ in $(seq 1 25); do
+        code="$(http_code "$addr/")"
+        [ "$code" != "401" ] || break
+        case "$code" in 000|404|502|530) ;; *) break ;; esac   # not reachable yet: wait; any other answer: stop looking
+        nap
+      done
+      case "$code" in
+        401) ;;
+        000|404|502|530) die "the public screen address never confirmed its login (last answer $code); the tunnel and the session were removed" ;;
+        *) die "the screen answered $code without a login (expected 401): refusing to leave it open; the session was removed" ;;
+      esac
+    fi
+  fi
+
+  START_OK=1
+  trap - EXIT INT TERM
+  info "session:  $name"
+  info "label:    $label"
+  if [ "$tunnel" = 1 ]; then
+    if [ "${#mails[@]}" -gt 0 ]; then
+      info "screen:   $(meta_get "$dir" SCREEN)  (e-mail gate on; the person enters an allowed address, then the code from the e-mail, then the screen login: rbrowser link $name)"
+      case "$mail_list" in *'*@'*) info "warning:  a *@domain entry lets everyone with an address at that domain pass the e-mail gate; the screen password is the only lock left against them" ;; esac
+    else
+      info "screen:   $(meta_get "$dir" SCREEN)  (--password-only: no e-mail gate; login and password: rbrowser link $name --password)"
+    fi
+  else
+    info "screen:   none (--no-tunnel): nobody can sign in to this browser"
+  fi
+  info "drive:    rbrowser drive $name tabs"
+  info "stop:     rbrowser stop $name   (expires on its own after $ttl h when rbrowser is next used; 0 = never)"
+}
+
+# ---- link ------------------------------------------------------------------------------------------------
+cmd_link() {
+  local name="${1:-}" show=0
+  [ -n "$name" ] || die "link: session name required"
+  shift || true
+  [ "${1:-}" != "--password" ] || show=1
+  local dir
+  dir="$(session_dir "$name")"
+  [ -d "$dir" ] || die "no session named \"$name\""
+  [ "$(meta_get "$dir" TUNNEL)" = yes ] || die "session \"$name\" runs with --no-tunnel: it has no screen link"
+  echo "SCREEN   $(meta_get "$dir" SCREEN)"
+  if [ "$(meta_get "$dir" GATE)" = mail ]; then
+    echo "STEP 1   open the address in a normal browser and enter one of the allowed e-mail addresses: $(meta_get "$dir" ALLOWED_MAILS | sed 's/,/, /g')"
+    echo "STEP 2   enter the one-time code that arrives at that address (the gate needs an interactive browser)"
+    echo "STEP 3   then the screen's own login:"
+  else
+    echo "NOTE     no e-mail gate (--password-only): anyone who has the address reaches the screen login"
+  fi
+  echo "LOGIN    $LOGIN_USER"
+  if [ "$show" = 1 ]; then
+    echo "PASSWORD $(cat "$dir/pw")"
+  else
+    echo "PASSWORD (hidden; run: rbrowser link $name --password)"
+  fi
+  echo "WARNING  the link plus the password give full control of a browser that is signed in as the person."
+  echo "         Share them only with that person, and stop the session as soon as the work is done."
+}
+
+# ---- drive -----------------------------------------------------------------------------------------------
+cmd_drive() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "drive: session name required"
+  shift || true
+  [ $# -gt 0 ] || die "drive: a command is required (try: rbrowser drive $name help)"
+  need_docker
+  local dir driver
+  dir="$(session_dir "$name")"
+  [ -d "$dir" ] || die "no session named \"$name\""
+  local exp
+  exp="$(meta_get "$dir" EXPIRES)"
+  if [[ "$exp" =~ ^[0-9]+$ ]] && [ "$exp" -gt 0 ] && [ "$(date +%s)" -ge "$exp" ]; then
+    die "session \"$name\" ran out of time (ttl) and may not be driven any more: rbrowser stop $name"
+  fi
+  driver="$(meta_get "$dir" DRIVER)"
+  [ -n "$driver" ] || die "session \"$name\" has no driver container"
+  local args=() flag prev=""
+  # stdin goes in only for `run -`; otherwise an inherited, never-closing stdin could hang the call
+  for flag in "$@"; do
+    if [ "$prev" = run ] && [ "$flag" = "-" ]; then args+=(-i); fi
+    prev="$flag"
+  done
+  args+=(-e "RB_HOST_W=$dir/w")
+  # Only these variables go to the driver, and only when set: nothing else of the caller's environment.
+  for flag in RB_TAB RB_N RB_WAIT RB_TIMEOUT RB_ACTION_TIMEOUT RB_QUIET RB_ARIA_RAW; do
+    if [ -n "${!flag+x}" ]; then args+=(-e "$flag=${!flag}"); fi
+  done
+  docker exec "${args[@]}" "$driver" node /w/drive.mjs "$@"
+}
+
+# ---- status / path -------------------------------------------------------------------------------------
+cmd_status() {
+  need_docker
+  local want="${1:-}" d name id n_run n_all addr code known=""
+  local dirs=()
+  if [ -n "$want" ]; then
+    d="$(session_dir "$want")"
+    [ -d "$d" ] || die "no session named \"$want\""
+    dirs=("$d")
+  elif [ -d "$STATE_ROOT" ]; then
+    for d in "$STATE_ROOT"/*/; do [ -f "${d}meta" ] && dirs+=("${d%/}"); done
+  fi
+  if [ "${#dirs[@]}" -eq 0 ] && [ -z "$want" ]; then info "no sessions"; fi
+  for d in "${dirs[@]}"; do
+    name="$(basename "$d")"
+    id="$(meta_get "$d" ID)"
+    if [ -z "$id" ]; then echo "SESSION  $name: no id in its meta file (broken; remove the directory by hand)"; continue; fi
+    known="$known $id"
+    n_all="$(session_containers "$id" | grep -c . || true)"
+    n_run="$(docker ps -q --filter "label=rbo.session=${id}" | grep -c . || true)"
+    echo "SESSION  $name ($id)"
+    echo "  containers running: $n_run of $n_all (expected $([ "$(meta_get "$d" TUNNEL)" = yes ] && echo 3 || echo 2))"
+    local exp
+    exp="$(meta_get "$d" EXPIRES)"
+    if [[ "$exp" =~ ^[0-9]+$ ]] && [ "$exp" -gt 0 ]; then
+      echo "  expires: in $(( (exp - $(date +%s)) / 60 )) min (enforced when rbrowser is next used)"
+    else
+      echo "  expires: never"
+    fi
+    if [ "$(meta_get "$d" TUNNEL)" = yes ]; then
+      addr="$(meta_get "$d" SCREEN)"
+      code="$(http_code "$addr/")"
+      echo "  screen: $addr"
+      if [ "$(meta_get "$d" GATE)" = mail ]; then
+        echo "  e-mail gate: allowed $(meta_get "$d" ALLOWED_MAILS | sed 's/,/, /g')"
+        case "$(gate_state "$addr/")" in
+          gate) echo "  lock check: OK, the address asks for an e-mail code first (the tunnel's sign-in)" ;;
+          wait) echo "  lock check: no answer from the screen address" ;;
+          *) echo "  lock check: WARNING the screen address answered without the e-mail gate" ;;
+        esac
+      else
+        case "$code" in
+          401) echo "  lock check: OK, the screen asks for the login (401)" ;;
+          000) echo "  lock check: no answer from the screen address" ;;
+          *) echo "  lock check: WARNING the screen answered $code without a login" ;;
+        esac
+      fi
+    else
+      echo "  screen: none (--no-tunnel)"
+    fi
+  done
+  if [ -z "$want" ]; then
+    local lbl
+    while IFS= read -r lbl; do
+      [ -n "$lbl" ] || continue
+      case " $known " in *" $lbl "*) ;; *) echo "ORPHAN   containers labelled rbo.session=$lbl have no session directory (rbrowser stop --all-mine removes them)" ;; esac
+    done < <(docker ps -a --filter "label=rbo.managed=1" --filter "label=rbo.owner=$OWNER_ID" --format '{{.Label "rbo.session"}}' | sort -u)
+  fi
+}
+
+cmd_path() {
+  local dir
+  dir="$(session_dir "${1:-}")"
+  [ -d "$dir" ] || die "no session named \"${1:-}\""
+  echo "$dir/w"
+}
+
+# ---- stop ------------------------------------------------------------------------------------------------
+cmd_stop() {
+  need_docker
+  [ $# -gt 0 ] || die "stop: a session name or --all-mine is required"
+  if [ "$1" = "--all-mine" ]; then
+    local d name known="" failed=0
+    if [ -d "$STATE_ROOT" ]; then
+      for d in "$STATE_ROOT"/*/; do
+        [ -f "${d}meta" ] || continue
+        d="${d%/}"
+        known="$known $(meta_get "$d" ID)"
+        ( stop_session "$(basename "$d")" ) || { failed=1; warn "could not stop $(basename "$d"); going on with the others"; }
+      done
+    fi
+    local lbl
+    while IFS= read -r lbl; do
+      [ -n "$lbl" ] || continue
+      case " $known " in *" $lbl "*) continue ;; esac
+      if teardown_label "$lbl"; then info "removed orphan containers of $lbl"; else failed=1; fi
+    done < <(docker ps -a --filter "label=rbo.managed=1" --filter "label=rbo.owner=$OWNER_ID" --format '{{.Label "rbo.session"}}' | sort -u)
+    [ "$failed" = 0 ] || die "some sessions could not be stopped completely (see the warnings above); run it again or look at: docker ps -a --filter label=rbo.managed=1"
+    info "nothing of yours is left: docker ps -a --filter label=rbo.managed=1 shows other users' sessions only"
+    return 0
+  fi
+  stop_session "$1"
+}
+
+# ---- dispatch ------------------------------------------------------------------------------------------
+main() {
+  local sub="${1:-help}"
+  shift || true
+  case "$sub" in
+    help|-h|--help) ;;
+    *) check_state_root; reap_expired "$([ "$sub" = stop ] && echo "${1:-}")" ;;
+  esac
+  case "$sub" in
+    start) cmd_start "$@" ;;
+    link) cmd_link "$@" ;;
+    drive) cmd_drive "$@" ;;
+    status|list) cmd_status "$@" ;;
+    path) cmd_path "$@" ;;
+    stop) cmd_stop "$@" ;;
+    help|-h|--help) usage ;;
+    *) usage >&2; die "unknown command \"$sub\"" ;;
+  esac
+}
+
+main "$@"

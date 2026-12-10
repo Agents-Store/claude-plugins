@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# A stand-in for the docker CLI used by the remote-browser-ops tests. It keeps its containers as files in
+# $STUB_DIR/ct and writes every call to $STUB_DIR/calls.log as ONE line: program and arguments joined and
+# followed by the unit separator (0x1f), so a test can look for an exact argument with grep -F.
+set -u
+S="${STUB_DIR:?the test must set STUB_DIR}"
+US=$'\x1f'
+line="docker$US"
+for a in "$@"; do line="$line$a$US"; done
+printf '%s\n' "$line" >>"$S/calls.log"
+mkdir -p "$S/ct"
+
+sub="${1:-}"; shift || true
+label_of() { # label_of FILE KEY -> value
+  sed -n "s/^label=$2=//p" "$1" | head -n 1
+}
+matching_ids() { # matching_ids FILTER... : ids whose labels satisfy every label=K=V filter
+  local f id ok flt
+  for f in "$S"/ct/*; do
+    [ -e "$f" ] || continue
+    id="$(basename "$f")"; ok=1
+    for flt in "$@"; do
+      grep -qx "label=${flt#label=}" "$f" || ok=0
+    done
+    [ "$ok" = 1 ] && echo "$id"
+  done
+  return 0
+}
+
+case "$sub" in
+  run)
+    name="" labels=() net=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --name) name="$2"; shift 2 ;;
+        --label) labels+=("$2"); shift 2 ;;
+        --network) net="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    n=$(($(cat "$S/counter" 2>/dev/null || echo 0) + 1)); echo "$n" >"$S/counter"
+    id="$(printf 'c%063d' "$n")"
+    { echo "name=$name"; echo "net=$net"; for l in "${labels[@]}"; do echo "label=$l"; done; } >"$S/ct/$id"
+    echo "$id"
+    ;;
+  ps)
+    filters=() fmt="" quiet=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --filter) filters+=("$2"); shift 2 ;;
+        --format) fmt="$2"; shift 2 ;;
+        -*q*) quiet=1; shift ;;
+        *) shift ;;
+      esac
+    done
+    ids="$(matching_ids "${filters[@]+"${filters[@]}"}")"
+    if [ -n "$fmt" ]; then
+      key="$(printf '%s' "$fmt" | sed -n 's/.*\.Label "\([^"]*\)".*/\1/p')"
+      for id in $ids; do label_of "$S/ct/$id" "$key"; done
+    elif [ "$quiet" = 1 ]; then
+      [ -z "$ids" ] || printf '%s\n' $ids
+    fi
+    ;;
+  rm)
+    [ -z "${STUB_RM_FAIL:-}" ] || exit 1
+    # STUB_RM_KEEP: ids that `rm` reports as done but that survive (a container that cannot be removed)
+    for a in "$@"; do
+      case "$a" in -*) continue ;; esac
+      case " ${STUB_RM_KEEP:-} " in *" $a "*) continue ;; esac
+      rm -f "$S/ct/$a"
+    done
+    ;;
+  exec)
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -e|-w|-u) shift 2 ;;
+        -i|-t) shift ;;
+        *) break ;;
+      esac
+    done
+    shift # the container
+    case "$*" in
+      curl*json/version*) exit "${STUB_CDP_RC:-0}" ;;
+      curl*127.0.0.1:3000*)
+        # the screen's own lock on the loopback: 401 without credentials, 200 with them (-K - reads them from stdin)
+        case "$*" in
+          *\ -K\ -*) printf '%s' "${STUB_LOCAL_AUTH:-200}" ;;
+          *) printf '%s' "${STUB_LOCAL_NOAUTH:-401}" ;;
+        esac
+        exit 0 ;;
+      npm\ ci*) exit "${STUB_NPM_RC:-0}" ;;
+      node\ /w/drive.mjs*) echo "OK stub"; echo "URL https://example.com/"; exit 0 ;;
+    esac
+    ;;
+  logs)
+    [ -z "${STUB_NO_URL:-}" ] || exit 0
+    echo "2026-12-09T10:00:00Z INF Your quick Tunnel has been created! Visit it at: https://stub-demo-words-here.trycloudflare.com"
+    ;;
+  image)
+    [ -z "${STUB_NO_IMAGE:-}" ] || exit 1
+    ;;
+  pull) ;;
+  *) ;;
+esac
+exit 0
