@@ -133,15 +133,15 @@ class WeekTest(unittest.TestCase):
 
     def test_x_text_is_counted_the_way_x_counts_it(self):
         # X counts a link as 23 characters and an emoji or a CJK character as 2.
-        link = "https://putlive.dev/" + "a" * 60
+        link = "https://example.com/" + "a" * 60
         self.write([self.item(1, network="x", channel="x1", text="x" * 280),
                     self.item(2, network="x", channel="x1", text="x" * 281),
                     self.item(3, network="x", channel="x1", text="x" * 255 + " " + link + "."),
                     self.item(4, network="x", channel="x1", text="x" * 256 + " " + link + "."),
                     self.item(5, network="x", channel="x1", text="\U0001F600" * 140),
                     self.item(6, network="x", channel="x1", text="\U0001F600" * 141),
-                    self.item(7, network="x", channel="x1", text="x" * 255 + " putlive.dev."),
-                    self.item(8, network="x", channel="x1", text="x" * 256 + " putlive.dev.")])
+                    self.item(7, network="x", channel="x1", text="x" * 255 + " example.com."),
+                    self.item(8, network="x", channel="x1", text="x" * 256 + " example.com.")])
         client = FakeClient(customers={"x1": "putlive"})
         result = self.run_week(client)
         self.assertEqual([r[0] for r in result.rejected], ["d2", "d4", "d6", "d8"])
