@@ -117,12 +117,12 @@ def _hold_proxy(root: Path, run_id: str, tool: str) -> int:
     if not run_dir.is_dir():
         raise Stop(4, "no such run: %s" % plain_text(run_id, 80))
     path = run_dir / PROXY_LOCK
-    fd = locking.try_hold(path)
+    try:
+        fd = locking.try_hold(path)
+    except (locking.LockUnsafe, OSError) as exc:
+        raise Stop(4, "the proxy lock file of this run cannot be used: %s" % plain_text(str(exc), 200))
     if fd is None:
-        try:
-            holder = path.read_text(encoding="utf-8", errors="replace").strip().split()
-        except OSError:
-            holder = []
+        holder = locking.read_holder(path).strip().split()
         who = "%s, process %s" % (plain_text(holder[0], 40), plain_text(holder[1], 20)) if len(holder) >= 2 else "unknown"
         raise Stop(4, "another tool (%s) is using this run's proxy; run them one at a time, then start this one again" % who)
     try:

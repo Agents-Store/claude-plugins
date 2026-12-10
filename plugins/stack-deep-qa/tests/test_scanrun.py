@@ -109,6 +109,31 @@ class Session(unittest.TestCase):
         self.assertIn("hurl", str(caught.exception))
         self.assertEqual(self.calls, [])
 
+    def test_a_planted_lock_file_is_refused_with_exit_4_and_nothing_is_written_through_it(self):     # extra round, item 3
+        run_dir = self.root / ".deep-qa/runs" / RUN
+        victim = self.root / "victim.txt"
+        victim.write_text("keep me\n")
+        lock = run_dir / "egress.lock"
+        for plant in ("link", "dangling", "folder"):
+            if lock.is_symlink() or lock.is_file():
+                lock.unlink()
+            elif lock.is_dir():
+                lock.rmdir()
+            if plant == "link":
+                os.symlink(str(victim), str(lock))
+            elif plant == "dangling":
+                os.symlink(str(self.root / "ghost.txt"), str(lock))
+            else:
+                lock.mkdir()
+            with self.assertRaises(cmdkit.Stop) as caught:
+                with scanrun.session(self.root, RUN, STAGING, lock=LOCK, runner=None, tool="zap"):
+                    self.fail("must not start")
+            self.assertEqual(caught.exception.code, 4, plant)
+            self.assertIn("lock", str(caught.exception), plant)
+            self.assertEqual(victim.read_text(), "keep me\n", plant)
+            self.assertFalse((self.root / "ghost.txt").exists(), plant)
+        self.assertEqual(self.calls, [])
+
     def test_a_normal_staging_run_stops_the_proxy_and_removes_no_container(self):
         self.run_session(STAGING, 0)
         self.assertEqual(self.calls, ["start", "run:" + egress.network_in(RUN), "stop"])

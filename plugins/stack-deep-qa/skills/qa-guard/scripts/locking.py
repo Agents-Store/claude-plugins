@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import stat
 import time
 from pathlib import Path
 from typing import Iterator, Optional
@@ -23,6 +24,44 @@ POLL_S = 0.01
 
 class LockTimeout(RuntimeError):
     """The lock was still held by someone else when the timeout ran out."""
+
+
+class LockUnsafe(LockTimeout):
+    """The lock file is not a plain file that this process may open: a link (followed or dangling), a folder or a device in its place. A
+    `LockTimeout`, so every caller that already stops on a lock that cannot be taken stops on this too."""
+
+
+def _open_lock(path: Path) -> int:
+    """Open (and create, mode 0600) the lock file without following a link, and require a regular file: a link planted at the lock path would
+    otherwise be opened, locked and written through, and a dangling one would create its target."""
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except OSError as exc:
+        raise LockUnsafe("cannot open the lock file %s safely: %s" % (path.name, exc.strerror or type(exc).__name__))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise LockUnsafe("the lock file %s is not a plain file" % path.name)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_holder(path: Path, limit: int = 200) -> str:
+    """The first bytes of a plain lock file (who holds it), never through a link; empty when it cannot be read."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        return os.read(fd, limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
 
 
 def _try_lock(fd: int) -> bool:
@@ -51,7 +90,7 @@ def locked(path: Path, timeout_s: float = 10.0) -> Iterator[None]:
     path = Path(path)
     lock_path = path.with_name(path.name + ".lock")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _open_lock(lock_path)
     try:
         deadline = time.monotonic() + timeout_s
         while not _try_lock(fd):
@@ -69,7 +108,7 @@ def locked(path: Path, timeout_s: float = 10.0) -> Iterator[None]:
 def try_hold(path: Path) -> "Optional[int]":
     """Open `path` (created 0600, not truncated) and take a non-blocking exclusive lock on it for as long as the returned descriptor is open:
     the descriptor, or None when another holder has it. The caller closes it with `release`; the kernel releases it at process exit."""
-    fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _open_lock(Path(path))
     if _try_lock(fd):
         return fd
     os.close(fd)
