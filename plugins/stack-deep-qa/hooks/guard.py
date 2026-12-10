@@ -1165,6 +1165,187 @@ def path_is_guarded(file_path: str) -> bool:
     return _rest_is_guarded(parts[first + 1:], True) or (last != first and _rest_is_guarded(parts[last + 1:], True))
 
 
+_MAX_PATH_WORD = 4096          # a longer word is never resolved (a path call takes time that grows with its length): the hook asks
+_MAX_PATH_WORDS = 64           # more path words than this in one command are not resolved either: the hook asks
+_STATE_LEVELS = 64
+_SOURCES_TOO = frozenset(("rm", "rmdir", "unlink", "shred", "truncate", "mv"))      # every operand is removed, moved or overwritten
+_DESTINATION_ONLY = frozenset(("cp", "ln", "rsync", "install"))                     # the last operand (or the `-t` value) is written
+_FILE_WRITERS = frozenset(("tee", "touch", "chmod", "chown", "chgrp", "dd", "patch", "sed", "perl"))
+_WRITERS = _SOURCES_TOO | _DESTINATION_ONLY | _FILE_WRITERS | frozenset(("tar", "unzip", "find"))
+_TARGET_DIR_OPTIONS = frozenset(("-t", "--target-directory"))
+_INPLACE_RE = re.compile(r"-[A-Za-z]*i|--in-place")
+_FIND_WRITES = frozenset(("-delete", "-exec", "-execdir", "-ok", "-okdir"))
+_FIND_FILES = frozenset(("-fprint", "-fprint0", "-fprintf", "-fls"))
+
+
+def _ancestor_text(path: str) -> bool:
+    """Whether `path` (as text) is the state folder or a folder above guarded files: `.deep-qa`, `.deep-qa/runs`, `.deep-qa/runs/<run>` or the
+    contents of that run (`.deep-qa/runs/<run>/*`). `approvals` and `cache` are guarded as a whole elsewhere."""
+    lowered = path.lower()
+    if _STATE_DIR not in lowered:
+        return False
+    parts = posixpath.normpath(lowered.replace("\\", "/")).split("/")
+    for index, part in enumerate(parts):
+        if part != _STATE_DIR:
+            continue
+        rest = parts[index + 1:]
+        if not rest or (rest[0] == "runs" and (len(rest) <= 2 or (len(rest) == 3 and _glob_names(rest[2], ("ledger.jsonl", "env.json"))))):
+            return True
+    return False
+
+
+def _state_root(cwd: object) -> Optional[str]:
+    """The folder at or above `cwd` that holds a `.deep-qa` folder, or None (no `cwd` says none)."""
+    if not isinstance(cwd, str) or not cwd or not os.path.isabs(cwd):
+        return None
+    folder = cwd
+    for _ in range(_STATE_LEVELS):
+        if os.path.isdir(os.path.join(folder, _STATE_DIR)):
+            return folder
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return None
+        folder = parent
+    return None
+
+
+def _write_targets(peel: _Peel) -> List[Tuple[str, bool]]:
+    """The path words a writing command changes, each with whether the command removes, moves or overwrites it whole (`True`: a folder above
+    guarded files counts too). Words only; nothing is resolved here."""
+    name, words = peel.name, peel.words[1:]
+    if name == "dd":
+        return [(word[3:], False) for word in words if word.startswith("of=")]
+    if name in ("tar", "unzip"):
+        found: List[Tuple[str, bool]] = []
+        for index, word in enumerate(words):
+            if word in ("-C", "-d", "--directory") and index + 1 < len(words):
+                found.append((words[index + 1], True))
+            elif word.startswith("--directory="):
+                found.append((word.split("=", 1)[1], True))
+            elif word.startswith("-C") and len(word) > 2 and not word.startswith("--"):
+                found.append((word[2:], True))
+        return found
+    if name == "find":
+        if not any(word in _FIND_WRITES for word in words):
+            return [(words[index + 1], False) for index, word in enumerate(words[:-1]) if word in _FIND_FILES]
+        paths: List[Tuple[str, bool]] = []
+        for word in words:
+            if word.startswith("-") or word in ("!", "(", ")"):
+                break
+            paths.append((word, True))
+        return paths + [(words[index + 1], False) for index, word in enumerate(words[:-1]) if word in _FIND_FILES]
+    if name in ("sed", "perl") and not any(_INPLACE_RE.fullmatch(word) or word.startswith("-i") or word.startswith("--in-place") for word in words
+                                          if word.startswith("-")):
+        return []
+    operands: List[str] = []
+    target_dir: Optional[str] = None
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            operands.extend(words[index + 1:])
+            break
+        if word in _TARGET_DIR_OPTIONS and index + 1 < len(words):
+            target_dir = words[index + 1]
+            index += 1
+        elif word.startswith("--target-directory="):
+            target_dir = word.split("=", 1)[1]
+        elif word.startswith("-t") and not word.startswith("--") and len(word) > 2 and name in ("cp", "mv", "ln", "install"):
+            target_dir = word[2:]
+        elif not word.startswith("-") or word == "-":
+            operands.append(word)
+        index += 1
+    if name in ("chmod", "chown", "chgrp") and operands:
+        operands = operands[1:]                                                 # the mode or the owner
+    if name in _SOURCES_TOO:
+        found = [(word, True) for word in operands]
+    elif name in _DESTINATION_ONLY:
+        found = [(operands[-1], True)] if operands and target_dir is None else []
+    else:
+        found = [(word, False) for word in operands]
+    if target_dir is not None:
+        found.append((target_dir, True))
+    return found
+
+
+def _redirect_targets(words: List[str]) -> List[Tuple[str, bool]]:
+    """The words after a `>`, `>>`, `&>` or `>|` of a segment."""
+    found: List[Tuple[str, bool]] = []
+    redirected = False
+    for word in words:
+        if word and word.strip("<>") == "":
+            redirected = ">" in word
+            continue
+        if redirected:
+            found.append((word, False))
+        redirected = False
+    return found
+
+
+def _resolves_into_guarded(path: str, cwd: object, root: Optional[str], whole: bool) -> bool:
+    """Whether `path`, with every link in it followed (relative to `cwd`), is guarded state; with `whole`, also a folder above it, or above
+    the state folder itself. A path it cannot resolve (`$`, a glob, no `cwd` for a relative one) keeps the text rule."""
+    if any(char in path for char in "$`*?[{") or "\x00" in path:
+        return False
+    path = os.path.expanduser(path) if path.startswith("~") else path
+    if not os.path.isabs(path):
+        if not isinstance(cwd, str) or not os.path.isabs(cwd):
+            return False
+        path = os.path.join(cwd, path)
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError):
+        return False
+    if path_is_guarded(real):
+        return True
+    if not whole:
+        return False
+    if _ancestor_text(real):
+        return True
+    if root is not None:
+        state = os.path.join(root, _STATE_DIR)
+        folder = real.rstrip("/")
+        return state == folder or state.startswith(folder + "/")
+    return False
+
+
+def _writes_guarded_state(scan: "_Scan", event: Dict[str, object]) -> bool:
+    """Whether a writing command of `scan` changes guarded state through a link, or removes, moves, overwrites or links a folder above it.
+
+    Only the words a writing command changes are looked at (redirect targets, and the operands of `tee`, `mv`, `cp`, `rm`, `ln`, `sed -i`, ...),
+    relative to the event's `cwd`. In a project under test (a `.deep-qa` folder at or above `cwd`) a word over 4096 characters, or more than 64 such
+    words in one command, is not resolved: the hook asks. Without a project nothing is resolved past the text rule. Linear in the words."""
+    cwd = event.get("cwd")
+    root = _state_root(cwd)
+    targets: List[Tuple[str, bool]] = []
+    for words, peel in zip(scan.segments, scan.peels):
+        targets.extend(_redirect_targets(words))
+        if peel.name in _WRITERS:
+            targets.extend(_write_targets(peel))
+    for word, whole in targets:
+        if whole and _ancestor_text(word):
+            return True
+    if root is not None and (len(targets) > _MAX_PATH_WORDS or any(len(word) > _MAX_PATH_WORD for word, _whole in targets)):
+        return True
+    if len(targets) > _MAX_PATH_WORDS:
+        return False
+    for word, whole in targets:
+        if len(word) <= _MAX_PATH_WORD and _resolves_into_guarded(word, cwd, root, whole):
+            return True
+    return False
+
+
+def _tool_path_guarded(path: str, event: Dict[str, object]) -> bool:
+    """A `file_path` of a writing tool: its text, then the path with every link followed (relative to `cwd`)."""
+    if path_is_guarded(path):
+        return True
+    cwd = event.get("cwd")
+    root = _state_root(cwd)
+    if len(path) > _MAX_PATH_WORD:
+        return root is not None
+    return _resolves_into_guarded(path, cwd, root, False)
+
+
 def _embedded_guarded(text: str) -> bool:
     """Whether `text` holds a path to guarded state somewhere inside it (`open('.deep-qa/scope.yml', 'a')`)."""
     text = text.lower()
@@ -1297,14 +1478,14 @@ def decide(event: object) -> Optional[Dict[str, object]]:
     if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
         for key in ("file_path", "notebook_path"):
             path = tool_input.get(key)
-            if isinstance(path, str) and path_is_guarded(path):
+            if isinstance(path, str) and _tool_path_guarded(path, event):
                 return _output("ask", SCOPE_MESSAGE)
     return None
 
 
 def _decide_scanned(event: Dict[str, object], scan: _Scan) -> Optional[Dict[str, object]]:
     """The answer for a Bash command once it is read and starts no scanner."""
-    if _touches(scan):
+    if _touches(scan) or _writes_guarded_state(scan, event):
         return _output("ask", SCOPE_MESSAGE)
     if scan.scanner_line or any(_names_a_scanner(text) for text in scan.unreadable) or any(peel.suspect for peel in scan.peels):
         return _output("ask", UNREADABLE_MESSAGE)

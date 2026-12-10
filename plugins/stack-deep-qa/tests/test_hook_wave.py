@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from helpers import *  # noqa: F401,F403  (puts the guard scripts and the hook on sys.path)
 import guard
@@ -259,6 +260,135 @@ class Launchers(unittest.TestCase):                                            #
     def test_ordinary_commands_stay_silent(self):
         for command in SILENT:
             self.assertIsNone(verdict(command), command)
+
+
+def event_for(tool: str, cwd=None, **tool_input) -> dict:
+    event = {"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": tool_input}
+    if cwd is not None:
+        event["cwd"] = str(cwd)
+    return event
+
+
+def permission(event: dict):
+    out = guard.decide(event)
+    return out["hookSpecificOutput"]["permissionDecision"] if out else None
+
+
+class Links(unittest.TestCase):                                                # A5: security M2
+    def setUp(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.proj = Path(os.path.realpath(tmp.name)) / "proj"
+        for rel in (".deep-qa/approvals", ".deep-qa/cache", ".deep-qa/runs/R", "docs"):
+            (self.proj / rel).mkdir(parents=True)
+        (self.proj / ".deep-qa/scope.yml").write_text("targets: []\n")
+        (self.proj / ".deep-qa/cache/ownership.json").write_text("{}\n")
+        (self.proj / ".deep-qa/runs/R/ledger.jsonl").write_text("")
+        docs = self.proj / "docs"
+        os.symlink("../.deep-qa/scope.yml", docs / "notes.md")
+        os.symlink("../.deep-qa/cache/ownership.json", docs / "own.md")
+        os.symlink("../.deep-qa/approvals/a.json", docs / "a.json")                  # dangling: the approval does not exist yet
+        os.symlink("../.deep-qa/runs/R/ledger.jsonl", docs / "led.md")
+        os.symlink("../.deep-qa/approvals", docs / "appr")
+        os.symlink("../.deep-qa/runs/R", docs / "run")
+        os.symlink("../README.md", docs / "fine.md")
+        (self.proj / "README.md").write_text("hi\n")
+        self.empty = self.proj.parent / "plain"
+        self.empty.mkdir()
+
+    def test_a_write_or_edit_through_a_link_asks(self):
+        for tool, key in (("Write", "file_path"), ("Edit", "file_path"), ("MultiEdit", "file_path"), ("NotebookEdit", "notebook_path")):
+            for name in ("notes.md", "own.md", "a.json", "led.md", "appr/x.json", "run/ledger.jsonl"):
+                for given in (str(self.proj / "docs" / name), "docs/" + name):
+                    event = event_for(tool, self.proj, **{key: given})
+                    self.assertEqual(permission(event), "ask", (tool, given))
+        self.assertIsNone(permission(event_for("Write", self.proj, file_path="docs/fine.md")))
+        self.assertIsNone(permission(event_for("Write", self.proj, file_path="docs/new.md")))
+
+    def test_a_missing_cwd_or_a_relative_path_without_one_keeps_the_text_rule(self):
+        self.assertIsNone(permission(event_for("Write", None, file_path="docs/notes.md")))
+        self.assertEqual(permission(event_for("Write", None, file_path=str(self.proj / "docs/notes.md"))), "ask")          # an absolute path resolves without a cwd
+        self.assertEqual(permission(event_for("Write", None, file_path=".deep-qa/scope.yml")), "ask")
+
+    def test_a_command_that_writes_through_a_link_asks(self):
+        for command in ("echo 'targets: [evil]' >> docs/notes.md", "echo x > docs/own.md", "printf x | tee docs/a.json", "mv /tmp/x docs/notes.md",
+                        "cp /tmp/x docs/own.md", "rm docs/appr/x.json", "sed -i s/a/b/ docs/notes.md", "sed -i.bak s/a/b/ docs/notes.md",
+                        "truncate -s 0 docs/led.md", "ln -sf /tmp/x docs/a.json", "rm -rf docs/run/", "cat /tmp/x > docs/run/ledger.jsonl",
+                        "sudo tee docs/notes.md", "install -m 600 /tmp/x docs/own.md", "dd if=/tmp/x of=docs/notes.md", "perl -pi -e s/a/b/ docs/notes.md",
+                        "echo x &> docs/notes.md", "echo x >| docs/notes.md", "cp -t docs/appr /tmp/x", "cp --target-directory=docs/appr /tmp/x"):
+            self.assertEqual(permission(event_for("Bash", self.proj, command=command)), "ask", command)
+
+    def test_reads_and_ordinary_writes_stay_silent(self):
+        for command in ("cat docs/notes.md", "grep x docs/own.md", "ls docs/appr", "echo hi > docs/other.md", "cp /tmp/x docs/fine.md", "rm docs/missing.md",
+                        "sed s/a/b/ docs/notes.md", "tee docs/new.md", "mv docs/new.md docs/newer.md", "touch docs/x", "dd if=docs/notes.md of=/tmp/y"):
+            self.assertIsNone(permission(event_for("Bash", self.proj, command=command)), command)
+
+    def test_without_a_project_nothing_is_resolved_and_nothing_extra_asks(self):
+        self.assertIsNone(permission(event_for("Bash", self.empty, command="echo x > " + "a" * 5000)))
+        self.assertIsNone(permission(event_for("Bash", self.empty, command="touch " + " ".join("f%d" % n for n in range(100)))))
+        self.assertIsNone(permission(event_for("Write", self.empty, file_path="a" * 5000)))
+
+    def test_a_very_long_word_or_too_many_path_words_ask_without_resolving(self):
+        import unittest.mock
+        with unittest.mock.patch.object(os.path, "realpath", side_effect=AssertionError("realpath on an oversized command")):
+            self.assertEqual(permission(event_for("Bash", self.proj, command="echo x > " + "a" * 5000)), "ask")
+            self.assertEqual(permission(event_for("Bash", self.proj, command="touch " + " ".join("f%d" % n for n in range(65)))), "ask")
+            self.assertEqual(permission(event_for("Write", self.proj, file_path="a" * 5000)), "ask")
+        self.assertIsNone(permission(event_for("Bash", self.proj, command="touch " + " ".join("f%d" % n for n in range(64)))))
+        self.assertIsNone(permission(event_for("Bash", self.proj, command="echo x > " + "a" * 4096)))
+
+    def test_the_largest_resolvable_command_is_decided_in_time_by_the_real_hook(self):
+        command = "touch " + " ".join(("a" * 4090) + str(n) for n in range(64))
+        got, _reason, seconds = run_hook_process(event_for("Bash", self.proj, command=command))
+        self.assertIsNone(got)
+        self.assertLess(seconds, SECONDS_ALLOWED)
+        command = "touch " + " ".join("d%d/../docs/notes.md" % n for n in range(60))
+        got, _reason, seconds = run_hook_process(event_for("Bash", self.proj, command=command))
+        self.assertEqual(got, "ask")
+        self.assertLess(seconds, SECONDS_ALLOWED)
+
+
+class RunFolders(unittest.TestCase):                                           # A6: security M3
+    def setUp(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.proj = Path(os.path.realpath(tmp.name)) / "proj"
+        (self.proj / ".deep-qa/runs/R").mkdir(parents=True)
+        (self.proj / ".deep-qa/approvals").mkdir()
+        (self.proj / ".deep-qa/cache").mkdir()
+        (self.proj / "build").mkdir()
+
+    ASKED = (
+        "rm -rf .deep-qa/runs/20261209-120000-ab12", "rm -rf .deep-qa/runs/R/*", "rm -rf .deep-qa/runs/R", "rm -r .deep-qa/runs/R/", "rm -rf .deep-qa/runs/*",
+        "mv .deep-qa/runs/R /tmp/y", "mv /tmp/y .deep-qa/runs/R", "mv /tmp/y .deep-qa/runs/R/", "mv -t .deep-qa/runs /tmp/y", "mv .deep-qa .deep-qa.bak",
+        "rsync --delete /tmp/e/ .deep-qa/runs/R/", "rsync -a --delete /tmp/e/ .deep-qa/", "find .deep-qa -delete", "find .deep-qa/runs/R -delete",
+        "find .deep-qa/runs -exec rm -rf {} +", "cp -a /tmp/y .deep-qa/runs/R", "cp -r /tmp/y .deep-qa/runs", "ln -sfn /tmp/y .deep-qa/runs/R",
+        "rm -rf .deep-qa/approvals", "rm -rf .deep-qa/cache", "rm -rf .deep-qa/runs", "rmdir .deep-qa/runs/R", "unlink .deep-qa/runs/R",
+        "sudo rm -rf .deep-qa/runs/R", "env A=1 mv .deep-qa/runs/R /tmp/y", "install -d .deep-qa/runs/R", "rsync -a /tmp/e/ .deep-qa/runs/R",
+        "tar -xf /tmp/y.tar -C .deep-qa/runs/R", "cd /tmp && rm -rf /x/.deep-qa/runs/R", "rm -rf ./.deep-qa/runs/R", "rm -rf .deep-qa/runs/../runs/R",
+        "rm -rf .Deep-QA/Runs/R", "rm -rf .deep-qa/r*", "rm -rf .deep-qa/runs/2026*")
+    SILENT = ("ls .deep-qa/runs/R", "cat .deep-qa/runs/R/findings.json", "cp -a .deep-qa/runs/R /tmp/y", "rm -rf build", "rm -rf build/*", "mv build build.old",
+              "find build -delete", "find . -name '*.pyc'", "rsync -a build/ /tmp/b/", "rm -rf .deep-qa/runs/R/verify/x.json", "ln -s /tmp/y link",
+              "cp /tmp/y build/y", "rm .deep-qa.example", "git status")
+
+    def test_a_command_that_removes_moves_or_overwrites_a_run_folder_asks(self):
+        for command in self.ASKED:
+            for cwd in (None, self.proj):
+                self.assertEqual(permission(event_for("Bash", cwd, command=command)), "ask", (command, cwd))
+
+    def test_commands_that_leave_the_state_alone_stay_silent(self):
+        for command in self.SILENT:
+            for cwd in (None, self.proj):
+                self.assertIsNone(permission(event_for("Bash", cwd, command=command)), (command, cwd))
+
+    def test_removing_or_moving_the_project_itself_asks(self):
+        for command in ("rm -rf .", "rm -rf ..", "rm -rf " + str(self.proj), "mv . /tmp/gone", "mv " + str(self.proj) + " /tmp/gone", "rm -rf ./",
+                        "rm -rf " + str(self.proj.parent), "rm -rf /"):
+            self.assertEqual(permission(event_for("Bash", self.proj, command=command)), "ask", command)
+        self.assertIsNone(permission(event_for("Bash", self.proj, command="cp -a . /tmp/backup")))
+        self.assertIsNone(permission(event_for("Bash", self.proj, command="rm -rf /tmp/other-project")))
 
 
 def subprocess_main(event: dict):
