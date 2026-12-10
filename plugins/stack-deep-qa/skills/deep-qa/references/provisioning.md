@@ -78,7 +78,7 @@ otherwise keeps that folder's root owner and mode, and a user that is not root c
 a value never appears in a command line; `DO_NOT_TRACK` and `HOME` cannot be passed. A mount source is normalised
 and may not be the root folder, a Docker socket, or the kernel's and the engine's own folders (the proc, sys, dev,
 run, var/run and boot folders at the root) or anything under them. Every container carries the run label (`label=<run label>=<run id>`); a container no run owns, a database
-update, carries the value `unscoped`. The network is one of:
+update, carries the value `unscoped`. `sandbox.py down` removes only what the run created: the run's own Compose project and the tool objects (containers, networks) that carry the run label. A foreign Compose project that borrowed the label (a harness's fake staging, say) is not removed by it, and a network that project holds stays until its owner removes it. The network is one of:
 
 - `none`, the default and the only choice of every static scanner;
 - `bridge`, only for the `update-db` runs of `trivy` and `osv-scanner` (`provision.BRIDGE_OK`); no scanner and not Hurl, which reaches a
