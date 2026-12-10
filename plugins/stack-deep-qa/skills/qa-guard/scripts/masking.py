@@ -38,9 +38,12 @@ _REF_USERINFO_RE = re.compile(r"%s(?::%s)?" % (_REF, _REF))
 _REF_VALUE_RE = re.compile(r"(?:(?:bearer|basic|token|digest)[ \t]+)?%s" % _REF, re.IGNORECASE)
 # `redact_text` also runs on agent-written text of up to a megabyte, so every pattern below starts only
 # where a run of its characters starts and scans each run once (linear time on hostile input).
+# One backslash escape: `\\ ` is a space inside the word, `\\"` a quote, and a backslash before a line break (`\\` then LF or CR LF) continues the word.
+_ESC = r"\\(?:\r?\n|[^\n])"
 # User-info is read up to the first unescaped `@`: a backslash escapes the next character (an escaped space or `@`, a backslash-newline), which is how a
-# shell reads it, so a password with an escaped space does not end the user-info early and leave its tail visible.
-_USERINFO_RE = re.compile(r"(?<![a-z0-9+.-])([a-z0-9+.-]+://)(?:\\[\s\S]|[^/?#\s@\\])*@", re.IGNORECASE)
+# shell reads it, so a password with an escaped space does not end the user-info early and leave its tail visible. When no unescaped `@` follows
+# (`user:pass\@host`, the password ends in a backslash), the first `@` ends it, as before.
+_USERINFO_RE = re.compile(r"(?<![a-z0-9+.-])([a-z0-9+.-]+://)(?:(?:%s|[^/?#\s@\\])*@|[^/?#\s@]*@)" % _ESC, re.IGNORECASE)
 _QUERY_NAME_RE = re.compile(r"(?<![^=&#\s])(?=[^=&#\s]*?%s)([^=&#\s]*)=" % _SENSITIVE, re.IGNORECASE)
 _QUERY_VALUE_RE = re.compile(r"[^&#\s]*")
 
@@ -126,8 +129,6 @@ def redact_text(text: str) -> str:
 # Every pattern here is linear on hostile text of up to MAX_INPUT_BYTES: it starts only where a run of its
 # characters starts, and a failed scan consumes what it scanned. Pair names are found by `_STEM_RUN_RE`
 # (a run of name characters that holds a sensitive stem), never by a pattern that scans before the stem.
-# One backslash escape: `\\ ` is a space inside the word, `\\"` a quote, and a backslash before a line break (`\\` then LF or CR LF) continues the word.
-_ESC = r"\\(?:\r?\n|[^\n])"
 # One shell word: quoted segments (a double-quoted one may hold `\\"`), backslash escapes and bare characters, so a value glued to other text is masked whole.
 _FLAG_VALUE = r"""(?:"(?:[^"\\\n]|%s)*"|'[^'\n]*'|%s|\S)+""" % (_ESC, _ESC)
 # Header flags carry `Name: value` text that the pair shapes already cover.

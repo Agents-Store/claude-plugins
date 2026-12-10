@@ -199,6 +199,21 @@ class MaskingTails(unittest.TestCase):                                        # 
             self.assertIn("://***@", masked)
         self.assertEqual(mask_text("curl https://user:pa\\ ssSECRET@host.example.test/p"), "curl https://***@host.example.test/p")
 
+    def test_a_password_that_ends_in_a_backslash_is_still_masked(self):               # fix round 1, item 2: the old reading ended user-info at the first `@`
+        for raw, want in (("curl https://user:SECRETxyz9\\@host.example.test/p", "curl https://***@host.example.test/p"),
+                          ("https://a\\@b.test/c", "https://***@b.test/c"), ("git clone ssh://git:tok9SECRET\\@h.example.test/r.git", "git clone ssh://***@h.example.test/r.git"),
+                          ("curl https://us\\@er:passSECRET@host.example.test/p", "curl https://***@host.example.test/p")):
+            self.assertEqual(mask_text(raw), want, raw)
+            self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), raw)
+            self.assertNotIn("SECRET", mask_text_keep_refs(raw), raw)
+
+    def test_backslash_crlf_continues_user_info(self):                                  # fix round 1, item 6
+        for raw in ("curl https://user:ab\\\r\nSECRET@host.example.test/p", "curl https://user:ab\\\nSECRET@host.example.test/p",
+                    "curl https://user:a\\\r\nb\\\r\nSECRET@host.example.test/p"):
+            masked = mask_text(raw)
+            self.assertNotIn("SECRET", masked, raw)
+            self.assertEqual(masked, "curl https://***@host.example.test/p", raw)
+
     def test_the_ordinary_shapes_stay_as_they_were(self):
         for raw in ("curl https://host.example.test/a@b", "curl https://host.example.test/p?x=1 --user-agent x", "see https://example.test\\ now",
                     "tool --password", "echo hello world", "ssh://host.example.test/r.git"):
@@ -206,6 +221,13 @@ class MaskingTails(unittest.TestCase):                                        # 
         self.assertEqual(mask_text("https://u:p@h.example.test"), "https://***@h.example.test")
         self.assertEqual(mask_text("curl --password 'a b' next"), "curl --password *** next")
         self.assertEqual(mask_text('curl --password "a b" next'), "curl --password *** next")
+
+    def test_the_user_info_fallback_is_linear(self):                                    # fix round 1: two alternatives, each one scan
+        for text in ("https://u" + "\\@" * 200000, "https://u" + "\\@x" * 100000 + "/", "https://" + "a\\\r\n" * 100000, "https://" + "\\" * 300000,
+                     ("https://a" + "\\") * 100000, "https://" + "\\@" * 100000 + "/p", "x://" * 100000):
+            start = time.process_time()
+            mask_text(text)
+            self.assertLess(time.process_time() - start, 10.0, text[:24])
 
     def test_the_new_readers_are_linear(self):
         for text in ("curl --password " + '"' + '\\"' * 200000, "curl --password " + '"a\\"' * 100000, "tool --token " + "\\\n" * 200000,

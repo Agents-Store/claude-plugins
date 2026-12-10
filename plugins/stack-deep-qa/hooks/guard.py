@@ -219,18 +219,20 @@ _WRAPPERS: Dict[str, Tuple[FrozenSet[str], int]] = {
     "ssh-agent": (frozenset(("-a", "-E", "-P", "-t")), 0),
     "dbus-launch": (frozenset(), 0),
     # launchers the plan 3 reviews found unread (plan 4, task 2, carry-over C1); their options are from their manual pages (`ctr` from its own `--help`, 2.2.5), not from a binary: an
-    # option that is in no table is read as a flag, and a launcher that is not listed stays outside the hook (README)
+    # option that is in no table is read as a flag, and a launcher that is not listed stays outside the hook (README). An option with an optional argument
+    # (`systemd-nspawn --private-users[=...]`, `--volatile[=...]`) is no value option: its argument is given with `=`, so the next word is not its value
     "pkexec": (frozenset(("-u", "--user")), 0),
     "coproc": (frozenset(), 0),
     "lxc-attach": (frozenset(("-n", "--name", "-P", "--lxcpath", "-f", "--rcfile", "-s", "--namespaces", "-u", "--uid", "-g", "--gid", "-a", "--arch",
                               "-v", "--set-var", "--keep-var", "-o", "--logfile", "-l", "--logpriority", "-L", "--pty-log")), 0),
     "systemd-nspawn": (frozenset(("-D", "--directory", "--template", "-i", "--image", "--oci-bundle", "--root-hash", "--root-hash-sig", "--verity-data",
                                   "--pivot-root", "--chdir", "-u", "--user", "-M", "--machine", "--hostname", "--uuid", "--slice", "--property",
-                                  "--personality", "--private-users", "--private-users-ownership", "--kill-signal", "--settings", "--network-interface",
+                                  "--personality", "--private-users-ownership", "--kill-signal", "--settings", "--network-interface",
                                   "--network-macvlan", "--network-ipvlan", "--network-veth-extra", "--network-bridge", "--network-zone", "-p", "--port",
                                   "--capability", "--drop-capability", "--system-call-filter", "--rlimit", "--oom-score-adjust", "--cpu-affinity",
                                   "--resolv-conf", "--timezone", "--link-journal", "--bind", "--bind-ro", "--tmpfs", "--overlay", "--overlay-ro", "-E",
-                                  "--setenv", "--set-credential", "--load-credential", "--console", "--bind-user", "--user-namespace-ownership")), 0),
+                                  "--setenv", "--set-credential", "--load-credential", "--console", "--bind-user", "--ambient-capability", "-Z", "--selinux-context", "-L",
+                                  "--selinux-apifs-context")), 0),
     # subcommand launchers: the command stands after the subcommand (`_LAUNCH_SUBCOMMANDS`) and its positional words (the count includes the subcommand),
     # with their own options between them
     "ctr": (frozenset(("-a", "--address", "-n", "--namespace", "--timeout", "--connect-timeout", "--log-uri", "--fifo-dir", "--cgroup", "--platform",
@@ -491,7 +493,7 @@ def _drop_redirects(words: List[str]) -> List[str]:
 
 class _Peel:
     """What one segment really runs, after the wrappers."""
-    __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name", "module", "suspect", "opaque")
+    __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name", "module", "suspect", "opaque", "alts")
 
     def __init__(self) -> None:
         self.name: Optional[str] = None            # lower-case basename of the program that runs
@@ -506,6 +508,7 @@ class _Peel:
         self.module: Optional[str] = None          # the module of `python -m MODULE`, as typed
         self.suspect = False                       # an option the reader does not know stands before words that name an ambiguous scanner: ask
         self.opaque: Optional[List[str]] = None    # the words the previous reading took for the arguments of the program (a launcher read since b6fd46c8): path words stay judged
+        self.alts: List["_Peel"] = []              # other readings of the same segment: the word a launcher's option scan skipped, read as the program; `coproc NAME COMMAND`
 
 
 def _uv_run_command(words: List[str], i: int) -> Optional[int]:
@@ -535,13 +538,35 @@ def _poetry_run_command(words: List[str], i: int) -> Optional[int]:
     return j + 1 if j + 1 < len(words) and words[j] == "run" else None
 
 
-def _peel(words: List[str], budget: List[int]) -> _Peel:
+_MAX_FORKS = 8                                                          # other readings of one segment (`_Peel.alts`); past it the words are looked at one by one
+
+
+def _fork(p: _Peel, words: List[str], budget: List[int], forks: List[int]) -> None:
+    """Read `words` as another way the segment may run (`_Peel.alts`), at most `_MAX_FORKS` times for one segment; past that, every word is looked at."""
+    if forks[0] <= 0:
+        _distrust(p, words)
+        return
+    forks[0] -= 1
+    _charge(budget, len(words) + 1)
+    p.alts.append(_peel(words, budget, forks))
+
+
+def _with_alts(peel: _Peel) -> List[_Peel]:
+    """`peel` and every other reading of its segment, depth first (linear: at most `_MAX_FORKS` of them)."""
+    found = [peel]
+    for alt in peel.alts:
+        found.extend(_with_alts(alt))
+    return found
+
+
+def _peel(words: List[str], budget: List[int], forks: Optional[List[int]] = None) -> _Peel:
     """Look through assignments, keywords, redirections and wrappers to the program a segment runs (mirrors `tools.tool_of`).
 
     A redirection before the command word (`2>&1 k6`, `>out nuclei`, `<<<x st`) is skipped with its target; after it, the
     redirections are dropped from the words, since bash does not hand them to the program.
     """
     p = _Peel()
+    forks = [_MAX_FORKS] if forks is None else forks
     i = 0
     for _ in range(_MAX_UNWRAP):
         while i < len(words):
@@ -596,10 +621,16 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
                 return p
             skipped = j + positional
             j = _skip_positional(words, j, value_opts, positional)
-            if p.opaque is None and (name in _READ_SINCE_PLAN4 or j != skipped):
-                # a launcher that was no wrapper before, or options between its positional words that were taken for the command: the previous reading took
-                # the words from there on for the arguments of one program, so path words among them are still judged as such (never weaker)
-                p.opaque = words[i if name in _READ_SINCE_PLAN4 else min(skipped, len(words)):]
+            if p.opaque is None and name in _READ_SINCE_PLAN4:
+                # a launcher that was no wrapper before: the previous reading took the words after it for the arguments of one program, so path words
+                # among them are still judged as such (never weaker)
+                p.opaque = words[i:]
+            if j != skipped and skipped < len(words):
+                # options between a launcher's positional words are skipped now; the word the previous reading took for the program (`timeout 5 -x/nuclei`)
+                # is still read as one, so a program path that starts with `-` is not lost (never weaker)
+                _fork(p, words[skipped:], budget, forks)
+            if name == "coproc" and i + 2 < len(words):               # `coproc NAME COMMAND` and `coproc NAME { COMMAND; }`
+                _fork(p, words[i + 2:], budget, forks)
             if j >= len(words):
                 p.name, p.words = name, words[i:]
                 return p
@@ -961,6 +992,8 @@ def _consent_command(p: _Peel, depth: int = 0) -> bool:
     after quote removal. The command a guarded run wraps (`qa_guard.py run ... -- COMMAND`) is read the same way: the guard
     runs the command, so the consent it carries is as real as when typed alone.
     """
+    if any(_consent_command(alt, depth + 1) for alt in p.alts):          # at most `_MAX_FORKS` of them
+        return True
     wrapped = _guarded_command(p)
     if wrapped is not None:
         if depth >= _MAX_UNWRAP:
@@ -1012,7 +1045,8 @@ def _body_has_scanner_line(body: str, budget: List[int], blind: bool = False) ->
                 peel = _peel(line.split(), [4 * len(line) + 4096])
             except _Budget:
                 return True
-            if peel.name in ATTACK_TOOLS or (peel.image is not None and (peel.image in ATTACK_TOOLS or peel.image in ZAP_IMAGES)):
+            if any(each.name in ATTACK_TOOLS or (each.image is not None and (each.image in ATTACK_TOOLS or each.image in ZAP_IMAGES))
+                   for each in _with_alts(peel)):
                 return True
     return False
 
@@ -1129,14 +1163,15 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                 _charge(budget, len(words) + 1)
                 peel = _peel(words, budget)
                 peeled[id(words)] = peel
-                result.segments.append(words)
-                result.peels.append(peel)
-                if peel.unreadable is not None:
-                    result.unreadable.append(peel.unreadable)
-                for child in peel.children:
-                    queue.append(("words", child, depth + 1))
-                for string in peel.strings:
-                    queue.append(("text", string, depth + 1))
+                for each in _with_alts(peel):                  # the segment as read, and every other way it may run
+                    result.segments.append(words)
+                    result.peels.append(each)
+                    if each.unreadable is not None:
+                        result.unreadable.append(each.unreadable)
+                    for child in each.children:
+                        queue.append(("words", child, depth + 1))
+                    for string in each.strings:
+                        queue.append(("text", string, depth + 1))
             for words in found:                                # a here-string is a body that follows its `<<<`
                 for index in range(len(words) - 1):
                     if words[index] == "<<<" and isinstance(words[index + 1], str) and stdin_script(words):

@@ -127,18 +127,20 @@ _WRAPPERS = {
     "ssh-agent": (frozenset(("-a", "-E", "-P", "-t")), 0),
     "dbus-launch": (frozenset(), 0),
     # launchers the plan 3 reviews found unread (plan 4, task 2, carry-over C1); their options are from their manual pages (`ctr` from its own `--help`, 2.2.5), not from a binary: an
-    # option that is in no table is read as a flag, and a launcher that is not listed stays outside the hook (README)
+    # option that is in no table is read as a flag, and a launcher that is not listed stays outside the hook (README). An option with an optional argument
+    # (`systemd-nspawn --private-users[=...]`, `--volatile[=...]`) is no value option: its argument is given with `=`, so the next word is not its value
     "pkexec": (frozenset(("-u", "--user")), 0),
     "coproc": (frozenset(), 0),
     "lxc-attach": (frozenset(("-n", "--name", "-P", "--lxcpath", "-f", "--rcfile", "-s", "--namespaces", "-u", "--uid", "-g", "--gid", "-a", "--arch",
                               "-v", "--set-var", "--keep-var", "-o", "--logfile", "-l", "--logpriority", "-L", "--pty-log")), 0),
     "systemd-nspawn": (frozenset(("-D", "--directory", "--template", "-i", "--image", "--oci-bundle", "--root-hash", "--root-hash-sig", "--verity-data",
                                   "--pivot-root", "--chdir", "-u", "--user", "-M", "--machine", "--hostname", "--uuid", "--slice", "--property",
-                                  "--personality", "--private-users", "--private-users-ownership", "--kill-signal", "--settings", "--network-interface",
+                                  "--personality", "--private-users-ownership", "--kill-signal", "--settings", "--network-interface",
                                   "--network-macvlan", "--network-ipvlan", "--network-veth-extra", "--network-bridge", "--network-zone", "-p", "--port",
                                   "--capability", "--drop-capability", "--system-call-filter", "--rlimit", "--oom-score-adjust", "--cpu-affinity",
                                   "--resolv-conf", "--timezone", "--link-journal", "--bind", "--bind-ro", "--tmpfs", "--overlay", "--overlay-ro", "-E",
-                                  "--setenv", "--set-credential", "--load-credential", "--console", "--bind-user", "--user-namespace-ownership")), 0),
+                                  "--setenv", "--set-credential", "--load-credential", "--console", "--bind-user", "--ambient-capability", "-Z", "--selinux-context", "-L",
+                                  "--selinux-apifs-context")), 0),
     # subcommand launchers: the command stands after the subcommand (`_LAUNCH_SUBCOMMANDS`) and its positional words (the count includes the subcommand),
     # with their own options between them
     "ctr": (frozenset(("-a", "--address", "-n", "--namespace", "--timeout", "--connect-timeout", "--log-uri", "--fifo-dir", "--cgroup", "--platform",
@@ -438,7 +440,10 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
     return _resolve([str(w) for w in argv])[0]
 
 
-def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
+_MAX_FORKS = 8                  # other readings of one command (`_resolve`); past it the command is read as a shell, which the guard refuses
+
+
+def _resolve(words: List[str], forks: Optional[List[int]] = None) -> Tuple[Optional[str], Optional[int], bool]:
     """`(tool_of(words), the index in words of the word that names the program, whether words were rewritten on the way)`.
 
     The index is that of the program word itself (a script word for `python SCRIPT`, the word after `uv run`'s options, ...), found with the
@@ -446,6 +451,7 @@ def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
     of `words` (a module, `-c` code, a package, a container command, an unreadable string). `env -S STRING` rewrites the words: the index
     then belongs to a list the caller does not have, and the flag says so."""
     words = list(words)
+    forks = [_MAX_FORKS] if forks is None else forks
     rewritten = False
     i = 0
     for _ in range(_MAX_UNWRAP):
@@ -478,7 +484,20 @@ def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
                 return name, i, rewritten
             if name in _LAUNCH_SUBCOMMANDS and not (j < len(words) and words[j] in _LAUNCH_SUBCOMMANDS[name]):
                 return name, i, rewritten                  # `lxc list`, `ctr images ls`: no command follows
+            skipped = j + positional
             j = _skip_positional(words, j, value_opts, positional)
+            others = []
+            if j != skipped and skipped < len(words):
+                others.append(words[skipped:])         # the word the option scan skipped, read as the program (`timeout 5 -x/nuclei`)
+            if name == "coproc" and i + 2 < len(words):
+                others.append(words[i + 2:])           # `coproc NAME COMMAND`
+            for other in others:
+                if forks[0] <= 0:
+                    return _UNREADABLE, None, rewritten
+                forks[0] -= 1
+                found = _resolve(other, forks)[0]
+                if found in TOOL_MIN_CLASS or found in SHELLS or found == _UNREADABLE:
+                    return found, None, rewritten
             if j >= len(words):
                 return name, i, rewritten
             i = j

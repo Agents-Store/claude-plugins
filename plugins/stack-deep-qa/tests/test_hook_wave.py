@@ -820,8 +820,19 @@ class CarryOverGluedOptions(unittest.TestCase):                                #
         with unittest.mock.patch.object(guard.os.path, "lexists", side_effect=lambda path: calls.append(path) or False):
             guard._glued_values("-" + "a" * 4000, str(self.proj))
         self.assertLessEqual(len(calls), guard._MAX_COMPONENT)
-        with unittest.mock.patch.object(guard, "DEADLINE_SECONDS", 0.0):         # the clock is looked at on every glued word
-            self.assertEqual(self.ask("tool -outplain.txt u"), "ask")
+        # the clock is looked at on every glued word: `-oabcdef` names nothing that exists, so there is no target to resolve and the loop that resolves
+        # targets never runs: only the check in the glued reading can raise (a deadline of 0 would make `decide` ask at its own check, before this code)
+        scan = guard._scan("curl -oabcdef")
+        event = {"cwd": str(self.proj)}
+        self.assertFalse(guard._writes_guarded_state(scan, event))                  # no clock: nothing to ask
+        guard._DEADLINE[0] = time.monotonic() - 1.0
+        try:
+            with self.assertRaises(guard._Deadline):
+                guard._writes_guarded_state(scan, event)
+            plain = guard._scan("curl -")                                            # a word with no glued reading never looks at the clock
+            self.assertFalse(guard._writes_guarded_state(plain, event))
+        finally:
+            guard._DEADLINE[0] = 0.0
         for text in ("curl " + "-o" + "a" * 4090 + " u", "curl " + ("-o" + "a" * 250 + " ") * 500):
             got, _reason, seconds = run_hook_process(event_for("Bash", self.proj, command=text))
             self.assertLess(seconds, SECONDS_ALLOWED, text[:20])
@@ -858,3 +869,61 @@ class CarryOverNeverWeaker(unittest.TestCase):
             self.assertEqual(verdict("%s --rootfs=/r x curl http://t.example.test/nuclei" % engine), "deny", engine)
             self.assertEqual(verdict("%s --rootfs=/r x nuclei -u %s" % (engine, URL_X)), "deny", engine)
         self.assertIsNone(verdict("podman run --rootfs=/r alpine echo hi"))
+
+
+class CarryOverFixRound1(unittest.TestCase):
+    """The review of task 2: a program path that starts with `-`, `coproc NAME`, an optional-argument option in a table."""
+    URL = "http://203.0.113.9"
+
+    def test_a_program_path_that_starts_with_a_dash_after_a_launcher_is_still_a_program(self):
+        import shlex
+        import tools
+        shapes = ("timeout 5 -x/nuclei -u {u}", "timeout 5 --x/nuclei -u {u}", "taskset 1 -k/nuclei -u {u}", "timeout 5 -/nuclei -u {u}", "chrt 1 -x/nuclei -u {u}",
+                  "timeout 5 -x/sqlmap -u {u}", "faketime 2020-01-01 -x/nuclei -u {u}", "flock /tmp/l -x/nuclei -u {u}", "chroot /r -x/nuclei -u {u}",
+                  "perf stat -x/nuclei -u {u}", "timeout 5 -x/env nuclei -u {u}", "timeout 5 -x/sh -c 'nuclei -u {u}'", "sudo timeout 5 -x/nuclei -u {u}",
+                  "timeout 5 -x/timeout 5 -y/nuclei -u {u}", "ctr run img c1 -x/nuclei -u {u}", "lxc exec c1 -x/nuclei -u {u}", "machinectl shell root@c1 -x/nuclei -u {u}")
+        for shape in shapes:
+            command = shape.format(u=self.URL)
+            self.assertEqual(verdict(command), "deny", command)
+            self.assertEqual(tools.tool_of(shlex.split(command)) in tools.TOOL_MIN_CLASS or tools.tool_of(shlex.split(command)) in tools.SHELLS, True, command)
+            self.assertIn(tools.required_class(shlex.split(command)), ("active-scan", "exploit"), command)
+        for command in ("timeout 5 -x ls", "timeout 5 -x/ls -l", "taskset 1 -k/ls", "timeout 5 -- ls", "chrt 1 -x/echo hi"):
+            self.assertIsNone(verdict(command), command)
+
+    def test_a_chain_of_forking_launchers_stays_bounded(self):
+        command = "timeout 5 " + "-x/timeout 5 " * 200 + "-y/nuclei -u " + self.URL
+        got, _reason, seconds = run_hook_process(hook_event(command))
+        self.assertIn(got, ("deny", "ask"), got)
+        self.assertLess(seconds, SECONDS_ALLOWED)
+        more = "timeout 5 -x timeout 5 -x " * 100 + "nuclei -u " + self.URL
+        got, _reason, seconds = run_hook_process(hook_event(more))
+        self.assertEqual(got, "deny")
+        self.assertLess(seconds, SECONDS_ALLOWED)
+        import tools
+        import shlex
+        start = time.process_time()
+        tools.tool_of(shlex.split(command))
+        self.assertLess(time.process_time() - start, 2.0)
+
+    def test_coproc_with_a_name_reads_its_command(self):
+        for command in ("coproc NAME nuclei -u {u}", "coproc NAME { nuclei -u {u}; }", "coproc { nuclei -u {u}; }", "coproc MYPROC sqlmap -u {u}",
+                        "coproc NAME env A=1 nuclei -u {u}", "coproc NAME sh -c 'nuclei -u {u}'", "coproc NAME coproc OTHER nuclei -u {u}"):
+            self.assertEqual(verdict(command.replace("{u}", self.URL)), "deny", command)
+        for command in ("coproc NAME { echo hi; }", "coproc NAME echo hi", "coproc { ls; }"):
+            self.assertIsNone(verdict(command), command)
+        import tools
+        self.assertEqual(tools.tool_of(["coproc", "NAME", "nuclei", "-u", "x"]), "nuclei")
+
+    def test_no_table_lists_an_option_with_an_optional_argument_as_one_that_takes_a_value(self):
+        # `systemd-nspawn --private-users nuclei` runs nuclei: the option's argument is given with `=`, so the next word is the command
+        optional = {"systemd-nspawn": ("--private-users", "--volatile", "--register", "--keep-unit", "--notify-ready", "--no-new-privileges"),
+                    "lxc-attach": ("-e", "--elevated-privileges", "--keep-env", "--clear-env"),
+                    "pkexec": ("--keep-cwd", "--disable-internal-agent", "--version")}
+        for name, options in optional.items():
+            for option in options:
+                self.assertNotIn(option, guard._WRAPPERS[name][0], (name, option))
+        for command in ("systemd-nspawn --private-users nuclei -u {u}", "systemd-nspawn --private-users=pick nuclei -u {u}", "systemd-nspawn -D /r --volatile nuclei -u {u}",
+                        "systemd-nspawn --ambient-capability CAP_X nuclei -u {u}", "systemd-nspawn -Z ctx -L ctx2 nuclei -u {u}",
+                        "systemd-nspawn --selinux-context ctx --selinux-apifs-context ctx2 nuclei -u {u}", "lxc-attach -e -n c1 -- nuclei -u {u}",
+                        "lxc-attach --elevated-privileges -n c1 -- nuclei -u {u}"):
+            self.assertEqual(verdict(command.format(u=self.URL)), "deny", command)
