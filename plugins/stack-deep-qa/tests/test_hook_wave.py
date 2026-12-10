@@ -418,6 +418,28 @@ class AnyWriter(unittest.TestCase):                                            #
         self.assertIsNone(permission(event_for("Bash", self.proj, command="tool docs/x docs/y docs/z")))
 
 
+class NestedFind(unittest.TestCase):                                           # extra round: the slowest shapes the re-review found, at the real limit
+    SLOW_SECONDS = 6.0               # these read in 2 to 4 s here; the hook's own clock is 5 s and Claude Code's timeout 10 s
+
+    @staticmethod
+    def shapes(tail):
+        ok = ("find . " + "-ok find . " * (LIMIT // 11))[:LIMIT - len(tail)] + tail
+        nested = ("find . " + "-exec find . " * (LIMIT // 14) + "-exec echo {} \\; " + "\\; " * (LIMIT // 3))[:LIMIT - len(tail)] + tail
+        shell = ("find . -exec sh -c " * (LIMIT // 20))[:LIMIT - len(tail)] + tail
+        execdir = ("find . -execdir bash -c " * (LIMIT // 24))[:LIMIT - len(tail)] + tail
+        return {"find -ok nested": ok, "find -exec nested": nested, "find -exec sh -c": shell, "find -execdir bash -c": execdir}
+
+    def test_the_nested_find_shapes_are_decided_inside_the_timeout_and_a_scanner_behind_them_is_denied(self):
+        for tail in ("", SCANNER_TAIL):
+            for name, command in self.shapes(tail).items():
+                self.assertLessEqual(len(command), LIMIT, name)
+                got, reason, seconds = run_hook_process(event_for("Bash", None, command=command), timeout=40.0)
+                self.assertNotEqual(got, "TIMEOUT", name)
+                self.assertLess(seconds, self.SLOW_SECONDS, (name, bool(tail), seconds))
+                if tail:
+                    self.assertIn(got, ("deny", "ask"), (name, reason))
+
+
 class LinkMaze(unittest.TestCase):                                             # extra round, item 2: a repository full of tiny links
     URL = "http://203.0.113.9"
 

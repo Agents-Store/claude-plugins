@@ -285,3 +285,17 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 - D4: the doctor's `tools` row without a "not installed:" part is an empty list (`harness.tools_not_installed`).
 **Root cause:** Each hook finding came from a shape the earlier rounds had not tried (a loop over here-strings, an option the table lacked, a launcher outside the table, a link, a folder above a guarded file); each was found by a reviewer reading the code against the hook's own bar, not by the plan.
 **Severity:** Major
+
+## 2026-12-10 — plan 3: the extra round after the final wave's re-review
+
+**Problem:** The re-review of the final wave found a `--rootfs` entry that made the docker reader take the command for the image, link resolution that a repository of thousands of tiny links could run past the hook's timeout, a proxy lock that followed a planted link, and a closed list of writers for link resolution.
+**Fix:**
+- `--rootfs` is a boolean flag of podman and nerdctl, so it moved from the value tables of the hook and the guard to the hook's flag table; a test now checks that no known boolean of `run` and `create` stands in either value table, and a value given to a flag with `=` makes the reader look at every word.
+- The hook resolves links with its own loop (40 follows a word, 64 KiB of link text for a command, the deadline checked on every follow) instead of `os.path.realpath`; past a bound a project under test asks with "too complex to read in time", and a scanner in the same command is still denied first. The README claim that a text "can no longer make the hook silent" is replaced by the bounds and the residual.
+- `locking.py` opens every lock file with `O_NOFOLLOW` and requires a regular file (`LockUnsafe`, a `LockTimeout`), so a planted link, a dangling link or a folder at `egress.lock` or any `.lock` of the ledger, approvals and buckets is a refusal (exit 4 for the proxy lock) and never a write through the link.
+- Every path-shaped word of a command that is not read-only (an operand, a `--option=PATH` value, a quoted path inside `python3 -c`) is resolved through links under the same caps, so `curl -o`, `wget -O`, `sort -o`, `yq -i`, `git checkout --` and the rest of an open list of writers ask on a link operand; read-only programs stay silent and 803 documented command lines gained no new ask or deny.
+- The docs no longer call the list of what the hook cannot see exact: they name what the re-review found unread (`ctr run`, `crictl exec`, `lxc`, `machinectl shell`, `pkexec`, `coproc`, `kubectl create job`, `docker stack deploy`, scanner text fed to a container's shell), and the README says a hard link and `git clean -fdx` or `git stash -u` are not seen.
+- The nested `find -exec`, `-ok`, `sh -c` shapes (2 to 4 s at 256 KiB, inside the 5 s clock) and the link maze are in the hook's timing tests.
+**Root cause:** Each was a reading of the hook against the bar its own earlier round set (bounded time, fail closed, never weaker): a table entry copied from the wrong help text, a library call used where the bound mattered, a lock opened as a data file would be, and a list closed where the risk is open.
+**Severity:** Major
+
