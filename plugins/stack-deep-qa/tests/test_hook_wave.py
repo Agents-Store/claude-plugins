@@ -657,3 +657,204 @@ def subprocess_main(event: dict):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- plan 4, task 2: the safety-core carry-overs of plan 3 (C1 launchers, C3 glued options, C4 `--rootfs`) -------------------------------------------------
+URL_X = "http://203.0.113.9"
+# C1: launchers the plan 3 reviews found unread. `docker stack deploy -c f s` is not here on purpose (pre-flight ruling PF-C24): its image is in a file the hook
+# does not open, so it is listed as unread in the README and the SKILL, not asserted either way.
+LAUNCHERS = ("ctr run img c1 nuclei -u X", "crictl exec c1 nuclei -u X", "lxc exec c1 -- nuclei -u X", "incus exec c1 -- nuclei -u X",
+             "lxc-attach -n c1 -- nuclei -u X", "machinectl shell root@c1 /usr/bin/nuclei -u X", "systemd-nspawn -D /r nuclei -u X",
+             "oc rsh pod nuclei -u X", "podman machine ssh nuclei -u X", "pkexec nuclei -u X", "coproc nuclei -u X",
+             "perf record -o f nuclei -u X", "kubectl create job j --image=projectdiscovery/nuclei -- nuclei -u X",
+             "docker compose up nuclei", "docker run -i alpine sh <<< 'nuclei -u X'")
+
+
+class CarryOverLaunchers(unittest.TestCase):                                   # C1
+    def test_each_launcher_denies_a_scanner_behind_it(self):
+        for command in LAUNCHERS:
+            self.assertIn(verdict(command), ("deny", "ask"), command)          # never allow
+            self.assertEqual(verdict(command), "deny", command)                # and a distinctive name is a deny
+        for command in ("ctr run --rm -t --env A=1 img c1 nuclei -u X", "crictl exec -it c1 nuclei -u X", "lxc exec c1 --env A=1 -- sqlmap -u X",
+                        "lxc --project p exec c1 -- nuclei -u X", "incus exec c1 --cwd /r -- nuclei -u X", "lxc-attach -n c1 -u 0 -- sqlmap -u X",
+                        "machinectl shell -q -E A=1 root@c1 /usr/bin/nuclei -u X", "machinectl -M c1 shell root@c1 nuclei -u X",
+                        "systemd-nspawn -D /r --bind /a:/b -u root --setenv A=1 nuclei -u X", "pkexec --user root nuclei -u X",
+                        "sudo pkexec nuclei -u X", "perf record -F 99 -o f -- nuclei -u X", "coproc env A=1 nuclei -u X",
+                        "oc rsh -c main pod nuclei -u X", "podman machine ssh podman-machine-default nuclei -u X",
+                        "kubectl create job j --image=projectdiscovery/nuclei", "docker compose -f c.yml up -d --build nuclei",
+                        "docker compose start nuclei", "docker compose restart zaproxy", "echo 'nuclei -u X' | docker run -i alpine sh",
+                        "docker exec -i c sh <<< 'nuclei -u X'", "kubectl exec -i p -- sh <<< 'nuclei -u X'", "docker run -i alpine env sh <<< 'nuclei -u X'",
+                        "docker run -i alpine sh <<EOF\nnuclei -u X\nEOF", "timeout 5 -- nuclei -u X", "taskset 1 -- k6 run x"):
+            self.assertIn(verdict(command), ("deny", "ask"), command)
+        for command in ("docker compose up st", "docker compose start zap"):
+            self.assertEqual(verdict(command), "ask", command)                 # an ordinary word asks, as everywhere else
+
+    def test_the_launchers_run_through_the_real_hook_too(self):
+        for command in LAUNCHERS:
+            got, _reason, seconds = run_hook_process(hook_event(command))
+            self.assertEqual(got, "deny", command)
+            self.assertLess(seconds, SECONDS_ALLOWED, command)
+
+    def test_a_launcher_that_runs_nothing_stays_silent(self):
+        for command in ("ctr images ls", "ctr images pull docker.io/library/nuclei:latest", "ctr run --help", "crictl ps", "crictl images", "lxc list",
+                        "lxc launch ubuntu:24.04 nuclei", "lxc info c1", "incus list", "lxc-attach -n c1 -- ls /tmp", "lxc exec c1 -- ls /tmp",
+                        "machinectl list", "machinectl shell root@c1", "machinectl status nuclei", "systemd-nspawn -D /r ls", "pkexec ls", "coproc echo hi",
+                        "perf record -o f ls", "perf list", "oc rsh pod ls", "oc get pods", "podman machine list", "podman machine ssh podman-machine-default ls",
+                        "kubectl create deployment web --image=nginx", "kubectl create secret generic x --from-literal=a=b", "docker compose up",
+                        "docker compose up -d web", "docker compose -f c.yml up --build api", "docker compose logs nuclei", "docker compose ps",
+                        "docker run -i alpine sh <<< 'echo hi'", "docker run -i alpine cat <<< 'nuclei -u X'", "echo 'echo hi' | docker run -i alpine sh",
+                        "docker exec -i c sh -c 'cat' <<< 'echo hi'"):
+            self.assertIsNone(verdict(command), command)
+
+    def test_the_guard_still_runs_each_launcher_through_its_class_rule(self):
+        import shlex
+        import tools
+        for command in LAUNCHERS[:-1]:
+            if "<<<" in command:
+                continue
+            argv = shlex.split(command)
+            self.assertEqual(tools.required_class(argv), "active-scan", argv)
+            guarded = "python3 skills/qa-guard/scripts/qa_guard.py run --class active-scan --target %s -- %s" % (URL_X, command)
+            self.assertIsNone(verdict(guarded), guarded)                      # through the guard the hook leaves it to the guard
+
+    def test_launcher_tables_are_equal(self):
+        import tools
+        self.assertEqual(guard._WRAPPERS, tools._WRAPPERS)
+        self.assertEqual(guard._LAUNCH_SUBCOMMANDS, tools._LAUNCH_SUBCOMMANDS)
+        for name in ("pkexec", "coproc", "lxc-attach", "systemd-nspawn", "ctr", "crictl", "lxc", "incus", "machinectl", "perf"):
+            self.assertIn(name, guard._WRAPPERS, name)
+            self.assertEqual(guard._WRAPPERS[name], tools._WRAPPERS[name], name)
+        self.assertEqual(sorted(guard._LAUNCH_SUBCOMMANDS), ["crictl", "ctr", "incus", "lxc", "machinectl"])
+        for name, words in guard._LAUNCH_SUBCOMMANDS.items():              # a subcommand launcher skips at least its subcommand
+            self.assertGreaterEqual(guard._WRAPPERS[name][1], 1, name)
+            self.assertTrue(words, name)
+
+    def test_tool_of_sees_through_each_launcher_like_the_hook(self):
+        import shlex
+        import tools
+        for command in LAUNCHERS[:-1]:
+            if command.startswith(("oc ", "podman machine", "kubectl", "docker")) or "<<<" in command:
+                continue
+            self.assertEqual(tools.tool_of(shlex.split(command)), "nuclei", command)
+        for command in ("lxc list", "lxc launch ubuntu:24.04 nuclei", "ctr images pull nuclei", "machinectl list"):
+            self.assertNotEqual(tools.tool_of(shlex.split(command)), "nuclei", command)
+
+
+class CarryOverRootfs(unittest.TestCase):                                      # C4
+    def test_two_rootfs_options_deny(self):
+        for engine in ("podman run", "nerdctl run", "docker run", "podman create", "sudo podman run"):
+            for command in ("nuclei -u " + URL_X, "sh -c 'nuclei -u %s'" % URL_X, "bash -c 'sqlmap -u %s'" % URL_X, "timeout 5 nuclei -u " + URL_X):
+                for given in ("--rootfs /a --rootfs /b alpine", "--rootfs /a --rm --rootfs /b alpine", "--rootfs /a --rootfs /b --rootfs /c alpine",
+                              "--rootfs /a --net host --rootfs /b alpine", "--rootfs /a --rootfs /b --privileged alpine"):
+                    text = "%s %s %s" % (engine, given, command)
+                    self.assertEqual(verdict(text), "deny", text)
+
+    def test_every_occurrence_is_read_up_to_the_pass_cap(self):
+        paths = ["/p%d" % n for n in range(guard._MAX_ROOTFS_PASSES)]
+        text = "podman run " + " ".join("--rootfs " + path for path in paths) + " alpine sh -c 'nuclei -u %s'" % URL_X
+        self.assertEqual(verdict(text), "deny", text)                           # the last occurrence of the cap is still read
+        beyond = "podman run " + " ".join("--rootfs " + path for path in paths + ["/q", "/r", "/s"]) + " alpine sh -c 'nuclei -u %s'" % URL_X
+        self.assertIn(verdict(beyond), ("deny", "ask"), beyond)                 # past the cap the look at every word still asks
+        plain = "podman run " + " ".join("--rootfs " + path for path in paths + ["/q"]) + " alpine nuclei -u " + URL_X
+        self.assertEqual(verdict(plain), "deny", plain)
+        for text in ("podman run --rootfs /a --rootfs /b alpine echo hi", "podman run --rootfs /a --rootfs /b alpine ls -l"):
+            self.assertIsNone(verdict(text), text)
+
+    def test_exec_rootfs_is_an_unknown_option_and_asks(self):
+        self.assertNotIn("--rootfs", guard._EXEC_FLAGS_KNOWN)
+        self.assertIn("--rootfs", guard._DOCKER_FLAGS)                          # `run` and `create` still know it
+        for engine in ("docker exec", "podman exec", "nerdctl exec", "docker container exec", "docker compose exec"):
+            self.assertEqual(verdict("%s --rootfs /r c1 sh -c 'nuclei -u %s'" % (engine, URL_X)), "ask", engine)
+            self.assertEqual(verdict("%s --rootfs /r c1 nuclei -u %s" % (engine, URL_X)), "deny", engine)
+            self.assertEqual(verdict("%s --rootfs c1 nuclei -u %s" % (engine, URL_X)), "deny", engine)
+            self.assertEqual(verdict("%s --rootfs /r c1 sqlmap -u %s" % (engine, URL_X)), "deny", engine)
+            self.assertEqual(verdict("%s --rootfs /r c1 k6 run x.js" % engine), "ask", engine)       # an ordinary word asks
+            self.assertEqual(verdict("%s --rootfs /r c1 echo st" % engine), "ask", engine)
+            self.assertIsNone(verdict("%s --rootfs /r c1 echo hi" % engine), engine)
+        self.assertIsNone(verdict("docker exec -it c1 echo hi"))
+        self.assertEqual(verdict("docker exec -it c1 nuclei -u " + URL_X), "deny")
+
+
+class CarryOverGluedOptions(unittest.TestCase):                                # C3
+    def setUp(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.proj = Path(os.path.realpath(tmp.name)) / "proj"
+        (self.proj / ".deep-qa").mkdir(parents=True)
+        (self.proj / "docs").mkdir()
+        (self.proj / ".deep-qa/scope.yml").write_text("targets: []\n")
+        os.symlink("../.deep-qa/scope.yml", self.proj / "docs/notes.md")
+        os.symlink(".deep-qa/scope.yml", self.proj / "mylink")
+        os.symlink("../.deep-qa", self.proj / "docs/x=y")                       # a folder whose name holds an `=`
+        (self.proj / "plain.txt").write_text("x")
+
+    def ask(self, command):
+        return permission(event_for("Bash", self.proj, command=command))
+
+    def test_glued_option_with_equals_before_the_slash(self):
+        for command in ("curl -o=docs/notes.md http://t.example.test/x", "curl -ofoo=docs/notes.md http://t.example.test/x", "wget -O=docs/notes.md u",
+                        "curl -odocs/x=y/scope.yml http://t.example.test/x", "curl -o=docs/x=y/scope.yml u", "tool -vo=docs/x=y/scope.yml u",
+                        "curl -o=./docs/notes.md u", "curl -o=%s u" % (self.proj / "docs/notes.md")):
+            self.assertEqual(self.ask(command), "ask", command)
+        for command in ("curl -o=docs/other.md u", "curl -odocs/x=y/other.yml u", "cat -o=docs/notes.md", "tool -o=", "tool -x=a=b"):
+            self.assertIsNone(self.ask(command), command)
+
+    def test_slashless_multi_letter_glued_value_that_exists_in_cwd(self):
+        for command in ("curl -outmylink http://t.example.test/x", "curl -outputmylink u", "curl -omylink u", "tool -verbosemylink u",
+                        "tool -o=mylink u", "tool -xvfmylink u", "curl -" + "a" * 200 + "mylink u"):
+            self.assertEqual(self.ask(command), "ask", command)
+        for command in ("curl -outplain.txt u", "curl -outmissing u", "tool -xvf", "tool -Wall", "tool -n5 -lm", "tool -la", "cat -outmylink", "grep -nmylink x",
+                        "curl -" + "a" * 300 + "mylinx u"):
+            self.assertIsNone(self.ask(command), command)
+        self.assertEqual(self.ask("curl -" + "a" * 300 + "mylink u"), "ask")          # any suffix counts, so a long option name does not hide the value
+
+    def test_the_suffix_reading_is_bounded_in_work_and_time(self):
+        import unittest.mock
+        word = "-" + "a" * 4000
+        start = time.monotonic()
+        self.assertIsNone(self.ask("tool " + " ".join([word] * 40)))
+        self.assertLess(time.monotonic() - start, 3.0)
+        self.assertEqual(len(guard._glued_values(word, str(self.proj))), 0)
+        calls = []
+        with unittest.mock.patch.object(guard.os.path, "lexists", side_effect=lambda path: calls.append(path) or False):
+            guard._glued_values("-" + "a" * 4000, str(self.proj))
+        self.assertLessEqual(len(calls), guard._MAX_COMPONENT)
+        with unittest.mock.patch.object(guard, "DEADLINE_SECONDS", 0.0):         # the clock is looked at on every glued word
+            self.assertEqual(self.ask("tool -outplain.txt u"), "ask")
+        for text in ("curl " + "-o" + "a" * 4090 + " u", "curl " + ("-o" + "a" * 250 + " ") * 500):
+            got, _reason, seconds = run_hook_process(event_for("Bash", self.proj, command=text))
+            self.assertLess(seconds, SECONDS_ALLOWED, text[:20])
+
+
+class CarryOverNeverWeaker(unittest.TestCase):
+    """What the differential against b6fd46c8 found: a launcher read since then must not take away an ask the old reading gave."""
+
+    def setUp(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.proj = Path(os.path.realpath(tmp.name)) / "proj"
+        (self.proj / ".deep-qa").mkdir(parents=True)
+        (self.proj / "docs").mkdir()
+        (self.proj / ".deep-qa/scope.yml").write_text("targets: []\n")
+        os.symlink("../.deep-qa/scope.yml", self.proj / "docs/notes.md")
+        os.symlink(".deep-qa/scope.yml", self.proj / "mylink")
+
+    def ask(self, command):
+        return permission(event_for("Bash", self.proj, command=command))
+
+    def test_a_guarded_link_after_a_launcher_still_asks(self):
+        for command in ("pkexec docs/notes.md", "pkexec cat docs/notes.md", "coproc -o=mylink x", "coproc docs/notes.md 1", "systemd-nspawn -D /r docs/notes.md",
+                        "lxc-attach -n c1 -- docs/notes.md", "ctr run img c1 docs/notes.md", "perf record -o f docs/notes.md", "timeout 5 -x docs/notes.md",
+                        "pkexec cat .deep-qa/scope.yml", "coproc cat .deep-qa/scope.yml", "machinectl shell root@c1 docs/notes.md",
+                        "lxc exec c1 -- sh -c 'cat x' docs/notes.md", "crictl exec c1 -outmylink"):
+            self.assertEqual(self.ask(command), "ask", command)
+        for command in ("pkexec ls", "coproc echo hi", "lxc list docs/other.md", "perf record -o f ls", "pkexec cat plain.txt"):
+            self.assertIsNone(self.ask(command), command)
+
+    def test_the_equals_form_of_rootfs_is_still_read_as_before(self):
+        for engine in ("podman create", "podman run", "nerdctl run", "docker run"):
+            self.assertEqual(verdict("%s --rootfs=/r x curl http://t.example.test/nuclei" % engine), "deny", engine)
+            self.assertEqual(verdict("%s --rootfs=/r x nuclei -u %s" % (engine, URL_X)), "deny", engine)
+        self.assertIsNone(verdict("podman run --rootfs=/r alpine echo hi"))

@@ -64,6 +64,7 @@ class HookGuard(unittest.TestCase):
 
     def test_every_duplicated_table_equals_the_guards_own(self):                  # ledger 273, M4
         self.assertEqual(guard._WRAPPERS, tools._WRAPPERS)
+        self.assertEqual(guard._LAUNCH_SUBCOMMANDS, tools._LAUNCH_SUBCOMMANDS)
         self.assertEqual(guard._SHELLS, tools.SHELLS)
         self.assertEqual(guard.ATTACK_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
         self.assertEqual(guard.ZAP_IMAGES, frozenset(tools.ZAP_IMAGE_ALIASES))
@@ -223,7 +224,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 63)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 72)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):

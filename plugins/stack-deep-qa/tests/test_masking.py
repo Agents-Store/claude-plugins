@@ -142,6 +142,81 @@ class EscapedSpaces(unittest.TestCase):                                       # 
             self.assertLess(time.process_time() - start, 10.0, text[:20])
 
 
+class MaskingTails(unittest.TestCase):                                        # plan 4, task 2, D1 (plan 3 ledger 464, review focus 3)
+    """Three shapes left their tail visible: a double-quoted value that holds `\\"`, a value continued over a backslash-newline, and URL user-info with an
+    escaped space. Device logs and `adb shell` command lines carry passwords in all three."""
+
+    def check(self, raw, secrets, kept=()):
+        masked = mask_text(raw)
+        for secret in secrets:
+            self.assertNotIn(secret, masked, raw)
+            self.assertNotIn(secret, mask_text_keep_refs(raw), raw)
+        for word in kept:
+            self.assertIn(word, masked, raw)
+        self.assertEqual(mask_text(masked), masked, raw)                                       # a fixed point
+        return masked
+
+    def test_double_quoted_value_with_escaped_quote_is_masked_to_the_end(self):
+        for raw, secrets, kept in (
+                ('curl --password "ab\\"cd efghSECRET" http://x.example.test/', ("efghSECRET", "cd e"), ("http://x.example.test/",)),
+                ('curl --password="ab\\"cd efghSECRET" -v', ("efghSECRET",), ("-v",)),
+                ('tool --token "a\\"b\\"c SECRET9" next', ("SECRET9", "c SEC"), ("next",)),
+                ('curl --api-key "x\\"y z\\" SECRET9" u', ("SECRET9",), (" u",)),
+                ('curl -u "us\\"er:pa ssSECRET" u', ("ssSECRET",), (" u",)),
+                ('tool PASSWORD="my \\"quoted\\" SECRET9" u', ("SECRET9", "quoted"), (" u",)),
+                ('curl --cookie "a\\"b=SECRET123; c=d" u', ("SECRET123",), (" u",)),
+                ('tool --secret "a\\\\" next', (), ("next",))):                  # an escaped backslash ends the string as the shell reads it
+            self.check(raw, secrets, kept)
+        self.assertEqual(mask_text('curl --password "ab\\"cd efghSECRET" http://x.example.test/'), "curl --password *** http://x.example.test/")
+
+    def test_backslash_newline_continues_a_secret_value(self):
+        for raw, secrets, kept in (
+                ("curl --token abcdefSECRET\\\nghijklTAIL next", ("ghijklTAIL",), ("next",)),
+                ("curl --token abcdefSECRET\\\r\nghijklTAIL next", ("ghijklTAIL",), ("next",)),
+                ("TOKEN=abcdefSECRET\\\nghijklTAIL next", ("ghijklTAIL",), ("next",)),
+                ("tool --password a\\\nb\\\nc\\\nTAIL9 next", ("TAIL9",), ("next",)),
+                ("curl -u user:pa\\\nssTAIL9 next", ("ssTAIL9",), ("next",)),
+                ('curl --password "ab\\\ncdTAIL9" next', ("cdTAIL9",), ("next",)),
+                ('PASSWORD="ab\\\ncdTAIL9" next', ("cdTAIL9",), ("next",)),
+                ("Authorization: Bearer abcdef\\\nTAIL9\nnext: visible", ("TAIL9",), ("next: visible",)),
+                ("token: abcdefSECRET\\\nghijklTAIL\nnext: visible", ("ghijklTAIL",), ("next: visible",))):
+            self.check(raw, secrets, kept)
+        self.assertEqual(mask_text("curl --token abcdefSECRET\\\nghijklTAIL next"), "curl --token *** next")
+
+    def test_a_backslash_before_a_line_that_is_not_a_continuation_stays_a_line_end(self):
+        self.assertEqual(mask_text("token: abc\\\\\nnext: visible"), "token: ***\nnext: visible")       # an escaped backslash, then a real line end
+        self.assertEqual(mask_text("TOKEN=abcdef\nnext x"), "TOKEN=***\nnext x")
+
+    def test_url_userinfo_with_an_escaped_space_is_masked(self):
+        for raw, secrets, kept in (
+                ("curl https://user:pa\\ ssSECRET@host.example.test/p", ("ssSECRET", "user:pa"), ("@host.example.test/p",)),
+                ("curl https://us\\@er:passSECRET@host.example.test/p", ("passSECRET", "er:pass"), ("@host.example.test/p",)),
+                ("psql postgresql://u:p\\ w\\ ssSECRET@db.example.test/x", ("ssSECRET",), ("@db.example.test/x",)),
+                ("curl https://user:pa\\\nssSECRET@host.example.test/p", ("ssSECRET",), ("@host.example.test/p",)),
+                ("git clone ssh://git:to\\ ken9@host.example.test/r.git", ("ken9",), ("@host.example.test/r.git",)),
+                ("wss://a\\ b:cSECRET9@h.example.test", ("SECRET9",), ("@h.example.test",))):
+            masked = self.check(raw, secrets, kept)
+            self.assertIn("://***@", masked)
+        self.assertEqual(mask_text("curl https://user:pa\\ ssSECRET@host.example.test/p"), "curl https://***@host.example.test/p")
+
+    def test_the_ordinary_shapes_stay_as_they_were(self):
+        for raw in ("curl https://host.example.test/a@b", "curl https://host.example.test/p?x=1 --user-agent x", "see https://example.test\\ now",
+                    "tool --password", "echo hello world", "ssh://host.example.test/r.git"):
+            self.assertEqual(mask_text(raw), raw, raw)
+        self.assertEqual(mask_text("https://u:p@h.example.test"), "https://***@h.example.test")
+        self.assertEqual(mask_text("curl --password 'a b' next"), "curl --password *** next")
+        self.assertEqual(mask_text('curl --password "a b" next'), "curl --password *** next")
+
+    def test_the_new_readers_are_linear(self):
+        for text in ("curl --password " + '"' + '\\"' * 200000, "curl --password " + '"a\\"' * 100000, "tool --token " + "\\\n" * 200000,
+                     "tool --token " + "a\\\n" * 150000 + "'", "x=" + '"\\"' * 200000, "https://" + "\\ " * 200000, "https://u" + "\\@" * 200000,
+                     ("https://a" + "\\ ") * 50000, "https://" * 50000 + "\\ " * 50000, "token: " + "\\\n" * 200000, "token: " + "a\\\r\n" * 100000,
+                     "--password " + '"' * 200000, "--password " + '"a ' * 100000, "https://" + "\\/" * 200000):
+            start = time.process_time()
+            mask_text(text)
+            self.assertLess(time.process_time() - start, 10.0, text[:24])
+
+
 class AttachedCookieFlag(unittest.TestCase):                                  # task 14 review item 5
     def test_an_attached_cookie_value_is_masked_in_free_text(self):
         for raw, want in (("curl -bsid=abcdef123456 http://x.example.test/", "curl -b*** http://x.example.test/"),

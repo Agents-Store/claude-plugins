@@ -1027,6 +1027,20 @@ class RedactionOfEscapedSpaces(unittest.TestCase):                  # final fix 
         self.assertNotIn("ssSECRET", " ".join(shown))
 
 
+class RedactionOfTails(unittest.TestCase):                         # plan 4, task 2, D1: the ledger and the argv shown to a human
+    def test_the_three_tail_shapes_are_hidden_in_a_logged_argument(self):
+        for argv, tail in ((["sh", "-c", 'curl --password "ab\\"cd efghSECRET" http://x.example.test/'], "efghSECRET"),
+                           (["sh", "-c", "curl --token abcdefSECRET\\\nghijklTAIL next"], "ghijklTAIL"),
+                           (["curl", "https://user:pa\\ ssSECRET@host.example.test/p"], "ssSECRET"),
+                           (["adb", "shell", "su -c 'curl https://u:p\\ w\\ ssSECRET@h.example.test/'"], "ssSECRET"),
+                           (["tool", 'PASSWORD="my \\"q\\" SECRET9"', "next"], "SECRET9")):
+            shown = qa_guard.redact_argv(argv)
+            self.assertNotIn(tail, " ".join(shown), argv)
+            self.assertEqual(len(shown), len(argv))
+            self.assertEqual(qa_guard.redact_argv(shown), shown, argv)                 # what was written down is masked again to the same text
+        self.assertEqual(qa_guard.redact_argv(["curl", "https://user:pa\\ ssSECRET@host.example.test/p"]), ["curl", "https://***@host.example.test/p"])
+
+
 class RedactionByName(unittest.TestCase):                           # I6, R83
     def test_a_long_flag_whose_name_holds_a_sensitive_stem_hides_its_value(self):
         for flag in ["--client-secret", "--auth", "--oauth2-bearer", "--x-api-key", "--Session-Cookie", "--proxy-user",

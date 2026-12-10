@@ -29,7 +29,7 @@ SECRET_FLAGS_LONG = frozenset(("--header", "--user", "--password", "--pass", "--
                                "--secret", "--cookie"))
 _SENSITIVE = r"(?:token|secret|passw|key|auth|cookie|session)"
 _NAME_RE = re.compile(_SENSITIVE, re.IGNORECASE)
-_SCHEME_AUTH_RE = re.compile(r"\b(Bearer|Basic)(\s+)([^\s\"',;]+)", re.IGNORECASE)
+_SCHEME_AUTH_RE = re.compile(r"\b(Bearer|Basic)(\s+)((?:\\\r?\n|[^\s\"',;])+)", re.IGNORECASE)    # a backslash-newline continues the credential
 # A reference to a value that lives elsewhere: `${NAME}` (environment) or `{{name}}` (template). Only
 # `mask_text_keep_refs` leaves one visible, and only when it is the whole value.
 _REF = r"(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{\{[A-Za-z_][A-Za-z0-9_.-]*\}\})"
@@ -38,7 +38,9 @@ _REF_USERINFO_RE = re.compile(r"%s(?::%s)?" % (_REF, _REF))
 _REF_VALUE_RE = re.compile(r"(?:(?:bearer|basic|token|digest)[ \t]+)?%s" % _REF, re.IGNORECASE)
 # `redact_text` also runs on agent-written text of up to a megabyte, so every pattern below starts only
 # where a run of its characters starts and scans each run once (linear time on hostile input).
-_USERINFO_RE = re.compile(r"(?<![a-z0-9+.-])([a-z0-9+.-]+://)[^/?#\s@]*@", re.IGNORECASE)
+# User-info is read up to the first unescaped `@`: a backslash escapes the next character (an escaped space or `@`, a backslash-newline), which is how a
+# shell reads it, so a password with an escaped space does not end the user-info early and leave its tail visible.
+_USERINFO_RE = re.compile(r"(?<![a-z0-9+.-])([a-z0-9+.-]+://)(?:\\[\s\S]|[^/?#\s@\\])*@", re.IGNORECASE)
 _QUERY_NAME_RE = re.compile(r"(?<![^=&#\s])(?=[^=&#\s]*?%s)([^=&#\s]*)=" % _SENSITIVE, re.IGNORECASE)
 _QUERY_VALUE_RE = re.compile(r"[^&#\s]*")
 
@@ -124,8 +126,10 @@ def redact_text(text: str) -> str:
 # Every pattern here is linear on hostile text of up to MAX_INPUT_BYTES: it starts only where a run of its
 # characters starts, and a failed scan consumes what it scanned. Pair names are found by `_STEM_RUN_RE`
 # (a run of name characters that holds a sensitive stem), never by a pattern that scans before the stem.
-# One shell word: quoted segments, backslash escapes (`\ ` is a space inside the word) and bare characters, so a value glued to other text is masked whole.
-_FLAG_VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|\\[^\n]|\S)+"""
+# One backslash escape: `\\ ` is a space inside the word, `\\"` a quote, and a backslash before a line break (`\\` then LF or CR LF) continues the word.
+_ESC = r"\\(?:\r?\n|[^\n])"
+# One shell word: quoted segments (a double-quoted one may hold `\\"`), backslash escapes and bare characters, so a value glued to other text is masked whole.
+_FLAG_VALUE = r"""(?:"(?:[^"\\\n]|%s)*"|'[^'\n]*'|%s|\S)+""" % (_ESC, _ESC)
 # Header flags carry `Name: value` text that the pair shapes already cover.
 _LONG_FLAGS = "|".join(re.escape(f) for f in sorted(SECRET_FLAGS_LONG - {"--header"}))
 # `-b` (curl's cookie flag) is a secret flag only as a whole word: `ffuf -bs 5` and `-b2` are other tools' flags. Its value is the next
@@ -138,11 +142,12 @@ _SHORT_FLAG_RE = re.compile(r"(?<![\w-])(%s)((?:[ \t]*)(?:=[ \t]*)?)(%s)" % (_AT
 _WORD_FLAG_RE = re.compile(r"(?<![\w-])(-b)((?:[ \t]+(?:=[ \t]*)?)|(?:=[ \t]*))(%s)" % _FLAG_VALUE)
 _STEM_RUN_RE = re.compile(r"(?<![\w.-])(?=[\w.-]*?%s)[\w.-]+" % _SENSITIVE, re.IGNORECASE)
 _AFTER_NAME_RE = re.compile(r"""(["']?)[ \t]*([:=])[ \t]*""")
-_QUOTED_VALUE_RES = {'"': re.compile(r'"(?:[^"\\\n]|\\.)*"'), "'": re.compile(r"'(?:[^'\\\n]|\\.)*'")}
+_QUOTED_VALUE_RES = {'"': re.compile(r'"(?:[^"\\\n]|%s)*"' % _ESC), "'": re.compile(r"'(?:[^'\\\n]|%s)*'" % _ESC)}
 # The text of a header up to the quote that wraps it: an escaped character never ends it, a line break does.
 _WRAPPED_RES = {q: re.compile(r"(?:[^%s\\\r\n]|\\[^\r\n])*" % q) for q in "\"'"}
-_TOKEN_RE = re.compile(r"""(?:\\[^\n]|[^\s,;&"'}\]])+""")
-_EOL_RE = re.compile(r"[\r\n]")
+_TOKEN_RE = re.compile(r"""(?:%s|[^\s,;&"'}\]])+""" % _ESC)
+# The end of a line of text, where a backslash before the line break continues the line (the value of an unquoted `Name: value` header).
+_LINE_RE = re.compile(r"(?:[^\r\n\\]|\\\r?\n|\\[^\r\n]|\\(?![\s\S]))*")
 MASK = "***"
 KEPT_VALUES = ("true", "false", "null")
 
@@ -158,8 +163,7 @@ def _mask_flag(m: "re.Match[str]", refs: bool = False) -> str:
 
 
 def _eol(text: str, start: int) -> int:
-    m = _EOL_RE.search(text, start)
-    return m.start() if m else len(text)
+    return _LINE_RE.match(text, start).end()           # type: ignore[union-attr]
 
 
 def _bracket_end(text: str, j: int) -> int:

@@ -218,6 +218,38 @@ _WRAPPERS: Dict[str, Tuple[FrozenSet[str], int]] = {
     "chronic": (frozenset(), 0),
     "ssh-agent": (frozenset(("-a", "-E", "-P", "-t")), 0),
     "dbus-launch": (frozenset(), 0),
+    # launchers the plan 3 reviews found unread (plan 4, task 2, carry-over C1); their options are from their manual pages (`ctr` from its own `--help`, 2.2.5), not from a binary: an
+    # option that is in no table is read as a flag, and a launcher that is not listed stays outside the hook (README)
+    "pkexec": (frozenset(("-u", "--user")), 0),
+    "coproc": (frozenset(), 0),
+    "lxc-attach": (frozenset(("-n", "--name", "-P", "--lxcpath", "-f", "--rcfile", "-s", "--namespaces", "-u", "--uid", "-g", "--gid", "-a", "--arch",
+                              "-v", "--set-var", "--keep-var", "-o", "--logfile", "-l", "--logpriority", "-L", "--pty-log")), 0),
+    "systemd-nspawn": (frozenset(("-D", "--directory", "--template", "-i", "--image", "--oci-bundle", "--root-hash", "--root-hash-sig", "--verity-data",
+                                  "--pivot-root", "--chdir", "-u", "--user", "-M", "--machine", "--hostname", "--uuid", "--slice", "--property",
+                                  "--personality", "--private-users", "--private-users-ownership", "--kill-signal", "--settings", "--network-interface",
+                                  "--network-macvlan", "--network-ipvlan", "--network-veth-extra", "--network-bridge", "--network-zone", "-p", "--port",
+                                  "--capability", "--drop-capability", "--system-call-filter", "--rlimit", "--oom-score-adjust", "--cpu-affinity",
+                                  "--resolv-conf", "--timezone", "--link-journal", "--bind", "--bind-ro", "--tmpfs", "--overlay", "--overlay-ro", "-E",
+                                  "--setenv", "--set-credential", "--load-credential", "--console", "--bind-user", "--user-namespace-ownership")), 0),
+    # subcommand launchers: the command stands after the subcommand (`_LAUNCH_SUBCOMMANDS`) and its positional words (the count includes the subcommand),
+    # with their own options between them
+    "ctr": (frozenset(("-a", "--address", "-n", "--namespace", "--timeout", "--connect-timeout", "--log-uri", "--fifo-dir", "--cgroup", "--platform",
+                       "--uidmap", "--gidmap", "--cpus", "--cpu-shares", "--cpuset-cpus", "--cpuset-mems", "--runtime", "--runtime-config-path",
+                       "--runc-binary", "--runc-root", "--snapshotter", "--snapshotter-label", "--config", "-c", "--cwd", "--env", "--env-file",
+                       "--label", "--annotation", "--mount", "--sandbox", "--with-ns", "--pid-file", "--gpus", "--memory-limit", "--cap-add",
+                       "--cap-drop", "--seccomp-profile", "--apparmor-default-profile", "--apparmor-profile", "--blockio-config-file",
+                       "--blockio-class", "--rdt-class", "--hostname", "--user", "-u", "--cpu-quota", "--cpu-period", "--rootfs-propagation",
+                       "--device")), 3),
+    "crictl": (frozenset(("-c", "--config", "-r", "--runtime-endpoint", "--image-endpoint", "--timeout")), 2),
+    "lxc": (frozenset(("--project", "--env", "--user", "--group", "--cwd", "--mode")), 2),
+    "incus": (frozenset(("--project", "--env", "--user", "--group", "--cwd", "--mode")), 2),
+    "machinectl": (frozenset(("-H", "--host", "-M", "--machine", "-p", "--property", "-E", "--setenv", "--uid", "--working-directory", "-s", "--signal",
+                              "-o", "--output", "-n", "--lines")), 2),
+}
+# subcommand launchers of `_WRAPPERS`: the words that start a command (the first positional word); any other subcommand (`lxc list`, `ctr images ls`) runs none
+_READ_SINCE_PLAN4: FrozenSet[str] = frozenset(("pkexec", "coproc", "lxc-attach", "systemd-nspawn", "ctr", "crictl", "lxc", "incus", "machinectl"))   # not wrappers at b6fd46c8
+_LAUNCH_SUBCOMMANDS: Dict[str, FrozenSet[str]] = {
+    "ctr": frozenset(("run",)), "crictl": frozenset(("exec",)), "lxc": frozenset(("exec",)), "incus": frozenset(("exec",)), "machinectl": frozenset(("shell",)),
 }
 _NPX_VALUE = frozenset(("-p", "--package"))
 _NPX_CALL = _NPX_VALUE | frozenset(("-c", "--call"))
@@ -263,12 +295,15 @@ _DOCKER_FLAGS = frozenset((
     "--oom-kill-disable", "--privileged", "--read-only", "--rm", "--sig-proxy", "--use-api-socket", "--replace", "--read-only-tmpfs", "--no-hosts",
     "--rmi", "--rootfs", "--env-host", "--disable-content-trust", "--http-proxy", "--no-tty", "--no-TTY", "-T", "--build", "--no-build", "--no-deps",
     "--service-ports", "--use-aliases", "--remove-orphans", "--quiet-pull", "--interactive", "--detach"))
+_EXEC_FLAGS_KNOWN = _DOCKER_FLAGS - frozenset(("--rootfs",))            # `docker|podman|nerdctl exec` has no `--rootfs`
+_MAX_ROOTFS_PASSES = 8                                                  # `--rootfs` occurrences of one `run` that are read again
 _ENGINES = frozenset(("docker", "podman", "nerdctl"))
 _EXEC_VALUE = frozenset(("-e", "--env", "--env-file", "-u", "--user", "-w", "--workdir", "--detach-keys", "--index"))
 _COMPOSE_VALUE = frozenset(("-f", "--file", "-p", "--project-name", "--profile", "--env-file", "--project-directory", "--ansi", "--parallel",
                             "--progress"))
 _COMPOSE_RUN_VALUE = _DOCKER_VALUE | frozenset(("--env-from-file", "--index"))
-_KUBECTL_WORDS = frozenset(("exec", "run", "debug", "attach"))
+_COMPOSE_STARTERS = frozenset(("up", "start", "restart", "create"))      # `compose SUBCOMMAND SERVICE...` starts services by name
+_KUBECTL_WORDS = frozenset(("exec", "run", "debug", "attach", "create", "rsh"))
 _URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _SSH_VALUE = frozenset(("-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p",
                         "-Q", "-R", "-S", "-W", "-w"))
@@ -341,6 +376,16 @@ def _scan_options(words: List[str], i: int, value_opts: FrozenSet[str]
         else:
             i += 1
     return i, found
+
+
+def _skip_positional(words: List[str], j: int, value_opts: FrozenSet[str], count: int) -> int:
+    """The index of the command that follows `count` positional words of a launcher, from `words[j]` (the first of them): the options that stand
+    between and after them are skipped too (`perf record -o FILE COMMAND`, `lxc exec c1 --env A=1 -- COMMAND`). Linear."""
+    for _ in range(count):
+        if j >= len(words):
+            break
+        j = _scan_options(words, j + 1, value_opts)[0]
+    return j
 
 
 def _package_tool(spec: str) -> str:
@@ -446,7 +491,7 @@ def _drop_redirects(words: List[str]) -> List[str]:
 
 class _Peel:
     """What one segment really runs, after the wrappers."""
-    __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name", "module", "suspect")
+    __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name", "module", "suspect", "opaque")
 
     def __init__(self) -> None:
         self.name: Optional[str] = None            # lower-case basename of the program that runs
@@ -460,6 +505,7 @@ class _Peel:
         self.consent_name: Optional[str] = None    # `provision.py` for `python -m provision` (the script a module stands for)
         self.module: Optional[str] = None          # the module of `python -m MODULE`, as typed
         self.suspect = False                       # an option the reader does not know stands before words that name an ambiguous scanner: ask
+        self.opaque: Optional[List[str]] = None    # the words the previous reading took for the arguments of the program (a launcher read since b6fd46c8): path words stay judged
 
 
 def _uv_run_command(words: List[str], i: int) -> Optional[int]:
@@ -545,7 +591,15 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
             if name == "command" and any(words[k] in ("-v", "-V") for k in range(i + 1, j)):
                 p.name, p.words = "command", words[i:]
                 return p
-            j += positional
+            if name in _LAUNCH_SUBCOMMANDS and not (j < len(words) and words[j] in _LAUNCH_SUBCOMMANDS[name]):
+                p.name, p.words = name, words[i:]                               # `lxc list`, `ctr images ls`: no command follows
+                return p
+            skipped = j + positional
+            j = _skip_positional(words, j, value_opts, positional)
+            if p.opaque is None and (name in _READ_SINCE_PLAN4 or j != skipped):
+                # a launcher that was no wrapper before, or options between its positional words that were taken for the command: the previous reading took
+                # the words from there on for the arguments of one program, so path words among them are still judged as such (never weaker)
+                p.opaque = words[i if name in _READ_SINCE_PLAN4 else min(skipped, len(words)):]
             if j >= len(words):
                 p.name, p.words = name, words[i:]
                 return p
@@ -725,21 +779,31 @@ def _engine_run(words: List[str], start: int, p: _Peel, value_opts: FrozenSet[st
             p.children.append([entrypoint] + command)
         if command:
             p.children.append(command)
-    rootfs = [after for option, _value, _first, after in options if option == "--rootfs"]
-    if rootfs and not nested:
+    if not nested and any(option == "--rootfs" for option, _value, _first, _after in options):
         # podman and nerdctl: `--rootfs` is a flag, and the word after it is the root file system, where options stop. Docker has no such flag,
         # and the first wave read that word as the option's value: every such reading is kept (the word skipped, the rest read as options,
-        # image and command), so a form that was denied stays denied, and every word after it is looked at as well.
-        for after in rootfs[:8]:
-            _engine_run(words, after + 1, p, value_opts, flag_opts, True)
+        # image and command), so a form that was denied stays denied, and every word after it is looked at as well. Every occurrence is read, not
+        # only those before the first path (`--rootfs /a --rootfs /b IMAGE sh -c 'nuclei ...'`), the first `_MAX_ROOTFS_PASSES` of them; the rest
+        # reach the look at every word below.
+        passes = 0
+        for index in range(start, len(words)):
+            if words[index] == "--rootfs" or words[index].startswith("--rootfs="):
+                if passes >= _MAX_ROOTFS_PASSES:
+                    break
+                passes += 1
+                _check_deadline()
+                _engine_run(words, index + 2, p, value_opts, flag_opts, True)
+                if words[index] != "--rootfs":                   # `--rootfs=/r` carries its own path: the command may start right after it
+                    _engine_run(words, index + 1, p, value_opts, flag_opts, True)
         _distrust(p, words[start:])
     if unknown:
         _distrust(p, words[start:])
 
 
 def _engine_exec(words: List[str], start: int, p: _Peel) -> None:
-    """`exec [options] CONTAINER COMMAND [ARG...]` (and `compose exec [options] SERVICE COMMAND...`): the command is read like any other."""
-    j, _options, unknown = _walk_options(words, start, _EXEC_VALUE, _DOCKER_FLAGS)
+    """`exec [options] CONTAINER COMMAND [ARG...]` (and `compose exec [options] SERVICE COMMAND...`): the command is read like any other. `exec` has no
+    `--rootfs` (it is a flag of `run` in podman and nerdctl): there it is an option the reader does not know, so it looks at every word."""
+    j, _options, unknown = _walk_options(words, start, _EXEC_VALUE, _EXEC_FLAGS_KNOWN)
     if j + 1 < len(words):
         p.children.append(words[j + 1:])
     if unknown:
@@ -753,6 +817,8 @@ def _compose(words: List[str], start: int, p: _Peel) -> None:
         _engine_run(words, j + 1, p, _COMPOSE_RUN_VALUE, _DOCKER_FLAGS)
     elif j < len(words) and words[j] == "exec":
         _engine_exec(words, j + 1, p)
+    elif j < len(words) and words[j] in _COMPOSE_STARTERS:
+        _distrust(p, words[j + 1:])                       # `compose up nuclei`: a service named like a scanner starts it (the image is in the file)
     elif any(word in ("run", "exec") for word in words[j:]):
         _distrust(p, words[j:])
 
@@ -771,6 +837,8 @@ def _container(words: List[str], i: int, p: _Peel) -> None:
         _engine_exec(words, j + 1, p)
     elif sub == "compose":
         _compose(words, j + 1, p)
+    elif sub == "machine" and j + 1 < len(words) and words[j + 1] == "ssh":
+        _distrust(p, words[j + 2:])                       # `podman machine ssh [NAME] COMMAND...`: the machine's name is optional, so every word counts
     elif any(word in ("run", "create", "exec", "compose") for word in words[j:]):      # a global option the table lacks put the subcommand out of reach
         _distrust(p, words[j:])
 
@@ -787,7 +855,7 @@ def _kubectl(words: List[str], i: int, p: _Peel) -> None:
         head = words[i + 1:cut]
     else:
         head = rest
-        if "exec" in head:                                    # the old form without `--`: the command is not marked, so every word counts
+        if "exec" in head or "rsh" in head:                   # the old form without `--` (`oc rsh POD COMMAND`): the command is not marked, so every word counts
             _distrust(p, head)
     for index, word in enumerate(head):
         image = word[len("--image="):] if word.startswith("--image=") else (head[index + 1] if word == "--image" and index + 1 < len(head) else None)
@@ -995,6 +1063,20 @@ def _reads_script_from_stdin(peel: _Peel) -> bool:
     return False
 
 
+def _container_reads_stdin(peel: _Peel, budget: List[int], shells_only: bool) -> bool:
+    """Whether a command a segment hands to a container or a remote host (`docker run -i alpine sh`, `docker exec -i c sh`, `kubectl exec -i p -- sh`) is a
+    shell, or with `shells_only` False also `python`, that takes its program from standard input: the text the segment's here-string, heredoc or pipe
+    feeds it is then a script, read as the shell inside the container reads it. Every child command is peeled once, charged."""
+    for child in peel.children:
+        _charge(budget, len(child) + 1)
+        inner = _peel(child, budget)
+        if inner.name in _SHELLS and _reads_stdin(inner.words):
+            return True
+        if not shells_only and _reads_script_from_stdin(inner):
+            return True
+    return False
+
+
 def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
     """Read `command`. With `net`, a text the tokenizer stops on (an unclosed quote, group or trailing backslash) is
     also read line by line like a heredoc text body, comments ignored: a line that starts with a scanner asks (ruling T4-r6)."""
@@ -1032,7 +1114,7 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                 if key not in reads_stdin:
                     _charge(budget, len(words) + 1)
                     peel = peeled.get(key)
-                    reads_stdin[key] = peel is not None and _reads_script_from_stdin(peel)
+                    reads_stdin[key] = peel is not None and (_reads_script_from_stdin(peel) or _container_reads_stdin(peel, budget, False))
                 return reads_stdin[key]
 
             def stdin_shell(words: List[str]) -> bool:
@@ -1040,7 +1122,8 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                 if key not in reads_shell:
                     _charge(budget, len(words) + 1)
                     peel = peeled.get(key)
-                    reads_shell[key] = peel is not None and peel.name in _SHELLS and _reads_stdin(peel.words)
+                    reads_shell[key] = peel is not None and ((peel.name in _SHELLS and _reads_stdin(peel.words))
+                                                             or _container_reads_stdin(peel, budget, True))
                 return reads_shell[key]
             for words in found:
                 _charge(budget, len(words) + 1)
@@ -1289,12 +1372,16 @@ _MAX_QUOTED = 8
 
 
 _MAX_GLUED = 16                    # starting points tried in one glued option word
+_MAX_COMPONENT = 255               # the longest file name the kernel opens: a slashless suffix longer than this names nothing
 
 
 def _glued_values(word: str, cwd: object) -> List[Tuple[str, bool]]:
-    """The paths that a value glued to a short option may be: for `-oPATH` and `-outPATH` every suffix that starts within the first
-    `_MAX_GLUED` characters and holds a `/` (the option's own letters are not told apart from the path's first ones), and the one after
-    the first letter when it names something that exists in `cwd` (`-onotes`). A suffix with whitespace, `$`, a glob or a bracket is no path."""
+    """The paths that a value glued to a short option may be (`-oPATH`, `-outPATH`, `-o=PATH`; the option's own letters are not told apart from the
+    path's first ones). A word with a `/`: every suffix that starts within the first `_MAX_GLUED` characters and holds that `/` (a suffix with
+    whitespace, `$`, a glob or a bracket is no path). A word without one: every suffix that names something that exists in `cwd` (`-onotes`,
+    `-outmylink`; one that starts at the second character is the shortest option, the longest starts `_MAX_COMPONENT` characters from the end, since a
+    longer name cannot exist). The caller bounds the word (4096 characters) and the clock; this reads at most `_MAX_GLUED` suffixes of a word with a
+    slash and `_MAX_COMPONENT` of one without."""
     found: List[Tuple[str, bool]] = []
     if "/" in word:
         slash = word.index("/")
@@ -1303,9 +1390,10 @@ def _glued_values(word: str, cwd: object) -> List[Tuple[str, bool]]:
             if tail and _SHAPE_BAD_RE.search(tail) is None:
                 found.append((tail, False))
     elif isinstance(cwd, str) and os.path.isabs(cwd):
-        tail = word[2:]
-        if _SHAPE_BAD_RE.search(tail) is None and os.path.lexists(os.path.join(cwd, tail)):
-            found.append((tail, False))
+        for start in range(max(2, len(word) - _MAX_COMPONENT), len(word)):
+            tail = word[start:]
+            if _SHAPE_BAD_RE.search(tail) is None and os.path.lexists(os.path.join(cwd, tail)):
+                found.append((tail, False))
     return found
 
 
@@ -1315,15 +1403,21 @@ def _generic_paths(peel: _Peel, cwd: object = None) -> List[Tuple[str, bool]]:
     `--option=PATH` value too, a value glued to a short option (`-oPATH`, `-outPATH`) when what follows looks like a path (it holds a `/`, or names
     something that exists in `cwd`), and a quoted path inside a word (`python3 -c "open('PATH', 'w')"`, at most eight a word). A word with whitespace, `$`,
     a glob or a bracket is not a path the hook can read, a URL is not one, and a word over 4096 characters cannot name anything."""
+    return _generic_words(peel.words[1:], cwd)
+
+
+def _generic_words(operands: List[str], cwd: object = None) -> List[Tuple[str, bool]]:
+    """`_generic_paths` for the operands of one program, given as words."""
     found: List[Tuple[str, bool]] = []
-    for word in peel.words[1:]:
+    for word in operands:
         if len(word) > _MAX_PATH_WORD or "://" in word:
             continue
         if word.startswith("-"):
             _name, eq, value = word.partition("=")
             if eq and value and _SHAPE_BAD_RE.search(value) is None:
                 found.append((value, False))
-            elif not eq and not word.startswith("--") and len(word) > 2:
+            if not word.startswith("--") and len(word) > 2:           # `-o=PATH` and `-oa=b/PATH` as well: the text after the first `=` is one reading, not the only one
+                _check_deadline()
                 found.extend(_glued_values(word, cwd))
             continue
         if _SHAPE_BAD_RE.search(word) is None:
@@ -1441,6 +1535,8 @@ def _writes_guarded_state(scan: "_Scan", event: Dict[str, object]) -> bool:
                 targets.extend(_generic_paths(peel, cwd))
         elif peel.name is not None and peel.name not in _QUIET and not _is_read_only(peel):
             targets.extend(_generic_paths(peel, cwd))
+        if peel.opaque is not None:
+            targets.extend(_generic_words(peel.opaque[1:], cwd))
     for word, whole in targets:
         if whole and _ancestor_text(word):
             return True
@@ -1542,7 +1638,7 @@ def _touches(scan: _Scan) -> bool:
                     return True
                 mentioned = True
             redirected = False
-        if mentioned and not _is_read_only(peel):
+        if mentioned and (peel.opaque is not None or not _is_read_only(peel)):
             return True
     return any(_embedded_guarded(text) for text in scan.unreadable)
 

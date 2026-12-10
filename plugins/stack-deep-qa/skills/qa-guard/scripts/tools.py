@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import sys
 from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 CLASS_RANK = {"observe": 0, "mutate": 1, "active-scan": 2, "exploit": 3}
@@ -124,6 +126,37 @@ _WRAPPERS = {
     "chronic": (frozenset(), 0),
     "ssh-agent": (frozenset(("-a", "-E", "-P", "-t")), 0),
     "dbus-launch": (frozenset(), 0),
+    # launchers the plan 3 reviews found unread (plan 4, task 2, carry-over C1); their options are from their manual pages (`ctr` from its own `--help`, 2.2.5), not from a binary: an
+    # option that is in no table is read as a flag, and a launcher that is not listed stays outside the hook (README)
+    "pkexec": (frozenset(("-u", "--user")), 0),
+    "coproc": (frozenset(), 0),
+    "lxc-attach": (frozenset(("-n", "--name", "-P", "--lxcpath", "-f", "--rcfile", "-s", "--namespaces", "-u", "--uid", "-g", "--gid", "-a", "--arch",
+                              "-v", "--set-var", "--keep-var", "-o", "--logfile", "-l", "--logpriority", "-L", "--pty-log")), 0),
+    "systemd-nspawn": (frozenset(("-D", "--directory", "--template", "-i", "--image", "--oci-bundle", "--root-hash", "--root-hash-sig", "--verity-data",
+                                  "--pivot-root", "--chdir", "-u", "--user", "-M", "--machine", "--hostname", "--uuid", "--slice", "--property",
+                                  "--personality", "--private-users", "--private-users-ownership", "--kill-signal", "--settings", "--network-interface",
+                                  "--network-macvlan", "--network-ipvlan", "--network-veth-extra", "--network-bridge", "--network-zone", "-p", "--port",
+                                  "--capability", "--drop-capability", "--system-call-filter", "--rlimit", "--oom-score-adjust", "--cpu-affinity",
+                                  "--resolv-conf", "--timezone", "--link-journal", "--bind", "--bind-ro", "--tmpfs", "--overlay", "--overlay-ro", "-E",
+                                  "--setenv", "--set-credential", "--load-credential", "--console", "--bind-user", "--user-namespace-ownership")), 0),
+    # subcommand launchers: the command stands after the subcommand (`_LAUNCH_SUBCOMMANDS`) and its positional words (the count includes the subcommand),
+    # with their own options between them
+    "ctr": (frozenset(("-a", "--address", "-n", "--namespace", "--timeout", "--connect-timeout", "--log-uri", "--fifo-dir", "--cgroup", "--platform",
+                       "--uidmap", "--gidmap", "--cpus", "--cpu-shares", "--cpuset-cpus", "--cpuset-mems", "--runtime", "--runtime-config-path",
+                       "--runc-binary", "--runc-root", "--snapshotter", "--snapshotter-label", "--config", "-c", "--cwd", "--env", "--env-file",
+                       "--label", "--annotation", "--mount", "--sandbox", "--with-ns", "--pid-file", "--gpus", "--memory-limit", "--cap-add",
+                       "--cap-drop", "--seccomp-profile", "--apparmor-default-profile", "--apparmor-profile", "--blockio-config-file",
+                       "--blockio-class", "--rdt-class", "--hostname", "--user", "-u", "--cpu-quota", "--cpu-period", "--rootfs-propagation",
+                       "--device")), 3),
+    "crictl": (frozenset(("-c", "--config", "-r", "--runtime-endpoint", "--image-endpoint", "--timeout")), 2),
+    "lxc": (frozenset(("--project", "--env", "--user", "--group", "--cwd", "--mode")), 2),
+    "incus": (frozenset(("--project", "--env", "--user", "--group", "--cwd", "--mode")), 2),
+    "machinectl": (frozenset(("-H", "--host", "-M", "--machine", "-p", "--property", "-E", "--setenv", "--uid", "--working-directory", "-s", "--signal",
+                              "-o", "--output", "-n", "--lines")), 2),
+}
+# subcommand launchers of `_WRAPPERS`: the words that start a command (the first positional word); any other subcommand (`lxc list`, `ctr images ls`) runs none
+_LAUNCH_SUBCOMMANDS: Dict[str, FrozenSet[str]] = {
+    "ctr": frozenset(("run",)), "crictl": frozenset(("exec",)), "lxc": frozenset(("exec",)), "incus": frozenset(("exec",)), "machinectl": frozenset(("shell",)),
 }
 
 # package runners -> options that take a value
@@ -225,6 +258,16 @@ def _scan_options(words: List[str], i: int, value_opts: FrozenSet[str]) -> Tuple
 def _skip_options(words: List[str], i: int, value_opts: FrozenSet[str]) -> int:
     """Index after the leading options of `words[i:]`; see `_scan_options`."""
     return _scan_options(words, i, value_opts)[0]
+
+
+def _skip_positional(words: List[str], j: int, value_opts: FrozenSet[str], count: int) -> int:
+    """The index of the command that follows `count` positional words of a launcher, from `words[j]` (the first of them): the options that stand
+    between and after them are skipped too (`perf record -o FILE COMMAND`, `lxc exec c1 --env A=1 -- COMMAND`). Linear."""
+    for _ in range(count):
+        if j >= len(words):
+            break
+        j = _scan_options(words, j + 1, value_opts)[0]
+    return j
 
 
 _WORD_SPECIAL_RE = re.compile(r"[\s'\"\\]")
@@ -433,7 +476,9 @@ def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
                 j = _skip_options(words, i + 1, value_opts)
             if name == "command" and any(w in ("-v", "-V") for w in words[i + 1:j]):
                 return name, i, rewritten
-            j += positional
+            if name in _LAUNCH_SUBCOMMANDS and not (j < len(words) and words[j] in _LAUNCH_SUBCOMMANDS[name]):
+                return name, i, rewritten                  # `lxc list`, `ctr images ls`: no command follows
+            j = _skip_positional(words, j, value_opts, positional)
             if j >= len(words):
                 return name, i, rewritten
             i = j
@@ -540,8 +585,40 @@ def _is_plugin_script(word: str) -> bool:
 # [flags made only of the letters below] <the importer's exact path> ARGS...` or the importer run directly. No wrapper, no `NAME=value` prefix, no
 # flag that takes a value (`-W`, `-X`, `-c`, `-m`, alone or at the end of a cluster), no `--option`: each of those lets another file run while this
 # model reads the importer as the program.
-_PYTHON_PROGRAM_RE = re.compile(r"python[0-9]*(?:\.[0-9]+)?")
+_PYTHON_PROGRAM_RE = re.compile(r"python(?:3(?:\.[0-9]+)?)?")        # `python`, `python3`, `python3.N`: not `python2`, not `pythonw`, not `py`
 _PYTHON_PLAIN_FLAGS = frozenset("BbdEIiOPqRsSuvx")
+
+
+def _plugin_interpreters() -> FrozenSet[str]:
+    """The real paths of the interpreters the plugin itself would run: the one this process runs on, and what `python`, `python3` and `python3.N`
+    (this process's minor version) resolve to on `PATH`."""
+    names = ["python", "python3", "python3.%d" % sys.version_info[1]]
+    found = set()
+    for candidate in [sys.executable] + [shutil.which(name) or "" for name in names]:
+        if candidate:
+            try:
+                found.add(os.path.realpath(candidate))
+            except (OSError, ValueError):
+                continue
+    return frozenset(found)
+
+
+def is_plugin_python(word: str) -> bool:
+    """Whether `word`, the first word of a command, names the Python interpreter the importer relaxation may trust: a bare `python`, `python3` or
+    `python3.N` (looked up on `PATH`, as the plugin's own scripts are started), or an absolute path whose last component is one of those and whose
+    real path is the interpreter the plugin itself would run (`_plugin_interpreters`). `python2`, a relative path (`./python3`, `../python3`) and
+    any other absolute path (`/tmp/evil/python3`) are not: an agent-written file of that name would otherwise run in place of Python and read the
+    importer's name as data. A word over `_MAX_PATH_WORD` characters is none (no path call runs on it)."""
+    if not isinstance(word, str) or not word or len(word) > _MAX_PATH_WORD:
+        return False
+    if "/" not in word and "\\" not in word:
+        return _PYTHON_PROGRAM_RE.fullmatch(word) is not None
+    if not word.startswith("/") or _PYTHON_PROGRAM_RE.fullmatch(word.rsplit("/", 1)[-1]) is None:
+        return False
+    try:
+        return os.path.realpath(word) in _plugin_interpreters()
+    except (OSError, ValueError):
+        return False
 
 
 def _importer_at(words: List[str]) -> Optional[int]:
@@ -549,7 +626,7 @@ def _importer_at(words: List[str]) -> Optional[int]:
     if not words:
         return None
     at = 0
-    if _PYTHON_PROGRAM_RE.fullmatch(_base(words[0])):
+    if is_plugin_python(words[0]):
         at = 1
         while at < len(words):
             word = words[at]

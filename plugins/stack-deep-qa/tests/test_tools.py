@@ -304,7 +304,7 @@ class Names(unittest.TestCase):                                                 
         dast = sec + "/dast_import.py"
         for argv in (["python3", dast, "--tool=nuclei"], ["python3", "-B", dast, "--tool", "nuclei"],
                      ["python3", web + "/pw_results.py", "--flow", "zap"], ["python3", web + "/heal_check.py", "nuclei"],
-                     ["/usr/bin/python3", "-I", dast, "--tool", "nuclei"], [dast, "--tool", "nuclei"]):
+                     [sys.executable, "-I", dast, "--tool", "nuclei"], [dast, "--tool", "nuclei"]):
             self.assertIsNone(required_class(argv), argv)
         for argv in (["env", "A=1", "python3", dast, "--tool", "zap"], ["uv", "run", dast, "--tool", "dalfox"]):    # A2: a wrapper keeps the base class
             self.assertIn(required_class(argv), ("active-scan", "exploit"), argv)
@@ -418,9 +418,54 @@ class Names(unittest.TestCase):                                                 
             path = str(folder / name)
             for argv in (["python3", path, "--tool", "nuclei"], ["python3", "-B", path, "--tool", "nuclei"], ["python3", "-IB", path, "--tool", "nuclei"],
                          ["python3", "-BIOqsSuvE", path, "--tool", "nuclei"], ["python3.12", "-B", path, "--tool", "nuclei"],
-                         ["/usr/bin/python3", "-I", path, "--tool", "nuclei"], ["python", "-B", path, "--tool", "zap"], [path, "--tool", "nuclei"],
+                         [sys.executable, "-I", path, "--tool", "nuclei"], ["python", "-B", path, "--tool", "zap"], [path, "--tool", "nuclei"],
                          ["python3", path, "candidates", "--run", "R", "--tool", "nuclei", "--dir", ".deep-qa/runs/R/dast/nuclei"]):
                 self.assertIsNone(required_class(argv), argv)
+
+    # --- plan 4, task 2, C2: the interpreter is matched by name and place, not by the last component of any path ---
+    def test_plugin_python_is_bare_or_absolute_only(self):
+        for ok in ("python", "python3", "python3.12", "python3.9"):
+            self.assertTrue(tools.is_plugin_python(ok), ok)
+        for bad in ("python2", "python2.7", "./python3", "/tmp/evil/python3", "../python3", "bin/python3", "python3/", "pythonw", "py", "python3.", "python3.x", "Python3",
+                    "python30", "", "python3 ", "python3\n", "/tmp/evil/python2"):
+            self.assertFalse(tools.is_plugin_python(bad), bad)
+        self.assertFalse(tools.is_plugin_python("/" + "a/" * 3000 + "python3"))                  # no path call on a very long word
+        self.assertFalse(tools.is_plugin_python(None))                                           # type: ignore[arg-type]
+
+    def test_an_absolute_path_is_the_plugins_own_interpreter_or_nothing(self):
+        import unittest.mock
+        self.assertTrue(os.path.isabs(sys.executable))
+        self.assertTrue(tools.is_plugin_python(sys.executable))                                  # the interpreter that runs the guard
+        with tempfile.TemporaryDirectory() as root:
+            fake = os.path.join(root, "python3")
+            open(fake, "w").close()
+            os.chmod(fake, 0o755)
+            self.assertFalse(tools.is_plugin_python(fake))                                       # a file of that name elsewhere
+            os.makedirs(os.path.join(root, "linked"))
+            link = os.path.join(root, "linked", "python3")
+            os.symlink(sys.executable, link)
+            self.assertTrue(tools.is_plugin_python(link))                                        # a link to the real interpreter is that interpreter
+            with unittest.mock.patch.object(tools.shutil, "which", side_effect=lambda name: fake if name == "python3" else None):
+                self.assertTrue(tools.is_plugin_python(fake))                                    # what `python3` resolves to on PATH is what would run
+            other = os.path.join(root, "bin", "python3")
+            os.makedirs(os.path.dirname(other))
+            os.symlink(fake, other)
+            self.assertFalse(tools.is_plugin_python(other))
+
+    def test_importer_relaxation_needs_the_plugins_python(self):
+        real = str(SECQA / "dast_import.py")
+        args = ["--tool", "nuclei"]
+        for program in ("python", "python3", "python3.12", sys.executable):
+            self.assertIsNone(required_class([program, real] + args), program)
+            self.assertIsNone(required_class([program, "-B", real] + args), program)
+        with tempfile.TemporaryDirectory() as root:
+            evil = os.path.join(root, "python3")
+            open(evil, "w").close()
+            for program in ("python2", "./python3", "../python3", "/tmp/evil/python3", evil, "pythonw", "py", "bin/python3.12"):
+                self.assertEqual(required_class([program, real] + args), "active-scan", program)
+                self.assertEqual(required_class([program, "-B", real] + args), "active-scan", program)
+        self.assertEqual(required_class(["python2", real, "--tool", "hydra"]), "exploit")
+        self.assertIsNone(required_class([real] + args))                                         # the importer run directly keeps its relaxation
 
     def test_every_documented_importer_call_keeps_its_class(self):                  # final fix wave A2: nothing legitimate is lost
         import re

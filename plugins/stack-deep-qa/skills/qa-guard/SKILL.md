@@ -122,12 +122,13 @@ fails open when its own input is unreadable. It sees command text only, so a com
 time slips past it, and so does a scanner behind a launcher outside its table. The table covers `env`, `sudo`, `nohup`, `timeout`, `xargs`, `setsid`,
 `find -exec`, `su -c`, `proxychains`, `torsocks`, `parallel`, `systemd-run`, `builtin`, `exec`, `runuser`, `gdb --args`, `valgrind`, `screen` and the others of its `_WRAPPERS`, the
 `run`, `create` and `exec` of `docker`, `podman` and `nerdctl`, `compose run|exec`, and `kubectl exec ... -- COMMAND`; it does not cover `tmux`, `at`, `bwrap`, the program address of `socat` or a script that starts a
-scanner. Reviews also found these unread: `ctr run`, `crictl exec`, `lxc` and `incus exec`, `lxc-attach`, `machinectl shell`, `systemd-nspawn`, `oc rsh`,
-`podman machine ssh`, `pkexec`, `coproc`, `perf record -o FILE COMMAND`, a scanner started by `kubectl create job --image=...`, `docker compose up SERVICE` or
-`docker stack deploy` (the image is in a file), and scanner text fed to a container's shell (`docker run -i alpine sh <<< 'nuclei ...'`). That list is what has been
+scanner, and it does not read a scanner that is started from a file: `docker stack deploy`, `docker compose up` with no service named, `kubectl create -f`. The launchers of the third review round are read: `ctr run`, `crictl exec`, `lxc` and `incus exec`, `lxc-attach`,
+`machinectl shell`, `systemd-nspawn`, `pkexec`, `coproc` and `perf record -o FILE COMMAND` are in the launcher table (their options are from their manual pages, `ctr` from its own `--help`; an option in no table is read as a flag, so a value option the table lacks can still hide the command), and `oc rsh`, `podman machine ssh`,
+`kubectl create job --image=...`, `docker compose up|start|restart|create SERVICE` (a service named like a scanner) and scanner text fed to a container's shell (`docker run -i alpine sh <<< 'nuclei ...'`) are read as containers are.
+That list is what has been
 found, not a proof that nothing else is missing. Through `run` the guard's class check still applies to all of those.
 The hook also asks before text that a shell reads from a pipe or a here-string and that shows a scanner word, as typed and as
-decoded the way `echo -e`, `printf` and `$'...'` decode it, and it asks, unread, before a command text longer than 256 KiB. Shorter texts are read under the hook's own 5 s clock: a command it cannot finish reading in time asks with "too complex to read", because a hook that Claude Code times out counts as no decision. It has
+decoded the way `echo -e`, `printf` and `$'...'` decode it, and it asks, unread, before a command text longer than 256 KiB. Shorter texts are read under the hook's own 5 s clock, in a project under test and outside one (outside, a word that cannot be judged within its bounds is skipped, not asked about): a command it cannot finish reading in time asks with "too complex to read", because a hook that Claude Code times out counts as no decision. It has
 no exemption for the importers. The guard's class rule ignores a scanner name only in the arguments of the plugin's five importers
 (`static_import.py`, `dast_import.py`, `api_results.py`, `pw_results.py` and `heal_check.py`), which it finds by their exact path
 under the plugin root and only in the plain forms `python3 [-B] <importer> ...` or the importer run directly (a wrapper, an `env`
@@ -141,7 +142,7 @@ buckets and the plan. Whether Claude Code honours the hook's `ask` depends on it
 (bypass, auto, headless), which was not checked in this version. The hook's path reading also misses
 globs and brace expansion, `cd` and shell variables. For the paths it does judge (a `Write` or `Edit` target, the target of a redirect, and the
 operands of `tee`, `mv`, `cp`, `rm`, `ln`, `sed -i` and the like) it follows links, relative to the event's working directory, so a link in the
-repository that leads into `.deep-qa/` asks like the file itself; in a project with a `.deep-qa/` folder a path word over 4096 characters, or a command whose path and
-link text passes 256 KiB, asks unresolved (so does a deadline that passes). It also asks before a command that removes, moves, overwrites or links the state folder,
+repository that leads into `.deep-qa/` asks like the file itself; in a project with a `.deep-qa/` folder a path word over 4096 characters asks unresolved only when it is the target of a writer or a redirect (for any other program a word that long cannot name anything and is skipped), and a command whose path and
+link text passes 256 KiB asks (the working directory's text is charged once for every relative word, so a deep working directory asks sooner; a deadline that passes asks too). It also asks before a command that removes, moves, overwrites or links the state folder,
 `.deep-qa/runs` or a run's folder, or the project folder that holds them.
 Other agents have no hook: for them the rules above are the only barrier.
