@@ -48,6 +48,12 @@ class PostizClientTest(unittest.TestCase):
         self.assertEqual(post["settings"]["__type"], "instagram")
         self.assertEqual(post["settings"]["post_type"], "post")
 
+    def test_x_post_settings(self):
+        op = FakeOpener([(201, [{"postId": "p2", "integration": "c2"}])])
+        postiz.PostizClient(BASE, KEY, opener=op).create_post("c2", "x", "2026-12-15T09:00:00Z", "Hello", [])
+        settings = json.loads(op.calls[0]["body"])["posts"][0]["settings"]
+        self.assertEqual(settings, {"__type": "x", "who_can_reply_post": "everyone", "post_type": "post"})
+
     def test_upload_multipart(self):
         op = FakeOpener([(201, {"id": "m1", "path": "https://cdn.example/m1.png", "name": "a.png"})])
         with tempfile.TemporaryDirectory() as tmp:

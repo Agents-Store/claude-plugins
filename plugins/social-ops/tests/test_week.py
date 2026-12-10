@@ -8,7 +8,7 @@ import helpers  # noqa: F401
 from socialkit import boundary, postiz, week
 
 NOW = datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc)
-ALLOWED = {"ig1": "instagram", "fb1": "facebook"}
+ALLOWED = {"ig1": "instagram", "fb1": "facebook", "x1": "x"}
 
 
 def iso(dt):
@@ -131,8 +131,31 @@ class WeekTest(unittest.TestCase):
         self.assertEqual([r[0] for r in result.rejected], ["d1"])
         self.assertEqual(len(client.created), 1)
 
+    def test_x_text_is_counted_the_way_x_counts_it(self):
+        # X counts a link as 23 characters and an emoji or a CJK character as 2.
+        link = "https://putlive.dev/" + "a" * 60
+        self.write([self.item(1, network="x", channel="x1", text="x" * 280),
+                    self.item(2, network="x", channel="x1", text="x" * 281),
+                    self.item(3, network="x", channel="x1", text="x" * 255 + " " + link + "."),
+                    self.item(4, network="x", channel="x1", text="x" * 256 + " " + link + "."),
+                    self.item(5, network="x", channel="x1", text="\U0001F600" * 140),
+                    self.item(6, network="x", channel="x1", text="\U0001F600" * 141),
+                    self.item(7, network="x", channel="x1", text="x" * 255 + " putlive.dev."),
+                    self.item(8, network="x", channel="x1", text="x" * 256 + " putlive.dev.")])
+        client = FakeClient(customers={"x1": "putlive"})
+        result = self.run_week(client)
+        self.assertEqual([r[0] for r in result.rejected], ["d2", "d4", "d6", "d8"])
+        self.assertEqual(len(client.created), 4)
+        self.assertEqual({c[1] for c in client.created}, {"x"})
+
+    def test_x_needs_no_picture(self):
+        self.write([self.item(1, network="x", channel="x1", text="Hello", images=[])])
+        client = FakeClient(customers={"x1": "putlive"})
+        self.assertEqual(self.run_week(client).rejected, [])
+        self.assertEqual(len(client.created), 1)
+
     def test_network_outside_stage_rejected(self):
-        self.write([self.item(1, network="x", channel="fb1")])
+        self.write([self.item(1, network="tiktok", channel="fb1")])
         result = self.run_week(FakeClient())
         self.assertEqual([r[0] for r in result.rejected], ["d1"])
 

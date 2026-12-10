@@ -1,6 +1,6 @@
 """The week file `social/drafts/YYYY-Www.json` and its batch scheduling.
 
-{"brand": str, "week": "2026-W51", "items": [{"id", "network": "facebook"|"instagram", "channel", "date": ISO-8601
+{"brand": str, "week": "2026-W51", "items": [{"id", "network": "facebook"|"instagram"|"x", "channel", "date": ISO-8601
 UTC, "text", "images": [paths relative to social/], "status": "draft"|"rejected"|"sending"|"scheduled", "postizId",
 "error"}]}
 
@@ -19,6 +19,7 @@ there is no draft in Postiz that could publish by itself.
 import hashlib
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -27,8 +28,14 @@ from pathlib import Path
 from . import boundary
 from .postiz import HeadlessRefused, PostizError
 
-NETWORKS = {"facebook": 63206, "instagram": 2200}  # this stage's networks and their text limits
+NETWORKS = {"facebook": 63206, "instagram": 2200, "x": 280}  # this stage's networks and their text limits
 NEEDS_IMAGE = {"instagram"}
+# X counts a link, with or without https://, as 23 characters, and a character outside these ranges (an emoji, a
+# CJK character) as 2 (twitter-text v3). A word that only looks like a domain (Node.js) counts as a link too:
+# that can refuse a text X would take, never send one X refuses.
+X_LINK = 23
+X_LINK_RE = re.compile(r"https?://\S+|(?<![\w@.-])(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}(?:/\S*)?")
+X_SINGLE = ((0x0000, 0x10FF), (0x2000, 0x200D), (0x2010, 0x201F), (0x2032, 0x2037))
 MIN_LEAD = timedelta(minutes=10)
 MAX_LEAD = timedelta(days=30)  # Facebook refuses a scheduled post further out
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
@@ -118,12 +125,28 @@ def picture_path(ws: Path, img: str):
     return full, None
 
 
+def text_length(network: str, text: str) -> int:
+    """The length the network counts; X weighs links and wide characters."""
+    if network != "x":
+        return len(text)
+
+    def chars(part):
+        return sum(1 if any(lo <= ord(ch) <= hi for lo, hi in X_SINGLE) else 2 for ch in part)
+
+    total, last = 0, 0
+    for match in X_LINK_RE.finditer(text):
+        link = match.group().rstrip(".,;:!?)'\"")
+        total += chars(text[last:match.start()]) + X_LINK
+        last = match.start() + len(link)
+    return total + chars(text[last:])
+
+
 def validate(item: dict, allowed: dict, now: datetime, ws: Path = None) -> list:
     """Reasons this draft cannot be scheduled; empty when it can."""
     reasons = []
     network = item.get("network")
     if network not in NETWORKS:
-        reasons.append(f"network {network!r} is not scheduled in this stage (facebook, instagram)")
+        reasons.append(f"network {network!r} is not scheduled in this stage ({', '.join(NETWORKS)})")
     channel = item.get("channel")
     identifier = allowed.get(channel, "")
     if network in NETWORKS and identifier and not identifier.startswith(network):
@@ -138,8 +161,9 @@ def validate(item: dict, allowed: dict, now: datetime, ws: Path = None) -> list:
         reasons.append(f"date {item.get('date')!r} is not an ISO-8601 time with a zone")
     text = item.get("text") or ""
     images = item.get("images") or []
-    if network in NETWORKS and len(text) > NETWORKS[network]:
-        reasons.append(f"text has {len(text)} characters, {network} takes {NETWORKS[network]}")
+    if network in NETWORKS and text_length(network, text) > NETWORKS[network]:
+        reasons.append(f"text has {text_length(network, text)} characters as {network} counts them, "
+                       f"{network} takes {NETWORKS[network]}")
     if network in NEEDS_IMAGE and not images:
         reasons.append(f"{network} needs a picture")
     if not text and not images:
