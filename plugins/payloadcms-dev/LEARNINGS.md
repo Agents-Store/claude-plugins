@@ -95,3 +95,11 @@ Format:
 **Source:** GitHub releases v3.94.2 and v3.95.0 of payloadcms/payload; repository security advisories published 2026-11-24 and 2026-12-04; payload PR 20233; `payload@3.95.0` types and `npm view` engines and peer dependencies.
 **Not changed on purpose:** test files (no checked fact changed); `afterInit`/`afterHotReload` root hooks, the MCP plugin trailing-slash fix and the SDK `fallbackLocale` change are listed as proposals or minor fixes only.
 **Severity:** Major
+
+## 2026-12-10 — refresh: alignment vs Payload 3.96.0 (v1.5.3)
+
+**Problem:** The plugin was aligned to 3.95.0. 3.96.0 (2026-12-10) is a regular release: a `useTabsField` active-tab control backported to 3.x, a changed upgrade flow in `create-payload-app` (new `--payload-version` option), and mongoose kept on 8.x in `@payloadcms/db-mongodb`. Nothing the skills teach was removed or changed.
+**Fix:** `setup`, `nextjs-integration`, `deployment`, README — version statements moved to 3.96.x (engines `^22.23.5 || ^24.22.3 || >=26.13.1` and the `next` peer range unchanged; template still pins Next 16.4.6); the non-interactive scaffold flags were re-run against `create-payload-app@3.96.0 --help` and still hold.
+**Source:** GitHub release v3.96.0 of payloadcms/payload; PRs 20207 and 19865; `npm view` engines and peer dependencies of 3.96.0.
+**Not changed on purpose:** test files (no checked fact changed); `useTabsField` and `--payload-version` are listed as proposals.
+**Severity:** Minor
