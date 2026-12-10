@@ -124,8 +124,8 @@ def redact_text(text: str) -> str:
 # Every pattern here is linear on hostile text of up to MAX_INPUT_BYTES: it starts only where a run of its
 # characters starts, and a failed scan consumes what it scanned. Pair names are found by `_STEM_RUN_RE`
 # (a run of name characters that holds a sensitive stem), never by a pattern that scans before the stem.
-# One shell word: quoted segments and bare characters, so a value glued to other text is masked whole.
-_FLAG_VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|\S)+"""
+# One shell word: quoted segments, backslash escapes (`\ ` is a space inside the word) and bare characters, so a value glued to other text is masked whole.
+_FLAG_VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|\\[^\n]|\S)+"""
 # Header flags carry `Name: value` text that the pair shapes already cover.
 _LONG_FLAGS = "|".join(re.escape(f) for f in sorted(SECRET_FLAGS_LONG - {"--header"}))
 # `-b` (curl's cookie flag) is a secret flag only as a whole word: `ffuf -bs 5` and `-b2` are other tools' flags. Its value is the next
@@ -141,7 +141,7 @@ _AFTER_NAME_RE = re.compile(r"""(["']?)[ \t]*([:=])[ \t]*""")
 _QUOTED_VALUE_RES = {'"': re.compile(r'"(?:[^"\\\n]|\\.)*"'), "'": re.compile(r"'(?:[^'\\\n]|\\.)*'")}
 # The text of a header up to the quote that wraps it: an escaped character never ends it, a line break does.
 _WRAPPED_RES = {q: re.compile(r"(?:[^%s\\\r\n]|\\[^\r\n])*" % q) for q in "\"'"}
-_TOKEN_RE = re.compile(r"""[^\s,;&"'}\]]+""")
+_TOKEN_RE = re.compile(r"""(?:\\[^\n]|[^\s,;&"'}\]])+""")
 _EOL_RE = re.compile(r"[\r\n]")
 MASK = "***"
 KEPT_VALUES = ("true", "false", "null")
@@ -258,9 +258,8 @@ def _stable(step: "Callable[[str], str]", text: str) -> str:
 
 
 _CLUSTER_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789#")
-_FLAG_TOKEN_RE = re.compile(r"(?<![\w-])-[A-Za-z0-9#]\S*")
+_FLAG_TOKEN_RE = re.compile(r"(?<![\w-])-[A-Za-z0-9#](?:\\[^\n]|\S)*")
 _FLAG_VALUE_RE = re.compile(_FLAG_VALUE)
-_SPACE_RE = re.compile(r"\s")
 
 
 def cookie_flag(word: str) -> Optional[Tuple[str, int]]:
@@ -268,7 +267,7 @@ def cookie_flag(word: str) -> Optional[Tuple[str, int]]:
     digits and `#` of any number, ending in `b`). `("next", len(word))`: the whole word is a cluster of two or more such letters and the cookie
     is the next word. `("attached", end)`: the cookie is glued to the flag and starts at `end`: after `=` (`-vsb=VALUE`), at a quote (`-b"NAME=VALUE"`,
     `-sb"NAME=VALUE"`), or at the name (`-bNAME=VALUE`, `-sbNAME=VALUE`; the flag ends at the first `b` that has a letter before it, or at a leading
-    `b`; the name is anything but whitespace before the first `=`). None for anything else, such as another tool's `-bs` and a bare `-b`
+    `b`; the name is anything before the first `=`, whitespace included: curl takes the whole rest of the word as the cookie). None for anything else, such as another tool's `-bs` and a bare `-b`
     (a word of its own). Linear in the length of `word`."""
     n = len(word)
     if n < 3 or word[0] != "-" or word[1] not in _CLUSTER_CHARS:
@@ -289,7 +288,7 @@ def cookie_flag(word: str) -> Optional[Tuple[str, int]]:
         return None
     start = 1 + p + 1
     eq = word.find("=", start)
-    if eq <= start or _SPACE_RE.search(word, start, eq) is not None:
+    if eq <= start:
         return None
     return ("attached", start)
 
@@ -302,7 +301,7 @@ def _cookie_shaped(text: str, pos: int) -> bool:
         return True
     end = pos
     while end < len(text) and text[end] != "=" and not text[end].isspace():
-        end += 1
+        end += 2 if text[end] == "\\" else 1                    # `a\ b=VALUE`: an escaped space is part of the name
     return end > pos and end < len(text) and text[end] == "="
 
 

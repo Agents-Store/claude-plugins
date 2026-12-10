@@ -959,6 +959,25 @@ class Redaction(unittest.TestCase):
         self.assertEqual(qa_guard.redact_argv(["tool", "--password"]), ["tool", "--password"])
 
 
+class RedactionOfEscapedSpaces(unittest.TestCase):                  # final fix wave B1
+    def test_a_grouped_or_glued_cookie_flag_masks_everything_after_it_whitespace_included(self):
+        for argv, tail in ((["curl", "-sba b=SECRET123"], "SECRET123"), (["curl", "-vfba\tb=S1234567"], "S1234567"), (["curl", "-ba b=SECRET123"], "SECRET123"),
+                           (["curl", "-sb", "a b=SECRET123"], "SECRET123"), (["curl", "-b", "a b=SECRET123"], "SECRET123"),
+                           (["curl", "-4sba\tb c=SECRET123"], "SECRET123"), (["curl", "-sbname with spaces=SECRET123;x=y"], "SECRET123")):
+            shown = qa_guard.redact_argv(argv)
+            self.assertNotIn(tail, " ".join(shown), argv)
+            self.assertEqual(len(shown), len(argv))
+        self.assertEqual(qa_guard.redact_argv(["curl", "-sba b=SECRET123"]), ["curl", "-sb***"])
+
+    def test_the_lookalikes_stay_untouched(self):
+        for argv in (["ffuf", "-bs", "5"], ["ls", "-4lb", "x"], ["tool", "-bs:1", "x"], ["tool", "-b/x", "y"], ["tool", "-b2", "5"]):
+            self.assertEqual(qa_guard.redact_argv(argv), argv)
+
+    def test_an_escaped_space_inside_an_argument_still_hides_the_value(self):
+        shown = qa_guard.redact_argv(["sh", "-c", r"curl -u user:pa\ ssSECRET u"])
+        self.assertNotIn("ssSECRET", " ".join(shown))
+
+
 class RedactionByName(unittest.TestCase):                           # I6, R83
     def test_a_long_flag_whose_name_holds_a_sensitive_stem_hides_its_value(self):
         for flag in ["--client-secret", "--auth", "--oauth2-bearer", "--x-api-key", "--Session-Cookie", "--proxy-user",

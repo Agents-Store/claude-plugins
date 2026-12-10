@@ -108,6 +108,40 @@ class ByValue(unittest.TestCase):                                              #
         self.assertIs(mask_values_deep(node, ()), node)
         self.assertEqual(node["k"][0], self.VALUE)                              # the input is not changed
 
+class EscapedSpaces(unittest.TestCase):                                       # final fix wave B1 (final M1, ledger L400)
+    def test_a_secret_value_with_a_backslash_escaped_space_is_masked_whole(self):
+        for raw, tail in ((r"curl -u user:pa\ ssSECRET u", "ssSECRET"), (r"tool --password my\ pass\ SECRET u", "SECRET"),
+                          (r"curl --cookie a\ b=SECRET123 u", "SECRET123"), (r"curl -b a\ b=SECRET123 u", "SECRET123"),
+                          (r"curl -sb a\ b=SECRET123 u", "SECRET123"), (r"curl -sba\ b=SECRET123 u", "SECRET123"),
+                          (r"curl -vfba\ b=SECRET123 u", "SECRET123"), (r"curl -ba\ b=SECRET123 u", "SECRET123"),
+                          (r"tool --token a\ b\ c\ SECRET u", "SECRET"), (r"tool --api-key=a\ b\ SECRET u", "SECRET"),
+                          (r"curl -uuser:pa\ ssSECRET u", "ssSECRET"), (r"tool --secret a\ b\ c\ d\ e\ SECRET9 u", "SECRET9"),
+                          (r"tool PASSWORD=my\ pass\ SECRET u", "SECRET"), (r"tool api_key=a\ b\ SECRET u", "SECRET"),
+                          ("curl -b 'a b=SECRET123' u", "SECRET123"), ('curl -sb "a b=SECRET123" u', "SECRET123"),
+                          ("curl --cookie 'a b=SECRET123' u", "SECRET123"), (r"curl -u 'user:pa ss\ SECRET' u", "SECRET"),
+                          (r"curl -H 'Cookie: a\ b=SECRET123' u", "SECRET123")):
+            masked = mask_text(raw)
+            self.assertNotIn(tail, masked, raw)
+            self.assertEqual(mask_text(masked), masked, raw)                                   # a fixed point
+            self.assertTrue(masked.endswith(" u"), (raw, masked))                              # and the next word is still there
+            self.assertNotIn(tail, mask_text_keep_refs(raw), raw)
+
+    def test_an_escaped_backslash_ends_the_word_as_a_shell_reads_it(self):
+        self.assertEqual(mask_text(r"curl -u user:pa\\ next"), r"curl -u *** next")
+
+    def test_the_lookalikes_stay_as_they_are(self):
+        for raw in ("ffuf -bs 5", "ls -4lb x", "tool -bs:1 x", "tool -b/x y", "tool -b2 5", "ls -lb x", r"echo a\ b=1", "tool -sb x"):
+            self.assertEqual(mask_text(raw), raw, raw)
+
+    def test_the_escape_patterns_are_linear(self):
+        import time
+        for text in ("curl -u " + "\\ " * 200000, "curl -b " + "a\\ b=" * 100000, "tool --password " + "\\" * 400000, "curl -sb" + "a\\ " * 150000,
+                     "curl " + "-b\\ " * 100000, "tool --token " + "x\\ " * 150000 + "'", "x=" + "\\ " * 200000):
+            start = time.process_time()
+            mask_text(text)
+            self.assertLess(time.process_time() - start, 10.0, text[:20])
+
+
 class AttachedCookieFlag(unittest.TestCase):                                  # task 14 review item 5
     def test_an_attached_cookie_value_is_masked_in_free_text(self):
         for raw, want in (("curl -bsid=abcdef123456 http://x.example.test/", "curl -b*** http://x.example.test/"),
