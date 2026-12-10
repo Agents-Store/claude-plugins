@@ -262,14 +262,51 @@ def _skip_options(words: List[str], i: int, value_opts: FrozenSet[str]) -> int:
     return _scan_options(words, i, value_opts)[0]
 
 
-def _skip_positional(words: List[str], j: int, value_opts: FrozenSet[str], count: int) -> int:
-    """The index of the command that follows `count` positional words of a launcher, from `words[j]` (the first of them): the options that stand
-    between and after them are skipped too (`perf record -o FILE COMMAND`, `lxc exec c1 --env A=1 -- COMMAND`). Linear."""
-    for _ in range(count):
-        if j >= len(words):
-            break
-        j = _scan_options(words, j + 1, value_opts)[0]
-    return j
+# The launchers read since plan 4 and `perf` state a grammar of their own (kind B): their options may follow the subcommand and the positional words
+# (`perf record -o FILE COMMAND`, `lxc exec c1 --env A=1 -- COMMAND`). Every other launcher with positional words is kind A (`timeout 5 COMMAND`,
+# `taskset 1 COMMAND`, `chrt 1 COMMAND`, `flock FILE COMMAND`, `faketime WHEN COMMAND`, `chroot DIR COMMAND`): its options stand before them, and the first
+# word after them is the program whatever it starts with (GNU `timeout 5 -x/sh` runs `-x/sh`), a bare `--` right after them ending the options.
+_KIND_B: FrozenSet[str] = frozenset(("perf", "pkexec", "lxc-attach", "systemd-nspawn", "ctr", "crictl", "lxc", "incus", "machinectl"))
+_WRAPPERS_AT_B6FD: FrozenSet[str] = frozenset(("perf",))                 # the kind B launchers b6fd46c8 already read: their previous reading is kept
+_INTERPRETERS: FrozenSet[str] = frozenset(("node", "nodejs", "ruby", "perl", "php", "bun", "deno", "tsx", "ts-node", "lua", "awk", "gawk", "tclsh"))
+_COPROC_PROGRAMS: FrozenSet[str] = frozenset(("find", "ssh", "su", "script", "sg", "npx", "bunx", "pnpm", "yarn", "pipx", "uv", "uvx", "poetry", "kubectl", "oc",
+                                              "docker-compose", "podman-compose", "docker", "podman", "nerdctl"))
+_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _program_name(name: str) -> bool:
+    """Whether a basename is one the reader looks through, or reads as a scanner (a scanner, a launcher, a shell, an interpreter, a container engine)."""
+    return (name in TOOL_MIN_CLASS or name in ZAP_IMAGE_ALIASES or name in _WRAPPERS or name in SHELLS or name in _INTERPRETERS or name in _COPROC_PROGRAMS
+            or _PYTHON_RE.fullmatch(name) is not None)
+
+
+def _coproc_name(word: str) -> bool:
+    """Whether the word after `coproc`, which has another word after it, is the coprocess's NAME (`coproc NAME { COMMAND; }`, and `coproc NAME COMMAND`):
+    a shell identifier that is no program the reader knows (the same rule as the hook's)."""
+    return _IDENTIFIER_RE.fullmatch(word) is not None and not _program_name(_base(word))
+
+
+def _dash_program(word: str, value_opts: FrozenSet[str]) -> bool:
+    """Whether a word that stands where a kind B launcher expects an option is more likely a program path: it starts with `-` and either its basename is a
+    name the reader looks through or reads as a scanner, or it holds a `/` and is no known option with its value attached (`--cwd=/r`, `-o/tmp/f`)."""
+    if len(word) < 2 or word[0] != "-" or word == "--":
+        return False
+    if _program_name(_base(word)):
+        return True
+    if "/" not in word:
+        return False
+    head = word.split("=", 1)[0] if word.startswith("--") else word[:2]
+    return head not in value_opts
+
+
+def _scan_options_b(words: List[str], i: int, value_opts: FrozenSet[str]) -> Tuple[int, int]:
+    """`_scan_options` for a kind B launcher: the index after the options, and the index of the first word among them that `_dash_program` reads as a program
+    (-1 when none). Linear."""
+    end = min(_scan_options(words, i, value_opts)[0], len(words))
+    for k in range(i, end):
+        if _dash_program(words[k], value_opts):
+            return end, k
+    return end, -1
 
 
 _WORD_SPECIAL_RE = re.compile(r"[\s'\"\\]")
@@ -440,10 +477,7 @@ def tool_of(argv: Sequence[str]) -> Optional[str]:
     return _resolve([str(w) for w in argv])[0]
 
 
-_MAX_FORKS = 8                  # other readings of one command (`_resolve`); past it the command is read as a shell, which the guard refuses
-
-
-def _resolve(words: List[str], forks: Optional[List[int]] = None) -> Tuple[Optional[str], Optional[int], bool]:
+def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
     """`(tool_of(words), the index in words of the word that names the program, whether words were rewritten on the way)`.
 
     The index is that of the program word itself (a script word for `python SCRIPT`, the word after `uv run`'s options, ...), found with the
@@ -451,7 +485,6 @@ def _resolve(words: List[str], forks: Optional[List[int]] = None) -> Tuple[Optio
     of `words` (a module, `-c` code, a package, a container command, an unreadable string). `env -S STRING` rewrites the words: the index
     then belongs to a list the caller does not have, and the flag says so."""
     words = list(words)
-    forks = [_MAX_FORKS] if forks is None else forks
     rewritten = False
     i = 0
     for _ in range(_MAX_UNWRAP):
@@ -462,6 +495,7 @@ def _resolve(words: List[str], forks: Optional[List[int]] = None) -> Tuple[Optio
         name = _base(words[i])
         if name in _WRAPPERS:
             value_opts, positional = _WRAPPERS[name]
+            stopped = False                                # a kind B launcher met a word it reads as the program (`_dash_program`)
             if name == "env":
                 j, options = _scan_options(words, i + 1, value_opts | _ENV_SPLIT)
                 split = [o for o in options if o[0] in _ENV_SPLIT and o[1] is not None]
@@ -479,25 +513,32 @@ def _resolve(words: List[str], forks: Optional[List[int]] = None) -> Tuple[Optio
                         j + 1 < len(words) and _command_option(words[j + 1]) is not None):
                     return _UNREADABLE, None, rewritten
             else:
-                j = _skip_options(words, i + 1, value_opts)
+                if name in _KIND_B:
+                    j, flag = _scan_options_b(words, i + 1, value_opts)
+                    if flag >= 0 and name not in _WRAPPERS_AT_B6FD:
+                        j, stopped = flag, True            # a launcher read since plan 4: the word is the program
+                else:
+                    j = _skip_options(words, i + 1, value_opts)
             if name == "command" and any(w in ("-v", "-V") for w in words[i + 1:j]):
                 return name, i, rewritten
+            if name == "coproc" and j + 1 < len(words) and _coproc_name(words[j]):
+                j += 1                                     # `coproc NAME COMMAND`, `coproc NAME { COMMAND; }`
             if name in _LAUNCH_SUBCOMMANDS and not (j < len(words) and words[j] in _LAUNCH_SUBCOMMANDS[name]):
                 return name, i, rewritten                  # `lxc list`, `ctr images ls`: no command follows
-            skipped = j + positional
-            j = _skip_positional(words, j, value_opts, positional)
-            others = []
-            if j != skipped and skipped < len(words):
-                others.append(words[skipped:])         # the word the option scan skipped, read as the program (`timeout 5 -x/nuclei`)
-            if name == "coproc" and i + 2 < len(words):
-                others.append(words[i + 2:])           # `coproc NAME COMMAND`
-            for other in others:
-                if forks[0] <= 0:
-                    return _UNREADABLE, None, rewritten
-                forks[0] -= 1
-                found = _resolve(other, forks)[0]
-                if found in TOOL_MIN_CLASS or found in SHELLS or found == _UNREADABLE:
-                    return found, None, rewritten
+            if name in _KIND_B:
+                if not stopped:
+                    for _ in range(positional):
+                        if j >= len(words):
+                            break
+                        end, flag = _scan_options_b(words, j + 1, value_opts)
+                        if flag >= 0 and (name not in _WRAPPERS_AT_B6FD or flag == j + 1):
+                            j = flag                       # the program (for `perf`: the word the previous reading took for it)
+                            break
+                        j = end
+            else:
+                j += positional
+                if positional and j < len(words) and words[j] == "--":
+                    j += 1                                 # the end of the options right after the positional words
             if j >= len(words):
                 return name, i, rewritten
             i = j

@@ -871,48 +871,144 @@ class CarryOverNeverWeaker(unittest.TestCase):
         self.assertIsNone(verdict("podman run --rootfs=/r alpine echo hi"))
 
 
-class CarryOverFixRound1(unittest.TestCase):
-    """The review of task 2: a program path that starts with `-`, `coproc NAME`, an optional-argument option in a table."""
+RANKS = {None: 0, "ask": 1, "deny": 2}
+
+
+class CarryOverFixRound2(unittest.TestCase):
+    """The review of task 2, rounds 1 and 2. Each launcher states a grammar: kind A (`timeout`, `taskset`, `chrt`, `flock`, `faketime`, `chroot`: options before
+    the positional words, the first word after them is the program whatever it starts with, a bare `--` ends the options) is read exactly as b6fd46c8 read it;
+    kind B (`perf`, `ctr`, `lxc`, `incus`, `crictl`, `machinectl` and the other launchers read since plan 4: options may follow the subcommand) reads a
+    dash-leading word that looks like a program as one, and asks. One reading of each segment, so the stdin readers see what the program reading sees."""
     URL = "http://203.0.113.9"
 
-    def test_a_program_path_that_starts_with_a_dash_after_a_launcher_is_still_a_program(self):
+    def setUp(self):
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.proj = Path(os.path.realpath(tmp.name)) / "proj"
+        (self.proj / ".deep-qa").mkdir(parents=True)
+        (self.proj / ".deep-qa/scope.yml").write_text("targets: []\n")
+        os.symlink(".deep-qa/scope.yml", self.proj / "mylink")
+
+    def real(self, command, cwd=None):
+        got, _reason, seconds = run_hook_process(hook_event(command, cwd))
+        self.assertNotEqual(got, "TIMEOUT", command[:60])
+        self.assertLess(seconds, SECONDS_ALLOWED, command[:60])
+        return got
+
+    # decisions of b6fd46c8 for the probes of the reviews, measured with its own hook
+    def test_the_reviewers_probes_are_not_weaker_than_b6fd46c8_through_the_real_hook(self):
+        u = self.URL
+        nest = "timeout 5 " + "-x/timeout 5 " * 9
+        probes = (("echo 'nuclei -u %s' | timeout 5 -x/sh" % u, False, "ask"), ("timeout 5 -x/sh <<< 'nuclei -u %s'" % u, False, "deny"),
+                  ("timeout 5 -x/bash <<EOF\nnuclei -u %s\nEOF" % u, False, "deny"), ("timeout 5 -x/sh <<< 'tee mylink'", True, "ask"),
+                  ("timeout 5 -x/sh <<< 'echo y > mylink'", True, "ask"), (nest + "-y/sh -c 'nuclei -u %s'" % u, False, "deny"),
+                  (nest + "-y/sh -c 'k6 run x'", False, "deny"), (nest + "-y/bash -c 'tee mylink'", True, "ask"), ("timeout 5 " + "-x/timeout 5 " * 12 + "-x/nuclei -u " + u, False, "deny"),
+                  ("sudo " * 12 + "timeout 5 -x/nuclei -u " + u, False, "deny"), ("echo 'nuclei -u %s' | taskset 1 -k/bash" % u, False, "ask"),
+                  ("timeout 5 -- mylink", True, "ask"), ("perf record -x/sh <<< 'nuclei -u %s'" % u, False, "deny"),
+                  ("perf record -x/env nuclei -u " + u, False, "deny"), ("perf stat -x/nuclei -u " + u, False, "deny"))
+        for command, in_project, base in probes:
+            got = self.real(command, self.proj if in_project else None)
+            self.assertGreaterEqual(RANKS[got], RANKS[base], (command[:80], got, base))
+
+    def test_kind_a_reads_the_first_word_after_the_positional_words_as_the_program(self):
         import shlex
         import tools
-        shapes = ("timeout 5 -x/nuclei -u {u}", "timeout 5 --x/nuclei -u {u}", "taskset 1 -k/nuclei -u {u}", "timeout 5 -/nuclei -u {u}", "chrt 1 -x/nuclei -u {u}",
-                  "timeout 5 -x/sqlmap -u {u}", "faketime 2020-01-01 -x/nuclei -u {u}", "flock /tmp/l -x/nuclei -u {u}", "chroot /r -x/nuclei -u {u}",
-                  "perf stat -x/nuclei -u {u}", "timeout 5 -x/env nuclei -u {u}", "timeout 5 -x/sh -c 'nuclei -u {u}'", "sudo timeout 5 -x/nuclei -u {u}",
-                  "timeout 5 -x/timeout 5 -y/nuclei -u {u}", "ctr run img c1 -x/nuclei -u {u}", "lxc exec c1 -x/nuclei -u {u}", "machinectl shell root@c1 -x/nuclei -u {u}")
-        for shape in shapes:
-            command = shape.format(u=self.URL)
+        for shape in ("timeout 5 -x/nuclei -u {u}", "timeout 5 --x/nuclei -u {u}", "taskset 1 -k/nuclei -u {u}", "timeout 5 -/nuclei -u {u}", "chrt 1 -x/nuclei -u {u}",
+                      "timeout 5 -x/sqlmap -u {u}", "faketime 2020-01-01 -x/nuclei -u {u}", "flock /tmp/l -x/nuclei -u {u}", "chroot /r -x/nuclei -u {u}",
+                      "timeout 5 -x/env nuclei -u {u}", "timeout 5 -x/sh -c 'nuclei -u {u}'", "sudo timeout 5 -x/nuclei -u {u}", "timeout 5 -- nuclei -u {u}",
+                      "taskset 1 -- nuclei -u {u}", "timeout 5 -x/timeout 5 -y/nuclei -u {u}", "timeout 5 -- -x/nuclei -u {u}"):
+            command = shape.replace("{u}", self.URL)
             self.assertEqual(verdict(command), "deny", command)
-            self.assertEqual(tools.tool_of(shlex.split(command)) in tools.TOOL_MIN_CLASS or tools.tool_of(shlex.split(command)) in tools.SHELLS, True, command)
             self.assertIn(tools.required_class(shlex.split(command)), ("active-scan", "exploit"), command)
+        self.assertEqual(tools.tool_of(shlex.split("timeout 5 -x/nuclei -u x")), "nuclei")
+        self.assertEqual(tools.tool_of(shlex.split("timeout 5 -x/sh -c x")), "sh")
+        self.assertEqual(tools.tool_of(shlex.split("timeout 5 -- nuclei")), "nuclei")
+        self.assertEqual(tools.tool_of(shlex.split("timeout 5 -x ls")), "-x")                     # as at b6fd46c8: the word after the positional words
         for command in ("timeout 5 -x ls", "timeout 5 -x/ls -l", "taskset 1 -k/ls", "timeout 5 -- ls", "chrt 1 -x/echo hi"):
             self.assertIsNone(verdict(command), command)
 
-    def test_a_chain_of_forking_launchers_stays_bounded(self):
-        command = "timeout 5 " + "-x/timeout 5 " * 200 + "-y/nuclei -u " + self.URL
-        got, _reason, seconds = run_hook_process(hook_event(command))
-        self.assertIn(got, ("deny", "ask"), got)
-        self.assertLess(seconds, SECONDS_ALLOWED)
-        more = "timeout 5 -x timeout 5 -x " * 100 + "nuclei -u " + self.URL
-        got, _reason, seconds = run_hook_process(hook_event(more))
-        self.assertEqual(got, "deny")
-        self.assertLess(seconds, SECONDS_ALLOWED)
+    def test_kind_b_reads_a_dash_word_that_looks_like_a_program_as_one(self):
+        u = self.URL
+        for command, want in (("lxc exec c1 -x/nuclei -u " + u, "deny"), ("lxc exec c1 -x/foo -- ls", "ask"), ("lxc exec c1 --cwd=/r -- ls", None),
+                              ("ctr run img c1 -x/sh -c 'nuclei -u %s'" % u, "deny"), ("perf record -o f -x/nuclei -u " + u, "deny"), ("perf record -o f -x/foo ls", "ask"),
+                              ("perf record -o/tmp/f ls", None), ("perf record -F 99 -o f -- ls", None), ("pkexec -x/nuclei -u " + u, "deny"),
+                              ("systemd-nspawn -D /r -x/sh <<< 'nuclei -u %s'" % u, "deny"), ("crictl exec c1 -x/node -e x", "ask"), ("incus exec c1 -x/python3 -", "ask"),
+                              ("machinectl shell root@c1 -x/bash -c 'nuclei -u %s'" % u, "deny"), ("perf -x/python3 a -x/nuclei nuclei -c", "deny")):
+            self.assertEqual(verdict(command), want, command)
+
+    def test_a_dash_leading_shell_fed_by_a_pipe_a_here_string_or_a_heredoc_is_read_as_at_b6fd46c8(self):
+        u = self.URL
+        for launcher in ("timeout 5", "taskset 1", "chrt 1", "flock /tmp/l", "faketime 2020-01-01", "chroot /r", "sudo timeout 5"):
+            for shell in ("-x/sh", "-x/bash", "-/dash", "--x/zsh"):
+                self.assertEqual(verdict("%s %s <<< 'nuclei -u %s'" % (launcher, shell, u)), "deny", (launcher, shell))
+                self.assertEqual(verdict("%s %s <<EOF\nnuclei -u %s\nEOF" % (launcher, shell, u)), "deny", (launcher, shell))
+                self.assertEqual(verdict("echo 'nuclei -u %s' | %s %s" % (u, launcher, shell)), "ask", (launcher, shell))
+                self.assertEqual(verdict("%s %s -c 'nuclei -u %s'" % (launcher, shell, u)), "deny", (launcher, shell))
+                self.assertIsNone(verdict("%s %s <<< 'echo hi'" % (launcher, shell)), (launcher, shell))
+        for launcher in ("perf record", "lxc exec c1", "ctr run img c1", "crictl exec c1", "machinectl shell root@c1", "pkexec", "lxc-attach -n c1 --"):
+            self.assertEqual(verdict("%s -x/sh <<< 'nuclei -u %s'" % (launcher, u)), "deny", launcher)
+            self.assertEqual(verdict("%s -x/bash <<EOF\nnuclei -u %s\nEOF" % (launcher, u)), "deny", launcher)
+            self.assertIn(verdict("echo 'nuclei -u %s' | %s -x/sh" % (u, launcher)), ("ask", "deny"), launcher)
+            # a text that asked before the launcher was read still asks when a shell reads it (the old hook judged it as text that is not run)
+            self.assertEqual(verdict("%s -x/sh <<EOF\nprintf 'nuclei -u x\\n'\nEOF" % launcher), "ask", launcher)
+        self.assertEqual(verdict("docker run -i alpine sh <<EOF\nprintf 'nuclei -u x\\n'\nEOF"), "ask")
+        self.assertEqual(verdict("coproc NAME -x/ksh <<EOF\nprintf 'nuclei -u x\\n'\nEOF"), "ask")
+        self.assertIsNone(verdict("sh <<EOF\nprintf 'hello'\nEOF"))                                  # an ordinary shell heredoc is read as before
+
+    def test_launcher_chains_of_depth_12_and_more_are_never_weaker(self):
+        u = self.URL
+        units = ("timeout 5", "taskset 1", "chrt 1", "flock /tmp/l", "faketime 2020-01-01", "chroot /r", "timeout 5 --")
+        for depth in (12, 20, 40):
+            for unit in units:
+                chain = unit + " " + " ".join(["-y/" + unit.split()[0] + unit[len(unit.split()[0]):]] * depth)
+                for payload in ("-x/nuclei -u " + u, "nuclei -u " + u):
+                    self.assertIn(verdict(chain + " " + payload), ("deny", "ask"), (depth, unit, payload))        # past the unwrap cap the text asks, as at b6fd46c8
+        for depth in (4, 8, 12):
+            for unit in units:
+                chain = unit + " " + " ".join(["-y/" + unit.split()[0] + unit[len(unit.split()[0]):]] * depth)
+                self.assertEqual(verdict(chain + " nuclei -u " + u), "deny", (depth, unit))
+        for depth in (9, 12, 20, 40):                                    # 40 levels are past the cap of 32: the text is unreadable and asks, as at b6fd46c8
+            chain = "timeout 5 " + "-x/timeout 5 " * depth
+            allowed = ("deny", "ask") if depth > 30 else ("deny",)
+            self.assertIn(verdict(chain + "-y/sh -c 'nuclei -u %s'" % u), allowed, depth)
+            if depth <= 30:
+                self.assertEqual(verdict(chain + "-y/sh -c 'k6 run x'"), "deny", depth)
+            else:
+                self.assertIsNone(verdict(chain + "-y/sh -c 'k6 run x'"), depth)                  # past the cap an ordinary word asks nothing, as at b6fd46c8
+            self.assertIn(verdict(chain + "-x/nuclei -u " + u), allowed, depth)
+            self.assertEqual(permission(event_for("Bash", self.proj, command=chain + "-y/bash -c 'tee mylink'")), None if depth > 30 else "ask", depth)
+
+    def test_the_timing_shapes_of_the_review_are_decided_in_time(self):
+        limit = 262135
+        for unit in ("sudo timeout 5 -x/ ", "env timeout 5 -x/ ", "nice timeout 5 -x/ ", "sudo taskset 1 -k/ ", "timeout 5 -x/timeout 5 -y/ ", "perf record -x/perf ",
+                     "ctr run i c -x/ctr ", "coproc N ", "timeout 5 -- ", "lxc exec c1 -x/lxc "):
+            command = (unit * (limit // len(unit)))[:limit - 12] + " nuclei -u x"
+            for cwd in (None, self.proj):
+                got, _reason, seconds = run_hook_process(hook_event(command, cwd))
+                self.assertNotEqual(got, "TIMEOUT", unit)
+                self.assertLess(seconds, SECONDS_ALLOWED, (unit, seconds))
+        for command in (("timeout 5 -x/sh " + "<<< a " * 40000)[:limit], ("perf record -x/sh " + "<<< a " * 40000)[:limit], ("pkexec sh <<EOF\n" + "nuclei x\n" * 25000)[:limit]):
+            got, _reason, seconds = run_hook_process(hook_event(command))
+            self.assertLess(seconds, SECONDS_ALLOWED, command[:30])
+
+    def test_no_launcher_reads_a_segment_twice(self):
+        for name in ("_fork", "_with_alts", "_MAX_FORKS"):
+            self.assertFalse(hasattr(guard, name), name)
+        self.assertNotIn("alts", guard._Peel.__slots__)
         import tools
-        import shlex
-        start = time.process_time()
-        tools.tool_of(shlex.split(command))
-        self.assertLess(time.process_time() - start, 2.0)
+        self.assertFalse(hasattr(tools, "_MAX_FORKS"))
 
     def test_coproc_with_a_name_reads_its_command(self):
         for command in ("coproc NAME nuclei -u {u}", "coproc NAME { nuclei -u {u}; }", "coproc { nuclei -u {u}; }", "coproc MYPROC sqlmap -u {u}",
-                        "coproc NAME env A=1 nuclei -u {u}", "coproc NAME sh -c 'nuclei -u {u}'", "coproc NAME coproc OTHER nuclei -u {u}"):
+                        "coproc NAME env A=1 nuclei -u {u}", "coproc NAME sh -c 'nuclei -u {u}'", "coproc NAME coproc OTHER nuclei -u {u}", "coproc nuclei -u {u}",
+                        "coproc env A=1 nuclei -u {u}"):
             self.assertEqual(verdict(command.replace("{u}", self.URL)), "deny", command)
-        for command in ("coproc NAME { echo hi; }", "coproc NAME echo hi", "coproc { ls; }"):
+        for command in ("coproc NAME { echo hi; }", "coproc NAME echo hi", "coproc { ls; }", "coproc"):
             self.assertIsNone(verdict(command), command)
         import tools
         self.assertEqual(tools.tool_of(["coproc", "NAME", "nuclei", "-u", "x"]), "nuclei")
+        self.assertEqual(tools.tool_of(["coproc", "env", "nuclei"]), "nuclei")
 
     def test_no_table_lists_an_option_with_an_optional_argument_as_one_that_takes_a_value(self):
         # `systemd-nspawn --private-users nuclei` runs nuclei: the option's argument is given with `=`, so the next word is the command
@@ -926,4 +1022,4 @@ class CarryOverFixRound1(unittest.TestCase):
                         "systemd-nspawn --ambient-capability CAP_X nuclei -u {u}", "systemd-nspawn -Z ctx -L ctx2 nuclei -u {u}",
                         "systemd-nspawn --selinux-context ctx --selinux-apifs-context ctx2 nuclei -u {u}", "lxc-attach -e -n c1 -- nuclei -u {u}",
                         "lxc-attach --elevated-privileges -n c1 -- nuclei -u {u}"):
-            self.assertEqual(verdict(command.format(u=self.URL)), "deny", command)
+            self.assertEqual(verdict(command.replace("{u}", self.URL)), "deny", command)
