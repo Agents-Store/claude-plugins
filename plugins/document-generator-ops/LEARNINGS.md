@@ -28,3 +28,10 @@
 **Fix:** Lock moved to docx 9.16.2, pdfkit 0.21.0, Playwright 1.65.2 and pdf-parse 2.4.5; none of their breaking changes touch the generators (the Playwright ones concern the test runner and the API request context, the docx ones are id-numbering and schema-order fixes). `read_pdf.js` uses `new PDFParse({ data })`, `getText({ pageJoiner: "" })` (no page markers, same text shape as 1.x), `getInfo()` and `destroy()`; checked on a pdfkit PDF and a Playwright PDF, output keys unchanged. pdf-parse 2.x needs Node 20.16+ (not 21) or 22.3+, so `engines` and the Node check in `check_deps.js` say so. A new Playwright minor needs its own Chromium build: `check_deps.js` reports it as missing and lists `npx playwright install chromium`. `npm audit` still reports the pptxgenjs 4.0.1 -> image-size advisory (pptxgenjs 4.0.1 is still the latest release; the only offered fix downgrades it).
 **Source:** npm registry (docx 9.16.2, pdfkit 0.21.0, playwright 1.65.2, pdf-parse 2.4.5), the docx releases, the pdfkit changelog and the Playwright release notes for 1.64 and 1.65 (checked 2026-12-02).
 **Severity:** Minor
+
+## 2026-12-10 — refresh: Playwright lock on 1.66.0 (3.1.10)
+
+**Problem:** The lock trailed upstream by one minor: Playwright 1.65.2 (latest 1.66.0, released 2026-12-10).
+**Fix:** `package.json` and `package-lock.json` moved to Playwright 1.66.0. The release's one breaking change (`locator.waitForFunction()` now awaits a promise returned by its predicate) and its other additions (test-runner retries, project web servers, `locateOnlyVisible`, MP4 screencasts) do not touch the generators, which use only `chromium.launch`, `page.setContent`, `page.evaluate` and `page.pdf`. As with every Playwright minor, the new version needs its own Chromium build: `check_deps.js` reports it as missing and lists `npx playwright install chromium`.
+**Source:** Playwright 1.66.0 release notes and the npm registry (checked 2026-12-10).
+**Severity:** Minor
