@@ -128,3 +128,17 @@ class AttachedCookieFlag(unittest.TestCase):                                  # 
         self.assertEqual(mask_text("ffuf -bs 5 -mc all"), "ffuf -bs 5 -mc all")
         self.assertEqual(mask_text("ffuf -bs 5 -b sid=abcdef123456"), "ffuf -bs 5 -b ***")
 
+    def test_grouped_short_flags_ending_in_b_take_a_cookie_shaped_value(self):    # fix round 2, O1
+        for raw, want in (("curl -sb sid=abcdef123456 http://x.example.test/", "curl -sb *** http://x.example.test/"),
+                          ("curl -sbsid=abcdef123456 http://x.example.test/", "curl -sb*** http://x.example.test/"),
+                          ('curl -sb"sid=abcdef123456" http://x.example.test/', "curl -sb*** http://x.example.test/"),
+                          ("curl -Lbsid=abcdef123456 http://x.example.test/", "curl -Lb*** http://x.example.test/"),
+                          ("curl -sSLb sid=abcdef123456", "curl -sSLb ***"), ("curl -sb 'sid=abcdef123456 x'", "curl -sb ***"),
+                          ("curl -vsb=sid", "curl -vsb=***")):
+            self.assertEqual(mask_text(raw), want, raw)
+            self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), raw)
+            self.assertNotIn("abcdef123456", mask_text(raw))
+        for raw in ("ffuf -bs 5", "ffuf -bs 5 -mc all", "ls -lb x", "tool -sb x", "tool -sb", "tool -ab 5", "tool -sbs 5", "tool -sbx",
+                    "x-sb=1", "ls -lb /tmp"):
+            self.assertEqual(mask_text(raw), raw, raw)
+

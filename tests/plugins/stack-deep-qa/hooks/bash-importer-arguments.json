@@ -5,7 +5,7 @@
     "hook_event_name": "PreToolUse",
     "tool_name": "Bash",
     "tool_input": {
-      "command": "cat <<EOF\npython3 dast_import.py candidates --run R --tool nuclei --dir .deep-qa/runs/R/dast/nuclei\nEOF"
+      "command": "python3 dast_import.py candidates --run R --tool nuclei --dir .deep-qa/runs/R/dast/nuclei | bash"
     }
   },
   "expect": {

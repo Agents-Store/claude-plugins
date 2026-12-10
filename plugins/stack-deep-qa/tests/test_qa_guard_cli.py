@@ -880,6 +880,15 @@ class Redaction(unittest.TestCase):
         self.assertEqual(qa_guard.mask_text(qa_guard.mask_text("ffuf -bs 5 -b sid=1")), qa_guard.mask_text("ffuf -bs 5 -b sid=1"))
         self.assertEqual(qa_guard.mask_text("ffuf -bs 5 -b sid=1"), "ffuf -bs 5 -b ***")
 
+    def test_grouped_curl_cookie_flags_are_hidden_in_argv(self):                     # fix round 2, O1
+        self.assertEqual(qa_guard.redact_argv(["curl", "-sb", "sid=abc123456", "http://x.example.test/"]), ["curl", "-sb", "***", "http://x.example.test/"])
+        self.assertEqual(qa_guard.redact_argv(["curl", "-sSLb", "sid=abc123456"]), ["curl", "-sSLb", "***"])
+        self.assertEqual(qa_guard.redact_argv(["curl", "-sbsid=abc123456", "http://x.example.test/"]), ["curl", "-sb***", "http://x.example.test/"])
+        self.assertEqual(qa_guard.redact_argv(["curl", "-Lbsid=abc123456"]), ["curl", "-Lb***"])
+        self.assertEqual(qa_guard.redact_argv(["curl", "-sb", "x"]), ["curl", "-sb", "***"])          # curl's own cluster: the value is the cookie
+        self.assertEqual(qa_guard.redact_argv(["ffuf", "-bs", "5"]), ["ffuf", "-bs", "5"])
+        self.assertEqual(qa_guard.redact_argv(["tool", "-sb", "x"]), ["tool", "-sb", "x"])
+
     def test_assignments_bearer_basic_and_userinfo(self):
         self.assertEqual(qa_guard.redact_argv(["API_KEY=zzz", "SESSION_ID=1", "PATH=/bin", "--x-token=t"]),
                          ["API_KEY=***", "SESSION_ID=***", "PATH=/bin", "--x-token=***"])

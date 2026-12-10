@@ -89,19 +89,11 @@ STDIN_SAFE_MODULES: FrozenSet[str] = frozenset(("json.tool",))
 _SCRIPT_RUNNERS = frozenset(("node", "nodejs", "bun", "deno", "tsx", "ts-node"))
 
 # The plugin's own scripts that read result files and send nothing (the same set as `tools.READ_ONLY_SCRIPTS`, held by a test): the
-# scanner names in their arguments (`--tool nuclei`, `--dir .../nuclei`) are labels and folders. A text scan skips the words of such a
-# script up to the next shell separator; a script of another name is not skipped.
+# scanner names in their arguments (`--tool nuclei`, `--dir .../nuclei`) are labels and folders. The pipeline-to-shell check skips them
+# in a command the tokenizer parsed from the typed text, when the importer is the program that runs; nowhere else.
 READ_ONLY_SCRIPTS: FrozenSet[str] = frozenset(
     name + suffix for name in ("dast_import", "static_import", "api_results", "pw_results", "heal_check") for suffix in (".py", ""))
-# One command of a text the hook could not parse: the text up to the next shell separator (a quote is not honoured, which only makes
-# more words count).
-_ESCAPED_BREAK_RE = re.compile(r"\\[ntr0abfv]")        # `\n` typed inside `$'...'`: the shell turns it into a break between commands
-_TEXT_SEGMENT_RE = re.compile(r"[;&|\n`()]+")
-_PATH_OPTIONS = frozenset(("-v", "--volume", "--mount", "-w", "--workdir", "--tmpfs", "--env-file", "--device", "--cidfile"))
-_DATA_MARKERS = ("dast_import", "static_import", "api_results", "pw_results", "heal_check", "docker", "podman")
-_PREFIX_WORDS = frozenset(("env", "sudo", "doas", "nohup", "time", "uv", "run", "exec", "command"))
-_DURATION_RE = re.compile(r"[0-9.]+[smhd]?")
-
+_ESCAPED_BREAK_RE = re.compile(r"\\(?:x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{1,3}|[ntrabfv])")        # `\n` typed inside `$'...'`: the shell turns it into a break between commands
 _MAX_UNWRAP = 32
 _STATE_DIR = ".deep-qa"
 _SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"))
@@ -245,24 +237,38 @@ def _package_tool(spec: str) -> str:
 
 def _python(words: List[str], i: int) -> Tuple[str, Optional[int], Optional[str]]:
     """What `python ...` runs (module, script or itself), the index of the word that names the script or the module, and the
-    module's full dotted name (None for a script, `-c` or standard input)."""
+    module's full dotted name (None for a script, `-c` or standard input).
+
+    A short flag may be grouped (`-Im`, `-uBm`, `-OOm`, `-Wignore`): the letters are read left to right, `m` starts a module (its name
+    is the rest of the word or the next word), `c` starts code, and `W` and `X` take the rest of the word or the next word as a value."""
     name = _base(words[i])
     j = i + 1
     while j < len(words):
         word = words[j]
-        if word == "-m" and j + 1 < len(words):
-            return _base(words[j + 1].split(".", 1)[0]), j + 1, words[j + 1]
-        if word.startswith("-m") and not word.startswith("--") and len(word) > 2:
-            return _base(word[2:].split(".", 1)[0]), j, word[2:]
-        if word.startswith("-c") and not word.startswith("--"):
-            return name, None, None
         if word == "--":
             return (_base(words[j + 1]), j + 1, None) if j + 1 < len(words) else (name, None, None)
         if word == "-":
             return name, None, None
         if not word.startswith("-"):
             return _base(word), j, None
-        j += 2 if word in _PYTHON_VALUE else 1
+        if word.startswith("--"):
+            j += 2 if word in _PYTHON_VALUE else 1
+            continue
+        for k in range(1, len(word)):
+            letter = word[k]
+            if letter == "m":
+                if k + 1 < len(word):
+                    return _base(word[k + 1:].split(".", 1)[0]), j, word[k + 1:]
+                if j + 1 < len(words):
+                    return _base(words[j + 1].split(".", 1)[0]), j + 1, words[j + 1]
+                return name, None, None
+            if letter == "c":
+                return name, None, None
+            if letter in "WX":                           # a value: the rest of the word, or the next word
+                j += 1 if k + 1 < len(word) else 2
+                break
+        else:
+            j += 1
     return name, None, None
 
 
@@ -345,6 +351,18 @@ def _uv_run_command(words: List[str], i: int) -> Optional[int]:
     if j < len(words) and words[j] == "run":
         k = _scan_options(words, j + 1, _UV_RUN_VALUE)[0]
         return k if k < len(words) else None
+    return None
+
+
+def _uv_run_module(words: List[str], i: int) -> Optional[int]:
+    """Index of the module word of `uv [options] run [options] -m|--module MODULE ...` (`words[i]` is `uv`), or None."""
+    j = _scan_options(words, i + 1, _UV_RUN_VALUE)[0]
+    if j < len(words) and words[j] == "run":
+        k = _scan_options(words, j + 1, _UV_RUN_VALUE)[0]
+        if k < len(words) and any(w in ("--module",) or w.startswith("--module=") or (w.startswith("-") and not w.startswith("--")
+                                                                                      and w.endswith("m"))
+                                  for w in words[j + 1:k]):
+            return k
     return None
 
 
@@ -439,6 +457,16 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
                 p.script_args = words[j + 1:]                   # `pipx run provision.py install --yes` is a script run
                 if _base(words[j]) == "qa_guard.py":
                     p.guard_args = words[j + 1:]
+        elif name == "uv" and _uv_run_module(words, i) is not None:       # `uv run -m MODULE ...` is `python -m MODULE ...`
+            module = words[_uv_run_module(words, i)]                       # type: ignore[index]
+            p.name = _base(module.split(".", 1)[0])
+            p.module = module
+            p.script_args = words[_uv_run_module(words, i) + 1:]           # type: ignore[operator]
+            stem = module.rsplit(".", 1)[-1].lower()
+            if stem + ".py" in CONSENT:
+                p.consent_name = stem + ".py"
+            elif stem == "qa_guard":
+                p.guard_args = p.script_args
         elif name == "uv" and _uv_run_command(words, i) is not None:      # `uv run [options] COMMAND ...`
             i = _uv_run_command(words, i)  # type: ignore[assignment]
             continue
@@ -584,67 +612,26 @@ def _scanner_word(word: str) -> bool:
     return name in ATTACK_TOOLS or name in ZAP_IMAGES
 
 
-def _prefix_word(word: str) -> bool:
-    """Whether `word` may stand before a program inside one command: an assignment, an option, a wrapper, a python, a duration."""
-    return (_is_assign(word) or word.startswith("-") or _base(word) in _PREFIX_WORDS or _PYTHON_RE.fullmatch(_base(word)) is not None
-            or _DURATION_RE.fullmatch(word) is not None)
-
-
-def _program_index(words: List[str], wanted: "FrozenSet[str]") -> Optional[int]:
-    """Index of the first word whose base name is in `wanted`, when every word before it can only be a prefix of the same command
-    (`env A=1 python3 -B dast_import.py`); None otherwise, so a word that is merely an argument of another program is not one."""
-    for index, word in enumerate(words):
-        if _base(word) in wanted:
-            return index
-        if not _prefix_word(word):
-            return None
-    return None
-
-
-def _importer_index(words: List[str]) -> Optional[int]:
-    """Index of the plugin's read-only importer that is the program of this command, else None. Its later words are data."""
-    return _program_index(words, READ_ONLY_SCRIPTS)
-
-
-def _container_path_values(words: List[str]) -> "FrozenSet[int]":
-    """Indexes of the values of the path options (`-v DIR:/zap/wrk`, `-w`, `--mount`) of a `docker|podman [container] run|create`
-    command that is the program of this command, up to its image: a folder is never a program. Nothing else is skipped."""
-    start = _program_index(words, frozenset(("docker", "podman")))
-    if start is None:
-        return frozenset()
-    j = _scan_options(words, start + 1, _DOCKER_GLOBAL_VALUE)[0]
-    if j < len(words) and words[j] == "container":
-        j += 1
-    if j >= len(words) or words[j] not in ("run", "create"):
-        return frozenset()
-    found = set()
-    for name, _value, first, after in _scan_options(words, j + 1, _DOCKER_VALUE)[1]:
-        if name in _PATH_OPTIONS:
-            found.update(range(first, after))
-    return frozenset(found)
-
-
-def _data_words(words: List[str]) -> List[str]:
-    """`words` of one command without the arguments of the importer that runs and the values of a container's path options."""
-    skip = set(_container_path_values(words))
-    importer = _importer_index(words)
-    if importer is not None:
-        skip.update(range(importer + 1, len(words)))
-    return [word for index, word in enumerate(words) if index not in skip]
-
-
-def _data_stripped(text: str) -> str:
-    """`text` without the data words of each of its commands (`_data_words`): a read-only importer's arguments and a container's
-    path-option values, each only where that program is what the command runs. Linear: one split, one pass over each command."""
-    lowered = text.lower()
-    if not any(marker in lowered for marker in _DATA_MARKERS):
-        return text
-    return "\n".join(" ".join(_data_words(segment.split())) for segment in _TEXT_SEGMENT_RE.split(text))
+def _importer_words(words: List[str]) -> int:
+    """How many trailing words of the command `words` are the arguments of one of the plugin's read-only importers that the command
+    runs (`python3 dast_import.py ARGS`, behind any wrapper `_peel` unwraps); 0 when the program is anything else. Only a command the
+    tokenizer parsed is read this way: a word in a string that is handed to a shell is text, and any scanner name in it asks."""
+    try:
+        peel = _peel(words, [4 * len(words) + 4096])
+    except _Budget:
+        return 0
+    if peel.name in READ_ONLY_SCRIPTS and not peel.children and not peel.strings:
+        if peel.script_args is not None:                                 # `python3 SCRIPT ARGS`
+            return len(peel.script_args)
+        if peel.words and _base(peel.words[0]) == peel.name:             # `SCRIPT ARGS` run directly
+            return len(peel.words) - 1
+    return 0
 
 
 def _mentions_scanner(text: str) -> bool:
-    """Whether a scanner name (an ambiguous one too) stands anywhere in `text`, apart from the importers' arguments and path options."""
-    return any(_scanner_word(word) for word in _NAMES_SPLIT_RE.split(_ESCAPED_BREAK_RE.sub(" ", _data_stripped(text))) if word)
+    """Whether a scanner name (an ambiguous one too) stands anywhere in `text`; a typed escape of a line break or a semicolon (`\\n`,
+    `\\x0a`, `\\012`, `\\u000a`, `\\073`) counts as one."""
+    return any(_scanner_word(word) for word in _NAMES_SPLIT_RE.split(_ESCAPED_BREAK_RE.sub(" ", text)) if word)
 
 
 def _guarded_command(p: _Peel) -> Optional[List[str]]:
@@ -818,9 +805,11 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                 elif _reads_script_from_stdin(peeled[id(words)]):
                     result.scanner_line = result.scanner_line or chain_scanner
                     result.consent_line = result.consent_line or chain_consent
-                importer_at = _importer_index(words)            # a read-only importer that is the program: its words are data
-                for position, word in enumerate(words):
-                    chain_scanner = chain_scanner or ((importer_at is None or position <= importer_at) and _mentions_scanner(word))
+                # a read-only importer's arguments are data, in a command the tokenizer parsed from the text the agent typed (depth 0) and
+                # nowhere else: a string, heredoc or here-string that reaches a shell is text, and any scanner name in it asks
+                shown = words[:len(words) - _importer_words(words)] if depth == 0 and kind == "text" else words
+                for word in shown:
+                    chain_scanner = chain_scanner or _mentions_scanner(word)
                     chain_consent = chain_consent or any(
                         _base(piece) in CONSENT for piece in _NAMES_SPLIT_RE.split(word) if piece)
             for body, owner in bodies:                        # a shell reads its script from its heredoc; others get text
@@ -873,9 +862,25 @@ def direct_attack(command: str) -> Optional[str]:
 _GUARDED_NAMES = ("scope.yml", "approvals", "runs", "cache")
 
 
+_GLOB_LIMIT = 64
+
+
 def _glob_names(component: str, names: Tuple[str, ...]) -> bool:
-    """Whether a path component with shell glob characters (`b*`, `bucke?s`, `[b]uckets`) matches one of `names`."""
-    return any(char in component for char in "*?[") and any(fnmatch.fnmatchcase(name, component) for name in names)
+    """Whether a path component with shell glob characters (`b*`, `bucke?s`, `[b]uckets`) matches one of `names`.
+
+    `fnmatch` takes quadratic time on a long pattern and on a run of unclosed brackets, so it never sees attacker-length text: a glob
+    longer than `_GLOB_LIMIT` characters, or with a `[` that nothing closes, counts as matching (the hook asks). Linear."""
+    if not any(char in component for char in "*?["):
+        return False
+    if len(component) > _GLOB_LIMIT:
+        return True
+    open_class = False
+    for char in component:
+        if char == "[":
+            open_class = True
+        elif char == "]":
+            open_class = False
+    return open_class or any(fnmatch.fnmatchcase(name, component) for name in names)
 
 
 def _rest_is_guarded(rest: List[str], whole: bool) -> bool:
@@ -991,7 +996,7 @@ def touches_guarded_state(command: str) -> bool:
 
 def _names_a_scanner(text: str) -> bool:
     return any(name in ATTACK_TOOLS and name not in AMBIGUOUS_NAMES
-               for name in (_base(word) for word in _NAMES_SPLIT_RE.split(_ESCAPED_BREAK_RE.sub(" ", _data_stripped(text))) if word))
+               for name in (_base(word) for word in _NAMES_SPLIT_RE.split(_ESCAPED_BREAK_RE.sub(" ", text)) if word))
 
 
 def _runs_driver(p: _Peel) -> bool:

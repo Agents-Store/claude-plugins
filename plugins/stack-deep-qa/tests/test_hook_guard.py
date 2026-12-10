@@ -163,14 +163,17 @@ class HookGuard(unittest.TestCase):
         # a module is not a script that reads standard input: `python3 -m json.tool` after a pipe names no scanner run
         self.assertIsNone(decision("echo nuclei | python3 -m json.tool"))
 
-    def test_an_importers_arguments_ask_nothing(self):                             # plan 3: importers are not scanners
-        for command in ("cat <<EOF\npython3 dast_import.py --root . candidates --run R --tool nuclei --dir .deep-qa/runs/R/dast/nuclei\nEOF",
+    def test_an_importers_arguments_ask_nothing_only_in_the_command_the_hook_parsed(self):   # plan 3, narrowed by fix round 2
+        for command in ("python3 static_import.py --tool nuclei | tee out.txt", "python3 pw_results.py --flow zap | cat",
+                        "python3 dast_import.py --tool nuclei | bash", "echo 'python3 api_results.py candidates --tool schemathesis' >> notes.txt",
+                        "python3 dast_import.py candidates --run R --tool nuclei --dir .deep-qa/runs/R/dast/nuclei | sh"):
+            self.assertIsNone(decision(command), command)
+        # a string fed to a shell, a heredoc, a here-string or a text the hook cannot finish reading: any scanner word asks
+        for command in ("cat <<EOF\npython3 dast_import.py --root . candidates --run R --tool nuclei --dir d\nEOF",
                         'python3 dast_import.py --tool nuclei --note "oops', "python3 dast_import.py --tool zap --note 'oops",
                         "cat <<'EOF' | cat\npython3 /p/skills/x/scripts/dast_import.py candidates --tool dalfox\nEOF",
-                        "echo 'python3 api_results.py candidates --tool schemathesis --dir d' >> notes.txt",
-                        "python3 static_import.py --tool nuclei | tee out.txt", "python3 pw_results.py --flow zap | cat",
-                        "python3 dast_import.py --tool nuclei | bash", "cat <<EOF\nuv run heal_check.py zap\nEOF"):
-            self.assertIsNone(decision(command), command)
+                        "cat <<EOF\nuv run heal_check.py nuclei\nEOF", "echo 'python3 dast_import.py --tool nuclei' | sh"):
+            self.assertEqual(decision(command), "ask", command)
         # a scanner anywhere outside the importer's own words still asks or is denied
         for command in ("python3 dast_import.py --tool nuclei; nuclei -u http://x.example.test/",
                         "python3 dast_import.py --tool nuclei && st run x", "python3 dast_import.py --tool zap | nuclei -u x"):
@@ -178,14 +181,16 @@ class HookGuard(unittest.TestCase):
         for command in ('python3 dast_import.py --tool nuclei; nuclei -u "x', 'python3 dast_import.py --tool zap --note "oops $(nuclei -u x)',
                         "cat <<EOF | bash\npython3 dast_import.py --tool nuclei\nnuclei -u http://x.example.test/\nEOF",
                         "nuclei -u 'x dast_import.py --tool zap", "echo 'x dast_import.py'\"; nuclei -u y",
-                        "python3 my_dast_import.py --tool nuclei --note \"oops", "python3 dast_import.py.sh --tool nuclei --note \"oops",
-                        "echo dast_import.py; nuclei -u 'x"):
+                        "python3 my_dast_import.py --tool nuclei --note \"oops", "echo dast_import.py; nuclei -u 'x"):
             self.assertEqual(decision(command), "ask", command)
 
-    def test_a_mount_path_in_text_the_hook_cannot_read_asks_nothing(self):          # plan 3: `/zap/wrk` is no tool
-        for command in ('docker run -v /tmp/o:/zap/wrk:rw -w /zap/wrk --note "oops', "docker run --volume=/o:/zap/wrk img true 'x",
-                        "docker run -v/o:/work/wrk:rw img \"y", "docker run --mount type=bind,source=/o,target=/zap/wrk img true 'x"):
+    def test_a_mount_path_asks_nothing_only_in_a_command_the_hook_parsed(self):    # plan 3, narrowed by fix round 2
+        for command in ("docker run -v /tmp/o:/zap/wrk:rw -w /zap/wrk img true", "docker run --volume=/o:/zap/wrk img true",
+                        "docker run -v/o:/work/wrk:rw img true", "sudo podman run --mount type=bind,source=/o,target=/zap/wrk img true"):
             self.assertIsNone(decision(command), command)
+        for command in ('docker run -v /tmp/o:/zap/wrk:rw -w /zap/wrk --note "oops', "docker run --volume=/o:/zap/wrk img true 'x",
+                        "echo 'docker run -v /o:/zap/wrk img true' | sh", "echo '-v a/wrk' | sh"):
+            self.assertEqual(decision(command), "ask", command)
         for command in ('docker run -v /o:/zap/wrk img /usr/bin/wrk -t1 http://x.example.test/', "/usr/bin/wrk -t1 http://x.example.test/",
                         "docker run -v /o:/zap/wrk --entrypoint /usr/bin/wrk img -t1"):
             self.assertEqual(decision(command), "deny", command)
@@ -193,7 +198,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 50)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 53)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -892,31 +897,6 @@ class FixRound1(unittest.TestCase):                                             
         self.assertLess(time.monotonic() - start, 5.0)
         self.assertEqual(json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
 
-    def test_the_importer_relaxation_belongs_to_the_program_that_runs(self):       # C2
-        for command in ("printf '%s\\n' dast_import.py 'nuclei -u http://t.example.test' | sh",
-                        "echo dast_import.py $'\\nnuclei -u http://t.example.test' | sh",
-                        "cat <<EOF | sh\nX=dast_import.py nuclei -u http://t.example.test\nEOF",
-                        "cat <<EOF | sh\necho dast_import.py; nuclei -u http://t.example.test\nEOF",
-                        "echo x dast_import.py nuclei | bash", "echo 'python3 -c x dast_import.py nuclei -u y' | bash",
-                        "cat <<EOF | sh\npython3 dast_import.py --tool zap\nnuclei -u http://t.example.test\nEOF"):
-            self.assertEqual(decision(command), "ask", command)
-        for command in ("python3 dast_import.py --tool nuclei --dir d | bash", "env A=1 python3 -B dast_import.py --tool zap | sh",
-                        "cat <<EOF\nuv run dast_import.py --tool nuclei\nEOF", "echo 'python3 dast_import.py --tool zap' >> notes"):
-            self.assertIsNone(decision(command), command)
-
-    def test_the_path_option_relaxation_is_for_docker_run_only(self):             # C2
-        for command in ("cat <<EOF | sh\n/usr/bin/time -v /usr/bin/nuclei -u http://t.example.test\nEOF",
-                        "cat <<EOF | sh\ntime -v /usr/bin/nuclei -u http://t.example.test\nEOF",
-                        "echo 'timeout -w x/y nuclei -u http://t.example.test' | sh",
-                        "echo 'echo docker run -v a nuclei' | sh", "echo '-v a/nuclei' | sh",
-                        "cat <<EOF | sh\ndocker ps -v /x/nuclei\nEOF",
-                        "cat <<EOF | sh\ndocker run img -v /x/nuclei\nEOF",           # after the image: the container's own argument
-                        "cat <<EOF | sh\ndocker run -v a:/b img; nuclei -u http://t.example.test\nEOF"):
-            self.assertEqual(decision(command), "ask", command)
-        for command in ('docker run -v /tmp/o:/zap/wrk:rw -w /zap/wrk --note "oops', "sudo docker run --volume=/o:/zap/wrk img true 'x",
-                        "docker run -v/o:/work/wrk:rw img \"y", "env A=1 podman run --mount type=bind,source=/o,target=/zap/wrk img true 'x"):
-            self.assertIsNone(decision(command), command)
-
     def test_a_module_that_reads_standard_input_is_a_stdin_reader(self):           # C3
         run = "import os; os.system('nuclei -u http://t.example.test')"
         for command in ('echo "%s" | python3 -m code' % run, 'python3 -m code <<< "%s"' % run, 'echo "%s" | python3 -m pdb /dev/null' % run,
@@ -951,6 +931,107 @@ class FixRound1(unittest.TestCase):                                             
             self.assertIsNone(decision(command), command)
         self.assertEqual(write_decision("Write", file_path=".deep-qa/cache"), "ask")
         self.assertIsNone(write_decision("Write", file_path=".deep-qa/cache/doctor.json"))
+
+
+class FixRound2(unittest.TestCase):                                             # task 14 re-review: root-cause rulings (a) to (e)
+    SIZE = 1 << 17
+    UNDER_A_PREFIX = ("/usr/bin/time -o {i} nuclei -u http://t.example.test", "env -u {i} nuclei -u http://t.example.test",
+                      "exec -a {i} nuclei -u http://t.example.test", "sudo -u {i} nuclei -u http://t.example.test",
+                      "sudo -g {i} nuclei -u http://t.example.test", "env -C {i} nuclei -u http://t.example.test",
+                      "env -S {i} nuclei -u http://t.example.test", "time -f {i} nuclei -u http://t.example.test",
+                      "uv run --with {i} nuclei -u http://t.example.test", "doas -u {i} nuclei -u http://t.example.test")
+
+    def test_no_relaxation_inside_a_string_fed_to_a_shell(self):                     # (a) C2-a
+        for inner in self.UNDER_A_PREFIX:
+            inner = inner.format(i="dast_import.py")
+            for command in ("echo '%s' | sh" % inner, "cat <<EOF | sh\n%s\nEOF" % inner, "echo '%s' | bash" % inner):
+                self.assertEqual(decision(command), "ask", command)
+            for command in ("bash <<< '%s'" % inner, "bash -c '%s | sh'" % inner):      # read as commands by the tokenizer: denied outright
+                if "env -S" not in inner:                      # (`env -S dast_import.py nuclei ...` really runs the importer, with arguments)
+                    self.assertEqual(decision(command), "deny", command)
+        # the same words as a top-level command are read as commands, and denied
+        for inner in self.UNDER_A_PREFIX:
+            if "env -S" not in inner:
+                self.assertEqual(decision(inner.format(i="dast_import.py") + " | sh"), "deny", inner)
+
+    def test_the_importer_relaxation_follows_the_program_the_peel_finds(self):        # (a): a prefix option's value is not the program
+        for command in ("python3 dast_import.py --tool nuclei | bash", "env A=1 python3 -B dast_import.py --tool zap | sh",
+                        "env -u X python3 dast_import.py --tool nuclei | sh", "sudo -u qa python3 dast_import.py --tool zap | sh",
+                        "time -f x python3 dast_import.py --tool zap | sh", "uv run --with x dast_import.py --tool zap | sh"):
+            self.assertIsNone(decision(command), command)
+        for command in ("env -u dast_import.py python3 x.py --tool nuclei | sh", "echo dast_import.py --tool nuclei | sh",
+                        "python3 -c 'print(1)' dast_import.py nuclei | sh"):
+            self.assertEqual(decision(command), "ask", command)
+
+    def test_every_typed_escape_of_a_line_break_or_a_semicolon_breaks_a_scan(self):  # (d) C2-b
+        for brk in ("\\n", "\\x0a", "\\x0A", "\\012", "\\u000a", "\\073", "\\x3b", "\\x3B", "\\u003b", "\\t", "\\r", "\\U0000000a",
+                    "\\0", "\\v"):
+            for head in ("python3 dast_import.py x", "dast_import.py x", "docker run -v a:/b img", "echo a"):
+                for command in ("printf '%s%snuclei -u http://t.example.test' | sh" % (head, brk),
+                                "echo -e '%s%snuclei -u http://t.example.test' | sh" % (head, brk),
+                                "echo $'%s%snuclei -u http://t.example.test' | sh" % (head, brk)):
+                    self.assertEqual(decision(command), "ask", command)
+        self.assertEqual(decision("printf 'python3 dast_import.py x\\nnuclei -u http://t' | sh"), "ask")
+        self.assertEqual(decision("printf 'docker run -v a:/b img\\x0anuclei -u http://t' | sh"), "ask")
+        self.assertIsNone(decision("printf 'a\\nb' | sh"))                                  # an escape alone is no scanner
+
+    def test_grouped_python_flags_ending_in_m_make_the_next_word_a_module(self):     # (c) C3-a
+        run = "import os; os.system('nuclei -u http://t.example.test')"
+        for flags in ("-Im", "-Bm", "-uBm", "-Ebm", "-sm", "-OOm", "-vm", "-qm", "-Wignore -m", "-W ignore -m", "-X dev -Im", "-m",
+                      "-Imcode", "-Bmcode"):
+            word = " code" if not flags.endswith("code") else ""
+            for command in ('echo "%s" | python3 %s%s' % (run, flags, word), 'python3 %s%s <<< "%s"' % (flags, word, run),
+                            'echo "%s" | sudo -n python3.12 %s%s' % (run, flags, word)):
+                self.assertEqual(decision(command), "ask", command)
+        for command in ('echo "%s" | uv run -m code' % run, 'echo "%s" | uv run --python 3.12 -m code' % run,
+                        'echo "%s" | uv run --module code' % run, 'uv run -m code <<< "%s"' % run):
+            self.assertEqual(decision(command), "ask", command)
+        for command in ("echo nuclei | python3 -Im json.tool", "echo nuclei | python3 -Bm json.tool", "echo nuclei | uv run -m json.tool",
+                        "python3 -Im json.tool <<< nuclei", "echo nuclei | python3 -OOm json.tool --indent 2"):
+            self.assertIsNone(decision(command), command)
+        # the cluster grammar: a cluster with `c` is code, `W` and `X` take a value, and a module is a consent script as before
+        self.assertEqual(guard._python(["python3", "-Im", "code"], 0)[1:], (2, "code"))
+        self.assertEqual(guard._python(["python3", "-Imcode"], 0)[1:], (1, "code"))
+        self.assertEqual(guard._python(["python3", "-Wm", "x.py"], 0)[1:], (2, None))        # `m` is the value of -W
+        self.assertEqual(guard._python(["python3", "-Ic", "x"], 0)[1:], (None, None))
+        self.assertEqual(guard._python(["python3", "-W", "ignore", "x.py"], 0)[1:], (3, None))
+        self.assertEqual(decision("python3 -Im codify write --yes"), "ask")
+        self.assertEqual(decision("python3 -sm provision install --yes"), "ask")
+
+    def test_a_glob_that_is_long_or_unclosed_counts_as_matching(self):               # (b) N1
+        for command in ("rm -rf .deep-qa/[[[[", "rm -rf .deep-qa/cache/[[[[", "rm -rf .deep-qa/[a-", "rm -rf .deep-qa/cache/b[u",
+                        "rm -rf .deep-qa/" + "x*" * 33, "rm -rf .deep-qa/cache/" + "?" * 65, "rm -rf .deep-qa/" + "[" * 5000):
+            self.assertEqual(decision(command), "ask", command)
+        for command in ("rm -rf .deep-qa/x*y", "rm -rf .deep-qa/cache/x*y", "rm -rf .deep-qa/zz[ab]", "ls .deep-qa/[[[["):
+            self.assertIsNone(decision(command), command)
+        self.assertEqual(decision("rm -rf .deep-qa/cache/b*"), "ask")
+        self.assertEqual(decision("rm -rf .deep-qa/c*"), "ask")
+
+    def test_bracket_runs_in_a_guarded_path_are_read_in_linear_time(self):           # (b) N1, at the size of the linear-time tests
+        size = self.SIZE
+        for name, command in {
+                "state folder brackets": "echo .deep-qa/" + "[" * (size // 2), "cache folder brackets": "echo .deep-qa/cache/" + "[" * (size // 2),
+                "brackets after a scanner": "nuclei -u http://t.example.test; echo .deep-qa/" + "[" * (size // 2),
+                "brackets before a scanner": "echo .deep-qa/" + "[" * (size // 2) + " ; nuclei -u http://t.example.test",
+                "closed bracket runs": "echo .deep-qa/" + "[x]" * (size // 6), "bracket pairs": "echo .deep-qa/cache/" + "[[]" * (size // 6),
+                "question marks": "rm -rf .deep-qa/cache/" + "?" * (size // 2), "stars": "rm -rf .deep-qa/" + "*[" * (size // 4),
+                "many bracket words": "rm .deep-qa/[[[ " * (size // 16)}.items():
+            start = time.process_time()
+            guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
+            self.assertLess(time.process_time() - start, CPU_LIMIT, name)
+            start = time.process_time()
+            guard.decide({"tool_name": "Write", "tool_input": {"file_path": command.split(" ")[-1] if " " in command else command}})
+            self.assertLess(time.process_time() - start, CPU_LIMIT, name)
+
+    def test_the_real_hook_decides_a_bracket_run_inside_its_timeout(self):           # (b) N1, the proof that failed open at 13.7 s
+        for command, want in (("echo 'nuclei -u http://t.example.test' | sh; echo .deep-qa/" + "[" * 25000, {"deny", "ask"}),
+                              ("echo .deep-qa/cache/" + "[" * 25000 + "; nuclei -u http://t.example.test", {"deny"}),
+                              ("echo .deep-qa/" + "[" * 25000, {"ask"})):
+            event = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}})
+            start = time.monotonic()
+            done = subprocess.run([sys.executable, "-B", str(HOOKS / "guard.py")], input=event, text=True, capture_output=True, timeout=30)
+            self.assertLess(time.monotonic() - start, 5.0, command[:40])
+            self.assertIn(json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"], want, command[:60])
 
 
 def decide_bash(command: str, cwd=None):
