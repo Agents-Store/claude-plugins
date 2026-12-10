@@ -5,11 +5,13 @@
     "hook_event_name": "PreToolUse",
     "tool_name": "Bash",
     "tool_input": {
-      "command": "python3 dast_import.py candidates --run R --tool nuclei --dir .deep-qa/runs/R/dast/nuclei | bash"
+      "command": "python3 ./dast_import.py 'nuclei -u http://t.example.test' | sh"
     }
   },
   "expect": {
     "exit": 0,
-    "stdout_empty": true
+    "json": {
+      "hookSpecificOutput.permissionDecision": "ask"
+    }
   }
 }

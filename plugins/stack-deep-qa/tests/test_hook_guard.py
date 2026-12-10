@@ -21,6 +21,14 @@ UNREADABLE_MESSAGE = "stack-deep-qa: could not read this command; confirm it doe
 CONSENT_MESSAGE = ("stack-deep-qa: --yes is the human's consent to install, download or write into the project; "
                    "the human confirms it.")
 DRIVER_MESSAGE = "stack-deep-qa: drive the browser through qa_guard.py run, so scope, rate limit and ledger apply."
+IMPORTERS = {"dast_import.py": SECQA, "static_import.py": SECQA, "api_results.py": APIQA, "pw_results.py": WEBQA, "heal_check.py": WEBQA}
+
+
+def real(name):
+    """The plugin's own read-only importer `name`, by its real path (the only file of that name the hook relaxes)."""
+    return str(IMPORTERS[name] / name)
+
+
 CPU_LIMIT = 20.0      # seconds of process time per hostile command; a linear pass needs a small part of it
 
 
@@ -164,9 +172,10 @@ class HookGuard(unittest.TestCase):
         self.assertIsNone(decision("echo nuclei | python3 -m json.tool"))
 
     def test_an_importers_arguments_ask_nothing_only_in_the_command_the_hook_parsed(self):   # plan 3, narrowed by fix round 2
-        for command in ("python3 static_import.py --tool nuclei | tee out.txt", "python3 pw_results.py --flow zap | cat",
-                        "python3 dast_import.py --tool nuclei | bash", "echo 'python3 api_results.py candidates --tool schemathesis' >> notes.txt",
-                        "python3 dast_import.py candidates --run R --tool nuclei --dir .deep-qa/runs/R/dast/nuclei | sh"):
+        for command in ("python3 %s --tool nuclei | tee out.txt" % real("static_import.py"), "python3 %s --flow zap | cat" % real("pw_results.py"),
+                        "python3 %s --tool nuclei | bash" % real("dast_import.py"),
+                        "echo 'python3 api_results.py candidates --tool schemathesis' >> notes.txt",
+                        "python3 %s candidates --run R --tool nuclei --dir .deep-qa/runs/R/dast/nuclei | sh" % real("dast_import.py")):
             self.assertIsNone(decision(command), command)
         # a string fed to a shell, a heredoc, a here-string or a text the hook cannot finish reading: any scanner word asks
         for command in ("cat <<EOF\npython3 dast_import.py --root . candidates --run R --tool nuclei --dir d\nEOF",
@@ -198,7 +207,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 53)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 55)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -955,9 +964,10 @@ class FixRound2(unittest.TestCase):                                             
                 self.assertEqual(decision(inner.format(i="dast_import.py") + " | sh"), "deny", inner)
 
     def test_the_importer_relaxation_follows_the_program_the_peel_finds(self):        # (a): a prefix option's value is not the program
-        for command in ("python3 dast_import.py --tool nuclei | bash", "env A=1 python3 -B dast_import.py --tool zap | sh",
-                        "env -u X python3 dast_import.py --tool nuclei | sh", "sudo -u qa python3 dast_import.py --tool zap | sh",
-                        "time -f x python3 dast_import.py --tool zap | sh", "uv run --with x dast_import.py --tool zap | sh"):
+        d = real("dast_import.py")
+        for command in ("python3 %s --tool nuclei | bash" % d, "env A=1 python3 -B %s --tool zap | sh" % d,
+                        "env -u X python3 %s --tool nuclei | sh" % d, "sudo -u qa python3 %s --tool zap | sh" % d,
+                        "time -f x python3 %s --tool zap | sh" % d, "uv run --with x %s --tool zap | sh" % d):
             self.assertIsNone(decision(command), command)
         for command in ("env -u dast_import.py python3 x.py --tool nuclei | sh", "echo dast_import.py --tool nuclei | sh",
                         "python3 -c 'print(1)' dast_import.py nuclei | sh"):
@@ -1032,6 +1042,85 @@ class FixRound2(unittest.TestCase):                                             
             done = subprocess.run([sys.executable, "-B", str(HOOKS / "guard.py")], input=event, text=True, capture_output=True, timeout=30)
             self.assertLess(time.monotonic() - start, 5.0, command[:40])
             self.assertIn(json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"], want, command[:60])
+
+
+class FixRound3(unittest.TestCase):                                             # task 14 re-review 2: decode, do not delete
+    SIZE = 1 << 17
+    NAMES = ("nuclei", "nmap", "nikto", "ffuf", "feroxbuster", "vegeta", "wfuzz", "wapiti", "masscan", "sqlmap", "gobuster", "dalfox", "hydra")
+
+    def test_a_backslash_before_a_scanner_name_still_asks(self):                      # the regression: `\nuclei` lost its first letter
+        for name in self.NAMES:
+            for template in ("echo '\\%s -u http://t.example.test' | sh", "printf %%s '\\%s -u http://t.example.test' | bash",
+                             'echo "\\%s -u http://t.example.test" | sh', "cat <<EOF | sh\n\\%s -u http://t.example.test\nEOF",
+                             "cat <<'EOF' | sh\n\\%s -u http://t.example.test\nEOF", "python3 -c 'print(\"\\%s -u http://t\")' | sh",
+                             "echo 'a;\\%s -u http://t.example.test' | sh", "echo '\\\\%s -u http://t.example.test' | sh",
+                             "echo \\%s -u http://t.example.test | sh"):
+                command = template % name
+                self.assertEqual(decision(command), "ask", command)
+
+    def test_the_decoder_follows_the_shells_escape_rules(self):
+        decode = guard._decode_escapes
+        for text, echo, printf in (
+                ("a\\nb", "a\nb", "a\nb"), ("a\\tb\\rc", "a\tb\rc", "a\tb\rc"), ("\\a\\b\\e\\E\\f\\v", "\a\b\x1b\x1b\f\v", "\a\b\x1b\x1b\f\v"),
+                ("x\\\\y", "x\\y", "x\\y"), ("\\'\\\"", "'\"", "'\""), ("\\x41\\x4a\\x4", "AJ\x04", "AJ\x04"),
+                ("\\u41\\u0041", "AA", "AA"), ("\\U41\\U00000041", "AA", "AA"), ("\\ua", "\n", "\n"), ("\\U0a", "\n", "\n"),
+                ("\\012", "\n", "\n"), ("\\0012", "\n", "\x012"), ("\\073", ";", ";"), ("\\0073", ";", "\x073"), ("\\101", "\\101", "A"),
+                ("\\0", " ", " "), ("\\q\\z", "\\q\\z", "\\q\\z"), ("trailing\\", "trailing\\", "trailing\\"),
+                ("\\nuclei", "\nuclei", "\nuclei"), ("\\U110000", " ", " "), ("\\xZ", "\\xZ", "\\xZ")):
+            self.assertEqual(decode(text, True), echo, ("echo", text))
+            self.assertEqual(decode(text, False), printf, ("printf", text))
+        self.assertEqual(decode("no escapes", True), "no escapes")
+
+    def test_every_hex_and_octal_length_of_an_escaped_break_asks(self):                # C2-b: bash and dash run all of these
+        run = "nuclei -u http://t.example.test"
+        for command in ("echo -e 'x\\0012%s' | bash", "printf %%b 'x\\0012%s' | bash", "echo -e 'x\\u0a%s' | bash", "echo -e 'x\\ua%s' | bash",
+                        "printf 'x\\u0a%s' | bash", "printf 'x\\U0a%s' | bash", "echo -e 'x\\Ua%s' | bash", "echo -e 'x\\0073%s' | bash",
+                        "cat <<'EOF' | bash\nx\\0012%s\nEOF", "cat <<'EOF' | bash\nx\\U0000000a%s\nEOF", "printf 'x\\012%s' | sh",
+                        "printf 'x\\73%s' | sh", "echo -e 'x\\x3b%s' | sh", "printf 'x\\u000a%s' | sh",
+                        "printf 'x\\0%s' | sh", "printf 'x\\0073%s' | sh"):
+            self.assertEqual(decision(command % run), "ask", command)
+        self.assertIsNone(decision("printf 'x\\012y\\073z' | sh"))
+        self.assertIsNone(decision("echo -e 'x\\x3y\\00073z' | sh"))                  # a control character is not a break
+
+    def test_decoded_text_is_read_as_linear_time_text(self):
+        size = self.SIZE
+        for name, command in {
+                "backslashes": "echo '" + "\\" * (size * 4) + "' | sh", "hex escapes": "echo '" + "\\x" * (size // 2) + "' | sh",
+                "unicode escapes": "echo '" + "\\u0" * (size // 3) + "' | sh", "wide unicode": "echo '" + "\\U" * (size // 2) + "' | sh",
+                "octal": "echo '" + "\\0" * (size // 2) + "' | sh", "escaped breaks": "echo '" + "\\n;" * (size // 3) + "nuclei' | sh",
+                "escaped names": "echo '" + "\\nuclei " * (size // 8) + "' | sh", "long hex runs": "echo '\\x" + "0" * (size * 4) + "' | sh",
+                "long octal runs": "echo '\\0" + "7" * (size * 4) + "' | sh", "heredoc escapes": "cat <<EOF | sh\n" + "\\012" * (size // 4) + "\nEOF",
+                "many words": "echo " + "'\\nuclei' " * (size // 10) + "| sh"}.items():
+            start = time.process_time()
+            guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
+            self.assertLess(time.process_time() - start, CPU_LIMIT, name)
+
+    def test_the_importer_relaxation_needs_the_plugins_own_file(self):                # (2)
+        real_dast = real("dast_import.py")
+        for command in ("python3 %s --tool nuclei | bash" % real_dast, "env A=1 python3 %s --tool nuclei | sh" % real_dast,
+                        "python3 %s --tool nuclei --dir .deep-qa/runs/R/dast/nuclei | tee out" % real_dast):
+            self.assertIsNone(decision(command), command)
+        elsewhere = make_project(self, {"dast_import.py": "", "static_import.py": "", "x/dast_import.py": ""})
+        for command, cwd in (("python3 %s 'nuclei -u http://t.example.test' | sh" % (elsewhere / "x/dast_import.py"), elsewhere),
+                             ("python3 /tmp/x/dast_import.py 'nuclei -u http://t.example.test' | sh", elsewhere),
+                             ("./dast_import.py 'nuclei -u http://t.example.test' | sh", elsewhere),
+                             ("python3 dast_import.py 'nuclei -u http://t.example.test' | sh", elsewhere),
+                             ("python3 ./static_import.py --tool nuclei | sh", elsewhere),
+                             ("python3 -m dast_import 'nuclei -u http://t.example.test' | sh", elsewhere),
+                             ("python3 %s <<< 'nuclei -u http://t.example.test' | sh" % real_dast, elsewhere),
+                             ("python3 %s --tool zap <<< 'nuclei -u http://t' | sh" % real_dast, elsewhere),
+                             ("python3 %s --tool nuclei > out.json | sh" % real_dast, elsewhere),
+                             ("python3 dast_import.py --tool nuclei | sh", None)):
+            self.assertEqual(permission(decide_bash(command, cwd=cwd)), "ask", command)
+        # a relative name resolves from the working directory the hook is told about
+        scripts = IMPORTERS["dast_import.py"]
+        self.assertIsNone(decide_bash("python3 dast_import.py --tool nuclei | sh", cwd=scripts))
+        self.assertIsNone(decide_bash("python3 ./dast_import.py --tool nuclei | sh", cwd=scripts))
+        self.assertEqual(permission(decide_bash("python3 dast_import.py --tool nuclei | sh", cwd=elsewhere)), "ask")
+        link = elsewhere / "link" / "dast_import.py"                                      # a link to the plugin's own file still is that file
+        link.parent.mkdir()
+        os.symlink(real_dast, str(link))
+        self.assertIsNone(decide_bash("python3 %s --tool nuclei | sh" % link, cwd=elsewhere))
 
 
 def decide_bash(command: str, cwd=None):

@@ -142,3 +142,25 @@ class AttachedCookieFlag(unittest.TestCase):                                  # 
                     "x-sb=1", "ls -lb /tmp"):
             self.assertEqual(mask_text(raw), raw, raw)
 
+    def test_cookie_flag_clusters_with_digits_hash_or_any_length(self):             # fix round 3, O1
+        for raw, want in (("curl -4sb sid=S1234567 http://x.example.test/", "curl -4sb *** http://x.example.test/"),
+                          ("curl -sS4b sid=S1234567", "curl -sS4b ***"), ("curl -6sbsid=S1234567 http://x.example.test/", "curl -6sb*** http://x.example.test/"),
+                          ("curl -#sb sid=S1234567", "curl -#sb ***"), ("curl -#sb'sid=S1234567'", "curl -#sb***"),
+                          ("curl -LSsvkfsb sid=S1234567", "curl -LSsvkfsb ***"), ("curl -fsSLkvib sid=S1234567", "curl -fsSLkvib ***"),
+                          ("curl -sb sid%5B0%5D=S1234567 http://x.example.test/", "curl -sb *** http://x.example.test/"),
+                          ("curl -sb a/b:c=S1234567", "curl -sb ***"), ("curl -sbsid%5B0%5D=S1234567", "curl -sb***"),
+                          ("curl -sb a:b/c.d-e_f=S1234567 -v", "curl -sb *** -v"), ("curl -4sb=sid", "curl -4sb=***")):
+            self.assertEqual(mask_text(raw), want, raw)
+            self.assertEqual(mask_text(mask_text(raw)), mask_text(raw), raw)
+            self.assertNotIn("S1234567", mask_text(raw))
+        for raw in ("ffuf -bs 5", "ffuf -bs 5 -mc all", "ls -4lb x", "tool -#b x", "tool -LSsvkfsb x", "curl -4sb cookies.txt", "tool -sbs 5"):
+            self.assertEqual(mask_text(raw), raw, raw)
+
+    def test_a_long_flag_run_is_masked_in_linear_time(self):
+        import time
+        for text in ("-" + "b" * (1 << 17), "-" + "sb" * (1 << 16) + " x=1", "-sb " + "sid=a " * (1 << 14), " -sb" * (1 << 15), "-" + "4" * (1 << 17) + "b x=1",
+                     "-a" * (1 << 16) + "b=1", "-" + "b-" * (1 << 16), ("-sbx" + "=") * (1 << 15), "-sb" + '"' * (1 << 16)):
+            start = time.process_time()
+            mask_text(text)
+            self.assertLess(time.process_time() - start, 10.0, text[:12])
+

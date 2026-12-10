@@ -11,7 +11,7 @@ import re
 from typing import List, Sequence, Tuple
 
 import tools
-from masking import SECRET_FLAGS_LONG, SECRET_FLAGS_SHORT, _NAME_RE, mask_text
+from masking import SECRET_FLAGS_LONG, SECRET_FLAGS_SHORT, _NAME_RE, cookie_flag, mask_text
 
 _ASSIGN_RE = re.compile(r"(-{0,2}[A-Za-z_][A-Za-z0-9_.-]*)=(.*)", re.DOTALL)
 _URL_START_RE = re.compile(r"(?:https?|wss?)://", re.IGNORECASE)
@@ -22,8 +22,6 @@ _IP6_PORT_RE = re.compile(r"\[([0-9A-Fa-f:.]+)\]:[0-9]{1,5}")
 _FLAG_STEM_RE = re.compile(r"token|secret|passw|key|auth|cookie|session|bearer", re.IGNORECASE)
 _USER_FLAGS = frozenset(("--user", "--proxy-user"))
 _CURL_SHORT = frozenset(("-U",))                       # curl's `--proxy-user`; short flags are tool-specific
-_CURL_COOKIE_CLUSTER_RE = re.compile(r"-[A-Za-z]{1,6}b")                         # curl's `-sb VALUE`: short flags grouped, the last takes the cookie
-_CURL_COOKIE_ATTACHED_RE = re.compile(r"(-[A-Za-z]{1,6}b)(?=[A-Za-z0-9_.-]+=|[\"'])")   # `-sbNAME=VALUE`, `-Lb"NAME=VALUE"`
 _WHOLE_WORD_ONLY = frozenset(("-b",))                  # curl's cookie flag; other tools use `-bs`, `-b2` and the like for other things
 
 
@@ -53,13 +51,13 @@ def redact_argv(argv: Sequence[str]) -> List[str]:
             shown.append("***")
             hide_next = False
         elif (arg in short or (arg.startswith("--") and "=" not in arg and _secret_long_flag(arg))
-              or arg.lower() in ("bearer", "basic") or (curl and _CURL_COOKIE_CLUSTER_RE.fullmatch(arg) is not None)):
+              or arg.lower() in ("bearer", "basic") or (curl and (cookie_flag(arg) or ("", 0))[0] == "next")):
             shown.append(arg)
             hide_next = True
         else:
-            grouped = _CURL_COOKIE_ATTACHED_RE.match(arg) if curl else None
-            if grouped is not None:
-                arg = grouped.group(1) + "***"
+            grouped = cookie_flag(arg) if curl else None
+            if grouped is not None and grouped[0] == "attached":
+                arg = arg[:grouped[1]] + "***"
             elif len(arg) > 2 and arg[:2] in attached and arg[2] not in "-=":
                 arg = arg[:2] + "***"            # `-uUSER:PASS`, `-HAuthorization: ...`
             m = _ASSIGN_RE.fullmatch(arg)

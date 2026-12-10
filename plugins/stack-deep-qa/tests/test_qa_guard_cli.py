@@ -886,8 +886,14 @@ class Redaction(unittest.TestCase):
         self.assertEqual(qa_guard.redact_argv(["curl", "-sbsid=abc123456", "http://x.example.test/"]), ["curl", "-sb***", "http://x.example.test/"])
         self.assertEqual(qa_guard.redact_argv(["curl", "-Lbsid=abc123456"]), ["curl", "-Lb***"])
         self.assertEqual(qa_guard.redact_argv(["curl", "-sb", "x"]), ["curl", "-sb", "***"])          # curl's own cluster: the value is the cookie
+        for flag, shown in (("-4sb", "-4sb"), ("-sS4b", "-sS4b"), ("-#sb", "-#sb"), ("-LSsvkfsb", "-LSsvkfsb"), ("-fsSLkvib", "-fsSLkvib")):
+            self.assertEqual(qa_guard.redact_argv(["curl", flag, "sid=abc123456", "http://x.example.test/"]), ["curl", shown, "***", "http://x.example.test/"], flag)
+        self.assertEqual(qa_guard.redact_argv(["curl", "-6sbsid=abc123456"]), ["curl", "-6sb***"])
+        self.assertEqual(qa_guard.redact_argv(["curl", "-#sb'sid=abc123456'"]), ["curl", "-#sb***"])
+        self.assertEqual(qa_guard.redact_argv(["curl", "-fsSLkvibsid%5B0%5D=abc123456"]), ["curl", "-fsSLkvib***"])
         self.assertEqual(qa_guard.redact_argv(["ffuf", "-bs", "5"]), ["ffuf", "-bs", "5"])
         self.assertEqual(qa_guard.redact_argv(["tool", "-sb", "x"]), ["tool", "-sb", "x"])
+        self.assertEqual(qa_guard.redact_argv(["curl", "-4s", "x"]), ["curl", "-4s", "x"])
 
     def test_assignments_bearer_basic_and_userinfo(self):
         self.assertEqual(qa_guard.redact_argv(["API_KEY=zzz", "SESSION_ID=1", "PATH=/bin", "--x-token=t"]),

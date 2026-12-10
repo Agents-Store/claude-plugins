@@ -93,7 +93,38 @@ _SCRIPT_RUNNERS = frozenset(("node", "nodejs", "bun", "deno", "tsx", "ts-node"))
 # in a command the tokenizer parsed from the typed text, when the importer is the program that runs; nowhere else.
 READ_ONLY_SCRIPTS: FrozenSet[str] = frozenset(
     name + suffix for name in ("dast_import", "static_import", "api_results", "pw_results", "heal_check") for suffix in (".py", ""))
-_ESCAPED_BREAK_RE = re.compile(r"\\(?:x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{1,3}|[ntrabfv])")        # `\n` typed inside `$'...'`: the shell turns it into a break between commands
+# One backslash escape as `$'...'`, `printf` and `echo -e` read it: `\xH`/`\xHH`, `\uH`..`\uHHHH`, `\UH`..`\UHHHHHHHH`, an octal number (`\nnn`, 1 to 3
+# digits for printf and `$'...'`; echo takes `\0` and up to 3 more digits), or any other single character. Each match consumes at least two characters.
+_ESCAPE_RES = (
+    re.compile(r"\\(?:x(?P<x>[0-9a-fA-F]{1,2})|u(?P<u>[0-9a-fA-F]{1,4})|U(?P<U>[0-9a-fA-F]{1,8})|(?P<o>0[0-7]{0,3})|(?P<c>.))", re.DOTALL),   # echo -e
+    re.compile(r"\\(?:x(?P<x>[0-9a-fA-F]{1,2})|u(?P<u>[0-9a-fA-F]{1,4})|U(?P<U>[0-9a-fA-F]{1,8})|(?P<o>[0-7]{1,3})|(?P<c>.))", re.DOTALL),     # printf, $'...'
+)
+_ESCAPE_CHARS = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v", "\\": "\\",
+                 "'": "'", '"': '"', "?": "?"}
+
+
+def _decode_escapes(text: str, echo: bool) -> str:
+    """`text` with its backslash escapes decoded the way a shell would (`echo -e` when `echo`, else `printf` and `$'...'`): a character
+    that has no escape stays as typed, a decoded NUL or a code above U+10FFFF becomes a space, and everything else is the character the shell
+    would produce, so that a typed `\\n`, `\\x0a`, `\\012`, `\\u0a` or `\\073` is a break and `\\nuclei` is a newline and `uclei`. The caller scans
+    the typed text as well: a decoder never replaces what was written. Linear: every match consumes at least two characters."""
+    if "\\" not in text:
+        return text
+
+    def one(match: "re.Match[str]") -> str:
+        kind, value = match.lastgroup, match.group(match.lastgroup)       # type: ignore[arg-type]
+        if kind == "c":
+            return _ESCAPE_CHARS.get(value, match.group(0))
+        code = int(value, 8 if kind == "o" else 16)
+        return " " if code == 0 or code > 0x10FFFF else chr(code)
+    return _ESCAPE_RES[0 if echo else 1].sub(one, text)
+
+
+def _text_variants(text: str) -> Tuple[str, ...]:
+    """The text as typed, then as `echo -e` and as `printf` decode it (the same text when it has no backslash)."""
+    if "\\" not in text:
+        return (text,)
+    return (text, _decode_escapes(text, True), _decode_escapes(text, False))
 _MAX_UNWRAP = 32
 _STATE_DIR = ".deep-qa"
 _SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"))
@@ -612,26 +643,44 @@ def _scanner_word(word: str) -> bool:
     return name in ATTACK_TOOLS or name in ZAP_IMAGES
 
 
-def _importer_words(words: List[str]) -> int:
+# The plugin's `skills/` folder, from this file's own place (`<plugin>/hooks/guard.py`): the only place a read-only importer may be.
+_SKILLS_DIR = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "skills"))
+
+
+def _is_plugin_script(word: str, cwd: Optional[str]) -> bool:
+    """Whether `word` is one of the plugin's read-only importers by its real path: links followed, a relative name read from `cwd` (the
+    working directory the hook is told about, else the hook's own), the file under the plugin's `skills/` folder and named in `READ_ONLY_SCRIPTS`."""
+    try:
+        real = os.path.realpath(os.path.join(cwd, word) if cwd else word)
+    except (OSError, ValueError):
+        return False
+    return real.startswith(_SKILLS_DIR + os.sep) and os.path.basename(real) in READ_ONLY_SCRIPTS and os.path.isfile(real)
+
+
+def _importer_words(words: List[str], cwd: Optional[str] = None) -> int:
     """How many trailing words of the command `words` are the arguments of one of the plugin's read-only importers that the command
-    runs (`python3 dast_import.py ARGS`, behind any wrapper `_peel` unwraps); 0 when the program is anything else. Only a command the
-    tokenizer parsed is read this way: a word in a string that is handed to a shell is text, and any scanner name in it asks."""
+    runs (`python3 dast_import.py ARGS`, behind any wrapper `_peel` unwraps); 0 when the program is anything else, when the script is not the
+    plugin's own file (`_is_plugin_script`: a script of the same name elsewhere, `python3 -m dast_import`), or when the command has a redirection
+    (a here-string would feed text to it). Only a command the tokenizer parsed is read this way: a word in a string that is handed to a shell is
+    text, and any scanner name in it asks."""
+    if any(_is_redirect(word) for word in words):
+        return 0
     try:
         peel = _peel(words, [4 * len(words) + 4096])
     except _Budget:
         return 0
-    if peel.name in READ_ONLY_SCRIPTS and not peel.children and not peel.strings:
-        if peel.script_args is not None:                                 # `python3 SCRIPT ARGS`
-            return len(peel.script_args)
-        if peel.words and _base(peel.words[0]) == peel.name:             # `SCRIPT ARGS` run directly
-            return len(peel.words) - 1
+    if peel.name not in READ_ONLY_SCRIPTS or peel.children or peel.strings:
+        return 0
+    for index, word in enumerate(words):                                 # the first word of that name is the script the command runs
+        if _base(word) == peel.name:
+            return len(words) - index - 1 if _is_plugin_script(word, cwd) else 0
     return 0
 
 
 def _mentions_scanner(text: str) -> bool:
     """Whether a scanner name (an ambiguous one too) stands anywhere in `text`; a typed escape of a line break or a semicolon (`\\n`,
     `\\x0a`, `\\012`, `\\u000a`, `\\073`) counts as one."""
-    return any(_scanner_word(word) for word in _NAMES_SPLIT_RE.split(_ESCAPED_BREAK_RE.sub(" ", text)) if word)
+    return any(_scanner_word(word) for variant in _text_variants(text) for word in _NAMES_SPLIT_RE.split(variant) if word)
 
 
 def _guarded_command(p: _Peel) -> Optional[List[str]]:
@@ -753,7 +802,7 @@ def _reads_script_from_stdin(peel: _Peel) -> bool:
     return False
 
 
-def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
+def _scan(command: str, net: bool = True, blind: bool = False, cwd: Optional[str] = None) -> _Scan:
     """Read `command`. With `net`, a text the tokenizer stops on (an unclosed quote, group or trailing backslash) is
     also read line by line like a heredoc text body, comments ignored: a line that starts with a scanner asks (ruling T4-r6)."""
     result = _Scan()
@@ -807,7 +856,7 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                     result.consent_line = result.consent_line or chain_consent
                 # a read-only importer's arguments are data, in a command the tokenizer parsed from the text the agent typed (depth 0) and
                 # nowhere else: a string, heredoc or here-string that reaches a shell is text, and any scanner name in it asks
-                shown = words[:len(words) - _importer_words(words)] if depth == 0 and kind == "text" else words
+                shown = words[:len(words) - _importer_words(words, cwd)] if depth == 0 and kind == "text" else words
                 for word in shown:
                     chain_scanner = chain_scanner or _mentions_scanner(word)
                     chain_consent = chain_consent or any(
@@ -996,7 +1045,7 @@ def touches_guarded_state(command: str) -> bool:
 
 def _names_a_scanner(text: str) -> bool:
     return any(name in ATTACK_TOOLS and name not in AMBIGUOUS_NAMES
-               for name in (_base(word) for word in _NAMES_SPLIT_RE.split(_ESCAPED_BREAK_RE.sub(" ", text)) if word))
+               for variant in _text_variants(text) for name in (_base(word) for word in _NAMES_SPLIT_RE.split(variant) if word))
 
 
 def _runs_driver(p: _Peel) -> bool:
@@ -1035,7 +1084,8 @@ def decide(event: object) -> Optional[Dict[str, object]]:
         command = tool_input.get("command")
         if not isinstance(command, str) or not command:
             return None
-        scan = _scan(command)
+        cwd = event.get("cwd")
+        scan = _scan(command, cwd=cwd if isinstance(cwd, str) and cwd else None)
         found = _direct_attack(scan)
         if found is not None:
             return _output("deny", DENY_MESSAGE.format(found))
