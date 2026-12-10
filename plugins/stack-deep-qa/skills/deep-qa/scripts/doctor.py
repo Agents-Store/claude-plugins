@@ -28,6 +28,8 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
+from masking import MIN_SECRET_LEN  # noqa: E402
+from scope import VAR_RE, ScopeError, parse_scope  # noqa: E402
 import provision  # noqa: E402
 import sandbox  # noqa: E402
 from sandbox import MIN_COMPOSE  # noqa: E402
@@ -40,6 +42,8 @@ MEMINFO = "/proc/meminfo"
 DISK_OK_GB, DISK_WARN_GB = 30.0, 10.0
 MEM_OK_GB, MEM_WARN_GB = 8.0, 4.0
 MAX_LEASE_IDS = 10
+MAX_SCOPE_BYTES = 1024 * 1024
+_SCRUB_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,60}")
 LEASES_HINT = "check the provider console for running machines"
 ENV_MAC, ENV_KVM, ENV_DOCKER = "DEEP_QA_MAC_SSH", "DEEP_QA_KVM_SSH", "DOCKER_HOST"
 ENV_SCW = ("SCW_ACCESS_KEY", "SCW_SECRET_KEY")
@@ -47,7 +51,7 @@ SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": 
             "cli": "cli-qa", "telegram": "telegram-qa", "security-static": "security-qa", "security-dynamic": "security-qa"}
 MAX_MISSING_TOOLS = 10
 CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "gateway_isolation", "zap", "nuclei",
-             "dalfox", "egress", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "scaleway", "git", "state", "guard", "leases")
+             "dalfox", "egress", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "scaleway", "git", "state", "guard", "leases", "scrub")
 # the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
 DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
 PROBE_LEFT = ": remove it with docker network rm"       # ends the gateway row when only the probe's removal failed
@@ -404,6 +408,44 @@ def _leases_check(root: Path) -> Check:
     return _check("warn", "%d live lease(s) not deleted: %s%s" % (len(live), ", ".join(names), more))
 
 
+def _scrub_name(value: object) -> str:
+    """A role name as the row may show it: plain characters only, else `(unnamed)`."""
+    return value if isinstance(value, str) and _SCRUB_NAME_RE.fullmatch(value) else "(unnamed)"
+
+
+def _scrub_check(root: Path, environ: Mapping[str, str]) -> Check:
+    """A secret the scrub cannot see: a role value (or an ownership token) shorter than `MIN_SECRET_LEN` is never hidden by value.
+    Names the role and the field, never the value."""
+    try:
+        paths.check_state_dir(root)
+        raw = paths.scope_file(root).read_bytes()[:MAX_SCOPE_BYTES + 1]
+    except (paths.StateDirError, OSError):
+        return _check("ok", "no scope to check")
+    try:
+        scope = parse_scope(raw.decode("utf-8"), environ)
+    except (ScopeError, UnicodeDecodeError, RecursionError):
+        return _check("warn", "the scope cannot be read, so its secrets cannot be checked")
+    short: List[str] = []
+    for role in scope.roles:
+        for field, text in sorted(role.items()):
+            if field == "name" or not isinstance(text, str):
+                continue
+            values = [environ[name] for name in VAR_RE.findall(text) if environ.get(name)]
+            if any(len(value) < MIN_SECRET_LEN for value in values):
+                short.append("role %s (%s)" % (_scrub_name(role.get("name")), field if _SCRUB_NAME_RE.fullmatch(field) else "field"))
+    for target in scope.targets:
+        token = getattr(getattr(target, "ownership", None), "token", None)
+        if isinstance(token, str):
+            values = [environ[name] for name in VAR_RE.findall(token) if environ.get(name)] or ([] if "${" in token else [token])
+            if any(len(value) < MIN_SECRET_LEN for value in values):
+                short.append("target %s (ownership token)" % _scrub_name(getattr(target, "id", None)))
+    if not short:
+        return _check("ok", "every role value is long enough to be hidden by value")
+    shown = "; ".join(short[:MAX_LEASE_IDS])
+    more = " and %d more" % (len(short) - MAX_LEASE_IDS) if len(short) > MAX_LEASE_IDS else ""
+    return _check("warn", "%s%s: value under %d characters, not scrubbed" % (shown, more, MIN_SECRET_LEN))
+
+
 def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str], Optional[str]] = shutil.which,
                runner: Runner = run_cmd, host: Optional[Host] = None, skills_dir: Path = DEFAULT_SKILLS_DIR,
                probe: bool = False) -> dict:
@@ -434,6 +476,7 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "state": _state_check(root),
         "guard": guard_check,
         "leases": _leases_check(root),
+        "scrub": _scrub_check(root, environ),
     }
     return {"schema": SCHEMA, "checks": checks, "capabilities": capabilities(checks, environ, Path(skills_dir)),
             "guard": guard_data}

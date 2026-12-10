@@ -54,6 +54,7 @@ _VAR_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 
 _cache: Dict[str, Tuple[str, Tuple[str, ...], Tuple[Optional[str], ...], FrozenSet[str]]] = {}
 _stack: List[FrozenSet[str]] = []
+_warned: set = set()                      # (project, reason) of the warnings already printed: one line per run, not one per call
 
 
 # ---------------------------------------------------------------- the values
@@ -63,18 +64,43 @@ def values_of(scope: Any, environ: Mapping[str, str]) -> FrozenSet[str]:
     return masking.secret_values(scope, environ)
 
 
+def _warn_once(key: Tuple[str, str], text: str) -> None:
+    if key not in _warned:
+        _warned.add(key)
+        sys.stderr.write("secrets_scrub: %s\n" % text)
+
+
+def _unset_names(scope: Any, environ: Mapping[str, str]) -> List[str]:
+    """The `${VAR}` names of the roles and ownership tokens of `scope` that `environ` does not set (names only, never values)."""
+    texts: List[object] = []
+    for role in getattr(scope, "roles", None) or ():
+        if isinstance(role, Mapping):
+            texts += list(role.values())
+    for target in getattr(scope, "targets", None) or ():
+        texts.append(getattr(getattr(target, "ownership", None), "token", None))
+    return sorted({name for text in texts if isinstance(text, str) for name in _VAR_RE.findall(text) if not environ.get(name)})
+
+
 def values_for(root: Path, environ: Optional[Mapping[str, str]] = None) -> FrozenSet[str]:
     """The secret values of the scope of the project at `root`, read from `.deep-qa/scope.yml` and `environ` (default: the
     process environment). Empty when there is no scope, it cannot be read, or no role holds a value. The result is cached per
-    project; it is read again when the scope text or the value of a variable it names changes."""
+    project; it is read again when the scope text or the value of a variable it names changes.
+
+    A scope that exists but cannot be read, and a `${VAR}` of a role or an ownership token that is not set, are said once on
+    standard error (the name of the variable, never a value): a value that is not known cannot be hidden."""
     environ = os.environ if environ is None else environ
     key = os.path.abspath(str(root))
     try:
         with open(str(paths.scope_file(Path(root))), "rb") as handle:
             raw = handle.read(MAX_SCOPE_BYTES + 1)
+    except FileNotFoundError:
+        return frozenset()
     except OSError:
+        _warn_once((key, "unreadable"), "the scope of the project cannot be read: its secret values are not hidden")
         return frozenset()
     if len(raw) > MAX_SCOPE_BYTES:
+        _warn_once((key, "too-large"), "the scope of the project is larger than %d bytes: its secret values are not hidden"
+                   % MAX_SCOPE_BYTES)
         return frozenset()
     digest = hashlib.sha256(raw).hexdigest()
     names = tuple(sorted(set(_VAR_RE.findall(raw.decode("utf-8", "replace")))))
@@ -85,7 +111,13 @@ def values_for(root: Path, environ: Optional[Mapping[str, str]] = None) -> Froze
     try:
         scope = parse_scope(raw.decode("utf-8"), environ)
     except (ScopeError, UnicodeDecodeError, RecursionError):
+        _warn_once((key, "unparsable"), "the scope of the project cannot be parsed: its secret values are not hidden")
         return frozenset()
+    unset = _unset_names(scope, environ)
+    if unset:
+        _warn_once((key, "unset:" + ",".join(unset)), "the scope names %s but %s not set: %s value is not hidden"
+                   % (", ".join("${%s}" % n for n in unset), "it is" if len(unset) == 1 else "they are",
+                      "its" if len(unset) == 1 else "their"))
     values = values_of(scope, environ)
     _cache[key] = (digest, names, seen, values)
     return values
@@ -97,6 +129,7 @@ class NoProject(ValueError):
 
 def clear_cache() -> None:
     _cache.clear()
+    _warned.clear()
 
 
 def root_of(run_dir: Path) -> Optional[Path]:

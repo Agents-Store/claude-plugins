@@ -1385,11 +1385,16 @@ class Sandbox(unittest.TestCase):
         self.assertNotIn("tok-example-value-123", out + err + saved)
 
     def test_up_records_a_ledger_note(self):
-        fake = FakeDocker()
-        self.up(fake)
-        call = next(c for c in fake.calls if "qa_guard.py" in " ".join(c) and "ledger" in c)
-        self.assertEqual(call[call.index("--event") + 1], "note")
-        self.assertIn(RUN, call)
+        seen = []
+
+        def record(root, run_id, detail, *, surface):
+            seen.append((root, run_id, dict(detail), surface))
+        with mock.patch.object(sandbox.common, "note", record):             # the one ledger-note writer (plan 4 task 1)
+            self.up(FakeDocker())
+        self.assertEqual(len(seen), 1)
+        root, run_id, detail, surface = seen[0]
+        self.assertEqual((root, run_id, surface), (self.root, RUN, "security"))
+        self.assertEqual((detail["sandbox"], detail["project"]), ("up", sandbox.project_name(RUN)))
 
     def test_main_is_parsable_for_every_command(self):
         parser = sandbox.build_parser()

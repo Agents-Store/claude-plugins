@@ -286,6 +286,9 @@ def _check_destinations(root: Path, files: Sequence[Dict[str, str]]) -> None:
 def _read_sources(run_dir: Path, files: Sequence[Dict[str, str]]) -> Dict[str, bytes]:
     """The content to write for every destination, after the checks of a source: a regular file inside the run
     folder, small, UTF-8, holding no secret value. The fixture comes back with the policy requirement off."""
+    project = secrets_scrub.root_of(run_dir)
+    if project is None:                     # the secret values come from the project's scope: with no project there is nothing to check by
+        raise Exit(4, "the run folder is not <project>/.deep-qa/runs/<run id>: codify cannot tell which secret values to look for")
     out: Dict[str, bytes] = {}
     for item in files:
         src = item["src"]
@@ -300,7 +303,7 @@ def _read_sources(run_dir: Path, files: Sequence[Dict[str, str]]) -> Dict[str, b
             text = data.decode("utf-8")
         except UnicodeDecodeError:
             raise Exit(4, "%s is not UTF-8" % mask_text(src)) from None
-        if mask_text_keep_refs(text) != text or secrets_scrub.holds_value(text, secrets_scrub.root_of(run_dir)):
+        if mask_text_keep_refs(text) != text or secrets_scrub.holds_value(text, project):
             raise Exit(4, "%s holds a value that looks like a secret; write a reference such as ${VAR} instead"
                        % mask_text(src))
         if src.endswith("/" + FIXTURE):
@@ -418,7 +421,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
     try:
-        return int(args.func(args))
+        with secrets_scrub.active(app_model._root(args)):          # every writer below scrubs by the project's secret values
+            return int(args.func(args))
     except Exit as exc:
         if exc.message:
             sys.stderr.write("codify: %s\n" % mask_text(exc.message)[:2000])

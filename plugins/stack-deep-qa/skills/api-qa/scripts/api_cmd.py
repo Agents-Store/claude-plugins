@@ -55,7 +55,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import guarded, paths, pace_for, role_token, write_json_atomic  # noqa: E402
+from common import GUARD_CODES, guarded, paths, pace_for, role_token, write_json_atomic  # noqa: E402
 from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402,F401
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
@@ -123,10 +123,9 @@ PROXY_FLAGS = {
     "cats": _host_port_flags,
     "hurl": lambda proxy: ["--proxy", proxy],
 }
-# `qa_guard.py run` refuses with 125 only, and its executor adds 124, 126 and 127; every other code is the tool's own (a tool's own
+# `GUARD_CODES` (`common`): `qa_guard.py run` refuses with 125 only, and its executor adds 124, 126 and 127; every other code is the tool's own (a tool's own
 # 124 to 127, `docker run`'s 125 for an engine error among them, is reported as `scanrun.TOOL_RESERVED`, 123)
 # (Hurl: 3 a runtime error, 4 a failed assertion; Schemathesis, CATS: 1 failures found) and is a result, not a refusal
-GUARD_CODES = (124, 125, 126, 127)
 
 SCHEMATHESIS_TOOL, CATS_TOOL, HURL_TOOL, HAR_TOOL, CATS_IMAGE = "schemathesis", "cats", "hurl", "mitmproxy2swagger", \
     "debian-slim"
@@ -430,13 +429,6 @@ def _need_image(root: Path, tool: str, lock: dict, environ: Mapping[str, str]) -
                    % (tool, tool))
 
 
-def _lock() -> dict:
-    try:
-        return provision.load_lock()
-    except provision.IntegrityError as exc:
-        raise Stop(5, "tools.lock.json: %s" % exc)
-
-
 # ---------------------------------------------------------------- running
 
 class _Run:
@@ -537,7 +529,7 @@ def _dispatch(run: _Run, mounts: Sequence[Mount], private: Sequence[Tuple[bytes,
 
 def cmd_schemathesis(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = _need_run(root, args.run)
-    lock = _lock()
+    lock = cmdkit.lock_or_stop()
     scope = _scope(root)
     aim = _aim(root, args, scope, ACTIVE_SCAN)
     base = aim.base
@@ -626,7 +618,7 @@ def _cats_dir(lock: dict, environ: Mapping[str, str], dry: bool) -> Path:
 
 def cmd_cats(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = _need_run(root, args.run)
-    lock = _lock()
+    lock = cmdkit.lock_or_stop()
     scope = _scope(root)
     aim = _aim(root, args, scope, ACTIVE_SCAN)
     base = aim.base
@@ -697,7 +689,7 @@ def on_sandbox(root: Path, run_id: str, host: str, port: int) -> bool:
 
 def cmd_hurl(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = _need_run(root, args.run)
-    lock = _lock()
+    lock = cmdkit.lock_or_stop()
     target_origin(args.target)
     files: List[Tuple[Path, str, bytes]] = []
     cls = "observe"
@@ -781,7 +773,7 @@ def _keep_templates(text: str, keep: Optional["re.Pattern[str]"]) -> Tuple[str, 
 
 def cmd_har2openapi(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = _need_run(root, args.run)
-    lock = _lock()
+    lock = cmdkit.lock_or_stop()
     har = _file_arg(root, args.har, "--har", MAX_HAR_BYTES)
     try:
         prefix = urlsplit(args.prefix)

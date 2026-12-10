@@ -488,6 +488,67 @@ class Leases(Base):
         self.assertNotIn("sentinel", c["detail"])
 
 
+class Scrub(Base):
+    """Plan 4 task 1 (A2): a role value under six characters is never hidden by value; the row names the role, never the value."""
+
+    SCOPE = """version: 1
+project: demo-shop
+capability_level: L0
+lease_budget_eur: 0
+targets:
+  - id: local
+    kind: host
+    match: localhost
+    env: local
+    classes: [observe]
+    rate: {rps: 5, burst: 10}
+roles:
+  - name: shopper
+    password: ${DQ_SHOPPER_PW}
+    token: ${DQ_SHOPPER_TOKEN}
+  - name: admin-role
+    password: ${DQ_ADMIN_PW}
+"""
+
+    def write(self, text):
+        d = self.root / ".deep-qa"
+        d.mkdir(exist_ok=True)
+        (d / "scope.yml").write_text(text)
+
+    def test_doctor_names_a_role_value_under_six_characters(self):
+        self.write(self.SCOPE)
+        environ = {"DQ_SHOPPER_PW": "abc12", "DQ_SHOPPER_TOKEN": "long-enough-token-4711", "DQ_ADMIN_PW": "another-long-one-99"}
+        result = self.run_doctor(environ)
+        row = result["checks"]["scrub"]
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("role shopper (password)", row["detail"])
+        self.assertIn("under 6 characters, not scrubbed", row["detail"])
+        self.assertNotIn("admin-role", row["detail"])
+        self.assertNotIn("token", row["detail"])
+        shown = json.dumps(result)
+        for value in environ.values():
+            self.assertNotIn(value, shown)
+
+    def test_the_row_is_ok_when_every_value_is_long_enough_or_there_is_no_scope(self):
+        self.assertEqual(self.status("scrub"), "ok")                                   # no scope.yml
+        self.write(self.SCOPE)
+        environ = {"DQ_SHOPPER_PW": "abcdef", "DQ_SHOPPER_TOKEN": "long-enough-token-4711", "DQ_ADMIN_PW": "another-long-one-99"}
+        self.assertEqual(self.status("scrub", environ), "ok")                           # six is long enough
+        self.assertEqual(self.status("scrub", {}), "ok")                                # an unset variable is values_for's warning
+
+    def test_a_hostile_role_name_is_not_echoed_and_a_broken_scope_warns(self):
+        self.write(self.SCOPE.replace("name: shopper", "name: 'x y; rm -rf'"))
+        row = self.run_doctor({"DQ_SHOPPER_PW": "ab"})["checks"]["scrub"]
+        self.assertEqual(row["status"], "warn")
+        self.assertNotIn("rm -rf", row["detail"])
+        self.assertIn("(unnamed)", row["detail"])
+        self.write("version: 7\n")
+        self.assertEqual(self.status("scrub"), "warn")
+
+    def test_scrub_is_the_last_row(self):
+        self.assertEqual(doctor.CHECK_IDS[-2:], ("leases", "scrub"))
+
+
 class Capabilities(Base):
     def test_capabilities_follow_the_rules(self):
         caps = self.caps(all_tools=True, kvm=True)

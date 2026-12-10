@@ -37,6 +37,7 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
+import common  # noqa: E402
 from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
 from masking import mask_text, plain_text  # noqa: E402
 import compose_read  # noqa: E402
@@ -795,9 +796,10 @@ def _teardown(root: Path, run_id: str) -> None:
 
 
 def _note(root: Path, run_id: str, detail: Mapping[str, Any]) -> None:
-    code, _out, _err = _run(root, guard_argv("--root", str(root), "ledger", "append", "--run", run_id,
-                                             "--event", "note", "--detail", json.dumps(dict(detail))), 60.0)
-    if code != 0:
+    """The ledger note of a sandbox step, through `common.note` like every other note; a note the guard could not write is a warning."""
+    try:
+        common.note(root, run_id, dict(detail), surface="security")
+    except common.LedgerNoteError:
         _warn("the ledger note could not be written")
 
 

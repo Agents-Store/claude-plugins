@@ -85,7 +85,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import loads_bounded, read_bounded_json, role_token, write_json_atomic  # noqa: E402
+from common import GUARD_CODES, loads_bounded, read_bounded_json, role_token, write_json_atomic  # noqa: E402
 import api_cmd  # noqa: E402
 import api_results  # noqa: E402
 import app_model  # noqa: E402
@@ -642,7 +642,7 @@ class _Cells:
             printed = io.StringIO()
             with contextlib.redirect_stdout(printed):
                 code = api_cmd.cmd_hurl(args, self.root, self.environ)
-            if code in api_cmd.GUARD_CODES:
+            if code in GUARD_CODES:
                 answer["guard"] = code
             elif code != 0:
                 raise Stop(5, "api_cmd.py hurl ended with exit %d" % code)

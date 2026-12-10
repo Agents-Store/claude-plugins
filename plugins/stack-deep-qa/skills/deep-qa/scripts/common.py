@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Mapping, Optional, Sequence
+from typing import Any, Callable, List, Mapping, Optional, Sequence
 
 GUARD_SCRIPTS = Path(__file__).resolve().parents[2] / "qa-guard" / "scripts"
 MAX_JSON_BYTES = 16 * 1024 * 1024
@@ -31,7 +31,10 @@ if str(GUARD_SCRIPTS) not in sys.path:
     sys.path.insert(0, str(GUARD_SCRIPTS))
 
 import paths  # noqa: E402,F401  (re-exported)
+import qa_guard  # noqa: E402
 from scope import DEFAULT_RATE, TargetError, match_targets  # noqa: E402
+
+GUARD_CODES = qa_guard.GUARD_RANGE      # 124 timeout, 125 refusal, 126 not executable, 127 not found: the guard's own, nothing else
 
 
 def guard_argv(*args: str) -> List[str]:
@@ -69,6 +72,29 @@ def note(root: Path, run_id: str, detail: Mapping[str, object], *, surface: str)
         raise LedgerNoteError(5, "the guard did not write the ledger note: %s" % type(exc).__name__)
     if done.returncode != 0:
         raise LedgerNoteError(5, "the guard refused the ledger note (exit %d): %s" % (done.returncode, done.stderr.strip()[-200:]))
+
+
+class LockError(Exception):
+    """`tools.lock.json` is missing, unreadable or inconsistent. A command turns this into its own stop (exit 5)."""
+
+
+def load_lock() -> dict:
+    """The parsed tools lock: the one loader every wrapper uses. `LockError` when it is damaged.
+
+    `provision` imports this module, so it is imported here, inside the function: a top-level import would be a cycle."""
+    import provision
+    try:
+        return provision.load_lock()
+    except provision.IntegrityError as exc:
+        raise LockError(str(exc)) from None
+
+
+def image_present(root: Path, tool: str, lock: dict, environ: Mapping[str, str], runner: Any) -> bool:
+    """Whether the pinned image of `tool` is on this machine's Docker engine; `runner` is the caller's patchable seam."""
+    import provision
+    code, _out, _err = runner(["docker", "image", "inspect", provision.image_ref(tool, lock)], env=provision._env(environ),
+                              cwd=str(root), timeout=60.0)
+    return code == 0
 
 
 GUARD_SLACK = 30.0       # the guard's own timeout is this much under the runner's: the guard stops the tool, not the runner

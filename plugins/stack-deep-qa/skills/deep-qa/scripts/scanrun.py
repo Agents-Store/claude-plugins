@@ -48,7 +48,7 @@ import secrets_scrub  # noqa: E402
 
 LOOPBACK_NAMES = (sandbox.LOOPBACK, "localhost")
 MAX_LOG_BYTES = 262144
-GUARD_CODES = qa_guard.GUARD_RANGE                     # 124 timeout, 125 refusal, 126 not executable, 127 not found: the guard's own, nothing else
+GUARD_CODES = common.GUARD_CODES                       # 124 timeout, 125 refusal, 126 not executable, 127 not found: the guard's own, nothing else
 TOOL_RESERVED = qa_guard.EXIT_TOOL_RESERVED            # 123: the wrapped command itself exited with 124 to 127 (an engine error of `docker run`)
 NOTE_KEYS = frozenset(("scanner", "status", "exit", "results", "seconds", "error"))      # what `finish` writes into a note itself
 # exit code -> (status printed, status of the ledger note, why)
@@ -63,21 +63,6 @@ class Route:
 
     def __init__(self, kind: str, network: str, proxy: Optional[str], allowed: Sequence["egress.Allowed"] = ()) -> None:
         self.kind, self.network, self.proxy, self.allowed = kind, network, proxy, list(allowed)
-
-
-def load_lock() -> dict:
-    """The parsed tools lock; Stop 5 when it is damaged."""
-    try:
-        return provision.load_lock()
-    except provision.IntegrityError as exc:
-        raise Stop(5, "tools.lock.json: %s" % exc)
-
-
-def image_present(root: Path, tool: str, lock: dict, environ: Mapping[str, str], runner: Any) -> bool:
-    """Whether the pinned image of `tool` is on this machine's Docker engine."""
-    code, _out, _err = runner(["docker", "image", "inspect", provision.image_ref(tool, lock)], env=provision._env(environ),
-                              cwd=str(root), timeout=60.0)
-    return code == 0
 
 
 def judge_for(root: Path, run_id: str, flow: Optional[str] = None):
@@ -188,10 +173,7 @@ def guard_env(environ: Mapping[str, str]) -> Dict[str, str]:
 def note(root: Path, run_id: str, detail: Mapping[str, object], *, surface: str = "security") -> None:
     """The ledger note of one attempt, written through the guard on `surface` (`security` for ZAP, Nuclei and dalfox, as for the static
     scanners; the role matrix says `api`); Stop with the guard's own code when it cannot be written."""
-    try:
-        common.note(root, run_id, dict(detail), surface=surface)
-    except common.LedgerNoteError as exc:
-        raise Stop(exc.code, exc.message)
+    cmdkit.ledger_note(root, run_id, dict(detail), surface=surface)
 
 
 def finish(root: Path, run_id: str, *, tool: str, label: str, surface: str, folder: Path, code: int, out: str, err: str,

@@ -867,6 +867,10 @@ class NoExploitNoReport(unittest.TestCase):
     """A `DAST-` candidate becomes a finding only with its evidence and two reproductions."""
     def setUp(self):
         self.root = make_project(self, {".deep-qa/scope.yml": SCOPE})
+        patcher = mock.patch.dict(os.environ, TOKENS)                  # the scope names both tokens: set, so no "not set" warning is printed
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        secrets_scrub.clear_cache()
         self.addCleanup(secrets_scrub.clear_cache)
 
     def test_a_dast_candidate_needs_evidence_and_two_reproductions(self):                # Task 8 stub

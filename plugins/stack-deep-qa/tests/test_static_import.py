@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+from unittest import mock
 
 from helpers import *  # noqa: F401,F403
 import findings
+import secrets_scrub
 import static_import
 
 setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
@@ -270,6 +272,17 @@ class Import(unittest.TestCase):
         r = run_py(SECQA / "static_import.py", "--root", str(self.root), "candidates", "--run", "20261204-101500-ffff",
                    cwd=self.root)
         self.assertEqual(r.returncode, 2)
+
+
+class Clip(unittest.TestCase):
+    def test_clip_scrubs_once(self):                                        # plan 4 task 1 (A4)
+        with mock.patch.object(secrets_scrub, "scrub", wraps=secrets_scrub.scrub) as scrub, \
+                mock.patch.object(secrets_scrub, "scrub_values", wraps=secrets_scrub.scrub_values) as values:
+            shown = static_import._clip("a  token\n  b: Bearer abcdefghijklmnopqrstuvwxyz0123456789", 200)
+        self.assertEqual((scrub.call_count, values.call_count), (1, 0))
+        self.assertEqual(shown.split(" ")[:3], ["a", "token", "b:"])
+        self.assertNotIn("abcdefghijklmnopqrstuvwxyz0123456789", shown)
+        self.assertEqual(len(static_import._clip("x" * 500, 40)), 40)
 
 
 if __name__ == "__main__":

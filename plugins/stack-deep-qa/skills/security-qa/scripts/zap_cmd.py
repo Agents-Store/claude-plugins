@@ -60,7 +60,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import Pace, guarded, pace_for, role_token, write_json_atomic  # noqa: E402
+from common import Pace, guarded, image_present, pace_for, role_token, write_json_atomic  # noqa: E402
 from masking import plain_text  # noqa: E402
 import dast_import  # noqa: E402
 import provision  # noqa: E402
@@ -357,7 +357,7 @@ def _labels(run_id: str) -> Dict[str, str]:
 def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     flow = cmdkit.flow_arg(getattr(args, "flow", None))
     run_dir = _need_run(root, args.run)
-    lock = scanrun.load_lock()
+    lock = cmdkit.lock_or_stop()
     try:
         urls = [_show(*_split(args.target, "--target"))]
         caps = budget(args.mode, args.ajax, args.max_minutes)
@@ -399,7 +399,7 @@ def cmd_zap(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
             raise Stop(2, plain_text(str(exc), 200))
     route = _route(root, args.run, scope, urls, flow)
     dry = args.dry_run
-    if not dry and not scanrun.image_present(root, ZAP_TOOL, lock, environ, RUNNER):
+    if not dry and not image_present(root, ZAP_TOOL, lock, environ, RUNNER):
         raise Stop(4, "the zap image is missing: run provision.py install --tool zap (the human must agree)")
     try:
         text = plan_yaml([target], mode=args.mode, openapi=openapi, graphql=graphql, rate=rate, auth=token is not None,

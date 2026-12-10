@@ -185,6 +185,40 @@ class Signals(unittest.TestCase):
         self.assertEqual(result, [0])                 # `signal.signal` is refused outside the main thread: no handler, no failure
 
 
+class UnwindEdges(unittest.TestCase):
+    """Plan 4 task 1 (A3): two edges of the handler swap."""
+
+    def test_unwind_restores_default_when_the_saved_handler_is_none(self):
+        calls = []
+
+        def fake(number, handler):
+            calls.append((number, handler))
+            return None                                     # what `signal.signal` returns for a handler that was installed from C
+
+        with mock.patch.object(cmdkit.signal, "signal", fake):
+            with cmdkit.unwind_on_signals():
+                installed = len(calls)
+        self.assertEqual(installed, 2)
+        self.assertEqual(calls[installed:], [(signal.SIGTERM, signal.SIG_DFL), (signal.SIGHUP, signal.SIG_DFL)])
+
+    def test_a_second_signal_during_unwinding_is_deferred(self):
+        done = []
+        before = {n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGHUP)}
+        with self.assertRaises(SystemExit) as raised:
+            with cmdkit.unwind_on_signals():
+                try:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    time.sleep(5)                           # not reached: the handler raised in the main thread
+                finally:
+                    os.kill(os.getpid(), signal.SIGHUP)     # a second signal while the first one unwinds
+                    time.sleep(0.05)                        # the handler answered it, and the cleanup goes on
+                    done.append("cleanup")
+        self.assertEqual(raised.exception.code, 128 + int(signal.SIGTERM))      # the first signal decides the exit code
+        self.assertEqual(done, ["cleanup"])
+        for number, handler in before.items():
+            self.assertEqual(signal.getsignal(number), handler)
+
+
 class Folders(unittest.TestCase):
     def test_need_run_and_numbered_folders(self):
         root = make_project(self, {})

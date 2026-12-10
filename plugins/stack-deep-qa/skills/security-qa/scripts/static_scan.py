@@ -41,7 +41,9 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import LedgerNoteError, loads_bounded, note, paths, read_bounded_json, write_json_atomic  # noqa: E402
+from common import image_present, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
+import cmdkit  # noqa: E402
+from cmdkit import Stop  # noqa: E402
 from masking import mask_text  # noqa: E402
 import secrets_scrub  # noqa: E402
 import provision  # noqa: E402
@@ -83,15 +85,6 @@ TRUFFLEHOG_KEEP = ("SourceType", "SourceName", "DetectorType", "DetectorName", "
                    "Verified")
 
 RUNNER = provision.RUNNER            # patchable, as in provision.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
-
-
-class Stop(Exception):
-    """A command that cannot go on: carries the exit code."""
-
-    def __init__(self, code: int, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
 
 
 def _warn(text: str) -> None:
@@ -276,13 +269,15 @@ def _copy_sbom(path: Path, dest: Path) -> int:
     return len(components)
 
 
-def scrub_dir(tool: str, raw_dir: Path, dest: Path, root: Optional[Path] = None) -> Tuple[int, int]:
+def scrub_dir(tool: str, raw_dir: Path, dest: Path, root: Optional[Path] = None,
+              environ: Optional[Mapping[str, str]] = None) -> Tuple[int, int]:
     """Copy what `tool` wrote into `raw_dir` to `dest`, without anything that can hold a secret value: returns
     `(results kept, files or rows skipped)`. A file that is a link, too large, too deep or not what its name says is
-    skipped; nothing of it is copied. The secret values of the project are hidden in the copy: pass its `root`, or call
-    inside `secrets_scrub.active(root)` (`NoProject` otherwise)."""
+    skipped; nothing of it is copied. The secret values of the project are hidden in the copy: pass its `root` (and the
+    `environ` the `${VAR}` of its roles are read from, default the process's), or call inside `secrets_scrub.active(root)`
+    (`NoProject` otherwise)."""
     if root is not None:
-        with secrets_scrub.active(root):
+        with secrets_scrub.active(root, environ):
             return scrub_dir(tool, raw_dir, dest)
     secrets_scrub.require_project()
     raw_dir = Path(raw_dir)
@@ -362,13 +357,6 @@ def _database_ready(name: str, environ: Mapping[str, str]) -> bool:
 
 # ---------------------------------------------------------------- commands
 
-def _lock() -> dict:
-    try:
-        return provision.load_lock()
-    except provision.IntegrityError as exc:
-        raise Stop(5, "tools.lock.json: %s" % exc)
-
-
 def _need_run(root: Path, run_id: str) -> Path:
     try:
         folder = paths.run_dir(root, run_id)
@@ -379,18 +367,9 @@ def _need_run(root: Path, run_id: str) -> Path:
     return folder
 
 
-def _image_present(root: Path, tool: str, lock: dict, environ: Mapping[str, str]) -> bool:
-    code, _out, _err = RUNNER(["docker", "image", "inspect", provision.image_ref(tool, lock)],
-                              env=provision._env(environ), cwd=str(root), timeout=60.0)
-    return code == 0
-
-
 def _note(root: Path, run_id: str, detail: Mapping[str, object]) -> None:
     """The ledger note of a static scanner: surface `security`."""
-    try:
-        note(root, run_id, detail, surface="security")
-    except LedgerNoteError as exc:
-        raise Stop(exc.code, exc.message)
+    cmdkit.ledger_note(root, run_id, detail, surface="security")
 
 
 def _missing(name: str, root: Path, lock: dict, environ: Mapping[str, str]) -> List[Tuple[str, str]]:
@@ -403,7 +382,7 @@ def _missing(name: str, root: Path, lock: dict, environ: Mapping[str, str]) -> L
         except (provision.NotInstalled, provision.IntegrityError):
             needs.append(("install", "opengrep"))
     image = _image_tool(name)
-    if not _image_present(root, image, lock, environ):
+    if not image_present(root, image, lock, environ, RUNNER):
         needs.append(("install", image))
     if name in DB_DIR and not _database_ready(name, environ):
         needs.append(("update-db", name))
@@ -471,7 +450,7 @@ def _run_scanners(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     for name in names:
         if name not in SCANNERS:
             raise Stop(2, "unknown scanner %r: one of %s" % (name, ", ".join(SCANNERS)))
-    lock = _lock()
+    lock = cmdkit.lock_or_stop()
     summary: List[dict] = []
     for name in SCANNERS:
         if names and name not in names:
@@ -502,7 +481,7 @@ def _run_scanners(args: argparse.Namespace, root: Path, environ: Mapping[str, st
 
 def cmd_plan(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     _need_run(root, args.run)
-    lock = _lock()
+    lock = cmdkit.lock_or_stop()
     rows = []
     for name in SCANNERS:
         fits, why = applies(name, root)
@@ -519,8 +498,8 @@ def cmd_update_db(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     if not args.yes:
         raise Stop(3, "update-db downloads the %s vulnerability databases from the internet: ask the human, then pass "
                       "--yes" % args.tool)
-    lock = _lock()
-    if not _image_present(root, args.tool, lock, environ):
+    lock = cmdkit.lock_or_stop()
+    if not image_present(root, args.tool, lock, environ, RUNNER):
         raise Stop(4, "the %s image is missing: run provision.py install --tool %s (the human must agree)"
                    % (args.tool, args.tool))
     base = provision.tools_dir(environ) / DB_DIR[args.tool]

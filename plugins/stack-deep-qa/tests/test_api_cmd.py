@@ -411,8 +411,11 @@ class Api(ApiBase):
 
     def test_the_guard_codes_are_the_guards_own_range(self):
         import qa_guard
+        import common
         self.assertEqual(api_cmd.GUARD_CODES, qa_guard.GUARD_RANGE)
         self.assertEqual(scanrun.GUARD_CODES, qa_guard.GUARD_RANGE)
+        self.assertIs(api_cmd.GUARD_CODES, common.GUARD_CODES)
+        self.assertIs(scanrun.GUARD_CODES, common.GUARD_CODES)
         self.assertEqual(scanrun.TOOL_RESERVED, 123)
         self.assertNotIn(scanrun.TOOL_RESERVED, api_cmd.GUARD_CODES)
 

@@ -506,3 +506,11 @@ class Scrubbing(ProjectCase):
         self.assertEqual(code, 0)
         self.assertTrue(report.exists())
         self.assertNotIn("removed", attempt)
+
+
+class PlaywrightCodes(unittest.TestCase):
+    def test_playwright_codes_are_renamed(self):             # plan 4 task 1 (A1): `GUARD_CODES` is the guard's own range, nothing here
+        self.assertEqual(pw_project.PW_EXIT_CODES, (3, 4, 125))
+        self.assertFalse(hasattr(pw_project, "GUARD_CODES"))
+        self.assertFalse(hasattr(pw_project, "mask_text"))            # the dead import went with it
+

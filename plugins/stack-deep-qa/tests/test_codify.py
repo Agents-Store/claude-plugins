@@ -237,6 +237,32 @@ class Codify(unittest.TestCase):
         self.assertIn("specs/checkout.spec.ts", self.err)
         self.assertNotIn("example-not-a-token", self.err + self.out)
 
+    def test_codify_cli_runs_inside_secrets_scrub_active(self):                      # plan 4 task 1 (A4)
+        import secrets_scrub
+        seen = []
+
+        def fake(args):
+            secrets_scrub.require_project()                  # NoProject (a ValueError, so exit 5) outside an `active` block
+            seen.append(True)
+            return 0
+        with mock.patch.object(codify, "cmd_plan", fake):
+            self.assertEqual(self.main("plan", "--run", RUN), 0)
+        self.assertEqual(seen, [True])
+
+    def test_codify_refuses_a_non_standard_run_folder_with_a_message(self):          # plan 4 task 1 (A4): no NoProject traceback
+        import shutil
+        loose = self.root / "elsewhere" / "run"
+        shutil.copytree(str(self.run_dir), str(loose))
+        with mock.patch.object(codify.app_model, "need_run", lambda root, value: loose):
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("not <project>/.deep-qa/runs/<run id>", self.err)
+        self.assertNotIn("Traceback", self.err)
+        self.assertFalse(self.branch_exists())
+        self.assertFalse((self.root / ".deep-qa/codify").exists())
+        with self.assertRaises(codify.Exit) as raised:                                  # and straight from the reader
+            codify._read_sources(loose, [{"src": "web/project/specs/checkout.spec.ts", "dst": "e2e/deep-qa/x.spec.ts"}])
+        self.assertEqual(raised.exception.code, 4)
+
     def test_a_policy_with_a_secret_is_refused(self):
         policy = self.run_dir / "web/project/policy.ts"
         policy.write_text(policy.read_text() + "const headers = { Authorization: 'Bearer example-not-a-token' };\n")

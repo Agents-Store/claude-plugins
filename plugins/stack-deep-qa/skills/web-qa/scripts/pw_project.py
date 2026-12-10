@@ -40,7 +40,6 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
 import flows  # noqa: E402
-from masking import mask_text  # noqa: E402,F401
 import origins  # noqa: E402
 import provision  # noqa: E402
 import secrets_scrub  # noqa: E402
@@ -55,7 +54,7 @@ ATTEMPT_TIMEOUT = 1800.0
 MAX_LOG_BYTES = 262144
 MAX_SPEC_BYTES = 2097152
 SOURCE_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
-GUARD_CODES = (3, 4, 125)
+PW_EXIT_CODES = (3, 4, 125)                  # the guard's ask (3), deny or unavailable (4) and refusal (125), as a wrapped Playwright run ends
 NODE_TOOL, BROWSER_TOOL = "web-node", "playwright-chromium"
 NODE_BIN = Path("node_modules") / ".bin" / "playwright"
 
@@ -614,7 +613,7 @@ def cmd_test(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
             _warn("could not hide a secret value in %s: stopping" % ", ".join(cleaned.failed[:3]))
             code = 5
             break
-        if status in GUARD_CODES:
+        if status in PW_EXIT_CODES:
             _warn("the guard did not run the spec (exit %d): %s" % (status, secrets_scrub.scrub(err.strip()[-300:])))
             code = status
             break

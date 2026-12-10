@@ -69,7 +69,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import GUARD_SLACK, Pace, guarded, pace_for, read_bounded_json, role_token, write_json_atomic  # noqa: E402
+from common import GUARD_SLACK, Pace, guarded, image_present, pace_for, read_bounded_json, role_token, write_json_atomic  # noqa: E402
 from masking import mask_text, plain_text  # noqa: E402
 import app_model  # noqa: E402
 import cmdkit  # noqa: E402
@@ -408,7 +408,7 @@ def _out_dir(run_dir: Path, create: bool) -> Tuple[int, Path]:
 def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     flow = cmdkit.flow_arg(getattr(args, "flow", None))
     run_dir = _need_run(root, args.run)
-    lock = scanrun.load_lock()
+    lock = cmdkit.lock_or_stop()
     try:
         target = cmdkit.show_url(*cmdkit.split_url(args.target, "--target"))
     except ValueError as exc:
@@ -449,7 +449,7 @@ def cmd_nuclei(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
             raise Stop(2, plain_text(str(exc), 200))
     route = _route(root, args.run, scope, [target], flow)
     dry = args.dry_run
-    if not dry and not scanrun.image_present(root, NUCLEI_TOOL, lock, environ, RUNNER):
+    if not dry and not image_present(root, NUCLEI_TOOL, lock, environ, RUNNER):
         raise Stop(4, "the nuclei image is missing: run provision.py install --tool %s --yes (the human must agree)" % NUCLEI_TOOL)
     templates = templates_folder(lock, environ, dry)
     n, folder = _out_dir(run_dir, create=not dry)

@@ -227,7 +227,12 @@ class Everywhere(unittest.TestCase):
             DEMO_TOKEN, urllib.parse.quote(DEMO_PASS, safe=""), base64.b64encode(DEMO_PASS.encode()).decode())
 
     def test_role_secret_values_are_scrubbed_everywhere(self):
-        echoed = self.echoed()
+        self.scrub_everywhere(self.echoed())
+
+    def test_ownership_token_is_scrubbed_everywhere(self):                 # plan 4 task 1 (A4): the same paths, with the target's token echoed
+        self.scrub_everywhere("The ownership file answered %s twice: %s" % (DEMO_OWNER, DEMO_OWNER))
+
+    def scrub_everywhere(self, echoed):
         # Playwright: an error text holding the value, an oracle message, a failed expect
         doc = json.loads((FIX / "playwright/report-fail.json").read_text())
         result = doc["suites"][0]["specs"][0]["tests"][0]["results"][0]
@@ -330,6 +335,74 @@ class Everywhere(unittest.TestCase):
         for path in dest.iterdir():
             self.assertNotIn(DEMO_TOKEN, path.read_text())
             self.assertNotIn(DEMO_PASS, path.read_text())
+
+
+class Warnings(unittest.TestCase):
+    """Plan 4 task 1 (A2): a scope that cannot hide its values says so once, by name and never by value."""
+
+    def setUp(self):
+        secrets_scrub.clear_cache()
+        self.addCleanup(secrets_scrub.clear_cache)
+
+    def values(self, root, environ):
+        stderr = io.StringIO()
+        with mock.patch("sys.stderr", stderr):
+            found = secrets_scrub.values_for(root, environ)
+            again = secrets_scrub.values_for(root, environ)
+        self.assertEqual(found, again)
+        return found, stderr.getvalue()
+
+    def test_values_for_warns_once_on_an_unreadable_scope(self):
+        root = make_project(self, {".deep-qa/scope.yml": "version: 7\n"})
+        found, text = self.values(root, {})
+        self.assertEqual(found, frozenset())                                  # the empty set is still returned
+        self.assertEqual(len(text.splitlines()), 1, text)                     # two calls, one line
+        self.assertIn("cannot be parsed", text)
+        root = make_project(self, {".deep-qa/scope.yml": "x" * (secrets_scrub.MAX_SCOPE_BYTES + 1)})
+        found, text = self.values(root, {})
+        self.assertEqual((found, len(text.splitlines())), (frozenset(), 1))
+        self.assertIn("larger than", text)
+
+    def test_an_unreadable_scope_file_is_a_warning_and_a_missing_one_is_not(self):
+        root = make_project(self, {})
+        self.assertEqual(self.values(root, {}), (frozenset(), ""))               # no scope: nothing to hide, nothing to say
+        scope = root / ".deep-qa/scope.yml"
+        scope.parent.mkdir()
+        scope.mkdir()                                                          # a folder where the file should be: OSError, not "missing"
+        found, text = self.values(root, {})
+        self.assertEqual((found, len(text.splitlines())), (frozenset(), 1))
+        self.assertIn("cannot be read", text)
+
+    def test_an_unset_variable_of_a_role_is_named_once_and_the_set_ones_are_still_hidden(self):
+        root = make_project(self, {".deep-qa/scope.yml": SCOPE})
+        found, text = self.values(root, {"DQ_DEMO_PASSWORD": DEMO_PASS})
+        self.assertIn(DEMO_PASS, found)
+        self.assertEqual(len(text.splitlines()), 1, text)
+        self.assertIn("${DQ_DEMO_TOKEN}", text)
+        self.assertNotIn("DQ_DEMO_PASSWORD", text)
+        self.assertNotIn(DEMO_PASS, text)
+        found, text = self.values(make_project(self, {".deep-qa/scope.yml": SCOPE}), ENV)
+        self.assertEqual(text, "")                                             # every variable set: silent
+
+
+class ScrubDirEnviron(unittest.TestCase):
+    def test_scrub_dir_keeps_the_callers_environ(self):                      # plan 4 task 1 (A4)
+        root = make_project(self, {".deep-qa/scope.yml": SCOPE})
+        secrets_scrub.clear_cache()
+        self.addCleanup(secrets_scrub.clear_cache)
+        self.assertNotIn("DQ_DEMO_PASSWORD", os.environ)
+        raw = root / "raw"
+        raw.mkdir()
+        sarif = {"runs": [{"tool": {"driver": {"name": "demo"}}, "results": [{
+            "ruleId": "demo-rule", "message": {"text": "found " + DEMO_PASS},
+            "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/a.py"}, "region": {"startLine": 3}}}]}]}]}
+        (raw / "opengrep.sarif").write_text(json.dumps(sarif))
+        dest = root / "clean"
+        kept, _skipped = static_scan.scrub_dir("opengrep", raw, dest, root, ENV)
+        self.assertEqual(kept, 1)
+        text = (dest / "opengrep.sarif").read_text()
+        self.assertNotIn(DEMO_PASS, text)
+        self.assertIn("***", text)
 
 
 class RawFolders(unittest.TestCase):

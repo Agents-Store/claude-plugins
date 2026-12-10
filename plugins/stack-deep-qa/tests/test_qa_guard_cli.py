@@ -7,6 +7,7 @@ import shlex
 import sys
 import threading
 import time
+from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
 import confirmations
@@ -74,6 +75,54 @@ class GuardCase(unittest.TestCase):
     def run_tool(self, target, *tail, cls="observe", extra=()):
         return self.guard("run", "--target", target, "--class", cls, "--run", RUN, "--surface", "web", *extra,
                           "--", *tail)
+
+
+class LedgerValues(unittest.TestCase):
+    """Plan 4 task 1 (A3): `qa_guard.log` reads the scope once per version of it, not once per ledger entry."""
+    SCOPE_TEXT = SCOPE.replace("${DEEP_QA_ADMIN_PASSWORD}", "${DQ_LOG_PASSWORD}")
+
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/scope.yml": self.SCOPE_TEXT})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.run_dir.mkdir(parents=True)
+        qa_guard._VALUES_CACHE.clear()
+        self.addCleanup(qa_guard._VALUES_CACHE.clear)
+        patcher = mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("DQ_LOG_PASSWORD", None)
+
+    def parses(self, count):
+        real = qa_guard.load_state
+        seen = []
+
+        def counting(root):
+            seen.append(root)
+            return real(root)
+        with mock.patch.object(qa_guard, "load_state", counting):
+            for number in range(count):
+                qa_guard.log(self.run_dir, "note", detail={"n": number})
+        return len(seen)
+
+    def test_log_parses_the_scope_once_per_file_version(self):
+        self.assertEqual(self.parses(100), 1)                 # 100 ledger entries, one parse
+        self.assertEqual(len(ledger.read(self.run_dir / "ledger.jsonl")), 100)
+        self.assertEqual(self.parses(10), 0)                  # the same file version: nothing parsed again
+        scope = self.root / ".deep-qa/scope.yml"
+        scope.write_text(self.SCOPE_TEXT + "# edited\n")      # another size: the next entry reads it again
+        self.assertEqual(self.parses(10), 1)
+
+    def test_a_variable_set_after_the_first_entry_is_hidden_from_the_next(self):
+        qa_guard.log(self.run_dir, "note", detail={"saw": "secret-value-from-env"})
+        os.environ["DQ_LOG_PASSWORD"] = "secret-value-from-env"
+        qa_guard.log(self.run_dir, "note", detail={"saw": "secret-value-from-env"})
+        first, second = [e["detail"]["saw"] for e in ledger.read(self.run_dir / "ledger.jsonl")]
+        self.assertEqual((first, second), ("secret-value-from-env", "***"))
+
+    def test_no_scope_means_no_values_and_no_cache_entry(self):
+        (self.root / ".deep-qa/scope.yml").unlink()
+        self.assertEqual(qa_guard.ledger_values(self.run_dir), frozenset())
+        self.assertEqual(qa_guard._VALUES_CACHE, {})
 
 
 class Check(GuardCase):

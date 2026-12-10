@@ -68,7 +68,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import GUARD_SLACK, Pace, guarded, pace_for, role_token, write_json_atomic  # noqa: E402
+from common import GUARD_SLACK, Pace, guarded, image_present, pace_for, role_token, write_json_atomic  # noqa: E402
 from masking import plain_text  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop, need_run as _need_run, need_scope as _scope  # noqa: E402
@@ -413,7 +413,7 @@ def prepare(root: Path, run_id: str, candidate: Mapping[str, Any], environ: Mapp
     error, 4 for a candidate that cannot be replayed (its evidence file is missing or unreadable, so that the finding could never be
     stored: the attempts would be spent for nothing), a target with no route, or an image that is not there."""
     run_dir = cmdkit.need_run(root, run_id)
-    lock = scanrun.load_lock()
+    lock = cmdkit.lock_or_stop()
     budget = DEFAULT_MINUTES if minutes is None else minutes
     if isinstance(budget, bool) or not isinstance(budget, int) or not 1 <= budget <= MAX_MINUTES:
         raise Stop(2, "the time budget is 1 to %d minutes" % MAX_MINUTES)
@@ -442,7 +442,7 @@ def prepare(root: Path, run_id: str, candidate: Mapping[str, Any], environ: Mapp
             raise Stop(2, plain_text(str(exc), 200))
     action_class = DALFOX_CLASS if plan.tool == DALFOX_TOOL else SCANNER_CLASS
     route = scanrun.choose_route(root, run_id, scope, [plan.target], action_class, _judge(root, run_id, flow))
-    if not dry and not scanrun.image_present(root, plan.tool, lock, environ, RUNNER):
+    if not dry and not image_present(root, plan.tool, lock, environ, RUNNER):
         raise Stop(4, "the %s image is missing: run provision.py install --tool %s --yes (the human must agree)" % (plan.tool, plan.tool))
     n, folder = cmdkit.out_dir(run_dir / "dast" / plan.tool, create=not dry)
     try:

@@ -231,14 +231,32 @@ class Judge:
         return True
 
 
+_VALUES_CACHE: Dict[str, Tuple[Tuple[Any, ...], Any]] = {}      # scope file -> (what the values were read from, the values)
+
+
 def ledger_values(run_dir: Path) -> Any:
     """The secret values of the scope of the project that owns `run_dir` (`<root>/.deep-qa/runs/<run>`): the values behind
-    the `${VAR}` of its roles and ownership tokens, with their forms. Empty when there is no readable scope."""
+    the `${VAR}` of its roles and ownership tokens, with their forms. Empty when there is no readable scope.
+
+    Every ledger entry asks for these, so the scope is parsed once per version of `scope.yml` (its `st_mtime_ns` and `st_size`)
+    and of the environment the `${VAR}` are read from, not once per entry."""
     try:
-        state = load_state(run_dir.parents[2])
+        root = run_dir.parents[2]
+        stat = os.stat(str(paths.scope_file(root)))
     except (IndexError, OSError):
         return frozenset()
-    return secret_values(state.scope, os.environ) if state.scope is not None else frozenset()
+    name = str(paths.scope_file(root))
+    version = (stat.st_mtime_ns, stat.st_size, tuple(sorted(os.environ.items())))
+    hit = _VALUES_CACHE.get(name)
+    if hit is not None and hit[0] == version:
+        return hit[1]
+    try:
+        state = load_state(root)
+    except OSError:
+        return frozenset()
+    values = secret_values(state.scope, os.environ) if state.scope is not None else frozenset()
+    _VALUES_CACHE[name] = (version, values)
+    return values
 
 
 def log(run_dir: Path, event: str, **fields: Any) -> dict:

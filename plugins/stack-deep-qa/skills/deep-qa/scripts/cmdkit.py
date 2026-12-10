@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Callable, Iterator, Mapping, Optional, Sequence, Tuple, Type
 from urllib.parse import urlsplit
 
-from common import paths
+import common
+from common import LockError, load_lock, paths
 from masking import plain_text
 import qa_guard
 import secrets_scrub
@@ -42,6 +43,22 @@ class Stop(Exception):
 
 def warn(text: str) -> None:
     sys.stderr.write("%s\n" % text)
+
+
+def lock_or_stop() -> dict:
+    """The tools lock (`common.load_lock`); Stop 5 when it is damaged. The one place a wrapper turns a lock error into an exit."""
+    try:
+        return load_lock()
+    except LockError as exc:
+        raise Stop(5, "tools.lock.json: %s" % exc)
+
+
+def ledger_note(root: Path, run_id: str, detail: Mapping[str, object], *, surface: str) -> None:
+    """`common.note`, with a note the guard could not write turned into the Stop a command ends with (its own code, 5)."""
+    try:
+        common.note(root, run_id, detail, surface=surface)
+    except common.LedgerNoteError as exc:
+        raise Stop(exc.code, exc.message)
 
 
 def need_run(root: Path, run_id: str) -> Path:
@@ -174,10 +191,16 @@ def unwind_on_signals() -> Iterator[None]:
     all of them; only SIGKILL cannot be handled. The caller's handlers come back afterwards. Outside the main thread a handler
     cannot be installed, and the block runs as it is."""
     previous = {}
+    unwinding = []
+
+    def raise_exit(received, frame):
+        if unwinding:                        # a second signal while the first one unwinds: the cleanup finishes first
+            return
+        unwinding.append(received)
+        raise SystemExit(128 + int(received))
+
     try:
         for number in (signal.SIGTERM, signal.SIGHUP):
-            def raise_exit(received, frame, number=number):
-                raise SystemExit(128 + int(received))
             previous[number] = signal.signal(number, raise_exit)
     except ValueError:                       # not the main thread
         pass
@@ -185,7 +208,8 @@ def unwind_on_signals() -> Iterator[None]:
         yield
     finally:
         for number, handler in previous.items():
-            signal.signal(number, handler)
+            # `signal.signal` returns None for a handler that was installed from C: that one comes back as the default
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
 
 
 def run_main(build_parser: Callable[[], argparse.ArgumentParser], argv: Optional[Sequence[str]],

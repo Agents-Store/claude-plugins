@@ -143,7 +143,7 @@ def _int(value: object) -> Optional[int]:
 
 
 def _clip(text: str, limit: int) -> str:
-    return _SPACE.sub(" ", secrets_scrub.scrub(secrets_scrub.scrub_values(text))).strip()[:limit]
+    return _SPACE.sub(" ", secrets_scrub.scrub(text)).strip()[:limit]
 
 
 def _part(text: str) -> str:
