@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import socket
 import time
 from unittest import mock
@@ -54,6 +55,47 @@ class Relay(unittest.TestCase):
                     "localhost:%d=web:3000" % 8080, "127.0.0.1:%d=-x:3000" % 8080, "127.0.0.1:abc=web:3000"):
             with self.assertRaises(ValueError, msg=bad):
                 forwarder.parse_map(bad)
+
+    def test_the_forwarder_stays_loopback_only_and_the_publisher_listens_on_all_interfaces(self):
+        """Plan 4 task 3: `--listen` is 127.0.0.1 unless a publisher says otherwise, and a map follows its listen address."""
+        self.assertEqual(forwarder.LISTEN_HOST, "127.0.0.1")
+        self.assertEqual(forwarder.ANY_HOST, "0.0.0.0")
+        args = forwarder.build_parser().parse_args(["--map", "127.0.0.1:%d=web:3000" % 8080])
+        self.assertEqual(args.listen, "127.0.0.1")
+        args = forwarder.build_parser().parse_args(["--listen", "0.0.0.0", "--map", "0.0.0.0:%d=web:3000" % 8080])
+        self.assertEqual(args.listen, "0.0.0.0")
+        self.assertEqual(forwarder.parse_map("0.0.0.0:%d=web:3000" % 18000, listen="0.0.0.0"), ("0.0.0.0", 18000, "web", 3000))
+        for text, listen in (("0.0.0.0:%d=web:3000" % 18000, "127.0.0.1"), ("127.0.0.1:%d=web:3000" % 18000, "0.0.0.0"),
+                             ("10.1.2.3:%d=web:3000" % 18000, "0.0.0.0"), ("localhost:%d=web:3000" % 18000, "0.0.0.0")):
+            with self.assertRaises(ValueError, msg=(text, listen)):
+                forwarder.parse_map(text, listen=listen)
+        for listen in ("10.1.2.3", "::", "::1", "localhost", ""):
+            with self.assertRaises(ValueError, msg=listen):
+                forwarder.parse_map("%s:%d=web:3000" % (listen, 18000), listen=listen)
+            with self.assertRaises(SystemExit):
+                with mock.patch("sys.stderr", io.StringIO()):
+                    forwarder.build_parser().parse_args(["--listen", listen, "--map", "127.0.0.1:%d=web:3000" % 8080])
+        # a mismatch between --listen and a map is an exit code 2, never a listener
+        with mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(forwarder.main(["--listen", "0.0.0.0", "--map", "127.0.0.1:%d=web:3000" % 8080]), 2)
+            self.assertEqual(forwarder.main(["--map", "0.0.0.0:%d=web:3000" % 8080]), 2)
+
+    def test_a_publisher_relays_on_an_interface_that_is_not_loopback_only(self):
+        echo = socket.socket()
+        echo.bind(("127.0.0.1", 0))
+        echo.listen(1)
+        self.addCleanup(echo.close)
+        threading.Thread(target=lambda: (lambda c: (c.sendall(c.recv(1024)), c.close()))(echo.accept()[0]), daemon=True).start()
+        listen_port = free_port()
+        ready, stop = threading.Event(), threading.Event()
+        spec = "0.0.0.0:%d=127.0.0.1:%d" % (listen_port, echo.getsockname()[1])
+        threading.Thread(target=forwarder.serve, args=([forwarder.parse_map(spec, listen="0.0.0.0")],),
+                         kwargs={"ready": ready, "stop": stop}, daemon=True).start()
+        self.assertTrue(ready.wait(5))
+        with socket.create_connection(("127.0.0.1", listen_port), timeout=5) as c:
+            c.sendall(b"ping")
+            self.assertEqual(c.recv(1024), b"ping")
+        stop.set()
 
     def test_a_dead_target_closes_the_client(self):
         listen_port = free_port()

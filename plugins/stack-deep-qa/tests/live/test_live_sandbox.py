@@ -25,6 +25,21 @@ DNS_CLIENT = (
     "        print(name + ' | failed | ' + type(exc).__name__ + ' | %.1f' % (time.monotonic() - start))\n")
 
 
+# runs inside a container: its routes, the interfaces that carry one, and whether a connection to each `host:port` argument can be made
+PROBE = (
+    "import errno, os, socket, sys\n"
+    "rows = open('/proc/net/route').read().splitlines()[1:]\n"
+    "print('default-route | ' + ','.join(r.split()[0] + '>' + r.split()[2] for r in rows if r.split()[1] == '00000000'))\n"
+    "print('routed | ' + ','.join(sorted({r.split()[0] for r in rows})))\n"           # the interfaces that carry a route (the kernel's tunnel devices carry none)
+    "for target in sys.argv[1:]:\n"
+    "    host, _, port = target.rpartition(':')\n"
+    "    try:\n"
+    "        socket.create_connection((host, int(port)), timeout=3).close()\n"
+    "        print(target + ' | connected | ')\n"
+    "    except OSError as exc:\n"
+    "        print(target + ' | failed | ' + (errno.errorcode.get(exc.errno, type(exc).__name__) if exc.errno else type(exc).__name__))\n")
+
+
 class SandboxLive(unittest.TestCase):
     def resolve_from(self, live, network, names):
         """`{name: (outcome, detail, seconds)}` for the names looked up from a labelled, capped `python-slim` client on `network`."""
@@ -65,12 +80,16 @@ class SandboxLive(unittest.TestCase):
         # LEDGER:160: `docker compose -p NAME` without -f for ps, port, exec and down
         code, out, err = provision.run_command(["docker", "compose", "-p", project, "ps", "--format", "json"])
         self.assertEqual(code, 0, err)
+        # plan 4 task 3: Compose publishes nothing any more; the run's publisher opens the loopback ports, and only on loopback
         code, out, err = provision.run_command(["docker", "compose", "-p", project, "port", "shop", "3000"])
+        self.assertNotIn(harness.LOOPBACK + ":", out)                       # Compose has no published port to report
+        code, out, err = provision.run_command(["docker", "port", sandbox.publisher_name(live.run_id)])
         self.assertEqual(code, 0, err)
-        self.assertTrue(out.strip().startswith(harness.LOOPBACK + ":"), out)
-        # seed, reset: the seed replays on the same ports
+        self.assertTrue(out.strip() and all("-> %s:" % harness.LOOPBACK in line for line in out.splitlines()), out)
+        self.assertIn(info["services"]["shop"]["3000"], [int(line.rsplit(":", 1)[1]) for line in out.splitlines()])
+        # seed, reset: the seed replays on the same ports (the release check is off: the service has no route out any more)
         before = info["services"]["shop"]["3000"]
-        done = live.sandbox("seed", "--run", live.run_id, "--service", "mail", "--", "/mailpit", "version")
+        done = live.sandbox("seed", "--run", live.run_id, "--service", "mail", "--", "/mailpit", "version", "--no-release-check")
         self.assertEqual(done.returncode, 0, done.stderr)
         done = live.sandbox("reset", "--run", live.run_id)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -88,6 +107,18 @@ class SandboxLive(unittest.TestCase):
         self.assertIn("subject: Confirm your address", done.stdout)
         self.assertIn("link: https://shop.example.test/confirm?id=42", done.stdout)
         self.assertIn("code: 483920", done.stdout)
+        done = live.sandbox("status", "--json")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        mine = [r for r in json.loads(done.stdout) if r["run"] == live.run_id]
+        self.assertTrue(mine and all(r["state"] == "running" for r in mine), done.stdout)
+        done = live.sandbox("down", "--run", live.run_id)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(live.labelled(), {"containers": [], "networks": [], "volumes": []})
+
+    def test_the_dns_check_still_holds(self):
+        """C4 (plan 3), on the demo project made internal: from the scan network an external name does not resolve."""
+        live = harness.session(self)
+        info = live.env_json()
         # C4 (security lead 3): from the run's internal scan network an external name does not resolve (the embedded resolver does not
         # forward there, so a name cannot leave as a one-way channel past the proxy), and the forwarder and a service resolve by name
         self.assertTrue(info["forwarder"])
@@ -100,10 +131,116 @@ class SandboxLive(unittest.TestCase):
         self.assertLess(answers[external][2], 10.0, "the lookup hung instead of failing: %s" % (answers[external],))
         self.assertEqual(answers[info["forwarder"]][0], "resolved", answers)
         self.assertEqual(answers["shop"][0], "resolved", answers)
-        done = live.sandbox("status", "--json")
+
+
+    # ---- plan 4 task 3 (B1): services have no route out, the publisher is the one container that has
+
+    def probe(self, live, service, *targets):
+        """What `PROBE` prints inside the service container `service`: `{"routes": [...], target: (outcome, detail)}`."""
+        project = sandbox.project_name(live.run_id)
+        code, out, err = provision.run_command(["docker", "compose", "-p", project, "exec", "-T", service, "python3", "-c", PROBE, *targets],
+                                               timeout=120.0)
+        self.assertEqual(code, 0, err[-500:])
+        found = {}
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(" | ")]
+            if parts[0] == "default-route":
+                found["default"] = [p for p in parts[1].split(",") if p]
+            elif parts[0] == "routed":
+                found["routed"] = [p for p in parts[1].split(",") if p]
+            elif len(parts) == 3:
+                found[parts[0]] = (parts[1], parts[2])
+        return found
+
+    def test_app_service_cannot_reach_the_internet(self):
+        live = harness.session(self)
+        # the demo `xss` and `redirect` services are python-slim servers: `redirect` also sits on a network of the project's own
+        for service in ("xss", "redirect"):
+            answers = self.probe(live, service, "192.0.2.1:80", "example.com:80", "192.0.2.1:53")
+            for name, answer in sorted(answers.items()):
+                print("%-9s %-14s %s" % (service, name, answer))
+            self.assertEqual(answers["default"], [], "%s has a default route: %s" % (service, answers))
+            self.assertEqual(answers["192.0.2.1:80"][0], "failed", answers)
+            self.assertEqual(answers["192.0.2.1:80"][1], "ENETUNREACH", answers)      # no route at all: nothing was sent
+            self.assertEqual(answers["example.com:80"][0], "failed", answers)
+        # every network a service of the run is on is internal, and has no gateway
+        names = set()
+        for container in live.labelled()["containers"]:
+            if container in (sandbox.forwarder_name(live.run_id), sandbox.publisher_name(live.run_id)):
+                continue
+            names.update(self.networks_of(container))
+        self.assertTrue(names)
+        for name in sorted(names):
+            described = self.network(name)
+            self.assertTrue(described["Internal"], name)
+            self.assertTrue(sandbox.network_isolated(json.dumps([described])), name)
+
+    def networks_of(self, container):
+        code, out, err = provision.run_command(["docker", "inspect", container])
+        self.assertEqual(code, 0, err)
+        return list(json.loads(out)[0]["NetworkSettings"]["Networks"])
+
+    def network(self, name):
+        code, out, err = provision.run_command(["docker", "network", "inspect", name])
+        self.assertEqual(code, 0, err)
+        return json.loads(out)[0]
+
+    def test_scanner_namespace_has_no_route_out(self):
+        live = harness.session(self)
+        forwarder = sandbox.forwarder_name(live.run_id)
+        # the forwarder is on the internal scan network and on nothing else
+        self.assertEqual(self.networks_of(forwarder), [sandbox._scan_network(live.run_id)])
+        # a client in its network namespace (what every scanner is) sees no interface but the internal one and no default route
+        lock = provision.load_lock()
+        argv = ["docker", "run", "--rm", "--pull", "never", "--network", "container:" + forwarder, "--read-only", "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges", "--cpus", "1", "--memory", "256m", "--memory-swap", "256m", "--pids-limit", "64",
+                "--user", "1000:1000", "--label", "%s=%s" % (provision.RUN_LABEL, live.run_id), "-e", "PYTHONDONTWRITEBYTECODE=1",
+                "--entrypoint", "python3", provision.image_ref("python-slim", lock), "-c", PROBE, "192.0.2.1:80", "example.com:80"]
+        code, out, err = provision.run_command(argv, timeout=180.0)
+        self.assertEqual(code, 0, err[-500:])
+        print(out)
+        self.assertIn("default-route | ", out)
+        self.assertTrue(any(line == "default-route | " for line in out.splitlines()), out)
+        routed = next(l for l in out.splitlines() if l.startswith("routed | ")).split(" | ")[1].split(",")
+        self.assertEqual(routed, ["eth0"], out)          # one interface carries a route (the internal one), and it carries no default route
+        self.assertIn("192.0.2.1:80 | failed | ENETUNREACH", out)
+        self.assertIn("example.com:80 | failed | ", out)
+        # and the only network it could be on is internal with the gateway options kept
+        scan = self.network(sandbox._scan_network(live.run_id))
+        self.assertTrue(scan["Internal"])
+        self.assertTrue(sandbox.network_isolated(json.dumps([scan])))
+
+    def test_host_reaches_a_published_port_through_the_publisher(self):
+        live = harness.session(self)
+        publisher = sandbox.publisher_name(live.run_id)
+        info = live.env_json()
+        self.assertEqual(info["publisher"], publisher)
+        status, body = live.fetch(live.url("xss", 8080) + "/raw?q=hello")
+        self.assertEqual(status, 200, body[:200])
+        self.assertIn(b"You searched for: hello", body)
+        status, body = live.fetch(live.url("redirect", 8080) + "/")
+        self.assertEqual(status, 200, body[:200])
+        # Docker opened every port on loopback only, and the publisher has a route out while no other container of the run has
+        code, out, err = provision.run_command(["docker", "inspect", publisher])
+        self.assertEqual(code, 0, err)
+        bindings = json.loads(out)[0]["NetworkSettings"]["Ports"]
+        self.assertTrue(bindings)
+        for slot, hosts in bindings.items():
+            self.assertTrue(hosts and all(h["HostIp"] == harness.LOOPBACK for h in hosts), (slot, hosts))
+        open_ports = {int(h["HostPort"]) for hosts in bindings.values() for h in hosts}
+        self.assertEqual(open_ports, {p for by in info["services"].values() for p in by.values()})
+        outbound = []
+        for container in live.labelled()["containers"]:
+            if any(not self.network(n)["Internal"] for n in self.networks_of(container)):
+                outbound.append(container)
+        self.assertEqual(outbound, [publisher])
+        # a reset keeps the publisher, so the host ports do not move, and the services answer again
+        before = info["services"]
+        done = live.sandbox("reset", "--run", live.run_id)
         self.assertEqual(done.returncode, 0, done.stderr)
-        mine = [r for r in json.loads(done.stdout) if r["run"] == live.run_id]
-        self.assertTrue(mine and all(r["state"] == "running" for r in mine), done.stdout)
+        self.assertEqual(live.env_json()["services"], before)
+        live.wait_http(live.url("xss", 8080) + "/raw?q=again")
+        # down removes the publisher and the publish network
         done = live.sandbox("down", "--run", live.run_id)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(live.labelled(), {"containers": [], "networks": [], "volumes": []})

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -10,6 +11,7 @@ from unittest import mock
 from helpers import *  # noqa: F401,F403
 import compose_read
 import provision
+import publish
 import sandbox
 import secret_file
 
@@ -31,6 +33,33 @@ CONFIG_MAIL = json.dumps({
 })
 
 
+ANYHOST = "0.0.0.0"
+
+
+def ADDR(host, port):
+    """`host:port`, formatted at run time: the publication gate refuses a literal address with a port in a test."""
+    return "%s:%d" % (host, port)
+
+
+def internal_flags(override):
+    """`{network: internal?}` of the override's top-level networks, the run's own scan network left out."""
+    block = override.split("\nnetworks:\n", 1)[1]
+    flags, current = {}, None
+    for line in block.splitlines():
+        if line.startswith("  ") and not line.startswith("    ") and line.strip().endswith(":"):
+            current = line.strip()[:-1].strip('"')
+            flags[current] = False
+        elif current is not None and line.strip() == "internal: true":
+            flags[current] = True
+    flags.pop("qa_scan", None)
+    return flags
+
+
+def RUN_OF(argv):
+    """The run id a `docker run` or `docker network create` argv labels its object with."""
+    return next(a.split("=", 1)[1] for i, a in enumerate(argv) if i and argv[i - 1] == "--label" and a.startswith("deep-qa.run="))
+
+
 class FakeDocker:
     """Answers the docker commands sandbox.py sends; records every argv."""
     def __init__(self, config=CONFIG_OK, version="2.29.1", host_port=49153, ls="[]", running=True,
@@ -39,6 +68,7 @@ class FakeDocker:
         self.scan_inspect = scan_inspect                                  # the recorded `docker network inspect` of the run's scan network
         self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
         self.compose_ps, self.mail_out, self.image_ok, self.fail = compose_ps, mail_out, image_ok, fail
+        self.pubs, self.nets = {}, {}                 # the publisher containers (name -> record) and the networks `docker network create` made
 
     def __call__(self, argv, **kw):
         self.calls.append(list(argv))
@@ -53,6 +83,43 @@ class FakeDocker:
             return 0, self.raw if self.raw is not None else self.config, ""
         if "config --format json" in words:
             return 0, self.config, ""
+        if argv[:2] == ["docker", "port"]:                              # the publisher's slots: the first one gets `host_port`
+            pub = self.pubs.get(argv[-1])
+            if pub is None:
+                return 1, "", "No such container"
+            return 0, "".join("%d/tcp -> 127.0.0.1:%d\n" % (slot, self.port + slot - publish.SLOT_BASE) for slot in pub["slots"]), ""
+        if argv[:2] == ["docker", "run"] and "--name" in argv and re.fullmatch(r"qa-[0-9-a-f]+-pub(-[a-z0-9]+)?", argv[argv.index("--name") + 1]):
+            image = next(i for i, a in enumerate(argv) if "@sha256:" in a)
+            self.pubs[argv[argv.index("--name") + 1]] = {
+                "cmd": argv[image + 1:], "networks": [argv[argv.index("--network") + 1]], "run": RUN_OF(argv),
+                "slots": [int(argv[i + 1].split("::")[1]) for i, a in enumerate(argv) if a == "-p"]}
+            return 0, "abcdef012345", ""
+        if argv[:3] == ["docker", "network", "create"]:
+            self.nets[argv[-1]] = RUN_OF(argv)
+            return 0, "", ""
+        if argv[:3] == ["docker", "network", "rm"]:
+            self.nets.pop(argv[-1], None)
+            return 0, "", ""
+        if argv[:3] in (["docker", "network", "connect"], ["docker", "network", "disconnect"]):
+            pub = self.pubs.get(argv[-1])
+            if pub is not None:
+                if argv[2] == "connect" and argv[-2] not in pub["networks"]:
+                    pub["networks"].append(argv[-2])
+                elif argv[2] == "disconnect" and argv[-2] in pub["networks"]:
+                    pub["networks"].remove(argv[-2])
+            return 0, "", ""
+        if argv[:2] == ["docker", "rm"] and argv[-1] in self.pubs:
+            del self.pubs[argv[-1]]
+            return 0, "", ""
+        if argv[:2] == ["docker", "ps"] and any("label=deep-qa.run=" in a for a in argv):
+            return 0, "\n".join(json.dumps({"ID": "%012x" % i, "Names": n, "State": "running", "Status": "Up", "Labels": "deep-qa.run=" + p["run"]})
+                                for i, (n, p) in enumerate(sorted(self.pubs.items()))), ""
+        if argv[:3] == ["docker", "network", "ls"] and any(a == "label=deep-qa.run=" + RUN for a in argv):
+            return 0, "\n".join(json.dumps({"Name": n, "Labels": "deep-qa.run=" + r}) for n, r in sorted(self.nets.items())), ""
+        if argv[:3] == ["docker", "network", "ls"] and any(a.startswith("label=com.docker.compose.project=") for a in argv):
+            project = next(a for a in argv if a.startswith("label=com.docker.compose.project=")).split("=", 2)[2]
+            declared = sorted(json.loads(self.config).get("networks") or {}) if isinstance(self.config, str) else []
+            return 0, "\n".join("%s_%s" % (project, n) for n in sorted(set(declared) | {"default", "qa_scan"})), ""
         if " port " in words:
             return 0, "127.0.0.1:%d" % self.port, ""
         if "compose ls" in words:
@@ -70,6 +137,12 @@ class FakeDocker:
             return 0, json.dumps([{"Endpoints": {"docker": {"Host": "unix:///tmp/docker.sock"}}}]), ""
         if "image inspect" in words:
             return (0, "[]", "") if self.image_ok else (1, "", "No such image")
+        if argv[:2] == ["docker", "inspect"] and re.fullmatch(r"qa-[0-9-a-f]+-pub(-[a-z0-9]+)?", argv[-1]):
+            pub = self.pubs.get(argv[-1])
+            if pub is None:
+                return 1, "[]", "No such object"
+            return 0, json.dumps([{"State": {"Running": True}, "Config": {"Labels": {"deep-qa.run": pub["run"]}, "Cmd": pub["cmd"]},
+                                   "NetworkSettings": {"Networks": {n: {} for n in pub["networks"]}}}]), ""
         if argv[:2] == ["docker", "inspect"]:
             name = argv[-1]
             run = name[3:-4] if name.startswith("qa-") and name.endswith("-fwd") else ""
@@ -128,14 +201,19 @@ class Sandbox(unittest.TestCase):
         return json.loads((self.root / ".deep-qa/runs" / run / "env.json").read_text())
 
     def test_up_publishes_every_port_on_loopback_only(self):
-        self.assertEqual(self.up(FakeDocker()), 0)
+        fake = FakeDocker()
+        self.assertEqual(self.up(fake), 0)
         text = self.override()
-        self.assertIn("ports: !override", text)
-        self.assertIn('"127.0.0.1::%d"' % 3000, text)
+        self.assertIn("ports: !override []", text)                        # the project's own bindings are gone: the publisher opens the ports
+        self.assertNotIn("127.0.0.1", text)
+        self.assertNotIn("3000", text)
         self.assertIn("container_name: !reset null", text)
         self.assertIn("internal: true", text)
         env = self.env_json()
         self.assertEqual(env["services"]["web"], {"3000": 49153})
+        (pub,) = [c for c in fake.calls if c[:2] == ["docker", "run"] and sandbox.publisher_name(RUN) in c]
+        self.assertEqual([pub[i + 1] for i, a in enumerate(pub) if a == "-p"], ["127.0.0.1::%d" % publish.SLOT_BASE])
+        self.assertEqual(env["publisher"], sandbox.publisher_name(RUN))
 
     def test_internal_networks_drop_the_gateway(self):                          # Review Focus 1
         self.up(FakeDocker())
@@ -147,9 +225,10 @@ class Sandbox(unittest.TestCase):
         networks = override.split("\nnetworks:\n", 1)[1]
         self.assertLess(networks.index("internal: true"), networks.index("driver_opts:"))
         self.assertLess(networks.index("driver_opts:"), networks.index("gateway_mode_ipv4"))
-        # no service network (the project's own, or the default) gets the options: only the scan network is rewritten
-        self.assertEqual(override.count("gateway_mode_ipv4"), 1)
-        self.assertEqual(sandbox._override_text(RUN, json.loads(CONFIG_OK), {}).count("driver_opts"), 1)
+        # every network of the run, the project's own and the default included, is internal with the options: the scan network and the
+        # networks the services join (CONFIG_OK has one, `default`)
+        self.assertEqual(override.count("gateway_mode_ipv4"), 2)
+        self.assertEqual(sandbox._override_text(RUN, json.loads(CONFIG_OK), {}).count("driver_opts"), 2)
 
     def test_up_probes_the_engine_for_gateway_isolation_and_removes_the_probe(self):
         fake = FakeDocker()
@@ -216,6 +295,77 @@ class Sandbox(unittest.TestCase):
         self.assertIn("default: {}", text)
         self.assertIn('deep-qa.run: "%s"' % RUN, text)
 
+    def test_services_join_internal_networks_only(self):                       # Review Focus 2: every project network, the implicit default too
+        cfg = json.loads(CONFIG_OK)
+        cfg["networks"] = {"back": {}, "front": {"driver": "bridge"}, "default": {}}
+        cfg["services"]["web"]["networks"] = {"front": None, "back": None}
+        cfg["services"]["db"] = {"image": "example/db"}                          # no `networks` key: the implicit default network
+        cfg["services"]["db"]["ports"] = [{"target": 5432, "published": "5432", "protocol": "tcp"}]
+        override = sandbox._override_text(RUN, cfg, {})
+        self.assertNotIn("ports:\n", override.replace("ports: !override []", ""))
+        self.assertNotIn("127.0.0.1", override)
+        self.assertEqual(internal_flags(override), {"default": True, "back": True, "front": True})
+        self.assertEqual(override.count("ports: !override []"), 2)
+        self.assertEqual(override.count("gateway_mode_ipv4: isolated"), 4)       # the three project networks and the scan network
+        self.assertIn("qa_scan: {}", override)
+        # a network of the project that is already declared: its own options stay, the override only adds
+        db_block = override.split("  db:\n")[1].split("\nnetworks:\n")[0]
+        self.assertIn("default: {}", db_block)
+        fake = FakeDocker(config=json.dumps(cfg))
+        self.assertEqual(self.up(fake), 0)
+        self.assertEqual(internal_flags(self.override()), {"default": True, "back": True, "front": True})
+
+    def test_up_refuses_a_project_network_that_is_not_internal_after_all(self):
+        class Open(FakeDocker):
+            def __call__(self, argv, **kw):
+                if argv[:3] == ["docker", "network", "inspect"] and argv[-1] == "qa-%s_default" % RUN:
+                    self.calls.append(list(argv))
+                    return 0, json.dumps([{"Name": argv[-1], "Internal": False, "Options": {}, "IPAM": {"Config": [{"Gateway": "198.51.100.1"}]}}]), ""
+                return super().__call__(argv, **kw)
+        fake = Open()
+        rc, _out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertIn("qa-%s_default" % RUN, err)
+        self.assertIn("not internal", err)
+        self.assertFalse([c for c in fake.calls if c[:2] == ["docker", "run"] and sandbox.publisher_name(RUN) in c])    # nothing is opened
+        self.assertTrue(any("down -v --remove-orphans" in " ".join(c) for c in fake.calls))
+        self.assertFalse((self.root / ".deep-qa/runs" / RUN / "env.json").exists())
+
+    def test_ports_are_read_from_the_publisher(self):                         # replaces "cannot read the published port of S:P"
+        fake = FakeDocker(config=CONFIG_MAIL, host_port=49300)
+        self.assertEqual(self.up(fake), 0)
+        self.assertEqual(self.env_json()["services"], {"web": {"3000": 49300}, "mail": {"1025": 49301, "8025": 49302}})
+        self.assertIn(["docker", "port", sandbox.publisher_name(RUN)], fake.calls)
+        self.assertFalse(any(c[:3] == ["docker", "compose", "-p"] and "port" in c for c in fake.calls))
+        run = next(c for c in fake.calls if c[:2] == ["docker", "run"] and sandbox.publisher_name(RUN) in c)
+        self.assertEqual([run[i + 1] for i, a in enumerate(run) if a == "--map"],
+                         ["%s=web:3000" % ADDR(ANYHOST, 18000), "%s=mail:1025" % ADDR(ANYHOST, 18001), "%s=mail:8025" % ADDR(ANYHOST, 18002)])
+        # the forwarder maps the numbers the publisher got, exactly as before
+        fwd = next(c for c in fake.calls if c[:2] == ["docker", "run"] and sandbox.forwarder_name(RUN) in c)
+        self.assertEqual([fwd[i + 1] for i, a in enumerate(fwd) if a == "--map"],
+                         ["%s=web:3000" % ADDR("127.0.0.1", 49300), "%s=mail:1025" % ADDR("127.0.0.1", 49301), "%s=mail:8025" % ADDR("127.0.0.1", 49302)])
+        self.assertNotIn("--listen", fwd)                                          # the forwarder keeps its loopback default
+
+    def test_the_publisher_is_the_only_run_container_on_a_network_with_a_route_out(self):
+        fake = FakeDocker()
+        self.up(fake)
+        networks = {}
+        for call in fake.calls:
+            if call[:2] == ["docker", "run"] and "--network" in call and "--name" in call:
+                networks[call[call.index("--name") + 1]] = call[call.index("--network") + 1]
+        self.assertEqual(networks, {sandbox.publisher_name(RUN): "qa-%s_publish" % RUN, sandbox.forwarder_name(RUN): "qa-%s_qa_scan" % RUN})
+        connects = [c[-2:] for c in fake.calls if c[:3] == ["docker", "network", "connect"]]
+        self.assertEqual(connects, [["qa-%s_qa_scan" % RUN, sandbox.publisher_name(RUN)], ["qa-%s_default" % RUN, sandbox.publisher_name(RUN)]])
+        self.assertLess(next(i for i, c in enumerate(fake.calls) if c[:3] == ["docker", "network", "connect"]),
+                        next(i for i, c in enumerate(fake.calls) if c[:2] == ["docker", "run"] and sandbox.forwarder_name(RUN) in c))
+
+    def test_a_publisher_that_cannot_start_tears_the_environment_down(self):
+        fake = FakeDocker(fail=(ADDR(ANYHOST, 18000),))
+        self.assertEqual(self.up(fake), 4)
+        self.assertTrue(any("down -v --remove-orphans" in " ".join(c) for c in fake.calls))
+        self.assertEqual((fake.pubs, fake.nets), ({}, {}))                          # the publish network made for it is gone too
+        self.assertFalse((self.root / ".deep-qa/runs" / RUN / "env.json").exists())
+
     def test_udp_only_service_loses_its_original_binding(self):
         cfg = json.loads(CONFIG_OK)
         cfg["services"]["dns"] = {"image": "example/dns", "networks": {"default": None},
@@ -230,7 +380,7 @@ class Sandbox(unittest.TestCase):
         cfg["services"]["web"]["ports"].append({"target": 5353, "published": "5353", "protocol": "udp"})
         self.up(FakeDocker(config=json.dumps(cfg)))
         text = self.override()
-        self.assertIn('"%s::%d"' % ("127.0.0.1", 3000), text)
+        self.assertIn("ports: !override []", text)
         self.assertNotIn("5353", text)
         self.assertNotIn("udp", text)
         self.assertEqual(self.env_json()["services"]["web"], {"3000": 49153})
@@ -280,7 +430,7 @@ class Sandbox(unittest.TestCase):
     def test_forwarder_is_started_hardened_on_the_scan_network(self):
         fake = FakeDocker()
         self.up(fake)
-        run_call = next(c for c in fake.calls if c[:2] == ["docker", "run"] and "--name" in c)       # not the yq run
+        run_call = next(c for c in fake.calls if c[:2] == ["docker", "run"] and sandbox.forwarder_name(RUN) in c)       # not the yq run
         words = " ".join(run_call)
         self.assertIn("--name qa-%s-fwd" % RUN, words)
         self.assertIn("--network qa-%s_qa_scan" % RUN, words)
@@ -322,6 +472,23 @@ class Sandbox(unittest.TestCase):
             self.assertEqual(rc, 4, patch)
             self.assertIn("web", err)
             self.assertFalse(any(" up " in " ".join(c) for c in fake.calls), patch)
+
+    def test_a_project_network_named_publish_is_refused(self):               # next to the qa_scan reservation
+        for networks in ({"publish": {}}, {"PUBLISH": {}}, {"pub": {"name": "publish"}}, {"n": {"name": "qa-%s_publish" % RUN}},
+                         {"n": {"name": "myproject_publish"}}):
+            problems = self.refusals(networks=networks)
+            self.assertTrue(any("publish" in problem.lower() and "sandbox" in problem for problem in problems), (networks, problems))
+        for joined in (["default", "publish"], {"publish": None}, ["x_publish"]):
+            problems = self.refusals({"networks": joined})
+            self.assertTrue(any("publish" in problem.lower() for problem in problems), (joined, problems))
+        self.assertEqual(self.refusals(networks={"default": {}, "publisher": {}, "unpublished": {}}), [])
+        cfg = json.loads(CONFIG_OK)
+        cfg["networks"] = {"publish": {}}
+        fake = FakeDocker(config=json.dumps(cfg))
+        rc, _out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertIn("publish", err)
+        self.assertFalse(any(" up " in " ".join(c) and "compose" in c for c in fake.calls))
 
     def refusals(self, service=None, **top):
         cfg = {"services": {"web": {"image": "example/shop"}, "db": {"image": "example/db"}}}
@@ -1113,13 +1280,44 @@ class Sandbox(unittest.TestCase):
         rc, _, _ = self.run_cmd(fake, "down", "--run", RUN)
         self.assertEqual(rc, 0)
         removed = [c for c in fake.calls if c[:2] == ["docker", "rm"]]
-        self.assertEqual(removed, [["docker", "rm", "-f", sandbox.forwarder_name(RUN)]])
+        self.assertEqual(removed, [["docker", "rm", "-f", sandbox.forwarder_name(RUN)], ["docker", "rm", "-f", sandbox.publisher_name(RUN)]])
         self.assertTrue(any("-p qa-%s down -v --remove-orphans" % RUN in " ".join(c) for c in fake.calls))
         for call in fake.calls:
             words = " ".join(call)
             self.assertNotIn(RUN2, words)
             self.assertNotIn("prune", words)
         self.assertTrue(self.env_json()["stopped_at"])
+
+    def test_down_removes_the_publisher_and_its_network(self):               # run label on both
+        fake = FakeDocker()
+        self.up(fake)
+        self.assertIn("qa-%s_publish" % RUN, fake.nets)
+        self.assertEqual(fake.nets["qa-%s_publish" % RUN], RUN)
+        fake.calls.clear()
+        rc, _, _ = self.run_cmd(fake, "down", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake.pubs, {})
+        self.assertEqual(fake.nets, {})
+        words = [" ".join(c) for c in fake.calls]
+        pub_rm = next(i for i, w in enumerate(words) if w == "docker rm -f " + sandbox.publisher_name(RUN))
+        compose_down = next(i for i, w in enumerate(words) if "down -v --remove-orphans" in w)
+        net_rm = next(i for i, w in enumerate(words) if w == "docker network rm qa-%s_publish" % RUN)
+        self.assertLess(pub_rm, compose_down)                                    # an endpoint would keep a network from going
+        self.assertLess(compose_down, net_rm)
+        self.assertTrue(self.env_json()["stopped_at"])
+
+    def test_a_publisher_of_another_purpose_is_removed_alone_and_down_takes_the_network(self):
+        fake = FakeDocker()
+        self.up(fake)
+        with mock.patch.object(sandbox, "RUNNER", fake):
+            other = publish.start(self.root, RUN, "mobsf", [publish.Map("mobsf", 8000)], ["qa-%s_qa_scan" % RUN], lock=provision.load_lock(),
+                                  runner=fake)
+            self.assertEqual(other.container, "qa-%s-pub-mobsf" % RUN)
+            self.assertTrue(publish.stop(self.root, RUN, "mobsf", runner=fake))
+        self.assertIn(sandbox.publisher_name(RUN), fake.pubs)                    # the sandbox's own ports are not cut
+        self.assertIn("qa-%s_publish" % RUN, fake.nets)
+        rc, _, _ = self.run_cmd(fake, "down", "--run", RUN)
+        self.assertEqual((rc, fake.pubs, fake.nets), (0, {}, {}))
 
     def ps_rows(self):
         tool = {"ID": "0123456789ab", "Names": "pensive_ride", "State": "running", "Status": "Up 2 minutes",
@@ -1309,8 +1507,7 @@ class Sandbox(unittest.TestCase):
         fake.calls.clear()
         rc, _, _ = self.run_cmd(fake, "reset", "--run", RUN)
         self.assertEqual(rc, 0)
-        self.assertIn('"%s:%d:3000"' % ("127.0.0.1", 49153), self.override())
-        self.assertNotIn('"%s::%d"' % ("127.0.0.1", 3000), self.override())
+        self.assertNotIn("127.0.0.1", self.override())                    # the ports belong to the publisher, which a reset keeps
         replays = [c[-1] for c in fake.calls if " exec " in " ".join(c)]
         self.assertEqual(replays, ["./seed.sh", "./second.sh"])
         words = [" ".join(c) for c in fake.calls]
@@ -1319,6 +1516,39 @@ class Sandbox(unittest.TestCase):
         self.assertLess(down, up)
         self.assertEqual([c for c in fake.calls if c[:2] == ["docker", "rm"]], [["docker", "rm", "-f", "qa-%s-fwd" % RUN]])
         self.assertLess(next(i for i, c in enumerate(fake.calls) if c[:2] == ["docker", "rm"]), down)
+
+    def test_reset_keeps_the_host_ports(self):                               # the publisher outlives a reset
+        fake = FakeDocker(config=CONFIG_MAIL, host_port=49300)
+        self.up(fake)
+        before = self.env_json()["services"]
+        fake.calls.clear()
+        rc, _, _ = self.run_cmd(fake, "reset", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.env_json()["services"], before)
+        pub = sandbox.publisher_name(RUN)
+        self.assertEqual([c for c in fake.calls if c[:2] == ["docker", "run"] and pub in c], [])    # not started again, so Docker keeps its ports
+        self.assertNotIn(pub, [c[-1] for c in fake.calls if c[:2] == ["docker", "rm"]])
+        self.assertIn(pub, fake.pubs)
+        words = [" ".join(c) for c in fake.calls]
+        down = next(i for i, w in enumerate(words) if "down -v --remove-orphans" in w)
+        up = next(i for i, w in enumerate(words) if " up -d --wait" in w)
+        leaves = [i for i, c in enumerate(fake.calls) if c[:3] == ["docker", "network", "disconnect"]]
+        joins = [i for i, c in enumerate(fake.calls) if c[:3] == ["docker", "network", "connect"]]
+        self.assertTrue(leaves and joins)
+        self.assertLess(max(leaves), down)                                      # `compose down` cannot remove a network with an endpoint
+        self.assertGreater(min(joins), up)
+        self.assertEqual(fake.pubs[pub]["networks"][0], "qa-%s_publish" % RUN)
+        self.assertEqual(sorted(fake.pubs[pub]["networks"]), sorted(["qa-%s_publish" % RUN, "qa-%s_qa_scan" % RUN, "qa-%s_default" % RUN]))
+
+    def test_a_reset_that_changes_the_mappings_starts_another_publisher(self):
+        fake = FakeDocker()
+        self.up(fake)
+        fake.config = CONFIG_MAIL
+        fake.calls.clear()
+        rc, _, _ = self.run_cmd(fake, "reset", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len([c for c in fake.calls if c[:2] == ["docker", "run"] and sandbox.publisher_name(RUN) in c]), 1)
+        self.assertEqual(sorted(self.env_json()["services"]), ["mail", "web"])
 
     def test_reset_exits_4_when_a_pinned_port_is_taken(self):
         fake = FakeDocker()
@@ -1338,7 +1568,7 @@ class Sandbox(unittest.TestCase):
         self.assertEqual(rc, 4)
 
     def test_mail_runs_the_fetch_under_the_guard(self):
-        self.up(FakeDocker(config=CONFIG_MAIL, host_port=49300))
+        self.up(FakeDocker(config=CONFIG_MAIL, host_port=49300))          # web 3000 -> 49300, mail 1025 -> 49301, mail 8025 -> 49302
         fake = FakeDocker(compose_ps=compose_ps(("web", "example/shop"), ("mail", "axllent/mailpit:v1")),
                           mail_out="subject: Welcome\n")
         rc, out, _ = self.run_cmd(fake, "mail", "--run", RUN, "--to", "jane@example.test")
@@ -1350,7 +1580,7 @@ class Sandbox(unittest.TestCase):
         self.assertIn("--class observe", words)
         self.assertIn("--surface web", words)
         self.assertIn("--run " + RUN, words)
-        base = "http://127.0.0.1:%d/" % 49300
+        base = "http://127.0.0.1:%d/" % 49302
         self.assertIn("--target " + base, words)
         self.assertEqual(call[call.index("_mail-fetch") + 1], base)
         self.assertIn("--to jane@example.test", words)

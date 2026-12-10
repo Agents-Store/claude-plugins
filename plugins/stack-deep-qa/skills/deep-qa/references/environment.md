@@ -1,7 +1,8 @@
 # The sandbox: an ephemeral environment per run
 
 `scripts/sandbox.py` brings the project's own Docker Compose app up for one run, keeps it reachable on loopback
-only, and removes it afterwards. Web, API and static-security work that needs the app running uses it; nothing
+only, and removes it afterwards. The app services have no route out: every network of the project is internal, and a
+publisher container is the only container of the run on a network with a route out. Web, API and static-security work that needs the app running uses it; nothing
 here touches a live target. The Compose app and its images are the project's business: the sandbox runs them as
 they are and changes only how they are named, published and networked.
 
@@ -98,12 +99,16 @@ services:
     container_name: !reset null
     labels:
       deep-qa.run: "<run>"
-    ports: !override
-      - "127.0.0.1::<target port>"
+    ports: !override []
     networks:
       default: {}
       qa_scan: {}
 networks:
+  default:                  # every network a service joins or the project declares, the implicit default included
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated
   qa_scan:
     internal: true
     driver_opts:
@@ -113,36 +118,51 @@ networks:
 
 - `container_name: !reset null` drops a fixed container name, so two runs (or the developer's own stack) never
   collide on a name. Compose names everything after the project, `qa-<run id>`.
-- `ports: !override` replaces the project's list instead of appending to it, so the original `0.0.0.0:8080` binding
-  disappears. Each TCP target port is published on `127.0.0.1` with a host port Docker picks. Every service whose
-  configuration has a `ports` key gets this line; a service with no TCP port left (UDP or SCTP only) gets
-  `ports: !override []`, so none of its own bindings survives. UDP and SCTP ports are not published at all. A
-  service with no `ports` key gets none.
+- `ports: !override []` replaces the project's list instead of appending to it, so the original `0.0.0.0:8080` binding
+  disappears and no service publishes anything itself: a container on an internal network gets no port mapping on this
+  engine (Docker 29.8), so the run's publisher opens the ports instead (see "Ports, the publisher and the forwarder"). Every
+  service whose configuration has a `ports` key gets this line. UDP and SCTP ports are not published at all. A service with
+  no `ports` key gets none.
 - `labels` marks the containers as this run's; `status` and `down` rely on it.
-- `qa_scan` is an `internal` network: nothing on it reaches the outside. Its gateway modes are `isolated` (a bridge-driver option that older engines lack), so the host holds no address on its bridge and a container on it cannot reach the host's own
-  services either; before it starts anything, `up` creates and removes a labelled probe network with those options
-  and exits 4 when the engine cannot ("this Docker engine cannot isolate the gateway of an internal network").
-  Every service joins it next to the networks it already had (a service with `network_mode` cannot join networks and
-  is skipped).
+- Every network of the run is an `internal` network: nothing on it reaches the outside, so **the app services have no route
+  out** and an SSRF payload that makes the app fetch from outside finds no route (a service that needs an outside host
+  gets none: mock it). That holds for `qa_scan` and for every network the project declares or joins, the implicit
+  `default` included. The gateway modes are `isolated` (a bridge-driver option that older engines lack), so the host holds no
+  address on the bridge and a container on it cannot reach the host's own services either; before it starts anything, `up`
+  creates and removes a labelled probe network with those options and exits 4 when the engine cannot ("this Docker
+  engine cannot isolate the gateway of an internal network"). After `compose up` each network of the project (found by the
+  Compose label) is inspected and `up` exits 4 and tears down unless it is internal and has no gateway. A project network
+  named `publish`, or ending in `_publish`, is refused next to the `qa_scan` reservation. Every service joins `qa_scan`
+  next to the networks it already had (a service with `network_mode` cannot join networks and is skipped).
 
 `up --wait` waits until every service is running or healthy. A one-shot service that exits (a migration or seed
 job) is accepted only when another service depends on it with `condition: service_completed_successfully`;
 otherwise Compose treats the exit as a failure, `up` fails and the sandbox tears everything down (exit 4). Give such
 a job that dependency in the project's Compose file.
 
-## Ports and the forwarder
+## Ports, the publisher and the forwarder
 
-After `up --wait` the sandbox reads each published address with `docker compose port`. An address that is not
-`127.0.0.1` stops the run. The result is `services: {service: {target_port: host_port}}` in `env.json`; `ports`
-prints it.
+After `up --wait` the sandbox starts the publisher (`publish.py`): a container `qa-<run>-pub` of the pinned `python-slim`
+image (hardened like every tool container) on the run's plain bridge `qa-<run>_publish`, the one network of the run with a
+route out, and the only run container on it. It is started with one `-p 127.0.0.1::<slot>` per service port, so Docker
+chooses each host port and publishes it on loopback only, and runs `forwarder.py --listen 0.0.0.0` with one `--map` per
+slot to `<service>:<target port>`. After it started, the publisher is joined to `qa_scan` and every internal network of
+the project, so it finds each service by name (resolved when a connection comes, so a service that restarts is found
+again). It relays the mapped ports and routes nothing, so an app service still has no way out. The sandbox reads the host
+ports with `docker port`; an address that is not `127.0.0.1` stops the run. The result is
+`services: {service: {target_port: host_port}}` in `env.json` (and `publisher` names the container); `ports` prints it.
+The same module serves any other container that needs a loopback port (MobSF later, `qa-<run>-pub-mobsf`): `publish.stop`
+removes one publisher alone, and only `sandbox.py down` removes the publish network.
 
 A scanner container has its own loopback, so it cannot reach a port the host publishes. The forwarder fixes that.
 It is the `python-slim` image running `forwarder.py` (mounted read-only, hardened like every tool container:
 read-only root, no capabilities, no new privileges, no network but `qa-<run>_qa_scan`) and named
 `qa-<run>-fwd`. For each published port it listens on `127.0.0.1:<host port>` and relays to `<service>:<target port>`
 on `qa_scan`. A scanner started with `--network container:qa-<run>-fwd` shares the forwarder's network namespace and
-uses the same URL as the host browser. The relay listens on loopback only, takes at most 256 connections per
-listener and drops a connection after 300 seconds without traffic.
+uses the same URL as the host browser. The relay listens on loopback only (the publisher is the only container that listens
+on all interfaces, and only inside its own network namespace), takes at most 256 connections per listener and drops a
+connection after 300 seconds without traffic. The forwarder is on `qa_scan` and on nothing else, so a scanner in its
+namespace has no interface with a route out.
 
 ## Staging targets: the egress proxy
 
@@ -168,10 +188,11 @@ through its own environment or a file in the project, never through the command.
 
 `reset` returns the environment to its first state without changing a single URL:
 
-1. remove the forwarder and run `down -v`;
-2. write the override again with the recorded host ports pinned (`"127.0.0.1:<host port>:<target>"`); a port taken
-   in the meantime makes `up` fail and exits 4;
-3. bring the project up, start the forwarder, replay the seeds in order.
+1. remove the forwarder, take the publisher off the networks of the project (it keeps its container, so Docker keeps its
+   host ports) and run `down -v`;
+2. write the override again and bring the project up; the publisher is joined to the new networks again (a publisher whose
+   mappings no longer match, because the Compose file changed, is replaced and gets other ports);
+3. start the forwarder on the same ports and replay the seeds in order.
 
 ## Mail
 
@@ -189,15 +210,15 @@ is stored. The links may carry one-time tokens: use them, do not copy them into 
 - `running` otherwise.
 
 It also lists, with `"kind": "tool"`, every container that carries the label `deep-qa.run=<run>` and is neither a Compose
-service nor the forwarder: the scanner and fuzzer containers that `api_cmd.py` and `static_scan.py` start (every one is
+service, nor the forwarder, nor a publisher (those show as `"kind": "publisher"`): the scanner and fuzzer containers that `api_cmd.py` and `static_scan.py` start (every one is
 labelled with its run). They remove themselves when they end; one that is still listed outlived its command.
 
 `status` also lists, with `"kind": "network"`, every network that carries the run label: `qa-<run>_egress_in`,
-`qa-<run>_egress_out` and `qa-<run>_probe`, the probe network that a `sandbox up` killed half way may leave. The egress
+`qa-<run>_egress_out`, `qa-<run>_publish` and `qa-<run>_probe`, the probe network that a `sandbox up` killed half way may leave. The egress
 proxy shows as a tool container.
 
 `down` first removes the tool containers of the run (the label value is checked on every row, the id must be hex), then
-removes the forwarder (only after `docker inspect` shows the label `deep-qa.run=<run>`), then the egress proxy and its two
+removes the forwarder and every publisher (only after `docker inspect` shows the label `deep-qa.run=<run>`), then the egress proxy and its two
 networks (each only after its label is checked), then runs
 `docker compose -p qa-<run> down -v --remove-orphans`, then removes every network that still carries the run label (the
 probe network among them), and sets `stopped_at`. It never prunes anything and never

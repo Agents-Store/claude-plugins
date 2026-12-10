@@ -19,7 +19,7 @@ PINNED = {"web-node": "1.65.2", "ast-grep": "0.51.3", "mitmproxy2swagger": "0.15
           "noir": "1.5.0", "osv-scanner": "2.7.1", "syft": "1.57.2", "trivy": "0.69.3", "zizmor": "1.33.1",
           "betterleaks": "1.10.1", "trufflehog": "3.100.1", "hurl": "8.1.0", "opengrep": "2.1.0", "cats": "15.6.0",
           "zap": "2.17.1", "nuclei": "3.11.1", "nuclei-templates": "10.5.4", "dalfox": "3.3.0"}
-NEW_SCRIPTS = ("provision", "sandbox", "compose_read", "forwarder", "totp", "secret_file", "app_model", "flows", "codify", "origins",
+NEW_SCRIPTS = ("provision", "sandbox", "compose_read", "forwarder", "publish", "totp", "secret_file", "app_model", "flows", "codify", "origins",
                "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import", "zap_cmd", "dast_import", "nuclei_cmd", "dast_cmd")
 RUN = "20261204-101500-a1b2"
 
@@ -847,6 +847,79 @@ class Hardening(unittest.TestCase):
             text = script.read_text()
             self.assertNotIn("shell=True", text, name)
             self.assertNotRegex(text, r"[\"'](ba|z|da)?sh[\"']\s*,\s*[\"']-c[\"']", name)
+
+
+class PublisherArgv(unittest.TestCase):
+    """Plan 4 task 3 (B1): the one container that opens loopback ports, and the network it alone may join."""
+    NET = "qa-%s_publish" % RUN
+    PUB = "qa-%s-pub" % RUN
+
+    def test_publish_is_loopback_only_and_only_for_a_publisher(self):
+        argv = provision.docker_argv("python-slim", [], lock=LOCK, network=self.NET, name=self.PUB,
+                                     publish=[provision.Publish(8000)])
+        self.assertIn("127.0.0.1::8000", argv)
+        self.assertEqual(argv[argv.index("127.0.0.1::8000") - 1], "-p")
+        self.assertEqual(argv[argv.index("--network") + 1], self.NET)
+        many = provision.docker_argv("python-slim", [], lock=LOCK, network=self.NET, name=self.PUB + "-mobsf",
+                                     publish=[provision.Publish(8000), provision.Publish(8001)])
+        self.assertEqual([many[i + 1] for i, a in enumerate(many) if a == "-p"], ["127.0.0.1::8000", "127.0.0.1::8001"])
+        with self.assertRaises(ValueError):
+            provision.docker_argv("zap", [], lock=LOCK, publish=[provision.Publish(8000)])
+        for bad in (dict(network="none", name=self.PUB), dict(network=self.NET), dict(network=self.NET, name="qa-%s-fwd" % RUN),
+                    dict(network="qa-%s_qa_scan" % RUN, name=self.PUB), dict(network="bridge", name=self.PUB),
+                    dict(network="qa-20261204-101501-beef_publish", name=self.PUB)):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                provision.docker_argv("python-slim", [], lock=LOCK, publish=[provision.Publish(8000)], **bad)
+        for port in (0, 65536, -1, True, "8000"):
+            with self.assertRaises(ValueError, msg=repr(port)):
+                provision.docker_argv("python-slim", [], lock=LOCK, network=self.NET, name=self.PUB, publish=[provision.Publish(port)])
+        with self.assertRaises(ValueError):                                         # the same container port twice
+            provision.docker_argv("python-slim", [], lock=LOCK, network=self.NET, name=self.PUB,
+                                  publish=[provision.Publish(8000), provision.Publish(8000)])
+
+    def test_nothing_but_a_publisher_publishes(self):
+        for network in ("none", "container:qa-%s-fwd" % RUN):
+            with self.assertRaises(ValueError):
+                provision.docker_argv("schemathesis", [], lock=LOCK, network=network, publish=[provision.Publish(8000)])
+        fwd = provision.docker_argv("python-slim", [], lock=LOCK, network="qa-%s_qa_scan" % RUN, name="qa-%s-fwd" % RUN)
+        self.assertNotIn("-p", fwd)
+        with self.assertRaises(ValueError):                                         # the forwarder never opens a host port
+            provision.docker_argv("python-slim", [], lock=LOCK, network="qa-%s_qa_scan" % RUN, name="qa-%s-fwd" % RUN,
+                                  publish=[provision.Publish(8000)])
+
+    def test_a_scanner_may_never_join_the_publish_network(self):
+        for tool in sorted(provision.SCAN_NET_TOOLS) + ["squid", "syft", "noir"]:
+            for name in (None, self.PUB, "qa-%s-fwd" % RUN, "qa-%s-egress" % RUN):
+                with self.assertRaises(ValueError, msg=(tool, name)):
+                    provision.docker_argv(tool, [], lock=LOCK, network=self.NET, name=name)
+        with self.assertRaises(ValueError):
+            provision.docker_argv("zap", [], lock=LOCK, network="qa-%s_publish" % RUN)
+
+    def test_the_publisher_names_follow_the_run_and_a_purpose(self):
+        for name in (self.PUB, self.PUB + "-mobsf", self.PUB + "-a1"):
+            argv = provision.docker_argv("python-slim", [], lock=LOCK, network=self.NET, name=name, detach=True,
+                                         labels={"deep-qa.run": RUN}, publish=[provision.Publish(8000)])
+            self.assertEqual(argv[argv.index("--name") + 1], name)
+            self.assertIn("--read-only", argv)
+            self.assertEqual(argv[argv.index("--cap-drop") + 1], "ALL")
+        for name in (self.PUB + "-", self.PUB + "-Mobsf", self.PUB + "2", self.PUB + "-a-b", "qa-nope-pub", self.PUB + "-" + "x" * 21,
+                     "qa-20261204-101501-beef-pub"):
+            with self.assertRaises(ValueError, msg=name):
+                provision.docker_argv("python-slim", [], lock=LOCK, network=self.NET, name=name, publish=[provision.Publish(8000)])
+
+    def test_connect_argv_joins_only_a_publisher_to_a_network_of_its_own_run(self):
+        self.assertEqual(provision.connect_argv("qa-%s_qa_scan" % RUN, self.PUB),
+                         ["docker", "network", "connect", "qa-%s_qa_scan" % RUN, self.PUB])
+        self.assertEqual(provision.connect_argv("qa-%s_back" % RUN, self.PUB + "-mobsf")[-2:], ["qa-%s_back" % RUN, self.PUB + "-mobsf"])
+        self.assertEqual(provision.disconnect_argv("qa-%s_back" % RUN, self.PUB),
+                         ["docker", "network", "disconnect", "qa-%s_back" % RUN, self.PUB])
+        for network, container in (("qa-%s_qa_scan" % RUN, "qa-%s-fwd" % RUN), ("qa-%s_qa_scan" % RUN, "someone-elses"),
+                                   ("qa-%s_back" % RUN, "qa-20261204-101501-beef-pub"), ("qa-20261204-101501-beef_back", self.PUB),
+                                   ("bridge", self.PUB), ("host", self.PUB), ("none", self.PUB), ("qa-%s_egress_out" % RUN, self.PUB),
+                                   ("qa-%s_back; rm" % RUN, self.PUB), ("qa-%s_" % RUN, self.PUB), ("-x", self.PUB),
+                                   ("qa-%s_back" % RUN, self.PUB + "; rm"), ("", self.PUB), ("qa-%s_back" % RUN, "")):
+            with self.assertRaises(ValueError, msg=(network, container)):
+                provision.connect_argv(network, container)
 
 
 class EnvFile(unittest.TestCase):

@@ -3,14 +3,17 @@
 `up` reads each Compose file through the pinned yq (`compose_read.py`: full YAML semantics, every file it names must lie inside
 the project), then reads the merged configuration with `docker compose config`, refuses what would give a service a hold on the host or on
 the sandbox's own scan network (an allow-list over the merged configuration: bind mounts only inside the project, no added capability,
-device, unconfined profile or host namespace, no host or external network, no network of the scan network's name; see `_refusals`; and a
-remote engine), writes an override that publishes every port on 127.0.0.1 only and joins every service to an internal `qa_scan` network,
-brings the project up, checks that the scan network that exists is internal and has no gateway, and starts a forwarder container on that
-network. It does NOT cut the services off from the world: each service keeps the networks its own project gave it, with the internet and the
-host's gateway address that a default bridge has, so the app under test can fetch from outside (a scanner's SSRF payload can make it).
-Only the scanner containers are held by the network; a repository you do not trust belongs on another machine. Scanner containers join the forwarder's network namespace, so they use
-the same loopback URL as the host browser. `reset` rebuilds the environment on the same ports and replays the
-recorded seeds; `down` removes only what this run created. State is `runs/<run>/env.json`
+device, unconfined profile or host namespace, no host or external network, no network of the scan network's name or of the publish
+network's; see `_refusals`; and a remote engine), writes an override that drops every port binding of the project, makes every
+network of the project (the implicit `default` too) `internal` with the gateway-isolation options and joins every service to the
+internal `qa_scan` network, brings the project up, checks that every network that exists is internal and has no gateway, starts a
+publisher container (`publish.py`) that opens one loopback port per service port and relays it, and starts a forwarder container on the
+scan network. The app services have no route out: an SSRF payload cannot make the app fetch from outside, and a service that needs an
+outside host gets none (mock it, spec section 9). The publisher is the one container of the run with a route out (a plain
+`qa-<run>_publish` bridge: on this engine a container on an internal network gets no port mapping); it relays the mapped service
+ports to the host's loopback and nothing else. The forwarder stays on the internal network, because scanner containers join its network
+namespace, so they use the same loopback URL as the host browser. `reset` rebuilds the environment on the same ports (the publisher
+keeps them) and replays the recorded seeds; `down` removes only what this run created. State is `runs/<run>/env.json`
 (`deep-qa/env@1`) and the override under `runs/<run>/sandbox/`. The Compose `config` output holds environment
 values: it is parsed in memory and never printed, logged or saved. Exit codes: 0 ok, 2 usage, 4 refused or
 unavailable, 5 integrity (bad state, bad lock).
@@ -44,6 +47,7 @@ import compose_read  # noqa: E402
 import egress  # noqa: E402
 from compose_read import REMOTE_CONTEXT_RE, outside_project, read_problem  # noqa: E402
 import provision  # noqa: E402
+import publish  # noqa: E402
 from provision import Mount  # noqa: E402
 
 MIN_COMPOSE = (2, 24, 4)
@@ -51,6 +55,7 @@ ENV_SCHEMA = "deep-qa/env@1"
 LOOPBACK = "127.0.0.1"
 FORWARDER_TOOL = provision.FORWARDER_TOOL
 SCAN_NETWORK = "qa_scan"
+PUBLISH_NETWORK = "publish"          # `qa-<run>_publish`: the publisher's plain bridge (`publish.py`); a project may not define a network of that name
 LABEL = provision.RUN_LABEL
 COMPOSE_DEFAULTS = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 MAX_CONFIG_BYTES = 8 * 1024 * 1024
@@ -95,6 +100,11 @@ def project_name(run_id: str) -> str:
 
 def forwarder_name(run_id: str) -> str:
     return project_name(run_id) + "-fwd"
+
+
+def publisher_name(run_id: str) -> str:
+    """The sandbox's own publisher: `qa-<run>-pub` (`publish.py`)."""
+    return publish.container_name(run_id, publish.SANDBOX)
 
 
 def _scan_network(run_id: str) -> str:
@@ -274,6 +284,27 @@ def _check_scan_network(root: Path, run_id: str) -> None:
     if code != 0 or not network_isolated(out):
         raise Exit(4, "refused: the scan network %s is not internal, did not keep the gateway-isolation options or has a gateway address%s"
                    % (name, "" if code == 0 else " (it could not be inspected: %s)" % _brief(err)))
+
+
+def _project_networks(root: Path, run_id: str) -> List[str]:
+    """The networks Compose made for this run's project (it labels them with the project name), the scan network first."""
+    project = project_name(run_id)
+    code, out, _err = _run(root, ["docker", "network", "ls", "--filter", "label=%s%s" % (_COMPOSE_LABEL, project), "--format", "{{.Name}}"], 60.0)
+    found = [line.strip() for line in (out or "").splitlines() if line.strip()] if code == 0 else []
+    scan = _scan_network(run_id)
+    return [scan] + [name for name in dict.fromkeys(found) if name != scan and name.startswith(project + "_")]
+
+
+def _check_project_networks(root: Path, run_id: str) -> List[str]:
+    """Exit 4 unless every network of the project, the default one included, is internal, kept the gateway-isolation options and carries no
+    gateway: what the override asks for, checked on the networks that exist (the scan network itself is `_check_scan_network`). The names."""
+    names = _project_networks(root, run_id)
+    for name in names[1:]:
+        code, out, err = _run(root, ["docker", "network", "inspect", name], 60.0)
+        if code != 0 or not network_isolated(out):
+            raise Exit(4, "refused: the network %s is not internal, did not keep the gateway-isolation options or has a gateway address%s"
+                       % (name, "" if code == 0 else " (it could not be inspected: %s)" % _brief(err)))
+    return names
 
 
 def _need_image(root: Path, tool: str) -> Tuple[dict, str]:
@@ -464,6 +495,12 @@ def _is_scan_network_name(name: str) -> bool:
     return lowered == SCAN_NETWORK or lowered.endswith("_" + SCAN_NETWORK)
 
 
+def _is_publish_network_name(name: str) -> bool:
+    """Whether a network key or `name:` is the run's publish network: `publish` itself or a name that ends in `_publish`."""
+    lowered = name.lower()
+    return lowered == PUBLISH_NETWORK or lowered.endswith("_" + PUBLISH_NETWORK)
+
+
 def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
     """Why the project's Compose configuration may not run in the sandbox; an allow-list over `compose config`.
 
@@ -530,12 +567,16 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
         joined = service.get("networks")
         if any(_is_scan_network_name(str(member)) for member in (joined if isinstance(joined, (dict, list)) else [])):
             why.append("joins the network %s, which only the sandbox may define" % SCAN_NETWORK)
+        if any(_is_publish_network_name(str(member)) for member in (joined if isinstance(joined, (dict, list)) else [])):
+            why.append("joins the network %s, which only the sandbox may define" % PUBLISH_NETWORK)
         problems.extend("service %s %s" % (name, reason) for reason in why)
     for name, network in (config.get("networks") or {}).items():
         network = network if isinstance(network, dict) else {}
         called = str(network.get("name") or name).lower()
         if _is_scan_network_name(name) or _is_scan_network_name(called):
             problems.append("network %s is named like the sandbox's own scan network (%s), which only the sandbox may define" % (name, SCAN_NETWORK))
+        elif _is_publish_network_name(name) or _is_publish_network_name(called):
+            problems.append("network %s is named like the sandbox's own publish network (%s), which only the sandbox may define" % (name, PUBLISH_NETWORK))
         elif _set(network.get("external")):
             problems.append("network %s is external" % name)
         elif name.lower() in _HOST_NETWORKS or called in _HOST_NETWORKS:
@@ -577,24 +618,22 @@ def _key(name: str) -> str:
     return name if plain else json.dumps(name)
 
 
-def _override_text(run_id: str, config: Mapping[str, Any], pinned: Mapping[str, Mapping[str, int]]) -> str:
-    """The Compose override: loopback-only ports, no fixed container names, the internal scan network, a run label."""
+def _override_text(run_id: str, config: Mapping[str, Any], pinned: Optional[Mapping[str, Mapping[str, int]]] = None) -> str:
+    """The Compose override: no port binding at all, no fixed container names, every network of the project internal (with the
+    gateway-isolation options), the internal scan network, a run label. A publisher opens the ports (`publish.py`), so the recorded host ports (`pinned`, kept for callers of the old form) are unused.
+
+    `internal: true` is written for every network a service joins, the implicit `default` included, and for every network the project
+    declares; an option the project set on a network stays, and the override only adds."""
     lines = ["# Written by deep-qa sandbox.py for run %s. Merged over the project's own Compose files." % run_id,
              "services:"]
+    joined_names: List[str] = []
     for name, service in config["services"].items():
         lines.append("  %s:" % _key(name))
         lines.append("    container_name: !reset null")
         lines.append("    labels:")
         lines.append("      %s: %s" % (LABEL, json.dumps(run_id)))
-        targets = _tcp_targets(service)
-        if "ports" in service and not targets:
-            lines.append("    ports: !override []")      # nothing TCP is left to publish; drop the project's own list
-        elif targets:
-            lines.append("    ports: !override")
-            for target in targets:
-                recorded = (pinned.get(name) or {}).get(str(target))
-                host_port = "" if recorded is None else str(int(recorded))
-                lines.append("      - \"%s:%s:%d\"" % (LOOPBACK, host_port, target))
+        if "ports" in service:
+            lines.append("    ports: !override []")      # the project's own bindings never survive: the publisher opens the loopback ports
         if not service.get("network_mode"):
             joined = service.get("networks")
             names = [str(n) for n in joined] if isinstance(joined, (dict, list)) and joined else ["default"]
@@ -603,29 +642,21 @@ def _override_text(run_id: str, config: Mapping[str, Any], pinned: Mapping[str, 
                 if _NAME_RE.fullmatch(network) is None:
                     raise Exit(5, "a network name is not supported: %s" % plain_text(network, 60))
                 lines.append("      %s: {}" % _key(network))
+                joined_names.append(network)
             lines.append("      %s: {}" % SCAN_NETWORK)
+    declared = [str(n) for n in (config.get("networks") or {})]
+    for network in declared:
+        if _NAME_RE.fullmatch(network) is None:
+            raise Exit(5, "a network name is not supported: %s" % plain_text(network, 60))
     # An internal network has no route out, but the host still holds an address on its bridge: with `isolated` gateway
-    # modes the bridge has none, so a scanner on this network cannot reach the host's own services either.
-    lines += ["networks:", "  %s:" % SCAN_NETWORK, "    internal: true", "    driver_opts:"]
-    for key, value in provision.GATEWAY_ISOLATION.items():
-        lines.append("      %s: %s" % (_key(key), value))
+    # modes the bridge has none, so a container on it cannot reach the host's own services either.
+    lines.append("networks:")
+    for network in list(dict.fromkeys(joined_names + declared)) + [SCAN_NETWORK]:
+        lines += ["  %s:" % _key(network), "    internal: true", "    driver_opts:"]
+        for key, value in provision.GATEWAY_ISOLATION.items():
+            lines.append("      %s: %s" % (_key(key), value))
     lines.append("")
     return "\n".join(lines)
-
-
-def _read_ports(root: Path, project: str, targets: Mapping[str, Sequence[int]]) -> Dict[str, Dict[str, int]]:
-    result: Dict[str, Dict[str, int]] = {}
-    for service, ports in targets.items():
-        for target in ports:
-            code, out, err = _run(root, _compose(project, "port", service, str(target)), 60.0)
-            lines = (out or "").strip().splitlines()
-            found = _PUBLISHED_RE.fullmatch(lines[0].strip()) if code == 0 and lines else None
-            if found is None:
-                raise Exit(4, "cannot read the published port of %s:%d: %s" % (service, target, _brief(err)))
-            if found.group(1) != LOOPBACK:
-                raise Exit(4, "%s:%d is published on %s, not on loopback" % (service, target, found.group(1)))
-            result.setdefault(service, {})[str(target)] = int(found.group(2))
-    return result
 
 
 # ---------------------------------------------------------------- the forwarder and clean-up
@@ -691,7 +722,7 @@ def _tool_filter(tool: Optional[str]) -> List[str]:
 def tool_containers(root: Path, run_id: Optional[str] = None, runner: Any = None, tool: Optional[str] = None) -> List[dict]:
     """The `docker ps` rows of the tool containers that carry the run label: the scanner and fuzzer containers that
     `api_cmd.py`, `zap_cmd.py` and `static_scan.py` start (`provision.docker_argv` with `labels={LABEL: run}`). The Compose
-    services (`compose down` removes those) and the forwarder (named, removed on its own) are not among them. With `run_id` only
+    services (`compose down` removes those), the forwarder and the publishers (named, removed on their own) are not among them. With `run_id` only
     that run's rows; with `tool` only the containers that also carry `deep-qa.tool=<tool>` (a wrapper that stops its own
     container at a timeout asks for that tool alone). The label values are checked on every row, whatever the filter returned."""
     ask = runner if runner is not None else RUNNER
@@ -707,7 +738,8 @@ def tool_containers(root: Path, run_id: Optional[str] = None, runner: Any = None
             continue
         if tool is not None and (TOOL_LABEL + "=" + tool) not in labels:
             continue
-        if any(item.startswith(_COMPOSE_LABEL) for item in labels) or str(row.get("Names") or "").endswith("-fwd"):
+        name = str(row.get("Names") or "")
+        if any(item.startswith(_COMPOSE_LABEL) for item in labels) or name.endswith("-fwd") or provision._PUB_NAME_RE.fullmatch(name):
             continue
         rows.append(dict(row, _run=marked[0]))
     return rows
@@ -789,10 +821,30 @@ def _compose_down(root: Path, run_id: str) -> Tuple[int, str]:
     return code, err
 
 
+def _remove_publish_network(root: Path, run_id: str) -> None:
+    """Remove this run's publish network when it carries the run label (a failed `up` or `reset` leaves it; `down` takes every labelled network)."""
+    name = publish.network_name(run_id)
+    for row in run_networks(root, run_id):
+        if row.get("Name") == name:
+            code, _out, err = _run(root, ["docker", "network", "rm", name], 60.0)
+            if code != 0:
+                _warn("cannot remove the network %s: %s" % (name, _brief(err)))
+
+
+def _remove_publishers(root: Path, run_id: str) -> int:
+    """Remove every publisher of this run (each only after its label says it is this run's); the number removed."""
+    try:
+        return publish.stop_all(root, run_id, runner=RUNNER)
+    except ValueError:
+        return 0
+
+
 def _teardown(root: Path, run_id: str) -> None:
     remove_tool_containers(root, run_id)
     _remove_forwarder(root, run_id)
+    _remove_publishers(root, run_id)            # before `compose down`: an endpoint on a project network keeps it from being removed
     _compose_down(root, run_id)
+    _remove_publish_network(root, run_id)
 
 
 def _note(root: Path, run_id: str, detail: Mapping[str, Any]) -> None:
@@ -806,7 +858,7 @@ def _note(root: Path, run_id: str, detail: Mapping[str, Any]) -> None:
 # ---------------------------------------------------------------- up, reset, down
 
 def _bring_up(root: Path, run_id: str, files: Sequence[str],
-              pinned: Mapping[str, Mapping[str, int]]) -> Tuple[Dict[str, Dict[str, int]], Optional[str]]:
+              pinned: Optional[Mapping[str, Mapping[str, int]]] = None) -> Tuple[Dict[str, Dict[str, int]], Optional[str]]:
     project = project_name(run_id)
     # before any `compose config`: Compose reads includes, `extends`, `.env` and links on its own, so each Compose file is read
     # by the pinned yq with full YAML semantics and every file it names goes through the path rule (`compose_read.walk`)
@@ -819,23 +871,36 @@ def _bring_up(root: Path, run_id: str, files: Sequence[str],
         raise Exit(4, "refused: " + "; ".join(problems))
     targets = {name: _tcp_targets(service) for name, service in config["services"].items()}
     override = _sandbox_dir(root, run_id) / "compose.override.yml"
-    override.write_text(_override_text(run_id, config, pinned), encoding="utf-8")
+    override.write_text(_override_text(run_id, config), encoding="utf-8")
     try:
         code, _out, err = _run(root, _compose(project, "up", "-d", "--wait", "--wait-timeout", "300",
                                               files=list(files) + [str(override.resolve())]), UP_TIMEOUT)
         if code != 0:
             raise Exit(4, "docker compose up failed (exit %d): %s" % (code, _brief(err)))
         _check_scan_network(root, run_id)
-        ports = _read_ports(root, project, targets)
-        for service, by_target in pinned.items():
-            for target, host_port in by_target.items():
-                got = (ports.get(service) or {}).get(target)
-                if got is not None and got != host_port:
-                    raise Exit(4, "port %s of %s came back on a different host port" % (target, service))
+        networks = _check_project_networks(root, run_id)
+        ports = _publish(root, run_id, targets, networks)
         return ports, _start_forwarder(root, run_id, ports)
     except BaseException:
         _teardown(root, run_id)
         raise
+
+
+def _publish(root: Path, run_id: str, targets: Mapping[str, Sequence[int]], networks: Sequence[str]) -> Dict[str, Dict[str, int]]:
+    """Open every TCP service port on the host's loopback through the run's publisher: `{service: {target: host port}}`.
+    The publisher joins the scan network and every internal network of the project, so it reaches each service by name."""
+    maps = [publish.Map(service, int(port)) for service, found in targets.items() for port in found]
+    if not maps:
+        return {}
+    try:
+        found = publish.start(root, run_id, publish.SANDBOX, maps, list(networks), lock=provision.load_lock(), runner=RUNNER)
+    except publish.PublishError as exc:
+        raise Exit(4, "cannot publish the service ports: %s" % exc)
+    ports: Dict[str, Dict[str, int]] = {}
+    for key, host_port in found.ports.items():
+        service, _sep, target = key.rpartition(":")
+        ports.setdefault(service, {})[target] = host_port
+    return ports
 
 
 def cmd_up(args: argparse.Namespace) -> int:
@@ -852,11 +917,11 @@ def cmd_up(args: argparse.Namespace) -> int:
     _need_forwarder_image(root)
     _need_image(root, "yq")
     _check_gateway_isolation(root, args.run)
-    ports, forwarder = _bring_up(root, args.run, files, {})
+    ports, forwarder = _bring_up(root, args.run, files)
     _write_env(root, args.run, {
         "schema": ENV_SCHEMA, "project": project_name(args.run), "compose_files": files, "services": ports,
-        "forwarder": forwarder, "network": _scan_network(args.run), "seeds": [], "started_at": _now(),
-        "stopped_at": None})
+        "forwarder": forwarder, "publisher": publisher_name(args.run) if ports else None, "network": _scan_network(args.run),
+        "seeds": [], "started_at": _now(), "stopped_at": None})
     _note(root, args.run, {"sandbox": "up", "project": project_name(args.run), "services": len(ports)})
     _say("sandbox up: %s" % project_name(args.run))
     return 0
@@ -877,17 +942,21 @@ def cmd_reset(args: argparse.Namespace) -> int:
     _need_forwarder_image(root)
     _need_image(root, "yq")
     _remove_forwarder(root, args.run)
+    try:
+        publish.detach(root, args.run, publish.SANDBOX, runner=RUNNER)     # the publisher stays (so do its host ports) but leaves the networks `down` removes
+    except publish.PublishError as exc:
+        raise Exit(4, "cannot free the networks of the publisher: %s" % exc)
     code, err = _compose_down(root, args.run)
     if code != 0:
         raise Exit(4, "docker compose down failed (exit %d): %s" % (code, _brief(err)))
-    pinned = {s: {str(t): int(p) for t, p in by.items()} for s, by in env["services"].items()}
     try:
-        ports, forwarder = _bring_up(root, args.run, env["compose_files"], pinned)
+        ports, forwarder = _bring_up(root, args.run, env["compose_files"])
     except Exit:
         env["stopped_at"] = _now()          # _bring_up already removed what it started
         _write_env(root, args.run, env)
         raise
-    env.update({"services": ports, "forwarder": forwarder, "started_at": _now(), "stopped_at": None})
+    env.update({"services": ports, "forwarder": forwarder, "publisher": publisher_name(args.run) if ports else None,
+                "started_at": _now(), "stopped_at": None})
     _write_env(root, args.run, env)
     _replay(root, env, args.run)
     _note(root, args.run, {"sandbox": "reset", "project": project_name(args.run), "seeds": len(env["seeds"])})
@@ -900,6 +969,7 @@ def cmd_down(args: argparse.Namespace) -> int:
     _need_run(root, args.run)
     remove_tool_containers(root, args.run)
     _remove_forwarder(root, args.run)
+    _remove_publishers(root, args.run)
     egress.stop(root, args.run, runner=RUNNER)
     code, err = _compose_down(root, args.run)
     remove_run_networks(root, args.run)          # every network with the run label: the egress ones, a probe left by a kill
@@ -1028,6 +1098,15 @@ def cmd_status(args: argparse.Namespace) -> int:
                      "state": "leftover" if _plan_ended(root, run_id) else
                      ("running" if str(row.get("State") or "").lower() == "running" else "dead"),
                      "status": plain_text(str(row.get("Status") or ""), 80), "kind": "tool"})
+    for row in containers if ps_code == 0 else []:                    # publishers that outlived their run (named, so not among the tool rows)
+        found = provision._PUB_NAME_RE.fullmatch(str(row.get("Names") or ""))
+        if found is None or ("%s=%s" % (LABEL, found.group(1))) not in str(row.get("Labels") or "").split(","):
+            continue
+        run_id = found.group(1)
+        rows.append({"project": plain_text(str(row.get("Names") or ""), 60), "run": run_id,
+                     "state": "leftover" if _plan_ended(root, run_id) else
+                     ("running" if str(row.get("State") or "").lower() == "running" else "dead"),
+                     "status": plain_text(str(row.get("Status") or ""), 80), "kind": "publisher"})
     for row in run_networks(root) if ps_code == 0 else []:          # the egress networks (and a probe left by a killed `up`)
         run_id = row["_run"]
         rows.append({"project": plain_text(str(row["Name"]), 60), "run": run_id,

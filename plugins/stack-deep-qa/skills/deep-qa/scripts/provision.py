@@ -90,6 +90,10 @@ _SHARED_NET_RE = re.compile(r"container:qa-(%s)-fwd" % _RUN_PART, re.ASCII)
 _EGRESS_NET_RE = re.compile(r"qa-(%s)_egress_in" % _RUN_PART, re.ASCII)       # the internal side: scanners join it
 _EGRESS_OUT_RE = re.compile(r"qa-(%s)_egress_out" % _RUN_PART, re.ASCII)      # the outbound side: the proxy alone joins it
 _EGRESS_NAME_RE = re.compile(r"qa-(%s)-egress" % _RUN_PART, re.ASCII)
+_PUBLISH_NET_RE = re.compile(r"qa-(%s)_publish" % _RUN_PART, re.ASCII)      # the one plain bridge of a run: only a publisher joins it
+_PUB_NAME_RE = re.compile(r"qa-(%s)-pub(-[a-z][a-z0-9]{0,19})?" % _RUN_PART, re.ASCII)     # `-pub`, or `-pub-<purpose>`
+_RUN_NET_RE = re.compile(r"qa-(%s)_[A-Za-z0-9][A-Za-z0-9._-]{0,127}" % _RUN_PART, re.ASCII)  # any network that belongs to a run
+MAX_PUBLISH = 64
 EGRESS_TOOL = "squid"
 _MEMORY_RE = re.compile(r"([1-9][0-9]{0,15})([bkmg]?)", re.ASCII | re.IGNORECASE)
 _CPUS_RE = re.compile(r"[0-9]{1,2}(\.[0-9]{1,3})?", re.ASCII)
@@ -123,6 +127,12 @@ class Mount:
     src: Path
     dst: str
     mode: str
+
+
+@dataclass(frozen=True)
+class Publish:
+    """One container port that a publisher opens on the host's loopback: always `-p 127.0.0.1::<port>`, the host port is Docker's choice."""
+    container_port: int
 
 
 # ---------------------------------------------------------------- lock file and locations
@@ -479,11 +489,13 @@ def _check_limits(entry: Mapping[str, object]) -> None:
 
 
 def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
-    """A tool's network is `none`, or one of five named routes: `bridge` for `BRIDGE_OK`; the forwarder's namespace
+    """A tool's network is `none`, or one of six named routes (the sixth, below, is the publisher's): `bridge` for `BRIDGE_OK`; the forwarder's namespace
     (`container:qa-<run>-fwd`) for `SCAN_NET_TOOLS`; the run's internal `qa-<run>_qa_scan` for the forwarder alone, and
     then only under its own name; the run's internal `qa-<run>_egress_in` for `SCAN_NET_TOOLS` (a scanner that reaches a
     staging host through the proxy); the run's outbound `qa-<run>_egress_out` for the egress proxy (`squid`) alone, and
-    then only under its own name `qa-<run>-egress`."""
+    then only under its own name `qa-<run>-egress`; the run's plain bridge `qa-<run>_publish` for the forwarder's image
+    (`python-slim`) alone, and then only as a publisher under its own name `qa-<run>-pub` or `qa-<run>-pub-<purpose>`: the one run
+    container with a route out, which only relays mapped service ports to the host's loopback. A scanner never joins it."""
     if network == "none":
         return
     if network == "bridge" and tool in BRIDGE_OK:
@@ -498,6 +510,11 @@ def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
         if outbound and tool == EGRESS_TOOL:
             named = _EGRESS_NAME_RE.fullmatch(name) if isinstance(name, str) else None
             if named and named.group(1) == outbound.group(1):
+                return
+        plain = _PUBLISH_NET_RE.fullmatch(network)
+        if plain and tool == FORWARDER_TOOL:
+            named = _PUB_NAME_RE.fullmatch(name) if isinstance(name, str) else None
+            if named and named.group(1) == plain.group(1):
                 return
         scan = _SCAN_NET_RE.fullmatch(network)
         if scan and tool == FORWARDER_TOOL:
@@ -551,11 +568,13 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
                 labels: Optional[Mapping[str, str]] = None, name: Optional[str] = None,
                 detach: bool = False, memory: Optional[str] = None, cpus: Optional[str] = None,
                 user: Optional[str] = None, tmpfs: Sequence[str] = (), exec_tmpfs: Sequence[str] = (),
-                env_file: Optional[Path] = None) -> List[str]:
+                env_file: Optional[Path] = None, publish: Sequence[Publish] = ()) -> List[str]:
     """The `docker run` command for a pinned image: no network of its own, read-only root, no capabilities,
     capped CPU and memory (swap included), nothing the caller did not name. `tool` is the lock entry; `name` is
-    the container name and must be the run's forwarder (`qa-<run>-fwd`) or, for `squid`, the run's proxy
-    (`qa-<run>-egress`); a network is `none`, `bridge` (only for `BRIDGE_OK`), `container:qa-<run>-fwd` or
+    the container name and must be the run's forwarder (`qa-<run>-fwd`), for `squid` the run's proxy
+    (`qa-<run>-egress`) or, for `python-slim` on the run's `qa-<run>_publish` network, a publisher (`qa-<run>-pub` or
+    `qa-<run>-pub-<purpose>`). `publish` (container ports, each `-p 127.0.0.1::<port>`, the host port Docker's choice) is
+    allowed only for a publisher, and a publisher is the only container that opens a host port. A network is `none`, `bridge` (only for `BRIDGE_OK`), `container:qa-<run>-fwd` or
     `qa-<run>_egress_in` (only for `SCAN_NET_TOOLS`), the forwarder's own `qa-<run>_qa_scan` or the proxy's own
     `qa-<run>_egress_out`.
     `memory` and `cpus` come from the call, else from the lock entry, else from `DEFAULT_MEMORY` and `MAX_CPUS`, and
@@ -570,8 +589,25 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     ref = image_ref(tool, lock)
     entry = _entry(tool, lock)
     _check_network(tool, network, name)
-    if name is not None and not (_FWD_NAME_RE.fullmatch(name) or (tool == EGRESS_TOOL and _EGRESS_NAME_RE.fullmatch(name))):
-        raise ValueError("a container name is qa-<run id>-fwd, or qa-<run id>-egress for the egress proxy")
+    publisher = isinstance(name, str) and _PUB_NAME_RE.fullmatch(name) is not None
+    if publisher and not (tool == FORWARDER_TOOL and isinstance(network, str) and _PUBLISH_NET_RE.fullmatch(network)):
+        raise ValueError("a publisher runs the forwarder's image on the run's own publish network")
+    if name is not None and not (_FWD_NAME_RE.fullmatch(name) or publisher
+                                 or (tool == EGRESS_TOOL and _EGRESS_NAME_RE.fullmatch(name))):
+        raise ValueError("a container name is qa-<run id>-fwd, qa-<run id>-pub[-<purpose>], or qa-<run id>-egress for the egress proxy")
+    publish_args: List[str] = []
+    if publish:
+        if not publisher:
+            raise ValueError("only a publisher publishes a port")
+        if len(publish) > MAX_PUBLISH:
+            raise ValueError("a publisher opens at most %d ports" % MAX_PUBLISH)
+        seen = set()
+        for item in publish:
+            port = item.container_port if isinstance(item, Publish) else None
+            if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535 or port in seen:
+                raise ValueError("a published container port is a number from 1 to 65535, each once: %r" % (port,))
+            seen.add(port)
+            publish_args += ["-p", "127.0.0.1::%d" % port]
     memory_text = memory if memory is not None else entry.get("memory", DEFAULT_MEMORY)
     _memory_bytes(memory_text)
     cpus_text = _check_cpus(cpus if cpus is not None else entry.get("cpus", MAX_CPUS))
@@ -610,6 +646,7 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     argv = ["docker", "run", "--rm"] + (["-d"] if detach else []) + ["--pull", "never"]
     if name is not None:
         argv += ["--name", name]
+    argv += publish_args
     argv += ["--network", network, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
              "--pids-limit", "512", "--cpus", cpus_text, "--memory", memory_text, "--memory-swap", memory_text]
     for folder in folders:
@@ -621,6 +658,26 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     if entrypoint is not None:
         argv += ["--entrypoint", entrypoint]
     return argv + [ref] + [str(a) for a in args]
+
+
+def _check_connect(network: object, container: object) -> None:
+    """A publisher may join or leave a network of its own run, and nothing else may be moved: the egress proxy's outbound network is never one."""
+    named = _PUB_NAME_RE.fullmatch(container) if isinstance(container, str) else None
+    joined = _RUN_NET_RE.fullmatch(network) if isinstance(network, str) else None
+    if named is None or joined is None or named.group(1) != joined.group(1) or _EGRESS_OUT_RE.fullmatch(network):
+        raise ValueError("only a publisher of the run joins or leaves a network of the same run: %r %r" % (network, container))
+
+
+def connect_argv(network: str, container: str) -> List[str]:
+    """`docker network connect NETWORK CONTAINER` for a publisher and a network of its own run (the run's internal networks, after it started)."""
+    _check_connect(network, container)
+    return ["docker", "network", "connect", network, container]
+
+
+def disconnect_argv(network: str, container: str) -> List[str]:
+    """`docker network disconnect NETWORK CONTAINER`, under the same rule as `connect_argv`: a reset frees the networks `compose down` removes."""
+    _check_connect(network, container)
+    return ["docker", "network", "disconnect", network, container]
 
 
 # ---------------------------------------------------------------- patchable seams

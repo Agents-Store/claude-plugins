@@ -347,3 +347,16 @@ Decisions of plan 2 (web, API and static security) that a later maintainer must 
 - One linear pass: `_peel` has no recursion, and the work of the new readings is charged to the same budget.
 **Root cause:** A second reading added to a reader that has three other consumers of the first one (here-strings, heredocs, pipes); a fallback that looked at every word without the budget; and a cap that dropped what it could not read where it had to ask.
 **Severity:** Major
+
+## 2026-12-10 — plan 4, task 3: app services without a route out, ports opened by a publisher (B1)
+
+**Problem:** The services under test kept their project networks, with the internet and the host gateway of a default bridge, so an SSRF payload could make the app fetch from outside. Making them internal had failed in plan 3 because a container on an internal network gets no port mapping on Docker 29.8.2.
+**Fix:**
+- `sandbox._override_text` drops every port binding and marks every network of the run `internal: true` with the gateway-isolation options (the implicit `default` and each declared network too); after `compose up` every network that Compose labelled for the project is inspected and `up` exits 4 unless it is internal with no gateway. A project network named `publish` (or ending in `_publish`) is refused like `qa_scan`.
+- `publish.py`: a container `qa-<run>-pub` (`qa-<run>-pub-<purpose>` for another user such as MobSF later) of the pinned `python-slim` image on the run's plain bridge `qa-<run>_publish`, the only run container on a network with a route out. It opens `-p 127.0.0.1::<slot>` (Docker picks the host port), runs `forwarder.py --listen 0.0.0.0` and is joined to `qa_scan` and every project network after it started. Live on 29.8.2: the mapping survives `docker network connect` of internal networks, and a service container has no default route, `connect` to a documentation address fails with ENETUNREACH and a name does not resolve.
+- `provision.docker_argv(publish=...)`, `provision.Publish`, `provision.connect_argv`/`disconnect_argv` and the `_check_network` rule: the publish network only for `python-slim` under a publisher name of the same run; a scanner never joins it. `forwarder.py --listen` (`127.0.0.1` default, `0.0.0.0` for a publisher; a map must start with the listen address).
+- A reset keeps the publisher (so the host ports do not move): it takes it off the project networks before `compose down` (an endpoint keeps a network from being removed) and joins it again after `up`; a publisher whose mappings changed is replaced. `publish.stop(purpose)` removes one publisher alone; only `sandbox down` (and a failed `up`/`reset`) removes the publish network.
+**Root cause:** Publishing through Docker needs a non-internal network, and the scanners share the forwarder's network namespace, so the forwarder could not be the container with the route out.
+**Severity:** Major
+
+Live-suite notes: `mailpit version` checks for a release online, so the demo seed now passes `--no-release-check` (the service has no route out any more); Compose now reports no published port, `docker port qa-<run>-pub` does.

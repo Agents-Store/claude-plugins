@@ -1,0 +1,294 @@
+"""The publisher: the one container of a run on a network with a route out, and the only one that opens a port on the host.
+
+A service under test lives on internal networks only (`sandbox.py`), and on this engine (Docker 29.8) a container on an internal
+network gets no port mapping, so the host cannot reach it. The publisher is the way across. It is a container of the pinned
+`python-slim` image on the run's own plain bridge `qa-<run>_publish`, started with one `-p 127.0.0.1::<slot>` per mapping (Docker
+picks the host port, so the loopback number is never the caller's choice), and joined, after it started, to the run's internal networks.
+Inside it `forwarder.py --listen 0.0.0.0` relays every slot to `<service>:<target>`; the names are resolved lazily, so a service that comes
+up later or after a reset is found again. It never reaches the internet on its own account (it relays fixed targets and does not route),
+and nothing else of the run is on a network with a route out: the forwarder that scanners share a network namespace with stays internal.
+
+One network `qa-<run>_publish` serves every publisher of the run (the sandbox's own, named `qa-<run>-pub`, and one per other purpose, such as
+MobSF in `qa-<run>-pub-mobsf`). It is created idempotently and removed only with the run's other labelled networks by `sandbox.py down`;
+`stop` removes one publisher alone, so a later user of the network never cuts the sandbox's ports. Everything carries the run label.
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import json
+import re
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Mapping as MappingT, Optional, Sequence
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+from common import paths  # noqa: E402
+from masking import mask_text  # noqa: E402
+import provision  # noqa: E402
+from provision import Mount, Publish  # noqa: E402
+
+LABEL = provision.RUN_LABEL
+TOOL = provision.FORWARDER_TOOL
+SANDBOX = "sandbox"                    # the purpose of the sandbox's own publisher: the container `qa-<run>-pub`
+SLOT_BASE = 18000                      # the container ports inside a publisher: SLOT_BASE + the index of the mapping
+MAX_MAPS = provision.MAX_PUBLISH
+ANY = "0.0.0.0"
+LOOPBACK = "127.0.0.1"
+
+RUNNER = provision.RUNNER              # patchable, as in provision.py: runner(argv, *, cwd, timeout) -> (code, out, err)
+
+_PURPOSE_RE = re.compile(r"[a-z][a-z0-9]{0,19}", re.ASCII)
+_SERVICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", re.ASCII)
+_PORT_LINE_RE = re.compile(r"(\d{1,5})/tcp\s*->\s*(\S+):(\d{1,5})\s*", re.ASCII)
+
+
+class PublishError(Exception):
+    """A publisher could not be started, joined or read."""
+
+
+@dataclass(frozen=True)
+class Map:
+    """One service port to open on the host: `service` is a Compose service (or a container) name on the internal networks."""
+    service: str
+    target: int
+
+
+@dataclass(frozen=True)
+class Publisher:
+    container: str
+    ports: Dict[str, int]              # "service:target" -> the loopback host port Docker chose
+
+
+def _run_id(run_id: object) -> str:
+    if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("invalid run id")
+    return run_id
+
+
+def network_name(run_id: str) -> str:
+    """`qa-<run>_publish`, the run's plain bridge. ValueError unless `run_id` is a generated run id."""
+    return "qa-%s_publish" % _run_id(run_id)
+
+
+def container_name(run_id: str, purpose: str) -> str:
+    """`qa-<run>-pub` for the sandbox's own publisher, `qa-<run>-pub-<purpose>` for any other (lower-case letters and digits, 20 at most)."""
+    _run_id(run_id)
+    if not isinstance(purpose, str) or _PURPOSE_RE.fullmatch(purpose) is None:
+        raise ValueError("a purpose is a lower-case word of letters and digits")
+    return "qa-%s-pub" % run_id if purpose == SANDBOX else "qa-%s-pub-%s" % (run_id, purpose)
+
+
+def _warn(text: str) -> None:
+    sys.stderr.write("publish: %s\n" % mask_text(text)[:500])
+
+
+def _brief(err: str) -> str:
+    first = next((line.strip() for line in (err or "").splitlines() if line.strip()), "")
+    return mask_text(first)[:300]
+
+
+def _ask(runner: Any, root: Path, argv: Sequence[str], timeout: float = 60.0):
+    ask = runner if runner is not None else RUNNER
+    return ask(list(argv), cwd=str(root), timeout=timeout)
+
+
+def _check_maps(maps: Sequence[Map]) -> List[Map]:
+    found = list(maps)
+    if not found or len(found) > MAX_MAPS:
+        raise ValueError("a publisher relays from 1 to %d mappings" % MAX_MAPS)
+    seen = set()
+    for item in found:
+        if not isinstance(item, Map) or not isinstance(item.service, str) or _SERVICE_RE.fullmatch(item.service) is None:
+            raise ValueError("a mapping names a service")
+        if isinstance(item.target, bool) or not isinstance(item.target, int) or not 1 <= item.target <= 65535:
+            raise ValueError("a target port is a number from 1 to 65535")
+        if (item.service, item.target) in seen:
+            raise ValueError("a mapping is listed once")
+        seen.add((item.service, item.target))
+    return found
+
+
+def _inspect(root: Path, ask: Any, name: str) -> Optional[dict]:
+    code, out, _err = _ask(ask, root, ["docker", "inspect", name])
+    if code != 0:
+        return None
+    try:
+        described = json.loads(out)[0]
+    except (ValueError, LookupError, TypeError):
+        return None
+    return described if isinstance(described, dict) else None
+
+
+def _label(described: MappingT[str, Any]) -> Optional[str]:
+    labels = (described.get("Config") or {}).get("Labels") if isinstance(described.get("Config"), dict) else None
+    return labels.get(LABEL) if isinstance(labels, dict) else None
+
+
+def _ensure_network(root: Path, ask: Any, run_id: str) -> None:
+    """Create `qa-<run>_publish` (a plain bridge with the run label) when it is not there; one that is there must be this run's and not internal."""
+    name = network_name(run_id)
+    code, _out, err = _ask(ask, root, ["docker", "network", "create", "--driver", "bridge", "--label", "%s=%s" % (LABEL, run_id), name])
+    if code == 0:
+        return
+    code, out, _e = _ask(ask, root, ["docker", "network", "inspect", name])
+    try:
+        described = json.loads(out)[0] if code == 0 else None
+    except (ValueError, LookupError, TypeError):
+        described = None
+    labels = described.get("Labels") if isinstance(described, dict) else None
+    if not (isinstance(described, dict) and isinstance(labels, dict) and labels.get(LABEL) == run_id
+            and not described.get("Internal") and described.get("Driver") == "bridge"):
+        raise PublishError("cannot create the publish network %s: %s" % (name, _brief(err) or "it exists and is not this run's plain bridge"))
+
+
+def _remove(root: Path, ask: Any, name: str, run_id: str) -> bool:
+    """Remove the container `name`, and only after its label says it is this run's. True when it was removed."""
+    described = _inspect(root, ask, name)
+    if described is None:
+        return False
+    if _label(described) != run_id:
+        _warn("%s does not carry this run's label; it is left in place" % name)
+        return False
+    code, _out, err = _ask(ask, root, ["docker", "rm", "-f", name])
+    if code != 0:
+        _warn("cannot remove %s: %s" % (name, _brief(err)))
+        return False
+    return True
+
+
+def _connect(root: Path, ask: Any, name: str, networks: Sequence[str]) -> None:
+    for network in networks:
+        code, _out, err = _ask(ask, root, provision.connect_argv(network, name))
+        if code != 0 and "already exists" not in (err or "").lower():
+            raise PublishError("cannot connect %s to %s: %s" % (name, network, _brief(err)))
+
+
+def _read_ports(root: Path, ask: Any, name: str, slots: Sequence[int]) -> Dict[int, int]:
+    code, out, err = _ask(ask, root, ["docker", "port", name])
+    if code != 0:
+        raise PublishError("cannot read the published ports of %s: %s" % (name, _brief(err)))
+    found: Dict[int, int] = {}
+    for line in (out or "").splitlines():
+        if not line.strip():
+            continue
+        parsed = _PORT_LINE_RE.fullmatch(line)
+        if parsed is None:
+            raise PublishError("cannot read the published ports of %s: unexpected line" % name)
+        slot, address, host = int(parsed.group(1)), parsed.group(2), int(parsed.group(3))
+        if address != LOOPBACK:
+            raise PublishError("%s publishes port %d on %s, not on loopback" % (name, slot, address))
+        found.setdefault(slot, host)
+    missing = [slot for slot in slots if slot not in found or not 0 < found[slot] < 65536]
+    if missing:
+        raise PublishError("cannot read the published ports of %s: no host port for %s" % (name, ", ".join(map(str, missing))))
+    return found
+
+
+def start(root: Path, run_id: str, purpose: str, maps: Sequence[Map], internal_networks: Sequence[str], *, lock: dict,
+          runner: Any = None) -> Publisher:
+    """Start the publisher of `purpose` for the run (or keep the one that already relays exactly these mappings), join it to `internal_networks`
+    (names of the run's own networks, `qa-<run>_<name>`) and return its container name and the loopback host port of each mapping.
+
+    PublishError when Docker refuses a step; the container is removed again then. ValueError for a bad name, mapping or network."""
+    root = Path(root)
+    name = container_name(run_id, purpose)
+    wanted = _check_maps(maps)
+    joined = list(dict.fromkeys(internal_networks))
+    for network in joined:
+        provision.connect_argv(network, name)                     # the rule of which networks a publisher may join
+    ask = runner
+    _ensure_network(root, ask, run_id)
+    slots = [SLOT_BASE + index for index in range(len(wanted))]
+    args = ["-B", "/fwd/forwarder.py", "--listen", ANY]
+    for slot, item in zip(slots, wanted):
+        args += ["--map", "%s:%d=%s:%d" % (ANY, slot, item.service, item.target)]
+    existing = _inspect(root, ask, name)
+    created = False
+    if existing is not None:
+        if _label(existing) != run_id:
+            raise PublishError("a container named %s exists and is not this run's" % name)
+        config = existing.get("Config") if isinstance(existing.get("Config"), dict) else {}
+        running = isinstance(existing.get("State"), dict) and bool(existing["State"].get("Running"))
+        if not (running and config.get("Cmd") == args):
+            if not _remove(root, ask, name, run_id):
+                raise PublishError("cannot replace the publisher %s" % name)
+            existing = None
+    if existing is None:
+        folder = paths.run_dir(root, run_id) / "sandbox" / ("pub" if purpose == SANDBOX else "pub-" + purpose)
+        folder.mkdir(mode=0o755, parents=True, exist_ok=True)
+        script = folder / "forwarder.py"
+        shutil.copyfile(str(Path(__file__).resolve().with_name("forwarder.py")), str(script))
+        script.chmod(0o644)
+        argv = provision.docker_argv(TOOL, args, lock=lock, network=network_name(run_id), mounts=[Mount(folder.resolve(), "/fwd", "ro")],
+                                     entrypoint="python3", labels={LABEL: run_id}, name=name, detach=True,
+                                     publish=[Publish(slot) for slot in slots])
+        code, _out, err = _ask(ask, root, argv, 120.0)
+        if code != 0:
+            raise PublishError("cannot start the publisher %s: %s" % (name, _brief(err)))
+        created = True
+    try:
+        _connect(root, ask, name, joined)
+        host_ports = _read_ports(root, ask, name, slots)
+    except BaseException:
+        if created:
+            _remove(root, ask, name, run_id)
+        raise
+    return Publisher(name, {"%s:%d" % (item.service, item.target): host_ports[slot] for slot, item in zip(slots, wanted)})
+
+
+def stop(root: Path, run_id: str, purpose: str, *, runner: Any = None) -> bool:
+    """Remove the publisher of `purpose` alone (its label is checked first); the run's publish network and every other container stay.
+    True when a container was removed."""
+    return _remove(Path(root), runner, container_name(run_id, purpose), run_id)
+
+
+def stop_all(root: Path, run_id: str, *, runner: Any = None) -> int:
+    """Remove every publisher that carries this run's label, whatever its purpose; the number removed."""
+    _run_id(run_id)
+    root = Path(root)
+    code, out, _err = _ask(runner, root, ["docker", "ps", "-a", "--filter", "label=%s=%s" % (LABEL, run_id), "--format", "{{json .}}"])
+    removed = 0
+    for line in (out or "").splitlines() if code == 0 else []:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        name = str(row.get("Names") or "") if isinstance(row, dict) else ""
+        found = provision._PUB_NAME_RE.fullmatch(name)
+        if found is not None and found.group(1) == run_id and _remove(root, runner, name, run_id):
+            removed += 1
+    return removed
+
+
+def detach(root: Path, run_id: str, purpose: str, *, runner: Any = None) -> List[str]:
+    """Take the publisher off every network of the run but its own publish network, and keep the container (and so its host ports).
+
+    `compose down` cannot remove a network that still has an endpoint; a reset calls this first and `start` joins the networks again.
+    The networks that were left."""
+    root = Path(root)
+    name = container_name(run_id, purpose)
+    described = _inspect(root, runner, name)
+    if described is None or _label(described) != run_id:
+        return []
+    settings = described.get("NetworkSettings") if isinstance(described.get("NetworkSettings"), dict) else {}
+    joined = settings.get("Networks") if isinstance(settings.get("Networks"), dict) else {}
+    left = []
+    for network in joined:
+        if network == network_name(run_id):
+            continue
+        try:
+            argv = provision.disconnect_argv(str(network), name)
+        except ValueError:
+            continue
+        code, _out, err = _ask(runner, root, argv)
+        if code != 0:
+            raise PublishError("cannot take %s off %s: %s" % (name, network, _brief(err)))
+        left.append(str(network))
+    return left

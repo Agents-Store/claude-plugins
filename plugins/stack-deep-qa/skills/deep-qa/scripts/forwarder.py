@@ -1,10 +1,13 @@
-"""A loopback TCP relay that runs inside the sandbox's forwarder container.
+"""A TCP relay that runs inside the sandbox's forwarder container and inside a publisher container.
 
-Each `--map HOST:PORT=SERVICE:PORT` makes the container listen on `127.0.0.1:PORT` and relay every connection
-to SERVICE:PORT on the sandbox's internal network. A scanner container that joins this container's network
-namespace then reaches the app under test at the same loopback address as the host browser does. Limits: it
-listens on 127.0.0.1 only (`parse_map` refuses anything else), at most 256 connections per listener, 300 seconds
-without traffic ends a connection. Standard library only, so it runs from a plain Python image.
+Each `--map HOST:PORT=SERVICE:PORT` makes the container listen on HOST:PORT and relay every connection
+to SERVICE:PORT on the sandbox's internal network. In the forwarder HOST is `127.0.0.1`, so a scanner container that
+joins its network namespace reaches the app under test at the same loopback address as the host browser does. A
+publisher (`publish.py`, the only container with a route out) starts it with `--listen 0.0.0.0`, because Docker
+publishes a container port on the host only when the process listens on the container's own interface. Limits: HOST is
+the `--listen` address, `127.0.0.1` unless the caller says `0.0.0.0` (`parse_map` refuses anything else), at most 256
+connections per listener, 300 seconds without traffic ends a connection. Standard library only, so it runs from a plain
+Python image.
 """
 from __future__ import annotations
 
@@ -21,6 +24,8 @@ import time
 from typing import List, Optional, Sequence, Tuple
 
 LISTEN_HOST = "127.0.0.1"
+ANY_HOST = "0.0.0.0"                      # a publisher only: `publish.py` is the one caller that passes `--listen 0.0.0.0`
+LISTEN_HOSTS = (LISTEN_HOST, ANY_HOST)
 MAX_CONNECTIONS = 256
 IDLE_SECONDS = 300
 CHUNK = 65536
@@ -36,8 +41,10 @@ def _port(text: str) -> int:
     return int(text)
 
 
-def parse_map(text: str) -> Mapping:
-    """`HOST:PORT=SERVICE:PORT` as `(host, port, service, port)`; ValueError unless HOST is 127.0.0.1."""
+def parse_map(text: str, listen: str = LISTEN_HOST) -> Mapping:
+    """`HOST:PORT=SERVICE:PORT` as `(host, port, service, port)`; ValueError unless HOST is `listen`, which is 127.0.0.1 or 0.0.0.0."""
+    if listen not in LISTEN_HOSTS:
+        raise ValueError("the forwarder listens on %s or %s only" % LISTEN_HOSTS)
     left, sep, right = str(text).partition("=")
     if not sep or "=" in right:
         raise ValueError("a map is HOST:PORT=SERVICE:PORT")
@@ -45,8 +52,8 @@ def parse_map(text: str) -> Mapping:
     thost, tsep, tport = right.rpartition(":")
     if not lsep or not tsep:
         raise ValueError("a map is HOST:PORT=SERVICE:PORT")
-    if lhost != LISTEN_HOST:
-        raise ValueError("the forwarder listens on %s only" % LISTEN_HOST)
+    if lhost != listen:
+        raise ValueError("the forwarder listens on %s only" % listen)
     if _HOST_RE.fullmatch(thost) is None:
         raise ValueError("the service is a host name")
     return lhost, _port(lport), thost, _port(tport)
@@ -129,8 +136,10 @@ def serve(maps: Sequence[Mapping], *, ready: Optional[threading.Event] = None,
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="forwarder.py", description="Loopback TCP relay for the sandbox.")
+    parser.add_argument("--listen", default=LISTEN_HOST, choices=LISTEN_HOSTS,
+                        help="the address every listener binds: 127.0.0.1 (default), or 0.0.0.0 in a publisher container")
     parser.add_argument("--map", action="append", required=True, metavar="MAP", dest="maps",
-                        help="HOST:PORT=SERVICE:PORT, HOST is 127.0.0.1; repeat for more listeners")
+                        help="HOST:PORT=SERVICE:PORT, HOST is the --listen address; repeat for more listeners")
     return parser
 
 
@@ -140,7 +149,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
     try:
-        maps = [parse_map(m) for m in args.maps]
+        maps = [parse_map(m, args.listen) for m in args.maps]
     except ValueError as exc:
         sys.stderr.write("forwarder: %s\n" % exc)
         return 2

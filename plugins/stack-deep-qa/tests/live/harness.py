@@ -165,7 +165,11 @@ XSS_SERVER = (
 
 
 def compose_text() -> str:
-    """The demo Compose file: Juice Shop, Mailpit, a header-logging server and a redirector, all by digest, never pulled by Compose itself."""
+    """The demo Compose file: Juice Shop, Mailpit, a header-logging server and a redirector, all by digest, never pulled by Compose itself.
+
+    The project says nothing about being internal: `sandbox.py up` makes every network of it (the implicit `default` and the `back` network
+    that the redirector also joins) internal, drops the `ports` and lets the run's publisher open them (plan 4 task 3, B1). The `ports` lines
+    only tell the sandbox which container ports to open."""
     images = targets()["images"]
     shop, mail = images["juice-shop"], images["mailpit"]
     lock = provision.load_lock()
@@ -192,6 +196,7 @@ def compose_text() -> str:
         "    image: %s\n"
         "    pull_policy: never\n"
         "    command: [\"python3\", \"-c\", %s]\n"
+        "    networks: [default, back]\n"
         "    ports:\n"
         "      - \"8080\"\n"
         "  xss:\n"
@@ -199,7 +204,9 @@ def compose_text() -> str:
         "    pull_policy: never\n"
         "    command: [\"python3\", \"-c\", %s]\n"
         "    ports:\n"
-        "      - \"8080\"\n" % (image_ref("juice-shop"), shop["port"], image_ref("mailpit"), mail["http_port"],
+        "      - \"8080\"\n"
+        "networks:\n"
+        "  back: {}\n" % (image_ref("juice-shop"), shop["port"], image_ref("mailpit"), mail["http_port"],
                                  mail["smtp_port"], provision.image_ref("python-slim", lock), json.dumps(HEADER_SERVER),
                                  provision.image_ref("python-slim", lock), json.dumps(REDIRECTOR),
                                  provision.image_ref("python-slim", lock), json.dumps(XSS_SERVER)))
