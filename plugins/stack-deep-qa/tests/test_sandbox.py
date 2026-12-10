@@ -63,29 +63,51 @@ def RUN_OF(argv):
 class FakeDocker:
     """Answers the docker commands sandbox.py sends; records every argv."""
     def __init__(self, config=CONFIG_OK, version="2.29.1", host_port=49153, ls="[]", running=True,
-                 compose_ps="", mail_out="", image_ok=True, fail=(), raw=None, probe_keeps=True, probe_gateway="", scan_inspect=None):
+                 compose_ps="", mail_out="", image_ok=True, fail=(), raw=None, probe_keeps=True, probe_gateway="", scan_inspect=None,
+                 explicit_networks=None, foreign_networks=(), listed=None):
         self.raw, self.envs, self.probe_keeps, self.probe_gateway = raw, [], probe_keeps, probe_gateway
         self.scan_inspect = scan_inspect                                  # the recorded `docker network inspect` of the run's scan network
         self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
         self.compose_ps, self.mail_out, self.image_ok, self.fail = compose_ps, mail_out, image_ok, fail
         self.pubs, self.nets = {}, {}                 # the publisher containers (name -> record) and the networks `docker network create` made
+        self.explicit_networks = dict(explicit_networks or {})     # `{network key: explicit name}`: what the project's `name:` gives a network
+        self.foreign_networks = set(foreign_networks)               # network names that carry another run's labels (Compose adopted them)
+        self.listed = listed                                        # `docker ps` shows only these `(id, service)` pairs when given (a short list)
 
     def service_containers(self):
-        """Ids of the containers Compose made, one per service, in the order of the configuration."""
-        services = json.loads(self.config).get("services") or {}
-        return ["%012x" % (0xc0de00 + i) for i in range(len(services))]
+        """`[(container id, service)]` of what Compose made: `scale` or `deploy.replicas` containers per service (one by default), in the
+        order of the configuration; a profile that is not enabled is not in the configuration, so it has none here either."""
+        if self.listed is not None:
+            return list(self.listed)
+        found = []
+        for service, entry in (json.loads(self.config).get("services") or {}).items():
+            count = next((v for v in (entry.get("scale"), (entry.get("deploy") or {}).get("replicas")) if isinstance(v, int)), 1)
+            found.extend(("%012x" % (0xc0de00 + len(found) + i), service) for i in range(count))
+        return found
 
     def service_networks(self, project):
-        """`{container id: [network names]}`: what Compose would join each service to (the scan network too). A network of the configuration
-        with an explicit `name:` that is not `<project>_<key>` keeps that name, as Compose does."""
-        config = json.loads(self.config)
-        declared = config.get("networks") or {}
+        """`{container id: [network names]}`: what Compose would join each service to (the scan network too). Compose names a network
+        `<project>_<key>`, unless the project gave it an explicit `name:` (`explicit_networks`), which it keeps as given; the `name` that
+        `docker compose config` prints for a key is not what `up -p` uses, so the configuration's own `name` is not read."""
+        services = json.loads(self.config).get("services") or {}
         found = {}
-        for ident, (name, service) in zip(self.service_containers(), (config.get("services") or {}).items()):
-            keys = [] if service.get("network_mode") else (list(service.get("networks") or []) or ["default"]) + ["qa_scan"]
-            found[ident] = [(declared.get(k) or {}).get("name") if (declared.get(k) or {}).get("name", "_" + k).endswith("_" + k) is False
-                            else "%s_%s" % (project, k) for k in keys]
+        for ident, service in self.service_containers():
+            entry = services.get(service) or {}
+            keys = [] if entry.get("network_mode") else (list(entry.get("networks") or []) or ["default"]) + ["qa_scan"]
+            found[ident] = [self.explicit_networks.get(k) or "%s_%s" % (project, k) for k in keys]
         return found
+
+    def project(self):
+        """The Compose project the run uses (`qa-<run>`), read from the first `docker compose -p` call."""
+        return next((c[3] for c in self.calls if c[:3] == ["docker", "compose", "-p"]), "qa-" + RUN)
+
+    def network_record(self, name):
+        """What `docker network inspect NAME` answers for a network of the run's project: internal, the isolation options, no gateway, and
+        the labels Compose and the override put on it (another run's labels for a name in `foreign_networks`)."""
+        owner = RUN2 if name in self.foreign_networks else self.project()[3:]
+        return {"Name": name, "Internal": True, "Options": dict(provision.GATEWAY_ISOLATION),
+                "IPAM": {"Driver": "default", "Config": [{"Subnet": "198.51.100.0/24"}]},
+                "Labels": {"com.docker.compose.project": "qa-" + owner, "deep-qa.run": owner}}
 
     def __call__(self, argv, **kw):
         self.calls.append(list(argv))
@@ -134,8 +156,8 @@ class FakeDocker:
         if argv[:3] == ["docker", "network", "ls"] and any(a == "label=deep-qa.run=" + RUN for a in argv):
             return 0, "\n".join(json.dumps({"Name": n, "Labels": "deep-qa.run=" + r}) for n, r in sorted(self.nets.items())), ""
         if argv[:3] == ["docker", "ps", "-a"] and any(a.startswith("label=com.docker.compose.project=") for a in argv):
-            return 0, "\n".join(self.service_containers()), ""
-        if argv[:2] == ["docker", "inspect"] and argv[-1] in self.service_containers():
+            return 0, "\n".join("%s\t%s" % pair for pair in self.service_containers()), ""
+        if argv[:2] == ["docker", "inspect"] and argv[-1] in [ident for ident, _service in self.service_containers()]:
             project = next(c for c in self.calls if c[:3] == ["docker", "compose", "-p"])[3]
             return 0, json.dumps([{"NetworkSettings": {"Networks": {n: {} for n in self.service_networks(project)[argv[-1]]}}}]), ""
         if " port " in words:
@@ -143,7 +165,13 @@ class FakeDocker:
         if "compose ls" in words:
             return 0, self.ls, ""
         if argv[:3] == ["docker", "network", "inspect"] and argv[-1].endswith("_qa_scan") and self.scan_inspect is not None:
-            return 0, json.dumps([self.scan_inspect]), ""
+            record = dict(self.scan_inspect)                                  # a recorded answer, as recorded (an empty one stays empty)
+            if record:
+                record.setdefault("Name", argv[-1])
+                record.setdefault("Labels", self.network_record(argv[-1])["Labels"])
+            return 0, json.dumps([record]), ""
+        if argv[:3] == ["docker", "network", "inspect"] and argv[-1] in sum(self.service_networks(self.project()).values(), []):
+            return 0, json.dumps([self.network_record(argv[-1])]), ""
         if argv[:3] == ["docker", "network", "inspect"]:               # the gateway-isolation probe network
             options = dict(provision.GATEWAY_ISOLATION) if self.probe_keeps else {}
             config = {"Subnet": "198.51.100.0/24"}
@@ -384,9 +412,11 @@ class Sandbox(unittest.TestCase):
         return cfg
 
     def test_a_network_with_an_explicit_name_is_checked_and_joined_too(self):
-        fake = FakeDocker(config=json.dumps(self.named_network_config()))
+        fake = FakeDocker(config=json.dumps(self.named_network_config()), explicit_networks={"shared": "shared-net"})
         self.assertEqual(self.up(fake), 0)
         self.assertEqual(internal_flags(self.override()), {"default": True, "shared": True})
+        self.assertEqual(self.override().count('deep-qa.run: "%s"' % RUN), 1 + 3)       # the label of the service and of every network
+        self.assertEqual(sorted(fake.nets), ["qa-%s_publish" % RUN])
         inspected = [c[-1] for c in fake.calls if c[:3] == ["docker", "network", "inspect"]]
         self.assertIn("shared-net", inspected)                                      # not dropped for lacking the project prefix
         connects = [c[-2] for c in fake.calls if c[:3] == ["docker", "network", "connect"]]
@@ -399,12 +429,73 @@ class Sandbox(unittest.TestCase):
                     self.calls.append(list(argv))
                     return 0, json.dumps([{"Name": argv[-1], "Internal": False, "Options": {}, "IPAM": {"Config": [{"Gateway": "198.51.100.1"}]}}]), ""
                 return super().__call__(argv, **kw)
-        fake = Open(config=json.dumps(self.named_network_config()))
+        fake = Open(config=json.dumps(self.named_network_config()), explicit_networks={"shared": "shared-net"})
         rc, _out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
         self.assertEqual(rc, 4)
         self.assertIn("shared-net", err)
         self.assertFalse([c for c in fake.calls if c[:2] == ["docker", "run"] and sandbox.publisher_name(RUN) in c])
         self.assertEqual(fake.pubs, {})
+
+    def test_a_network_that_compose_adopted_from_another_project_is_refused(self):
+        # two runs of a project that names a network: Compose gives run B the network run A made (a warning, no error), with A's labels
+        fake = FakeDocker(config=json.dumps(self.named_network_config()), explicit_networks={"shared": "shared-net"}, foreign_networks={"shared-net"})
+        rc, _out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertIn("shared-net", err)
+        self.assertIn("neither this run's label nor this run's Compose project label", err)
+        self.assertEqual([c for c in fake.calls if c[:3] in (["docker", "network", "connect"], ["docker", "network", "create"])
+                          and "probe" not in c[-1]], [])                          # nothing joined, no publish network made
+        self.assertFalse([c for c in fake.calls if c[:2] == ["docker", "run"] and sandbox.publisher_name(RUN) in c])
+        self.assertTrue(any("down -v --remove-orphans" in " ".join(c) for c in fake.calls))
+        self.assertFalse((self.root / ".deep-qa/runs" / RUN / "env.json").exists())
+
+    def test_a_failed_compose_up_reports_its_cause_not_its_progress(self):
+        err = ("Network qa-x_qa_scan Creating\nNetwork shared-net Removed\n"
+               "Error response from daemon: error while removing network: network shared-net has active endpoints\n")
+        self.assertIn("shared-net has active endpoints", sandbox._why(err))
+        self.assertEqual(sandbox._why("Network a Creating\nContainer b Started\n"), "Network a Creating")
+        self.assertEqual(sandbox._why(""), "")
+
+        class Busy(FakeDocker):
+            def __call__(self, argv, **kw):
+                if " up -d --wait" in " ".join(argv):
+                    self.calls.append(list(argv))
+                    return 1, "", err
+                return super().__call__(argv, **kw)
+        rc, _out, shown = self.run_cmd(Busy(), "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertIn("shared-net has active endpoints", shown)
+
+    def test_an_empty_or_short_container_list_fails_closed(self):
+        two = json.loads(CONFIG_OK)
+        two["services"]["db"] = {"image": "example/db", "networks": {"default": None}}
+        scaled = json.loads(CONFIG_OK)
+        scaled["services"]["web"]["deploy"] = {"replicas": 2}
+        for label, config, listed in (("empty", CONFIG_OK, []), ("one of two services", json.dumps(two), [("c0de00000001", "web")]),
+                                      ("one of two replicas", json.dumps(scaled), [("c0de00000001", "web")]),
+                                      ("another service only", CONFIG_OK, [("c0de00000001", "other")])):
+            fake = FakeDocker(config=config, listed=listed)
+            rc, _out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+            self.assertEqual(rc, 4, label)
+            self.assertIn("containers of the service", err, label)
+            self.assertFalse([c for c in fake.calls if c[:2] == ["docker", "run"] and sandbox.publisher_name(RUN) in c], label)
+            self.assertFalse((self.root / ".deep-qa/runs" / RUN / "env.json").exists(), label)
+
+    def test_what_the_configuration_asks_for_is_what_the_list_has_to_show(self):
+        """Replicas and profiles as `compose config` reports them: a service scaled to 0 has none to see, one with a disabled profile is not in
+        the configuration at all, and two replicas are two containers."""
+        cfg = json.loads(CONFIG_OK)
+        cfg["services"]["off"] = {"image": "example/off", "scale": 0, "networks": {"default": None}}
+        cfg["services"]["web"]["deploy"] = {"replicas": 2}
+        self.assertEqual(sandbox._expected_containers(cfg), {"web": 2, "off": 0})
+        cfg["services"]["web"]["scale"] = 3
+        self.assertEqual(sandbox._expected_containers(cfg)["web"], 3)
+        fake = FakeDocker(config=json.dumps(cfg))                                  # the fake makes 2 + 0 + the scaled ones
+        self.assertEqual(self.up(fake), 0)
+        self.assertEqual(len(fake.service_containers()), 3)
+        with_profile = json.loads(CONFIG_OK)                                       # `compose config` leaves a disabled-profile service out
+        self.assertEqual(sandbox._expected_containers(with_profile), {"web": 1})
+        self.assertEqual(self.up(FakeDocker(config=json.dumps(with_profile)), run=RUN2), 0)
 
     def test_a_check_that_cannot_list_or_read_the_networks_fails_closed(self):
         for failing, text in (("label=com.docker.compose.project=", "cannot list the containers"), ("docker inspect %012x" % 0xc0de00, "cannot read the networks")):
@@ -661,7 +752,7 @@ class Sandbox(unittest.TestCase):
         self.assertIn("qa_scan", err)
         self.assertFalse(any(" up " in " ".join(c) and "compose" in c for c in fake.calls))
 
-    GOOD_SCAN = {"Name": "x", "Internal": True, "Options": dict(provision.GATEWAY_ISOLATION),
+    GOOD_SCAN = {"Internal": True, "Options": dict(provision.GATEWAY_ISOLATION),
                  "IPAM": {"Driver": "default", "Config": [{"Subnet": "198.51.100.0/24"}]}}
 
     def test_up_inspects_the_real_scan_network_and_tears_down_when_it_is_not_internal_or_has_a_gateway(self):
@@ -682,7 +773,7 @@ class Sandbox(unittest.TestCase):
         rc, _out, _err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
         self.assertEqual(rc, 0)
         inspected = [c for c in fake.calls if c[:3] == ["docker", "network", "inspect"] and c[-1] == sandbox._scan_network(RUN)]
-        self.assertEqual(len(inspected), 1)
+        self.assertEqual(len(inspected), 2)                   # once by `up` itself and once by the publisher, which verifies every network it joins
 
     def test_reset_checks_the_scan_network_again(self):
         fake = FakeDocker(scan_inspect=self.GOOD_SCAN)
@@ -1329,6 +1420,17 @@ class Sandbox(unittest.TestCase):
             rc, _out, err = self.run_cmd(Remote(), "up", "--run", RUN, "--compose", "compose.yml")
         self.assertEqual(rc, 4)
         self.assertIn("remote Docker engine: needs plan 6", err)
+
+    def test_an_engine_whose_context_cannot_be_read_is_refused_unless_docker_host_says_so(self):
+        env = {k: v for k, v in os.environ.items() if k != "DOCKER_HOST"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            fake = FakeDocker(fail=("context inspect",))
+            rc, _out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+            self.assertEqual(rc, 4)
+            self.assertIn("DOCKER_HOST=unix://", err)
+            self.assertFalse(any(" up " in " ".join(c) and "compose" in c for c in fake.calls))
+        with mock.patch.dict(os.environ, {"DOCKER_HOST": "unix:///tmp/engine.sock"}):
+            self.assertEqual(self.up(FakeDocker(fail=("context inspect",))), 0)
 
     def test_refuses_compose_older_than_2_24_4(self):
         self.assertEqual(self.up(FakeDocker(version="2.24.3")), 4)

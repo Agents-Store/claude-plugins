@@ -1,4 +1,4 @@
-"""The publisher: the only container the sandbox creates on a non-internal network, and the only one that opens a port on the host.
+"""The publishers (`qa-<run>-pub`, `qa-<run>-pub-<purpose>`): the only containers the sandbox creates on a non-internal network, and the only ones that open a port on the host.
 
 A service under test lives on internal networks only (`sandbox.py`), and on this engine (Docker 29.8) a container on an internal
 network gets no port mapping, so the host cannot reach it. The publisher is the way across. It is a container of the pinned
@@ -53,6 +53,9 @@ _PORT_LINE_RE = re.compile(r"(\d{1,5})/tcp\s*->\s*(\S+):(\d{1,5})\s*", re.ASCII)
 
 
 REMOTE_ENGINE = "remote Docker engine: needs plan 6"
+UNKNOWN_ENGINE = ("cannot tell whether the Docker engine is on this machine (`docker context inspect` failed or gave an unreadable answer): "
+                  "say so with DOCKER_HOST=unix://<socket path>")
+COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
 
 
 class PublishError(Exception):
@@ -107,7 +110,8 @@ def _ask(runner: Any, root: Path, argv: Sequence[str], timeout: float = 60.0):
 
 def refuse_remote_engine(root: Path, runner: Any = None) -> None:
     """PublishError ("remote Docker engine: needs plan 6") unless the engine is on this machine: a `DOCKER_HOST` that is not `unix://`, or a
-    current context whose endpoint is neither `unix://` nor `npipe://`. `start` runs it first, so no caller can open ports on a remote engine."""
+    current context whose endpoint is neither `unix://` nor `npipe://`. A context that cannot be read is refused too (the message names
+    `DOCKER_HOST=unix://<socket path>` as the explicit way through). `start` runs it first, so no caller can open ports on a remote engine."""
     host = os.environ.get("DOCKER_HOST")
     if host:
         if not host.startswith("unix://"):
@@ -115,13 +119,48 @@ def refuse_remote_engine(root: Path, runner: Any = None) -> None:
         return
     code, out, _err = _ask(runner, Path(root), ["docker", "context", "inspect"])
     if code != 0:
-        return
+        raise PublishError(UNKNOWN_ENGINE)                      # fails closed: an engine that cannot be placed is not assumed local
     try:
         endpoint = json.loads(out)[0]["Endpoints"]["docker"]["Host"]
     except (ValueError, LookupError, TypeError):
-        return
-    if not isinstance(endpoint, str) or not endpoint.startswith(("unix://", "npipe://")):
+        raise PublishError(UNKNOWN_ENGINE)
+    if not isinstance(endpoint, str):
+        raise PublishError(UNKNOWN_ENGINE)
+    if not endpoint.startswith(("unix://", "npipe://")):
         raise PublishError(REMOTE_ENGINE)
+
+
+def network_problem(described: object, name: str, run_id: str) -> Optional[str]:
+    """Why the inspected network `described` (the first element of `docker network inspect NAME`) is not one a publisher of `run_id` may join,
+    or None. The inspected `Name` must be `name` itself (an ID prefix is not a name); the network must carry this run's label or the Compose
+    project label of this run (`qa-<run>`), which is what Compose puts on every network it creates, an explicit `name:` included; and it must
+    be internal. A network that Compose adopted from another project by its explicit name keeps that project's labels, so it fails here."""
+    if not isinstance(described, dict):
+        return "could not be read"
+    if described.get("Name") != name:
+        return "is not the network of that name (the engine answered for %s)" % mask_text(str(described.get("Name")))[:80]
+    labels = described.get("Labels")
+    labels = labels if isinstance(labels, dict) else {}
+    if labels.get(LABEL) != run_id and labels.get(COMPOSE_PROJECT_LABEL) != "qa-" + run_id:
+        return "carries neither this run's label nor this run's Compose project label (it belongs to another run or project)"
+    if described.get("Internal") is not True:
+        return "is not internal"
+    return None
+
+
+def check_networks(root: Path, run_id: str, names: Sequence[str], runner: Any = None) -> None:
+    """PublishError unless every network in `names` passes `network_problem`; nothing is created or joined by this check."""
+    for name in names:
+        code, out, err = _ask(runner, Path(root), ["docker", "network", "inspect", name])
+        try:
+            described = json.loads(out)[0] if code == 0 else None
+        except (ValueError, LookupError, TypeError):
+            described = None
+        if code != 0 and described is None:
+            raise PublishError("cannot inspect the network %s: %s" % (mask_text(name)[:80], _brief(err)))
+        problem = network_problem(described, name, run_id)
+        if problem is not None:
+            raise PublishError("the network %s %s: a publisher joins only internal networks of its own run" % (mask_text(name)[:80], problem))
 
 
 def _check_maps(maps: Sequence[Map]) -> List[Map]:
@@ -219,16 +258,20 @@ def _read_ports(root: Path, ask: Any, name: str, slots: Sequence[int]) -> Dict[i
 def start(root: Path, run_id: str, purpose: str, maps: Sequence[Map], internal_networks: Sequence[str], *, lock: dict,
           runner: Any = None) -> Publisher:
     """Start the publisher of `purpose` for the run (or keep the one that already relays exactly these mappings), join it to `internal_networks`
-    (names of the run's own networks, `qa-<run>_<name>`) and return its container name and the loopback host port of each mapping.
+    (networks of this run: `qa-<run>_<name>`, or a project network with an explicit `name:`) and return its container name and the loopback
+    host port of each mapping.
 
-    PublishError when Docker refuses a step (the container is removed again then) or the engine is not on this machine. ValueError for a bad name, mapping or network."""
+    Every network is inspected first (`network_problem`): its name must be the one given, it must be internal and carry this run's label or
+    this run's Compose project label, whoever calls. PublishError when one does not (nothing has been created or joined then), when Docker
+    refuses a later step (the container is removed again) or when the engine is not on this machine. ValueError for a bad name, mapping or network."""
     root = Path(root)
     name = container_name(run_id, purpose)
     wanted = _check_maps(maps)
-    refuse_remote_engine(root, runner)
     joined = list(dict.fromkeys(internal_networks))
     for network in joined:
-        provision.connect_argv(network, name)                     # the rule of which networks a publisher may join
+        provision.connect_argv(network, name)                     # the rule of which networks a publisher may join (by name)
+    refuse_remote_engine(root, runner)
+    check_networks(root, run_id, joined, runner)                # before anything is created: nothing joins a network that is not this run's
     ask = runner
     _ensure_network(root, ask, run_id)
     slots = [SLOT_BASE + index for index in range(len(wanted))]

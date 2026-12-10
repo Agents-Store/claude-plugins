@@ -164,12 +164,13 @@ XSS_SERVER = (
     "h.HTTPServer(('', 8080), R).serve_forever()\n")
 
 
-def compose_text() -> str:
+def compose_text(back_name: str = "") -> str:
     """The demo Compose file: Juice Shop, Mailpit, a header-logging server and a redirector, all by digest, never pulled by Compose itself.
 
     The project says nothing about being internal: `sandbox.py up` makes every network of it (the implicit `default` and the `back` network
     that the redirector also joins) internal, drops the `ports` and lets the run's publisher open them (plan 4 task 3, B1). The `ports` lines
-    only tell the sandbox which container ports to open."""
+    only tell the sandbox which container ports to open. `back_name` gives the `back` network an explicit `name:` (a project may; Compose keeps it as
+    given, and a second run of the same project is handed the first run's network under it)."""
     images = targets()["images"]
     shop, mail = images["juice-shop"], images["mailpit"]
     lock = provision.load_lock()
@@ -206,10 +207,11 @@ def compose_text() -> str:
         "    ports:\n"
         "      - \"8080\"\n"
         "networks:\n"
-        "  back: {}\n" % (image_ref("juice-shop"), shop["port"], image_ref("mailpit"), mail["http_port"],
+        "  back:\n%s" % (image_ref("juice-shop"), shop["port"], image_ref("mailpit"), mail["http_port"],
                                  mail["smtp_port"], provision.image_ref("python-slim", lock), json.dumps(HEADER_SERVER),
                                  provision.image_ref("python-slim", lock), json.dumps(REDIRECTOR),
-                                 provision.image_ref("python-slim", lock), json.dumps(XSS_SERVER)))
+                                 provision.image_ref("python-slim", lock), json.dumps(XSS_SERVER),
+                                 ("    name: %s\n" % back_name) if back_name else "    {}\n"))
 
 
 SCOPE_TEXT = (
@@ -540,8 +542,10 @@ def project(test: unittest.TestCase, *, repo: bool = False, with_compose: bool =
     if repo:
         copy_repo(root)
         write_secrets(root)
+    back_network = ""
     if with_compose:
-        (root / "compose.yml").write_text(compose_text(), encoding="utf-8")
+        back_network = "livedemo-back-" + os.urandom(4).hex()          # an explicit network name, unique to this session (a plain name, not `qa-...`)
+        (root / "compose.yml").write_text(compose_text(back_network), encoding="utf-8")
     state.init_state(root)
     (root / paths.STATE_DIR / "scope.yml").write_text(SCOPE_TEXT, encoding="utf-8")
     run_id = state.new_run(root, "standard")
@@ -549,6 +553,7 @@ def project(test: unittest.TestCase, *, repo: bool = False, with_compose: bool =
     confirmations.confirm(paths.approvals_dir(root), run_id=run_id, scope_sha256=scope.sha256,
                           answer="yes, this scope is right (live harness plays the human)")
     live = LiveSession(test, root, run_id)
+    live.back_network = back_network
     test.addCleanup(live.cleanup)
     return live
 

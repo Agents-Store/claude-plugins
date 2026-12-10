@@ -185,6 +185,60 @@ class SandboxLive(unittest.TestCase):
         self.assertEqual(code, 0, err)
         return json.loads(out)[0]
 
+    def test_an_explicit_network_name_is_internal_labelled_and_joined(self):
+        """Compose keeps a project's `name:` as given: the network is still this run's (labels), internal, and the publisher joins it."""
+        live = harness.session(self)
+        name = live.back_network
+        self.assertTrue(name.startswith("livedemo-back-"))
+        described = self.network(name)
+        self.assertEqual(described["Name"], name)
+        self.assertTrue(described["Internal"])
+        self.assertEqual(described["Labels"].get(provision.RUN_LABEL), live.run_id)                        # the override's label
+        self.assertEqual(described["Labels"].get("com.docker.compose.project"), sandbox.project_name(live.run_id))
+        print("labels of %s: %s" % (name, json.dumps(described["Labels"], sort_keys=True)))
+        self.assertIn(name, self.networks_of(sandbox.publisher_name(live.run_id)))
+        self.assertIn(name, self.networks_of(next(c for c in live.labelled()["containers"] if c.endswith("-redirect-1"))))
+        self.assertIn(name, live.labelled()["networks"])                                                  # a cleanup by label finds it
+        done = live.sandbox("down", "--run", live.run_id)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(live.labelled(), {"containers": [], "networks": [], "volumes": []})
+        code, _out, _err = provision.run_command(["docker", "network", "inspect", name])
+        self.assertNotEqual(code, 0)
+
+    def test_a_second_run_cannot_adopt_the_network_of_the_first(self):
+        """Two runs of a project that names a network: run B does not get run A's network (`up` exits 4) and run A's network stays as it was."""
+        name = "livedemo-shared-" + os.urandom(4).hex()
+        lock = provision.load_lock()
+        compose = ("services:\n  web:\n    image: %s\n    pull_policy: never\n    command: [\"python3\", \"-m\", \"http.server\", \"8080\"]\n"
+                   "    ports:\n      - \"8080\"\n    networks: [shared]\nnetworks:\n  shared:\n    name: %s\n" % (provision.image_ref("python-slim", lock), name))
+        first = harness.project(self)
+        second = harness.project(self)
+        for live in (first, second):
+            (live.root / "compose.yml").write_text(compose, encoding="utf-8")
+        done = first.sandbox("up", "--run", first.run_id, "--compose", "compose.yml")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        before = self.network(name)
+        self.assertEqual(before["Labels"].get(provision.RUN_LABEL), first.run_id)
+        done = second.sandbox("up", "--run", second.run_id, "--compose", "compose.yml")
+        print("second run: exit %d: %s" % (done.returncode, done.stderr.strip()[-400:]))
+        self.assertEqual(done.returncode, 4)
+        self.assertIn(name, done.stderr)
+        # the override puts the run's label on the network, so the second run's network differs from the first run's: Compose tries to
+        # recreate it and the engine refuses while the first run is on it (the label rule behind it is covered by the unit tests)
+        self.assertIn("has active endpoints", done.stderr)
+        self.assertEqual(second.labelled()["containers"], [])                                           # the second run was torn down: nothing of it is left
+        self.assertNotIn(sandbox.publisher_name(second.run_id), self.networks_of(sandbox.publisher_name(first.run_id)))
+        after = self.network(name)                                                                       # and the first run's network is untouched and still its own
+        self.assertEqual(after["Id"], before["Id"])
+        self.assertEqual(after["Labels"], before["Labels"])
+        self.assertIn(name, self.networks_of(sandbox.publisher_name(first.run_id)))
+        for live in (first, second):
+            done = live.sandbox("down", "--run", live.run_id)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(live.labelled(), {"containers": [], "networks": [], "volumes": []})
+        code, _out, _err = provision.run_command(["docker", "network", "inspect", name])
+        self.assertNotEqual(code, 0)
+
     def test_scanner_namespace_has_no_route_out(self):
         live = harness.session(self)
         forwarder = sandbox.forwarder_name(live.run_id)

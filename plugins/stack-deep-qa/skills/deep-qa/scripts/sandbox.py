@@ -9,7 +9,7 @@ network of the project (the implicit `default` too) `internal` with the gateway-
 internal `qa_scan` network, brings the project up, checks that every network that exists is internal and has no gateway, starts a
 publisher container (`publish.py`) that opens one loopback port per service port and relays it, and starts a forwarder container on the
 scan network. The app services have no route out: an SSRF payload cannot make the app fetch from outside, and a service that needs an
-outside host gets none (mock it, spec section 9). The publisher is the only container the sandbox itself creates on a non-internal network (the egress proxy of a staging session, on
+outside host gets none (mock it, spec section 9). The publishers (`qa-<run>-pub`, `qa-<run>-pub-<purpose>`) are the only containers the sandbox itself creates on a non-internal network (the egress proxy of a staging session, on
 `qa-<run>_egress_out`, is the other container of a run with a route out; it is started by `egress.py`, not here). It sits on a plain
 `qa-<run>_publish` bridge (on this engine a container on an internal network gets no port mapping); it relays the mapped service
 ports to the host's loopback and nothing else. The forwarder stays on the internal network, because scanner containers join its network
@@ -182,6 +182,14 @@ def _run(root: Path, argv: Sequence[str], timeout: float = 120.0) -> Tuple[int, 
     return RUNNER(list(argv), cwd=str(root), timeout=timeout)
 
 
+def _why(err: str) -> str:
+    """The reason in a failed `docker compose` run's stderr: the last line that reads as an error (Compose prints its progress first and the
+    cause last), else the first line (`_brief`)."""
+    lines = [line.strip() for line in (err or "").splitlines() if line.strip()]
+    cause = next((line for line in reversed(lines) if re.search(r"error|failed|refused|denied|conflict", line, re.IGNORECASE)), None)
+    return mask_text(cause)[:300] if cause else _brief(err)
+
+
 def _compose(project: str, *args: str, files: Sequence[str] = ()) -> List[str]:
     argv = ["docker", "compose", "-p", project]
     for name in files:
@@ -278,22 +286,41 @@ def _check_scan_network(root: Path, run_id: str) -> None:
                    % (name, "" if code == 0 else " (it could not be inspected: %s)" % _brief(err)))
 
 
-def _project_networks(root: Path, run_id: str) -> List[str]:
+def _expected_containers(config: Mapping[str, Any]) -> Dict[str, int]:
+    """`{service: containers it should have after `up`}` from the merged configuration, which already leaves out a service whose profile is
+    not enabled: `scale`, else `deploy.replicas`, else one; a service scaled to 0 has none, and none is expected of it."""
+    found: Dict[str, int] = {}
+    for name, service in config["services"].items():
+        count = 1
+        deploy = service.get("deploy") if isinstance(service.get("deploy"), dict) else {}
+        for value in (service.get("scale"), deploy.get("replicas")):
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                count = value
+                break
+        found[name] = count
+    return found
+
+
+def _project_networks(root: Path, run_id: str, config: Mapping[str, Any]) -> List[str]:
     """Every network a container of this run's Compose project is on (read from `docker inspect` of the project's containers, found by the
     Compose label, so a network with an explicit `name:` is in the list and a name prefix decides nothing), the scan network first.
-    Exit 4 when the containers cannot be listed or inspected: a check that finds nothing must not pass."""
+    Exit 4 when the containers cannot be listed or inspected, or when a service that should run has fewer containers than the configuration
+    asks for (an empty or short list would otherwise let the check pass on what it did not see): a check that finds nothing must not pass."""
     project = project_name(run_id)
-    code, out, err = _run(root, ["docker", "ps", "-a", "--filter", "label=%s%s" % (_COMPOSE_LABEL, project), "--format", "{{.ID}}"], 60.0)
+    code, out, err = _run(root, ["docker", "ps", "-a", "--filter", "label=%s%s" % (_COMPOSE_LABEL, project), "--format",
+                                 "{{.ID}}\t{{.Label \"com.docker.compose.service\"}}"], 60.0)
     if code != 0:
         raise Exit(4, "cannot list the containers of %s to check their networks: %s" % (project, _brief(err)))
     scan = _scan_network(run_id)
     names = [scan]
+    seen: Dict[str, int] = {}
     for line in (out or "").splitlines():
-        ident = line.strip()
-        if not ident:
+        if not line.strip():
             continue
+        ident, _tab, service = line.strip().partition("\t")
         if _CONTAINER_ID_RE.fullmatch(ident) is None:
             raise Exit(4, "cannot list the containers of %s to check their networks: unexpected output" % project)
+        seen[service] = seen.get(service, 0) + 1
         code, described, err = _run(root, ["docker", "inspect", ident], 60.0)
         try:
             joined = json.loads(described)[0]["NetworkSettings"]["Networks"] if code == 0 else None
@@ -302,19 +329,31 @@ def _project_networks(root: Path, run_id: str) -> List[str]:
         if not isinstance(joined, dict):
             raise Exit(4, "cannot read the networks of a container of %s%s" % (project, ": " + _brief(err) if code != 0 else ""))
         names.extend(str(name) for name in joined if str(name) not in names)
+    for service, wanted in _expected_containers(config).items():
+        if seen.get(service, 0) < wanted:
+            raise Exit(4, "cannot check the networks of %s: %d of %d containers of the service %s were listed"
+                       % (project, seen.get(service, 0), wanted, plain_text(service, 60)))
     return names
 
 
-def _check_project_networks(root: Path, run_id: str) -> List[str]:
-    """Exit 4 unless every network of the project, the default one included, is internal, kept the gateway-isolation options and carries no
-    gateway: what the override asks for, checked on the networks the containers are on (the scan network itself is `_check_scan_network`).
-    The names, the scan network first; the publisher joins exactly these."""
-    names = _project_networks(root, run_id)
+def _check_project_networks(root: Path, run_id: str, config: Mapping[str, Any]) -> List[str]:
+    """Exit 4 unless every network of the project, the default one included, is internal, kept the gateway-isolation options, carries no
+    gateway and is this run's (`publish.network_problem`: this run's label or this run's Compose project label, so a network that Compose
+    adopted from another project by its explicit `name:` is refused): what the override asks for, checked on the networks the containers
+    are on (the scan network itself is `_check_scan_network`). The names, the scan network first; the publisher joins exactly these."""
+    names = _project_networks(root, run_id, config)
     for name in names[1:]:
         code, out, err = _run(root, ["docker", "network", "inspect", name], 60.0)
         if code != 0 or not network_isolated(out):
             raise Exit(4, "refused: the network %s is not internal, did not keep the gateway-isolation options or has a gateway address%s"
                        % (plain_text(name, 80), "" if code == 0 else " (it could not be inspected: %s)" % _brief(err)))
+        try:
+            described = json.loads(out)[0]
+        except (ValueError, LookupError, TypeError):
+            described = None
+        problem = publish.network_problem(described, name, run_id)
+        if problem is not None:
+            raise Exit(4, "refused: the network %s %s" % (plain_text(name, 80), problem))
     return names
 
 
@@ -663,7 +702,9 @@ def _override_text(run_id: str, config: Mapping[str, Any], pinned: Optional[Mapp
     # modes the bridge has none, so a container on it cannot reach the host's own services either.
     lines.append("networks:")
     for network in list(dict.fromkeys(joined_names + declared)) + [SCAN_NETWORK]:
-        lines += ["  %s:" % _key(network), "    internal: true", "    driver_opts:"]
+        # the run label on every network, so a cleanup by label covers an explicit `name:` too and `publish.network_problem` can tell a network
+        # of this run from one that Compose adopted from another project (it keeps the labels of the project that made it)
+        lines += ["  %s:" % _key(network), "    internal: true", "    labels:", "      %s: %s" % (LABEL, json.dumps(run_id)), "    driver_opts:"]
         for key, value in provision.GATEWAY_ISOLATION.items():
             lines.append("      %s: %s" % (_key(key), value))
     lines.append("")
@@ -796,9 +837,9 @@ def published_ports(root: Path, run_id: str) -> Optional[frozenset]:
 
 
 def run_networks(root: Path, run_id: Optional[str] = None, runner: Any = None) -> List[dict]:
-    """The `docker network ls` rows that carry the run label (every run's with no `run_id`) and belong to a run by name
-    (`qa-<run>_...`): the egress networks, and a probe network that a killed `sandbox up` left. The Compose networks of a
-    project are not labelled, `compose down` owns them. The label value is checked on every row."""
+    """The `docker network ls` rows that carry the run label (every run's with no `run_id`): the egress networks, the publish network, a
+    probe network that a killed `sandbox up` left and the project's own networks, which the override labels (an explicit `name:` included;
+    `compose down` removes them first). The label value must be a run id, and is checked on every row."""
     ask = runner if runner is not None else RUNNER
     label = LABEL if run_id is None else "%s=%s" % (LABEL, run_id)
     code, out, _err = ask(["docker", "network", "ls", "--filter", "label=" + label, "--format", "{{json .}}"],
@@ -807,8 +848,7 @@ def run_networks(root: Path, run_id: Optional[str] = None, runner: Any = None) -
     for row in _json_rows(out) if code == 0 else []:
         marked = [item.split("=", 1)[1] for item in str(row.get("Labels") or "").split(",") if item.startswith(LABEL + "=")]
         name = str(row.get("Name") or "")
-        found = re.fullmatch(r"qa-(%s)_[a-z_]+" % provision._RUN_PART, name, re.ASCII)
-        if not marked or found is None or marked[0] != found.group(1) or (run_id is not None and marked[0] != run_id):
+        if not marked or paths.RUN_ID_RE.fullmatch(marked[0]) is None or not name or (run_id is not None and marked[0] != run_id):
             continue
         rows.append(dict(row, _run=marked[0]))
     return rows
@@ -887,9 +927,9 @@ def _bring_up(root: Path, run_id: str, files: Sequence[str],
         code, _out, err = _run(root, _compose(project, "up", "-d", "--wait", "--wait-timeout", "300",
                                               files=list(files) + [str(override.resolve())]), UP_TIMEOUT)
         if code != 0:
-            raise Exit(4, "docker compose up failed (exit %d): %s" % (code, _brief(err)))
+            raise Exit(4, "docker compose up failed (exit %d): %s" % (code, _why(err)))
         _check_scan_network(root, run_id)
-        networks = _check_project_networks(root, run_id)
+        networks = _check_project_networks(root, run_id, config)
         ports = _publish(root, run_id, targets, networks)
         return ports, _start_forwarder(root, run_id, ports)
     except BaseException:

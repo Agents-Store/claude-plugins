@@ -3,7 +3,7 @@
 Each `--map HOST:PORT=SERVICE:PORT` makes the container listen on HOST:PORT and relay every connection
 to SERVICE:PORT on the sandbox's internal network. In the forwarder HOST is `127.0.0.1`, so a scanner container that
 joins its network namespace reaches the app under test at the same loopback address as the host browser does. A
-publisher (`publish.py`, the only container with a route out) starts it with `--listen 0.0.0.0`, because Docker
+publisher (`publish.py`, the container that opens the host's loopback ports) starts it with `--listen 0.0.0.0`, because Docker
 publishes a container port on the host only when the process listens on the container's own interface. Limits: HOST is
 the `--listen` address, `127.0.0.1` unless the caller says `0.0.0.0` (`parse_map` refuses anything else), at most 256
 connections per listener, 300 seconds without traffic ends a connection. Standard library only, so it runs from a plain

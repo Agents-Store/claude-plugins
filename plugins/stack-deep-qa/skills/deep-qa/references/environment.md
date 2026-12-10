@@ -1,8 +1,8 @@
 # The sandbox: an ephemeral environment per run
 
 `scripts/sandbox.py` brings the project's own Docker Compose app up for one run, keeps it reachable on loopback
-only, and removes it afterwards. The app services have no route out: every network of the project is internal, and a
-publisher container is the only container the sandbox itself creates on a non-internal network (the egress proxy of a staging session sits on `egress_out`, see below). Web, API and static-security work that needs the app running uses it; nothing
+only, and removes it afterwards. The app services have no route out: every network of the project is internal, and the
+publishers (`qa-<run>-pub`, `qa-<run>-pub-<purpose>`) are the only containers the sandbox itself creates on a non-internal network (the egress proxy of a staging session sits on `egress_out`, see below). Web, API and static-security work that needs the app running uses it; nothing
 here touches a live target. The Compose app and its images are the project's business: the sandbox runs them as
 they are and changes only how they are named, published and networked.
 
@@ -106,11 +106,15 @@ services:
 networks:
   default:                  # every network a service joins or the project declares, the implicit default included
     internal: true
+    labels:
+      deep-qa.run: "<run>"    # on every network, so a cleanup by label covers an explicit `name:` too
     driver_opts:
       com.docker.network.bridge.gateway_mode_ipv4: isolated
       com.docker.network.bridge.gateway_mode_ipv6: isolated
   qa_scan:
     internal: true
+    labels:
+      deep-qa.run: "<run>"
     driver_opts:
       com.docker.network.bridge.gateway_mode_ipv4: isolated
       com.docker.network.bridge.gateway_mode_ipv6: isolated
@@ -132,7 +136,12 @@ networks:
   creates and removes a labelled probe network with those options and exits 4 when the engine cannot ("this Docker
   engine cannot isolate the gateway of an internal network"). After `compose up` each network that a container of the project is on (read from `docker
   inspect` of the containers that carry the Compose label, so a network with an explicit `name:` is included) is inspected, and `up`
-  exits 4 and tears down unless it is internal and has no gateway, or when the containers or their networks cannot be read. A project network
+  exits 4 and tears down unless it is internal, has no gateway and is this run's (it carries this run's label, which the override puts on
+  every network, or this run's Compose project label; a second run of a project with an explicit network `name:` meets the network the first run made: on Docker 29.8 Compose warns that it "was not created for project"
+  and, because the run label in the override makes the two configurations differ, tries to recreate it, which the engine refuses while the first run is on it (`up`
+  exits 4 with "has active endpoints"); a network adopted unchanged keeps the first run's labels and is refused by this rule), when a service has fewer containers than
+  the configuration asks for (`scale` or `deploy.replicas`, one by default; a service with a disabled profile is not in the configuration), or when
+  the containers or their networks cannot be read. `publish.start` repeats the label rule for every caller before it joins a network. A project network
   named `publish`, or ending in `_publish`, is refused next to the `qa_scan` reservation. Every service joins `qa_scan`
   next to the networks it already had (a service with `network_mode` cannot join networks and is skipped).
 
@@ -144,8 +153,8 @@ a job that dependency in the project's Compose file.
 ## Ports, the publisher and the forwarder
 
 After `up --wait` the sandbox starts the publisher (`publish.py`): a container `qa-<run>-pub` of the pinned `python-slim`
-image (hardened like every tool container) on the run's plain bridge `qa-<run>_publish`, the one network of the run with a
-route out, and the only container the sandbox itself creates on a non-internal network (the egress proxy of a staging session, on `qa-<run>_egress_out`, is the other container of a run with a route out). It is started with one `-p 127.0.0.1::<slot>` per service port, so Docker
+image (hardened like every tool container) on the run's plain bridge `qa-<run>_publish`. A publisher (`qa-<run>-pub`, or `qa-<run>-pub-<purpose>` for another user) is one of the only containers
+the sandbox itself creates on a non-internal network; the egress proxy of a staging session, on `qa-<run>_egress_out`, is the other kind of container of a run with a route out. It is started with one `-p 127.0.0.1::<slot>` per service port, so Docker
 chooses each host port and publishes it on loopback only, and runs `forwarder.py --listen 0.0.0.0` with one `--map` per
 slot to `<service>:<target port>`. After it started, the publisher is joined to `qa_scan` and every internal network of
 the project, so it finds each service by name (resolved when a connection comes, so a service that restarts is found
@@ -160,7 +169,7 @@ It is the `python-slim` image running `forwarder.py` (mounted read-only, hardene
 read-only root, no capabilities, no new privileges, no network but `qa-<run>_qa_scan`) and named
 `qa-<run>-fwd`. For each published port it listens on `127.0.0.1:<host port>` and relays to `<service>:<target port>`
 on `qa_scan`. A scanner started with `--network container:qa-<run>-fwd` shares the forwarder's network namespace and
-uses the same URL as the host browser. The relay listens on loopback only (the publisher is the only container that listens
+uses the same URL as the host browser. The relay listens on loopback only (a publisher is the only kind of container that listens
 on all interfaces, and only inside its own network namespace), takes at most 256 connections per listener and drops a
 connection after 300 seconds without traffic. The forwarder is on `qa_scan` and on nothing else, so a scanner in its
 namespace has no interface with a route out.

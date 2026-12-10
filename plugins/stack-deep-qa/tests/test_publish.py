@@ -34,6 +34,8 @@ class Engine:
     def __init__(self, first_port=40000, fail=(), port_text=None):
         self.calls, self.networks, self.containers, self.fail, self.port_text = [], {}, {}, fail, port_text
         self.next_port = first_port
+        for name in (SCAN, BACK):                                                   # the internal networks Compose made for the run's project
+            self.networks[name] = {"labels": {"com.docker.compose.project": "qa-" + RUN, "deep-qa.run": RUN}, "internal": True, "driver": "bridge"}
 
     def __call__(self, argv, **kw):
         self.calls.append(list(argv))
@@ -42,6 +44,8 @@ class Engine:
             if needle in words:
                 return 1, "", "failed: " + needle
         head = argv[:3]
+        if head == ["docker", "context", "inspect"]:
+            return 0, json.dumps([{"Endpoints": {"docker": {"Host": "unix:///tmp/engine.sock"}}}]), ""
         if head == ["docker", "network", "create"]:
             name = argv[-1]
             if name in self.networks:
@@ -115,6 +119,10 @@ class Publisher(unittest.TestCase):
         quiet = mock.patch("sys.stderr", io.StringIO())
         quiet.start()
         self.addCleanup(quiet.stop)
+        env = {k: v for k, v in os.environ.items() if k != "DOCKER_HOST"}          # these tests read the engine from `docker context`, whatever the caller exports
+        isolated = mock.patch.dict(os.environ, env, clear=True)
+        isolated.start()
+        self.addCleanup(isolated.stop)
         self.root = make_project(self, {"compose.yml": "services: {}\n"})
         (self.root / ".deep-qa/runs" / RUN).mkdir(parents=True)
         self.engine = Engine()
@@ -144,7 +152,7 @@ class Publisher(unittest.TestCase):
         self.assertEqual(self.engine.networks[NET]["labels"], {"deep-qa.run": RUN})
         self.start(purpose="mobsf")                                                 # another user of the same network: the create fails harmlessly
         self.assertEqual(len([c for c in self.engine.calls if c[:3] == ["docker", "network", "create"]]), 2)
-        self.assertEqual(len(self.engine.networks), 1)
+        self.assertEqual(sorted(self.engine.networks), sorted([NET, SCAN, BACK]))      # one publish network, whoever asks
 
     def test_a_publish_network_that_is_not_this_runs_is_refused(self):
         for found in ({"labels": {}, "internal": False, "driver": "bridge"},
@@ -188,7 +196,8 @@ class Publisher(unittest.TestCase):
     def test_the_publisher_is_connected_to_the_internal_networks_after_it_started(self):
         self.start()
         kinds = self.engine.kinds()
-        self.assertEqual(kinds, ["docker context", "docker network create", "docker inspect", "docker run", "docker network connect",
+        self.assertEqual(kinds, ["docker context", "docker network inspect", "docker network inspect", "docker network create", "docker inspect",
+                                 "docker run", "docker network connect",
                                  "docker network connect", "docker port"])
         connects = [c for c in self.engine.calls if c[:3] == ["docker", "network", "connect"]]
         self.assertEqual([c[-2:] for c in connects], [[SCAN, PUB], [BACK, PUB]])
@@ -329,6 +338,73 @@ class Publisher(unittest.TestCase):
         self.assertEqual(engine.kinds(), ["docker context"])
         with mock.patch.dict("os.environ", {"DOCKER_HOST": "unix:///tmp/engine.sock"}):         # a socket on this machine is fine
             self.assertEqual(self.start().container, PUB)
+
+    def test_every_network_is_verified_before_the_publisher_joins_it(self):
+        """Whoever calls `start` (the sandbox, MobSF later): the inspected name, this run's label or Compose project label, and internal."""
+        foreign = {"labels": {"com.docker.compose.project": "qa-" + RUN2, "deep-qa.run": RUN2}, "internal": True, "driver": "bridge"}
+        unlabelled = {"labels": {}, "internal": True, "driver": "bridge"}
+        open_net = {"labels": {"deep-qa.run": RUN}, "internal": False, "driver": "bridge"}
+        for label, record in (("another run's labels", foreign), ("no labels", unlabelled), ("not internal", open_net)):
+            engine = Engine()
+            engine.networks["shared-net"] = record                                  # a plain explicit name, as a project may give
+            with self.assertRaises(publish.PublishError, msg=label) as caught:
+                self.start(networks=(SCAN, "shared-net"), engine=engine)
+            self.assertIn("shared-net", str(caught.exception), label)
+            self.assertEqual([c for c in engine.calls if c[:2] in (["docker", "run"], ["docker", "rm"]) or c[:3] in (
+                ["docker", "network", "connect"], ["docker", "network", "create"])], [], label)       # nothing created, nothing joined
+            self.assertEqual(engine.containers, {}, label)
+        engine = Engine()
+        engine.networks["shared-net"] = {"labels": {"com.docker.compose.project": "qa-" + RUN}, "internal": True, "driver": "bridge"}
+        self.assertEqual(self.start(networks=(SCAN, "shared-net"), engine=engine).container, PUB)       # the project label alone is enough
+        self.assertEqual(engine.containers[PUB]["networks"], [NET, SCAN, "shared-net"])
+        engine = Engine()
+        engine.networks["shared-net"] = {"labels": {"deep-qa.run": RUN}, "internal": True, "driver": "bridge"}
+        self.assertEqual(self.start(networks=(SCAN, "shared-net"), engine=engine).container, PUB)       # so is the run label alone
+
+    def test_a_network_the_engine_names_differently_is_refused(self):
+        engine = Engine()
+        base = engine.__call__
+
+        def renamed(argv, **kw):
+            if argv[:3] == ["docker", "network", "inspect"] and argv[-1] == BACK:
+                engine.calls.append(list(argv))
+                found = engine.networks[BACK]
+                return 0, json.dumps([{"Name": "some-other-network", "Labels": found["labels"], "Internal": True, "Driver": "bridge"}]), ""
+            return base(argv, **kw)
+        with self.assertRaises(publish.PublishError) as caught:
+            self.start(engine=renamed)
+        self.assertIn("is not the network of that name", str(caught.exception))
+        self.assertEqual(engine.containers, {})
+        self.assertFalse([c for c in engine.calls if c[:3] == ["docker", "network", "create"]])
+        with self.assertRaises(publish.PublishError):                               # a network the engine cannot show
+            self.start(networks=(SCAN, "missing-net"))
+
+    def test_the_label_rule_on_its_own(self):
+        good = {"Name": "n", "Labels": {"deep-qa.run": RUN}, "Internal": True}
+        self.assertIsNone(publish.network_problem(good, "n", RUN))
+        self.assertIsNone(publish.network_problem(dict(good, Labels={"com.docker.compose.project": "qa-" + RUN}), "n", RUN))
+        for bad in (dict(good, Name="m"), dict(good, Labels={}), dict(good, Labels=None), dict(good, Labels={"deep-qa.run": RUN2}),
+                    dict(good, Labels={"com.docker.compose.project": "qa-" + RUN2}), dict(good, Internal=False), dict(good, Internal="true"), None, [], "x"):
+            self.assertIsNotNone(publish.network_problem(bad, "n", RUN), bad)
+
+    def test_an_engine_that_cannot_be_placed_is_refused_too(self):
+        engine = Engine()
+        base = engine.__call__
+        for label, answer in (("fails", (1, "", "no context")), ("not json", (0, "oops", "")), ("no endpoint", (0, "[{}]", "")),
+                              ("endpoint not text", (0, json.dumps([{"Endpoints": {"docker": {"Host": 3}}}]), ""))):
+            def context(argv, answer=answer, **kw):
+                if argv[:3] == ["docker", "context", "inspect"]:
+                    engine.calls.append(list(argv))
+                    return answer
+                return base(argv, **kw)
+            with self.assertRaises(publish.PublishError, msg=label) as caught:
+                self.start(engine=context)
+            self.assertIn("DOCKER_HOST=unix://", str(caught.exception), label)
+            self.assertNotIn("needs plan 6", str(caught.exception), label)
+            self.assertEqual(engine.runs(), [], label)
+            self.assertFalse([c for c in engine.calls if c[:3] == ["docker", "network", "create"]], label)
+        with mock.patch.dict(os.environ, {"DOCKER_HOST": "unix:///tmp/engine.sock"}):          # the explicit way through: no context is read
+            self.assertEqual(self.start(engine=context).container, PUB)
 
     def test_networks_are_checked_before_anything_runs(self):
         for networks in (("bridge",), ("host",), ("qa-%s_back" % RUN2,), ("qa-%s_egress_out" % RUN,), ("x; rm",)):
