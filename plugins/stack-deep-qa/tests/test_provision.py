@@ -510,13 +510,29 @@ class Install(unittest.TestCase):
             calls.append(list(argv))
             return 0, "\n".join([hurl, other, "unrelated@<none>", ""]), ""
         listed = provision.image_listing(runner)
-        self.assertEqual(calls, [["docker", "image", "ls", "--digests", "--format", provision.IMAGE_LIST_FORMAT]])
+        self.assertEqual(calls, [["docker", "image", "ls", "-a", "--digests", "--format", provision.IMAGE_LIST_FORMAT]])
         self.assertEqual(listed, [hurl, other, "unrelated@<none>"])
         rows = {r["name"]: r for r in provision.status(LOCK, self.env, runner, listed, use_listing=True)}
         self.assertEqual(len(calls), 1)                                                       # status asked the engine for nothing more
         self.assertEqual((rows["hurl"]["installed"], rows["hurl"]["detail"]), (True, "image present"))
         self.assertEqual((rows["noir"]["installed"], rows["noir"]["detail"]), (False, "image present but not at the pinned digest"))
         self.assertEqual((rows["trivy"]["installed"], rows["trivy"]["detail"]), (False, "image not pulled"))
+
+    def test_the_listing_of_a_real_engine_shows_digest_pulled_images_only_with_all(self):    # task 16, live: Docker 29.8.2
+        """The recorded `docker image ls` of a real engine: every image the lock pins was pulled by digest and the plain listing
+        left all of them out, so the doctor said "image not pulled" for images that `docker image inspect` finds."""
+        recorded = json.loads((FIXTURES / "doctor" / "live" / "image-ls.json").read_text(encoding="utf-8"))
+        self.assertEqual(recorded["plain"], [])
+        self.assertTrue(recorded["with_all_flag"])
+
+        def engine(argv, **kw):                          # what that engine printed for each form of the command
+            self.assertEqual(argv[:3], ["docker", "image", "ls"])
+            return 0, "\n".join(recorded["with_all_flag"] if "-a" in argv else recorded["plain"]) + "\n", ""
+        listed = provision.image_listing(engine)
+        rows = {r["name"]: r for r in provision.status(LOCK, self.env, engine, listed, use_listing=True)}
+        for name in ("zap", "nuclei", "dalfox", "squid", "hurl", "python-slim", "debian-slim", "yq", "schemathesis"):
+            self.assertEqual((rows[name]["installed"], rows[name]["detail"]), (True, "image present"), name)
+        self.assertEqual(rows["noir"]["detail"], "image not pulled")                        # the one pinned image that was never pulled
 
     def test_an_engine_that_does_not_answer_is_not_a_crash_and_not_a_pull(self):
         self.assertIsNone(provision.image_listing(lambda argv, **kw: (1, "", "Cannot connect")))

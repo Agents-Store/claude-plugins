@@ -335,8 +335,10 @@ def image_listing(runner: Runner) -> Optional[List[str]]:
 
     An image pulled by digest has no tag, and a tagged one keeps its manifest digest, so a pinned `image_ref` is in this list
     exactly when `docker image inspect` would find it with that digest in `RepoDigests`. The doctor reads it once for all
-    the pinned images instead of inspecting each."""
-    code, out, _err = runner(["docker", "image", "ls", "--digests", "--format", IMAGE_LIST_FORMAT], timeout=60.0)
+    the pinned images instead of inspecting each. The listing asks for `-a`: Docker Engine 29.8.2 leaves an untagged image out of
+    the plain listing (recorded live: not one of the lock's digest-pulled images was in it, though `docker image inspect` found
+    each), and the doctor then reported images that were on the machine as "not pulled"."""
+    code, out, _err = runner(["docker", "image", "ls", "-a", "--digests", "--format", IMAGE_LIST_FORMAT], timeout=60.0)
     if code != 0:
         return None
     return [line.strip() for line in out.splitlines() if line.strip()]
