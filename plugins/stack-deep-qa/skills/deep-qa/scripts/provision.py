@@ -92,7 +92,7 @@ _EGRESS_OUT_RE = re.compile(r"qa-(%s)_egress_out" % _RUN_PART, re.ASCII)      # 
 _EGRESS_NAME_RE = re.compile(r"qa-(%s)-egress" % _RUN_PART, re.ASCII)
 _PUBLISH_NET_RE = re.compile(r"qa-(%s)_publish" % _RUN_PART, re.ASCII)      # the one plain bridge of a run: only a publisher joins it
 _PUB_NAME_RE = re.compile(r"qa-(%s)-pub(-[a-z][a-z0-9]{0,19})?" % _RUN_PART, re.ASCII)     # `-pub`, or `-pub-<purpose>`
-_RUN_NET_RE = re.compile(r"qa-(%s)_[A-Za-z0-9][A-Za-z0-9._-]{0,127}" % _RUN_PART, re.ASCII)  # any network that belongs to a run
+_RUN_NET_RE = re.compile(r"qa-(%s)_[A-Za-z0-9_][A-Za-z0-9._-]{0,127}" % _RUN_PART, re.ASCII)  # any network that belongs to a run
 MAX_PUBLISH = 64
 EGRESS_TOOL = "squid"
 _MEMORY_RE = re.compile(r"([1-9][0-9]{0,15})([bkmg]?)", re.ASCII | re.IGNORECASE)
@@ -660,12 +660,23 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     return argv + [ref] + [str(a) for a in args]
 
 
+_CUSTOM_NET_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", re.ASCII)
+
+
 def _check_connect(network: object, container: object) -> None:
-    """A publisher may join or leave a network of its own run, and nothing else may be moved: the egress proxy's outbound network is never one."""
+    """A publisher may join or leave a network of the run it belongs to. A network named `qa-<run>_<name>` must carry the publisher's own run
+    id and may never be the egress proxy's outbound network; a project network with an explicit `name:` (any other plain Docker name) is
+    accepted too, because Compose still creates it for the run's project and the sandbox joins a publisher only to the networks it has
+    inspected and found internal. `bridge`, `host`, `none` and any other `qa-` name are refused."""
     named = _PUB_NAME_RE.fullmatch(container) if isinstance(container, str) else None
-    joined = _RUN_NET_RE.fullmatch(network) if isinstance(network, str) else None
-    if named is None or joined is None or named.group(1) != joined.group(1) or _EGRESS_OUT_RE.fullmatch(network):
-        raise ValueError("only a publisher of the run joins or leaves a network of the same run: %r %r" % (network, container))
+    if named is not None and isinstance(network, str) and _CUSTOM_NET_RE.fullmatch(network) is not None:
+        run_net = _RUN_NET_RE.fullmatch(network)
+        if run_net is not None:
+            if run_net.group(1) == named.group(1) and not _EGRESS_OUT_RE.fullmatch(network):
+                return
+        elif network not in ("bridge", "host", "none") and not network.startswith("qa-"):
+            return
+    raise ValueError("only a publisher of the run joins or leaves a network of the run's own project: %r %r" % (network, container))
 
 
 def connect_argv(network: str, container: str) -> List[str]:

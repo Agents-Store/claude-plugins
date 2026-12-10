@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
@@ -187,7 +188,7 @@ class Publisher(unittest.TestCase):
     def test_the_publisher_is_connected_to_the_internal_networks_after_it_started(self):
         self.start()
         kinds = self.engine.kinds()
-        self.assertEqual(kinds, ["docker network create", "docker inspect", "docker run", "docker network connect",
+        self.assertEqual(kinds, ["docker context", "docker network create", "docker inspect", "docker run", "docker network connect",
                                  "docker network connect", "docker port"])
         connects = [c for c in self.engine.calls if c[:3] == ["docker", "network", "connect"]]
         self.assertEqual([c[-2:] for c in connects], [[SCAN, PUB], [BACK, PUB]])
@@ -295,6 +296,39 @@ class Publisher(unittest.TestCase):
             with self.assertRaises(ValueError, msg=repr(maps)[:80]):
                 self.start(maps=maps)
         self.assertEqual(self.engine.calls, [])
+
+    def test_service_names_follow_compose_and_the_forwarder(self):
+        found = self.start(maps=[publish.Map("_api", 3000), publish.Map("Web.Api_1-x", 3001), publish.Map("a" * 253, 3002)])
+        self.assertEqual(sorted(found.ports), ["Web.Api_1-x:3001", "_api:3000", "a" * 253 + ":3002"])
+        for name in ("-x", ".x", "we b", "a" * 254, "x/y", "x;y", "", "ü"):
+            with self.assertRaises(ValueError, msg=name):
+                self.start(maps=[publish.Map(name, 3000)])
+        import forwarder
+        for name in ("_api", "Web.Api_1-x"):                                        # the relay in the container reads every name the check lets through
+            self.assertEqual(forwarder.parse_map("%s=%s:3000" % (at(ANY, 18000), name), listen=ANY)[2], name)
+
+    def test_a_remote_engine_is_refused_before_anything_runs(self):
+        with mock.patch.dict("os.environ", {"DOCKER_HOST": "tcp://engine.example.test:2375"}):
+            with self.assertRaises(publish.PublishError) as caught:
+                self.start()
+        self.assertEqual(str(caught.exception), "remote Docker engine: needs plan 6")
+        self.assertEqual(self.engine.calls, [])
+        remote = json.dumps([{"Endpoints": {"docker": {"Host": "ssh://user@engine.example.test"}}}])
+        engine = Engine()
+        base = engine.__call__
+
+        def context(argv, **kw):
+            if argv[:3] == ["docker", "context", "inspect"]:
+                engine.calls.append(list(argv))
+                return 0, remote, ""
+            return base(argv, **kw)
+        env = {k: v for k, v in os.environ.items() if k != "DOCKER_HOST"}
+        with mock.patch.dict("os.environ", env, clear=True):
+            with self.assertRaises(publish.PublishError):
+                self.start(engine=context)
+        self.assertEqual(engine.kinds(), ["docker context"])
+        with mock.patch.dict("os.environ", {"DOCKER_HOST": "unix:///tmp/engine.sock"}):         # a socket on this machine is fine
+            self.assertEqual(self.start().container, PUB)
 
     def test_networks_are_checked_before_anything_runs(self):
         for networks in (("bridge",), ("host",), ("qa-%s_back" % RUN2,), ("qa-%s_egress_out" % RUN,), ("x; rm",)):

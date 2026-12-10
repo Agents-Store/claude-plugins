@@ -1,4 +1,4 @@
-"""The publisher: the one container of a run on a network with a route out, and the only one that opens a port on the host.
+"""The publisher: the only container the sandbox creates on a non-internal network, and the only one that opens a port on the host.
 
 A service under test lives on internal networks only (`sandbox.py`), and on this engine (Docker 29.8) a container on an internal
 network gets no port mapping, so the host cannot reach it. The publisher is the way across. It is a container of the pinned
@@ -6,7 +6,7 @@ network gets no port mapping, so the host cannot reach it. The publisher is the 
 picks the host port, so the loopback number is never the caller's choice), and joined, after it started, to the run's internal networks.
 Inside it `forwarder.py --listen 0.0.0.0` relays every slot to `<service>:<target>`; the names are resolved lazily, so a service that comes
 up later or after a reset is found again. It never reaches the internet on its own account (it relays fixed targets and does not route),
-and nothing else of the run is on a network with a route out: the forwarder that scanners share a network namespace with stays internal.
+and nothing else the sandbox creates is on a network with a route out: the forwarder that scanners share a network namespace with stays internal. (The egress proxy of a staging session, started by `egress.py`, is the one other container of a run on a network with a route out.)
 
 One network `qa-<run>_publish` serves every publisher of the run (the sandbox's own, named `qa-<run>-pub`, and one per other purpose, such as
 MobSF in `qa-<run>-pub-mobsf`). It is created idempotently and removed only with the run's other labelled networks by `sandbox.py down`;
@@ -19,6 +19,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import json
+import os
 import re
 import shutil
 from dataclasses import dataclass
@@ -45,8 +46,13 @@ LOOPBACK = "127.0.0.1"
 RUNNER = provision.RUNNER              # patchable, as in provision.py: runner(argv, *, cwd, timeout) -> (code, out, err)
 
 _PURPOSE_RE = re.compile(r"[a-z][a-z0-9]{0,19}", re.ASCII)
-_SERVICE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", re.ASCII)
+# A Compose service name is `[a-zA-Z0-9._-]+` (the Compose Specification). A name that starts with a dot or a dash is left out: it reads as an option
+# or a relative name in the forwarder's own `--map` argument and in a DNS label; the forwarder's host rule (`forwarder._HOST_RE`) is the same.
+_SERVICE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}", re.ASCII)
 _PORT_LINE_RE = re.compile(r"(\d{1,5})/tcp\s*->\s*(\S+):(\d{1,5})\s*", re.ASCII)
+
+
+REMOTE_ENGINE = "remote Docker engine: needs plan 6"
 
 
 class PublishError(Exception):
@@ -97,6 +103,25 @@ def _brief(err: str) -> str:
 def _ask(runner: Any, root: Path, argv: Sequence[str], timeout: float = 60.0):
     ask = runner if runner is not None else RUNNER
     return ask(list(argv), cwd=str(root), timeout=timeout)
+
+
+def refuse_remote_engine(root: Path, runner: Any = None) -> None:
+    """PublishError ("remote Docker engine: needs plan 6") unless the engine is on this machine: a `DOCKER_HOST` that is not `unix://`, or a
+    current context whose endpoint is neither `unix://` nor `npipe://`. `start` runs it first, so no caller can open ports on a remote engine."""
+    host = os.environ.get("DOCKER_HOST")
+    if host:
+        if not host.startswith("unix://"):
+            raise PublishError(REMOTE_ENGINE)
+        return
+    code, out, _err = _ask(runner, Path(root), ["docker", "context", "inspect"])
+    if code != 0:
+        return
+    try:
+        endpoint = json.loads(out)[0]["Endpoints"]["docker"]["Host"]
+    except (ValueError, LookupError, TypeError):
+        return
+    if not isinstance(endpoint, str) or not endpoint.startswith(("unix://", "npipe://")):
+        raise PublishError(REMOTE_ENGINE)
 
 
 def _check_maps(maps: Sequence[Map]) -> List[Map]:
@@ -196,10 +221,11 @@ def start(root: Path, run_id: str, purpose: str, maps: Sequence[Map], internal_n
     """Start the publisher of `purpose` for the run (or keep the one that already relays exactly these mappings), join it to `internal_networks`
     (names of the run's own networks, `qa-<run>_<name>`) and return its container name and the loopback host port of each mapping.
 
-    PublishError when Docker refuses a step; the container is removed again then. ValueError for a bad name, mapping or network."""
+    PublishError when Docker refuses a step (the container is removed again then) or the engine is not on this machine. ValueError for a bad name, mapping or network."""
     root = Path(root)
     name = container_name(run_id, purpose)
     wanted = _check_maps(maps)
+    refuse_remote_engine(root, runner)
     joined = list(dict.fromkeys(internal_networks))
     for network in joined:
         provision.connect_argv(network, name)                     # the rule of which networks a publisher may join

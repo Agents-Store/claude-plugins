@@ -29,7 +29,7 @@ LISTEN_HOSTS = (LISTEN_HOST, ANY_HOST)
 MAX_CONNECTIONS = 256
 IDLE_SECONDS = 300
 CHUNK = 65536
-_HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,252}", re.ASCII)
+_HOST_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,252}", re.ASCII)       # a Compose service name may start with an underscore
 _PORT_RE = re.compile(r"[0-9]{1,5}", re.ASCII)
 
 Mapping = Tuple[str, int, str, int]

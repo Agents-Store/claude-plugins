@@ -913,7 +913,12 @@ class PublisherArgv(unittest.TestCase):
         self.assertEqual(provision.connect_argv("qa-%s_back" % RUN, self.PUB + "-mobsf")[-2:], ["qa-%s_back" % RUN, self.PUB + "-mobsf"])
         self.assertEqual(provision.disconnect_argv("qa-%s_back" % RUN, self.PUB),
                          ["docker", "network", "disconnect", "qa-%s_back" % RUN, self.PUB])
-        for network, container in (("qa-%s_qa_scan" % RUN, "qa-%s-fwd" % RUN), ("qa-%s_qa_scan" % RUN, "someone-elses"),
+        # a project network with an explicit `name:` is a network of the run's project too
+        self.assertEqual(provision.connect_argv("shared-net.1", self.PUB)[-2:], ["shared-net.1", self.PUB])
+        self.assertEqual(provision.disconnect_argv("shared-net.1", self.PUB)[-2:], ["shared-net.1", self.PUB])
+        for network, container in (("qa-%s_qa_scan" % RUN, "qa-%s-fwd" % RUN), ("shared-net", "qa-%s-fwd" % RUN), ("qa-foo", self.PUB),
+                                   ("qa-20261204-101501-beef_egress_out", self.PUB), ("a" * 129, self.PUB), ("a b", self.PUB), (None, self.PUB),
+                                   ("shared-net", None), ("qa-%s_qa_scan" % RUN, "someone-elses"),
                                    ("qa-%s_back" % RUN, "qa-20261204-101501-beef-pub"), ("qa-20261204-101501-beef_back", self.PUB),
                                    ("bridge", self.PUB), ("host", self.PUB), ("none", self.PUB), ("qa-%s_egress_out" % RUN, self.PUB),
                                    ("qa-%s_back; rm" % RUN, self.PUB), ("qa-%s_" % RUN, self.PUB), ("-x", self.PUB),

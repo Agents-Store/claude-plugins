@@ -2,7 +2,7 @@
 
 `scripts/sandbox.py` brings the project's own Docker Compose app up for one run, keeps it reachable on loopback
 only, and removes it afterwards. The app services have no route out: every network of the project is internal, and a
-publisher container is the only container of the run on a network with a route out. Web, API and static-security work that needs the app running uses it; nothing
+publisher container is the only container the sandbox itself creates on a non-internal network (the egress proxy of a staging session sits on `egress_out`, see below). Web, API and static-security work that needs the app running uses it; nothing
 here touches a live target. The Compose app and its images are the project's business: the sandbox runs them as
 they are and changes only how they are named, published and networked.
 
@@ -130,8 +130,9 @@ networks:
   `default` included. The gateway modes are `isolated` (a bridge-driver option that older engines lack), so the host holds no
   address on the bridge and a container on it cannot reach the host's own services either; before it starts anything, `up`
   creates and removes a labelled probe network with those options and exits 4 when the engine cannot ("this Docker
-  engine cannot isolate the gateway of an internal network"). After `compose up` each network of the project (found by the
-  Compose label) is inspected and `up` exits 4 and tears down unless it is internal and has no gateway. A project network
+  engine cannot isolate the gateway of an internal network"). After `compose up` each network that a container of the project is on (read from `docker
+  inspect` of the containers that carry the Compose label, so a network with an explicit `name:` is included) is inspected, and `up`
+  exits 4 and tears down unless it is internal and has no gateway, or when the containers or their networks cannot be read. A project network
   named `publish`, or ending in `_publish`, is refused next to the `qa_scan` reservation. Every service joins `qa_scan`
   next to the networks it already had (a service with `network_mode` cannot join networks and is skipped).
 
@@ -144,7 +145,7 @@ a job that dependency in the project's Compose file.
 
 After `up --wait` the sandbox starts the publisher (`publish.py`): a container `qa-<run>-pub` of the pinned `python-slim`
 image (hardened like every tool container) on the run's plain bridge `qa-<run>_publish`, the one network of the run with a
-route out, and the only run container on it. It is started with one `-p 127.0.0.1::<slot>` per service port, so Docker
+route out, and the only container the sandbox itself creates on a non-internal network (the egress proxy of a staging session, on `qa-<run>_egress_out`, is the other container of a run with a route out). It is started with one `-p 127.0.0.1::<slot>` per service port, so Docker
 chooses each host port and publishes it on loopback only, and runs `forwarder.py --listen 0.0.0.0` with one `--map` per
 slot to `<service>:<target port>`. After it started, the publisher is joined to `qa_scan` and every internal network of
 the project, so it finds each service by name (resolved when a connection comes, so a service that restarts is found

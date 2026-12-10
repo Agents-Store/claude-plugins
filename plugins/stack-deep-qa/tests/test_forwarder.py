@@ -49,6 +49,9 @@ class Relay(unittest.TestCase):
         self.assertEqual(forwarder.parse_map("127.0.0.1:%d=my-db.internal:%d" % (49154, 5432)),
                          ("127.0.0.1", 49154, "my-db.internal", 5432))
 
+    def test_parse_map_reads_a_service_name_that_starts_with_an_underscore(self):
+        self.assertEqual(forwarder.parse_map("127.0.0.1:%d=_api.v2:%d" % (49155, 3000)), ("127.0.0.1", 49155, "_api.v2", 3000))
+
     def test_parse_map_refuses_malformed_maps(self):
         for bad in ("", "web:3000", "127.0.0.1:0=web:3000", "127.0.0.1:%d=web:3000" % 70000, "127.0.0.1:%d=web" % 8080,
                     "127.0.0.1:%d=web:0" % 8080, "127.0.0.1:%d=we b:3000" % 8080, "127.0.0.1:%d==web:3000" % 8080,
