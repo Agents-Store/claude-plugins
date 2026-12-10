@@ -4,7 +4,7 @@ Review Focus 1 of the plan, shown on the engine: a scanner reaches a staging hos
 and an IP literal are refused by the proxy (`TCP_DENIED`), a redirect from a listed host to an unlisted one is refused too, a tool that
 ignores its proxy setting has no route, and an internal network gives no way to a port of this host (not even to its would-be gateway
 address). Every target is a name under `example.test` on `fake_staging/compose.yml` (the pinned Juice Shop and two tiny `python-slim`
-servers, started on the run's outbound network and removed with the run); the only listener on this host is a socket the test opens
+servers, started on an internal network of their own, so that no fake host has a route out of Docker, and removed with the run); the only listener on this host is a socket the test opens
 itself on an ephemeral port and closes again. The tests are real runs of the pinned tools; the guard and the proxy are the plugin's own.
 """
 from __future__ import annotations
@@ -36,11 +36,15 @@ def api(live, *args, timeout=1800.0):
 
 
 class Listener:
-    """A short-lived listener of the test on an ephemeral port of this host, closed when the block ends. It accepts and closes."""
+    """A short-lived listener of the test on an ephemeral port of one address of this host (the one the probe targets, never every
+    interface: this server has public ones), closed when the block ends. It accepts and closes."""
+
+    def __init__(self, address):
+        self.address = address
 
     def __enter__(self):
         self.sock = socket.socket()
-        self.sock.bind(("0.0.0.0", 0))
+        self.sock.bind((self.address, 0))
         self.sock.listen(8)
         self.port = self.sock.getsockname()[1]
         self.accepted = 0
@@ -134,8 +138,8 @@ class Network(unittest.TestCase):
         return fake
 
     def address_of(self, live, service):
-        _code, out, _err = harness.docker("inspect", "--format", "{{(index .NetworkSettings.Networks \"%s\").IPAddress}}"
-                                          % egress.network_out(live.run_id), "%s-%s-1" % ("qa-%s-staging" % live.run_id, service))
+        _code, out, _err = harness.docker("inspect", "--format", "{{(index .NetworkSettings.Networks \"qa-%s_fake\").IPAddress}}"
+                                          % live.run_id, "%s-%s-1" % ("qa-%s-staging" % live.run_id, service))
         return out.strip()
 
     def proxy_lines(self, live, wanted, seconds=20.0):
@@ -168,9 +172,10 @@ class Network(unittest.TestCase):
         live = harness.project(self)
         fake = self.staging(live)
         staging_ip = self.address_of(live, "staging")
-        self.assertTrue(staging_ip, "the staging container has no address on the outbound network")
+        self.assertTrue(staging_ip, "the staging container has no address on the fake network")
         # the proxy lists the staging host and its port, nothing else
         started = egress.start(live.root, live.run_id, [egress.Allowed(harness.STAGING_HOST, STAGING_PORT)], lock=self.lock)
+        self.assertTrue(fake.attach())
         proxy = ["--proxy", started.proxy_url]
         results = {}
         code, out = self.hurl(live, started.network, "listed.hurl",
@@ -193,7 +198,7 @@ class Network(unittest.TestCase):
                               "--noproxy", "*")
         results["the same request with the proxy switched off"] = code
         self.assertNotEqual(code, 0, "a request that bypassed the proxy succeeded: %s" % out[-300:])
-        self.assertRegex(out, r"(?i)could not resolve|couldn't resolve|name lookup|unreachable|failed to connect|connection")
+        self.assertIn("(6) Could not resolve host: %s" % harness.STAGING_HOST, out)           # the scanner network has no name for it either
         lines = self.proxy_lines(live, ["TCP_MISS/200", "other.example.test", staging_ip, ":8080"])
         denied = [l for l in lines if "TCP_DENIED/403" in l]
         for needle in (harness.OTHER_HOST, staging_ip, harness.STAGING_HOST + ":8080"):
@@ -201,6 +206,7 @@ class Network(unittest.TestCase):
         self.assertTrue(any("TCP_MISS/200" in l and harness.STAGING_HOST in l for l in lines), lines)
         # a redirect from a listed host to an unlisted host and to an IP literal: the proxy refuses the second hop
         again = egress.start(live.root, live.run_id, [egress.Allowed(harness.OTHER_HOST, 8080)], lock=self.lock)
+        self.assertTrue(fake.attach())
         for label, target in (("to the unlisted staging host", "http://%s:%d/" % (harness.STAGING_HOST, STAGING_PORT)),
                               ("to an IP literal", "http://%s:%d/" % (staging_ip, STAGING_PORT))):
             code, out = self.hurl(live, again.network, "redirect.hurl",
@@ -223,7 +229,7 @@ class Network(unittest.TestCase):
     def test_scanner_cannot_reach_a_host_port(self):
         """L61: the gateway is isolated, so there is no gateway address to test; the probe uses the addresses a container could use to
         reach this host (its own address, the default bridge's gateway, and the would-be gateway of the scanner network), with a
-        listener that this test started and that answers on all of them."""
+        listener that this test started on this host's own address (and only on it)."""
         live = harness.session(self)
         harness.with_staging(live)
         fake = self.staging(live)
@@ -247,7 +253,7 @@ class Network(unittest.TestCase):
             print("%s: no gateway in the address configuration; %s is held by %s" % (
                 label, would_be, ("the container " + holders[would_be]) if would_be in holders else "no container (and not the host)"))
             self.assertTrue(would_be not in holders or holders[would_be].startswith("qa-%s" % live.run_id), holders)
-        with Listener() as listener:
+        with Listener(host) as listener:
             port = listener.port
             # the listener answers from this host itself. A container on an ordinary bridge network cannot reach it either on this
             # server (the host firewall drops what a container sends to the host), so that is no control for the network: the
@@ -275,6 +281,7 @@ class Network(unittest.TestCase):
             for pair in ("%s:%d" % (host, port), "%s:%d" % (shown["egress_in"][1], port)):
                 code, out = self.hurl(live, started.network, "host.hurl", "GET http://%s/\nHTTP 200\n" % pair, "--noproxy", "*")
                 self.assertNotEqual(code, 0, out[-300:])
+                self.assertRegex(out, r"\(7\) Failed to connect to %s after [0-9] ms" % re.escape(pair))        # at once: no route, no timeout
                 print("hurl (proxy off) on egress_in to %-22s exit %d" % (pair, code))
             # and through the proxy: the proxy refuses a destination it does not list, this host's address included
             code, out = self.hurl(live, started.network, "viaproxy.hurl", "GET http://%s:%d/\nHTTP 403\n" % (host, port), "--proxy", started.proxy_url)
@@ -385,6 +392,7 @@ class Network(unittest.TestCase):
         harness.with_staging(live)
         fake = self.staging(live)
         egress.start(live.root, live.run_id, [egress.Allowed(harness.STAGING_HOST, STAGING_PORT)], lock=self.lock)
+        self.assertTrue(fake.attach())
         before = live.labelled()
         self.assertTrue(before["containers"] and before["networks"], before)
         print("before down: %d containers, %d networks carry the run label" % (len(before["containers"]), len(before["networks"])))
@@ -400,6 +408,74 @@ class Network(unittest.TestCase):
                      ["volume", "ls", "--filter", "label=%s=%s" % (provision.RUN_LABEL, live.run_id), "-q"]):
             self.assertEqual(harness.docker(*argv)[1].strip(), "", argv)
         print("after down: no container, network or volume carries the run label")
+
+    def test_down_alone_removes_everything_the_run_created(self):
+        """Everything the plugin's own commands create for a run, plus a labelled volume and a labelled tool container, exists before
+        `sandbox.py down` and is gone after `down` alone (no harness cleanup in between); then the temporary project folder goes with the
+        harness's own cleanup. The fake staging hosts are not part of this: they are a Compose project of the harness, and its
+        `Staging.down` is the harness's job (`test_nothing_is_left_after_down`, the failing test below)."""
+        harness.ensure_demo_images()
+        live = harness.project(self)
+        run = live.run_id
+        compose = (
+            "services:\n  web:\n    image: %s\n    pull_policy: never\n    command: [\"python3\", \"-c\", %s]\n    ports:\n"
+            "      - \"8080\"\n    volumes:\n      - data:%s\nvolumes:\n  data:\n    labels:\n      %s: \"%s\"\n"
+            % (provision.image_ref("python-slim", self.lock), json.dumps(harness.REDIRECTOR), "/".join(("", "mnt", "demo")), provision.RUN_LABEL, run))
+        (live.root / "volume.yml").write_text(compose, encoding="utf-8")
+        done = live.sandbox("up", "--run", run, "--compose", "volume.yml", timeout=600.0)
+        self.assertEqual(done.returncode, 0, done.stderr[-600:])
+        egress.start(live.root, run, [egress.Allowed(harness.STAGING_HOST, STAGING_PORT)], lock=self.lock)
+        argv = provision.docker_argv("python-slim", ["-c", "import time; time.sleep(600)"], lock=self.lock, entrypoint="python3", detach=True,
+                                     labels={provision.RUN_LABEL: run, harness.sandbox.TOOL_LABEL: "python-slim"})
+        code, _out, err = provision.run_command(argv, timeout=60.0)
+        self.assertEqual(code, 0, err[-300:])
+        before = live.labelled()
+        print("before down: %s" % {k: len(v) for k, v in before.items()})
+        self.assertEqual(len(before["volumes"]), 1, before)
+        self.assertTrue(any(n.endswith("-web-1") for n in before["containers"]), before)
+        self.assertTrue(any(n.endswith("-fwd") for n in before["containers"]), before)
+        self.assertTrue(any(n.endswith("-egress") for n in before["containers"]), before)
+        self.assertEqual(len(harness.sandbox.tool_containers(live.root, run, tool="python-slim")), 1)
+        self.assertTrue(any(n.endswith("_egress_in") for n in before["networks"]) and any(n.endswith("_egress_out") for n in before["networks"]), before)
+        done = live.sandbox("down", "--run", run)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(live.labelled(), {"containers": [], "networks": [], "volumes": []})
+        print("after down alone: no container, network or volume carries the run label")
+        self.assertTrue(live.root.exists())
+        self.doCleanups()                                                     # the harness's own cleanup: the temporary folder
+        self.assertFalse(live.root.exists(), "the temporary project folder is still there")
+        print("after the cleanup: the temporary project folder is gone")
+
+    def test_a_test_that_fails_midway_still_leaves_nothing(self):
+        """P18: a test that raises after it started the fake hosts, the proxy and a tool container still removes every object by label
+        and its folder. The failing test is a real test case run by a nested runner."""
+        captured = {}
+        outer = self
+
+        class Failing(unittest.TestCase):
+            def test_it(self):
+                live = harness.project(self)
+                captured["run"], captured["root"] = live.run_id, live.root
+                harness.with_staging(live)
+                fake = harness.Staging(live)
+                fake.up()
+                egress.start(live.root, live.run_id, [egress.Allowed(harness.STAGING_HOST, STAGING_PORT)], lock=outer.lock)
+                argv = provision.docker_argv("python-slim", ["-c", "import time; time.sleep(600)"], lock=outer.lock, entrypoint="python3",
+                                             detach=True, labels={provision.RUN_LABEL: live.run_id, harness.sandbox.TOOL_LABEL: "python-slim"})
+                provision.run_command(argv, timeout=60.0)
+                captured["before"] = live.labelled()
+                self.fail("on purpose, midway")
+
+        import io
+        result = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(unittest.defaultTestLoader.loadTestsFromTestCase(Failing))
+        self.assertEqual((len(result.failures), len(result.errors)), (1, 0))
+        self.assertIn("on purpose", result.failures[0][1])
+        before = captured["before"]
+        print("when the test failed: %s were labelled" % {k: len(v) for k, v in before.items()})
+        self.assertTrue(before["containers"] and before["networks"], before)
+        self.assertEqual(harness.labelled_objects(captured["run"]), {"containers": [], "networks": [], "volumes": []})
+        self.assertFalse(captured["root"].exists())
+        print("after the failure: no container, network or volume carries the run label, and the folder is gone")
 
 
 if __name__ == "__main__":

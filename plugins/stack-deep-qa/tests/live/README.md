@@ -64,7 +64,7 @@ the sandbox reset), Schemathesis with two peers on a description with and withou
 
 `test_live_network.py` runs the scanner network with the real tools on fake hosts that exist only inside Docker
 (`fake_staging/compose.yml`: the pinned Juice Shop as `staging.example.test`, a reflecting page `xss.example.test` and a redirecting
-`other.example.test`, on the run's outbound network): the proxy lets the listed host through and refuses an unlisted host, an IP literal,
+`other.example.test`, on an internal network of their own, to which the harness connects the run's proxy): the proxy lets the listed host through and refuses an unlisted host, an IP literal,
 another port and a redirect to either; a tool with its proxy switched off has no route; no scanner network reaches a port of this host (the
 test opens its own listener on an ephemeral port); Schemathesis, Hurl, CATS, ZAP, Nuclei and dalfox each scan the fake staging host
 through the proxy; and `sandbox.py down` leaves nothing with the run label. The proxy of a staging run is removed when its scan ends, so the

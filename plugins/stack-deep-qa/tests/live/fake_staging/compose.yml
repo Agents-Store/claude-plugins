@@ -1,5 +1,6 @@
-# Three fake hosts for the live suite, each reachable only by name on the run's outbound network (`qa-<run>_egress_out`, which
-# the harness creates first and names in DQ_NET_OUT). None of them publishes a port: the proxy of the run is the only way in.
+# Three fake hosts for the live suite, each reachable only by name on an internal network of their own (`qa-<run>_fake`, which the
+# harness creates first, with the run label, and names in DQ_NET): no fake host has a route out of Docker. None of them publishes a
+# port: the proxy of the run, which the harness connects to that network, is the only way in.
 #
 #   staging.example.test:3000  OWASP Juice Shop, pinned by digest  (the staging host the scanners are asked to test)
 #   xss.example.test:8080      the harness's tiny reflecting page   (python-slim; /raw writes `q` as it came, /safe escapes it)
@@ -63,4 +64,4 @@ services:
 networks:
   out:
     external: true
-    name: ${DQ_NET_OUT}
+    name: ${DQ_NET}

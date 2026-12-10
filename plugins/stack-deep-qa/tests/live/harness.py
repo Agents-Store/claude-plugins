@@ -265,21 +265,25 @@ def with_staging(live: "LiveSession", *, env: str = "local", classes: Sequence[s
 
 
 class Staging:
-    """The fake staging hosts of `fake_staging/compose.yml`, started on the run's outbound network (`qa-<run>_egress_out`, created
-    here with the run label exactly as the egress proxy would create it, so the proxy reuses it) and removed by `down`.
+    """The fake staging hosts of `fake_staging/compose.yml`, on their own `--internal` network `qa-<run>_fake` (labelled with the run),
+    so that no fake host, Juice Shop included, has a route out of Docker.
 
-    A real staging host is not attached to the proxy's network, but a fake one has to be: the proxy's own route out leads to it.
-    The network therefore outlives each scan's `egress.stop` (which cannot remove a network that a container still uses and says so
-    on stderr); `down` removes the hosts first, so that the run's `sandbox.py down` can remove the network."""
+    A real staging host is somewhere the proxy's outbound network leads to. Here the proxy has to be given a way to the fake hosts:
+    `attach` connects the run's proxy container to the fake network, and a small watcher thread (started by `up`, stopped by `down`)
+    does it for every proxy a wrapper starts, within a fraction of a second of its creation and before Squid answers. The proxy's own
+    outbound network is the ordinary one that `egress.start` creates and `egress.stop` removes, as in a real run. (A pre-existing internal
+    outbound network is refused by `egress.start`: the proxy needs one with a route out, so the fake hosts cannot live there.)"""
 
     def __init__(self, live: "LiveSession") -> None:
         self.live = live
         self.project = "qa-%s-staging" % live.run_id
-        self.network = egress.network_out(live.run_id)
+        self.network = "qa-%s_fake" % live.run_id
+        self._stop = None
+        self._watcher = None
 
     def env(self) -> Dict[str, str]:
         lock = provision.load_lock()
-        return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "DQ_RUN": self.live.run_id, "DQ_NET_OUT": self.network,
+        return {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "DQ_RUN": self.live.run_id, "DQ_NET": self.network,
                 "DQ_JUICE_IMAGE": image_ref("juice-shop"), "DQ_PY_IMAGE": provision.image_ref("python-slim", lock),
                 "DQ_XSS_CODE": XSS_SERVER, "DQ_REDIRECT_CODE": REDIRECTOR}
 
@@ -287,15 +291,41 @@ class Staging:
         return provision.run_command(["docker", "compose", "-p", self.project, "-f", str(STAGING_COMPOSE), *args], env=self.env(),
                                      cwd=str(self.live.root), timeout=timeout)
 
+    def attach(self) -> bool:
+        """Connect the run's proxy container to the fake network when it is not yet; True when it is connected after the call."""
+        name = egress.proxy_name(self.live.run_id)
+        code, out, _err = docker("inspect", "--format", "{{json .NetworkSettings.Networks}}", name, timeout=20.0)
+        if code != 0:
+            return False
+        if self.network in out:
+            return True
+        docker("network", "connect", self.network, name, timeout=30.0)          # the watcher may have won the race: look again
+        code, out, _err = docker("inspect", "--format", "{{json .NetworkSettings.Networks}}", name, timeout=20.0)
+        return code == 0 and self.network in out
+
+    def _watch(self) -> None:
+        while not self._stop.is_set():
+            self.attach()
+            self._stop.wait(0.15)
+
     def up(self) -> None:
+        import threading
         ensure_demo_images()
-        code, _out, err = docker("network", "create", "--label", "%s=%s" % (provision.RUN_LABEL, self.live.run_id), self.network)
+        code, _out, err = docker("network", "create", "--internal", "--label", "%s=%s" % (provision.RUN_LABEL, self.live.run_id), self.network)
         if code != 0:
             raise AssertionError("cannot create %s: %s" % (self.network, err.strip()[-300:]))
         self.live.test.addCleanup(self.down)
         code, _out, err = self.compose("up", "-d", "--quiet-pull")
         if code != 0:
             raise AssertionError("the fake staging hosts did not start: %s" % err.strip()[-600:])
+        self._stop = threading.Event()
+        self._watcher = threading.Thread(target=self._watch, daemon=True)
+        self._watcher.start()
+        info = json.loads(docker("network", "inspect", self.network)[1])[0]
+        assert info["Internal"], "the fake network must be internal"
+        _code, routes, _err = docker("exec", "%s-xss-1" % self.project, "python3", "-c",
+                                     "print(sum(1 for l in open('/proc/net/route').read().splitlines()[1:] if l.split()[1] == '00000000'))")
+        assert routes.strip() == "0", "a fake host has a default route: %r" % routes
         deadline = time.monotonic() + 180.0
         while time.monotonic() < deadline:
             if self.get(STAGING_BASE + "/rest/admin/application-version")[0] == 200:
@@ -304,10 +334,14 @@ class Staging:
         raise AssertionError("the fake staging host did not answer within 180 seconds")
 
     def down(self) -> None:
+        if self._stop is not None:
+            self._stop.set()
+            self._watcher.join(timeout=10.0)
+            self._stop = None
         self.compose("down", "-v", "--remove-orphans", timeout=300.0)
 
     def get(self, url: str, *, network: Optional[str] = None) -> Tuple[int, str]:
-        """GET `url` from a labelled, capped `python-slim` client on the outbound network (or `network`): `(status, body)`, status 0 on
+        """GET `url` from a labelled, capped `python-slim` client on the fake network (or `network`): `(status, body)`, status 0 on
         no answer. It is the harness's own client, never a scanner."""
         lock = provision.load_lock()
         code = ("import sys, urllib.request, urllib.error\n"
@@ -384,6 +418,17 @@ class ProxyLog:
         return [line for line in self.lines if all(n in line for n in needles)]
 
 
+def labelled_objects(run_id: str) -> Dict[str, List[str]]:
+    """The containers, networks and volumes (names) that carry the label of run `run_id`."""
+    found: Dict[str, List[str]] = {}
+    for kind, args in (("containers", ["ps", "-a", "--format", "{{.Names}}"]),
+                       ("networks", ["network", "ls", "--format", "{{.Name}}"]),
+                       ("volumes", ["volume", "ls", "--format", "{{.Name}}"])):
+        _code, out, _err = docker(*args, "--filter", "label=%s=%s" % (provision.RUN_LABEL, run_id))
+        found[kind] = [line for line in out.split() if line]
+    return found
+
+
 class LiveSession:
     """A temporary project, one run, and (when asked) the demo sandbox of that run."""
 
@@ -438,13 +483,7 @@ class LiveSession:
 
     def labelled(self) -> Dict[str, List[str]]:
         """What still carries this run's label: containers, networks, volumes (names)."""
-        found: Dict[str, List[str]] = {}
-        for kind, args in (("containers", ["ps", "-a", "--format", "{{.Names}}"]),
-                           ("networks", ["network", "ls", "--format", "{{.Name}}"]),
-                           ("volumes", ["volume", "ls", "--format", "{{.Name}}"])):
-            _code, out, _err = docker(*args, "--filter", "label=%s=%s" % (provision.RUN_LABEL, self.run_id))
-            found[kind] = [line for line in out.split() if line]
-        return found
+        return labelled_objects(self.run_id)
 
     def cleanup(self) -> None:
         for argv in (["down", "--run", self.run_id],):

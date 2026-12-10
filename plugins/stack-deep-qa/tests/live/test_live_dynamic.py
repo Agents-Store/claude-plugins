@@ -139,7 +139,9 @@ class ZapDynamic(unittest.TestCase):
         self.assertGreater(sampler.samples, 3, "the sampler saw no ZAP container")
         self.assertLessEqual(sampler.cpu, 4.2)                               # `--cpus 4`
         self.assertLess(sampler.memory, 8 * 1024)                            # `--memory 8g`
-        self.assertLess(sampler.used["/zap-home"], sampler.limit.get("/zap-home", 512) * 0.9, "the home memory folder is nearly full")
+        self.assertIn("/zap-home", sampler.limit, "`docker exec df` never answered for the home memory folder: nothing was measured")
+        self.assertGreater(sampler.used["/zap-home"], 0)
+        self.assertLess(sampler.used["/zap-home"], sampler.limit["/zap-home"] * 0.9, "the home memory folder is nearly full")
         found = dast_import.candidates("zap", folder, run_dir=live.runs_dir())
         self.assertGreater(len(found["candidates"]), 0)
         print("candidates: %d (%s)" % (len(found["candidates"]), ", ".join(sorted({c["oracle"] for c in found["candidates"]}))[:200]))
@@ -261,22 +263,29 @@ class Confirm(unittest.TestCase):
 
 class Doctor(unittest.TestCase):
     def test_the_doctor_lists_the_images_and_probes_firefox(self):
-        """L350: `image_listing` on the real engine, the zap row with its Firefox probe, and the gateway isolation probe."""
+        """L350: `image_listing` on the real engine finds the digest-pulled images, so the doctor's rows read "image present" (before the
+        `-a` fix they read "image not pulled" for the same images), the zap row carries its Firefox probe, and the gateway probe is ok."""
         harness.require_live(self)
         live = harness.project(self)
         done = live.script(DEEPQA / "doctor.py", "--format", "json", timeout=600.0)
         self.assertEqual(done.returncode, 0, done.stderr[-500:])
-        report = json.loads(done.stdout)
-        rows = report.get("rows") or report.get("checks") or report
-        text = json.dumps(report)
-        for needle in ("Firefox", "gateway"):
-            self.assertIn(needle, text, needle)
+        checks = json.loads(done.stdout)["checks"]
         listing = provision.image_listing(provision.RUNNER)
-        print("provision.image_listing on this engine: %s" % (type(listing).__name__ + " with %d entries" % len(listing) if listing else listing))
-        self.assertTrue(listing, "image_listing returned nothing on an engine that has the pinned images")
-        found = re.search(r"Firefox [0-9]+[^\"]*", text)
-        print("doctor: %s" % (found.group(0)[:120] if found else "no Firefox note"))
-        self.assertIsNotNone(found, text[:600])
+        print("provision.image_listing on this engine: %d entries" % len(listing or []))
+        lock = provision.load_lock()
+        for tool in ("zap", "squid", "python-slim"):
+            self.assertIn(provision.image_ref(tool, lock), listing, "%s is on the engine but not in the listing" % tool)
+        for row, tool in (("zap", "zap"), ("egress", "squid")):
+            print("doctor %s: %s: %s" % (row, checks[row]["status"], checks[row]["detail"]))
+            self.assertEqual(checks[row]["status"], "ok", checks[row])
+            self.assertIn("image present", checks[row]["detail"])
+        self.assertRegex(checks["zap"]["detail"], r"Firefox [0-9]+ in the image")
+        missing = checks["tools"]["detail"]
+        print("doctor tools: %s" % missing)
+        names = re.findall(r"[a-z0-9-]+", missing.split("not installed:", 1)[1].split("(provision.py")[0])
+        for tool in ("zap", "squid", "python-slim", "nuclei", "dalfox", "hurl"):
+            self.assertNotIn(tool, names, "the doctor lists %s as not installed" % tool)
+        self.assertEqual(checks["gateway_isolation"]["status"], "ok", checks["gateway_isolation"])
         self.assertEqual(live.labelled(), {"containers": [], "networks": [], "volumes": []})
 
 
@@ -324,7 +333,9 @@ class RoleMatrix(unittest.TestCase):
             lines = [l for l in text.splitlines() if l.startswith("{")]
             return json.loads(lines[-1]) if lines else {}
 
-    def test_role_matrix_on_juice_shop(self):
+    def prepare(self):
+        """Two real users with a basket item each, their tokens in the environment of the scripts, and the OpenAPI description of the
+        two operations the tests use; returns the facts the tests need."""
         live = self.live
         shopper, shopper_basket, shopper_item = self.sign_up("shopper")
         neighbour, neighbour_basket, neighbour_item = self.sign_up("neighbour")
@@ -339,16 +350,82 @@ class RoleMatrix(unittest.TestCase):
                                                                                 "schema": {"type": "integer"}}],
                                                                 "responses": {"200": {"description": "deleted"}}}}}}
         (live.root / "matrix-spec.json").write_text(json.dumps(spec), encoding="utf-8")
+        return {"spec": spec, "tokens": (shopper, neighbour), "baskets": {"shopper": shopper_basket, "neighbour": neighbour_basket},
+                "items": {"shopper": shopper_item, "neighbour": neighbour_item}}
+
+    def no_token_anywhere(self, tokens):
+        for path in self.live.runs_dir().rglob("*"):
+            if path.is_file():
+                text = path.read_text(errors="replace")
+                for token in tokens:
+                    self.assertNotIn(token, text, path.name)
+
+    def test_role_matrix_on_juice_shop(self):
+        live = self.live
+        facts = self.prepare()
         code, out, err = self.matrix("build", "--run", live.run_id, "--spec", "matrix-spec.json")
         self.assertEqual(code, 0, err)
-        for role, basket, item in (("shopper", shopper_basket, shopper_item), ("neighbour", neighbour_basket, neighbour_item)):
-            for operation, ident in (("GET /rest/basket/{id}", basket), ("DELETE /api/BasketItems/{id}", item)):
-                code, _out, err = self.matrix("own", "--run", live.run_id, "--role", role,
-                                              "--operation", operation, "--id", ident)
+        for role in ("shopper", "neighbour"):
+            for operation, ident in (("GET /rest/basket/{id}", facts["baskets"][role]), ("DELETE /api/BasketItems/{id}", facts["items"][role])):
+                code, _out, err = self.matrix("own", "--run", live.run_id, "--role", role, "--operation", operation, "--id", ident)
                 self.assertEqual(code, 0, err)
-        # Schemathesis with the two peers. L129: Juice Shop's own description has no OpenAPI links, so there is nothing to follow
-        # and the stateful phase, where the BOLA check lives, does not run. The second description adds the one link a real API
-        # would have (the created basket item names the basket that a read of the basket asks for).
+        status, _body = live.fetch(self.base + "/rest/basket/" + facts["baskets"]["shopper"], headers={"Authorization": "Bearer " + facts["tokens"][1]})
+        print("direct request: the neighbour reads the shopper's basket -> HTTP %d" % status)
+        self.assertEqual(status, 200)
+        # the matrix: reads
+        code, out, err = self.matrix("run", "--run", live.run_id, "--base", self.base)
+        self.assertEqual(code, 0, err[-600:])
+        print("matrix run (reads): %s" % {k: out.get(k) for k in ("counts", "writes", "notes", "coverage")})
+        results = json.loads((live.runs_dir() / "api" / "matrix" / "results.json").read_text())
+        rows = results["cells"] if "cells" in results else results.get("rows", [])
+        outcomes = {(row["operation"], row["actor"], row["owner"]): (row.get("outcome"), row.get("status"), row.get("owner_status"))
+                    for row in rows}
+        for key, value in sorted(outcomes.items(), key=str):
+            print("cell %-26s actor %-10s owner %-10s %s" % (key[0], key[1], key[2], value))
+        read = {k: v for k, v in outcomes.items() if k[0] == "GET /rest/basket/{id}"}
+        self.assertEqual(len(read), 6)                                       # three actors, two owners
+        for (_operation, actor, owner), (outcome, status, owner_status) in read.items():
+            if actor == owner:
+                self.assertEqual(outcome, "ok", "the owner's own access was counted as a finding")
+                continue
+            self.assertEqual(owner_status, 200)                              # the owner's own request was served
+            if actor == "anonymous":
+                self.assertEqual((outcome, status), ("ok", 401), "an anonymous cell sends no credential and is refused")
+            else:
+                self.assertEqual(outcome, "leak" if status == 200 else "ok")
+        self.assertEqual(sorted(k[1:] for k, v in read.items() if v[0] == "leak"), [("neighbour", "shopper"), ("shopper", "neighbour")],
+                         "Juice Shop serves a basket to another signed-in user")
+        # the excerpts come from Hurl's stored response bodies (L293: `calls[].response.body` is a `store/` file name). The body that
+        # Juice Shop sent for a basket names the basket it is: the owner's response and the actor's both carry the owner's basket id.
+        evidence = {}
+        for path in (live.runs_dir() / "evidence" / "api" / "role-matrix").glob("*.json"):
+            document = json.loads(path.read_text())
+            evidence[(document["actor"], document["owner"])] = document
+        self.assertEqual(sorted(evidence), [("neighbour", "shopper"), ("shopper", "neighbour")])
+        for (actor, owner), document in evidence.items():
+            wanted = '{"status":"success","data":{"id":%s,' % facts["baskets"][owner]
+            for who in ("owner_response", "actor_response"):
+                self.assertTrue(document[who]["content"].startswith(wanted), (actor, owner, who, document[who]["content"][:60]))
+        print("matrix evidence: %d files, each response excerpt is the owner's basket as Hurl stored it" % len(evidence))
+        # writes: each is followed by a reset, which keeps the pinned ports (L293)
+        before = live.env_json()["services"]
+        code, out, err = self.matrix("run", "--run", live.run_id, "--base", self.base, "--writes")
+        print("matrix run (--writes): exit %d, %s" % (code, {k: out.get(k) for k in ("counts", "writes")}))
+        self.assertEqual(code, 0, err[-800:])
+        after = live.env_json()["services"]
+        self.assertEqual(after, before, "the sandbox reset moved a pinned port")
+        live.wait_http(live.url("shop", 3000))
+        self.assertEqual(sandbox.tool_containers(live.root, live.run_id), [])
+        self.no_token_anywhere(facts["tokens"])
+
+    def test_schemathesis_with_two_peers_on_a_description_with_and_without_a_link(self):
+        """L129 and L293: without an OpenAPI link Schemathesis does not run its stateful phase, which is where its BOLA check lives; with one
+        the phase runs. A BOLA failure names the peer that was served as `actor`: when the run reports none, the second half of this test
+        is skipped with that reason (it is unproven, not passed), after everything that did hold was asserted."""
+        live = self.live
+        facts = self.prepare()
+        spec, shopper_basket = facts["spec"], facts["baskets"]["shopper"]
+        found_bola = []
         for name, links in (("matrix-spec.json", False), ("links-spec.json", True)):
             if links:
                 spec["paths"]["/api/BasketItems"] = {"post": {
@@ -380,50 +457,13 @@ class RoleMatrix(unittest.TestCase):
                 self.assertEqual(bola, [])
             else:
                 self.assertIn("API Links:", log)                                  # the link is covered: the stateful phase really ran
-                served = sorted({c.get("actor") for c in bola})
-                print("schemathesis BOLA candidates: %d, actor (the served peer, from failure.case_id): %s" % (len(bola), served))
-                self.assertTrue(all(c.get("actor") in ("shopper", "neighbour") for c in bola), bola[:1])
-        status, _body = live.fetch(self.base + "/rest/basket/" + shopper_basket, headers={"Authorization": "Bearer " + neighbour})
-        print("direct request: the neighbour reads the shopper's basket -> HTTP %d" % status)
-        # the matrix: reads
-        code, out, err = self.matrix("run", "--run", live.run_id, "--base", self.base)
-        self.assertEqual(code, 0, err[-600:])
-        print("matrix run (reads): %s" % {k: out.get(k) for k in ("counts", "writes", "notes", "coverage")})
-        results = json.loads((live.runs_dir() / "api" / "matrix" / "results.json").read_text())
-        rows = results["cells"] if "cells" in results else results.get("rows", [])
-        outcomes = {(row["operation"], row["actor"], row["owner"]): (row.get("outcome"), row.get("status"), row.get("owner_status"))
-                    for row in rows}
-        for key, value in sorted(outcomes.items(), key=str):
-            print("cell %-26s actor %-10s owner %-10s %s" % (key[0], key[1], key[2], value))
-        read = {k: v for k, v in outcomes.items() if k[0] == "GET /rest/basket/{id}"}
-        self.assertEqual(len(read), 6)                                       # three actors, two owners
-        for (_operation, actor, owner), (outcome, status, owner_status) in read.items():
-            if actor == owner:
-                self.assertEqual(outcome, "ok", "the owner's own access was counted as a finding")
-                continue
-            self.assertEqual(owner_status, 200)                              # the owner's own request was served
-            if actor == "anonymous":
-                self.assertEqual((outcome, status), ("ok", 401), "an anonymous cell sends no credential and is refused")
-            else:
-                self.assertEqual(outcome, "leak" if status == 200 else "ok")
-        self.assertEqual(sorted(k[1:] for k, v in read.items() if v[0] == "leak"), [("neighbour", "shopper"), ("shopper", "neighbour")],
-                         "Juice Shop serves a basket to another signed-in user")
-        # the excerpt of the response comes from Hurl's stored body (L293: `calls[].response.body` is a `store/` file name)
-        evidence = sorted((live.runs_dir() / "evidence" / "api" / "role-matrix").glob("*.json"))
-        self.assertTrue(evidence)
-        text = evidence[0].read_text()
-        print("matrix evidence file: %s, %d bytes, has a response excerpt: %s" % (evidence[0].name, len(text), '"content"' in text or "excerpt" in text))
-        print("evidence excerpt: %s" % re.sub(r"\s+", " ", text)[:360])
-        self.assertRegex(text, r"(?i)success|Products|basket|status")
-        # writes: each is followed by a reset, which keeps the pinned ports (L293)
-        before = live.env_json()["services"]
-        code, out, err = self.matrix("run", "--run", live.run_id, "--base", self.base, "--writes")
-        print("matrix run (--writes): exit %d, %s" % (code, {k: out.get(k) for k in ("counts", "writes", "resets")}))
-        self.assertEqual(code, 0, err[-800:])
-        after = live.env_json()["services"]
-        self.assertEqual(after, before, "the sandbox reset moved a pinned port")
-        live.wait_http(live.url("shop", 3000))
-        self.assertEqual(sandbox.tool_containers(live.root, live.run_id), [])
+                found_bola = bola
+        self.no_token_anywhere(facts["tokens"])
+        if not found_bola:
+            self.skipTest("Schemathesis 4.34.4 reported no BOLA failure on Juice Shop with a link (its stateful phase ended on the first server "
+                          "error): `auth_identity` via `failure.case_id` is unproven live (LEDGER item L293)")
+        self.assertTrue(all(c.get("actor") in ("shopper", "neighbour") for c in found_bola), found_bola[:1])
+        print("schemathesis BOLA candidates: %d, actor (the served peer): %s" % (len(found_bola), sorted({c["actor"] for c in found_bola})))
 
     def api(self, *args):
         done = self.live.script(API / "api_cmd.py", *args, timeout=1800.0)
