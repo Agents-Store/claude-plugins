@@ -385,7 +385,7 @@ class RunFolders(unittest.TestCase):                                           #
 
     def test_removing_or_moving_the_project_itself_asks(self):
         for command in ("rm -rf .", "rm -rf ..", "rm -rf " + str(self.proj), "mv . /tmp/gone", "mv " + str(self.proj) + " /tmp/gone", "rm -rf ./",
-                        "rm -rf " + str(self.proj.parent), "rm -rf /"):
+                        "rm -rf " + str(self.proj.parent), "rm -rf " + os.sep):
             self.assertEqual(permission(event_for("Bash", self.proj, command=command)), "ask", command)
         self.assertIsNone(permission(event_for("Bash", self.proj, command="cp -a . /tmp/backup")))
         self.assertIsNone(permission(event_for("Bash", self.proj, command="rm -rf /tmp/other-project")))
