@@ -7,7 +7,7 @@
     "docx": "^9.16.2",
     "pdf-parse": "^2.4.5",
     "pdfkit": "^0.21.0",
-    "playwright": "^1.65.2",
+    "playwright": "^1.66.0",
     "pptxgenjs": "^4.0.1"
   },
   "engines": {

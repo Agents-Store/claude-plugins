@@ -1,7 +1,7 @@
-# Document generator: the plugin was verified against the scripts package's lock file (LEARNINGS 2026-12-02, version 3.1.9).
+# Document generator: the plugin was verified against the scripts package's lock file (LEARNINGS 2026-12-10, version 3.1.10).
 # pandoc and Typst are system conversion utilities, not packages: they are checked through cli-flags, not here.
 [upstream]
-reviewed = 2026-12-02
+reviewed = 2026-12-10
 [[upstream.source]]
 kind = "npm"
 id = "docx"
@@ -13,7 +13,7 @@ pinned = "0.21.0"
 [[upstream.source]]
 kind = "npm"
 id = "playwright"
-pinned = "1.65.2"
+pinned = "1.66.0"
 [[upstream.source]]
 kind = "npm"
 id = "pptxgenjs"
