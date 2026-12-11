@@ -227,7 +227,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 87)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 88)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -1829,7 +1829,7 @@ class MobileTools(unittest.TestCase):                                           
             for cwd in (None, self.plain, self.root):
                 self.assertEqual(permission(decide_bash(command, cwd=cwd)), "ask", (command, cwd))
                 self.assertEqual(reason(decide_bash(command, cwd=cwd)), SCOPE_MESSAGE, command)
-        for command in ("cat .deep-qa/leases.json", "ls .deep-qa/leases", "grep x .deep-qa/leases.json", "echo x > .deep-qa/leasesx", "echo x > .deep-qa/leases.json.txt",
+        for command in ("cat .deep-qa/leases.json", "grep x .deep-qa/leases.json", "echo x > .deep-qa/leasesx", "echo x > .deep-qa/leases.json.txt",
                         "echo x > .deep-qa/my-leases.json", "echo x > leases.json", "echo x > notes/leases/a"):
             self.assertIsNone(decide_bash(command, cwd=self.plain), command)                  # reads of guarded state are not looked at: see the report
         for tool in ("Write", "Edit", "MultiEdit"):
@@ -1847,9 +1847,18 @@ class MobileTools(unittest.TestCase):                                           
                     "echo x > ~/.local/state/deep-qa/leases/h/x.env", "rm ~/.local/state/deep-qa/leases/h/x.env",
                     "bash -c 'cat ~/.local/state/deep-qa/leases/h/x.env'", "echo a; cat /s/deep-qa/leases/h/x.env", "cat /s/deep-qa/leases/h/x.env | tail", "env A=1 cat /s/deep-qa/leases/x",
                     "python3 -c \"print(open('/s/deep-qa/leases/h/x.env').read())\"", "ssh host cat /s/deep-qa/leases/x", "docker run -v /s/deep-qa/leases/h:/k img",
-                    "echo 'cat /s/deep-qa/leases/h/x.env' | sh", "cat <<EOF\n/s/deep-qa/leases/h/x.env\nEOF", "python3 qa_guard.py run --target app:x --class observe --run R -- cat /s/deep-qa/leases/x")
-    LEASE_QUIET = ("ls ~/.local/state/deep-qa", "cat ~/.local/state/deep-qa/other/x", "cat ~/.local/state/deep-qa/leases", "cat ~/.local/state/other-deep-qa/leasesx/x",
-                   "cat ~/.local/state/deep-qa/lease/x", "cat docs/leases/x", "echo deep-qa leases", "python3 lease.py status --run R", "python3 lease.py --root . sweep")
+                    "echo 'cat /s/deep-qa/leases/h/x.env' | sh", "cat <<EOF\n/s/deep-qa/leases/h/x.env\nEOF", "python3 qa_guard.py run --target app:x --class observe --run R -- cat /s/deep-qa/leases/x",
+                    "grep -r KEY ~/.local/state/deep-qa/leases", "cat ~/.local/state/deep-qa/leases", "cat /s/deep-qa//leases/h/x.env", "cat /s/deep-qa/./leases/h/x.env",
+                    "cat /s/deep-qa/x/../leases/h/x.env", "cat /s/deep-qa///.//leases", "cat /s/y/../deep-qa/leases/h", "cat /s/deep-qa/lease*/h/x.env", "cat /s/deep-qa/[l]eases/h/x.env",
+                    "cat /s/deep-qa/l?ases/h", "ls /s/deep-qa/*", "cat /s/deep-qa/{leases,cache}/h/x.env", "cat /s/deep-qa/leases/../leases/x", "cd ~/.local/state/deep-qa/leases/h && cat x.env",
+                    "cd /s/deep-qa/leases", "pushd /s/deep-qa/leases", "tar cf - /s/deep-qa/leases", "cat --file=/s/deep-qa/leases/h/x.env", "cat -- /s/deep-qa//leases", "rsync -a /s/deep-qa/leases/ /t/",
+                    "cat \"/s/deep-qa/leases/h/x.env\"", "cat '/s/.deep-qa/leases'", "find /s/deep-qa/leases -type f", "cat ${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases",
+                    "cat ${XDG_STATE_HOME:-$HOME/.local/state}/deep-qa//leases//h/x.env", "cat $HOME/.local/state/deep-qa/leases")
+    LEASE_QUIET = ("ls ~/.local/state/deep-qa", "cat ~/.local/state/deep-qa/other/x", "cat ~/.local/state/other-deep-qa/leasesx/x",
+                   "cat ~/.local/state/deep-qa/lease/x", "cat docs/leases/x", "echo deep-qa leases", "cat plugins/stack-deep-qa/leases/x", "ls /s/stack-deep-qa/leases", "cat ~/.local/state/my-deep-qa/leases/x",
+                   "cat ~/.local/state/deep-qa/leases-old/x", "cat ~/.local/state/deep-qa/leasesx", "cat ~/.local/state/deep-qa/other/leases", "cat ~/.local/state/deep-qa/[[[[", "ls .deep-qa/[[[[",
+                   "ls ~/.local/state/deep-qa/" + "x*" * 33, "cat ~/.local/state/deep-qa/zz[ab]", "cat ~/.local/state/deep-qa/x*y", "cat deep-qa.md", "cat /s/deep-qa-leases/x",
+                   "cat /s/deep-qa/leases.json.bak", "cat /s/deep-qa", "cat /s/deep-qa/", "cat a/leases/deep-qa", "python3 lease.py status --run R", "python3 lease.py --root . sweep")
 
     def test_the_lease_key_folder_asks_in_every_folder_for_a_read_or_a_write(self):             # fix round 1: the key file lives outside the project now
         for command in self.LEASE_FOLDER:
@@ -1875,27 +1884,52 @@ class MobileTools(unittest.TestCase):                                           
             self.assertEqual(permission(decide_bash(command, cwd=root)), "ask", command)
         self.assertIsNone(decide_bash("echo x > docs/x.md", cwd=root))
 
-    def test_lease_create_yes_asks_the_human(self):                                # CONSENT; `--y` is refused by the script's own parser (allow_abbrev=False)
+    LEASE_PREFIXES = ("python3 lease.py", "python3 -B lease.py", "python3 /p/skills/deep-qa/scripts/lease.py", "python3 -m lease", "env A=1 python3 lease.py", "uv run lease.py",
+                      "sudo -n python3.12 lease.py", "./lease.py", "cd scripts && python3 lease.py", "echo x | python3 lease.py", "timeout 600 python3 lease.py",
+                      "python3 qa_guard.py run --target http://localhost/ --class observe --run R --surface android -- python3 lease.py")
+
+    @staticmethod
+    def parses(args):
+        import lease
+        with contextlib.redirect_stderr(io.StringIO()):
+            return lease.build_parser().parse_args(args)
+
+    def test_every_lease_command_line_of_a_fixture_parses_with_the_real_parser(self):          # a command line that lease.py refuses proves nothing about the hook
+        found = 0
+        for path in sorted(FIXTURES.glob("*.json")):
+            command = json.loads(path.read_text())["stdin"]["tool_input"].get("command", "")
+            if "lease.py " in command:
+                found += 1
+                self.parses(shlex.split(command.split("lease.py ", 1)[1]))
+        self.assertGreaterEqual(found, 2)
+
+    def test_lease_create_yes_asks_the_human(self):                                # CONSENT; every command line below parses with the real `lease.build_parser()`
         self.assertEqual(guard.CONSENT["lease.py"], "create")
         import lease
         self.assertEqual(lease.CONSENT_SUBCOMMAND, guard.CONSENT["lease.py"])
-        for command in ("python3 lease.py create --run R --surface android --yes", "python3 lease.py --root . create --yes", "python3 -B lease.py create --yes --run R",
-                        "python3 /p/skills/deep-qa/scripts/lease.py create --run R --yes", "python3 -m lease create --run R --yes", "env A=1 python3 lease.py create --yes",
-                        "uv run lease.py create --yes", "sudo -n python3.12 lease.py create --yes", "./lease.py create --yes", "bash -c 'python3 lease.py create --yes'",
-                        "cd scripts && python3 lease.py create --yes", "echo x | python3 lease.py create --yes",
-                        "python3 qa_guard.py run --target http://localhost/ --class observe --run R --surface android -- python3 lease.py create --yes",
-                        "timeout 600 python3 lease.py --root . create --run R --lease L --yes"):
-            out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
-            self.assertEqual(out and out["hookSpecificOutput"]["permissionDecision"], "ask", command)
-            self.assertEqual(reason(out), CONSENT_MESSAGE, command)
-        for command in ("python3 lease.py create --run R", "python3 lease.py status --yes", "python3 lease.py delete --lease L --yes", "python3 lease.py sweep",
-                        "python3 lease.py prepare --run R --lease L --yes", "python3 lease.py create --y", "echo lease.py create --yes", "python3 -m leasing create --yes",
-                        "python3 lease.py --yes create"):
+        consent_args = (["create", "--run", "R", "--surface", "android", "--yes"], ["--root", ".", "create", "--run", "R", "--yes"], ["create", "--yes", "--run", "R"],
+                        ["--root", ".", "create", "--run", "R", "--zone", "fr-par-2", "--ttl-minutes", "240", "--yes"])
+        for args in consent_args:
+            self.assertTrue(self.parses(args).yes, args)
+            for prefix in self.LEASE_PREFIXES:
+                command = prefix + " " + shlex.join(args)
+                out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
+                self.assertEqual(out and out["hookSpecificOutput"]["permissionDecision"], "ask", command)
+                self.assertEqual(reason(out), CONSENT_MESSAGE, command)
+            command = "bash -c " + shlex.quote("python3 lease.py " + shlex.join(args))
+            self.assertEqual(reason(guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})), CONSENT_MESSAGE, command)
+        quiet_args = (["create", "--run", "R"], ["status", "--lease", "L"], ["status"], ["delete", "--lease", "L", "--yes"], ["sweep"], ["--root", ".", "sweep", "--delete"],
+                      ["prepare", "--run", "R", "--lease", "L", "--surface", "android"], ["offers"], ["offers", "--zone", "fr-par-2"], ["delete", "--lease", "L"])
+        for args in quiet_args:
+            self.parses(args)
+            for prefix in self.LEASE_PREFIXES[:4]:
+                self.assertIsNone(decision(prefix + " " + shlex.join(args)), (prefix, args))
+        for command in ("echo lease.py create --run R --yes", "python3 -m leasing create --run R --yes", "python3 lease.py create --y"):
             self.assertIsNone(decision(command), command)
-        for abbreviation in ("--y", "--ye"):                                         # the script refuses the abbreviation, so the hook has nothing to read
-            with self.assertRaises(SystemExit):
-                with contextlib.redirect_stderr(io.StringIO()):
-                    lease.build_parser().parse_args(["create", "--run", "20261210-101500-abcd", abbreviation])
+        for args in (["create", "--run", "R", "--y"], ["create", "--run", "R", "--ye"], ["--yes", "create", "--run", "R"], ["status", "--yes"], ["create", "--yes"],
+                     ["prepare", "--run", "R", "--lease", "L", "--yes"], ["create", "--run", "R", "--lease", "L", "--yes"]):
+            with self.assertRaises(SystemExit):                                       # a line the script refuses: the hook has nothing to read, and no test may assume it runs
+                self.parses(args)
 
 
 class MobileHookTime(unittest.TestCase):                                          # the new parsing is linear and well inside the hook's clock
@@ -1930,6 +1964,15 @@ class MobileHookTime(unittest.TestCase):                                        
             "adb logcat many flags": "adb logcat " + "-d " * (size // 3),
             "adb dumpsys battery words": "adb shell dumpsys battery " + "x " * (size // 2),
             "string cut at metacharacters": "ssh host '" + "true;adb shell id;" * (size // 17) + "'",
+            "string with quoted names": "ssh host \"" + "true;'adb' shell id;" * (size // 19) + "\"",
+            "string with newline commands": "ssh host '" + "emulator -avd x\n" * (size // 15) + "'",
+            "lease path with many ..": "cat /s/deep-qa/" + "../" * (size // 3 - 30) + "x",
+            "lease path with many //": "cat /s/deep-qa/" + "/./" * (size // 3 - 30) + "leases",
+            "lease path with many components": "cat " + "a/" * (size // 2 - 30) + "deep-qa/leases",
+            "lease path with braces": "cat /s/deep-qa/{" + "a," * (size // 2 - 30) + "leases}",
+            "lease path with a long glob": "cat /s/deep-qa/" + "*" * (size - 40),
+            "adb many -H": "adb " + "-H evil.example.test " * (size // 21) + "devices",
+            "adb many connect": "adb connect h:1 " * (size // 16),
         }
         for name, command in shapes.items():
             for cwd in (None, root):

@@ -132,8 +132,9 @@ when the working directory holds a `.deep-qa` folder and says nothing elsewhere,
 everyone who installs the plugin. In a project under test it also asks before an `ssh` command with `-L`, `-R`, `-D` or `-w`, or with `-o` of
 `ProxyCommand`, `LocalCommand`, `PermitLocalCommand`, `RemoteForward`, `LocalForward`, `DynamicForward`, `Tunnel` or `TunnelDevice` (also `-W`); a command wrapped in a
 guarded run is not asked about. It asks everywhere before a write to `.deep-qa/leases.json` or to anything under `.deep-qa/leases/` (other reads of guarded state are not looked
-at), before any command word that holds the path `deep-qa/leases/` (the folder of the deadline's key files, in the user's state home or in the project: a read asks too, because
-nothing legitimate names it; `lease.py` handles it from Python), and before `lease.py create --yes`, the human's consent to the price of a rented machine.
+at), before any command word whose path has the components `deep-qa` (or `.deep-qa`) and then `leases`, after `//`, `/./` and `..` are folded away, with or without more after
+them and with a glob that can name `leases` (`stack-deep-qa` is not `deep-qa`): the folder of the deadline's key files, in the user's state home or in the project. A read asks
+too, because nothing legitimate names it; `lease.py` handles it from Python. A path built from several variables or in code stays unseen, and before `lease.py create --yes`, the human's consent to the price of a rented machine.
 The hook also asks before text that a shell reads from a pipe or a here-string and that shows a scanner word, as typed and as
 decoded the way `echo -e`, `printf` and `$'...'` decode it, and it asks, unread, before a command text longer than 256 KiB. Shorter texts are read under the hook's own 5 s clock, in a project under test and outside one (outside, a word that cannot be judged within its bounds is skipped, not asked about): a command it cannot finish reading in time asks with "too complex to read", because a hook that Claude Code times out counts as no decision. It has
 no exemption for the importers. The guard's class rule ignores a scanner name only in the arguments of the plugin's five importers

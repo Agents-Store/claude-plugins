@@ -137,6 +137,51 @@ def adb_server_targets(arg: str) -> List[str]:
     return ["%s:%s" % (match.group(1), match.group(2))] if match is not None else []
 
 
+_ADB_OPTION_VALUE = ("-H", "-L", "-s", "-t", "-P")
+_ADB_PLAIN_FLAGS = ("-a", "-d", "-e", "--exit-on-write-error")
+_ADB_NETWORK_COMMANDS = ("connect", "disconnect", "pair")
+
+
+def adb_option_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
+    """The hosts an `adb` command line reaches, with the index of the word that holds each: the value of `-H` (also glued, `-HHOST`), the `tcp:HOST:PORT` of `-L` (also
+    glued), a `-s` serial that holds a dot or a colon (a network device: `HOST:PORT`), and the argument of `connect`, `disconnect` and `pair`. Every `adb` word of the
+    command line is read from its own global options up to its subcommand. Linear: an option is read once, and the scan of one `adb` stops at its subcommand."""
+    found: List[Tuple[int, str]] = []
+    count = len(cmd)
+    for at, first in enumerate(cmd):
+        if tools._base(first) != "adb":
+            continue
+        j = at + 1
+        while j < count:
+            word = cmd[j]
+            if word in _ADB_OPTION_VALUE:
+                if j + 1 < count:
+                    found.extend(_adb_option_value(word, cmd[j + 1], j + 1))
+                j += 2
+            elif len(word) > 2 and word[:2] in _ADB_OPTION_VALUE and word[2] != "-":
+                found.extend(_adb_option_value(word[:2], word[2:], j))
+                j += 1
+            elif word in _ADB_PLAIN_FLAGS:
+                j += 1
+            else:
+                break
+        if j + 1 < count and cmd[j] in _ADB_NETWORK_COMMANDS and not cmd[j + 1].startswith("-"):
+            found.append((j + 1, cmd[j + 1]))
+    return found
+
+
+def _adb_option_value(option: str, value: str, index: int) -> List[Tuple[int, str]]:
+    if len(value) > 300:
+        return []
+    if option == "-H" and value:
+        return [(index, value)]
+    if option == "-L":
+        return [(index, target) for target in adb_server_targets(value)]
+    if option == "-s" and ("." in value or ":" in value):
+        return [(index, value)]
+    return []
+
+
 def argv_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
     """Every URL or IP literal the command line names, with the index of the argument that holds it.
 
@@ -150,6 +195,8 @@ def argv_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
             seen.add(piece)
             found.append((index, piece))
 
+    for index, piece in adb_option_targets(cmd):
+        add(index, piece)
     for index, arg in enumerate(cmd):
         for candidate in candidates(arg):
             add(index, candidate)

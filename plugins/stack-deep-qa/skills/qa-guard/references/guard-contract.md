@@ -67,17 +67,21 @@ writes an `action.refused` entry, when:
   (`tools.adb_class`), and `observe` is an allow-list of read-only forms: `devices`, `get-state`, `get-serialno`, `version`, `pull`, `logcat` with read flags only
   (`-d -D -g -L -S -B -w -C -s`, `-v -b -t -T -m -e` with a value, `--format= --buffer= --pid= --uid= --tail= --max-count= --regex=`, and filter specs such as `*:S`; `-c`, `-G`, `-f`,
   `-r`, `-n`, `-P`, `-p`, `--clear`, `--buffer-size`, `--file`, `--rotate-kbytes`, `--rotate-count`, `--prune` and any flag not listed are `mutate`), and a plain `shell` or `exec-out`
-  of `getprop`, `dumpsys` (alone, `-l`, or one of package, activity, window, meminfo, battery, display, input_method, connectivity, wifi, telephony.registry, notification,
-  power, usagestats, netstats, procstats, gfxinfo, cpuinfo, diskstats, alarm, location, account, appops, user, batterystats or SurfaceFlinger, with no argument that starts like
-  `set`, `reset`, `unplug`, `force`, `unforce`, `step`, `enable`, `disable`, `write`, `clear`, `delete`, `remove`, `kill`, `start`, `stop`, `add`, `suspend`, `run`, `trigger`,
-  `override`, `tick`, `reload`, `restart` or `trim`), `pm list|path|dump`, `settings get`, `wm size|density`, `uiautomator dump`, `screencap`, `ps` or `id`; `active-scan` when
+  of `getprop`, `dumpsys` (a closed list: alone, `-l`, one service of package, activity, window, meminfo, battery, display, input_method, connectivity, wifi, telephony.registry,
+  notification, power, usagestats, netstats, procstats, gfxinfo, cpuinfo, diskstats, alarm, location, account, appops, user, batterystats or SurfaceFlinger, a service of package, meminfo,
+  gfxinfo or appops with exactly one dotted package name, or one of `activity activities|top|processes`, `window displays|windows`, `package packages`, `battery --checkin`; every
+  other argument, `--latency-clear`, `poll`, `flush`, `--new-daily` and `set` included, is `mutate`), `pm list|path|dump`, `settings get`, `wm size|density`, `uiautomator dump`,
+  `screencap`, `ps` or `id`; `active-scan` when
   `monkey` is a word of a `shell` string; `mutate` for everything else, an unknown subcommand and a `shell` or `logcat` string with `; | & < > $`, a backtick, a parenthesis, a
-  quote, a backslash or a line break. The global options `-s -t -H -P -L` (with a value) and `-a -d -e` are skipped. `maestro` is `mutate`; `emulator` is `observe`, and `mutate`
-  with `-wipe-data` or `-writable-system`; `mitmproxy`, `mitmdump` and `mitmweb` are `observe`. A tool name is also read inside a string argument and glued to a shell
-  metacharacter (`true;adb shell monkey`): the string is cut at white space and at `; | & < > $`, a backtick, `( )` and a backslash;
+  quote, a backslash or a line break. The global options `-s -t -H -P -L` (with a value) and `-a -d -e` are skipped. `maestro` is `mutate`; `emulator` is `observe` only with
+  no argument or with the options that print and exit (`-list-avds`, `-version`, `-accel-check`, `-help`, `-help-...`), and `mutate` for anything else, starting an AVD included;
+  `mitmproxy`, `mitmdump` and `mitmweb` are `observe`. A tool name is also read inside a string argument, with its quote marks dropped and glued to a shell metacharacter
+  (`true;'adb' shell monkey`): the string is cut at white space and at `; | & < > $`, a backtick, `( )`, a backslash and a line break, and every command of it is read (a
+  distinctive scanner name anywhere, `adb` by its subcommand, `emulator` at a command position by its options; an ordinary word such as `cats` inside a string stays prose);
 - the decision is not allow (its own reason, `verdict` ask or deny);
-- the command line names an adb server (`-L tcp:HOST:PORT`, an inline `ANDROID_ADB_SERVER_SOCKET=tcp:HOST:PORT` or `ANDROID_ADB_SERVER_ADDRESS=HOST`) that the scope does not
-  allow for the declared class (`argv-out-of-scope`, like a URL);
+- the command line names a host that an `adb` command reaches (`-H HOST` and `-HHOST`, `-L tcp:HOST:PORT` and `-Ltcp:HOST:PORT`, a `-s` serial that holds a dot or a colon,
+  the argument of `connect`, `disconnect` and `pair`, an inline `ANDROID_ADB_SERVER_SOCKET=tcp:HOST:PORT` or `ANDROID_ADB_SERVER_ADDRESS=HOST`) that the scope does not
+  allow for the declared class (`argv-out-of-scope`, like a URL; the host is judged as a bare host);
 - the command line names a URL or an IP literal that scope does not allow for the declared class
   (`argv-out-of-scope`; the refusal names `argument`, redacted, and `argument_reason`). A URL starts at
   `http://`, `https://`, `ws://` or `wss://`, in any case, anywhere in an argument (`-uhttp://host` too);

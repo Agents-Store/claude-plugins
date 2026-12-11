@@ -698,6 +698,8 @@ class AdbClasses(unittest.TestCase):                                            
                ["logcat"], ["logcat", "-d", "-v", "brief"], ["logcat", "-b", "crash", "-t", "50"], ["logcat", "-d", "*:S", "MyTag:V"], ["logcat", "--pid=123", "-d"], ["logcat", "-g"],
                ["logcat", "-d", "-e", "error"], ["logcat", "--format=threadtime", "-m", "20"], ["shell", "dumpsys"], ["shell", "dumpsys", "-l"], ["shell", "dumpsys", "battery"],
                ["shell", "dumpsys", "meminfo", "com.example.shop"], ["shell", "dumpsys window displays"], ["shell", "dumpsys", "activity", "activities"],
+               ["shell", "dumpsys", "package", "packages"], ["shell", "dumpsys", "gfxinfo", "com.example.shop"], ["shell", "dumpsys", "SurfaceFlinger"],
+               ["shell", "dumpsys", "batterystats"], ["shell", "dumpsys", "netstats"], ["shell", "dumpsys", "usagestats"],
                [])                                                                    # bare `adb` only prints its usage: the table's floor
     MUTATE = (["install", "app.apk"], ["install", "-r", "app.apk"], ["uninstall", "com.example.shop"], ["push", "a", "/sdcard/a"], ["reverse", "tcp:1", "tcp:1"],
               ["forward", "tcp:1", "tcp:1"], ["root"], ["connect", "192.0.2.1:5555"], ["reboot"], ["emu", "kill"], ["kill-server"],
@@ -713,7 +715,12 @@ class AdbClasses(unittest.TestCase):                                            
               ["shell", "dumpsys", "battery", "set", "level", "5"], ["shell", "dumpsys", "battery", "reset"], ["shell", "dumpsys", "battery", "unplug"],
               ["shell", "dumpsys battery set level 5"], ["shell", "dumpsys", "deviceidle", "force-idle"], ["shell", "dumpsys", "deviceidle"], ["shell", "dumpsys", "unknown"],
               ["shell", "dumpsys", "-t", "5", "package", "x"], ["shell", "dumpsys", "activity", "clear-debug-app"], ["shell", "dumpsys", "package", "--reset"],
-              ["shell", "dumpsys", "window", "--Disable-x"], ["shell", "dumpsys", "battery", "UNPLUG"], ["shell", "dumpsys", "jobscheduler", "run", "x"])
+              ["shell", "dumpsys", "window", "--Disable-x"], ["shell", "dumpsys", "battery", "UNPLUG"], ["shell", "dumpsys", "jobscheduler", "run", "x"],
+              ["shell", "dumpsys", "SurfaceFlinger", "--latency-clear"], ["shell", "dumpsys", "batterystats", "--new-daily"], ["shell", "dumpsys", "netstats", "poll"],
+              ["shell", "dumpsys", "usagestats", "flush"], ["shell", "dumpsys", "package", "com.example.shop", "extra"], ["shell", "dumpsys", "battery", "com.example.shop"],
+              ["shell", "dumpsys", "meminfo", "notapackage"], ["shell", "dumpsys", "meminfo", "-a"], ["shell", "dumpsys", "meminfo", "com.example.shop", "--reset"],
+              ["shell", "dumpsys", "package", "com.example.shop", "com.example.other"], ["shell", "dumpsys", "activity", "activities", "x"], ["shell", "dumpsys", "wifi", "com.example.shop"],
+              ["shell", "dumpsys", "package", "-h"], ["shell", "dumpsys SurfaceFlinger --latency-clear"], ["shell", "dumpsys", "meminfo", "-com.example"])
 
     def test_adb_class_table(self):                                             # the observe list, monkey -> active-scan, install/input/am/pm clear/push/reverse/root -> mutate
         for words in self.OBSERVE:
@@ -762,8 +769,15 @@ class AdbClasses(unittest.TestCase):                                            
                  ("ssh", "host", "echo $(adb shell pm clear x)"): "mutate", ("ssh", "host", "a|adb logcat -c"): "mutate", ("ssh", "host", "true;nuclei -u x"): "active-scan",
                  ("ssh", "host", "x;nmap y"): "active-scan", ("ssh", "host", "`sqlmap -u x`"): "exploit", ("sh", "-c", "true;maestro test f"): "mutate",
                  ("emulator", "-wipe-data"): "mutate", ("emulator", "-avd", "x", "-writable-system"): "mutate", ("sudo", "-n", "emulator", "-wipe-data", "-avd", "x"): "mutate",
-                 ("emulator", "--wipe-data"): "mutate", ("docker", "run", "img", "emulator", "-wipe-data"): "mutate", ("emulator", "-avd", "x", "-no-window"): "observe",
-                 ("adb",): "observe", ("maestro", "test", "flow.yaml"): "mutate", ("emulator", "-avd", "x"): "observe",
+                 ("emulator", "--wipe-data"): "mutate", ("docker", "run", "img", "emulator", "-wipe-data"): "mutate", ("emulator", "-avd", "x", "-no-window"): "mutate",
+                 ("emulator", "-list-avds"): "observe", ("emulator", "-version"): "observe", ("emulator", "-accel-check"): "observe", ("emulator", "-help"): "observe",
+                 ("emulator", "-help-disk-images"): "observe", ("emulator", "-list-avds", "-version"): "observe", ("emulator",): "observe", ("emulator", "-avd", "x"): "mutate",
+                 ("emulator", "-list-avds", "-avd", "x"): "mutate", ("emulator", "-helpx"): "mutate",
+                 ("ssh", "host", "emulator -avd x"): "mutate", ("ssh", "host", "x;sudo emulator -wipe-data"): "mutate", ("ssh", "host", "emulator -list-avds"): "observe",
+                 ("ssh", "host", "x\nemulator -avd y"): "mutate", ("ssh", "host", "echo the emulator is slow"): None, ("ssh", "host", "echo \"emulator -avd x\""): None,
+                 ("ssh", "host", "true;'adb' shell pm clear x"): "mutate", ("ssh", "host", 'true;"adb" shell monkey -p x 1'): "active-scan", ("ssh", "host", "nu'clei' -u x"): "active-scan",
+                 ("ssh", "host", "x;\"emulator\" -wipe-data"): "mutate", ("ssh", "host", "a|'m'itmdump"): "observe", ("ssh", "host", "$(\"adb\" shell pm clear x)"): "mutate",
+                 ("adb",): "observe", ("maestro", "test", "flow.yaml"): "mutate", ("emulator", "-list-avds", "-no-window"): "mutate",
                  ("mitmdump", "--listen-host", "192.0.2.1"): "observe", ("mitmproxy",): "observe", ("mitmweb",): "observe"}
         for argv, cls in cases.items():
             self.assertEqual(required_class(list(argv)), cls, argv)
@@ -776,8 +790,9 @@ class AdbClasses(unittest.TestCase):                                            
         self.assertEqual(TOOL_MIN_CLASS["emulator"], "observe")
         self.assertIn("emulator", tools.AMBIGUOUS_NAMES)
         self.assertEqual(required_class(["maestro", "test", "flow.yaml"]), "mutate")
-        self.assertEqual(required_class(["emulator", "-avd", "pixel"]), "observe")
-        self.assertEqual(required_class(["sudo", "-n", "emulator", "-avd", "pixel"]), "observe")
+        self.assertEqual(required_class(["emulator", "-list-avds"]), "observe")                # starting an AVD is `mutate`; only the options that print and exit are `observe`
+        self.assertEqual(required_class(["emulator", "-avd", "pixel"]), "mutate")
+        self.assertEqual(required_class(["sudo", "-n", "emulator", "-avd", "pixel"]), "mutate")
         self.assertEqual(required_class(["echo", "emulator"]), "observe")                 # an argv word counts by any name, as for `st`
         self.assertIsNone(required_class(["echo", "the emulator is slow"]))               # a piece of a longer string is prose
         self.assertIsNone(required_class(["git", "commit", "-m", "start the emulator"]))
@@ -812,7 +827,8 @@ class AdbClasses(unittest.TestCase):                                            
         for words in (["shell"] + ["id"] * (size // 3), ["shell", "id;" * (size // 3)], ["-s", "x"] * (size // 6) + ["devices"], ["shell", "getprop " * (size // 8)],
                       ["shell", "m'o'" * (size // 4) + "nkey"], ["shell", "\\" * size], ["logcat"] + ["-d"] * (size // 3), ["logcat", "-d"] + ["*:S"] * (size // 4),
                       ["shell", "dumpsys battery " + "x " * (size // 2)], ["shell", "dumpsys"] + ["package"] * (size // 8), ["shell", ";" * size],
-                      ["shell", "a;adb shell " * (size // 12)], ["emulator"] * (size // 9)):
+                      ["shell", "a;adb shell " * (size // 12)], ["emulator"] * (size // 9), ["shell", "dumpsys package " * (size // 16)], ["shell", "'adb' " * (size // 6)],
+                      ["shell", "x;sudo emulator -wipe-data" * (size // 26)], ["shell", "emulator -avd x\n" * (size // 16)]):
             start = time.process_time()
             tools.adb_class(words)
             self.assertLess(time.process_time() - start, 5.0, words[:2])

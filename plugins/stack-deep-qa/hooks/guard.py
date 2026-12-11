@@ -6,7 +6,7 @@ sanctioned way) and asks the human before a change to the QA scope, an approval,
 proof or the rate-limit buckets, before a `--yes` that installs, downloads or writes into the project, and before a browser driver that is
 started outside the guard in a project under test. The mobile developer tools (`adb`, `emulator`, `maestro`, the mitmproxy family) and an `ssh` with a
 tunnel option are asked about in the same place and never denied; writes to `.deep-qa/leases.json` and `.deep-qa/leases/` ask everywhere, and so does
-`lease.py create --yes`; so does any command word that names `deep-qa/leases/`, the folder of the lease key files, for a read as well as a write.
+`lease.py create --yes`; so does any command word whose path runs through `deep-qa` and then `leases` (the folder of the lease key files), for a read as well as a write.
 It reads command text only. It is a defence against the agent's own mistakes and against injected
 instructions, not a sandbox: a command built at run time (a variable, a script written to disk,
 `xargs`, `eval`) is not seen.
@@ -1789,12 +1789,45 @@ def _runs_driver(p: _Peel) -> bool:
     return bool(p.words) and _DRIVER_PACKAGE_RE.fullmatch(p.words[0]) is not None
 
 
-_LEASE_FOLDER = "deep-qa/leases/"      # the deadline's key files: `${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases/<hash>/<id>.env`, and the project's own `.deep-qa/leases/`
+# The folder of the lease key files: `${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases/<hash>/<id>.env`, and the project's own `.deep-qa/leases/`. A word names it when two path
+# components in a row are `deep-qa` (or `.deep-qa`) and `leases`, after `//`, `/./` and `..` are folded away; the `leases` component may be a glob that can name it
+# (`lease*`, `[l]eases`). Never `stack-deep-qa`: the component must be the whole name.
+_LEASE_RUN_SPLIT_RE = re.compile(r"[\s'\"`;|&<>()]+")
+_LEASE_TRANSLATE = str.maketrans({"\\": "/", "{": "/", "}": "/", ",": "/", "=": "/", ":": "/"})
+_LEASE_OUTER = ("deep-qa", ".deep-qa")
+_LEASE_GLOB_LIMIT = 64
+
+
+def _glob_names_leases(component: str) -> bool:
+    """Whether a path component with glob characters can name `leases` (`lease*`, `l?ases`, `[l]eases`). A glob longer than 64 characters or with a `[` that nothing closes
+    names nothing here (it is read-only text more often than not, and `fnmatch` takes quadratic time on it)."""
+    if not any(char in component for char in "*?[") or len(component) > _LEASE_GLOB_LIMIT:
+        return False
+    if component.count("[") != component.count("]") or component.rfind("[") > component.rfind("]"):
+        return False
+    return fnmatch.fnmatchcase("leases", component)
 
 
 def _names_lease_folder(text: str) -> bool:
-    """Whether `text` holds the path of the folder of the lease key files, as a path or inside a longer word (`$XDG_STATE_HOME/deep-qa/leases/x.env`)."""
-    return _LEASE_FOLDER in text.lower().replace("\\", "/")
+    """Whether `text` holds a path through the folder of the lease key files (see above), inside a longer word or not. Linear."""
+    lowered = text.lower()
+    if "deep-qa" not in lowered:
+        return False
+    for run in _LEASE_RUN_SPLIT_RE.split(lowered.translate(_LEASE_TRANSLATE)):
+        if "deep-qa" not in run:
+            continue
+        stack: List[str] = []
+        for component in run.split("/"):
+            if component in ("", "."):
+                continue
+            if component == "..":
+                if stack:
+                    stack.pop()
+                continue
+            stack.append(component)
+            if len(stack) >= 2 and stack[-2] in _LEASE_OUTER and (component == "leases" or _glob_names_leases(component)):
+                return True
+    return False
 
 
 def _runs_dev_tool(p: _Peel) -> bool:

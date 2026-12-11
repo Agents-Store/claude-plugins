@@ -765,7 +765,7 @@ _ADB_SHELL_OBSERVE = frozenset(("getprop", "screencap", "ps", "id"))       # the
 _ADB_SHELL_SUBS = {"pm": ("list", "path", "dump"), "settings": ("get",), "uiautomator": ("dump",)}
 _ADB_SHELL_NOARG = {"wm": ("size", "density")}                    # `wm size` shows; `wm size 800x600` and `wm size reset` change
 _ADB_SHELL_META = re.compile(r"[;|&<>$`()\n\r\\'\"]")                  # a second command, a substitution, a redirect, a quote: the string is not one plain command
-_ADB_META_CHARS = frozenset(";|&<>$`()\\")
+_ADB_META_CHARS = frozenset(";|&<>$`()\\\n")
 _ADB_QUOTES = re.compile(r"[\\'\"]")
 _ADB_WORDS = re.compile(r"[\s;|&<>$`()\\'\"]+")
 # `logcat`: the flags that only read. Every other flag (`-c`, `-G`, `-f`, `-r`, `-n`, `-P`, `-p`, `--clear`, `--buffer-size`, `--file`, `--rotate-kbytes`, `--rotate-count`,
@@ -773,21 +773,56 @@ _ADB_WORDS = re.compile(r"[\s;|&<>$`()\\'\"]+")
 _LOGCAT_FLAGS = frozenset(("-d", "-D", "-g", "-L", "-S", "-B", "-w", "-C", "-s", "--dividers", "--statistics", "--last", "--binary", "--color", "--no-color", "--dump"))
 _LOGCAT_VALUE = frozenset(("-v", "-b", "-t", "-T", "-m", "-e"))
 _LOGCAT_LONG_VALUE = frozenset(("--format", "--buffer", "--pid", "--uid", "--tail", "--max-count", "--regex"))
-# `dumpsys`: alone, with `-l`, or with one of these services and no word that writes. Anything else is `mutate`.
+# `dumpsys`: observe is a closed list. Alone, with `-l`, with one of these services, with one of the services that name a package and then one package name, or with
+# one of the listed read-only words. Anything else (`dumpsys SurfaceFlinger --latency-clear`, `dumpsys netstats poll`, `dumpsys battery set level 5`) is `mutate`.
 _DUMPSYS_SERVICES = frozenset((
     "package", "activity", "window", "meminfo", "battery", "display", "input_method", "connectivity", "wifi", "telephony.registry", "notification", "power",
     "usagestats", "netstats", "procstats", "gfxinfo", "cpuinfo", "diskstats", "alarm", "location", "account", "appops", "user", "batterystats", "SurfaceFlinger"))
-_DUMPSYS_WRITING = ("set", "reset", "unplug", "force", "unforce", "step", "enable", "disable", "write", "clear", "delete", "remove", "kill", "start", "stop", "add",
-                    "suspend", "unsuspend", "run", "trigger", "override", "tick", "reload", "restart", "trim")      # prefixes of the lower-case word, dashes dropped
-_EMULATOR_MUTATING = frozenset(("-wipe-data", "--wipe-data", "-writable-system", "--writable-system"))
+_DUMPSYS_PACKAGE_SERVICES = frozenset(("package", "meminfo", "gfxinfo", "appops"))
+_DUMPSYS_WORDS = frozenset((("activity", "activities"), ("activity", "top"), ("activity", "processes"), ("window", "displays"), ("window", "windows"),
+                            ("package", "packages"), ("battery", "--checkin")))
+_PACKAGE_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+")
+# `emulator`: observe only for the options that print and exit; starting a virtual device, wiping it or changing its image is `mutate`.
+_EMULATOR_READ = frozenset(("-list-avds", "-version", "-accel-check", "-help"))
 # a string argument is read in pieces: words, and the shell metacharacters between them as pieces of their own
-_PIECES_RE = re.compile(r"[^\s;|&<>$`()\\]+|[;|&<>$`()\\]")
+_PIECES_RE = re.compile(r"[^\s;|&<>$`()\\]+|[;|&<>$`()\\\n]")
+_STRING_QUOTES = re.compile(r"['\"]")
+_COMMAND_BOUNDARY = frozenset(";|&$`()\n")                  # what ends one command of a string and starts the next
 
 
 def _pieces(text: str) -> List[str]:
-    """The words of a string argument and each shell metacharacter (`; | & < > $` backtick `( ) \\`) as a piece of its own, so that `true;adb shell pm clear x` names `adb`
-    and a `;` stays visible to `adb_class`. Linear."""
-    return _PIECES_RE.findall(text)
+    """The words of a string argument and each shell metacharacter (`; | & < > $` backtick `( ) \\` and the line break) as a piece of its own, so that
+    `true;adb shell pm clear x` names `adb` and a `;` stays visible to `adb_class`. Quote marks are dropped first: `true;'adb' shell` reads as `true;adb shell`. Linear."""
+    return _PIECES_RE.findall(_STRING_QUOTES.sub("", text))
+
+
+def _string_classes(word: str) -> set:
+    """The classes of the tools a string argument names: a distinctive name anywhere, `adb` by its subcommand, and every command of the string (cut at `_COMMAND_BOUNDARY`,
+    wrappers looked through) that is a table tool, an ambiguous name and `emulator` included. Linear: each piece is read in one segment."""
+    found: set = set()
+    pieces = _pieces(word)
+    for piece in pieces:
+        cls = _named_class(piece)
+        if cls is not None:
+            found.add(cls)
+    if len(pieces) < 2 and word == (pieces[0] if pieces else ""):
+        return found
+    found.update(_tool_classes(pieces, "adb", adb_class))
+    segment: List[str] = []
+    for piece in pieces + [";"]:
+        if piece not in _COMMAND_BOUNDARY:
+            segment.append(piece)
+            continue
+        if segment:
+            names = command_names(segment)
+            for name in names:                       # an ambiguous name inside a string is prose (`echo cats and dogs`), except `emulator`, whose flags decide the class
+                cls = _named_class(name, name == "emulator")
+                if cls is not None:
+                    found.add(cls)
+            if "emulator" in names:
+                found.update(_tool_classes(segment, "emulator", emulator_class))
+        segment = []
+    return found
 
 
 def _adb_monkey(text: str) -> bool:
@@ -823,15 +858,18 @@ def _logcat_class(args: Sequence[str]) -> str:
 
 
 def _dumpsys_class(args: Sequence[str]) -> str:
-    """`observe` for `dumpsys` alone, `dumpsys -l`, or a service of `_DUMPSYS_SERVICES` with no argument that starts like a writing word."""
-    if not args or list(args) == ["-l"]:
+    """`observe` for `dumpsys` alone, `dumpsys -l`, a service of `_DUMPSYS_SERVICES`, a service of `_DUMPSYS_PACKAGE_SERVICES` and one package name, or one of the
+    `_DUMPSYS_WORDS`; everything else is `mutate`. A closed list: no argument is judged by what it looks like."""
+    args = list(args)
+    if not args or args == ["-l"]:
         return "observe"
     if args[0] not in _DUMPSYS_SERVICES:
         return "mutate"
-    for word in args[1:]:
-        if word.lower().lstrip("-").startswith(_DUMPSYS_WRITING):
-            return "mutate"
-    return "observe"
+    if len(args) == 1 or (len(args) == 2 and (args[0], args[1]) in _DUMPSYS_WORDS):
+        return "observe"
+    if len(args) == 2 and args[0] in _DUMPSYS_PACKAGE_SERVICES and _PACKAGE_NAME_RE.fullmatch(args[1]) is not None:
+        return "observe"
+    return "mutate"
 
 
 def adb_class(words: Sequence[str]) -> str:
@@ -882,8 +920,9 @@ def adb_class(words: Sequence[str]) -> str:
 
 
 def emulator_class(words: Sequence[str]) -> str:
-    """`mutate` when the words after `emulator` hold `-wipe-data` or `-writable-system` (they change the virtual device's data or system image), else `observe`."""
-    return "mutate" if any(word in _EMULATOR_MUTATING for word in words) else "observe"
+    """`observe` when `emulator` has no argument (it prints its usage) or only options that print and exit (`-list-avds`, `-version`, `-accel-check`, `-help` and `-help-...`);
+    anything else, starting an AVD included, is `mutate`."""
+    return "observe" if all(word in _EMULATOR_READ or word.startswith("-help-") for word in words) else "mutate"
 
 
 def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = frozenset()) -> List[str]:
@@ -914,18 +953,12 @@ def required_class(argv: Sequence[str]) -> Optional[str]:
         cls = _named_class(word, True)             # a whole argv word counts by any name: no launcher list is complete
         if cls is not None:
             found.add(cls)
-        if not word.isalnum():
-            pieces = _pieces(word)
-            for piece in pieces:
-                cls = _named_class(piece)
-                if cls is not None:
-                    found.add(cls)
-            if len(pieces) > 1 and "adb" in word.lower():    # `adb` inside a string argument (`true;adb shell ...`): the pieces after it are its words
-                found.update(_tool_classes(pieces, "adb", adb_class))
-        else:
+        if word.isalnum():
             cls = _named_class(word)
             if cls is not None:
                 found.add(cls)
+        else:
+            found.update(_string_classes(word))             # `true;'adb' shell pm clear x`, `ssh host "emulator -wipe-data"`: the tools a string names
     if not found:
         return None
     if "load" in found and len(found) > 1:
