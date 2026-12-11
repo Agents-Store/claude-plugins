@@ -295,41 +295,50 @@ def _row(rows: Optional[List[dict]], name: str) -> Optional[dict]:
     return next((row for row in rows or [] if row.get("name") == name), None)
 
 
-def _installed(rows: Optional[List[dict]], *names: str) -> List[str]:
+def _not_installed(rows: Optional[List[dict]], *names: str) -> List[str]:
     """The names among `names` that the lock's status rows show as not installed."""
     return [name for name in names if not (_row(rows, name) or {}).get("installed")]
 
 
-def _adb_check(rows: Optional[List[dict]], lock: Optional[dict], which: Callable[[str], Optional[str]], runner: Runner) -> Check:
-    """The adb client the device wrapper uses: the pinned platform-tools (part of `android-sdk`), or an `adb` on PATH that reports the pinned
-    version. Another version is not used: a client that differs from the server it talks to restarts that server, and a remote server is not ours to restart."""
+def _adb_check(rows: Optional[List[dict]], lock: Optional[dict], which: Callable[[str], Optional[str]], runner: Runner,
+               environ: Mapping[str, str]) -> Check:
+    """The adb client the device wrapper uses: the pinned platform-tools (the whole `android-sdk`, or `provision.py install --tool android-sdk --packages
+    platform-tools` alone, which is all the agent machine of `remote-kvm` needs), or an `adb` on PATH that reports the pinned version. Another version is
+    not used: a client that differs from the server it talks to restarts that server, and a remote server is not ours to restart."""
     if rows is None or lock is None:
         return _check("warn", "the tools lock could not be read")
     pinned = (lock["tools"].get("android-sdk", {}).get("packages", {}).get("platform-tools") or {}).get("revision", "?")
-    if _installed(rows, "android-sdk"):
-        if which("adb") is None:
-            return _check("missing", "adb not found: provision.py install --tool android-sdk (platform-tools %s)" % pinned)
-        code, out = runner(["adb", "version"])
-        found = re.search(r"Version (\d+\.\d+\.\d+)", out)
-        if code == 0 and found and found.group(1) == pinned:
-            return _check("ok", "adb %s on PATH, the pinned version" % pinned)
-        return _check("warn", "adb on PATH is not the pinned platform-tools %s: provision.py install --tool android-sdk" % pinned)
-    return _check("ok", "pinned adb %s (platform-tools of android-sdk)" % pinned)
+    if not _not_installed(rows, "android-sdk"):
+        return _check("ok", "pinned adb %s (platform-tools of android-sdk)" % pinned)
+    try:
+        subset, _detail = provision.android_packages_state("android-sdk", ("platform-tools",), lock, environ)
+    except (ValueError, KeyError, provision.IntegrityError):
+        subset = False
+    if subset:
+        return _check("ok", "pinned adb %s (platform-tools only: enough for remote-kvm; local-kvm needs the whole android-sdk)" % pinned)
+    hint = "provision.py install --tool android-sdk --packages platform-tools (the whole android-sdk for local-kvm)"
+    if which("adb") is None:
+        return _check("missing", "adb not found: %s" % hint)
+    code, out = runner(["adb", "version"])
+    found = re.search(r"Version (\d+\.\d+\.\d+)", out)
+    if code == 0 and found and found.group(1) == pinned:
+        return _check("ok", "adb %s on PATH, the pinned version" % pinned)
+    return _check("warn", "adb on PATH is not the pinned platform-tools %s: %s" % (pinned, hint))
 
 
 def _android_sdk_check(rows: Optional[List[dict]]) -> Check:
     if rows is None:
         return _check("warn", "the tools lock could not be read")
-    if _installed(rows, "android-sdk"):
+    if _not_installed(rows, "android-sdk"):
         return _check("missing", "the pinned Android SDK is not installed: provision.py install --tool android-sdk (shows the terms first)")
-    fallback = "" if not _installed(rows, "android-image-34") else "; the API 34 fallback image is not installed (provision.py install --tool android-image-34)"
+    fallback = "" if not _not_installed(rows, "android-image-34") else "; the API 34 fallback image is not installed (provision.py install --tool android-image-34)"
     return _check("ok", "pinned Android SDK installed (emulator, platform-tools, system image)" + fallback)
 
 
 def _maestro_check(rows: Optional[List[dict]]) -> Check:
     if rows is None:
         return _check("warn", "the tools lock could not be read")
-    lacking = _installed(rows, "maestro", "temurin-jdk")
+    lacking = _not_installed(rows, "maestro", "temurin-jdk")
     if lacking:
         return _check("missing", "not installed: %s (Maestro needs the pinned JDK 17)" % "; ".join("provision.py install --tool %s" % name for name in lacking))
     return _check("ok", "pinned Maestro and JDK installed")
@@ -691,7 +700,7 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "gateway_isolation": _gateway_check(which, runner, environ),
         **{name: _dynamic_check(name, lock, rows, answered, which, runner) for name in DYNAMIC_TOOLS},
         "mobile_toolchain": _mobile_toolchain_check(environ),
-        "adb": _adb_check(rows, lock, which, runner),
+        "adb": _adb_check(rows, lock, which, runner, environ),
         "android_sdk": _android_sdk_check(rows),
         "maestro": _maestro_check(rows),
         "kvm": _kvm_check(host),

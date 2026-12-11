@@ -11,8 +11,10 @@ What starts, forwards or stops the device is the run's infrastructure and is not
 touch the app and every one of their commands is `qa_guard.py run --target app:<package> --surface android --class <class> -- adb -s
 <serial> ...` (`adbtool.guarded`). `--dry-run` prints those commands and runs none. `shell` allows `observe` commands only.
 
-The host is never shown: not in a message, a file or the ledger. Exit codes: 0 ok, 2 usage, 4 refused or unavailable, 5 bad state,
-124-127 as the guard reports them.
+The host is never shown: not in a message, a file (the tunnel's ssh output goes nowhere, and the known-hosts file of the run holds hashed names) or
+the ledger. Exit codes: 0 ok, 2 usage, 4 refused or unavailable, 5 bad state, 124-127 as the guard reports them. A serial in `device.json` that is not
+`emulator-<n>` is exit 5, an integrity failure of the run's own state, not 4. The temporary file `dump` and `screenshot` leave on the device is the
+wrapper's own, and its removal is a plain adb call, not an action on the app.
 """
 from __future__ import annotations
 
@@ -23,7 +25,7 @@ sys.dont_write_bytecode = True
 import argparse
 import json
 import os
-import shlex
+import secrets
 from pathlib import Path
 from typing import List, Mapping, Optional, Sequence
 
@@ -177,28 +179,33 @@ def _up_remote(args, root: Path, environ, lock: dict, app: str, ports: List[int]
     host = _host(root, args.run, args.lease, environ)
     env = _tools_env(root, args.run, environ)
     kvm.check_adb(lock, env)
+    kvm.check_ssh_config(host, environ)
     kvm.remote_preflight(host, args.api, lock, environ)
     _folder(work)
     pid: Optional[int] = None
     tunnel: Optional[int] = None
+    emulator_started = False
+    adb_started = False
     try:
         kvm.remote_create_avd(host, args.api, lock, environ)
-        pid = kvm.remote_start_emulator(host, args.run, lock, environ)
+        emulator_started = True                                          # from here on the host may run an emulator: a failure stops it
+        pid, adb_started = kvm.remote_start_emulator(host, args.run, lock, environ)
         kvm.wait_booted(lambda: kvm.remote_booted(host, lock, environ), "the host")
-        tunnel = kvm.start_tunnel(host, ports, environ, work / "tunnel.log")
+        tunnel = kvm.start_tunnel(host, ports, environ)
+        kvm.check_reverse_listeners(host, ports, lock, environ)
         kvm.reverse_ports(ports, env)
         state = kvm.adb_state(env)
         if state != "device":
             raise Stop(4, "the device is not online through the tunnel (adb state %s)" % state)
-        dev = Device("remote-kvm", kvm.SERIAL, args.api, kvm.ADB_PORT, app, host.source, host.lease_id, [tunnel], pid, None, ports, False)
+        dev = Device("remote-kvm", kvm.SERIAL, args.api, kvm.ADB_PORT, app, host.source, host.lease_id, [tunnel], pid, None, ports, False, adb_started)
         if args.save_snapshot:
-            dev.snapshot = _save_snapshot(env)
+            dev.snapshot = _save_snapshot(env, dev.serial)
         devstate.save(root, args.run, dev)
     except BaseException:
         if tunnel is not None:
             kvm.stop_process(tunnel, kvm.is_our_tunnel)
-        if pid is not None:
-            kvm.remote_stop_emulator(host, pid, lock, environ)
+        if emulator_started:
+            kvm.remote_stop_emulator(host, pid, lock, environ, adb_started=adb_started)
         raise
     _note(root, args.run, "up", dev)
     return _report(dev)
@@ -210,26 +217,27 @@ def _up_local(args, root: Path, environ, lock: dict, app: str, ports: List[int],
     kvm.local_preflight(args.api, lock, environ, env, root)
     _folder(work)
     pid: Optional[int] = None
+    adb_started = False
     try:
         kvm.local_create_avd(args.api, env)
-        pid = kvm.local_start_emulator(env, work / "emulator.log")
+        pid, adb_started = kvm.local_start_emulator(env, work / "emulator.log")
         kvm.wait_booted(lambda: kvm.local_booted(env), "this machine")
         kvm.reverse_ports(ports, env)
-        dev = Device("local-kvm", kvm.SERIAL, args.api, kvm.ADB_PORT, app, None, None, [], pid, None, ports, False)
+        dev = Device("local-kvm", kvm.SERIAL, args.api, kvm.ADB_PORT, app, None, None, [], pid, None, ports, False, adb_started)
         if args.save_snapshot:
-            dev.snapshot = _save_snapshot(env)
+            dev.snapshot = _save_snapshot(env, dev.serial)
         devstate.save(root, args.run, dev)
     except BaseException:
         if pid is not None:
-            kvm.local_stop_emulator(pid, env)
+            kvm.local_stop_emulator(pid, env, adb_started=adb_started)
         raise
     _note(root, args.run, "up", dev)
     return _report(dev)
 
 
-def _save_snapshot(env: Mapping[str, str]) -> bool:
+def _save_snapshot(env: Mapping[str, str], serial: str) -> bool:
     """Save the `clean` snapshot; a console that does not answer through the forwarded server is only a warning (UNVERIFIED: Task 14)."""
-    code, _out, _err = kvm.run(["adb", "-s", kvm.SERIAL, "emu", "avd", "snapshot", "save", kvm.SNAPSHOT], env, SNAPSHOT_TIMEOUT_S)
+    code, _out, _err = kvm.run(["adb", "-s", serial, "emu", "avd", "snapshot", "save", kvm.SNAPSHOT], env, SNAPSHOT_TIMEOUT_S)
     if code != 0:
         cmdkit.warn("the emulator console did not save the snapshot (exit %d): reset will use pm clear" % code)
         return False
@@ -251,11 +259,11 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     stopped = True
     if dev.backend == "remote-kvm":
         host = _host(root, args.run, dev, environ)
-        if kvm.remote_stop_emulator(host, dev.emulator_pid, lock, environ) != 0:
+        if kvm.remote_stop_emulator(host, dev.emulator_pid, lock, environ, dev.serial, dev.adb_started) != 0:
             stopped = False
             problems.append("the emulator on the host could not be stopped")
     else:
-        stopped = kvm.local_stop_emulator(dev.emulator_pid, _tools_env(root, args.run, environ))
+        stopped = kvm.local_stop_emulator(dev.emulator_pid, _tools_env(root, args.run, environ), dev.serial, dev.adb_started)
         if not stopped:
             problems.append("the emulator could not be stopped")
     left = [pid for pid in dev.tunnels if not kvm.stop_process(pid, kvm.is_our_tunnel)]
@@ -280,7 +288,7 @@ def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     if dev.backend == "remote-kvm" and not kvm.tunnel_alive(dev.tunnels):
         info["adb_state"] = "tunnel-down"
     else:
-        info["adb_state"] = kvm.adb_state(_tools_env(root, args.run, environ))
+        info["adb_state"] = kvm.adb_state(_tools_env(root, args.run, environ), dev.serial)
     sys.stdout.write(json.dumps(info, indent=2) + "\n")
     return 0
 
@@ -304,11 +312,37 @@ def cmd_shell(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
 
 
 def _evidence_dir(root: Path, run_id: str) -> Path:
-    folder = paths.run_dir(root, run_id) / EVIDENCE_FOLDER / SURFACE
-    return folder
+    return paths.run_dir(root, run_id) / EVIDENCE_FOLDER / SURFACE
 
 
-def _pull_steps(dev: Device, make: Sequence[str], remote_file: str, local: Path) -> List[List[str]]:
+def _device_file(kind: str, extension: str) -> str:
+    """A file name on the device that no other run and no app can guess: the wrapper writes it, pulls it and removes it."""
+    return "/sdcard/deepqa-%s-%s.%s" % (kind, secrets.token_hex(6), extension)
+
+
+def _clear_local(path: Path) -> None:
+    """`adb pull` writes through a link, so a link or an old file at the target is removed first."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+
+
+def _read_plain(path: Path) -> Optional[str]:
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
+        return handle.read(4 << 20)
+
+
+def _remove_device_file(dev: Device, remote_file: str, root: Path, run_id: str, environ: Mapping[str, str]) -> None:
+    """Best effort: the temporary file the wrapper made on the device. Plain adb (the file is the wrapper's own, not the app's)."""
+    if dev.backend == "remote-kvm" and not kvm.tunnel_alive(dev.tunnels):
+        return
+    kvm.run(["adb", "-s", dev.serial, "shell", "rm", "-f", remote_file], _tools_env(root, run_id, environ), 30.0)
+
+
+def _pull_steps(make: Sequence[str], remote_file: str, local: Path) -> List[List[str]]:
     return [list(make), ["pull", remote_file, str(local)]]
 
 
@@ -326,12 +360,19 @@ def cmd_dump(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     dev = _need_device(root, args.run)
     folder = _evidence_dir(root, args.run)
     local = folder / "ui-dump.xml"
-    steps = _pull_steps(dev, ["shell", "uiautomator", "dump", kvm.SDCARD_DUMP], kvm.SDCARD_DUMP, local)
-    if not args.dry_run:
-        folder.mkdir(mode=0o755, parents=True, exist_ok=True)
-    code = _run_steps(root, args, dev, steps, environ)
-    if code == 0 and not args.dry_run and local.is_file():
-        sys.stdout.write(_scrub(local.read_text(encoding="utf-8", errors="replace"), root))
+    remote_file = _device_file("window", "xml")
+    steps = _pull_steps(["shell", "uiautomator", "dump", remote_file], remote_file, local)
+    if args.dry_run:
+        return _run_steps(root, args, dev, steps, environ)
+    folder.mkdir(mode=0o755, parents=True, exist_ok=True)
+    _clear_local(local)
+    try:
+        code = _run_steps(root, args, dev, steps, environ)
+    finally:
+        _remove_device_file(dev, remote_file, root, args.run, environ)
+    text = _read_plain(local) if code == 0 else None
+    if text is not None:
+        sys.stdout.write(_scrub(text, root))
     return code
 
 
@@ -339,11 +380,17 @@ def cmd_screenshot(args: argparse.Namespace, root: Path, environ: Mapping[str, s
     dev = _need_device(root, args.run)
     run_dir = paths.run_dir(root, args.run)
     target = evidence_file(run_dir, args.out)
-    steps = _pull_steps(dev, ["shell", "screencap", "-p", kvm.SDCARD_SCREEN], kvm.SDCARD_SCREEN, target)
-    if not args.dry_run:
-        target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    code = _run_steps(root, args, dev, steps, environ)
-    if code == 0 and not args.dry_run:
+    remote_file = _device_file("screen", "png")
+    steps = _pull_steps(["shell", "screencap", "-p", remote_file], remote_file, target)
+    if args.dry_run:
+        return _run_steps(root, args, dev, steps, environ)
+    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    _clear_local(target)
+    try:
+        code = _run_steps(root, args, dev, steps, environ)
+    finally:
+        _remove_device_file(dev, remote_file, root, args.run, environ)
+    if code == 0:
         sys.stdout.write(json.dumps({"screenshot": str(target)}) + "\n")
     return code
 
@@ -365,9 +412,9 @@ def cmd_reset(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
         sys.stderr.write("pm clear did not succeed\n")
         return 4
     if args.snapshot:
-        kvm.wait_booted(lambda: kvm.remote_booted(_host(root, args.run, dev, environ), cmdkit.lock_or_stop(), environ) if dev.backend == "remote-kvm"
-                        else kvm.local_booted(_tools_env(root, args.run, environ)), "the device")
-        kvm.reverse_ports(dev.ports, _tools_env(root, args.run, environ))        # a loaded snapshot restarts adbd: the reverses are made again
+        kvm.wait_booted(lambda: kvm.remote_booted(_host(root, args.run, dev, environ), cmdkit.lock_or_stop(), environ, dev.serial) if dev.backend == "remote-kvm"
+                        else kvm.local_booted(_tools_env(root, args.run, environ), dev.serial), "the device")
+        kvm.reverse_ports(dev.ports, _tools_env(root, args.run, environ), dev.serial)        # a loaded snapshot restarts adbd: the reverses are made again
     sys.stdout.write(json.dumps({"reset": "snapshot" if args.snapshot else "pm-clear", "app": dev.app}) + "\n")
     return 0
 

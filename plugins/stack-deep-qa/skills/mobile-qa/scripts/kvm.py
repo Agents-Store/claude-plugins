@@ -41,6 +41,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 from cmdkit import Stop  # noqa: E402
 from common import paths  # noqa: E402
+from devstate import check_serial  # noqa: E402
 import lease  # noqa: E402
 import provision  # noqa: E402
 import tools as guard_tools  # noqa: E402
@@ -51,8 +52,6 @@ CONSOLE_PORT = 5554
 AVD_NAME = "deepqa"
 SERIAL = "emulator-%d" % CONSOLE_PORT
 SNAPSHOT = "clean"
-SDCARD_DUMP = "/sdcard/deepqa-window.xml"
-SDCARD_SCREEN = "/sdcard/deepqa-screen.png"
 IMAGE = "system-images;android-%d;google_apis;x86_64"
 IMAGE_PACKAGES = {35: ("android-sdk", "system-image-35"), 34: ("android-image-34", "system-image-34")}
 EMULATOR_FLAGS = ("-no-window", "-no-audio", "-no-boot-anim", "-gpu", "swiftshader_indirect", "-accel", "on", "-port", str(CONSOLE_PORT))
@@ -62,6 +61,7 @@ TUNNEL_WAIT_S = 30.0
 STOP_WAIT_S = 10.0
 MIN_MEM_GB, MIN_DISK_GB = 4.0, 10.0
 STEP_TIMEOUT_S = 900.0                   # avdmanager and the emulator's first start may be slow on a cold machine
+ADB_ENV = ("ANDROID_ADB_SERVER_PORT", "ANDROID_ADB_SERVER_ADDRESS", "ADB_SERVER_SOCKET", "ANDROID_SERIAL")
 HOME_MARK = "/__home__"                  # a home folder that the remote shell fills in
 KVM_CODE, EMULATOR_CODE, IMAGE_CODE, AVDMANAGER_CODE = 11, 12, 13, 14
 SSH_TIMEOUT_S = 120.0
@@ -144,7 +144,10 @@ def local_env(lock: dict, environ: Mapping[str, str]) -> Dict[str, str]:
     home = Path(base["ANDROID_HOME"])
     path = ":".join([str(home / "platform-tools"), str(home / "emulator"), str(home / "cmdline-tools" / "latest" / "bin"),
                      str(Path(base["JAVA_HOME"]) / "bin"), environ.get("PATH", "")])
-    return provision._env(environ, **{**base, "PATH": path})
+    env = provision._env(environ, **{**base, "PATH": path})
+    for name in ADB_ENV:                                              # nothing may point adb at another server or device than the run's own
+        env.pop(name, None)
+    return env
 
 
 def _render(value: str) -> str:
@@ -188,7 +191,7 @@ def check_adb(lock: dict, env: Mapping[str, str]) -> None:
     found = re.search(r"Version (\d+\.\d+\.\d+)", out)
     pinned = pinned_adb_revision(lock)
     if code != 0 or found is None or found.group(1) != pinned:
-        raise Stop(4, "adb %s (the pinned platform-tools) is needed on this machine: provision.py install --tool android-sdk" % pinned)
+        raise Stop(4, "adb %s (the pinned platform-tools) is needed on this machine: provision.py install --tool android-sdk --packages platform-tools" % pinned)
 
 
 # ---------------------------------------------------------------- local preflight
@@ -237,7 +240,12 @@ class Host:
         self.source, self.lease_id, self.options, self.target = source, lease_id, options, target
 
     def command(self, remote: str) -> List[str]:
-        return ["ssh"] + self.options + ["--", self.target, remote]
+        """A command-only call: whatever forward the user's ssh configuration holds is cleared, so only the tunnel opens ports."""
+        return ["ssh"] + self.options + ["-o", "ClearAllForwardings=yes", "--", self.target, remote]
+
+    def config(self) -> List[str]:
+        """`ssh -G`: the effective configuration for the host, printed, with nothing opened."""
+        return ["ssh", "-G"] + self.options + ["--", self.target]
 
     def tunnel(self, ports: Sequence[int]) -> List[str]:
         forwards: List[str] = ["-L", forward(ADB_PORT)]
@@ -253,7 +261,8 @@ def forward(port: int) -> str:
 
 def _pinned(known_hosts: str, key: Optional[str]) -> List[str]:
     options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=%s" % known_hosts,
-               "-o", "IdentitiesOnly=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR"]
+               "-o", "IdentitiesOnly=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR",
+               "-o", "HashKnownHosts=yes"]
     if key is not None:
         options += ["-i", key]
     return options
@@ -301,13 +310,58 @@ def host_from_lease(root: Path, run_id: str, lease_id: str, environ: Mapping[str
             continue
         options.append(words[index])
         index += 1
-    options += ["-o", "ServerAliveInterval=15", "-o", "ForwardAgent=no", "-o", "ForwardX11=no"]
+    options += ["-o", "ServerAliveInterval=15", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "HashKnownHosts=yes"]
     return Host("lease", lease_id, options, base[-2])
 
 
 def ssh_failure(what: str, code: int) -> Stop:
     """A failed remote step: what it was and the exit code, never the text ssh printed (it can hold the host)."""
     return Stop(4, "%s failed on the host (exit %d)" % (what, code))
+
+
+_FORWARD_SETTINGS = {"localforward": "LocalForward", "remoteforward": "RemoteForward", "dynamicforward": "DynamicForward"}
+
+
+def check_ssh_config(host: Host, environ: Mapping[str, str]) -> None:
+    """The user's ssh configuration for `DEEP_QA_KVM_SSH` may add forwards or run a local command next to the tunnel's own: refuse it, naming the
+    setting (never the host). `ProxyJump` and `ProxyCommand` are the user's way to reach the host and stay allowed. A lease ignores the configuration (`-F`)."""
+    if host.source != "DEEP_QA_KVM_SSH":
+        return
+    code, out, _err = run(host.config(), ssh_env(environ), 30.0)
+    if code != 0:
+        raise ssh_failure("reading the ssh configuration", code)
+    for line in out.splitlines():
+        key, _space, value = line.strip().partition(" ")
+        key, value = key.lower(), value.strip()
+        if key in _FORWARD_SETTINGS and value and value.lower() != "none":
+            raise Stop(4, "your ssh configuration for DEEP_QA_KVM_SSH sets %s: the tunnel's own forwards are the only ones allowed (remove it for this host; "
+                          "ProxyJump and ProxyCommand are fine)" % _FORWARD_SETTINGS[key])
+        if key == "localcommand" and value and value.lower() != "none":
+            raise Stop(4, "your ssh configuration for DEEP_QA_KVM_SSH sets LocalCommand: remove it for this host")
+        if key == "permitlocalcommand" and value.lower() == "yes":
+            raise Stop(4, "your ssh configuration for DEEP_QA_KVM_SSH sets PermitLocalCommand yes: remove it for this host")
+
+
+def check_reverse_listeners(host: Host, ports: Sequence[int], lock: dict, environ: Mapping[str, str]) -> None:
+    """Each `-R` port must listen on the host's loopback address only: with `GatewayPorts` set in sshd the forward would be open to the host's network."""
+    if not ports:
+        return
+    code, out = remote(host, lock, "ss -ltn", 30.0, environ=environ)
+    if code != 0:
+        raise Stop(4, "the listeners on the host could not be read (ss exit %d): the tunnel's ports are not proven to be loopback only" % code)
+    listening: Dict[int, List[str]] = {}
+    for line in out.splitlines():
+        columns = line.split()
+        if len(columns) >= 5 and columns[0] == "LISTEN":
+            address, _colon, port = columns[3].rpartition(":")
+            if port.isdigit():
+                listening.setdefault(int(port), []).append(address)
+    for port in ports:
+        addresses = listening.get(port)
+        if not addresses:
+            raise Stop(4, "port %d is not listening on the host after the tunnel opened" % port)
+        if addresses != [LOOPBACK]:
+            raise Stop(4, "port %d listens beyond the host's loopback address (sshd GatewayPorts is on): the tunnel is torn down" % port)
 
 
 def remote(host: Host, lock: dict, script: str, timeout: float = SSH_TIMEOUT_S, input: Optional[str] = None, environ: Optional[Mapping[str, str]] = None) -> Tuple[int, str]:
@@ -345,30 +399,41 @@ def remote_create_avd(host: Host, api: int, lock: dict, environ: Mapping[str, st
         raise ssh_failure("avdmanager create avd", code)
 
 
-def remote_start_emulator(host: Host, run_id: str, lock: dict, environ: Mapping[str, str]) -> int:
-    """Start the emulator on the host, detached, and return its process id there."""
+def remote_start_emulator(host: Host, run_id: str, lock: dict, environ: Mapping[str, str]) -> Tuple[Optional[int], bool]:
+    """Start the emulator on the host, detached: `(its process id there or None when the answer could not be read, whether this call started the
+    host's adb server)`. The caller stops the emulator by its AVD name when the id is None."""
     if _RUN_RE.fullmatch(run_id) is None:
         raise Stop(2, "invalid run id")
     log = '"$HOME"/.cache/deep-qa/emulator-%s.log' % run_id
-    script = ("mkdir -p \"$HOME\"/.cache/deep-qa; adb start-server >/dev/null 2>&1; nohup emulator -avd %s %s </dev/null >%s 2>&1 & echo $!"
+    script = ("mkdir -p \"$HOME\"/.cache/deep-qa; if pgrep -u \"$(id -u)\" -x adb >/dev/null 2>&1; then echo server=old; else echo server=new; fi; "
+              "adb start-server >/dev/null 2>&1; nohup emulator -avd %s %s </dev/null >%s 2>&1 & echo pid=$!"
               % (AVD_NAME, " ".join(EMULATOR_FLAGS), log))
     code, out = remote(host, lock, script, 120.0, environ=environ)
-    found = re.fullmatch(r"\s*([0-9]{2,7})\s*", out or "")
-    if code != 0 or found is None:
-        raise ssh_failure("starting the emulator", code if code else 1)
-    return int(found.group(1))
+    pid = re.search(r"^pid=([0-9]{2,7})\s*$", out or "", re.M)
+    server = re.search(r"^server=(old|new)\s*$", out or "", re.M)
+    if code != 0:
+        raise ssh_failure("starting the emulator", code)
+    return (int(pid.group(1)) if pid else None), (server is not None and server.group(1) == "new")
 
 
-def remote_booted(host: Host, lock: dict, environ: Mapping[str, str]) -> bool:
-    code, out = remote(host, lock, "adb -s %s shell getprop sys.boot_completed" % SERIAL, 60.0, environ=environ)
+def remote_booted(host: Host, lock: dict, environ: Mapping[str, str], serial: str = SERIAL) -> bool:
+    code, out = remote(host, lock, "adb -s %s shell getprop sys.boot_completed" % check_serial(serial), 60.0, environ=environ)
     return code == 0 and out.strip() == "1"
 
 
-def remote_stop_emulator(host: Host, pid: Optional[int], lock: dict, environ: Mapping[str, str]) -> int:
-    """Stop the emulator on the host: its console first, then the process, but only when `/proc/<pid>/cmdline` there still shows our AVD."""
-    script = "adb -s %s emu kill >/dev/null 2>&1; sleep 5" % SERIAL
-    if pid is not None:
-        script += "; if tr '\\0' ' ' < /proc/%d/cmdline 2>/dev/null | grep -q -e '-avd %s'; then kill %d; fi" % (int(pid), AVD_NAME, int(pid))
+_OUR_EMULATOR = "'^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd %s( |$)'" % AVD_NAME
+
+
+def remote_stop_emulator(host: Host, pid: Optional[int], lock: dict, environ: Mapping[str, str], serial: str = SERIAL, adb_started: bool = False) -> int:
+    """Stop the emulator on the host. A process is touched only when `/proc/<pid>/cmdline` there shows the emulator program started with `-avd deepqa`:
+    its console is asked to quit first, then the process is signalled. With no process id (the start's answer was unreadable) every process of the
+    login that passes the same test is stopped. The host's adb server is killed only when `up` started it."""
+    serial = check_serial(serial)
+    ours = "tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E %s" % _OUR_EMULATOR
+    pids = "%d" % int(pid) if pid is not None else "$(pgrep -u \"$(id -u)\" -f -- '-avd %s')" % AVD_NAME
+    script = ("for p in %s; do if %s; then adb -s %s emu kill >/dev/null 2>&1; sleep 5; if %s; then kill $p; fi; fi; done" % (pids, ours, serial, ours))
+    if adb_started:
+        script += "; adb kill-server >/dev/null 2>&1"
     code, _out = remote(host, lock, script, 90.0, environ=environ)
     return code
 
@@ -381,23 +446,29 @@ def local_create_avd(api: int, env: Mapping[str, str]) -> None:
         raise Stop(4, "avdmanager create avd failed (exit %d)" % code)
 
 
-def local_start_emulator(env: Mapping[str, str], log: Path) -> int:
+def local_start_emulator(env: Mapping[str, str], log: Path) -> Tuple[int, bool]:
+    """Start the emulator detached: `(its process id, whether this call started the adb server of this machine)`."""
+    started = PORT_FREE(ADB_PORT)
     run(["adb", "start-server"], env, 60.0)
-    return SPAWN(["emulator", "-avd", AVD_NAME] + list(EMULATOR_FLAGS), env=dict(env), log=log)
+    return SPAWN(["emulator", "-avd", AVD_NAME] + list(EMULATOR_FLAGS), env=dict(env), log=log), started
 
 
-def local_booted(env: Mapping[str, str]) -> bool:
-    code, out, _err = run(["adb", "-s", SERIAL, "shell", "getprop", "sys.boot_completed"], env, 60.0)
+def local_booted(env: Mapping[str, str], serial: str = SERIAL) -> bool:
+    code, out, _err = run(["adb", "-s", check_serial(serial), "shell", "getprop", "sys.boot_completed"], env, 60.0)
     return code == 0 and out.strip() == "1"
 
 
-def local_stop_emulator(pid: Optional[int], env: Mapping[str, str]) -> bool:
-    """Stop the emulator of this machine: its console, then SIGTERM to the process when its command line is still ours. True when nothing of
-    ours runs any more (a pid that is another process is left alone and counts as gone)."""
-    run(["adb", "-s", SERIAL, "emu", "kill"], env, 30.0)
-    if pid is None:
-        return True
-    return stop_process(pid, is_our_emulator)
+def local_stop_emulator(pid: Optional[int], env: Mapping[str, str], serial: str = SERIAL, adb_started: bool = False) -> bool:
+    """Stop the emulator of this machine, but only when its process id still shows our emulator: its console first, then SIGTERM. A process that is
+    another program is left alone (and its console is not asked to quit), and counts as gone. The adb server is killed only when `up` started it."""
+    serial = check_serial(serial)
+    state = process_state(pid, is_our_emulator) if pid is not None else "ours"
+    if state == "ours":
+        run(["adb", "-s", serial, "emu", "kill"], env, 30.0)
+    done = True if pid is None or state != "ours" else stop_process(pid, is_our_emulator)
+    if adb_started:
+        run(["adb", "kill-server"], env, 30.0)
+    return done
 
 
 # ---------------------------------------------------------------- tunnel and processes
@@ -456,9 +527,10 @@ def stop_process(pid: int, check: Callable[[Sequence[str]], bool]) -> bool:
     return process_state(pid, check) != "ours"
 
 
-def start_tunnel(host: Host, ports: Sequence[int], env: Mapping[str, str], log: Path) -> int:
-    """Open the one tunnel and wait until this machine's adb port is listening; the process is stopped and Stop 4 raised when it ends first."""
-    pid = SPAWN(host.tunnel(ports), env=dict(ssh_env(env)), log=log)
+def start_tunnel(host: Host, ports: Sequence[int], env: Mapping[str, str]) -> int:
+    """Open the one tunnel and wait until this machine's adb port is listening; the process is stopped and Stop 4 raised when it ends first. What ssh
+    prints goes nowhere: it can name the host, and no file may."""
+    pid = SPAWN(host.tunnel(ports), env=dict(ssh_env(env)), log=None)
     deadline = CLOCK() + TUNNEL_WAIT_S
     while PORT_FREE(ADB_PORT):
         if process_state(pid, is_our_tunnel) != "ours":
@@ -488,14 +560,14 @@ def wait_booted(booted: Callable[[], bool], what: str) -> None:
         SLEEP(BOOT_POLL_S)
 
 
-def adb_state(env: Mapping[str, str]) -> str:
-    code, out, _err = run(["adb", "-s", SERIAL, "get-state"], env, 30.0)
+def adb_state(env: Mapping[str, str], serial: str = SERIAL) -> str:
+    code, out, _err = run(["adb", "-s", check_serial(serial), "get-state"], env, 30.0)
     return out.strip() if code == 0 and out.strip() else "unknown"
 
 
-def reverse_ports(ports: Sequence[int], env: Mapping[str, str]) -> None:
+def reverse_ports(ports: Sequence[int], env: Mapping[str, str], serial: str = SERIAL) -> None:
     """`adb reverse tcp:P tcp:P` for each published sandbox port: the device's own loopback reaches the sandbox, and nothing else of this machine."""
     for port in ports:
-        code, _out, _err = run(["adb", "-s", SERIAL, "reverse", "tcp:%d" % port, "tcp:%d" % port], env, 60.0)
+        code, _out, _err = run(["adb", "-s", check_serial(serial), "reverse", "tcp:%d" % port, "tcp:%d" % port], env, 60.0)
         if code != 0:
             raise Stop(4, "adb reverse of port %d failed (exit %d)" % (port, code))

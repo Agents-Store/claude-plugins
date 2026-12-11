@@ -37,7 +37,7 @@ APP_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+", re.ASCII)
 LEASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)       # as lease.py names its ids
 MAX_PID = 4194304
 FILE_NAME = "device.json"
-FIELDS = ("backend", "serial", "api", "adb_server", "app", "ssh", "lease", "tunnels", "emulator_pid", "udid", "ports", "snapshot")
+FIELDS = ("backend", "serial", "api", "adb_server", "app", "ssh", "lease", "tunnels", "emulator_pid", "udid", "ports", "snapshot", "adb_started")
 
 
 class DeviceStateError(Exception):
@@ -77,6 +77,7 @@ class Device:
     udid: Optional[str] = None           # iOS only
     ports: List[int] = field(default_factory=list)       # the published sandbox ports that were reversed to the device
     snapshot: bool = False               # whether `up --save-snapshot` saved the `clean` snapshot
+    adb_started: bool = False            # whether `up` started the adb server (here, or on the host): only then does `down` stop it
 
     def __post_init__(self) -> None:
         if self.backend not in BACKENDS:
@@ -105,8 +106,8 @@ class Device:
         if not isinstance(self.ports, list) or len(self.ports) > 64:
             raise ValueError("ports is a list of ports")
         self.ports = [_port(p, "a forwarded port") for p in self.ports]
-        if not isinstance(self.snapshot, bool):
-            raise ValueError("snapshot is true or false")
+        if not isinstance(self.snapshot, bool) or not isinstance(self.adb_started, bool):
+            raise ValueError("snapshot and adb_started are true or false")
 
     def to_json(self) -> Dict[str, Any]:
         data: Dict[str, Any] = {"schema": SCHEMA}
@@ -154,10 +155,9 @@ def load(root: Path, run_id: str) -> Optional[Device]:
 
 
 def write_raw(root: Path, run_id: str, data: Mapping[str, Any]) -> None:
-    """Write `data` as it is (a test plants a damaged file with it). The file is mode 0600 like the real one."""
-    path = file_path(root, run_id)
-    write_json_atomic(path, dict(data))
-    os.chmod(str(path), 0o600)
+    """Write `data` as it is (a test plants a damaged file with it). The temporary file `write_json_atomic` makes is created mode 0600 (`mkstemp`)
+    and renamed over the target, so the file never exists with another mode."""
+    write_json_atomic(file_path(root, run_id), dict(data))
 
 
 def save(root: Path, run_id: str, device: Device) -> None:

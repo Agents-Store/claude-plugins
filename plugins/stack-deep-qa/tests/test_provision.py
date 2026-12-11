@@ -1446,6 +1446,46 @@ class AndroidSdkInstall(unittest.TestCase):
         placed_by_the_failed_run = [root / "cmdline-tools/latest", root / "platform-tools", root / "platforms/android-35"]
         self.assertEqual([p.exists() for p in placed_by_the_failed_run], [False, False, False])     # what the failed run placed is removed again
 
+    def test_a_subset_install_fetches_only_the_named_packages_under_the_same_pins(self):          # plan 4 task 7, fix round 1: the agent machine of remote-kvm
+        self.assertEqual(self.run_install("android-sdk", "--packages", "platform-tools", "--yes"), 0)
+        entry = self.lock["tools"]["android-sdk"]
+        self.assertEqual([url for url, _limit in self.fetched if url != entry["repository"]], [entry["packages"]["platform-tools"]["url"]])
+        root = provision.android_root("android-sdk", self.lock, self.env)
+        self.assertEqual(sorted(p.name for p in root.iterdir() if p.name != ".installed.json"), ["platform-tools"])
+        self.assertEqual(os.stat(root / "platform-tools/adb").st_mode & 0o777, 0o755)
+        self.assertTrue(provision.android_packages_state("android-sdk", ["platform-tools"], self.lock, self.env)[0])
+        self.assertFalse(provision._file_state("android-sdk", entry, self.lock, self.env)[0])          # the whole entry is still missing, and says so
+        self.assertFalse(provision.android_packages_state("android-sdk", ["platform-tools", "emulator"], self.lock, self.env)[0])
+        self.fetched.clear()
+        self.assertEqual(self.run_install("android-sdk", "--packages", "platform-tools", "--yes"), 0)
+        self.assertEqual(self.fetched, [])                                                               # already there: nothing is fetched again
+        self.assertEqual(self.run_install("android-sdk", "--yes"), 0)                                     # the whole entry completes it
+        self.assertTrue(provision._file_state("android-sdk", entry, self.lock, self.env)[0])
+
+    def test_a_subset_install_keeps_the_licence_gate_and_both_checksums(self):
+        self.served[self.lock["tools"]["android-sdk"]["repository"]] = (LICENCE_XML % "Terms and Conditions\n\nA different text.").encode()
+        self.assertEqual(self.run_install("android-sdk", "--packages", "platform-tools", "--yes"), 5)
+        self.assertEqual(self.files(), [])
+        self.served[self.lock["tools"]["android-sdk"]["repository"]] = self.xml
+        self.lock["tools"]["android-sdk"]["packages"]["platform-tools"]["sha1"] = "0" * 40
+        self.assertEqual(self.run_install("android-sdk", "--packages", "platform-tools", "--yes"), 5)
+        self.assertEqual(self.files(), [])
+
+    def test_the_plan_of_a_subset_lists_only_its_packages_and_the_same_licence(self):
+        self.assertEqual(self.run_install("android-sdk", "--packages", "platform-tools"), 3)
+        out = sys.stdout.getvalue()
+        self.assertEqual(out.count("  package: "), 1)
+        self.assertIn("  package: platform-tools platform-tools revision", out)
+        self.assertIn("licence_sha256: %s" % self.lock["tools"]["android-sdk"]["licence_sha256"], out)
+        self.assertIn("download and unpack 1 Google packages", out)
+        self.assertEqual(self.files(), [])
+
+    def test_packages_are_for_the_sdk_entries_and_must_be_known(self):
+        for tool, packages in (("android-sdk", "nonsense"), ("android-sdk", ""), ("android-sdk", "platform-tools,nonsense"), ("hurl", "platform-tools")):
+            self.assertEqual(self.run_install(tool, "--packages", packages, "--yes"), 2, (tool, packages))
+        self.assertEqual(self.files(), [])
+        self.assertEqual(self.fetched, [])
+
     def test_the_licence_text_is_hashed_with_unix_line_ends_and_no_outer_blank_space(self):
         a = provision.licence_digest((LICENCE_XML % "\n  Terms\r\n\r\nText.\r\n\n").encode(), ["android-sdk-license"])
         b = provision.licence_digest((LICENCE_XML % "Terms\n\nText.").encode(), ["android-sdk-license"])

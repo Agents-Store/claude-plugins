@@ -13,7 +13,8 @@ login: `ssh` says only whether the host came from `DEEP_QA_KVM_SSH` or a lease.
 
 ## What `up` runs
 
-1. A check of the adb client: the pinned platform-tools (`adb version` must report the lock's revision).
+1. A check of the adb client: the pinned platform-tools (`adb version` must report the lock's revision). `remote-kvm` also reads the user's ssh
+   configuration for `DEEP_QA_KVM_SSH` with `ssh -G` and refuses any forward or local command in it.
 2. `local-kvm`: `/dev/kvm` readable and writable, `emulator -accel-check`, free memory and disk, free ports 5554 and 5555, the system image
    installed. `remote-kvm`: no adb server on this machine (port 5037 free: "no local adb server may run"), then one ssh check on the host
    for `/dev/kvm`, the emulator, the image and `avdmanager`.
@@ -25,7 +26,8 @@ login: `ssh` says only whether the host came from `DEEP_QA_KVM_SSH` or a lease.
    `sys.boot_completed` (ten minutes at most).
 5. `remote-kvm` only: one detached `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L <adb port> -R <port> ...`. The `-L`
    forwards this machine's adb port to the adb server on the host, so adb, Maestro and every other adb client here see the remote
-   emulator. There is one `-R` per published sandbox port.
+   emulator. There is one `-R` per published sandbox port. What this ssh process prints is discarded. Then one `ss -ltn` on the host proves each `-R`
+   port listens on the host's loopback address only.
 6. `adb -s emulator-5554 reverse tcp:P tcp:P` for each published sandbox port P (from `env.json`, nothing else). With `--save-snapshot`,
    `adb -s emulator-5554 emu avd snapshot save clean`.
 
@@ -37,16 +39,30 @@ word as out of scope. On `remote-kvm` the reverse is made on the host's adb serv
 this machine: the host's loopback port P listens (bound to loopback only, never to every interface) and relays to this machine's loopback
 port P. A port in use on the host makes `ssh` exit (`ExitOnForwardFailure`), and `up` stops with the emulator and the tunnel removed.
 
+## Exit codes
+
+0 ok, 2 usage, 4 refused or unavailable, 5 bad state, 124 to 127 as the guard reports them. A serial in `device.json` that is not `emulator-<n>` (or any
+other invalid field) is exit 5, an integrity failure of the run's own state, not 4: the file is refused whole and nothing runs.
+
 ## Reset
 
 `reset` runs `adb -s emulator-5554 shell pm clear <package>` through the guard (class `mutate`). `reset --snapshot` loads the `clean`
 snapshot instead, only for a device started with `up --save-snapshot`, and then makes the reverses again (a loaded snapshot restarts adbd).
 
+## Screen files
+
+`dump` and `screenshot` write a file on the device with a random name (`/sdcard/deepqa-window-<hex>.xml`, `/sdcard/deepqa-screen-<hex>.png`), pull it with
+the guarded `adb pull` into `runs/<run>/evidence/android/` (a link or an old file at the target is removed first, and the dump is read back without
+following links) and remove the device file afterwards with a plain `adb shell rm -f` that is not guarded, because the file is the wrapper's own.
+
 ## Stopping
 
-`down` stops the emulator by its console (`adb emu kill`) and then by its process id, but only when `/proc/<pid>/cmdline` still shows
-`-avd deepqa` (on a host the same check runs there, in the script that stops it), and stops the tunnel only when its command line is the one
-`device.py` built. A pid that is another process is left alone. A leased machine is not deleted: `lease.py delete` does that.
+`down` reads `/proc/<pid>/cmdline` first and acts only when it shows the emulator program started with `-avd deepqa` (on a host the same check runs there, in
+the script that stops it, and the program name is matched as well as the AVD): it asks the console to quit (`adb emu kill`) and then signals the
+process. A pid that is another process is left alone and its console is not asked to quit. When the host's answer to the start could not be read, the
+run goes on with no pid and `down` finds the process by the AVD name on the host, with the same check on each one it finds. `down` stops the tunnel only
+when its command line is the one `device.py` built. An adb server (here for `local-kvm`, on the host for `remote-kvm`) is stopped only when `up` started
+it (`adb_started` in `device.json`). Every infrastructure adb call names the serial of the record, never a constant. A leased machine is not deleted: `lease.py delete` does that.
 
 ## Maestro and API 35
 

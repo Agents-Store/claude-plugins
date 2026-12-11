@@ -93,6 +93,10 @@ an image only; mobsfscan (LGPL-3.0) is a hash-pinned package of a virtual enviro
   with the lock, and moves it into the SDK layout (the sdkmanager path with `;` as a folder separator: `cmdline-tools/latest`,
   `platform-tools`, `emulator`, `platforms/android-35`, `build-tools/36.0.0`, `system-images/android-35/google_apis/x86_64`).
   A failure removes what this run put in place.
+  `install --tool android-sdk --packages platform-tools --yes` installs a subset of the entry's packages (names as in the lock: `cmdline-tools`,
+  `platform-tools`, `emulator`, ...), with the same plan lines for those packages, the same licence check and both checksums. The agent machine of `remote-kvm` needs the
+  platform-tools alone. `status` still calls the whole entry missing until every package is there; the doctor row `adb` accepts the subset. `--packages` is for
+  an `android-sdk` entry only and an unknown name is exit 2.
 - `provision.mobile_env(lock, environ)` gives a mobile tool `ANDROID_HOME`, `JAVA_HOME`, `ANDROID_USER_HOME` and `ANDROID_AVD_HOME`
   inside the tools folder, and every telemetry switch (`DO_NOT_TRACK`, `MAESTRO_CLI_NO_ANALYTICS=1`, `MAESTRO_DISABLE_UPDATE_CHECK`,
   `MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED`, `EXPO_NO_TELEMETRY`, `SEMGREP_SEND_METRICS=off`). Maestro turns analytics off for any value of

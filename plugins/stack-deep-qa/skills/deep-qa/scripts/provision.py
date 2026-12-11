@@ -492,6 +492,34 @@ def _file_state(name: str, entry: dict, lock: dict, environ: Mapping[str, str]) 
     return True, "installed"
 
 
+def android_packages_state(name: str, packages: Sequence[str], lock: dict, environ: Mapping[str, str]) -> Tuple[bool, str]:
+    """Whether the named packages of an `android-sdk` entry are installed at their pinned revisions under the pinned licence text: the state of a partial
+    install (`install --packages`), which `_file_state` (every package of the entry) would call missing."""
+    entry = _entry(name, lock)
+    if entry["source"] != "android-sdk":
+        raise ValueError("%s is not an Android SDK entry" % name)
+    unknown = [p for p in packages if p not in entry["packages"]]
+    if unknown:
+        raise ValueError("%s has no package %s (it has %s)" % (name, unknown[0], ", ".join(entry["packages"])))
+    marker = _read_marker(install_dir(name, lock, environ))
+    if marker is None:
+        return False, "not installed"
+    if marker.get("name") != name or marker.get("version") != entry["version"]:
+        return False, "installed version %s, pinned %s" % (str(marker.get("version"))[:40], entry["version"])
+    if marker.get("licence_sha256") != entry["licence_sha256"]:
+        return False, "installed under another licence text than the pin"
+    try:
+        for package in packages:
+            found = _source_revision(sdk_package_dir(name, package, lock, environ))
+            if found is None:
+                return False, "%s missing" % package
+            if found != entry["packages"][package]["revision"]:
+                return False, "%s is revision %s, pinned %s" % (package, found[:20], entry["packages"][package]["revision"])
+    except (NotInstalled, IntegrityError) as exc:
+        return False, str(exc)
+    return True, "installed"
+
+
 def _docker_state(name: str, entry: dict, runner: Runner) -> Tuple[bool, str]:
     ref = "%s@%s" % (entry["image"], entry["digest"])
     code, out, _err = runner(["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", ref], timeout=60.0)
@@ -1201,7 +1229,7 @@ def _sha1_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _plan(name: str, entry: dict) -> str:
+def _plan(name: str, entry: dict, packages: Optional[Sequence[str]] = None) -> str:
     """What `install` would do. The first line is one sentence; an `android-sdk` entry adds `  key: value` lines (the licence
     plan that `lease.py create` prints beside the price): `licence`, `licence_sha256`, `terms` (the page a human reads), `licence_text` (the text that the hash covers), then one `package` line each."""
     source = entry["source"]
@@ -1216,13 +1244,14 @@ def _plan(name: str, entry: dict) -> str:
         return "playwright install %s (browser download by the pinned Playwright, needs %s)" % (
             entry["browser"], entry["requires"])
     if source == "android-sdk":
+        chosen = {p: entry["packages"][p] for p in (packages or entry["packages"])}
         lines = ["download and unpack %d Google packages (checksums below; sdkmanager is never run). "
-                 "--yes is your agreement to the Android SDK terms:" % len(entry["packages"]),
+                 "--yes is your agreement to the Android SDK terms:" % len(chosen),
                  "  licence: %s" % ", ".join(entry["licences"]),
                  "  licence_sha256: %s" % entry["licence_sha256"],
                  "  terms: %s" % entry["terms"],
                  "  licence_text: the licence element %s of %s" % (entry["licences"][0], entry["repository"])]
-        for package, spec in entry["packages"].items():
+        for package, spec in chosen.items():
             lines.append("  package: %s %s revision %s sha256 %s sha1 %s" % (
                 package, spec["path"], spec["revision"], spec["sha256"], spec["sha1"]))
         return "\n".join(lines)
@@ -1458,12 +1487,13 @@ def _single_folder(stage: Path) -> Path:
     return children[0]
 
 
-def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[str, str]) -> int:
+def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[str, str], packages: Optional[Sequence[str]] = None) -> int:
     """Download, verify and unpack the pinned Google packages into the SDK layout. No `sdkmanager`, `avdmanager` or `android`
     is ever run: the pinned sdkmanager (cmdline-tools 24.0) is a shim that downloads an unpinned Android CLI and spools usage
     metrics. Order: the licence text is checked first; each package is downloaded, both checksums compared, unpacked into a
     new empty folder, its `Pkg.Revision` compared; only then is it moved into place. A failure removes what this run put in
-    place (the whole install folder for an entry of its own)."""
+    place (the whole install folder for an entry of its own). `packages` names a subset of the entry (the agent machine of `remote-kvm` needs
+    `platform-tools` alone): the same checksums, the same licence text, only those zips."""
     if platform_key() != ANDROID_PLATFORM:
         raise NotInstalled("the Android SDK pieces are pinned for Linux x86_64 only")
     parent = entry.get("into")
@@ -1478,10 +1508,11 @@ def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[st
     work = root / (".download-%s" % name)
     work.mkdir(parents=True, exist_ok=True)
     max_download, max_extract = _entry_caps(entry)
+    chosen = {p: entry["packages"][p] for p in (packages or entry["packages"])}
     placed: List[Path] = []
     try:
         _check_licence(name, entry, work)
-        for package, spec in entry["packages"].items():
+        for package, spec in chosen.items():
             archive = work / ("%s.zip" % package)
             try:
                 DOWNLOAD(spec["url"], archive, max_download)
@@ -1509,8 +1540,9 @@ def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[st
             os.replace(str(top), str(final))
             placed.append(final)
             shutil.rmtree(stage, ignore_errors=True)
+        present = [p for p, s in entry["packages"].items() if _source_revision(sdk_package_dir(name, p, lock, environ)) == s["revision"]]
         _write_marker(directory, name, entry, licences=",".join(entry["licences"]), licence_sha256=entry["licence_sha256"],
-                      packages=",".join("%s=%s" % (p, s["revision"]) for p, s in entry["packages"].items()))
+                      packages=",".join("%s=%s" % (p, entry["packages"][p]["revision"]) for p in present))
     except BaseException:
         _cleanup_android(directory, work, placed, root)
         raise
@@ -1546,11 +1578,19 @@ def _cleanup_android(directory: Path, work: Path, placed: Sequence[Path], root: 
             pass
 
 
-def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, yes: bool) -> int:
+def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, yes: bool, packages: Optional[Sequence[str]] = None) -> int:
     entry = _entry(name, lock)
+    if packages is not None:
+        if entry["source"] != "android-sdk":
+            _warn("--packages is for an android-sdk entry; %s is not one" % name)
+            return 2
+        unknown = [p for p in packages if p not in entry["packages"]]
+        if not packages or unknown:
+            _warn("--packages names packages of %s: %s" % (name, ", ".join(entry["packages"])))
+            return 2
     if not yes:
         try:
-            plan = _plan(name, entry)
+            plan = _plan(name, entry, packages)
         except NotInstalled as exc:        # a release binary has no build for this host: Linux x86_64 and aarch64 only
             _warn("%s: %s; release-binary tools (Opengrep, CATS) install on Linux hosts only" % (name, exc))
             return 4
@@ -1559,7 +1599,7 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
         return 3
     source = entry["source"]
     if source != "docker":
-        ok, _detail = _file_state(name, entry, lock, environ)
+        ok, _detail = android_packages_state(name, packages, lock, environ) if packages else _file_state(name, entry, lock, environ)
         if ok:
             _say("%s %s is already installed" % (name, entry["version"]))
             return 0
@@ -1573,7 +1613,7 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
         elif source == "pypi":
             code = _install_pypi(name, entry, lock, environ, runner)
         elif source == "android-sdk":
-            code = _install_android_sdk(name, entry, lock, environ)
+            code = _install_android_sdk(name, entry, lock, environ, packages)
         else:
             code = _install_release(name, entry, lock, environ)
     except NotInstalled as exc:
@@ -1600,6 +1640,7 @@ def build_parser() -> argparse.ArgumentParser:
                         allow_abbrev=False)
     ins.add_argument("--tool", required=True)
     ins.add_argument("--yes", action="store_true", help="the human agreed to fetch the listed sources")
+    ins.add_argument("--packages", help="an android-sdk entry only: a comma-separated subset of its packages (the agent machine of remote-kvm needs platform-tools alone)")
     wh = sub.add_parser("which", help="print where an installed tool is; exit 4 when it is not installed")
     wh.add_argument("--tool", required=True)
     wh.add_argument("--bin", help="the executable of an npm or Python tool")
@@ -1672,7 +1713,8 @@ def main(argv: Optional[Sequence[str]] = None, environ: Optional[Mapping[str, st
         if args.command == "status":
             return _cmd_status(args, lock, environ)
         if args.command == "install":
-            return install(args.tool, lock, environ, RUNNER, args.yes)
+            chosen = [p for p in args.packages.split(",")] if args.packages is not None else None
+            return install(args.tool, lock, environ, RUNNER, args.yes, chosen)
         return _cmd_which(args, lock, environ)
     except ValueError as exc:
         _warn(str(exc))

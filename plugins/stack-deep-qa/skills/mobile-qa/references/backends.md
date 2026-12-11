@@ -5,7 +5,7 @@
 | Backend | Where the emulator runs | What this machine needs |
 |---|---|---|
 | `local-kvm` | this machine | KVM, the pinned SDK, Maestro and the pinned JDK, free ports 5554 and 5555 |
-| `remote-kvm` | a host reached over ssh | the pinned adb and Maestro, no adb server, a host (below) |
+| `remote-kvm` | a host reached over ssh | the pinned adb (the platform-tools alone) and Maestro, no adb server, a host (below) |
 
 Run `doctor.py` first: its rows `adb`, `android_sdk`, `maestro`, `kvm` and `kvm_adb` say what is missing, and the `android` capability lists
 only the backends whose parts are all there.
@@ -20,6 +20,15 @@ server of the agent is not an emulator machine: use it only when it has KVM, and
 
 The adb server runs on the host. This machine forwards its own adb port to it with one ssh tunnel, so no adb server may run here: `up`
 refuses when port 5037 is taken ("no local adb server may run"). Stop a local server with `adb kill-server`, or use `local-kvm`.
+
+This machine needs the pinned adb client and no emulator, so the platform-tools alone are enough:
+`python3 -B provision.py install --tool android-sdk --packages platform-tools --yes` fetches that one package with the same checksums and under
+the same licence text and terms as the whole entry (the plan, without `--yes`, lists the one package). `up` checks that `adb version` reports the
+pinned revision, because a client of another version restarts the server it talks to.
+
+```bash
+python3 -B provision.py install --tool android-sdk --packages platform-tools --yes
+```
 
 The host comes from one of two places:
 
@@ -40,10 +49,17 @@ A host named in `DEEP_QA_KVM_SSH` needs:
   SDK terms first (Maestro runs on this machine, not on the host);
 - an ssh login by key, with no passphrase prompt (`BatchMode`), and loopback ports free for every sandbox port the run publishes.
 
-`ssh` runs with `BatchMode=yes`, `StrictHostKeyChecking=accept-new`, a private known-hosts file in the run's folder, `IdentitiesOnly=yes`,
-`ForwardAgent=no` and, when `DEEP_QA_SSH_KEY` is set, that key; the host follows `--`. A lease's ssh command also ignores the user's ssh
-configuration. `doctor.py --probe` checks `/dev/kvm` and the emulator on the host and reports the exit status only: the host is never shown in a
-message, a file or the ledger.
+`ssh` runs with `BatchMode=yes`, `StrictHostKeyChecking=accept-new`, a private known-hosts file in the run's folder, `HashKnownHosts=yes`,
+`IdentitiesOnly=yes`, `ForwardAgent=no` and, when `DEEP_QA_SSH_KEY` is set, that key; the host follows `--`. The known-hosts file of a run holds
+hashed names only. Every ssh call that is not the tunnel also passes `ClearAllForwardings=yes`. A lease's ssh command ignores the user's ssh
+configuration (`-F`). `doctor.py --probe` checks `/dev/kvm` and the emulator on the host and reports the exit status only: the host is never shown in a
+message, a file or the ledger, and what the tunnel's ssh prints is not kept anywhere.
+
+For a host named in `DEEP_QA_KVM_SSH` the user's own ssh configuration still applies, so `up` reads the effective configuration for it (`ssh -G`) before
+anything starts and stops with exit 4, naming the setting, when it holds a `LocalForward`, `RemoteForward` or `DynamicForward`, a `LocalCommand` or
+`PermitLocalCommand yes`: those would add to the tunnel's own forwards. `ProxyJump` and `ProxyCommand` stay allowed: they are the way to reach the
+host. After the tunnel is up, `up` runs `ss -ltn` on the host once and requires every `-R` port to listen on the host's loopback address only; sshd's
+`GatewayPorts` makes it listen on every address, and then `up` tears the tunnel and the emulator down and exits 4.
 
 The only thing that reaches the host from this machine is the tunnel: one `-L` of the adb port and one `-R` per published sandbox port,
 all bound to loopback. Nothing else of this machine is exposed, and `adb reverse` gives the device those ports and no others.
