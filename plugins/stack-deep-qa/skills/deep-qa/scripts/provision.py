@@ -900,12 +900,12 @@ def disconnect_argv(network: str, container: str) -> List[str]:
 # ---------------------------------------------------------------- patchable seams
 
 def run_command(argv: Sequence[str], *, env: Optional[Mapping[str, str]] = None, cwd: Optional[str] = None,
-                timeout: float = 600.0) -> Tuple[int, str, str]:
+                timeout: float = 600.0, input: Optional[str] = None) -> Tuple[int, str, str]:
     import subprocess
     try:
         done = subprocess.run(list(argv), env=None if env is None else dict(env), cwd=cwd, capture_output=True,
                               text=True, encoding="utf-8", errors="replace", timeout=timeout,
-                              stdin=subprocess.DEVNULL)
+                              **({"input": input} if input is not None else {"stdin": subprocess.DEVNULL}))
     except FileNotFoundError:
         return 127, "", "%s: command not found" % argv[0]
     except subprocess.TimeoutExpired:

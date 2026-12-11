@@ -103,20 +103,23 @@ test is the thing being attacked, so it must neither read nor change it:
   a `configs` or `secrets` `file`, an `env_file` or a `label_file` inside it; a build context, Dockerfile or additional context inside it. Before
   any `compose config`, the walk of the Compose files refuses the same for what Compose reads on its own: a project `.env` that resolves into the state
   folder (a link to a file there would put its values in the app's environment), an `include` path, `include` `env_file` or `project_directory`, and an
-  `extends` file inside it. Each message names the project path and what to do about it.
-- **Build contexts.** A service's build context, or one of its `additional_contexts`, that contains the state folder carries it into the image (`COPY . .`)
-  unless the ignore file excludes it. The ignore file is `<Dockerfile>.dockerignore` next to the Dockerfile when that exists, else
-  `<context>/.dockerignore` (the order BuildKit uses; an additional context uses its own `.dockerignore`; an inline Dockerfile, `dockerfile_inline`, has no
-  name, so only `<context>/.dockerignore` is read: checked with `docker compose build`). The ignore text is read as the Docker engine reads it (lines end
-  at a line feed only, Go's white space is trimmed, `\.` is a dot and `\d` a digit, `*` and `?` stay inside a name, `**` crosses folders), and it excludes
-  the state folder when the last line that matches the folder or one of its parent folders is not a `!` line **and no `!` line comes after that line,
-  unless its first path segment is a plain name that cannot be the state folder or lead to it** (`!src`, `!docs/*.md`). Every `!` line that starts
-  with a wildcard, a class, an escape or `**` (`!**/*.md`, `!*.md`) refuses, because the usual allow-list idiom (`*` then `!**/*.md`, or `.deep-qa` then
-  `!**/ledger.jsonl`) puts the run's files back into the image (checked with real builds). Put such a line before the one that excludes `.deep-qa/`.
-  `.deep-qa`, `.deep-qa/`, `/.deep-qa`, `**/.deep-qa`, `*`, `**` and a pattern that matches the name (`.deep-*`) all exclude it; `.deep-qa/**` does not
-  (the folder itself would still go into the context). Otherwise `up` exits 4 and prints the line to add (`.deep-qa/`; `sub/.deep-qa/` for a context
-  above a folder that holds it), or says there is no ignore file. `tests/live` holds this reader to the engine: about forty ignore files are built for
-  real (`FROM scratch` + `COPY . /x` into a local export) and what shipped is compared with the verdict.
+  `extends` file inside it (an `extends` file is looked for in the folder of the file that names it and in the `project_directory` of the include that brought that file in, as Compose does, and both are checked). Each message names the project path and what to do about it.
+- **Build contexts, asked of BuildKit.** A service's build context, or one of its `additional_contexts`, that contains the state folder (lexically or by its
+  real path) carries it into the image (`COPY . .`) unless the ignore file keeps it out. The ignore rules of the Docker engine are subtle (the verdict for a
+  folder depends on the result for its parents, on `!` lines that come before the line that excludes it, on runs of stars and on escapes) and every
+  hand-written reader of them was found wrong by a real build, so the sandbox does not read the file: it **runs a probe build** per context and per state
+  path, before `compose up`. The probe is `FROM scratch` and one `COPY` of the state path, exported with `--output type=local` into a private (0700)
+  temporary folder outside the project, with the default builder, no image, no cache (`--no-cache`) and the run label; nothing of the project runs, BuildKit
+  only reads files. It is placed so that BuildKit reads the same ignore file as the service's build: the probe Dockerfile gets the service Dockerfile's
+  name, in the temporary folder, with the Dockerfile-specific ignore file (`<Dockerfile>.dockerignore`) copied beside it when one exists, else the
+  context's own `.dockerignore` applies; an inline Dockerfile (`dockerfile_inline`) goes through stdin, which reads `<context>/.dockerignore` only; an
+  additional context is named with `--build-context` beside an empty main context. A probe that fails with "not found" means the ignore file keeps the path
+  out of the image (accepted); one that succeeds means a real build would copy it (refused, exit 4, with the line to add, `.deep-qa/`, and the ignore file
+  that applies, or "create it" when there is none); **any other failure refuses** (no docker, no buildx, a timeout, a daemon error), so the check fails
+  closed. The temporary folder is removed after the probe. Checked against real builds: `tests/live` builds about fifty ignore files with a full
+  `COPY . /x` and with the probe and requires the same verdict for each, the bypasses of the earlier reader included (`*`, `!**/*.md`, `.deep-qa/`: the
+  `!` line before the last one still brings the run's reports back; `***/.deep-qa`), and every kind of build through `docker compose build`. If the probe
+  still finds the folder after you added `.deep-qa/`, a `!` line (`!**/*.md`) brings its files back: put `.deep-qa/**` after it, or narrow that line.
 
 The sandbox refuses the escapes it knows; it is not a proof that a Compose file is safe. A repository you do not trust
 belongs on a separate machine (plan 6), not on this one. A project whose `.env` is a link out of the project must replace it

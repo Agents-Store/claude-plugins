@@ -59,7 +59,7 @@ _LABELS = {"include": "include path", "include-env": "include env_file", "includ
 _REMOTE_CHECKED = ("include", "include-env", "include-dir", "extends")     # kinds Compose may fetch from a remote address
 _STATE_CHECKED = ("include", "include-env", "include-dir", "extends")     # kinds refused inside the state folder here; the others name a service (`sandbox._refusals`)
 _FOLLOWED = ("include", "extends")            # kinds whose target is itself a Compose file that the walk reads
-_PROJECT_RELATIVE = ("env_file", "label_file", "secret", "config", "build", "include-env")   # also resolved from a project_directory
+_PROJECT_RELATIVE = ("env_file", "label_file", "secret", "config", "build", "include-env", "extends")   # also resolved from a project_directory
 
 
 class ComposeReadError(Exception):
@@ -396,7 +396,7 @@ def walk(root: Path, files: Sequence[str], *, lock: dict, run_id: Optional[str])
                         folders.add(os.path.realpath(target))
                     elif ref.kind in _FOLLOWED:
                         queue.append(_Item(target, "included file" if ref.kind == "include" else "extended file",
-                                           tuple(project_dirs) if ref.kind == "include" else ()))
+                                           tuple(project_dirs) if ref.kind == "include" else item.bases))
     if any(entry.path and os.path.realpath(entry.path) not in seen for entry in queue):
         problems.append("the Compose files include more than %d files" % MAX_FILES)
     for folder in sorted(folders):

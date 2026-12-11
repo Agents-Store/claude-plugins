@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import stat
 import re
 import threading
 import unittest
@@ -64,11 +65,13 @@ class FakeDocker:
     """Answers the docker commands sandbox.py sends; records every argv."""
     def __init__(self, config=CONFIG_OK, version="2.29.1", host_port=49153, ls="[]", running=True,
                  compose_ps="", mail_out="", image_ok=True, fail=(), raw=None, probe_keeps=True, probe_gateway="", scan_inspect=None,
-                 explicit_networks=None, foreign_networks=(), listed=None):
+                 explicit_networks=None, foreign_networks=(), listed=None, probe=None):
         self.raw, self.envs, self.probe_keeps, self.probe_gateway = raw, [], probe_keeps, probe_gateway
         self.scan_inspect = scan_inspect                                  # the recorded `docker network inspect` of the run's scan network
         self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
         self.compose_ps, self.mail_out, self.image_ok, self.fail = compose_ps, mail_out, image_ok, fail
+        self.probe = probe or (lambda argv, stdin: (1, "", 'failed to calculate checksum of ref x: "/.deep-qa": not found'))   # what a probe build answers
+        self.probes = []                              # `(argv, stdin, the files of the temporary folder while the probe ran)`
         self.vols = {}                                # `{volume name: run label}`: what `docker volume ls --filter label=...` shows
         self.pubs, self.nets = {}, {}                 # the publisher containers (name -> record) and the networks `docker network create` made
         self.explicit_networks = dict(explicit_networks or {})     # `{network key: explicit name}`: what the project's `name:` gives a network
@@ -114,6 +117,11 @@ class FakeDocker:
         self.calls.append(list(argv))
         self.envs.append((list(argv), kw.get("env")))
         words = " ".join(argv)
+        if argv[:3] == ["docker", "buildx", "build"]:                    # a probe build of `sandbox._probe_build`
+            folder = os.path.dirname(argv[argv.index("-f") + 1]) if "-f" in argv and argv[argv.index("-f") + 1] != "-" else None
+            seen = {n: open(os.path.join(folder, n)).read() for n in sorted(os.listdir(folder)) if os.path.isfile(os.path.join(folder, n))} if folder and os.path.isdir(folder) else {}
+            self.probes.append((list(argv), kw.get("input"), seen, folder))
+            return self.probe(list(argv), kw.get("input"))
         for needle in self.fail:
             if needle in words:
                 return 1, "", "failed: " + needle
@@ -2042,123 +2050,169 @@ class StateFolder(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def test_every_form_that_excludes_the_state_folder_is_accepted(self):
-        (self.root / "Dockerfile").write_text("FROM scratch\n")
-        for line in (".deep-qa", ".deep-qa/", "/.deep-qa", "/.deep-qa/", "**/.deep-qa", "**/.deep-qa/", "*", "**", ".deep-*", ".d?ep-qa",
-                     "./.deep-qa", ".deep-qa//", "[.]deep-qa", "\\.deep-qa"):
-            self.write(".dockerignore", "node_modules\n# a comment\n\n%s\n" % line)
-            self.assertEqual(self.refusals(self.build()), [], line)
-        self.write(".dockerignore", "  .deep-qa  \r\n")
-        self.assertEqual(self.refusals(self.build()), [], "spaces and a CRLF around the line")
+    def problems(self, config, probe=None, run=RUN):
+        """`sandbox._ignore_problems` with the probe builds answered by a fake engine; returns `(problems, fake)`."""
+        fake = FakeDocker(probe=probe)
+        with mock.patch.object(sandbox, "RUNNER", fake):
+            return sandbox._ignore_problems(config, self.root, run), fake
 
-    def test_a_line_that_does_not_exclude_it_is_refused_with_the_line_to_add(self):
-        for text in ("", "node_modules\n", ".deep-qa/**\n",   # the folder itself would still go into the context
-                     ".deep-qa-x\n", "deep-qa\n", "/sub/.deep-qa\n", ".deep-qa/scope.yml\n", "*.yml\n", "# .deep-qa\n", ".deep-qa/runs\n"):
-            self.write(".dockerignore", text)
-            problems = self.refusals(self.build())
-            self.assertTrue(any(p.startswith("service web ") and "add the line `.deep-qa/`" in p and ".dockerignore" in p for p in problems), (text, problems))
+    SHIPS = staticmethod(lambda argv, stdin: (0, "", ""))
+    NOT_FOUND = staticmethod(lambda argv, stdin: (1, "", '#9 ERROR: failed to calculate checksum of ref abc: "/.deep-qa": not found'))
 
-    def test_a_later_re_include_does_not_count(self):
-        # real builds: `.deep-qa` then `!**/ledger.jsonl` shipped the run's ledger, `*` then `!**/*.md` shipped the reports (the allow-list idiom)
-        for text in (".deep-qa\n!.deep-qa\n", ".deep-qa/\n!.deep-qa/scope.yml\n", "*\n!.deep-qa\n", ".deep-qa\n!**/*.yml\n", ".deep-qa\n!.deep-qa/runs/**\n",
-                     "**\n!.deep-*\n", ".deep-qa\n!**/ledger.jsonl\n", "*\n!**/*.md\n", ".deep-qa\n!*.md\n", ".deep-qa\n!?x\n", ".deep-qa\n![a]x\n",
-                     ".deep-qa\n!\\.deep-qa/x\n", ".deep-qa\n!**\n", "*\n!*/\n", ".deep-qa\n!./.deep-qa/x\n", ".deep-qa\n!/.deep-qa/x\n",
-                     ".deep-qa\n! **/x\n", ".deep-qa\n!*\n", ".deep-qa\n!.deep-q*\n"):
-            self.write(".dockerignore", text)
-            problems = self.refusals(self.build())
-            self.assertTrue(any("add the line" in p for p in problems), (text, problems))
-        # a `!` line whose plain leading folders cannot lead to the state folder is a re-include of something else
-        for text in ("!.deep-qa\n.deep-qa\n", "!src\n.deep-qa\n", ".deep-qa\n!src\n", ".deep-qa\n!src/**/*.md\n", ".deep-qa\n!docs\n!docs/*.md\n",
-                     ".deep-qa\n!.deep-qa-x\n", ".deep-qa\n!a.md\n"):
-            self.write(".dockerignore", text)
-            self.assertEqual(self.refusals(self.build()), [], text)
+    def test_a_probe_build_asks_buildkit_with_the_ignore_file_the_service_build_reads(self):
+        (self.root / "docker").mkdir()
+        self.write("docker/api.Dockerfile", "FROM scratch\nCOPY . /x\n")
+        self.write("docker/api.Dockerfile.dockerignore", ".deep-qa\n")
+        self.write(".dockerignore", "x\n")
+        problems, fake = self.problems(self.build(dockerfile="docker/api.Dockerfile"), self.NOT_FOUND)
+        self.assertEqual(problems, [])
+        (argv, stdin, seen, folder), = fake.probes
+        self.assertEqual(argv[:6], ["docker", "buildx", "build", "--no-cache", "--progress=plain", "--label"])
+        self.assertEqual(argv[6], "deep-qa.run=" + RUN)
+        self.assertIsNone(stdin)
+        # the probe Dockerfile has the service Dockerfile's name, in a temporary folder outside the project, with the Dockerfile-specific ignore file beside it
+        self.assertEqual(argv[argv.index("-f") + 1], os.path.join(folder, "api.Dockerfile"))
+        self.assertFalse(str(folder).startswith(str(self.real)))
+        self.assertEqual(seen, {"api.Dockerfile": 'FROM scratch\nCOPY [".deep-qa", "/probe/"]\n', "api.Dockerfile.dockerignore": ".deep-qa\n"})
+        self.assertEqual(argv[argv.index("--output") + 1], "type=local,dest=" + os.path.join(folder, "out"))
+        self.assertEqual(argv[-1], str(self.real))                                          # the context itself; the project's own `.dockerignore` stays there
+        self.assertFalse(os.path.exists(folder))                                             # removed after the probe
+        self.assertNotIn("--cache-to", argv)
+        self.assertNotIn("--tag", argv)
+        self.assertNotIn("-t", argv)
 
-    def test_the_reader_splits_lines_and_reads_escapes_as_the_engine_does(self):
-        # each case was built for real (`tests/live`): the state shipped, or did not, as the table says
-        shipped = lambda text: not sandbox._ignore_excludes(text, ".deep-qa")
-        for text in (".deep-qa\u2028x\n", ".deep-qa\u2029x\n", ".deep-qa\u0085x\n",       # a line ends at a line feed only
-                     ".\\deep-qa\n", ".deep-\\qa\n" if False else ".dee\\p-qa\n",       # `\d` is a digit, `\p` a Unicode class: not a plain letter
-                     "(.deep-qa)\n", ".deep-q+a\n", "x|.deep-qa\n", ".{deep}-qa\n", "^.deep-qa\n", ".DEEP-QA\n", ".de**qa\n", ".deep-qa # x\n",
-                     ".deep-qa\x1c\n", ".deep-qa[\n"):
-            self.assertTrue(shipped(text), repr(text))
-        for text in (".deep-qa\n", ".deep-qa\r\n", "  .deep-qa  \n", "\t.deep-qa\n", ".deep-qa\u00a0\n", ".deep-qa\u0085\n", "\u2028.deep-qa\n", ".deep-qa\u2029\n",
-                     "\ufeff.deep-qa\n", "\\.deep\\-qa\n", "[^x]deep-qa\n", "[!.]deep-qa\n", ".deep-qa**\n", ".deep-qa/\n", "./.deep-qa\n", ".deep-qa//\n",
-                     "!x\n.deep-qa\n", "# c\n.deep-qa\n", "\\#x\n.deep-qa\n"):
-            self.assertFalse(shipped(text), repr(text))
-        # an escape this reader cannot place never counts as an exclusion
-        self.assertTrue(shipped(".deep\\1qa\n"))
+    def test_the_probe_folder_is_private_and_removed_even_when_the_run_fails(self):
+        modes = []
 
-    def test_an_inline_dockerfile_reads_the_context_ignore_file_only(self):
-        # checked live with `docker compose build`: `Dockerfile.dockerignore` is not read for `dockerfile_inline`, `.dockerignore` is
+        def probe_that_raises(argv, stdin):
+            modes.append(stat.S_IMODE(os.stat(os.path.dirname(argv[argv.index("-f") + 1])).st_mode))
+            raise RuntimeError("boom")
+        fake = FakeDocker(probe=probe_that_raises)
+        with mock.patch.object(sandbox, "RUNNER", fake), self.assertRaises(RuntimeError):
+            sandbox._ignore_problems(self.build(), self.root, RUN)
+        self.assertEqual(modes, [0o700])
+        self.assertFalse(os.path.exists(fake.probes[0][3]))
+
+    def test_the_default_dockerfile_name_and_no_specific_ignore_file(self):
+        self.write(".dockerignore", ".deep-qa\n")
+        problems, fake = self.problems(self.build(), self.NOT_FOUND)
+        self.assertEqual(problems, [])
+        (argv, _stdin, seen, folder), = fake.probes
+        self.assertEqual(argv[argv.index("-f") + 1], os.path.join(folder, "Dockerfile"))
+        self.assertEqual(sorted(seen), ["Dockerfile"])                                       # nothing copied beside it: the context's `.dockerignore` applies
+
+    def test_an_inline_dockerfile_goes_through_stdin(self):
         config = self.build()
         config["services"]["web"]["build"]["dockerfile_inline"] = "FROM scratch\nCOPY . /x\n"
-        self.write(".dockerignore", ".deep-qa\n")
-        self.write("Dockerfile.dockerignore", "x\n")
-        self.assertEqual(self.refusals(config), [])
+        self.write("Dockerfile.dockerignore", ".deep-qa\n")                                 # not read for an inline Dockerfile, so not copied
+        problems, fake = self.problems(config, self.NOT_FOUND)
+        self.assertEqual(problems, [])
+        (argv, stdin, seen, _folder), = fake.probes
+        self.assertEqual(argv[argv.index("-f") + 1], "-")
+        self.assertEqual(stdin, 'FROM scratch\nCOPY [".deep-qa", "/probe/"]\n')
+        self.assertEqual(seen, {})
+
+    def test_an_additional_context_is_probed_as_a_named_context_beside_an_empty_one(self):
+        (self.root / "app").mkdir()
+        problems, fake = self.problems(self.build(context=self.real / "app", extra={"shared": str(self.real)}), self.NOT_FOUND)
+        self.assertEqual(problems, [])
+        (argv, _stdin, seen, folder), = fake.probes                                          # `app` holds no state: only `shared` is probed
+        self.assertEqual(argv[argv.index("--build-context") + 1], "shared=%s" % self.real)
+        self.assertEqual(seen["Dockerfile"], 'FROM scratch\nCOPY --from=shared [".deep-qa", "/probe/"]\n')
+        self.assertEqual(argv[-1], os.path.join(folder, "empty"))
+        self.assertEqual(self.problems(self.build(context=self.real / "app", extra=["shared=%s" % self.real]), self.NOT_FOUND)[1].probes[0][0][
+            argv.index("--build-context") + 1], "shared=%s" % self.real)                    # the list form too
+
+    def test_a_probe_that_copies_something_refuses_with_the_line_to_add(self):
+        problems, _fake = self.problems(self.build(), self.SHIPS)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("service web", problems[0])
+        self.assertRegex(problems[0], r"create it and add the line `\.deep-qa/` as the last line of \.dockerignore \(there is no ignore file\)")
+        self.assertNotIn(str(self.real), problems[0])
         self.write(".dockerignore", "x\n")
-        self.write("Dockerfile.dockerignore", ".deep-qa\n")
-        problems = self.refusals(config)
-        self.assertTrue(any("add the line `.deep-qa/`" in p and ".dockerignore" in p and "Dockerfile.dockerignore" not in p for p in problems), problems)
-
-    def test_no_ignore_file_is_refused(self):
-        problems = self.refusals(self.build())
-        self.assertTrue(any("no ignore file" in p and "add the line `.deep-qa/`" in p and ".dockerignore" in p for p in problems), problems)
-
-    def test_the_dockerfile_specific_ignore_file_takes_precedence(self):
-        (self.root / "docker").mkdir()
-        self.write("docker/api.Dockerfile", "FROM scratch\n")
-        self.write(".dockerignore", ".deep-qa\n")                                          # fine, but not the file that applies
-        self.write("docker/api.Dockerfile.dockerignore", "node_modules\n")
-        problems = self.refusals(self.build(dockerfile="docker/api.Dockerfile"))
-        self.assertTrue(any("api.Dockerfile.dockerignore" in p and "add the line" in p for p in problems), problems)
-        self.write("docker/api.Dockerfile.dockerignore", "/.deep-qa\n")                    # the other way round
-        self.write(".dockerignore", "node_modules\n")
-        self.assertEqual(self.refusals(self.build(dockerfile="docker/api.Dockerfile")), [])
-        # without a Dockerfile-specific file the context's own applies
-        (self.root / "docker" / "api.Dockerfile.dockerignore").unlink()
-        self.assertTrue(self.refusals(self.build(dockerfile="docker/api.Dockerfile")))
-        self.write(".dockerignore", ".deep-qa/\n")
-        self.assertEqual(self.refusals(self.build(dockerfile="docker/api.Dockerfile")), [])
-        # the default Dockerfile name too
-        self.write("Dockerfile", "FROM scratch\n")
+        problems, _fake = self.problems(self.build(), self.SHIPS)
+        self.assertRegex(problems[0], r"add the line `\.deep-qa/` as the last line of \.dockerignore")
+        self.assertNotIn("there is no ignore file", problems[0])
+        # the file named is the one BuildKit reads: the Dockerfile-specific one when it exists
         self.write("Dockerfile.dockerignore", "x\n")
-        self.assertTrue(self.refusals(self.build()))
+        problems, _fake = self.problems(self.build(), self.SHIPS)
+        self.assertIn("as the last line of Dockerfile.dockerignore", problems[0])
+        # an inline Dockerfile reads `.dockerignore` only
+        config = self.build()
+        config["services"]["web"]["build"]["dockerfile_inline"] = "FROM scratch\n"
+        self.assertIn("as the last line of .dockerignore", self.problems(config, self.SHIPS)[0][0])
 
-    def test_additional_contexts_are_judged_like_the_main_one(self):
+    def test_only_a_build_that_fails_because_the_path_is_missing_counts_as_excluded(self):
+        for label, answer in (("another error", (1, "", "ERROR: failed to solve: dockerfile parse error")), ("buildx absent", (127, "", "docker: command not found")),
+                              ("a timeout", (124, "", "docker: timed out")), ("a path that is not ours", (1, "", "ERROR: base image: not found")),
+                              ("a daemon error", (1, "", "Cannot connect to the Docker daemon at the socket"))):
+            problems, _fake = self.problems(self.build(), lambda argv, stdin, answer=answer: answer)
+            self.assertEqual(len(problems), 1, label)
+            self.assertIn("cannot be checked", problems[0], label)
+        self.assertEqual(self.problems(self.build(), self.NOT_FOUND)[0], [])
+
+    def test_a_context_that_does_not_hold_the_state_folder_is_not_probed(self):
         (self.root / "app").mkdir()
-        self.write("app/Dockerfile", "FROM scratch\n")
-        self.write("app/.dockerignore", "x\n")                                             # the main context holds no state folder
-        for extra in ({"shared": str(self.real)}, [("shared=%s" % self.real)]):
-            self.write(".dockerignore", "x\n")
-            problems = self.refusals(self.build(context=self.real / "app", extra=extra))
-            self.assertTrue(any(p.startswith("service web ") and "shared" in p and "add the line `.deep-qa/`" in p for p in problems), (extra, problems))
-            self.write(".dockerignore", ".deep-qa/\n")
-            self.assertEqual(self.refusals(self.build(context=self.real / "app", extra=extra)), [], extra)
+        problems, fake = self.problems(self.build(context=self.real / "app"), self.SHIPS)
+        self.assertEqual((problems, fake.probes), ([], []))
+        self.assertEqual(self.problems(self.cfg(web={"image": "x"}), self.SHIPS)[1].probes, [])
+        self.assertEqual(self.problems(self.cfg(web={"image": "x", "build": "https://git.example.test/r.git"}), self.SHIPS)[1].probes, [])
 
-    def test_a_context_that_does_not_hold_the_state_folder_needs_no_ignore_file(self):
-        (self.root / "app").mkdir()
-        self.write("app/Dockerfile", "FROM scratch\n")
-        self.assertEqual(self.refusals(self.build(context=self.real / "app")), [])
-        self.assertEqual(self.refusals(self.build(context=self.real / "app", dockerfile="Dockerfile")), [])
-
-    def test_a_context_that_holds_the_real_location_of_a_linked_state_folder_is_judged_for_it(self):
+    def test_a_linked_state_folder_is_probed_at_both_paths_and_a_context_holding_only_the_real_one_at_that_one(self):
         import shutil
         shutil.rmtree(str(self.root / ".deep-qa"))
         (self.root / "app" / "state").mkdir(parents=True)
         (self.root / ".deep-qa").symlink_to("app/state")
-        self.write("app/.dockerignore", "x\n")
-        problems = self.refusals(self.build(context=self.real / "app"))
-        self.assertTrue(any("add the line `state/`" in p for p in problems), problems)
-        self.write("app/.dockerignore", "state\n")
-        self.assertEqual(self.refusals(self.build(context=self.real / "app")), [])
+        problems, fake = self.problems(self.build(), self.SHIPS)
+        self.assertEqual([p[0][-1] for p in fake.probes], [str(self.real)] * 2)
+        self.assertEqual(sorted(p[2]["Dockerfile"] for p in fake.probes), sorted('FROM scratch\nCOPY ["%s", "/probe/"]\n' % r for r in (".deep-qa", "app/state")))
+        self.assertIn("`.deep-qa/` and `app/state/`", problems[0])
+        problems, fake = self.problems(self.build(context=self.real / "app"), self.SHIPS)
+        self.assertEqual(len(fake.probes), 1)
+        self.assertIn("`state/`", problems[0])
+        self.assertEqual(fake.probes[0][2]["Dockerfile"], 'FROM scratch\nCOPY ["state", "/probe/"]\n')
+        # each path is its own build: one that is kept out does not hide one that is not
+        answers = iter([self.NOT_FOUND(None, None), self.SHIPS(None, None)])
+        problems, _fake = self.problems(self.build(), lambda argv, stdin: next(answers))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("`app/state/`", problems[0])
 
-    def test_an_ignore_file_that_is_not_a_plain_file_inside_the_project_is_refused(self):
+    def test_a_state_path_the_probe_cannot_write_into_a_dockerfile_is_refused_without_a_build(self):
+        import shutil
+        shutil.rmtree(str(self.root / ".deep-qa"))
+        (self.root / "ap p").mkdir()
+        (self.root / "ap p" / "st").mkdir()
+        (self.root / ".deep-qa").symlink_to("ap p/st")
+        problems, fake = self.problems(self.build(), self.NOT_FOUND)
+        self.assertEqual(len(fake.probes), 1)                                                # only `.deep-qa` was probed
+        self.assertTrue(any("cannot be checked" in p and "cannot probe" in p for p in problems), problems)
+
+    def test_an_ignore_file_that_is_a_link_out_of_the_project_is_refused_before_a_build(self):
         elsewhere = make_project(self, {"ignore": ".deep-qa\n"})
-        (self.root / ".dockerignore").symlink_to(elsewhere / "ignore")
-        self.assertTrue(self.refusals(self.build()))
-        (self.root / ".dockerignore").unlink()
-        (self.root / ".dockerignore").mkdir()
-        self.assertTrue(self.refusals(self.build()))
+        self.write("Dockerfile", "FROM scratch\n")
+        (self.root / "Dockerfile.dockerignore").symlink_to(elsewhere / "ignore")
+        problems, fake = self.problems(self.build(), self.NOT_FOUND)
+        self.assertEqual(fake.probes, [])
+        self.assertTrue(any("cannot be checked" in p and "ignore file" in p for p in problems), problems)
+
+    def test_the_static_ignore_reader_is_gone(self):
+        for name in ("_ignore_excludes", "_ignore_regex", "_ignore_patterns", "_ignore_matches", "_reinclude_reaches", "_ignore_problem"):
+            self.assertFalse(hasattr(sandbox, name), name)
+
+    def test_up_runs_the_probe_and_exits_4_when_a_build_would_copy_the_state(self):
+        config = self.cfg(web={"image": "x", "networks": {"default": None}, "build": {"context": str(self.real)}})
+        for answer, rc in ((self.SHIPS, 4), (self.NOT_FOUND, 0)):
+            fake = FakeDocker(config=json.dumps(config), probe=answer)
+            out, err = io.StringIO(), io.StringIO()
+            (self.root / ".deep-qa/runs" / RUN / "env.json").unlink(missing_ok=True)
+            with mock.patch.object(sandbox, "RUNNER", fake), mock.patch.object(compose_read, "RUNNER", with_yq(fake)), \
+                    mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                self.assertEqual(sandbox.main(["--root", str(self.root), "up", "--run", RUN, "--compose", "compose.yml"]), rc, err.getvalue())
+            self.assertEqual(len(fake.probes), 1)
+            self.assertEqual(any(" up " in " ".join(c) and "compose" in c for c in fake.calls), rc == 0)
+            if rc == 4:
+                self.assertIn("service web", err.getvalue())
+                self.assertIn("`.deep-qa/`", err.getvalue())
 
     def test_a_clean_up_by_label_removes_the_covers_of_this_run_only(self):
         fake = FakeDocker(config=json.dumps(self.cfg(web={"image": "x", "networks": {"default": None}, "volumes": [self.bind(str(self.real), "/tmp/app")]})))
@@ -2242,11 +2296,32 @@ class StateFolder(unittest.TestCase):
         (self.root / "compose.yml").write_text("include:\n  - path: ok.yml\n    env_file: ok.env\nservices:\n  s:\n    image: example/s\n")
         self.assertEqual(self.walk(), [])
 
+    def test_an_extends_in_an_included_file_is_resolved_from_the_include_project_directory_too(self):
+        # real `docker compose config` (v5.2.0): `extends: file: shared.yml` inside `sub/inc.yaml` is read from the include's `project_directory`
+        (self.root / "sub").mkdir()
+        (self.root / "proj").mkdir()
+        (self.root / ".deep-qa" / "shared.yml").write_text("services:\n  base:\n    image: from-the-state-folder\n")
+        (self.root / "proj" / "shared.yml").symlink_to("../.deep-qa/shared.yml")
+        (self.root / "sub" / "inc.yaml").write_text("services:\n  s:\n    extends:\n      file: shared.yml\n      service: base\n")
+        (self.root / "compose.yml").write_text("include:\n  - path: sub/inc.yaml\n    project_directory: proj\n")
+        problems = self.walk()
+        self.assertTrue(any("extends file" in p and "proj/shared.yml" in p and "state folder" in p for p in problems), problems)
+        # the file of the included folder is read from both places, so a plain one next to the include is fine
+        (self.root / "proj" / "shared.yml").unlink()
+        (self.root / "proj" / "shared.yml").write_text("services:\n  base:\n    image: example/base\n")
+        self.assertEqual(self.walk(), [])
+        # and a nested extends keeps the same project directory
+        (self.root / "proj" / "shared.yml").write_text("services:\n  base:\n    extends:\n      file: deeper.yml\n      service: d\n")
+        (self.root / "proj" / "deeper.yml").symlink_to("../.deep-qa/shared.yml")
+        problems = self.walk()
+        self.assertTrue(any("extends file" in p and "deeper.yml" in p and "state folder" in p for p in problems), problems)
+
     def test_up_exits_4_for_each_of_these_before_anything_starts(self):
         class Fake(FakeDocker):
             pass
         for label, config in (("bind inside", self.cfg(web={"image": "x", "volumes": [self.bind(str(self.real / ".deep-qa"))]})),
-                              ("build without an ignore file", self.build())):
+                              ("a bind of the project and a mount at the cover's path", self.cfg(web={"image": "x", "volumes": [
+                                  self.bind(str(self.real), "/tmp/app"), "data:/tmp/app/.deep-qa"]}))):
             payload = dict(config)
             payload["services"]["web"].setdefault("networks", {"default": None})
             fake = Fake(config=json.dumps(payload))

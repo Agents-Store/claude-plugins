@@ -32,12 +32,13 @@ import os
 import posixpath
 import re
 import shutil
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -464,7 +465,6 @@ def _set(value: Any) -> bool:
 STATE_NAME = compose_read.STATE_NAME         # `.deep-qa`: the scope, the approvals, the ledger, the lease record and the reports
 MASK_BYTES = 1024 * 1024                     # the size of the empty memory folder laid over the state folder inside a container
 COVER_PREFIX = "qa_cover_"                    # the name of the named volume that covers the state folder for a service that others take volumes from
-MAX_IGNORE_BYTES = 1024 * 1024
 
 
 _state_paths = compose_read.state_paths           # one definition of the state folder (the walk of the Compose files needs it too)
@@ -586,152 +586,147 @@ def _mask_conflicts(config: Mapping[str, Any], root: Path) -> List[str]:
     return problems
 
 
-# What a Docker build ignore file (`.dockerignore`) excludes: the matcher of the Docker engine (`moby/patternmatcher`, which BuildKit uses),
-# held against real builds by `tests/live/test_live_sandbox.py`. Lines end at a line feed only (not at U+2028, U+2029 or U+0085, which stay
-# inside a pattern) and are trimmed of Go's white space; `#` starts a comment line; a leading `!` re-includes; a pattern is cleaned
-# (`./`, `//`, `..`, a trailing slash) and loses its leading slash; the last line that matches a path or one of its parent folders wins.
-# `*` and `?` stay inside a name, `**` crosses folders, `[...]` is a character class, and `\` plus a character is the regular-expression escape
-# of that character (so `\.` is a dot and `\d` a digit), the others of `+(){}|^` mean themselves.
-_GO_SPACE = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
-_IGNORE_WILDCARDS = "*?[\\"
+# Whether a build of a service would put the guard's state folder in its image is not read from the ignore file. The ignore rules of the Docker
+# engine are subtle (the verdict for a folder depends on the result for its parents, on `!` lines that come before the line that excludes it, on
+# runs of stars, on escapes), and every static reader of them was found wrong by a real build. So the sandbox asks BuildKit itself: a probe build
+# with the same context and the same ignore file as the service's build, `FROM scratch` and one `COPY` of the state folder's path. A build that
+# fails because the path is not there ("not found") means the ignore file keeps it out; one that succeeds means it would be in the image; any other
+# failure refuses (fail closed). Nothing of the project runs: BuildKit reads files for `FROM scratch` and exports them to a private temporary folder.
+PROBE_TIMEOUT = 300.0
+_NOT_FOUND_RE = re.compile(r'"/[^"\n]*": not found')
+_DOCKERFILE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_PROBE_PATH_RE = re.compile(r"[A-Za-z0-9._/-]+")
 
 
-def _ignore_regex(pattern: str) -> Optional["re.Pattern[str]"]:
-    """The regular expression of one cleaned pattern; None when this reader cannot tell what the engine does with it (an escape that Python and Go
-    read differently, an unclosed class): the caller then treats the line as one that excludes nothing and, if it re-includes, as one that does."""
-    out, i = [], 0
-    while i < len(pattern):
-        ch = pattern[i]
-        if ch == "*":
-            if pattern[i + 1:i + 2] == "*":
-                while pattern[i + 1:i + 2] == "*":
-                    i += 1
-                if pattern[i + 1:i + 2] == "/":
-                    i += 1
-                out.append(".*" if i + 1 == len(pattern) else "(.*/)?")
-            else:
-                out.append("[^/]*")
-        elif ch == "?":
-            out.append("[^/]")
-        elif ch == "\\":
-            out.append("\\" + pattern[i + 1] if i + 1 < len(pattern) else "\\\\")
-            i += 1
-        elif ch == "[":
-            end = i + 1
-            while end < len(pattern) and pattern[end] != "]":
-                end += 2 if pattern[end] == "\\" else 1
-            if end >= len(pattern):
-                return None
-            out.append(pattern[i:end + 1])
-            i = end
-        elif ch in ".$":
-            out.append("\\" + ch)
-        else:
-            out.append(re.escape(ch))
-        i += 1
-    try:
-        return re.compile("".join(out), re.DOTALL | re.ASCII)
-    except re.error:
-        return None
+class _Probe(NamedTuple):
+    service: str
+    label: str                  # "build context" or "build additional context NAME"
+    directory: str              # the context folder (real path)
+    dockerfile: Optional[str]   # the Dockerfile of the main context (a path in the project); None for an additional context or an inline one
+    inline: bool
+    named: Optional[str]        # the name of an additional context, or None for the main one
+    held: Tuple[str, ...]       # the state paths inside the context, relative to it
 
 
-def _ignore_patterns(text: str) -> List[Tuple[bool, Optional["re.Pattern[str]"], str]]:
-    """`(re-include?, regex or None, cleaned pattern)` for each pattern line, in order."""
-    found = []
-    lines = text[1:].split("\n") if text.startswith("\ufeff") else text.split("\n")
-    for line in lines:
-        line = line.strip(_GO_SPACE)
-        if not line or line.startswith("#"):
+def _probes(config: Mapping[str, Any], root: Path) -> List[_Probe]:
+    """Every build context and additional context of a service that holds the state folder (lexically or by its real path)."""
+    base = os.path.realpath(str(root))
+    found: List[_Probe] = []
+    seen = set()
+    for name, service in config["services"].items():
+        build = service.get("build")
+        spec = {"context": build} if isinstance(build, str) else build if isinstance(build, dict) else None
+        if not spec:
             continue
-        negated = line.startswith("!")
-        if negated:
-            line = line[1:].strip(_GO_SPACE)
-        cleaned = posixpath.normpath(line).lstrip("/") if line else ""
-        if not cleaned or cleaned == ".":
-            continue
-        found.append((negated, _ignore_regex(cleaned), cleaned))
+        context = str(spec.get("context") or ".")
+        pairs: List[Tuple[Optional[str], str]] = []
+        if not REMOTE_CONTEXT_RE.match(context) and "$" not in context:
+            pairs.append((None, context))
+        extra = spec.get("additional_contexts") or {}
+        for item in ([str(i).split("=", 1) for i in extra] if isinstance(extra, list) else
+                     [[str(k), str(v)] for k, v in extra.items()] if isinstance(extra, dict) else []):
+            value = item[1] if len(item) > 1 else ""
+            if value and not value.startswith("service:") and "://" not in value and not REMOTE_CONTEXT_RE.match(value) and "$" not in value:
+                pairs.append((item[0], value))
+        for named, value in pairs:
+            directory = os.path.realpath(os.path.join(base, os.path.expanduser(value)))
+            if not _under(directory, base):
+                continue                                           # refused elsewhere (outside the project)
+            held = tuple(os.path.relpath(state, directory).replace(os.sep, "/") for state in _state_paths(root)
+                         if state != directory and _under(state, directory))
+            if not held:
+                continue
+            dockerfile = None
+            if named is None and not spec.get("dockerfile_inline"):
+                dockerfile = os.path.join(directory, os.path.expanduser(str(spec.get("dockerfile") or "Dockerfile")))
+            key = (directory, dockerfile, bool(spec.get("dockerfile_inline")) and named is None, named)
+            if key in seen:
+                continue
+            seen.add(key)
+            label = "build context" if named is None else "build additional context %s" % plain_text(named, 40)
+            found.append(_Probe(name, label, directory, dockerfile, bool(spec.get("dockerfile_inline")) and named is None, named, held))
     return found
 
 
-def _ignore_matches(pattern: Optional["re.Pattern[str]"], rel: str) -> bool:
-    if pattern is None:
-        return False
-    parts = rel.split("/")
-    return any(pattern.fullmatch("/".join(parts[:n])) for n in range(len(parts), 0, -1))
+def _probe_build(root: Path, run_id: str, probe: _Probe, rel: str) -> Optional[str]:
+    """Run one probe build for the state path `rel` of a context; None when the ignore file keeps it out of the image, else why not."""
+    if _PROBE_PATH_RE.fullmatch(rel) is None:
+        return "its path %s has characters the sandbox cannot probe: move it" % plain_text(rel, 60)
+    folder = tempfile.mkdtemp(prefix="deep-qa-probe-")               # mode 0700, outside the project; removed below whatever happens
+    try:
+        out = os.path.join(folder, "out")
+        shown = _shown(root, probe.directory)
+        if probe.named is None:
+            copy = 'COPY ["%s", "/probe/"]\n' % rel
+            context = probe.directory
+            name = os.path.basename(probe.dockerfile) if probe.dockerfile and _DOCKERFILE_NAME_RE.fullmatch(os.path.basename(probe.dockerfile)) else "Dockerfile"
+        else:
+            copy = 'COPY --from=%s ["%s", "/probe/"]\n' % (probe.named, rel)
+            context = os.path.join(folder, "empty")
+            os.mkdir(context)
+            name = "Dockerfile"
+        text = "FROM scratch\n" + copy
+        argv = ["docker", "buildx", "build", "--no-cache", "--progress=plain", "--label", "%s=%s" % (LABEL, run_id)]
+        stdin = None
+        if probe.inline:
+            argv += ["-f", "-"]                                     # an inline Dockerfile has no name: BuildKit reads `<context>/.dockerignore` only
+            stdin = text
+        else:
+            with open(os.path.join(folder, name), "w", encoding="utf-8") as handle:
+                handle.write(text)
+            argv += ["-f", os.path.join(folder, name)]
+            specific = probe.dockerfile + ".dockerignore" if probe.dockerfile else None
+            if specific and os.path.lexists(specific):               # the Dockerfile-specific ignore file wins: it sits beside the probe Dockerfile
+                problem = read_problem(root, specific, "file", "ignore file")
+                if problem:
+                    return problem
+                shutil.copyfile(specific, os.path.join(folder, name + ".dockerignore"))
+        if probe.named is not None:
+            argv += ["--build-context", "%s=%s" % (probe.named, probe.directory)]
+        argv += ["--output", "type=local,dest=" + out, context]
+        kwargs = {"cwd": str(root), "timeout": PROBE_TIMEOUT}
+        if stdin is not None:
+            kwargs["input"] = stdin
+        code, _out, err = RUNNER(argv, **kwargs)
+        if code == 0:
+            return "a real build would copy it into the image"
+        if _NOT_FOUND_RE.search(err or ""):
+            return None
+        return "the probe build failed, so nothing is known about it (%s)" % (_brief(err) or "exit %d" % code)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
-def _reinclude_reaches(cleaned: str, rel: str) -> bool:
-    """Whether a `!` pattern could bring back the folder `rel` or something in it. Only a pattern whose leading folders are plain names that
-    leave the folder's path (`!src`, `!docs/*.md`) is let through: one that starts with a wildcard, a class, an escape or `**`, or whose plain
-    leading names lead to or into the folder, counts as a re-include. (Real builds: `.deep-qa` followed by `!**/ledger.jsonl` or `*` followed by
-    `!**/*.md` shipped the run's files, the usual allow-list idiom.)"""
-    literal = []
-    for part in cleaned.split("/"):
-        if any(ch in part for ch in _IGNORE_WILDCARDS):
-            break
-        literal.append(part)
-    wanted = rel.split("/")
-    shared = min(len(literal), len(wanted))
-    return literal[:shared] == wanted[:shared]
-
-
-def _ignore_excludes(text: str, rel: str) -> bool:
-    """Whether the ignore text leaves the folder `rel` (a path in the context) out of the build context: the last line that matches it
-    excludes it, and no `!` line after that line could re-include the folder or something in it (`_reinclude_reaches`)."""
-    patterns = _ignore_patterns(text)
-    excluded, last = False, -1
-    for index, (negated, regex, _cleaned) in enumerate(patterns):
-        if _ignore_matches(regex, rel):
-            excluded = not negated
-            if not negated:
-                last = index
-    if not excluded:
-        return False
-    return not any(negated and (regex is None or _reinclude_reaches(cleaned, rel)) for negated, regex, cleaned in patterns[last + 1:]) \
-        and not any(negated and _ignore_matches(regex, rel) for negated, regex, _cleaned in patterns[last + 1:])
-
-
-def _ignore_problem(root: Path, context: str, dockerfile: str, label: str) -> Optional[str]:
-    """Why a build context that holds the guard's state folder may not be built: its ignore file (`<Dockerfile>.dockerignore` next to the
-    Dockerfile, else `<context>/.dockerignore`, as BuildKit chooses) must exclude the folder. None when the context holds none or it does."""
+def _ignore_problems(config: Mapping[str, Any], root: Path, run_id: str) -> List[str]:
+    """Why a build context that holds the guard's state folder may not be built (each is a probe build, see above). The line to add is the
+    folder's path in the context plus a slash (`.deep-qa/`), as the last line of the ignore file BuildKit reads for that build:
+    `<Dockerfile>.dockerignore` next to the Dockerfile when it exists, else `<context>/.dockerignore`."""
+    problems: List[str] = []
     base = os.path.realpath(str(root))
-    if "$" in context:
-        return None
-    directory = os.path.realpath(os.path.join(base, os.path.expanduser(context)))
-    held = [state for state in _state_paths(root) if state != directory and _under(state, directory)]
-    if not held:
-        return None
-    candidates = []
-    if dockerfile is not None:
-        candidates.append(os.path.join(directory, os.path.expanduser(dockerfile or "Dockerfile")) + ".dockerignore")
-    candidates.append(os.path.join(directory, ".dockerignore"))
-    chosen = next((path for path in candidates if os.path.lexists(path)), None)
-    shown = plain_text(os.path.relpath(chosen or candidates[-1], base), 80)
-    named = "%s %s" % (label, plain_text(os.path.relpath(directory, base), 80))
-    text = ""
-    if chosen is not None:
-        problem = read_problem(root, chosen, "file", "ignore file")
-        if problem:
-            return "%s holds the guard's state folder and %s" % (named, problem)
-        try:
-            with open(chosen, "rb") as handle:
-                text = handle.read(MAX_IGNORE_BYTES + 1).decode("utf-8", "replace")
-        except OSError:
-            return "%s holds the guard's state folder and its ignore file %s cannot be read" % (named, shown)
-        if len(text) > MAX_IGNORE_BYTES:
-            return "%s holds the guard's state folder and its ignore file %s is too large to read" % (named, shown)
-    lines = []
-    for state in held:
-        rel = os.path.relpath(state, directory).replace(os.sep, "/")
-        if not _ignore_excludes(text, rel):
-            lines.append("`%s/`" % rel)
-    if not lines:
-        return None
-    if chosen is None:
-        return "%s holds the guard's state folder and has no ignore file: add the line%s %s to a new %s" % (
-            named, "" if len(lines) == 1 else "s", " and ".join(lines), shown)
-    return "%s holds the guard's state folder and its ignore file %s does not exclude it: add the line%s %s to it" % (
-        named, shown, "" if len(lines) == 1 else "s", " and ".join(lines))
+    for probe in _probes(config, root):
+        lines: List[str] = []
+        failures: List[str] = []
+        for rel in probe.held:
+            why = _probe_build(root, run_id, probe, rel)
+            if why is None:
+                continue
+            if why.startswith("a real build"):
+                lines.append("`%s/`" % rel)
+            else:
+                failures.append("%s: %s" % (plain_text(rel, 60), why))
+        shown = _shown(root, probe.directory)
+        if failures:
+            problems.append("service %s: the %s %s holds the guard's state folder, and it cannot be checked that the ignore file keeps it out of the "
+                            "image: %s" % (probe.service, probe.label, shown, "; ".join(failures)))
+        if lines:
+            specific = probe.dockerfile + ".dockerignore" if probe.dockerfile else None
+            chosen = specific if specific and os.path.lexists(specific) else os.path.join(probe.directory, ".dockerignore")
+            exists = os.path.lexists(chosen)
+            problems.append("service %s: a real build of the %s %s would copy the guard's state folder into the image: %s the line%s %s as the last line "
+                            "of %s%s (if a probe still finds it afterwards, a `!` line brings its files back: put `%s/**` after it, or narrow that line)" % (
+                                probe.service, probe.label, shown, "add" if exists else "create it and add", "" if len(lines) == 1 else "s",
+                                " and ".join(lines), _shown(root, chosen), "" if exists else " (there is no ignore file)", probe.held[0]))
+    return problems
 
 
 # The service keys of the Compose Specification (compose-spec/compose-spec, `05-services.md`, "Attributes") that the sandbox
@@ -789,11 +784,6 @@ def _build_problems(build: Any, root: Path, services: Mapping[str, Any], secrets
             why.append(problem)
         elif _inside_state(root, context):
             why.append("build context %s is inside the guard's state folder (%s): build from a folder outside it" % (_shown(root, context), STATE_NAME))
-        else:
-            # an inline Dockerfile has no file name: BuildKit then reads `<context>/.dockerignore` only (checked live: `Dockerfile.dockerignore` is not read)
-            held = _ignore_problem(root, context, None if spec.get("dockerfile_inline") else str(spec.get("dockerfile") or "Dockerfile"), "build context")
-            if held:
-                why.append(held)
     dockerfile = str(spec.get("dockerfile") or "")
     if dockerfile and not REMOTE_CONTEXT_RE.match(context):
         problem = read_problem(root, os.path.join(os.path.expanduser(context), dockerfile), "file", "build dockerfile")
@@ -817,9 +807,6 @@ def _build_problems(build: Any, root: Path, services: Mapping[str, Any], secrets
             why.append("build additional context %s (%s) is inside the guard's state folder (%s): use a folder outside it" % (
                 plain_text(pair[0], 40), _shown(root, value), STATE_NAME))
             continue
-        held = _ignore_problem(root, value, None, "build additional context %s" % plain_text(pair[0], 40))
-        if held:
-            why.append(held)
     for key in ("network", "ssh", "entitlements"):
         if _set(spec.get(key)):
             why.append("build sets %s" % key)
@@ -1273,6 +1260,9 @@ def _bring_up(root: Path, run_id: str, files: Sequence[str],
         raise Exit(4, "refused: " + "; ".join(problems))
     config = _read_config(root, files)
     problems = _refusals(config, root)
+    if problems:
+        raise Exit(4, "refused: " + "; ".join(problems))
+    problems = _ignore_problems(config, root, run_id)             # probe builds: BuildKit says whether the state folder would be in an image
     if problems:
         raise Exit(4, "refused: " + "; ".join(problems))
     targets = {name: _tcp_targets(service) for name, service in config["services"].items()}

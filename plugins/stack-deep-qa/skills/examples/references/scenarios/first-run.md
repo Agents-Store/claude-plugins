@@ -33,8 +33,8 @@ Detection found four surfaces from one `package.json`. The surface list is also 
 One thing a project needs before the sandbox can run it: the app under test must never see the guard's state. A Compose service that bind-mounts the
 project root (`.:<target>`) gets an empty folder over `.deep-qa` inside its container, and that needs nothing from the project. A service that is
 *built* from the project root (`build: .` with a `COPY . .`) would carry `.deep-qa` in its image, so the build context needs one line in its ignore file,
-`.dockerignore` (or `<Dockerfile>.dockerignore` when that exists): `.deep-qa/`, with no `!` line that starts with a wildcard after it. `sandbox.py up` exits 4 with
-the exact line to add when it is missing.
+`.dockerignore` (or `<Dockerfile>.dockerignore` when that exists): `.deep-qa/`, as its last line. `sandbox.py up` asks BuildKit with a probe build and exits 4 with
+the exact line to add when the folder would still be in the image.
 
 ## 2. The draft scope, reviewed by the human
 

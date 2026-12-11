@@ -294,11 +294,21 @@ class SandboxLive(unittest.TestCase):
         self.assertEqual(len(volumes), 1)                                                              # the cover of a service that others take volumes from
         self.assertRegex(volumes[0], r"^%s_qa_cover_[0-9a-f]{12}$" % project)                         # a named volume of the project, one per path
         self.assertEqual(live.labelled()["volumes"], volumes)                                          # ... that carries the run label: a clean-up by label finds it
-        # no container can unmount, move or remove a cover: `SYS_ADMIN` is dropped from every service
-        unmount = "import ctypes; print(ctypes.CDLL(None, use_errno=True).umount2(b'%s', 0), ctypes.get_errno())"
-        for service, mount in mounts:
-            self.assertEqual(inside(service, unmount % (mount + "/.deep-qa")), "-1 1", service)       # EPERM
-            self.assertEqual(inside(service, listing % (mount + "/.deep-qa")), "['scope.yml']", service)        # (the app's own write above, still the cover)
+        # no container keeps `SYS_ADMIN` (so nothing in it can unmount, move or replace a cover): the override's `cap_drop`, merged by Compose with the
+        # project's own, is in the configuration and in each container (the engine's own record). A failed `umount` would say nothing: it fails without the drop too.
+        files = []
+        for name in live.env_json()["compose_files"] + [str(live.runs_dir() / "sandbox" / "compose.override.yml")]:
+            files += ["-f", name if os.path.isabs(name) else str(live.root / name)]
+        code, out, err = provision.run_command(["docker", "compose", "-p", project, *files, "config", "--format", "json"], cwd=str(live.root), timeout=120.0)
+        self.assertEqual(code, 0, err[-300:])
+        merged = json.loads(out)["services"]
+        self.assertEqual(sorted(merged), ["app", "reader", "worker"])
+        for service, entry in merged.items():
+            self.assertIn("SYS_ADMIN", entry.get("cap_drop") or [], service)
+        for service, _mount in mounts:
+            code, out, err = provision.run_command(["docker", "inspect", "--format", "{{json .HostConfig.CapDrop}}", "%s-%s-1" % (project, service)])
+            self.assertEqual(code, 0, err)
+            self.assertTrue({"SYS_ADMIN", "CAP_SYS_ADMIN"} & set(json.loads(out)), service)                  # the engine writes the name with its CAP_ prefix
         # a reset keeps it so, and down removes everything
         done = live.sandbox("reset", "--run", live.run_id)
         self.assertEqual(done.returncode, 0, done.stderr)
@@ -313,36 +323,44 @@ class SandboxLive(unittest.TestCase):
         self.assertNotEqual(provision.run_command(["docker", "volume", "inspect", volumes[0]])[0], 0)       # `down -v` took the cover with it
         self.assertEqual(hashlib.sha256(scope.read_bytes()).hexdigest(), before)
 
-    # ---- the ignore-file reader is held to the engine: what a real build ships is what the sandbox's verdict says
+    # ---- the sandbox asks BuildKit whether the state folder would be in an image; each verdict is held to a full `COPY . /x` build
     IGNORE_CASES = (
-        # (label, ignore text, the sandbox accepts it, refused only out of caution: the real build ships no file of the state)
-        ("the folder", ".deep-qa\n", True, False), ("with a slash", ".deep-qa/\n", True, False), ("rooted", "/.deep-qa\n", True, False),
-        ("any depth", "**/.deep-qa\n", True, False), ("everything", "*\n", True, False), ("everything, deep", "**\n", True, False),
-        ("a wildcard name", ".deep-*\n", True, False), ("a one-character wildcard", ".d?ep-qa\n", True, False), ("dot slash", "./.deep-qa\n", True, False),
-        ("double slash", ".deep-qa//\n", True, False), ("a class", "[.]deep-qa\n", True, False), ("a negated class", "[^x]deep-qa\n", True, False),
-        ("an escaped dot", "\\.deep\\-qa\n", True, False), ("spaces and a CR", "  .deep-qa  \r\n", True, False), ("a no-break space", ".deep-qa\u00a0\n", True, False),
-        ("a NEL at the end", ".deep-qa\u0085\n", True, False), ("a BOM", "\ufeff.deep-qa\n", True, False), ("a trailing **", ".deep-qa**\n", True, False),
-        ("a comment first", "# c\n.deep-qa\n", True, False), ("a re-include before", "!x\n.deep-qa\n", True, False),
-        ("a re-include of something else", ".deep-qa\n!src\n", True, False), ("a deeper one", ".deep-qa\n!src/**/*.md\n", True, False),
-        ("no file content", "", False, False), ("another name", "node_modules\n", False, False), ("a longer name", ".deep-qa-x\n", False, False),
-        ("the allow-list idiom", "*\n!**/*.md\n", False, False), ("a deep re-include", ".deep-qa\n!**/ledger.jsonl\n", False, False),
-        ("a re-include of a file", ".deep-qa\n!.deep-qa/scope.yml\n", False, False), ("a LINE SEPARATOR inside", ".deep-qa\u2028x\n", False, False),
-        ("a digit class", ".\\deep-qa\n", False, False), ("a group", "(.deep-qa)\n", False, False), ("a plus", ".deep-q+a\n", False, False),
-        ("a bar", "x|.deep-qa\n", False, False), ("other case", ".DEEP-QA\n", False, False), ("a double star inside", ".de**qa\n", False, False),
-        ("a trailing comment", ".deep-qa # x\n", False, False), ("a caret", "^.deep-qa\n", False, False),
-        ("the content only", ".deep-qa/**\n", False, True), ("the content, anywhere", "**/.deep-qa/**\n", False, True),
-        ("a re-include of one name level", ".deep-qa\n!*.md\n", False, True), ("a re-include with a wildcard", ".deep-qa\n!?x\n", False, True))
+        # (label, ignore text, the sandbox accepts it)
+        ("the folder", ".deep-qa\n", True), ("with a slash", ".deep-qa/\n", True), ("rooted", "/.deep-qa\n", True), ("any depth", "**/.deep-qa\n", True),
+        ("everything", "*\n", True), ("everything, deep", "**\n", True), ("a wildcard name", ".deep-*\n", True), ("a one-character wildcard", ".d?ep-qa\n", True),
+        ("dot slash", "./.deep-qa\n", True), ("double slash", ".deep-qa//\n", True), ("a class", "[.]deep-qa\n", True), ("a negated class", "[^x]deep-qa\n", True),
+        ("an escaped dot", "\\.deep\\-qa\n", True), ("spaces and a CR", "  .deep-qa  \r\n", True), ("a no-break space", ".deep-qa\u00a0\n", True),
+        ("a NEL at the end", ".deep-qa\u0085\n", True), ("a BOM", "\ufeff.deep-qa\n", True), ("a trailing **", ".deep-qa**\n", True),
+        ("a comment first", "# c\n.deep-qa\n", True), ("a re-include before", "!x\n.deep-qa\n", True), ("a re-include of something else", ".deep-qa\n!src\n", True),
+        ("a deeper one", ".deep-qa\n!src/**/*.md\n", True), ("one name level re-included", ".deep-qa\n!*.md\n", True), ("a one-character re-include", ".deep-qa\n!?x\n", True),
+        ("excluded, re-included, excluded again", "*\n!**/*.md\n.deep-qa/\n.deep-qa/**\n", True), ("the content last", "*\n!**/*.md\n.deep-qa/**\n", True),
+        ("no file content", "", False), ("another name", "node_modules\n", False), ("a longer name", ".deep-qa-x\n", False),
+        ("the allow-list idiom", "*\n!**/*.md\n", False), ("a deep re-include", ".deep-qa\n!**/ledger.jsonl\n", False),
+        ("a re-include of a file", ".deep-qa\n!.deep-qa/scope.yml\n", False), ("a LINE SEPARATOR inside", ".deep-qa\u2028x\n", False),
+        ("a digit class", ".\\deep-qa\n", False), ("a group", "(.deep-qa)\n", False), ("a plus", ".deep-q+a\n", False), ("a bar", "x|.deep-qa\n", False),
+        ("other case", ".DEEP-QA\n", False), ("a double star inside", ".de**qa\n", False), ("a trailing comment", ".deep-qa # x\n", False),
+        ("a caret", "^.deep-qa\n", False), ("the content only", ".deep-qa/**\n", False), ("the content, anywhere", "**/.deep-qa/**\n", False),
+        # the bypasses of the first reader: a reaching `!` line BEFORE a later excluding line (BuildKit judges a child by its parent's result for
+        # each pattern), and a run of three stars (`***` is `**` then `*` for Go)
+        ("a reaching re-include, then the folder", "*\n!**/*.md\n.deep-qa/\n", False), ("the same, with the folder named twice", ".deep-qa\n!**/ledger.jsonl\n.deep-qa\n", False),
+        ("three stars", "***/.deep-qa\n", False), ("two runs of stars", "**/***/.deep-qa\n", False))
 
     def build_ships(self, context, work):
-        """How many files of `.deep-qa` a real build of `FROM scratch` + `COPY . /x` puts in the image, with the default builder and no image (a local export)."""
+        """Whether a real build of `FROM scratch` + `COPY . /x` puts the folder `.deep-qa` (or anything in it) in the image, with the default builder
+        and no image (a local export)."""
         out = os.path.join(work, "out")
         shutil.rmtree(out, ignore_errors=True)
         code, _o, err = provision.run_command(["docker", "buildx", "build", "--no-cache", "--output", "type=local,dest=" + out, str(context)], timeout=300.0)
         self.assertEqual(code, 0, err[-400:])
-        folder = os.path.join(out, "x", ".deep-qa")
-        return sum(len(files) for _p, _d, files in os.walk(folder)) if os.path.isdir(folder) else 0
+        return os.path.isdir(os.path.join(out, "x", ".deep-qa"))
 
-    def test_the_ignore_reader_matches_what_real_builds_ship(self):
+    def build_config(self, root, dockerfile=None):
+        spec = {"context": str(root)}
+        if dockerfile:
+            spec["dockerfile"] = dockerfile
+        return {"services": {"web": {"image": "x", "build": spec}}}
+
+    def test_the_probe_verdict_matches_what_a_full_build_ships(self):
         live = harness.project(self)
         work = tempfile.mkdtemp(prefix="deep-qa-ignore-")
         self.addCleanup(shutil.rmtree, work, True)
@@ -351,65 +369,89 @@ class SandboxLive(unittest.TestCase):
                               ("Dockerfile", "FROM scratch\nCOPY . /x\n"), ("a.md", "a\n")):
             (root / name).parent.mkdir(parents=True, exist_ok=True)
             (root / name).write_text(content, encoding="utf-8")
-        seen = []
-        for label, text, accepted, cautious in self.IGNORE_CASES:
+        for label, text, accepted in self.IGNORE_CASES:
             (root / ".dockerignore").write_text(text, encoding="utf-8")
             if not text:
                 (root / ".dockerignore").unlink()
-            verdict = sandbox._ignore_problem(root, ".", "Dockerfile", "build context") is None
+            problems = sandbox._ignore_problems(self.build_config(root), root, live.run_id)
             shipped = self.build_ships(root, work)
-            seen.append((label, verdict, shipped))
-            print("%-34s sandbox %-8s build shipped %d files" % (label, "accepts" if verdict else "refuses", shipped))
-            self.assertEqual(verdict, accepted, label)
-            if verdict:
-                self.assertEqual(shipped, 0, "%s: accepted, but the build shipped the state" % label)
-            elif not cautious:
-                self.assertGreater(shipped, 0, "%s: refused, but the build shipped nothing of the state (say so in the table)" % label)
-        self.assertGreaterEqual(len(seen), 40)
+            print("%-40s sandbox %-8s full build ships the folder: %s" % (label, "accepts" if not problems else "refuses", shipped))
+            self.assertTrue(not problems or "would copy the guard's state folder" in problems[0], (label, problems))        # a refusal because of the build, not an error
+            self.assertEqual(not problems, accepted, label)
+            self.assertEqual(not problems, not shipped, "%s: the verdict is not what a full build ships" % label)
+        self.assertEqual(live.labelled(), {"containers": [], "networks": [], "volumes": []})
 
-    def test_a_dockerfile_specific_ignore_file_and_an_inline_dockerfile_match_real_builds(self):
-        live = harness.project(self)
-        work = tempfile.mkdtemp(prefix="deep-qa-ignore-")
-        self.addCleanup(shutil.rmtree, work, True)
+    def compose_ships(self, live, tag, compose):
+        """Build the service `app` of the project with `docker compose build` and say whether `/x/.deep-qa` is in the image."""
         root = live.root
-        (root / "docker").mkdir()
-        (root / "docker" / "api.Dockerfile").write_text("FROM scratch\nCOPY . /x\n", encoding="utf-8")
-        for name, text in ((".dockerignore", ".deep-qa\n"), ("docker/api.Dockerfile.dockerignore", "x\n")):       # the specific file wins, and it does not exclude
-            (root / name).write_text(text, encoding="utf-8")
-        out = os.path.join(work, "out")
-        code, _o, err = provision.run_command(["docker", "buildx", "build", "--no-cache", "-f", str(root / "docker" / "api.Dockerfile"),
-                                               "--output", "type=local,dest=" + out, str(root)], timeout=300.0)
+        (root / "compose.yml").write_text(compose, encoding="utf-8")
+        code, _o, err = provision.run_command(["docker", "compose", "--project-directory", str(root), "-p", "qa-%s" % live.run_id, "build", "--no-cache"], timeout=600.0)
         self.assertEqual(code, 0, err[-400:])
-        self.assertTrue(os.path.isdir(os.path.join(out, "x", ".deep-qa")))                       # shipped
-        self.assertIsNotNone(sandbox._ignore_problem(root, ".", "docker/api.Dockerfile", "build context"))
-        (root / "docker" / "api.Dockerfile.dockerignore").write_text(".deep-qa\n", encoding="utf-8")
-        (root / ".dockerignore").write_text("x\n", encoding="utf-8")
-        shutil.rmtree(out)
-        code, _o, err = provision.run_command(["docker", "buildx", "build", "--no-cache", "-f", str(root / "docker" / "api.Dockerfile"),
-                                               "--output", "type=local,dest=" + out, str(root)], timeout=300.0)
-        self.assertEqual(code, 0, err[-400:])
-        self.assertFalse(os.path.isdir(os.path.join(out, "x", ".deep-qa")))                      # not shipped
-        self.assertIsNone(sandbox._ignore_problem(root, ".", "docker/api.Dockerfile", "build context"))
-        # an inline Dockerfile (`dockerfile_inline`) reads `<context>/.dockerignore` only, through `docker compose build` itself
+        code, out, err = provision.run_command(["docker", "run", "--rm", "--network", "none", "--cpus", "1", "--memory", "256m", "--label",
+                                                "%s=%s" % (provision.RUN_LABEL, live.run_id), tag, "python3", "-c",
+                                                "import os; print(os.path.isdir('/x/.deep-qa'))"], timeout=120.0)
+        self.assertEqual(code, 0, err[-300:])
+        return out.strip() == "True"
+
+    def compose_config(self, root):
+        code, out, err = provision.run_command(["docker", "compose", "--project-directory", str(root), "config", "--format", "json"], timeout=120.0)
+        self.assertEqual(code, 0, err[-300:])
+        return json.loads(out)
+
+    def test_every_kind_of_build_is_probed_the_way_compose_builds_it(self):
+        """A Dockerfile in a folder with its own ignore file, an inline Dockerfile and an additional context, built by `docker compose build` and probed."""
+        live = harness.project(self)
+        root = live.root
         python = provision.image_ref("python-slim", provision.load_lock())
-        tag = "qa-%s-inline:test" % live.run_id
-        (root / "compose.yml").write_text(
-            "services:\n  app:\n    image: %s\n    pull_policy: never\n    labels:\n      %s: \"%s\"\n    build:\n      context: .\n"
-            "      labels:\n        %s: \"%s\"\n      dockerfile_inline: |\n        FROM %s\n        COPY . /x\n" % (
-                tag, provision.RUN_LABEL, live.run_id, provision.RUN_LABEL, live.run_id, python), encoding="utf-8")
+        tag = "qa-%s-kinds:test" % live.run_id
         self.addCleanup(provision.run_command, ["docker", "rmi", tag])
-        listing = "import os; print(os.path.isdir('/x/.deep-qa'))"
-        for ignore, specific, shipped in ((".deep-qa\n", "x\n", "False"), ("x\n", ".deep-qa\n", "True")):
-            (root / ".dockerignore").write_text(ignore, encoding="utf-8")
-            (root / "Dockerfile.dockerignore").write_text(specific, encoding="utf-8")
-            code, _o, err = provision.run_command(["docker", "compose", "--project-directory", str(root), "-p", "qa-%s" % live.run_id, "build", "--no-cache"],
-                                                  timeout=600.0)
-            self.assertEqual(code, 0, err[-400:])
-            code, out_text, err = provision.run_command(["docker", "run", "--rm", "--network", "none", "--cpus", "1", "--memory", "256m", "--label",
-                                                         "%s=%s" % (provision.RUN_LABEL, live.run_id), tag, "python3", "-c", listing], timeout=120.0)
-            self.assertEqual(out_text.strip(), shipped, (ignore, specific, err[-300:]))
-            config = {"services": {"app": {"image": "x", "build": {"context": str(root), "dockerfile_inline": "FROM scratch\n"}}}}
-            self.assertEqual(sandbox._refusals(config, root) == [], shipped == "False")
+        label = '    labels:\n      %s: "%s"\n' % (provision.RUN_LABEL, live.run_id)
+        (root / ".deep-qa" / "runs" / "r1").mkdir(parents=True)
+        (root / ".deep-qa" / "runs" / "r1" / "report.md").write_text("r\n", encoding="utf-8")            # so that `!**/*.md` has something to bring back
+        (root / "docker").mkdir()
+        (root / "app").mkdir()
+        (root / "docker" / "api.Dockerfile").write_text("FROM %s\nCOPY . /x\n" % python, encoding="utf-8")
+        (root / "app" / "Dockerfile").write_text("FROM %s\nCOPY --from=shared . /x/\n" % python, encoding="utf-8")
+        head = "services:\n  app:\n    image: %s\n    pull_policy: never\n%s" % (tag, label)
+        kinds = {
+            "default Dockerfile": head + "    build: .\n",
+            "named Dockerfile": head + "    build:\n      context: .\n      dockerfile: docker/api.Dockerfile\n",
+            "inline Dockerfile": head + "    build:\n      context: .\n      dockerfile_inline: |\n        FROM %s\n        COPY . /x\n" % python,
+            "additional context": head + "    build:\n      context: app\n      additional_contexts:\n        shared: .\n"}
+        (root / "Dockerfile").write_text("FROM %s\nCOPY . /x\n" % python, encoding="utf-8")
+        for kind, compose in kinds.items():
+            for context_ignore, specific in ((".deep-qa\n", None), ("x\n", None), (".deep-qa\n", "x\n"), ("x\n", ".deep-qa\n"), ("*\n!**/*.md\n.deep-qa/\n", None)):
+                for path in (root / ".dockerignore", root / "Dockerfile.dockerignore", root / "docker" / "api.Dockerfile.dockerignore", root / "app" / ".dockerignore"):
+                    if path.exists():
+                        path.unlink()
+                (root / ".dockerignore").write_text(context_ignore, encoding="utf-8")
+                if specific is not None:
+                    name = {"default Dockerfile": "Dockerfile.dockerignore", "named Dockerfile": "docker/api.Dockerfile.dockerignore"}.get(kind)
+                    if name is None:
+                        continue                                                              # inline and additional contexts have no specific file
+                    (root / name).write_text(specific, encoding="utf-8")
+                shipped = self.compose_ships(live, tag, compose)
+                problems = sandbox._ignore_problems(self.compose_config(root), root, live.run_id)
+                print("%-20s ignore %-34r specific %-12r build ships: %-5s sandbox %s" % (kind, context_ignore, specific, shipped, "refuses" if problems else "accepts"))
+                self.assertEqual(bool(problems), shipped, (kind, context_ignore, specific, problems))
+        self.assertEqual(live.labelled()["containers"], [])
+
+    def test_an_extends_in_an_included_file_that_reaches_the_state_folder_is_refused(self):
+        live = harness.project(self)
+        root = live.root
+        (root / "sub").mkdir()
+        (root / "proj").mkdir()
+        (root / ".deep-qa" / "shared.yml").write_text("services:\n  base:\n    image: from-the-state-folder\n", encoding="utf-8")
+        (root / "proj" / "shared.yml").symlink_to("../.deep-qa/shared.yml")
+        (root / "sub" / "inc.yaml").write_text("services:\n  s:\n    extends:\n      file: shared.yml\n      service: base\n", encoding="utf-8")
+        (root / "compose.yml").write_text("include:\n  - path: sub/inc.yaml\n    project_directory: proj\n", encoding="utf-8")
+        # real Compose reads the extended file from the include's project directory, and so gets the state file's service
+        self.assertEqual(self.compose_config(root)["services"]["s"]["image"], "from-the-state-folder")
+        done = live.sandbox("up", "--run", live.run_id, "--compose", "compose.yml")
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("extends file", done.stderr)
+        self.assertIn("inside the guard's state folder", done.stderr)
+        self.assertEqual(live.labelled(), {"containers": [], "networks": [], "volumes": []})
 
     def test_scanner_namespace_has_no_route_out(self):
         live = harness.session(self)
