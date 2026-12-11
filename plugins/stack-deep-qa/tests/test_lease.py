@@ -338,7 +338,7 @@ class Consent(Base):
         self.assertEqual(lease.CONSENT_SUBCOMMAND, "create")
         parser = lease.build_parser()
         choices = next(a for a in parser._actions if getattr(a, "choices", None) and "create" in a.choices).choices
-        self.assertEqual(set(choices) - {"deadline-sleeper", "bookkeep"}, {"offers", "create", "status", "prepare", "delete", "sweep"})
+        self.assertEqual(set(choices) - {"deadline-sleeper", "bookkeep"}, {"offers", "create", "status", "prepare", "delete", "sweep", "forget"})
         self.assertIn("--yes", choices["create"].format_help())
         for name in ("offers", "status", "prepare", "sweep"):                                     # no other command spends on a bare --yes
             self.assertNotIn("--yes", choices[name].format_help(), name)
@@ -903,7 +903,7 @@ class Sweep(Base):
         self.fake.add_metal("server-unrelated", tags=["web"], name="web-1")
         self.fake.add_metal("server-untagged-but-named", tags=[], name="deepqa-%s-aaaaaa" % RUN)
         code, out, err = self.lease("sweep")
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 4, err)                                                             # a machine of the plugin's tag that nothing vouches for is a warning
         report = json.loads(out)
         self.assertEqual(report["schema"], "deep-qa/lease-sweep@1")
         found = {m["server_id"]: m for m in report["machines"]}
@@ -3198,13 +3198,13 @@ class LostAndTrusted(Base):
         self.assertEqual(json.loads(out)["lost"], ["lease-1a2b3c4d"])
         self.assertTrue(self.lost().exists())                                                        # the 30 days did not age it out
 
-    def test_a_person_removes_the_lost_marker_with_delete(self):
+    def test_a_person_removes_a_lost_marker_that_holds_no_facts_with_forget(self):
         self.systemd = False
         self.create()
         self.env_file().unlink()
         self.run_as_written(self.sleeper_args(), self.bare)
         self.assertTrue(self.lost().exists())
-        code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        code, _out, err = self.lease("forget", "--lease", "lease-1a2b3c4d", "--yes")
         self.assertEqual(code, 0, err)
         self.assertFalse(self.lost().exists())
         self.assertEqual(json.loads(self.lease("sweep")[1])["lost"], [])
@@ -3367,10 +3367,13 @@ class LostGuard(Base):
         rows[0].update(fields)
         path.write_text(json.dumps(rows))
 
-    def put_marker(self, server_id="server-fake-1", state="deleted"):
+    def put_marker(self, server_id="server-fake-1", state="deleted", kind=KIND_METAL, zone="fr-par-2"):
         path = self.done()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"lease": self.LEASE, "state": state, "at": lease.iso(START), "server_id": server_id}))
+        body = {"lease": self.LEASE, "state": state, "at": lease.iso(START), "server_id": server_id}
+        if kind is not None:
+            body.update(kind=kind, zone=zone)
+        path.write_text(json.dumps(body))
         os.chmod(path, 0o600)
 
     def lost_key_file(self, marker=False):
@@ -3378,9 +3381,10 @@ class LostGuard(Base):
         self.systemd = False
         self.create()
         args = self.sleeper_args()
-        self.env_file().unlink()
+        self.env_file().unlink()                                                                     # gone before the sleeper ever read it: no vouched facts
         self.assertEqual(self.run_as_written(args, self.bare)[0], 5)
         self.assertTrue(self.lost().exists())
+        self.assertNotIn("facts", json.loads(self.lost().read_text()))
         self.forge(deleted_at="2026-12-10T12:01:00Z", state="deleted")
         if marker:
             self.put_marker()
@@ -3453,13 +3457,17 @@ class LostGuard(Base):
         code, out, err = self.lease("delete", "--lease", self.LEASE)
         self.assertEqual((code, json.loads(out)["state"]), (0, "deleted"), err)
 
-    def test_a_completed_delete_clears_it_as_before(self):
+    def test_a_completed_delete_on_the_key_files_facts_clears_it(self):
         self.systemd = False
         self.create()
-        self.env_file().unlink()
-        self.run_as_written(self.sleeper_args(), self.bare)
+        args = self.sleeper_args()
+        self.fake.delete_failures = 10 ** 9
+        with mock.patch.object(lease, "SLEEPER_RETRY_S", 3600.0):
+            self.assertEqual(self.run_as_written(args, self.bare)[0], 4)                             # a day of failed tries: the key file stays and the marker holds its facts
         self.assertTrue(self.lost().exists())
-        code, out, err = self.lease("delete", "--lease", self.LEASE)                                 # the record is open: the API deletes the machine
+        self.assertEqual(json.loads(self.lost().read_text())["facts"]["server_id"], "server-fake-1")
+        self.fake.delete_failures = 0
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
         self.assertEqual(code, 0, err)
         self.assertFalse(self.lost().exists())
 
@@ -3519,6 +3527,214 @@ class LostGuard(Base):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.fake.deleted, ["server-fake-1"])                                       # the retries went on and the delete worked
         self.assertFalse(self.lost().exists())                                                       # a completed delete removed it
+
+
+class VouchedFacts(Base):
+    """Task 5b, fix round 5: a lost marker records the facts the key file vouched and clears only for exactly those; facts that came from `leases.json` alone never
+    clear it and never write a done marker; `forget` is the person's explicit way; done markers carry kind and zone; the key file carries the deadline."""
+
+    LEASE = "lease-1a2b3c4d"
+
+    def setUp(self):
+        super().setUp()
+        self.bare = {"PATH": self.environ["PATH"], "XDG_STATE_HOME": os.path.realpath(str(self.state_home))}
+
+    def done(self):
+        return self.secret_folder() / (self.LEASE + ".done")
+
+    def lost(self):
+        return self.secret_folder() / (self.LEASE + ".lost")
+
+    def forge(self, **fields):
+        path = self.root / ".deep-qa/leases.json"
+        rows = json.loads(path.read_text())
+        rows[0].update(fields)
+        path.write_text(json.dumps(rows))
+
+    def lost_without_facts(self):
+        self.systemd = False
+        self.create()
+        args = self.sleeper_args()
+        self.env_file().unlink()
+        self.assertEqual(self.run_as_written(args, self.bare)[0], 5)
+        self.assertNotIn("facts", json.loads(self.lost().read_text()))
+
+    def lost_with_facts(self):
+        """The sleeper read its key file (it waited for the deadline with it in place), then the key file was lost: the lost marker holds what the key file said."""
+        self.systemd = False
+        self.create()
+        args = self.sleeper_args()
+        removed = []
+
+        def sleep(seconds):
+            self.clock.sleep(seconds)
+            if not removed:
+                removed.append(True)
+                self.env_file().unlink()
+        with mock.patch.object(lease, "SLEEP", sleep):
+            self.assertEqual(self.run_as_written(args, self.bare)[0], 5)
+        return json.loads(self.lost().read_text())
+
+    # ---- ruling 1: the marker's facts, and record facts that clear nothing
+
+    def test_a_lost_marker_holds_the_facts_the_key_file_vouched(self):
+        marker = self.lost_with_facts()
+        facts = marker["facts"]
+        self.assertEqual((facts["kind"], facts["zone"], facts["server_id"]), (KIND_METAL, "fr-par-2", "server-fake-1"))
+        self.assertEqual(facts["name"], self.record()["name"])
+        self.assertEqual(facts["run_id"], self.run_id)
+        self.assertEqual(stat.S_IMODE(os.stat(self.lost()).st_mode), 0o600)
+        self.assertEqual([n for n in os.listdir(self.secret_folder()) if n.endswith(".new")], [])
+
+    def test_an_open_forged_zone_cannot_erase_a_lost_marker_without_facts(self):
+        self.lost_without_facts()
+        self.forge(zone="nl-ams-1")
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertTrue(self.lost().exists(), "the lost marker was erased on the project's word")
+        self.assertFalse(self.done().exists(), "a done marker was written on the project's word")
+        self.assertEqual(self.fake.deleted, [])
+        self.assertIn("leases.json", err)
+
+    def test_an_open_forged_server_id_cannot_either(self):
+        self.lost_without_facts()
+        self.forge(server_id="server-nowhere")
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertTrue(self.lost().exists())
+        self.assertFalse(self.done().exists())
+        self.assertEqual(self.fake.deleted, [])
+
+    def test_sweep_delete_cannot_either(self):
+        self.lost_without_facts()
+        self.forge(server_id="server-nowhere")
+        self.clock.now_s += 241 * 60
+        self.lease("sweep", "--delete")
+        self.assertTrue(self.lost().exists())
+        self.assertFalse(self.done().exists())
+
+    def test_the_vouched_facts_aim_the_delete_when_the_record_says_otherwise(self):
+        self.lost_with_facts()
+        self.forge(zone="nl-ams-1", server_id="server-nowhere")
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertEqual((code, json.loads(out)["state"]), (0, "deleted"), err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])                                       # the machine the key file named, not the record's
+        self.assertFalse(self.lost().exists())
+        marker = json.loads(self.done().read_text())
+        self.assertEqual((marker["kind"], marker["zone"], marker["server_id"]), (KIND_METAL, "fr-par-2", "server-fake-1"))
+
+    def test_a_closed_forged_record_does_not_stop_a_delete_with_vouched_facts(self):
+        self.lost_with_facts()
+        self.forge(deleted_at="2026-12-10T12:01:00Z", state="deleted")
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"], err)
+        self.assertFalse(self.lost().exists())
+
+    def test_a_404_for_the_vouched_facts_clears_the_marker(self):
+        self.lost_with_facts()
+        self.fake.deleted.append("server-fake-1")
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(self.lost().exists())
+
+    # ---- ruling 2: done markers carry kind and zone, and the settle uses them
+
+    def test_a_done_marker_records_kind_and_zone(self):
+        self.create()
+        self.assertEqual(self.lease("delete", "--lease", self.LEASE)[0], 0)
+        marker = json.loads(self.done().read_text())
+        self.assertEqual((marker["kind"], marker["zone"]), (KIND_METAL, "fr-par-2"))
+
+    def put_marker(self, **body):
+        self.done().parent.mkdir(parents=True, exist_ok=True)
+        data = {"lease": self.LEASE, "state": "deleted", "at": lease.iso(START), "server_id": "server-fake-1", "kind": KIND_METAL, "zone": "fr-par-2"}
+        data.update(body)
+        self.done().write_text(json.dumps(data))
+        os.chmod(self.done(), 0o600)
+
+    def test_the_settle_asks_about_the_markers_zone_not_the_records(self):
+        self.lost_without_facts()
+        self.forge(deleted_at="2026-12-10T12:01:00Z", state="deleted", zone="nl-ams-1")             # a forged zone would answer 404
+        self.put_marker()                                                                            # the marker's machine is alive in its own zone
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertTrue(self.lost().exists())
+        self.assertNotIn("deleted", out)
+        self.assertNotEqual(code, 0)
+
+    def test_a_marker_without_kind_and_zone_is_no_proof_for_the_settle(self):
+        self.lost_without_facts()
+        self.forge(deleted_at="2026-12-10T12:01:00Z", state="deleted")
+        self.put_marker(kind=None, zone=None)
+        self.fake.deleted.append("server-fake-1")
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertTrue(self.lost().exists())
+
+    # ---- ruling 1, last part: forget
+
+    def test_forget_needs_yes_and_a_lost_marker(self):
+        self.lost_without_facts()
+        code, out, err = self.lease("forget", "--lease", self.LEASE)
+        self.assertEqual(code, 3, err)
+        self.assertTrue(self.lost().exists())
+        code, out, err = self.lease("forget", "--lease", "lease-00000000", "--yes")
+        self.assertEqual(code, 2, err)
+
+    def test_forget_removes_the_marker_and_says_the_machine_may_still_run(self):
+        self.lost_without_facts()
+        code, out, err = self.lease("forget", "--lease", self.LEASE, "--yes")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"lease": self.LEASE, "state": "forgotten"})
+        self.assertFalse(self.lost().exists())
+        self.assertIn("may still be running", err)
+        self.assertIn("console", err)
+        self.assertEqual(self.deletes(), [])
+        self.assertEqual(json.loads(self.lease("sweep")[1])["lost"], [])
+
+    def test_forget_is_parsed_with_its_arguments(self):
+        parsed = lease.build_parser().parse_args(["forget", "--lease", self.LEASE, "--yes"])
+        self.assertEqual((parsed.command, parsed.lease, parsed.yes), ("forget", self.LEASE, True))
+
+    # ---- ruling 3: the lost marker is written through a temporary file
+
+    def test_a_lost_marker_that_cannot_be_written_leaves_the_old_one_whole(self):
+        self.lost_without_facts()
+        before = self.lost().read_text()
+        with mock.patch.object(lease, "_write_private", side_effect=OSError("disk full")):
+            lease._leave_lost(self.env_file(), self.LEASE, "again")
+        self.assertEqual(self.lost().read_text(), before)
+
+    # ---- ruling 4: the key file carries the deadline and the unproven net prefers it
+
+    def test_the_key_file_carries_the_deadline(self):
+        self.create()
+        self.assertEqual(lease.read_env_file(self.env_file())["DEEP_QA_LEASE_DEADLINE"], self.record()["deadline_at"])
+
+    def test_a_forged_deadline_does_not_hide_a_lease_from_the_net(self):
+        self.create()
+        real = lease.parse_stamp(self.record()["deadline_at"])
+        self.forge(deadline_at=lease.iso(real + 30 * 86400))
+        self.clock.now_s = real + 3600
+        self.assertEqual(json.loads(self.lease("sweep")[1])["unproven"], [self.LEASE])
+
+    # ---- ruling 5: a machine of the plugin's tag that nothing vouches for
+
+    def test_sweep_warns_for_a_tagged_machine_no_record_and_no_key_file_names(self):
+        self.fake.add_metal("server-forgotten", tags=["deep-qa", "run:%s" % RUN], name="deepqa-%s-f0f0f0" % RUN)
+        code, out, err = self.lease("sweep")
+        self.assertEqual(code, 4, err)
+        self.assertEqual(json.loads(out)["unvouched"], ["server-forgotten"])
+        self.assertIn("server-forgotten", err)
+        self.assertIn("Scaleway console", err)
+        self.assertNotIn("f0f0f0", err)                                                              # an id, never a name
+
+    def test_a_machine_an_open_record_or_a_key_file_names_is_vouched_for(self):
+        self.create()
+        code, out, err = self.lease("sweep")
+        self.assertEqual((code, json.loads(out)["unvouched"]), (0, []), err)
+        self.forge(deleted_at="2026-12-10T12:01:00Z", state="deleted")                               # closed in the record, but the key file still names it
+        code, out, err = self.lease("sweep")
+        self.assertEqual(json.loads(out)["unvouched"], [])
+        self.env_file().unlink()                                                                     # nothing names it now
+        code, out, err = self.lease("sweep")
+        self.assertEqual((code, json.loads(out)["unvouched"]), (4, ["server-fake-1"]))
 
 
 if __name__ == "__main__":

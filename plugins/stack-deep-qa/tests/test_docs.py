@@ -288,6 +288,13 @@ class DocumentedCommands(unittest.TestCase):
             self.assertIn(needle, text)
         self.assertIn("upload tests through the Hurl wrapper are not supported", skill)
 
+    def test_the_forget_command_is_documented_and_parses(self):                   # task 5b, fix round 5
+        lines = [line for _where, _number, line in documented_commands() if "lease.py" in line and " forget " in line]
+        self.assertTrue(lines)
+        for line in lines:
+            self.assertTrue(parses(line), line)
+        self.assertIn("forget", PARSERS["lease.py"]().format_help())
+
     def test_console_fences_parse(self):                                          # triage 258
         count = 0
         for path, line in console_lines():
