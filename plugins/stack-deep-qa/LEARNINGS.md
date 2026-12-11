@@ -445,3 +445,9 @@ Not yet checked live (needs a paid run): whether a tag with a colon is accepted,
 - `compose_read.walk` resolves `extends` from the file's folder and from the `project_directory` of the include that brought the file in (and passes it on to nested extends), and refuses a file that lands in the state folder.
 **Root cause:** Re-implementing the engine's pattern rules in a second language; each review found another divergence that a real build showed.
 **Severity:** Critical
+
+## 2026-12-11 — plan 4, task 3b, follow-up F1: the probe exports nothing
+
+**Problem:** The probe wrote a full copy of `.deep-qa` into a temporary folder (`--output type=local`) whenever the ignore file did not keep it out, and a SIGTERM during the probe left that copy behind; a `BUILDX_BUILDER` naming a remote builder would have received the state; the "cannot be checked" message quoted the first line of the build output (progress); an additional-context name reached the probe Dockerfile unchecked.
+**Fix:** `--output type=cacheonly` (checked live: the same verdicts, nothing written), `--builder default`, the Compose allow-listed environment (no `BUILDX_*`), the last `ERROR:` line in the message, and the context name matched against `[A-Za-z0-9][A-Za-z0-9._-]{0,62}` (anything else refuses with "rename it" and no build).
+**Severity:** Minor

@@ -71,6 +71,7 @@ class FakeDocker:
         self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
         self.compose_ps, self.mail_out, self.image_ok, self.fail = compose_ps, mail_out, image_ok, fail
         self.probe = probe or (lambda argv, stdin: (1, "", 'failed to calculate checksum of ref x: "/.deep-qa": not found'))   # what a probe build answers
+        self.probe_envs = []                          # the `env` each probe build was given
         self.probes = []                              # `(argv, stdin, the files of the temporary folder while the probe ran)`
         self.vols = {}                                # `{volume name: run label}`: what `docker volume ls --filter label=...` shows
         self.pubs, self.nets = {}, {}                 # the publisher containers (name -> record) and the networks `docker network create` made
@@ -121,6 +122,7 @@ class FakeDocker:
             folder = os.path.dirname(argv[argv.index("-f") + 1]) if "-f" in argv and argv[argv.index("-f") + 1] != "-" else None
             seen = {n: open(os.path.join(folder, n)).read() for n in sorted(os.listdir(folder)) if os.path.isfile(os.path.join(folder, n))} if folder and os.path.isdir(folder) else {}
             self.probes.append((list(argv), kw.get("input"), seen, folder))
+            self.probe_envs.append(kw.get("env"))
             return self.probe(list(argv), kw.get("input"))
         for needle in self.fail:
             if needle in words:
@@ -2067,19 +2069,56 @@ class StateFolder(unittest.TestCase):
         problems, fake = self.problems(self.build(dockerfile="docker/api.Dockerfile"), self.NOT_FOUND)
         self.assertEqual(problems, [])
         (argv, stdin, seen, folder), = fake.probes
-        self.assertEqual(argv[:6], ["docker", "buildx", "build", "--no-cache", "--progress=plain", "--label"])
-        self.assertEqual(argv[6], "deep-qa.run=" + RUN)
+        self.assertEqual(argv[:8], ["docker", "buildx", "build", "--builder", "default", "--no-cache", "--progress=plain", "--label"])
+        self.assertEqual(argv[8], "deep-qa.run=" + RUN)
         self.assertIsNone(stdin)
         # the probe Dockerfile has the service Dockerfile's name, in a temporary folder outside the project, with the Dockerfile-specific ignore file beside it
         self.assertEqual(argv[argv.index("-f") + 1], os.path.join(folder, "api.Dockerfile"))
         self.assertFalse(str(folder).startswith(str(self.real)))
         self.assertEqual(seen, {"api.Dockerfile": 'FROM scratch\nCOPY [".deep-qa", "/probe/"]\n', "api.Dockerfile.dockerignore": ".deep-qa\n"})
-        self.assertEqual(argv[argv.index("--output") + 1], "type=local,dest=" + os.path.join(folder, "out"))
+        self.assertEqual(argv[argv.index("--output") + 1], "type=cacheonly")                 # nothing is exported, so no copy of the state is ever written
+        self.assertNotIn("out", os.listdir(folder) if os.path.isdir(folder) else [])
+        self.assertEqual(len([a for a in argv if a == "--output"]), 1)
         self.assertEqual(argv[-1], str(self.real))                                          # the context itself; the project's own `.dockerignore` stays there
         self.assertFalse(os.path.exists(folder))                                             # removed after the probe
         self.assertNotIn("--cache-to", argv)
         self.assertNotIn("--tag", argv)
         self.assertNotIn("-t", argv)
+
+    def test_the_probe_runs_on_the_default_builder_in_the_allow_listed_environment(self):
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent", "BUILDX_BUILDER": "remote-builder", "BUILDKIT_HOST": "tcp://builder.example.test:1234",
+               "DOCKER_HOST": "unix:///tmp/engine.sock", "HTTPS_PROXY": "http://user:pass@proxy.example.test:3128", "SECRET_TOKEN": "x"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            problems, fake = self.problems(self.build(), self.NOT_FOUND)
+            expected = sandbox._compose_env()
+        self.assertEqual(problems, [])
+        (argv, *_rest), = fake.probes
+        self.assertEqual(argv[argv.index("--builder") + 1], "default")
+        (given,) = fake.probe_envs
+        self.assertIsNotNone(given)
+        for name in ("BUILDX_BUILDER", "BUILDKIT_HOST", "SECRET_TOKEN", "HOME", "HTTPS_PROXY"):
+            self.assertNotIn(name, given, name)                                              # what Compose does not get, a probe does not get either
+        self.assertEqual(given.get("DOCKER_HOST"), "unix:///tmp/engine.sock")
+        self.assertEqual(given, expected)
+        self.assertIn("PATH", given)
+
+    def test_the_failure_message_quotes_the_last_error_line(self):
+        err = ("#1 [internal] load build definition\n#1 ERROR: first thing that went wrong\n#2 CACHED\n"
+               "ERROR: failed to build: failed to solve: the real cause\n")
+        problems, _fake = self.problems(self.build(), lambda argv, stdin: (1, "", err))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("the real cause", problems[0])
+        self.assertNotIn("first thing", problems[0])
+        self.assertIn("exit 7", self.problems(self.build(), lambda argv, stdin: (7, "", ""))[0][0])
+
+    def test_an_additional_context_name_is_checked_before_it_reaches_the_probe_dockerfile(self):
+        (self.root / "app").mkdir(exist_ok=True)
+        for bad in ('x"] \nRUN x', "a b", "-x", "a;b", "x" * 80, "a$(x)"):
+            problems, fake = self.problems(self.build(context=self.real / "app", extra={bad: str(self.real)}), self.NOT_FOUND)
+            self.assertEqual(fake.probes, [], bad)                                           # no build, no Dockerfile written
+            self.assertTrue(any("cannot be checked" in p and "rename it" in p for p in problems), (bad, problems))
+        for good in ("shared", "Shared.1", "a-b_c"):
+            self.assertEqual(self.problems(self.build(context=self.real / "app", extra={good: str(self.real)}), self.NOT_FOUND)[0], [])
 
     def test_the_probe_folder_is_private_and_removed_even_when_the_run_fails(self):
         modes = []

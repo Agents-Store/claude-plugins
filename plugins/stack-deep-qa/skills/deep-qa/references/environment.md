@@ -108,9 +108,10 @@ test is the thing being attacked, so it must neither read nor change it:
   real path) carries it into the image (`COPY . .`) unless the ignore file keeps it out. The ignore rules of the Docker engine are subtle (the verdict for a
   folder depends on the result for its parents, on `!` lines that come before the line that excludes it, on runs of stars and on escapes) and every
   hand-written reader of them was found wrong by a real build, so the sandbox does not read the file: it **runs a probe build** per context and per state
-  path, before `compose up`. The probe is `FROM scratch` and one `COPY` of the state path, exported with `--output type=local` into a private (0700)
-  temporary folder outside the project, with the default builder, no image, no cache (`--no-cache`) and the run label; nothing of the project runs, BuildKit
-  only reads files. It is placed so that BuildKit reads the same ignore file as the service's build: the probe Dockerfile gets the service Dockerfile's
+  path, before `compose up`. The probe is `FROM scratch` and one `COPY` of the state path with `--output type=cacheonly` (nothing is exported, so no copy
+  of the state is ever written, not even when the probe is interrupted), on `--builder default` (a `BUILDX_BUILDER` that names a remote builder cannot
+  receive the state) in the same allow-listed environment Compose gets, with no image, no cache (`--no-cache`) and the run label; nothing of the project
+  runs, BuildKit only reads files. The probe Dockerfile and the copied ignore file live in a private (0700) temporary folder outside the project. It is placed so that BuildKit reads the same ignore file as the service's build: the probe Dockerfile gets the service Dockerfile's
   name, in the temporary folder, with the Dockerfile-specific ignore file (`<Dockerfile>.dockerignore`) copied beside it when one exists, else the
   context's own `.dockerignore` applies; an inline Dockerfile (`dockerfile_inline`) goes through stdin, which reads `<context>/.dockerignore` only; an
   additional context is named with `--build-context` beside an empty main context. A probe that fails with "not found" means the ignore file keeps the path

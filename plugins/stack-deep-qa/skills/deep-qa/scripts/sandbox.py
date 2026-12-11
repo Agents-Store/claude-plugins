@@ -596,6 +596,7 @@ PROBE_TIMEOUT = 300.0
 _NOT_FOUND_RE = re.compile(r'"/[^"\n]*": not found')
 _DOCKERFILE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _PROBE_PATH_RE = re.compile(r"[A-Za-z0-9._/-]+")
+_CONTEXT_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")            # the name of an additional context: it is written into the probe Dockerfile
 
 
 class _Probe(NamedTuple):
@@ -648,14 +649,20 @@ def _probes(config: Mapping[str, Any], root: Path) -> List[_Probe]:
     return found
 
 
+def _last_error(err: str) -> str:
+    """The last `ERROR:` line of a build's output (BuildKit prints the cause last, after its progress), masked and cut; else the first line."""
+    lines = [line.strip() for line in (err or "").splitlines() if "ERROR:" in line]
+    return mask_text(lines[-1])[:300] if lines else _brief(err)
+
+
 def _probe_build(root: Path, run_id: str, probe: _Probe, rel: str) -> Optional[str]:
     """Run one probe build for the state path `rel` of a context; None when the ignore file keeps it out of the image, else why not."""
     if _PROBE_PATH_RE.fullmatch(rel) is None:
         return "its path %s has characters the sandbox cannot probe: move it" % plain_text(rel, 60)
+    if probe.named is not None and _CONTEXT_NAME_RE.fullmatch(probe.named) is None:
+        return "the name of the additional context %s has characters the sandbox cannot probe: rename it" % plain_text(probe.named, 60)
     folder = tempfile.mkdtemp(prefix="deep-qa-probe-")               # mode 0700, outside the project; removed below whatever happens
     try:
-        out = os.path.join(folder, "out")
-        shown = _shown(root, probe.directory)
         if probe.named is None:
             copy = 'COPY ["%s", "/probe/"]\n' % rel
             context = probe.directory
@@ -666,7 +673,9 @@ def _probe_build(root: Path, run_id: str, probe: _Probe, rel: str) -> Optional[s
             os.mkdir(context)
             name = "Dockerfile"
         text = "FROM scratch\n" + copy
-        argv = ["docker", "buildx", "build", "--no-cache", "--progress=plain", "--label", "%s=%s" % (LABEL, run_id)]
+        # `--builder default`: the engine's own builder, whatever `BUILDX_BUILDER` or a context names (a remote builder would receive the state folder).
+        # `--output type=cacheonly`: the build runs and exports nothing, so no copy of the state is ever written (an interrupted probe leaves none).
+        argv = ["docker", "buildx", "build", "--builder", "default", "--no-cache", "--progress=plain", "--label", "%s=%s" % (LABEL, run_id)]
         stdin = None
         if probe.inline:
             argv += ["-f", "-"]                                     # an inline Dockerfile has no name: BuildKit reads `<context>/.dockerignore` only
@@ -683,8 +692,8 @@ def _probe_build(root: Path, run_id: str, probe: _Probe, rel: str) -> Optional[s
                 shutil.copyfile(specific, os.path.join(folder, name + ".dockerignore"))
         if probe.named is not None:
             argv += ["--build-context", "%s=%s" % (probe.named, probe.directory)]
-        argv += ["--output", "type=local,dest=" + out, context]
-        kwargs = {"cwd": str(root), "timeout": PROBE_TIMEOUT}
+        argv += ["--output", "type=cacheonly", context]
+        kwargs = {"cwd": str(root), "timeout": PROBE_TIMEOUT, "env": _compose_env()}              # the allow-listed environment Compose gets: no `BUILDX_*`
         if stdin is not None:
             kwargs["input"] = stdin
         code, _out, err = RUNNER(argv, **kwargs)
@@ -692,7 +701,7 @@ def _probe_build(root: Path, run_id: str, probe: _Probe, rel: str) -> Optional[s
             return "a real build would copy it into the image"
         if _NOT_FOUND_RE.search(err or ""):
             return None
-        return "the probe build failed, so nothing is known about it (%s)" % (_brief(err) or "exit %d" % code)
+        return "the probe build failed, so nothing is known about it (%s)" % (_last_error(err) or "exit %d" % code)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
