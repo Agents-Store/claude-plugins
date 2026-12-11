@@ -239,6 +239,70 @@ class SandboxLive(unittest.TestCase):
         code, _out, _err = provision.run_command(["docker", "network", "inspect", name])
         self.assertNotEqual(code, 0)
 
+    def test_an_app_that_binds_the_project_finds_the_state_folder_empty(self):
+        """Task 3b: `.:/tmp/app` shows the project to the app under test, and the sandbox lays an empty memory folder over `.deep-qa` in it."""
+        import hashlib
+        live = harness.project(self)
+        lock = provision.load_lock()
+        python = provision.image_ref("python-slim", lock)
+        serve = json.dumps("import http.server as h, functools; h.test(HandlerClass=functools.partial(h.SimpleHTTPRequestHandler, directory='/tmp/app'), port=8080)")
+        (live.root / "compose.yml").write_text(
+            "services:\n"
+            "  app:\n    image: %s\n    pull_policy: never\n    command: [\"python3\", \"-c\", %s]\n    ports:\n      - \"8080\"\n"
+            "    volumes:\n      - .:/tmp/app\n"
+            "  worker:\n    image: %s\n    pull_policy: never\n    command: [\"python3\", \"-c\", \"import time; time.sleep(3600)\"]\n"
+            "    volumes_from:\n      - app:ro\n"
+            "  reader:\n    image: %s\n    pull_policy: never\n    command: [\"python3\", \"-c\", \"import time; time.sleep(3600)\"]\n"
+            "    volumes:\n      - .:/tmp/ro:ro\n" % (python, serve, python, python), encoding="utf-8")
+        scope = live.root / ".deep-qa" / "scope.yml"
+        before = hashlib.sha256(scope.read_bytes()).hexdigest()
+        self.assertGreater(len(before), 0)
+        done = live.sandbox("up", "--run", live.run_id, "--compose", "compose.yml")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        override = (live.runs_dir() / "sandbox" / "compose.override.yml").read_text()
+        for target in ("/tmp/app/.deep-qa", "/tmp/ro/.deep-qa"):
+            self.assertIn('target: "%s"' % target, override)
+        project = sandbox.project_name(live.run_id)
+
+        def inside(service, code):
+            done = provision.run_command(["docker", "compose", "-p", project, "exec", "-T", service, "python3", "-c", code], timeout=120.0)
+            self.assertEqual(done[0], 0, done[2][-400:])
+            return done[1].strip()
+        listing = "import os; print(sorted(os.listdir('%s')))"
+        write = ("import os\ntry:\n    open('%s/scope.yml', 'w').write('changed')\n    print('wrote ' + str(os.listdir('%s')))\n"
+                 "except OSError as exc:\n    print('refused ' + type(exc).__name__)")
+        mounts = (("app", "/tmp/app"), ("worker", "/tmp/app"), ("reader", "/tmp/ro"))
+        for service, mount in mounts:
+            self.assertEqual(inside(service, listing % (mount + "/.deep-qa")), "[]", service)         # the state folder is empty in the container
+            self.assertIn("compose.yml", inside(service, listing % mount), service)                   # and the rest of the project is there
+        # the app still serves normally, and nothing of the state through its own server
+        live.wait_http(live.url("app", 8080) + "/compose.yml")
+        status, body = live.fetch(live.url("app", 8080) + "/compose.yml")
+        self.assertEqual(status, 200)
+        self.assertIn(b"services:", body)
+        status, _body = live.fetch(live.url("app", 8080) + "/.deep-qa/scope.yml")
+        self.assertEqual(status, 404)
+        for service, mount in mounts:                                                                  # writing into the cover goes nowhere near the host
+            print("%-6s %s" % (service, inside(service, write % (mount + "/.deep-qa", mount + "/.deep-qa"))))
+        self.assertEqual(hashlib.sha256(scope.read_bytes()).hexdigest(), before)                      # the host's scope is as it was
+        self.assertFalse(list((live.root / ".deep-qa").glob("**/changed")))
+        status, body = live.fetch(live.url("app", 8080) + "/.deep-qa/scope.yml")
+        self.assertEqual((status, body), (200, b"changed"))                                            # only what the app itself wrote into the cover
+        volumes = [m["Name"] for m in json.loads(provision.run_command(["docker", "inspect", "%s-app-1" % project])[1])[0]["Mounts"] if m["Type"] == "volume"]
+        self.assertEqual(len(volumes), 1)                                                              # the cover of a service that others take volumes from
+        # a reset keeps it so, and down removes everything
+        done = live.sandbox("reset", "--run", live.run_id)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(inside("app", listing % "/tmp/app/.deep-qa"), "[]")                              # a fresh cover: the app's write is gone
+        self.assertNotEqual(provision.run_command(["docker", "volume", "inspect", volumes[0]])[0], 0)       # `reset` (`down -v`) took the old one
+        volumes = [m["Name"] for m in json.loads(provision.run_command(["docker", "inspect", "%s-app-1" % project])[1])[0]["Mounts"] if m["Type"] == "volume"]
+        self.assertEqual(len(volumes), 1)
+        done = live.sandbox("down", "--run", live.run_id)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(live.labelled(), {"containers": [], "networks": [], "volumes": []})
+        self.assertNotEqual(provision.run_command(["docker", "volume", "inspect", volumes[0]])[0], 0)       # `down -v` took the cover with it
+        self.assertEqual(hashlib.sha256(scope.read_bytes()).hexdigest(), before)
+
     def test_scanner_namespace_has_no_route_out(self):
         live = harness.session(self)
         forwarder = sandbox.forwarder_name(live.run_id)

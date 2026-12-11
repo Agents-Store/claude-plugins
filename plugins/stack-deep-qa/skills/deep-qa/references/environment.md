@@ -84,6 +84,29 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
      `service:<a service of this project>`), no `network`, `ssh`, `privileged` or `entitlements`, no `cache_from`, `cache_to`,
      `provenance` or `sbom`, and `secrets` only from files inside the project; a remote (URL or git) context is refused.
 
+### The guard's state is never the app's
+
+The guard's state lives in the project (`.deep-qa`: the scope, the approvals, the hash-chained ledger, `leases.json`, the reports). The app under
+test is the thing being attacked, so it must neither read nor change it:
+
+- **Bind mounts that show the project.** A service whose bind mount covers the state folder (the source is the project root, or any folder above
+  `.deep-qa` inside the project: `.:<target>`, a read-only bind too) gets an empty `tmpfs` folder (1 MiB) laid over the state folder's path inside that
+  container: the mount's target plus the relative path, normalised (`<target>/.deep-qa`). If `.deep-qa` is a link, its real location is covered too. A
+  service that takes volumes from such a service (`volumes_from`, directly or through another) gets the cover with them. Docker cannot give a tmpfs mount
+  to a container that takes volumes from the service (it answers "no such volume"), so the cover of a service that others take volumes from is an empty
+  anonymous volume, which `compose down -v` removes. If the service already mounts something at that exact path (a volume, a `tmpfs`, one taken over
+  with `volumes_from`), `up` exits 4 and says so: mount something else there, or bind a smaller folder. A bind of a sub-folder that does not hold the
+  state folder needs no cover.
+- **Refused, exit 4, naming the service:** a bind mount whose source is the state folder or something inside it (a link to it and a `..` path included);
+  a `configs` or `secrets` `file`, an `env_file` or a `label_file` inside it; a build context, Dockerfile or additional context inside it.
+- **Build contexts.** A service's build context, or one of its `additional_contexts`, that contains the state folder carries it into the image (`COPY . .`)
+  unless the ignore file excludes it. The ignore file is `<Dockerfile>.dockerignore` next to the Dockerfile when that exists, else
+  `<context>/.dockerignore` (the order BuildKit uses; an additional context uses its own `.dockerignore`). It excludes the state folder when the last
+  line that matches the folder or one of its parent folders is not a `!` line, and no `!` line after it re-includes the folder or something in it
+  (judged on the folder and a few names it holds). `.deep-qa`, `.deep-qa/`, `/.deep-qa`, `**/.deep-qa`, `*`, `**` and a pattern that matches the name
+  (`.deep-*`) all do; `.deep-qa/**` does not (the folder itself would still go into the context). Otherwise `up` exits 4 and prints the line to add
+  (`.deep-qa/`; `sub/.deep-qa/` for a context above a folder that holds it), or says there is no ignore file.
+
 The sandbox refuses the escapes it knows; it is not a proof that a Compose file is safe. A repository you do not trust
 belongs on a separate machine (plan 6), not on this one. A project whose `.env` is a link out of the project must replace it
 with a regular file.

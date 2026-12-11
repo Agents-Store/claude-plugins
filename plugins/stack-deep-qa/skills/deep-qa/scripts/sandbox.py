@@ -28,6 +28,7 @@ sys.dont_write_bytecode = True
 import argparse
 import json
 import os
+import posixpath
 import re
 import shutil
 import time
@@ -457,6 +458,261 @@ def _set(value: Any) -> bool:
     return bool(value) and value != "false"
 
 
+# ---------------------------------------------------------------- the guard's state folder is never the app's
+
+STATE_NAME = paths.STATE_DIR                 # `.deep-qa`: the scope, the approvals, the ledger, the lease record and the reports
+MASK_BYTES = 1024 * 1024                     # the size of the empty memory folder laid over the state folder inside a container
+MAX_IGNORE_BYTES = 1024 * 1024
+
+
+def _state_paths(root: Path) -> List[str]:
+    """The state folder as a path and as it really is (they differ when `.deep-qa` is a link), the first one written lexically."""
+    base = os.path.realpath(str(root))
+    lexical = os.path.join(base, STATE_NAME)
+    return list(dict.fromkeys((lexical, os.path.realpath(lexical))))
+
+
+def _resolved(root: Path, source: str) -> List[str]:
+    """The host paths a Compose path may name: as Compose cleans it lexically and as the operating system follows its links."""
+    joined = os.path.join(os.path.realpath(str(root)), os.path.expanduser(source))
+    lexical = os.path.normpath(joined)
+    return list(dict.fromkeys((lexical, os.path.realpath(joined), os.path.realpath(lexical))))
+
+
+def _under(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def _inside_state(root: Path, source: str) -> bool:
+    """Whether a host path is the state folder or something in it, however it is spelled (a link to it, `..`, its real location)."""
+    states = _state_paths(root)
+    return any(_under(candidate, state) for candidate in _resolved(root, source) for state in states)
+
+
+def _binds(service: Mapping[str, Any]) -> List[Tuple[str, str]]:
+    """`(host source, container target)` of every bind volume of a service, in the long and the short syntax."""
+    found = []
+    for volume in service.get("volumes") or []:
+        if isinstance(volume, dict):
+            source, target = str(volume.get("source") or ""), str(volume.get("target") or "")
+            if volume.get("type") == "bind" or _is_path(source):
+                found.append((source, target))
+        elif isinstance(volume, str):
+            parts = volume.split(":")
+            if len(parts) >= 2 and _is_path(parts[0]):
+                found.append((parts[0], parts[1]))
+    return found
+
+
+def _container_path(path: str) -> str:
+    """A container path, normalised (`//` and `/./` and `..` gone, no trailing slash); a relative path is left as it is."""
+    return "/" + posixpath.normpath(str(path)).lstrip("/") if str(path).startswith("/") else str(path)
+
+
+def _targets(service: Mapping[str, Any]) -> List[str]:
+    """Every container path a service mounts something at: its volumes (any kind), its `tmpfs` key."""
+    found = []
+    for volume in service.get("volumes") or []:
+        if isinstance(volume, dict):
+            found.append(str(volume.get("target") or ""))
+        elif isinstance(volume, str):
+            parts = volume.split(":")
+            found.append(parts[1] if len(parts) >= 2 else parts[0])
+    tmpfs = service.get("tmpfs")
+    for entry in [tmpfs] if isinstance(tmpfs, str) else tmpfs if isinstance(tmpfs, list) else []:
+        found.append(str(entry).split(":")[0])
+    return [_container_path(path) for path in found if path]
+
+
+def _volumes_from(service: Mapping[str, Any], services: Mapping[str, Any]) -> List[str]:
+    """The services of the project whose volumes a service takes over (`volumes_from`; `name`, `name:ro` and `service:name`)."""
+    found = []
+    for entry in service.get("volumes_from") or []:
+        parts = str(entry).split(":")
+        name = parts[1] if parts[0] == "service" and len(parts) > 1 else parts[0]
+        if parts[0] != "container" and name in services:
+            found.append(name)
+    return found
+
+
+def _inherited(name: str, services: Mapping[str, Any]) -> List[str]:
+    """Every service a service takes volumes from, through `volumes_from` of `volumes_from` too (a cycle ends)."""
+    seen: List[str] = []
+    queue = _volumes_from(services[name], services)
+    while queue:
+        item = queue.pop(0)
+        if item != name and item not in seen:
+            seen.append(item)
+            queue.extend(_volumes_from(services[item], services))
+    return seen
+
+
+def _own_masks(root: Path, service: Mapping[str, Any]) -> List[str]:
+    """The container paths of the state folder inside the bind mounts of a service that hold it: for a source that is the project root or a
+    folder above the state folder inside the project, the mount's target plus the state folder's relative path (both spellings of a linked one)."""
+    base = os.path.realpath(str(root))
+    found: List[str] = []
+    for source, target in _binds(service):
+        if not target.startswith("/"):
+            continue
+        for host in _resolved(root, source):
+            if not _under(host, base):
+                continue
+            for state in _state_paths(root):
+                if state != host and _under(state, host):
+                    rel = os.path.relpath(state, host).replace(os.sep, "/")
+                    found.append(_container_path(posixpath.normpath(target + "/" + rel)))
+    return list(dict.fromkeys(found))
+
+
+def _state_masks(config: Mapping[str, Any], root: Path) -> Dict[str, List[str]]:
+    """`{service: [container paths where the guard's state folder would show]}`: through a bind mount of the service's own, or one it takes
+    over with `volumes_from` (the override covers its own with an empty folder; a service that takes volumes over gets the cover with them)."""
+    services = config["services"]
+    found: Dict[str, List[str]] = {}
+    for name, service in services.items():
+        masks = _own_masks(root, service)
+        for other in _inherited(name, services):
+            masks.extend(_own_masks(root, services[other]))
+        masks = list(dict.fromkeys(masks))
+        if masks:
+            found[name] = masks
+    return found
+
+
+def _mask_conflicts(config: Mapping[str, Any], root: Path) -> List[str]:
+    """Services that already mount something at a path the sandbox must cover (their own volumes and `tmpfs`, and the ones they take over)."""
+    services = config["services"]
+    problems = []
+    for name, masks in _state_masks(config, root).items():
+        taken = set(_targets(services[name]))
+        for other in _inherited(name, services):
+            taken.update(_targets(services[other]))
+        for path in masks:
+            if path in taken:
+                problems.append("service %s already mounts %s, the path where the sandbox must cover the guard's state folder (%s) with an empty "
+                                "folder; mount something else there or bind a smaller folder" % (name, plain_text(path, 80), STATE_NAME))
+    return problems
+
+
+# What a Docker build ignore file (`.dockerignore`) excludes: the matcher of the Docker engine (`pkg/fileutils`): patterns are cleaned, a
+# leading slash is dropped, a `!` line re-includes, the last line that matches a path or one of its parent folders wins, `*` and `?` do not
+# cross a slash, `**` does.
+def _ignore_regex(pattern: str) -> "re.Pattern[str]":
+    out, i = [], 0
+    while i < len(pattern):
+        ch = pattern[i]
+        if ch == "*":
+            if pattern[i + 1:i + 2] == "*":
+                while pattern[i + 1:i + 2] == "*":
+                    i += 1
+                if pattern[i + 1:i + 2] == "/":
+                    i += 1
+                out.append(".*" if i + 1 == len(pattern) else "(.*/)?")
+            else:
+                out.append("[^/]*")
+        elif ch == "?":
+            out.append("[^/]")
+        elif ch == "\\" and i + 1 < len(pattern):
+            i += 1
+            out.append(re.escape(pattern[i]))
+        elif ch in "[]":
+            out.append(ch)
+        else:
+            out.append(re.escape(ch))
+        i += 1
+    return re.compile("".join(out), re.DOTALL)
+
+
+def _ignore_patterns(text: str) -> List[Tuple[bool, "re.Pattern[str]", str]]:
+    found = []
+    for line in text.lstrip("\ufeff").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        if negated:
+            line = line[1:].strip()
+        cleaned = posixpath.normpath(line).lstrip("/")
+        if not cleaned or cleaned == ".":
+            continue
+        try:
+            found.append((negated, _ignore_regex(cleaned), cleaned))
+        except re.error:
+            found.append((negated, re.compile(re.escape(cleaned)), cleaned))
+    return found
+
+
+def _ignore_matches(pattern: "re.Pattern[str]", rel: str) -> bool:
+    parts = rel.split("/")
+    return any(pattern.fullmatch("/".join(parts[:n])) for n in range(len(parts), 0, -1))
+
+
+_STATE_CHILDREN = ("x", "scope.yml", "leases.json", "approvals/x", "runs/x/y", "cache/buckets/x")      # names a later `!` line could re-include
+
+
+def _ignore_excludes(text: str, rel: str) -> bool:
+    """Whether the ignore text leaves the folder `rel` (a path in the context) out of the build context: the last line that matches it
+    excludes it, and no `!` line after that one re-includes the folder or something in it (judged on a few names the state folder holds)."""
+    patterns = _ignore_patterns(text)
+    excluded, last = False, -1
+    for index, (negated, regex, _cleaned) in enumerate(patterns):
+        if _ignore_matches(regex, rel):
+            excluded = not negated
+            if not negated:
+                last = index
+    if not excluded:
+        return False
+    for negated, regex, cleaned in patterns[last + 1:]:
+        if negated and (cleaned == rel or cleaned.startswith(rel + "/")
+                        or any(_ignore_matches(regex, rel + "/" + child) for child in _STATE_CHILDREN)):
+            return False
+    return True
+
+
+def _ignore_problem(root: Path, context: str, dockerfile: str, label: str) -> Optional[str]:
+    """Why a build context that holds the guard's state folder may not be built: its ignore file (`<Dockerfile>.dockerignore` next to the
+    Dockerfile, else `<context>/.dockerignore`, as BuildKit chooses) must exclude the folder. None when the context holds none or it does."""
+    base = os.path.realpath(str(root))
+    if "$" in context:
+        return None
+    directory = os.path.realpath(os.path.join(base, os.path.expanduser(context)))
+    held = [state for state in _state_paths(root) if state != directory and _under(state, directory)]
+    if not held:
+        return None
+    candidates = []
+    if dockerfile is not None:
+        candidates.append(os.path.join(directory, os.path.expanduser(dockerfile or "Dockerfile")) + ".dockerignore")
+    candidates.append(os.path.join(directory, ".dockerignore"))
+    chosen = next((path for path in candidates if os.path.lexists(path)), None)
+    shown = plain_text(os.path.relpath(chosen or candidates[-1], base), 80)
+    named = "%s %s" % (label, plain_text(os.path.relpath(directory, base), 80))
+    text = ""
+    if chosen is not None:
+        problem = read_problem(root, chosen, "file", "ignore file")
+        if problem:
+            return "%s holds the guard's state folder and %s" % (named, problem)
+        try:
+            with open(chosen, "rb") as handle:
+                text = handle.read(MAX_IGNORE_BYTES + 1).decode("utf-8", "replace")
+        except OSError:
+            return "%s holds the guard's state folder and its ignore file %s cannot be read" % (named, shown)
+        if len(text) > MAX_IGNORE_BYTES:
+            return "%s holds the guard's state folder and its ignore file %s is too large to read" % (named, shown)
+    lines = []
+    for state in held:
+        rel = os.path.relpath(state, directory).replace(os.sep, "/")
+        if not _ignore_excludes(text, rel):
+            lines.append("`%s/`" % rel)
+    if not lines:
+        return None
+    if chosen is None:
+        return "%s holds the guard's state folder and has no ignore file: add the line%s %s to a new %s" % (
+            named, "" if len(lines) == 1 else "s", " and ".join(lines), shown)
+    return "%s holds the guard's state folder and its ignore file %s does not exclude it: add the line%s %s to it" % (
+        named, shown, "" if len(lines) == 1 else "s", " and ".join(lines))
+
+
 # The service keys of the Compose Specification (compose-spec/compose-spec, `05-services.md`, "Attributes") that the sandbox
 # accepts. Keys with a check of their own below (`volumes`, `network_mode`, `pid`, `ipc`, `cgroup`, `security_opt`, `cap_add`,
 # `devices`, `device_cgroup_rules`, `userns_mode`, `uts`, `privileged`, `volumes_from`, `build`, `env_file`, `deploy`, `logging`)
@@ -510,11 +766,19 @@ def _build_problems(build: Any, root: Path, services: Mapping[str, Any], secrets
         problem = read_problem(root, context, "dir", "build context")
         if problem:
             why.append(problem)
+        elif _inside_state(root, context):
+            why.append("build context %s is inside the guard's state folder (%s)" % (plain_text(context, 80), STATE_NAME))
+        else:
+            held = _ignore_problem(root, context, str(spec.get("dockerfile") or "Dockerfile"), "build context")
+            if held:
+                why.append(held)
     dockerfile = str(spec.get("dockerfile") or "")
     if dockerfile and not REMOTE_CONTEXT_RE.match(context):
         problem = read_problem(root, os.path.join(os.path.expanduser(context), dockerfile), "file", "build dockerfile")
         if problem:
             why.append(problem)
+        elif _inside_state(root, os.path.join(os.path.expanduser(context), dockerfile)):
+            why.append("build dockerfile %s is inside the guard's state folder (%s)" % (plain_text(dockerfile, 80), STATE_NAME))
     extra = spec.get("additional_contexts") or {}
     pairs = [str(item).split("=", 1) for item in extra] if isinstance(extra, list) else \
         [[str(k), str(v)] for k, v in extra.items()] if isinstance(extra, dict) else [["?", "?"]]
@@ -525,6 +789,13 @@ def _build_problems(build: Any, root: Path, services: Mapping[str, Any], secrets
         if REMOTE_CONTEXT_RE.match(value) or "://" in value or not value or value.startswith("service:") \
                 or outside_project(root, value):
             why.append("build additional context %s is not inside the project" % plain_text(pair[0], 40))
+            continue
+        if _inside_state(root, value):
+            why.append("build additional context %s is inside the guard's state folder (%s)" % (plain_text(pair[0], 40), STATE_NAME))
+            continue
+        held = _ignore_problem(root, value, None, "build additional context %s" % plain_text(pair[0], 40))
+        if held:
+            why.append(held)
     for key in ("network", "ssh", "entitlements"):
         if _set(spec.get(key)):
             why.append("build sets %s" % key)
@@ -579,6 +850,8 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
             problem = read_problem(root, path, "file", "reads the file")
             if problem:
                 why.append(problem)
+            elif _inside_state(root, path):
+                why.append("reads %s, which is inside the guard's state folder (%s)" % (plain_text(path, 80), STATE_NAME))
         logging = service.get("logging")
         if isinstance(logging, dict) and logging.get("driver") and logging["driver"] not in LOCAL_LOGGING:
             why.append("logs through the %s driver" % plain_text(logging["driver"], 40))
@@ -591,6 +864,8 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
                 why.append("mounts the Docker socket")
             elif outside_project(root, source):
                 why.append("bind-mounts %s, which is outside the project" % plain_text(source, 80))
+            elif _inside_state(root, source):
+                why.append("bind-mounts %s, which is the guard's state folder (%s) or inside it" % (plain_text(source, 80), STATE_NAME))
         if service.get("privileged") in (True, "true"):
             why.append("is privileged")
         for key in ("cap_add", "devices", "device_cgroup_rules", "userns_mode", "uts"):
@@ -650,8 +925,16 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
             problem = read_problem(root, path, "file", "%s %s reads" % (kind[:-1], name)) if path else None
             if problem:
                 problems.append(problem)
+            elif path and _inside_state(root, path):
+                users = [svc for svc, entry in services.items() if any(
+                    (ref.get("source") if isinstance(ref, dict) else ref) == name for ref in entry.get(kind) or [])]
+                problems.extend("service %s uses the %s %s, whose file is inside the guard's state folder (%s)" % (svc, kind[:-1], name, STATE_NAME)
+                                for svc in users)
+                if not users:
+                    problems.append("%s %s reads a file inside the guard's state folder (%s)" % (kind[:-1], name, STATE_NAME))
             if isinstance(item, dict) and item.get("environment"):          # a variable of the host's own environment
                 problems.append("%s %s is read from an environment variable of the host" % (kind[:-1], name))
+    problems.extend(_mask_conflicts(config, root))
     return problems
 
 
@@ -668,7 +951,8 @@ def _key(name: str) -> str:
     return name if plain else json.dumps(name)
 
 
-def _override_text(run_id: str, config: Mapping[str, Any], pinned: Optional[Mapping[str, Mapping[str, int]]] = None) -> str:
+def _override_text(run_id: str, config: Mapping[str, Any], pinned: Optional[Mapping[str, Mapping[str, int]]] = None,
+                   root: Optional[Path] = None) -> str:
     """The Compose override: no port binding at all, no fixed container names, every network of the project internal (with the
     gateway-isolation options), the internal scan network, a run label. A publisher opens the ports (`publish.py`), so the recorded host ports (`pinned`, kept for callers of the old form) are unused.
 
@@ -676,6 +960,8 @@ def _override_text(run_id: str, config: Mapping[str, Any], pinned: Optional[Mapp
     declares; an option the project set on a network stays, and the override only adds."""
     lines = ["# Written by deep-qa sandbox.py for run %s. Merged over the project's own Compose files." % run_id,
              "services:"]
+    masks = {name: _own_masks(root, service) for name, service in config["services"].items()} if root is not None else {}
+    shared = {other for service in config["services"].values() for other in _volumes_from(service, config["services"])}
     joined_names: List[str] = []
     for name, service in config["services"].items():
         lines.append("  %s:" % _key(name))
@@ -684,6 +970,16 @@ def _override_text(run_id: str, config: Mapping[str, Any], pinned: Optional[Mapp
         lines.append("      %s: %s" % (LABEL, json.dumps(run_id)))
         if "ports" in service:
             lines.append("    ports: !override []")      # the project's own bindings never survive: the publisher opens the loopback ports
+        if masks.get(name):
+            # a bind mount that shows the project shows the guard's state folder: an empty memory folder is laid over it, inside this container.
+            # Docker cannot hand a tmpfs mount to a container that takes this one's volumes (`volumes_from`: "no such volume"), so the mask of
+            # a service that others take volumes from is an empty anonymous volume, which they take over with the rest (`down -v` removes it).
+            lines.append("    volumes:")
+            for path in masks[name]:
+                if name in shared:
+                    lines += ["      - type: volume", "        target: %s" % json.dumps(path)]
+                else:
+                    lines += ["      - type: tmpfs", "        target: %s" % json.dumps(path), "        tmpfs:", "          size: %d" % MASK_BYTES]
         if not service.get("network_mode"):
             joined = service.get("networks")
             names = [str(n) for n in joined] if isinstance(joined, (dict, list)) and joined else ["default"]
@@ -922,7 +1218,7 @@ def _bring_up(root: Path, run_id: str, files: Sequence[str],
         raise Exit(4, "refused: " + "; ".join(problems))
     targets = {name: _tcp_targets(service) for name, service in config["services"].items()}
     override = _sandbox_dir(root, run_id) / "compose.override.yml"
-    override.write_text(_override_text(run_id, config), encoding="utf-8")
+    override.write_text(_override_text(run_id, config, root=root), encoding="utf-8")
     try:
         code, _out, err = _run(root, _compose(project, "up", "-d", "--wait", "--wait-timeout", "300",
                                               files=list(files) + [str(override.resolve())]), UP_TIMEOUT)
