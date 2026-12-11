@@ -177,7 +177,7 @@ class Tools(unittest.TestCase):
         required_class(argv)
 
     def test_a_hostile_argv_is_read_in_linear_time_at_small_sizes(self):       # the default run: 32 KiB against 64 KiB; the full size is below
-        assert_linear(self, self.hostile_argvs, self.read_argv, small=1 << 15, bound=5.0)
+        assert_linear(self, self.hostile_argvs, self.read_argv, small=1 << 15, bound=5.0, floor=0.01)
 
     @slow_only
     def test_a_hostile_argv_is_read_in_linear_time(self):                      # DEEP_QA_SLOW=1: one million characters
@@ -663,7 +663,7 @@ class Names(unittest.TestCase):                                                 
         required_class(argv)
 
     def test_a_hostile_find_is_read_in_linear_time_at_small_sizes(self):       # the default run: 32 KiB against 64 KiB; the full size is below
-        assert_linear(self, self.hostile_finds, self.read_argv, small=1 << 15, bound=5.0)
+        assert_linear(self, self.hostile_finds, self.read_argv, small=1 << 15, bound=5.0, floor=0.01)
 
     @slow_only
     def test_a_hostile_find_is_read_in_linear_time(self):                      # DEEP_QA_SLOW=1: one million characters
@@ -927,7 +927,7 @@ class AdbClasses(unittest.TestCase):                                            
     def test_adb_class_is_linear_at_small_sizes(self):                          # the default run: 32 KiB against 64 KiB; the full size is below
         import cmdline
         assert_linear(self, self.hostile_adb_words, lambda words: (tools.adb_class(words), required_class(["adb"] + words), cmdline.argv_targets(["adb"] + words),
-                                                                cmdline.argv_targets(["ssh", "h", "adb " + " ".join(words)])), small=1 << 15, bound=5.0)
+                                                                cmdline.argv_targets(["ssh", "h", "adb " + " ".join(words)])), small=1 << 15, bound=5.0, floor=0.01)
 
     @slow_only
     def test_adb_class_is_linear(self):                                         # DEEP_QA_SLOW=1: one million characters

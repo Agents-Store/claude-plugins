@@ -26,6 +26,12 @@ def lowered_caps(test):
         test.addCleanup(patch.stop)
 
 
+class RealCaps(unittest.TestCase):
+    def test_the_real_flood_caps_are_pinned(self):                  # the default run lowers them in the flood tests (`lowered_caps`); a change of the real values fails here without DEEP_QA_SLOW
+        self.assertEqual(dast_import.LIMITS["alerts"], 20000)
+        self.assertEqual(dast_import.MAX_CANDIDATES, 2000)
+
+
 RUN = "20261209-101500-abcd"
 SCOPE = """version: 1
 project: acme-shop

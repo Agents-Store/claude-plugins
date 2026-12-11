@@ -169,6 +169,10 @@ class Import(unittest.TestCase):
         self.assertEqual(out["skipped"], 1)                                          # the line that is not JSON
         self.assertNotIn(FAKE, json.dumps(out))
 
+    def test_the_real_flood_caps_are_pinned(self):                  # the default flood test lowers them; a change of the real values fails here without DEEP_QA_SLOW
+        self.assertEqual(static_import.LIMITS["results_per_file"], 50000)
+        self.assertEqual(static_import.MAX_CANDIDATES, 2000)
+
     def hostile_sarif_is_bounded(self, count):
         d = self.run_dir / "evidence/security/opengrep"
         (d / "deep.sarif").write_text('{"runs": ' + "[" * 5000 + "]" * 5000 + "}")

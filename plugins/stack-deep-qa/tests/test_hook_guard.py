@@ -1226,13 +1226,19 @@ class FixRound4(unittest.TestCase):                                             
         return {"slashes": "/tmp/" + "a/" * (110000 * limit // cls.LIMIT), "dot dot": "../" * (70000 * limit // cls.LIMIT),
                 "dot": "./" * (110000 * limit // cls.LIMIT), "one word": "/tmp/" + "a" * (220000 * limit // cls.LIMIT) + "/"}
 
-    def test_a_long_path_word_before_an_importer_is_decided_inside_the_timeout_at_small_sizes(self):    # C1, the default run: 16 KiB against 32 KiB; the full limit is below
+    def test_a_long_path_word_before_an_importer_is_decided_inside_the_timeout_at_small_sizes(self):    # C1, the default run: the reader's own time, in this process, at 32 KiB against 64 KiB
         for tail, want in self.TAILS:
-            def run(command, tail=tail, want=want):
-                got, seconds, _out = run_hook(command)
-                self.assertEqual(got, want, (command[:40], tail))
+            def run(command, want=want):
+                self.assertEqual(decision(command), want, command[:40])
             assert_linear(self, lambda limit: {name: "python3 " + pad + "dast_import.py --tool x" + tail for name, pad in self.path_pads(limit).items()},
-                          run, small=1 << 14, bound=self.SUBPROCESS_SECONDS, floor=0.4, clock=time.monotonic)
+                          run, small=1 << 15, bound=self.SUBPROCESS_SECONDS, floor=0.05)
+
+    def test_a_long_path_word_before_an_importer_gets_a_decision_from_the_real_hook_at_a_small_size(self):    # C1, the default run: one process per shape, for the decision and its timeout
+        for tail, want in self.TAILS:
+            for name, pad in self.path_pads(1 << 15).items():
+                got, seconds, _out = run_hook("python3 " + pad + "dast_import.py --tool x" + tail)
+                self.assertEqual(got, want, (name, tail))
+                self.assertLess(seconds, self.SUBPROCESS_SECONDS, (name, tail))
 
     def test_a_path_word_far_over_the_limit_is_asked_about_at_once(self):         # C1: the shapes of the round-3 re-review, now over the limit
         for kb in (400, 600, 800):
@@ -1294,8 +1300,13 @@ class FixRound4(unittest.TestCase):                                             
             "path pad": "python3 /tmp/" + "a/" * (n // 2 - 40) + "dast_import.py x | sh"}
         return {name: command[:n] for name, command in shapes.items()}
 
-    def test_the_largest_commands_are_decided_inside_the_timeout_at_small_sizes(self):    # ruling 2, Important 4, the default run: 16 KiB against 32 KiB; the full limit is below
-        assert_linear(self, self.largest_shapes, lambda command: run_hook(command), small=1 << 14, bound=self.SUBPROCESS_SECONDS, floor=0.4, clock=time.monotonic)
+    def test_the_largest_commands_are_decided_inside_the_timeout_at_small_sizes(self):    # ruling 2, Important 4, the default run: the reader's own time, in this process, at 32 KiB against 64 KiB
+        assert_linear(self, self.largest_shapes, decision, small=1 << 15, bound=self.SUBPROCESS_SECONDS, floor=0.05)
+
+    def test_the_largest_commands_get_a_decision_from_the_real_hook_at_a_small_size(self):   # the default run: one process per shape
+        for name, command in self.largest_shapes(1 << 15).items():
+            got, seconds, _out = run_hook(command)
+            self.assertLess(seconds, self.SUBPROCESS_SECONDS, name)
 
     @slow_only
     def test_the_largest_commands_are_decided_inside_the_timeout(self):                # ruling 2, Important 4: the worst shapes at the limit; DEEP_QA_SLOW=1
@@ -2075,7 +2086,30 @@ class MobileHookTime(unittest.TestCase):                                        
             for cwd in (None, root):
                 out = decide_bash(command, cwd=cwd)
                 self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:60])
-        assert_linear(self, self.new_shapes, run, small=1 << 14, bound=4.0, floor=0.1, clock=time.monotonic)
+        assert_linear(self, self.new_shapes, run, small=1 << 14, bound=4.0, floor=0.05)
+
+    @staticmethod
+    def limit_shapes(size):
+        """The three shapes of the size-limit test (`adb shell` string, `ssh -o` options, `adb` commands), each about `size` characters."""
+        return {"adb shell string": "adb shell '" + "getprop x; " * (size // 11 - 4) + "'", "ssh options": "ssh " + "-o BatchMode=yes " * (size // 17 - 4) + "host",
+                "adb commands": "adb devices; " * (size // 13 - 4)}
+
+    def test_the_size_limit_shapes_ask_in_a_project_under_test_and_a_reached_deadline_asks(self):    # the default run, at 64 KiB: what the full test at 256 KiB asserts
+        import unittest.mock
+        root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
+        saved = guard.MAX_COMMAND_CHARS
+        guard.MAX_COMMAND_CHARS = 1 << 18
+        self.addCleanup(setattr, guard, "MAX_COMMAND_CHARS", saved)
+        for name, command in self.limit_shapes(1 << 16).items():
+            self.assertLessEqual(len(command), 1 << 16, name)
+            # the text a project under test reads is capped at 256 KiB (`_MAX_LINK_CHARS`), which the full test reaches; here the cap is a quarter of the size, in step with it
+            with unittest.mock.patch.object(guard, "_MAX_LINK_CHARS", 1 << 14):
+                out, elapsed = self.timed(command, root, limit=guard.DEADLINE_SECONDS + 1)
+            self.assertIsNotNone(out, name)                                       # in a project under test it asks, a timeout asks too: never silence
+            self.assertEqual(permission(out), "ask", name)
+            with unittest.mock.patch.object(guard, "DEADLINE_SECONDS", 0.0):         # a deadline that is already reached asks as well
+                out = decide_bash(command, cwd=root)
+            self.assertEqual(permission(out), "ask", name)
 
     LEASE_WORK_SHAPES = {"short globs": "/*qa?", "plain components": "/x", "deep words": "/deep/qa"}
 
@@ -2136,8 +2170,7 @@ class MobileHookTime(unittest.TestCase):                                        
         saved = guard.MAX_COMMAND_CHARS
         guard.MAX_COMMAND_CHARS = 1 << 18
         self.addCleanup(setattr, guard, "MAX_COMMAND_CHARS", saved)
-        for command in ("adb shell '" + "getprop x; " * ((1 << 18) // 11 - 4) + "'", "ssh " + "-o BatchMode=yes " * ((1 << 18) // 17 - 4) + "host",
-                        "adb devices; " * ((1 << 18) // 13 - 4)):
+        for command in self.limit_shapes(1 << 18).values():
             self.assertLessEqual(len(command), 1 << 18)
             out, elapsed = self.timed(command, root, limit=guard.DEADLINE_SECONDS + 1)
             self.assertIsNotNone(out)                                              # in a project under test it asks, a timeout asks too: never silence

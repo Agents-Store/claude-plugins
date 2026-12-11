@@ -15,6 +15,7 @@ DEEP_QA_LIVE=1 python3 -B -m unittest discover -s tests/live -v     # from the p
 | Variable | Meaning |
 |---|---|
 | `DEEP_QA_LIVE=1` | runs the live tests. It is also the consent to pull the two demo images (see below) |
+| `DEEP_QA_SLOW=1` | not a live-suite variable: it belongs to the unit suite (`python3 -B -m unittest discover -s tests`). The default unit run proves linear time at small sizes and keeps the flood tests just over their caps; with this variable the full-size timing proofs (the hook's real 256 KiB limit, 1 MiB readers) and the floods at the real caps run too. Set it for the full run before a release |
 | `DEEP_QA_TOOLS_DIR` | where the pinned tools and their databases live; set it, so nothing lands in `~/.cache` |
 | `DEEP_QA_LIVE_RECORD=1` | also rewrites the recorded fixtures under `tests/fixtures/<tool>/live/` from this run (through `record.py`); off by default |
 | `TMPDIR` | where the temporary project folders are made (default: the system temporary folder) |
