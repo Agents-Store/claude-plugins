@@ -1,11 +1,11 @@
-# Payload CMS: the plugin was verified against payload 3.95.0 (README, setup, scaffold, nextjs-integration, troubleshoot, adapters, deployment, queries, LEARNINGS 2026-12-09; releases 3.90, 3.93 and 3.94.2 are security).
+# Payload CMS: the plugin was verified against payload 3.96.0 (README, setup, scaffold, nextjs-integration, troubleshoot, adapters, deployment, queries, LEARNINGS 2026-12-09; releases 3.90, 3.93 and 3.94.2 are security).
 # All @payloadcms/* packages ship with the same numbers as payload, so separate sources are not needed. No vendored paths: the payloadcms/skills material was reworked into the plugin's own skills.
 [upstream]
-reviewed = 2026-12-09
+reviewed = 2026-12-10
 [[upstream.source]]
 kind = "npm"
 id = "payload"
-pinned = "3.95.0"
+pinned = "3.96.0"
 [[upstream.source]]
 kind = "docs"
 url = "https://payloadcms.com/docs"
