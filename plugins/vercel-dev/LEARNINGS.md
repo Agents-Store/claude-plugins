@@ -83,3 +83,10 @@
 **Fix:** The version is left at 0.53.0, as in earlier fork fixes. Installed copies receive these changes only when the version moves, which today happens at a re-vendor.
 **Root cause:** The upstream tests tie the manifest version to the compiled hooks.
 **Severity:** Minor
+
+## 2026-12-11 — refresh: Vercel CLI 68.6.0 → 69.0.0 destructive-command approval
+
+**Problem:** CLI 69.0.0 deprecated `--yes` as approval on many destructive commands (`connect delete`/`detach`, `integration remove`, `integration resource delete`/`disconnect`, `git disconnect`, `global-config delete`, `routes restore`/`discard-staging`, and more): agents must pass `--confirm-name`, and `--effects-digest` where the preview prints one. `cache invalidate --yes` became a no-op. The references still showed `--yes` on these commands.
+**Fix:** Replaced `--yes` with `--confirm-name <name>` (marked "only after the user approved") in the `vercel-cli` references for connectors, integrations, project infrastructure, routing and monitoring, and widened the destructive-command list in `global-options.md`. `[upstream] pinned` moved to 69.0.0; the version stays 0.53.0 because the vendored telemetry tests pin it. Read from the 68.6.0 and 69.0.0 package `help.json` files, not run against a project. Not applied: `vercel-cli/overlay.yaml` and `upstream/` mirrors (vendored).
+**Root cause:** The CLI changed its approval model between majors; the reference text followed the older help.
+**Severity:** Major
