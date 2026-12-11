@@ -417,3 +417,10 @@ Not yet checked live (needs a paid run): whether a tag with a colon is accepted,
 - The environment file is written through a temporary file removed in a `finally`; the delete path also removes a stray `<id>.env.new`; the deadline unit retries after 60 seconds; `prepare` refuses a lease that has no machine yet.
 **Root cause:** The order of the steps put work that can fail, wait or be interrupted ahead of the one step that makes any of it safe.
 **Severity:** Critical
+
+## 2026-12-11 — plan 4, task 5, fix round 3: every failure of the arm is an arm error, and the sleeper does not give up
+
+**Problem:** The arm step caught only `Stop`, `OSError` and `ValueError`; a lock that timed out (`LockTimeout` is a `RuntimeError`) or a `SubprocessError` escaped the section and the handler re-raised without deleting a machine that was already ordered. The sleeper's tries ended twelve minutes after the deadline once its pause was cut to a minute. The save in the delete path let the same lock error turn a successful delete into a "may still be running" warning.
+**Fix:** every exception of the arm becomes the arm error, and a failing manager falls back to the sleeper; the handler no longer asks whether the order was sent (the server id is set only after it answered); the sleeper retries every minute for a day; the budget lock is taken before the signals are held and kept to the end of the section, and a signal noted right before the order stops it from being sent; every distinct noted signal is sent again; the look for a lost machine is measured with the monotonic clock; a test pins the sleeper's cleared signal mask.
+**Root cause:** An exception list written from the failures seen so far, instead of "anything".
+**Severity:** Major

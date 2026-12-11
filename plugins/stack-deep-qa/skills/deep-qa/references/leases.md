@@ -43,8 +43,8 @@ Values come from the environment only. No value is printed, written to `leases.j
 2. Shows the price and the licence plan. Exit 3 without `--yes`.
 3. Checks the budget (below). A budget of `0`, which the draft scope carries, refuses every create.
 4. Orders the machine with the tags `deep-qa` and `run:<run id>`, the name `deepqa-<run id>-<random>`, Ubuntu 24.04 and the project's SSH key.
-5. **Arms first.** From just before the order until the record is saved and a deletion deadline is armed, `create` runs as one critical section with SIGINT, SIGTERM and SIGHUP blocked
-   (a signal that arrives meanwhile is raised when the section ends, with the deadline already armed; two layers hold it, the thread's signal mask and a handler that only notes the signal, because a signal sent to the process can be taken by another thread), and nothing in it waits or retries (the order has one attempt and one timeout). The
+5. **Arms first.** `create` takes the run's budget lock, then, from just before the order until the record is saved and a deletion deadline is armed, runs as one critical section with SIGINT, SIGTERM and SIGHUP blocked
+   (a signal that arrives meanwhile is raised when the section ends, with the deadline already armed; two layers hold it, the thread's signal mask and a handler that only notes the signal, because a signal sent to the process can be taken by another thread). If a signal has already been noted right before the order, the order is not sent at all, and nothing in it waits or retries (the order has one attempt and one timeout). The
    deadline is armed by the machine's id when the order answered, and by its exact name when it did not. Only then does anything else run: the ledger entry `lease.created`, the check
    of the answer (it must carry the plugin's tag and run id or the ordered name; a machine that came back with neither is recorded as the order's own and deleted at once), the look for a
    lost machine, a delete, the waits. A failed or interrupted delete therefore always leaves a deadline in charge, and the message says so.
@@ -79,7 +79,7 @@ An independent deadline is armed when the machine exists, before the first wait:
   `Linger=yes`** for that user, else the sleeper. The key reaches the timer through a mode-0600 `EnvironmentFile` (`.deep-qa/leases/<lease id>.env`), never a command line or the unit.
   The service retries after 60 seconds while the delete fails, which stays inside the five-minute margin.
 - Without systemd, or when no timer could be set, a detached sleeper (`lease.py deadline-sleeper`, started in its own session) reads the same file, sleeps to the deadline and deletes,
-  retrying every minute.
+  retrying every minute until the delete works, for up to a day (a machine that is still there costs more than a process that sleeps).
 - If neither can be armed the machine is deleted at once and `create` exits 4.
 - The environment file also holds what the deadline needs to find the machine without `leases.json`: the lease id, kind, zone, run, exact name, server id (empty while unknown), price,
   fee and start. It is read only when it is the user's own file with mode 0600. `delete --lease` builds the record from it when `leases.json` has none or cannot be read.

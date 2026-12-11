@@ -104,7 +104,7 @@ class Base(unittest.TestCase):
 
         self.push_result = (0, "")
         for target, name, value in ((lease, "OPENER", opener), (lease, "RUNNER", runner), (lease, "PUSH", push), (lease, "SPAWN", spawn),
-                                    (lease, "CLOCK", self.clock.now), (lease, "SLEEP", self.clock.sleep), (scw_api, "SLEEP", self.clock.sleep),
+                                    (lease, "CLOCK", self.clock.now), (lease, "MONOTONIC", self.clock.now), (lease, "SLEEP", self.clock.sleep), (scw_api, "SLEEP", self.clock.sleep),
                                     (lease, "HAS_SYSTEMD", lambda: self.systemd), (lease, "RANDOM", lambda n: bytes.fromhex("1a2b3c4d")[:n])):
             patcher = mock.patch.object(target, name, value)
             patcher.start()
@@ -1557,6 +1557,204 @@ class ArmFirst(Base):
         self.assertEqual(self.runner.of("ssh"), [])
         row = json.loads(self.lease("status")[1])["leases"][0]
         self.assertIn("unresolved", row)
+
+
+class Runaway(BaseException):
+    pass
+
+
+class RoundThree(Base):
+    """Fix round 3."""
+
+    def setUp(self):
+        super().setUp()
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        stop = threading.Event()
+        bystander = threading.Thread(target=stop.wait, daemon=True)
+        bystander.start()
+        self.addCleanup(bystander.join, 5)
+        self.addCleanup(stop.set)
+
+    def order(self, *extra):
+        return self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes", *extra)
+
+    # ---- an arm that fails in a way nobody listed
+
+    def test_a_lock_that_times_out_in_the_arm_deletes_the_machine(self):
+        with mock.patch.object(lease, "save_record", side_effect=lease.LockTimeout("could not lock leases.json")):
+            code, _out, err = self.order()
+        self.assertEqual(code, 5, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertIn("LockTimeout", err)
+        self.assertIn("the machine was deleted", err)                                               # and the delete path's own failed save did not turn that into a lie
+
+    def test_a_subprocess_error_from_the_manager_falls_back_to_the_sleeper(self):
+        self.runner.explode(lambda a: a[0] == "systemd-run", subprocess.SubprocessError("manager failed"))
+        self.create()
+        self.assertEqual(self.record()["deadline_how"], "sleeper:4242")
+        self.assertEqual(self.fake.deleted, [])
+
+    def test_when_nothing_can_arm_with_subprocess_errors_the_machine_is_deleted(self):
+        self.runner.explode(lambda a: a[0] == "systemd-run", subprocess.SubprocessError("manager failed"))
+        with mock.patch.object(lease, "SPAWN", side_effect=subprocess.SubprocessError("no sleeper")):
+            code, _out, err = self.order()
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_an_unexpected_error_in_the_arm_deletes_the_machine_too(self):
+        with mock.patch.object(lease, "write_env_file", side_effect=RuntimeError("odd")):
+            code, _out, err = self.order()
+        self.assertEqual(code, 5, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_the_no_deadline_message_reads_the_record_not_the_error(self):
+        self.fake.post_lost = True
+        self.fake.late_list = 10 ** 6
+        with mock.patch.object(lease, "save_record", side_effect=lease.LockTimeout("busy")):      # the deadline IS armed; only the record could not be saved
+            code, _out, err = self.order()
+        self.assertEqual(code, 4, err)
+        self.assertIn("a deletion deadline at", err)
+        self.assertNotIn("NO deletion deadline", err)
+
+    # ---- the sleeper keeps trying
+
+    def sleeper_args(self):
+        self.systemd = False
+        self.create()
+        argv = self.spawned[0][0]
+        return ["deadline-sleeper", "--lease", "lease-1a2b3c4d", "--at", argv[argv.index("--at") + 1], "--env-file", argv[argv.index("--env-file") + 1]]
+
+    def test_the_sleeper_keeps_trying_every_minute_through_a_long_fault(self):
+        args = self.sleeper_args()
+        self.fake.delete_failures = 100                                                             # about 34 failed deletes, each three attempts
+        code, _out, err = self.lease(*args, environ={k: v for k, v in self.environ.items() if not k.startswith("SCW_")})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertGreater(self.clock.slept.count(lease.SLEEPER_RETRY_S), 12)                       # the old limit of twelve tries is gone
+        self.assertEqual(lease.SLEEPER_RETRY_S, 60.0)
+
+    def test_the_sleeper_gives_up_only_after_a_day(self):
+        args = self.sleeper_args()
+        self.fake.delete_failures = 10 ** 9
+        before = self.clock.now_s
+        with mock.patch.object(lease, "SLEEPER_RETRY_S", 3600.0):
+            code, _out, _err = self.lease(*args)
+        self.assertEqual(code, 4)
+        self.assertGreaterEqual(self.clock.now_s - before, lease.SLEEPER_GIVE_UP_S)
+        self.assertEqual(self.fake.deleted, [])
+
+    # ---- the signal layer
+
+    def test_every_distinct_signal_that_was_noted_is_sent_again(self):
+        calls = []
+        old = {n: signal.signal(n, lambda number, frame: calls.append(number)) for n in (signal.SIGTERM, signal.SIGHUP)}
+        self.addCleanup(lambda: [signal.signal(n, h) for n, h in old.items()])
+        with lease.signals_blocked():
+            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGHUP)
+            self.assertEqual(calls, [])                                                              # none was acted on inside the block
+        self.assertEqual(sorted(calls), sorted([signal.SIGTERM, signal.SIGHUP]))                    # both were, once the block ended
+
+    def test_the_signals_that_were_noted_are_each_sent_again_exactly_once(self):                     # deterministic: the noting handler is called by hand
+        with mock.patch.object(lease.os, "kill") as kill:
+            with lease.signals_blocked():
+                note = signal.getsignal(signal.SIGTERM)
+                note(signal.SIGTERM, None)
+                note(signal.SIGHUP, None)
+                note(signal.SIGTERM, None)
+                note(signal.SIGINT, None)
+        self.assertEqual([call.args for call in kill.call_args_list],
+                         [(os.getpid(), signal.SIGTERM), (os.getpid(), signal.SIGHUP), (os.getpid(), signal.SIGINT)])
+
+    def test_the_block_reports_a_signal_that_arrived(self):
+        old = signal.signal(signal.SIGHUP, lambda number, frame: None)
+        self.addCleanup(signal.signal, signal.SIGHUP, old)
+        with lease.signals_blocked() as held:
+            self.assertFalse(held.arrived())
+            os.kill(os.getpid(), signal.SIGHUP)
+            self.assertTrue(held.arrived())
+
+    def test_the_sleeper_is_started_with_no_signal_blocked(self):
+        with mock.patch.object(lease.subprocess, "Popen") as popen:
+            popen.return_value.pid = 77
+            self.assertEqual(lease._spawn(["x"], {"PATH": "p"}), 77)
+        kwargs = popen.call_args.kwargs
+        self.assertIs(kwargs["preexec_fn"], lease._unblock_signals)
+        self.assertTrue(kwargs["start_new_session"])
+        with lease.signals_blocked():                                                                # what the child would inherit, and what the hook clears
+            self.assertTrue({signal.SIGTERM, signal.SIGINT, signal.SIGHUP} <= signal.pthread_sigmask(signal.SIG_BLOCK, set()))
+            lease._unblock_signals()
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()) & {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}, set())
+
+    def test_a_signal_noted_before_the_order_stops_it_from_being_sent(self):
+        for number, error in ((signal.SIGTERM, SystemExit), (signal.SIGINT, KeyboardInterrupt)):
+            with self.subTest(signal=int(number)):
+                self.setUp()
+                real = lease.spent_eur
+                calls = []
+
+                def racing(root, run_id, real=real, number=number, calls=calls):
+                    calls.append(1)
+                    if len(calls) == 2:                                                              # the recheck inside the held section
+                        os.kill(os.getpid(), number)
+                    return real(root, run_id)
+                with mock.patch.object(lease, "spent_eur", racing):
+                    with self.assertRaises(error):
+                        self.order()
+                self.assertEqual(self.posts(), [])                                                   # the order was never sent
+                self.assertFalse((self.root / ".deep-qa/leases.json").exists())
+                self.assertEqual(self.runner.of("systemd-run"), [])
+
+    def test_a_signal_that_is_ignored_still_stops_the_order_with_a_clear_message(self):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        real = lease.spent_eur
+        calls = []
+
+        def racing(root, run_id):
+            calls.append(1)
+            if len(calls) == 2:
+                os.kill(os.getpid(), signal.SIGINT)
+            return real(root, run_id)
+        with mock.patch.object(lease, "spent_eur", racing):
+            code, _out, err = self.order()
+        self.assertEqual(code, 4, err)
+        self.assertIn("nothing was ordered", err)
+        self.assertEqual(self.posts(), [])
+
+    def test_the_budget_lock_is_held_from_before_the_signals_are_held_to_the_end_of_the_section(self):
+        held_during_post = []
+        inner = lease.OPENER
+
+        def opener(method, url, headers, body, timeout):
+            if method == "POST":
+                try:
+                    with lease.locked(self.root / ".deep-qa/leases/budget", timeout_s=0.05):
+                        held_during_post.append(False)
+                except lease.LockTimeout:
+                    held_during_post.append(True)
+            return inner(method, url, headers, body, timeout)
+        with mock.patch.object(lease, "OPENER", opener):
+            self.create()
+        self.assertEqual(held_during_post, [True])
+        with lease.locked(self.root / ".deep-qa/leases/budget", timeout_s=0.5):                      # and released afterwards
+            pass
+
+    def test_the_look_for_a_lost_machine_is_bounded_by_the_monotonic_clock_not_the_wall_clock(self):
+        self.fake.post_lost = True
+        self.fake.late_list = 10 ** 6
+        sleeps = []
+        real_sleep = self.clock.sleep
+
+        def counting(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) > 200:
+                raise Runaway("the look for the machine does not end")      # not an Exception: nothing in the code under test may swallow it
+            real_sleep(seconds)
+        with mock.patch.object(lease, "CLOCK", lambda: START), mock.patch.object(lease, "SLEEP", counting):    # a wall clock that is stuck (or set back)
+            code, _out, err = self.order()
+        self.assertEqual(code, 4, err)
+        self.assertLessEqual(sum(sleeps), lease.RECOVER_WALL_S + lease.RECOVER_POLL_S)
 
 
 if __name__ == "__main__":

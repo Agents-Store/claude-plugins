@@ -84,7 +84,7 @@ RECOVER_GET_TIMEOUT_S = 10.0            # each look is one attempt with this tim
 DELETE_POLL_S = 10.0
 DELETE_POLLS = 30
 SLEEPER_RETRY_S = 60.0
-SLEEPER_TRIES = 12
+SLEEPER_GIVE_UP_S = 24 * 3600.0         # a machine that is still there costs more than a process that sleeps: the sleeper keeps trying for a day
 SSH_KEY_VAR = "DEEP_QA_SSH_KEY"
 LEASE_FOLDER = "leases"
 REMOTE_DIR = "deep-qa-run"              # relative to the remote login's home
@@ -113,6 +113,7 @@ OPENER: Optional[scw_api.Opener] = None
 CLOCK: Callable[[], float] = time.time
 SLEEP: Callable[[float], None] = time.sleep
 RANDOM: Callable[[int], bytes] = os.urandom
+MONOTONIC: Callable[[], float] = time.monotonic     # the look for a lost machine is bounded by this, so a clock set back cannot stretch it
 
 
 def _has_systemd() -> bool:
@@ -141,20 +142,32 @@ def _spawn(argv: Sequence[str], env: Mapping[str, str]) -> int:
     return process.pid
 
 
+class Held:
+    """What `signals_blocked` hands to its block: whether a signal has arrived since the block began (noted by the handler, or pending behind the mask)."""
+
+    def __init__(self, received: List[int], numbers: Sequence[int]) -> None:
+        self._received = received
+        self._numbers = frozenset(numbers)
+
+    def arrived(self) -> bool:
+        time.sleep(0.02)                                       # a signal the kernel gave to another thread reaches the noting handler a moment later; let it
+        return bool(self._received) or (hasattr(signal, "sigpending") and bool(set(signal.sigpending()) & self._numbers))
+
+
 @contextlib.contextmanager
-def signals_blocked() -> Iterator[None]:
+def signals_blocked() -> Iterator[Held]:
     """Hold SIGINT, SIGTERM and SIGHUP back for the block, so that none is acted on until it ends. `create` holds this from before the order until the record is
-    saved and the deadline is armed, so no signal can split an order from its deadline.
+    saved and the deadline is armed, so no signal can split an order from its deadline. The block gets a `Held`: `arrived()` says whether one came in already.
 
     Two layers, because either alone has a hole: the main thread's mask keeps the kernel from delivering to it, but a signal sent to the process can be taken by
     another thread, and Python then runs its handler in the main thread at once; so the handlers are also replaced by one that only notes the signal. When the
-    block ends the old handlers come back first, the mask is lifted (a signal that stayed pending is raised now, by the old handler) and a signal that was only
-    noted is sent again to this process, so the old handler raises it."""
+    block ends the old handlers come back first, the mask is lifted (a signal that stayed pending is raised now, by the old handler) and every distinct signal that
+    was only noted is sent again to this process, so the old handlers raise them."""
     numbers = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-    if not hasattr(signal, "pthread_sigmask") or threading.current_thread() is not threading.main_thread():
-        yield
-        return
     received: List[int] = []
+    if not hasattr(signal, "pthread_sigmask") or threading.current_thread() is not threading.main_thread():
+        yield Held(received, ())
+        return
 
     def note(number: int, frame: object) -> None:
         received.append(number)
@@ -163,13 +176,13 @@ def signals_blocked() -> Iterator[None]:
     try:
         for number in numbers:
             signal.signal(number, note)
-        yield
+        yield Held(received, numbers)
     finally:
         for number, handler in handlers.items():
             signal.signal(number, signal.SIG_DFL if handler is None else handler)
         signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-        if received:
-            os.kill(os.getpid(), received[0])
+        for number in dict.fromkeys(received):
+            os.kill(os.getpid(), number)
 
 
 SPAWN: Callable[[Sequence[str], Mapping[str, str]], int] = _spawn
@@ -766,7 +779,10 @@ def _manager_env(environ: Mapping[str, str]) -> Dict[str, str]:
 
 def _lingering(environ: Mapping[str, str]) -> bool:
     """Whether this user's systemd manager keeps running after the last logout (`Linger=yes`): only then does a user timer survive a logout."""
-    code, out, _err = RUNNER(["loginctl", "show-user", str(os.getuid()), "--property=Linger"], env=_manager_env(environ), cwd=None, timeout=15.0)
+    try:
+        code, out, _err = RUNNER(["loginctl", "show-user", str(os.getuid()), "--property=Linger"], env=_manager_env(environ), cwd=None, timeout=15.0)
+    except (OSError, subprocess.SubprocessError):
+        return False
     return code == 0 and out.strip() == "Linger=yes"
 
 
@@ -786,14 +802,17 @@ def arm_deadline(root: Path, rec: Mapping[str, Any], env_file: Path, at: float, 
             argv = ["systemd-run"] + scope + [
                 "--quiet", "--collect", "--on-active=%ds" % seconds, "--timer-property=AccuracySec=1s", "--unit=%s" % unit_name(lease_id),
                 "-p", "EnvironmentFile=%s" % env_file, "-p", "Restart=on-failure", "-p", "RestartSec=60"] + command
-            code, _out, _err = RUNNER(argv, env=env, cwd=None, timeout=60.0)
+            try:
+                code, _out, _err = RUNNER(argv, env=env, cwd=None, timeout=60.0)
+            except (OSError, subprocess.SubprocessError):
+                code = 1                                                   # a manager that cannot be run is a manager that did not arm: try the next way
             if code == 0:
                 return "%s:%s" % (how, unit_name(lease_id))
     sleeper = [sys.executable, "-B", _script(), "deadline-sleeper", "--root", str(root), "--lease", lease_id,
                "--at", str(int(at)), "--env-file", str(env_file)]
     try:
         pid = SPAWN(sleeper, env)
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         raise Stop(4, "the deletion deadline could not be armed (no systemd timer, no sleeper)") from None
     return "sleeper:%d" % pid
 
@@ -967,7 +986,7 @@ def _try_save(root: Path, record: Mapping[str, Any]) -> None:
     """Close or update a record after the machine is dealt with: a state file that cannot be written is said, never a reason to leave the work half done."""
     try:
         save_record(root, record)
-    except (Stop, OSError) as exc:
+    except Exception as exc:        # a Stop, an OSError, a lock that timed out (LockTimeout is a RuntimeError)
         warn_line("leases.json could not be updated for %s: %s" % (record.get("id"), getattr(exc, "message", type(exc).__name__)))
 
 
@@ -1094,46 +1113,50 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     interrupted: Optional[BaseException] = None
     arm_error: Optional[Stop] = None
     deleted_unarmed = False         # the machine had to be deleted at once because no deadline could be armed for it
-    ordered = False
+    cancelled = False               # a signal came in before the order was sent: nothing was ordered
     try:
-        with signals_blocked():
-            with locked(lease_dir(root) / "budget"):
+        with locked(lease_dir(root) / "budget"):                            # taken before the signals are held, and kept until the section ends
+            with signals_blocked() as held:
                 if reserve + spent_eur(root, args.run) > budget + 1e-9:     # another create of this run ran while we asked
                     raise Stop(4, "refused: the run's budget was used up by another lease")
-                try:
-                    answer = client.post(_server_path(KIND_METAL, offer.zone), body)
-                except scw_api.ApiError as exc:
-                    if exc.definite:
-                        raise Stop(4, "Scaleway refused the order: %s" % exc.message)
-                    cause = exc.message
-                except BaseException as exc:                                 # not an API error: the order may have gone out; arm first, then say so
-                    cause = "the order was interrupted (%s)" % type(exc).__name__
-                    if not isinstance(exc, Exception):
-                        interrupted = exc
-                found = answer.get("id") if isinstance(answer, dict) else None
-                sid = found if isinstance(found, str) and _ID_RE.fullmatch(found) is not None else None
-                if answer is not None and sid is None:
-                    cause = "the order was answered without a server id"
-                if sid is not None and answer is not None:
-                    mismatch = ours(KIND_METAL, answer) != args.run and answer.get("name") != name
-                    if mismatch:
-                        record["trusted_id"] = True                          # we ordered this id: the deadline and `delete` may remove it although its tags are wrong
-                record["server_id"] = sid
-                try:
-                    _arm_and_save(root, record, environ, project, at)
-                except Stop as exc:
-                    arm_error = exc
-                except (OSError, ValueError) as exc:
-                    arm_error = Stop(5, "the lease could not be recorded or its deadline armed (%s)" % type(exc).__name__)
-                if arm_error is not None and sid is not None:
-                    deleted_unarmed = delete_or_shout(root, record, environ, client, project)   # nothing is armed for it: the only thing left is to delete it now
-            ordered = True
+                if held.arrived():
+                    cancelled = True                                        # right before the order: a signal was noted, so the order is not sent at all
+                else:
+                    try:
+                        answer = client.post(_server_path(KIND_METAL, offer.zone), body)
+                    except scw_api.ApiError as exc:
+                        if exc.definite:
+                            raise Stop(4, "Scaleway refused the order: %s" % exc.message)
+                        cause = exc.message
+                    except BaseException as exc:                             # not an API error: the order may have gone out; arm first, then say so
+                        cause = "the order was interrupted (%s)" % type(exc).__name__
+                        if not isinstance(exc, Exception):
+                            interrupted = exc
+                    found = answer.get("id") if isinstance(answer, dict) else None
+                    sid = found if isinstance(found, str) and _ID_RE.fullmatch(found) is not None else None
+                    if answer is not None and sid is None:
+                        cause = "the order was answered without a server id"
+                    if sid is not None and answer is not None:
+                        mismatch = ours(KIND_METAL, answer) != args.run and answer.get("name") != name
+                        if mismatch:
+                            record["trusted_id"] = True                      # we ordered this id: the deadline and `delete` may remove it although its tags are wrong
+                    record["server_id"] = sid
+                    try:
+                        _arm_and_save(root, record, environ, project, at)
+                    except Stop as exc:
+                        arm_error = exc
+                    except Exception as exc:                                 # a lock that timed out, a manager that failed, anything: no deadline is armed
+                        arm_error = Stop(5, "the lease could not be recorded or its deadline armed (%s)" % type(exc).__name__)
+                    if arm_error is not None and sid is not None:
+                        deleted_unarmed = delete_or_shout(root, record, environ, client, project)   # nothing is armed for it: the only thing left is to delete it now
         # ---- the signals are allowed again; one that came in meanwhile is raised here, with the deadline armed
+        if cancelled:
+            raise Stop(4, "stopped by a signal before the order was sent: nothing was ordered")
         if arm_error is not None and sid is not None:
             raise Settled(arm_error.code, "%s; the machine %s" % (arm_error.message, "was deleted" if deleted_unarmed else "could NOT be deleted: see the warning above"))
         _announce_created(root, record)                                     # the reservation (when the machine is unknown a failed entry is only a warning)
         if sid is None:
-            outcome = _find_lost_machine(root, client, project, record, environ, armed=arm_error is None)
+            outcome = _find_lost_machine(root, client, project, record, environ, armed=bool(record.get("deadline_how")))
             if interrupted is not None:
                 raise interrupted
             raise Settled(4, "the order got no clear answer (%s); %s" % (cause, outcome))
@@ -1150,7 +1173,7 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     except Settled:
         raise
     except BaseException as exc:
-        if not ordered or record.get("server_id") is None:
+        if record.get("server_id") is None:
             raise                                                           # nothing was ordered, or only a deadline that finds it by name holds
         deleted = delete_or_shout(root, record, environ, client, project)    # the record in memory: a damaged leases.json must not stop the delete
         if isinstance(exc, Stop):
@@ -1189,7 +1212,7 @@ def _announce_created(root: Path, record: Dict[str, Any]) -> None:
 def _poll_for_machine(client: scw_api.Client, project: str, record: Mapping[str, Any]) -> Optional[str]:
     """The id of the machine of this lease, looked for by its exact name until `RECOVER_WALL_S` have passed by the clock: a machine just ordered can be listed
     late. Each look is one attempt with a short timeout, so the bound holds whatever the API does."""
-    end = CLOCK() + RECOVER_WALL_S
+    end = MONOTONIC() + RECOVER_WALL_S
     while True:
         try:
             ids = _lookup_by_name(client, project, KIND_METAL, record["zone"], record["name"], once=True)
@@ -1197,7 +1220,7 @@ def _poll_for_machine(client: scw_api.Client, project: str, record: Mapping[str,
             ids = []
         if ids:
             return ids[0]
-        remaining = end - CLOCK()
+        remaining = end - MONOTONIC()
         if remaining <= 0:
             return None
         SLEEP(min(RECOVER_POLL_S, remaining))
@@ -1458,7 +1481,7 @@ def cmd_offers(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
 
 
 def cmd_deadline_sleeper(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
-    """The detached sleeper of a lease on a machine without systemd: waits for the deadline, then runs the delete path, again every five minutes until it works.
+    """The detached sleeper of a lease on a machine without systemd: waits for the deadline, then runs the delete path, again every minute until it works (for a day).
     It needs only its own environment file: the lease record is read when `leases.json` has it, else rebuilt from that file."""
     env_file = Path(args.env_file)
     if env_file != _env_path(root, args.lease):
@@ -1468,7 +1491,8 @@ def cmd_deadline_sleeper(args: argparse.Namespace, root: Path, environ: Mapping[
         if record_or_env(root, args.lease, merged).get("deleted_at"):
             return 0
         SLEEP(min(POLL_S, max(1.0, args.at - CLOCK())))
-    for attempt in range(SLEEPER_TRIES):
+    first = CLOCK()
+    while True:
         rec = record_or_env(root, args.lease, merged)
         if rec.get("deleted_at"):
             return 0
@@ -1478,8 +1502,9 @@ def cmd_deadline_sleeper(args: argparse.Namespace, root: Path, environ: Mapping[
                 return 0
         except Stop as exc:
             warn_line("deadline delete of %s: %s" % (args.lease, exc.message))
+        if CLOCK() - first >= SLEEPER_GIVE_UP_S:                            # a day of trying: a machine that is still there costs more than a process that sleeps
+            return 4
         SLEEP(SLEEPER_RETRY_S)
-    return 4
 
 
 # ---------------------------------------------------------------- command line

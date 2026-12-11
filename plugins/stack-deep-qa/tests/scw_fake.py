@@ -208,6 +208,11 @@ class FakeRunner:
         self.calls: List[List[str]] = []
         self.envs: List[Optional[dict]] = []
         self.rules: List[Tuple[Callable[[List[str]], bool], List[int], str]] = []
+        self.explosions: List[Tuple[Callable[[List[str]], bool], BaseException]] = []
+
+    def explode(self, when: Callable[[List[str]], bool], error: BaseException) -> None:
+        """For argv that `when` matches, raise `error` (a runner that cannot be run, or a manager that fails in an unexpected way)."""
+        self.explosions.append((when, error))
 
     def fail(self, when: Callable[[List[str]], bool], codes: List[int], out: str = "") -> None:
         """For argv that `when` matches, answer the codes in order (the last one is repeated), with `out` as standard output."""
@@ -217,6 +222,9 @@ class FakeRunner:
         argv = list(argv)
         self.calls.append(argv)
         self.envs.append(env)
+        for when, error in self.explosions:
+            if when(argv):
+                raise error
         for when, codes, out in self.rules:
             if when(argv):
                 code = codes.pop(0) if len(codes) > 1 else codes[0]
