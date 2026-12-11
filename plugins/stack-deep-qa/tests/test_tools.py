@@ -813,6 +813,38 @@ class AdbClasses(unittest.TestCase):                                            
         for name in ("maestro", "mitmproxy"):
             self.assertEqual(lock["tools"][name]["class"], TOOL_MIN_CLASS[name], name)
 
+    def test_the_adb_options_region_runs_to_the_first_known_subcommand(self):           # fix round 3: an unknown word or option never ends the scan
+        region = tools.adb_region
+        self.assertEqual(region(["-p", "x", "-H", "evil.example.test", "devices"]), ([(3, "-H", "evil.example.test")], 4, False))
+        self.assertEqual(region(["--one-device", "x", "-H", "evil", "shell", "id"]), ([(3, "-H", "evil")], 4, False))
+        self.assertEqual(region(["--reply-fd", "3", "connect", "evil:1"]), ([], 2, False))
+        self.assertEqual(region(["server", "-H", "evil"]), ([(2, "-H", "evil")], None, False))
+        self.assertEqual(region(["server", "logcat"]), ([], 1, False))
+        self.assertEqual(region(["-s", "emulator-5554", "-H", "h", "-L", "tcp:a:1", "shell"]), ([(1, "-s", "emulator-5554"), (3, "-H", "h"), (5, "-L", "tcp:a:1")], 6, True))
+        self.assertEqual(region(["-Hevil", "-Ltcp:a:1", "-sx", "devices"]), ([(0, "-H", "evil"), (1, "-L", "tcp:a:1"), (2, "-s", "x")], 3, False))
+        self.assertEqual(region(["fork-server", "server", "nodaemon", "persist", "-a", "-d", "-e"]), ([], None, False))
+        self.assertEqual(region(["-a", "-d", "-e", "--exit-on-write-error"]), ([], None, True))
+        self.assertEqual(region(["-s", "connect", "devices"]), ([(1, "-s", "connect")], 2, True))          # a value is a value, whatever it is called
+        self.assertEqual(region(["-H"]), ([], None, False))
+        self.assertEqual(region([]), ([], None, True))
+        for words in (["-p", "x", "devices"], ["--one-device", "x", "shell", "getprop x"], ["server"], ["server", "nodaemon"], ["-p", "x", "-H", "h", "devices"], ["server", "logcat", "-d"],
+                      ["nodaemon", "shell", "id"], ["persist", "devices"]):
+            self.assertEqual(tools.adb_class(words), "mutate", words)             # the class reading agrees: a word the reader has no row for is `mutate`
+
+    def test_the_emulator_is_every_program_that_starts_it(self):                     # fix round 3
+        for name in ("emulator", "emulator-headless", "emulator64", "emulator64-arm", "emulator-x86", "emulator.exe", "qemu-system-x86_64", "qemu-system-aarch64"):
+            self.assertTrue(tools.is_emulator_program(tools._base(name)), name)
+        for name in ("emulator-5554", "emulators.txt", "emulator_2", "emulatorx", "qemu-system-", "qemu", "my-emulator", "emulator-5554.log"):
+            self.assertFalse(tools.is_emulator_program(tools._base(name)), name)
+        for argv in (["emulator-headless", "-avd", "x"], ["/sdk/emulator/emulator64-arm", "-avd", "x"], ["qemu-system-x86_64", "-m", "1"], ["sudo", "-n", "emulator-headless", "-avd", "x"],
+                     ["timeout", "5", "qemu-system-aarch64", "-machine", "virt"], ["ssh", "h", "x;emulator-headless -avd y"], ["ssh", "h", "qemu-system-x86_64 -m 1"]):
+            self.assertEqual(required_class(argv), "mutate", argv)
+        for argv in (["emulator-headless", "-list-avds"], ["emulator-headless"], ["ssh", "h", "emulator-headless -version"]):
+            self.assertEqual(required_class(argv), "observe", argv)
+        for argv in (["adb", "-s", "emulator-5554", "devices"], ["adb", "-s", "emulator-5554", "shell", "getprop", "x"]):
+            self.assertEqual(required_class(argv), "observe", argv)                  # a serial is not the emulator
+        self.assertIsNone(required_class(["ls", "emulators.txt", "x"]))
+
     def test_a_dev_tool_in_a_shell_image_keeps_the_shell_reading(self):         # found by the differential: adding a table name must not take a refusal away
         for argv in (["docker", "run", "bash", "mitmweb", "x"], ["docker", "run", "--rm", "bash", "adb", "devices"], ["podman", "run", "sh", "maestro", "test", "f"],
                      ["docker", "run", "docker.io/library/bash:5", "emulator", "-avd", "x"]):
@@ -828,7 +860,9 @@ class AdbClasses(unittest.TestCase):                                            
                       ["shell", "m'o'" * (size // 4) + "nkey"], ["shell", "\\" * size], ["logcat"] + ["-d"] * (size // 3), ["logcat", "-d"] + ["*:S"] * (size // 4),
                       ["shell", "dumpsys battery " + "x " * (size // 2)], ["shell", "dumpsys"] + ["package"] * (size // 8), ["shell", ";" * size],
                       ["shell", "a;adb shell " * (size // 12)], ["emulator"] * (size // 9), ["shell", "dumpsys package " * (size // 16)], ["shell", "'adb' " * (size // 6)],
-                      ["shell", "x;sudo emulator -wipe-data" * (size // 26)], ["shell", "emulator -avd x\n" * (size // 16)]):
+                      ["shell", "x;sudo emulator -wipe-data" * (size // 26)], ["shell", "emulator -avd x\n" * (size // 16)], ["-p"] * (size // 3), ["adb"] * (size // 4),
+                      ["x", "-H", "h"] * (size // 10) + ["devices"], ["server", "nodaemon"] * (size // 14),
+                      ["emulator-headless", "-avd", "x"] * (size // 26), ["qemu-system-x86_64", "-m", "1"] * (size // 26)):
             start = time.process_time()
             tools.adb_class(words)
             self.assertLess(time.process_time() - start, 5.0, words[:2])

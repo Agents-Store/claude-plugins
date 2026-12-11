@@ -6,7 +6,7 @@ sanctioned way) and asks the human before a change to the QA scope, an approval,
 proof or the rate-limit buckets, before a `--yes` that installs, downloads or writes into the project, and before a browser driver that is
 started outside the guard in a project under test. The mobile developer tools (`adb`, `emulator`, `maestro`, the mitmproxy family) and an `ssh` with a
 tunnel option are asked about in the same place and never denied; writes to `.deep-qa/leases.json` and `.deep-qa/leases/` ask everywhere, and so does
-`lease.py create --yes`; so does any command word whose path runs through `deep-qa` and then `leases` (the folder of the lease key files), for a read as well as a write.
+`lease.py create --yes`; so does any command word whose path names the state-home folder of the lease key files (`deep-qa`, then `leases`, or `deep-qa` itself under `state`), for a read as well as a write.
 It reads command text only. It is a defence against the agent's own mistakes and against injected
 instructions, not a sandbox: a command built at run time (a variable, a script written to disk,
 `xargs`, `eval`) is not seen.
@@ -1789,50 +1789,108 @@ def _runs_driver(p: _Peel) -> bool:
     return bool(p.words) and _DRIVER_PACKAGE_RE.fullmatch(p.words[0]) is not None
 
 
-# The folder of the lease key files: `${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases/<hash>/<id>.env`, and the project's own `.deep-qa/leases/`. A word names it when two path
-# components in a row are `deep-qa` (or `.deep-qa`) and `leases`, after `//`, `/./` and `..` are folded away; the `leases` component may be a glob that can name it
-# (`lease*`, `[l]eases`). Never `stack-deep-qa`: the component must be the whole name.
+# The folder of the lease key files lives in the user's state home: `${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases/<hash>/<id>.env` (the project's own `.deep-qa/leases/` no
+# longer holds a key, and a read of a project's `.deep-qa` stays silent; a write there asks through the guarded state). A word names the state-home folder when, after braces
+# are expanded and `//`, `/./` and `..` are folded away, two components in a row are `deep-qa` (no leading dot, or a glob whose literal part has `deep` or `qa` and that can
+# name it) and `leases` (or a glob whose literal part has `lease` and that can name it), or when the path ends at `deep-qa` right under a `state` component or a
+# state-home variable (`$XDG_STATE_HOME/deep-qa`: a recursive read of the parent). Never `stack-deep-qa`: the component must be the whole name.
 _LEASE_RUN_SPLIT_RE = re.compile(r"[\s'\"`;|&<>()]+")
-_LEASE_TRANSLATE = str.maketrans({"\\": "/", "{": "/", "}": "/", ",": "/", "=": "/", ":": "/"})
-_LEASE_OUTER = ("deep-qa", ".deep-qa")
+_LEASE_TRANSLATE = str.maketrans({"\\": "/", "=": "/", ":": "/"})
 _LEASE_GLOB_LIMIT = 64
+_LEASE_BRACE_RE = re.compile(r"\{([^{}]*)\}")
+_LEASE_MAX_ALTERNATIVES = 32
+_LEASE_MAX_VARIANTS = 64
+_GLOB_PART_RE = re.compile(r"\[[^\]]*\]|[*?]")
 
 
-def _glob_names_leases(component: str) -> bool:
-    """Whether a path component with glob characters can name `leases` (`lease*`, `l?ases`, `[l]eases`). A glob longer than 64 characters or with a `[` that nothing closes
-    names nothing here (it is read-only text more often than not, and `fnmatch` takes quadratic time on it)."""
+def _glob_can_name(component: str, name: str, needles: Tuple[str, ...]) -> bool:
+    """Whether a path component with glob characters can name `name` and has a literal part that holds one of `needles` (`lease*`, `[l]eases`; never `*` or `l?ases` for
+    `lease`: a glob with no telling literal names nothing here). A glob longer than 64 characters or with a `[` that nothing closes names nothing."""
     if not any(char in component for char in "*?[") or len(component) > _LEASE_GLOB_LIMIT:
         return False
     if component.count("[") != component.count("]") or component.rfind("[") > component.rfind("]"):
         return False
-    return fnmatch.fnmatchcase("leases", component)
+    literal = _GLOB_PART_RE.sub("", re.sub(r"\[([^\]!^])\]", r"\1", component))        # `[l]eases` is the literal `leases`
+    return any(needle in literal for needle in needles) and fnmatch.fnmatchcase(name, component)
+
+
+def _lease_outer(component: str) -> bool:
+    return component == "deep-qa" or _glob_can_name(component, "deep-qa", ("deep", "qa"))
+
+
+def _lease_inner(component: str) -> bool:
+    return component == "leases" or _glob_can_name(component, "leases", ("lease",))
+
+
+def _lease_state_home(component: str) -> bool:
+    return component == "state" or "xdg_state_home" in component
+
+
+def _lease_variants(run: str) -> Optional[List[str]]:
+    """`run` with its brace lists expanded (`deep-qa/{cache,leases}` gives two paths), or None when there are too many alternatives or variants to read."""
+    variants = [run]
+    for _ in range(8):
+        grown: List[str] = []
+        changed = False
+        for variant in variants:
+            match = _LEASE_BRACE_RE.search(variant)
+            if match is None:
+                grown.append(variant)
+                continue
+            changed = True
+            alternatives = match.group(1).split(",")
+            if len(alternatives) > _LEASE_MAX_ALTERNATIVES:
+                return None
+            grown.extend(variant[:match.start()] + alternative + variant[match.end():] for alternative in alternatives)
+            if len(grown) > _LEASE_MAX_VARIANTS:
+                return None
+        variants = grown
+        if not changed:
+            return variants
+    return None
+
+
+def _run_names_lease_folder(path: str) -> bool:
+    stack: List[str] = []
+    for component in path.translate(_LEASE_TRANSLATE).split("/"):
+        if component in ("", "."):
+            continue
+        if component == "..":
+            if stack:
+                stack.pop()
+            continue
+        stack.append(component)
+        if len(stack) >= 2 and _lease_outer(stack[-2]) and _lease_inner(component):
+            return True
+    return len(stack) >= 2 and stack[-1] == "deep-qa" and _lease_state_home(stack[-2])
 
 
 def _names_lease_folder(text: str) -> bool:
-    """Whether `text` holds a path through the folder of the lease key files (see above), inside a longer word or not. Linear."""
-    lowered = text.lower()
-    if "deep-qa" not in lowered:
+    """Whether `text` holds a path to the lease key folder of the state home (see above), inside a longer word or not. Linear in the text; a brace list with more than 32
+    alternatives, or more than 64 paths, asks (a word that holds `deep` or `qa`)."""
+    lowered = text.lower().replace("\\", "/")
+    if "deep" not in lowered and "qa" not in lowered:
         return False
-    for run in _LEASE_RUN_SPLIT_RE.split(lowered.translate(_LEASE_TRANSLATE)):
-        if "deep-qa" not in run:
+    for run in _LEASE_RUN_SPLIT_RE.split(lowered):
+        if "deep" not in run and "qa" not in run:
             continue
-        stack: List[str] = []
-        for component in run.split("/"):
-            if component in ("", "."):
-                continue
-            if component == "..":
-                if stack:
-                    stack.pop()
-                continue
-            stack.append(component)
-            if len(stack) >= 2 and stack[-2] in _LEASE_OUTER and (component == "leases" or _glob_names_leases(component)):
-                return True
+        variants = _lease_variants(run)
+        if variants is None:
+            return True
+        if any(_run_names_lease_folder(variant) for variant in variants):
+            return True
     return False
 
 
+# Must equal `tools._EMULATOR_PROGRAM_RE` (a test holds it to that): the emulator binaries other than `emulator` itself
+_EMULATOR_PROGRAM_RE = re.compile(r"emulator(?:64)?(?:-[A-Za-z][A-Za-z0-9_.-]*)?|qemu-system-[A-Za-z0-9_.-]+")
+
+
 def _runs_dev_tool(p: _Peel) -> bool:
-    """Whether a segment runs `adb`, `emulator`, `maestro`, `mitmproxy`, `mitmdump` or `mitmweb` (by its program, or the image of a container)."""
-    return p.name in DEV_TOOLS or p.image in DEV_TOOLS or p.dev_name
+    """Whether a segment runs `adb`, `emulator` (or another emulator binary: `emulator-headless`, `qemu-system-...`), `maestro`, `mitmproxy`, `mitmdump` or `mitmweb` (by its
+    program, or the image of a container)."""
+    return (p.name in DEV_TOOLS or p.image in DEV_TOOLS or p.dev_name
+            or (p.name is not None and _EMULATOR_PROGRAM_RE.fullmatch(p.name) is not None))
 
 
 def _project_under_test(event: Dict[str, object]) -> bool:

@@ -227,7 +227,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 88)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 90)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -1694,7 +1694,8 @@ class MobileTools(unittest.TestCase):                                           
            "ssh host adb shell pm clear x", "ssh -p 2222 host adb devices", "ssh host 'cd x; maestro test f.yaml'", "kubectl exec p -- adb devices",
            "bash <<EOF\nadb devices\nEOF", "echo adb devices | sh", "FOO=bar adb devices", ">/dev/null adb devices", "2>&1 mitmdump", "stdbuf -oL adb logcat",
            "unbuffer adb logcat", "proxychains4 adb devices", "doas adb root", "exec adb devices", "nohup emulator -avd x &", "command adb devices", "time adb devices",
-           "python3 -m mitmproxy.tools.main", "python3 -m mitmproxy")
+           "python3 -m mitmproxy.tools.main", "python3 -m mitmproxy", "emulator-headless -avd x", "qemu-system-x86_64 -m 1", "/sdk/emulator/emulator64-arm -avd x",
+           "sudo emulator-headless -avd x", "docker run img emulator-headless")
     SILENT = ("echo adb", "echo emulator", "cat adb.log", "git commit -m 'fix the adb reverse step'", "which adb", "command -v adb", "type adb", "grep -n maestro README.md",
               "ls emulator", "ls platform-tools/adb", "pip install mitmproxy", "pip install mitmproxy==12.3.1", "npm install -g maestro", "man adb", "adbd", "adb2 devices",
               "mymaestro test", "maestro-cli test", "mitm-dump", "cat mitmproxy.log", "echo 'the emulator is slow'", "echo $(echo hi)", "ssh host true", "true",
@@ -1714,6 +1715,8 @@ class MobileTools(unittest.TestCase):                                           
 
     def test_hook_table_equals_the_guard_table(self):
         self.assertEqual(guard.DEV_TOOLS, frozenset(("adb", "emulator", "maestro", "mitmproxy", "mitmdump", "mitmweb")))
+        self.assertEqual(guard.DEV_TOOLS, tools.DEV_TOOLS)
+        self.assertEqual(guard._EMULATOR_PROGRAM_RE.pattern, tools._EMULATOR_PROGRAM_RE.pattern)
         self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
         self.assertFalse(guard.ATTACK_TOOLS & guard.DEV_TOOLS)
         self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
@@ -1841,7 +1844,7 @@ class MobileTools(unittest.TestCase):                                           
         self.assertTrue(guard.path_is_guarded(".deep-qa/leases"))
         self.assertTrue(guard.path_is_guarded(".deep-qa/leases/key-abc"))
 
-    LEASE_FOLDER = ("cat ~/.local/state/deep-qa/leases/0123abcd/L1.env", "cat .deep-qa/leases/key-abc", "ls ~/.local/state/deep-qa/leases/", "less /h/.local/state/deep-qa/leases/h/x.env",
+    LEASE_FOLDER = ("cat ~/.local/state/deep-qa/leases/0123abcd/L1.env", "ls ~/.local/state/deep-qa/leases/", "less /h/.local/state/deep-qa/leases/h/x.env",
                     "cp ~/.local/state/deep-qa/leases/h/x.env /tmp/x", "grep -r KEY ~/.local/state/deep-qa/leases/", "head $XDG_STATE_HOME/deep-qa/leases/h/x.env",
                     "cat ${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases/h/x.env", "cat '~/.local/state/deep-qa/leases/h/x.env'", "cat ~/.LOCAL/STATE/Deep-QA/Leases/h/x.env",
                     "echo x > ~/.local/state/deep-qa/leases/h/x.env", "rm ~/.local/state/deep-qa/leases/h/x.env",
@@ -1850,11 +1853,15 @@ class MobileTools(unittest.TestCase):                                           
                     "echo 'cat /s/deep-qa/leases/h/x.env' | sh", "cat <<EOF\n/s/deep-qa/leases/h/x.env\nEOF", "python3 qa_guard.py run --target app:x --class observe --run R -- cat /s/deep-qa/leases/x",
                     "grep -r KEY ~/.local/state/deep-qa/leases", "cat ~/.local/state/deep-qa/leases", "cat /s/deep-qa//leases/h/x.env", "cat /s/deep-qa/./leases/h/x.env",
                     "cat /s/deep-qa/x/../leases/h/x.env", "cat /s/deep-qa///.//leases", "cat /s/y/../deep-qa/leases/h", "cat /s/deep-qa/lease*/h/x.env", "cat /s/deep-qa/[l]eases/h/x.env",
-                    "cat /s/deep-qa/l?ases/h", "ls /s/deep-qa/*", "cat /s/deep-qa/{leases,cache}/h/x.env", "cat /s/deep-qa/leases/../leases/x", "cd ~/.local/state/deep-qa/leases/h && cat x.env",
+                    "cat /s/deep-qa/{leases,cache}/h/x.env", "cat /s/deep-qa/{cache,leases}/h/x.env", "cat /s/deep-qa/{cache,{runs,leases}}/h", "ls /s/deep*/leases", "ls /s/*qa/leases/h",
+                    "ls /s/deep-q?/lease*", "ls /s/de?p-qa/l[e]ases", "grep -r KEY ~/.local/state/deep-qa", "ls ~/.local/state/deep-qa/", "find $XDG_STATE_HOME/deep-qa -type f",
+                    "cat ${XDG_STATE_HOME:-~/.local/state}/deep-qa", "rsync -a ~/.local/state/deep-qa /t/", "tar cf - $HOME/.local/state/deep-qa", "cp -r ~/.local/state/deep-qa/ /t",
+                    "ls ~/.local/state/deep-qa/./", "ls ~/.local/state/deep-qa/other/..", "cat /s/state/deep-qa/leases/../x", "cat /s/deep-qa/leases/../leases/x", "cd ~/.local/state/deep-qa/leases/h && cat x.env",
                     "cd /s/deep-qa/leases", "pushd /s/deep-qa/leases", "tar cf - /s/deep-qa/leases", "cat --file=/s/deep-qa/leases/h/x.env", "cat -- /s/deep-qa//leases", "rsync -a /s/deep-qa/leases/ /t/",
-                    "cat \"/s/deep-qa/leases/h/x.env\"", "cat '/s/.deep-qa/leases'", "find /s/deep-qa/leases -type f", "cat ${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases",
+                    "cat \"/s/deep-qa/leases/h/x.env\"", "find /s/deep-qa/leases -type f", "cat ${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases",
                     "cat ${XDG_STATE_HOME:-$HOME/.local/state}/deep-qa//leases//h/x.env", "cat $HOME/.local/state/deep-qa/leases")
-    LEASE_QUIET = ("ls ~/.local/state/deep-qa", "cat ~/.local/state/deep-qa/other/x", "cat ~/.local/state/other-deep-qa/leasesx/x",
+    LEASE_QUIET = ("cat .deep-qa/leases/key-abc", "ls .deep-qa/*", "ls .deep-qa", "cat '/s/.deep-qa/leases'", "cat ~/.local/state/.deep-qa/leases", "ls d*/leases", "ls */*", "cat /s/deep-qa/*",
+                   "ls /s/deep-qa/l*", "cat /s/deep-qa", "cat $HOME/state2/deep-qa", "cat /s/x/deep-qa/other/..", "ls ~/.local/state/deep-qa/other", "ls /s/*/lease*", "cat /s/[a]b/leases/x", "cat ~/.local/state/deep-qa/other/x", "cat ~/.local/state/other-deep-qa/leasesx/x",
                    "cat ~/.local/state/deep-qa/lease/x", "cat docs/leases/x", "echo deep-qa leases", "cat plugins/stack-deep-qa/leases/x", "ls /s/stack-deep-qa/leases", "cat ~/.local/state/my-deep-qa/leases/x",
                    "cat ~/.local/state/deep-qa/leases-old/x", "cat ~/.local/state/deep-qa/leasesx", "cat ~/.local/state/deep-qa/other/leases", "cat ~/.local/state/deep-qa/[[[[", "ls .deep-qa/[[[[",
                    "ls ~/.local/state/deep-qa/" + "x*" * 33, "cat ~/.local/state/deep-qa/zz[ab]", "cat ~/.local/state/deep-qa/x*y", "cat deep-qa.md", "cat /s/deep-qa-leases/x",
@@ -1866,7 +1873,7 @@ class MobileTools(unittest.TestCase):                                           
                 out = decide_bash(command, cwd=cwd)
                 self.assertEqual(permission(out), "ask", (command, cwd))
                 self.assertIn(reason(out), (guard.LEASE_KEY_MESSAGE, SCOPE_MESSAGE, DENY_MESSAGE.format("x")), (command, cwd))
-        for command in ("cat ~/.local/state/deep-qa/leases/0123abcd/L1.env", "cat .deep-qa/leases/key-abc", "head $XDG_STATE_HOME/deep-qa/leases/h/x.env"):
+        for command in ("cat ~/.local/state/deep-qa/leases/0123abcd/L1.env", "head $XDG_STATE_HOME/deep-qa/leases/h/x.env", "grep -r K ~/.local/state/deep-qa"):
             self.assertEqual(reason(decide_bash(command, cwd=self.plain)), guard.LEASE_KEY_MESSAGE, command)
         for command in self.LEASE_QUIET:
             for cwd in (None, self.plain, self.root):
@@ -1973,6 +1980,17 @@ class MobileHookTime(unittest.TestCase):                                        
             "lease path with a long glob": "cat /s/deep-qa/" + "*" * (size - 40),
             "adb many -H": "adb " + "-H evil.example.test " * (size // 21) + "devices",
             "adb many connect": "adb connect h:1 " * (size // 16),
+            "adb many unknown words before -H": "adb " + "-p x " * (size // 5) + "-H evil.example.test devices",
+            "adb many server words": "adb " + "server nodaemon " * (size // 16) + "-H h",
+            "adb many adb words": "adb " * (size // 4),
+            "adb -H inside strings": "ssh h \"" + "adb -H h devices;" * (size // 17) + "\"",
+            "emulator-headless many": "emulator-headless -avd x " * (size // 25),
+            "lease wide brace": "cat /s/deep-qa/{" + "a," * (size // 2 - 40) + "leases}",
+            "lease many brace groups": "cat /s/deep-qa/" + "{a,b}" * (size // 5 - 30) + "x",
+            "lease nested braces": "cat /s/deep-qa/" + "{a," * 60 + "x" + "}" * 60,
+            "lease many deep words": "cat " + "deep qa deep-qa " * (size // 16),
+            "lease long outer glob": "cat " + "*deep" * (size // 5 - 30) + "/leases",
+            "lease state-home path": "cat " + "a/" * (size // 2 - 40) + ".local/state/deep-qa",
         }
         for name, command in shapes.items():
             for cwd in (None, root):

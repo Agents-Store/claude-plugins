@@ -124,8 +124,8 @@ _ADB_SERVER_ENV = ("ANDROID_ADB_SERVER_ADDRESS=", "ANDROID_ADB_SERVER_SOCKET=")
 def adb_server_targets(arg: str) -> List[str]:
     """The `HOST:PORT` (or the host alone) of the adb server a command-line word names, else an empty list: a whole word `tcp:HOST:PORT`, the value of an inline
     `ANDROID_ADB_SERVER_SOCKET=` (`tcp:HOST:PORT`) and of `ANDROID_ADB_SERVER_ADDRESS=` (a host). Such a host is a bare name that the URL and IP-literal rules do not see."""
-    if len(arg) > 300:
-        return []
+    if len(arg) > 300 or any(char.isspace() for char in arg):
+        return []                                   # a longer text is read by `string_adb_targets`, word by word
     value = arg
     for prefix in _ADB_SERVER_ENV:
         if arg.startswith(prefix):
@@ -137,49 +137,49 @@ def adb_server_targets(arg: str) -> List[str]:
     return ["%s:%s" % (match.group(1), match.group(2))] if match is not None else []
 
 
-_ADB_OPTION_VALUE = ("-H", "-L", "-s", "-t", "-P")
-_ADB_PLAIN_FLAGS = ("-a", "-d", "-e", "--exit-on-write-error")
 _ADB_NETWORK_COMMANDS = ("connect", "disconnect", "pair")
 
 
 def adb_option_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
-    """The hosts an `adb` command line reaches, with the index of the word that holds each: the value of `-H` (also glued, `-HHOST`), the `tcp:HOST:PORT` of `-L` (also
-    glued), a `-s` serial that holds a dot or a colon (a network device: `HOST:PORT`), and the argument of `connect`, `disconnect` and `pair`. Every `adb` word of the
-    command line is read from its own global options up to its subcommand. Linear: an option is read once, and the scan of one `adb` stops at its subcommand."""
+    """The hosts an `adb` command line reaches, with the index of the word that holds each: every `-H` of the options region (also glued, `-HHOST`), the `tcp:HOST:PORT` of
+    every `-L` (also glued), every `-s` serial that holds a dot or a colon (a network device: `HOST:PORT`), and the argument of `connect`, `disconnect` and `pair`. The options
+    region of an `adb` word is every word up to the first known subcommand (`tools.adb_region`), so an unknown word or option in front of `-H` hides nothing; it never reads
+    past the next `adb` word. Linear: each word is read once."""
     found: List[Tuple[int, str]] = []
     count = len(cmd)
-    for at, first in enumerate(cmd):
-        if tools._base(first) != "adb":
-            continue
-        j = at + 1
-        while j < count:
-            word = cmd[j]
-            if word in _ADB_OPTION_VALUE:
-                if j + 1 < count:
-                    found.extend(_adb_option_value(word, cmd[j + 1], j + 1))
-                j += 2
-            elif len(word) > 2 and word[:2] in _ADB_OPTION_VALUE and word[2] != "-":
-                found.extend(_adb_option_value(word[:2], word[2:], j))
-                j += 1
-            elif word in _ADB_PLAIN_FLAGS:
-                j += 1
-            else:
-                break
-        if j + 1 < count and cmd[j] in _ADB_NETWORK_COMMANDS and not cmd[j + 1].startswith("-"):
-            found.append((j + 1, cmd[j + 1]))
+    starts = [at for at, word in enumerate(cmd) if tools._base(word) == "adb"]
+    for n, at in enumerate(starts):
+        end = starts[n + 1] if n + 1 < len(starts) else count
+        words = cmd[at + 1:min(end + 1, count)]            # one word past the next `adb`: it may be the value of the last option, or the host of `connect`
+        options, sub, _clean = tools.adb_region(words)
+        for index, option, value in options:
+            found.extend((at + 1 + index, target) for target in _adb_option_value(option, value))
+        if sub is not None and words[sub] in _ADB_NETWORK_COMMANDS and sub + 1 < len(words) and not words[sub + 1].startswith("-"):
+            found.append((at + 2 + sub, words[sub + 1]))
     return found
 
 
-def _adb_option_value(option: str, value: str, index: int) -> List[Tuple[int, str]]:
+def _adb_option_value(option: str, value: str) -> List[str]:
     if len(value) > 300:
         return []
     if option == "-H" and value:
-        return [(index, value)]
+        return [value]
     if option == "-L":
-        return [(index, target) for target in adb_server_targets(value)]
+        return adb_server_targets(value)
     if option == "-s" and ("." in value or ":" in value):
-        return [(index, value)]
+        return [value]
     return []
+
+
+def string_adb_targets(arg: str) -> List[str]:
+    """The hosts that the `adb` commands inside one string argument reach (`ssh host "adb -H evil.test devices"`): each command of the string
+    (`tools.string_commands`) read like a command line, and every word of it read as a possible adb server. Linear."""
+    found: List[str] = []
+    for segment in tools.string_commands(arg):
+        found.extend(target for _index, target in adb_option_targets(segment))
+        for word in segment:
+            found.extend(adb_server_targets(word))
+    return found
 
 
 def argv_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
@@ -198,6 +198,9 @@ def argv_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
     for index, piece in adb_option_targets(cmd):
         add(index, piece)
     for index, arg in enumerate(cmd):
+        if len(arg) > 3 and not arg.isalnum() and ("adb" in arg or "ANDROID_ADB_SERVER" in arg):
+            for target in string_adb_targets(arg):
+                add(index, target)
         for candidate in candidates(arg):
             add(index, candidate)
         for server in adb_server_targets(arg):

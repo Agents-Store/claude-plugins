@@ -1203,7 +1203,19 @@ class MobileGate(unittest.TestCase):                                            
                               (["adb", "-s", "192.0.2.9:%d" % 5555, "devices"], "192.0.2.9:%d" % 5555)):
             refusal = self.gate(judge, cmd, "mutate")
             self.assertEqual((refusal["reason"], refusal["argument"]), ("argv-out-of-scope", argument), cmd)
+        for cmd, argument in ((["adb", "-p", "x", "-H", "evil.example.test", "devices"], "evil.example.test"), (["adb", "--one-device", "x", "-H", "evil.example.test", "shell", "id"], "evil.example.test"),
+                              (["adb", "--reply-fd", "3", "connect", "evil.example.test:%d" % 5555], "evil.example.test:%d" % 5555), (["adb", "server", "-H", "evil.example.test"], "evil.example.test"),
+                              (["adb", "nodaemon", "-L", "tcp:evil.example.test:%d" % 5037], "evil.example.test:%d" % 5037), (["adb", "-x", "-s", "evil.example.test", "-H", loop, "devices"], "evil.example.test"),
+                              (["ssh", "h", "adb -H evil.example.test devices"], "evil.example.test"), (["ssh", "h", "true; 'adb' connect evil.example.test:%d" % 5555], "evil.example.test:%d" % 5555),
+                              (["bash", "-c", "ANDROID_ADB_SERVER_ADDRESS=evil.example.test adb devices"], "evil.example.test")):
+            refusal = self.gate(judge, cmd, "mutate")
+            self.assertTrue(refusal is not None and (refusal["reason"], refusal.get("argument")) in (("argv-out-of-scope", argument), ("shell-wrapper", None)), (cmd, refusal))
+        for cmd in (["ssh", "h", "adb -H %s devices" % loop], ["ssh", "h", "adb -s emulator-5554 devices"], ["adb", "-p", "x", "-H", loop, "devices"], ["adb", "server", "-H", loop]):
+            refusal = self.gate(judge, cmd, "mutate")
+            self.assertIsNone(refusal, cmd)
         import cmdline
+        self.assertEqual(cmdline.string_adb_targets("true;adb -H h1 connect h2:1"), ["h1", "h2:1"])
+        self.assertEqual(cmdline.argv_targets(["ssh", "h", "adb -H evil.test devices"]), [(2, "evil.test")])
         for cmd in (["adb", "shell", "-H", "x"], ["adb", "-s", "emulator-5554", "devices"], ["echo", "adb", "-H"], ["adb", "connect", "-x"], ["adb", "-H"], ["adb"]):
             self.assertEqual(cmdline.adb_option_targets(cmd), [], cmd)
 
@@ -1220,6 +1232,9 @@ class MobileGate(unittest.TestCase):                                            
         for cmd in (serial + ["logcat", "-d", "-v", "brief"], serial + ["shell", "dumpsys", "battery"], serial + ["shell", "dumpsys", "meminfo", "com.example.shop"],
                     ["emulator", "-list-avds"], ["emulator", "-version"], ["emulator", "-accel-check"], ["emulator", "-help-disk-images"]):
             self.assertIsNone(self.gate(judge, cmd, "observe"), cmd)
+        for cmd in (["emulator-headless", "-avd", "pixel"], ["qemu-system-x86_64", "-m", "1"], ["/sdk/emulator/emulator64-arm", "-avd", "pixel"]):
+            refusal = self.gate(judge, cmd, "observe")
+            self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"), cmd)
         refusal = self.gate(judge, ["ssh", "host", "true;adb shell monkey -p x 1"], "mutate")      # a tool glued to a metacharacter inside a string is read
         self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "active-scan"))
 

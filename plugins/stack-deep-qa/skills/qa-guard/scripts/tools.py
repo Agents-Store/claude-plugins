@@ -625,7 +625,7 @@ def _named_class(word: str, at_command: bool = False) -> Optional[str]:
     if key not in TOOL_MIN_CLASS and ":" in key:
         key = key.split(":", 1)[0]                       # an image tag: `zaproxy/zap-stable:2.15`
     if key not in TOOL_MIN_CLASS:
-        key = ZAP_IMAGE_ALIASES.get(key, "")
+        key = ZAP_IMAGE_ALIASES.get(key, "") or ("emulator" if is_emulator_program(key) else "")
     if key not in TOOL_MIN_CLASS or (key in AMBIGUOUS_NAMES and not at_command):
         return None
     return TOOL_MIN_CLASS[key]
@@ -796,9 +796,24 @@ def _pieces(text: str) -> List[str]:
     return _PIECES_RE.findall(_STRING_QUOTES.sub("", text))
 
 
+def string_commands(word: str) -> List[List[str]]:
+    """The commands of a string argument: its quote marks dropped, the text cut into pieces (`_pieces`), and the pieces cut again at every `_COMMAND_BOUNDARY` piece.
+    Each command is the list of its words, wrappers and all. Linear."""
+    commands: List[List[str]] = []
+    segment: List[str] = []
+    for piece in _pieces(word) + [";"]:
+        if piece not in _COMMAND_BOUNDARY:
+            segment.append(piece)
+            continue
+        if segment:
+            commands.append(segment)
+        segment = []
+    return commands
+
+
 def _string_classes(word: str) -> set:
-    """The classes of the tools a string argument names: a distinctive name anywhere, `adb` by its subcommand, and every command of the string (cut at `_COMMAND_BOUNDARY`,
-    wrappers looked through) that is a table tool, an ambiguous name and `emulator` included. Linear: each piece is read in one segment."""
+    """The classes of the tools a string argument names: a distinctive name anywhere, `adb` by its subcommand, and every command of the string (`string_commands`, wrappers
+    looked through) that is a table tool, an ambiguous name and `emulator` included. Linear: each piece is read in one segment."""
     found: set = set()
     pieces = _pieces(word)
     for piece in pieces:
@@ -808,20 +823,14 @@ def _string_classes(word: str) -> set:
     if len(pieces) < 2 and word == (pieces[0] if pieces else ""):
         return found
     found.update(_tool_classes(pieces, "adb", adb_class))
-    segment: List[str] = []
-    for piece in pieces + [";"]:
-        if piece not in _COMMAND_BOUNDARY:
-            segment.append(piece)
-            continue
-        if segment:
-            names = command_names(segment)
-            for name in names:                       # an ambiguous name inside a string is prose (`echo cats and dogs`), except `emulator`, whose flags decide the class
-                cls = _named_class(name, name == "emulator")
-                if cls is not None:
-                    found.add(cls)
-            if "emulator" in names:
-                found.update(_tool_classes(segment, "emulator", emulator_class))
-        segment = []
+    for segment in string_commands(word):
+        names = command_names(segment)
+        for name in names:                       # an ambiguous name inside a string is prose (`echo cats and dogs`), except `emulator`, whose flags decide the class
+            cls = _named_class(name, is_emulator_program(_base(name)))
+            if cls is not None:
+                found.add(cls)
+        if any(is_emulator_program(_base(name)) for name in names):
+            found.update(_tool_classes(segment, "emulator", emulator_class))
     return found
 
 
@@ -872,29 +881,67 @@ def _dumpsys_class(args: Sequence[str]) -> str:
     return "mutate"
 
 
+# every subcommand of `adb` the reader knows: the options region ends at the first of them
+_ADB_SUBCOMMANDS = frozenset((
+    "devices", "connect", "disconnect", "pair", "shell", "exec-out", "exec-in", "logcat", "pull", "push", "install", "install-multiple", "install-multi-package", "uninstall",
+    "reverse", "forward", "root", "unroot", "reboot", "emu", "kill-server", "start-server", "version", "get-state", "get-serialno", "get-devpath", "wait-for-device",
+    "wait-for-usb", "wait-for-local", "wait-for-any", "wait-for-recovery", "wait-for-sideload", "wait-for-bootloader", "wait-for-disconnect", "tcpip", "usb", "bugreport", "bugreportz",
+    "sync", "remount", "jdwp", "mdns", "attach", "detach", "sideload", "ppp", "backup", "restore", "disable-verity", "enable-verity", "keygen", "help", "features", "track-devices",
+    "track-app", "dumpsys", "logcat", "start", "stop", "status-window", "reconnect", "usb", "scan", "ls", "cmd", "abb", "abb_exec"))
+_ADB_SERVER_WORDS = frozenset(("server", "nodaemon", "persist", "fork-server"))       # `adb server nodaemon`, `adb fork-server server`: part of the options region
+
+
+def adb_region(words: Sequence[str]) -> Tuple[List[Tuple[int, str, str]], Optional[int], bool]:
+    """The options region of an `adb` command: every word before the first known subcommand, whatever stands in it (an unknown word or option never ends the scan).
+
+    Returns `(options, subcommand index, clean)`. `options` lists `(index of the word that holds the value, option, value)` for every `-s`, `-t`, `-H`, `-P` and `-L` of the region,
+    separate or glued (`-HHOST`). The subcommand index is None when the region has no known subcommand. `clean` is False when the region holds anything the reader has no row
+    for: an unknown word or option, a glued option, an option without its value, a server word. Linear."""
+    options: List[Tuple[int, str, str]] = []
+    clean = True
+    count = len(words)
+    i = 0
+    while i < count:
+        word = words[i]
+        if word in _ADB_VALUE:
+            if i + 1 < count:
+                options.append((i + 1, word, words[i + 1]))
+            else:
+                clean = False
+            i += 2
+        elif len(word) > 2 and word[:2] in _ADB_VALUE and word[2] != "-":
+            options.append((i, word[:2], word[2:]))
+            clean = False
+            i += 1
+        elif word in _ADB_FLAGS:
+            i += 1
+        elif word in _ADB_SERVER_WORDS:
+            clean = False                      # a server is being started: the class is never `observe`
+            i += 1
+        elif word in _ADB_SUBCOMMANDS:
+            return options, i, clean
+        else:
+            clean = False
+            i += 1
+    return options, None, clean
+
+
 def adb_class(words: Sequence[str]) -> str:
     """The least class of an `adb` command, from the words after `adb`.
 
-    The global options (`-s -t -H -P -L` and a value, `-a -d -e`) are skipped. `observe` is an allow-list of read-only forms: `devices`, `get-state`, `get-serialno`,
+    The options region (`adb_region`: `-s -t -H -P -L` with a value, `-a -d -e`, `server`, `nodaemon`, `persist`, `fork-server`, up to the first known subcommand) is skipped. `observe` is an allow-list of read-only forms: `devices`, `get-state`, `get-serialno`,
     `version`, `pull`, `logcat` with read flags only (`_logcat_class`), no word at all (the usage text), and a `shell` or `exec-out` string that is one plain command
     out of `getprop`, `dumpsys` (alone, `-l`, or a read-only service and no writing word: `_dumpsys_class`), `pm list|path|dump`, `settings get`, `wm size|density` (no
     value), `uiautomator dump`, `screencap`, `ps`, `id`. `active-scan`: `monkey` is a word of a `shell` or `exec-out` string. `mutate`: everything else, an unknown
     subcommand, an option that is not listed, and a string that holds a semicolon, a pipe, an ampersand, a redirection, a dollar sign, a backtick, a parenthesis, a quote,
     a backslash or a line break. Linear."""
     args = [str(word) for word in words]
-    i = 0
-    while i < len(args):
-        if args[i] in _ADB_VALUE:
-            if i + 1 >= len(args):
-                return "mutate"                                  # an option with no value: what adb would do is unknown
-            i += 2
-        elif args[i] in _ADB_FLAGS:
-            i += 1
-        else:
-            break
-    if i >= len(args):
-        return "mutate" if args else "observe"                   # only options: unknown; nothing at all: the usage text
-    sub, rest = args[i], args[i + 1:]
+    if not args:
+        return "observe"                                         # nothing at all: the usage text
+    _options, at, clean = adb_region(args)
+    if at is None or not clean:
+        return "mutate"                                          # no known subcommand, or an option the reader has no row for: what adb would do is unknown
+    sub, rest = args[at], args[at + 1:]
     if sub == "logcat":
         return _logcat_class(rest)
     if sub not in ("shell", "exec-out"):
@@ -919,6 +966,16 @@ def adb_class(words: Sequence[str]) -> str:
     return "mutate"
 
 
+_EMULATOR_PROGRAM_RE = re.compile(r"emulator(?:64)?(?:-[A-Za-z][A-Za-z0-9_.-]*)?|qemu-system-[A-Za-z0-9_.-]+")
+
+
+def is_emulator_program(name: str) -> bool:
+    """Whether the basename of a program is the Android emulator: `emulator`, a binary named `emulator`, `emulator64` or with a dash and a name after
+    it (`emulator-headless`, `emulator64-arm`), or one that starts with `qemu-system-` (the virtual machine the emulator runs). `emulator-5554`, the serial of a running device,
+    and `emulators.txt` are not."""
+    return _EMULATOR_PROGRAM_RE.fullmatch(name) is not None
+
+
 def emulator_class(words: Sequence[str]) -> str:
     """`observe` when `emulator` has no argument (it prints its usage) or only options that print and exit (`-list-avds`, `-version`, `-accel-check`, `-help` and `-help-...`);
     anything else, starting an AVD included, is `mutate`."""
@@ -926,9 +983,11 @@ def emulator_class(words: Sequence[str]) -> str:
 
 
 def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = frozenset()) -> List[str]:
-    """The class `read` gives for every occurrence of `name` among `items` (a whole word, by basename), from the words after it. The first one reads to the end, so
-    that a word anywhere after it counts; each later one reads up to the next occurrence, so that the words are read twice at most. Linear."""
-    at = [index for index, word in enumerate(items) if index not in skip and _base(word) == name]
+    """The class `read` gives for every occurrence of `name` among `items` (a whole word, by basename; for `emulator` any program `is_emulator_program` knows), from the
+    words after it. The first one reads to the end, so that a word anywhere after it counts; each later one reads up to the next occurrence, so that the words are read
+    twice at most. Linear."""
+    match = is_emulator_program if name == "emulator" else (lambda base: base == name)
+    at = [index for index, word in enumerate(items) if index not in skip and match(_base(word))]
     return [read(items[index + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, index in enumerate(at)]
 
 
