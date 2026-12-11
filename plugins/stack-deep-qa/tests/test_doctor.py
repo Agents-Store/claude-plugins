@@ -532,6 +532,62 @@ class Leases(Base):
         self.assertIn("outside the project", c["detail"])                                          # where a live lease's key file is, so nobody looks for it in the project
         self.assertIn("deep-qa/leases", c["detail"])
 
+    # ---- key files in the state home (they live outside the project; Task 5b)
+
+    def state_env(self):
+        home = make_project(self, {})
+        return {"XDG_STATE_HOME": str(home)}, home
+
+    def key_file(self, environ, lease_id, root=None):
+        folder = lease.secret_folder(self.root if root is None else root, environ)
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / (lease_id + ".env")
+        path.write_text("SCW_SECRET_KEY=%s\n" % SECRET)
+        return path
+
+    def test_an_orphaned_key_file_is_named_and_a_key_file_of_an_open_lease_is_not(self):
+        environ, _home = self.state_env()
+        self.write(json.dumps([{"id": "lease-open0001", "deleted_at": None}, {"id": "lease-done0002", "deleted_at": "2026-12-01T00:00:00Z"}]))
+        for ident in ("lease-open0001", "lease-done0002", "lease-lost0003"):
+            self.key_file(environ, ident)
+        c = self.run_doctor(environ)["checks"]["leases"]
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("lease-done0002", c["detail"])                                               # closed in the record, key file still there
+        self.assertIn("lease-lost0003", c["detail"])                                               # no record at all
+        self.assertIn("no open lease", c["detail"])
+        self.assertNotIn(SECRET, c["detail"])
+
+    def test_an_orphaned_key_file_is_named_even_without_a_leases_file(self):
+        environ, _home = self.state_env()
+        self.key_file(environ, "lease-lost0003")                                                    # the project's own state was wiped
+        c = self.run_doctor(environ)["checks"]["leases"]
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("lease-lost0003", c["detail"])
+
+    def test_key_files_of_open_leases_alone_are_not_an_orphan_warning_of_their_own(self):
+        environ, _home = self.state_env()
+        self.write(json.dumps([{"id": "lease-open0001", "deleted_at": None}]))
+        self.key_file(environ, "lease-open0001")
+        c = self.run_doctor(environ)["checks"]["leases"]
+        self.assertNotIn("no open lease", c["detail"])                                              # (the open lease is reported as before)
+
+    def test_the_key_files_of_other_projects_are_counted_and_never_named(self):
+        environ, home = self.state_env()
+        other = make_project(self, {})
+        for ident in ("lease-aaaa0001", "lease-aaaa0002"):
+            self.key_file(environ, ident, root=other)
+        c = self.run_doctor(environ)["checks"]["leases"]
+        self.assertEqual(c["status"], "ok")
+        self.assertIn("2 key file(s) of other projects", c["detail"])
+        folder = lease.secret_folder(other, environ)
+        for hidden in (folder.name, str(other), str(home), "lease-aaaa0001", SECRET):
+            self.assertNotIn(hidden, c["detail"])
+        self.assertNotIn(folder.name, json.dumps(self.run_doctor(environ)))                         # not anywhere in the report
+
+    def test_no_usable_state_home_leaves_the_leases_row_as_it_was(self):
+        self.write(json.dumps([{"id": "lease-2", "deleted_at": "2026-12-01T00:00:00Z"}]))
+        self.assertEqual(self.status("leases", {}), "ok")
+
     def test_all_deleted_is_ok(self):
         self.write(json.dumps([{"id": "lease-2", "deleted_at": "2026-12-01T00:00:00Z"}]))
         self.assertEqual(self.status("leases"), "ok")

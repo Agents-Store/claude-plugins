@@ -438,29 +438,80 @@ def _guard_check(root: Path, runner: Runner) -> Tuple[Check, Optional[dict]]:
     return check, data
 
 
-def _leases_check(root: Path) -> Check:
+_KEY_HASH_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
+
+
+def _key_files(root: Path, environ: Mapping[str, str]) -> Optional[Tuple[List[str], int]]:
+    """The key files that live in the state home (outside the project): `(lease ids of this project's folder, how many key files other projects' folders hold)`,
+    or None when there is no usable state home. Only names of this project's own files are returned; nothing of another project but a count."""
+    try:
+        folder = lease.secret_folder(root, environ)
+    except (lease.Stop, OSError):
+        return None
+    own: List[str] = []
+    other = 0
+    try:
+        for entry in os.scandir(str(folder)):
+            ident = entry.name[:-4]
+            if entry.name.endswith(".env") and entry.is_file(follow_symlinks=False) and paths.ID_RE.fullmatch(ident):
+                own.append(ident)
+    except OSError:
+        pass
+    try:
+        for entry in os.scandir(str(folder.parent)):
+            if entry.name != folder.name and _KEY_HASH_RE.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
+                with os.scandir(entry.path) as inner:
+                    other += sum(1 for f in inner if f.name.endswith(".env") and f.is_file(follow_symlinks=False))
+    except OSError:
+        pass
+    return sorted(own), other
+
+
+def _leases_records(root: Path) -> Tuple[Check, Set[str]]:
+    """The row for `leases.json` alone, and the ids of its open leases (empty when the file cannot be read: nothing is then confirmed open)."""
     try:
         paths.check_state_dir(root)
     except paths.StateDirError:
-        return _check("warn", "the state folder is redirected, leases are not read")
+        return _check("warn", "the state folder is redirected, leases are not read"), set()
     try:
         entries = read_json(paths.state_dir(root) / "leases.json", None)
     except (ValueError, OSError):
-        return _check("warn", "leases.json unreadable, " + LEASES_HINT)
+        return _check("warn", "leases.json unreadable, " + LEASES_HINT), set()
     if entries is None:
-        return _check("ok", "no leases recorded")
+        return _check("ok", "no leases recorded"), set()
     if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
-        return _check("warn", "leases.json malformed, " + LEASES_HINT)
+        return _check("warn", "leases.json malformed, " + LEASES_HINT), set()
     live = [e for e in entries if not e.get("deleted_at")]
     if not live:
-        return _check("ok", "no live leases")
+        return _check("ok", "no live leases"), set()
     names = []
     for entry in live[:MAX_LEASE_IDS]:
         ident = entry.get("id")
         names.append(ident if isinstance(ident, str) and paths.ID_RE.fullmatch(ident) else "(unnamed)")
     more = " and %d more" % (len(live) - MAX_LEASE_IDS) if len(live) > MAX_LEASE_IDS else ""
-    return _check("warn", "%d live lease(s) not deleted: %s%s; each deadline's key file is outside the project, under $XDG_STATE_HOME/deep-qa/leases/ "
-                          "(default ~/.local/state), removed with the machine" % (len(live), ", ".join(names), more))
+    opened = {e["id"] for e in live if isinstance(e.get("id"), str)}
+    return (_check("warn", "%d live lease(s) not deleted: %s%s; each deadline's key file is outside the project, under $XDG_STATE_HOME/deep-qa/leases/ "
+                           "(default ~/.local/state), removed with the machine" % (len(live), ", ".join(names), more)), opened)
+
+
+def _leases_check(root: Path, environ: Mapping[str, str]) -> Check:
+    """`leases.json`, plus the key files in the state home: this project's files whose lease is not open in `leases.json` are named (an orphan can still
+    hold the key and a deadline), and the key files of other projects are only counted: no path, no name, no value."""
+    row, opened = _leases_records(root)
+    keys = _key_files(root, environ)
+    if keys is None:
+        return row
+    own, other = keys
+    orphans = [ident for ident in own if ident not in opened]
+    status, detail = row["status"], row["detail"]
+    if orphans:
+        more = " and %d more" % (len(orphans) - MAX_LEASE_IDS) if len(orphans) > MAX_LEASE_IDS else ""
+        detail += "; key file(s) in the state home with no open lease: %s%s (the machine may still run: check the provider console, then delete the lease)" \
+                  % (", ".join(orphans[:MAX_LEASE_IDS]), more)
+        status = "warn"
+    if other:
+        detail += "; %d key file(s) of other projects are in the same place" % other
+    return _check(status, detail)
 
 
 def _leases_remote_check(root: Path, environ: Mapping[str, str]) -> Check:
@@ -558,7 +609,7 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "git": _check("ok", "git found") if which("git") else _check("missing", "git not found"),
         "state": _state_check(root),
         "guard": guard_check,
-        "leases": _leases_check(root),
+        "leases": _leases_check(root, environ),
         "leases_remote": _leases_remote_check(root, environ),
         "scrub": _scrub_check(root, environ),
     }
