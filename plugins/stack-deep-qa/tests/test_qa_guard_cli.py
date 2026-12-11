@@ -1216,8 +1216,8 @@ class MobileGate(unittest.TestCase):                                            
         import cmdline
         self.assertEqual(cmdline.string_adb_targets("true;adb -H h1 connect h2:1"), ["h2:1"])                  # fix round 4: inside a string only a word that looks like a host counts
         self.assertEqual(cmdline.argv_targets(["ssh", "h", "adb -H evil.test devices"]), [(2, "evil.test")])
-        for cmd in (["adb", "shell", "-H", "x"], ["adb", "-s", "emulator-5554", "devices"], ["echo", "adb", "-H"], ["adb", "connect", "-x"], ["adb", "-H"], ["adb"],
-                    ["adb", "shell", "echo", "-H", "evil.example.test"], ["adb", "-s", "x", "exec-out", "-H", "evil.example.test"], ["adb", "-s", "x", "emu", "connect", "evil.example.test"]):
+        for cmd in (["adb", "shell", "-H", "x"], ["adb", "-s", "emulator-5554", "devices"], ["echo", "adb", "-H"], ["adb", "-H"], ["adb"],
+                    ["adb", "shell", "echo", "-H", "evil.example.test"], ["adb", "-s", "x", "exec-out", "-H", "evil.example.test"], ["adb", "-s", "x", "logcat", "-H", "evil.example.test"], ["adb", "-s", "x", "emu", "connect", "evil.example.test"]):
             self.assertEqual(cmdline.adb_option_targets(cmd), [], cmd)
 
     def test_a_value_that_spells_a_subcommand_hides_no_target(self):                       # fix round 4, finding 1: the three shapes of the review, and the rule behind them
@@ -1228,7 +1228,7 @@ class MobileGate(unittest.TestCase):                                            
                     ["adb", "-s", "shell", "-H", evil, "devices"], ["adb", "-t", "emu", "-H", evil, "shell", "id"], ["adb", "-P", "exec-out", "-H", evil, "shell", "id"],
                     ["adb", "-s", "devices", "connect", evil + ":5555"], ["adb", "-x", "shell", "-H", evil, "id"], ["adb", "-x", "-y", "emu", "-H", evil, "id"],
                     ["adb", "--frob", "exec-in", "-L", "tcp:" + evil + ":5037", "devices"], ["adb", "wait-for-device", "-H", evil, "devices"],
-                    ["adb", "wait-for-usb-device", "connect", evil + ":5555"], ["adb", "devices", "-H", evil], ["adb", "logcat", "-H", evil], ["adb", "pull", "a", "b", "-H", evil],
+                    ["adb", "wait-for-usb-device", "connect", evil + ":5555"], ["adb", "devices", "-H", evil], ["adb", "pull", "a", "b", "-H", evil],
                     ["adb", "connect", "shell", "-H", evil, "shell", "id"], ["adb", "--reply-fd", "connect", "mdns"], ["adb", "-s", "connect", "evil.example.test"], ["adb", "-p", "pair", evil], ["adb", "--reply-fd", "-H", evil, "devices"], ["adb", "-s", "-H", evil, "shell", "id"], ["adb", "-p", "-L", "tcp:" + evil + ":5037", "devices"], ["adb", "server", "-H", evil, "shell"], ["adb", "-a", "-d", "-e", "-H", evil, "devices"],
                     ["sudo", "-n", "adb", "--one-device", "devices", "-H", evil, "shell", "id"], ["adb", "x", "adb", "-p", "shell", "-H", evil, "shell", "id"]):
             refusal = self.gate(judge, cmd, "mutate")
@@ -1250,8 +1250,36 @@ class MobileGate(unittest.TestCase):                                            
         self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "active-scan"))
         refusal = self.gate(judge, ["adb", "-P", "exec-in", "-t", "pair", "root", "shell", "id"], "observe")
         self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"))
+        for cmd, argument in ((["adb", "-dH", evil, "devices"], evil), (["adb", "-aH", evil, "devices"], evil), (["adb", "-eH", evil, "devices"], evil), (["adb", "-daH", evil, "devices"], evil),
+                              (["adb", "-dH" + evil, "devices"], evil), (["adb", "-dLtcp:%s:1" % evil, "devices"], evil + ":1"), (["adb", "-ds", evil + ":5555", "shell", "id"], evil + ":5555"),
+                              (["adb", "-ds" + evil + ":5555", "devices"], evil + ":5555"), (["adb", "connect", "-" + evil], "-" + evil), (["adb", "pair", "-" + evil + ":5555"], "-" + evil + ":5555"),
+                              (["adb", "disconnect", "-" + evil], "-" + evil), (["adb", "--one=x", "-H", evil, "devices"], evil), (["adb", "--", "-H", evil, "devices"], evil),
+                              (["adb", "--o", "devices", "-H", evil, "shell", "id"], evil), (["adb", "-dz", "shell", "-H", evil, "id"], evil)):
+            refusal = self.gate(judge, cmd, "mutate")
+            self.assertEqual((refusal["reason"], refusal["argument"]), ("argv-out-of-scope", argument), cmd)        # clusters, abbreviations and a dashed host (fix round 5)
+        for cmd in (["adb", "-dH", loop, "devices"], ["adb", "-ds", "emulator-5554", "shell", "id"], ["adb", "logcat", "-d", "-s", "Tag:V"], ["adb", "-s", "emulator-5554", "logcat", "-s", "com.example.shop:V"],
+                    ["adb", "connect", loop + ":5555"]):
+            self.assertIsNone(self.gate(judge, cmd, "mutate"), cmd)
+        self.assertIsNone(self.gate(judge, ["adb", "logcat", "-d", "-s", "Tag:V"], "observe"))                     # the tag filter is ordinary
+        refusal = self.gate(judge, ["adb", "--one-device=x", "shell", "monkey", "-p", "com.example.shop", "1"], "mutate")
+        self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "active-scan"))
         refusal = self.gate(judge, ["adb", "-p", "shell", "-H", loop, "shell", "id"], "observe")
         self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"))      # the class is never lower than what the scan implies
+
+    def test_the_inline_environment_names_of_adb_are_targets(self):                       # fix round 5: the names are read from the pinned platform-tools' adb
+        import cmdline
+        judge = self.judge()
+        for word, found in (("ANDROID_SERIAL=evil.example.test:5555", ["evil.example.test:5555"]), ("ANDROID_SERIAL=evil.example.test", ["evil.example.test"]), ("ANDROID_SERIAL=emulator-5554", []),
+                            ("ADB_SERVER_SOCKET=tcp:evil.example.test:5037", ["evil.example.test:5037"]), ("ADB_SERVER_SOCKET=tcp:127.0.0.1:%d" % 5037, ["127.0.0.1:%d" % 5037]),
+                            ("ADB_SERVER_SOCKET=local:x", []), ("ANDROID_ADB_SERVER_ADDRESS=evil.example.test", ["evil.example.test"])):
+            self.assertEqual(cmdline.adb_server_targets(word), found, word)
+        for cmd in (["env", "ANDROID_SERIAL=evil.example.test:5555", "adb", "shell", "id"], ["ANDROID_SERIAL=evil.example.test:5555", "adb", "devices"],
+                    ["env", "ADB_SERVER_SOCKET=tcp:evil.example.test:5037", "adb", "devices"], ["ssh", "h", "ANDROID_SERIAL=evil.example.test:5555 adb devices"],
+                    ["ssh", "h", "export ADB_SERVER_SOCKET=tcp:evil.example.test:5037; adb devices"]):
+            refusal = self.gate(judge, cmd, "mutate")
+            self.assertEqual(refusal["reason"], "argv-out-of-scope", cmd)
+        for cmd in (["env", "ANDROID_SERIAL=emulator-5554", "adb", "shell", "id"], ["env", "ANDROID_SERIAL=127.0.0.1:%d" % 5555, "adb", "devices"], ["env", "ADB_SERVER_SOCKET=tcp:127.0.0.1:%d" % 5037, "adb", "devices"]):
+            self.assertIsNone(self.gate(judge, cmd, "mutate"), cmd)
 
     def test_prose_in_a_string_is_no_host(self):                                           # fix round 4, finding 3
         import cmdline
@@ -1271,6 +1299,9 @@ class MobileGate(unittest.TestCase):                                            
         for cmd in (["ssh", "h", "adb connect evil.example.test:5555"], ["ssh", "h", "adb -H evil.example.test devices"], ["echo", "adb connect localhost"]):
             refusal = self.gate(judge, cmd, "mutate")
             self.assertEqual(refusal["reason"], "argv-out-of-scope", cmd)
+        for text, found in (("adb connect 2130706433", ["2130706433"]), ("adb -H 0x7f000001 devices", ["0x7f000001"]), ("adb connect 0X7F000001:5555", ["0X7F000001:5555"]),
+                            ("adb connect 123456", []), ("adb connect 1234567", []), ("adb connect 12345678", ["12345678"]), ("adb connect 0xzz", []), ("adb connect 0x", [])):
+            self.assertEqual(cmdline.string_adb_targets(text), found, text)                 # an integer or hex spelling of an address is a host (fix round 5)
         self.assertEqual(cmdline.adb_option_targets(["adb", "connect", "flow"]), [(2, "flow")])         # as real words of a command line a host is a host, whatever it looks like
 
     def test_real_gate_refuses_what_changes_the_device_at_observe(self):          # fix round 1: observe is an allow-list of read-only forms

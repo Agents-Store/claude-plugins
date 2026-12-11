@@ -850,19 +850,19 @@ class AdbClasses(unittest.TestCase):                                            
         self.assertEqual(region(["-x", "shell", "-H", "evil", "id"]), Region([(3, "-H", "evil")], [], 1, None, False))
         self.assertEqual(region(["-x", "-y", "emu", "-L", "tcp:a:1", "shell"]), Region([(4, "-L", "tcp:a:1")], [], 2, 5, False))
         self.assertEqual(region(["--frob", "shell", "shell", "id"]), Region([], [], 1, 2, False))        # the second `shell` follows a word that is no option
-        self.assertEqual(region(["--one-device=x", "shell", "-H", "evil"]), Region([(3, "-H", "evil")], [], 1, None, False))
+        self.assertEqual(region(["--one-device=x", "shell", "-H", "evil"]), Region([(0, "--one-device", "x"), (3, "-H", "evil")], [], 1, None, False))
         # the device-side subcommands end the scan; whatever follows is for the device
         for sub in ("shell", "exec-out", "exec-in", "emu"):
             self.assertEqual(region(["-s", "x", sub, "-H", "evil"]), Region([(1, "-s", "x")], [], 2, 2, True), sub)
         # network commands hold a host, and a word after an option that spells a subcommand is read as a value
         self.assertEqual(region(["connect", "evil:1", "-H", "h", "shell"]), Region([(3, "-H", "h")], [1], 0, 4, True))
         self.assertEqual(region(["pair", "shell"]), Region([], [1], 0, 1, True))                       # `shell` is the host of `pair`
-        self.assertEqual(region(["disconnect", "-H", "h"]), Region([(2, "-H", "h")], [], 0, None, True))
+        self.assertEqual(region(["disconnect", "-H", "h"]), Region([(2, "-H", "h")], [1], 0, None, True))        # the word after `disconnect` is a host, a leading dash or not, and is read again as an option
         self.assertEqual(region(["--reply-fd", "3", "connect", "evil:1"]), Region([(1, "--reply-fd", "3")], [3], 2, None, False))
         self.assertEqual(region(["wait-for-device", "shell", "id"]), Region([], [], 0, 1, True))
         self.assertEqual(region(["wait-for-usb-device", "-H", "evil", "shell"]), Region([(2, "-H", "evil")], [], 0, 3, True))
         self.assertEqual(region(["server", "-H", "evil"]), Region([(2, "-H", "evil")], [], None, None, False))
-        self.assertEqual(region(["server", "logcat"]), Region([], [], 1, None, False))
+        self.assertEqual(region(["server", "logcat"]), Region([], [], 1, 1, False))
         self.assertEqual(region(["-s", "emulator-5554", "-H", "h", "-L", "tcp:a:1", "shell"]), Region([(1, "-s", "emulator-5554"), (3, "-H", "h"), (5, "-L", "tcp:a:1")], [], 6, 6, True))
         self.assertEqual(region(["-Hevil", "-Ltcp:a:1", "-sx", "-tx", "-p1", "-P1", "devices"]),
                          Region([(0, "-H", "evil"), (1, "-L", "tcp:a:1"), (2, "-s", "x"), (3, "-t", "x"), (4, "-p", "1"), (5, "-P", "1")], [], 6, None, False))
@@ -876,6 +876,26 @@ class AdbClasses(unittest.TestCase):                                            
         self.assertEqual(region(["-p", "pair", "shell", "-H", "h"]), Region([(1, "-p", "pair")], [2], 2, 2, False))
         self.assertEqual(region(["-H"]), Region([], [], None, None, False))
         self.assertEqual(region([]), Region([], [], None, None, True))
+        # clustered short options and abbreviated long options, as `getopt_long` reads them (fix round 5)
+        self.assertEqual(region(["-dH", "evil.example.test", "devices"]), Region([(1, "-H", "evil.example.test")], [], 2, None, False))
+        self.assertEqual(region(["-daHevil.example.test", "devices"]), Region([(0, "-H", "evil.example.test")], [], 1, None, False))
+        self.assertEqual(region(["-dLtcp:evil.example.test:1", "shell"]), Region([(0, "-L", "tcp:evil.example.test:1")], [], 1, None, False))        # a device-side word right after a cluster ends nothing
+        self.assertEqual(region(["-ds", "evil.example.test:5555", "shell", "id"]), Region([(1, "-s", "evil.example.test:5555")], [], 2, 2, False))
+        self.assertEqual(region(["-dsevil.example.test:5555", "shell", "id"]), Region([(0, "-s", "evil.example.test:5555")], [], 1, None, False))
+        self.assertEqual(region(["-eHx", "-aeP", "5037", "-dp", "x", "-dt", "1", "devices"]), Region([(0, "-H", "x"), (2, "-P", "5037"), (4, "-p", "x"), (6, "-t", "1")], [], 7, None, False))
+        self.assertEqual(region(["-dH", "-s", "evil"]), Region([(1, "-H", "-s"), (2, "-s", "evil")], [], None, None, False))
+        self.assertEqual(region(["--one=x", "devices"]), Region([(0, "--one-device", "x")], [], 1, None, False))
+        self.assertEqual(region(["--reply", "3", "shell"]), Region([(1, "--reply-fd", "3")], [], 2, 2, False))
+        self.assertEqual(region(["--o", "devices", "-H", "evil", "shell", "id"]), Region([(1, "--one-device", "devices"), (3, "-H", "evil")], [], 4, 4, False))
+        self.assertEqual(region(["--e", "devices"]), Region([], [], 1, None, False))                 # an abbreviation is no row of the class reader
+        self.assertEqual(region(["--exit-on-write-error", "devices"]), Region([], [], 1, None, True))
+        self.assertEqual(region(["--", "shell", "-H", "evil"]), Region([(3, "-H", "evil")], [], 1, None, False))        # after `--` or an unknown option a device-side word may be a value
+        self.assertEqual(region(["-dz", "shell", "-H", "evil"]), Region([(3, "-H", "evil")], [], 1, None, False))
+        self.assertEqual(region(["-dzH", "evil", "shell"]), Region([(1, "-H", "evil")], [], 2, 2, False))        # a letter nobody listed does not hide the letters after it
+        self.assertEqual(region(["connect", "-evil.example.test"]), Region([(1, "-p", "le.test")], [1], 0, None, True))        # also read as a cluster: `p` is a value letter
+        self.assertEqual(region(["pair", "-H", "evil"]), Region([(2, "-H", "evil")], [1], 0, None, True))
+        self.assertEqual(region(["-s", "x", "logcat", "-H", "evil"]), Region([(1, "-s", "x")], [], 2, 2, True))        # `logcat` ends the scan, as `shell` does
+        self.assertEqual(region(["-x", "logcat", "-s", "a.b"]), Region([(3, "-s", "a.b")], [], 1, None, False))
         for words in (["--one-device", "devices", "-H", "evil", "shell", "id"], ["--reply-fd", "devices", "-H", "evil", "shell", "id"], ["-p", "shell", "-H", "evil", "shell", "id"],
                       ["-p", "x", "devices"], ["--one-device", "x", "shell", "getprop x"], ["server"], ["server", "nodaemon"], ["-p", "x", "-H", "h", "devices"], ["server", "logcat", "-d"],
                       ["nodaemon", "shell", "id"], ["persist", "devices"], ["-x", "shell", "id"], ["wait-for-device", "shell", "getprop x"], ["devices", "shell", "id"],
@@ -886,6 +906,14 @@ class AdbClasses(unittest.TestCase):                                            
         for words in (["-P", "connect", "shell", "monkey", "-p", "x", "1"], ["-t", "pair", "shell", "monkey"], ["-p", "x", "shell", "monkey", "-p", "y", "1"],
                       ["server", "exec-out", "monkey"], ["-s", "a", "-H", "h", "-t", "pair", "shell", "id; monkey -p x 1"]):
             self.assertEqual(tools.adb_class(words), "active-scan", words)           # monkey after a device-side word is `active-scan`, whatever stands before it (found by the differential)
+        for words in (["--one-device=x", "shell", "monkey", "-p", "y", "1"], ["--", "shell", "monkey"], ["-x", "shell", "monkey"], ["install", "monkey"], ["pull", "/sdcard/monkey", "."],
+                      ["-dz", "shell", "'m'onkey"], ["devices", "emu", "monkey"], ["logcat", "-d", "monkey"], ["push", "/usr/bin/monkey", "/sdcard"], ["-p", "x", "shell", "m\"o\"nkey -p x 1"]):
+            self.assertEqual(tools.adb_class(words), "active-scan", words)           # monkey anywhere in the command, by basename and with quote marks dropped (fix round 5)
+        for words in (["-dH", "h", "devices"], ["-ds", "x", "devices"], ["--e", "devices"], ["--one=x", "shell", "id"], ["-aeP5037", "devices"], ["--", "devices"], ["devices", "logcat"]):
+            self.assertEqual(tools.adb_class(words), "mutate", words)                 # clusters and abbreviations are no row of the class reader: never lower than HEAD
+        for words in (["logcat", "shell", "id"], ["logcat", "-d", "emu"], ["-s", "x", "logcat", "exec-out", "x"], ["logcat", "exec-in"], ["logcat", "connect", "id"], ["-e", "-d", "logcat", "pair", "x"], ["logcat", "-d", "disconnect"]):
+            self.assertEqual(tools.adb_class(words), "mutate", words)             # a device-side word after `logcat` is never read lower than before (found by the differential)
+        self.assertEqual(tools.adb_class(["-s", "x", "logcat", "-d", "-s", "Tag:V"]), "observe")
         self.assertEqual(tools.adb_class(["-t", "1", "shell", "id"]), "observe")        # the options of the table are skipped; `-p`, `--one-device` and `--reply-fd` consume their value but are no row of it
         self.assertEqual(tools.adb_class(["-s", "shell", "devices"]), "observe")
 
@@ -922,7 +950,9 @@ class AdbClasses(unittest.TestCase):                                            
                          ["x", "-H", "h"] * (size // 10) + ["devices"], ["server", "nodaemon"] * (size // 14),
                          ["emulator-headless", "-avd", "x"] * (size // 26), ["qemu-system-x86_64", "-m", "1"] * (size // 26),
                          ["-x", "shell"] * (size // 10) + ["-H", "h"], ["--one-device", "devices"] * (size // 20) + ["-H", "h", "shell"], ["-P", "connect"] * (size // 12),
-                         ["connect", "h:1"] * (size // 9), ["-p", "pair", "shell"] * (size // 14), ["wait-for-device"] * (size // 15) + ["shell"]])
+                         ["connect", "h:1"] * (size // 9), ["-p", "pair", "shell"] * (size // 14), ["wait-for-device"] * (size // 15) + ["shell"],
+                         ["-" + "z" * size], ["-" + "d" * size + "H", "x"], ["--" + "o" * size, "x"], ["-d"] * (size // 3), ["-dH", "x"] * (size // 7), ["-dzH"] * (size // 5) + ["devices"],
+                         ["--one=" + "x" * size, "shell"], ["--", "shell"] * (size // 9), ["logcat", "monkey"] * (size // 15), ["-s", "a.b"] * (size // 6) + ["logcat"]])
 
     def test_adb_class_is_linear_at_small_sizes(self):                          # the default run: 32 KiB against 64 KiB; the full size is below
         import cmdline

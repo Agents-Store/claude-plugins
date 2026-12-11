@@ -118,14 +118,19 @@ def candidates(arg: str) -> List[str]:
 
 # An adb server named on the command line: `-L tcp:HOST:PORT`, or an inline `ANDROID_ADB_SERVER_ADDRESS=HOST` / `ANDROID_ADB_SERVER_SOCKET=tcp:HOST:PORT`.
 _TCP_RE = re.compile(r"tcp:((?:\[[0-9A-Fa-f:.]{1,64}\]|[A-Za-z0-9._-]{1,255})):([0-9]{1,5})")
-_ADB_SERVER_ENV = ("ANDROID_ADB_SERVER_ADDRESS=", "ANDROID_ADB_SERVER_SOCKET=")
+_ADB_SERVER_ENV = ("ANDROID_ADB_SERVER_ADDRESS=", "ANDROID_ADB_SERVER_SOCKET=", "ADB_SERVER_SOCKET=")      # the names adb's own binary holds: ANDROID_ADB_SERVER_ADDRESS, ADB_SERVER_SOCKET
+_ADB_SERIAL_ENV = "ANDROID_SERIAL="                                                                              # a serial that holds a dot or a colon is a network device, as for `-s`
 
 
 def adb_server_targets(arg: str) -> List[str]:
-    """The `HOST:PORT` (or the host alone) of the adb server a command-line word names, else an empty list: a whole word `tcp:HOST:PORT`, the value of an inline
-    `ANDROID_ADB_SERVER_SOCKET=` (`tcp:HOST:PORT`) and of `ANDROID_ADB_SERVER_ADDRESS=` (a host). Such a host is a bare name that the URL and IP-literal rules do not see."""
+    """The `HOST:PORT` (or the host alone) of the adb server or device a command-line word names, else an empty list: a whole word `tcp:HOST:PORT`, the value of an inline
+    `ADB_SERVER_SOCKET=` or `ANDROID_ADB_SERVER_SOCKET=` (`tcp:HOST:PORT`), of `ANDROID_ADB_SERVER_ADDRESS=` (a host) and of `ANDROID_SERIAL=` (when it holds a dot or a colon).
+    Such a host is a bare name that the URL and IP-literal rules do not see."""
     if len(arg) > 300 or any(char.isspace() for char in arg):
         return []                                   # a longer text is read by `string_adb_targets`, word by word
+    if arg.startswith(_ADB_SERIAL_ENV):
+        serial = arg[len(_ADB_SERIAL_ENV):]
+        return [serial] if "." in serial or ":" in serial else []
     value = arg
     for prefix in _ADB_SERVER_ENV:
         if arg.startswith(prefix):
@@ -137,15 +142,20 @@ def adb_server_targets(arg: str) -> List[str]:
     return ["%s:%s" % (match.group(1), match.group(2))] if match is not None else []
 
 
+_NUMBER_HOST_RE = re.compile(r"[0-9]{8,}|0[xX][0-9A-Fa-f]+")
+
+
 def _host_like(word: str) -> bool:
-    """Whether a word of prose reads like a host: it has a dot or a colon (a name with a domain, an IPv4 address, an IPv6 address, `HOST:PORT`) or is `localhost`."""
-    return "." in word or ":" in word or word.lower() == "localhost"
+    """Whether a word of prose reads like a host: it has a dot or a colon (a name with a domain, an IPv4 address, an IPv6 address, `HOST:PORT`), is `localhost`, or is a number of 8 or more
+    digits or a `0x` word (the integer and hex spellings of an IPv4 address)."""
+    return "." in word or ":" in word or word.lower() == "localhost" or _NUMBER_HOST_RE.fullmatch(word) is not None
 
 
 def adb_option_targets(cmd: Sequence[str], prose: bool = False) -> List[Tuple[int, str]]:
     """The hosts an `adb` command line reaches, with the index of the word that holds each: every `-H` (also glued, `-HHOST`), the `tcp:HOST:PORT` of every `-L` (also glued),
-    every `-s` serial that holds a dot or a colon (a network device: `HOST:PORT`), and the word after `connect`, `disconnect` and `pair`. The scan of an `adb` word runs through the
-    words after it up to the first device-side word (`shell`, `exec-out`, `exec-in`, `emu`; `tools.adb_region` has the rules: a value option consumes its value, whatever it is
+    every `-s` serial that holds a dot or a colon (a network device: `HOST:PORT`), and the word after `connect`, `disconnect` and `pair`, whatever it starts with. The options are read
+    as adb's `getopt_long` reads them (clusters such as `-dH HOST`, abbreviated long options). The scan of an `adb` word runs through the
+    words after it up to the first device-side word (`shell`, `exec-out`, `exec-in`, `emu`, `logcat`; `tools.adb_region` has the rules: a value option consumes its value, whatever it is
     called, and a device-side word right after an option nobody listed ends nothing), so a value that spells a subcommand hides no later host. It never reads past the next `adb`
     word, plus one word. With `prose` (the text of a string argument) a `-H` value and a `connect`, `disconnect` or `pair` word count only when it reads like a host
     (`_host_like`: a dot, a colon, or `localhost`), so that `--title "adb connect flow"` names no host. Linear: each word is read once."""
@@ -209,7 +219,8 @@ def argv_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
     for index, piece in adb_option_targets(cmd):
         add(index, piece)
     for index, arg in enumerate(cmd):
-        if len(arg) > 3 and not arg.isalnum() and ("adb" in arg or "ANDROID_ADB_SERVER" in arg):
+        lowered = arg.lower() if len(arg) > 3 and not arg.isalnum() else ""
+        if lowered and ("adb" in lowered or "android_serial" in lowered):
             for target in string_adb_targets(arg):
                 add(index, target)
         for candidate in candidates(arg):

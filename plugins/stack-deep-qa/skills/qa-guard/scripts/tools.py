@@ -761,7 +761,6 @@ def command_names(argv: Sequence[str]) -> List[str]:
 # reader; `-p`, `--one-device` and `--reply-fd` consume their value too, but the class reader has no row for them (such a command is `mutate`).
 _ADB_VALUE = frozenset(("-s", "-t", "-H", "-P", "-L"))
 _ADB_VALUE_OTHER = frozenset(("-p", "--one-device", "--reply-fd"))
-_ADB_GLUED = _ADB_VALUE | {"-p"}
 _ADB_FLAGS = frozenset(("-a", "-d", "-e", "--exit-on-write-error"))
 _ADB_OBSERVE = frozenset(("devices", "get-state", "get-serialno", "version", "pull"))       # `logcat` has a list of its own (`_logcat_class`)
 _ADB_SHELL_OBSERVE = frozenset(("getprop", "screencap", "ps", "id"))       # the first word of a `shell` string that only reads (`dumpsys` has a list of its own)
@@ -885,28 +884,67 @@ def _dumpsys_class(args: Sequence[str]) -> str:
 
 
 _ADB_SERVER_WORDS = frozenset(("server", "nodaemon", "persist", "fork-server"))       # `adb server nodaemon`, `adb fork-server server`: words of the server, never a command
-ADB_DEVICE_SIDE = frozenset(("shell", "exec-out", "exec-in", "emu"))           # what follows these goes to the device: the scan for hosts ends at the first of them
+ADB_DEVICE_SIDE = frozenset(("shell", "exec-out", "exec-in", "emu", "logcat"))   # what follows these goes to the device: the scan for hosts ends at the first of them
 ADB_NETWORK_COMMANDS = ("connect", "disconnect", "pair")                       # the word after these is a host
+# adb reads its global options with `getopt_long`: short options are clusters (`-dH HOST`, `-daHHOST`), the flag letters are `d a e` and the value letters `s t H P L p`; a value letter
+# takes the rest of its word, or the next word. Long options take `--name=value` or the next word, and any unambiguous abbreviation of a name is the name.
+_ADB_LONG = (("reply-fd", True), ("one-device", True), ("exit-on-write-error", False))       # name, takes a value
+_ADB_SHORT_FLAGS = "dae"
+_ADB_SHORT_VALUES = "stHPLp"
+
+
+def _adb_parse_option(word: str) -> Tuple[List[Tuple[str, str]], Optional[str], bool]:
+    """How `getopt_long` reads one word that starts with `-`: `(values, pending, unknown)`. `values` are the `(option, value)` pairs that the word holds itself, `pending` the option that
+    takes the next word as its value, `unknown` whether the word holds a letter or a name that adb has no row for (a letter nobody listed does not hide the letters after it). Linear."""
+    values: List[Tuple[str, str]] = []
+    pending: Optional[str] = None
+    if word.startswith("--"):
+        name, equals, value = word[2:].partition("=")
+        keys = [key for key, _takes in _ADB_LONG if key == name] or [key for key, _takes in _ADB_LONG if name and key.startswith(name)]
+        if len(keys) != 1:
+            return values, None, True
+        if dict(_ADB_LONG)[keys[0]]:
+            if equals:
+                values.append(("--" + keys[0], value))
+            else:
+                pending = "--" + keys[0]
+        elif equals:
+            return values, None, True
+        return values, pending, False
+    unknown = False
+    for at in range(1, len(word)):
+        letter = word[at]
+        if letter in _ADB_SHORT_FLAGS:
+            continue
+        if letter in _ADB_SHORT_VALUES:
+            rest = word[at + 1:]
+            if rest:
+                values.append(("-" + letter, rest))
+            else:
+                pending = "-" + letter
+            break
+        unknown = True
+    return values, pending, unknown
 
 
 class AdbRegion(NamedTuple):
     """What `adb_region` reads from the words after `adb`."""
-    options: List[Tuple[int, str, str]]    # (index of the word that holds the value, option, value) of every value option, separate or glued
-    network: List[int]                     # the index of the word after every `connect`, `disconnect` and `pair`: a host, whatever it is called
+    options: List[Tuple[int, str, str]]    # (index of the word that holds the value, option, value) of every value option, separate or glued, long options by their full name
+    network: List[int]                     # the index of the word after every `connect`, `disconnect` and `pair`: a host, whatever it is called or starts with
     command: Optional[int]                 # the first word that is no option: the command adb would run
     device: Optional[int]                  # the first device-side word (`ADB_DEVICE_SIDE`) that does not directly follow an option word nobody listed
-    clean: bool                            # False when anything before the command has no row in the class reader: unknown option, glued option, option without value, server word
+    clean: bool                            # False when anything before the command has no row in the class reader: a cluster, an abbreviation, unknown option, glued option, option without value, server word
 
 
 def adb_region(words: Sequence[str]) -> AdbRegion:
     """Reads the words after `adb` up to the first device-side word, by a few simple rules that refuse when in doubt.
 
-    A value option (`-s -t -H -P -L -p --one-device --reply-fd`) consumes the word after it, whatever that word is called (`--one-device devices`, `-p shell`; a word that starts with `-` is
-    recorded as its value and read again as an option, `--reply-fd -H HOST`), and so does the glued
-    form (`-HHOST`). `-a -d -e --exit-on-write-error` are flags. Any other word that starts with `-` is an option nobody listed: it may take the next word as its value, so a
-    device-side word right after it ends nothing. `connect`, `disconnect` and `pair` take the next word (unless it starts with `-`) as a host, also when the word stands as the value of an option (when in doubt, it is a host; the word is read again as a word). The scan ends at `shell`,
-    `exec-out`, `exec-in` or `emu` (what follows is for the device); every other word, `wait-for-*` and any unknown one included, is just a word. Before the command, anything the
-    class reader has no row for makes `clean` False. Linear: each word is read once."""
+    Words that start with `-` are read as `getopt_long` reads them (`_adb_parse_option`). A value option consumes the word after it, whatever that word is called (`--one-device
+    devices`, `-p shell`; a word that starts with `-` is recorded as its value and read again as an option, `--reply-fd -H HOST`). A word that holds a letter or a name nobody listed
+    may take the next word as its value, so a device-side word right after it ends nothing. `connect`, `disconnect` and `pair` take the next word as a host, whatever it starts with
+    (the word is read again as a word and as an option), also when the word stands as the value of an option. The scan ends at `shell`, `exec-out`, `exec-in`, `emu` or `logcat`
+    (what follows is for the device); every other word, `wait-for-*` and any unknown one included, is just a word. Before the command, anything the class reader has no row for makes
+    `clean` False. Linear: each word is read once."""
     options: List[Tuple[int, str, str]] = []
     network: List[int] = []
     command: Optional[int] = None
@@ -914,35 +952,29 @@ def adb_region(words: Sequence[str]) -> AdbRegion:
     clean = True
     count = len(words)
     i = 0
-    doubt = False                                         # the word before was an option nobody listed: this one may be its value
+    doubt = False                                         # the word before held something nobody listed: this one may be its value
     while i < count:
         word = words[i]
         after_unknown, doubt = doubt, False
-        if word in _ADB_VALUE or word in _ADB_VALUE_OTHER:
-            if command is None and word in _ADB_VALUE_OTHER:
-                clean = False
-            if i + 1 < count:
-                options.append((i + 1, word, words[i + 1]))
-            if i + 1 >= count or words[i + 1].startswith("-"):
-                if command is None:
-                    clean = False                       # no value, or a word that looks like an option: it is read again as one (`--reply-fd -H HOST`)
-                i += 1
-                continue
-            i += 2
-            if words[i - 1] in ADB_NETWORK_COMMANDS and i < count and not words[i].startswith("-"):
-                network.append(i)                      # `connect` as a value still has a host after it, when in doubt: the word is a host, and is read again as a word
-        elif len(word) > 2 and word[:2] in _ADB_GLUED and word[2] != "-":
-            options.append((i, word[:2], word[2:]))
-            clean = clean and command is not None
-            i += 1
-        elif word in _ADB_FLAGS:
-            i += 1
+        if word.startswith("-"):
+            values, pending, unknown = _adb_parse_option(word) if len(word) > 1 else ([], None, True)
+            if command is None and (unknown or word in _ADB_VALUE_OTHER or not (word in _ADB_VALUE or word in _ADB_FLAGS)):
+                clean = False                               # no row of the class reader: a cluster, an abbreviation, `-p`, a glued value, an unlisted letter or name
+            options.extend((i, option, value) for option, value in values)
+            doubt = unknown or not (word in _ADB_VALUE or word in _ADB_VALUE_OTHER or word in _ADB_FLAGS or (len(word) > 2 and word[:2] in _ADB_VALUE and word[2] != "-"))
+            i += 1                                          # `doubt`: a cluster, an abbreviation or a `--name=value` word is read by getopt, but a device-side word right after it still ends nothing
+            if pending is not None:
+                if i < count:
+                    options.append((i, pending, words[i]))
+                if i >= count or words[i].startswith("-"):
+                    clean = clean and command is not None   # no value, or a word that looks like an option: it is read again as one (`--reply-fd -H HOST`)
+                else:
+                    if words[i] in ADB_NETWORK_COMMANDS and i + 1 < count:
+                        network.append(i + 1)               # `connect` as a value still has a host after it, when in doubt: the word is a host, and is read again as a word
+                    doubt = False                           # the word after is no value: the next word was
+                    i += 1
         elif word in _ADB_SERVER_WORDS:
-            clean = clean and command is not None      # a server is being started: the class is never `observe`
-            i += 1
-        elif word.startswith("-"):
-            clean = clean and command is not None
-            doubt = True
+            clean = clean and command is not None          # a server is being started: the class is never `observe`
             i += 1
         elif word in ADB_DEVICE_SIDE and not after_unknown:
             if command is None:
@@ -952,8 +984,8 @@ def adb_region(words: Sequence[str]) -> AdbRegion:
         elif word in ADB_NETWORK_COMMANDS:
             if command is None:
                 command = i
-            if i + 1 < count and not words[i + 1].startswith("-"):
-                network.append(i + 1)                  # the host word is read again as a word: it may be a network word or a device-side word itself
+            if i + 1 < count:
+                network.append(i + 1)                       # the host word is read again as a word: it may be a network word or a device-side word itself
             i += 1
         else:
             if command is None:
@@ -965,27 +997,30 @@ def adb_region(words: Sequence[str]) -> AdbRegion:
 def adb_class(words: Sequence[str]) -> str:
     """The least class of an `adb` command, from the words after `adb`.
 
-    The words before the command (`adb_region`: `-s -t -H -P -L` with a value, `-a -d -e`) are skipped; `-p`, `--one-device`, `--reply-fd`, a glued value, an option without its value,
-    an option nobody listed and the server words (`server`, `nodaemon`, `persist`, `fork-server`) are `mutate`, as is a device-side word (`shell`, `exec-out`, `exec-in`, `emu`) that is not
-    the command itself (`adb devices shell id`). `observe` is an allow-list of read-only forms: `devices`, `get-state`, `get-serialno`,
+    `monkey` (by basename, quote marks dropped) as a word anywhere is `active-scan`. The words before the command (`adb_region`: `-s -t -H -P -L` with a value, `-a -d -e`) are skipped;
+    `-p`, `--one-device`, `--reply-fd`, a cluster, an abbreviation, a glued value, an option without its value, an option nobody listed and the server words (`server`, `nodaemon`,
+    `persist`, `fork-server`) are `mutate`, as is a device-side word (`shell`, `exec-out`, `exec-in`, `emu`, `logcat`) that is not the command itself (`adb devices shell id`), and a
+    host named by `connect`, `disconnect` or `pair` wherever it stands. `observe` is an allow-list of read-only forms: `devices`, `get-state`, `get-serialno`,
     `version`, `pull`, `logcat` with read flags only (`_logcat_class`), no word at all (the usage text), and a `shell` or `exec-out` string that is one plain command
     out of `getprop`, `dumpsys` (alone, `-l`, or a read-only service and no writing word: `_dumpsys_class`), `pm list|path|dump`, `settings get`, `wm size|density` (no
-    value), `uiautomator dump`, `screencap`, `ps`, `id`. `active-scan`: `monkey` is a word of a `shell` or `exec-out` string. `mutate`: everything else, an unknown
+    value), `uiautomator dump`, `screencap`, `ps`, `id`. `mutate`: everything else, an unknown
     subcommand, an option that is not listed, and a string that holds a semicolon, a pipe, an ampersand, a redirection, a dollar sign, a backtick, a parenthesis, a quote,
     a backslash or a line break. Linear."""
     args = [str(word) for word in words]
     if not args:
         return "observe"                                         # nothing at all: the usage text
+    if _adb_monkey(" ".join(args)):
+        return "active-scan"                                     # whatever stands before it or around it: the class is never lower than what a reader of the words sees
     region = adb_region(args)
     at = region.command
-    if region.device is not None and args[region.device] in ("shell", "exec-out", "exec-in") and _adb_monkey(" ".join(args[region.device + 1:])):
-        return "active-scan"                                     # whatever stands before the device-side word: the class is never lower than what the scan reads
     if at is None or not region.clean or region.network:
         return "mutate"                                          # no command, or an option the reader has no row for, or a host named somewhere: what adb would do is unknown
     if region.device is not None and region.device != at:
         return "mutate"                                          # a device-side word after another command: never read lower than the scan reads it
     sub, rest = args[at], args[at + 1:]
     if sub == "logcat":
+        if any(word in ADB_DEVICE_SIDE or word in ADB_NETWORK_COMMANDS for word in rest):
+            return "mutate"                                      # `logcat` ends the scan for hosts, but a device-side or network word after it is never read lower than the scan would
         return _logcat_class(rest)
     if sub not in ("shell", "exec-out"):
         if any(len(word) == 1 and word in _ADB_META_CHARS for word in rest):
