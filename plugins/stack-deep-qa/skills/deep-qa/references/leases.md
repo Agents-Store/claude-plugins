@@ -80,13 +80,14 @@ An independent deadline is armed when the machine exists, before the first wait:
 
 - Where systemd runs (`systemctl is-system-running` answers `running`, `degraded`, `starting` or `maintenance`), a transient `systemd-run --on-active=<seconds>` timer named
   `deepqa-lease-<lease id>` runs `lease.py delete`. Root gets a system timer. Another user gets a system timer where a policy allows it, else a user timer **only when `loginctl` reports
-  `Linger=yes`** for that user, else the sleeper. The key reaches the timer through a mode-0600 `EnvironmentFile` (`.deep-qa/leases/<lease id>.env`), never a command line or the unit.
+  `Linger=yes`** for that user, else the sleeper. The key reaches the timer through a mode-0600 `EnvironmentFile` that is **outside the project** (see below), never a command line or the unit. The unit is also given `Environment=XDG_STATE_HOME=<the resolved state home>`, because it does not inherit ours.
   The service retries after 60 seconds while the delete fails, which stays inside the five-minute margin. `EnvironmentFile` has a leading minus, so a file that is already gone does
   not make the unit fail to start. When the manager fails after it may have created the unit (a timeout), the unit is stopped by its name before the next way is tried, so two deadlines never
   exist; one that survives anyway finds the lease closed and exits 0, which ends the retry loop.
 - Without systemd, or when no timer could be set, a detached sleeper (`lease.py deadline-sleeper`, started in its own session) reads the same file, sleeps to the deadline and deletes,
   retrying every minute until the delete works, for up to a day (a machine that is still there costs more than a process that sleeps).
 - If neither can be armed the machine is deleted at once and `create` exits 4.
+- **Where the key file lives.** Never inside the project: a Compose service that bind-mounts the project folder or a `COPY . .` in a Dockerfile would hand the owner's key to the app under test, and mode 0600 does not stop a container that runs as root. The file is `${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases/<hash of the resolved project root>/<lease id>.env` (the hash is the first 32 hex digits of the SHA-256 of the resolved root; every level is a real folder of mode 0700 and the file is mode 0600, written with `O_EXCL` and `O_NOFOLLOW`). `create` refuses with exit 4, before anything is ordered, when the state home resolves inside the project (a link into it counts) or when neither an absolute `XDG_STATE_HOME` nor a `HOME` that is a folder is available, or when the path has a blank, quote or other character a systemd `Environment=` cannot carry. A deadline therefore survives a wiped `.deep-qa` (`git clean -fdx`): the timer and the sleeper need only that file. The path is always recomputed from the project root and the lease id, never read from a record. `leases.json` and `<id>.known_hosts` (a host key, no secret) stay in `.deep-qa/`; nothing else in the project holds the key.
 - The environment file also holds what the deadline needs to find the machine without `leases.json`: the lease id, kind, zone, run, exact name, server id (empty while unknown), price,
   fee and start. It is read only when it is the user's own file with mode 0600. `delete --lease` builds the record from it when `leases.json` has none or cannot be read.
 
@@ -118,7 +119,7 @@ The timer is transient: **a reboot of the machine that runs the agent drops it.*
 
 `.deep-qa/leases.json` holds one record per lease (`server_id` is null while an order has no known machine): `id`, `provider`, `kind`, `zone`, `run_id`, `server_id`, `name`, `ip`, `ssh_user`, `offer`, `price_per_hour`, `fee`, `estimated_eur`, `created_at`,
 `deadline_at`, `deadline_how`, `deleted_at`, `licence_plan_shown`, `licence_sha256`, `known_hosts`, `env_file`. No password, no sudo password and no VNC data. `.deep-qa/leases/` (mode 0700) holds the
-deadline's environment file and the known-hosts file; both are removed when the machine is deleted. SSH runs with `StrictHostKeyChecking=accept-new` and that private known-hosts file, `IdentitiesOnly`,
+known-hosts file (and lock files); the deadline's environment file is in the state home, outside the project. Both files are removed when the machine is deleted. SSH runs with `StrictHostKeyChecking=accept-new` and that private known-hosts file, `IdentitiesOnly`,
 no agent and no shared connection.
 
 ## Checked live on 2026-12-10, and not yet checked

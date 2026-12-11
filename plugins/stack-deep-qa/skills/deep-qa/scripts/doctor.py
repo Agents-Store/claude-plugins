@@ -459,7 +459,8 @@ def _leases_check(root: Path) -> Check:
         ident = entry.get("id")
         names.append(ident if isinstance(ident, str) and paths.ID_RE.fullmatch(ident) else "(unnamed)")
     more = " and %d more" % (len(live) - MAX_LEASE_IDS) if len(live) > MAX_LEASE_IDS else ""
-    return _check("warn", "%d live lease(s) not deleted: %s%s" % (len(live), ", ".join(names), more))
+    return _check("warn", "%d live lease(s) not deleted: %s%s; each deadline's key file is outside the project, under $XDG_STATE_HOME/deep-qa/leases/ "
+                          "(default ~/.local/state), removed with the machine" % (len(live), ", ".join(names), more))
 
 
 def _leases_remote_check(root: Path, environ: Mapping[str, str]) -> Check:

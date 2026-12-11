@@ -15,7 +15,7 @@ file next to a state file is the lock, not data.
 ├── approvals/               apr-<8 hex>.json by `qa_guard.py approve grant` only; confirm-<run>-<16 hex>.json by `scope confirm` only
 ├── app-model.json           the app model; its schema is defined by plan 2
 ├── leases.json              rented machines (lease.py): one record per lease, no secret; the doctor reads it
-├── leases/                  mode 0700: each live lease's deadline environment file and known-hosts file, removed with the machine
+├── leases/                  mode 0700: each live lease's known-hosts file and lock files, removed with the machine (the deadline's key file is NOT here: it is in ${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases/<hash of the project root>/, outside the project)
 ├── cache/
 │   ├── surfaces.json        written by `detect.py --write`
 │   ├── doctor.json          written by `doctor.py --save`

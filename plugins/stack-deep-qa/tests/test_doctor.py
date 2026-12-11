@@ -529,6 +529,8 @@ class Leases(Base):
         self.assertEqual(c["status"], "warn")
         self.assertIn("lease-1", c["detail"])
         self.assertNotIn("lease-2", c["detail"])
+        self.assertIn("outside the project", c["detail"])                                          # where a live lease's key file is, so nobody looks for it in the project
+        self.assertIn("deep-qa/leases", c["detail"])
 
     def test_all_deleted_is_ok(self):
         self.write(json.dumps([{"id": "lease-2", "deleted_at": "2026-12-01T00:00:00Z"}]))

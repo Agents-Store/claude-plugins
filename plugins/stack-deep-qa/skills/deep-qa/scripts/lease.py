@@ -19,8 +19,10 @@ early" over "left running":
 
 Exit codes: 0 ok, 2 usage, 3 ask (consent missing), 4 refused or unavailable, 5 bad state or integrity.
 Secrets: the key and the project id come from the environment only; no value is printed, written to `leases.json`, the
-ledger or any argv. The state is `.deep-qa/leases.json` and `.deep-qa/leases/` (a mode-0700 folder holding the deadline's
-environment file and the private known-hosts file of each lease; both are removed when the machine is deleted).
+ledger or any argv. The state is `.deep-qa/leases.json` and `.deep-qa/leases/` (a mode-0700 folder holding the private known-hosts file of each
+lease and the lock files; no secret). The deadline's environment file, which holds the key, is never inside the project (a Compose bind mount or a `COPY . .`
+would hand it to the app under test): it lives in `${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases/<hash of the project root>/<lease id>.env`, folders
+0700 and the file 0600. Both files are removed when the machine is deleted.
 """
 from __future__ import annotations
 
@@ -32,6 +34,7 @@ import argparse
 import calendar
 import contextlib
 import io
+import hashlib
 import ipaddress
 import json
 import math
@@ -87,6 +90,7 @@ SLEEPER_RETRY_S = 60.0
 SLEEPER_GIVE_UP_S = 24 * 3600.0         # a machine that is still there costs more than a process that sleeps: the sleeper keeps trying for a day
 SSH_KEY_VAR = "DEEP_QA_SSH_KEY"
 LEASE_FOLDER = "leases"
+SECRET_FOLDER = Path("deep-qa") / "leases"   # under the state home, outside every project
 REMOTE_DIR = "deep-qa-run"              # relative to the remote login's home
 PREPARE_SKIP = ("android-image-34",)    # the fallback system image is fetched on demand, not on every lease
 LEDGER_TIMEOUT_S = 60.0
@@ -441,8 +445,57 @@ def _checked(rec: dict, need_server: bool = False) -> dict:
     return rec
 
 
-def _env_path(root: Path, lease_id: str) -> Path:
-    return lease_dir(root) / (lease_id + ".env")
+_UNIT_SAFE_RE = re.compile(r"/[A-Za-z0-9._/+@=-]{1,400}", re.ASCII)      # a path a systemd `Environment=` can carry as it is (no blank, quote, `%` or `$`)
+
+
+def state_base(environ: Mapping[str, str]) -> Path:
+    """The folder of the user's own state, outside every project: `$XDG_STATE_HOME` when it is an absolute path (a relative one is ignored, as the standard says),
+    else `$HOME/.local/state`. Resolved through links. Stop 4 when neither is usable: the key must never be written inside the project, where a Compose bind
+    mount of the project or a `COPY . .` would hand it to the app under test."""
+    given = environ.get("XDG_STATE_HOME", "")
+    if given and os.path.isabs(given):
+        base = given
+    else:
+        home = environ.get("HOME", "")
+        if not home or not os.path.isabs(home) or not os.path.isdir(home):
+            raise Stop(4, "refused: there is no place for the deadline's key file outside the project; set XDG_STATE_HOME to an absolute path "
+                          "or make HOME a folder (the key must never be written inside the project)")
+        base = os.path.join(home, ".local", "state")
+    resolved = Path(os.path.realpath(base))
+    if _UNIT_SAFE_RE.fullmatch(str(resolved)) is None:
+        raise Stop(4, "refused: XDG_STATE_HOME (or HOME) resolves to a path with a blank, a quote or another character the deadline's unit cannot carry")
+    return resolved
+
+
+def secret_folder(root: Path, environ: Mapping[str, str]) -> Path:
+    """Where this project's key files live: `<state home>/deep-qa/leases/<hash of the resolved project root>`. Stop 4 when that is inside the project."""
+    project = Path(os.path.realpath(str(root)))
+    folder = state_base(environ) / SECRET_FOLDER / hashlib.sha256(str(project).encode("utf-8")).hexdigest()[:32]
+    if folder == project or project in folder.parents:
+        raise Stop(4, "refused: the state home is inside the project, and the deadline's key file would be in reach of the app under test "
+                      "(a bind mount or a build context); point XDG_STATE_HOME outside the project")
+    return folder
+
+
+def ensure_secret_dir(root: Path, environ: Mapping[str, str]) -> Path:
+    """`secret_folder`, created: every level of ours (`deep-qa`, `leases`, the project's hash) is a real folder, mode 0700 (Stop 5 for a link or a file)."""
+    folder = secret_folder(root, environ)
+    levels = [folder.parent.parent, folder.parent, folder]
+    os.makedirs(str(levels[0].parent), mode=0o700, exist_ok=True)
+    for level in levels:
+        try:
+            info = os.lstat(str(level))
+        except FileNotFoundError:
+            os.mkdir(str(level), 0o700)
+            info = os.lstat(str(level))
+        if not stat.S_ISDIR(info.st_mode):
+            raise Stop(5, "%s is a link or not a folder: the deadline's key file is not kept there" % level.name)
+        os.chmod(str(level), 0o700)
+    return folder
+
+
+def _env_path(root: Path, lease_id: str, environ: Mapping[str, str]) -> Path:
+    return secret_folder(root, environ) / (lease_id + ".env")
 
 
 def _hosts_path(root: Path, lease_id: str) -> Path:
@@ -477,8 +530,8 @@ _ENV_RULES = {
 }
 
 
-def write_env_file(root: Path, record: Mapping[str, Any], secret: str, project: str) -> Path:
-    """The deadline's environment, mode 0600 at a name derived from the lease id (replaced atomically, so it can be rewritten when the server id becomes
+def write_env_file(root: Path, record: Mapping[str, Any], secret: str, project: str, environ: Mapping[str, str]) -> Path:
+    """The deadline's environment, mode 0600 at a name derived from the lease id, in the user's state home and never in the project (replaced atomically, so it can be rewritten when the server id becomes
     known; removed by the delete path). It holds the key and the project id and also what the deadline needs to find the machine without `leases.json`:
     the lease id, kind, zone, run, name, server id (empty when unknown), price, fee, start and minimum hours."""
     values = {
@@ -491,7 +544,7 @@ def write_env_file(root: Path, record: Mapping[str, Any], secret: str, project: 
     for name, value in values.items():
         if _ENV_RULES[name].fullmatch(value) is None:
             raise Stop(4, "the value of %s cannot be carried by an environment file" % name)
-    folder = ensure_lease_dir(root)
+    folder = ensure_secret_dir(root, environ)
     path = folder / (str(record["id"]) + ".env")
     scratch = folder / (str(record["id"]) + ".env.new")
     _unlink(scratch)
@@ -801,7 +854,8 @@ def arm_deadline(root: Path, rec: Mapping[str, Any], env_file: Path, at: float, 
     only for a user who lingers, else a detached sleeper. Returns `deadline_how` (`systemd-run:UNIT`, `systemd-run-user:UNIT` or `sleeper:PID`); Stop 4 when
     nothing could be armed (the caller deletes the machine then). The command line holds no key: the environment file does."""
     lease_id = str(rec["id"])
-    env = _manager_env(environ)
+    base = str(state_base(environ))                                        # the unit and the sleeper do not inherit our environment: they are told where the state home is
+    env = {**_manager_env(environ), "XDG_STATE_HOME": base}
     seconds = max(1, int(at - CLOCK()))
     command = [sys.executable, "-B", _script(), "delete", "--root", str(root), "--lease", lease_id]
     if HAS_SYSTEMD():
@@ -811,7 +865,7 @@ def arm_deadline(root: Path, rec: Mapping[str, Any], env_file: Path, at: float, 
                 continue
             argv = ["systemd-run"] + scope + [
                 "--quiet", "--collect", "--on-active=%ds" % seconds, "--timer-property=AccuracySec=1s", "--unit=%s" % unit_name(lease_id),
-                "-p", "EnvironmentFile=-%s" % env_file, "-p", "Restart=on-failure", "-p", "RestartSec=60"] + command
+                "-p", "EnvironmentFile=-%s" % env_file, "-p", "Environment=XDG_STATE_HOME=%s" % base, "-p", "Restart=on-failure", "-p", "RestartSec=60"] + command
             try:
                 code, _out, _err = RUNNER(argv, env=env, cwd=None, timeout=60.0)
             except BaseException as exc:                                   # the manager may have created the unit before it failed (a timeout, a cut connection)
@@ -977,7 +1031,7 @@ def delete_lease(root: Path, rec: dict, environ: Mapping[str, str], client: Opti
         except Exception:                                   # a damaged or unreadable leases.json: the record in hand is used
             current = _checked(dict(rec))
         if current.get("deleted_at"):
-            _cleanup_files(root, current)
+            _cleanup_files(root, current, environ)
             return "deleted"
         if client is None or project is None:
             client, project = need_credentials(environ)
@@ -1001,7 +1055,7 @@ def delete_lease(root: Path, rec: dict, environ: Mapping[str, str], client: Opti
             disarm_deadline(current, environ)
         except Exception as exc:                            # the machine is gone: a deadline that cannot be stopped now finds a closed lease and ends
             warn_line("the machine is deleted, but its deadline could not be stopped (%s); it finds the lease closed and ends" % type(exc).__name__)
-        _cleanup_files(root, current)
+        _cleanup_files(root, current, environ)
         return result
 
 
@@ -1013,11 +1067,17 @@ def _try_save(root: Path, record: Mapping[str, Any]) -> None:
         warn_line("leases.json could not be updated for %s: %s" % (record.get("id"), getattr(exc, "message", type(exc).__name__)))
 
 
-def _cleanup_files(root: Path, rec: Mapping[str, Any]) -> None:
+def _cleanup_files(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str]) -> None:
     lease_id = str(rec.get("id"))
     if paths.ID_RE.fullmatch(lease_id) is None:
         return
-    for path in (_env_path(root, lease_id), _env_path(root, lease_id).with_name(lease_id + ".env.new"), _hosts_path(root, lease_id)):
+    wanted = [_hosts_path(root, lease_id)]
+    try:
+        key_file = _env_path(root, lease_id, environ)                        # always recomputed, never read from a record: a record is untrusted
+        wanted = [key_file, key_file.with_name(lease_id + ".env.new")] + wanted
+    except Exception as exc:
+        warn_line("the key file of %s could not be located for removal (%s)" % (lease_id, getattr(exc, "message", type(exc).__name__)))
+    for path in wanted:
         try:
             _unlink(path)
         except Exception as exc:                            # a file that stays is said; the others are still removed and the delete that worked still counts
@@ -1083,6 +1143,7 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         lock = load_lock()
     except LockError as exc:
         raise Stop(5, "tools.lock.json: %s" % exc)
+    secret_folder(root, environ)                                      # refused at once when there is no place for the key outside the project
     code, plan = LICENCE_PLAN(lock, environ)
     found = _SHA_LINE_RE.search(plan)
     expected = (lock.get("tools", {}).get("android-sdk") or {}).get("licence_sha256")
@@ -1116,6 +1177,7 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         sys.stdout.write("not created: run again with --yes once the human has agreed to this price and to the Android SDK terms\n")
         return 3
 
+    ensure_secret_dir(root, environ)                                  # the key's place outside the project, made before anything is ordered
     ssh_key_id = find_ssh_key(client, project, key)
     ensure_lease_dir(root)
     rand = RANDOM(4).hex()
@@ -1235,7 +1297,7 @@ class Settled(Stop):
 def _arm_and_save(root: Path, record: Dict[str, Any], environ: Mapping[str, str], project: str, at: float) -> None:
     """Write the deadline's environment file, arm the deadline, then save the record with its reservation (`estimated_eur`, which the budget counts).
     In this order: the deadline needs nothing but its own file, so a state file that cannot be written leaves it armed."""
-    env_file = write_env_file(root, record, environ.get("SCW_SECRET_KEY", ""), project)
+    env_file = write_env_file(root, record, environ.get("SCW_SECRET_KEY", ""), project, environ)
     record["env_file"] = str(env_file)
     record["deadline_how"] = arm_deadline(root, record, env_file, at, environ)
     save_record(root, record)
@@ -1365,7 +1427,7 @@ def cmd_delete(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     if args.lease is not None:
         rec = record_or_env(root, args.lease, environ)                  # no key needed to see that a lease is closed: a deadline that fires late ends quietly (exit 0)
         if rec.get("deleted_at"):
-            _cleanup_files(root, rec)
+            _cleanup_files(root, rec, environ)
             sys.stdout.write(json.dumps({"lease": args.lease, "state": "deleted"}) + "\n")
             return 0
         client, project = need_credentials(environ)
@@ -1503,7 +1565,7 @@ def cmd_sweep(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
                     rec["state"] = "gone"
                     rec["actual_eur"] = round(actual_eur(rec, CLOCK()), 4)
                     save_record(root, rec)
-                    _cleanup_files(root, rec)
+                    _cleanup_files(root, rec, environ)
                     disarm_deadline(rec, environ)
             except Exception as exc:
                 result["errors"].append("closing %s: %s" % (lease_id, _what(exc)))
@@ -1576,7 +1638,7 @@ def cmd_deadline_sleeper(args: argparse.Namespace, root: Path, environ: Mapping[
     deleting ones, sits under `except Exception`: nothing that goes wrong in one turn (a lock that timed out, a state folder that cannot be read, a file that is
     gone for a moment) may end the only process that is in charge of the machine."""
     env_file = Path(args.env_file)
-    if env_file != _env_path(root, args.lease):
+    if env_file != _env_path(root, args.lease, environ):
         raise Stop(2, "the environment file is not the lease's own")
     while CLOCK() < args.at:
         try:

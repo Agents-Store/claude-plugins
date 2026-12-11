@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import http.client
+import hashlib
 import io
 import json
 import os
@@ -56,6 +57,10 @@ def by_name(zone, name):
     return next(o for o in offers_of(zone) if o["name"] == name)
 
 
+class RealStateTouched(BaseException):
+    """Not an Exception: no handler of `lease.py` may swallow it."""
+
+
 class Timeline:
     """One list that records the API calls and the commands in the order they happened."""
 
@@ -73,8 +78,25 @@ class Base(unittest.TestCase):
         self.root = make_project(self, {".deep-qa/scope.yml": SCOPE % self.BUDGET})
         self.run_id = state.new_run(self.root, "standard")
         self.keys = make_project(self, {"id_demo": "", "id_demo.pub": PUBKEY + "\n"})
+        self.state_home = make_project(self, {})                      # the folder that holds the key files, outside the project; never the real one
         self.environ = {"SCW_ACCESS_KEY": "SCWACCESSDEMO12345678", "SCW_SECRET_KEY": SECRET, "SCW_DEFAULT_PROJECT_ID": PROJECT,
-                        "DEEP_QA_SSH_KEY": str(self.keys / "id_demo"), "PATH": os.environ.get("PATH", "")}
+                        "DEEP_QA_SSH_KEY": str(self.keys / "id_demo"), "PATH": os.environ.get("PATH", ""), "XDG_STATE_HOME": str(self.state_home)}
+        self.real_state_touched = []
+        patcher = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state_home), "HOME": str(self.state_home)})   # nothing may fall through to the real home
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        real_ensure = lease.ensure_secret_dir
+
+        def guarded_ensure(root, environ):
+            folder = lease.secret_folder(root, environ)                    # computing a place is harmless; making it is what must stay in the temp folder
+            if Path(os.path.realpath(str(self.state_home))) not in folder.parents:
+                self.real_state_touched.append(str(folder))
+                raise RealStateTouched("a test would have written under %s" % folder)
+            return real_ensure(root, environ)
+        patcher = mock.patch.object(lease, "ensure_secret_dir", guarded_ensure)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(lambda: self.assertEqual(self.real_state_touched, []))
         self.clock = Clock(START)
         self.timeline = Timeline()
         self.fake = FakeScaleway()
@@ -124,6 +146,14 @@ class Base(unittest.TestCase):
         if ok:
             self.assertEqual(code, 0, err + out)
         return code, out, err
+
+    def secret_folder(self):
+        """Where the key files of this project live: <state home>/deep-qa/leases/<hash of the resolved project root>."""
+        digest = hashlib.sha256(str(self.root.resolve()).encode("utf-8")).hexdigest()[:32]
+        return Path(os.path.realpath(str(self.state_home))) / "deep-qa" / "leases" / digest
+
+    def env_file(self, lease_id="lease-1a2b3c4d"):
+        return self.secret_folder() / (lease_id + ".env")
 
     def record(self, lease_id="lease-1a2b3c4d"):
         rows = json.loads((self.root / ".deep-qa/leases.json").read_text())
@@ -440,7 +470,7 @@ class Order(Base):
         self.assertIn("--on-active=%ds" % (240 * 60 - lease.DEADLINE_MARGIN_S), argv)
         self.assertIn("--timer-property=AccuracySec=1s", argv)
         self.assertIn("RestartSec=60", argv)                                                        # a retry stays inside the margin before the last reserved hour ends
-        env_file = self.root / ".deep-qa/leases/lease-1a2b3c4d.env"
+        env_file = self.env_file()
         self.assertIn("EnvironmentFile=-%s" % env_file, argv)
         self.assertIn("--unit=deepqa-lease-lease-1a2b3c4d", argv)
         start = argv.index("-B")
@@ -464,7 +494,7 @@ class Order(Base):
         self.assertEqual(self.runner.of("systemd-run"), [])
         (argv, env), = self.spawned
         self.assertEqual(argv[1:4], ["-B", LEASE_PY, "deadline-sleeper"])
-        self.assertIn(str(self.root / ".deep-qa/leases/lease-1a2b3c4d.env"), argv)
+        self.assertIn(str(self.env_file()), argv)
         self.assertEqual(argv[argv.index("--at") + 1], str(int(START + 240 * 60 - lease.DEADLINE_MARGIN_S)))
         self.assertNotIn(SECRET, " ".join(argv))
         self.assertNotIn(SECRET, json.dumps(env))
@@ -483,7 +513,7 @@ class Order(Base):
         self.assertEqual(code, 4, err)
         self.assertEqual(self.fake.deleted, ["server-fake-1"])
         self.assertIsNotNone(self.record()["deleted_at"])
-        self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())
+        self.assertFalse((self.env_file()).exists())
 
     def test_a_record_that_cannot_be_written_still_deletes_the_machine(self):
         with mock.patch.object(lease, "save_record", side_effect=OSError("disk full")):
@@ -514,7 +544,7 @@ class WaitFailures(Base):
         self.assertIsNotNone(rec["deleted_at"])
         self.assertEqual(self.ledger_entries("lease.created")[0]["detail"]["lease"], "lease-1a2b3c4d")
         self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
-        self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())            # the deadline's key file is gone
+        self.assertFalse((self.env_file()).exists())            # the deadline's key file is gone
         self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.known_hosts").exists())
         self.assertTrue(any(c[0] == "systemctl" and "stop" in c for c in self.runner.calls))
         self.assertEqual(self.fake.leaks, [])
@@ -573,7 +603,7 @@ class WaitFailures(Base):
         self.assertIn("MAY STILL BE RUNNING", err)
         self.assertIn("server-fake-1", err)
         self.assertIsNone(self.record()["deleted_at"])
-        self.assertTrue((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())              # the deadline still has its key
+        self.assertTrue((self.env_file()).exists())              # the deadline still has its key
         self.assertFalse(any(c[:2] == ["systemctl", "stop"] for c in self.runner.calls))
         self.assertEqual(self.ledger_entries("lease.deleted"), [])
 
@@ -716,7 +746,7 @@ class Delete(Base):
         self.assertAlmostEqual(entry["eur"], 3 * 0.263, places=3)
         self.assertEqual(entry["detail"]["lease"], "lease-1a2b3c4d")
         self.assertEqual(self.fake.deleted, ["server-fake-1"])
-        env_file = self.root / ".deep-qa/leases/lease-1a2b3c4d.env"
+        env_file = self.env_file()
         self.assertFalse(env_file.exists())                                                        # PF-C22: removed in the delete path
         self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.known_hosts").exists())
         stop = next(c for c in self.runner.calls if c[:1] == ["systemctl"])
@@ -904,7 +934,7 @@ class DeadlineSleeper(Base):
         self.assertGreaterEqual(self.clock.now_s, at)
         self.assertEqual(self.fake.deleted, ["server-fake-1"])
         self.assertIsNotNone(self.record()["deleted_at"])
-        self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())
+        self.assertFalse((self.env_file()).exists())
 
     def test_the_sleeper_ends_when_the_lease_was_deleted_meanwhile(self):
         self.systemd = False
@@ -912,7 +942,7 @@ class DeadlineSleeper(Base):
         argv = self.spawned[0][0]
         self.lease("delete", "--lease", "lease-1a2b3c4d")
         before = len(self.deletes())
-        env_file = self.root / ".deep-qa/leases/lease-1a2b3c4d.env"
+        env_file = self.env_file()
         env_file.write_text("SCW_SECRET_KEY=%s\nSCW_DEFAULT_PROJECT_ID=%s\n" % (SECRET, PROJECT))
         os.chmod(env_file, 0o600)
         code, _out, _err = self.lease("deadline-sleeper", "--lease", "lease-1a2b3c4d", "--at", str(int(START + 10 ** 6)), "--env-file", str(env_file))
@@ -1084,14 +1114,14 @@ class OrderWithoutAnAnswer(Base):
         self.assertIsNone(rec["server_id"])
         self.assertEqual(len(self.ledger_entries("lease.created")), 1)                              # the money is reserved
         self.assertGreater(lease.spent_eur(self.root, self.run_id), 1.0)
-        env_file = self.root / ".deep-qa/leases/lease-1a2b3c4d.env"
+        env_file = self.env_file()
         values = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
         self.assertEqual(values["DEEP_QA_LEASE_SERVER"], "")
         self.assertEqual(values["DEEP_QA_LEASE_NAME"], rec["name"])
         # the deadline fires: no leases.json, only its environment file; the machine has appeared by now
         (self.root / ".deep-qa/leases.json").unlink()
         self.fake.late_list = 0
-        code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d", environ={**values, "PATH": os.environ.get("PATH", "")})
+        code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d", environ={**values, "PATH": os.environ.get("PATH", ""), "XDG_STATE_HOME": str(self.state_home)})
         self.assertEqual(code, 0, err)
         self.assertEqual(self.fake.deleted, ["server-fake-1"])
         self.assertIsNotNone(self.record()["deleted_at"])
@@ -1103,8 +1133,8 @@ class OrderWithoutAnAnswer(Base):
         self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
         self.fake.servers.clear()
         self.fake.late_list = 0
-        values = dict(line.split("=", 1) for line in (self.root / ".deep-qa/leases/lease-1a2b3c4d.env").read_text().splitlines())
-        code, out, _err = self.lease("delete", "--lease", "lease-1a2b3c4d", environ={**values, "PATH": os.environ.get("PATH", "")})
+        values = dict(line.split("=", 1) for line in (self.env_file()).read_text().splitlines())
+        code, out, _err = self.lease("delete", "--lease", "lease-1a2b3c4d", environ={**values, "PATH": os.environ.get("PATH", ""), "XDG_STATE_HOME": str(self.state_home)})
         self.assertEqual((code, json.loads(out)["state"]), (0, "gone"))
         self.assertEqual(self.deletes(), [])
 
@@ -1340,7 +1370,7 @@ class SmallThings(Base):
 
     def test_the_environment_file_is_read_only_when_it_is_the_users_own_and_0600(self):
         self.create()
-        env_file = self.root / ".deep-qa/leases/lease-1a2b3c4d.env"
+        env_file = self.env_file()
         self.assertEqual(lease.read_env_file(env_file)["SCW_DEFAULT_PROJECT_ID"], PROJECT)
         os.chmod(env_file, 0o644)
         with self.assertRaises(lease.Stop) as caught:
@@ -1363,7 +1393,7 @@ class SmallThings(Base):
 
     def test_the_environment_file_carries_what_the_deadline_needs_and_no_more(self):
         self.create()
-        values = lease.read_env_file(self.root / ".deep-qa/leases/lease-1a2b3c4d.env")
+        values = lease.read_env_file(self.env_file())
         self.assertEqual(set(values), set(lease._ENV_RULES))
         self.assertEqual(values["DEEP_QA_LEASE_SERVER"], "server-fake-1")
         self.assertEqual(values["DEEP_QA_LEASE_ZONE"], "fr-par-2")
@@ -1371,18 +1401,19 @@ class SmallThings(Base):
         self.assertEqual(values["DEEP_QA_LEASE_PRICE"], "0.263000")
         self.assertNotIn("DEEP_QA_SSH_KEY", values)
 
-    def test_the_lease_folder_is_ignored_by_git_in_the_users_project(self):
+    def test_the_lease_records_are_ignored_by_git_and_no_key_file_is_in_the_project_at_all(self):
         git = shutil.which("git")
         if git is None:
             self.skipTest("git is not installed")
         subprocess.run([git, "init", "-q", str(self.root)], check=True, capture_output=True)
         self.create()
-        for name in (".deep-qa/leases/lease-1a2b3c4d.env", ".deep-qa/leases/lease-1a2b3c4d.known_hosts", ".deep-qa/leases.json"):
+        for name in (".deep-qa/leases/lease-1a2b3c4d.known_hosts", ".deep-qa/leases.json"):
             done = subprocess.run([git, "-C", str(self.root), "check-ignore", "-q", name], capture_output=True)
             self.assertEqual(done.returncode, 0, name)
         added = subprocess.run([git, "-C", str(self.root), "add", "-A", "--dry-run"], capture_output=True, text=True).stdout
         self.assertNotIn("leases", added)
-        self.assertNotIn(".env", added)
+        self.assertFalse(list(self.root.rglob("*.env")))                                            # the key file is not in the project, ignored or not
+        self.assertTrue(self.env_file().exists())
 
 
 class ArmFirst(Base):
@@ -1450,7 +1481,7 @@ class ArmFirst(Base):
                 rec = self.record()
                 self.assertIsNone(rec["server_id"])
                 self.assertTrue(rec["deadline_how"].startswith("systemd-run:"))
-                self.assertTrue((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())
+                self.assertTrue((self.env_file()).exists())
                 self.assertEqual(self.deletes(), [])                                                 # nothing was deleted: the deadline finds the machine by name
                 self.assertEqual(len(self.ledger_entries("lease.created")), 1)
 
@@ -1499,10 +1530,10 @@ class ArmFirst(Base):
         # the deadline fires later: the machine really has the wrong tags and name, and the deadline still removes the id the order returned
         self.fake.delete_failures = 0
         self.fake.servers["server-fake-1"].update(tags=[], name="renamed-by-someone")
-        values = lease.read_env_file(self.root / ".deep-qa/leases/lease-1a2b3c4d.env")
+        values = lease.read_env_file(self.env_file())
         self.assertEqual(values["DEEP_QA_LEASE_TRUSTED"], "1")
         (self.root / ".deep-qa/leases.json").unlink()
-        code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d", environ={**values, "PATH": os.environ.get("PATH", "")})
+        code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d", environ={**values, "PATH": os.environ.get("PATH", ""), "XDG_STATE_HOME": str(self.state_home)})
         self.assertEqual(code, 0, err)
         self.assertEqual(self.fake.deleted, ["server-fake-1"])
 
@@ -1545,14 +1576,14 @@ class ArmFirst(Base):
     def test_the_environment_file_leaves_no_temporary_copy_of_the_key(self):
         self.create()
         rec = self.record()
-        folder = self.root / ".deep-qa/leases"
+        folder = self.secret_folder()
         with mock.patch.object(lease.os, "replace", side_effect=OSError("disk gone")):
             with self.assertRaises(OSError):
-                lease.write_env_file(self.root, rec, SECRET, PROJECT)
+                lease.write_env_file(self.root, rec, SECRET, PROJECT, self.environ)
         self.assertEqual([p.name for p in folder.iterdir() if p.name.endswith(".new")], [])
         (folder / "lease-1a2b3c4d.env.new").write_text("SCW_SECRET_KEY=%s\n" % SECRET)               # a stray one from a crash
         self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
-        self.assertEqual([p.name for p in folder.iterdir() if not p.name.endswith(".lock")], [])             # no key file of any kind is left behind
+        self.assertEqual([p.name for p in folder.iterdir()], [])                                            # no key file of any kind is left behind
 
     def test_prepare_refuses_a_lease_that_has_no_machine_yet_and_status_says_so(self):
         self.fake.post_lost = True
@@ -1887,7 +1918,7 @@ class RoundFour(Base):
         code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["state"], "deleted")
-        self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())
+        self.assertFalse((self.env_file()).exists())
         self.assertIsNotNone(self.record()["deleted_at"])
 
     def test_a_ledger_that_fails_in_a_way_nobody_listed_does_not_stop_the_cleanup(self):
@@ -1895,7 +1926,7 @@ class RoundFour(Base):
         with mock.patch.object(lease, "log", side_effect=RuntimeError("odd")):
             code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
         self.assertEqual(code, 0, err)
-        self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())
+        self.assertFalse((self.env_file()).exists())
 
     def test_a_file_that_cannot_be_removed_does_not_fail_a_delete_that_worked(self):
         self.create()
@@ -1907,7 +1938,7 @@ class RoundFour(Base):
 
     def test_an_unreadable_leases_file_does_not_stop_a_delete_that_the_environment_describes(self):
         self.create()
-        env = lease.read_env_file(self.root / ".deep-qa/leases/lease-1a2b3c4d.env")
+        env = lease.read_env_file(self.env_file())
         with mock.patch.object(lease, "load_records", side_effect=OSError("denied")):
             code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d", environ={**self.bare, **env})
         self.assertEqual(code, 0, err)
@@ -1925,7 +1956,7 @@ class RoundFour(Base):
     def test_the_timer_does_not_fail_to_start_when_the_environment_file_is_gone(self):
         self.create()
         argv, = self.runner.of("systemd-run")
-        env_file = self.root / ".deep-qa/leases/lease-1a2b3c4d.env"
+        env_file = self.env_file()
         self.assertIn("EnvironmentFile=-%s" % env_file, argv)                                       # a leading minus: a missing file is not a failed start
 
     def test_an_unexpected_error_in_a_command_is_a_clean_nonzero_exit_that_prints_no_detail(self):
@@ -2130,6 +2161,245 @@ class RoundFour(Base):
         self.assertEqual(code, 4)
         self.assertTrue(report["errors"])
         self.assertEqual([m["server_id"] for m in report["machines"]], ["server-fake-1"])
+
+
+class RoundFive(Base):
+    """Fix round 5: the key never lives inside the project (a Compose bind mount or a `COPY . .` would hand it to the app under test)."""
+
+    def order(self, environ=None):
+        return self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes", environ=environ)
+
+    def tree_files(self, folder):
+        found = []
+        for base, dirs, files in os.walk(str(folder), followlinks=False):
+            for name in files + dirs:
+                found.append(os.path.join(base, name))
+        return found
+
+    def leaks(self, folder, needle):
+        hits = []
+        for path in self.tree_files(folder):
+            if os.path.islink(path) or not os.path.isfile(path):
+                if needle.encode() in os.fsencode(path):
+                    hits.append(path)                                                              # the key must not be in a name either
+                continue
+            with open(path, "rb") as handle:
+                if needle.encode() in handle.read() or needle.encode() in os.fsencode(path):
+                    hits.append(path)
+        return hits
+
+    # ---- where the key files are
+
+    def test_the_key_file_is_outside_the_project_in_the_state_home(self):
+        self.create()
+        env_file = self.env_file()
+        self.assertTrue(env_file.exists())
+        self.assertEqual(lease.read_env_file(env_file)["SCW_SECRET_KEY"], SECRET)
+        self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
+        for folder in (env_file.parent, env_file.parent.parent, env_file.parent.parent.parent):
+            self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700, str(folder))
+        self.assertEqual(env_file.parent.parent.parent, Path(os.path.realpath(str(self.state_home))) / "deep-qa")
+        self.assertNotIn(self.root.resolve(), env_file.parents)
+
+    def test_no_value_of_the_key_is_anywhere_in_the_project_tree(self):
+        self.create()
+        self.assertEqual(self.leaks(self.root, SECRET), [])                                        # not in a file, not in a name
+        self.assertEqual(self.leaks(self.state_home, SECRET), [str(self.env_file())])              # and it IS where it belongs
+        code, _out, err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "android")
+        self.assertEqual(code, 0, err)
+        self.lease("sweep")
+        self.assertEqual(self.leaks(self.root, SECRET), [])
+        self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(self.leaks(self.root, SECRET), [])
+        self.assertEqual(self.leaks(self.state_home, SECRET), [])                                  # and nothing is left outside either
+
+    def test_no_value_of_the_key_is_in_the_project_after_failures_either(self):
+        self.fake.post_lost = True
+        self.fake.late_list = 10 ** 6
+        self.order()
+        self.assertEqual(self.leaks(self.root, SECRET), [])
+        for stage in (self.lease("status"), self.lease("sweep")):
+            self.assertNotIn(SECRET, stage[1] + stage[2])
+
+    def test_two_projects_have_two_folders_and_a_link_to_a_project_has_the_same_one(self):
+        other = make_project(self, {})
+        link = make_project(self, {}) / "link"
+        os.symlink(str(self.root), str(link))
+        first = lease.secret_folder(self.root, self.environ)
+        self.assertEqual(lease.secret_folder(Path(os.path.realpath(str(link))), self.environ), first)
+        self.assertNotEqual(lease.secret_folder(other.resolve(), self.environ), first)
+        self.assertEqual(first, self.secret_folder())
+
+    def test_the_home_is_the_fallback_when_there_is_no_state_home(self):
+        environ = {k: v for k, v in self.environ.items() if k != "XDG_STATE_HOME"}
+        environ["HOME"] = str(self.state_home / "home")
+        (self.state_home / "home").mkdir()
+        folder = lease.secret_folder(self.root, environ)
+        self.assertEqual(folder.parent.parent, Path(os.path.realpath(str(self.state_home / "home"))) / ".local/state/deep-qa")
+
+    def test_a_relative_state_home_is_ignored_as_the_standard_says(self):
+        environ = {**self.environ, "XDG_STATE_HOME": "relative/state", "HOME": str(self.state_home)}
+        folder = lease.secret_folder(self.root, environ)
+        self.assertEqual(folder.parent.parent, Path(os.path.realpath(str(self.state_home))) / ".local/state/deep-qa")
+
+    # ---- refusals, before anything is ordered
+
+    def refused(self, environ, *words):
+        code, out, err = self.order(environ=environ)
+        self.assertEqual(code, 4, err)
+        for word in words:
+            self.assertIn(word, err)
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.runner.of("systemd-run"), [])
+        self.assertEqual(self.spawned, [])
+        self.assertNoSpend()
+        self.assertEqual(self.leaks(self.root, SECRET), [])
+        return err
+
+    def test_a_state_home_inside_the_project_is_refused_before_anything_is_ordered(self):
+        inside = self.root / "state"
+        inside.mkdir()
+        self.refused({**self.environ, "XDG_STATE_HOME": str(inside)}, "inside the project")
+        self.assertEqual(list(inside.iterdir()), [])
+
+    def test_a_state_home_that_is_a_link_into_the_project_is_refused(self):
+        inside = self.root / "state"
+        inside.mkdir()
+        link = self.state_home / "link"
+        link.symlink_to(inside)
+        self.refused({**self.environ, "XDG_STATE_HOME": str(link)}, "inside the project")
+
+    def test_a_home_inside_the_project_is_refused_too(self):
+        environ = {k: v for k, v in self.environ.items() if k != "XDG_STATE_HOME"}
+        environ["HOME"] = str(self.root)
+        self.refused(environ, "inside the project")
+
+    def test_no_state_home_and_no_home_is_refused_with_a_clear_message(self):
+        environ = {k: v for k, v in self.environ.items() if k not in ("XDG_STATE_HOME", "HOME")}
+        err = self.refused(environ, "XDG_STATE_HOME")
+        self.assertIn("HOME", err)
+
+    def test_a_home_that_is_not_a_folder_is_refused(self):
+        environ = {k: v for k, v in self.environ.items() if k != "XDG_STATE_HOME"}
+        environ["HOME"] = str(self.state_home / "missing")
+        self.refused(environ, "HOME")
+
+    def test_a_key_folder_that_is_a_link_is_refused_before_anything_is_ordered(self):
+        elsewhere = make_project(self, {})
+        folder = self.secret_folder()
+        folder.parent.mkdir(parents=True)
+        folder.symlink_to(elsewhere)
+        code, _out, err = self.order()
+        self.assertEqual(code, 5, err)
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_a_key_folder_that_is_a_file_is_refused(self):
+        folder = self.secret_folder()
+        folder.parent.mkdir(parents=True)
+        folder.write_text("not a folder")
+        code, _out, err = self.order()
+        self.assertEqual(code, 5, err)
+        self.assertEqual(self.posts(), [])
+
+    def test_a_key_folder_with_loose_modes_is_made_private(self):
+        folder = self.secret_folder()
+        folder.mkdir(parents=True)
+        os.chmod(folder, 0o755)
+        self.create()
+        self.assertEqual(stat.S_IMODE(os.stat(folder).st_mode), 0o700)
+
+    # ---- the deadline uses the new place, and survives a wiped project state
+
+    def test_the_timer_reads_the_key_file_in_the_state_home_and_knows_where_it_is(self):
+        self.create()
+        argv, = self.runner.of("systemd-run")
+        self.assertIn("EnvironmentFile=-%s" % self.env_file(), argv)
+        self.assertIn("Environment=XDG_STATE_HOME=%s" % os.path.realpath(str(self.state_home)), argv)
+
+    def test_the_sleeper_gets_the_state_home_and_the_path_of_the_key_file(self):
+        self.systemd = False
+        self.create()
+        (argv, env), = self.spawned
+        self.assertEqual(argv[argv.index("--env-file") + 1], str(self.env_file()))
+        self.assertEqual(env["XDG_STATE_HOME"], os.path.realpath(str(self.state_home)))
+
+    def as_the_timer(self):
+        """What systemd gives the unit: only the Environment= and the EnvironmentFile= values, no key of the caller's."""
+        argv, = self.runner.of("systemd-run")
+        values = lease.read_env_file(self.env_file())
+        base = next(a for a in argv if a.startswith("Environment=")).split("=", 1)[1:]
+        name, _, value = base[0].partition("=")
+        return {name: value, "PATH": self.environ["PATH"], **values}
+
+    def test_the_timer_still_deletes_after_the_project_state_was_wiped(self):
+        self.create()
+        environ = self.as_the_timer()
+        shutil.rmtree(self.root / ".deep-qa")                                                       # `git clean -fdx`
+        self.assertTrue(self.env_file().exists())
+        code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d", environ=environ)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertFalse(self.env_file().exists())                                                  # and it removed its own key file
+
+    def test_the_sleeper_still_deletes_after_the_project_state_was_wiped(self):
+        self.systemd = False
+        self.create()
+        (argv, env), = self.spawned
+        shutil.rmtree(self.root / ".deep-qa")
+        bare = {"PATH": self.environ["PATH"], "XDG_STATE_HOME": env["XDG_STATE_HOME"]}
+        code, _out, err = self.lease("deadline-sleeper", "--lease", "lease-1a2b3c4d", "--at", argv[argv.index("--at") + 1],
+                                     "--env-file", argv[argv.index("--env-file") + 1], environ=bare)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertFalse(self.env_file().exists())
+
+    def test_the_sleeper_refuses_a_key_file_that_is_not_the_leases_own(self):
+        self.systemd = False
+        self.create()
+        other = self.keys / "other.env"
+        other.write_text("SCW_SECRET_KEY=%s\n" % SECRET)
+        os.chmod(other, 0o600)
+        code, _out, _err = self.lease("deadline-sleeper", "--lease", "lease-1a2b3c4d", "--at", "1", "--env-file", str(other))
+        self.assertEqual(code, 2)
+        inside = self.root / ".deep-qa/leases/lease-1a2b3c4d.env"                                  # the old place is not the lease's own file any more
+        inside.write_text("SCW_SECRET_KEY=%s\n" % SECRET)
+        os.chmod(inside, 0o600)
+        code, _out, _err = self.lease("deadline-sleeper", "--lease", "lease-1a2b3c4d", "--at", "1", "--env-file", str(inside))
+        self.assertEqual(code, 2)
+        self.assertEqual(self.deletes(), [])
+
+    def test_the_delete_and_the_sweep_clean_the_new_place(self):
+        self.create()
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        self.assertEqual(list(self.secret_folder().iterdir()), [])
+        self.setUp()
+        self.create()
+        self.fake.deleted.append("server-fake-1")
+        self.lease("sweep", "--delete")
+        self.assertFalse(self.env_file().exists())
+
+    def test_a_path_in_a_record_is_never_trusted_for_a_removal(self):
+        self.create()
+        victim = self.keys / "victim.txt"
+        victim.write_text("keep me")
+        rows = json.loads((self.root / ".deep-qa/leases.json").read_text())
+        rows[0]["env_file"] = str(victim)
+        rows[0]["known_hosts"] = str(victim)
+        (self.root / ".deep-qa/leases.json").write_text(json.dumps(rows))
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        self.assertTrue(victim.exists())
+        self.assertFalse(self.env_file().exists())
+
+    def test_a_state_home_with_characters_a_unit_cannot_carry_is_refused_before_the_order(self):
+        odd = self.state_home / "my state"
+        odd.mkdir()
+        self.refused({**self.environ, "XDG_STATE_HOME": str(odd)}, "XDG_STATE_HOME")
+
+    def test_a_test_that_would_use_the_real_state_home_fails(self):
+        with self.assertRaises(RealStateTouched):                                                  # `lease.ensure_secret_dir` is the guarded one here
+            lease.ensure_secret_dir(self.root, {"XDG_STATE_HOME": "/usr"})
+        self.real_state_touched.clear()
 
 
 if __name__ == "__main__":
