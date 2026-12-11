@@ -1,11 +1,11 @@
-# Dify self-hosted: the plugin was verified against release 1.20.0 (the docker/ layout with envs/**/*.defaults, Compose >= 2.35.0, the Weaviate gate at 1.17.1).
+# Dify self-hosted: the plugin was verified against release 1.21.0 (the docker/ layout with envs/**/*.defaults, Compose >= 2.35.0, the Weaviate gate at 1.17.1).
 # The images and the compose file ship in one langgenius/dify release, so a separate docker source is not needed.
 [upstream]
-reviewed = 2026-11-24
+reviewed = 2026-12-11
 [[upstream.source]]
 kind = "github-release"
 id = "langgenius/dify"
-pinned = "1.20.0"
+pinned = "1.21.0"
 [[upstream.source]]
 kind = "docs"
 url = "https://docs.dify.ai/en/self-host/deploy/troubleshooting/weaviate-server-migration-path"

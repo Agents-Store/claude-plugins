@@ -2,7 +2,7 @@
 
 Dify self-hosted update operations plugin for the Agents Store marketplace. Helps update Dify Docker deployments safely: pre-flight against the target release (including the bundled Weaviate migration path), back up the volumes with the stack down, merge a release tag into a local dev branch, sync environment variables, pull images and verify.
 
-Written against the Dify 1.20.x layout (generated `docker-compose.yaml`, tracked `envs/**/*.defaults` with local `*.env` overrides, a short root `.env.example`). Dify releases every one to five weeks; the plugin reads the target release's own notes before it changes anything.
+Written against the Dify 1.21.x layout (generated `docker-compose.yaml`, tracked `envs/**/*.defaults` with local `*.env` overrides, a short root `.env.example`). Dify releases every one to five weeks; the plugin reads the target release's own notes before it changes anything.
 
 ## Type
 
