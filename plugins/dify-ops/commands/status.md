@@ -85,6 +85,7 @@ else
   grep -q '^COMPOSE_PROFILES=.*collaboration' .env || echo "COMPOSE_PROFILES: no 'collaboration' profile — api_websocket does not start (default since 1.14.1)"
   grep -q '^EDITION=' .env && echo "EDITION is set — renamed DEPLOYMENT_EDITION in 1.17.0"
   grep -qE '^DIFY_AGENT_LOCAL_SANDBOX_AUTH_TOKEN=.+' .env || echo "DIFY_AGENT_LOCAL_SANDBOX_AUTH_TOKEN: not set — required from 1.18.0 on (openssl rand -hex 32)"
+  grep -qE '^DIFY_AGENT_API_TOKEN=.+' .env || echo "DIFY_AGENT_API_TOKEN: not set in .env — Compose falls back to a development token; set your own (openssl rand -hex 32), required non-empty from 1.21.0"
 fi
 [ -f envs/core-services/shared.env ] && echo "envs/core-services/shared.env: retired, not loaded since 1.20.0 — move its settings to api-worker.env"
 CV=$(docker compose version --short 2>/dev/null | sed 's/^v//')
