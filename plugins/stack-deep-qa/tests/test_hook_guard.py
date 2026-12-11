@@ -227,7 +227,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 90)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 91)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -2064,6 +2064,8 @@ class MobileHookTime(unittest.TestCase):                                        
             "lease many deep words": "cat " + "deep qa deep-qa " * (size // 16),
             "lease long outer glob": "cat " + "*deep" * (size // 5 - 30) + "/leases",
             "lease state-home path": "cat " + "a/" * (size // 2 - 40) + ".local/state/deep-qa",
+            "lease braces and short globs": "cat /deep-qa/" + "{a,b}" * 5 + "/" + "/*qa?" * (size // 5 - 40),
+            "lease braces and many components": "cat /deep-qa/" + "{a,b}" * 6 + "/" + "/x" * (size // 2 - 40),
         }
 
     def test_the_new_shapes_stay_inside_the_hook_clock_at_small_sizes(self):          # the default run: 16 KiB against 32 KiB; the full size is below
@@ -2074,6 +2076,50 @@ class MobileHookTime(unittest.TestCase):                                        
                 out = decide_bash(command, cwd=cwd)
                 self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:60])
         assert_linear(self, self.new_shapes, run, small=1 << 14, bound=4.0, floor=0.1, clock=time.monotonic)
+
+    LEASE_WORK_SHAPES = {"short globs": "/*qa?", "plain components": "/x", "deep words": "/deep/qa"}
+
+    def test_a_key_folder_run_with_too_many_variants_times_components_asks_as_too_complex(self):       # fix round 4, finding 2: the work is capped, not only timed
+        root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
+        for name, piece in self.LEASE_WORK_SHAPES.items():
+            command = "cat /deep-qa/" + "{a,b}" * 5 + "/" + piece * (1 << 12)
+            for cwd in (None, root):
+                out = decide_bash(command, cwd=cwd)
+                self.assertEqual(permission(out), "ask", (name, cwd))
+                self.assertEqual(reason(out), guard.TOO_COMPLEX_MESSAGE, (name, cwd))
+        for command in ("cat /s/deep-qa/{a,b}{c,d}/x/y/z", "cat /s/deep-qa/{a,b}/" + "x/" * 200 + "k", "cat /s/deep-qa/" + "x/" * 2000 + "k"):
+            self.assertIsNone(decide_bash(command), command[:50])               # ordinary shapes stay quiet; the key folder still asks (see the key-folder test)
+
+    def test_the_key_folder_check_runs_under_the_hooks_deadline(self):
+        saved = guard._DEADLINE[0]
+        self.addCleanup(guard._DEADLINE.__setitem__, 0, saved)
+        guard._DEADLINE[0] = time.monotonic() - 1.0                             # the clock has run out
+        with self.assertRaises(guard._Deadline):
+            guard._names_lease_folder("cat /s/deep-qa/" + "x/" * 600 + "k")
+        guard._DEADLINE[0] = 0.0                                                 # no clock running: the check is plain
+        self.assertFalse(guard._names_lease_folder("cat /s/deep-qa/" + "x/" * 600 + "k"))
+
+    def test_the_total_work_of_the_key_folder_check_is_capped_over_all_words(self):
+        command = "cat " + " ".join("/deep-qa/{a,b}/x" + "/y" * 40 for _ in range(4000))
+        out = decide_bash(command)
+        self.assertEqual(permission(out), "ask")
+        self.assertEqual(reason(out), guard.TOO_COMPLEX_MESSAGE)
+
+    @slow_only
+    def test_the_key_folder_check_at_the_size_limit_is_decided_inside_the_clock(self):    # DEEP_QA_SLOW=1: 256 KiB, the shape that took 10 s
+        root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
+        size = 1 << 18
+        for name, command in {"brace groups and short globs": "cat /deep-qa/" + "{a,b}" * 5 + "/" + "/*qa?" * (size // 5 - 40),
+                              "few braces and short globs": "cat /deep-qa/{a,b}{a,b}/" + "/*qa?" * (size // 5 - 40),
+                              "braces and plain components": "cat /deep-qa/" + "{a,b}" * 6 + "/" + "/x" * (size // 2 - 40)}.items():
+            self.assertLessEqual(len(command), size)
+            saved = guard.MAX_COMMAND_CHARS
+            guard.MAX_COMMAND_CHARS = size
+            self.addCleanup(setattr, guard, "MAX_COMMAND_CHARS", saved)
+            for cwd in (None, root):
+                out, elapsed = self.timed(command, cwd, limit=2.0)
+                self.assertIsNotNone(out, (name, cwd))
+                self.assertEqual(permission(out), "ask", (name, cwd))
 
     @slow_only
     def test_the_new_shapes_stay_inside_the_hook_clock(self):                         # DEEP_QA_SLOW=1: 128 KiB

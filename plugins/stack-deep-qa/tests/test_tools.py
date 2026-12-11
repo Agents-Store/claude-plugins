@@ -835,23 +835,59 @@ class AdbClasses(unittest.TestCase):                                            
         for name in ("maestro", "mitmproxy"):
             self.assertEqual(lock["tools"][name]["class"], TOOL_MIN_CLASS[name], name)
 
-    def test_the_adb_options_region_runs_to_the_first_known_subcommand(self):           # fix round 3: an unknown word or option never ends the scan
+    def test_a_value_option_consumes_its_value_and_the_scan_runs_to_the_device_side_subcommand(self):    # fix round 4: no region that a value can end early
         region = tools.adb_region
-        self.assertEqual(region(["-p", "x", "-H", "evil.example.test", "devices"]), ([(3, "-H", "evil.example.test")], 4, False))
-        self.assertEqual(region(["--one-device", "x", "-H", "evil", "shell", "id"]), ([(3, "-H", "evil")], 4, False))
-        self.assertEqual(region(["--reply-fd", "3", "connect", "evil:1"]), ([], 2, False))
-        self.assertEqual(region(["server", "-H", "evil"]), ([(2, "-H", "evil")], None, False))
-        self.assertEqual(region(["server", "logcat"]), ([], 1, False))
-        self.assertEqual(region(["-s", "emulator-5554", "-H", "h", "-L", "tcp:a:1", "shell"]), ([(1, "-s", "emulator-5554"), (3, "-H", "h"), (5, "-L", "tcp:a:1")], 6, True))
-        self.assertEqual(region(["-Hevil", "-Ltcp:a:1", "-sx", "devices"]), ([(0, "-H", "evil"), (1, "-L", "tcp:a:1"), (2, "-s", "x")], 3, False))
-        self.assertEqual(region(["fork-server", "server", "nodaemon", "persist", "-a", "-d", "-e"]), ([], None, False))
-        self.assertEqual(region(["-a", "-d", "-e", "--exit-on-write-error"]), ([], None, True))
-        self.assertEqual(region(["-s", "connect", "devices"]), ([(1, "-s", "connect")], 2, True))          # a value is a value, whatever it is called
-        self.assertEqual(region(["-H"]), ([], None, False))
-        self.assertEqual(region([]), ([], None, True))
-        for words in (["-p", "x", "devices"], ["--one-device", "x", "shell", "getprop x"], ["server"], ["server", "nodaemon"], ["-p", "x", "-H", "h", "devices"], ["server", "logcat", "-d"],
-                      ["nodaemon", "shell", "id"], ["persist", "devices"]):
-            self.assertEqual(tools.adb_class(words), "mutate", words)             # the class reading agrees: a word the reader has no row for is `mutate`
+        Region = tools.AdbRegion
+        # the three hiding shapes of the review: the value of an option spells a subcommand
+        self.assertEqual(region(["--one-device", "devices", "-H", "evil.example.test", "shell", "id"]),
+                         Region([(1, "--one-device", "devices"), (3, "-H", "evil.example.test")], [], 4, 4, False))
+        self.assertEqual(region(["--reply-fd", "devices", "-H", "evil", "shell", "id"]), Region([(1, "--reply-fd", "devices"), (3, "-H", "evil")], [], 4, 4, False))
+        self.assertEqual(region(["-p", "shell", "-H", "evil", "shell", "id"]), Region([(1, "-p", "shell"), (3, "-H", "evil")], [], 4, 4, False))
+        self.assertEqual(region(["-s", "shell", "-H", "evil", "devices"]), Region([(1, "-s", "shell"), (3, "-H", "evil")], [], 4, None, True))
+        self.assertEqual(region(["-s", "emu", "-t", "exec-out", "-H", "evil", "-P", "exec-in", "shell", "id"]),
+                         Region([(1, "-s", "emu"), (3, "-t", "exec-out"), (5, "-H", "evil"), (7, "-P", "exec-in")], [], 8, 8, True))
+        # an unknown option word may take the next word as its value: a device-side word right after it is no end
+        self.assertEqual(region(["-x", "shell", "-H", "evil", "id"]), Region([(3, "-H", "evil")], [], 1, None, False))
+        self.assertEqual(region(["-x", "-y", "emu", "-L", "tcp:a:1", "shell"]), Region([(4, "-L", "tcp:a:1")], [], 2, 5, False))
+        self.assertEqual(region(["--frob", "shell", "shell", "id"]), Region([], [], 1, 2, False))        # the second `shell` follows a word that is no option
+        self.assertEqual(region(["--one-device=x", "shell", "-H", "evil"]), Region([(3, "-H", "evil")], [], 1, None, False))
+        # the device-side subcommands end the scan; whatever follows is for the device
+        for sub in ("shell", "exec-out", "exec-in", "emu"):
+            self.assertEqual(region(["-s", "x", sub, "-H", "evil"]), Region([(1, "-s", "x")], [], 2, 2, True), sub)
+        # network commands hold a host, and a word after an option that spells a subcommand is read as a value
+        self.assertEqual(region(["connect", "evil:1", "-H", "h", "shell"]), Region([(3, "-H", "h")], [1], 0, 4, True))
+        self.assertEqual(region(["pair", "shell"]), Region([], [1], 0, 1, True))                       # `shell` is the host of `pair`
+        self.assertEqual(region(["disconnect", "-H", "h"]), Region([(2, "-H", "h")], [], 0, None, True))
+        self.assertEqual(region(["--reply-fd", "3", "connect", "evil:1"]), Region([(1, "--reply-fd", "3")], [3], 2, None, False))
+        self.assertEqual(region(["wait-for-device", "shell", "id"]), Region([], [], 0, 1, True))
+        self.assertEqual(region(["wait-for-usb-device", "-H", "evil", "shell"]), Region([(2, "-H", "evil")], [], 0, 3, True))
+        self.assertEqual(region(["server", "-H", "evil"]), Region([(2, "-H", "evil")], [], None, None, False))
+        self.assertEqual(region(["server", "logcat"]), Region([], [], 1, None, False))
+        self.assertEqual(region(["-s", "emulator-5554", "-H", "h", "-L", "tcp:a:1", "shell"]), Region([(1, "-s", "emulator-5554"), (3, "-H", "h"), (5, "-L", "tcp:a:1")], [], 6, 6, True))
+        self.assertEqual(region(["-Hevil", "-Ltcp:a:1", "-sx", "-tx", "-p1", "-P1", "devices"]),
+                         Region([(0, "-H", "evil"), (1, "-L", "tcp:a:1"), (2, "-s", "x"), (3, "-t", "x"), (4, "-p", "1"), (5, "-P", "1")], [], 6, None, False))
+        self.assertEqual(region(["fork-server", "server", "nodaemon", "persist", "-a", "-d", "-e"]), Region([], [], None, None, False))
+        self.assertEqual(region(["-a", "-d", "-e", "--exit-on-write-error"]), Region([], [], None, None, True))
+        self.assertEqual(region(["-s", "connect", "devices"]), Region([(1, "-s", "connect")], [2], 2, None, True))      # a value is a value, but a `connect` word names its host wherever it stands
+        self.assertEqual(region(["--reply-fd", "-H", "exec-in"]), Region([(1, "--reply-fd", "-H"), (2, "-H", "exec-in")], [], None, None, False))     # a value that looks like an option is read again as one
+        self.assertEqual(region(["-H", "-x", "devices"]), Region([(1, "-H", "-x")], [], 2, None, False))
+        self.assertEqual(region(["-s", "-H", "evil", "shell"]), Region([(1, "-s", "-H"), (2, "-H", "evil")], [], 3, 3, False))
+        self.assertEqual(region(["--reply-fd", "connect", "mdns", "-l"]), Region([(1, "--reply-fd", "connect")], [2], 2, None, False))
+        self.assertEqual(region(["-p", "pair", "shell", "-H", "h"]), Region([(1, "-p", "pair")], [2], 2, 2, False))
+        self.assertEqual(region(["-H"]), Region([], [], None, None, False))
+        self.assertEqual(region([]), Region([], [], None, None, True))
+        for words in (["--one-device", "devices", "-H", "evil", "shell", "id"], ["--reply-fd", "devices", "-H", "evil", "shell", "id"], ["-p", "shell", "-H", "evil", "shell", "id"],
+                      ["-p", "x", "devices"], ["--one-device", "x", "shell", "getprop x"], ["server"], ["server", "nodaemon"], ["-p", "x", "-H", "h", "devices"], ["server", "logcat", "-d"],
+                      ["nodaemon", "shell", "id"], ["persist", "devices"], ["-x", "shell", "id"], ["wait-for-device", "shell", "getprop x"], ["devices", "shell", "id"],
+                      ["devices", "-H", "h", "shell", "id"], ["-t", "x", "pull", "shell", "."], ["connect", "h:1", "shell", "id"]):
+            self.assertEqual(tools.adb_class(words), "mutate", words)             # the class reading agrees: a device-side word that is not the command, or a word with no row, is `mutate`
+        for words in (["-P", "exec-in", "-t", "pair", "root", "shell", "id"], ["-P", "connect", "pair", "shell", "id"], ["-s", "connect", "x", "shell", "id"], ["-t", "pair", "devices"]):
+            self.assertEqual(tools.adb_class(words), "mutate", words)             # a host is named: never read lower than the scan reads it (found by the differential)
+        for words in (["-P", "connect", "shell", "monkey", "-p", "x", "1"], ["-t", "pair", "shell", "monkey"], ["-p", "x", "shell", "monkey", "-p", "y", "1"],
+                      ["server", "exec-out", "monkey"], ["-s", "a", "-H", "h", "-t", "pair", "shell", "id; monkey -p x 1"]):
+            self.assertEqual(tools.adb_class(words), "active-scan", words)           # monkey after a device-side word is `active-scan`, whatever stands before it (found by the differential)
+        self.assertEqual(tools.adb_class(["-t", "1", "shell", "id"]), "observe")        # the options of the table are skipped; `-p`, `--one-device` and `--reply-fd` consume their value but are no row of it
+        self.assertEqual(tools.adb_class(["-s", "shell", "devices"]), "observe")
 
     def test_the_emulator_is_every_program_that_starts_it(self):                     # fix round 3
         for name in ("emulator", "emulator-headless", "emulator64", "emulator64-arm", "emulator-x86", "emulator.exe", "qemu-system-x86_64", "qemu-system-aarch64"):
@@ -884,10 +920,14 @@ class AdbClasses(unittest.TestCase):                                            
                          ["shell", "a;adb shell " * (size // 12)], ["emulator"] * (size // 9), ["shell", "dumpsys package " * (size // 16)], ["shell", "'adb' " * (size // 6)],
                          ["shell", "x;sudo emulator -wipe-data" * (size // 26)], ["shell", "emulator -avd x\n" * (size // 16)], ["-p"] * (size // 3), ["adb"] * (size // 4),
                          ["x", "-H", "h"] * (size // 10) + ["devices"], ["server", "nodaemon"] * (size // 14),
-                         ["emulator-headless", "-avd", "x"] * (size // 26), ["qemu-system-x86_64", "-m", "1"] * (size // 26)])
+                         ["emulator-headless", "-avd", "x"] * (size // 26), ["qemu-system-x86_64", "-m", "1"] * (size // 26),
+                         ["-x", "shell"] * (size // 10) + ["-H", "h"], ["--one-device", "devices"] * (size // 20) + ["-H", "h", "shell"], ["-P", "connect"] * (size // 12),
+                         ["connect", "h:1"] * (size // 9), ["-p", "pair", "shell"] * (size // 14), ["wait-for-device"] * (size // 15) + ["shell"]])
 
     def test_adb_class_is_linear_at_small_sizes(self):                          # the default run: 32 KiB against 64 KiB; the full size is below
-        assert_linear(self, self.hostile_adb_words, lambda words: (tools.adb_class(words), required_class(["adb"] + words)), small=1 << 15, bound=5.0)
+        import cmdline
+        assert_linear(self, self.hostile_adb_words, lambda words: (tools.adb_class(words), required_class(["adb"] + words), cmdline.argv_targets(["adb"] + words),
+                                                                cmdline.argv_targets(["ssh", "h", "adb " + " ".join(words)])), small=1 << 15, bound=5.0)
 
     @slow_only
     def test_adb_class_is_linear(self):                                         # DEEP_QA_SLOW=1: one million characters
@@ -897,4 +937,8 @@ class AdbClasses(unittest.TestCase):                                            
             self.assertLess(time.process_time() - start, 5.0, words[:2])
             start = time.process_time()
             required_class(["adb"] + words)
+            self.assertLess(time.process_time() - start, 5.0, words[:2])
+            import cmdline
+            start = time.process_time()
+            cmdline.argv_targets(["adb"] + words)
             self.assertLess(time.process_time() - start, 5.0, words[:2])

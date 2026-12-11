@@ -137,33 +137,38 @@ def adb_server_targets(arg: str) -> List[str]:
     return ["%s:%s" % (match.group(1), match.group(2))] if match is not None else []
 
 
-_ADB_NETWORK_COMMANDS = ("connect", "disconnect", "pair")
+def _host_like(word: str) -> bool:
+    """Whether a word of prose reads like a host: it has a dot or a colon (a name with a domain, an IPv4 address, an IPv6 address, `HOST:PORT`) or is `localhost`."""
+    return "." in word or ":" in word or word.lower() == "localhost"
 
 
-def adb_option_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
-    """The hosts an `adb` command line reaches, with the index of the word that holds each: every `-H` of the options region (also glued, `-HHOST`), the `tcp:HOST:PORT` of
-    every `-L` (also glued), every `-s` serial that holds a dot or a colon (a network device: `HOST:PORT`), and the argument of `connect`, `disconnect` and `pair`. The options
-    region of an `adb` word is every word up to the first known subcommand (`tools.adb_region`), so an unknown word or option in front of `-H` hides nothing; it never reads
-    past the next `adb` word. Linear: each word is read once."""
+def adb_option_targets(cmd: Sequence[str], prose: bool = False) -> List[Tuple[int, str]]:
+    """The hosts an `adb` command line reaches, with the index of the word that holds each: every `-H` (also glued, `-HHOST`), the `tcp:HOST:PORT` of every `-L` (also glued),
+    every `-s` serial that holds a dot or a colon (a network device: `HOST:PORT`), and the word after `connect`, `disconnect` and `pair`. The scan of an `adb` word runs through the
+    words after it up to the first device-side word (`shell`, `exec-out`, `exec-in`, `emu`; `tools.adb_region` has the rules: a value option consumes its value, whatever it is
+    called, and a device-side word right after an option nobody listed ends nothing), so a value that spells a subcommand hides no later host. It never reads past the next `adb`
+    word, plus one word. With `prose` (the text of a string argument) a `-H` value and a `connect`, `disconnect` or `pair` word count only when it reads like a host
+    (`_host_like`: a dot, a colon, or `localhost`), so that `--title "adb connect flow"` names no host. Linear: each word is read once."""
     found: List[Tuple[int, str]] = []
     count = len(cmd)
     starts = [at for at, word in enumerate(cmd) if tools._base(word) == "adb"]
     for n, at in enumerate(starts):
         end = starts[n + 1] if n + 1 < len(starts) else count
         words = cmd[at + 1:min(end + 1, count)]            # one word past the next `adb`: it may be the value of the last option, or the host of `connect`
-        options, sub, _clean = tools.adb_region(words)
-        for index, option, value in options:
-            found.extend((at + 1 + index, target) for target in _adb_option_value(option, value))
-        if sub is not None and words[sub] in _ADB_NETWORK_COMMANDS and sub + 1 < len(words) and not words[sub + 1].startswith("-"):
-            found.append((at + 2 + sub, words[sub + 1]))
+        region = tools.adb_region(words)
+        for index, option, value in region.options:
+            found.extend((at + 1 + index, target) for target in _adb_option_value(option, value, prose))
+        for index in region.network:
+            if not prose or _host_like(words[index]):
+                found.append((at + 1 + index, words[index]))
     return found
 
 
-def _adb_option_value(option: str, value: str) -> List[str]:
+def _adb_option_value(option: str, value: str, prose: bool = False) -> List[str]:
     if len(value) > 300:
         return []
     if option == "-H" and value:
-        return [value]
+        return [value] if not prose or _host_like(value) else []
     if option == "-L":
         return adb_server_targets(value)
     if option == "-s" and ("." in value or ":" in value):
@@ -173,12 +178,18 @@ def _adb_option_value(option: str, value: str) -> List[str]:
 
 def string_adb_targets(arg: str) -> List[str]:
     """The hosts that the `adb` commands inside one string argument reach (`ssh host "adb -H evil.test devices"`): each command of the string
-    (`tools.string_commands`) read like a command line, and every word of it read as a possible adb server. Linear."""
+    (`tools.string_commands`) read like a command line, only a word that reads like a host counting (`adb_option_targets` with `prose`), and every word of it read as a possible
+    adb server. Each host once, in the order found. Linear."""
     found: List[str] = []
+    seen = set()
     for segment in tools.string_commands(arg):
-        found.extend(target for _index, target in adb_option_targets(segment))
+        targets = [target for _index, target in adb_option_targets(segment, True)]
         for word in segment:
-            found.extend(adb_server_targets(word))
+            targets.extend(adb_server_targets(word))
+        for target in targets:
+            if target not in seen:
+                seen.add(target)
+                found.append(target)
     return found
 
 

@@ -1850,9 +1850,19 @@ def _lease_variants(run: str) -> Optional[List[str]]:
     return None
 
 
-def _run_names_lease_folder(path: str) -> bool:
+# The work of the check is bounded twice, besides the hook's own deadline: a run (a word cut at white space, quotes and `; | & < > ( )`) may hold at most `_LEASE_RUN_WORK`
+# components summed over its brace variants, and one decision at most `_LEASE_TOTAL_WORK` over all its words. Beyond that the hook asks as it does for any command too
+# complex to read in time (`_TooComplex`); a plain path never gets near the caps.
+_LEASE_RUN_WORK = 8192
+_LEASE_TOTAL_WORK = 100000
+_LEASE_CLOCK_EVERY = 256
+
+
+def _run_names_lease_folder(parts: List[str]) -> bool:
     stack: List[str] = []
-    for component in path.translate(_LEASE_TRANSLATE).split("/"):
+    for count, component in enumerate(parts):
+        if count % _LEASE_CLOCK_EVERY == 0:
+            _check_deadline()
         if component in ("", "."):
             continue
         if component == "..":
@@ -1865,20 +1875,31 @@ def _run_names_lease_folder(path: str) -> bool:
     return len(stack) >= 2 and stack[-1] == "deep-qa" and _lease_state_home(stack[-2])
 
 
-def _names_lease_folder(text: str) -> bool:
+def _names_lease_folder(text: str, budget: Optional[List[int]] = None) -> bool:
     """Whether `text` holds a path to the lease key folder of the state home (see above), inside a longer word or not. Linear in the text; a brace list with more than 32
-    alternatives, or more than 64 paths, asks (a word that holds `deep` or `qa`)."""
+    alternatives, or more than 64 paths, asks (a word that holds `deep` or `qa`). `budget` is the one-element list that holds the components still to be read in this decision
+    (default: a fresh `_LEASE_TOTAL_WORK`); a run or a decision over its cap raises `_TooComplex`, and the hook's deadline `_Deadline`."""
     lowered = text.lower().replace("\\", "/")
     if "deep" not in lowered and "qa" not in lowered:
         return False
+    if budget is None:
+        budget = [_LEASE_TOTAL_WORK]
     for run in _LEASE_RUN_SPLIT_RE.split(lowered):
         if "deep" not in run and "qa" not in run:
             continue
+        _check_deadline()
         variants = _lease_variants(run)
         if variants is None:
             return True
-        if any(_run_names_lease_folder(variant) for variant in variants):
-            return True
+        used = 0
+        for variant in variants:
+            parts = variant.translate(_LEASE_TRANSLATE).split("/")
+            used += len(parts)
+            budget[0] -= len(parts)
+            if used > _LEASE_RUN_WORK or budget[0] < 0:
+                raise _TooComplex()
+            if _run_names_lease_folder(parts):
+                return True
     return False
 
 
@@ -1953,8 +1974,12 @@ def _decide_scanned(event: Dict[str, object], scan: _Scan) -> Optional[Dict[str,
             return _output("ask", SCOPE_MESSAGE)
     except (_TooComplex, _Deadline):                 # the links of the command could not be judged within their bounds
         return _output("ask", TOO_COMPLEX_MESSAGE)
-    if any(_names_lease_folder(word) for words in scan.segments for word in words) or any(_names_lease_folder(text) for text in scan.unreadable):
-        return _output("ask", LEASE_KEY_MESSAGE)                  # read or write, in every folder: nothing legitimate names it, `lease.py` handles it from Python
+    try:
+        budget = [_LEASE_TOTAL_WORK]
+        if any(_names_lease_folder(word, budget) for words in scan.segments for word in words) or any(_names_lease_folder(text, budget) for text in scan.unreadable):
+            return _output("ask", LEASE_KEY_MESSAGE)              # read or write, in every folder: nothing legitimate names it, `lease.py` handles it from Python
+    except (_TooComplex, _Deadline):                              # more brace variants times components than the cap, or the hook's clock ran out
+        return _output("ask", TOO_COMPLEX_MESSAGE)
     if scan.scanner_line or any(_names_a_scanner(text) for text in scan.unreadable) or any(peel.suspect for peel in scan.peels):
         return _output("ask", UNREADABLE_MESSAGE)
     if scan.consent_line or any(_consent_command(peel) for peel in scan.peels):

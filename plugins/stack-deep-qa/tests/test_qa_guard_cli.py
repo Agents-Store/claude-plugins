@@ -1214,10 +1214,64 @@ class MobileGate(unittest.TestCase):                                            
             refusal = self.gate(judge, cmd, "mutate")
             self.assertIsNone(refusal, cmd)
         import cmdline
-        self.assertEqual(cmdline.string_adb_targets("true;adb -H h1 connect h2:1"), ["h1", "h2:1"])
+        self.assertEqual(cmdline.string_adb_targets("true;adb -H h1 connect h2:1"), ["h2:1"])                  # fix round 4: inside a string only a word that looks like a host counts
         self.assertEqual(cmdline.argv_targets(["ssh", "h", "adb -H evil.test devices"]), [(2, "evil.test")])
-        for cmd in (["adb", "shell", "-H", "x"], ["adb", "-s", "emulator-5554", "devices"], ["echo", "adb", "-H"], ["adb", "connect", "-x"], ["adb", "-H"], ["adb"]):
+        for cmd in (["adb", "shell", "-H", "x"], ["adb", "-s", "emulator-5554", "devices"], ["echo", "adb", "-H"], ["adb", "connect", "-x"], ["adb", "-H"], ["adb"],
+                    ["adb", "shell", "echo", "-H", "evil.example.test"], ["adb", "-s", "x", "exec-out", "-H", "evil.example.test"], ["adb", "-s", "x", "emu", "connect", "evil.example.test"]):
             self.assertEqual(cmdline.adb_option_targets(cmd), [], cmd)
+
+    def test_a_value_that_spells_a_subcommand_hides_no_target(self):                       # fix round 4, finding 1: the three shapes of the review, and the rule behind them
+        judge = self.judge()
+        loop = "127.0.0.1"
+        evil = "evil.example.test"
+        for cmd in (["adb", "--one-device", "devices", "-H", evil, "shell", "id"], ["adb", "--reply-fd", "devices", "-H", evil, "shell", "id"], ["adb", "-p", "shell", "-H", evil, "shell", "id"],
+                    ["adb", "-s", "shell", "-H", evil, "devices"], ["adb", "-t", "emu", "-H", evil, "shell", "id"], ["adb", "-P", "exec-out", "-H", evil, "shell", "id"],
+                    ["adb", "-s", "devices", "connect", evil + ":5555"], ["adb", "-x", "shell", "-H", evil, "id"], ["adb", "-x", "-y", "emu", "-H", evil, "id"],
+                    ["adb", "--frob", "exec-in", "-L", "tcp:" + evil + ":5037", "devices"], ["adb", "wait-for-device", "-H", evil, "devices"],
+                    ["adb", "wait-for-usb-device", "connect", evil + ":5555"], ["adb", "devices", "-H", evil], ["adb", "logcat", "-H", evil], ["adb", "pull", "a", "b", "-H", evil],
+                    ["adb", "connect", "shell", "-H", evil, "shell", "id"], ["adb", "--reply-fd", "connect", "mdns"], ["adb", "-s", "connect", "evil.example.test"], ["adb", "-p", "pair", evil], ["adb", "--reply-fd", "-H", evil, "devices"], ["adb", "-s", "-H", evil, "shell", "id"], ["adb", "-p", "-L", "tcp:" + evil + ":5037", "devices"], ["adb", "server", "-H", evil, "shell"], ["adb", "-a", "-d", "-e", "-H", evil, "devices"],
+                    ["sudo", "-n", "adb", "--one-device", "devices", "-H", evil, "shell", "id"], ["adb", "x", "adb", "-p", "shell", "-H", evil, "shell", "id"]):
+            refusal = self.gate(judge, cmd, "mutate")
+            self.assertTrue(refusal is not None and refusal["reason"] == "argv-out-of-scope" and refusal["argument"] in (evil, evil + ":5555", evil + ":5037", "shell", "mdns"), (cmd, refusal))
+        for cmd in (["adb", "--one-device", "devices", "-H", loop, "shell", "id"], ["adb", "--reply-fd", "3", "-H", loop, "devices"], ["adb", "-p", "shell", "-H", loop, "shell", "id"],
+                    ["adb", "-x", "shell", "-H", loop, "id"], ["adb", "-s", "shell", "devices"], ["adb", "-s", "emulator-5554", "shell", "echo", "-H", evil],
+                    ["adb", "-s", "emulator-5554", "exec-out", "screencap", "-H", evil], ["adb", "wait-for-device", "shell", "getprop", "x"]):
+            self.assertIsNone(self.gate(judge, cmd, "mutate"), cmd)
+        for cmd, argument in ((["adb", "-P", "connect", "pair", "evil.example.test"], "evil.example.test"), (["adb", "-H", "connect", "connect", "evil.example.test"], "evil.example.test"),
+                              (["adb", "-t", "x", "-P", "connect", "disconnect", "192.0.2.9:5555"], "192.0.2.9:5555")):        # a network word in the place of a value is still a network word
+            refusal = self.gate(judge, cmd, "mutate")
+            self.assertEqual(refusal["reason"], "argv-out-of-scope", cmd)
+            import cmdline
+            self.assertIn(argument, [target for _index, target in cmdline.adb_option_targets(cmd)], cmd)
+        import cmdline
+        self.assertEqual(cmdline.adb_option_targets(["adb", "-H", "-x", "devices"]), [(2, "-x")])                      # as before: the word after -H is its host, dashed or not
+        self.assertIn((5, "exec-in"), cmdline.adb_option_targets(["adb", "-s", "-u", "--reply-fd", "-H", "exec-in"]))
+        refusal = self.gate(judge, ["adb", "-P", "connect", "shell", "monkey", "-p", "x", "1"], "mutate")
+        self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "active-scan"))
+        refusal = self.gate(judge, ["adb", "-P", "exec-in", "-t", "pair", "root", "shell", "id"], "observe")
+        self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"))
+        refusal = self.gate(judge, ["adb", "-p", "shell", "-H", loop, "shell", "id"], "observe")
+        self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"))      # the class is never lower than what the scan implies
+
+    def test_prose_in_a_string_is_no_host(self):                                           # fix round 4, finding 3
+        import cmdline
+        judge = self.judge()
+        for text in ("adb connect flow", "see the adb connect flow in the docs", "adb pair flow code", "adb disconnect later", "adb -H none devices", "the adb -H option", "adb connect",
+                     "adb connect flow;adb pair step", "true;adb connect wizard"):
+            self.assertEqual(cmdline.string_adb_targets(text), [], text)
+        for cmd in (["git", "commit", "--title", "adb connect flow"], ["echo", "adb connect flow"], ["ssh", "h", "adb connect flow"], ["curl", "-sS", "--data", "adb -H none"]):
+            refusal = self.gate(judge, cmd, "mutate")
+            self.assertTrue(refusal is None or refusal["reason"] != "argv-out-of-scope", (cmd, refusal))
+        for text, found in (("adb connect evil.example.test", ["evil.example.test"]), ("adb connect localhost", ["localhost"]), ("adb connect LocalHost:5555", ["LocalHost:5555"]),
+                            ("adb connect 192.0.2.9", ["192.0.2.9"]), ("adb connect 192.0.2.9:5555", ["192.0.2.9:5555"]), ("adb -H [2001:db8::1] devices", ["[2001:db8::1]"]),
+                            ("adb -H 2001:db8::1 devices", ["2001:db8::1"]), ("adb connect host:5555", ["host:5555"]), ("adb pair evil.example.test:1 123456", ["evil.example.test:1"]),
+                            ("adb disconnect evil.example.test", ["evil.example.test"]), ("x;adb -Hevil.example.test devices", ["evil.example.test"]),
+                            ("adb -L tcp:evil:1 devices", ["evil:1"]), ("adb -s a.b devices", ["a.b"]), ("adb -s emulator-5554 devices", [])):
+            self.assertEqual(cmdline.string_adb_targets(text), found, text)
+        for cmd in (["ssh", "h", "adb connect evil.example.test:5555"], ["ssh", "h", "adb -H evil.example.test devices"], ["echo", "adb connect localhost"]):
+            refusal = self.gate(judge, cmd, "mutate")
+            self.assertEqual(refusal["reason"], "argv-out-of-scope", cmd)
+        self.assertEqual(cmdline.adb_option_targets(["adb", "connect", "flow"]), [(2, "flow")])         # as real words of a command line a host is a host, whatever it looks like
 
     def test_real_gate_refuses_what_changes_the_device_at_observe(self):          # fix round 1: observe is an allow-list of read-only forms
         judge = self.judge()

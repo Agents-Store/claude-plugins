@@ -73,16 +73,19 @@ writes an `action.refused` entry, when:
   other argument, `--latency-clear`, `poll`, `flush`, `--new-daily` and `set` included, is `mutate`), `pm list|path|dump`, `settings get`, `wm size|density`, `uiautomator dump`,
   `screencap`, `ps` or `id`; `active-scan` when
   `monkey` is a word of a `shell` string; `mutate` for everything else, an unknown subcommand and a `shell` or `logcat` string with `; | & < > $`, a backtick, a parenthesis, a
-  quote, a backslash or a line break. The options region of the command (every word before the first known subcommand, `server`, `nodaemon`, `persist` and `fork-server` included) is skipped, and a region that holds a word the reader has no row for (an unknown option, a glued `-sX`, an option without its value) is `mutate`. `maestro` is `mutate`; the emulator (`emulator`, `emulator-headless`, `emulator64-arm`, `qemu-system-...`; not the serial `emulator-5554`) is `observe` only with
+  quote, a backslash or a line break. The options before the command (`-s -t -H -P -L` with their value, `-a -d -e`) are skipped; a word the reader has no row for (an unknown option, `-p`, `--one-device`, `--reply-fd`, a glued `-sX`, an option without its value, `server`, `nodaemon`, `persist`, `fork-server`) is `mutate`, and so is a device-side word (`shell`, `exec-out`, `exec-in`, `emu`) that is not the command itself (`adb devices shell id`). `maestro` is `mutate`; the emulator (`emulator`, `emulator-headless`, `emulator64-arm`, `qemu-system-...`; not the serial `emulator-5554`) is `observe` only with
   no argument or with the options that print and exit (`-list-avds`, `-version`, `-accel-check`, `-help`, `-help-...`), and `mutate` for anything else, starting an AVD included;
   `mitmproxy`, `mitmdump` and `mitmweb` are `observe`. A tool name is also read inside a string argument, with its quote marks dropped and glued to a shell metacharacter
   (`true;'adb' shell monkey`): the string is cut at white space and at `; | & < > $`, a backtick, `( )`, a backslash and a line break, and every command of it is read (a
   distinctive scanner name anywhere, `adb` by its subcommand, `emulator` at a command position by its options; an ordinary word such as `cats` inside a string stays prose);
 - the decision is not allow (its own reason, `verdict` ask or deny);
-- the command line names a host that an `adb` command reaches, also inside a string argument (`ssh h "adb -H HOST devices"`; every command of the string is read), in the options region
-  of the command, which ends at the first known subcommand and which an unknown word or option never ends (`adb -p x -H HOST devices`) (`-H HOST` and `-HHOST`, `-L tcp:HOST:PORT` and `-Ltcp:HOST:PORT`, a `-s` serial that holds a dot or a colon,
-  the argument of `connect`, `disconnect` and `pair`, an inline `ANDROID_ADB_SERVER_SOCKET=tcp:HOST:PORT` or `ANDROID_ADB_SERVER_ADDRESS=HOST`) that the scope does not
-  allow for the declared class (`argv-out-of-scope`, like a URL; the host is judged as a bare host);
+- the command line names a host that an `adb` command reaches, also inside a string argument (`ssh h "adb -H HOST devices"`; every command of the string is read) (`-H HOST` and
+  `-HHOST`, `-L tcp:HOST:PORT` and `-Ltcp:HOST:PORT`, a `-s` serial that holds a dot or a colon, the word after `connect`, `disconnect` and `pair`, an inline
+  `ANDROID_ADB_SERVER_SOCKET=tcp:HOST:PORT` or `ANDROID_ADB_SERVER_ADDRESS=HOST`) that the scope does not allow for the declared class (`argv-out-of-scope`, like a URL; the host is
+  judged as a bare host). The scan runs through the words of an `adb` command up to the first device-side word (`shell`, `exec-out`, `exec-in`, `emu`). A value option (`-s -t -H -P -L -p
+  --one-device --reply-fd`, separate or glued) consumes its value whatever it is called, so `adb --one-device devices -H HOST shell id` reads `HOST`; a device-side word right after an option
+  nobody listed ends nothing, and `wait-for-*` is a subcommand like any other. Inside a string argument a `-H` value and a `connect`, `disconnect` or `pair` word count only when
+  they read like a host (a dot, a colon or `localhost`), so `--title "adb connect flow"` names none;
 - the command line names a URL or an IP literal that scope does not allow for the declared class
   (`argv-out-of-scope`; the refusal names `argument`, redacted, and `argument_reason`). A URL starts at
   `http://`, `https://`, `ws://` or `wss://`, in any case, anywhere in an argument (`-uhttp://host` too);
