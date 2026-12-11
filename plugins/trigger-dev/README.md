@@ -61,10 +61,10 @@ Each environment has its own secret key. The three per-environment variables hol
 
 ## Key Technologies
 
-- **Platform**: Trigger.dev v4 self-hosted (Docker or Helm), baseline server 4.4.4; reference CLI/SDK 4.9.4
+- **Platform**: Trigger.dev v4 self-hosted (Docker or Helm), baseline server 4.4.4; reference CLI/SDK 4.9.6
 - **SDK**: `@trigger.dev/sdk` (import from `@trigger.dev/sdk`)
 - **CLI**: `npx trigger.dev@latest` (dev, deploy, promote, env, runs, projects, report, mcp, install-mcp, skills, whoami, list-profiles, switch, update)
-- **MCP**: Official MCP server — 55 tools in CLI 4.9.4 (41 in 4.7.2); `--readonly` and `--dev-only` are flags of `trigger.dev mcp`; install it via `npx trigger.dev@latest install-mcp`
+- **MCP**: Official MCP server — 55 tools in CLI 4.9.6 (41 in 4.7.2); `--readonly` and `--dev-only` are flags of `trigger.dev mcp`; install it via `npx trigger.dev@latest install-mcp`
 - **React**: `@trigger.dev/react-hooks` (useRealtimeRun, useRealtimeStream)
 - **Agent skills**: `npx trigger.dev@latest skills` (5 official skills; `install-rules` is an alias) or `npx skills add triggerdotdev/skills`
 - **TRQL**: SQL-style query language over ClickHouse — tables `runs`, `metrics`, `llm_metrics`
@@ -86,5 +86,5 @@ Content built from official Trigger.dev documentation plus MCP tool-schema intro
 - https://trigger.dev/docs/ai/prompts — Managed prompts SDK
 - https://trigger.dev/docs/concurrency — Concurrency and named limits
 - https://github.com/triggerdotdev/skills — Official skills repository
-- MCP tool schemas — introspected from `npx trigger.dev@latest mcp` (41 tools in CLI 4.7.2) and the tool registry of the `trigger.dev` 4.9.4 package (55 tools)
-- `@trigger.dev/sdk`, `trigger.dev` and `@trigger.dev/build` 4.7.2 packages (docs ship inside `@trigger.dev/sdk`); `trigger.dev` and `@trigger.dev/sdk` 4.9.4 for the 2026-12 refresh
+- MCP tool schemas — introspected from `npx trigger.dev@latest mcp` (41 tools in CLI 4.7.2) and the tool registry of the `trigger.dev` 4.9.6 package (55 tools)
+- `@trigger.dev/sdk`, `trigger.dev` and `@trigger.dev/build` 4.7.2 packages (docs ship inside `@trigger.dev/sdk`); `trigger.dev` and `@trigger.dev/sdk` 4.9.6 for the 2026-12 refresh
