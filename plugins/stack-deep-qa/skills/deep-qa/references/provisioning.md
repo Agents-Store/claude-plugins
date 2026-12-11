@@ -66,10 +66,11 @@ an image only; mobsfscan (LGPL-3.0) is a hash-pinned package of a virtual enviro
   installed `package.json` version must equal the pin, or the install is discarded and exits 5.
 - Playwright browser: `playwright install chromium` with `PLAYWRIGHT_BROWSERS_PATH` set to the entry's own install
   folder. The pinned Playwright decides which Chromium build that is.
-- Python: `uv venv --python 3.12`, then `uv pip install --require-hashes --no-deps -r <requirements>`; the installed
-  version is read back. Without uv, when the interpreter that runs `provision.py` is the entry's `python` (major.minor),
+- Python: `uv venv --no-config --python 3.12`, then `uv pip install --no-config --require-hashes --no-deps --only-binary :all: -r
+  <requirements>`; the installed version is read back. The installer asks `uv --version` first: **uv 0.2.30 or newer** (the first release
+  with `--no-config`; an older one rejects it) takes this path. With an older uv, or none, when the interpreter that runs `provision.py` is the entry's `python` (major.minor),
   `python3 -m venv` and `pip install --require-hashes --no-deps -r <requirements>` do the same (a leased machine has no uv); with
-  another interpreter the install says so and exits 4. Both paths install wheels only (`--only-binary :all:`, so no source build runs and
+  another interpreter the install says so, names the minimum uv, and exits 4. Both paths install wheels only (`--only-binary :all:`, so no source build runs and
   no unpinned build requirement is fetched) and read no configuration of the user (`uv --no-config`, `pip --isolated`). The requirement
   sets of the mobile tools come from `uv pip compile --python-version 3.12 --generate-hashes --universal --no-header`; on 2026-12-11
   all three sets (`mobsfscan`, `mitmproxy`, `mitmproxy2swagger`) installed with exactly these flags with uv, and the two mobile sets with pip too, into a scratch

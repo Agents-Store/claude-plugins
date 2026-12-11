@@ -469,6 +469,8 @@ class Install(unittest.TestCase):
                 (Path(cwd) / "node_modules" / ".bin" / "playwright").write_text("")
             elif argv[-2:-1] == ["install"] or argv[-1] == "chromium":
                 (Path(env["PLAYWRIGHT_BROWSERS_PATH"]) / "chromium-1").mkdir(parents=True, exist_ok=True)
+            elif argv[1:] == ["--version"]:
+                return 0, "uv 0.9.11 (0123456789 2026-11-01)\n", ""
             elif argv[1:2] == ["venv"]:
                 Path(argv[-1]).mkdir(parents=True, exist_ok=True)
             elif argv[1:3] == ["pip", "install"]:
@@ -480,7 +482,7 @@ class Install(unittest.TestCase):
             for tool in ("web-node", "playwright-chromium", "mitmproxy2swagger"):
                 provision.main(["install", "--tool", tool, "--yes"], environ=caller)
         cache = self.tools_dir / ".cache"
-        installs = [(argv, env) for argv, env in seen if argv[0] in ("npm", str(uv)) or "install" in argv]
+        installs = [(argv, env) for argv, env in seen if (argv[0] in ("npm", str(uv)) or "install" in argv) and argv[1:] != ["--version"]]
         self.assertGreaterEqual(len(installs), 4)                         # npm ci, playwright install, uv venv, uv pip install
         for argv, env in installs:
             self.assertEqual(env["npm_config_cache"], str(cache / "npm"), argv)
@@ -1412,6 +1414,16 @@ class AndroidSdkInstall(unittest.TestCase):
         with_umlaut = (LICENCE_XML % "Terms \u00e4").encode("utf-8")
         self.assertEqual(len(provision.licence_digest(with_umlaut, ["android-sdk-license"])), 64)       # real UTF-8 is fine
 
+    def test_the_header_google_really_serves_passes_the_encoding_rule(self):
+        real_header = ("<?xml version='1.0' encoding='utf-8'?>\n<!--\n * Copyright (C) 2009 The Android Open Source Project\n-->\n"
+                       "<sdk:sdk-repository xmlns:sdk=\"x\"><license id=\"android-sdk-license\" type=\"text\">Terms</license></sdk:sdk-repository>")
+        self.assertEqual(provision.licence_digest(real_header.encode("utf-8"), ["android-sdk-license"]), hashlib.sha256(b"Terms").hexdigest())
+        for encoding in ("UTF-8", "utf8", "utf_8"):
+            xml = real_header.replace("utf-8", encoding).encode("utf-8")
+            self.assertEqual(len(provision.licence_digest(xml, ["android-sdk-license"])), 64, encoding)
+        with self.assertRaises(provision.IntegrityError):
+            provision.licence_digest(real_header.replace("utf-8", "iso-8859-1").encode("utf-8"), ["android-sdk-license"])
+
     def test_a_failed_reinstall_of_the_sdk_never_removes_the_fallback_image_or_anything_else(self):
         self.assertEqual(self.run_install("android-sdk", "--yes"), 0)
         self.assertEqual(self.run_install("android-image-34", "--yes"), 0)
@@ -1694,27 +1706,36 @@ class ReleaseZipsAndLinks(unittest.TestCase):
 
 
 class PypiVenvFallback(unittest.TestCase):
-    def installed_argv(self, with_uv):
+    def uv_runner(self, calls, uv_says="uv 0.9.11 (0123456789 2026-11-01)\n"):
+        def runner(argv, *, env=None, cwd=None, timeout=600.0):
+            calls.append((list(argv), dict(env or {})))
+            if argv[1:] == ["--version"]:
+                return 0, uv_says, ""
+            return 0, "12.3.1\n", ""
+        return runner
+
+    def installed_argv(self, with_uv, uv_says="uv 0.9.11 (0123456789 2026-11-01)\n", python="3.12"):
         calls = []
         env = dict(self.no_uv)
         if with_uv:
             uv = self.tools_dir / "uv"
             uv.write_text("#!/bin/sh\n")
             uv.chmod(0o755)
-        with mock.patch.object(provision, "RUNNER", lambda argv, **kw: calls.append(list(argv)) or (0, "12.3.1\n", "")), \
-                mock.patch.object(provision, "running_python", lambda: "3.12"):
-            provision.main(["install", "--tool", "mitmproxy", "--yes"], environ=env)
-        return calls
+        with mock.patch.object(provision, "RUNNER", self.uv_runner(calls, uv_says)), \
+                mock.patch.object(provision, "running_python", lambda: python):
+            code = provision.main(["install", "--tool", "mitmproxy", "--yes"], environ=env)
+        self.last_code = code
+        return [argv for argv, _env in calls], calls
 
     def test_pip_and_uv_install_wheels_only_and_read_no_configuration(self):
         for with_uv in (False, True):
-            calls = self.installed_argv(with_uv)
+            calls, _all = self.installed_argv(with_uv)
             install = [c for c in calls if "install" in c and "--require-hashes" in c][0]
             self.assertEqual(install[install.index("--only-binary") + 1], ":all:", with_uv)       # no source build, so no unpinned build requirement
             self.assertNotIn("--no-build-isolation", install)
             self.assertIn("--no-deps", install)
             if with_uv:
-                for argv in calls[:2]:
+                for argv in [c for c in calls if c[1:] != ["--version"]][:2]:
                     self.assertIn("--no-config", argv)                                                 # no uv.toml or pyproject of the user
             else:
                 self.assertIn("--isolated", install)                                                   # no pip.conf of the user, no PIP_* variable
@@ -1773,11 +1794,37 @@ class PypiVenvFallback(unittest.TestCase):
         self.assertEqual([p for p in self.tools_dir.rglob("*")], [])
 
     def test_uv_is_preferred_when_it_is_there(self):
-        uv = self.tools_dir / "uv"
-        uv.write_text("#!/bin/sh\n")
-        uv.chmod(0o755)
-        calls = []
-        with mock.patch.object(provision, "RUNNER", lambda argv, **kw: calls.append(list(argv)) or (0, "12.3.1\n", "")), \
-                mock.patch.object(provision, "running_python", lambda: "3.12"):
-            provision.main(["install", "--tool", "mitmproxy", "--yes"], environ=self.no_uv)
-        self.assertEqual(calls[0][:2], [str(uv), "venv"])
+        calls, _all = self.installed_argv(True)
+        uv = str(self.tools_dir / "uv")
+        self.assertEqual(calls[0], [uv, "--version"])
+        self.assertEqual(calls[1][:3], [uv, "venv", "--no-config"])
+
+    def test_an_older_uv_than_the_first_with_no_config_takes_the_venv_and_pip_path(self):
+        self.assertEqual(provision.MIN_UV, (0, 2, 30))
+        for says, label in (("uv 0.2.29 (abc 2024-07-01)\n", "just below"), ("uv 0.1.45\n", "much older"), ("not a version\n", "unreadable"), ("", "silent")):
+            self.tools_dir_clear()
+            calls, every = self.installed_argv(True, says)
+            self.assertEqual(self.last_code, 0, label)
+            uv = str(self.tools_dir / "uv")
+            self.assertEqual([c for c in calls if c[0] == uv], [[uv, "--version"]], label)         # uv is asked its version and nothing else
+            venv_python = str(provision.install_dir("mitmproxy", LOCK, self.no_uv) / ".venv/bin/python")
+            self.assertEqual(calls[1], [sys.executable, "-I", "-m", "venv", str(provision.install_dir("mitmproxy", LOCK, self.no_uv) / ".venv")], label)
+            pip = calls[2]
+            self.assertEqual(pip[:5], [venv_python, "-I", "-m", "pip", "install"], label)
+            for flag in ("--isolated", "--require-hashes", "--no-deps"):
+                self.assertIn(flag, pip, label)
+            self.assertEqual(pip[pip.index("--only-binary") + 1], ":all:", label)                # the same flags as without uv
+            self.assertEqual(every[0][1]["DO_NOT_TRACK"], "1", label)
+        for says in ("uv 0.2.30 (abc 2024-07-02)\n", "uv 0.2.31\n", "uv 1.0.0\n"):
+            self.tools_dir_clear()
+            calls, _all = self.installed_argv(True, says)
+            self.assertEqual(calls[1][:3], [str(self.tools_dir / "uv"), "venv", "--no-config"], says)
+
+    def test_an_older_uv_and_another_python_is_a_message_that_names_the_minimum_uv(self):
+        calls, _all = self.installed_argv(True, "uv 0.2.29\n", python="3.11")
+        self.assertEqual(self.last_code, 4)
+        err = sys.stderr.getvalue()
+        for needle in ("uv 0.2.29 is older than 0.2.30", "3.11", "3.12", "0.2.30 or newer"):
+            self.assertIn(needle, err)
+        self.assertEqual(calls, [[str(self.tools_dir / "uv"), "--version"]])                       # nothing was installed
+        self.assertEqual([p for p in (self.tools_dir / "mitmproxy").rglob("*")], [])

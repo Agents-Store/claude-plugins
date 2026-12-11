@@ -1299,21 +1299,37 @@ def running_python() -> str:
     return "%d.%d" % tuple(sys.version_info[:2])
 
 
-def _venv_steps(name: str, entry: dict, environ: Mapping[str, str], venv: Path, requirements: Path) -> Optional[List[List[str]]]:
-    """The two commands that build the virtual environment: uv's when `uv` is on the PATH; else, when the running interpreter is
-    the entry's `python` (major.minor), the standard library's `venv` and `pip --require-hashes` (a leased machine has no uv).
-    Both install wheels only (`--only-binary :all:`: no source build runs, so no unpinned build requirement is fetched) and read
-    no configuration file of the user (`uv --no-config`, `pip --isolated`). None, after a message that says what to do, when
-    neither can be done."""
+MIN_UV = (0, 2, 30)         # the first uv with `--no-config` (it replaced `--isolated` there); `--only-binary` is older still
+
+
+def _uv_version(uv: str, runner: Runner, env: Mapping[str, str]) -> Optional[Tuple[int, int, int]]:
+    """The version `uv --version` reports (`uv 0.9.11 (...)`), or None when it does not answer or answers something else."""
+    code, out, _err = runner([uv, "--version"], env=env, timeout=30.0)
+    found = re.match(r"uv (\d+)\.(\d+)\.(\d+)", out.strip()) if code == 0 else None
+    return tuple(int(part) for part in found.groups()) if found else None      # type: ignore[return-value]
+
+
+def _venv_steps(name: str, entry: dict, environ: Mapping[str, str], venv: Path, requirements: Path, runner: Runner,
+                env: Mapping[str, str]) -> Optional[List[List[str]]]:
+    """The two commands that build the virtual environment: uv's when `uv` is on the PATH and is at least `MIN_UV` (an older uv
+    rejects `--no-config`); else, when the running interpreter is the entry's `python` (major.minor), the standard library's `venv`
+    and `pip --require-hashes` (a leased machine has no uv). Both install wheels only (`--only-binary :all:`: no source build
+    runs, so no unpinned build requirement is fetched) and read no configuration file of the user (`uv --no-config`,
+    `pip --isolated`). None, after a message that says what to do, when neither can be done."""
     uv = shutil.which("uv", path=environ.get("PATH", os.defpath))
+    why = "uv is not installed"
     if uv is not None:
-        return [[uv, "venv", "--no-config", "--python", entry["python"], str(venv)],
-                [uv, "pip", "install", "--no-config", "--python", str(venv / "bin" / "python"), "--require-hashes", "--no-deps",
-                 "--only-binary", ":all:", "-r", str(requirements)]]
+        version = _uv_version(uv, runner, env)
+        if version is not None and version >= MIN_UV:
+            return [[uv, "venv", "--no-config", "--python", entry["python"], str(venv)],
+                    [uv, "pip", "install", "--no-config", "--python", str(venv / "bin" / "python"), "--require-hashes", "--no-deps",
+                     "--only-binary", ":all:", "-r", str(requirements)]]
+        why = "uv %s is older than %s or did not report its version" % (
+            ".".join(map(str, version)) if version else "?", ".".join(map(str, MIN_UV)))
     running = running_python()
     if running != entry["python"]:
-        _warn("%s: uv is not installed and this Python is %s, not the pinned %s: install uv from https://docs.astral.sh/uv/ "
-              "or run provision.py with python%s" % (name, running, entry["python"], entry["python"]))
+        _warn("%s: %s and this Python is %s, not the pinned %s: install uv %s or newer from https://docs.astral.sh/uv/ "
+              "or run provision.py with python%s" % (name, why, running, entry["python"], ".".join(map(str, MIN_UV)), entry["python"]))
         return None
     python = str(venv / "bin" / "python")
     return [[sys.executable, "-I", "-m", "venv", str(venv)],
@@ -1325,11 +1341,11 @@ def _install_pypi(name: str, entry: dict, lock: dict, environ: Mapping[str, str]
     directory = install_dir(name, lock, environ)
     venv = directory / ".venv"
     requirements = SKILL_DIR / _safe_relative(entry["requirements"])
-    steps = _venv_steps(name, entry, environ, venv, requirements)
+    env = _install_env(environ)
+    steps = _venv_steps(name, entry, environ, venv, requirements, runner, env)
     if steps is None:
         return 4
     directory.mkdir(parents=True, exist_ok=True)
-    env = _install_env(environ)
     for argv in steps:
         code, _out, err = runner(argv, env=env, cwd=str(directory), timeout=1800.0)
         if code != 0:

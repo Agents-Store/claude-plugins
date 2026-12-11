@@ -87,6 +87,11 @@ class PlanThreeRelease(unittest.TestCase):                                      
             self.assertRegex(README, r"(?m)^\|\s*" + pattern)
         self.assertRegex(FLAT_README, r"MobSF \(GPL-3\.0\) runs only as the pinned container, offline, never in the tree; mobsfscan \(LGPL-3\.0\)")
 
+    def test_the_docs_name_the_minimum_uv_that_provision_uses(self):
+        provisioning = " ".join((PLUGIN / "skills/deep-qa/references/provisioning.md").read_text(encoding="utf-8").split())
+        self.assertIn("uv 0.2.30 or newer", provisioning)
+        self.assertEqual(provision.MIN_UV, (0, 2, 30))
+
     def test_the_docs_say_why_the_plugin_never_runs_the_pinned_sdkmanager(self):
         provisioning = " ".join((PLUGIN / "skills/deep-qa/references/provisioning.md").read_text(encoding="utf-8").split())
         for needle in ("never runs `sdkmanager`", "writes no `licenses/` file", "`sdkmanager --list_installed` does list packages that were unzipped by hand",
