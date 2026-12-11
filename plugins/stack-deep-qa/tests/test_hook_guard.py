@@ -227,7 +227,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 85)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 87)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -1782,11 +1782,12 @@ class MobileTools(unittest.TestCase):                                           
                 "ssh -4oRemoteForward=1:2:3 host", "ssh -vvv -oLocalForward=1:2:3 host", "sshpass -p x ssh -L 1:2:3 host", "env A=1 ssh -R 1:2:3 host",
                 "timeout 60 ssh -D 1080 host", "ssh -L 1:2:3 host adb devices", "bash -c 'ssh -L 1:2:3 host'", "echo hi; ssh -R 1:2:3 host", "ssh -O forward -L 1:2:3 host",
                 "ssh -S sock -O forward -R 1:2:3 host", "/usr/bin/ssh -L 1:2:3 host", "SSH -L 1:2:3 host", "ssh.exe -L 1:2:3 host",
-                "ssh -Lx host", "ssh -L", "ssh -oProxyCommand")
+                "ssh -Lx host", "ssh -L", "ssh -oProxyCommand", "ssh -W host:22 jump", "ssh -Whost:22 jump", "ssh -NW h:1 jump", "ssh host -W h:1", "ssh -o Tunnel=yes host",
+                "ssh -oTunnel=point-to-point host", "ssh -o TunnelDevice=0:0 host", "ssh -o 'tunnel yes' host", "ssh -w any:any host")
     PLAIN = ("ssh host true", "ssh -p 2222 host", "ssh -J jump host true", "ssh -o BatchMode=yes host", "ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 host",
              "ssh -o ProxyJump=jump host", "ssh -i key -l user -p 22 host uptime", "ssh -o UserKnownHostsFile=x -o IdentitiesOnly=yes host", "ssh host ls -L", "ssh host 'ls -D 1'",
              "ssh host uptime -R", "ssh -4 -v host", "ssh -F cfg host", "ssh -Q cipher", "ssh-keygen -L -f k", "ssh-add -D", "scp -o BatchMode=yes a host:b", "ssh -o ForwardAgent=no host",
-             "ssh -o GatewayPorts=no host", "ssh -o ExitOnForwardFailure=yes host", "ssh -o 'Host x' host", "ssh -o ProxyCommandX=1 host", "ssh -o NoRemoteForward=1 host",
+             "ssh -o GatewayPorts=no host", "ssh -o ExitOnForwardFailure=yes host", "ssh -o 'Host x' host", "ssh -o ProxyCommandX=1 host", "ssh -o NoRemoteForward=1 host", "ssh -o TunnelX=1 host", "ssh -o NoTunnel=yes host", "ssh host ls -W",
              "echo ssh -L 1:2:3 host", "git commit -m 'use ssh -L'", "grep -n 'ssh -R' notes.md", "ssh -V", "ssh -G host")
 
     def test_ssh_forwards_ask(self):                                              # Review Focus 2: -L, -R, -D, -w, -o RemoteForward=..., ProxyCommand; plain `ssh host true` is silent
@@ -1829,7 +1830,7 @@ class MobileTools(unittest.TestCase):                                           
                 self.assertEqual(permission(decide_bash(command, cwd=cwd)), "ask", (command, cwd))
                 self.assertEqual(reason(decide_bash(command, cwd=cwd)), SCOPE_MESSAGE, command)
         for command in ("cat .deep-qa/leases.json", "ls .deep-qa/leases", "grep x .deep-qa/leases.json", "echo x > .deep-qa/leasesx", "echo x > .deep-qa/leases.json.txt",
-                        "echo x > .deep-qa/my-leases.json", "echo x > leases.json", "echo x > notes/leases/a", "cat .deep-qa/leases/key-abc"):
+                        "echo x > .deep-qa/my-leases.json", "echo x > leases.json", "echo x > notes/leases/a"):
             self.assertIsNone(decide_bash(command, cwd=self.plain), command)                  # reads of guarded state are not looked at: see the report
         for tool in ("Write", "Edit", "MultiEdit"):
             for path in (".deep-qa/leases.json", ".deep-qa/leases/key-abc", "/w/.deep-qa/leases/known_hosts", ".deep-qa/LEASES.JSON"):
@@ -1839,6 +1840,31 @@ class MobileTools(unittest.TestCase):                                           
         self.assertTrue(guard.path_is_guarded(".deep-qa/leases.json"))
         self.assertTrue(guard.path_is_guarded(".deep-qa/leases"))
         self.assertTrue(guard.path_is_guarded(".deep-qa/leases/key-abc"))
+
+    LEASE_FOLDER = ("cat ~/.local/state/deep-qa/leases/0123abcd/L1.env", "cat .deep-qa/leases/key-abc", "ls ~/.local/state/deep-qa/leases/", "less /h/.local/state/deep-qa/leases/h/x.env",
+                    "cp ~/.local/state/deep-qa/leases/h/x.env /tmp/x", "grep -r KEY ~/.local/state/deep-qa/leases/", "head $XDG_STATE_HOME/deep-qa/leases/h/x.env",
+                    "cat ${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases/h/x.env", "cat '~/.local/state/deep-qa/leases/h/x.env'", "cat ~/.LOCAL/STATE/Deep-QA/Leases/h/x.env",
+                    "echo x > ~/.local/state/deep-qa/leases/h/x.env", "rm ~/.local/state/deep-qa/leases/h/x.env",
+                    "bash -c 'cat ~/.local/state/deep-qa/leases/h/x.env'", "echo a; cat /s/deep-qa/leases/h/x.env", "cat /s/deep-qa/leases/h/x.env | tail", "env A=1 cat /s/deep-qa/leases/x",
+                    "python3 -c \"print(open('/s/deep-qa/leases/h/x.env').read())\"", "ssh host cat /s/deep-qa/leases/x", "docker run -v /s/deep-qa/leases/h:/k img",
+                    "echo 'cat /s/deep-qa/leases/h/x.env' | sh", "cat <<EOF\n/s/deep-qa/leases/h/x.env\nEOF", "python3 qa_guard.py run --target app:x --class observe --run R -- cat /s/deep-qa/leases/x")
+    LEASE_QUIET = ("ls ~/.local/state/deep-qa", "cat ~/.local/state/deep-qa/other/x", "cat ~/.local/state/deep-qa/leases", "cat ~/.local/state/other-deep-qa/leasesx/x",
+                   "cat ~/.local/state/deep-qa/lease/x", "cat docs/leases/x", "echo deep-qa leases", "python3 lease.py status --run R", "python3 lease.py --root . sweep")
+
+    def test_the_lease_key_folder_asks_in_every_folder_for_a_read_or_a_write(self):             # fix round 1: the key file lives outside the project now
+        for command in self.LEASE_FOLDER:
+            for cwd in (None, self.plain, self.sub, self.root):
+                out = decide_bash(command, cwd=cwd)
+                self.assertEqual(permission(out), "ask", (command, cwd))
+                self.assertIn(reason(out), (guard.LEASE_KEY_MESSAGE, SCOPE_MESSAGE, DENY_MESSAGE.format("x")), (command, cwd))
+        for command in ("cat ~/.local/state/deep-qa/leases/0123abcd/L1.env", "cat .deep-qa/leases/key-abc", "head $XDG_STATE_HOME/deep-qa/leases/h/x.env"):
+            self.assertEqual(reason(decide_bash(command, cwd=self.plain)), guard.LEASE_KEY_MESSAGE, command)
+        for command in self.LEASE_QUIET:
+            for cwd in (None, self.plain, self.root):
+                self.assertIsNone(decide_bash(command, cwd=cwd), (command, cwd))
+        self.assertEqual(reason(decide_bash("echo x > ~/.local/state/deep-qa/leases/h/x.env", cwd=self.plain)), guard.LEASE_KEY_MESSAGE)
+        self.assertEqual(reason(decide_bash("echo x > .deep-qa/leases/h/x.env", cwd=self.plain)), SCOPE_MESSAGE)             # the project's own state folder keeps its message
+        self.assertEqual(reason(decide_bash("nuclei -u x; cat /s/deep-qa/leases/x", cwd=self.plain)), DENY_MESSAGE.format("nuclei"))
 
     def test_a_link_into_the_leases_folder_asks(self):
         import os as _os
@@ -1897,6 +1923,13 @@ class MobileHookTime(unittest.TestCase):                                        
             "leases words": "rm " + ".deep-qa/leases/key " * (size // 20),
             "ssh remote adb string": "ssh host '" + "adb shell id; " * (size // 14) + "'",
             "quoted adb": "echo " + "'adb shell pm clear x' " * (size // 22),
+            "lease folder words": "cat " + "/s/deep-qa/leases/h/x.env " * (size // 26),
+            "lease folder one long word": "cat " + "a/" * (size // 2 - 30) + "deep-qa/leases/x",
+            "ssh many -W": "ssh " + "-W h:1 " * (size // 7) + "host",
+            "ssh many -o Tunnel": "ssh " + "-o Tunnel=yes " * (size // 14) + "host",
+            "adb logcat many flags": "adb logcat " + "-d " * (size // 3),
+            "adb dumpsys battery words": "adb shell dumpsys battery " + "x " * (size // 2),
+            "string cut at metacharacters": "ssh host '" + "true;adb shell id;" * (size // 17) + "'",
         }
         for name, command in shapes.items():
             for cwd in (None, root):

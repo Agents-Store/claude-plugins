@@ -1,7 +1,7 @@
 """Reading a command line: what to hide in a log line and which targets it names.
 
 Standard library only. `redact_argv` returns a copy of an argument vector that is safe to write down,
-`argv_targets` lists every URL or IP literal the vector names, and `guard_recursion` spots a wrapped
+`argv_targets` lists every URL or IP literal the vector names, and the adb server a word names (`tcp:HOST:PORT`), and `guard_recursion` spots a wrapped
 call of the guard itself. `qa_guard` re-exports these under their old names.
 """
 from __future__ import annotations
@@ -116,6 +116,27 @@ def candidates(arg: str) -> List[str]:
     return found
 
 
+# An adb server named on the command line: `-L tcp:HOST:PORT`, or an inline `ANDROID_ADB_SERVER_ADDRESS=HOST` / `ANDROID_ADB_SERVER_SOCKET=tcp:HOST:PORT`.
+_TCP_RE = re.compile(r"tcp:((?:\[[0-9A-Fa-f:.]{1,64}\]|[A-Za-z0-9._-]{1,255})):([0-9]{1,5})")
+_ADB_SERVER_ENV = ("ANDROID_ADB_SERVER_ADDRESS=", "ANDROID_ADB_SERVER_SOCKET=")
+
+
+def adb_server_targets(arg: str) -> List[str]:
+    """The `HOST:PORT` (or the host alone) of the adb server a command-line word names, else an empty list: a whole word `tcp:HOST:PORT`, the value of an inline
+    `ANDROID_ADB_SERVER_SOCKET=` (`tcp:HOST:PORT`) and of `ANDROID_ADB_SERVER_ADDRESS=` (a host). Such a host is a bare name that the URL and IP-literal rules do not see."""
+    if len(arg) > 300:
+        return []
+    value = arg
+    for prefix in _ADB_SERVER_ENV:
+        if arg.startswith(prefix):
+            value = arg[len(prefix):]
+            if prefix.endswith("ADDRESS=") and value:
+                return [value]
+            break
+    match = _TCP_RE.fullmatch(value)
+    return ["%s:%s" % (match.group(1), match.group(2))] if match is not None else []
+
+
 def argv_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
     """Every URL or IP literal the command line names, with the index of the argument that holds it.
 
@@ -132,6 +153,8 @@ def argv_targets(cmd: Sequence[str]) -> List[Tuple[int, str]]:
     for index, arg in enumerate(cmd):
         for candidate in candidates(arg):
             add(index, candidate)
+        for server in adb_server_targets(arg):
+            add(index, server)
         tail = arg[-_IP_LITERAL_CHARS:]
         if len(arg) <= _IP_LITERAL_CHARS and is_ip_literal(arg):
             add(index, arg)

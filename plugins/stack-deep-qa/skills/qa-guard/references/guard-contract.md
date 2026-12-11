@@ -64,12 +64,20 @@ writes an `action.refused` entry, when:
   driver's Node process, where `fetch` and `require` exist, so the browser's route list, WebSocket handler and resolver rule do not
   govern what they send;
 - the tool needs a higher class than declared (`class-too-low`; the refusal names `required_class`). `adb` is classed by its subcommand
-  (`tools.adb_class`): `observe` for `devices`, `get-state`, `get-serialno`, `version`, `logcat`, `pull` and a plain `shell` or `exec-out` of
-  `getprop`, `dumpsys`, `pm list|path|dump`, `settings get`, `wm size|density`, `uiautomator dump`, `screencap`, `ps` or `id`; `active-scan` when `monkey`
-  is a word of a `shell` string; `mutate` for everything else, an unknown subcommand and a `shell` string with `; | & < > $`, a backtick, a parenthesis,
-  a backslash or a line break. The global options `-s -t -H -P -L` (with a value) and `-a -d -e` are skipped. `maestro` is `mutate`; `emulator`,
-  `mitmproxy`, `mitmdump` and `mitmweb` are `observe`;
+  (`tools.adb_class`), and `observe` is an allow-list of read-only forms: `devices`, `get-state`, `get-serialno`, `version`, `pull`, `logcat` with read flags only
+  (`-d -D -g -L -S -B -w -C -s`, `-v -b -t -T -m -e` with a value, `--format= --buffer= --pid= --uid= --tail= --max-count= --regex=`, and filter specs such as `*:S`; `-c`, `-G`, `-f`,
+  `-r`, `-n`, `-P`, `-p`, `--clear`, `--buffer-size`, `--file`, `--rotate-kbytes`, `--rotate-count`, `--prune` and any flag not listed are `mutate`), and a plain `shell` or `exec-out`
+  of `getprop`, `dumpsys` (alone, `-l`, or one of package, activity, window, meminfo, battery, display, input_method, connectivity, wifi, telephony.registry, notification,
+  power, usagestats, netstats, procstats, gfxinfo, cpuinfo, diskstats, alarm, location, account, appops, user, batterystats or SurfaceFlinger, with no argument that starts like
+  `set`, `reset`, `unplug`, `force`, `unforce`, `step`, `enable`, `disable`, `write`, `clear`, `delete`, `remove`, `kill`, `start`, `stop`, `add`, `suspend`, `run`, `trigger`,
+  `override`, `tick`, `reload`, `restart` or `trim`), `pm list|path|dump`, `settings get`, `wm size|density`, `uiautomator dump`, `screencap`, `ps` or `id`; `active-scan` when
+  `monkey` is a word of a `shell` string; `mutate` for everything else, an unknown subcommand and a `shell` or `logcat` string with `; | & < > $`, a backtick, a parenthesis, a
+  quote, a backslash or a line break. The global options `-s -t -H -P -L` (with a value) and `-a -d -e` are skipped. `maestro` is `mutate`; `emulator` is `observe`, and `mutate`
+  with `-wipe-data` or `-writable-system`; `mitmproxy`, `mitmdump` and `mitmweb` are `observe`. A tool name is also read inside a string argument and glued to a shell
+  metacharacter (`true;adb shell monkey`): the string is cut at white space and at `; | & < > $`, a backtick, `( )` and a backslash;
 - the decision is not allow (its own reason, `verdict` ask or deny);
+- the command line names an adb server (`-L tcp:HOST:PORT`, an inline `ANDROID_ADB_SERVER_SOCKET=tcp:HOST:PORT` or `ANDROID_ADB_SERVER_ADDRESS=HOST`) that the scope does not
+  allow for the declared class (`argv-out-of-scope`, like a URL);
 - the command line names a URL or an IP literal that scope does not allow for the declared class
   (`argv-out-of-scope`; the refusal names `argument`, redacted, and `argument_reason`). A URL starts at
   `http://`, `https://`, `ws://` or `wss://`, in any case, anywhere in an argument (`-uhttp://host` too);

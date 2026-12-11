@@ -6,7 +6,7 @@ sanctioned way) and asks the human before a change to the QA scope, an approval,
 proof or the rate-limit buckets, before a `--yes` that installs, downloads or writes into the project, and before a browser driver that is
 started outside the guard in a project under test. The mobile developer tools (`adb`, `emulator`, `maestro`, the mitmproxy family) and an `ssh` with a
 tunnel option are asked about in the same place and never denied; writes to `.deep-qa/leases.json` and `.deep-qa/leases/` ask everywhere, and so does
-`lease.py create --yes`.
+`lease.py create --yes`; so does any command word that names `deep-qa/leases/`, the folder of the lease key files, for a read as well as a write.
 It reads command text only. It is a defence against the agent's own mistakes and against injected
 instructions, not a sandbox: a command built at run time (a variable, a script written to disk,
 `xargs`, `eval`) is not seen.
@@ -90,6 +90,7 @@ CONSENT_MESSAGE = ("stack-deep-qa: --yes is the human's consent to install, down
 DRIVER_MESSAGE = "stack-deep-qa: drive the browser through qa_guard.py run, so scope, rate limit and ledger apply."
 DEVICE_MESSAGE = "stack-deep-qa: run adb, maestro, the emulator or mitmproxy on the app through qa_guard.py run, so scope, rate limit and ledger apply."
 TUNNEL_MESSAGE = "stack-deep-qa: this ssh command opens a tunnel or runs a local command; only the human confirms it."
+LEASE_KEY_MESSAGE = "stack-deep-qa: this command names the folder of the lease key files; only lease.py handles them, and the human confirms anything else."
 TOO_LONG_MESSAGE = "stack-deep-qa: this command is too long to read; confirm it does not run a scanner around the guard."
 TOO_COMPLEX_MESSAGE = ("stack-deep-qa: this command was too complex to read in time; confirm it does not run a scanner "
                        "around the guard.")
@@ -316,9 +317,9 @@ _KUBECTL_WORDS = frozenset(("exec", "run", "debug", "attach", "create", "rsh"))
 _URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _SSH_VALUE = frozenset(("-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p",
                         "-Q", "-R", "-S", "-W", "-w"))
-_SSH_FORWARD_OPTIONS = frozenset(("-L", "-R", "-D", "-w"))               # a tunnel to or from this machine
+_SSH_FORWARD_OPTIONS = frozenset(("-L", "-R", "-D", "-w", "-W"))          # a tunnel to or from this machine (`-W` forwards standard input and output)
 # `-o KEY=value` or `-o "KEY value"` of a setting that opens a tunnel or runs a local command (ssh_config keywords are case-insensitive)
-_SSH_FORWARD_SETTING_RE = re.compile(r"\s*(?:ProxyCommand|LocalCommand|PermitLocalCommand|RemoteForward|LocalForward|DynamicForward)(?![A-Za-z0-9_])", re.IGNORECASE)
+_SSH_FORWARD_SETTING_RE = re.compile(r"\s*(?:ProxyCommand|LocalCommand|PermitLocalCommand|RemoteForward|LocalForward|DynamicForward|Tunnel|TunnelDevice)(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
 def _ssh_forwards(options: List[Tuple[str, Optional[str], int, int]]) -> bool:
@@ -1788,6 +1789,14 @@ def _runs_driver(p: _Peel) -> bool:
     return bool(p.words) and _DRIVER_PACKAGE_RE.fullmatch(p.words[0]) is not None
 
 
+_LEASE_FOLDER = "deep-qa/leases/"      # the deadline's key files: `${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases/<hash>/<id>.env`, and the project's own `.deep-qa/leases/`
+
+
+def _names_lease_folder(text: str) -> bool:
+    """Whether `text` holds the path of the folder of the lease key files, as a path or inside a longer word (`$XDG_STATE_HOME/deep-qa/leases/x.env`)."""
+    return _LEASE_FOLDER in text.lower().replace("\\", "/")
+
+
 def _runs_dev_tool(p: _Peel) -> bool:
     """Whether a segment runs `adb`, `emulator`, `maestro`, `mitmproxy`, `mitmdump` or `mitmweb` (by its program, or the image of a container)."""
     return p.name in DEV_TOOLS or p.image in DEV_TOOLS or p.dev_name
@@ -1853,6 +1862,8 @@ def _decide_scanned(event: Dict[str, object], scan: _Scan) -> Optional[Dict[str,
             return _output("ask", SCOPE_MESSAGE)
     except (_TooComplex, _Deadline):                 # the links of the command could not be judged within their bounds
         return _output("ask", TOO_COMPLEX_MESSAGE)
+    if any(_names_lease_folder(word) for words in scan.segments for word in words) or any(_names_lease_folder(text) for text in scan.unreadable):
+        return _output("ask", LEASE_KEY_MESSAGE)                  # read or write, in every folder: nothing legitimate names it, `lease.py` handles it from Python
     if scan.scanner_line or any(_names_a_scanner(text) for text in scan.unreadable) or any(peel.suspect for peel in scan.peels):
         return _output("ask", UNREADABLE_MESSAGE)
     if scan.consent_line or any(_consent_command(peel) for peel in scan.peels):

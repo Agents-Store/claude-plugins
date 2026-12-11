@@ -695,6 +695,9 @@ class AdbClasses(unittest.TestCase):                                            
                ["shell", "settings", "get", "global", "http_proxy"], ["shell", "wm", "size"], ["shell", "wm", "density"],
                ["shell", "uiautomator", "dump", "/sdcard/ui.xml"], ["shell", "screencap", "-p", "/sdcard/s.png"], ["shell", "ps", "-A"], ["shell", "id"],
                ["exec-out", "screencap", "-p"], ["exec-out", "getprop"], ["shell", "getprop ro.product.model"], ["shell", "pm list packages -3"],
+               ["logcat"], ["logcat", "-d", "-v", "brief"], ["logcat", "-b", "crash", "-t", "50"], ["logcat", "-d", "*:S", "MyTag:V"], ["logcat", "--pid=123", "-d"], ["logcat", "-g"],
+               ["logcat", "-d", "-e", "error"], ["logcat", "--format=threadtime", "-m", "20"], ["shell", "dumpsys"], ["shell", "dumpsys", "-l"], ["shell", "dumpsys", "battery"],
+               ["shell", "dumpsys", "meminfo", "com.example.shop"], ["shell", "dumpsys window displays"], ["shell", "dumpsys", "activity", "activities"],
                [])                                                                    # bare `adb` only prints its usage: the table's floor
     MUTATE = (["install", "app.apk"], ["install", "-r", "app.apk"], ["uninstall", "com.example.shop"], ["push", "a", "/sdcard/a"], ["reverse", "tcp:1", "tcp:1"],
               ["forward", "tcp:1", "tcp:1"], ["root"], ["connect", "192.0.2.1:5555"], ["reboot"], ["emu", "kill"], ["kill-server"],
@@ -702,7 +705,15 @@ class AdbClasses(unittest.TestCase):                                            
               ["shell", "settings", "put", "global", "http_proxy", "x"], ["shell", "wm", "size", "800x600"], ["shell", "wm", "size", "reset"],
               ["shell", "wm", "density", "320"], ["shell"], ["shell", "-t", "id"], ["exec-out", "run-as", "x"], ["unknown-subcommand"], ["frobnicate", "devices"],
               ["devices;", "rm"], ["DEVICES"], ["shell", "su", "0", "id"], ["shell", "cmd", "package", "list"], ["shell", "pm"], ["shell", "settings"],
-              ["shell", "uiautomator", "runtest", "x"])
+              ["shell", "uiautomator", "runtest", "x"],
+              ["logcat", "-c"], ["logcat", "-d", "-c"], ["logcat", "-G", "1M"], ["logcat", "-f", "/sdcard/x"], ["logcat", "-r", "1"], ["logcat", "-n", "2"], ["logcat", "-P", "x"],
+              ["logcat", "-p"], ["logcat", "--clear"], ["logcat", "--buffer-size=1M"], ["logcat", "--buffer-size", "1M"], ["logcat", "--file=x"], ["logcat", "--rotate-kbytes=1"],
+              ["logcat", "--rotate-count=1"], ["logcat", "--prune=x"], ["logcat", "-v"], ["logcat", "-x"], ["logcat", "-d", ";pm clear x"], ["logcat", "-d", "x&&id"],
+              ["logcat", "-b", "$(id)"], ["logcat", "-d", "'x'"], ["logcat", "--help"],
+              ["shell", "dumpsys", "battery", "set", "level", "5"], ["shell", "dumpsys", "battery", "reset"], ["shell", "dumpsys", "battery", "unplug"],
+              ["shell", "dumpsys battery set level 5"], ["shell", "dumpsys", "deviceidle", "force-idle"], ["shell", "dumpsys", "deviceidle"], ["shell", "dumpsys", "unknown"],
+              ["shell", "dumpsys", "-t", "5", "package", "x"], ["shell", "dumpsys", "activity", "clear-debug-app"], ["shell", "dumpsys", "package", "--reset"],
+              ["shell", "dumpsys", "window", "--Disable-x"], ["shell", "dumpsys", "battery", "UNPLUG"], ["shell", "dumpsys", "jobscheduler", "run", "x"])
 
     def test_adb_class_table(self):                                             # the observe list, monkey -> active-scan, install/input/am/pm clear/push/reverse/root -> mutate
         for words in self.OBSERVE:
@@ -745,6 +756,13 @@ class AdbClasses(unittest.TestCase):                                            
                  ("sdk/platform-tools/adb", "frobnicate"): "mutate", ("ADB.EXE", "reverse", "tcp:1", "tcp:1"): "mutate",
                  ("xargs", "adb", "shell", "input"): "mutate", ("find", ".", "-exec", "adb", "push", "{}", "/sdcard", ";"): "mutate",
                  ("ssh", "host", "adb", "shell", "pm", "clear", "x"): "mutate", ("ssh", "host", "adb shell monkey -p x 1"): "active-scan",
+                 ("ssh", "host", "true;adb shell monkey -p x 1"): "active-scan", ("ssh", "host", "x&adb shell pm clear y"): "mutate",
+                 ("ssh", "host", "true;adb shell getprop x"): "observe",
+                 ("ssh", "host", "adb devices;x"): "mutate", ("sh", "-c", "echo a ; adb devices`"): "mutate", ("ssh", "host", "adb devices"): "observe", ("ssh", "host", "adb shell getprop x;pm clear y"): "mutate",
+                 ("ssh", "host", "echo $(adb shell pm clear x)"): "mutate", ("ssh", "host", "a|adb logcat -c"): "mutate", ("ssh", "host", "true;nuclei -u x"): "active-scan",
+                 ("ssh", "host", "x;nmap y"): "active-scan", ("ssh", "host", "`sqlmap -u x`"): "exploit", ("sh", "-c", "true;maestro test f"): "mutate",
+                 ("emulator", "-wipe-data"): "mutate", ("emulator", "-avd", "x", "-writable-system"): "mutate", ("sudo", "-n", "emulator", "-wipe-data", "-avd", "x"): "mutate",
+                 ("emulator", "--wipe-data"): "mutate", ("docker", "run", "img", "emulator", "-wipe-data"): "mutate", ("emulator", "-avd", "x", "-no-window"): "observe",
                  ("adb",): "observe", ("maestro", "test", "flow.yaml"): "mutate", ("emulator", "-avd", "x"): "observe",
                  ("mitmdump", "--listen-host", "192.0.2.1"): "observe", ("mitmproxy",): "observe", ("mitmweb",): "observe"}
         for argv, cls in cases.items():
@@ -792,7 +810,9 @@ class AdbClasses(unittest.TestCase):                                            
     def test_adb_class_is_linear(self):
         size = 1 << 20
         for words in (["shell"] + ["id"] * (size // 3), ["shell", "id;" * (size // 3)], ["-s", "x"] * (size // 6) + ["devices"], ["shell", "getprop " * (size // 8)],
-                      ["shell", "m'o'" * (size // 4) + "nkey"], ["shell", "\\" * size]):
+                      ["shell", "m'o'" * (size // 4) + "nkey"], ["shell", "\\" * size], ["logcat"] + ["-d"] * (size // 3), ["logcat", "-d"] + ["*:S"] * (size // 4),
+                      ["shell", "dumpsys battery " + "x " * (size // 2)], ["shell", "dumpsys"] + ["package"] * (size // 8), ["shell", ";" * size],
+                      ["shell", "a;adb shell " * (size // 12)], ["emulator"] * (size // 9)):
             start = time.process_time()
             tools.adb_class(words)
             self.assertLess(time.process_time() - start, 5.0, words[:2])

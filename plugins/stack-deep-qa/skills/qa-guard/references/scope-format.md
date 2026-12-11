@@ -83,7 +83,7 @@ A target has these keys, and no others:
 | `rate` | optional `{rps, burst}`: tokens per second and bucket size; default `2` and `5` |
 | `ownership` | optional `{method, token}`; method `well-known` or `dns`, token at least 8 characters |
 | `platform` | `app` targets only, optional: `android` or `ios` |
-| `backends` | `app` targets only, optional: the origins the app talks to (`scheme://host[:port]`, nothing else; `${VAR}` allowed). Each must be covered by a `host` target of the scope (any scheme and port of that host) or share the scheme, host and port of a `url` target, else the app target is dropped and the scope is invalid |
+| `backends` | `app` targets only, optional: the origins the app talks to (`scheme://host[:port]`, nothing else, kept without a trailing slash; `${VAR}` allowed). Each must be covered by a `host` target of the scope (any scheme and port of that host) or share the scheme, host and port of a `url` target, else the app target is dropped and the scope is invalid |
 
 ## Kinds and matching
 

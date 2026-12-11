@@ -1142,9 +1142,6 @@ class Docs(unittest.TestCase):
             self.assertIn("`%s`" % event, contract, event)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class MobileGate(unittest.TestCase):                                              # plan 4, task 6: the real gate, no fake judge
     def judge(self):
@@ -1170,6 +1167,40 @@ class MobileGate(unittest.TestCase):                                            
         loopback = self.gate(judge, ["mitmdump", "--listen-host", "127.0.0.1"], "active-scan", target="127.0.0.1")
         self.assertEqual(loopback["reason"], "class-not-allowed")
 
+    def test_an_adb_server_named_on_the_command_line_is_judged_as_a_target(self):       # fix round 1: `-L tcp:HOST:PORT` and the inline server variables
+        judge = self.judge()
+        loop = "127.0.0.1"
+        for cmd in (["adb", "-L", "tcp:%s:%d" % (loop, 5000 + 37), "start-server"], ["env", "ANDROID_ADB_SERVER_ADDRESS=" + loop, "adb", "devices"],
+                    ["env", "ANDROID_ADB_SERVER_SOCKET=tcp:%s:%d" % (loop, 5000 + 37), "adb", "devices"], ["adb", "reverse", "tcp:8080", "tcp:8080"],
+                    ["adb", "forward", "tcp:1", "tcp:2"], ["ANDROID_ADB_SERVER_ADDRESS=" + loop, "adb", "devices"]):
+            self.assertIsNone(self.gate(judge, cmd, "mutate"), cmd)
+        for cmd, argument in ((["adb", "-L", "tcp:192.0.2.9:5037", "devices"], "192.0.2.9:5037"),
+                              (["adb", "-L", "tcp:evil.example.test:5037", "devices"], "evil.example.test:5037"),
+                              (["env", "ANDROID_ADB_SERVER_ADDRESS=evil.example.test", "adb", "devices"], "evil.example.test"),
+                              (["env", "ANDROID_ADB_SERVER_SOCKET=tcp:evil.example.test:5037", "adb", "devices"], "evil.example.test:5037"),
+                              (["adb", "-L", "tcp:[2001:db8::1]:5037", "devices"], "[2001:db8::1]:5037"),
+                              (["adb", "-L", "tcp:localhost:%d" % 5037, "devices"], "localhost:%d" % 5037)):          # the android draft names 127.0.0.1, not `localhost`
+            refusal = self.gate(judge, cmd, "observe")
+            self.assertEqual((refusal["reason"], refusal["argument"]), ("argv-out-of-scope", argument), cmd)
+        import cmdline
+        self.assertEqual(cmdline.adb_server_targets("tcp:host.example.test:5037"), ["host.example.test:5037"])
+        for word in ("tcp:8080", "tcp:", "tcp:a:b", "xtcp:a:1", "http://a:1", "ANDROID_ADB_SERVER_SOCKET=unix:x", "ANDROID_ADB_SERVER_ADDRESS=", "-L", "tcp:a:123456", "tcp:" + "a" * 300 + ":1"):
+            self.assertEqual(cmdline.adb_server_targets(word), [], word)
+
+    def test_real_gate_refuses_what_changes_the_device_at_observe(self):          # fix round 1: observe is an allow-list of read-only forms
+        judge = self.judge()
+        serial = ["adb", "-s", "emulator-5554"]
+        for cmd in (serial + ["logcat", "-c"], serial + ["logcat", "-G", "1M"], serial + ["shell", "dumpsys", "battery", "set", "level", "5"],
+                    serial + ["shell", "dumpsys", "deviceidle", "force-idle"], ["emulator", "-avd", "pixel", "-wipe-data"]):
+            refusal = self.gate(judge, cmd, "observe")
+            self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"), cmd)
+            self.assertIsNone(self.gate(judge, cmd, "mutate"), cmd)
+        for cmd in (serial + ["logcat", "-d", "-v", "brief"], serial + ["shell", "dumpsys", "battery"], serial + ["shell", "dumpsys", "meminfo", "com.example.shop"],
+                    ["emulator", "-avd", "pixel", "-no-window"]):
+            self.assertIsNone(self.gate(judge, cmd, "observe"), cmd)
+        refusal = self.gate(judge, ["ssh", "host", "true;adb shell monkey -p x 1"], "mutate")      # a tool glued to a metacharacter inside a string is read
+        self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "active-scan"))
+
     def test_real_gate_classes_adb_and_maestro_by_what_they_do(self):
         judge = self.judge()
         serial = ["adb", "-s", "emulator-5554"]
@@ -1187,3 +1218,7 @@ class MobileGate(unittest.TestCase):                                            
         self.assertIsNone(self.gate(judge, serial + ["shell", "monkey", "-p", "com.example.shop", "5"], "active-scan"))   # the draft app target allows it (ruling PF-C4)
         self.assertEqual(self.gate(judge, serial + ["shell", "monkey", "-p", "x", "5"], "exploit")["reason"], "class-not-allowed")
         self.assertEqual(self.gate(judge, serial + ["devices"], "observe", target="app:com.example.other")["reason"], "out-of-scope")
+
+
+if __name__ == "__main__":
+    unittest.main()

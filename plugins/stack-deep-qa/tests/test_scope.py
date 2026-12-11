@@ -365,6 +365,10 @@ class AppTargets(unittest.TestCase):                                            
         self.assertEqual((ios.errors, next(t for t in ios.targets if t.id == "app").platform), ((), "ios"))
         bare = self.scope_with("")
         self.assertEqual(next(t for t in bare.targets if t.id == "app").backends, ())
+        slash = self.scope_with("    backends: [\"https://shop.example.test/\", \"https://staging.example.test:8443/\"]\n")
+        self.assertEqual(slash.errors[:1], ("targets (app): backend https://staging.example.test:8443 is not covered by a url or host target of the scope",))
+        self.assertEqual(next(t for t in self.scope_with("    backends: [\"https://shop.example.test/\"]\n").targets if t.id == "app").backends,
+                         ("https://shop.example.test",))                       # an origin is stored without its trailing slash
         self.assertIsNone(next(t for t in bare.targets if t.id == "app").platform)
         self.assertEqual(next(t for t in self.scope_with("    backends: []\n").targets if t.id == "app").backends, ())
         for extra in ("    platform: windows\n", "    platform: Android\n", "    platform: [android]\n", "    platform: \"\"\n",

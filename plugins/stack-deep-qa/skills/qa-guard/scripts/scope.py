@@ -245,7 +245,7 @@ def _parse_backend(entry: Any, environ: Mapping[str, str], problems: List[str], 
     except TargetError as exc:
         problems.append("%s: %s" % (label, exc))
         return None
-    return resolved
+    return resolved[:-1] if resolved.endswith("/") else resolved       # an origin is kept without its trailing slash
 
 
 def _parse_app_fields(raw: Dict[str, Any], kind: Any, environ: Mapping[str, str], problems: List[str]) -> Tuple[Optional[str], Tuple[str, ...]]:

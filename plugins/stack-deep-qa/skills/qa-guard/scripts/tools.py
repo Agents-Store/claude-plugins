@@ -760,13 +760,34 @@ def command_names(argv: Sequence[str]) -> List[str]:
 # `adb` global options: those that take a value, and the plain flags that choose a device or a server and change no class.
 _ADB_VALUE = frozenset(("-s", "-t", "-H", "-P", "-L"))
 _ADB_FLAGS = frozenset(("-a", "-d", "-e", "--exit-on-write-error"))
-_ADB_OBSERVE = frozenset(("devices", "get-state", "get-serialno", "version", "logcat", "pull"))
-_ADB_SHELL_OBSERVE = frozenset(("getprop", "dumpsys", "screencap", "ps", "id"))       # the first word of a `shell` string that only reads
+_ADB_OBSERVE = frozenset(("devices", "get-state", "get-serialno", "version", "pull"))       # `logcat` has a list of its own (`_logcat_class`)
+_ADB_SHELL_OBSERVE = frozenset(("getprop", "screencap", "ps", "id"))       # the first word of a `shell` string that only reads (`dumpsys` has a list of its own)
 _ADB_SHELL_SUBS = {"pm": ("list", "path", "dump"), "settings": ("get",), "uiautomator": ("dump",)}
 _ADB_SHELL_NOARG = {"wm": ("size", "density")}                    # `wm size` shows; `wm size 800x600` and `wm size reset` change
-_ADB_SHELL_META = re.compile(r"[;|&<>$`()\n\r\\]")                    # a second command, a substitution, a redirect: the string is not one plain command
+_ADB_SHELL_META = re.compile(r"[;|&<>$`()\n\r\\'\"]")                  # a second command, a substitution, a redirect, a quote: the string is not one plain command
+_ADB_META_CHARS = frozenset(";|&<>$`()\\")
 _ADB_QUOTES = re.compile(r"[\\'\"]")
 _ADB_WORDS = re.compile(r"[\s;|&<>$`()\\'\"]+")
+# `logcat`: the flags that only read. Every other flag (`-c`, `-G`, `-f`, `-r`, `-n`, `-P`, `-p`, `--clear`, `--buffer-size`, `--file`, `--rotate-kbytes`, `--rotate-count`,
+# `--prune`, and any flag nobody listed) clears, resizes or writes, or is unknown: `mutate`.
+_LOGCAT_FLAGS = frozenset(("-d", "-D", "-g", "-L", "-S", "-B", "-w", "-C", "-s", "--dividers", "--statistics", "--last", "--binary", "--color", "--no-color", "--dump"))
+_LOGCAT_VALUE = frozenset(("-v", "-b", "-t", "-T", "-m", "-e"))
+_LOGCAT_LONG_VALUE = frozenset(("--format", "--buffer", "--pid", "--uid", "--tail", "--max-count", "--regex"))
+# `dumpsys`: alone, with `-l`, or with one of these services and no word that writes. Anything else is `mutate`.
+_DUMPSYS_SERVICES = frozenset((
+    "package", "activity", "window", "meminfo", "battery", "display", "input_method", "connectivity", "wifi", "telephony.registry", "notification", "power",
+    "usagestats", "netstats", "procstats", "gfxinfo", "cpuinfo", "diskstats", "alarm", "location", "account", "appops", "user", "batterystats", "SurfaceFlinger"))
+_DUMPSYS_WRITING = ("set", "reset", "unplug", "force", "unforce", "step", "enable", "disable", "write", "clear", "delete", "remove", "kill", "start", "stop", "add",
+                    "suspend", "unsuspend", "run", "trigger", "override", "tick", "reload", "restart", "trim")      # prefixes of the lower-case word, dashes dropped
+_EMULATOR_MUTATING = frozenset(("-wipe-data", "--wipe-data", "-writable-system", "--writable-system"))
+# a string argument is read in pieces: words, and the shell metacharacters between them as pieces of their own
+_PIECES_RE = re.compile(r"[^\s;|&<>$`()\\]+|[;|&<>$`()\\]")
+
+
+def _pieces(text: str) -> List[str]:
+    """The words of a string argument and each shell metacharacter (`; | & < > $` backtick `( ) \\`) as a piece of its own, so that `true;adb shell pm clear x` names `adb`
+    and a `;` stays visible to `adb_class`. Linear."""
+    return _PIECES_RE.findall(text)
 
 
 def _adb_monkey(text: str) -> bool:
@@ -777,14 +798,51 @@ def _adb_monkey(text: str) -> bool:
     return False
 
 
+def _logcat_class(args: Sequence[str]) -> str:
+    """`observe` when every argument of `logcat` only reads (`_LOGCAT_FLAGS`, a value option with its value, a filter spec such as `*:S`), else `mutate`."""
+    i = 0
+    while i < len(args):
+        word = args[i]
+        if _ADB_SHELL_META.search(word):
+            return "mutate"                       # `adb logcat` passes its arguments to a shell on the device
+        if word in _LOGCAT_VALUE:
+            if i + 1 >= len(args) or _ADB_SHELL_META.search(args[i + 1]):
+                return "mutate"
+            i += 2
+            continue
+        if word in _LOGCAT_FLAGS:
+            i += 1
+            continue
+        if word.startswith("--") and "=" in word and word.split("=", 1)[0] in _LOGCAT_LONG_VALUE:
+            i += 1
+            continue
+        if word.startswith("-"):
+            return "mutate"
+        i += 1
+    return "observe"
+
+
+def _dumpsys_class(args: Sequence[str]) -> str:
+    """`observe` for `dumpsys` alone, `dumpsys -l`, or a service of `_DUMPSYS_SERVICES` with no argument that starts like a writing word."""
+    if not args or list(args) == ["-l"]:
+        return "observe"
+    if args[0] not in _DUMPSYS_SERVICES:
+        return "mutate"
+    for word in args[1:]:
+        if word.lower().lstrip("-").startswith(_DUMPSYS_WRITING):
+            return "mutate"
+    return "observe"
+
+
 def adb_class(words: Sequence[str]) -> str:
     """The least class of an `adb` command, from the words after `adb`.
 
-    The global options (`-s -t -H -P -L` and a value, `-a -d -e`) are skipped. `observe`: `devices`, `get-state`, `get-serialno`, `version`, `logcat`,
-    `pull`, no word at all (the usage text), and a `shell` or `exec-out` string that is one plain command out of `getprop`, `dumpsys`, `pm list|path|dump`,
-    `settings get`, `wm size|density` (no value), `uiautomator dump`, `screencap`, `ps`, `id`. `active-scan`: `monkey` is a word of a `shell` or `exec-out`
-    string. `mutate`: everything else, an unknown subcommand, an option that is not listed, and a string that holds a semicolon, a pipe, an ampersand, a
-    redirection, a dollar sign, a backtick, a parenthesis, a backslash or a line break. Linear."""
+    The global options (`-s -t -H -P -L` and a value, `-a -d -e`) are skipped. `observe` is an allow-list of read-only forms: `devices`, `get-state`, `get-serialno`,
+    `version`, `pull`, `logcat` with read flags only (`_logcat_class`), no word at all (the usage text), and a `shell` or `exec-out` string that is one plain command
+    out of `getprop`, `dumpsys` (alone, `-l`, or a read-only service and no writing word: `_dumpsys_class`), `pm list|path|dump`, `settings get`, `wm size|density` (no
+    value), `uiautomator dump`, `screencap`, `ps`, `id`. `active-scan`: `monkey` is a word of a `shell` or `exec-out` string. `mutate`: everything else, an unknown
+    subcommand, an option that is not listed, and a string that holds a semicolon, a pipe, an ampersand, a redirection, a dollar sign, a backtick, a parenthesis, a quote,
+    a backslash or a line break. Linear."""
     args = [str(word) for word in words]
     i = 0
     while i < len(args):
@@ -799,7 +857,11 @@ def adb_class(words: Sequence[str]) -> str:
     if i >= len(args):
         return "mutate" if args else "observe"                   # only options: unknown; nothing at all: the usage text
     sub, rest = args[i], args[i + 1:]
+    if sub == "logcat":
+        return _logcat_class(rest)
     if sub not in ("shell", "exec-out"):
+        if any(len(word) == 1 and word in _ADB_META_CHARS for word in rest):
+            return "mutate"                           # a string cut at a metacharacter (`adb devices;x`): something else follows the subcommand
         return "observe" if sub in _ADB_OBSERVE else "mutate"
     text = " ".join(rest)
     if _adb_monkey(text):
@@ -808,6 +870,8 @@ def adb_class(words: Sequence[str]) -> str:
         return "mutate"
     parts = text.split()
     head = parts[0]
+    if head == "dumpsys":
+        return _dumpsys_class(parts[1:])
     if head in _ADB_SHELL_OBSERVE:
         return "observe"
     if head in _ADB_SHELL_SUBS:
@@ -817,18 +881,23 @@ def adb_class(words: Sequence[str]) -> str:
     return "mutate"
 
 
-def _adb_classes(items: Sequence[str], skip: FrozenSet[int] = frozenset()) -> List[str]:
-    """The class of every `adb` among `items` (a whole word, by basename), each read from the words after it. The first one reads to the end, so
-    that a `monkey` anywhere after it counts; each later one reads up to the next `adb`, so that the words are read twice at most. Linear."""
-    at = [index for index, word in enumerate(items) if index not in skip and _base(word) == "adb"]
-    return [adb_class(items[index + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, index in enumerate(at)]
+def emulator_class(words: Sequence[str]) -> str:
+    """`mutate` when the words after `emulator` hold `-wipe-data` or `-writable-system` (they change the virtual device's data or system image), else `observe`."""
+    return "mutate" if any(word in _EMULATOR_MUTATING for word in words) else "observe"
+
+
+def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = frozenset()) -> List[str]:
+    """The class `read` gives for every occurrence of `name` among `items` (a whole word, by basename), from the words after it. The first one reads to the end, so
+    that a word anywhere after it counts; each later one reads up to the next occurrence, so that the words are read twice at most. Linear."""
+    at = [index for index, word in enumerate(items) if index not in skip and _base(word) == name]
+    return [read(items[index + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, index in enumerate(at)]
 
 
 def required_class(argv: Sequence[str]) -> Optional[str]:
     """The least action class that `argv` needs, or None when no known scanner is named on it.
 
     The strictest class over the names at command position (`command_names`) and every other word, or
-    white-space-separated piece of a string argument, that names a scanner. An ordinary word such as `cats` or
+    piece of a string argument (cut at white space and at `; | & < > $` backtick `( ) \\`), that names a scanner. An ordinary word such as `cats` or
     `st` (`AMBIGUOUS_NAMES`) counts at a command position and as a whole argv word, not as one piece of a longer
     string; a distinctive name counts anywhere, so a scanner behind a wrapper this module does not know still
     sets the class. A load tool together with a scan
@@ -837,19 +906,26 @@ def required_class(argv: Sequence[str]) -> Optional[str]:
     words = [str(w) for w in argv]
     found = {cls for cls in (_named_class(name, True) for name in command_names(words)) if cls is not None}
     data = _data_words(words)
-    found.update(_adb_classes(words, data))          # `adb` is read by its subcommand, whatever stands before it; the strictest class still wins
+    found.update(_tool_classes(words, "adb", adb_class, data))                # `adb` is read by its subcommand, whatever stands before it; the strictest class still wins
+    found.update(_tool_classes(words, "emulator", emulator_class, data))      # `emulator -wipe-data` changes the device
     for index, word in enumerate(words):
         if index in data:
             continue
         cls = _named_class(word, True)             # a whole argv word counts by any name: no launcher list is complete
         if cls is not None:
             found.add(cls)
-        for piece in word.split():
-            cls = _named_class(piece)
+        if not word.isalnum():
+            pieces = _pieces(word)
+            for piece in pieces:
+                cls = _named_class(piece)
+                if cls is not None:
+                    found.add(cls)
+            if len(pieces) > 1 and "adb" in word.lower():    # `adb` inside a string argument (`true;adb shell ...`): the pieces after it are its words
+                found.update(_tool_classes(pieces, "adb", adb_class))
+        else:
+            cls = _named_class(word)
             if cls is not None:
                 found.add(cls)
-        if "adb" in word.lower() and len(word.split()) > 1:    # `adb` inside a string argument: the pieces after it are its words
-            found.update(_adb_classes(word.split()))
     if not found:
         return None
     if "load" in found and len(found) > 1:
