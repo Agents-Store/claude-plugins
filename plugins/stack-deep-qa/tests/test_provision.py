@@ -1115,7 +1115,6 @@ class LockEntries(unittest.TestCase):
             self.assertGreater(len(blocks), 30, name)
             for block in blocks:
                 self.assertIn("--hash=sha256:", block, block.split(" ", 1)[0])
-        self.assertIn("mobsfscan-1.2.0-py3-none-any.whl".split("-")[0], "mobsfscan")
         self.assertIn("64dfc32a3774e5ceb9953f2f2c1258e75b60767e8368f9f1cc8afdf91d43af68", (provision.ASSETS / "pypi/mobsfscan.txt").read_text())
         self.assertIn("87afb808ac8d55383dbe6aa30eadeb0fedaeffd26210e7e23c25c9cd43bdb36a", (provision.ASSETS / "pypi/mitmproxy.txt").read_text())
 
@@ -1190,6 +1189,10 @@ class ZipExtract(unittest.TestCase):
         with zipfile.ZipFile(duplicate, "w") as z, self.assertWarns(UserWarning):
             z.writestr("tool/a", b"1")
             z.writestr("tool/a", b"2")
+        dup_folder = io.BytesIO()
+        with zipfile.ZipFile(dup_folder, "w") as z, self.assertWarns(UserWarning):
+            z.writestr("t/d/", b"")
+            z.writestr("t/d/", b"")
         table = {
             "dotdot": (make_zip({"../escape": b"x"}), {}),
             "nested dotdot": (make_zip({"tool/../../escape": b"x"}), {}),
@@ -1202,6 +1205,12 @@ class ZipExtract(unittest.TestCase):
             "declared size over the cap": (make_zip({"t/big": b"x" * 5000}), {"max_bytes": 4000}),
             "declared sizes add up over the cap": (make_zip({"t/a": b"x" * 3000, "t/b": b"x" * 3000}), {"max_bytes": 5000}),
             "not a zip": (b"PK nothing", {}),
+            "a file and a folder under it": (make_zip({"t/a": b"file", "t/a/b": b"below it"}), {}),
+            "a folder name taken by a file after its content": (make_zip({"t/a/b": b"below it", "t/a": b"file"}), {}),
+            "a file and a folder of one name": (make_zip({"t/b": b"file", "t/b/": b""}), {}),
+            "a case-only duplicate": (make_zip({"t/File.txt": b"1", "t/file.txt": b"2"}), {}),
+            "a case-only duplicate of a folder part": (make_zip({"Tool/x": b"1", "tool/x": b"2"}), {}),
+            "a folder listed twice": (dup_folder.getvalue(), {}),
         }
         for label, (data, kw) in table.items():
             with self.assertRaises(provision.IntegrityError, msg=label):
@@ -1291,7 +1300,9 @@ class TarLinks(unittest.TestCase):
                 "a file written through a link": [("j", tarfile.DIRTYPE, "", b""), ("j/up", tarfile.SYMTYPE, "..", b""),
                                                   ("j/up/up/escape.txt", tarfile.REGTYPE, "", b"x")],
                 "a hard link": [("j/h", tarfile.LNKTYPE, "other", b"")],
-                "a repeated name": [("j/a", tarfile.REGTYPE, "", b"1"), ("j/a", tarfile.SYMTYPE, "x", b"")]}.items():
+                "a repeated name": [("j/a", tarfile.REGTYPE, "", b"1"), ("j/a", tarfile.SYMTYPE, "x", b"")],
+                "a case-only repeat": [("j/Lib", tarfile.REGTYPE, "", b"1"), ("j/lib", tarfile.REGTYPE, "", b"2")],
+                "a file under a file": [("j/a", tarfile.REGTYPE, "", b"1"), ("j/a/b", tarfile.REGTYPE, "", b"2")]}.items():
             dest = self.base / label.replace(" ", "-")
             with self.assertRaises(provision.IntegrityError, msg=label):
                 provision.safe_extract(self.archive(*members), dest, links=True)
@@ -1387,6 +1398,41 @@ class AndroidSdkInstall(unittest.TestCase):
             self.served[self.lock["tools"]["android-sdk"]["repository"]] = xml
             self.assertEqual(self.run_install("android-sdk", "--yes"), 5, label)
             self.assertEqual(self.files(), [], label)
+
+    def test_a_repository_xml_that_is_not_utf8_is_refused_before_the_entity_check(self):
+        hidden = ('<?xml version="1.0" encoding="utf-16"?><!DOCTYPE x [<!ENTITY a "b">]><sdk-repository>'
+                  '<license id="android-sdk-license">&a;</license></sdk-repository>')
+        for label, data in (("utf-16", hidden.encode("utf-16")), ("utf-16-le", hidden.encode("utf-16-le")),
+                            ("latin-1 byte", (LICENCE_XML % "caf\xe9").encode("latin-1")), ("bom and garbage", b"\xff\xfe\x00")):
+            with self.assertRaises(provision.IntegrityError, msg=label):
+                provision.licence_digest(data, ["android-sdk-license"])
+        self.served[self.lock["tools"]["android-sdk"]["repository"]] = hidden.encode("utf-16")
+        self.assertEqual(self.run_install("android-sdk", "--yes"), 5)
+        self.assertEqual(self.files(), [])
+        with_umlaut = (LICENCE_XML % "Terms \u00e4").encode("utf-8")
+        self.assertEqual(len(provision.licence_digest(with_umlaut, ["android-sdk-license"])), 64)       # real UTF-8 is fine
+
+    def test_a_failed_reinstall_of_the_sdk_never_removes_the_fallback_image_or_anything_else(self):
+        self.assertEqual(self.run_install("android-sdk", "--yes"), 0)
+        self.assertEqual(self.run_install("android-image-34", "--yes"), 0)
+        root = provision.android_root("android-sdk", self.lock, self.env)
+        stray = root / "extras/user-note.txt"                                       # something the install never placed
+        stray.parent.mkdir()
+        stray.write_text("keep")
+        image = root / "system-images/android-34/google_apis/x86_64"
+        before = sorted(p.relative_to(image).as_posix() for p in image.rglob("*"))
+        import shutil
+        shutil.rmtree(root / "emulator")                                              # a package gone: the next install repairs it
+        self.lock["tools"]["android-sdk"]["packages"]["build-tools-36.0.0"]["sha256"] = "0" * 64       # ... and fails at the fourth zip
+        self.assertEqual(self.run_install("android-sdk", "--yes"), 5)
+        self.assertEqual(sorted(p.relative_to(image).as_posix() for p in image.rglob("*")), before)
+        self.assertEqual(stray.read_text(), "keep")
+        rows = {r["name"]: r for r in provision.status(self.lock, self.env, lambda argv, **kw: (1, "", ""))}
+        self.assertTrue(rows["android-image-34"]["installed"])
+        self.assertFalse(rows["android-sdk"]["installed"])                           # the emulator is still missing, and says so
+        self.assertEqual([p.name for p in root.iterdir() if p.name.startswith(".download")], [])
+        placed_by_the_failed_run = [root / "cmdline-tools/latest", root / "platform-tools", root / "platforms/android-35"]
+        self.assertEqual([p.exists() for p in placed_by_the_failed_run], [False, False, False])     # what the failed run placed is removed again
 
     def test_the_licence_text_is_hashed_with_unix_line_ends_and_no_outer_blank_space(self):
         a = provision.licence_digest((LICENCE_XML % "\n  Terms\r\n\r\nText.\r\n\n").encode(), ["android-sdk-license"])
@@ -1648,6 +1694,38 @@ class ReleaseZipsAndLinks(unittest.TestCase):
 
 
 class PypiVenvFallback(unittest.TestCase):
+    def installed_argv(self, with_uv):
+        calls = []
+        env = dict(self.no_uv)
+        if with_uv:
+            uv = self.tools_dir / "uv"
+            uv.write_text("#!/bin/sh\n")
+            uv.chmod(0o755)
+        with mock.patch.object(provision, "RUNNER", lambda argv, **kw: calls.append(list(argv)) or (0, "12.3.1\n", "")), \
+                mock.patch.object(provision, "running_python", lambda: "3.12"):
+            provision.main(["install", "--tool", "mitmproxy", "--yes"], environ=env)
+        return calls
+
+    def test_pip_and_uv_install_wheels_only_and_read_no_configuration(self):
+        for with_uv in (False, True):
+            calls = self.installed_argv(with_uv)
+            install = [c for c in calls if "install" in c and "--require-hashes" in c][0]
+            self.assertEqual(install[install.index("--only-binary") + 1], ":all:", with_uv)       # no source build, so no unpinned build requirement
+            self.assertNotIn("--no-build-isolation", install)
+            self.assertIn("--no-deps", install)
+            if with_uv:
+                for argv in calls[:2]:
+                    self.assertIn("--no-config", argv)                                                 # no uv.toml or pyproject of the user
+            else:
+                self.assertIn("--isolated", install)                                                   # no pip.conf of the user, no PIP_* variable
+                self.assertEqual(install[:5], [str(provision.install_dir("mitmproxy", LOCK, self.no_uv) / ".venv/bin/python"), "-I", "-m", "pip", "install"])
+            self.tools_dir_clear()
+
+    def tools_dir_clear(self):
+        import shutil
+        for child in list(self.tools_dir.iterdir()):
+            shutil.rmtree(child) if child.is_dir() else child.unlink()
+
     def setUp(self):
         self.tools_dir = make_project(self, {})
         self.no_uv = dict({"DEEP_QA_TOOLS_DIR": str(self.tools_dir)}, PATH=str(self.tools_dir))

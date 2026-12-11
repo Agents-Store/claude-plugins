@@ -69,9 +69,11 @@ an image only; mobsfscan (LGPL-3.0) is a hash-pinned package of a virtual enviro
 - Python: `uv venv --python 3.12`, then `uv pip install --require-hashes --no-deps -r <requirements>`; the installed
   version is read back. Without uv, when the interpreter that runs `provision.py` is the entry's `python` (major.minor),
   `python3 -m venv` and `pip install --require-hashes --no-deps -r <requirements>` do the same (a leased machine has no uv); with
-  another interpreter the install says so and exits 4. The two requirement sets of the mobile tools come from
-  `uv pip compile --python-version 3.12 --generate-hashes --universal --no-header` and install with `--only-binary :all:` as well in a
-  scratch check: no source build runs.
+  another interpreter the install says so and exits 4. Both paths install wheels only (`--only-binary :all:`, so no source build runs and
+  no unpinned build requirement is fetched) and read no configuration of the user (`uv --no-config`, `pip --isolated`). The requirement
+  sets of the mobile tools come from `uv pip compile --python-version 3.12 --generate-hashes --universal --no-header`; on 2026-12-11
+  all three sets (`mobsfscan`, `mitmproxy`, `mitmproxy2swagger`) installed with exactly these flags with uv, and the two mobile sets with pip too, into a scratch
+  environment on Linux x86_64, so every pinned package has a wheel there.
 - Image: `docker pull <image>@<index digest>`, then `docker image inspect` must list that digest in `RepoDigests`
   (exit 5 otherwise). `docker run` always uses `--pull never`, so a missing image fails instead of fetching.
 - Release binary: HTTPS only, at most 300 MiB (an entry may raise `max_download_bytes` to 2 GiB and `max_extract_bytes`

@@ -956,6 +956,37 @@ def _member_path(raw: str) -> Optional[Tuple[str, ...]]:
     return parts or None
 
 
+class _Layout:
+    """The paths an archive claims, compared case-folded (a Mac extracts the JDK and Node archives onto a case-insensitive file
+    system): refuses a repeated file, a file and a folder of one name, and a member under a file."""
+
+    def __init__(self, strict_dirs: bool) -> None:
+        self.files: set = set()
+        self.dirs: set = set()
+        self.explicit: set = set()
+        self.strict_dirs = strict_dirs
+
+    def add(self, parts: Tuple[str, ...], is_dir: bool) -> None:
+        key = tuple(p.casefold() for p in parts)
+        if any(key[:i] in self.files for i in range(1, len(key))):
+            raise IntegrityError("an archive member sits under a file")
+        if is_dir:
+            if key in self.files:
+                raise IntegrityError("an archive member is both a file and a folder")
+            if key in self.explicit and self.strict_dirs:
+                raise IntegrityError("the archive repeats a member")
+            self.explicit.add(key)
+            self.dirs.add(key)
+        else:
+            if key in self.files:
+                raise IntegrityError("the archive repeats a member")
+            if key in self.dirs:
+                raise IntegrityError("an archive member is both a file and a folder")
+            self.files.add(key)
+        for i in range(1, len(key)):
+            self.dirs.add(key[:i])
+
+
 def safe_extract(data: bytes, dest: Path, max_members: int = MAX_ARCHIVE_MEMBERS, max_bytes: int = MAX_EXTRACT_BYTES,
                  links: bool = False) -> None:
     """Unpack a tar.gz held in memory under `dest`; IntegrityError on an absolute or `..` name, a link, a device
@@ -981,10 +1012,12 @@ def safe_extract(data: bytes, dest: Path, max_members: int = MAX_ARCHIVE_MEMBERS
         plan = []
         symlinks = []
         declared = 0
+        layout = _Layout(strict_dirs=False)
         for member in members:
             if links and member.issym():
                 parts = _member_path(member.name)
                 if parts is not None:
+                    layout.add(parts, False)
                     symlinks.append((member, parts))
                 continue
             if not (member.isfile() or member.isdir()):
@@ -992,41 +1025,49 @@ def safe_extract(data: bytes, dest: Path, max_members: int = MAX_ARCHIVE_MEMBERS
             parts = _member_path(member.name)
             if parts is None:
                 continue
+            layout.add(parts, member.isdir())
             declared += max(member.size, 0)
             if declared > max_bytes:
                 raise IntegrityError("the archive is too big")
             plan.append((member, parts))
         dest.mkdir(parents=True, exist_ok=True)
         root = os.path.realpath(dest)
-        written = 0
-        for member, parts in plan:
-            target = Path(root).joinpath(*parts)
-            if os.path.commonpath([root, os.path.realpath(target.parent)]) != root:
-                raise IntegrityError("an archive member leaves the extraction folder")
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            mode = 0o755 if member.mode & stat.S_IXUSR else 0o644
-            source = archive.extractfile(member)
-            if source is None:
-                raise IntegrityError("the archive member cannot be read")
-            try:
-                fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
-            except FileExistsError:
-                raise IntegrityError("the archive repeats a member") from None
-            with os.fdopen(fd, "wb") as out:
-                while True:
-                    chunk = source.read(1 << 20)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    if written > max_bytes:
-                        raise IntegrityError("the archive is too big")
-                    out.write(chunk)
-            os.chmod(str(target), mode)
-        for member, parts in symlinks:
-            _make_inside_link(root, member, parts)
+        try:
+            _write_tar_members(archive, plan, symlinks, root, max_bytes)
+        except (FileExistsError, NotADirectoryError, IsADirectoryError):
+            raise IntegrityError("an archive member collides with another") from None
+
+
+def _write_tar_members(archive: tarfile.TarFile, plan: list, symlinks: list, root: str, max_bytes: int) -> None:
+    written = 0
+    for member, parts in plan:
+        target = Path(root).joinpath(*parts)
+        if os.path.commonpath([root, os.path.realpath(target.parent)]) != root:
+            raise IntegrityError("an archive member leaves the extraction folder")
+        if member.isdir():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        mode = 0o755 if member.mode & stat.S_IXUSR else 0o644
+        source = archive.extractfile(member)
+        if source is None:
+            raise IntegrityError("the archive member cannot be read")
+        try:
+            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+        except FileExistsError:
+            raise IntegrityError("the archive repeats a member") from None
+        with os.fdopen(fd, "wb") as out:
+            while True:
+                chunk = source.read(1 << 20)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes:
+                    raise IntegrityError("the archive is too big")
+                out.write(chunk)
+        os.chmod(str(target), mode)
+    for member, parts in symlinks:
+        _make_inside_link(root, member, parts)
 
 
 def _make_inside_link(root: str, member: tarfile.TarInfo, parts: Tuple[str, ...]) -> None:
@@ -1068,7 +1109,7 @@ def safe_extract_zip(path: Path, dest: Path, max_members: int, max_bytes: int,
         if len(infos) > max_members:
             raise IntegrityError("the archive has too many members")
         plan = []
-        seen = set()
+        layout = _Layout(strict_dirs=True)
         declared = 0
         for info in infos:
             raw = info.filename
@@ -1080,44 +1121,49 @@ def safe_extract_zip(path: Path, dest: Path, max_members: int, max_bytes: int,
                 raise IntegrityError("the archive holds a link, device or FIFO")
             if info.flag_bits & 0x1:
                 raise IntegrityError("the archive is encrypted")
-            if parts in seen:
-                raise IntegrityError("the archive repeats a member")
-            seen.add(parts)
             is_dir = raw.endswith("/") or kind == stat.S_IFDIR
+            layout.add(parts, is_dir)
             declared += 0 if is_dir else max(info.file_size, 0)
             if declared > max_bytes:
                 raise IntegrityError("the archive is too big")
             plan.append((info, parts, is_dir))
         dest.mkdir(parents=True, exist_ok=True)
         root = os.path.realpath(dest)
-        written = 0
-        for info, parts, is_dir in plan:
-            target = Path(root).joinpath(*parts)
-            if os.path.commonpath([root, os.path.realpath(target.parent)]) != root:
-                raise IntegrityError("an archive member leaves the extraction folder")
-            if is_dir:
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            executable = bool((info.external_attr >> 16) & stat.S_IXUSR) and any(p in exec_dirs for p in parts[:-1])
-            mode = 0o755 if executable else 0o644
-            try:
-                fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
-            except FileExistsError:
-                raise IntegrityError("the archive repeats a member") from None
-            try:
-                with archive.open(info) as source, os.fdopen(fd, "wb") as out:
-                    while True:
-                        chunk = source.read(1 << 20)
-                        if not chunk:
-                            break
-                        written += len(chunk)
-                        if written > max_bytes:
-                            raise IntegrityError("the archive is too big")
-                        out.write(chunk)
-            except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, NotImplementedError) as exc:
-                raise IntegrityError("the archive member cannot be read: %s" % type(exc).__name__) from None
-            os.chmod(str(target), mode)
+        try:
+            _write_zip_members(archive, plan, root, max_bytes, exec_dirs)
+        except (FileExistsError, NotADirectoryError, IsADirectoryError):
+            raise IntegrityError("an archive member collides with another") from None
+
+
+def _write_zip_members(archive: zipfile.ZipFile, plan: list, root: str, max_bytes: int, exec_dirs: Sequence[str]) -> None:
+    written = 0
+    for info, parts, is_dir in plan:
+        target = Path(root).joinpath(*parts)
+        if os.path.commonpath([root, os.path.realpath(target.parent)]) != root:
+            raise IntegrityError("an archive member leaves the extraction folder")
+        if is_dir:
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        executable = bool((info.external_attr >> 16) & stat.S_IXUSR) and any(p in exec_dirs for p in parts[:-1])
+        mode = 0o755 if executable else 0o644
+        try:
+            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+        except FileExistsError:
+            raise IntegrityError("the archive repeats a member") from None
+        try:
+            with archive.open(info) as source, os.fdopen(fd, "wb") as out:
+                while True:
+                    chunk = source.read(1 << 20)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise IntegrityError("the archive is too big")
+                    out.write(chunk)
+        except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, NotImplementedError) as exc:
+            raise IntegrityError("the archive member cannot be read: %s" % type(exc).__name__) from None
+        os.chmod(str(target), mode)
 
 
 # ---------------------------------------------------------------- install
@@ -1256,12 +1302,14 @@ def running_python() -> str:
 def _venv_steps(name: str, entry: dict, environ: Mapping[str, str], venv: Path, requirements: Path) -> Optional[List[List[str]]]:
     """The two commands that build the virtual environment: uv's when `uv` is on the PATH; else, when the running interpreter is
     the entry's `python` (major.minor), the standard library's `venv` and `pip --require-hashes` (a leased machine has no uv).
-    None, after a message that says what to do, when neither can be done."""
+    Both install wheels only (`--only-binary :all:`: no source build runs, so no unpinned build requirement is fetched) and read
+    no configuration file of the user (`uv --no-config`, `pip --isolated`). None, after a message that says what to do, when
+    neither can be done."""
     uv = shutil.which("uv", path=environ.get("PATH", os.defpath))
     if uv is not None:
-        return [[uv, "venv", "--python", entry["python"], str(venv)],
-                [uv, "pip", "install", "--python", str(venv / "bin" / "python"), "--require-hashes", "--no-deps",
-                 "-r", str(requirements)]]
+        return [[uv, "venv", "--no-config", "--python", entry["python"], str(venv)],
+                [uv, "pip", "install", "--no-config", "--python", str(venv / "bin" / "python"), "--require-hashes", "--no-deps",
+                 "--only-binary", ":all:", "-r", str(requirements)]]
     running = running_python()
     if running != entry["python"]:
         _warn("%s: uv is not installed and this Python is %s, not the pinned %s: install uv from https://docs.astral.sh/uv/ "
@@ -1269,8 +1317,8 @@ def _venv_steps(name: str, entry: dict, environ: Mapping[str, str], venv: Path, 
         return None
     python = str(venv / "bin" / "python")
     return [[sys.executable, "-I", "-m", "venv", str(venv)],
-            [python, "-I", "-m", "pip", "install", "--require-hashes", "--no-deps", "--disable-pip-version-check",
-             "--no-input", "-r", str(requirements)]]
+            [python, "-I", "-m", "pip", "install", "--isolated", "--require-hashes", "--no-deps", "--only-binary", ":all:",
+             "--disable-pip-version-check", "--no-input", "-r", str(requirements)]]
 
 
 def _install_pypi(name: str, entry: dict, lock: dict, environ: Mapping[str, str], runner: Runner) -> int:
@@ -1352,12 +1400,19 @@ def _install_release(name: str, entry: dict, lock: dict, environ: Mapping[str, s
 def licence_digest(xml: bytes, ids: Sequence[str]) -> str:
     """The sha256 of the text of the licences `ids` in Google's repository XML: each text with line ends as `\\n` and the outer
     blank space removed, joined with a line end in the order of `ids`. IntegrityError when the XML cannot be read (it is
-    parsed only when it names no DOCTYPE or entity) or has no such licence."""
-    if b"<!DOCTYPE" in xml or b"<!ENTITY" in xml:
+    decoded as strict UTF-8 and parsed only when it names no DOCTYPE or entity) or has no such licence."""
+    try:
+        text = xml.decode("utf-8")        # strict: a UTF-16 document, whose bytes hide the markers below, is refused here
+    except UnicodeDecodeError:
+        raise IntegrityError("the repository XML is not UTF-8") from None
+    declared = re.match(r"\s*<\?xml[^>]*?encoding\s*=\s*[\"']([^\"']+)", text)
+    if "\x00" in text or (declared is not None and declared.group(1).lower().replace("_", "-") not in ("utf-8", "utf8")):
+        raise IntegrityError("the repository XML is not UTF-8")       # a parser would read UTF-16 that this text check cannot see
+    if "<!DOCTYPE" in text or "<!ENTITY" in text:
         raise IntegrityError("the repository XML declares entities")
     try:
         root = ElementTree.fromstring(xml)
-    except ElementTree.ParseError:
+    except (ElementTree.ParseError, ValueError):
         raise IntegrityError("the repository XML cannot be read") from None
     texts = {}
     for element in root.iter():
@@ -1418,7 +1473,7 @@ def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[st
                 raise
             except (OSError, ValueError, urllib.error.URLError) as exc:
                 _warn("download failed: %s" % type(exc).__name__)
-                _cleanup_android(directory, work, placed, parent is None)
+                _cleanup_android(directory, work, placed, root)
                 return 4
             for kind, found, wanted in (("sha256", _sha256_file(archive), spec["sha256"]), ("sha1", _sha1_file(archive), spec["sha1"])):
                 if found != wanted:
@@ -1441,20 +1496,38 @@ def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[st
         _write_marker(directory, name, entry, licences=",".join(entry["licences"]), licence_sha256=entry["licence_sha256"],
                       packages=",".join("%s=%s" % (p, s["revision"]) for p, s in entry["packages"].items()))
     except BaseException:
-        _cleanup_android(directory, work, placed, parent is None)
+        _cleanup_android(directory, work, placed, root)
         raise
     shutil.rmtree(work, ignore_errors=True)
     return 0
 
 
-def _cleanup_android(directory: Path, work: Path, placed: Sequence[Path], own_folder: bool) -> None:
+def _remove_empty_upwards(path: Path, stop: Path) -> None:
+    """Remove `path` and its parents while they are empty folders, never `stop` itself or anything above it."""
+    while path != stop and stop in path.parents:
+        try:
+            path.rmdir()
+        except OSError:
+            return
+        path = path.parent
+
+
+def _cleanup_android(directory: Path, work: Path, placed: Sequence[Path], root: Path) -> None:
+    """Undo one failed run: the working folder and the package folders this run put in place, then the folders that are left
+    empty. The SDK folder may hold other entries' packages (the fallback image) and an earlier install: nothing else is removed."""
     shutil.rmtree(work, ignore_errors=True)
-    if own_folder:
-        _discard(directory)
-        return
     for folder in placed:
         shutil.rmtree(folder, ignore_errors=True)
-    _discard(directory)
+        _remove_empty_upwards(folder.parent, root)
+    for leftover in (root, directory):
+        try:
+            leftover.rmdir()
+        except OSError:
+            pass
+        try:
+            leftover.parent.rmdir()
+        except OSError:
+            pass
 
 
 def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, yes: bool) -> int:
