@@ -584,6 +584,15 @@ class Leases(Base):
             self.assertNotIn(hidden, c["detail"])
         self.assertNotIn(folder.name, json.dumps(self.run_doctor(environ)))                         # not anywhere in the report
 
+    def test_a_lost_marker_is_reported_loudly_by_name(self):
+        environ, _home = self.state_env()
+        folder = lease.secret_folder(self.root, environ)
+        folder.mkdir(parents=True)
+        (folder / "lease-lost0003.lost").write_text("{}")
+        c = self.run_doctor(environ)["checks"]["leases"]
+        self.assertEqual(c["status"], "warn")
+        self.assertIn("a deadline could not run for lease lease-lost0003; check the Scaleway console", c["detail"])
+
     def test_no_usable_state_home_leaves_the_leases_row_as_it_was(self):
         self.write(json.dumps([{"id": "lease-2", "deleted_at": "2026-12-01T00:00:00Z"}]))
         self.assertEqual(self.status("leases", {}), "ok")

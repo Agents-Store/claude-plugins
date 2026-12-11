@@ -3078,7 +3078,8 @@ class FinishedMarkers(Base):
         time.sleep(0.3)
         self.assertEqual(outcome, [])                                                                # it waits
         self.env_file().unlink()                                                                     # the rival finishes: marker, no key file
-        self.marker().write_text(json.dumps({"lease": "lease-1a2b3c4d", "state": "deleted", "at": lease.iso(START)}))
+        self.marker().write_text(json.dumps({"lease": "lease-1a2b3c4d", "state": "deleted", "at": lease.iso(START), "server_id": "server-fake-1"}))
+        os.chmod(self.marker(), 0o600)
         holder.__exit__(None, None, None)
         worker.join(10)
         self.assertEqual(outcome, ["deleted"])
@@ -3127,6 +3128,220 @@ class FinishedMarkers(Base):
         os.utime(str(self.marker()), (old, old))
         self.lease("sweep")
         self.assertFalse(self.marker().exists())
+
+
+class LostAndTrusted(Base):
+    """Task 5b, fix round 3: a sleeper that cannot finish says so where a person looks, a marker is proof only when it is valid, a sweep trusts the key file's id."""
+
+    def setUp(self):
+        super().setUp()
+        self.bare = {"PATH": self.environ["PATH"], "XDG_STATE_HOME": os.path.realpath(str(self.state_home))}
+
+    def done(self, lease_id="lease-1a2b3c4d"):
+        return self.secret_folder() / (lease_id + ".done")
+
+    def lost(self, lease_id="lease-1a2b3c4d"):
+        return self.secret_folder() / (lease_id + ".lost")
+
+    def put_marker(self, text=None, *, mode=0o600, server_id="server-fake-1", lease_id="lease-1a2b3c4d", state="deleted", at=None):
+        folder = self.secret_folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / (lease_id + ".done")
+        if path.exists() or path.is_symlink():
+            path.unlink()
+        body = text if text is not None else json.dumps({"lease": lease_id, "state": state, "at": at or lease.iso(START), "server_id": server_id})
+        path.write_text(body)
+        os.chmod(path, mode)
+        return path
+
+    # ---- a sleeper that ends without deleting leaves a lost marker
+
+    def test_a_sleeper_that_loses_its_key_file_leaves_a_lost_marker(self):
+        self.systemd = False
+        self.create()
+        args = self.sleeper_args()
+        self.env_file().unlink()
+        code, _out, err = self.run_as_written(args, self.bare)
+        self.assertEqual(code, 5, err)
+        marker = json.loads(self.lost().read_text())
+        self.assertEqual(marker["lease"], "lease-1a2b3c4d")
+        self.assertIn("key file", marker["reason"])
+        self.assertIsNotNone(lease.parse_stamp(marker["at"]))
+        self.assertEqual(stat.S_IMODE(os.stat(self.lost()).st_mode), 0o600)
+
+    def test_a_sleeper_that_gives_up_after_a_day_leaves_one_too(self):
+        self.systemd = False
+        self.create()
+        args = self.sleeper_args()
+        self.fake.delete_failures = 10 ** 9
+        with mock.patch.object(lease, "SLEEPER_RETRY_S", 3600.0):
+            code, _out, _err = self.run_as_written(args, self.bare)
+        self.assertEqual(code, 4)
+        self.assertIn("day", json.loads(self.lost().read_text())["reason"])
+        self.assertTrue(self.env_file().exists())                                                    # the key file stays: a person can still use it
+
+    def test_a_sleeper_that_finished_leaves_no_lost_marker(self):
+        self.systemd = False
+        self.create()
+        self.assertEqual(self.run_as_written(self.sleeper_args(), self.bare)[0], 0)
+        self.assertFalse(self.lost().exists())
+
+    def test_doctor_and_sweep_report_a_lost_marker_loudly_and_prune_keeps_it(self):
+        self.systemd = False
+        self.create()
+        self.env_file().unlink()
+        self.run_as_written(self.sleeper_args(), self.bare)
+        self.clock.now_s += 30 * 86400
+        code, out, err = self.lease("sweep")
+        self.assertEqual(code, 4, err)
+        self.assertIn("a deadline could not run for lease lease-1a2b3c4d; check the Scaleway console", err)
+        self.assertEqual(json.loads(out)["lost"], ["lease-1a2b3c4d"])
+        self.assertTrue(self.lost().exists())                                                        # the 30 days did not age it out
+
+    def test_a_person_removes_the_lost_marker_with_delete(self):
+        self.systemd = False
+        self.create()
+        self.env_file().unlink()
+        self.run_as_written(self.sleeper_args(), self.bare)
+        self.assertTrue(self.lost().exists())
+        code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(self.lost().exists())
+        self.assertEqual(json.loads(self.lease("sweep")[1])["lost"], [])
+
+    # ---- a marker is proof only when it is valid
+
+    def lost_key_file_unit(self):
+        self.create()
+        args, environ = self.unit_args(), self.unit_environ()
+        self.env_file().unlink()
+        return args, {k: v for k, v in environ.items() if not k.startswith(("SCW_", "DEEP_QA_LEASE"))}
+
+    def test_a_marker_that_is_not_valid_proves_nothing(self):
+        cases = {
+            "empty": dict(text=""), "broken json": dict(text="{broken"), "not an object": dict(text="[1]"),
+            "another lease": dict(lease_id="lease-1a2b3c4d", text=json.dumps({"lease": "lease-9999aaaa", "state": "deleted", "at": lease.iso(START), "server_id": "x"})),
+            "unknown state": dict(state="maybe"), "no time": dict(text=json.dumps({"lease": "lease-1a2b3c4d", "state": "deleted", "server_id": "x"})),
+            "no server id": dict(text=json.dumps({"lease": "lease-1a2b3c4d", "state": "deleted", "at": lease.iso(START)})),
+            "loose mode": dict(mode=0o644),
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                self.setUp()
+                args, environ = self.lost_key_file_unit()
+                self.put_marker(**kwargs)
+                code, out, err = self.run_as_written(args, environ)
+                self.assertEqual(code, 5, (name, err))
+                self.assertNotIn("deleted", out)
+
+    def test_a_marker_that_is_a_link_or_a_pipe_proves_nothing_and_does_not_hang(self):
+        args, environ = self.lost_key_file_unit()
+        path = self.done()
+        path.symlink_to(self.keys / "nowhere")                                                       # dangling
+        self.assertEqual(self.run_as_written(args, environ)[0], 5)
+        path.unlink()
+        os.mkfifo(str(path))
+        os.chmod(path, 0o600)
+        previous = signal.signal(signal.SIGALRM, lambda n, f: (_ for _ in ()).throw(Hung("a pipe held the deadline")))
+        signal.alarm(10)
+        try:
+            self.assertEqual(self.run_as_written(args, environ)[0], 5)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+
+    def test_a_valid_marker_is_proof_for_the_unit_and_the_sleeper(self):
+        args, environ = self.lost_key_file_unit()
+        self.put_marker()
+        code, out, err = self.run_as_written(args, environ)
+        self.assertEqual((code, json.loads(out)["state"]), (0, "deleted"))
+        self.setUp()
+        self.systemd = False
+        self.create()
+        args = self.sleeper_args()
+        self.env_file().unlink()
+        self.put_marker(state="gone")
+        self.assertEqual(self.run_as_written(args, self.bare)[0], 0)
+        self.assertFalse(self.lost().exists())
+
+    def test_create_removes_an_old_marker_of_the_same_lease_id(self):
+        folder = self.secret_folder()
+        folder.mkdir(parents=True)
+        self.put_marker()
+        self.lost().write_text("{}")
+        self.create()
+        self.assertFalse(self.done().exists())
+        self.assertFalse(self.lost().exists())
+        self.assertTrue(self.env_file().exists())
+
+    def waiter(self, marker):
+        """A delete that waits for the lock while a rival 'finishes': the key file goes, `marker` (a function) is what it leaves. Returns the waiter's result."""
+        self.create()
+        rec = self.record()
+        client, project = lease.need_credentials(self.environ)
+        outcome = []
+        holder = lease.locked(self.secret_folder() / "lease-1a2b3c4d.delete", timeout_s=5)
+        holder.__enter__()
+        worker = threading.Thread(target=lambda: outcome.append(lease.delete_lease(self.root, rec, self.environ, client, project)))
+        worker.start()
+        time.sleep(0.3)
+        self.env_file().unlink()
+        marker()
+        holder.__exit__(None, None, None)
+        worker.join(15)
+        return outcome
+
+    def test_a_waiter_believes_only_a_valid_marker(self):
+        self.assertEqual(self.waiter(lambda: self.put_marker()), ["deleted"])
+        self.assertEqual(self.deletes(), [])
+        self.setUp()
+        self.assertEqual(self.waiter(lambda: self.put_marker(text="")), ["deleted"])                  # no proof: it asks the API, and the API deletes the machine
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_after_a_waiters_early_finish_the_project_is_still_closed(self):
+        self.assertEqual(self.waiter(lambda: self.put_marker()), ["deleted"])
+        self.assertIsNotNone(self.record()["deleted_at"])                                            # phase 3 ran
+        self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
+
+    # ---- the sweep trusts the key file's id, not the record's
+
+    def forge(self, **fields):
+        path = self.root / ".deep-qa/leases.json"
+        rows = json.loads(path.read_text())
+        rows[0].update(fields)
+        path.write_text(json.dumps(rows))
+
+    def test_a_forged_server_id_in_the_record_cannot_close_a_lease_whose_machine_is_alive(self):
+        self.create()
+        self.forge(server_id="server-ghost")                                                         # a 404 for this one proves nothing
+        code, out, err = self.lease("sweep", "--delete")
+        self.assertEqual(json.loads(out).get("gone", []), [])
+        self.assertTrue(self.env_file().exists())
+        self.assertFalse(self.done().exists())
+        self.assertIsNone(self.record().get("deleted_at"))
+        self.assertEqual(self.deletes(), [])                                                         # and the live machine was not touched
+        self.assertEqual(self.runner.of("systemctl"), [])                                            # no deadline was disarmed
+
+    def test_the_machine_the_key_file_names_decides_whether_a_lease_is_gone(self):
+        self.create()
+        self.forge(server_id="server-ghost")
+        self.fake.deleted.append("server-fake-1")                                                    # the real machine is gone
+        code, out, err = self.lease("sweep", "--delete")
+        self.assertEqual(json.loads(out)["gone"], ["lease-1a2b3c4d"])
+        self.assertFalse(self.env_file().exists())
+        self.assertEqual(json.loads(self.done().read_text())["state"], "gone")
+        self.assertIsNotNone(self.record()["deleted_at"])
+
+    def test_on_the_records_word_alone_a_sweep_closes_the_record_but_touches_nothing_else(self):
+        self.create()
+        os.unlink(str(self.env_file()))                                                              # no key file: the record is all there is
+        self.fake.deleted.append("server-fake-1")
+        before = len(self.runner.calls)
+        code, out, err = self.lease("sweep", "--delete")
+        self.assertEqual(json.loads(out)["gone"], ["lease-1a2b3c4d"])
+        self.assertIsNotNone(self.record()["deleted_at"])
+        self.assertFalse(self.done().exists())                                                       # no proof was written
+        self.assertEqual([c for c in self.runner.calls[before:] if c[:1] == ["systemctl"]], [])      # no deadline disarmed
 
 
 if __name__ == "__main__":

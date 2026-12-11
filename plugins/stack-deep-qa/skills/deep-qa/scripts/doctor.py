@@ -441,7 +441,7 @@ def _guard_check(root: Path, runner: Runner) -> Tuple[Check, Optional[dict]]:
 _KEY_HASH_RE = re.compile(r"[0-9a-f]{32}", re.ASCII)
 
 
-def _key_files(root: Path, environ: Mapping[str, str]) -> Optional[Tuple[List[str], int]]:
+def _key_files(root: Path, environ: Mapping[str, str]) -> Optional[Tuple[List[str], int, List[str]]]:
     """The key files that live in the state home (outside the project): `(lease ids of this project's folder, how many key files other projects' folders hold)`,
     or None when there is no usable state home. Only names of this project's own files are returned; nothing of another project but a count."""
     try:
@@ -449,12 +449,15 @@ def _key_files(root: Path, environ: Mapping[str, str]) -> Optional[Tuple[List[st
     except (lease.Stop, OSError):
         return None
     own: List[str] = []
+    lost: List[str] = []
     other = 0
     try:
         for entry in os.scandir(str(folder)):
             ident = entry.name[:-4]
             if entry.name.endswith(".env") and entry.is_file(follow_symlinks=False) and paths.ID_RE.fullmatch(ident):
                 own.append(ident)
+            elif entry.name.endswith(".lost") and paths.ID_RE.fullmatch(entry.name[:-5]) and entry.is_file(follow_symlinks=False):
+                lost.append(entry.name[:-5])                          # a deadline that could not run left this
     except OSError:
         pass
     try:
@@ -464,7 +467,7 @@ def _key_files(root: Path, environ: Mapping[str, str]) -> Optional[Tuple[List[st
                     other += sum(1 for f in inner if f.name.endswith(".env") and f.is_file(follow_symlinks=False))
     except OSError:
         pass
-    return sorted(own), other
+    return sorted(own), other, sorted(lost)
 
 
 def _leases_records(root: Path) -> Tuple[Check, Set[str]]:
@@ -501,13 +504,16 @@ def _leases_check(root: Path, environ: Mapping[str, str]) -> Check:
     keys = _key_files(root, environ)
     if keys is None:
         return row
-    own, other = keys
+    own, other, lost = keys
     orphans = [ident for ident in own if ident not in opened]
     status, detail = row["status"], row["detail"]
     if orphans:
         more = " and %d more" % (len(orphans) - MAX_LEASE_IDS) if len(orphans) > MAX_LEASE_IDS else ""
         detail += "; key file(s) in the state home with no open lease: %s%s (the machine may still run: check the provider console, then delete the lease)" \
                   % (", ".join(orphans[:MAX_LEASE_IDS]), more)
+        status = "warn"
+    for ident in lost[:MAX_LEASE_IDS]:
+        detail += "; a deadline could not run for lease %s; check the Scaleway console" % ident
         status = "warn"
     if other:
         detail += "; %d key file(s) of other projects are in the same place" % other
