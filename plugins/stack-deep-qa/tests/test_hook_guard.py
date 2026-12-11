@@ -2079,14 +2079,14 @@ class MobileHookTime(unittest.TestCase):                                        
             "lease braces and many components": "cat /deep-qa/" + "{a,b}" * 6 + "/" + "/x" * (size // 2 - 40),
         }
 
-    def test_the_new_shapes_stay_inside_the_hook_clock_at_small_sizes(self):          # the default run: 16 KiB against 32 KiB; the full size is below
+    def test_the_new_shapes_stay_inside_the_hook_clock_at_small_sizes(self):          # the default run: 32 KiB against 64 KiB; a quadratic reader of 5 s at 256 KiB takes 0.078 s and 0.31 s, over 2.6 x 0.078 = 0.20 s, so it fails; the full size is below
         root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
 
         def run(command):
             for cwd in (None, root):
                 out = decide_bash(command, cwd=cwd)
                 self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:60])
-        assert_linear(self, self.new_shapes, run, small=1 << 14, bound=4.0, floor=0.05)
+        assert_linear(self, self.new_shapes, run, small=1 << 15, bound=4.0, floor=0.05)
 
     @staticmethod
     def limit_shapes(size):
@@ -2100,16 +2100,18 @@ class MobileHookTime(unittest.TestCase):                                        
         saved = guard.MAX_COMMAND_CHARS
         guard.MAX_COMMAND_CHARS = 1 << 18
         self.addCleanup(setattr, guard, "MAX_COMMAND_CHARS", saved)
+        self.assertEqual(guard._MAX_LINK_CHARS, 1 << 18)                           # the real cap, read before it is patched
         for name, command in self.limit_shapes(1 << 16).items():
             self.assertLessEqual(len(command), 1 << 16, name)
-            # the text a project under test reads is capped at 256 KiB (`_MAX_LINK_CHARS`), which the full test reaches; here the cap is a quarter of the size, in step with it
-            with unittest.mock.patch.object(guard, "_MAX_LINK_CHARS", 1 << 14):
+            # the text a project under test reads is capped at 256 KiB (`_MAX_LINK_CHARS`), which the full test reaches; here the cap is the size of the text
+            with unittest.mock.patch.object(guard, "_MAX_LINK_CHARS", 1 << 16):
                 out, elapsed = self.timed(command, root, limit=guard.DEADLINE_SECONDS + 1)
             self.assertIsNotNone(out, name)                                       # in a project under test it asks, a timeout asks too: never silence
             self.assertEqual(permission(out), "ask", name)
-            with unittest.mock.patch.object(guard, "DEADLINE_SECONDS", 0.0):         # a deadline that is already reached asks as well
+            with unittest.mock.patch.object(guard, "DEADLINE_SECONDS", 0.0):         # a deadline that is already reached asks as well, as too complex
                 out = decide_bash(command, cwd=root)
             self.assertEqual(permission(out), "ask", name)
+            self.assertEqual(reason(out), guard.TOO_COMPLEX_MESSAGE, name)
 
     LEASE_WORK_SHAPES = {"short globs": "/*qa?", "plain components": "/x", "deep words": "/deep/qa"}
 

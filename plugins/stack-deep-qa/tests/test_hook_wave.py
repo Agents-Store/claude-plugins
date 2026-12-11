@@ -451,13 +451,13 @@ class NestedFind(unittest.TestCase):                                           #
         execdir = ("find . -execdir bash -c " * (limit // 24))[:limit - len(tail)] + tail
         return {"find -ok nested": ok, "find -exec nested": nested, "find -exec sh -c": shell, "find -execdir bash -c": execdir}
 
-    def test_the_nested_find_shapes_are_decided_in_time_at_small_sizes(self):    # the default run: the reader's own time, in this process, at 16 KiB against 32 KiB
+    def test_the_nested_find_shapes_are_decided_in_time_at_small_sizes(self):    # the default run: the reader's own time, in this process, at 32 KiB against 64 KiB (a quadratic reader of 5 s at 256 KiB takes 0.078 s and 0.31 s: over 2.6 x 0.078 = 0.20 s, so it fails)
         for tail in ("", SCANNER_TAIL):
             def run(command, tail=tail):
                 out = guard.decide(hook_event(command))
                 if tail:
                     self.assertIn(out["hookSpecificOutput"]["permissionDecision"], ("deny", "ask"), tail)
-            assert_linear(self, lambda size: self.shapes(tail, size), run, small=1 << 14, bound=self.SLOW_SECONDS, floor=0.05)
+            assert_linear(self, lambda size: self.shapes(tail, size), run, small=1 << 15, bound=self.SLOW_SECONDS, floor=0.05)
 
     def test_the_nested_find_shapes_get_a_decision_from_the_real_hook_in_time_at_a_small_size(self):   # the default run: one process per shape
         for tail in ("", SCANNER_TAIL):
