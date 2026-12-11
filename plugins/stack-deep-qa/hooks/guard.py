@@ -4,7 +4,9 @@
 It denies a scanner that is started outside the guard (`qa_guard.py run ... -- <tool>` is the only
 sanctioned way) and asks the human before a change to the QA scope, an approval, a run's ledger, the cached ownership
 proof or the rate-limit buckets, before a `--yes` that installs, downloads or writes into the project, and before a browser driver that is
-started outside the guard in a project under test.
+started outside the guard in a project under test. The mobile developer tools (`adb`, `emulator`, `maestro`, the mitmproxy family) and an `ssh` with a
+tunnel option are asked about in the same place and never denied; writes to `.deep-qa/leases.json` and `.deep-qa/leases/` ask everywhere, and so does
+`lease.py create --yes`.
 It reads command text only. It is a defence against the agent's own mistakes and against injected
 instructions, not a sandbox: a command built at run time (a variable, a script written to disk,
 `xargs`, `eval`) is not seen.
@@ -62,15 +64,18 @@ except Exception as _exc:                                      # a missing, dama
     _tokens = None
     TOKENS_ERROR = type(_exc).__name__
 
-# Must equal `set(tools.TOOL_MIN_CLASS)` in skills/qa-guard/scripts/tools.py (a test holds it to that).
+# With `DEV_TOOLS`, must equal `set(tools.TOOL_MIN_CLASS)` in skills/qa-guard/scripts/tools.py (a test holds it to that).
 ATTACK_TOOLS: FrozenSet[str] = frozenset((
     "zap-baseline.py", "zap.sh", "zap", "zap-full-scan.py", "zap-api-scan.py", "nuclei", "schemathesis", "st",
     "cats", "nikto", "wapiti", "ffuf", "gobuster", "feroxbuster", "nmap", "masscan", "garak",
     "sqlmap", "dalfox", "sstimap", "sstimap.py", "commix", "commix.py", "ssrfmap", "ssrfmap.py", "strix",
     "shannon", "k6", "hydra", "msfconsole", "wfuzz", "dirb", "slowhttptest", "siege", "vegeta", "locust", "wrk"))
+# The developer tools of the mobile half. With `ATTACK_TOOLS` they must equal `set(tools.TOOL_MIN_CLASS)` (a test holds them to that). They are
+# ordinary work in other projects, so the hook never denies them: it asks about one only where a browser driver is asked about, in a project under test.
+DEV_TOOLS: FrozenSet[str] = frozenset(("adb", "emulator", "maestro", "mitmproxy", "mitmdump", "mitmweb"))
 # Must equal `tools.AMBIGUOUS_NAMES`: scanner names that are also ordinary words; text that only mentions one asks nothing.
 AMBIGUOUS_NAMES: FrozenSet[str] = frozenset((
-    "st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta"))
+    "st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator"))
 ZAP_IMAGES: FrozenSet[str] = frozenset(("zaproxy", "zap-stable", "zap-weekly", "zap-bare"))
 READ_ONLY: FrozenSet[str] = frozenset(("cat", "head", "tail", "less", "more", "grep", "rg", "wc", "stat", "ls",
                                        "diff", "file", "sha256sum"))
@@ -83,14 +88,16 @@ UNREADABLE_MESSAGE = ("stack-deep-qa: could not read this command; confirm it do
 CONSENT_MESSAGE = ("stack-deep-qa: --yes is the human's consent to install, download or write into the project; "
                    "the human confirms it.")
 DRIVER_MESSAGE = "stack-deep-qa: drive the browser through qa_guard.py run, so scope, rate limit and ledger apply."
+DEVICE_MESSAGE = "stack-deep-qa: run adb, maestro, the emulator or mitmproxy on the app through qa_guard.py run, so scope, rate limit and ledger apply."
+TUNNEL_MESSAGE = "stack-deep-qa: this ssh command opens a tunnel or runs a local command; only the human confirms it."
 TOO_LONG_MESSAGE = "stack-deep-qa: this command is too long to read; confirm it does not run a scanner around the guard."
 TOO_COMPLEX_MESSAGE = ("stack-deep-qa: this command was too complex to read in time; confirm it does not run a scanner "
                        "around the guard.")
 DEADLINE_SECONDS = 5.0                       # the hook's own wall-clock limit for one decision (Claude Code's timeout is 10 s and counts a timed-out hook as no decision)
 MAX_COMMAND_CHARS = 1 << 18                  # 256 KiB: a longer command text asks at once, unread (the hook's own timeout is 10 s)
 
-# script basename -> the subcommand whose `--yes` is the human's consent (the three commands the skills document)
-CONSENT: Dict[str, str] = {"provision.py": "install", "static_scan.py": "update-db", "codify.py": "write"}
+# script basename -> the subcommand whose `--yes` is the human's consent (the four commands the skills document)
+CONSENT: Dict[str, str] = {"provision.py": "install", "static_scan.py": "update-db", "codify.py": "write", "lease.py": "create"}
 _DRIVER_PROGRAM = "playwright-cli"
 _DRIVER_PACKAGE_RE = re.compile(r"@playwright/cli(@[^/]*)?", re.IGNORECASE)
 _DRIVER_FILE_RE = re.compile(r"playwright-cli\.[cm]?[jt]s", re.IGNORECASE)    # the package's entry file, run as `node .../playwright-cli.js`
@@ -309,6 +316,19 @@ _KUBECTL_WORDS = frozenset(("exec", "run", "debug", "attach", "create", "rsh"))
 _URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _SSH_VALUE = frozenset(("-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p",
                         "-Q", "-R", "-S", "-W", "-w"))
+_SSH_FORWARD_OPTIONS = frozenset(("-L", "-R", "-D", "-w"))               # a tunnel to or from this machine
+# `-o KEY=value` or `-o "KEY value"` of a setting that opens a tunnel or runs a local command (ssh_config keywords are case-insensitive)
+_SSH_FORWARD_SETTING_RE = re.compile(r"\s*(?:ProxyCommand|LocalCommand|PermitLocalCommand|RemoteForward|LocalForward|DynamicForward)(?![A-Za-z0-9_])", re.IGNORECASE)
+
+
+def _ssh_forwards(options: List[Tuple[str, Optional[str], int, int]]) -> bool:
+    """Whether the options of one `ssh` command open a tunnel or run a local command: `-L`, `-R`, `-D`, `-w`, or `-o` of a setting that does."""
+    for name, value, _first, _after in options:
+        if name in _SSH_FORWARD_OPTIONS:
+            return True
+        if name == "-o" and value is not None and _SSH_FORWARD_SETTING_RE.match(value) is not None:
+            return True
+    return False
 
 _NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _PYTHON_RE = re.compile(r"(python[0-9.]*|pythonw|py)")
@@ -540,7 +560,8 @@ def _drop_redirects(words: List[str]) -> List[str]:
 
 class _Peel:
     """What one segment really runs, after the wrappers."""
-    __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name", "module", "suspect", "opaque")
+    __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name", "module", "suspect", "opaque",
+                 "forward", "dev_name")
 
     def __init__(self) -> None:
         self.name: Optional[str] = None            # lower-case basename of the program that runs
@@ -555,6 +576,8 @@ class _Peel:
         self.module: Optional[str] = None          # the module of `python -m MODULE`, as typed
         self.suspect = False                       # an option the reader does not know stands before words that name an ambiguous scanner: ask
         self.opaque: Optional[List[str]] = None    # the words the previous reading took for the arguments of the program (a launcher read since b6fd46c8): path words stay judged
+        self.forward = False                       # an `ssh` command with a tunnel option or a local-command setting
+        self.dev_name = False                      # `coproc adb ...`: the word read as the coprocess's NAME is a developer tool, and bash runs it as the program
 
 
 def _uv_run_command(words: List[str], i: int) -> Optional[int]:
@@ -649,6 +672,7 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
                 p.name, p.words = "command", words[i:]
                 return p
             if name == "coproc" and j + 1 < len(words) and _coproc_name(words[j]):
+                p.dev_name = _base(words[j]) in DEV_TOOLS
                 j += 1                                                          # `coproc NAME COMMAND`, `coproc NAME { COMMAND; }`: the word is the name
             if name in _LAUNCH_SUBCOMMANDS and not (j < len(words) and words[j] in _LAUNCH_SUBCOMMANDS[name]):
                 p.name, p.words = name, words[i:]                               # `lxc list`, `ctr images ls`: no command follows
@@ -756,9 +780,11 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
         elif name == _HOLE or name == "$":                      # the program is whatever a substitution printed
             p.unreadable = " ".join(words[i:])
         elif name == "ssh":
-            j, _options = _scan_options(words, i + 1, _SSH_VALUE)
-            if j < len(words):                                  # words[j] is the host
-                k, _options = _scan_options(words, j + 1, _SSH_VALUE)
+            j, options = _scan_options(words, i + 1, _SSH_VALUE)
+            p.forward = _ssh_forwards(options)
+            if j < len(words):                                  # words[j] is the host; ssh reads options after it too
+                k, options = _scan_options(words, j + 1, _SSH_VALUE)
+                p.forward = p.forward or _ssh_forwards(options)
                 if k < len(words):
                     p.strings.append(" ".join(words[k:]))
         return p
@@ -1006,11 +1032,17 @@ class _Scan:
         self.unreadable: List[str] = []
         self.scanner_line = False            # text that is not run (a heredoc body, what the reader could not finish) names a scanner
         self.consent_line = False            # a heredoc text body has a line that is a consent command
+        self.dev_line = False                # a pipeline feeds a shell text that names a developer tool (`echo 'adb shell ...' | sh`)
 
 
 def _scanner_word(word: str) -> bool:
     name = _base(word)
     return name in ATTACK_TOOLS or name in ZAP_IMAGES
+
+
+def _mentions_dev_tool(text: str) -> bool:
+    """Whether a developer tool name (`DEV_TOOLS`) stands anywhere in `text`, read as `_mentions_scanner` reads a scanner."""
+    return any(_base(word) in DEV_TOOLS for variant in _text_variants(text) for word in _NAMES_SPLIT_RE.split(variant) if word)
 
 
 def _mentions_scanner(text: str) -> bool:
@@ -1216,18 +1248,20 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                 for index in range(len(words) - 1):
                     if words[index] == "<<<" and isinstance(words[index + 1], str) and stdin_script(words):
                         bodies.append((words[index + 1], words))
-            chain_scanner = chain_consent = False              # what the pipeline to the left of a `|` names (linear: one pass)
+            chain_scanner = chain_consent = chain_dev = False  # what the pipeline to the left of a `|` names (linear: one pass)
             for words in found:                                # a stdin-reading shell or python at the end of a pipe
                 if not isinstance(words, _Piped):
-                    chain_scanner = chain_consent = False
+                    chain_scanner = chain_consent = chain_dev = False
                 elif stdin_script(words):
                     result.scanner_line = result.scanner_line or chain_scanner
                     result.consent_line = result.consent_line or chain_consent
+                    result.dev_line = result.dev_line or chain_dev
                 # every word counts, the plugin's own importers included: nothing that a pipe feeds to a shell is data (the words of a
                 # parsed command are never what decides it; only this pipeline-to-shell check and the unreadable texts read them as text)
                 _charge(budget, len(words) + 1)
                 for word in words:
                     chain_scanner = chain_scanner or _mentions_scanner(word)
+                    chain_dev = chain_dev or _mentions_dev_tool(word)
                     chain_consent = chain_consent or any(
                         _base(piece) in CONSENT for piece in _NAMES_SPLIT_RE.split(word) if piece)
             known_shell: Dict[int, bool] = {}                  # per segment, computed once: the shell the hook has always read (the segment's own program)
@@ -1288,7 +1322,7 @@ def direct_attack(command: str) -> Optional[str]:
     return _direct_attack(_scan(command))
 
 
-_GUARDED_NAMES = ("scope.yml", "approvals", "runs", "cache")
+_GUARDED_NAMES = ("scope.yml", "approvals", "runs", "cache", "leases.json", "leases")
 
 
 _GLOB_LIMIT = 64
@@ -1325,6 +1359,10 @@ def _rest_is_guarded(rest: List[str], whole: bool) -> bool:
     if first == "scope.yml":
         return len(rest) == 1
     if first == "approvals":
+        return True
+    if first == "leases.json":                               # the lease records
+        return len(rest) == 1
+    if first == "leases":                                    # the folder of the key files (mode 0600) and the deadline's environment
         return True
     if first == "runs":
         return whole if len(rest) == 1 else rest[-1] == "ledger.jsonl"
@@ -1750,6 +1788,11 @@ def _runs_driver(p: _Peel) -> bool:
     return bool(p.words) and _DRIVER_PACKAGE_RE.fullmatch(p.words[0]) is not None
 
 
+def _runs_dev_tool(p: _Peel) -> bool:
+    """Whether a segment runs `adb`, `emulator`, `maestro`, `mitmproxy`, `mitmdump` or `mitmweb` (by its program, or the image of a container)."""
+    return p.name in DEV_TOOLS or p.image in DEV_TOOLS or p.dev_name
+
+
 def _project_under_test(event: Dict[str, object]) -> bool:
     """Whether the hook's working directory holds a `.deep-qa` folder (no `cwd`, or an unreadable one, says no)."""
     cwd = event.get("cwd")
@@ -1816,6 +1859,9 @@ def _decide_scanned(event: Dict[str, object], scan: _Scan) -> Optional[Dict[str,
         return _output("ask", CONSENT_MESSAGE)
     if any(_runs_driver(peel) and not _guard_run(peel) for peel in scan.peels) and _project_under_test(event):
         return _output("ask", DRIVER_MESSAGE)
+    device = scan.dev_line or any(_runs_dev_tool(peel) and not _guard_run(peel) for peel in scan.peels)
+    if (device or any(peel.forward and not _guard_run(peel) for peel in scan.peels)) and _project_under_test(event):
+        return _output("ask", DEVICE_MESSAGE if device else TUNNEL_MESSAGE)
     return None
 
 

@@ -1,6 +1,8 @@
 """The PreToolUse guard hook: what it denies, what it asks about, what it lets through."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -58,7 +60,7 @@ def write_decision(tool_name: str, **tool_input):
 
 class HookGuard(unittest.TestCase):
     def test_attack_tools_match_the_guard_table(self):
-        self.assertEqual(set(guard.ATTACK_TOOLS), set(tools.TOOL_MIN_CLASS))
+        self.assertEqual(set(guard.ATTACK_TOOLS) | set(guard.DEV_TOOLS), set(tools.TOOL_MIN_CLASS))    # plan 4: the developer tools are the hook's second set
         self.assertEqual(guard.ZAP_IMAGES, frozenset({"zaproxy", "zap-stable", "zap-weekly", "zap-bare"}))
         self.assertEqual(set(guard.ZAP_IMAGES), set(tools.ZAP_IMAGE_ALIASES))
 
@@ -66,7 +68,8 @@ class HookGuard(unittest.TestCase):
         self.assertEqual(guard._WRAPPERS, tools._WRAPPERS)
         self.assertEqual(guard._LAUNCH_SUBCOMMANDS, tools._LAUNCH_SUBCOMMANDS)
         self.assertEqual(guard._SHELLS, tools.SHELLS)
-        self.assertEqual(guard.ATTACK_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
+        self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
+        self.assertFalse(guard.ATTACK_TOOLS & guard.DEV_TOOLS)
         self.assertEqual(guard.ZAP_IMAGES, frozenset(tools.ZAP_IMAGE_ALIASES))
         self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
         for name in ("_NPX_VALUE", "_NPX_CALL", "_ENV_SPLIT", "_PIPX_VALUE", "_UVX_VALUE", "_PYTHON_VALUE",
@@ -224,7 +227,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 74)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 85)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -1355,7 +1358,7 @@ class Consent(unittest.TestCase):
     def test_the_messages_and_the_table_are_the_decided_ones(self):
         self.assertEqual(guard.CONSENT_MESSAGE, CONSENT_MESSAGE)
         self.assertEqual(guard.DRIVER_MESSAGE, DRIVER_MESSAGE)
-        self.assertEqual(guard.CONSENT, {"provision.py": "install", "static_scan.py": "update-db", "codify.py": "write"})
+        self.assertEqual(guard.CONSENT, {"provision.py": "install", "static_scan.py": "update-db", "codify.py": "write", "lease.py": "create"})
 
     def test_yes_on_a_consent_command_asks(self):
         for cmd in ('python3 "$D/provision.py" install --tool opengrep --yes',
@@ -1675,6 +1678,247 @@ class BashDifferential(unittest.TestCase):
                     ran += 1
                     self.assertIsNotNone(decision(command), (command, extglob))
         self.assertGreater(ran, len(self.CORPUS) // 2)                # the stubs do run: the check is not vacuous
+
+
+class MobileTools(unittest.TestCase):                                             # plan 4, task 6
+    """`adb`, `emulator`, `maestro` and the mitmproxy family are in the guard's table, but the hook judges them like a browser driver: it asks
+    when the working directory is a project under test (it holds `.deep-qa`) and says nothing elsewhere. It never denies them: the hook runs in
+    every session of everyone who installs the plugin, and `adb devices` is ordinary work. `ssh` with a forward asks under the same condition."""
+    ASK = ("adb devices", "adb -s emulator-5554 shell pm clear com.example.shop", "adb -s emulator-5554 -H h -P 5037 shell monkey -p x 5",
+           "maestro test flow.yaml", "emulator -avd pixel", "mitmdump --listen-host 127.0.0.1 -s allowlist.py", "mitmproxy", "mitmweb --web-port 8081",
+           "env A=1 adb devices", "timeout 5 adb devices", "sudo -n adb root", "nice -n 5 maestro test f.yaml", "bash -c 'adb devices'", "sh -c \"echo a; adb reverse tcp:1 tcp:1\"",
+           "adb devices | tee out.txt", "echo hi; adb devices", "echo hi && maestro test f.yaml", "$ANDROID_HOME/platform-tools/adb devices", "sdk/emulator/emulator -avd x",
+           "ADB.EXE devices", "adb.exe devices", "xargs adb", "find apks -name '*.apk' -exec adb install {} \\;", "docker run --rm img adb devices",
+           "docker run --rm mitmproxy/mitmproxy", "docker run --rm mitmproxy/mitmproxy:12.3.1 mitmdump", "uvx mitmproxy", "pipx run mitmproxy", "npx maestro test x.yaml",
+           "coproc adb devices", "coproc ADB { adb logcat; }", "setsid adb start-server", "cd sub && adb devices", "(adb devices)", "{ adb devices; }",
+           "ssh host adb shell pm clear x", "ssh -p 2222 host adb devices", "ssh host 'cd x; maestro test f.yaml'", "kubectl exec p -- adb devices",
+           "bash <<EOF\nadb devices\nEOF", "echo adb devices | sh", "FOO=bar adb devices", ">/dev/null adb devices", "2>&1 mitmdump", "stdbuf -oL adb logcat",
+           "unbuffer adb logcat", "proxychains4 adb devices", "doas adb root", "exec adb devices", "nohup emulator -avd x &", "command adb devices", "time adb devices",
+           "python3 -m mitmproxy.tools.main", "python3 -m mitmproxy")
+    SILENT = ("echo adb", "echo emulator", "cat adb.log", "git commit -m 'fix the adb reverse step'", "which adb", "command -v adb", "type adb", "grep -n maestro README.md",
+              "ls emulator", "ls platform-tools/adb", "pip install mitmproxy", "pip install mitmproxy==12.3.1", "npm install -g maestro", "man adb", "adbd", "adb2 devices",
+              "mymaestro test", "maestro-cli test", "mitm-dump", "cat mitmproxy.log", "echo 'the emulator is slow'", "echo $(echo hi)", "ssh host true", "true",
+              "python3 report.py build", "python3 device.py status", "docker ps", "docker run --rm img echo adb", "python3 -c 'print(1)'", "sleep 1; echo maestro")
+    GUARDED = ("python3 qa_guard.py run --target app:com.example.shop --class observe --run R -- adb -s emulator-5554 devices",
+               "python3 qa_guard.py run --target app:com.example.shop --class mutate --run R --surface android -- maestro test flow.yaml",
+               "python3 /p/qa_guard.py --root . run --target app:x --class observe --run R -- mitmdump --listen-host 127.0.0.1",
+               "env A=1 python3 qa_guard.py run --target app:x --class observe --run R -- emulator -avd x",
+               "python3 qa_guard.py run --target app:x --class mutate --run R -- ssh -L 5037:db:5037 host",
+               "python3 qa_guard.py run --target app:x --class observe --run R -- ssh -o RemoteForward=1:2:3 host")
+
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
+        self.sub = self.root / "sub"
+        self.sub.mkdir()
+        self.plain = make_project(self, {"README.md": "x\n"})
+
+    def test_hook_table_equals_the_guard_table(self):
+        self.assertEqual(guard.DEV_TOOLS, frozenset(("adb", "emulator", "maestro", "mitmproxy", "mitmdump", "mitmweb")))
+        self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
+        self.assertFalse(guard.ATTACK_TOOLS & guard.DEV_TOOLS)
+        self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
+        self.assertIn("emulator", guard.AMBIGUOUS_NAMES)
+        for name in guard.DEV_TOOLS:
+            self.assertIn(name, tools.TOOL_MIN_CLASS)
+            self.assertNotIn(name, guard.ATTACK_TOOLS)                              # the hook never denies one
+
+    def test_hook_asks_adb_maestro_mitmdump_in_a_project_under_test(self):
+        for command in self.ASK:
+            out = decide_bash(command, cwd=self.root)
+            self.assertEqual((permission(out), command), ("ask", command), command)
+            self.assertEqual(reason(out), guard.DEVICE_MESSAGE, command)
+
+    def test_hook_is_silent_about_them_elsewhere_and_never_denies(self):
+        for command in self.ASK:
+            for cwd in (None, "", 7, "relative/dir", "/tmp/no-such-folder-for-deep-qa", self.plain, self.sub, self.root / ".deep-qa/scope.yml"):
+                event = {"tool_name": "Bash", "tool_input": {"command": command}}
+                if cwd is not None:
+                    event["cwd"] = cwd if not hasattr(cwd, "joinpath") else str(cwd)
+                self.assertIsNone(guard.decide(event), (command, cwd))
+            self.assertIsNone(decision(command), command)
+        for command in self.ASK + self.SILENT:
+            for cwd in (self.root, self.plain, None):
+                self.assertNotEqual(permission(decide_bash(command, cwd=cwd)), "deny", command)
+
+    def test_what_only_names_them_asks_nothing(self):
+        for command in self.SILENT:
+            for cwd in (self.root, self.plain, None):
+                out = decide_bash(command, cwd=cwd)
+                self.assertTrue(out is None or reason(out) != guard.DEVICE_MESSAGE, (command, cwd))
+        for command in ("echo adb", "cat adb.log", "git commit -m 'fix the adb reverse step'", "which adb", "grep -n maestro README.md", "pip install mitmproxy",
+                        "echo emulator", "ls emulator"):
+            self.assertIsNone(decide_bash(command, cwd=self.root), command)
+
+    def test_a_guarded_run_is_not_asked_about(self):
+        for command in self.GUARDED:
+            self.assertIsNone(decide_bash(command, cwd=self.root), command)
+
+    def test_the_scanner_deny_and_the_scope_ask_still_come_first(self):
+        self.assertEqual(reason(decide_bash("adb devices; nuclei -u x", cwd=self.root)), DENY_MESSAGE.format("nuclei"))
+        self.assertEqual(reason(decide_bash("adb devices; rm .deep-qa/scope.yml", cwd=self.root)), SCOPE_MESSAGE)
+        self.assertEqual(reason(decide_bash("adb devices; python3 codify.py write --yes", cwd=self.root)), CONSENT_MESSAGE)
+        self.assertEqual(permission(decide_bash("adb devices", cwd=self.root)), "ask")
+
+    def test_a_dev_tool_after_coproc_never_hides_the_command_that_follows(self):      # found by the differential: reading `adb` as a program would drop a deny
+        for command in ("coproc adb nuclei -u x", "coproc emulator zap.sh", "coproc mitmdump hydra x", "coproc maestro k6 run x"):
+            for cwd in (None, self.plain, self.root):
+                self.assertEqual(permission(decide_bash(command, cwd=cwd)), "deny", (command, cwd))
+        for command in ("coproc adb devices", "coproc maestro test f.yaml", "coproc mitmdump -s x.py", "coproc ADB { adb logcat; }"):
+            self.assertEqual(reason(decide_bash(command, cwd=self.root)), guard.DEVICE_MESSAGE, command)
+            self.assertIsNone(decide_bash(command, cwd=self.plain), command)
+
+    def test_hook_table_names_are_read_at_a_command_position_only(self):
+        for command in ("adb", "adb\tdevices", "  adb devices", "FOO=1 BAR=2 adb"):
+            self.assertEqual(permission(decide_bash(command, cwd=self.root)), "ask", command)
+
+    FORWARDS = ("ssh -L 5037:db:5037 host", "ssh -R 5037:db:5037 host", "ssh -D 1080 host", "ssh -w 0:0 host", "ssh -L5037:db:5037 host",
+                "ssh -R5037:db:5037 host", "ssh -D1080 host", "ssh -w0:0 host", "ssh -NL 5037:db:5037 host", "ssh -fNL5037:db:5037 host",
+                "ssh -qNR 1:2:3 host", "ssh -N -L 1:2:3 -p 22 host", "ssh -p 22 -i key -L 1:2:3 host", "ssh -L 1:2:3 -L 4:5:6 host", "ssh host -L 1:2:3",
+                "ssh host -R 1:2:3 uptime", "ssh -J jump -L 1:2:3 host", "ssh -4 -D 1080 host true",
+                "ssh -o RemoteForward=1:2:3 host", "ssh -oRemoteForward=1:2:3 host", "ssh -o 'RemoteForward 1 127.0.0.1:1' host", "ssh -o LocalForward=1:2:3 host",
+                "ssh -o DynamicForward=1080 host", "ssh -o ProxyCommand='nc %h %p' host", "ssh -oProxyCommand=x host", "ssh -o LocalCommand=id -o PermitLocalCommand=yes host",
+                "ssh -o PermitLocalCommand=yes host", "ssh -o remoteforward=1:2:3 host", "ssh -o REMOTEFORWARD=1:2:3 host", "ssh -o ' RemoteForward=1:2:3' host",
+                "ssh -o BatchMode=yes -o RemoteForward=1:2:3 host", "ssh -o RemoteForward=1:2:3 -o BatchMode=yes host", "ssh host -o RemoteForward=1:2:3",
+                "ssh -4oRemoteForward=1:2:3 host", "ssh -vvv -oLocalForward=1:2:3 host", "sshpass -p x ssh -L 1:2:3 host", "env A=1 ssh -R 1:2:3 host",
+                "timeout 60 ssh -D 1080 host", "ssh -L 1:2:3 host adb devices", "bash -c 'ssh -L 1:2:3 host'", "echo hi; ssh -R 1:2:3 host", "ssh -O forward -L 1:2:3 host",
+                "ssh -S sock -O forward -R 1:2:3 host", "/usr/bin/ssh -L 1:2:3 host", "SSH -L 1:2:3 host", "ssh.exe -L 1:2:3 host",
+                "ssh -Lx host", "ssh -L", "ssh -oProxyCommand")
+    PLAIN = ("ssh host true", "ssh -p 2222 host", "ssh -J jump host true", "ssh -o BatchMode=yes host", "ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 host",
+             "ssh -o ProxyJump=jump host", "ssh -i key -l user -p 22 host uptime", "ssh -o UserKnownHostsFile=x -o IdentitiesOnly=yes host", "ssh host ls -L", "ssh host 'ls -D 1'",
+             "ssh host uptime -R", "ssh -4 -v host", "ssh -F cfg host", "ssh -Q cipher", "ssh-keygen -L -f k", "ssh-add -D", "scp -o BatchMode=yes a host:b", "ssh -o ForwardAgent=no host",
+             "ssh -o GatewayPorts=no host", "ssh -o ExitOnForwardFailure=yes host", "ssh -o 'Host x' host", "ssh -o ProxyCommandX=1 host", "ssh -o NoRemoteForward=1 host",
+             "echo ssh -L 1:2:3 host", "git commit -m 'use ssh -L'", "grep -n 'ssh -R' notes.md", "ssh -V", "ssh -G host")
+
+    def test_ssh_forwards_ask(self):                                              # Review Focus 2: -L, -R, -D, -w, -o RemoteForward=..., ProxyCommand; plain `ssh host true` is silent
+        for command in self.FORWARDS:
+            out = decide_bash(command, cwd=self.root)
+            self.assertEqual((permission(out), command), ("ask", command), command)
+            self.assertIn(reason(out), (guard.TUNNEL_MESSAGE, guard.DEVICE_MESSAGE), command)
+        for command in self.PLAIN:
+            out = decide_bash(command, cwd=self.root)
+            self.assertTrue(out is None or reason(out) not in (guard.TUNNEL_MESSAGE, guard.DEVICE_MESSAGE), command)
+        for command in ("ssh host true", "ssh -p 2222 host", "ssh -J jump host true", "ssh -o BatchMode=yes host", "ssh -o ProxyJump=jump host"):
+            self.assertIsNone(decide_bash(command, cwd=self.root), command)
+        for command in ("ssh -L 1:2:3 host", "ssh -o RemoteForward=1:2:3 host"):
+            self.assertEqual(reason(decide_bash(command, cwd=self.root)), guard.TUNNEL_MESSAGE, command)
+
+    def test_ssh_forwards_are_silent_outside_a_project_under_test(self):
+        for command in self.FORWARDS:
+            for cwd in (None, self.plain, self.sub):
+                self.assertIsNone(decide_bash(command, cwd=cwd), (command, cwd))
+
+    def test_a_guarded_ssh_forward_is_not_asked_about(self):
+        for command in self.GUARDED[-2:]:
+            self.assertIsNone(decide_bash(command, cwd=self.root), command)
+
+    def test_ssh_command_hiding_a_table_name_is_still_denied(self):                # the existing peel, kept
+        for command in ("ssh -p 2222 203.0.113.10 nuclei -u https://staging.example.test", "ssh -L 1:2:3 host nuclei -u x", "ssh host -L 1:2:3 sqlmap -u x", "ssh host adb devices; nuclei -u x",
+                        "ssh -o RemoteForward=1:2:3 host 'cd x; k6 run y'"):
+            self.assertEqual(decision(command), "deny", command)
+            self.assertEqual(decision_in(command, self.root), "deny", command)
+
+    def test_writes_to_leases_json_ask(self):
+        for command in ("echo '[]' > .deep-qa/leases.json", "tee .deep-qa/leases.json", "rm .deep-qa/leases.json", "rm -f .deep-qa/leases.json", "cp a .deep-qa/leases.json",
+                        "mv .deep-qa/leases.json /tmp/x", "mv x .deep-qa/leases.json", "sed -i s/a/b/ .deep-qa/leases.json", "truncate -s 0 .deep-qa/leases.json",
+                        "echo x >> .deep-qa/leases.json", "python3 -c \"open('.deep-qa/leases.json', 'w').write('[]')\"", "ln -sf /etc/passwd .deep-qa/leases.json",
+                        "touch .deep-qa/leases.json", "chmod 600 .deep-qa/leases.json", "dd of=.deep-qa/leases.json", "rm .deep-qa/lease*", "rm .deep-qa/*.json",
+                        "rm -rf .deep-qa/leases", "rm -rf .deep-qa/leases/", "rm .deep-qa/leases/key-abc", "echo x > .deep-qa/leases/known_hosts", "cp k .deep-qa/leases/key",
+                        "mv .deep-qa/leases /tmp/x", "chmod 644 .deep-qa/leases/key-abc", "tee .deep-qa/leases/deadline.env", "rm -r .deep-qa", "rm /w/.deep-qa/leases.json",
+                        "echo x > ./.deep-qa/./leases.json", "echo x > .DEEP-QA/Leases.JSON", "echo x > .deep-qa/leases/../leases.json"):
+            for cwd in (None, self.plain, self.root):
+                self.assertEqual(permission(decide_bash(command, cwd=cwd)), "ask", (command, cwd))
+                self.assertEqual(reason(decide_bash(command, cwd=cwd)), SCOPE_MESSAGE, command)
+        for command in ("cat .deep-qa/leases.json", "ls .deep-qa/leases", "grep x .deep-qa/leases.json", "echo x > .deep-qa/leasesx", "echo x > .deep-qa/leases.json.txt",
+                        "echo x > .deep-qa/my-leases.json", "echo x > leases.json", "echo x > notes/leases/a", "cat .deep-qa/leases/key-abc"):
+            self.assertIsNone(decide_bash(command, cwd=self.plain), command)                  # reads of guarded state are not looked at: see the report
+        for tool in ("Write", "Edit", "MultiEdit"):
+            for path in (".deep-qa/leases.json", ".deep-qa/leases/key-abc", "/w/.deep-qa/leases/known_hosts", ".deep-qa/LEASES.JSON"):
+                self.assertEqual(write_decision(tool, file_path=path), "ask", (tool, path))
+        self.assertIsNone(write_decision("Write", file_path=".deep-qa/leasesx"))
+        self.assertIsNone(write_decision("Write", file_path="leases.json"))
+        self.assertTrue(guard.path_is_guarded(".deep-qa/leases.json"))
+        self.assertTrue(guard.path_is_guarded(".deep-qa/leases"))
+        self.assertTrue(guard.path_is_guarded(".deep-qa/leases/key-abc"))
+
+    def test_a_link_into_the_leases_folder_asks(self):
+        import os as _os
+        root = make_project(self, {".deep-qa/leases.json": "[]\n", ".deep-qa/leases/key-abc": "k\n", "docs/x.md": "x\n"})
+        _os.symlink("../.deep-qa/leases.json", root / "docs/state.json")
+        _os.symlink("../.deep-qa/leases", root / "docs/keys")
+        for command in ("echo x > docs/state.json", "rm docs/state.json", "tee docs/keys/key-abc", "cp a docs/keys/key-abc", "rm -rf docs/keys"):
+            self.assertEqual(permission(decide_bash(command, cwd=root)), "ask", command)
+        self.assertIsNone(decide_bash("echo x > docs/x.md", cwd=root))
+
+    def test_lease_create_yes_asks_the_human(self):                                # CONSENT; `--y` is refused by the script's own parser (allow_abbrev=False)
+        self.assertEqual(guard.CONSENT["lease.py"], "create")
+        import lease
+        self.assertEqual(lease.CONSENT_SUBCOMMAND, guard.CONSENT["lease.py"])
+        for command in ("python3 lease.py create --run R --surface android --yes", "python3 lease.py --root . create --yes", "python3 -B lease.py create --yes --run R",
+                        "python3 /p/skills/deep-qa/scripts/lease.py create --run R --yes", "python3 -m lease create --run R --yes", "env A=1 python3 lease.py create --yes",
+                        "uv run lease.py create --yes", "sudo -n python3.12 lease.py create --yes", "./lease.py create --yes", "bash -c 'python3 lease.py create --yes'",
+                        "cd scripts && python3 lease.py create --yes", "echo x | python3 lease.py create --yes",
+                        "python3 qa_guard.py run --target http://localhost/ --class observe --run R --surface android -- python3 lease.py create --yes",
+                        "timeout 600 python3 lease.py --root . create --run R --lease L --yes"):
+            out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
+            self.assertEqual(out and out["hookSpecificOutput"]["permissionDecision"], "ask", command)
+            self.assertEqual(reason(out), CONSENT_MESSAGE, command)
+        for command in ("python3 lease.py create --run R", "python3 lease.py status --yes", "python3 lease.py delete --lease L --yes", "python3 lease.py sweep",
+                        "python3 lease.py prepare --run R --lease L --yes", "python3 lease.py create --y", "echo lease.py create --yes", "python3 -m leasing create --yes",
+                        "python3 lease.py --yes create"):
+            self.assertIsNone(decision(command), command)
+        for abbreviation in ("--y", "--ye"):                                         # the script refuses the abbreviation, so the hook has nothing to read
+            with self.assertRaises(SystemExit):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    lease.build_parser().parse_args(["create", "--run", "20261210-101500-abcd", abbreviation])
+
+
+class MobileHookTime(unittest.TestCase):                                          # the new parsing is linear and well inside the hook's clock
+    def timed(self, command, cwd=None, limit=5.0):
+        started = time.monotonic()
+        out = decide_bash(command, cwd=cwd)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, limit, command[:60])
+        return out, elapsed
+
+    def test_the_new_shapes_stay_inside_the_hook_clock(self):
+        root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
+        size = 1 << 17
+        shapes = {
+            "long adb shell string": "adb shell '" + "getprop x; " * (size // 11) + "'",
+            "many adb words": "adb shell " + "id " * (size // 3),
+            "many adb options": "adb " + "-s x " * (size // 5) + "devices",
+            "many -o options": "ssh " + "-o BatchMode=yes " * (size // 17) + "host",
+            "many -o forwards": "ssh " + "-o RemoteForward=1:2:3 " * (size // 23) + "host",
+            "many -L": "ssh " + "-L 1:2:3 " * (size // 9) + "host",
+            "glued cluster": "ssh -" + "N" * (size - 10) + "L1:2:3 host",
+            "many ssh commands": "ssh -p 1 host; " * (size // 15),
+            "many adb commands": "adb devices; " * (size // 13),
+            "many tools chained": "adb devices | maestro test f | mitmdump | emulator | ssh -L 1:2:3 h; " * (size // 70),
+            "leases words": "rm " + ".deep-qa/leases/key " * (size // 20),
+            "ssh remote adb string": "ssh host '" + "adb shell id; " * (size // 14) + "'",
+            "quoted adb": "echo " + "'adb shell pm clear x' " * (size // 22),
+        }
+        for name, command in shapes.items():
+            for cwd in (None, root):
+                out, elapsed = self.timed(command, cwd)
+                self.assertTrue(out is None or permission(out) in ("ask", "deny"), name)
+                self.assertLess(elapsed, 4.0, (name, cwd))
+
+    def test_at_the_size_limit_every_decision_is_made_in_time(self):
+        root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
+        saved = guard.MAX_COMMAND_CHARS
+        guard.MAX_COMMAND_CHARS = 1 << 18
+        self.addCleanup(setattr, guard, "MAX_COMMAND_CHARS", saved)
+        for command in ("adb shell '" + "getprop x; " * ((1 << 18) // 11 - 4) + "'", "ssh " + "-o BatchMode=yes " * ((1 << 18) // 17 - 4) + "host",
+                        "adb devices; " * ((1 << 18) // 13 - 4)):
+            self.assertLessEqual(len(command), 1 << 18)
+            out, elapsed = self.timed(command, root, limit=guard.DEADLINE_SECONDS + 1)
+            self.assertIsNotNone(out)                                              # in a project under test it asks, a timeout asks too: never silence
+            self.assertEqual(permission(out), "ask")
+
+
+def decision_in(command: str, cwd):
+    return permission(decide_bash(command, cwd=cwd))
 
 
 if __name__ == "__main__":

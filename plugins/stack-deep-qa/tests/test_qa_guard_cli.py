@@ -1144,3 +1144,46 @@ class Docs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MobileGate(unittest.TestCase):                                              # plan 4, task 6: the real gate, no fake judge
+    def judge(self):
+        from scope import draft_text
+        root = make_project(self, {".deep-qa/scope.yml": draft_text({"project": "acme-shop", "surfaces": [
+            {"surface": "android", "path": "apps/mobile", "ids": {"android": "com.example.shop"}}]})})
+        return qa_guard.Judge(root, qa_guard.load_state(root), None, None)
+
+    def gate(self, judge, cmd, cls, target="app:com.example.shop"):
+        return qa_guard._gate(judge, cmd, target, cls)[0]
+
+    def test_real_gate_judges_a_mitmdump_listen_host_against_the_draft_loopback_target(self):    # ruling PF-C5: the loopback target is for `mitmdump --listen-host` only
+        judge = self.judge()
+        self.assertEqual(judge.state.status, "ok")
+        listen = ["mitmdump", "--listen-host", "127.0.0.1", "--listen-port", "8080", "-s", "allowlist.py"]
+        self.assertIsNone(self.gate(judge, listen, "observe"))
+        for host in ("10.0.2.2", "192.0.2.7", "0.0.0.0"):                        # no emulator-host target in the draft, and nothing else on the network
+            refusal = self.gate(judge, ["mitmdump", "--listen-host", host], "observe")
+            self.assertEqual((refusal["reason"], refusal["argument"]), ("argv-out-of-scope", host), host)
+        self.assertEqual(self.gate(judge, ["mitmdump", "--listen-host=127.0.0.1"], "observe"), None)
+        refusal = self.gate(judge, listen, "exploit")
+        self.assertEqual(refusal["reason"], "class-not-allowed")                  # the loopback target allows observe and mutate only
+        loopback = self.gate(judge, ["mitmdump", "--listen-host", "127.0.0.1"], "active-scan", target="127.0.0.1")
+        self.assertEqual(loopback["reason"], "class-not-allowed")
+
+    def test_real_gate_classes_adb_and_maestro_by_what_they_do(self):
+        judge = self.judge()
+        serial = ["adb", "-s", "emulator-5554"]
+        self.assertIsNone(self.gate(judge, serial + ["shell", "getprop", "ro.build.version.sdk"], "observe"))
+        self.assertIsNone(self.gate(judge, serial + ["logcat", "-d"], "observe"))
+        for cmd, needed in ((serial + ["install", "app.apk"], "mutate"), (serial + ["shell", "pm", "clear", "com.example.shop"], "mutate"),
+                            (serial + ["shell", "monkey", "-p", "com.example.shop", "500"], "active-scan"),
+                            (serial + ["shell", "getprop x; pm clear y"], "mutate"), (serial + ["frobnicate"], "mutate"),
+                            (["maestro", "test", "flow.yaml"], "mutate")):
+            refusal = self.gate(judge, cmd, "observe")
+            self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", needed), cmd)
+        self.assertIsNone(self.gate(judge, serial + ["install", "app.apk"], "mutate"))
+        self.assertIsNone(self.gate(judge, ["maestro", "test", "flow.yaml"], "mutate"))
+        self.assertEqual(self.gate(judge, serial + ["shell", "monkey", "-p", "com.example.shop", "5"], "mutate")["reason"], "class-too-low")
+        self.assertIsNone(self.gate(judge, serial + ["shell", "monkey", "-p", "com.example.shop", "5"], "active-scan"))   # the draft app target allows it (ruling PF-C4)
+        self.assertEqual(self.gate(judge, serial + ["shell", "monkey", "-p", "x", "5"], "exploit")["reason"], "class-not-allowed")
+        self.assertEqual(self.gate(judge, serial + ["devices"], "observe", target="app:com.example.other")["reason"], "out-of-scope")

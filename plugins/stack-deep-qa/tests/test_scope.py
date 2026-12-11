@@ -347,6 +347,95 @@ class Draft(unittest.TestCase):
                      ".deep-qa/scope.yml", "${DEEP_QA_"]:
             self.assertIn(word, head)
 
+class AppTargets(unittest.TestCase):                                              # plan 4, task 6
+    APP_OLD = "    match: com.example.shop\n    env: local\n    classes: [observe, mutate]\n"
+
+    def scope_with(self, extra, hosts=()):
+        text = SCOPE.replace(self.APP_OLD, "    match: com.example.shop\n    env: local\n    classes: [observe, mutate]\n" + extra)
+        self.assertTrue(extra == "" or text != SCOPE)
+        return parse_scope(text, {})
+
+    def test_app_target_accepts_platform_and_backends_and_nothing_else(self):
+        s = self.scope_with("    platform: android\n    backends: [https://shop.example.test, \"https://staging.example.test\"]\n")
+        self.assertEqual(s.errors, ())
+        app = next(t for t in s.targets if t.id == "app")
+        self.assertEqual((app.platform, app.backends), ("android", ("https://shop.example.test", "https://staging.example.test")))
+        self.assertEqual(next(t for t in s.targets if t.id == "app").classes, ("observe", "mutate"))
+        ios = self.scope_with("    platform: ios\n")
+        self.assertEqual((ios.errors, next(t for t in ios.targets if t.id == "app").platform), ((), "ios"))
+        bare = self.scope_with("")
+        self.assertEqual(next(t for t in bare.targets if t.id == "app").backends, ())
+        self.assertIsNone(next(t for t in bare.targets if t.id == "app").platform)
+        self.assertEqual(next(t for t in self.scope_with("    backends: []\n").targets if t.id == "app").backends, ())
+        for extra in ("    platform: windows\n", "    platform: Android\n", "    platform: [android]\n", "    platform: \"\"\n",
+                      "    backends: https://shop.example.test\n", "    backends: [7]\n", "    backends: [\"\"]\n",
+                      "    backends: [https://shop.example.test/path]\n", "    backends: [https://user@shop.example.test]\n",
+                      "    backends: [\"https://shop.example.test?x=1\"]\n", "    backends: [ftp://shop.example.test]\n",
+                      "    backends: [\"https://shop.example.test \"]\n", "    device: emulator-5554\n", "    serial: emulator-5554\n"):
+            s = self.scope_with(extra)
+            self.assertTrue(s.errors, extra)
+            self.assertNotIn("app", [t.id for t in s.targets], extra)         # the target is dropped, and the scope is invalid
+        for kind, match in (("host", "localhost"), ("url", "https://staging.example.test/api"), ("cidr", "192.0.2.0/24"), ("cli", "acme"), ("bot", "@acme_bot")):
+            text = ("version: 1\ntargets:\n  - id: t\n    kind: %s\n    match: \"%s\"\n    env: local\n    classes: [observe]\n    platform: android\n" % (kind, match))
+            self.assertTrue(parse_scope(text, {}).errors, kind)               # `platform` and `backends` belong to an app target only
+            self.assertTrue(parse_scope(text.replace("platform: android", "backends: []"), {}).errors, kind)
+
+    def test_a_backend_origin_must_be_covered_by_a_scope_target(self):
+        ok = self.scope_with("    backends: [https://shop.example.test, https://staging.example.test, https://a.b.example.test]\n")
+        self.assertTrue(ok.errors)                                              # a.b.example.test: no scope target covers it
+        self.assertIn("a.b.example.test", " ".join(ok.errors))
+        covered = self.scope_with("    backends: [https://shop.example.test, https://shop.example.test:8443, http://shop.example.test, wss://shop.example.test]\n")
+        self.assertEqual(covered.errors, ())                                    # `prod` is a host target: any scheme and port
+        wild = parse_scope(SCOPE.replace("match: shop.example.test", "match: \"*.example.test\"").replace(
+            self.APP_OLD, self.APP_OLD + "    backends: [https://api.example.test]\n"), {})
+        self.assertEqual(wild.errors, ())
+        for backend in ("https://other.example.test", "https://shop.example.test.evil.test", "https://xshop.example.test", "https://192.0.2.10"):
+            s = self.scope_with("    backends: [%s]\n" % backend)
+            self.assertTrue(s.errors, backend)                                  # a cidr target covers a network, not a backend; a lookalike is no cover
+            self.assertNotIn("app", [t.id for t in s.targets], backend)
+        only_url = parse_scope(SCOPE.replace(self.APP_OLD, self.APP_OLD + "    backends: [https://staging.example.test]\n"), {})
+        self.assertEqual(only_url.errors, ())                                   # the origin of a url target is covered whatever its path
+        wrong_scheme = parse_scope(SCOPE.replace(self.APP_OLD, self.APP_OLD + "    backends: [http://staging.example.test]\n"), {})
+        self.assertTrue(wrong_scheme.errors)                                    # but only the same scheme and port
+        no_cover = parse_scope(SCOPE.replace("match: shop.example.test", "match: other.example.test").replace(
+            self.APP_OLD, self.APP_OLD + "    backends: [https://shop.example.test]\n"), {})
+        self.assertTrue(no_cover.errors)
+        for kind_text in ("kind: app\n    match: com.example.other\n    env: local\n    classes: [observe]\n    backends: [http://localhost:3000]\n",):
+            s = parse_scope(SCOPE.replace("kind: app\n    match: com.example.shop\n    env: local\n    classes: [observe, mutate]\n", kind_text), {})
+            self.assertEqual(s.errors, ())                                      # a host target covers any port of its host
+        self.assertTrue(self.scope_with("    backends: [\"${NOT_SET_HERE}\"]\n").errors)
+        resolved = parse_scope(SCOPE.replace(self.APP_OLD, self.APP_OLD + "    backends: [\"${DEEP_QA_BACKEND}\"]\n"), {"DEEP_QA_BACKEND": "https://shop.example.test"})
+        self.assertEqual((resolved.errors, next(t for t in resolved.targets if t.id == "app").backends), ((), ("https://shop.example.test",)))
+
+    def test_the_public_view_of_an_app_target_carries_platform_and_backends(self):
+        view = public_view(self.scope_with("    platform: android\n    backends: [https://shop.example.test]\n"))
+        app = next(t for t in view["targets"] if t["id"] == "app")
+        self.assertEqual((app["platform"], app["backends"]), ("android", ["https://shop.example.test"]))
+        self.assertNotIn("platform", next(t for t in view["targets"] if t["id"] == "local"))
+
+    def test_draft_writes_platform_and_the_loopback_host_target_for_android(self):   # the loopback target serves `mitmdump --listen-host`, not an `adb -s` serial (ruling PF-C5)
+        text = draft_text({"project": "acme-shop", "surfaces": [
+            {"surface": "android", "path": "apps/mobile", "ids": {"android": "com.example.shop"}}]})
+        s = parse_scope(text, {})
+        self.assertEqual(s.errors, ())
+        by = {t.id: t for t in s.targets}
+        loop = by["device-loopback"]
+        self.assertEqual((loop.kind, loop.match, loop.env, loop.classes), ("host", "127.0.0.1", "local", ("observe", "mutate")))
+        app = by["android-app"]
+        self.assertEqual((app.kind, app.match, app.platform, app.backends), ("app", "com.example.shop", "android", ()))
+        self.assertEqual(app.classes, ("observe", "mutate", "active-scan"))      # Monkey is an active scan of the user's own app (ruling PF-C4)
+        self.assertNotIn("10.0.2.2", text)                                        # no emulator-host target: the device reaches the proxy through `adb reverse`
+        self.assertIn("backends: []", text)
+        self.assertEqual([t.id for t in s.targets if t.kind == "host"], ["device-loopback"])
+        ios = parse_scope(draft_text({"surfaces": [{"surface": "ios", "path": ".", "ids": {"ios": "com.example.shop"}}]}), {})
+        self.assertEqual(ios.errors, ())
+        self.assertEqual([(t.platform, t.classes) for t in ios.targets], [("ios", ("observe", "mutate"))])
+        self.assertEqual([t.id for t in ios.targets], ["ios-app"])                # iOS gets no loopback target
+        both = parse_scope(draft_text({"surfaces": [{"surface": "web", "path": "."}, {"surface": "android", "path": ".", "ids": {"android": "com.example.shop"}}]}), {})
+        self.assertEqual(both.errors, ())
+        self.assertEqual(len({t.id for t in both.targets}), len(both.targets))
+
+
 class Paths(unittest.TestCase):
     def test_locations_and_run_ids(self):
         root = make_project(self, {})

@@ -51,6 +51,11 @@ class Target:
     classes: Tuple[str, ...]
     rate: Rate
     ownership: Optional[Ownership]
+    platform: Optional[str] = None            # an app target only: `android` or `ios`
+    backends: Tuple[str, ...] = ()            # an app target only: the origins the app talks to, each covered by a `url` or `host` target
+
+
+APP_PLATFORMS = ("android", "ios")
 
 
 # `local` is read from the address, never from the declared env: these ranges and reserved names are the

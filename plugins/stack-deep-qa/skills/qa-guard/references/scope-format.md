@@ -45,7 +45,9 @@ targets:
     kind: app
     match: com.example.shop
     env: local
-    classes: [observe, mutate]
+    classes: [observe, mutate, active-scan]
+    platform: android
+    backends: [https://shop.example.test]
 third_party:
   - https://cdn.example.test
 roles:
@@ -80,6 +82,8 @@ A target has these keys, and no others:
 | `classes` | non-empty list of the classes the target allows |
 | `rate` | optional `{rps, burst}`: tokens per second and bucket size; default `2` and `5` |
 | `ownership` | optional `{method, token}`; method `well-known` or `dns`, token at least 8 characters |
+| `platform` | `app` targets only, optional: `android` or `ios` |
+| `backends` | `app` targets only, optional: the origins the app talks to (`scheme://host[:port]`, nothing else; `${VAR}` allowed). Each must be covered by a `host` target of the scope (any scheme and port of that host) or share the scheme, host and port of a `url` target, else the app target is dropped and the scope is invalid |
 
 ## Kinds and matching
 
@@ -96,7 +100,11 @@ dot segments, encoded separators, a `;` or an encoded percent sign (`%25`), or a
   the bare domain and never an IP address.
 - `cidr`: IP literals inside the range (IPv4 or IPv6).
 - `app`, `bot`, `mcp`, `cli`: written as `app:com.example.shop`, `bot:@shopbot`, `mcp:name`,
-  `cli:name` in a target argument; a bot name starts with `@` and compares without case.
+  `cli:name` in a target argument; a bot name starts with `@` and compares without case. For an `app` the
+  match is the package or bundle id; the device host is never in the scope file. `platform` and `backends`
+  are refused on any other kind. An Android draft also writes `device-loopback` (`host` `127.0.0.1`, classes
+  `observe` and `mutate`): the host loopback a capture proxy listens on (`mitmdump --listen-host`), judged like any
+  IP literal on a command line; it is not an emulator address and no `10.0.2.2` target is written.
 
 When several targets match, the strictest verdict wins (deny over ask over allow).
 

@@ -16,7 +16,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 import paths
 import scope_yaml
 import targets as _targets
-from targets import (CLASSES, DEFAULT_RATE, ENVS, KINDS, LEVELS, MAX_BURST, MAX_RPS, Ownership, Parsed, Rate,  # noqa: F401
+from targets import (APP_PLATFORMS, CLASSES, DEFAULT_RATE, ENVS, KINDS, LEVELS, MAX_BURST, MAX_RPS, Ownership, Parsed, Rate,  # noqa: F401
                      Target, TargetError)
 # the moved public helpers, under their old import path as well
 from targets import (check_path, effective_port, is_ip, is_local_match, is_number, norm_host, parse_bare, parse_ownership,  # noqa: F401
@@ -44,7 +44,8 @@ _parse_ownership = _targets.parse_ownership
 VAR_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")      # `${NAME}` in a role field or a target match
 _VAR_RE = VAR_RE                                          # the old private spelling
 _VAR_ONLY_RE = re.compile(r"^\$\{[A-Z_][A-Z0-9_]*\}$")
-_TARGET_KEYS = frozenset(("id", "kind", "match", "env", "classes", "rate", "ownership"))
+_TARGET_KEYS = frozenset(("id", "kind", "match", "env", "classes", "rate", "ownership", "platform", "backends"))
+_APP_ONLY_KEYS = ("platform", "backends")
 _TOP_KEYS = frozenset(("version", "project", "capability_level", "lease_budget_eur", "targets",
                        "third_party", "roles"))
 _RANK = {"allow": 0, "ask": 1, "deny": 2}
@@ -214,12 +215,74 @@ def _parse_target_entry(raw: Any, environ: Mapping[str, str]) -> Tuple[Optional[
         problems.append("env local needs a loopback, private or reserved-name address")
     rate = _parse_rate(raw.get("rate"), problems)
     ownership = _parse_ownership(raw.get("ownership"), problems)
+    platform, backends = _parse_app_fields(raw, kind, environ, problems)
     if problems:
         return None, problems
     assert isinstance(tid, str) and isinstance(kind, str) and isinstance(env, str)
     if kind == "host" and resolved.startswith("*."):
         resolved = "*." + _norm_host(resolved[2:])[0]          # matched against normalised hosts
-    return Target(tid, kind, resolved, env, tuple(classes), rate, ownership), []
+    return Target(tid, kind, resolved, env, tuple(classes), rate, ownership, platform, backends), []
+
+
+def _parse_backend(entry: Any, environ: Mapping[str, str], problems: List[str], label: str) -> Optional[str]:
+    """The origin of one `backends` entry after `${VAR}` resolution (scheme, host and optional port, nothing else), or None with the problem noted."""
+    if not isinstance(entry, str) or not entry:
+        problems.append("%s must be an origin string" % label)
+        return None
+    resolved = _resolve_vars(entry, environ, problems)
+    if "${" in resolved:
+        return None
+    try:
+        _reject_chars(resolved)
+        scheme = resolved.split("://", 1)[0].lower() if "://" in resolved else ""
+        if scheme not in _SCHEMES:
+            problems.append("%s: the scheme must be one of http, https, ws, wss" % label)
+            return None
+        parsed = _parse_url(resolved, scheme)
+        if parsed.path not in ("", "/") or parsed.extra or "@" in resolved.split("://", 1)[1].split("/", 1)[0]:
+            problems.append("%s must be an origin: scheme, host and optional port only" % label)
+            return None
+    except TargetError as exc:
+        problems.append("%s: %s" % (label, exc))
+        return None
+    return resolved
+
+
+def _parse_app_fields(raw: Dict[str, Any], kind: Any, environ: Mapping[str, str], problems: List[str]) -> Tuple[Optional[str], Tuple[str, ...]]:
+    """`platform` and `backends` of an app target. Any other kind refuses both keys."""
+    if kind != "app":
+        for key in _APP_ONLY_KEYS:
+            if key in raw:
+                problems.append("%s belongs to an app target only" % key)
+        return None, ()
+    platform = raw.get("platform")
+    if "platform" in raw and (not isinstance(platform, str) or platform not in APP_PLATFORMS):
+        problems.append("platform must be one of %s" % ", ".join(APP_PLATFORMS))
+        platform = None
+    backends: List[str] = []
+    if "backends" in raw:
+        listed = raw.get("backends")
+        if not isinstance(listed, list):
+            problems.append("backends must be a list of origins")
+        else:
+            for n, entry in enumerate(listed):
+                origin = _parse_backend(entry, environ, problems, "backends[%d]" % n)
+                if origin is not None:
+                    backends.append(origin)
+    return platform, tuple(backends)
+
+
+def _backend_covered(targets: List[Target], origin: str) -> bool:
+    """Whether a `host` target matches the origin's host, or a `url` target has the origin's scheme, host and port."""
+    parsed = _parse_target(origin)
+    for t in targets:
+        if t.kind == "host" and _target_matches(t, parsed):
+            return True
+        if t.kind == "url":
+            own = _scope_parse(t.match)
+            if own is not None and _same_origin(own, parsed):
+                return True
+    return False
 
 
 def _parse_third_party(raw: Any, errors: List[str]) -> Tuple[str, ...]:
@@ -314,6 +377,14 @@ def parse_scope(text: str, environ: Mapping[str, str]) -> Scope:
         label = entry.get("id") if isinstance(entry, dict) and isinstance(entry.get("id"), str) else "?"
         for problem in problems:
             errors.append("targets[%d] (%s): %s" % (i, label, problem))
+    kept: List[Target] = []
+    for t in targets:                                 # an app's backends must each be named by the scope itself
+        missing = [origin for origin in t.backends if not _backend_covered(targets, origin)]
+        for origin in missing:
+            errors.append("targets (%s): backend %s is not covered by a url or host target of the scope" % (t.id, origin))
+        if not missing:
+            kept.append(t)
+    targets = kept
     third_party = _parse_third_party(data.get("third_party"), errors)
     roles = _parse_roles(data.get("roles"))
     return Scope(1, project, level, float(budget), tuple(targets), third_party, roles,
@@ -345,6 +416,7 @@ def public_view(scope: Scope) -> dict:
             "id": t.id, "kind": t.kind, "match": t.match, "env": t.env, "classes": list(t.classes),
             "rate": {"rps": t.rate.rps, "burst": t.rate.burst},
             "ownership": None if t.ownership is None else {"method": t.ownership.method, "token": t.ownership.token},
+            **({"platform": t.platform, "backends": list(t.backends)} if t.kind == "app" else {}),
         })
     return {"version": scope.version, "project": scope.project, "capability_level": scope.capability_level,
             "lease_budget_eur": scope.lease_budget_eur, "targets": targets,
@@ -391,22 +463,26 @@ def draft_text(surfaces: dict) -> str:
     targets: List[Dict[str, Any]] = []
     used: set = set()
 
-    def add(base: str, kind: str, match: str, classes: List[str]) -> None:
+    def add(base: str, kind: str, match: str, classes: List[str], **extra: Any) -> None:
         tid, n = base, 1
         while tid in used:
             n += 1
             tid = "%s-%d" % (base, n)
         used.add(tid)
-        targets.append({"id": tid, "kind": kind, "match": match, "env": "local", "classes": classes})
+        targets.append({"id": tid, "kind": kind, "match": match, "env": "local", "classes": classes, **extra})
 
     if found & {"web", "api", "mcp"}:
         add("local-host", "host", "localhost", ["observe", "mutate", "active-scan"])
         add("local-ip", "host", "127.0.0.1", ["observe", "mutate", "active-scan"])
+    if "android" in found:                       # the host loopback: what `mitmdump --listen-host` names, judged like any argv target
+        add("device-loopback", "host", "127.0.0.1", ["observe", "mutate"])
     for e in entries:
         surface = e.get("surface")
         ids = e.get("ids") if isinstance(e.get("ids"), dict) else {}
         if surface in ("android", "ios"):
-            add("%s-app" % surface, "app", _plain_id(ids.get(surface)) or "${DEEP_QA_APP_ID}", ["observe", "mutate"])
+            # Monkey is an active scan of the user's own app; there is no such tool for iOS
+            add("%s-app" % surface, "app", _plain_id(ids.get(surface)) or "${DEEP_QA_APP_ID}",
+                ["observe", "mutate", "active-scan"] if surface == "android" else ["observe", "mutate"], platform=surface, backends=[])
         elif surface == "telegram":
             add("telegram-bot", "bot", "${DEEP_QA_BOT_USERNAME}", ["observe", "mutate"])
         elif surface == "cli":

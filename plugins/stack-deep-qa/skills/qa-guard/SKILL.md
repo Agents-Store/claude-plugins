@@ -127,6 +127,12 @@ scanner, and it does not read a scanner that is started from a file: `docker sta
 `kubectl create job --image=...`, `docker compose up|start|restart|create SERVICE` (a service named like a scanner) and scanner text fed to a container's shell (`docker run -i alpine sh <<< 'nuclei ...'`) are read as containers are.
 That list is what has been
 found, not a proof that nothing else is missing. Through `run` the guard's class check still applies to all of those.
+The hook judges the mobile developer tools (`adb`, `emulator`, `maestro`, `mitmproxy`, `mitmdump`, `mitmweb`) like a browser driver: it asks
+when the working directory holds a `.deep-qa` folder and says nothing elsewhere, and it never denies them, because it runs in every session of
+everyone who installs the plugin. In a project under test it also asks before an `ssh` command with `-L`, `-R`, `-D` or `-w`, or with `-o` of
+`ProxyCommand`, `LocalCommand`, `PermitLocalCommand`, `RemoteForward`, `LocalForward` or `DynamicForward`; a command wrapped in a guarded run
+is not asked about. It asks everywhere before a write to `.deep-qa/leases.json` or to anything under `.deep-qa/leases/` (reads of guarded state are
+not looked at), and before `lease.py create --yes`, the human's consent to the price of a rented machine.
 The hook also asks before text that a shell reads from a pipe or a here-string and that shows a scanner word, as typed and as
 decoded the way `echo -e`, `printf` and `$'...'` decode it, and it asks, unread, before a command text longer than 256 KiB. Shorter texts are read under the hook's own 5 s clock, in a project under test and outside one (outside, a word that cannot be judged within its bounds is skipped, not asked about): a command it cannot finish reading in time asks with "too complex to read", because a hook that Claude Code times out counts as no decision. It has
 no exemption for the importers. The guard's class rule ignores a scanner name only in the arguments of the plugin's five importers

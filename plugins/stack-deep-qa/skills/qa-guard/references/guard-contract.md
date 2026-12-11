@@ -63,7 +63,12 @@ writes an `action.refused` entry, when:
 - the command is `playwright-cli` with `run-code` or a `--filename` option (`driver-code`): they run a function or a script file in the
   driver's Node process, where `fetch` and `require` exist, so the browser's route list, WebSocket handler and resolver rule do not
   govern what they send;
-- the tool needs a higher class than declared (`class-too-low`; the refusal names `required_class`);
+- the tool needs a higher class than declared (`class-too-low`; the refusal names `required_class`). `adb` is classed by its subcommand
+  (`tools.adb_class`): `observe` for `devices`, `get-state`, `get-serialno`, `version`, `logcat`, `pull` and a plain `shell` or `exec-out` of
+  `getprop`, `dumpsys`, `pm list|path|dump`, `settings get`, `wm size|density`, `uiautomator dump`, `screencap`, `ps` or `id`; `active-scan` when `monkey`
+  is a word of a `shell` string; `mutate` for everything else, an unknown subcommand and a `shell` string with `; | & < > $`, a backtick, a parenthesis,
+  a backslash or a line break. The global options `-s -t -H -P -L` (with a value) and `-a -d -e` are skipped. `maestro` is `mutate`; `emulator`,
+  `mitmproxy`, `mitmdump` and `mitmweb` are `observe`;
 - the decision is not allow (its own reason, `verdict` ask or deny);
 - the command line names a URL or an IP literal that scope does not allow for the declared class
   (`argv-out-of-scope`; the refusal names `argument`, redacted, and `argument_reason`). A URL starts at

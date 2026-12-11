@@ -4,7 +4,8 @@
 `docker run`, ...) to the program that really runs and returns its lower-case basename. Shells
 are not unwrapped: a command line handed to `bash -c` is the shell's business and the guard
 treats the shell itself as the tool (see `SHELLS`). `TOOL_MIN_CLASS` is the table of attack
-tools; `required_class` is the strictest class of any table tool named on the command line, and None
+tools and of the mobile developer tools (`adb`, `emulator`, `maestro`, the mitmproxy family); `adb_class` reads an `adb` command by its
+subcommand and `required_class` is the strictest class of any table tool named on the command line, and None
 when none is named. A short name that is also an ordinary word (`AMBIGUOUS_NAMES`) counts where a command
 starts (`command_names`) and as a whole argv word anywhere (a launcher this module does not know hides the command);
 only inside a longer string is it prose.
@@ -38,11 +39,19 @@ TOOL_MIN_CLASS: Dict[str, str] = {
         "sqlmap", "dalfox", "sstimap", "sstimap.py", "commix", "commix.py", "ssrfmap", "ssrfmap.py",
         "strix", "shannon", "hydra", "msfconsole")},
     **{name: "load" for name in ("k6", "slowhttptest", "siege", "vegeta", "locust", "wrk")},
+    # plan 4: the developer tools of the mobile half. The class is the floor; `adb` is read by its subcommand (`adb_class`).
+    "adb": "observe",
+    "emulator": "observe",
+    "maestro": "mutate",
+    **{name: "observe" for name in ("mitmproxy", "mitmdump", "mitmweb")},
 }
+
+# The mobile developer tools of the table: the guard reads `adb` by its subcommand, and the hook asks about them only in a project under test.
+DEV_TOOLS: FrozenSet[str] = frozenset(("adb", "emulator", "maestro", "mitmproxy", "mitmdump", "mitmweb"))
 
 # Names that are also ordinary words (`st`, `cats`, `zap`): they raise the class only at a command position.
 AMBIGUOUS_NAMES: FrozenSet[str] = frozenset((
-    "st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta"))
+    "st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator"))
 
 # ZAP image names that run `zap.sh` when the container command names no tool.
 ZAP_IMAGE_ALIASES: Dict[str, str] = {name: "zap.sh" for name in ("zaproxy", "zap-stable", "zap-weekly", "zap-bare")}
@@ -431,13 +440,15 @@ def _docker(words: List[str], i: int) -> str:
     if command:
         candidates.append(_base(command[0]))
         candidates.append(tool_of(command))
+    last = image.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0].lower()
     for candidate in candidates:
-        if candidate in TOOL_MIN_CLASS:
+        # a developer tool the container's command names, inside an image that is a shell, keeps the reading it had before the tool was in the table: the image
+        # (`docker run bash adb ...` is a shell wrapper, as it was), so that adding a table name never takes a refusal away
+        if candidate in TOOL_MIN_CLASS and not (candidate in DEV_TOOLS and last in SHELLS):
             return candidate  # type: ignore[return-value]
     for candidate in candidates:
         if candidate in SHELLS:               # the container runs a command string we cannot read
             return candidate  # type: ignore[return-value]
-    last = image.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0].lower()
     return ZAP_IMAGE_ALIASES.get(last, last)
 
 
@@ -746,6 +757,73 @@ def command_names(argv: Sequence[str]) -> List[str]:
     return names
 
 
+# `adb` global options: those that take a value, and the plain flags that choose a device or a server and change no class.
+_ADB_VALUE = frozenset(("-s", "-t", "-H", "-P", "-L"))
+_ADB_FLAGS = frozenset(("-a", "-d", "-e", "--exit-on-write-error"))
+_ADB_OBSERVE = frozenset(("devices", "get-state", "get-serialno", "version", "logcat", "pull"))
+_ADB_SHELL_OBSERVE = frozenset(("getprop", "dumpsys", "screencap", "ps", "id"))       # the first word of a `shell` string that only reads
+_ADB_SHELL_SUBS = {"pm": ("list", "path", "dump"), "settings": ("get",), "uiautomator": ("dump",)}
+_ADB_SHELL_NOARG = {"wm": ("size", "density")}                    # `wm size` shows; `wm size 800x600` and `wm size reset` change
+_ADB_SHELL_META = re.compile(r"[;|&<>$`()\n\r\\]")                    # a second command, a substitution, a redirect: the string is not one plain command
+_ADB_QUOTES = re.compile(r"[\\'\"]")
+_ADB_WORDS = re.compile(r"[\s;|&<>$`()\\'\"]+")
+
+
+def _adb_monkey(text: str) -> bool:
+    """Whether a word of a `shell` string is `monkey` (by basename), also when quotes or backslashes are spread inside it (`m'o'nkey`)."""
+    for view in (text, _ADB_QUOTES.sub("", text)):
+        if any(word.rsplit("/", 1)[-1] == "monkey" for word in _ADB_WORDS.split(view) if word):
+            return True
+    return False
+
+
+def adb_class(words: Sequence[str]) -> str:
+    """The least class of an `adb` command, from the words after `adb`.
+
+    The global options (`-s -t -H -P -L` and a value, `-a -d -e`) are skipped. `observe`: `devices`, `get-state`, `get-serialno`, `version`, `logcat`,
+    `pull`, no word at all (the usage text), and a `shell` or `exec-out` string that is one plain command out of `getprop`, `dumpsys`, `pm list|path|dump`,
+    `settings get`, `wm size|density` (no value), `uiautomator dump`, `screencap`, `ps`, `id`. `active-scan`: `monkey` is a word of a `shell` or `exec-out`
+    string. `mutate`: everything else, an unknown subcommand, an option that is not listed, and a string that holds a semicolon, a pipe, an ampersand, a
+    redirection, a dollar sign, a backtick, a parenthesis, a backslash or a line break. Linear."""
+    args = [str(word) for word in words]
+    i = 0
+    while i < len(args):
+        if args[i] in _ADB_VALUE:
+            if i + 1 >= len(args):
+                return "mutate"                                  # an option with no value: what adb would do is unknown
+            i += 2
+        elif args[i] in _ADB_FLAGS:
+            i += 1
+        else:
+            break
+    if i >= len(args):
+        return "mutate" if args else "observe"                   # only options: unknown; nothing at all: the usage text
+    sub, rest = args[i], args[i + 1:]
+    if sub not in ("shell", "exec-out"):
+        return "observe" if sub in _ADB_OBSERVE else "mutate"
+    text = " ".join(rest)
+    if _adb_monkey(text):
+        return "active-scan"
+    if not text.strip() or _ADB_SHELL_META.search(text):
+        return "mutate"
+    parts = text.split()
+    head = parts[0]
+    if head in _ADB_SHELL_OBSERVE:
+        return "observe"
+    if head in _ADB_SHELL_SUBS:
+        return "observe" if len(parts) > 1 and parts[1] in _ADB_SHELL_SUBS[head] else "mutate"
+    if head in _ADB_SHELL_NOARG:
+        return "observe" if len(parts) == 2 and parts[1] in _ADB_SHELL_NOARG[head] else "mutate"
+    return "mutate"
+
+
+def _adb_classes(items: Sequence[str], skip: FrozenSet[int] = frozenset()) -> List[str]:
+    """The class of every `adb` among `items` (a whole word, by basename), each read from the words after it. The first one reads to the end, so
+    that a `monkey` anywhere after it counts; each later one reads up to the next `adb`, so that the words are read twice at most. Linear."""
+    at = [index for index, word in enumerate(items) if index not in skip and _base(word) == "adb"]
+    return [adb_class(items[index + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, index in enumerate(at)]
+
+
 def required_class(argv: Sequence[str]) -> Optional[str]:
     """The least action class that `argv` needs, or None when no known scanner is named on it.
 
@@ -759,6 +837,7 @@ def required_class(argv: Sequence[str]) -> Optional[str]:
     words = [str(w) for w in argv]
     found = {cls for cls in (_named_class(name, True) for name in command_names(words)) if cls is not None}
     data = _data_words(words)
+    found.update(_adb_classes(words, data))          # `adb` is read by its subcommand, whatever stands before it; the strictest class still wins
     for index, word in enumerate(words):
         if index in data:
             continue
@@ -769,6 +848,8 @@ def required_class(argv: Sequence[str]) -> Optional[str]:
             cls = _named_class(piece)
             if cls is not None:
                 found.add(cls)
+        if "adb" in word.lower() and len(word.split()) > 1:    # `adb` inside a string argument: the pieces after it are its words
+            found.update(_adb_classes(word.split()))
     if not found:
         return None
     if "load" in found and len(found) > 1:

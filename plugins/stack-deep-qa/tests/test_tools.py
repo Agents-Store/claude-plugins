@@ -19,6 +19,9 @@ BRIEF_TABLE = {
         "sqlmap", "dalfox", "sstimap", "sstimap.py", "commix", "commix.py", "ssrfmap", "ssrfmap.py",
         "strix", "shannon", "hydra", "msfconsole")},
     **{t: "load" for t in ("k6", "slowhttptest", "siege", "vegeta", "locust", "wrk")},
+    # plan 4, task 6: the developer tools of the mobile half
+    "adb": "observe", "emulator": "observe", "maestro": "mutate",
+    **{t: "observe" for t in ("mitmproxy", "mitmdump", "mitmweb")},
 }
 
 
@@ -632,7 +635,7 @@ class Names(unittest.TestCase):                                                 
                          ["st", "cats"])
         self.assertEqual(command_names([]), [])
         self.assertEqual(tools.AMBIGUOUS_NAMES, frozenset(
-            ("st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta")))
+            ("st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator")))
 
     def test_ambiguous_names_are_all_in_the_table(self):
         self.assertTrue(tools.AMBIGUOUS_NAMES <= set(TOOL_MIN_CLASS))
@@ -683,3 +686,116 @@ class DockerArgvIsReadByTheGuard(unittest.TestCase):                           #
         argv = self.argv("debian-slim", ["/tools/cats/cats", "-c", "x", "-s", "http://127.0.0.1:1"], entrypoint=None)
         self.assertEqual(tool_of(argv), "cats")
         self.assertEqual(required_class(argv), "active-scan")
+
+
+class AdbClasses(unittest.TestCase):                                            # plan 4, task 6
+    OBSERVE = (["devices"], ["devices", "-l"], ["get-state"], ["get-serialno"], ["version"], ["logcat", "-d"], ["pull", "/sdcard/a.png", "."],
+               ["shell", "getprop", "ro.build.version.sdk"], ["shell", "dumpsys", "package", "com.example.shop"],
+               ["shell", "pm", "list", "packages"], ["shell", "pm", "path", "com.example.shop"], ["shell", "pm", "dump", "com.example.shop"],
+               ["shell", "settings", "get", "global", "http_proxy"], ["shell", "wm", "size"], ["shell", "wm", "density"],
+               ["shell", "uiautomator", "dump", "/sdcard/ui.xml"], ["shell", "screencap", "-p", "/sdcard/s.png"], ["shell", "ps", "-A"], ["shell", "id"],
+               ["exec-out", "screencap", "-p"], ["exec-out", "getprop"], ["shell", "getprop ro.product.model"], ["shell", "pm list packages -3"],
+               [])                                                                    # bare `adb` only prints its usage: the table's floor
+    MUTATE = (["install", "app.apk"], ["install", "-r", "app.apk"], ["uninstall", "com.example.shop"], ["push", "a", "/sdcard/a"], ["reverse", "tcp:1", "tcp:1"],
+              ["forward", "tcp:1", "tcp:1"], ["root"], ["connect", "192.0.2.1:5555"], ["reboot"], ["emu", "kill"], ["kill-server"],
+              ["shell", "input", "tap", "1", "1"], ["shell", "am", "start", "-n", "a/.B"], ["shell", "pm", "clear", "com.example.shop"],
+              ["shell", "settings", "put", "global", "http_proxy", "x"], ["shell", "wm", "size", "800x600"], ["shell", "wm", "size", "reset"],
+              ["shell", "wm", "density", "320"], ["shell"], ["shell", "-t", "id"], ["exec-out", "run-as", "x"], ["unknown-subcommand"], ["frobnicate", "devices"],
+              ["devices;", "rm"], ["DEVICES"], ["shell", "su", "0", "id"], ["shell", "cmd", "package", "list"], ["shell", "pm"], ["shell", "settings"],
+              ["shell", "uiautomator", "runtest", "x"])
+
+    def test_adb_class_table(self):                                             # the observe list, monkey -> active-scan, install/input/am/pm clear/push/reverse/root -> mutate
+        for words in self.OBSERVE:
+            self.assertEqual(tools.adb_class(words), "observe", words)
+        for words in self.MUTATE:
+            self.assertEqual(tools.adb_class(words), "mutate", words)
+        for words in (["shell", "monkey", "-p", "com.example.shop", "500"], ["exec-out", "monkey", "-p", "x", "1"], ["shell", "/system/bin/monkey", "-p", "x", "1"],
+                      ["shell", "monkey -p x 1"], ["shell", "sh", "-c", "monkey -p x 1"], ["shell", "getprop x; monkey -p y 5"], ["shell", "id|monkey"],
+                      ["shell", "m'o'nkey", "-p", "x", "1"], ["shell", 'm""onkey -p x 1'], ["shell", "id && /system/bin/monkey -p x 1"]):
+            self.assertEqual(tools.adb_class(words), "active-scan", words)
+
+    def test_unknown_adb_subcommand_is_mutate(self):                           # Review Focus 5
+        for sub in ("frobnicate", "sync", "bugreport", "jdwp", "wait-for-device", "tcpip", "usb", "attach", "start-server", "help", "-h", "--version", "mdns"):
+            self.assertEqual(tools.adb_class([sub]), "mutate", sub)
+        self.assertEqual(tools.adb_class(["-z", "devices"]), "mutate")        # an option nobody listed is not skipped
+
+    def test_chained_shell_command_is_not_observe(self):                       # "getprop x; pm clear y" -> mutate; and monkey anywhere -> active-scan
+        for text in ("getprop x; pm clear y", "getprop x && pm clear y", "getprop x | sh", "getprop x & pm clear y", "id > /sdcard/x", "id < /sdcard/x",
+                     "getprop $(pm clear y)", "getprop `pm clear y`", "id\npm clear y", "(id)", "getprop x\\; pm clear y", "id $HOME", "id ; ", "ps -A | grep x"):
+            for sub in ("shell", "exec-out"):
+                self.assertEqual(tools.adb_class([sub, text]), "mutate", (sub, text))
+                self.assertEqual(tools.adb_class([sub] + text.split(" ")), "mutate", (sub, text))
+        self.assertEqual(tools.adb_class(["shell", "getprop x; monkey -p y 5"]), "active-scan")
+        self.assertEqual(tools.adb_class(["shell", "getprop", "x", ";", "monkey", "-p", "y"]), "active-scan")
+
+    def test_adb_global_options_are_skipped(self):                             # adb -s emulator-5554 -H h -P 5037 devices -> observe
+        for words in (["-s", "emulator-5554", "devices"], ["-s", "emulator-5554", "-H", "h", "-P", "5037", "devices"], ["-t", "3", "get-state"],
+                      ["-L", "tcp:localhost", "version"], ["-d", "devices"], ["-e", "devices"], ["-a", "-s", "emulator-5554", "logcat", "-d"],
+                      ["-s", "emulator-5554", "shell", "getprop", "x"]):
+            self.assertEqual(tools.adb_class(words), "observe", words)
+        self.assertEqual(tools.adb_class(["-s", "emulator-5554", "shell", "pm", "clear", "x"]), "mutate")
+        self.assertEqual(tools.adb_class(["-s", "emulator-5554", "-P", "5037", "shell", "monkey", "-p", "x", "1"]), "active-scan")
+        for words in (["-s"], ["-s", "emulator-5554"], ["-H"], ["-sx", "devices"], ["-P5037", "devices"]):         # a glued value or a missing word is not read as an option
+            self.assertEqual(tools.adb_class(words), "mutate", words)
+
+    def test_required_class_reads_the_adb_subcommand(self):
+        cases = {("adb", "devices"): "observe", ("adb", "-s", "emulator-5554", "install", "a.apk"): "mutate",
+                 ("adb", "-s", "emulator-5554", "shell", "monkey", "-p", "x", "5"): "active-scan",
+                 ("env", "A=1", "adb", "shell", "pm", "clear", "x"): "mutate", ("timeout", "30", "adb", "logcat", "-d"): "observe",
+                 ("sdk/platform-tools/adb", "frobnicate"): "mutate", ("ADB.EXE", "reverse", "tcp:1", "tcp:1"): "mutate",
+                 ("xargs", "adb", "shell", "input"): "mutate", ("find", ".", "-exec", "adb", "push", "{}", "/sdcard", ";"): "mutate",
+                 ("ssh", "host", "adb", "shell", "pm", "clear", "x"): "mutate", ("ssh", "host", "adb shell monkey -p x 1"): "active-scan",
+                 ("adb",): "observe", ("maestro", "test", "flow.yaml"): "mutate", ("emulator", "-avd", "x"): "observe",
+                 ("mitmdump", "--listen-host", "192.0.2.1"): "observe", ("mitmproxy",): "observe", ("mitmweb",): "observe"}
+        for argv, cls in cases.items():
+            self.assertEqual(required_class(list(argv)), cls, argv)
+        self.assertEqual(required_class(["nuclei", "-u", "x", "adb", "devices"]), "active-scan")        # the strictest still wins
+        self.assertEqual(required_class(["adb", "shell", "monkey", "-p", "x", "1", ";", "k6"]), "mixed")  # load next to another class
+        self.assertEqual(required_class(["cat", "adb.log"]), None)
+
+    def test_maestro_is_mutate_and_emulator_is_observe_at_a_command_position(self):
+        self.assertEqual(TOOL_MIN_CLASS["maestro"], "mutate")
+        self.assertEqual(TOOL_MIN_CLASS["emulator"], "observe")
+        self.assertIn("emulator", tools.AMBIGUOUS_NAMES)
+        self.assertEqual(required_class(["maestro", "test", "flow.yaml"]), "mutate")
+        self.assertEqual(required_class(["emulator", "-avd", "pixel"]), "observe")
+        self.assertEqual(required_class(["sudo", "-n", "emulator", "-avd", "pixel"]), "observe")
+        self.assertEqual(required_class(["echo", "emulator"]), "observe")                 # an argv word counts by any name, as for `st`
+        self.assertIsNone(required_class(["echo", "the emulator is slow"]))               # a piece of a longer string is prose
+        self.assertIsNone(required_class(["git", "commit", "-m", "start the emulator"]))
+        self.assertEqual(required_class(["bash", "-c", "adb shell pm clear x"]), "mutate")
+        for name in ("mitmproxy", "mitmdump", "mitmweb"):
+            self.assertEqual(required_class([name]), "observe")
+            self.assertEqual(required_class(["uvx", name]), "observe")
+
+    def test_every_lock_entry_class_equals_the_guard_table(self):               # ruling PF-C10: the full cross-check
+        import json
+        lock = json.loads((PLUGIN / "skills/deep-qa/tools.lock.json").read_text())
+        for name, entry in lock["tools"].items():
+            if entry.get("class") is not None:
+                self.assertIn(name, TOOL_MIN_CLASS, name)
+                self.assertEqual(entry["class"], TOOL_MIN_CLASS[name], name)
+            elif name in TOOL_MIN_CLASS:
+                self.fail("%s is in the guard table but its lock entry has no class" % name)
+        for name in ("maestro", "mitmproxy"):
+            self.assertEqual(lock["tools"][name]["class"], TOOL_MIN_CLASS[name], name)
+
+    def test_a_dev_tool_in_a_shell_image_keeps_the_shell_reading(self):         # found by the differential: adding a table name must not take a refusal away
+        for argv in (["docker", "run", "bash", "mitmweb", "x"], ["docker", "run", "--rm", "bash", "adb", "devices"], ["podman", "run", "sh", "maestro", "test", "f"],
+                     ["docker", "run", "docker.io/library/bash:5", "emulator", "-avd", "x"]):
+            self.assertIn(tool_of(argv), SHELLS, argv)
+        self.assertEqual(tool_of(["docker", "run", "mitmproxy/mitmproxy", "mitmdump", "-s", "a.py"]), "mitmdump")
+        self.assertEqual(tool_of(["docker", "run", "alpine", "adb", "devices"]), "adb")
+        self.assertEqual(tool_of(["docker", "run", "bash", "nuclei", "-u", "x"]), "nuclei")      # a scanner keeps the reading it always had
+        self.assertTrue(tools.DEV_TOOLS <= set(TOOL_MIN_CLASS))
+
+    def test_adb_class_is_linear(self):
+        size = 1 << 20
+        for words in (["shell"] + ["id"] * (size // 3), ["shell", "id;" * (size // 3)], ["-s", "x"] * (size // 6) + ["devices"], ["shell", "getprop " * (size // 8)],
+                      ["shell", "m'o'" * (size // 4) + "nkey"], ["shell", "\\" * size]):
+            start = time.process_time()
+            tools.adb_class(words)
+            self.assertLess(time.process_time() - start, 5.0, words[:2])
+            start = time.process_time()
+            required_class(["adb"] + words)
+            self.assertLess(time.process_time() - start, 5.0, words[:2])
