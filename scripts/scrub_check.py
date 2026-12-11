@@ -568,6 +568,9 @@ def check_ipv4(line, ctx):
             continue
         if ALLOWED_IPV4.match(ip):
             continue
+        tail = line[m.end():m.end() + 3]
+        if tail.startswith("+") or tail.lower() == "%2b":
+            continue        # a version with a build suffix (Temurin 17.0.21.1+2), not an address
         yield ip, "public IPv4 outside RFC 5737 documentation ranges"
 
 
