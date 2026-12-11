@@ -189,6 +189,10 @@ class Base(unittest.TestCase):
     def env_file(self, lease_id="lease-1a2b3c4d"):
         return self.secret_folder() / (lease_id + ".env")
 
+    def done_file(self, lease_id="lease-1a2b3c4d"):
+        """The marker that a finished delete leaves beside the (removed) key file."""
+        return self.secret_folder() / (lease_id + ".done")
+
     def record(self, lease_id="lease-1a2b3c4d"):
         rows = json.loads((self.root / ".deep-qa/leases.json").read_text())
         return next(r for r in rows if r["id"] == lease_id)
@@ -1615,7 +1619,7 @@ class ArmFirst(Base):
         self.assertEqual([p.name for p in folder.iterdir() if p.name.endswith(".new")], [])
         (folder / "lease-1a2b3c4d.env.new").write_text("SCW_SECRET_KEY=%s\n" % SECRET)               # a stray one from a crash
         self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
-        self.assertFalse(folder.exists())                                                           # no key file of any kind is left behind, and the empty folder is gone
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["lease-1a2b3c4d.delete.lock", "lease-1a2b3c4d.done"])           # no key file or copy of it is left behind
 
     def test_prepare_refuses_a_lease_that_has_no_machine_yet_and_status_says_so(self):
         self.fake.post_lost = True
@@ -2398,7 +2402,7 @@ class RoundFive(Base):
     def test_the_delete_and_the_sweep_clean_the_new_place(self):
         self.create()
         self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
-        self.assertFalse(self.secret_folder().exists())                                             # the project's empty folder in the state home is removed too
+        self.assertTrue(self.done_file().exists())                                                 # the folder stays: it holds the marker of the finished delete
         self.setUp()
         self.create()
         self.fake.deleted.append("server-fake-1")
@@ -2467,7 +2471,7 @@ class KeyFileFirst(Base):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.fake.deleted, ["server-fake-1"])
         self.assertFalse(self.env_file().exists())
-        self.assertFalse(self.secret_folder().exists())                                             # the empty folder of the project went too
+        self.assertTrue(self.done_file().exists())                                                 # the folder stays: it holds the marker of the finished delete
 
     def test_the_sleeper_deletes_after_the_project_is_gone_and_removes_its_key_file(self):
         self.systemd = False
@@ -2654,7 +2658,7 @@ class KeyFileFirst(Base):
         self.assertTrue(self.secret_folder().is_dir())
         self.assertTrue(self.env_file("lease-2b3c4d5e").exists())
         self.assertEqual(self.lease("delete", "--lease", "lease-2b3c4d5e")[0], 0)
-        self.assertFalse(self.secret_folder().exists())
+        self.assertTrue(self.done_file().exists())                                                 # the folder stays: it holds the marker of the finished delete
 
     # ---- inside the project, by identity
 
@@ -2721,7 +2725,7 @@ class DeadlineAlone(Base):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.fake.deleted, ["server-fake-1"])
         self.assertFalse(self.env_file().exists())
-        self.assertFalse(self.secret_folder().exists())
+        self.assertTrue(self.done_file().exists())                                                 # the folder stays: it holds the marker of the finished delete
 
     # ---- the command lines carry no project
 
@@ -2902,6 +2906,227 @@ class DeadlineAlone(Base):
         self.create()
         argv, = self.runner.of("systemd-run")
         self.assertNotIn("--user", argv)
+
+
+class FinishedMarkers(Base):
+    """Task 5b, fix round 2: a finished delete leaves a marker, a lost key file without one is an error, the state-home lock never waits for the project."""
+
+    def setUp(self):
+        super().setUp()
+        self.bare = {"PATH": self.environ["PATH"], "XDG_STATE_HOME": os.path.realpath(str(self.state_home))}
+
+    def marker(self, lease_id="lease-1a2b3c4d"):
+        return self.secret_folder() / (lease_id + ".done")
+
+    def lock_file(self, lease_id="lease-1a2b3c4d"):
+        return self.secret_folder() / (lease_id + ".delete.lock")
+
+    def lock_is_held(self):
+        try:
+            with lease.locked(self.secret_folder() / "lease-1a2b3c4d.delete", timeout_s=0.05):
+                return False
+        except lease.LockTimeout:
+            return True
+
+    @contextlib.contextmanager
+    def watchdog(self, seconds=20):
+        def boom(number, frame):
+            raise Hung("a command hung on something in the project")
+        previous = signal.signal(signal.SIGALRM, boom)
+        signal.alarm(seconds)
+        try:
+            yield
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+
+    LOST = "no key file and no record that the delete finished: check the Scaleway console"
+
+    # ---- the marker
+
+    def test_every_completed_delete_leaves_a_private_marker_with_the_time_and_the_outcome(self):
+        self.create()
+        args, environ = self.unit_args(), self.unit_environ()
+        self.assertEqual(self.run_as_written(args, environ)[0], 0)
+        self.assertFalse(self.env_file().exists())
+        marker = json.loads(self.marker().read_text())
+        self.assertEqual((marker["lease"], marker["state"]), ("lease-1a2b3c4d", "deleted"))
+        self.assertIsNotNone(lease.parse_stamp(marker["at"]))
+        self.assertEqual(stat.S_IMODE(os.stat(self.marker()).st_mode), 0o600)
+
+    def test_a_delete_by_a_person_and_a_sweep_leave_one_too(self):
+        self.create()
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        self.assertEqual(json.loads(self.marker().read_text())["state"], "deleted")
+        self.setUp()
+        self.create()
+        self.fake.deleted.append("server-fake-1")
+        self.lease("sweep", "--delete")                                                              # a record whose machine is gone is closed
+        self.assertEqual(json.loads(self.marker().read_text())["state"], "gone")
+        self.assertFalse(self.env_file().exists())
+
+    def test_the_folder_that_holds_a_marker_is_kept(self):
+        self.create()
+        self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertTrue(self.secret_folder().is_dir())
+        self.assertEqual(sorted(p.name for p in self.secret_folder().iterdir() if not p.name.endswith(".lock")), ["lease-1a2b3c4d.done"])
+
+    # ---- a key file that is gone
+
+    def test_a_unit_that_finds_neither_a_key_file_nor_a_marker_fails_loudly_and_never_says_deleted(self):
+        self.create()
+        args, environ = self.unit_args(), self.unit_environ()
+        self.env_file().unlink()                                                                     # lost
+        before = len(self.fake.calls)
+        code, out, err = self.run_as_written(args, {k: v for k, v in environ.items() if not k.startswith(("SCW_", "DEEP_QA_LEASE"))})
+        self.assertEqual(code, 5, err)
+        self.assertIn(self.LOST, err)
+        self.assertNotIn("deleted", out)
+        self.assertEqual(len(self.fake.calls), before)
+
+    def test_a_unit_that_finds_a_marker_ends_quietly_and_says_what_the_marker_says(self):
+        self.create()
+        args, environ = self.unit_args(), self.unit_environ()
+        self.assertEqual(self.run_as_written(args, environ)[0], 0)
+        code, out, err = self.run_as_written(args, {k: v for k, v in environ.items() if not k.startswith(("SCW_", "DEEP_QA_LEASE"))})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["state"], "deleted")
+
+    def test_a_sleeper_that_loses_its_key_file_without_a_marker_says_so_and_fails(self):
+        for when in ("while it waits", "at the deadline"):
+            with self.subTest(when=when):
+                self.setUp()
+                self.systemd = False
+                self.create()
+                args = self.sleeper_args()
+                self.env_file().unlink()
+                if when == "at the deadline":
+                    self.clock.now_s = int(args[args.index("--at") + 1]) + 1
+                code, out, err = self.run_as_written(args, self.bare)
+                self.assertEqual(code, 5, err)
+                self.assertIn(self.LOST, err)
+                self.assertEqual(self.deletes(), [])
+
+    def test_a_sleeper_that_finds_a_marker_ends_with_success(self):
+        self.systemd = False
+        self.create()
+        args = self.sleeper_args()
+        self.lease("delete", "--lease", "lease-1a2b3c4d")
+        code, _out, err = self.run_as_written(args, self.bare)
+        self.assertEqual(code, 0, err)
+
+    # ---- the lock of the state home never waits for the project
+
+    def test_a_person_reads_the_project_before_the_lock_and_writes_it_after_the_lock(self):
+        self.create()
+        seen = []
+        for name in ("get_record", "load_records", "save_record", "log", "_try_save", "disarm_deadline"):
+            real = getattr(lease, name)
+
+            def spy(*args, __real=real, __name=name, **kwargs):
+                seen.append((__name, self.lock_is_held()))
+                return __real(*args, **kwargs)
+            patcher = mock.patch.object(lease, name, spy)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 0, err)
+        self.assertTrue({"get_record", "save_record", "log"} <= {name for name, _ in seen}, seen)
+        self.assertEqual([name for name, held in seen if held], [])                                  # no project file is opened with the lock in hand
+
+    def test_a_pipe_put_in_the_project_after_the_first_read_does_not_hold_the_lock(self):
+        self.create()
+        inner = lease.OPENER
+
+        def opener(method, url, headers, body, timeout):
+            if method == "DELETE":
+                os.unlink(str(self.root / ".deep-qa/leases.json"))
+                os.mkfifo(str(self.root / ".deep-qa/leases.json"))                                    # swapped while the machine is being deleted
+            return inner(method, url, headers, body, timeout)
+        with mock.patch.object(lease, "OPENER", opener):
+            with self.assertRaises(Hung):
+                with self.watchdog(4):
+                    self.lease("delete", "--lease", "lease-1a2b3c4d")                                 # the person's own command hangs on the pipe, after the lock
+        self.assertFalse(self.lock_is_held())
+        self.assertFalse(self.env_file().exists())                                                   # the state home's side was finished
+        self.assertTrue(self.marker().exists())
+
+    def test_the_lock_file_is_not_removed_while_it_is_held(self):
+        self.create()
+        inner = lease.OPENER
+        present = []
+
+        def opener(method, url, headers, body, timeout):
+            response = inner(method, url, headers, body, timeout)
+            if method == "DELETE":
+                present.append(self.lock_file().exists())
+            return response
+        with mock.patch.object(lease, "OPENER", opener):
+            self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(present, [True])
+        self.assertTrue(self.lock_file().exists())                                                   # (it goes with the next sweep, below)
+
+    def test_a_second_delete_that_waited_for_the_lock_finds_it_finished_and_asks_the_api_nothing(self):
+        self.create()
+        rec = self.record()
+        client, project = lease.need_credentials(self.environ)
+        outcome = []
+        holder = lease.locked(self.secret_folder() / "lease-1a2b3c4d.delete", timeout_s=5)
+        holder.__enter__()                                                                           # a rival is deleting
+        worker = threading.Thread(target=lambda: outcome.append(lease.delete_lease(self.root, rec, self.environ, client, project)))
+        worker.start()
+        time.sleep(0.3)
+        self.assertEqual(outcome, [])                                                                # it waits
+        self.env_file().unlink()                                                                     # the rival finishes: marker, no key file
+        self.marker().write_text(json.dumps({"lease": "lease-1a2b3c4d", "state": "deleted", "at": lease.iso(START)}))
+        holder.__exit__(None, None, None)
+        worker.join(10)
+        self.assertEqual(outcome, ["deleted"])
+        self.assertEqual(self.deletes(), [])
+
+    # ---- ageing
+
+    def finish_one(self):
+        self.create()
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+
+    def test_a_marker_older_than_seven_days_goes_with_the_next_sweep_and_a_younger_one_stays(self):
+        self.finish_one()
+        self.clock.now_s += 6 * 86400
+        self.lease("sweep")
+        self.assertTrue(self.marker().exists())
+        self.clock.now_s += 2 * 86400
+        self.lease("sweep")
+        self.assertFalse(self.marker().exists())
+        self.assertFalse(self.lock_file().exists())                                                  # the stale lock file went in the same pass
+        self.assertFalse(self.secret_folder().exists())                                              # and the empty folder with them
+
+    def test_the_next_create_ages_them_out_too_and_keeps_a_folder_that_has_a_live_key_file(self):
+        self.finish_one()
+        self.clock.now_s += 8 * 86400
+        seeds = iter(["2b3c4d5e"])
+        with mock.patch.object(lease, "RANDOM", lambda n: bytes.fromhex(next(seeds))[:n]):
+            self.create()
+        self.assertFalse(self.marker().exists())
+        self.assertTrue(self.env_file("lease-2b3c4d5e").exists())
+
+    def test_a_lock_file_that_is_held_or_belongs_to_a_live_key_file_is_not_pruned(self):
+        self.create()
+        self.clock.now_s += 30 * 86400
+        with lease.locked(self.secret_folder() / "lease-9999aaaa.delete", timeout_s=1):
+            self.lease("sweep")
+            self.assertTrue(self.lock_file("lease-9999aaaa").exists())                               # held
+        self.lease("sweep")
+        self.assertFalse(self.lock_file("lease-9999aaaa").exists())                                  # stale now
+        self.assertTrue(self.env_file().exists())
+
+    def test_a_marker_that_cannot_be_read_ages_by_its_file_time(self):
+        self.finish_one()
+        self.marker().write_text("{broken")
+        old = time.time() - 9 * 86400
+        os.utime(str(self.marker()), (old, old))
+        self.lease("sweep")
+        self.assertFalse(self.marker().exists())
 
 
 if __name__ == "__main__":
