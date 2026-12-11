@@ -952,7 +952,7 @@ class AdbClasses(unittest.TestCase):                                            
                          ["-x", "shell"] * (size // 10) + ["-H", "h"], ["--one-device", "devices"] * (size // 20) + ["-H", "h", "shell"], ["-P", "connect"] * (size // 12),
                          ["connect", "h:1"] * (size // 9), ["-p", "pair", "shell"] * (size // 14), ["wait-for-device"] * (size // 15) + ["shell"],
                          ["-" + "z" * size], ["-" + "d" * size + "H", "x"], ["--" + "o" * size, "x"], ["-d"] * (size // 3), ["-dH", "x"] * (size // 7), ["-dzH"] * (size // 5) + ["devices"],
-                         ["--one=" + "x" * size, "shell"], ["--", "shell"] * (size // 9), ["logcat", "monkey"] * (size // 15), ["-s", "a.b"] * (size // 6) + ["logcat"]])
+                         ["--one=" + "x" * size, "shell"], ["-L", "tcp:[" + "a" * size], ["-L", "tcp:[a" + "]" * size + ":1"], ["-L", "tcp:[x]:1"] * (size // 10), ["--", "shell"] * (size // 9), ["logcat", "monkey"] * (size // 15), ["-s", "a.b"] * (size // 6) + ["logcat"]])
 
     def test_adb_class_is_linear_at_small_sizes(self):                          # the default run: 32 KiB against 64 KiB; the full size is below
         import cmdline

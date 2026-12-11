@@ -18,16 +18,25 @@ LONG = {"reply-fd": True, "one-device": True, "exit-on-write-error": False}     
 SHORT_FLAGS = "dae"
 SHORT_VALUES = "stHPLp"
 NETWORK = ("connect", "pair", "disconnect")
-TCP = re.compile(r"tcp:((?:\[[0-9A-Fa-f:.]{1,64}\]|[A-Za-z0-9._-]{1,255})):([0-9]{1,5})")
+TCP = re.compile(r"tcp:([A-Za-z0-9._-]{1,255}):([0-9]{1,5})")
 
 
 def _take(option: str, value: str, found: set) -> None:
     if option == "-H" and value:
         found.add(value)
     elif option == "-L":
-        match = TCP.fullmatch(value)
-        if match:
-            found.add("%s:%s" % (match.group(1), match.group(2)))
+        if value.startswith("tcp:["):                       # a bracketed host: everything up to the closing bracket, whatever it holds; no closing bracket: all of it
+            end = value.find("]")
+            if end < 0:
+                found.add(value[4:])
+            else:
+                tail = value[end + 1:]
+                port = tail[1:] if tail[:1] == ":" and tail[1:].isdigit() else ""
+                found.add(value[4:end + 1] + (":" + port if port else ""))
+        else:
+            match = TCP.fullmatch(value)
+            if match:
+                found.add("%s:%s" % (match.group(1), match.group(2)))
     elif option == "-s" and ("." in value or ":" in value):
         found.add(value)
 
@@ -81,7 +90,7 @@ def oracle(words):
 
 HOSTS = ["evil.example.test", "192.0.2.9:5555", "198.51.100.7", "h", "evil", "localhost", "localhost:%d" % 5555, "[2001:db8::1]:5555", "x.y", "devices", "shell", "connect", "pair",
          "logcat", "exec-out", "emu", "2130706433", "0x7f000001", "-evil.example.test", "-x.y:1", "--evil.test", "emulator-5554", "a.b:1"]
-TCP_VALUES = ["tcp:evil.example.test:5037", "tcp:192.0.2.9:5037", "tcp:localhost:%d" % 5037, "tcp:[2001:db8::1]:5037", "tcp:5037", "tcp:evil", "local:x", "tcp:h:1"]
+TCP_VALUES = ["tcp:evil.example.test:5037", "tcp:192.0.2.9:5037", "tcp:localhost:%d" % 5037, "tcp:[2001:db8::1]:5037", "tcp:[fe80::1%eth0]:5037", "tcp:[fe80::1%25eth0]:5037", "tcp:[fe80::1", "tcp:[x y]:1", "tcp:[a]:", "tcp:[a]:x", "tcp:[]:5037", "tcp:5037", "tcp:evil", "local:x", "tcp:h:1"]
 COMMANDS = ["devices", "shell", "exec-out", "logcat", "push", "pull", "install", "root", "get-state", "wait-for-device", "kill-server", "start-server", "reverse", "forward", "emu",
             "frobnicate", "-", "wait-for-usb-device", "server", "nodaemon"]
 DECOYS = ["-H", "evil.example.test", "-s", "a.b:1", "-L", "tcp:evil:1", "id", "-d", "monkey", "--one-device", "connect", "x"]
@@ -149,7 +158,8 @@ def misses(seed: int, count: int):
 
 class AdbOracle(unittest.TestCase):
     def test_the_oracle_models_getopt(self):
-        cases = {("-dH", "evil.example.test", "devices"): {"evil.example.test"}, ("-dHevil.example.test", "devices"): {"evil.example.test"},
+        cases = {("-L", "tcp:[fe80::1%eth0]:5037", "devices"): {"[fe80::1%eth0]:5037"}, ("-dLtcp:[fe80::1", "devices"): {"[fe80::1"}, ("-L", "tcp:[a]:x"): {"[a]"},
+                 ("-dH", "evil.example.test", "devices"): {"evil.example.test"}, ("-dHevil.example.test", "devices"): {"evil.example.test"},
                  ("-dsevil.example.test:5555", "shell", "id"): {"evil.example.test:5555"}, ("-ds", "evil.example.test:5555", "shell", "id"): {"evil.example.test:5555"},
                  ("-daLtcp:evil.example.test:1", "devices"): {"evil.example.test:1"}, ("--one", "x", "-H", "h", "devices"): {"h"}, ("--one-device=x", "-H", "h"): {"h"},
                  ("--", "-H", "h", "devices"): set(), ("connect", "-evil.example.test"): {"-evil.example.test"}, ("devices", "-H", "h"): set(), ("--bogus", "-H", "h"): set(),

@@ -117,15 +117,31 @@ def candidates(arg: str) -> List[str]:
 
 
 # An adb server named on the command line: `-L tcp:HOST:PORT`, or an inline `ANDROID_ADB_SERVER_ADDRESS=HOST` / `ANDROID_ADB_SERVER_SOCKET=tcp:HOST:PORT`.
-_TCP_RE = re.compile(r"tcp:((?:\[[0-9A-Fa-f:.]{1,64}\]|[A-Za-z0-9._-]{1,255})):([0-9]{1,5})")
+_TCP_RE = re.compile(r"tcp:([A-Za-z0-9._-]{1,255}):([0-9]{1,5})")       # the bracket form `tcp:[...]` is read by `_tcp_bracket_target`: whatever the brackets hold is the host
 _ADB_SERVER_ENV = ("ANDROID_ADB_SERVER_ADDRESS=", "ANDROID_ADB_SERVER_SOCKET=", "ADB_SERVER_SOCKET=")      # the names adb's own binary holds: ANDROID_ADB_SERVER_ADDRESS, ADB_SERVER_SOCKET
 _ADB_SERIAL_ENV = "ANDROID_SERIAL="                                                                              # a serial that holds a dot or a colon is a network device, as for `-s`
+
+
+def _tcp_bracket_target(value: str) -> List[str]:
+    """The target of a `tcp:[` value: everything up to the closing `]` is the host, whatever it holds (an IPv6 literal, a zone id such as `%eth0` or `%25eth0`, any other text), and
+    `:PORT` follows it when the rest is a colon and digits. A value with no closing bracket is a target too: the text after `tcp:`. Not a bracket form: an empty list. Linear."""
+    if not value.startswith("tcp:["):
+        return []
+    close = value.find("]", 5)
+    if close < 0:
+        return [value[4:]]
+    rest = value[close + 1:]
+    port = rest[1:] if rest.startswith(":") and rest[1:].isdigit() and rest[1:].isascii() else ""
+    return [value[4:close + 1] + (":" + port if port else "")]
 
 
 def adb_server_targets(arg: str) -> List[str]:
     """The `HOST:PORT` (or the host alone) of the adb server or device a command-line word names, else an empty list: a whole word `tcp:HOST:PORT`, the value of an inline
     `ADB_SERVER_SOCKET=` or `ANDROID_ADB_SERVER_SOCKET=` (`tcp:HOST:PORT`), of `ANDROID_ADB_SERVER_ADDRESS=` (a host) and of `ANDROID_SERIAL=` (when it holds a dot or a colon).
     Such a host is a bare name that the URL and IP-literal rules do not see."""
+    for prefix in ("",) + _ADB_SERVER_ENV:
+        if arg.startswith(prefix + "tcp:[") and not (prefix == "ANDROID_ADB_SERVER_ADDRESS="):
+            return _tcp_bracket_target(arg[len(prefix):])      # any `tcp:[` value is a target, however long or odd
     if len(arg) > 300 or any(char.isspace() for char in arg):
         return []                                   # a longer text is read by `string_adb_targets`, word by word
     if arg.startswith(_ADB_SERIAL_ENV):
@@ -175,12 +191,12 @@ def adb_option_targets(cmd: Sequence[str], prose: bool = False) -> List[Tuple[in
 
 
 def _adb_option_value(option: str, value: str, prose: bool = False) -> List[str]:
+    if option == "-L":
+        return adb_server_targets(value)
     if len(value) > 300:
         return []
     if option == "-H" and value:
         return [value] if not prose or _host_like(value) else []
-    if option == "-L":
-        return adb_server_targets(value)
     if option == "-s" and ("." in value or ":" in value):
         return [value]
     return []

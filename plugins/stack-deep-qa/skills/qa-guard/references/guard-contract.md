@@ -86,7 +86,7 @@ writes an `action.refused` entry, when:
   or the next word, so `-dH HOST`, `-dsHOST:PORT` and `-daLtcp:HOST:PORT` name a host), long options take `--name=value` or the next word and any unambiguous abbreviation of a name is the name. The
   word after `connect`, `pair` or `disconnect` is a host whatever it starts with (`adb connect -HOST`). The scan runs through the words of an `adb` command up to the first device-side word (`shell`,
   `exec-out`, `exec-in`, `emu`, `logcat`). A value option consumes its value whatever it is called, so `adb --one-device devices -H HOST shell id` reads `HOST`; a device-side word right after a word that holds a letter
-  or name nobody listed ends nothing, and `wait-for-*` is a subcommand like any other. Also named: an inline `ANDROID_SERIAL=` (when it holds a dot or a colon) and `ADB_SERVER_SOCKET=tcp:HOST:PORT` (the names
+  or name nobody listed ends nothing, and `wait-for-*` is a subcommand like any other. Also named: an inline `ANDROID_SERIAL=` (when it holds a dot or a colon) and `ADB_SERVER_SOCKET=tcp:HOST:PORT` (a `tcp:[` value is always a target: everything up to the closing bracket is the host, a zone id such as `%eth0` included, and a value with no closing bracket counts as a target too) (the names
   that adb's own binary holds). Inside a string argument a `-H` value and a `connect`, `disconnect` or `pair` word count only when they read like a host (a dot, a colon, `localhost`, a number of 8 or more digits, a `0x` word), so `--title "adb connect flow"` names none;
 - the command line names a URL or an IP literal that scope does not allow for the declared class
   (`argv-out-of-scope`; the refusal names `argument`, redacted, and `argument_reason`). A URL starts at

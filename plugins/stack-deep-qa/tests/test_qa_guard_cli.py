@@ -1281,6 +1281,29 @@ class MobileGate(unittest.TestCase):                                            
         for cmd in (["env", "ANDROID_SERIAL=emulator-5554", "adb", "shell", "id"], ["env", "ANDROID_SERIAL=127.0.0.1:%d" % 5555, "adb", "devices"], ["env", "ADB_SERVER_SOCKET=tcp:127.0.0.1:%d" % 5037, "adb", "devices"]):
             self.assertIsNone(self.gate(judge, cmd, "mutate"), cmd)
 
+    def test_a_bracketed_server_value_is_always_a_target(self):                           # follow-up F1: a zone id (`%eth0`, `%25eth0`) or any other text inside the brackets
+        import cmdline
+        judge = self.judge()
+        port = 5000 + 37
+        for word, found in (("tcp:[fe80::1%%eth0]:%d" % port, ["[fe80::1%%eth0]:%d" % port]), ("tcp:[fe80::1%%25eth0]:%d" % port, ["[fe80::1%%25eth0]:%d" % port]),
+                            ("ADB_SERVER_SOCKET=tcp:[fe80::1%%eth0]:%d" % port, ["[fe80::1%%eth0]:%d" % port]), ("ANDROID_ADB_SERVER_SOCKET=tcp:[fe80::1%%eth0]:%d" % port, ["[fe80::1%%eth0]:%d" % port]),
+                            ("tcp:[evil.example.test]:%d" % port, ["[evil.example.test]:%d" % port]), ("tcp:[x y]:%d" % port, ["[x y]:%d" % port]), ("tcp:[a]", ["[a]"]),
+                            ("tcp:[a]:", ["[a]"]), ("tcp:[a]:x:%d" % port, ["[a]"]), ("tcp:[]:%d" % port, ["[]:%d" % port]), ("tcp:[fe80::1%%eth0" % (), ["[fe80::1%eth0"]),
+                            ("tcp:[fe80::1:%d" % port, ["[fe80::1:%d" % port]), ("tcp:[", ["["]), ("ADB_SERVER_SOCKET=tcp:[fe80::1", ["[fe80::1"]), ("tcp:[" + "a" * 400 + "]:1", ["[" + "a" * 400 + "]:1"]),
+                            ("tcp:[::1]:%d" % port, ["[::1]:%d" % port]), ("tcp:127.0.0.1:%d" % port, ["127.0.0.1:%d" % port]), ("tcp:%d" % port, []), ("xtcp:[a]:1", []), ("-L", [])):
+            self.assertEqual(cmdline.adb_server_targets(word), found, word)
+        zone = "tcp:[fe80::1%%eth0]:%d" % port
+        for cmd, argument in ((["adb", "-L", zone, "devices"], "[fe80::1%%eth0]:%d" % port), (["adb", "-L" + zone, "devices"], "[fe80::1%%eth0]:%d" % port),
+                              (["adb", "-dL", zone, "devices"], "[fe80::1%%eth0]:%d" % port), (["env", "ADB_SERVER_SOCKET=" + zone, "adb", "devices"], "[fe80::1%%eth0]:%d" % port),
+                              (["ADB_SERVER_SOCKET=" + zone, "adb", "shell", "id"], "[fe80::1%%eth0]:%d" % port), (["ssh", "h", "adb -L " + zone + " devices"], "[fe80::1%%eth0]:%d" % port),
+                              (["adb", "-L", "tcp:[fe80::1", "devices"], "[fe80::1"), (["adb", "-L", "tcp:[" + "a" * 400 + "]:1", "devices"], "[" + "a" * 400 + "]:1"),
+                              (["ssh", "h", "export ADB_SERVER_SOCKET=" + zone + "; adb devices"], "[fe80::1%%eth0]:%d" % port)):
+            refusal = self.gate(judge, cmd, "mutate")
+            self.assertTrue(refusal is not None and refusal["reason"] == "argv-out-of-scope", (cmd, refusal))
+        refusal = self.gate(judge, ["adb", "-L", zone, "devices"], "observe")
+        self.assertEqual(refusal["reason"], "argv-out-of-scope")
+        self.assertIsNone(self.gate(judge, ["adb", "-L", "tcp:127.0.0.1:%d" % port, "devices"], "observe"))
+
     def test_prose_in_a_string_is_no_host(self):                                           # fix round 4, finding 3
         import cmdline
         judge = self.judge()
