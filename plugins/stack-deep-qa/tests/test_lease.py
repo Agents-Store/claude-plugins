@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import http.client
+import fcntl
 import hashlib
 import io
 import json
@@ -17,6 +18,7 @@ from unittest import mock
 
 import shutil
 import signal
+import sys
 import threading
 import time
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
@@ -126,7 +128,16 @@ class Base(unittest.TestCase):
             return 4242
 
         self.push_result = (0, "")
-        for target, name, value in ((lease, "OPENER", opener), (lease, "RUNNER", runner), (lease, "PUSH", push), (lease, "SPAWN", spawn),
+        self.bookkept = []
+
+        def bookkeeping(argv, env):                                                                  # the child that closes the project's records, run in this process
+            self.bookkept.append(list(argv))
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = lease.main(list(argv[3:]), dict(env))
+            sys.stderr.write(err.getvalue())
+            return code
+        for target, name, value in ((lease, "BOOKKEEP", bookkeeping), (lease, "OPENER", opener), (lease, "RUNNER", runner), (lease, "PUSH", push), (lease, "SPAWN", spawn),
                                     (lease, "CLOCK", self.clock.now), (lease, "MONOTONIC", self.clock.now), (lease, "SLEEP", self.clock.sleep), (scw_api, "SLEEP", self.clock.sleep),
                                     (lease, "HAS_SYSTEMD", lambda: self.systemd), (lease, "RANDOM", lambda n: bytes.fromhex("1a2b3c4d")[:n])):
             patcher = mock.patch.object(target, name, value)
@@ -146,6 +157,28 @@ class Base(unittest.TestCase):
         if ok:
             self.assertEqual(code, 0, err + out)
         return code, out, err
+
+    def unit_args(self):
+        """The arguments of the delete command that the timer's unit runs (after the interpreter and the script), exactly as written for systemd."""
+        argv, = self.runner.of("systemd-run")
+        return argv[argv.index("-B") + 2:]
+
+    def sleeper_args(self):
+        argv = self.spawned[0][0]
+        return argv[argv.index("-B") + 2:]
+
+    def unit_environ(self):
+        """What systemd gives the unit: its Environment= and the lines of its EnvironmentFile=, nothing of the caller's key."""
+        argv, = self.runner.of("systemd-run")
+        name, _, value = next(a for a in argv if a.startswith("Environment=")).split("=", 1)[1].partition("=")
+        return {name: value, "PATH": self.environ["PATH"], **lease.read_env_file(self.env_file())}
+
+    def run_as_written(self, args, environ):
+        """Run a command line the way the operating system would: the arguments of `lease.py` as `create` wrote them, in the given environment."""
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = lease.main(list(args), environ)
+        return code, out.getvalue(), err.getvalue()
 
     def secret_folder(self):
         """Where the key files of this project live: <state home>/deep-qa/leases/<hash of the resolved project root>."""
@@ -301,7 +334,7 @@ class Consent(Base):
         self.assertEqual(lease.CONSENT_SUBCOMMAND, "create")
         parser = lease.build_parser()
         choices = next(a for a in parser._actions if getattr(a, "choices", None) and "create" in a.choices).choices
-        self.assertEqual(set(choices) - {"deadline-sleeper"}, {"offers", "create", "status", "prepare", "delete", "sweep"})
+        self.assertEqual(set(choices) - {"deadline-sleeper", "bookkeep"}, {"offers", "create", "status", "prepare", "delete", "sweep"})
         self.assertIn("--yes", choices["create"].format_help())
         for name in ("offers", "status", "prepare", "sweep"):                                     # no other command spends on a bare --yes
             self.assertNotIn("--yes", choices[name].format_help(), name)
@@ -475,7 +508,7 @@ class Order(Base):
         self.assertIn("--unit=deepqa-lease-lease-1a2b3c4d", argv)
         start = argv.index("-B")
         self.assertEqual(argv[start + 1], LEASE_PY)
-        self.assertEqual(argv[start + 2:], ["--root", str(self.root), "delete", "--lease", "lease-1a2b3c4d", "--env-file", str(env_file)])
+        self.assertEqual(argv[start + 2:], ["delete", "--lease", "lease-1a2b3c4d", "--env-file", str(env_file)])
         self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(os.stat(env_file.parent).st_mode), 0o700)
         text = env_file.read_text()
@@ -493,7 +526,7 @@ class Order(Base):
         self.create()
         self.assertEqual(self.runner.of("systemd-run"), [])
         (argv, env), = self.spawned
-        self.assertEqual(argv[1:6], ["-B", LEASE_PY, "--root", str(self.root), "deadline-sleeper"])
+        self.assertEqual(argv[1:5], ["-B", LEASE_PY, "deadline-sleeper", "--lease"])                  # and no project on the command line
         self.assertIn(str(self.env_file()), argv)
         self.assertEqual(argv[argv.index("--at") + 1], str(int(START + 240 * 60 - lease.DEADLINE_MARGIN_S)))
         self.assertNotIn(SECRET, " ".join(argv))
@@ -1308,17 +1341,8 @@ class Deadline(Base):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_a_user_gets_a_system_timer_where_one_is_allowed(self):
+    def test_a_user_who_lingers_gets_a_user_timer(self):
         self.as_user()
-        self.create()
-        argv, = self.runner.of("systemd-run")
-        self.assertNotIn("--user", argv)
-        self.assertTrue(self.record()["deadline_how"].startswith("systemd-run:"))
-        self.assertEqual(self.runner.of("loginctl"), [])
-
-    def test_a_user_who_lingers_gets_a_user_timer_when_the_system_one_is_refused(self):
-        self.as_user()
-        self.runner.fail(lambda a: a[0] == "systemd-run" and "--user" not in a, [1])
         self.runner.fail(lambda a: a[0] == "loginctl", [0], out="Linger=yes\n")
         self.create()
         self.assertIn("--user", self.runner.of("systemd-run")[-1])
@@ -1330,11 +1354,10 @@ class Deadline(Base):
         for answer in ("Linger=no\n", ""):
             self.setUp()
             self.as_user()
-            self.runner.fail(lambda a: a[0] == "systemd-run" and "--user" not in a, [1])
             self.runner.fail(lambda a: a[0] == "loginctl", [0], out=answer)
             self.create()
             self.assertEqual(self.record()["deadline_how"], "sleeper:4242")
-            self.assertFalse(any("--user" in c for c in self.runner.of("systemd-run")))
+            self.assertEqual(self.runner.of("systemd-run"), [])                                     # no timer of any scope: a system timer would run as root in the user's folders
 
     def test_the_real_systemd_probe_counts_a_degraded_system_as_present(self):
         def answers(state):
@@ -1857,18 +1880,10 @@ class RoundFour(Base):
 
     def test_the_sleeper_survives_a_state_folder_that_cannot_be_read_once(self):
         args = self.sleeper_args(past=True)
-        self.failing_first("record_or_env", lambda: OSError("denied"), times=2)
+        self.failing_first("load_lease", lambda: OSError("denied"), times=2)
         code, _out, err = self.lease(*args, environ=self.bare)
         self.assertEqual(code, 0, err)
         self.assertEqual(self.fake.deleted, ["server-fake-1"])
-
-    def test_the_sleeper_survives_a_state_folder_that_cannot_be_read_while_it_waits(self):
-        args = self.sleeper_args()
-        self.failing_first("record_or_env", lambda: OSError("denied"), times=3)
-        code, _out, err = self.lease(*args, environ=self.bare)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(self.fake.deleted, ["server-fake-1"])
-        self.assertGreaterEqual(self.clock.now_s, int(args[args.index("--at") + 1]))               # it still waited for the deadline
 
     def test_the_sleeper_survives_credentials_that_cannot_be_checked_once(self):
         args = self.sleeper_args(past=True)
@@ -2078,13 +2093,15 @@ class RoundFour(Base):
         self.assertIn("deepqa-lease-lease-1a2b3c4d.timer", stop)
         self.assertIn("deepqa-lease-lease-1a2b3c4d.service", stop)
 
-    def test_the_system_timer_that_may_exist_is_stopped_before_the_user_timer_is_tried(self):
+    def test_a_user_timer_that_may_exist_after_a_timeout_is_stopped_in_its_own_scope_before_the_sleeper(self):
         mock.patch.multiple(lease.os, geteuid=lambda: 1000, getuid=lambda: 1000).start()
         self.addCleanup(mock.patch.stopall)
         units = self.tracking_manager(timeouts=1, linger=True)
         self.create()
-        self.assertTrue(self.record()["deadline_how"].startswith("systemd-run-user:"))
-        self.assertEqual(units, {("user", "deepqa-lease-lease-1a2b3c4d.timer")})                    # one deadline, and it is the one that is recorded
+        self.assertEqual(self.record()["deadline_how"], "sleeper:4242")
+        self.assertEqual(units, set())                                                               # no second deadline
+        stop = next(e[1] for e in self.timeline.events if e[0] == "cmd" and e[1][:2] == ["systemctl", "--user"])
+        self.assertIn("stop", stop)
 
     def test_a_manager_that_fails_in_a_way_nobody_listed_after_creating_a_timer_is_cleaned_up_too(self):
         units = set()
@@ -2414,37 +2431,15 @@ class KeyFileFirst(Base):
     def order(self, *extra):
         return self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes", *extra)
 
-    def unit_args(self):
-        """The arguments of the delete command that the timer's unit runs (after the interpreter and the script), exactly as written for systemd."""
-        argv, = self.runner.of("systemd-run")
-        return argv[argv.index("-B") + 2:]
-
-    def sleeper_args(self):
-        argv = self.spawned[0][0]
-        return argv[argv.index("-B") + 2:]
-
-    def run_as_written(self, args, environ):
-        """Run a command line the way the operating system would: the arguments of `lease.py` as `create` wrote them, in the given environment."""
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = lease.main(list(args), environ)
-        return code, out.getvalue(), err.getvalue()
-
     def test_the_command_lines_of_the_unit_and_the_sleeper_are_valid_for_the_program_itself(self):
         self.create()
         parsed = lease.build_parser().parse_args(self.unit_args())                                   # (it was not: --root came after the command)
-        self.assertEqual((parsed.command, parsed.lease, parsed.root), ("delete", "lease-1a2b3c4d", str(self.root)))
+        self.assertEqual((parsed.command, parsed.lease, parsed.env_file), ("delete", "lease-1a2b3c4d", str(self.env_file())))
         self.setUp()
         self.systemd = False
         self.create()
         parsed = lease.build_parser().parse_args(self.sleeper_args())
-        self.assertEqual((parsed.command, parsed.lease, parsed.root), ("deadline-sleeper", "lease-1a2b3c4d", str(self.root)))
-
-    def unit_environ(self):
-        """What systemd gives the unit: its Environment= and the lines of its EnvironmentFile=, nothing of the caller's key."""
-        argv, = self.runner.of("systemd-run")
-        name, _, value = next(a for a in argv if a.startswith("Environment=")).split("=", 1)[1].partition("=")
-        return {name: value, "PATH": self.environ["PATH"], **lease.read_env_file(self.env_file())}
+        self.assertEqual((parsed.command, parsed.lease, parsed.env_file), ("deadline-sleeper", "lease-1a2b3c4d", str(self.env_file())))
 
     def forge(self, **fields):
         path = self.root / ".deep-qa/leases.json"
@@ -2534,7 +2529,7 @@ class KeyFileFirst(Base):
         before = len(self.fake.calls)
         code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d", "--env-file", str(self.env_file()), environ=self.unit_environ())
         self.assertEqual(code, 0, err)
-        self.assertEqual(json.loads(out)["state"], "deleted")
+        self.assertEqual(json.loads(out)["state"], "gone")                                           # the 404 confirms it
         self.assertEqual([c[0] for c in self.fake.calls[before:]], ["GET"])                          # one look, no DELETE
         self.assertFalse(self.env_file().exists())
         self.assertEqual(self.record()["actual_eur"], 0.263)                                         # an honest closed record is left as it was
@@ -2554,7 +2549,14 @@ class KeyFileFirst(Base):
         self.forge(server_id="server-other")
         code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d", "--env-file", str(self.env_file()), environ=self.unit_environ())
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.fake.deleted, ["server-fake-1"])                                       # not the other machine of the same run
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])                                       # not the other machine of the same run (and the deadline never read the record)
+        self.setUp()
+        self.create()
+        self.other_machine()
+        self.forge(server_id="server-other")
+        code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")                           # a person at the project: the disagreement is said
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
         self.assertIn("key file wins", err)
 
     def test_a_forged_zone_or_run_does_not_aim_the_delete_either(self):
@@ -2569,7 +2571,7 @@ class KeyFileFirst(Base):
         code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d", "--env-file", str(self.env_file()), environ=self.unit_environ())
         self.assertEqual(code, 0, err)
         self.assertEqual(self.fake.deleted, ["server-fake-1"])
-        self.assertIn("leases.json could not be updated", err)                                       # what cannot be written is a warning, not a stop
+        self.assertIn("no record", err)                                                              # what cannot be written is a warning, not a stop
 
     def test_a_ledger_that_cannot_be_written_is_a_warning_when_the_project_is_gone(self):
         self.create()
@@ -2670,6 +2672,229 @@ class KeyFileFirst(Base):
         sibling.mkdir()
         self.addCleanup(shutil.rmtree, str(sibling), True)
         lease.secret_folder(self.root, {**self.environ, "XDG_STATE_HOME": str(sibling)})
+
+
+class Hung(BaseException):
+    """Not an Exception: no handler of `lease.py` may swallow it."""
+
+
+class DeadlineAlone(Base):
+    """Task 5b, fix round 1: the deadline opens, locks and checks nothing in the project; the project's bookkeeping runs afterwards in a child with a time limit."""
+
+    def setUp(self):
+        super().setUp()
+        self.bare = {"PATH": self.environ["PATH"], "XDG_STATE_HOME": os.path.realpath(str(self.state_home))}
+
+    @contextlib.contextmanager
+    def watchdog(self, seconds=60):
+        def boom(number, frame):
+            raise Hung("the deadline hung on something in the project")
+        previous = signal.signal(signal.SIGALRM, boom)
+        signal.alarm(seconds)
+        try:
+            yield
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+
+    def real_child(self, timeout=4.0):
+        """The bookkeeping child as a real process (it touches only the project and the offline guard), with a short time limit."""
+        patcher = mock.patch.object(lease, "BOOKKEEP", lease._run_bookkeeping)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(lease, "BOOKKEEP_TIMEOUT_S", timeout)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def armed(self, systemd=True):
+        self.systemd = systemd
+        self.create()
+
+    def finished(self, code, err):
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertFalse(self.env_file().exists())
+        self.assertFalse(self.secret_folder().exists())
+
+    # ---- the command lines carry no project
+
+    def test_neither_the_unit_nor_the_sleeper_is_given_the_project(self):
+        self.armed()
+        args = self.unit_args()
+        self.assertNotIn("--root", args)
+        self.assertNotIn(str(self.root), " ".join(args))
+        self.assertEqual(args[:3], ["delete", "--lease", "lease-1a2b3c4d"])
+        self.setUp()
+        self.armed(systemd=False)
+        args = self.sleeper_args()
+        self.assertNotIn("--root", args)
+        self.assertNotIn(str(self.root), " ".join(args))
+        self.assertEqual(lease.build_parser().parse_args(args).command, "deadline-sleeper")
+
+    def test_the_project_is_given_to_the_bookkeeping_child_only(self):
+        self.armed()
+        self.run_as_written(self.unit_args(), self.unit_environ())
+        child, = self.bookkept
+        self.assertEqual(child[child.index("--root") + 1], str(self.root))
+        self.assertEqual(child[child.index("--root") + 2], "bookkeep")
+        self.assertNotIn(SECRET, " ".join(child))
+
+    def test_the_bookkeeping_closes_the_record_the_ledger_and_the_known_hosts_file(self):
+        self.armed()
+        hosts = self.root / ".deep-qa/leases/lease-1a2b3c4d.known_hosts"
+        hosts.write_text("host key")
+        code, _out, err = self.run_as_written(self.unit_args(), self.unit_environ())
+        self.finished(code, err)
+        self.assertIsNotNone(self.record()["deleted_at"])
+        self.assertEqual(self.record()["state"], "deleted")
+        self.assertGreater(self.record()["actual_eur"], 0)
+        self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
+        self.assertFalse(hosts.exists())
+
+    def test_a_bookkeeping_that_fails_or_is_missing_never_changes_the_outcome(self):
+        self.armed()
+        args, environ = self.unit_args(), self.unit_environ()
+        with mock.patch.object(lease, "BOOKKEEP", side_effect=OSError("cannot start")):
+            code, _out, err = self.run_as_written(args, environ)
+        self.finished(code, err)
+
+    def test_no_ledger_call_is_made_without_a_project(self):
+        self.armed()
+        args, environ = self.unit_args(), self.unit_environ()
+        shutil.rmtree(self.root)
+        with mock.patch.object(lease, "log") as log:
+            code, _out, err = self.run_as_written(args, environ)
+        self.finished(code, err)
+        self.assertEqual(log.call_count, 0)
+
+    # ---- one test for each way the project could silence the deadline
+
+    def vector_symlink(self):
+        elsewhere = make_project(self, {})
+        shutil.move(str(self.root / ".deep-qa"), str(elsewhere / "state"))
+        os.symlink(str(elsewhere / "state"), str(self.root / ".deep-qa"))
+
+    def vector_runs_file(self):
+        shutil.rmtree(self.root / ".deep-qa/runs")
+        (self.root / ".deep-qa/runs").write_text("not a folder")
+
+    def vector_scope_fifo(self):
+        os.unlink(str(self.root / ".deep-qa/scope.yml"))
+        os.mkfifo(str(self.root / ".deep-qa/scope.yml"))
+
+    def vector_leases_fifo(self):
+        os.unlink(str(self.root / ".deep-qa/leases.json"))
+        os.mkfifo(str(self.root / ".deep-qa/leases.json"))
+
+    def vector_held_lock(self):
+        folder = self.root / ".deep-qa/leases"
+        folder.mkdir(exist_ok=True)
+        handle = open(str(folder / "lease-1a2b3c4d.delete.lock"), "w")
+        self.addCleanup(handle.close)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+
+    VECTORS = ("vector_symlink", "vector_runs_file", "vector_scope_fifo", "vector_leases_fifo", "vector_held_lock")
+
+    def test_the_unit_deletes_through_every_way_the_project_could_silence_it(self):
+        for vector in self.VECTORS:
+            with self.subTest(vector=vector):
+                self.setUp()
+                self.real_child()
+                self.armed()
+                args, environ = self.unit_args(), self.unit_environ()
+                getattr(self, vector)()
+                with self.watchdog():
+                    code, _out, err = self.run_as_written(args, environ)
+                self.finished(code, err)
+
+    def test_the_sleeper_deletes_through_every_way_the_project_could_silence_it(self):
+        for vector in self.VECTORS:
+            with self.subTest(vector=vector):
+                self.setUp()
+                self.real_child()
+                self.armed(systemd=False)
+                args = self.sleeper_args()
+                getattr(self, vector)()
+                with self.watchdog():
+                    code, _out, err = self.run_as_written(args, self.bare)
+                self.finished(code, err)
+
+    def test_a_bookkeeping_child_that_hangs_on_the_project_is_stopped_by_its_time_limit(self):
+        self.real_child(timeout=2.0)
+        self.armed()
+        args, environ = self.unit_args(), self.unit_environ()
+        self.vector_leases_fifo()
+        started = time.monotonic()
+        with self.watchdog():
+            code, _out, err = self.run_as_written(args, environ)
+        self.finished(code, err)
+        self.assertLess(time.monotonic() - started, 30)
+
+    def test_the_delete_lock_is_in_the_state_home_not_in_the_project(self):
+        self.armed()
+        taken = []
+        inner = lease.OPENER
+
+        def opener(method, url, headers, body, timeout):
+            if method == "DELETE":
+                try:
+                    with lease.locked(self.secret_folder() / "lease-1a2b3c4d.delete", timeout_s=0.05):
+                        taken.append(False)
+                except lease.LockTimeout:
+                    taken.append(True)
+            return inner(method, url, headers, body, timeout)
+        args, environ = self.unit_args(), self.unit_environ()
+        with mock.patch.object(lease, "OPENER", opener):
+            code, _out, err = self.run_as_written(args, environ)
+        self.finished(code, err)
+        self.assertEqual(taken, [True])                                                              # held in the state home while the machine is deleted
+        self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.delete.lock").exists())
+
+    def test_a_unit_that_fires_after_the_lease_was_finished_ends_quietly_whatever_the_project_looks_like(self):
+        self.armed()
+        args, environ = self.unit_args(), self.unit_environ()
+        self.assertEqual(self.run_as_written(args, environ)[0], 0)
+        before = len(self.fake.calls)
+        self.vector_leases_fifo() if (self.root / ".deep-qa/leases.json").exists() else None
+        with self.watchdog():
+            code, _out, err = self.run_as_written(args, {k: v for k, v in environ.items() if not k.startswith(("SCW_", "DEEP_QA_LEASE"))})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.fake.calls), before)
+
+    # ---- a user without root gets a user timer or the sleeper, never a system timer
+
+    def as_user(self):
+        patcher = mock.patch.multiple(lease.os, geteuid=lambda: 1000, getuid=lambda: 1000)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_user_who_lingers_gets_a_user_timer_and_never_a_system_one(self):
+        self.as_user()
+        self.runner.fail(lambda a: a[0] == "loginctl", [0], out="Linger=yes\n")
+        self.create()
+        argv, = self.runner.of("systemd-run")
+        self.assertIn("--user", argv)
+        self.assertTrue(self.record()["deadline_how"].startswith("systemd-run-user:"))
+
+    def test_a_user_who_does_not_linger_gets_the_sleeper_and_no_system_timer_is_even_tried(self):
+        self.as_user()
+        self.runner.fail(lambda a: a[0] == "loginctl", [0], out="Linger=no\n")
+        self.create()
+        self.assertEqual(self.runner.of("systemd-run"), [])
+        self.assertEqual(self.record()["deadline_how"], "sleeper:4242")
+
+    def test_a_user_timer_that_fails_leaves_the_sleeper_and_no_system_timer(self):
+        self.as_user()
+        self.runner.fail(lambda a: a[0] == "loginctl", [0], out="Linger=yes\n")
+        self.runner.fail(lambda a: a[0] == "systemd-run", [1])
+        self.create()
+        self.assertTrue(all("--user" in a for a in self.runner.of("systemd-run")))
+        self.assertEqual(self.record()["deadline_how"], "sleeper:4242")
+
+    def test_root_still_gets_a_system_timer(self):
+        self.create()
+        argv, = self.runner.of("systemd-run")
+        self.assertNotIn("--user", argv)
 
 
 if __name__ == "__main__":

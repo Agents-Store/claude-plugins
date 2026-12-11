@@ -192,6 +192,28 @@ def signals_blocked() -> Iterator[Held]:
 SPAWN: Callable[[Sequence[str], Mapping[str, str]], int] = _spawn
 
 
+BOOKKEEP_TIMEOUT_S = 60.0               # the child that closes the project's records may take this long, then it is killed: the deadline's outcome never waits longer
+
+
+def _run_bookkeeping(argv: Sequence[str], env: Mapping[str, str]) -> int:
+    """Run the bookkeeping child (it touches only the project, never the API or the key) and wait for it at most `BOOKKEEP_TIMEOUT_S`; a child that hangs on something
+    in the project (a pipe in place of a file, a lock) is killed with everything it started. Its exit code is returned; nothing it does can fail the caller."""
+    process = subprocess.Popen(list(argv), env=dict(env), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               start_new_session=True, close_fds=True)
+    try:
+        return process.wait(timeout=BOOKKEEP_TIMEOUT_S)
+    except BaseException:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        process.wait()
+        raise
+
+
+BOOKKEEP: Callable[[Sequence[str], Mapping[str, str]], int] = _run_bookkeeping
+
+
 def _push(tar_argv: Sequence[str], ssh_argv: Sequence[str], timeout: float, env: Mapping[str, str]) -> Tuple[int, str]:
     """`tar ... | ssh ...` with the allow-listed environment `env` (no `SCW_*`): the code of the failing end (0 when both ended well) and a short message."""
     with subprocess.Popen(list(tar_argv), stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, env=dict(env)) as tar:
@@ -555,7 +577,22 @@ _ENV_RULES = {
     "DEEP_QA_LEASE_CREATED": _STAMP_RE,
     "DEEP_QA_LEASE_HOURS": re.compile(r"[0-9]{1,3}", re.ASCII),
     "DEEP_QA_LEASE_TRUSTED": re.compile(r"[01]", re.ASCII),
+    "DEEP_QA_LEASE_ROOT": re.compile(r"(?:[0-9a-f]{2}){0,1500}", re.ASCII),     # the project's root, hex of its UTF-8 path: where the bookkeeping child works (empty: nowhere)
 }
+
+
+def _root_hex(root: Path) -> str:
+    raw = os.fsencode(str(root))
+    return raw.hex() if len(raw) <= 1500 else ""
+
+
+def _root_of(text: str) -> Optional[str]:
+    """The project root a key file names, or None when there is none or it is not an absolute path."""
+    try:
+        path = os.fsdecode(bytes.fromhex(text))
+    except ValueError:
+        return None
+    return path if path and os.path.isabs(path) and "\0" not in path else None
 
 
 def write_env_file(root: Path, record: Mapping[str, Any], secret: str, project: str, environ: Mapping[str, str]) -> Path:
@@ -568,6 +605,7 @@ def write_env_file(root: Path, record: Mapping[str, Any], secret: str, project: 
         "DEEP_QA_LEASE_SERVER": str(record.get("server_id") or ""), "DEEP_QA_LEASE_PRICE": "%.6f" % float(record.get("price_per_hour") or 0),
         "DEEP_QA_LEASE_FEE": "%.6f" % float(record.get("fee") or 0), "DEEP_QA_LEASE_CREATED": str(record.get("created_at")),
         "DEEP_QA_LEASE_HOURS": str(int(record.get("min_hours") or 1)), "DEEP_QA_LEASE_TRUSTED": "1" if record.get("trusted_id") is True else "0",
+        "DEEP_QA_LEASE_ROOT": _root_hex(root),
     }
     for name, value in values.items():
         if _ENV_RULES[name].fullmatch(value) is None:
@@ -615,18 +653,8 @@ def record_from_env(environ: Mapping[str, str], lease_id: str) -> Optional[dict]
             "run_id": values["DEEP_QA_LEASE_RUN"], "server_id": server, "name": values["DEEP_QA_LEASE_NAME"],
             "price_per_hour": float(values["DEEP_QA_LEASE_PRICE"]), "fee": float(values["DEEP_QA_LEASE_FEE"]),
             "min_hours": int(values["DEEP_QA_LEASE_HOURS"]), "created_at": values["DEEP_QA_LEASE_CREATED"], "deleted_at": None,
-            "trusted_id": values["DEEP_QA_LEASE_TRUSTED"] == "1", "from_environment": True}
-
-
-def record_or_env(root: Path, lease_id: str, environ: Mapping[str, str]) -> dict:
-    """`get_record`, or the record the environment describes when the file has none (or cannot be read)."""
-    try:
-        return get_record(root, lease_id)
-    except Exception:                       # a Stop, an OSError from a state file nobody can read: the environment may still describe the lease
-        found = record_from_env(environ, lease_id)
-        if found is None:
-            raise
-        return _checked(found)
+            "trusted_id": values["DEEP_QA_LEASE_TRUSTED"] == "1", "project_root": _root_of(values["DEEP_QA_LEASE_ROOT"]),
+            "from_environment": True}
 
 
 _FACTS = ("kind", "zone", "run_id", "server_id", "name")
@@ -921,16 +949,16 @@ def _stop_stray_timer(lease_id: str, scope: Sequence[str], environ: Mapping[str,
 
 
 def arm_deadline(root: Path, rec: Mapping[str, Any], env_file: Path, at: float, environ: Mapping[str, str]) -> str:
-    """Arm the machine's deletion at epoch `at`. Where systemd runs: a transient system timer (root, or a user a policy allows), else a transient user timer
-    only for a user who lingers, else a detached sleeper. Returns `deadline_how` (`systemd-run:UNIT`, `systemd-run-user:UNIT` or `sleeper:PID`); Stop 4 when
+    """Arm the machine's deletion at epoch `at`. Where systemd runs: a transient system timer for root, or a transient user timer for a user who lingers, else
+    a detached sleeper. The command line names no project. Returns `deadline_how` (`systemd-run:UNIT`, `systemd-run-user:UNIT` or `sleeper:PID`); Stop 4 when
     nothing could be armed (the caller deletes the machine then). The command line holds no key: the environment file does."""
     lease_id = str(rec["id"])
     base = str(state_base(environ))                                        # the unit and the sleeper do not inherit our environment: they are told where the state home is
     env = {**_manager_env(environ), "XDG_STATE_HOME": base}
     seconds = max(1, int(at - CLOCK()))
-    command = [sys.executable, "-B", _script(), "--root", str(root), "delete", "--lease", lease_id, "--env-file", str(env_file)]   # --root is an option of the program, so it comes before the command
+    command = [sys.executable, "-B", _script(), "delete", "--lease", lease_id, "--env-file", str(env_file)]      # no project: the deadline needs nothing in it
     if HAS_SYSTEMD():
-        scopes = [("systemd-run", [])] + ([] if os.geteuid() == 0 else [("systemd-run-user", ["--user"])])
+        scopes = [("systemd-run", [])] if os.geteuid() == 0 else [("systemd-run-user", ["--user"])]      # a system timer would run as root in a user's folders: only root gets one
         for how, scope in scopes:
             if scope and not _lingering(environ):
                 continue
@@ -946,7 +974,7 @@ def arm_deadline(root: Path, rec: Mapping[str, Any], env_file: Path, at: float, 
                 code = 1                                                   # a manager that failed is a manager that did not arm: try the next way
             if code == 0:
                 return "%s:%s" % (how, unit_name(lease_id))
-    sleeper = [sys.executable, "-B", _script(), "--root", str(root), "deadline-sleeper", "--lease", lease_id,
+    sleeper = [sys.executable, "-B", _script(), "deadline-sleeper", "--lease", lease_id,
                "--at", str(int(at)), "--env-file", str(env_file)]
     try:
         pid = SPAWN(sleeper, env)
@@ -970,7 +998,7 @@ def disarm_deadline(rec: Mapping[str, Any], environ: Mapping[str, str]) -> None:
             pid = int(how.split(":", 1)[1])
         except ValueError:
             return
-        if pid <= 1 or pid == os.getpid():
+        if pid <= 1 or pid == os.getpid() or pid == os.getppid():        # (the bookkeeping child must not stop the sleeper that is waiting for it)
             return
         try:
             with open("/proc/%d/cmdline" % pid, "rb") as handle:
@@ -1086,12 +1114,47 @@ def _has_root(root: Optional[Path]) -> bool:
     return root is not None and Path(root).is_dir()
 
 
+def _delete_lock_path(key_file: Optional[Path], lease_id: str) -> Optional[Path]:
+    """The lock that keeps two deletes of one lease apart: beside the key file, in the state home, never in the project (a project can hold a lock forever)."""
+    if key_file is None or not key_file.parent.is_dir():
+        return None
+    return key_file.parent / (lease_id + ".delete")
+
+
+def _bookkeeping_env(environ: Mapping[str, str]) -> Dict[str, str]:
+    env = {**_manager_env(environ), "XDG_STATE_HOME": str(state_base(environ))}
+    if environ.get("INVOCATION_ID"):
+        env["INVOCATION_ID"] = environ["INVOCATION_ID"]                     # so the child does not stop the service it belongs to
+    return env
+
+
+def _bookkeep(current: Mapping[str, Any], state: str, now: float, deletable_at: Optional[str], environ: Mapping[str, str]) -> None:
+    """After the machine is gone, ask a child process with a time limit to do the project's side of it (the record, the ledger entry, the known-hosts file, the timer).
+    Best effort and out of the deadline's way: whatever happens to the child, the caller's outcome is the one it already has. Only the child is told the project."""
+    project = current.get("project_root")
+    if not isinstance(project, str) or not os.path.isabs(project):
+        return
+    argv = [sys.executable, "-B", _script(), "--root", project, "bookkeep", "--lease", str(current["id"]), "--state", state, "--at", iso(now),
+            "--actual-eur", "%.4f" % actual_eur(current, now)]
+    if deletable_at:
+        argv += ["--deletable-at", deletable_at]
+    try:
+        BOOKKEEP(argv, _bookkeeping_env(environ))
+    except BaseException as exc:
+        if not isinstance(exc, Exception):
+            raise
+        warn_line("the project's records of %s were not updated (%s); `lease.py sweep` closes them" % (current["id"], type(exc).__name__))
+
+
 def delete_lease(root: Optional[Path], rec: dict, environ: Mapping[str, str], client: Optional[scw_api.Client] = None,
                  project: Optional[str] = None, key_file: Optional[Path] = None) -> str:
     """The delete path: remove the machine, close the record, write `lease.deleted` with the actual cost, remove the key file and the known-hosts file, stop the
     deadline. Idempotent: a closed record with no key file left returns `deleted` at once. A key file that still exists means the delete did not finish, so a closed
-    record does not end it: the API is asked, and a 404 confirms. Stop 4 when the machine is still there. The facts come from the key file (see `load_lease`);
-    `rec` is only the last resort, and a project that is gone is no reason to stop: what cannot be written (the record, the ledger) is a warning."""
+    record does not end it: the API is asked, and a 404 confirms. Stop 4 when the machine is still there.
+
+    With a `root` (a command run in the project) the facts come from the key file first and `leases.json` fills in the rest. With no `root` (the timer and the
+    sleeper) nothing in the project is opened, locked or checked before or while the machine is deleted: the facts are the key file's, the lock is in the state
+    home, and the project's records are closed afterwards by a child process with a time limit (`_bookkeep`) that cannot change the outcome."""
     lease_id = str(rec["id"])
     if key_file is None and _has_root(root):
         try:
@@ -1099,16 +1162,16 @@ def delete_lease(root: Optional[Path], rec: dict, environ: Mapping[str, str], cl
         except Exception:
             key_file = None
     guard = contextlib.ExitStack()
-    if _has_root(root):
+    lock_path = _delete_lock_path(key_file, lease_id)
+    if lock_path is not None:
         try:
-            ensure_lease_dir(root)
-            guard.enter_context(locked(lease_dir(root) / (lease_id + ".delete"), timeout_s=DELETE_POLL_S * DELETE_POLLS + 120))
+            guard.enter_context(locked(lock_path, timeout_s=DELETE_POLL_S * DELETE_POLLS + 120))
         except LockTimeout:
             raise                                           # another delete of this lease holds the lock: it is the one working, this one is tried again later
-        except Exception as exc:                            # a state folder that cannot be prepared or locked must not stop the delete: DELETE is idempotent
+        except Exception as exc:                            # a lock that cannot be made must not stop the delete: DELETE is idempotent
             warn_line("the delete of %s runs without its lock (%s)" % (lease_id, getattr(exc, "message", type(exc).__name__)))
     with guard:
-        current, key_present, closed = load_lease(root, lease_id, environ, key_file, fallback=rec)
+        current, key_present, closed = load_lease(root if _has_root(root) else None, lease_id, environ, key_file, fallback=rec)
         if closed and not key_present:
             _cleanup_files(root, current, environ, key_file)
             return "deleted"
@@ -1117,6 +1180,11 @@ def delete_lease(root: Optional[Path], rec: dict, environ: Mapping[str, str], cl
         result, deletable_at = remove_machine(client, project, current["kind"], current["zone"], current.get("server_id"), current["run_id"],
                                               current.get("name"), current.get("trusted_id") is True)
         now = CLOCK()
+        if not _has_root(root):                             # the deadline: the project's side of it is a child's, after the fact
+            _bookkeep(current, result, now, deletable_at, environ)
+            if result != "scheduled":
+                _cleanup_files(None, current, environ, key_file)
+            return result
         if result == "scheduled":
             current["deletion_scheduled_at"] = iso(now)
             current["deletable_at"] = deletable_at
@@ -1129,11 +1197,10 @@ def delete_lease(root: Optional[Path], rec: dict, environ: Mapping[str, str], cl
         current["state"] = result
         current["actual_eur"] = round(actual_eur(current, now), 4)
         _try_save(root, current)
-        if _has_root(root):
-            try:
-                log(root, current["run_id"], "lease.deleted", current, current["actual_eur"])
-            except Exception as exc:
-                warn_line("the machine is deleted, but the ledger entry was not written: %s" % getattr(exc, "message", type(exc).__name__))
+        try:
+            log(root, current["run_id"], "lease.deleted", current, current["actual_eur"])
+        except Exception as exc:
+            warn_line("the machine is deleted, but the ledger entry was not written: %s" % getattr(exc, "message", type(exc).__name__))
         try:
             disarm_deadline(current, environ)
         except Exception as exc:                            # the machine is gone: a deadline that cannot be stopped now finds a closed lease and ends
@@ -1165,7 +1232,7 @@ def _cleanup_files(root: Optional[Path], rec: Mapping[str, Any], environ: Mappin
         except Exception as exc:
             warn_line("the key file of %s could not be located for removal (%s)" % (lease_id, getattr(exc, "message", type(exc).__name__)))
     if key_file is not None:
-        wanted += [key_file, key_file.with_name(lease_id + ".env.new")]
+        wanted += [key_file, key_file.with_name(lease_id + ".env.new"), key_file.with_name(lease_id + ".delete.lock")]
     if _has_root(root):
         wanted.append(_hosts_path(root, lease_id))
     for path in wanted:                                      # a file that stays is said; the others are still removed and the delete that worked still counts
@@ -1521,11 +1588,64 @@ def cmd_prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
 
 # ---------------------------------------------------------------- delete, sweep, status, offers
 
+def _deadline_delete(args: argparse.Namespace, environ: Mapping[str, str]) -> int:
+    """`delete --lease ID --env-file KEY`: the command of the timer's unit. It uses the key file and the state home and nothing in the project. A unit that fires
+    when there is no key file and nothing in its own environment describes the lease finds the lease finished: it ends quietly (exit 0), so that no restart follows."""
+    key_file = validated_key_file(args.env_file, args.lease, environ)
+    if not os.path.lexists(str(key_file)) and record_from_env(environ, args.lease) is None:
+        warn_line("no key file for %s: the lease is finished, nothing to delete" % args.lease)
+        sys.stdout.write(json.dumps({"lease": args.lease, "state": "deleted"}) + "\n")
+        return 0
+    rec, _present, _closed = load_lease(None, args.lease, environ, key_file)
+    client, project = need_credentials({**read_env_file(key_file), **environ} if os.path.lexists(str(key_file)) else environ)
+    result = delete_lease(None, rec, environ, client, project, key_file)
+    sys.stdout.write(json.dumps({"lease": args.lease, "state": result}) + "\n")
+    return 0
+
+
+def cmd_bookkeep(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    """The project's side of a deadline's delete, run as a child with a time limit: close the record (unless it already says the machine was gone), write the ledger
+    entry, stop the timer, remove the known-hosts file. Each step is on its own: a failure is a warning, never a stop."""
+    lease_id = args.lease
+    try:
+        rec = get_record(root, lease_id)
+    except Exception as exc:
+        warn_line("bookkeeping of %s: no record (%s)" % (lease_id, getattr(exc, "message", type(exc).__name__)))
+        rec = None
+    if rec is not None:
+        if args.state == "scheduled":
+            rec["deletion_scheduled_at"] = args.at
+            rec["deletable_at"] = args.deletable_at
+            _try_save(root, rec)
+        elif not (rec.get("deleted_at") and args.state == "gone"):          # an honest closed record is left as it was
+            rec["deleted_at"] = args.at
+            rec["state"] = args.state
+            rec["actual_eur"] = args.actual_eur
+            _try_save(root, rec)
+            try:
+                log(root, rec["run_id"], "lease.deleted", rec, rec["actual_eur"])
+            except Exception as exc:
+                warn_line("the ledger entry was not written: %s" % getattr(exc, "message", type(exc).__name__))
+        if args.state != "scheduled":
+            try:
+                disarm_deadline(rec, environ)
+            except Exception as exc:
+                warn_line("the deadline of %s could not be stopped (%s)" % (lease_id, type(exc).__name__))
+    if args.state != "scheduled" and paths.ID_RE.fullmatch(lease_id):
+        try:
+            _unlink(_hosts_path(root, lease_id))
+        except Exception as exc:
+            warn_line("the known-hosts file of %s could not be removed (%s)" % (lease_id, type(exc).__name__))
+    return 0
+
+
 def cmd_delete(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     if (args.lease is None) == (args.server is None):
         raise Stop(2, "name one machine: --lease ID, or --server ID --yes for a tagged machine that leases.json does not know")
+    if args.lease is not None and args.env_file:
+        return _deadline_delete(args, environ)
     if args.lease is not None:
-        key_file = validated_key_file(args.env_file, args.lease, environ) if args.env_file else None
+        key_file = None
         if key_file is None and _has_root(root):
             try:
                 key_file = _env_path(root, args.lease, environ)
@@ -1722,46 +1842,30 @@ def _what(exc: BaseException) -> str:
     return exc.message if isinstance(exc, Stop) else type(exc).__name__
 
 
-def _sleeper_turn(root: Path, args: argparse.Namespace, environ: Mapping[str, str], env_file: Path) -> bool:
+def _sleeper_turn(args: argparse.Namespace, environ: Mapping[str, str], env_file: Path) -> bool:
     """One try of the sleeper, all of it (the key file, the facts, the credentials, the delete): True when there is nothing more to do. The key file is the
-    sleeper's own truth: a closed record in the project does not end it while that file exists, and the project need not exist."""
+    sleeper's whole truth: nothing in the project is read, and a closed record in it would change nothing."""
     values = read_env_file(env_file)
     merged = {**environ, **values}
-    rec, _present, _closed = load_lease(root, args.lease, merged, env_file)
+    rec, _present, _closed = load_lease(None, args.lease, merged, env_file)
     client, project = need_credentials(merged)
-    return delete_lease(root, rec, merged, client, project, env_file) in ("deleted", "gone")
+    return delete_lease(None, rec, merged, client, project, env_file) in ("deleted", "gone")
 
 
-def _sleeper_turn_closed(root: Path, args: argparse.Namespace, environ: Mapping[str, str], env_file: Path) -> bool:
-    """One look while the sleeper waits: True when the lease was finished meanwhile, that is, its key file is gone and (when the project is there to say so)
-    the record is closed. A record alone never ends the wait."""
-    if os.path.lexists(str(env_file)):
-        return False
-    if not _has_root(root):
-        return False                                        # no key file and no project: nothing to go on, the turn at the deadline says so
-    try:
-        return bool(get_record(root, args.lease).get("deleted_at"))
-    except Exception:
-        return False
-
-
-def cmd_deadline_sleeper(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+def cmd_deadline_sleeper(args: argparse.Namespace, root: Optional[Path], environ: Mapping[str, str]) -> int:
     """The detached sleeper of a lease on a machine without systemd: waits for the deadline, then runs the delete path, again every minute until it works (for a day).
-    It needs only its own key file in the state home (and not the project): the lease's facts are read from it, `leases.json` only fills in the rest. Every turn,
-    the waiting ones and the deleting ones, sits under `except Exception`: nothing that goes wrong in one turn (a lock that timed out, a state folder that cannot be
-    read, a file that is gone for a moment) may end the only process that is in charge of the machine."""
+    It needs only its own key file in the state home: it is given no project and opens nothing in one (a key file that is gone means the lease was finished).
+    Every turn sits under `except Exception`: nothing that goes wrong in one turn (a lock that timed out, a file that is gone for a moment) may end the only process
+    that is in charge of the machine."""
     env_file = validated_key_file(args.env_file, args.lease, environ)
     while CLOCK() < args.at:
-        try:
-            if _sleeper_turn_closed(root, args, environ, env_file):
-                return 0
-        except Exception as exc:
-            warn_line("deadline sleeper of %s: %s" % (args.lease, _what(exc)))
+        if not os.path.lexists(str(env_file)):
+            return 0                                        # the lease was finished meanwhile: its key file is gone
         SLEEP(min(POLL_S, max(1.0, args.at - CLOCK())))
     first = CLOCK()
     while True:
         try:
-            if _sleeper_turn(root, args, environ, env_file):
+            if _sleeper_turn(args, environ, env_file):
                 return 0
         except Exception as exc:
             warn_line("deadline delete of %s: %s" % (args.lease, _what(exc)))
@@ -1805,6 +1909,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes", action="store_true", help="the human checked the sweep list (only with --server)")
     p = add("sweep", cmd_sweep, "list this plugin's machines at Scaleway; --delete removes the overdue ones that a record names")
     p.add_argument("--delete", action="store_true")
+    p = add("bookkeep", cmd_bookkeep, argparse.SUPPRESS)
+    p.add_argument("--lease", required=True)
+    p.add_argument("--state", choices=("deleted", "gone", "scheduled"), required=True)
+    p.add_argument("--at", required=True)
+    p.add_argument("--actual-eur", type=float, default=0.0)
+    p.add_argument("--deletable-at")
     p = add("deadline-sleeper", cmd_deadline_sleeper, argparse.SUPPRESS)
     p.add_argument("--lease", required=True)
     p.add_argument("--at", type=int, required=True)
@@ -1819,12 +1929,14 @@ def main(argv: Optional[Sequence[str]] = None, environ: Optional[Mapping[str, st
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 2)
     root = Path(args.root or ".").resolve()
-    standalone = args.command == "deadline-sleeper" or (args.command == "delete" and args.lease is not None)       # these two run from the key file alone
+    standalone = args.command == "deadline-sleeper" or (args.command == "delete" and args.lease is not None and bool(args.env_file))   # the deadline's two commands
     try:
-        if not root.is_dir() and not standalone:
+        if standalone:                                       # no project: nothing in it is opened, locked or checked, so nothing in it can silence the deadline
+            with cmdkit.unwind_on_signals():
+                return int(args.func(args, None, environ))
+        if not root.is_dir():
             raise Stop(2, "--root is not a directory")
-        if root.is_dir():
-            paths.check_state_dir(root)
+        paths.check_state_dir(root)
         with cmdkit.unwind_on_signals(), secrets_scrub.active(root, environ):
             return int(args.func(args, root, environ))
     except Stop as exc:
