@@ -146,6 +146,8 @@ ALLOWED_HOST_SUFFIXES = (
     ".fal.ai", ".fal.run", ".fal.media", ".google.dev", ".elevenlabs.io",
     # mobile tooling pinned by stack-deep-qa: Node's own download host and Google's Android SDK terms and documentation
     ".nodejs.org", ".android.com",
+    # Scaleway's own API host: lease.py rents and deletes Elastic Metal machines through it
+    ".scaleway.com",
     # placeholder domains conventional in documentation
     "company.com", "mycompany.com", "yourcompany.com", "your-domain.com",
     "yourdomain.com", "mydomain.com", "myapp.com", "mysite.com", "acme.com",
