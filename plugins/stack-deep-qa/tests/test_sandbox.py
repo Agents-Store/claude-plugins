@@ -69,6 +69,7 @@ class FakeDocker:
         self.scan_inspect = scan_inspect                                  # the recorded `docker network inspect` of the run's scan network
         self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
         self.compose_ps, self.mail_out, self.image_ok, self.fail = compose_ps, mail_out, image_ok, fail
+        self.vols = {}                                # `{volume name: run label}`: what `docker volume ls --filter label=...` shows
         self.pubs, self.nets = {}, {}                 # the publisher containers (name -> record) and the networks `docker network create` made
         self.explicit_networks = dict(explicit_networks or {})     # `{network key: explicit name}`: what the project's `name:` gives a network
         self.foreign_networks = set(foreign_networks)               # network names that carry another run's labels (Compose adopted them)
@@ -135,6 +136,12 @@ class FakeDocker:
             return 0, "abcdef012345", ""
         if argv[:3] == ["docker", "network", "create"]:
             self.nets[argv[-1]] = RUN_OF(argv)
+            return 0, "", ""
+        if argv[:3] == ["docker", "volume", "ls"]:
+            label = next((a.split("=", 2)[2] for a in argv if a.startswith("label=deep-qa.run=")), None)
+            return 0, "\n".join(n for n, r in sorted(self.vols.items()) if r == label), ""
+        if argv[:3] == ["docker", "volume", "rm"]:
+            self.vols.pop(argv[-1], None)
             return 0, "", ""
         if argv[:3] == ["docker", "network", "rm"]:
             self.nets.pop(argv[-1], None)
@@ -274,7 +281,7 @@ class Sandbox(unittest.TestCase):
         # every network of the run, the project's own and the default included, is internal with the options: the scan network and the
         # networks the services join (CONFIG_OK has one, `default`)
         self.assertEqual(override.count("gateway_mode_ipv4"), 2)
-        self.assertEqual(sandbox._override_text(RUN, json.loads(CONFIG_OK), {}).count("driver_opts"), 2)
+        self.assertEqual(sandbox._override_text(RUN, json.loads(CONFIG_OK), {}, root=self.root).count("driver_opts"), 2)
 
     def test_up_probes_the_engine_for_gateway_isolation_and_removes_the_probe(self):
         fake = FakeDocker()
@@ -347,7 +354,7 @@ class Sandbox(unittest.TestCase):
         cfg["services"]["web"]["networks"] = {"front": None, "back": None}
         cfg["services"]["db"] = {"image": "example/db"}                          # no `networks` key: the implicit default network
         cfg["services"]["db"]["ports"] = [{"target": 5432, "published": "5432", "protocol": "tcp"}]
-        override = sandbox._override_text(RUN, cfg, {})
+        override = sandbox._override_text(RUN, cfg, {}, root=self.root)
         self.assertNotIn("ports:\n", override.replace("ports: !override []", ""))
         self.assertNotIn("127.0.0.1", override)
         self.assertEqual(internal_flags(override), {"default": True, "back": True, "front": True})
@@ -1857,6 +1864,16 @@ class StateFolder(unittest.TestCase):
     def masks(self, config):
         return sandbox._state_masks(config, self.root)
 
+    def run_cmd(self, fake, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sandbox, "RUNNER", fake), mock.patch.object(compose_read, "RUNNER", with_yq(fake)), \
+                mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            rc = sandbox.main(["--root", str(self.root), *args])
+        return rc, out.getvalue(), err.getvalue()
+
+    def up(self, fake, run=RUN):
+        return self.run_cmd(fake, "up", "--run", run, "--compose", "compose.yml")[0]
+
     # ---- the masks over a bind mount
     def test_a_bind_of_the_project_gets_an_empty_tmpfs_over_the_state_folder(self):
         config = self.cfg(web={"image": "example/shop", "volumes": [self.bind(str(self.real))]})
@@ -1908,9 +1925,14 @@ class StateFolder(unittest.TestCase):
         # Docker cannot give a tmpfs mount to a container that takes volumes from the service (live: "no such volume"), so the cover of a service
         # that others take volumes from is an empty anonymous volume, and the services that take over its volumes get the cover with them
         web = text.split("  web:\n")[1].split("\n  worker:\n")[0]
-        self.assertIn('      - type: volume\n        target: "/tmp/app/.deep-qa"\n', web)
+        key = sandbox._cover_volume(RUN, "web", "/tmp/app/.deep-qa")
+        self.assertRegex(key, r"^qa_cover_[0-9a-f]{12}$")
+        self.assertIn('      - type: volume\n        source: %s\n        target: "/tmp/app/.deep-qa"\n        volume:\n          nocopy: true\n' % key, web)
         self.assertNotIn("tmpfs", text)
         self.assertEqual(text.count("target:"), 1)
+        # the cover is a named volume of the run: a top-level entry that carries the run label, so a clean-up by label finds it
+        self.assertIn('\nvolumes:\n  %s:\n    labels:\n      deep-qa.run: "%s"\n' % (key, RUN), text)
+        self.assertEqual(text.count("deep-qa.run:"), 5 + 2 + 1)          # five services, the two networks (default and qa_scan), the one cover volume
         # a service nobody takes volumes from keeps the tmpfs cover
         alone = self.cfg(web={"image": "x", "volumes": [self.bind(str(self.real), "/tmp/app")]}, worker={"image": "x", "volumes": [self.bind(str(self.real), "/w")]},
                          taker={"image": "x", "volumes_from": ["worker"]})
@@ -2037,13 +2059,46 @@ class StateFolder(unittest.TestCase):
             self.assertTrue(any(p.startswith("service web ") and "add the line `.deep-qa/`" in p and ".dockerignore" in p for p in problems), (text, problems))
 
     def test_a_later_re_include_does_not_count(self):
+        # real builds: `.deep-qa` then `!**/ledger.jsonl` shipped the run's ledger, `*` then `!**/*.md` shipped the reports (the allow-list idiom)
         for text in (".deep-qa\n!.deep-qa\n", ".deep-qa/\n!.deep-qa/scope.yml\n", "*\n!.deep-qa\n", ".deep-qa\n!**/*.yml\n", ".deep-qa\n!.deep-qa/runs/**\n",
-                     "**\n!.deep-*\n"):
+                     "**\n!.deep-*\n", ".deep-qa\n!**/ledger.jsonl\n", "*\n!**/*.md\n", ".deep-qa\n!*.md\n", ".deep-qa\n!?x\n", ".deep-qa\n![a]x\n",
+                     ".deep-qa\n!\\.deep-qa/x\n", ".deep-qa\n!**\n", "*\n!*/\n", ".deep-qa\n!./.deep-qa/x\n", ".deep-qa\n!/.deep-qa/x\n",
+                     ".deep-qa\n! **/x\n", ".deep-qa\n!*\n", ".deep-qa\n!.deep-q*\n"):
             self.write(".dockerignore", text)
-            self.assertTrue(self.refusals(self.build()), text)
-        for text in ("!.deep-qa\n.deep-qa\n", "!src\n.deep-qa\n", ".deep-qa\n!src\n"):
+            problems = self.refusals(self.build())
+            self.assertTrue(any("add the line" in p for p in problems), (text, problems))
+        # a `!` line whose plain leading folders cannot lead to the state folder is a re-include of something else
+        for text in ("!.deep-qa\n.deep-qa\n", "!src\n.deep-qa\n", ".deep-qa\n!src\n", ".deep-qa\n!src/**/*.md\n", ".deep-qa\n!docs\n!docs/*.md\n",
+                     ".deep-qa\n!.deep-qa-x\n", ".deep-qa\n!a.md\n"):
             self.write(".dockerignore", text)
-            self.assertEqual(self.refusals(self.build()), [], text)             # a re-include before it, or of something else, is fine
+            self.assertEqual(self.refusals(self.build()), [], text)
+
+    def test_the_reader_splits_lines_and_reads_escapes_as_the_engine_does(self):
+        # each case was built for real (`tests/live`): the state shipped, or did not, as the table says
+        shipped = lambda text: not sandbox._ignore_excludes(text, ".deep-qa")
+        for text in (".deep-qa\u2028x\n", ".deep-qa\u2029x\n", ".deep-qa\u0085x\n",       # a line ends at a line feed only
+                     ".\\deep-qa\n", ".deep-\\qa\n" if False else ".dee\\p-qa\n",       # `\d` is a digit, `\p` a Unicode class: not a plain letter
+                     "(.deep-qa)\n", ".deep-q+a\n", "x|.deep-qa\n", ".{deep}-qa\n", "^.deep-qa\n", ".DEEP-QA\n", ".de**qa\n", ".deep-qa # x\n",
+                     ".deep-qa\x1c\n", ".deep-qa[\n"):
+            self.assertTrue(shipped(text), repr(text))
+        for text in (".deep-qa\n", ".deep-qa\r\n", "  .deep-qa  \n", "\t.deep-qa\n", ".deep-qa\u00a0\n", ".deep-qa\u0085\n", "\u2028.deep-qa\n", ".deep-qa\u2029\n",
+                     "\ufeff.deep-qa\n", "\\.deep\\-qa\n", "[^x]deep-qa\n", "[!.]deep-qa\n", ".deep-qa**\n", ".deep-qa/\n", "./.deep-qa\n", ".deep-qa//\n",
+                     "!x\n.deep-qa\n", "# c\n.deep-qa\n", "\\#x\n.deep-qa\n"):
+            self.assertFalse(shipped(text), repr(text))
+        # an escape this reader cannot place never counts as an exclusion
+        self.assertTrue(shipped(".deep\\1qa\n"))
+
+    def test_an_inline_dockerfile_reads_the_context_ignore_file_only(self):
+        # checked live with `docker compose build`: `Dockerfile.dockerignore` is not read for `dockerfile_inline`, `.dockerignore` is
+        config = self.build()
+        config["services"]["web"]["build"]["dockerfile_inline"] = "FROM scratch\nCOPY . /x\n"
+        self.write(".dockerignore", ".deep-qa\n")
+        self.write("Dockerfile.dockerignore", "x\n")
+        self.assertEqual(self.refusals(config), [])
+        self.write(".dockerignore", "x\n")
+        self.write("Dockerfile.dockerignore", ".deep-qa\n")
+        problems = self.refusals(config)
+        self.assertTrue(any("add the line `.deep-qa/`" in p and ".dockerignore" in p and "Dockerfile.dockerignore" not in p for p in problems), problems)
 
     def test_no_ignore_file_is_refused(self):
         problems = self.refusals(self.build())
@@ -2104,6 +2159,88 @@ class StateFolder(unittest.TestCase):
         (self.root / ".dockerignore").unlink()
         (self.root / ".dockerignore").mkdir()
         self.assertTrue(self.refusals(self.build()))
+
+    def test_a_clean_up_by_label_removes_the_covers_of_this_run_only(self):
+        fake = FakeDocker(config=json.dumps(self.cfg(web={"image": "x", "networks": {"default": None}, "volumes": [self.bind(str(self.real), "/tmp/app")]})))
+        self.assertEqual(self.up(fake), 0)
+        fake.vols = {"qa_cover_a": RUN, "qa_cover_b": RUN, "someone-elses": RUN2}
+        fake.calls.clear()
+        rc, _out, _err = self.run_cmd(fake, "down", "--run", RUN)
+        self.assertEqual(rc, 0)
+        self.assertEqual(fake.vols, {"someone-elses": RUN2})
+        self.assertEqual([c[-1] for c in fake.calls if c[:3] == ["docker", "volume", "rm"]], ["qa_cover_a", "qa_cover_b"])
+        # a failed `up` clears them too
+        fake = FakeDocker(config=json.dumps(self.cfg(web={"image": "x", "networks": {"default": None}, "volumes": [self.bind(str(self.real), "/tmp/app")]})),
+                          fail=("--wait-timeout",))
+        fake.vols = {"qa_cover_c": RUN}
+        self.assertEqual(self.up(fake, run=RUN), 4)
+        self.assertEqual(fake.vols, {})
+
+    def test_the_override_needs_the_project_root(self):
+        config = self.cfg(web={"image": "x", "volumes": [self.bind(str(self.real), "/tmp/app")]})
+        with self.assertRaises(TypeError):
+            sandbox._override_text(RUN, config)
+        self.assertIn("tmpfs", sandbox._override_text(RUN, config, root=self.root))
+
+    def test_every_service_drops_sys_admin_so_a_cover_cannot_be_unmounted(self):
+        config = self.cfg(web={"image": "x", "cap_drop": ["NET_RAW"]}, db={"image": "x", "network_mode": "service:web"})
+        text = self.override(config)
+        blocks = {"web": text.split("  web:\n", 1)[1].split("\n  db:\n")[0], "db": text.split("  db:\n", 1)[1].split("\nnetworks:\n")[0]}
+        for name, block in blocks.items():
+            self.assertIn("    cap_drop:\n      - SYS_ADMIN\n", block + "\n", name)
+        self.assertEqual(text.count("- SYS_ADMIN"), 2)
+
+    def test_a_project_volume_may_not_take_a_cover_name(self):
+        config = self.cfg(web={"image": "x"})
+        config["volumes"] = {"qa_cover_x": {}}
+        problems = self.refusals(config)
+        self.assertTrue(any("qa_cover_" in p and "rename it" in p for p in problems), problems)
+
+    def test_refusals_name_project_paths_and_say_what_to_do(self):
+        inside = str(self.real / ".deep-qa" / "scope.yml")
+        config = self.cfg(web={"image": "x", "env_file": inside, "volumes": [self.bind(str(self.real / ".deep-qa" / "runs"))]})
+        config["secrets"] = {"token": {"file": inside}}
+        config["services"]["web"]["secrets"] = ["token"]
+        problems = self.refusals(config)
+        self.assertEqual(len(problems), 3, problems)
+        for problem in problems:
+            self.assertNotIn(str(self.real), problem)                                 # a path of the project, not of this machine
+            self.assertIn(".deep-qa", problem)
+            self.assertRegex(problem, r"(move|bind|build|use|keep|rename)")           # and what to do about it
+        self.assertTrue(any(".deep-qa/scope.yml" in p and "move the file out of it" in p for p in problems))
+        self.assertTrue(any(".deep-qa/runs" in p and "bind a folder of your own" in p for p in problems))
+        build = self.refusals(self.cfg(web={"image": "x", "build": {"context": str(self.real / ".deep-qa")}}))
+        self.assertTrue(build and all(str(self.real) not in p and "build from a folder outside it" in p for p in build), build)
+
+    # ---- what Compose reads before the services exist
+    def walk(self):
+        with mock.patch.object(compose_read, "RUNNER", with_yq(FakeDocker())):
+            return compose_read.walk(self.root, ["compose.yml"], lock=provision.load_lock(), run_id=RUN)
+
+    def test_a_project_env_that_resolves_into_the_state_folder_is_refused(self):
+        # real Compose: `P: ${project}` came out as the value from the state file
+        (self.root / ".env").symlink_to(".deep-qa/scope.yml")
+        problems = self.walk()
+        self.assertTrue(any("project .env" in p and "state folder" in p and "regular file of the project" in p for p in problems), problems)
+        (self.root / ".env").unlink()
+        (self.root / ".env").write_text("A=1\n")
+        self.assertEqual(self.walk(), [])
+
+    def test_include_and_extends_files_inside_the_state_folder_are_refused(self):
+        (self.root / ".deep-qa" / "inc.yml").write_text("services:\n  x:\n    image: example/x\n")
+        (self.root / ".deep-qa" / "e.env").write_text("A=1\n")
+        (self.root / "ok.env").write_text("A=1\n")
+        (self.root / "ok.yml").write_text("services:\n  y:\n    image: example/y\n")
+        for label, text in (("include path", "include:\n  - .deep-qa/inc.yml\nservices:\n  s:\n    image: example/s\n"),
+                            ("include path (long)", "include:\n  - path: .deep-qa/inc.yml\nservices:\n  s:\n    image: example/s\n"),
+                            ("include env_file", "include:\n  - path: ok.yml\n    env_file: .deep-qa/e.env\nservices:\n  s:\n    image: example/s\n"),
+                            ("include project_directory", "include:\n  - path: ok.yml\n    project_directory: .deep-qa\nservices:\n  s:\n    image: example/s\n"),
+                            ("extends file", "services:\n  s:\n    extends:\n      file: .deep-qa/inc.yml\n      service: x\n")):
+            (self.root / "compose.yml").write_text(text)
+            problems = self.walk()
+            self.assertTrue(any("inside the guard's state folder" in p and "move it out of" in p and str(self.real) not in p for p in problems), (label, problems))
+        (self.root / "compose.yml").write_text("include:\n  - path: ok.yml\n    env_file: ok.env\nservices:\n  s:\n    image: example/s\n")
+        self.assertEqual(self.walk(), [])
 
     def test_up_exits_4_for_each_of_these_before_anything_starts(self):
         class Fake(FakeDocker):

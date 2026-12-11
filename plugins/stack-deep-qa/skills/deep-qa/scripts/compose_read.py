@@ -32,7 +32,7 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-from common import MAX_JSON_BYTES, loads_bounded  # noqa: E402
+from common import MAX_JSON_BYTES, loads_bounded, paths  # noqa: E402
 from masking import mask_text, plain_text  # noqa: E402
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
@@ -57,6 +57,7 @@ _LABELS = {"include": "include path", "include-env": "include env_file", "includ
            "extends": "extends file", "env_file": "env_file", "label_file": "label_file", "secret": "secret file",
            "config": "config file", "build": "build path"}
 _REMOTE_CHECKED = ("include", "include-env", "include-dir", "extends")     # kinds Compose may fetch from a remote address
+_STATE_CHECKED = ("include", "include-env", "include-dir", "extends")     # kinds refused inside the state folder here; the others name a service (`sandbox._refusals`)
 _FOLLOWED = ("include", "extends")            # kinds whose target is itself a Compose file that the walk reads
 _PROJECT_RELATIVE = ("env_file", "label_file", "secret", "config", "build", "include-env")   # also resolved from a project_directory
 
@@ -97,6 +98,33 @@ def outside_project(root: Path, source: str) -> bool:
         if not (real == base or real.startswith(base + os.sep)):
             return True
     return False
+
+
+STATE_NAME = paths.STATE_DIR          # `.deep-qa`: the guard's state, which the app under test must never read through a Compose file
+
+
+def state_paths(root: Path) -> List[str]:
+    """The state folder as a path and as it really is (they differ when `.deep-qa` is a link), the first one written lexically."""
+    base = os.path.realpath(str(root))
+    lexical = os.path.join(base, STATE_NAME)
+    return list(dict.fromkeys((lexical, os.path.realpath(lexical))))
+
+
+def resolved(root: Path, source: str) -> List[str]:
+    """The host paths a Compose path may name: as Compose cleans it lexically and as the operating system follows its links."""
+    joined = os.path.join(os.path.realpath(str(root)), os.path.expanduser(source))
+    lexical = os.path.normpath(joined)
+    return list(dict.fromkeys((lexical, os.path.realpath(joined), os.path.realpath(lexical))))
+
+
+def under(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def inside_state(root: Path, source: str) -> bool:
+    """Whether a host path is the state folder or something in it, however it is spelled (a link to it, `..`, its real location)."""
+    states = state_paths(root)
+    return any(under(candidate, state) for candidate in resolved(root, source) for state in states)
 
 
 def read_problem(root: Path, path: str, kind: str, label: str) -> Optional[str]:
@@ -359,6 +387,10 @@ def walk(root: Path, files: Sequence[str], *, lock: dict, run_id: Optional[str])
                     problem = read_problem(root, target, kind, label)
                     if problem:
                         problems.append(problem)
+                    elif ref.kind in _STATE_CHECKED and inside_state(root, target):
+                        problems.append("%s %s is inside the guard's state folder (%s): a Compose file, folder or env file must come from the "
+                                        "project itself, so move it out of %s" % (label, plain_text(os.path.relpath(target, os.path.realpath(str(root))), 80),
+                                                                                   STATE_NAME, STATE_NAME))
                     elif ref.kind == "include-dir":
                         project_dirs.append(os.path.realpath(target))
                         folders.add(os.path.realpath(target))
@@ -373,4 +405,7 @@ def walk(root: Path, files: Sequence[str], *, lock: dict, run_id: Optional[str])
             problem = read_problem(root, env, "file", "the project .env")
             if problem:
                 problems.append(problem)
+            elif inside_state(root, env):
+                problems.append("the project .env resolves into the guard's state folder (%s) and would feed it to the app: make `.env` a regular "
+                                "file of the project" % STATE_NAME)
     return list(dict.fromkeys(problems))

@@ -110,7 +110,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" seed --run "$RUN" --service web
 
    The app under test never sees the guard's state (`.deep-qa`): a service that bind-mounts the project gets an empty folder over it, a bind mount, config,
    secret, `env_file` or `label_file` inside it is refused, and a build context that holds it needs the line `.deep-qa/` in its ignore file
-   (`<Dockerfile>.dockerignore`, else `<context>/.dockerignore`): `up` exits 4 and names the line when it is missing. Tell a first-time user this when the
+   (`<Dockerfile>.dockerignore`, else `<context>/.dockerignore`) that no later `!` line starting with a wildcard undoes: `up` exits 4 and names the line when it is missing. Tell a first-time user this when the
    project builds an image from its root.
 
    A project without a Compose file has no sandbox: `sandbox.py up` exits 2, Schemathesis and CATS exit 4 with `--service` and `--port`, and flows are not reset

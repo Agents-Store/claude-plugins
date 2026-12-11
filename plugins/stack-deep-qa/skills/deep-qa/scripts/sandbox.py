@@ -27,6 +27,7 @@ sys.dont_write_bytecode = True
 
 import argparse
 import json
+import hashlib
 import os
 import posixpath
 import re
@@ -460,33 +461,23 @@ def _set(value: Any) -> bool:
 
 # ---------------------------------------------------------------- the guard's state folder is never the app's
 
-STATE_NAME = paths.STATE_DIR                 # `.deep-qa`: the scope, the approvals, the ledger, the lease record and the reports
+STATE_NAME = compose_read.STATE_NAME         # `.deep-qa`: the scope, the approvals, the ledger, the lease record and the reports
 MASK_BYTES = 1024 * 1024                     # the size of the empty memory folder laid over the state folder inside a container
+COVER_PREFIX = "qa_cover_"                    # the name of the named volume that covers the state folder for a service that others take volumes from
 MAX_IGNORE_BYTES = 1024 * 1024
 
 
-def _state_paths(root: Path) -> List[str]:
-    """The state folder as a path and as it really is (they differ when `.deep-qa` is a link), the first one written lexically."""
+_state_paths = compose_read.state_paths           # one definition of the state folder (the walk of the Compose files needs it too)
+_resolved = compose_read.resolved
+_under = compose_read.under
+_inside_state = compose_read.inside_state
+
+
+def _shown(root: Path, path: str, width: int = 80) -> str:
+    """A host path as the project writes it: relative to the project root (`.deep-qa/scope.yml`), never the machine's absolute path."""
     base = os.path.realpath(str(root))
-    lexical = os.path.join(base, STATE_NAME)
-    return list(dict.fromkeys((lexical, os.path.realpath(lexical))))
-
-
-def _resolved(root: Path, source: str) -> List[str]:
-    """The host paths a Compose path may name: as Compose cleans it lexically and as the operating system follows its links."""
-    joined = os.path.join(os.path.realpath(str(root)), os.path.expanduser(source))
-    lexical = os.path.normpath(joined)
-    return list(dict.fromkeys((lexical, os.path.realpath(joined), os.path.realpath(lexical))))
-
-
-def _under(path: str, folder: str) -> bool:
-    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
-
-
-def _inside_state(root: Path, source: str) -> bool:
-    """Whether a host path is the state folder or something in it, however it is spelled (a link to it, `..`, its real location)."""
-    states = _state_paths(root)
-    return any(_under(candidate, state) for candidate in _resolved(root, source) for state in states)
+    joined = os.path.normpath(os.path.join(base, os.path.expanduser(str(path))))
+    return plain_text(os.path.relpath(joined, base) if _under(joined, base) else str(path), width)
 
 
 def _binds(service: Mapping[str, Any]) -> List[Tuple[str, str]]:
@@ -595,10 +586,19 @@ def _mask_conflicts(config: Mapping[str, Any], root: Path) -> List[str]:
     return problems
 
 
-# What a Docker build ignore file (`.dockerignore`) excludes: the matcher of the Docker engine (`pkg/fileutils`): patterns are cleaned, a
-# leading slash is dropped, a `!` line re-includes, the last line that matches a path or one of its parent folders wins, `*` and `?` do not
-# cross a slash, `**` does.
-def _ignore_regex(pattern: str) -> "re.Pattern[str]":
+# What a Docker build ignore file (`.dockerignore`) excludes: the matcher of the Docker engine (`moby/patternmatcher`, which BuildKit uses),
+# held against real builds by `tests/live/test_live_sandbox.py`. Lines end at a line feed only (not at U+2028, U+2029 or U+0085, which stay
+# inside a pattern) and are trimmed of Go's white space; `#` starts a comment line; a leading `!` re-includes; a pattern is cleaned
+# (`./`, `//`, `..`, a trailing slash) and loses its leading slash; the last line that matches a path or one of its parent folders wins.
+# `*` and `?` stay inside a name, `**` crosses folders, `[...]` is a character class, and `\` plus a character is the regular-expression escape
+# of that character (so `\.` is a dot and `\d` a digit), the others of `+(){}|^` mean themselves.
+_GO_SPACE = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+_IGNORE_WILDCARDS = "*?[\\"
+
+
+def _ignore_regex(pattern: str) -> Optional["re.Pattern[str]"]:
+    """The regular expression of one cleaned pattern; None when this reader cannot tell what the engine does with it (an escape that Python and Go
+    read differently, an unclosed class): the caller then treats the line as one that excludes nothing and, if it re-includes, as one that does."""
     out, i = [], 0
     while i < len(pattern):
         ch = pattern[i]
@@ -613,47 +613,71 @@ def _ignore_regex(pattern: str) -> "re.Pattern[str]":
                 out.append("[^/]*")
         elif ch == "?":
             out.append("[^/]")
-        elif ch == "\\" and i + 1 < len(pattern):
+        elif ch == "\\":
+            out.append("\\" + pattern[i + 1] if i + 1 < len(pattern) else "\\\\")
             i += 1
-            out.append(re.escape(pattern[i]))
-        elif ch in "[]":
-            out.append(ch)
+        elif ch == "[":
+            end = i + 1
+            while end < len(pattern) and pattern[end] != "]":
+                end += 2 if pattern[end] == "\\" else 1
+            if end >= len(pattern):
+                return None
+            out.append(pattern[i:end + 1])
+            i = end
+        elif ch in ".$":
+            out.append("\\" + ch)
         else:
             out.append(re.escape(ch))
         i += 1
-    return re.compile("".join(out), re.DOTALL)
+    try:
+        return re.compile("".join(out), re.DOTALL | re.ASCII)
+    except re.error:
+        return None
 
 
-def _ignore_patterns(text: str) -> List[Tuple[bool, "re.Pattern[str]", str]]:
+def _ignore_patterns(text: str) -> List[Tuple[bool, Optional["re.Pattern[str]"], str]]:
+    """`(re-include?, regex or None, cleaned pattern)` for each pattern line, in order."""
     found = []
-    for line in text.lstrip("\ufeff").splitlines():
-        line = line.strip()
+    lines = text[1:].split("\n") if text.startswith("\ufeff") else text.split("\n")
+    for line in lines:
+        line = line.strip(_GO_SPACE)
         if not line or line.startswith("#"):
             continue
         negated = line.startswith("!")
         if negated:
-            line = line[1:].strip()
-        cleaned = posixpath.normpath(line).lstrip("/")
+            line = line[1:].strip(_GO_SPACE)
+        cleaned = posixpath.normpath(line).lstrip("/") if line else ""
         if not cleaned or cleaned == ".":
             continue
-        try:
-            found.append((negated, _ignore_regex(cleaned), cleaned))
-        except re.error:
-            found.append((negated, re.compile(re.escape(cleaned)), cleaned))
+        found.append((negated, _ignore_regex(cleaned), cleaned))
     return found
 
 
-def _ignore_matches(pattern: "re.Pattern[str]", rel: str) -> bool:
+def _ignore_matches(pattern: Optional["re.Pattern[str]"], rel: str) -> bool:
+    if pattern is None:
+        return False
     parts = rel.split("/")
     return any(pattern.fullmatch("/".join(parts[:n])) for n in range(len(parts), 0, -1))
 
 
-_STATE_CHILDREN = ("x", "scope.yml", "leases.json", "approvals/x", "runs/x/y", "cache/buckets/x")      # names a later `!` line could re-include
+def _reinclude_reaches(cleaned: str, rel: str) -> bool:
+    """Whether a `!` pattern could bring back the folder `rel` or something in it. Only a pattern whose leading folders are plain names that
+    leave the folder's path (`!src`, `!docs/*.md`) is let through: one that starts with a wildcard, a class, an escape or `**`, or whose plain
+    leading names lead to or into the folder, counts as a re-include. (Real builds: `.deep-qa` followed by `!**/ledger.jsonl` or `*` followed by
+    `!**/*.md` shipped the run's files, the usual allow-list idiom.)"""
+    literal = []
+    for part in cleaned.split("/"):
+        if any(ch in part for ch in _IGNORE_WILDCARDS):
+            break
+        literal.append(part)
+    wanted = rel.split("/")
+    shared = min(len(literal), len(wanted))
+    return literal[:shared] == wanted[:shared]
 
 
 def _ignore_excludes(text: str, rel: str) -> bool:
     """Whether the ignore text leaves the folder `rel` (a path in the context) out of the build context: the last line that matches it
-    excludes it, and no `!` line after that one re-includes the folder or something in it (judged on a few names the state folder holds)."""
+    excludes it, and no `!` line after that line could re-include the folder or something in it (`_reinclude_reaches`)."""
     patterns = _ignore_patterns(text)
     excluded, last = False, -1
     for index, (negated, regex, _cleaned) in enumerate(patterns):
@@ -663,11 +687,8 @@ def _ignore_excludes(text: str, rel: str) -> bool:
                 last = index
     if not excluded:
         return False
-    for negated, regex, cleaned in patterns[last + 1:]:
-        if negated and (cleaned == rel or cleaned.startswith(rel + "/")
-                        or any(_ignore_matches(regex, rel + "/" + child) for child in _STATE_CHILDREN)):
-            return False
-    return True
+    return not any(negated and (regex is None or _reinclude_reaches(cleaned, rel)) for negated, regex, cleaned in patterns[last + 1:]) \
+        and not any(negated and _ignore_matches(regex, rel) for negated, regex, _cleaned in patterns[last + 1:])
 
 
 def _ignore_problem(root: Path, context: str, dockerfile: str, label: str) -> Optional[str]:
@@ -767,9 +788,10 @@ def _build_problems(build: Any, root: Path, services: Mapping[str, Any], secrets
         if problem:
             why.append(problem)
         elif _inside_state(root, context):
-            why.append("build context %s is inside the guard's state folder (%s)" % (plain_text(context, 80), STATE_NAME))
+            why.append("build context %s is inside the guard's state folder (%s): build from a folder outside it" % (_shown(root, context), STATE_NAME))
         else:
-            held = _ignore_problem(root, context, str(spec.get("dockerfile") or "Dockerfile"), "build context")
+            # an inline Dockerfile has no file name: BuildKit then reads `<context>/.dockerignore` only (checked live: `Dockerfile.dockerignore` is not read)
+            held = _ignore_problem(root, context, None if spec.get("dockerfile_inline") else str(spec.get("dockerfile") or "Dockerfile"), "build context")
             if held:
                 why.append(held)
     dockerfile = str(spec.get("dockerfile") or "")
@@ -778,7 +800,8 @@ def _build_problems(build: Any, root: Path, services: Mapping[str, Any], secrets
         if problem:
             why.append(problem)
         elif _inside_state(root, os.path.join(os.path.expanduser(context), dockerfile)):
-            why.append("build dockerfile %s is inside the guard's state folder (%s)" % (plain_text(dockerfile, 80), STATE_NAME))
+            why.append("build dockerfile %s is inside the guard's state folder (%s): keep the Dockerfile outside it" % (
+                _shown(root, os.path.join(os.path.expanduser(context), dockerfile)), STATE_NAME))
     extra = spec.get("additional_contexts") or {}
     pairs = [str(item).split("=", 1) for item in extra] if isinstance(extra, list) else \
         [[str(k), str(v)] for k, v in extra.items()] if isinstance(extra, dict) else [["?", "?"]]
@@ -791,7 +814,8 @@ def _build_problems(build: Any, root: Path, services: Mapping[str, Any], secrets
             why.append("build additional context %s is not inside the project" % plain_text(pair[0], 40))
             continue
         if _inside_state(root, value):
-            why.append("build additional context %s is inside the guard's state folder (%s)" % (plain_text(pair[0], 40), STATE_NAME))
+            why.append("build additional context %s (%s) is inside the guard's state folder (%s): use a folder outside it" % (
+                plain_text(pair[0], 40), _shown(root, value), STATE_NAME))
             continue
         held = _ignore_problem(root, value, None, "build additional context %s" % plain_text(pair[0], 40))
         if held:
@@ -851,7 +875,7 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
             if problem:
                 why.append(problem)
             elif _inside_state(root, path):
-                why.append("reads %s, which is inside the guard's state folder (%s)" % (plain_text(path, 80), STATE_NAME))
+                why.append("reads %s, which is inside the guard's state folder (%s): move the file out of it" % (_shown(root, path), STATE_NAME))
         logging = service.get("logging")
         if isinstance(logging, dict) and logging.get("driver") and logging["driver"] not in LOCAL_LOGGING:
             why.append("logs through the %s driver" % plain_text(logging["driver"], 40))
@@ -865,7 +889,8 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
             elif outside_project(root, source):
                 why.append("bind-mounts %s, which is outside the project" % plain_text(source, 80))
             elif _inside_state(root, source):
-                why.append("bind-mounts %s, which is the guard's state folder (%s) or inside it" % (plain_text(source, 80), STATE_NAME))
+                why.append("bind-mounts %s, which is the guard's state folder (%s) or inside it: bind a folder of your own (or the project root, which the sandbox "
+                           "covers)" % (_shown(root, source), STATE_NAME))
         if service.get("privileged") in (True, "true"):
             why.append("is privileged")
         for key in ("cap_add", "devices", "device_cgroup_rules", "userns_mode", "uts"):
@@ -928,12 +953,15 @@ def _refusals(config: Mapping[str, Any], root: Path) -> List[str]:
             elif path and _inside_state(root, path):
                 users = [svc for svc, entry in services.items() if any(
                     (ref.get("source") if isinstance(ref, dict) else ref) == name for ref in entry.get(kind) or [])]
-                problems.extend("service %s uses the %s %s, whose file is inside the guard's state folder (%s)" % (svc, kind[:-1], name, STATE_NAME)
-                                for svc in users)
+                problems.extend("service %s uses the %s %s, whose file %s is inside the guard's state folder (%s): move the file out of it" % (
+                    svc, kind[:-1], name, _shown(root, path), STATE_NAME) for svc in users)
                 if not users:
-                    problems.append("%s %s reads a file inside the guard's state folder (%s)" % (kind[:-1], name, STATE_NAME))
+                    problems.append("%s %s reads %s, a file inside the guard's state folder (%s): move the file out of it" % (
+                        kind[:-1], name, _shown(root, path), STATE_NAME))
             if isinstance(item, dict) and item.get("environment"):          # a variable of the host's own environment
                 problems.append("%s %s is read from an environment variable of the host" % (kind[:-1], name))
+    problems.extend("volume %s has a name the sandbox keeps for its covers of the guard's state folder (%s...): rename it" % (name, COVER_PREFIX)
+                    for name in (config.get("volumes") or {}) if str(name).startswith(COVER_PREFIX))
     problems.extend(_mask_conflicts(config, root))
     return problems
 
@@ -951,33 +979,44 @@ def _key(name: str) -> str:
     return name if plain else json.dumps(name)
 
 
-def _override_text(run_id: str, config: Mapping[str, Any], pinned: Optional[Mapping[str, Mapping[str, int]]] = None,
-                   root: Optional[Path] = None) -> str:
+def _cover_volume(run_id: str, service: str, path: str) -> str:
+    """The key of the named volume that covers the state folder at `path` in `service` (one per service and path)."""
+    return COVER_PREFIX + hashlib.sha256(("%s\0%s\0%s" % (run_id, service, path)).encode()).hexdigest()[:12]
+
+
+def _override_text(run_id: str, config: Mapping[str, Any], pinned: Optional[Mapping[str, Mapping[str, int]]] = None, *, root: Path) -> str:
     """The Compose override: no port binding at all, no fixed container names, every network of the project internal (with the
-    gateway-isolation options), the internal scan network, a run label. A publisher opens the ports (`publish.py`), so the recorded host ports (`pinned`, kept for callers of the old form) are unused.
+    gateway-isolation options), the internal scan network, a run label, no `SYS_ADMIN` (a container cannot unmount a cover), and an empty cover
+    over the guard's state folder wherever a bind mount would show it. `root` is required: without it the covers cannot be found, and an override
+    that leaves the state visible is never written. A publisher opens the ports (`publish.py`), so `pinned` is unused.
 
     `internal: true` is written for every network a service joins, the implicit `default` included, and for every network the project
     declares; an option the project set on a network stays, and the override only adds."""
     lines = ["# Written by deep-qa sandbox.py for run %s. Merged over the project's own Compose files." % run_id,
              "services:"]
-    masks = {name: _own_masks(root, service) for name, service in config["services"].items()} if root is not None else {}
+    masks = {name: _own_masks(root, service) for name, service in config["services"].items()}
     shared = {other for service in config["services"].values() for other in _volumes_from(service, config["services"])}
+    covers: List[str] = []
     joined_names: List[str] = []
     for name, service in config["services"].items():
         lines.append("  %s:" % _key(name))
         lines.append("    container_name: !reset null")
         lines.append("    labels:")
         lines.append("      %s: %s" % (LABEL, json.dumps(run_id)))
+        lines += ["    cap_drop:", "      - SYS_ADMIN"]            # added to the project's own list: without it a container could unmount the cover
         if "ports" in service:
             lines.append("    ports: !override []")      # the project's own bindings never survive: the publisher opens the loopback ports
         if masks.get(name):
             # a bind mount that shows the project shows the guard's state folder: an empty memory folder is laid over it, inside this container.
-            # Docker cannot hand a tmpfs mount to a container that takes this one's volumes (`volumes_from`: "no such volume"), so the mask of
-            # a service that others take volumes from is an empty anonymous volume, which they take over with the rest (`down -v` removes it).
+            # Docker cannot hand a tmpfs mount to a container that takes this one's volumes (`volumes_from`: "no such volume"), so the cover of
+            # a service that others take volumes from is an empty named volume (no copy-up from the image), one per path, that carries the run
+            # label, which they take over with the rest; `down -v` removes it, and so does a clean-up by label.
             lines.append("    volumes:")
             for path in masks[name]:
                 if name in shared:
-                    lines += ["      - type: volume", "        target: %s" % json.dumps(path)]
+                    key = _cover_volume(run_id, name, path)
+                    covers.append(key)
+                    lines += ["      - type: volume", "        source: %s" % key, "        target: %s" % json.dumps(path), "        volume:", "          nocopy: true"]
                 else:
                     lines += ["      - type: tmpfs", "        target: %s" % json.dumps(path), "        tmpfs:", "          size: %d" % MASK_BYTES]
         if not service.get("network_mode"):
@@ -1003,6 +1042,10 @@ def _override_text(run_id: str, config: Mapping[str, Any], pinned: Optional[Mapp
         lines += ["  %s:" % _key(network), "    internal: true", "    labels:", "      %s: %s" % (LABEL, json.dumps(run_id)), "    driver_opts:"]
         for key, value in provision.GATEWAY_ISOLATION.items():
             lines.append("      %s: %s" % (_key(key), value))
+    if covers:
+        lines.append("volumes:")
+        for key in covers:
+            lines += ["  %s:" % key, "    labels:", "      %s: %s" % (LABEL, json.dumps(run_id))]
     lines.append("")
     return "\n".join(lines)
 
@@ -1163,6 +1206,21 @@ def remove_run_networks(root: Path, run_id: str, runner: Any = None) -> int:
     return removed
 
 
+def remove_run_volumes(root: Path, run_id: str, runner: Any = None) -> int:
+    """Remove every volume that carries this run's label (the covers of the guard's state folder; `compose down -v` takes them first); the
+    number removed. A volume that cannot go is reported."""
+    ask = runner if runner is not None else RUNNER
+    code, out, _err = ask(["docker", "volume", "ls", "--filter", "label=%s=%s" % (LABEL, run_id), "--format", "{{.Name}}"], cwd=str(root), timeout=60.0)
+    removed = 0
+    for name in (out or "").split() if code == 0 else []:
+        code, _out, err = ask(["docker", "volume", "rm", name], cwd=str(root), timeout=60.0)
+        if code != 0:
+            _warn("cannot remove the volume %s: %s" % (name, _brief(err)))
+        else:
+            removed += 1
+    return removed
+
+
 def _compose_down(root: Path, run_id: str) -> Tuple[int, str]:
     code, _out, err = _run(root, _compose(project_name(run_id), "down", "-v", "--remove-orphans"), 300.0)
     return code, err
@@ -1191,6 +1249,7 @@ def _teardown(root: Path, run_id: str) -> None:
     _remove_forwarder(root, run_id)
     _remove_publishers(root, run_id)            # before `compose down`: an endpoint on a project network keeps it from being removed
     _compose_down(root, run_id)
+    remove_run_volumes(root, run_id)
     _remove_publish_network(root, run_id)
 
 
@@ -1319,6 +1378,7 @@ def cmd_down(args: argparse.Namespace) -> int:
     _remove_publishers(root, args.run)
     egress.stop(root, args.run, runner=RUNNER)
     code, err = _compose_down(root, args.run)
+    remove_run_volumes(root, args.run)           # every volume with the run label: the covers of the state folder, if `down -v` left one
     remove_run_networks(root, args.run)          # every network with the run label: the egress ones, a probe left by a kill
     if code != 0:
         raise Exit(4, "docker compose down failed (exit %d): %s" % (code, _brief(err)))
