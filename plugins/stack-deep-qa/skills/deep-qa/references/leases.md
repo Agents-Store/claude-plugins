@@ -43,10 +43,14 @@ Values come from the environment only. No value is printed, written to `leases.j
 2. Shows the price and the licence plan. Exit 3 without `--yes`.
 3. Checks the budget (below). A budget of `0`, which the draft scope carries, refuses every create.
 4. Orders the machine with the tags `deep-qa` and `run:<run id>`, the name `deepqa-<run id>-<random>`, Ubuntu 24.04 and the project's SSH key.
-5. **Writes the record, then arms the deletion deadline, before anything waits** (the ledger entry `lease.created` follows).
+5. **Writes the record, then arms the deletion deadline, before anything waits** (the ledger entry `lease.created` follows). The answer to the order is checked first: it must carry the
+   plugin's tag and run id or the ordered name; a machine that came back without both is deleted at once by the id of the order.
 6. Waits for the machine to be `ready` with its install `completed` (every 30 seconds, gives up at 60 minutes or at the deadline), then for SSH (back-off, 15 minutes).
 7. Any failure after the order (a timeout, an install that errors, SSH that never answers, a ledger that cannot be written, a signal) runs the delete path before the command
-   ends. An order that got no clear answer (a timeout or a 5xx) is looked for by name and tag and deleted.
+   ends, with the record the command holds in memory, so a damaged `leases.json` never stops it.
+8. An order that got no clear answer (a timeout, a 5xx, a cut connection, a signal while the order was on its way) is looked for by its exact name for about a minute, because a
+   machine just ordered can be listed late. A machine found gets its deadline armed and its money reserved, then it is deleted. When none is found, the deadline is armed anyway, with no
+   server id: when it fires it looks for the machine by name and deletes it if it appeared late. The message of the command says which of these holds.
 
 `prepare` copies `deep-qa` and `qa-guard` to the machine (`tar | ssh`), runs `assets/lease/prepare-linux.sh` (the X11 and audio libraries the emulator needs, `unzip`, `python3-venv`, and
 the login in the `kvm` group), opens a **new** SSH session and tests `/dev/kvm`, then runs `provision.py install --tool NAME --yes` there for each pinned tool of the surface that is not a
@@ -56,18 +60,36 @@ container. It refuses (and deletes the machine) when the lease record lacks the 
 
 - Elastic Metal is billed per started hour while the machine exists, even powered off. `min_term_eur = price_per_hour x 1 + fee`.
 - `create` reserves `ceil(ttl / 60) x price_per_hour + fee` (a 240-minute deadline can cost four times the minimum term) and writes it as `lease.created` with `--eur`.
-- `lease_budget_eur` in `scope.yml` is cumulative per run: the sum of the run's earlier leases plus this reservation must stay within it, else exit 4. Per lease, the cost counts as the
-  `lease.deleted` entry's `--eur` (`ceil(hours) x price + fee`, from the order to the deletion) when there is one, else what `lease.created` reserved.
+- The deadline is `--ttl-minutes`, but at most five minutes before the end of the last reserved hour, so a delete that takes a few minutes never starts an hour that was not reserved
+  (240 minutes becomes 235). The timer's accuracy is set to one second.
+- `lease_budget_eur` in `scope.yml` is cumulative per run: the sum of the run's earlier leases plus this reservation must stay within it, else exit 4 (checked again inside a lock just
+  before the order). Per lease the count is the larger of two figures: the ledger's (the `lease.deleted` entry's `--eur`, `ceil(hours) x price + fee` from the order to the deletion, when
+  there is one, else what `lease.created` reserved) and the lease record's (`actual_eur` once deleted, else `estimated_eur`). A ledger entry that was not written, or a wrong one, never lowers it.
 - The report has a `Machines` section (lease, kind, lifetime, EUR, state); a machine with no deletion entry is flagged `RUNNING`.
 
 ## The deletion deadline
 
 An independent deadline is armed when the machine exists, before the first wait:
 
-- Where systemd exists, a transient `systemd-run --on-active=<seconds>` timer named `deepqa-lease-<lease id>` runs `lease.py delete`. The key reaches it through a mode-0600
-  `EnvironmentFile` (`.deep-qa/leases/<lease id>.env`), never a command line or the unit. The service restarts every five minutes while the delete fails.
-- Without systemd, a detached sleeper (`lease.py deadline-sleeper`, started in its own session) reads the same file, sleeps to the deadline and deletes, retrying every five minutes.
+- Where systemd runs (`systemctl is-system-running` answers `running`, `degraded`, `starting` or `maintenance`), a transient `systemd-run --on-active=<seconds>` timer named
+  `deepqa-lease-<lease id>` runs `lease.py delete`. Root gets a system timer. Another user gets a system timer where a policy allows it, else a user timer **only when `loginctl` reports
+  `Linger=yes`** for that user, else the sleeper. The key reaches the timer through a mode-0600 `EnvironmentFile` (`.deep-qa/leases/<lease id>.env`), never a command line or the unit.
+  The service restarts every five minutes while the delete fails.
+- Without systemd, or when no timer could be set, a detached sleeper (`lease.py deadline-sleeper`, started in its own session) reads the same file, sleeps to the deadline and deletes,
+  retrying every five minutes.
 - If neither can be armed the machine is deleted at once and `create` exits 4.
+- The environment file also holds what the deadline needs to find the machine without `leases.json`: the lease id, kind, zone, run, exact name, server id (empty while unknown), price,
+  fee and start. It is read only when it is the user's own file with mode 0600. `delete --lease` builds the record from it when `leases.json` has none or cannot be read.
+
+What each survives:
+
+| Deadline | Logout | Reboot of the machine | Container teardown |
+|---|---|---|---|
+| system timer (root, or allowed by policy) | yes | no: transient units are gone after a boot | no, when the manager is the container's own |
+| user timer (lingering user only) | yes, because of the linger | no | no |
+| detached sleeper | yes (own session) | no | no |
+
+None survives a reboot or the end of a container, so the sweep (below) and the console are the net after a crash of the machine that runs the agent.
 
 The delete path removes the environment file and the private known-hosts file and stops the timer or the sleeper (a sleeper only by PID after its command line proves it is that lease's).
 The timer is transient: **a reboot of the machine that runs the agent drops it.** The net is the sweep, and after a crash of that machine check the Scaleway console.
@@ -78,12 +100,14 @@ The timer is transient: **a reboot of the machine that runs the agent drops it.*
   (a live record names it) or `unknown`, and `overdue` when it is past its deadline. It only reads. Run it at the start of a run (Run step 1) and before a device step (4a): the doctor row
   `leases_remote` does the same whenever the Scaleway keys are set, without `--probe`.
 - `sweep --delete` deletes the overdue machines that a record names. A machine that no record names is deleted only by `delete --server ID --zone ZONE --yes`, after a human has looked at the list.
-- `delete` and `sweep` touch only machines that carry the plugin's tag and a run id (or the name prefix) and belong to the configured project; any other server is refused whatever its id.
+- `delete` and `sweep` touch only machines that carry the plugin's tag and a run id (or the name prefix) and belong to the configured project (an answer with no project id is refused too);
+  any other server is refused whatever its id. A machine whose id equals the lease record's `server_id` and whose name equals the record's name exactly is also accepted, even if its tags are gone.
+- `sweep --delete` closes a record as gone only after a `GET` of that machine answered 404; a list that merely lacks a machine proves nothing.
   A Mac inside Apple's 24-hour minimum cannot be deleted yet: `delete` schedules the deletion (`PATCH schedule_deletion`) and reports `scheduled`; the machine still exists and the sweep still lists it.
 
 ## State
 
-`.deep-qa/leases.json` holds one record per lease: `id`, `provider`, `kind`, `zone`, `run_id`, `server_id`, `name`, `ip`, `ssh_user`, `offer`, `price_per_hour`, `fee`, `estimated_eur`, `created_at`,
+`.deep-qa/leases.json` holds one record per lease (`server_id` is null while an order has no known machine): `id`, `provider`, `kind`, `zone`, `run_id`, `server_id`, `name`, `ip`, `ssh_user`, `offer`, `price_per_hour`, `fee`, `estimated_eur`, `created_at`,
 `deadline_at`, `deadline_how`, `deleted_at`, `licence_plan_shown`, `licence_sha256`, `known_hosts`, `env_file`. No password, no sudo password and no VNC data. `.deep-qa/leases/` (mode 0700) holds the
 deadline's environment file and the known-hosts file; both are removed when the machine is deleted. SSH runs with `StrictHostKeyChecking=accept-new` and that private known-hosts file, `IdentitiesOnly`,
 no agent and no shared connection.

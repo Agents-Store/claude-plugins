@@ -395,3 +395,15 @@ Live-suite notes: `mailpit version` checks for a release online, so the demo see
 **Severity:** Major
 
 Not yet checked live (needs a paid run): whether a tag with a colon is accepted, the exact shape of a created server, the error a Mac gives before `deletable_at`.
+
+## 2026-12-11 — plan 4, task 5, fix round 1: an order whose answer is lost, and a deadline that does not need the state file
+
+**Problem:** The review found two ways to pay for a machine nobody tracks. A signal (turned into `SystemExit`) or a cut connection that is not an `OSError` (`IncompleteRead`, `BadStatusLine`) while the order was on its way left a machine with no record and no deadline, and the one lookup by name could miss a machine that is listed late. Smaller: the deadline needed `leases.json`; a lost tag made `delete` refuse our own machine; the deadline could start one paid hour more than reserved; a missing ledger entry lowered the counted spend; a user timer dies at logout without linger.
+**Fix:**
+- The order is wrapped for `BaseException` and the client turns every `http.client.HTTPException` into "no answer". The lookup by exact name runs about a minute; the deadline is armed (and the money reserved) before a found machine is deleted, and armed anyway, by name, when none is found.
+- The deadline's environment file carries the lease facts, so `delete --lease` and the sleeper work without `leases.json`; failure handlers use the record in memory.
+- A machine is ours by tag and run id, or by the record's id and exact name; an answer without a project id is refused; a record is closed as gone only after a 404.
+- The deadline is five minutes before the end of the last reserved hour, with `AccuracySec=1s`; a non-root user gets a system timer, else a user timer only with `Linger=yes`, else the sleeper.
+- The spend per lease is the larger of the ledger's and the record's figure.
+**Root cause:** The first version treated the order as one call that either answers or raises `ApiError`, and kept the only copy of what the deadline needs in the file the deadline was meant to outlive.
+**Severity:** Critical

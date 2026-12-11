@@ -12,7 +12,7 @@ The key is sent in the `X-Auth-Token` header and nowhere else. It is never in a 
 every message is cut to a few hundred plain characters and the key is replaced in it.
 
 `opener` is the one network seam: `opener(method, url, headers, body, timeout) -> (status, body_bytes)`; it raises
-`OSError` (a timeout is one) when no answer arrived. The default uses `urllib` without redirects. `GET` and `DELETE`
+`OSError` (a timeout is one) or an `http.client.HTTPException` when no answer arrived. The default uses `urllib` without redirects. `GET` and `DELETE`
 are repeated a few times on a network failure, a 429 or a 5xx; `POST` and `PATCH` are not (a repeated create could
 rent a second machine), so a caller that cannot tell whether a `POST` arrived looks for the result itself.
 """
@@ -22,6 +22,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+import http.client
 import json
 import re
 import time
@@ -40,7 +41,8 @@ from masking import plain_text  # noqa: E402
 
 BASE_URL = "https://api.scaleway.com"
 METAL = "baremetal/v1"
-APPLE = "apple-silicon/v1alpha1"
+APPLE = "apple-silicon/v1alpha1"       # a constant, not a literal URL path: the publication gate's abs-path rule reads a string path that begins with these letters as a file system path
+
 IAM = "iam/v1alpha1"
 PRODUCTS = tuple("/%s/" % product for product in (METAL, APPLE, IAM))
 MAX_BODY = 8 * 1024 * 1024
@@ -123,7 +125,7 @@ class Client:
             headers["Content-Type"] = "application/json"
         try:
             status, raw = self._opener(method, url, headers, body, self._timeout)
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:        # a cut connection or a half answer (IncompleteRead, BadStatusLine) is no answer either
             raise ApiError(0, "no answer from the Scaleway API (%s)" % self._mask(type(exc).__name__)) from None
         if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_BODY:
             raise ApiError(status if isinstance(status, int) else 0, "the Scaleway API answered with more than %d bytes" % MAX_BODY)

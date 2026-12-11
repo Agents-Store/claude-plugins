@@ -1,7 +1,11 @@
 """Plan 4 task 5: the Scaleway client of `lease.py`: one host, bounded JSON, the key in one header and nowhere else."""
 from __future__ import annotations
 
+import http.client
+import io
 import json
+import urllib.request
+import urllib.response
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
@@ -73,6 +77,38 @@ class Requests(unittest.TestCase):
         with self.assertRaises(ApiError) as caught:
             Client(SECRET, opener=answering((302, b""))).get(PATH)
         self.assertEqual(caught.exception.status, 302)
+
+    def test_the_real_opener_refuses_a_redirect_and_asks_the_next_address_for_nothing(self):
+        seen = []
+
+        class FakeHttps(urllib.request.BaseHandler):
+            """Stands in for the network: answers every request with a 302 to another address and records what was asked."""
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def https_open(self, request):
+                seen.append((request.get_method(), request.full_url, request.get_header("X-auth-token")))
+                headers = http.client.HTTPMessage()                                                  # a real message: urllib looks the header up without regard to case
+                headers["Location"] = "https://other.example.test/baremetal/v1/x"
+                response = urllib.response.addinfourl(io.BytesIO(b"{}"), headers, request.full_url, 302)
+                response.msg = "Found"
+                return response
+        with mock.patch.object(urllib.request, "HTTPSHandler", FakeHttps):
+            with self.assertRaises(ApiError) as caught:
+                Client(SECRET).get(PATH)
+        self.assertEqual(caught.exception.status, 302)
+        self.assertEqual(len(seen), 1)                                                               # the redirect target was never asked, so the key never went there
+        self.assertEqual(seen[0][2], SECRET)
+        self.assertNotIn(SECRET, caught.exception.message)
+
+    def test_a_cut_connection_that_is_not_an_oserror_is_no_answer(self):
+        for error in (http.client.IncompleteRead(b"par"), http.client.BadStatusLine(""), http.client.RemoteDisconnected("closed")):
+            with self.assertRaises(ApiError) as caught:
+                Client(SECRET, opener=answering(error)).post("/baremetal/v1/zones/fr-par-2/servers", {})
+            self.assertEqual(caught.exception.status, 0)
+            self.assertFalse(caught.exception.definite)
+            self.assertNotIn(SECRET, caught.exception.message)
 
     def test_an_answer_over_the_limit_or_not_an_object_is_an_error(self):
         with self.assertRaises(ApiError):

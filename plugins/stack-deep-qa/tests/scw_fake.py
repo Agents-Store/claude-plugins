@@ -44,7 +44,7 @@ class FakeScaleway:
 
     def __init__(self, *, ready_after: int = 2, install_error: bool = False, fail_post: Optional[int] = None, post_lost: bool = False,
                  delete_failures: int = 0, secret: str = SECRET, project: str = PROJECT, offers: Optional[dict] = None,
-                 delete_stays_alive: bool = False) -> None:
+                 delete_stays_alive: bool = False, late_list: int = 0, answer_tags: Optional[list] = None, answer_name: Optional[str] = None) -> None:
         self.calls: List[Tuple[str, str, Dict[str, List[str]], Optional[dict]]] = []
         self.servers: Dict[str, dict] = {}
         self.zone_of: Dict[str, str] = {}
@@ -53,6 +53,7 @@ class FakeScaleway:
         self.leaks: List[str] = []
         self.ready_after, self.install_error, self.fail_post, self.post_lost = ready_after, install_error, fail_post, post_lost
         self.delete_failures, self.delete_stays_alive = delete_failures, delete_stays_alive
+        self.late_list, self.answer_tags, self.answer_name = late_list, answer_tags, answer_name       # lookups by name that answer nothing first; a POST answer with other tags or name
         self.secret, self.project = secret, project
         self.offers = offers if offers is not None else fixture("offers.json")
         self.os = fixture("os.json")
@@ -143,10 +144,18 @@ class FakeScaleway:
             self.polls[new_id] = 0
             if self.post_lost:
                 return 503, {"message": "upstream"}
-            return 200, copy.deepcopy(server)
+            answer = copy.deepcopy(server)
+            if self.answer_tags is not None:
+                answer["tags"] = list(self.answer_tags)
+            if self.answer_name is not None:
+                answer["name"] = self.answer_name
+            return 200, answer
         if ident is None:
             wanted_tags = query.get("tags", [])
             name = query.get("name", [None])[0]
+            if name is not None and self.late_list > 0:                 # a machine just ordered is not listed yet
+                self.late_list -= 1
+                return 200, {"total_count": 0, "servers": []}
             items = [self._view(i) for i, s in self.servers.items() if self.zone_of[i] == zone and i not in self.deleted
                      and all(t in s["tags"] for t in wanted_tags) and (name is None or s["name"] == name)
                      and s["project_id"] == query.get("project_id", [s["project_id"]])[0]]
@@ -198,20 +207,20 @@ class FakeRunner:
     def __init__(self) -> None:
         self.calls: List[List[str]] = []
         self.envs: List[Optional[dict]] = []
-        self.rules: List[Tuple[Callable[[List[str]], bool], List[int]]] = []
+        self.rules: List[Tuple[Callable[[List[str]], bool], List[int], str]] = []
 
-    def fail(self, when: Callable[[List[str]], bool], codes: List[int]) -> None:
-        """For argv that `when` matches, answer the codes in order (the last one is repeated)."""
-        self.rules.append((when, list(codes)))
+    def fail(self, when: Callable[[List[str]], bool], codes: List[int], out: str = "") -> None:
+        """For argv that `when` matches, answer the codes in order (the last one is repeated), with `out` as standard output."""
+        self.rules.append((when, list(codes), out))
 
     def __call__(self, argv, *, env=None, cwd=None, timeout=60.0):
         argv = list(argv)
         self.calls.append(argv)
         self.envs.append(env)
-        for when, codes in self.rules:
+        for when, codes, out in self.rules:
             if when(argv):
                 code = codes.pop(0) if len(codes) > 1 else codes[0]
-                return code, "", "stderr of a failing command"
+                return code, out, "stderr of a failing command" if code else ""
         return 0, "", ""
 
     def of(self, name: str) -> List[List[str]]:
