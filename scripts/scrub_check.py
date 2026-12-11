@@ -144,6 +144,8 @@ ALLOWED_HOST_SUFFIXES = (
     # ad platforms and generative-media vendors (stack-ads): API, MCP and docs hosts
     ".facebook.com", ".meta.com", ".tiktok.com", ".youtube.com", ".linkedin.com", ".licdn.com",
     ".fal.ai", ".fal.run", ".fal.media", ".google.dev",
+    # mobile tooling pinned by stack-deep-qa: Node's own download host and Google's Android SDK terms and documentation
+    ".nodejs.org", "nodejs.org", ".android.com",
     # placeholder domains conventional in documentation
     "company.com", "mycompany.com", "yourcompany.com", "your-domain.com",
     "yourdomain.com", "mydomain.com", "myapp.com", "mysite.com", "acme.com",
