@@ -13,6 +13,19 @@ import dast_import
 import findings
 import secrets_scrub
 
+
+def lowered_caps(test):
+    """The flood tests send a little more than the importer's caps. The default run lowers the caps (20000 alerts, 2000 candidates; here 300 and 250, above the 200 instances of one alert) so the
+    flood is small; with DEEP_QA_SLOW=1 the real caps and the full flood stay."""
+    if not SLOW:
+        patch = mock.patch.dict(dast_import.LIMITS, {"alerts": 300})
+        patch.start()
+        test.addCleanup(patch.stop)
+        patch = mock.patch.object(dast_import, "MAX_CANDIDATES", 250)
+        patch.start()
+        test.addCleanup(patch.stop)
+
+
 RUN = "20261209-101500-abcd"
 SCOPE = """version: 1
 project: acme-shop
@@ -467,6 +480,7 @@ class Hostile(Project):
         self.assertEqual(self.run_import()["files"], 0)
 
     def test_a_flood_of_alerts_and_instances_is_capped(self):
+        lowered_caps(self)
         alerts = [{"pluginid": "10038", "alert": "A%d" % n, "riskcode": "1", "confidence": "2", "cweid": "1",
                    "instances": [{"uri": "http://shop.example.test/p%d" % n, "method": "GET"}]} for n in range(dast_import.LIMITS["alerts"] + 50)]
         self.put(text=json.dumps({"site": [{"alerts": alerts}]}))
@@ -815,6 +829,7 @@ class NucleiEvidence(NucleiProject):
 
 class NucleiHostile(NucleiProject):
     def test_a_flood_of_results_is_capped(self):
+        lowered_caps(self)
         many = [json.dumps(record(**{"matched-at": "http://shop.example.test/p%d" % n})) for n in range(dast_import.LIMITS["alerts"] + 30)]
         self.put_lines(*many)
         result = self.run_import()
@@ -1087,6 +1102,7 @@ class DalfoxEvidence(DalfoxProject):
 
 class DalfoxHostile(DalfoxProject):
     def test_a_flood_of_findings_is_capped(self):
+        lowered_caps(self)
         many = [verified(data="http://shop.example.test/p%d?q=1" % n) for n in range(dast_import.LIMITS["alerts"] + 30)]
         self.put_findings(*many)
         result = self.run_import()

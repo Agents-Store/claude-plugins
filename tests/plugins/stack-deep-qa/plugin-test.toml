@@ -4,6 +4,8 @@ always_on_tokens = 3000
 
 # The plugin's own tests: guard, state, detection, doctor, report, hook, docs contract.
 # -B keeps bytecode out of the plugin tree.
+# The default run proves linear time at small sizes and keeps the flood tests just over their caps. Before a release, run the same
+# command with DEEP_QA_SLOW=1: the timing proofs at the hook's real 256 KiB limit (and at 1 MiB) and the floods at the real caps run too.
 [[unit]]
 name = "stack-deep-qa unittest"
 run = "python3 -B -m unittest discover -s tests"

@@ -42,33 +42,44 @@ def run_hook_process(event: dict, timeout: float = 12.0):
     return body["permissionDecision"], body["permissionDecisionReason"], seconds
 
 
-def padded(unit: str, tail: str = "", head: str = "") -> str:
-    """`head` + `unit` repeated up to the hook's limit, ending with `tail` (the whole text is exactly at most LIMIT characters)."""
-    room = LIMIT - len(head) - len(tail)
+def padded(unit: str, tail: str = "", head: str = "", limit: int = LIMIT) -> str:
+    """`head` + `unit` repeated up to `limit` (the hook's limit unless a smaller size is asked for), ending with `tail` (the whole text is exactly at most `limit` characters)."""
+    room = limit - len(head) - len(tail)
     return head + unit * (room // len(unit)) + tail
 
 
-def hostile_shapes(tail: str):
-    """The shapes of the final reviews (here-string loop, option padding, pipes, escapes), each at the real 256 KiB limit."""
+def hostile_shapes(tail: str, limit: int = LIMIT):
+    """The shapes of the final reviews (here-string loop, option padding, pipes, escapes), each at the real 256 KiB limit (or at `limit`)."""
+    xs, strings = 70000 * limit // LIMIT, 7000 * limit // LIMIT
     return {
-        "sh -x padding and here-strings": ("sh " + "-x " * 70000 + "<<< a " * 7000)[:LIMIT - len(tail)] + tail,
-        "sh -x padding, a thousand here-strings": ("sh " + "-x " * 70000 + "<<< a " * 1000)[:LIMIT - len(tail)] + tail,
-        "sh <<< a repeated": padded("sh <<< a ", tail),
-        "sh -s <<< a repeated": padded("sh -s <<< a ", tail),
-        "sh <<< 'a  repeated": padded("sh <<< 'a ", tail),
-        "bash <<< x repeated": padded("bash <<< x ", tail),
-        "here-strings after word padding": padded("<<< a ", tail, "sh " + "a " * 40000),
-        "pipes": padded("a | ", tail),
-        "semicolons": padded("a;", tail),
-        "substitution openers and newlines": padded("$(\n", tail),
-        "escape-dense heredoc": padded("a\\n b\n", "\nEOF\n" + tail, "cat <<EOF | sh\n"),
-        "assignments": padded("A=1 ", tail),
-        "many heredocs": padded("cat <<E1 <<E2 | sh\nx\nE1\ny\nE2\n", tail),
+        "sh -x padding and here-strings": ("sh " + "-x " * xs + "<<< a " * strings)[:limit - len(tail)] + tail,
+        "sh -x padding, a thousand here-strings": ("sh " + "-x " * xs + "<<< a " * (1000 * limit // LIMIT))[:limit - len(tail)] + tail,
+        "sh <<< a repeated": padded("sh <<< a ", tail, limit=limit),
+        "sh -s <<< a repeated": padded("sh -s <<< a ", tail, limit=limit),
+        "sh <<< 'a  repeated": padded("sh <<< 'a ", tail, limit=limit),
+        "bash <<< x repeated": padded("bash <<< x ", tail, limit=limit),
+        "here-strings after word padding": padded("<<< a ", tail, "sh " + "a " * (40000 * limit // LIMIT), limit=limit),
+        "pipes": padded("a | ", tail, limit=limit),
+        "semicolons": padded("a;", tail, limit=limit),
+        "substitution openers and newlines": padded("$(\n", tail, limit=limit),
+        "escape-dense heredoc": padded("a\\n b\n", "\nEOF\n" + tail, "cat <<EOF | sh\n", limit=limit),
+        "assignments": padded("A=1 ", tail, limit=limit),
+        "many heredocs": padded("cat <<E1 <<E2 | sh\nx\nE1\ny\nE2\n", tail, limit=limit),
     }
 
 
 class HookTime(unittest.TestCase):                                             # A1: final I1 / ledger L399, L401
-    def test_hostile_shapes_at_the_real_limit_are_decided_in_time_through_the_real_hook(self):
+    def test_hostile_shapes_are_decided_in_time_through_the_real_hook_at_small_sizes(self):   # the default run: 16 KiB against 32 KiB; the full limit is below
+        for tail in ("", SCANNER_TAIL):
+            def run(command, tail=tail):
+                got, reason, seconds = run_hook_process(hook_event(command))
+                self.assertNotEqual(got, "TIMEOUT", tail)
+                if tail:                                                       # a scanner behind the padding is denied, or asked about; never waved through
+                    self.assertIn(got, ("deny", "ask"), (tail, reason))
+            assert_linear(self, lambda size: hostile_shapes(tail, size), run, small=1 << 14, bound=SECONDS_ALLOWED, floor=0.4, clock=time.monotonic)
+
+    @slow_only
+    def test_hostile_shapes_at_the_real_limit_are_decided_in_time_through_the_real_hook(self):   # DEEP_QA_SLOW=1
         self.assertEqual(LIMIT, 1 << 18)                                       # the real limit, not a lifted one
         slowest = (0.0, "")
         for tail in ("", SCANNER_TAIL):
@@ -425,14 +436,24 @@ class NestedFind(unittest.TestCase):                                           #
     SLOW_SECONDS = 7.0               # these read in 2 to 4.2 s here; the hook's own clock is 5 s and Claude Code's timeout 10 s
 
     @staticmethod
-    def shapes(tail):
-        ok = ("find . " + "-ok find . " * (LIMIT // 11))[:LIMIT - len(tail)] + tail
-        nested = ("find . " + "-exec find . " * (LIMIT // 14) + "-exec echo {} \\; " + "\\; " * (LIMIT // 3))[:LIMIT - len(tail)] + tail
-        shell = ("find . -exec sh -c " * (LIMIT // 20))[:LIMIT - len(tail)] + tail
-        execdir = ("find . -execdir bash -c " * (LIMIT // 24))[:LIMIT - len(tail)] + tail
+    def shapes(tail, limit=LIMIT):
+        ok = ("find . " + "-ok find . " * (limit // 11))[:limit - len(tail)] + tail
+        nested = ("find . " + "-exec find . " * (limit // 14) + "-exec echo {} \\; " + "\\; " * (limit // 3))[:limit - len(tail)] + tail
+        shell = ("find . -exec sh -c " * (limit // 20))[:limit - len(tail)] + tail
+        execdir = ("find . -execdir bash -c " * (limit // 24))[:limit - len(tail)] + tail
         return {"find -ok nested": ok, "find -exec nested": nested, "find -exec sh -c": shell, "find -execdir bash -c": execdir}
 
-    def test_the_nested_find_shapes_are_decided_inside_the_timeout_and_a_scanner_behind_them_is_denied(self):
+    def test_the_nested_find_shapes_are_decided_in_time_at_small_sizes(self):    # the default run: 16 KiB against 32 KiB; the full limit is below
+        for tail in ("", SCANNER_TAIL):
+            def run(command, tail=tail):
+                got, reason, seconds = run_hook_process(event_for("Bash", None, command=command), timeout=40.0)
+                self.assertNotEqual(got, "TIMEOUT", tail)
+                if tail:
+                    self.assertIn(got, ("deny", "ask"), (tail, reason))
+            assert_linear(self, lambda size: self.shapes(tail, size), run, small=1 << 14, bound=self.SLOW_SECONDS, floor=0.4, clock=time.monotonic)
+
+    @slow_only
+    def test_the_nested_find_shapes_are_decided_inside_the_timeout_and_a_scanner_behind_them_is_denied(self):   # DEEP_QA_SLOW=1
         for tail in ("", SCANNER_TAIL):
             for name, command in self.shapes(tail).items():
                 self.assertLessEqual(len(command), LIMIT, name)
@@ -979,18 +1000,35 @@ class CarryOverFixRound2(unittest.TestCase):
             self.assertIn(verdict(chain + "-x/nuclei -u " + u), allowed, depth)
             self.assertEqual(permission(event_for("Bash", self.proj, command=chain + "-y/bash -c 'tee mylink'")), None if depth > 30 else "ask", depth)
 
-    def test_the_timing_shapes_of_the_review_are_decided_in_time(self):
-        limit = 262135
-        for unit in ("sudo timeout 5 -x/ ", "env timeout 5 -x/ ", "nice timeout 5 -x/ ", "sudo taskset 1 -k/ ", "timeout 5 -x/timeout 5 -y/ ", "perf record -x/perf ",
-                     "ctr run i c -x/ctr ", "coproc N ", "timeout 5 -- ", "lxc exec c1 -x/lxc "):
-            command = (unit * (limit // len(unit)))[:limit - 12] + " nuclei -u x"
+    TIMING_UNITS = ("sudo timeout 5 -x/ ", "env timeout 5 -x/ ", "nice timeout 5 -x/ ", "sudo taskset 1 -k/ ", "timeout 5 -x/timeout 5 -y/ ", "perf record -x/perf ",
+                    "ctr run i c -x/ctr ", "coproc N ", "timeout 5 -- ", "lxc exec c1 -x/lxc ")
+
+    @classmethod
+    def timing_shapes(cls, limit):
+        """The padded launchers of the review (each once with the project as the working directory, once without), then the three here-string shapes."""
+        shapes = {}
+        for unit in cls.TIMING_UNITS:
+            shapes[unit] = (unit * (limit // len(unit)))[:limit - 12] + " nuclei -u x"
+        shapes["timeout here-strings"] = ("timeout 5 -x/sh " + "<<< a " * (40000 * limit // 262135))[:limit]
+        shapes["perf here-strings"] = ("perf record -x/sh " + "<<< a " * (40000 * limit // 262135))[:limit]
+        shapes["pkexec heredoc"] = ("pkexec sh <<EOF\n" + "nuclei x\n" * (25000 * limit // 262135))[:limit]
+        return shapes
+
+    def test_the_timing_shapes_of_the_review_are_decided_in_time_at_small_sizes(self):   # the default run: 16 KiB against 32 KiB; the full limit is below
+        def run(command):
             for cwd in (None, self.proj):
                 got, _reason, seconds = run_hook_process(hook_event(command, cwd))
-                self.assertNotEqual(got, "TIMEOUT", unit)
-                self.assertLess(seconds, SECONDS_ALLOWED, (unit, seconds))
-        for command in (("timeout 5 -x/sh " + "<<< a " * 40000)[:limit], ("perf record -x/sh " + "<<< a " * 40000)[:limit], ("pkexec sh <<EOF\n" + "nuclei x\n" * 25000)[:limit]):
-            got, _reason, seconds = run_hook_process(hook_event(command))
-            self.assertLess(seconds, SECONDS_ALLOWED, command[:30])
+                self.assertNotEqual(got, "TIMEOUT", command[:30])
+        assert_linear(self, self.timing_shapes, run, small=1 << 14, bound=2 * SECONDS_ALLOWED, floor=0.4, clock=time.monotonic)
+
+    @slow_only
+    def test_the_timing_shapes_of_the_review_are_decided_in_time(self):                  # DEEP_QA_SLOW=1: the real limit
+        limit = 262135
+        for name, command in self.timing_shapes(limit).items():
+            for cwd in ((None, self.proj) if name in self.TIMING_UNITS else (None,)):
+                got, _reason, seconds = run_hook_process(hook_event(command, cwd))
+                self.assertNotEqual(got, "TIMEOUT", name)
+                self.assertLess(seconds, SECONDS_ALLOWED, (name, seconds))
 
     def test_no_launcher_reads_a_segment_twice(self):
         for name in ("_fork", "_with_alts", "_MAX_FORKS"):

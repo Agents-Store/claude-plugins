@@ -169,17 +169,25 @@ class Import(unittest.TestCase):
         self.assertEqual(out["skipped"], 1)                                          # the line that is not JSON
         self.assertNotIn(FAKE, json.dumps(out))
 
-    def test_hostile_sarif_is_bounded(self):                                  # Review Focus 2
+    def hostile_sarif_is_bounded(self, count):
         d = self.run_dir / "evidence/security/opengrep"
         (d / "deep.sarif").write_text('{"runs": ' + "[" * 5000 + "]" * 5000 + "}")
         (d / "bad.sarif").write_bytes(b"\xff\xfe{}")
-        results = [{"ruleId": "r%d" % n, "message": {"text": "m"}} for n in range(60000)]       # ruling M26: distinct ids
+        results = [{"ruleId": "r%d" % n, "message": {"text": "m"}} for n in range(count)]       # ruling M26: distinct ids
         (d / "many.sarif").write_text(json.dumps({"runs": [{"tool": {"driver": {"name": "opengrep"}},
                                                             "results": results}]}))
         out = static_import.candidates(self.run_dir)
         self.assertGreaterEqual(out["skipped"], 2)
         self.assertLessEqual(len(out["candidates"]), static_import.MAX_CANDIDATES)
         self.assertGreater(out["over_limit"], 0)
+
+    def test_hostile_sarif_is_bounded(self):                                  # Review Focus 2; the default run lowers the caps, so the flood is just over them
+        with mock.patch.dict(static_import.LIMITS, {"results_per_file": 1200}), mock.patch.object(static_import, "MAX_CANDIDATES", 500):
+            self.hostile_sarif_is_bounded(1500)
+
+    @slow_only
+    def test_hostile_sarif_is_bounded_at_the_real_caps(self):                 # DEEP_QA_SLOW=1: 60000 results against the real caps
+        self.hostile_sarif_is_bounded(60000)
 
     def test_a_symlink_or_a_folder_of_another_name_is_not_read(self):
         (self.run_dir / "evidence/security/unknown-tool").mkdir()

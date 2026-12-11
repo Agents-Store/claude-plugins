@@ -24,8 +24,7 @@ UNCONFIRMED = {**BUG, "signature": "TypeError: other", "title": "Maybe broken co
 
 
 def guard(root, run_id, event, *extra):
-    result = subprocess.run(common.guard_argv("--root", str(root), "ledger", "append", "--run", run_id,
-                                              "--event", event, *extra), capture_output=True, text=True)
+    result = guard_in_process(["--root", str(root), "ledger", "append", "--run", run_id, "--event", event, *extra])   # a set-up step: the guard's own code, no child
     assert result.returncode == 0, result.stderr
 
 

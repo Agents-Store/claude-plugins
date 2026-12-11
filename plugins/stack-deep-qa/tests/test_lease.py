@@ -139,7 +139,8 @@ class Base(unittest.TestCase):
             return code
         for target, name, value in ((lease, "BOOKKEEP", bookkeeping), (lease, "OPENER", opener), (lease, "RUNNER", runner), (lease, "PUSH", push), (lease, "SPAWN", spawn),
                                     (lease, "CLOCK", self.clock.now), (lease, "MONOTONIC", self.clock.now), (lease, "SLEEP", self.clock.sleep), (scw_api, "SLEEP", self.clock.sleep),
-                                    (lease, "HAS_SYSTEMD", lambda: self.systemd), (lease, "RANDOM", lambda n: bytes.fromhex("1a2b3c4d")[:n])):
+                                    (lease, "HAS_SYSTEMD", lambda: self.systemd), (lease, "RANDOM", lambda n: bytes.fromhex("1a2b3c4d")[:n]),
+                                    (lease, "subprocess", LedgerAppendInProcess())):          # the ledger entries run the guard's own code here, not in a child (0.1 s each); one test below starts the real guard
             patcher = mock.patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -197,9 +198,8 @@ class Base(unittest.TestCase):
         return [e for e in entries if event is None or e["event"] == event]
 
     def append(self, event, eur, lease_id):
-        done = subprocess.run(common.guard_argv("--root", str(self.root), "ledger", "append", "--run", self.run_id, "--event", event,
-                                                "--surface", "android", "--eur", str(eur), "--detail", json.dumps({"lease": lease_id})),
-                              capture_output=True, text=True)
+        done = guard_in_process(["--root", str(self.root), "ledger", "append", "--run", self.run_id, "--event", event,
+                                 "--surface", "android", "--eur", str(eur), "--detail", json.dumps({"lease": lease_id})])
         self.assertEqual(done.returncode, 0, done.stderr)
 
     def posts(self):
@@ -373,6 +373,13 @@ class Consent(Base):
                        capture_output=True)
         code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
         self.assertEqual(code, 0, err)
+
+    def test_the_lease_entries_are_written_by_the_real_guard_process(self):                       # every other test runs the guard's code in this process
+        with mock.patch.object(lease, "subprocess", subprocess):
+            self.create()
+        entries = self.ledger_entries("lease.created")
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["detail"]["lease"], "lease-1a2b3c4d")
 
 
 class ZeroBudget(Base):
@@ -2697,7 +2704,7 @@ class DeadlineAlone(Base):
             signal.alarm(0)
             signal.signal(signal.SIGALRM, previous)
 
-    def real_child(self, timeout=4.0):
+    def real_child(self, timeout=2.0):
         """The bookkeeping child as a real process (it touches only the project and the offline guard), with a short time limit."""
         patcher = mock.patch.object(lease, "BOOKKEEP", lease._run_bookkeeping)
         patcher.start()

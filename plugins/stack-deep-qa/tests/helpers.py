@@ -1,10 +1,13 @@
 """Shared test helpers: paths on sys.path, temp projects, script runner."""
 from __future__ import annotations
 
+import contextlib
+import io
 import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Dict, Optional
@@ -63,6 +66,73 @@ def confirm_scope(root: Path, run_id: str) -> None:
     scope = qa_guard.need_scope(Path(root))
     confirmations.confirm(paths.approvals_dir(Path(root)), run_id=run_id, scope_sha256=scope.sha256,
                           answer="yes, this scope is right (test helper)")
+
+
+# ---------------------------------------------------------------- the guard's ledger, in this process
+
+def guard_in_process(args) -> "subprocess.CompletedProcess[str]":
+    """`qa_guard.py <args>` run by the guard's own `main` in this process: the same code, the same exit code and streams as the child, minus the interpreter start
+    (about 0.1 s). For a test that needs a ledger entry as a set-up step; a test of the guard as a process (its exit codes, its time limit) starts the real one."""
+    import qa_guard
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = qa_guard.main(list(args))
+    return subprocess.CompletedProcess(["qa_guard.py", *args], code, out.getvalue(), err.getvalue())
+
+
+class LedgerAppendInProcess:
+    """A stand-in for the `subprocess` module of a script that writes its ledger entries through the guard (`lease.py`): `run` of a `ledger append` through
+    `common.guard_argv` goes to `guard_in_process`; every other attribute and every other command is the real `subprocess`."""
+
+    def __getattr__(self, name):
+        return getattr(subprocess, name)
+
+    @staticmethod
+    def run(argv, *args, **kwargs):
+        words = [str(w) for w in argv] if isinstance(argv, (list, tuple)) else []
+        if len(words) > 6 and words[1] == "-B" and Path(words[2]) == GUARD / "qa_guard.py" and words[3] == "--root" and words[5:7] == ["ledger", "append"]:
+            return guard_in_process(words[3:])
+        return subprocess.run(argv, *args, **kwargs)
+
+
+# ---------------------------------------------------------------- the full-size timing proofs (DEEP_QA_SLOW=1)
+
+SLOW = os.environ.get("DEEP_QA_SLOW") == "1"
+slow_only = unittest.skipUnless(SLOW, "the full-size timing proof runs only with DEEP_QA_SLOW=1 (run it before a release)")
+
+
+def best_time(run, clock=time.process_time, tries: int = 1) -> float:
+    """The least of `tries` timings of `run()`."""
+    best = None
+    for _ in range(tries):
+        start = clock()
+        run()
+        took = clock() - start
+        best = took if best is None else min(best, took)
+    return best
+
+
+def numbered(items) -> dict:
+    """`{"1: <start of the item>": item}`: names for the cases of a timing test that lists its shapes without names."""
+    return {"%d: %s" % (n, repr(item)[:40]): item for n, item in enumerate(items, 1)}
+
+
+def assert_linear(test: unittest.TestCase, cases, run, small: int, bound: float, ratio: float = 2.6, floor: float = 0.04,
+                  clock=time.process_time) -> None:
+    """The default run's proof of linear time: `cases(size)` is `{name: payload}`, `run(payload)` does the work. Each case is timed at
+    `small` and at `2 * small`; both stay under `bound` and the larger takes at most `ratio` times the smaller (2 for a linear pass,
+    4 for a quadratic one; a smaller time than `floor` counts as `floor`, so a timer's noise cannot fail a case that is fast)."""
+    first, second = cases(small), cases(2 * small)
+    test.assertEqual(list(first), list(second))
+    for name in first:
+        for tries in (1, 3):                                                   # one timing first; a case that looks slow is timed again, best of three
+            one = best_time(lambda: run(first[name]), clock, tries)
+            two = best_time(lambda: run(second[name]), clock, tries)
+            if two <= ratio * max(one, floor) or tries == 3:
+                break
+        test.assertLess(one, bound, (name, small))
+        test.assertLess(two, bound, (name, 2 * small))
+        test.assertLessEqual(two, ratio * max(one, floor), (name, "%.3fs at %d, %.3fs at %d" % (one, small, two, 2 * small)))
 
 
 # ---------------------------------------------------------------- a fake yq container for tests that hold real YAML text
@@ -129,3 +199,10 @@ def module_scrub_scope():
         held["tmp"].cleanup()
 
     return up, down
+
+
+# `state.new_run` writes the run's first ledger entry through the guard: a child process (0.1 s) in every test that starts a run. The tests run the guard's own code
+# in this process instead; the state script's command line (a real process) is tested through `run_py` in test_state, and the lease tests below start the real guard once.
+import state as _state  # noqa: E402
+
+_state.subprocess = LedgerAppendInProcess()

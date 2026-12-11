@@ -161,18 +161,30 @@ class Tools(unittest.TestCase):
         for argv, tool in CLUSTER_FORMS.items():
             self.assertEqual(tool_of(list(argv)), tool, argv)
 
-    def test_a_hostile_argv_is_read_in_linear_time(self):
+    @staticmethod
+    def hostile_argvs(size):
+        return numbered([["A=" + "b" * size, "nuclei"], ["sudo", "-" + "n" * size, "nuclei"],
+                         ["nohup"] * (size // 8) + ["nuclei"], ["sudo"] + ["-n"] * (size // 4) + ["nuclei"],
+                         ["env", "-S", "a " * (size // 2)], ["env", "-S", "a" * size], ["env", "-S", "'" + "a" * size],
+                         ["env", "-S", '"' + "\\" * size], ["env", "-S", "\\a" * (size // 2)], ["env"] + ["-S", "x"] * (size // 8),
+                         ["docker", "run"] + ["-it"] * (size // 4) + ["img", "x"],
+                         ["setsid", "x " * (size // 2)], ["setsid"] + ["nmap"] * (size // 5), ["setsid", "a" * size],
+                         ["setsid", "/" * size], ["setsid", "http://" + "n" * size], ["setsid", " " * size]])
+
+    @staticmethod
+    def read_argv(argv):
+        tool_of(argv)
+        required_class(argv)
+
+    def test_a_hostile_argv_is_read_in_linear_time_at_small_sizes(self):       # the default run: 32 KiB against 64 KiB; the full size is below
+        assert_linear(self, self.hostile_argvs, self.read_argv, small=1 << 15, bound=5.0)
+
+    @slow_only
+    def test_a_hostile_argv_is_read_in_linear_time(self):                      # DEEP_QA_SLOW=1: one million characters
         import time
-        size = 1 << 20
-        for argv in (["A=" + "b" * size, "nuclei"], ["sudo", "-" + "n" * size, "nuclei"],
-                     ["nohup"] * (size // 8) + ["nuclei"], ["sudo"] + ["-n"] * (size // 4) + ["nuclei"],
-                     ["env", "-S", "a " * (size // 2)], ["env", "-S", "a" * size], ["env", "-S", "'" + "a" * size],
-                     ["env", "-S", '"' + "\\" * size], ["env", "-S", "\\a" * (size // 2)], ["env"] + ["-S", "x"] * (size // 8),["docker", "run"] + ["-it"] * (size // 4) + ["img", "x"],
-                     ["setsid", "x " * (size // 2)], ["setsid"] + ["nmap"] * (size // 5), ["setsid", "a" * size],
-                     ["setsid", "/" * size], ["setsid", "http://" + "n" * size], ["setsid", " " * size]):
+        for argv in self.hostile_argvs(1 << 20).values():
             start = time.process_time()
-            tool_of(argv)
-            required_class(argv)
+            self.read_argv(argv)
             self.assertLess(time.process_time() - start, 5.0)
 
     def test_a_command_string_it_cannot_read_is_reported_as_a_shell(self):
@@ -640,14 +652,24 @@ class Names(unittest.TestCase):                                                 
     def test_ambiguous_names_are_all_in_the_table(self):
         self.assertTrue(tools.AMBIGUOUS_NAMES <= set(TOOL_MIN_CLASS))
 
-    def test_a_hostile_find_is_read_in_linear_time(self):
-        import time
-        size = 1 << 20
-        for argv in (["find"] + ["-exec"] * (size // 6), ["find"] + ["-exec", "sudo"] * (size // 12),
-                     ["find", "."] + ["-exec", "find"] * (size // 12), ["find"] + ["-exec", "x"] * (size // 8) + ["nuclei"]):
+    @staticmethod
+    def hostile_finds(size):
+        return numbered([["find"] + ["-exec"] * (size // 6), ["find"] + ["-exec", "sudo"] * (size // 12),
+                         ["find", "."] + ["-exec", "find"] * (size // 12), ["find"] + ["-exec", "x"] * (size // 8) + ["nuclei"]])
+
+    @staticmethod
+    def read_argv(argv):
+        tool_of(argv)
+        required_class(argv)
+
+    def test_a_hostile_find_is_read_in_linear_time_at_small_sizes(self):       # the default run: 32 KiB against 64 KiB; the full size is below
+        assert_linear(self, self.hostile_finds, self.read_argv, small=1 << 15, bound=5.0)
+
+    @slow_only
+    def test_a_hostile_find_is_read_in_linear_time(self):                      # DEEP_QA_SLOW=1: one million characters
+        for argv in self.hostile_finds(1 << 20).values():
             start = time.process_time()
-            tool_of(argv)
-            required_class(argv)
+            self.read_argv(argv)
             self.assertLess(time.process_time() - start, 5.0)
 
 
@@ -854,15 +876,22 @@ class AdbClasses(unittest.TestCase):                                            
         self.assertEqual(tool_of(["docker", "run", "bash", "nuclei", "-u", "x"]), "nuclei")      # a scanner keeps the reading it always had
         self.assertTrue(tools.DEV_TOOLS <= set(TOOL_MIN_CLASS))
 
-    def test_adb_class_is_linear(self):
-        size = 1 << 20
-        for words in (["shell"] + ["id"] * (size // 3), ["shell", "id;" * (size // 3)], ["-s", "x"] * (size // 6) + ["devices"], ["shell", "getprop " * (size // 8)],
-                      ["shell", "m'o'" * (size // 4) + "nkey"], ["shell", "\\" * size], ["logcat"] + ["-d"] * (size // 3), ["logcat", "-d"] + ["*:S"] * (size // 4),
-                      ["shell", "dumpsys battery " + "x " * (size // 2)], ["shell", "dumpsys"] + ["package"] * (size // 8), ["shell", ";" * size],
-                      ["shell", "a;adb shell " * (size // 12)], ["emulator"] * (size // 9), ["shell", "dumpsys package " * (size // 16)], ["shell", "'adb' " * (size // 6)],
-                      ["shell", "x;sudo emulator -wipe-data" * (size // 26)], ["shell", "emulator -avd x\n" * (size // 16)], ["-p"] * (size // 3), ["adb"] * (size // 4),
-                      ["x", "-H", "h"] * (size // 10) + ["devices"], ["server", "nodaemon"] * (size // 14),
-                      ["emulator-headless", "-avd", "x"] * (size // 26), ["qemu-system-x86_64", "-m", "1"] * (size // 26)):
+    @staticmethod
+    def hostile_adb_words(size):
+        return numbered([["shell"] + ["id"] * (size // 3), ["shell", "id;" * (size // 3)], ["-s", "x"] * (size // 6) + ["devices"], ["shell", "getprop " * (size // 8)],
+                         ["shell", "m'o'" * (size // 4) + "nkey"], ["shell", "\\" * size], ["logcat"] + ["-d"] * (size // 3), ["logcat", "-d"] + ["*:S"] * (size // 4),
+                         ["shell", "dumpsys battery " + "x " * (size // 2)], ["shell", "dumpsys"] + ["package"] * (size // 8), ["shell", ";" * size],
+                         ["shell", "a;adb shell " * (size // 12)], ["emulator"] * (size // 9), ["shell", "dumpsys package " * (size // 16)], ["shell", "'adb' " * (size // 6)],
+                         ["shell", "x;sudo emulator -wipe-data" * (size // 26)], ["shell", "emulator -avd x\n" * (size // 16)], ["-p"] * (size // 3), ["adb"] * (size // 4),
+                         ["x", "-H", "h"] * (size // 10) + ["devices"], ["server", "nodaemon"] * (size // 14),
+                         ["emulator-headless", "-avd", "x"] * (size // 26), ["qemu-system-x86_64", "-m", "1"] * (size // 26)])
+
+    def test_adb_class_is_linear_at_small_sizes(self):                          # the default run: 32 KiB against 64 KiB; the full size is below
+        assert_linear(self, self.hostile_adb_words, lambda words: (tools.adb_class(words), required_class(["adb"] + words)), small=1 << 15, bound=5.0)
+
+    @slow_only
+    def test_adb_class_is_linear(self):                                         # DEEP_QA_SLOW=1: one million characters
+        for words in self.hostile_adb_words(1 << 20).values():
             start = time.process_time()
             tools.adb_class(words)
             self.assertLess(time.process_time() - start, 5.0, words[:2])
