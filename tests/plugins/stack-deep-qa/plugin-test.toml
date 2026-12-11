@@ -96,6 +96,35 @@ pinned = "v10.5.4"
 kind = "github-release"
 id = "hahwul/dalfox"
 pinned = "v3.3.0"
+# Plan 4 (mobile). The Google Android pieces have no upstream source (the manual checklist in LEARNINGS.md covers them).
+[[upstream.source]]
+kind = "github-release"
+id = "adoptium/temurin17-binaries"
+pinned = "jdk-17.0.21.1+2"
+[[upstream.source]]
+kind = "github-release"
+id = "nodejs/node"
+pinned = "v24.24.0"
+[[upstream.source]]
+kind = "github-release"
+id = "mobile-dev-inc/maestro"
+pinned = "cli-2.13.0"
+[[upstream.source]]
+kind = "github-release"
+id = "skylot/jadx"
+pinned = "v1.5.7"
+[[upstream.source]]
+kind = "pypi"
+id = "mobsfscan"
+pinned = "1.2.0"
+[[upstream.source]]
+kind = "github-release"
+id = "MobSF/Mobile-Security-Framework-MobSF"
+pinned = "v4.7.1"
+[[upstream.source]]
+kind = "pypi"
+id = "mitmproxy"
+pinned = "12.3.1"
 # Formats the skeleton writes and the hook contract it relies on.
 [[upstream.source]]
 kind = "docs"

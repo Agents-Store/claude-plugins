@@ -21,7 +21,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -51,7 +51,7 @@ SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": 
             "cli": "cli-qa", "telegram": "telegram-qa", "security-static": "security-qa", "security-dynamic": "security-qa"}
 MAX_MISSING_TOOLS = 10
 CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "gateway_isolation", "zap", "nuclei",
-             "dalfox", "egress", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "scaleway", "git", "state", "guard", "leases", "scrub")
+             "dalfox", "egress", "mobile_toolchain", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "scaleway", "git", "state", "guard", "leases", "scrub")
 # the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
 DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
 PROBE_LEFT = ": remove it with docker network rm"       # ends the gateway row when only the probe's removal failed
@@ -228,18 +228,60 @@ def _tool_rows(lock: Optional[dict], which: Callable[[str], Optional[str]], runn
         return None, True
 
 
-def _tools_check(environ: Mapping[str, str], rows: Optional[List[dict]]) -> Check:
-    """The pinned tools `provision.py install` provides; the doctor installs nothing."""
+def _project_surfaces(root: Path) -> Optional[Set[str]]:
+    """The surfaces `detect.py --write` found for the project (its cached `surfaces.json`), or None when it has not run: then
+    every tool counts."""
+    try:
+        paths.check_state_dir(root)
+        found = read_json(paths.cache_dir(root) / "surfaces.json", None)
+    except (paths.StateDirError, ValueError, OSError):
+        return None
+    if not isinstance(found, dict) or not isinstance(found.get("surfaces"), list):
+        return None
+    names = {e.get("surface") for e in found["surfaces"] if isinstance(e, dict) and e.get("surface") in paths.SURFACES}
+    return names or None
+
+
+def _tools_check(environ: Mapping[str, str], rows: Optional[List[dict]], lock: Optional[dict] = None,
+                 surfaces: Optional[Set[str]] = None) -> Check:
+    """The pinned tools `provision.py install` provides; the doctor installs nothing. With `surfaces` (the project's), a tool
+    that serves none of them is "not needed here" and is neither counted as missing nor as installed; the `security` tools
+    always count, since every run reads the static scanners."""
     if rows is None:
         return _check("warn", "the tools lock could not be read")
     where = "DEEP_QA_TOOLS_DIR %s" % ("set" if _value(environ, "DEEP_QA_TOOLS_DIR") else "unset")   # never the value
+    skipped: List[str] = []
+    if surfaces is not None and lock is not None:
+        needed = set(surfaces) | {"security"}
+        kept = []
+        for row in rows:
+            entry = lock["tools"].get(row.get("name"))
+            if entry is not None and not needed & set(entry["surfaces"]):
+                skipped.append(row["name"])
+            else:
+                kept.append(row)
+        rows = kept
+    elsewhere = ""
+    if skipped:
+        unused = sorted({s for name in skipped for s in lock["tools"][name]["surfaces"]})       # type: ignore[index]
+        elsewhere = "; %d not needed here (%s only)" % (len(skipped), ", ".join(unused))
+    scope = " for %s" % ", ".join(sorted(surfaces)) if surfaces is not None and lock is not None else ""
     missing = [row["name"] for row in rows if not row.get("installed")]
     if not missing:
-        return _check("ok", "all %d provisioned tools installed (%s)" % (len(rows), where))
+        return _check("ok", "all %d provisioned tools%s installed%s (%s)" % (len(rows), scope, elsewhere, where))
     shown = ", ".join(missing[:MAX_MISSING_TOOLS])
     more = " and %d more" % (len(missing) - MAX_MISSING_TOOLS) if len(missing) > MAX_MISSING_TOOLS else ""
-    return _check("warn", "%d of %d provisioned tools not installed: %s%s (provision.py install; %s)"
-                  % (len(missing), len(rows), shown, more, where))
+    return _check("warn", "%d of %d provisioned tools%s not installed: %s%s (provision.py install; %s)%s"
+                  % (len(missing), len(rows), scope, shown, more, where, elsewhere))
+
+
+def _mobile_toolchain_check(environ: Mapping[str, str]) -> Check:
+    """Whether the user's own `ANDROID_HOME` or `JAVA_HOME` is set (names only, never a value): the plugin's builds on a `local`
+    target may prefer them, and their versions are not pinned."""
+    own = sorted(provision.user_toolchain(environ))
+    if not own:
+        return _check("ok", "no ANDROID_HOME or JAVA_HOME of your own: the pinned toolchain is used")
+    return _check("warn", "%s set: only build_app on a local target uses it, and its versions are not pinned" % " and ".join(own))
 
 
 def _gateway_check(which: Callable[[str], Optional[str]], runner: Runner, environ: Mapping[str, str]) -> Check:
@@ -448,8 +490,9 @@ def _scrub_check(root: Path, environ: Mapping[str, str]) -> Check:
 
 def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str], Optional[str]] = shutil.which,
                runner: Runner = run_cmd, host: Optional[Host] = None, skills_dir: Path = DEFAULT_SKILLS_DIR,
-               probe: bool = False) -> dict:
-    """The doctor report: every check, the capabilities they allow and the guard's own doctor output."""
+               probe: bool = False, surfaces: Optional[Set[str]] = None) -> dict:
+    """The doctor report: every check, the capabilities they allow and the guard's own doctor output. `surfaces` are the
+    project's (default: the ones `detect.py --write` cached); the tools row counts only the tools they need."""
     root = Path(root)
     host = host if host is not None else Host.detect(root)
     guard_check, guard_data = _guard_check(root, runner)
@@ -463,9 +506,10 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "docker": _docker_check(which, runner, environ),
         "compose": _compose_check(which, runner),
         "uv": _uv_check(which),
-        "tools": _tools_check(environ, rows),
+        "tools": _tools_check(environ, rows, lock, surfaces if surfaces is not None else _project_surfaces(root)),
         "gateway_isolation": _gateway_check(which, runner, environ),
         **{name: _dynamic_check(name, lock, rows, answered, which, runner) for name in DYNAMIC_TOOLS},
+        "mobile_toolchain": _mobile_toolchain_check(environ),
         "kvm": _kvm_check(host),
         "disk": _disk_check(host),
         "memory": _memory_check(host),

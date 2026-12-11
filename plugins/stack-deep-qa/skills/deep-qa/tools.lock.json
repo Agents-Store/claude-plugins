@@ -479,6 +479,366 @@
           "path": "cats"
         }
       }
+    },
+    "android-sdk": {
+      "version": "api35",
+      "source": "android-sdk",
+      "license": "Android SDK License Agreement",
+      "surfaces": [
+        "android"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": null,
+      "repository": "https://dl.google.com/android/repository/repository2-3.xml",
+      "terms": "https://developer.android.com/studio/terms",
+      "licences": [
+        "android-sdk-license"
+      ],
+      "licence_sha256": "de5fa465e908e7f098e718082f013135b9a36ee706d032cf510f4f1153424b2a",
+      "max_download_bytes": 2147483648,
+      "max_extract_bytes": 5368709120,
+      "packages": {
+        "cmdline-tools": {
+          "path": "cmdline-tools;latest",
+          "revision": "24.0",
+          "url": "https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip",
+          "sha256": "c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3",
+          "sha1": "004febf4fc1c08a429c3a8bb9811ce5b48c69652"
+        },
+        "platform-tools": {
+          "path": "platform-tools",
+          "revision": "37.0.3",
+          "url": "https://dl.google.com/android/repository/platform-tools_r37.0.3-linux.zip",
+          "sha256": "214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1",
+          "sha1": "e1579b288a7ae4e9bc28dedec6a154d78b3c04ed",
+          "exec_dirs": [
+            "platform-tools"
+          ]
+        },
+        "emulator": {
+          "path": "emulator",
+          "revision": "37.3.10",
+          "url": "https://dl.google.com/android/repository/emulator-linux_x64-16970787.zip",
+          "sha256": "a4405349d8a9c52136ab7861e5331dc40e85574bd91cb8889a298a2ff4c52e26",
+          "sha1": "5f7314368fc6c05c937f6991bb4106214dc389e7",
+          "exec_dirs": [
+            "emulator"
+          ]
+        },
+        "platform-35": {
+          "path": "platforms;android-35",
+          "revision": "2",
+          "url": "https://dl.google.com/android/repository/platform-35_r02.zip",
+          "sha256": "0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0",
+          "sha1": "0bb560a90a7a2cbd0dd8348224d518b638fe7949"
+        },
+        "build-tools-36.0.0": {
+          "path": "build-tools;36.0.0",
+          "revision": "36.0.0",
+          "url": "https://dl.google.com/android/repository/build-tools_r36_linux.zip",
+          "sha256": "5d9ac77fb6ff43d9da518a337b4fcf8f9097113df531d99ccefe80ef7ce8250b",
+          "sha1": "b0b6376977657e8ad9b969bacf4093601da2c6fb",
+          "exec_dirs": [
+            "android-16"
+          ]
+        },
+        "system-image-35": {
+          "path": "system-images;android-35;google_apis;x86_64",
+          "revision": "9",
+          "url": "https://dl.google.com/android/repository/sys-img/google_apis/x86_64-35_r09.zip",
+          "sha256": "c67b9ba0ff5bc0eb6d046871bfa228af14d4d47b02f0cdae94f048e511b7566e",
+          "sha1": "0103e6dab21290c4b9d16550a3ce99476f884eef"
+        }
+      },
+      "note": "Google's repository XML gives sha1 only, so the lock adds the sha256 computed on 2026-12-10; both are checked, then Pkg.Revision of source.properties. The pinned sdkmanager (cmdline-tools 24.0) is a shim that downloads an unpinned Android CLI and spools usage metrics, so it is never run; no licenses/ folder is written."
+    },
+    "android-image-34": {
+      "version": "api34",
+      "source": "android-sdk",
+      "license": "Android SDK License Agreement",
+      "surfaces": [
+        "android"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": null,
+      "into": "android-sdk",
+      "repository": "https://dl.google.com/android/repository/repository2-3.xml",
+      "terms": "https://developer.android.com/studio/terms",
+      "licences": [
+        "android-sdk-license"
+      ],
+      "licence_sha256": "de5fa465e908e7f098e718082f013135b9a36ee706d032cf510f4f1153424b2a",
+      "max_download_bytes": 2147483648,
+      "max_extract_bytes": 5368709120,
+      "packages": {
+        "system-image-34": {
+          "path": "system-images;android-34;google_apis;x86_64",
+          "revision": "14",
+          "url": "https://dl.google.com/android/repository/sys-img/google_apis/x86_64-34_r14.zip",
+          "sha256": "783a40134baf4f3012d4464fbe1571b1612a0dbd2e7a44d14bd8328923443833",
+          "sha1": "e0f6c9a0691aa27bd597d0deb1bcfdc943ac8ca7"
+        }
+      },
+      "note": "The fallback image for Maestro, which lists API 29 to 34 as supported; it is unpacked into the folder of android-sdk, which must be installed first."
+    },
+    "temurin-jdk": {
+      "version": "17.0.21.1_2",
+      "source": "release",
+      "license": "GPL-2.0 with Classpath Exception",
+      "surfaces": [
+        "android",
+        "ios"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "adoptium/temurin17-binaries",
+        "pinned": "jdk-17.0.21.1+2"
+      },
+      "folder": true,
+      "links": "inside",
+      "bins": {
+        "java": {
+          "linux-x86_64": "bin/java",
+          "linux-aarch64": "bin/java",
+          "darwin-arm64": "Contents/Home/bin/java"
+        }
+      },
+      "assets": {
+        "linux-x86_64": {
+          "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_x64_linux_hotspot_17.0.21.1_2.tar.gz",
+          "sha256": "0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4",
+          "sha256_source": "recorded",
+          "archive": "tar.gz",
+          "path": "jdk-17.0.21.1+2"
+        },
+        "linux-aarch64": {
+          "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_aarch64_linux_hotspot_17.0.21.1_2.tar.gz",
+          "sha256": "1d808f4b558e9de63d8ba3ead21ffc8b9de204894eff3c19d52c1480aa17cc58",
+          "sha256_source": "vendor",
+          "archive": "tar.gz",
+          "path": "jdk-17.0.21.1+2"
+        },
+        "darwin-arm64": {
+          "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_aarch64_mac_hotspot_17.0.21.1_2.tar.gz",
+          "sha256": "2a88ccb044a8fb00957be93245da6357c11b55717511509d147cbcc5d93b2109",
+          "sha256_source": "vendor",
+          "archive": "tar.gz",
+          "path": "jdk-17.0.21.1+2"
+        }
+      },
+      "note": "The JDK that runs Maestro, jadx and the Gradle builds. The archive holds relative links under legal/, allowed only inside the folder. The linux-x86_64 sha256 was recomputed from the download on 2026-12-10 and equals the one Adoptium publishes; the other two are Adoptium's own, not downloaded."
+    },
+    "node": {
+      "version": "24.24.0",
+      "source": "release",
+      "license": "MIT",
+      "surfaces": [
+        "android",
+        "ios"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "nodejs/node",
+        "pinned": "v24.24.0"
+      },
+      "folder": true,
+      "links": "inside",
+      "bins": {
+        "node": "bin/node",
+        "npm": "bin/npm",
+        "npx": "bin/npx"
+      },
+      "assets": {
+        "linux-x86_64": {
+          "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.gz",
+          "sha256": "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937",
+          "sha256_source": "recorded",
+          "archive": "tar.gz",
+          "path": "node-v24.24.0-linux-x64"
+        },
+        "linux-aarch64": {
+          "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-arm64.tar.gz",
+          "sha256": "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8",
+          "sha256_source": "vendor",
+          "archive": "tar.gz",
+          "path": "node-v24.24.0-linux-arm64"
+        },
+        "darwin-arm64": {
+          "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-darwin-arm64.tar.gz",
+          "sha256": "a729e07b7a04780eaf657544ab0a6d6c25a64a06f835cbc4caf50d9fe4126e14",
+          "sha256_source": "vendor",
+          "archive": "tar.gz",
+          "path": "node-v24.24.0-darwin-arm64"
+        }
+      },
+      "note": "Node 24 LTS for the Expo build of a demo app; Appium's drivers need 22.22.2, 24.15.0 or newer. The checksums are from SHASUMS256.txt of v24.24.0 (2026-12-07); the linux-x64 one was recomputed from the download."
+    },
+    "maestro": {
+      "version": "2.13.0",
+      "source": "release",
+      "license": "Apache-2.0",
+      "surfaces": [
+        "android",
+        "ios"
+      ],
+      "class": "mutate",
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "mobile-dev-inc/maestro",
+        "pinned": "cli-2.13.0"
+      },
+      "extract": true,
+      "max_download_bytes": 419430400,
+      "bins": {
+        "maestro": "bin/maestro"
+      },
+      "assets": {
+        "linux-x86_64": {
+          "url": "https://github.com/mobile-dev-inc/maestro/releases/download/cli-2.13.0/maestro.zip",
+          "sha256": "ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff",
+          "sha256_source": "recorded",
+          "archive": "zip",
+          "path": "maestro"
+        },
+        "linux-aarch64": {
+          "url": "https://github.com/mobile-dev-inc/maestro/releases/download/cli-2.13.0/maestro.zip",
+          "sha256": "ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff",
+          "sha256_source": "recorded",
+          "archive": "zip",
+          "path": "maestro"
+        },
+        "darwin-arm64": {
+          "url": "https://github.com/mobile-dev-inc/maestro/releases/download/cli-2.13.0/maestro.zip",
+          "sha256": "ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff",
+          "sha256_source": "recorded",
+          "archive": "zip",
+          "path": "maestro"
+        }
+      },
+      "note": "One zip for every platform. It needs Java 17 and talks to Maestro's cloud only through the commands and flags the plugin never uses; the telemetry switches are in mobile_env. The documented API levels are 29 to 34, so android-image-34 is the fallback."
+    },
+    "jadx": {
+      "version": "1.5.7",
+      "source": "release",
+      "license": "Apache-2.0",
+      "surfaces": [
+        "android",
+        "ios"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "skylot/jadx",
+        "pinned": "v1.5.7"
+      },
+      "extract": true,
+      "bins": {
+        "jadx": "bin/jadx"
+      },
+      "assets": {
+        "linux-x86_64": {
+          "url": "https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip",
+          "sha256": "1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3",
+          "sha256_source": "recorded",
+          "archive": "zip",
+          "path": "jadx-1.5.7",
+          "into": "jadx-1.5.7"
+        },
+        "linux-aarch64": {
+          "url": "https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip",
+          "sha256": "1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3",
+          "sha256_source": "recorded",
+          "archive": "zip",
+          "path": "jadx-1.5.7",
+          "into": "jadx-1.5.7"
+        },
+        "darwin-arm64": {
+          "url": "https://github.com/skylot/jadx/releases/download/v1.5.7/jadx-1.5.7.zip",
+          "sha256": "1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3",
+          "sha256_source": "recorded",
+          "archive": "zip",
+          "path": "jadx-1.5.7",
+          "into": "jadx-1.5.7"
+        }
+      },
+      "note": "The command-line build; the zip has no folder of its own, so it unpacks into jadx-1.5.7."
+    },
+    "mobsfscan": {
+      "version": "1.2.0",
+      "source": "pypi",
+      "license": "LGPL-3.0",
+      "surfaces": [
+        "android",
+        "ios"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "pypi",
+        "id": "mobsfscan",
+        "pinned": "1.2.0"
+      },
+      "package": "mobsfscan",
+      "python": "3.12",
+      "requirements": "assets/pypi/mobsfscan.txt",
+      "bins": {
+        "mobsfscan": ".venv/bin/mobsfscan"
+      },
+      "note": "Runs Semgrep as a child process found on PATH, so a caller puts .venv/bin first on PATH; the requirement set pins Semgrep 1.172.0 with the hashes of uv pip compile for Python 3.12."
+    },
+    "mobsf": {
+      "version": "4.7.1",
+      "source": "docker",
+      "license": "GPL-3.0",
+      "surfaces": [
+        "android",
+        "ios"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-release",
+        "id": "MobSF/Mobile-Security-Framework-MobSF",
+        "pinned": "v4.7.1"
+      },
+      "image": "opensecurity/mobile-security-framework-mobsf",
+      "tag": "v4.7.1",
+      "digest": "sha256:1b45341273da0e3e520a979903b5c75a5814d165e31e3093fe20540ae70dec96",
+      "memory": "6g",
+      "cpus": "2",
+      "note": "The multi-arch index of v4.7.1, read from the registry with docker buildx imagetools inspect on 2026-12-10; `latest` is another digest. GPL-3.0: runs only as this container, offline, never in the tree. The image was not pulled by this task."
+    },
+    "mitmproxy": {
+      "version": "12.3.1",
+      "source": "pypi",
+      "license": "MIT",
+      "surfaces": [
+        "android",
+        "ios"
+      ],
+      "class": "observe",
+      "prerelease": false,
+      "upstream": {
+        "kind": "pypi",
+        "id": "mitmproxy",
+        "pinned": "12.3.1"
+      },
+      "package": "mitmproxy",
+      "python": "3.12",
+      "requirements": "assets/pypi/mitmproxy.txt",
+      "bins": {
+        "mitmdump": ".venv/bin/mitmdump",
+        "mitmproxy": ".venv/bin/mitmproxy"
+      },
+      "note": "Python 3.12 or newer is required by the package; mitmproxy2swagger keeps its own environment."
     }
   }
 }

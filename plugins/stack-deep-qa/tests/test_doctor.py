@@ -94,7 +94,8 @@ class Base(unittest.TestCase):
         return self.status(check_id, runner=runner, **kw)
 
     def run_all(self, **kw):
-        return self.run_doctor(**kw)["checks"]
+        environ = kw.pop("environ", None)
+        return self.run_doctor(environ, **kw)["checks"]
 
     def caps(self, all_tools, kvm, environ=None, **kw):
         present = ALL_TOOLS if all_tools else ("git",)
@@ -343,6 +344,58 @@ class ComposeUvAndTools(Base):
         broken = mock.Mock(side_effect=doctor.provision.IntegrityError("bad"))
         with mock.patch.object(doctor.provision, "load_lock", broken):
             self.assertEqual(self.run_all()["tools"]["status"], "warn")
+
+    def test_tools_row_counts_per_surface(self):                                      # a web-only project does not need the mobile tools
+        mobile = [n for n, e in LOCK["tools"].items() if set(e["surfaces"]) <= {"android", "ios"}]
+        self.assertGreaterEqual(len(mobile), 9)
+        every = [{"name": n, "version": "1", "installed": n not in mobile} for n in LOCK["tools"]]          # only the mobile tools are missing
+        with mock.patch.object(doctor.provision, "status", lambda *a, **k: every):
+            everything = self.run_all()["tools"]
+            web = self.run_all(surfaces={"web"})["tools"]
+            mobile_project = self.run_all(surfaces={"android"})["tools"]
+            both = self.run_all(surfaces={"web", "android"})["tools"]
+        self.assertEqual(everything["status"], "warn")                                       # no surfaces given: every tool counts
+        self.assertIn("android-sdk", everything["detail"])
+        self.assertEqual(web["status"], "ok")
+        self.assertIn("not needed here", web["detail"])
+        unused = [n for n, e in LOCK["tools"].items() if not set(e["surfaces"]) & {"web", "security"}]
+        self.assertTrue(set(mobile) <= set(unused))
+        self.assertIn("%d not needed here (" % len(unused), web["detail"])
+        self.assertIn("android", web["detail"].split("not needed here")[1])
+        self.assertIn("for web", web["detail"])
+        self.assertNotIn("android-sdk", web["detail"].split("not needed here")[0])
+        self.assertEqual(mobile_project["status"], "warn")
+        self.assertIn("android-sdk", mobile_project["detail"])
+        self.assertNotIn("ios", mobile_project["detail"].split("(provision.py")[0])
+        self.assertEqual(both["status"], "warn")
+        self.assertNotIn("android", both["detail"].split("not needed here")[1])      # only the api tools are left out
+        with mock.patch.object(doctor.provision, "status", lambda *a, **k: [{"name": n, "version": "1", "installed": True} for n in LOCK["tools"]]):
+            self.assertEqual(self.run_all(surfaces={"ios"})["tools"]["status"], "ok")
+        security = [{"name": n, "version": "1", "installed": "security" not in LOCK["tools"][n]["surfaces"]} for n in LOCK["tools"]]
+        with mock.patch.object(doctor.provision, "status", lambda *a, **k: security):
+            self.assertEqual(self.run_all(surfaces={"web"})["tools"]["status"], "warn")      # the static scanners are always needed
+
+    def test_the_surfaces_of_the_project_come_from_the_detect_cache(self):
+        root = make_project(self, {".deep-qa/cache/surfaces.json": json.dumps({"schema": "deep-qa/surfaces@1", "surfaces": [{"surface": "web"}, {"surface": "nonsense"}]})})
+        self.assertEqual(doctor._project_surfaces(root), {"web"})
+        self.assertIsNone(doctor._project_surfaces(make_project(self, {})))
+        bad = make_project(self, {".deep-qa/cache/surfaces.json": "not json"})
+        self.assertIsNone(doctor._project_surfaces(bad))
+        rows = [{"name": n, "version": "1", "installed": set(LOCK["tools"][n]["surfaces"]) & {"web", "security", "api"} == set(LOCK["tools"][n]["surfaces"]) or "web" in LOCK["tools"][n]["surfaces"]} for n in LOCK["tools"]]
+        with mock.patch.object(doctor.provision, "status", lambda *a, **k: rows):
+            detail = run_checks(root, {}, which=make_which(), runner=make_runner(), host=host(), skills_dir=self.skills)["checks"]["tools"]["detail"]
+        self.assertIn("for web", detail)
+
+    def test_a_toolchain_of_your_own_is_a_warning_that_names_the_variable_not_the_value(self):
+        none = self.run_all()["mobile_toolchain"]
+        self.assertEqual(none["status"], "ok")
+        both = self.run_all(environ={"ANDROID_HOME": "<own-sdk>", "JAVA_HOME": "<own-jdk>"})["mobile_toolchain"]
+        self.assertEqual(both["status"], "warn")
+        self.assertIn("ANDROID_HOME and JAVA_HOME", both["detail"])
+        self.assertIn("not pinned", both["detail"])
+        self.assertNotIn("own-", both["detail"])
+        self.assertEqual(self.run_all(environ={"JAVA_HOME": "<own-jdk>"})["mobile_toolchain"]["detail"].split(" set")[0], "JAVA_HOME")
+        self.assertEqual(self.run_all(environ={"JAVA_HOME": ""})["mobile_toolchain"]["status"], "ok")
 
     def test_tools_use_the_doctor_runner_not_a_new_subprocess(self):
         calls = []

@@ -70,6 +70,33 @@ class PlanThreeRelease(unittest.TestCase):                                      
             if entry["upstream"] is None:
                 self.assertIn(aliases.get(name, name).lower(), text, name)
 
+    def test_the_mobile_tools_are_upstream_sources_and_the_google_pieces_are_on_the_manual_checklist(self):     # plan 4, task 4
+        for source in ("adoptium/temurin17-binaries", "nodejs/node", "mobile-dev-inc/maestro", "skylot/jadx", "mobsfscan",
+                       "MobSF/Mobile-Security-Framework-MobSF", "mitmproxy"):
+            self.assertIn('id = "%s"' % source, TOML, source)
+        lock = provision.load_lock()["tools"]
+        for name in ("android-sdk", "android-image-34"):
+            self.assertIsNone(lock[name]["upstream"], name)
+            self.assertIn("`%s`" % name, self.checklist(), name)
+        self.assertEqual(lock["node"]["upstream"]["pinned"], "v24.24.0")
+
+    def test_the_mobile_licences_are_in_the_readme(self):
+        for pattern in (r"`android-sdk`.*Android SDK License Agreement", r"`android-image-34`.*Android SDK License Agreement",
+                        r"`temurin-jdk`.*GPL-2\.0 with Classpath Exception", r"`node`.*MIT", r"`maestro`.*Apache-2\.0",
+                        r"`jadx`.*Apache-2\.0", r"`mobsfscan`.*LGPL-3\.0", r"`mobsf`.*GPL-3\.0", r"`mitmproxy`.*MIT"):
+            self.assertRegex(README, r"(?m)^\|\s*" + pattern)
+        self.assertRegex(FLAT_README, r"MobSF \(GPL-3\.0\) runs only as the pinned container, offline, never in the tree; mobsfscan \(LGPL-3\.0\)")
+
+    def test_the_docs_say_why_the_plugin_never_runs_the_pinned_sdkmanager(self):
+        provisioning = " ".join((PLUGIN / "skills/deep-qa/references/provisioning.md").read_text(encoding="utf-8").split())
+        for needle in ("never runs `sdkmanager`", "writes no `licenses/` file", "`sdkmanager --list_installed` does list packages that were unzipped by hand",
+                       "The --licenses option is no longer needed", "avdmanager", "ANDROID_CLI_BIN", "--no-metrics"):
+            self.assertIn(needle, provisioning, needle)
+        flat = " ".join(LEARNINGS.split())
+        for needle in ("the pinned sdkmanager is a shim", "never runs `sdkmanager`, `avdmanager` or `android`", "No `licenses/` folder is written",
+                       "--list_installed"):
+            self.assertIn(needle, flat, needle)
+
     def test_the_dynamic_tools_are_upstream_sources_and_squid_is_not(self):
         for source in ("zaproxy/zaproxy", "projectdiscovery/nuclei", "projectdiscovery/nuclei-templates", "hahwul/dalfox"):
             self.assertIn('id = "%s"' % source, TOML, source)

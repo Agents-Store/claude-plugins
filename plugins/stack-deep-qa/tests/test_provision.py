@@ -7,7 +7,10 @@ import io
 import json
 import os
 import re
+import stat
+import sys
 import tarfile
+import zipfile
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
@@ -18,7 +21,9 @@ LOCK = provision.load_lock()
 PINNED = {"web-node": "1.65.2", "ast-grep": "0.51.3", "mitmproxy2swagger": "0.15.0", "schemathesis": "4.34.4",
           "noir": "1.5.0", "osv-scanner": "2.7.1", "syft": "1.57.2", "trivy": "0.69.3", "zizmor": "1.33.1",
           "betterleaks": "1.10.1", "trufflehog": "3.100.1", "hurl": "8.1.0", "opengrep": "2.1.0", "cats": "15.6.0",
-          "zap": "2.17.1", "nuclei": "3.11.1", "nuclei-templates": "10.5.4", "dalfox": "3.3.0"}
+          "zap": "2.17.1", "nuclei": "3.11.1", "nuclei-templates": "10.5.4", "dalfox": "3.3.0",
+          "android-sdk": "api35", "android-image-34": "api34", "temurin-jdk": "17.0.21.1_2", "node": "24.24.0",
+          "maestro": "2.13.0", "jadx": "1.5.7", "mobsfscan": "1.2.0", "mobsf": "4.7.1", "mitmproxy": "12.3.1"}
 NEW_SCRIPTS = ("provision", "sandbox", "compose_read", "forwarder", "publish", "totp", "secret_file", "app_model", "flows", "codify", "origins",
                "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import", "zap_cmd", "dast_import", "nuclei_cmd", "dast_cmd")
 RUN = "20261204-101500-a1b2"
@@ -55,7 +60,10 @@ class Lock(unittest.TestCase):
             if e["source"] == "release":
                 for key in ("linux-x86_64", "linux-aarch64"):
                     self.assertRegex(e["assets"][key]["sha256"], r"^[0-9a-f]{64}$", (name, key))
-                    self.assertTrue(e["assets"][key]["url"].startswith("https://github.com/"), name)
+                    url = e["assets"][key]["url"]
+                    self.assertTrue(url.startswith("https://"), name)
+                    if name != "node":                                  # Node's builds are published by the project itself, not on GitHub
+                        self.assertTrue(url.startswith("https://github.com/"), name)
 
     def test_nuclei_is_a_pinned_image_and_its_templates_a_pinned_archive(self):
         nuclei, templates = LOCK["tools"]["nuclei"], LOCK["tools"]["nuclei-templates"]
@@ -64,7 +72,7 @@ class Lock(unittest.TestCase):
                          "projectdiscovery/nuclei@sha256:582d5546902e67052097cb2d07296c642d50a1afc5e44623cb038845df9a32eb")
         self.assertTrue(nuclei["home"].startswith("/") and not nuclei["home"].startswith("/" + "home"))   # the gate refuses a path in a home folder
         self.assertEqual((templates["source"], templates["class"], templates["extract"]), ("release", None, True))
-        first, second = (templates["assets"][key] for key in provision.PLATFORM_KEYS)
+        first, second = (templates["assets"][key] for key in provision.REQUIRED_PLATFORMS)
         self.assertEqual(first, second)                                       # one archive for every platform
         self.assertEqual(first["sha256"], "403b5f3f23386ff59f044f374206125f75d8f777af844c53af12e498a8dc88e2")
         self.assertEqual((first["archive"], first["path"]), ("tar.gz", "nuclei-templates-10.5.4"))
@@ -120,7 +128,9 @@ class Lock(unittest.TestCase):
     def test_copyleft_tools_are_processes_only(self):
         for name, e in LOCK["tools"].items():
             if any(word in e["license"] for word in provision.COPYLEFT):
-                self.assertIn(e["source"], ("docker", "release"), name)
+                # a LGPL package may be a pinned dependency of a virtual environment that is never committed (mobsfscan)
+                allowed = ("docker", "release", "pypi") if "LGPL" in e["license"] and "GPL-" not in e["license"].replace("LGPL", "") else ("docker", "release")
+                self.assertIn(e["source"], allowed, name)
         committed = [p for p in provision.ASSETS.rglob("*") if p.is_file()]
         self.assertFalse([p for p in committed if p.suffix in (".so", ".jar", ".bin", ".exe")])
 
@@ -287,7 +297,7 @@ class Install(unittest.TestCase):
     def _templates_lock(self, data, **entry_changes):
         lock = copy.deepcopy(LOCK)
         entry = lock["tools"]["nuclei-templates"]
-        for key in provision.PLATFORM_KEYS:
+        for key in entry["assets"]:
             entry["assets"][key]["sha256"] = hashlib.sha256(data).hexdigest()
         entry.update(entry_changes)
         return lock
@@ -484,7 +494,8 @@ class Install(unittest.TestCase):
 
     def test_pypi_install_without_uv_exits_4(self):
         env = dict(self.env, PATH=str(self.tools_dir))
-        self.assertEqual(provision.main(["install", "--tool", "mitmproxy2swagger", "--yes"], environ=env), 4)
+        with mock.patch.object(provision, "running_python", lambda: "3.11"):          # not the pinned interpreter: no fallback
+            self.assertEqual(provision.main(["install", "--tool", "mitmproxy2swagger", "--yes"], environ=env), 4)
 
     def test_status_reports_missing_and_mismatched_versions(self):
         rows = {r["name"]: r for r in provision.status(LOCK, self.env, lambda argv, **kw: (1, "", ""))}
@@ -1015,3 +1026,680 @@ class ConsentFlag(unittest.TestCase):
     def test_the_top_level_parser_has_no_option_a_prefix_could_reach_but_help(self):
         top = provision.build_parser()
         self.assertEqual([a.option_strings for a in top._actions if a.option_strings], [["-h", "--help"]])
+
+
+JDK_DIR = LOCK["tools"]["temurin-jdk"]["assets"]["linux-x86_64"]["path"]       # the archive folder, named by the lock
+MOBILE_TOOLS = ("android-sdk", "android-image-34", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mobsf", "mitmproxy")
+GOOGLE_TOP = {"cmdline-tools": "cmdline-tools", "platform-tools": "platform-tools", "emulator": "emulator", "platform-35": "android-35",
+              "build-tools-36.0.0": "android-16", "system-image-35": "x86_64", "system-image-34": "x86_64"}
+LICENCE_XML = ('<?xml version="1.0" encoding="utf-8"?><sdk-repository>'
+               '<license id="android-sdk-license" type="text">%s</license></sdk-repository>')
+
+
+def make_zip(entries, path=None):
+    """A zip of `entries`: name -> bytes, or name -> (bytes, unix mode); returns the bytes."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, body in entries.items():
+            data, mode = body if isinstance(body, tuple) else (body, 0o644)
+            info = zipfile.ZipInfo(name)
+            info.external_attr = mode << 16
+            z.writestr(info, data)
+    return buf.getvalue()
+
+
+class LockEntries(unittest.TestCase):
+    def test_the_nine_mobile_entries_are_pinned_where_the_plan_says(self):
+        for name in MOBILE_TOOLS:
+            self.assertIn(name, LOCK["tools"], name)
+            self.assertEqual(LOCK["tools"][name]["version"], PINNED[name], name)
+            self.assertFalse(LOCK["tools"][name]["prerelease"], name)
+        sdk = LOCK["tools"]["android-sdk"]
+        self.assertEqual({k: (v["path"], v["revision"]) for k, v in sdk["packages"].items()}, {
+            "cmdline-tools": ("cmdline-tools;latest", "24.0"), "platform-tools": ("platform-tools", "37.0.3"),
+            "emulator": ("emulator", "37.3.10"), "platform-35": ("platforms;android-35", "2"),
+            "build-tools-36.0.0": ("build-tools;36.0.0", "36.0.0"),
+            "system-image-35": ("system-images;android-35;google_apis;x86_64", "9")})
+        self.assertEqual(sdk["packages"]["cmdline-tools"]["sha1"], "004febf4fc1c08a429c3a8bb9811ce5b48c69652")
+        self.assertEqual(sdk["packages"]["platform-tools"]["sha256"], "214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1")
+        self.assertEqual(sdk["packages"]["emulator"]["sha1"], "5f7314368fc6c05c937f6991bb4106214dc389e7")
+        self.assertEqual(sdk["packages"]["system-image-35"]["sha1"], "0103e6dab21290c4b9d16550a3ce99476f884eef")
+        self.assertEqual(LOCK["tools"]["android-image-34"]["packages"]["system-image-34"]["sha1"], "e0f6c9a0691aa27bd597d0deb1bcfdc943ac8ca7")
+        self.assertEqual(LOCK["tools"]["android-image-34"]["into"], "android-sdk")
+        self.assertEqual(LOCK["tools"]["android-sdk"]["repository"], "https://dl.google.com/android/repository/repository2-3.xml")
+        self.assertEqual(LOCK["tools"]["android-sdk"]["terms"], "https://developer.android.com/studio/terms")
+        for name in ("android-sdk", "android-image-34"):
+            self.assertEqual(LOCK["tools"][name]["licences"], ["android-sdk-license"])
+            self.assertEqual(LOCK["tools"][name]["licence_sha256"], "de5fa465e908e7f098e718082f013135b9a36ee706d032cf510f4f1153424b2a")
+            self.assertIsNone(LOCK["tools"][name]["upstream"])               # Google's pieces: on the manual checklist
+        self.assertEqual(LOCK["tools"]["temurin-jdk"]["assets"]["linux-x86_64"]["sha256"],
+                         "0b0ac5eab6db6abaec68c9913bcddb31321e5da411c45073d520d9c125e6f7b4")
+        self.assertEqual(LOCK["tools"]["maestro"]["assets"]["linux-x86_64"]["sha256"],
+                         "ccc536679ed35e3a84b7e9e5c364f2371204c291fb331fec8c00e3e496dda5ff")
+        self.assertEqual(LOCK["tools"]["jadx"]["assets"]["linux-x86_64"]["sha256"],
+                         "1755e4242ade71a077438723689f404079592ec7764a3a0572f98fef94ebcbf3")
+        self.assertEqual(provision.image_ref("mobsf", LOCK),
+                         "opensecurity/mobile-security-framework-mobsf@sha256:1b45341273da0e3e520a979903b5c75a5814d165e31e3093fe20540ae70dec96")
+        self.assertEqual((LOCK["tools"]["mobsf"]["memory"], LOCK["tools"]["mobsf"]["cpus"]), ("6g", "2"))
+        for name in ("mobsfscan", "mitmproxy"):
+            self.assertEqual((LOCK["tools"][name]["source"], LOCK["tools"][name]["python"]), ("pypi", "3.12"), name)
+
+    def test_the_mobile_tools_serve_only_the_mobile_surfaces_and_ios_gets_darwin_builds(self):
+        for name in MOBILE_TOOLS:
+            self.assertTrue(set(LOCK["tools"][name]["surfaces"]) <= {"android", "ios"}, name)
+        for name, entry in LOCK["tools"].items():
+            if entry["source"] == "release":
+                self.assertEqual("darwin-arm64" in entry["assets"], "ios" in entry["surfaces"] and name != "nuclei-templates" and "ios" in entry["surfaces"], name)
+        for name in ("temurin-jdk", "node", "maestro", "jadx"):
+            self.assertIn("darwin-arm64", LOCK["tools"][name]["assets"], name)
+        self.assertNotIn("darwin-arm64", LOCK["tools"]["opengrep"]["assets"])
+
+    def test_every_new_lock_entry_class_equals_the_guard_table(self):         # ruling PF-C10: only names the table already has
+        for name in MOBILE_TOOLS:
+            if name in tools.TOOL_MIN_CLASS:
+                self.assertEqual(LOCK["tools"][name]["class"], tools.TOOL_MIN_CLASS[name], name)
+        self.assertEqual(LOCK["tools"]["maestro"]["class"], "mutate")             # equal to the table Task 6 adds
+        self.assertEqual(LOCK["tools"]["mitmproxy"]["class"], "observe")
+        bad = copy.deepcopy(LOCK)
+        with mock.patch.dict(tools.TOOL_MIN_CLASS, {"maestro": "active-scan"}):
+            path = make_project(self, {"lock.json": json.dumps(bad)}) / "lock.json"
+            with self.assertRaises(provision.IntegrityError):
+                provision.load_lock(path)
+
+    def test_python_requirement_sets_of_the_mobile_tools_are_hash_pinned(self):
+        for name, head in (("mobsfscan", "mobsfscan==1.2.0"), ("mitmproxy", "mitmproxy==12.3.1")):
+            text = (provision.ASSETS / "pypi" / (name + ".txt")).read_text()
+            self.assertIn(head, text)
+            self.assertEqual(LOCK["tools"][name]["requirements"], "assets/pypi/%s.txt" % name)
+            blocks = [b for b in re.split(r"\n(?=\S)", text.strip()) if re.match(r"^[A-Za-z0-9._-]+==", b)]
+            self.assertGreater(len(blocks), 30, name)
+            for block in blocks:
+                self.assertIn("--hash=sha256:", block, block.split(" ", 1)[0])
+        self.assertIn("mobsfscan-1.2.0-py3-none-any.whl".split("-")[0], "mobsfscan")
+        self.assertIn("64dfc32a3774e5ceb9953f2f2c1258e75b60767e8368f9f1cc8afdf91d43af68", (provision.ASSETS / "pypi/mobsfscan.txt").read_text())
+        self.assertIn("87afb808ac8d55383dbe6aa30eadeb0fedaeffd26210e7e23c25c9cd43bdb36a", (provision.ASSETS / "pypi/mitmproxy.txt").read_text())
+
+    def test_entry_caps_are_bounded_by_the_ceilings(self):
+        for tool, key, value, good in (("maestro", "max_download_bytes", 2 * 1024 ** 3 + 1, 2 * 1024 ** 3),
+                                       ("maestro", "max_extract_bytes", 8 * 1024 ** 3 + 1, 8 * 1024 ** 3),
+                                       ("android-sdk", "max_download_bytes", 2 * 1024 ** 3 + 1, 2 * 1024 ** 3),
+                                       ("android-sdk", "max_extract_bytes", 8 * 1024 ** 3 + 1, 8 * 1024 ** 3)):
+            for bad_value in (value, 1, True, "big", 1.5):
+                lock = copy.deepcopy(LOCK)
+                lock["tools"][tool][key] = bad_value
+                path = make_project(self, {"lock.json": json.dumps(lock)}) / "lock.json"
+                with self.assertRaises(provision.IntegrityError, msg=(tool, key, bad_value)):
+                    provision.load_lock(path)
+            lock = copy.deepcopy(LOCK)
+            lock["tools"][tool][key] = good
+            path = make_project(self, {"lock.json": json.dumps(lock)}) / "lock.json"
+            provision.load_lock(path)
+        self.assertGreater(LOCK["tools"]["maestro"]["max_download_bytes"], provision.MAX_DOWNLOAD_BYTES)    # the zip is 350 MB
+
+    def test_a_malformed_mobile_entry_is_refused(self):
+        def edit(name, change):
+            lock = copy.deepcopy(LOCK)
+            change(lock["tools"][name])
+            return make_project(self, {"lock.json": json.dumps(lock)}) / "lock.json"
+        for label, name, change in (
+                ("darwin build for a web tool", "opengrep", lambda e: e["assets"].update({"darwin-arm64": copy.deepcopy(e["assets"]["linux-x86_64"])})),
+                ("unknown platform", "jadx", lambda e: e["assets"].update({"windows": copy.deepcopy(e["assets"]["linux-x86_64"])})),
+                ("package url off Google", "android-sdk", lambda e: e["packages"]["emulator"].update(url="https://example.test/emulator.zip")),
+                ("sha1 shape", "android-sdk", lambda e: e["packages"]["emulator"].update(sha1="abc")),
+                ("sdk path", "android-sdk", lambda e: e["packages"]["emulator"].update(path="../emulator")),
+                ("licence hash", "android-sdk", lambda e: e.update(licence_sha256="x")),
+                ("licence ids", "android-sdk", lambda e: e.update(licences=[])),
+                ("terms address", "android-sdk", lambda e: e.update(terms="developer.android.com/studio/terms")),
+                ("into itself", "android-image-34", lambda e: e.update(into="android-image-34")),
+                ("into a docker entry", "android-image-34", lambda e: e.update(into="mobsf")),
+                ("links value", "node", lambda e: e.update(links="all")),
+                ("exec_dirs", "android-sdk", lambda e: e["packages"]["emulator"].update(exec_dirs=["../x"])),
+                ("unknown archive kind", "node", lambda e: e["assets"]["linux-x86_64"].update(archive="rar")),
+                ("into escapes", "jadx", lambda e: [a.update(into="../x") for a in e["assets"].values()])):
+            with self.assertRaises(provision.IntegrityError, msg=label):
+                provision.load_lock(edit(name, change))
+
+
+class ZipExtract(unittest.TestCase):
+    def setUp(self):
+        self.base = make_project(self, {})
+
+    def extract(self, data, name="x", max_members=100, max_bytes=10 ** 6, **kw):
+        archive = self.base / (name + ".zip")
+        archive.write_bytes(data)
+        dest = self.base / name
+        provision.safe_extract_zip(archive, dest, max_members, max_bytes, **kw)
+        return dest
+
+    def test_zip_extract_refuses_traversal_links_and_bombs(self):
+        symlink = make_zip({"tool/ok.txt": b"ok"})
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("tool/ok.txt", b"ok")
+            info = zipfile.ZipInfo("tool/link")
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            z.writestr(info, b"/etc/passwd")
+            symlink = buf.getvalue()
+        device = io.BytesIO()
+        with zipfile.ZipFile(device, "w") as z:
+            for name, kind in (("tool/null", stat.S_IFCHR), ("tool/disk", stat.S_IFBLK), ("tool/pipe", stat.S_IFIFO), ("tool/sock", stat.S_IFSOCK)):
+                info = zipfile.ZipInfo(name)
+                info.external_attr = (kind | 0o644) << 16
+                z.writestr(info, b"")
+        duplicate = io.BytesIO()
+        with zipfile.ZipFile(duplicate, "w") as z, self.assertWarns(UserWarning):
+            z.writestr("tool/a", b"1")
+            z.writestr("tool/a", b"2")
+        table = {
+            "dotdot": (make_zip({"../escape": b"x"}), {}),
+            "nested dotdot": (make_zip({"tool/../../escape": b"x"}), {}),
+            "absolute": (make_zip({"/abs/escape": b"x"}), {}),
+            "backslash": (make_zip({"tool\\..\\escape": b"x"}), {}),
+            "symlink entry": (symlink, {}),
+            "device entries": (device.getvalue(), {}),
+            "duplicate": (duplicate.getvalue(), {}),
+            "too many members": (make_zip({"t/%d" % n: b"x" for n in range(11)}), {"max_members": 10}),
+            "declared size over the cap": (make_zip({"t/big": b"x" * 5000}), {"max_bytes": 4000}),
+            "declared sizes add up over the cap": (make_zip({"t/a": b"x" * 3000, "t/b": b"x" * 3000}), {"max_bytes": 5000}),
+            "not a zip": (b"PK nothing", {}),
+        }
+        for label, (data, kw) in table.items():
+            with self.assertRaises(provision.IntegrityError, msg=label):
+                self.extract(data, name=label.replace(" ", "-"), **kw)
+            dest = self.base / label.replace(" ", "-")
+            self.assertEqual([p for p in dest.rglob("*") if p.is_file()] if dest.exists() else [], [], label)    # refused before any byte is written
+        self.assertFalse((self.base / "escape").exists())
+        self.assertFalse((self.base.parent / "escape").exists())
+
+    def test_a_size_that_lies_is_still_stopped(self):
+        data = bytearray(make_zip({"t/a": b"y" * 3000}))
+        # shrink the sizes the headers declare, as a bomb would: the cap must hold on what is written, and a lie is not extracted
+        for marker in (b"PK\x03\x04", b"PK\x01\x02"):
+            at = 0
+            while (at := bytes(data).find(marker, at)) != -1:
+                offset = at + (22 if marker == b"PK\x03\x04" else 24)
+                data[offset:offset + 4] = (10).to_bytes(4, "little")
+                at += 4
+        with self.assertRaises(provision.IntegrityError):
+            self.extract(bytes(data), max_bytes=100)
+
+    def test_zip_extract_keeps_exec_bits_only_under_bin(self):
+        dest = self.extract(make_zip({"tool/bin/run": (b"#!/bin/sh\n", 0o755), "tool/lib/helper": (b"x", 0o755),
+                                      "tool/data.txt": (b"d", 0o644), "tool/bin/notes": (b"n", 0o644), "tool/script": (b"s", 0o777)}))
+        mode = lambda rel: os.stat(dest / rel).st_mode & 0o7777
+        self.assertEqual(mode("tool/bin/run"), 0o755)
+        self.assertEqual(mode("tool/bin/notes"), 0o644)
+        self.assertEqual(mode("tool/lib/helper"), 0o644)           # the archive said executable; outside bin/ it is not kept
+        self.assertEqual(mode("tool/script"), 0o644)
+        self.assertEqual(mode("tool/data.txt"), 0o644)
+        dest = self.extract(make_zip({"platform-tools/adb": (b"elf", 0o4755), "platform-tools/lib/x": (b"x", 0o755)}), name="named",
+                            exec_dirs=("platform-tools",))
+        self.assertEqual(os.stat(dest / "platform-tools/adb").st_mode & 0o7777, 0o755)      # never setuid
+        self.assertEqual(os.stat(dest / "platform-tools/lib/x").st_mode & 0o7777, 0o755)
+
+    def test_a_zip_is_unpacked_with_its_folders_and_content(self):
+        dest = self.extract(make_zip({"a/b/c.txt": b"hello", "a/empty/": b""}))
+        self.assertEqual((dest / "a/b/c.txt").read_bytes(), b"hello")
+        self.assertTrue((dest / "a/empty").is_dir())
+
+    def test_an_extraction_folder_that_is_a_link_is_refused(self):
+        real = self.base / "real"
+        real.mkdir()
+        (self.base / "link").symlink_to(real)
+        archive = self.base / "a.zip"
+        archive.write_bytes(make_zip({"t/x": b"x"}))
+        with self.assertRaises(provision.IntegrityError):
+            provision.safe_extract_zip(archive, self.base / "link", 10, 1000)
+        self.assertEqual(list(real.iterdir()), [])
+
+
+class TarLinks(unittest.TestCase):
+    """A JDK or Node archive holds relative links: allowed only when the lock says `links: inside`, and only inside the folder."""
+
+    def setUp(self):
+        self.base = make_project(self, {})
+
+    def archive(self, *members):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for name, kind, link, body in members:
+                info = tarfile.TarInfo(name)
+                info.type = kind
+                info.linkname = link
+                info.size = len(body)
+                info.mode = 0o755 if kind == tarfile.DIRTYPE else 0o644
+                tar.addfile(info, io.BytesIO(body) if body else None)
+        return buf.getvalue()
+
+    def test_a_relative_link_inside_the_folder_is_made_when_allowed(self):
+        data = self.archive(("j", tarfile.DIRTYPE, "", b""), ("j/bin", tarfile.DIRTYPE, "", b""), ("j/lib", tarfile.DIRTYPE, "", b""),
+                            ("j/lib/real.js", tarfile.REGTYPE, "", b"js"), ("j/bin/npm", tarfile.SYMTYPE, "../lib/real.js", b""))
+        with self.assertRaises(provision.IntegrityError):                      # the default refuses every link
+            provision.safe_extract(data, self.base / "default")
+        provision.safe_extract(data, self.base / "allowed", links=True)
+        link = self.base / "allowed/j/bin/npm"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.read_bytes(), b"js")
+
+    def test_links_that_leave_the_folder_or_hide_one_are_refused(self):
+        for label, members in {
+                "absolute": [("j/l", tarfile.SYMTYPE, "/tmp/outside", b"")],
+                "dotdot": [("j/l", tarfile.SYMTYPE, "../../outside", b"")],
+                "dotdot at the root": [("l", tarfile.SYMTYPE, "..", b"")],
+                "chain through a link": [("j", tarfile.DIRTYPE, "", b""), ("j/up", tarfile.SYMTYPE, "..", b""),
+                                         ("j/up/up", tarfile.SYMTYPE, "..", b"")],
+                "a file written through a link": [("j", tarfile.DIRTYPE, "", b""), ("j/up", tarfile.SYMTYPE, "..", b""),
+                                                  ("j/up/up/escape.txt", tarfile.REGTYPE, "", b"x")],
+                "a hard link": [("j/h", tarfile.LNKTYPE, "other", b"")],
+                "a repeated name": [("j/a", tarfile.REGTYPE, "", b"1"), ("j/a", tarfile.SYMTYPE, "x", b"")]}.items():
+            dest = self.base / label.replace(" ", "-")
+            with self.assertRaises(provision.IntegrityError, msg=label):
+                provision.safe_extract(self.archive(*members), dest, links=True)
+            self.assertFalse((self.base / "outside").exists())
+            for path in (dest.rglob("*") if dest.exists() else []):
+                if path.is_symlink():
+                    self.assertTrue(os.path.realpath(path).startswith(os.path.realpath(dest)) or not path.exists(), (label, path))
+
+
+class AndroidSdkInstall(unittest.TestCase):
+    """The Google packages, installed from tiny stand-in zips: both checksums, the revision, the licence gate, the layout."""
+
+    def setUp(self):
+        self.tools_dir = make_project(self, {})
+        self.env = {"DEEP_QA_TOOLS_DIR": str(self.tools_dir), "PATH": os.defpath}
+        for stream in ("stdout", "stderr"):
+            patcher = mock.patch("sys." + stream, io.StringIO())
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.lock = copy.deepcopy(LOCK)
+        self.served = {}
+        self.fetched = []
+        self.xml = (LICENCE_XML % "Terms and Conditions\r\n\r\nThe stand-in licence.\r\n").encode()
+        for name in ("android-sdk", "android-image-34"):
+            for package, spec in self.lock["tools"][name]["packages"].items():
+                data = make_zip({GOOGLE_TOP[package] + "/source.properties": ("Pkg.Revision=%s\nPkg.Desc=stand-in\n" % spec["revision"]).encode(),
+                                 GOOGLE_TOP[package] + "/bin/tool": (b"#!/bin/sh\n", 0o755),
+                                 GOOGLE_TOP[package] + "/adb": (b"elf", 0o755)})
+                self.served[spec["url"]] = data
+                spec["sha256"], spec["sha1"] = hashlib.sha256(data).hexdigest(), hashlib.sha1(data).hexdigest()
+        self.reset_licence()
+        self.served[self.lock["tools"]["android-sdk"]["repository"]] = self.xml
+        self.runs = []
+
+    def reset_licence(self):
+        digest = provision.licence_digest(self.xml, ["android-sdk-license"])
+        for name in ("android-sdk", "android-image-34"):
+            self.lock["tools"][name]["licence_sha256"] = digest
+
+    def run_install(self, tool, *tail, runner=None):
+        def download(url, dest, limit):
+            self.fetched.append((url, limit))
+            dest.write_bytes(self.served[url])
+        def never(argv, **kw):
+            self.runs.append(list(argv))
+            return 0, "", ""
+        with mock.patch.object(provision, "DOWNLOAD", download), mock.patch.object(provision, "load_lock", lambda *a, **k: self.lock), \
+                mock.patch.object(provision, "RUNNER", runner or never):
+            return provision.main(["install", "--tool", tool, *tail], environ=self.env)
+
+    def files(self):
+        return [p for p in self.tools_dir.rglob("*") if p.is_file()]
+
+    def test_android_sdk_install_checks_both_checksums_and_the_revision(self):
+        self.assertEqual(self.run_install("android-sdk", "--yes"), 0)
+        root = provision.android_root("android-sdk", self.lock, self.env)
+        for package, spec in self.lock["tools"]["android-sdk"]["packages"].items():
+            self.assertEqual(provision._source_revision(root.joinpath(*spec["path"].split(";"))), spec["revision"], package)
+        self.assertTrue(provision._file_state("android-sdk", self.lock["tools"]["android-sdk"], self.lock, self.env)[0])
+        marker = json.loads((provision.install_dir("android-sdk", self.lock, self.env) / ".installed.json").read_text())
+        self.assertEqual(marker["licence_sha256"], self.lock["tools"]["android-sdk"]["licence_sha256"])
+        limits = {url: limit for url, limit in self.fetched}
+        self.assertEqual(limits[self.lock["tools"]["android-sdk"]["packages"]["system-image-35"]["url"]], 2 * 1024 ** 3)
+        self.assertEqual(os.stat(root / "platform-tools/adb").st_mode & 0o777, 0o755)        # the lock names the folder that may execute
+        self.assertEqual(os.stat(root / "cmdline-tools/latest/bin/tool").st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(root / "platforms/android-35/adb").st_mode & 0o777, 0o644)  # no exec_dirs there, and only bin/ is default
+        self.assertEqual([p.name for p in (root).iterdir() if p.name.startswith(".download")], [])     # the working folder is gone
+
+    def test_each_checksum_and_the_revision_are_checked_on_their_own(self):
+        spec = lambda: self.lock["tools"]["android-sdk"]["packages"]["emulator"]
+        for label, change in (("sha256", lambda: spec().update(sha256="0" * 64)),
+                              ("sha1", lambda: spec().update(sha1="0" * 40)),
+                              ("revision", lambda: spec().update(revision="9.9.9"))):
+            before = copy.deepcopy(spec())
+            change()
+            self.assertEqual(self.run_install("android-sdk", "--yes"), 5, label)
+            self.assertEqual(self.files(), [], label)                                     # nothing is left, not even the earlier packages
+            self.assertEqual([p for p in self.tools_dir.rglob("*")], [], label)
+            spec().update(before)
+        self.assertEqual(self.run_install("android-sdk", "--yes"), 0)
+
+    def test_a_changed_licence_text_is_refused(self):
+        self.served[self.lock["tools"]["android-sdk"]["repository"]] = (LICENCE_XML % "Terms and Conditions\n\nA different text.").encode()
+        self.assertEqual(self.run_install("android-sdk", "--yes"), 5)
+        self.assertEqual(self.files(), [])                                                 # nothing unpacked
+        self.assertEqual([url for url, _limit in self.fetched], [self.lock["tools"]["android-sdk"]["repository"]])   # no package was even fetched
+        self.assertIn("licence", sys.stderr.getvalue())
+
+    def test_a_missing_or_unsafe_licence_xml_is_refused(self):
+        for label, xml in (("no such licence", b'<sdk-repository><license id="other">t</license></sdk-repository>'),
+                           ("not xml", b"<<<"),
+                           ("entities", b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><x><license id="android-sdk-license">&a;</license></x>')):
+            self.served[self.lock["tools"]["android-sdk"]["repository"]] = xml
+            self.assertEqual(self.run_install("android-sdk", "--yes"), 5, label)
+            self.assertEqual(self.files(), [], label)
+
+    def test_the_licence_text_is_hashed_with_unix_line_ends_and_no_outer_blank_space(self):
+        a = provision.licence_digest((LICENCE_XML % "\n  Terms\r\n\r\nText.\r\n\n").encode(), ["android-sdk-license"])
+        b = provision.licence_digest((LICENCE_XML % "Terms\n\nText.").encode(), ["android-sdk-license"])
+        self.assertEqual(a, hashlib.sha256(b"Terms\n\nText.").hexdigest())
+        self.assertEqual(a, b)
+
+    def test_the_plan_shows_the_licence_and_exits_3_without_yes(self):         # the output Task 5 prints beside the price
+        self.assertEqual(self.run_install("android-sdk"), 3)
+        out = sys.stdout.getvalue()
+        entry = self.lock["tools"]["android-sdk"]
+        self.assertIn("licence: android-sdk-license", out)
+        self.assertIn("licence_sha256: %s" % entry["licence_sha256"], out)
+        self.assertIn("terms: https://developer.android.com/studio/terms", out)
+        self.assertIn("licence_text: the licence element android-sdk-license of %s" % entry["repository"], out)
+        self.assertIn("--yes is your agreement to the Android SDK terms", out)
+        self.assertIn("run again with --yes", out)
+        for package, spec in entry["packages"].items():
+            self.assertRegex(out, r"(?m)^  package: %s %s revision %s sha256 %s sha1 %s$" % (
+                re.escape(package), re.escape(spec["path"]), re.escape(spec["revision"]), spec["sha256"], spec["sha1"]))
+        self.assertEqual(self.fetched, [])                                                # a plan fetches nothing
+        self.assertEqual(self.files(), [])
+        self.assertEqual(self.runs, [])
+
+    def test_the_real_lock_plan_is_stable_and_parseable(self):
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            self.assertEqual(provision.main(["install", "--tool", "android-sdk"], environ=self.env), 3)
+        lines = out.getvalue().splitlines()
+        self.assertTrue(lines[0].startswith("would install android-sdk api35: download and unpack 6 Google packages"))
+        fields = dict(line.strip().split(": ", 1) for line in lines[1:] if line.startswith("  ") and not line.startswith("  package"))
+        self.assertEqual(fields, {"licence": "android-sdk-license", "licence_sha256": LOCK["tools"]["android-sdk"]["licence_sha256"],
+                                  "terms": "https://developer.android.com/studio/terms",
+                                  "licence_text": "the licence element android-sdk-license of https://dl.google.com/android/repository/repository2-3.xml"})
+        self.assertEqual(len([line for line in lines if line.startswith("  package: ")]), 6)
+        self.assertEqual(lines[-1], "run again with --yes once the human has agreed")
+
+    def test_the_installer_never_runs_sdkmanager_or_avdmanager(self):
+        # the pinned sdkmanager is a shim that downloads an unpinned Android CLI and spools usage metrics: nothing may start it
+        calls = []
+
+        def forbidden(argv, **kw):
+            calls.append(list(argv))
+            return 1, "", "no process may be started"
+        self.assertEqual(self.run_install("android-sdk", "--yes", runner=forbidden), 0)
+        self.assertEqual(self.run_install("android-image-34", "--yes", runner=forbidden), 0)
+        self.assertEqual(calls, [])
+        with mock.patch.object(subprocess_module(), "run", side_effect=AssertionError("no subprocess")), \
+                mock.patch.object(subprocess_module(), "Popen", side_effect=AssertionError("no subprocess")):
+            self.tools_dir_clear()
+            self.assertEqual(self.run_install("android-sdk", "--yes", runner=forbidden), 0)
+        root = provision.android_root("android-sdk", self.lock, self.env)
+        self.assertFalse((root / "licenses").exists())                                    # no licence hash file is written either
+        self.assertEqual(sorted(p.name for p in root.iterdir() if not p.name.startswith(".")),
+                         ["build-tools", "cmdline-tools", "emulator", "platform-tools", "platforms", "system-images"])
+        source = Path(provision.__file__).read_text(encoding="utf-8")
+        for needle in ('"sdkmanager"', '"avdmanager"', "'sdkmanager'", "--licenses"):
+            self.assertNotIn(needle, source)
+
+    def tools_dir_clear(self):
+        import shutil
+        for child in list(self.tools_dir.iterdir()):
+            shutil.rmtree(child) if child.is_dir() else child.unlink()
+
+    def test_the_recorded_sdkmanager_output_has_no_licence_prompt(self):
+        text = (FIXTURES / "android/sdkmanager-licenses-output.txt").read_text(encoding="utf-8")
+        self.assertIn("The --licenses option is no longer needed", text)
+        self.assertIn("sdkmanager) is deprecated", text)
+        self.assertNotRegex(text, r"Accept\?|\(y/N\)|Review licenses")
+        listed = (FIXTURES / "android/sdkmanager-list-installed-output.txt").read_text(encoding="utf-8")
+        self.assertIn("Downloading Android CLI", listed)                                  # the unpinned download that the plugin avoids
+        self.assertIn("Disable Android CLI metrics collection by using the --no-metrics flag", listed)
+        self.assertIn("platform-tools", listed)                                           # hand-unzipped packages are listed
+        for fixture in (text, listed):
+            self.assertNotRegex(fixture, r"/(root|home|tmp)/")                           # no path of the machine that recorded it
+
+    def test_install_paths_are_the_sdk_layout(self):
+        self.assertEqual(self.run_install("android-sdk", "--yes"), 0)
+        root = provision.android_root("android-sdk", self.lock, self.env)
+        self.assertEqual(root, provision.install_dir("android-sdk", self.lock, self.env))
+        for package, rel in (("cmdline-tools", "cmdline-tools/latest"), ("platform-tools", "platform-tools"), ("emulator", "emulator"),
+                             ("platform-35", "platforms/android-35"), ("build-tools-36.0.0", "build-tools/36.0.0"),
+                             ("system-image-35", "system-images/android-35/google_apis/x86_64")):
+            self.assertEqual(provision.sdk_package_dir("android-sdk", package, self.lock, self.env), root / rel)
+            self.assertTrue((root / rel / "source.properties").is_file(), rel)
+
+    def test_the_fallback_image_needs_the_sdk_and_lands_inside_its_folder(self):
+        self.assertEqual(self.run_install("android-image-34", "--yes"), 4)                # android-sdk is not installed yet
+        self.assertIn("android-sdk", sys.stderr.getvalue())
+        self.assertEqual(self.files(), [])
+        self.assertEqual(self.run_install("android-sdk", "--yes"), 0)
+        self.assertEqual(self.run_install("android-image-34", "--yes"), 0)
+        root = provision.android_root("android-sdk", self.lock, self.env)
+        self.assertTrue((root / "system-images/android-34/google_apis/x86_64/source.properties").is_file())
+        self.assertTrue((root / "system-images/android-35/google_apis/x86_64/source.properties").is_file())
+        self.assertEqual(provision.android_root("android-image-34", self.lock, self.env), root)
+        rows = {r["name"]: r for r in provision.status(self.lock, self.env, lambda argv, **kw: (1, "", ""))}
+        self.assertTrue(rows["android-sdk"]["installed"] and rows["android-image-34"]["installed"])
+        shutil_rm = __import__("shutil").rmtree
+        shutil_rm(root / "system-images/android-34")                                      # a package removed from disk is reported
+        rows = {r["name"]: r for r in provision.status(self.lock, self.env, lambda argv, **kw: (1, "", ""))}
+        self.assertFalse(rows["android-image-34"]["installed"])
+        self.assertTrue(rows["android-sdk"]["installed"])
+
+    def test_a_package_of_another_revision_makes_the_row_not_installed(self):
+        self.assertEqual(self.run_install("android-sdk", "--yes"), 0)
+        root = provision.android_root("android-sdk", self.lock, self.env)
+        (root / "emulator/source.properties").write_text("Pkg.Revision=1.0\n")
+        row = [r for r in provision.status(self.lock, self.env, lambda argv, **kw: (1, "", "")) if r["name"] == "android-sdk"][0]
+        self.assertFalse(row["installed"])
+        self.assertIn("emulator", row["detail"])
+        self.assertIn("pinned 37.3.10", row["detail"])
+
+    def test_only_linux_x86_64_installs_the_sdk(self):
+        with mock.patch.object(provision.platform, "system", lambda: "Darwin"), mock.patch.object(provision.platform, "machine", lambda: "arm64"):
+            self.assertEqual(self.run_install("android-sdk", "--yes"), 4)
+        self.assertIn("Linux x86_64", sys.stderr.getvalue())
+        self.assertEqual(self.files(), [])
+
+    def test_a_failed_download_leaves_nothing_and_exits_4(self):
+        def broken(url, dest, limit):
+            if url.endswith(".zip"):
+                dest.write_bytes(b"half")
+                raise OSError("connection reset")
+            dest.write_bytes(self.served[url])
+        with mock.patch.object(provision, "DOWNLOAD", broken), mock.patch.object(provision, "load_lock", lambda *a, **k: self.lock):
+            self.assertEqual(provision.main(["install", "--tool", "android-sdk", "--yes"], environ=self.env), 4)
+        self.assertEqual([p for p in self.tools_dir.rglob("*")], [])
+
+
+def subprocess_module():
+    import subprocess
+    return subprocess
+
+
+class MobileEnv(unittest.TestCase):
+    def test_mobile_env_points_inside_the_tools_folder(self):
+        base = make_project(self, {})
+        environ = {"DEEP_QA_TOOLS_DIR": str(base / "tools"), "HOME": str(base / "home"),
+                   "ANDROID_HOME": "/somewhere/own-sdk", "JAVA_HOME": "/somewhere/own-jdk", "ANDROID_SDK_ROOT": "/somewhere/old"}
+        env = provision.mobile_env(LOCK, environ)
+        tools_root = str(base / "tools")
+        for key in ("ANDROID_HOME", "JAVA_HOME", "ANDROID_AVD_HOME", "ANDROID_USER_HOME"):
+            self.assertTrue(env[key].startswith(tools_root + os.sep), key)
+        self.assertEqual(env["ANDROID_HOME"], str(provision.install_dir("android-sdk", LOCK, environ)))
+        self.assertTrue(env["JAVA_HOME"].endswith(JDK_DIR) or env["JAVA_HOME"].endswith("Contents/Home"))
+        self.assertTrue(Path(env["JAVA_HOME"], "bin").parts[-1] == "bin")
+        self.assertEqual(env["ANDROID_AVD_HOME"], str(Path(env["ANDROID_USER_HOME"]) / "avd"))
+        self.assertNotIn("own-sdk", " ".join(env.values()))                       # the user's own toolchain never wins here
+        self.assertNotIn("ANDROID_SDK_ROOT", env)                                   # deprecated by Google
+        self.assertNotIn(str(base / "home"), " ".join(env.values()))               # nothing in the user's home
+        self.assertEqual(env["DO_NOT_TRACK"], "1")
+        self.assertEqual(env["MAESTRO_CLI_NO_ANALYTICS"], "1")                      # any value disables it: never 0 or false
+        self.assertEqual(env["MAESTRO_DISABLE_UPDATE_CHECK"], "true")
+        self.assertEqual(env["MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED"], "true")
+        self.assertEqual(env["EXPO_NO_TELEMETRY"], "1")
+        self.assertEqual(env["SEMGREP_SEND_METRICS"], "off")
+        self.assertNotIn(env["MAESTRO_CLI_NO_ANALYTICS"].lower(), ("0", "false"))
+
+    def test_the_users_own_toolchain_is_read_separately_and_passes_the_install_allow_list(self):
+        self.assertEqual(provision.user_toolchain({"ANDROID_HOME": "/own/sdk", "JAVA_HOME": "/own/jdk", "PATH": "/bin"}),
+                         {"ANDROID_HOME": "/own/sdk", "JAVA_HOME": "/own/jdk"})
+        self.assertEqual(provision.user_toolchain({"ANDROID_HOME": "", "OTHER": "x"}), {})
+        passed = provision._env({"ANDROID_HOME": "/own/sdk", "JAVA_HOME": "/own/jdk", "ANDROID_SDK_ROOT": "/own/old", "AWS_SECRET_ACCESS_KEY": "s"})
+        self.assertEqual((passed["ANDROID_HOME"], passed["JAVA_HOME"]), ("/own/sdk", "/own/jdk"))
+        self.assertNotIn("ANDROID_SDK_ROOT", passed)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", passed)
+
+    def test_the_java_home_of_a_mac_is_inside_the_bundle(self):
+        base = make_project(self, {})
+        environ = {"DEEP_QA_TOOLS_DIR": str(base)}
+        with mock.patch.object(provision.platform, "system", lambda: "Darwin"), mock.patch.object(provision.platform, "machine", lambda: "arm64"):
+            home = provision.java_home(LOCK, environ)
+        self.assertTrue(str(home).endswith(JDK_DIR + "/Contents/Home"))
+
+
+class ReleaseZipsAndLinks(unittest.TestCase):
+    """The new release kinds through the real install path: a zip with a folder, a zip without one, a folder per platform."""
+
+    def setUp(self):
+        self.tools_dir = make_project(self, {})
+        self.env = {"DEEP_QA_TOOLS_DIR": str(self.tools_dir)}
+        for stream in ("stdout", "stderr"):
+            patcher = mock.patch("sys." + stream, io.StringIO())
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def install(self, lock, tool, data):
+        seen = []
+        def fake(url, dest, limit):
+            seen.append((url, limit))
+            dest.write_bytes(data)
+        with mock.patch.object(provision, "DOWNLOAD", fake), mock.patch.object(provision, "load_lock", lambda *a, **k: lock):
+            return provision.main(["install", "--tool", tool, "--yes"], environ=self.env), seen
+
+    def pin(self, tool, data):
+        lock = copy.deepcopy(LOCK)
+        for asset in lock["tools"][tool]["assets"].values():
+            asset["sha256"] = hashlib.sha256(data).hexdigest()
+        return lock
+
+    def test_maestro_is_a_zip_with_its_own_folder_and_a_raised_download_cap(self):
+        data = make_zip({"maestro/bin/maestro": (b"#!/bin/sh\n", 0o755), "maestro/lib/maestro.jar": (b"jar", 0o755)})
+        lock = self.pin("maestro", data)
+        code, seen = self.install(lock, "maestro", data)
+        self.assertEqual(code, 0)
+        self.assertEqual(seen[0][1], lock["tools"]["maestro"]["max_download_bytes"])
+        binary = provision.bin_path("maestro", "maestro", lock, self.env)
+        self.assertEqual(os.stat(binary).st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(binary.parent.parent / "lib/maestro.jar").st_mode & 0o777, 0o644)
+        self.assertEqual(provision.release_path("maestro", lock, self.env).name, "maestro")
+        for machine, system in (("arm64", "Darwin"), ("aarch64", "Linux")):             # one archive for every platform
+            with mock.patch.object(provision.platform, "system", lambda s=system: s), mock.patch.object(provision.platform, "machine", lambda m=machine: m):
+                self.assertEqual(provision._asset("maestro", lock["tools"]["maestro"])["path"], "maestro")
+
+    def test_jadx_unpacks_into_its_own_folder_because_the_zip_has_none(self):
+        data = make_zip({"bin/jadx": (b"#!/bin/sh\n", 0o755), "lib/jadx.jar": (b"jar", 0o644), "README.md": b"r"})
+        lock = self.pin("jadx", data)
+        self.assertEqual(self.install(lock, "jadx", data)[0], 0)
+        folder = provision.release_path("jadx", lock, self.env)
+        self.assertEqual(folder.name, "jadx-1.5.7")
+        self.assertTrue((folder / "README.md").is_file())
+        self.assertEqual(provision.bin_path("jadx", "jadx", lock, self.env), folder / "bin/jadx")
+        self.assertFalse((provision.install_dir("jadx", lock, self.env) / "bin").exists())    # not beside the marker
+
+    def test_the_jdk_is_a_folder_per_platform_with_relative_links_and_a_bin_for_each_platform(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for name, body, mode in ((JDK_DIR + "/bin/java", b"elf", 0o755), (JDK_DIR + "/legal/java.base/LICENSE", b"gpl", 0o644)):
+                info = tarfile.TarInfo(name)
+                info.size, info.mode = len(body), mode
+                tar.addfile(info, io.BytesIO(body))
+            link = tarfile.TarInfo(JDK_DIR + "/legal/java.xml/LICENSE")
+            link.type, link.linkname = tarfile.SYMTYPE, "../java.base/LICENSE"
+            tar.addfile(link)
+        data = buf.getvalue()
+        lock = self.pin("temurin-jdk", data)
+        self.assertEqual(self.install(lock, "temurin-jdk", data)[0], 0)
+        java = provision.bin_path("temurin-jdk", "java", lock, self.env)
+        self.assertEqual(java, provision.install_dir("temurin-jdk", lock, self.env) / JDK_DIR / "bin/java")
+        self.assertEqual(provision.java_home(lock, self.env), java.parent.parent)
+        self.assertTrue((java.parent.parent / "legal/java.xml/LICENSE").is_symlink())
+        lock["tools"]["temurin-jdk"].pop("links")                                         # without the lock's say-so the same archive is refused
+        self.tools_dir_clear()
+        self.assertEqual(self.install(lock, "temurin-jdk", data)[0], 5)
+        self.assertEqual([p for p in self.tools_dir.rglob("*") if p.is_file()], [])
+
+    def tools_dir_clear(self):
+        import shutil
+        for child in list(self.tools_dir.iterdir()):
+            shutil.rmtree(child) if child.is_dir() else child.unlink()
+
+    def test_a_tool_without_a_darwin_build_is_a_message_on_a_mac(self):
+        with mock.patch.object(provision.platform, "system", lambda: "Darwin"), mock.patch.object(provision.platform, "machine", lambda: "arm64"):
+            self.assertEqual(provision.platform_key(), "darwin-arm64")
+            self.assertEqual(provision.main(["install", "--tool", "temurin-jdk"], environ=self.env), 3)      # the JDK has a Mac build
+            self.assertEqual(provision.main(["install", "--tool", "cats"], environ=self.env), 4)             # CATS has not
+        self.assertIn("no release build is pinned for Darwin arm64", sys.stderr.getvalue())
+
+
+class PypiVenvFallback(unittest.TestCase):
+    def setUp(self):
+        self.tools_dir = make_project(self, {})
+        self.no_uv = dict({"DEEP_QA_TOOLS_DIR": str(self.tools_dir)}, PATH=str(self.tools_dir))
+        for stream in ("stdout", "stderr"):
+            patcher = mock.patch("sys." + stream, io.StringIO())
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_pypi_without_uv_uses_a_venv_when_the_python_matches(self):
+        calls = []
+
+        def runner(argv, *, env=None, cwd=None, timeout=600.0):
+            calls.append((list(argv), dict(env or {})))
+            if "venv" in argv and "-m" in argv:
+                Path(argv[-1]).mkdir(parents=True)
+            if argv[-2:-1] == ["-c"]:
+                return 0, "12.3.1\n", ""
+            return 0, "", ""
+        with mock.patch.object(provision, "RUNNER", runner), mock.patch.object(provision, "running_python", lambda: "3.12"):
+            self.assertEqual(provision.main(["install", "--tool", "mitmproxy", "--yes"], environ=self.no_uv), 0)
+        venv = provision.install_dir("mitmproxy", LOCK, self.no_uv) / ".venv"
+        self.assertEqual(calls[0][0], [sys.executable, "-I", "-m", "venv", str(venv)])
+        pip = calls[1][0]
+        self.assertEqual(pip[:5], [str(venv / "bin" / "python"), "-I", "-m", "pip", "install"])
+        for flag in ("--require-hashes", "--no-deps", "--disable-pip-version-check"):
+            self.assertIn(flag, pip)
+        self.assertEqual(pip[-2:], ["-r", str(provision.SKILL_DIR / "assets/pypi/mitmproxy.txt")])
+        cache = self.tools_dir / ".cache"
+        for argv, env in calls[:2]:                                                      # the same cache rules as the uv path
+            self.assertEqual(env["XDG_CACHE_HOME"], str(cache / "xdg"))
+            self.assertEqual(env["DO_NOT_TRACK"], "1")
+        marker = json.loads((provision.install_dir("mitmproxy", LOCK, self.no_uv) / ".installed.json").read_text())
+        self.assertEqual((marker["name"], marker["version"]), ("mitmproxy", "12.3.1"))
+
+    def test_a_python_that_does_not_match_is_a_clear_message_and_runs_nothing(self):
+        calls = []
+        with mock.patch.object(provision, "RUNNER", lambda argv, **kw: calls.append(argv) or (0, "", "")), \
+                mock.patch.object(provision, "running_python", lambda: "3.11"):
+            self.assertEqual(provision.main(["install", "--tool", "mobsfscan", "--yes"], environ=self.no_uv), 4)
+        err = sys.stderr.getvalue()
+        self.assertIn("3.11", err)
+        self.assertIn("3.12", err)
+        self.assertIn("uv", err)
+        self.assertEqual(calls, [])
+        self.assertEqual([p for p in self.tools_dir.rglob("*")], [])
+
+    def test_uv_is_preferred_when_it_is_there(self):
+        uv = self.tools_dir / "uv"
+        uv.write_text("#!/bin/sh\n")
+        uv.chmod(0o755)
+        calls = []
+        with mock.patch.object(provision, "RUNNER", lambda argv, **kw: calls.append(list(argv)) or (0, "12.3.1\n", "")), \
+                mock.patch.object(provision, "running_python", lambda: "3.12"):
+            provision.main(["install", "--tool", "mitmproxy", "--yes"], environ=self.no_uv)
+        self.assertEqual(calls[0][:2], [str(uv), "venv"])

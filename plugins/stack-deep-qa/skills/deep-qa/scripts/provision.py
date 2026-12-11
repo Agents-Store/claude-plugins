@@ -27,6 +27,8 @@ import stat
 import tarfile
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ElementTree
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,6 +50,9 @@ STATUS_SCHEMA = "deep-qa/provision-status@1"
 COPYLEFT = ("AGPL", "GPL", "LGPL")
 MAX_DOWNLOAD_BYTES = 314572800
 MAX_EXTRACT_BYTES = 1073741824
+MAX_DOWNLOAD_CEILING = 2 * 1024 ** 3     # what a lock entry may raise `max_download_bytes` to (a system image is 1.74 GB)
+MAX_EXTRACT_CEILING = 8 * 1024 ** 3      # what a lock entry may raise `max_extract_bytes` to (the API 34 image unpacks to 4.5 GB)
+MAX_LICENCE_XML_BYTES = 16 * 1024 ** 2   # Google's repository XML, read only for the text of the licence (about 0.5 MB)
 MAX_ARCHIVE_MEMBERS = 10000
 MAX_ARCHIVE_MEMBERS_CEILING = 100000    # what a lock entry may raise `max_members` to (the pinned Nuclei templates hold about 16000)
 MARKER = ".installed.json"
@@ -70,9 +75,22 @@ EXEC_TMPFS_OPTIONS = "rw,exec,nosuid,size=512m"       # only for a folder the ca
 # https://docs.docker.com/engine/network/port-publishing/#gateway-modes
 GATEWAY_ISOLATION = {"com.docker.network.bridge.gateway_mode_ipv4": "isolated",
                      "com.docker.network.bridge.gateway_mode_ipv6": "isolated"}
-SOURCES = ("npm", "playwright-browser", "pypi", "docker", "release")
+SOURCES = ("npm", "playwright-browser", "pypi", "docker", "release", "android-sdk")
 REQUIRED_KEYS = ("version", "source", "license", "surfaces", "class", "prerelease", "upstream")
-PLATFORM_KEYS = ("linux-x86_64", "linux-aarch64")
+PLATFORM_KEYS = ("linux-x86_64", "linux-aarch64", "darwin-arm64")
+REQUIRED_PLATFORMS = PLATFORM_KEYS[:2]          # every release entry has these; `darwin-arm64` is optional, and only for an entry that serves `ios`
+ANDROID_PLATFORM = "linux-x86_64"               # the SDK pieces are pinned for the leased Linux machine and this server alone
+ARCHIVE_KINDS = ("tar.gz", "zip")
+DEFAULT_EXEC_DIRS = ("bin",)                    # where a zip member keeps the exec bit its archive gives it
+TELEMETRY_OFF = {                               # Global Constraints of plan 4: every switch a mobile tool has
+    "DO_NOT_TRACK": "1",
+    "MAESTRO_CLI_NO_ANALYTICS": "1",            # any value disables it, even `0` or `false`: never write those
+    "MAESTRO_DISABLE_UPDATE_CHECK": "true",
+    "MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED": "true",
+    "EXPO_NO_TELEMETRY": "1",
+    "SEMGREP_SEND_METRICS": "off",              # mobsfscan runs Semgrep as a child process
+    "SEMGREP_ENABLE_VERSION_CHECK": "0",
+}
 
 _NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*", re.ASCII)
 _VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*", re.ASCII)
@@ -108,7 +126,8 @@ _SYSTEM_PATHS = tuple("/" + "/".join(parts) for parts in (("proc",), ("sys",), (
 _ENV_KEEP = frozenset((
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
     "XDG_DATA_HOME", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
-    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS"))
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+    "ANDROID_HOME", "JAVA_HOME"))      # the user's own toolchain passes the allow-list; only `build_app` on `local` may use it (see `user_toolchain`)
 _ENV_PREFIXES = ("DOCKER_", "UV_", "npm_config_", "NPM_CONFIG_", "PLAYWRIGHT_")
 
 Runner = Callable[..., Tuple[int, str, str]]
@@ -166,27 +185,83 @@ def load_lock(path: Path = LOCK_PATH) -> dict:
                                                 and _DIGEST_RE.fullmatch(str(entry.get("digest")))):
             raise IntegrityError("tools.lock.json: %s needs an image and a sha256 digest" % name)
         if entry["source"] == "release":
-            for key in PLATFORM_KEYS:
-                asset = (entry.get("assets") or {}).get(key)
-                if not isinstance(asset, dict) or not _SHA256_RE.fullmatch(str(asset.get("sha256"))):
-                    raise IntegrityError("tools.lock.json: %s has no sha256 asset for %s" % (name, key))
-            if "extract" in entry or "max_members" in entry:
-                _check_archive_entry(name, entry)
+            _check_release_entry(name, entry)
+        elif entry["source"] == "android-sdk":
+            _check_android_entry(name, entry, lock)
     return lock
 
 
+def _check_caps(name: str, entry: dict) -> None:
+    """`max_download_bytes` and `max_extract_bytes` (optional): whole numbers, above the default, at or below the ceilings."""
+    for key, default, ceiling in (("max_download_bytes", MAX_DOWNLOAD_BYTES, MAX_DOWNLOAD_CEILING),
+                                  ("max_extract_bytes", MAX_EXTRACT_BYTES, MAX_EXTRACT_CEILING)):
+        if key in entry:
+            value = entry[key]
+            if isinstance(value, bool) or not isinstance(value, int) or not default <= value <= ceiling:
+                raise IntegrityError("tools.lock.json: %s: %s is a whole number from %d to %d" % (name, key, default, ceiling))
+
+
+def _check_exec_dirs(name: str, value: object) -> None:
+    if not isinstance(value, list) or not 0 < len(value) <= 8 or not all(
+            isinstance(d, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,63}", d, re.ASCII) for d in value):
+        raise IntegrityError("tools.lock.json: %s: exec_dirs is a list of up to 8 folder names" % name)
+
+
+def _check_release_entry(name: str, entry: dict) -> None:
+    """A release entry: both Linux platforms pinned with a sha256 (`darwin-arm64` too when given, and only for an entry that
+    serves `ios`), the archive kinds known, the optional caps, folder names and links policy valid."""
+    assets = entry.get("assets")
+    if not isinstance(assets, dict):
+        raise IntegrityError("tools.lock.json: %s has no assets" % name)
+    for key in assets:
+        if key not in PLATFORM_KEYS:
+            raise IntegrityError("tools.lock.json: %s has an asset for the unknown platform %r" % (name, key))
+    if "darwin-arm64" in assets and "ios" not in entry["surfaces"]:
+        raise IntegrityError("tools.lock.json: %s pins darwin-arm64 but does not serve ios" % name)
+    for key in REQUIRED_PLATFORMS + (("darwin-arm64",) if "darwin-arm64" in assets else ()):
+        asset = assets.get(key)
+        if not isinstance(asset, dict) or not _SHA256_RE.fullmatch(str(asset.get("sha256"))):
+            raise IntegrityError("tools.lock.json: %s has no sha256 asset for %s" % (name, key))
+        if asset.get("archive") not in (None,) + ARCHIVE_KINDS:
+            raise IntegrityError("tools.lock.json: %s: unknown archive kind %r" % (name, asset.get("archive")))
+        if "into" in asset:
+            try:
+                _safe_relative(asset["into"])
+            except IntegrityError:
+                raise IntegrityError("tools.lock.json: %s: into is a folder name inside the install" % name) from None
+    _check_caps(name, entry)
+    if "exec_dirs" in entry:
+        _check_exec_dirs(name, entry["exec_dirs"])
+    if "links" in entry and entry["links"] != "inside":
+        raise IntegrityError("tools.lock.json: %s: links is \"inside\" or absent" % name)
+    if "folder" in entry and entry["folder"] is not True:
+        raise IntegrityError("tools.lock.json: %s: folder is true or absent" % name)
+    if entry.get("folder"):
+        for key, asset in assets.items():
+            try:
+                _safe_relative(asset.get("path"))
+            except IntegrityError:
+                raise IntegrityError("tools.lock.json: %s: a folder entry's path is a folder inside the archive" % name) from None
+            if asset.get("archive") not in ARCHIVE_KINDS:
+                raise IntegrityError("tools.lock.json: %s: a folder entry is an archive" % name)
+    if "extract" in entry or "max_members" in entry:
+        _check_archive_entry(name, entry)
+
+
 def _check_archive_entry(name: str, entry: dict) -> None:
-    """A release entry that is a platform-independent archive (`extract: true`, such as the Nuclei templates): it unpacks to a
-    folder, not a binary, and the one archive serves every platform, so both platform keys must name the same file, and that
-    file must be a tar.gz whose `path` is a folder of the archive. `max_members` may raise the member cap, up to a ceiling."""
+    """A release entry that is a platform-independent archive (`extract: true`, such as the Nuclei templates or Maestro): it
+    unpacks to a folder, not a binary, and the one archive serves every platform, so every platform key must name the same
+    file, and that file must be a tar.gz or a zip whose `path` is a folder of the archive. `max_members` may raise the member
+    cap, up to a ceiling."""
     if entry.get("extract") is not True:
         raise IntegrityError("tools.lock.json: %s: extract is true or absent" % name)
-    first, second = (entry["assets"][key] for key in PLATFORM_KEYS)
-    for key in ("url", "sha256", "archive", "path"):
-        if first.get(key) != second.get(key):
-            raise IntegrityError("tools.lock.json: %s: an extract entry has one archive for every platform (%s differs)" % (name, key))
-    if first.get("archive") != "tar.gz" or not isinstance(first.get("url"), str):
-        raise IntegrityError("tools.lock.json: %s: an extract entry is a tar.gz with a url" % name)
+    first, *others = (entry["assets"][key] for key in PLATFORM_KEYS if key in entry["assets"])
+    for other in others:
+        for key in ("url", "sha256", "archive", "path", "into"):
+            if first.get(key) != other.get(key):
+                raise IntegrityError("tools.lock.json: %s: an extract entry has one archive for every platform (%s differs)" % (name, key))
+    if first.get("archive") not in ARCHIVE_KINDS or not isinstance(first.get("url"), str):
+        raise IntegrityError("tools.lock.json: %s: an extract entry is a tar.gz or a zip with a url" % name)
     try:
         _safe_relative(first.get("path"))
     except IntegrityError:
@@ -195,6 +270,51 @@ def _check_archive_entry(name: str, entry: dict) -> None:
     if isinstance(limit, bool) or not isinstance(limit, int) or not MAX_ARCHIVE_MEMBERS <= limit <= MAX_ARCHIVE_MEMBERS_CEILING:
         raise IntegrityError("tools.lock.json: %s: max_members is a whole number from %d to %d"
                              % (name, MAX_ARCHIVE_MEMBERS, MAX_ARCHIVE_MEMBERS_CEILING))
+
+
+_SDK_PATH_RE = re.compile(r"[a-z0-9][a-z0-9._-]*(;[a-z0-9][a-z0-9._-]*)*", re.ASCII)
+_SHA1_RE = re.compile(r"[0-9a-f]{40}", re.ASCII)
+_REVISION_RE = re.compile(r"[0-9]+(\.[0-9]+){0,3}", re.ASCII)
+_LICENCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}", re.ASCII)
+
+
+def _check_android_entry(name: str, entry: dict, lock: dict) -> None:
+    """An `android-sdk` entry: Google's zips by url, each with the sha256 the lock computed and the vendor's sha1, the revision
+    its `source.properties` must say, and where it goes (`path` is the sdkmanager path; `;` is a folder separator). The licence
+    ids and the sha256 of their text are what a human agrees to with `--yes`. An entry with `into` adds packages to another
+    android-sdk entry's folder (the fallback system image)."""
+    packages = entry.get("packages")
+    if not isinstance(packages, dict) or not packages:
+        raise IntegrityError("tools.lock.json: %s has no packages" % name)
+    for pkg, spec in packages.items():
+        if not isinstance(pkg, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", pkg, re.ASCII):
+            raise IntegrityError("tools.lock.json: %s: bad package name %r" % (name, pkg))
+        if not isinstance(spec, dict):
+            raise IntegrityError("tools.lock.json: %s: package %s is not an object" % (name, pkg))
+        if not isinstance(spec.get("path"), str) or not _SDK_PATH_RE.fullmatch(spec["path"]):
+            raise IntegrityError("tools.lock.json: %s: package %s has a bad path" % (name, pkg))
+        if not _SHA256_RE.fullmatch(str(spec.get("sha256"))) or not _SHA1_RE.fullmatch(str(spec.get("sha1"))):
+            raise IntegrityError("tools.lock.json: %s: package %s needs a sha256 and a sha1" % (name, pkg))
+        if not _REVISION_RE.fullmatch(str(spec.get("revision"))):
+            raise IntegrityError("tools.lock.json: %s: package %s has a bad revision" % (name, pkg))
+        url = spec.get("url")
+        if not isinstance(url, str) or not url.startswith("https://dl.google.com/android/repository/"):
+            raise IntegrityError("tools.lock.json: %s: package %s is not downloaded from Google's repository" % (name, pkg))
+        if "exec_dirs" in spec:
+            _check_exec_dirs(name, spec["exec_dirs"])
+    ids = entry.get("licences")
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and _LICENCE_ID_RE.fullmatch(i) for i in ids):
+        raise IntegrityError("tools.lock.json: %s: licences is a list of licence ids" % name)
+    if not _SHA256_RE.fullmatch(str(entry.get("licence_sha256"))):
+        raise IntegrityError("tools.lock.json: %s: licence_sha256 is a sha256" % name)
+    for key in ("repository", "terms"):
+        if not isinstance(entry.get(key), str) or not entry[key].startswith("https://"):
+            raise IntegrityError("tools.lock.json: %s: %s is an https address" % (name, key))
+    _check_caps(name, entry)
+    if "into" in entry:
+        target = lock["tools"].get(entry["into"])
+        if not isinstance(target, dict) or target.get("source") != "android-sdk" or "into" in target or entry["into"] == name:
+            raise IntegrityError("tools.lock.json: %s: into names another android-sdk entry" % name)
 
 
 def _entry(name: str, lock: dict) -> dict:
@@ -224,6 +344,8 @@ def platform_key() -> str:
         return "linux-x86_64"
     if platform.system() == "Linux" and machine in ("aarch64", "arm64"):
         return "linux-aarch64"
+    if platform.system() == "Darwin" and machine in ("arm64", "aarch64"):
+        return "darwin-arm64"
     raise NotInstalled("no release build is pinned for %s %s" % (platform.system(), machine))
 
 
@@ -280,8 +402,14 @@ def _install_env(environ: Mapping[str, str], **extra: str) -> Dict[str, str]:
 
 
 def _asset(name: str, entry: dict) -> dict:
-    """The asset of this host's platform; an `extract` archive is the same for every platform, so any host takes it."""
-    return entry["assets"][PLATFORM_KEYS[0] if entry.get("extract") else platform_key()]
+    """The asset of this host's platform; an `extract` archive is the same for every platform, so any host takes it. NotInstalled
+    when the entry pins no build for this host (`darwin-arm64` is pinned only for the tools a Mac needs)."""
+    if entry.get("extract"):
+        return entry["assets"][PLATFORM_KEYS[0]]
+    key = platform_key()
+    if key not in entry["assets"]:
+        raise NotInstalled("no release build is pinned for %s %s" % (platform.system(), platform.machine().lower()))
+    return entry["assets"][key]
 
 
 def _safe_relative(value: object) -> str:
@@ -290,6 +418,38 @@ def _safe_relative(value: object) -> str:
     if any(part in ("", "..") for part in value.split("/")):
         raise IntegrityError("unsafe relative path in the lock file: %r" % (value,))
     return value
+
+
+def _is_folder(entry: dict) -> bool:
+    """A release entry whose `path` is a folder of the archive (an `extract` archive or a `folder` one), not a binary."""
+    return bool(entry.get("extract") or entry.get("folder"))
+
+
+def _source_revision(directory: Path) -> Optional[str]:
+    """`Pkg.Revision` of the `source.properties` that every Android SDK package carries, or None."""
+    try:
+        text = (directory / "source.properties").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("Pkg.Revision="):
+            return line.split("=", 1)[1].strip()
+    return None
+
+
+def android_root(name: str, lock: dict, environ: Mapping[str, str]) -> Path:
+    """The SDK folder an `android-sdk` entry fills: its own install folder, or the one of the entry its `into` names."""
+    entry = _entry(name, lock)
+    if entry["source"] != "android-sdk":
+        raise ValueError("%s is not an Android SDK entry" % name)
+    return install_dir(entry.get("into", name), lock, environ)
+
+
+def sdk_package_dir(name: str, package: str, lock: dict, environ: Mapping[str, str]) -> Path:
+    """Where one package of an `android-sdk` entry lives in the SDK layout: its sdkmanager path with `;` as a folder separator
+    (`cmdline-tools/latest`, `platforms/android-35`, `system-images/android-35/google_apis/x86_64`)."""
+    spec = _entry(name, lock)["packages"][package]
+    return android_root(name, lock, environ).joinpath(*spec["path"].split(";"))
 
 
 def _file_state(name: str, entry: dict, lock: dict, environ: Mapping[str, str]) -> Tuple[bool, str]:
@@ -307,7 +467,7 @@ def _file_state(name: str, entry: dict, lock: dict, environ: Mapping[str, str]) 
             if marker.get("sha256") != asset["sha256"]:
                 return False, "installed checksum differs from the pin"
             found = directory / _safe_relative(asset["path"])
-            if not (found.is_dir() if entry.get("extract") else found.is_file()):
+            if not (found.is_dir() if _is_folder(entry) else found.is_file()):
                 return False, "files missing"
         elif source == "npm":
             if not (directory / "node_modules").is_dir():
@@ -318,6 +478,15 @@ def _file_state(name: str, entry: dict, lock: dict, environ: Mapping[str, str]) 
         elif source == "playwright-browser":
             if not directory.is_dir() or not any(directory.glob("chromium*")):
                 return False, "files missing"
+        elif source == "android-sdk":
+            if marker.get("licence_sha256") != entry["licence_sha256"]:
+                return False, "installed under another licence text than the pin"
+            for package, spec in entry["packages"].items():
+                found_revision = _source_revision(sdk_package_dir(name, package, lock, environ))
+                if found_revision is None:
+                    return False, "%s missing" % package
+                if found_revision != spec["revision"]:
+                    return False, "%s is revision %s, pinned %s" % (package, found_revision[:20], spec["revision"])
     except (NotInstalled, IntegrityError) as exc:
         return False, str(exc)
     return True, "installed"
@@ -381,18 +550,21 @@ def status(lock: dict, environ: Mapping[str, str], runner: Runner, listed: Optio
 
 
 def bin_path(name: str, bin_name: str, lock: dict, environ: Mapping[str, str]) -> Path:
-    """The installed executable `bin_name` of an npm or Python tool; NotInstalled when it is not there."""
+    """The installed executable `bin_name` of an npm, Python or release (folder) tool; NotInstalled when it is not there."""
     entry = _entry(name, lock)
     bins = entry.get("bins")
-    if entry["source"] not in ("npm", "pypi") or not isinstance(bins, dict) or bin_name not in bins:
+    if entry["source"] not in ("npm", "pypi", "release") or not isinstance(bins, dict) or bin_name not in bins:
         raise ValueError("%s has no executable %r" % (name, bin_name))
     relative = bins[bin_name]
     if isinstance(relative, dict):
         relative = relative.get(platform_key())
+        if relative is None:
+            raise NotInstalled("%s: no %s is pinned for this platform" % (name, bin_name))
     ok, detail = _file_state(name, entry, lock, environ)
     if not ok:
         raise NotInstalled("%s: %s" % (name, detail))
-    path = install_dir(name, lock, environ) / _safe_relative(relative)
+    base = release_target(name, lock, environ) if entry["source"] == "release" else install_dir(name, lock, environ)
+    path = base / _safe_relative(relative)
     if not path.is_file():
         raise NotInstalled("%s: %s is missing" % (name, bin_name))
     return path
@@ -415,6 +587,40 @@ def release_path(name: str, lock: dict, environ: Mapping[str, str]) -> Path:
     if not ok:
         raise NotInstalled("%s: %s" % (name, detail))
     return release_target(name, lock, environ)
+
+
+def java_home(lock: dict, environ: Mapping[str, str]) -> Path:
+    """Where the pinned JDK's home is (`bin/java` is two levels below it), installed or not: inside the tools folder."""
+    entry = _entry("temurin-jdk", lock)
+    relative = entry["bins"]["java"]
+    if isinstance(relative, dict):
+        relative = relative.get(platform_key())
+        if relative is None:
+            raise NotInstalled("temurin-jdk: no JDK is pinned for this platform")
+    return (release_target("temurin-jdk", lock, environ) / _safe_relative(relative)).parent.parent
+
+
+ANDROID_STATE_FOLDER = ".android"        # inside the tools folder; a tool name never starts with a dot, so it cannot be an install
+
+
+def mobile_env(lock: dict, environ: Mapping[str, str]) -> Dict[str, str]:
+    """The environment a mobile tool runs with: `ANDROID_HOME` (the pinned SDK), `JAVA_HOME` (the pinned JDK),
+    `ANDROID_USER_HOME` and `ANDROID_AVD_HOME` (so the emulator and AVDs never touch the user's own `~/.android`), all inside the
+    tools folder, plus every telemetry switch of `TELEMETRY_OFF`. The user's own `ANDROID_HOME` and `JAVA_HOME` are not used here:
+    see `user_toolchain`. NotInstalled only on a platform with no pinned JDK."""
+    state = tools_dir(environ) / ANDROID_STATE_FOLDER
+    env = {"ANDROID_HOME": str(android_root("android-sdk", lock, environ)),
+           "JAVA_HOME": str(java_home(lock, environ)),
+           "ANDROID_USER_HOME": str(state),
+           "ANDROID_AVD_HOME": str(state / "avd")}
+    env.update(TELEMETRY_OFF)
+    return env
+
+
+def user_toolchain(environ: Mapping[str, str]) -> Dict[str, str]:
+    """The user's own `ANDROID_HOME` and `JAVA_HOME`, when set. Their versions are not pinned, so only `build_app` on a `local`
+    target may prefer them over `mobile_env`, and the doctor warns that they are in use."""
+    return {key: environ[key] for key in ("ANDROID_HOME", "JAVA_HOME") if environ.get(key)}
 
 
 # ---------------------------------------------------------------- the hardened container command
@@ -750,10 +956,14 @@ def _member_path(raw: str) -> Optional[Tuple[str, ...]]:
     return parts or None
 
 
-def safe_extract(data: bytes, dest: Path, max_members: int = MAX_ARCHIVE_MEMBERS) -> None:
+def safe_extract(data: bytes, dest: Path, max_members: int = MAX_ARCHIVE_MEMBERS, max_bytes: int = MAX_EXTRACT_BYTES,
+                 links: bool = False) -> None:
     """Unpack a tar.gz held in memory under `dest`; IntegrityError on an absolute or `..` name, a link, a device
-    or FIFO, a duplicate, or an archive that is too big (more than `max_members` members, which a lock entry may raise).
-    Modes are 0644 or 0755; nothing is setuid."""
+    or FIFO, a duplicate, or an archive that is too big (more than `max_members` members, which a lock entry may raise, or
+    more than `max_bytes` declared or written). Modes are 0644 or 0755; nothing is setuid. With `links=True` (the lock entry's
+    `"links": "inside"`: a JDK or Node archive holds relative links) a symbolic link is made after every file and folder is
+    written, so nothing is ever written through one, and only when it is relative and, resolved on the disk, stays inside `dest`;
+    hard links, devices and FIFOs are refused always."""
     dest = Path(dest)
     if dest.is_symlink():
         raise IntegrityError("the extraction folder is a link")
@@ -769,15 +979,21 @@ def safe_extract(data: bytes, dest: Path, max_members: int = MAX_ARCHIVE_MEMBERS
         if len(members) > max_members:
             raise IntegrityError("the archive has too many members")
         plan = []
+        symlinks = []
         declared = 0
         for member in members:
+            if links and member.issym():
+                parts = _member_path(member.name)
+                if parts is not None:
+                    symlinks.append((member, parts))
+                continue
             if not (member.isfile() or member.isdir()):
                 raise IntegrityError("the archive holds a link, device or FIFO")
             parts = _member_path(member.name)
             if parts is None:
                 continue
             declared += max(member.size, 0)
-            if declared > MAX_EXTRACT_BYTES:
+            if declared > max_bytes:
                 raise IntegrityError("the archive is too big")
             plan.append((member, parts))
         dest.mkdir(parents=True, exist_ok=True)
@@ -805,9 +1021,102 @@ def safe_extract(data: bytes, dest: Path, max_members: int = MAX_ARCHIVE_MEMBERS
                     if not chunk:
                         break
                     written += len(chunk)
-                    if written > MAX_EXTRACT_BYTES:
+                    if written > max_bytes:
                         raise IntegrityError("the archive is too big")
                     out.write(chunk)
+            os.chmod(str(target), mode)
+        for member, parts in symlinks:
+            _make_inside_link(root, member, parts)
+
+
+def _make_inside_link(root: str, member: tarfile.TarInfo, parts: Tuple[str, ...]) -> None:
+    """One relative symbolic link of an archive: refused when it is absolute, repeats a path, sits under a path that leaves
+    `root`, or (resolved by the file system, after it is made) points outside `root`; a refused link is not left behind."""
+    linkname = member.linkname
+    if not linkname or linkname.startswith("/") or "\\" in linkname or "\x00" in linkname:
+        raise IntegrityError("the archive holds a link that is not relative")
+    link = Path(root).joinpath(*parts)
+    if os.path.commonpath([root, os.path.realpath(link.parent)]) != root:
+        raise IntegrityError("an archive link leaves the extraction folder")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.symlink(linkname, str(link))
+    except FileExistsError:
+        raise IntegrityError("the archive repeats a member") from None
+    resolved = os.path.realpath(str(link))
+    if os.path.commonpath([root, resolved]) != root:
+        os.unlink(str(link))
+        raise IntegrityError("an archive link points outside the extraction folder")
+
+
+def safe_extract_zip(path: Path, dest: Path, max_members: int, max_bytes: int,
+                     exec_dirs: Sequence[str] = DEFAULT_EXEC_DIRS) -> None:
+    """Unpack the zip file `path` under `dest`; IntegrityError on an absolute, `..` or backslash name, a symbolic link, a
+    device, FIFO or any other entry that is not a plain file or folder, a duplicate, more than `max_members` members, sizes
+    that declare more than `max_bytes`, or more bytes written than `max_bytes` (a size in the archive may lie). A file keeps the exec
+    bit its archive gives it only when it sits under a folder named in `exec_dirs` (default `bin`); every other file is 0644,
+    nothing is setuid. Links are never accepted, whatever the lock says."""
+    dest = Path(dest)
+    if dest.is_symlink():
+        raise IntegrityError("the extraction folder is a link")
+    try:
+        archive = zipfile.ZipFile(str(path))
+    except (zipfile.BadZipFile, OSError, EOFError, NotImplementedError) as exc:
+        raise IntegrityError("the archive cannot be read: %s" % type(exc).__name__) from None
+    with archive:
+        infos = archive.infolist()
+        if len(infos) > max_members:
+            raise IntegrityError("the archive has too many members")
+        plan = []
+        seen = set()
+        declared = 0
+        for info in infos:
+            raw = info.filename
+            parts = _member_path(raw)
+            if parts is None:
+                continue
+            kind = stat.S_IFMT((info.external_attr >> 16) & 0xFFFF)
+            if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+                raise IntegrityError("the archive holds a link, device or FIFO")
+            if info.flag_bits & 0x1:
+                raise IntegrityError("the archive is encrypted")
+            if parts in seen:
+                raise IntegrityError("the archive repeats a member")
+            seen.add(parts)
+            is_dir = raw.endswith("/") or kind == stat.S_IFDIR
+            declared += 0 if is_dir else max(info.file_size, 0)
+            if declared > max_bytes:
+                raise IntegrityError("the archive is too big")
+            plan.append((info, parts, is_dir))
+        dest.mkdir(parents=True, exist_ok=True)
+        root = os.path.realpath(dest)
+        written = 0
+        for info, parts, is_dir in plan:
+            target = Path(root).joinpath(*parts)
+            if os.path.commonpath([root, os.path.realpath(target.parent)]) != root:
+                raise IntegrityError("an archive member leaves the extraction folder")
+            if is_dir:
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            executable = bool((info.external_attr >> 16) & stat.S_IXUSR) and any(p in exec_dirs for p in parts[:-1])
+            mode = 0o755 if executable else 0o644
+            try:
+                fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+            except FileExistsError:
+                raise IntegrityError("the archive repeats a member") from None
+            try:
+                with archive.open(info) as source, os.fdopen(fd, "wb") as out:
+                    while True:
+                        chunk = source.read(1 << 20)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > max_bytes:
+                            raise IntegrityError("the archive is too big")
+                        out.write(chunk)
+            except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, NotImplementedError) as exc:
+                raise IntegrityError("the archive member cannot be read: %s" % type(exc).__name__) from None
             os.chmod(str(target), mode)
 
 
@@ -838,7 +1147,17 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _sha1_file(path: Path) -> str:
+    digest = hashlib.sha1(usedforsecurity=False)      # the vendor publishes sha1 only; it is a cross-check beside our sha256
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _plan(name: str, entry: dict) -> str:
+    """What `install` would do. The first line is one sentence; an `android-sdk` entry adds `  key: value` lines (the licence
+    plan that `lease.py create` prints beside the price): `licence`, `licence_sha256`, `terms` (the page a human reads), `licence_text` (the text that the hash covers), then one `package` line each."""
     source = entry["source"]
     if source == "docker":
         return "docker pull %s@%s" % (entry["image"], entry["digest"])
@@ -850,6 +1169,17 @@ def _plan(name: str, entry: dict) -> str:
     if source == "playwright-browser":
         return "playwright install %s (browser download by the pinned Playwright, needs %s)" % (
             entry["browser"], entry["requires"])
+    if source == "android-sdk":
+        lines = ["download and unpack %d Google packages (checksums below; sdkmanager is never run). "
+                 "--yes is your agreement to the Android SDK terms:" % len(entry["packages"]),
+                 "  licence: %s" % ", ".join(entry["licences"]),
+                 "  licence_sha256: %s" % entry["licence_sha256"],
+                 "  terms: %s" % entry["terms"],
+                 "  licence_text: the licence element %s of %s" % (entry["licences"][0], entry["repository"])]
+        for package, spec in entry["packages"].items():
+            lines.append("  package: %s %s revision %s sha256 %s sha1 %s" % (
+                package, spec["path"], spec["revision"], spec["sha256"], spec["sha1"]))
+        return "\n".join(lines)
     return "download %s (sha256 %s)" % (_asset(name, entry)["url"], _asset(name, entry)["sha256"])
 
 
@@ -918,25 +1248,44 @@ def _install_browser(name: str, entry: dict, lock: dict, environ: Mapping[str, s
     return 0
 
 
-def _install_pypi(name: str, entry: dict, lock: dict, environ: Mapping[str, str], runner: Runner) -> int:
+def running_python() -> str:
+    """major.minor of the interpreter that runs this script, such as `3.12` (a seam: the venv fallback needs the pinned one)."""
+    return "%d.%d" % tuple(sys.version_info[:2])
+
+
+def _venv_steps(name: str, entry: dict, environ: Mapping[str, str], venv: Path, requirements: Path) -> Optional[List[List[str]]]:
+    """The two commands that build the virtual environment: uv's when `uv` is on the PATH; else, when the running interpreter is
+    the entry's `python` (major.minor), the standard library's `venv` and `pip --require-hashes` (a leased machine has no uv).
+    None, after a message that says what to do, when neither can be done."""
     uv = shutil.which("uv", path=environ.get("PATH", os.defpath))
-    if uv is None:
-        _warn("uv is not installed: install it from https://docs.astral.sh/uv/ and retry")
-        return 4
+    if uv is not None:
+        return [[uv, "venv", "--python", entry["python"], str(venv)],
+                [uv, "pip", "install", "--python", str(venv / "bin" / "python"), "--require-hashes", "--no-deps",
+                 "-r", str(requirements)]]
+    running = running_python()
+    if running != entry["python"]:
+        _warn("%s: uv is not installed and this Python is %s, not the pinned %s: install uv from https://docs.astral.sh/uv/ "
+              "or run provision.py with python%s" % (name, running, entry["python"], entry["python"]))
+        return None
+    python = str(venv / "bin" / "python")
+    return [[sys.executable, "-I", "-m", "venv", str(venv)],
+            [python, "-I", "-m", "pip", "install", "--require-hashes", "--no-deps", "--disable-pip-version-check",
+             "--no-input", "-r", str(requirements)]]
+
+
+def _install_pypi(name: str, entry: dict, lock: dict, environ: Mapping[str, str], runner: Runner) -> int:
     directory = install_dir(name, lock, environ)
-    directory.mkdir(parents=True, exist_ok=True)
     venv = directory / ".venv"
     requirements = SKILL_DIR / _safe_relative(entry["requirements"])
+    steps = _venv_steps(name, entry, environ, venv, requirements)
+    if steps is None:
+        return 4
+    directory.mkdir(parents=True, exist_ok=True)
     env = _install_env(environ)
-    steps = (
-        [uv, "venv", "--python", entry["python"], str(venv)],
-        [uv, "pip", "install", "--python", str(venv / "bin" / "python"), "--require-hashes", "--no-deps",
-         "-r", str(requirements)],
-    )
     for argv in steps:
         code, _out, err = runner(argv, env=env, cwd=str(directory), timeout=1800.0)
         if code != 0:
-            _warn("%s failed: %s" % (" ".join(argv[1:3]), err.strip()[-300:]))
+            _warn("%s failed: %s" % (" ".join(Path(argv[0]).name.split() + argv[1:3]), err.strip()[-300:]))
             _discard(directory)
             return 4
     code, out, _err = runner([str(venv / "bin" / "python"), "-I", "-c",
@@ -949,15 +1298,20 @@ def _install_pypi(name: str, entry: dict, lock: dict, environ: Mapping[str, str]
     return 0
 
 
+def _entry_caps(entry: dict) -> Tuple[int, int]:
+    return entry.get("max_download_bytes", MAX_DOWNLOAD_BYTES), entry.get("max_extract_bytes", MAX_EXTRACT_BYTES)
+
+
 def _install_release(name: str, entry: dict, lock: dict, environ: Mapping[str, str]) -> int:
     asset = _asset(name, entry)
     relative = _safe_relative(asset["path"])
     directory = install_dir(name, lock, environ)
     directory.mkdir(parents=True, exist_ok=True)
     temp = directory / ".download"
+    max_download, max_extract = _entry_caps(entry)
     try:
         try:
-            DOWNLOAD(asset["url"], temp, MAX_DOWNLOAD_BYTES)
+            DOWNLOAD(asset["url"], temp, max_download)
         except IntegrityError:
             raise
         except (OSError, ValueError, urllib.error.URLError) as exc:
@@ -967,15 +1321,21 @@ def _install_release(name: str, entry: dict, lock: dict, environ: Mapping[str, s
         found = _sha256_file(temp)
         if found != asset["sha256"]:
             raise IntegrityError("%s: checksum %s does not match the pin" % (name, found))
+        limit = entry.get("max_members", MAX_ARCHIVE_MEMBERS)
+        # an archive without a folder of its own unpacks into the folder the asset names (`into`), never beside the marker
+        target = directory / _safe_relative(asset["into"]) if "into" in asset else directory
         if asset.get("archive") == "tar.gz":
-            safe_extract(temp.read_bytes(), directory, entry.get("max_members", MAX_ARCHIVE_MEMBERS))
+            safe_extract(temp.read_bytes(), target, limit, max_extract, links=entry.get("links") == "inside")
+            temp.unlink()
+        elif asset.get("archive") == "zip":
+            safe_extract_zip(temp, target, limit, max_extract, tuple(entry.get("exec_dirs", DEFAULT_EXEC_DIRS)))
             temp.unlink()
         elif asset.get("archive") is None:
             os.replace(str(temp), str(directory / relative))
         else:
             raise IntegrityError("unknown archive kind %r" % (asset.get("archive"),))
         binary = directory / relative
-        if entry.get("extract"):
+        if _is_folder(entry):
             if not binary.is_dir():
                 raise IntegrityError("%s: the folder %s is not in the download" % (name, relative))
         else:
@@ -987,6 +1347,114 @@ def _install_release(name: str, entry: dict, lock: dict, environ: Mapping[str, s
         _discard(directory)
         raise
     return 0
+
+
+def licence_digest(xml: bytes, ids: Sequence[str]) -> str:
+    """The sha256 of the text of the licences `ids` in Google's repository XML: each text with line ends as `\\n` and the outer
+    blank space removed, joined with a line end in the order of `ids`. IntegrityError when the XML cannot be read (it is
+    parsed only when it names no DOCTYPE or entity) or has no such licence."""
+    if b"<!DOCTYPE" in xml or b"<!ENTITY" in xml:
+        raise IntegrityError("the repository XML declares entities")
+    try:
+        root = ElementTree.fromstring(xml)
+    except ElementTree.ParseError:
+        raise IntegrityError("the repository XML cannot be read") from None
+    texts = {}
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1] == "license" and element.get("id") in ids and element.text:
+            texts.setdefault(element.get("id"), element.text.replace("\r\n", "\n").replace("\r", "\n").strip())
+    missing = [i for i in ids if i not in texts]
+    if missing:
+        raise IntegrityError("the repository XML has no licence %s" % ", ".join(missing))
+    return hashlib.sha256("\n".join(texts[i] for i in ids).encode("utf-8")).hexdigest()
+
+
+def _check_licence(name: str, entry: dict, work: Path) -> None:
+    """Fetch Google's repository XML and refuse (IntegrityError) unless the licence texts hash to the pinned `licence_sha256`.
+    Runs before any package is downloaded or unpacked: a changed text means the human agreed to other terms."""
+    xml = work / "repository.xml"
+    DOWNLOAD(entry["repository"], xml, MAX_LICENCE_XML_BYTES)
+    found = licence_digest(xml.read_bytes(), entry["licences"])
+    xml.unlink()
+    if found != entry["licence_sha256"]:
+        raise IntegrityError("%s: the licence text %s differs from the one the pin was agreed on" % (name, found[:16]))
+
+
+def _single_folder(stage: Path) -> Path:
+    children = list(stage.iterdir())
+    if len(children) != 1 or not children[0].is_dir() or children[0].is_symlink():
+        raise IntegrityError("a Google package is one folder")
+    return children[0]
+
+
+def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[str, str]) -> int:
+    """Download, verify and unpack the pinned Google packages into the SDK layout. No `sdkmanager`, `avdmanager` or `android`
+    is ever run: the pinned sdkmanager (cmdline-tools 24.0) is a shim that downloads an unpinned Android CLI and spools usage
+    metrics. Order: the licence text is checked first; each package is downloaded, both checksums compared, unpacked into a
+    new empty folder, its `Pkg.Revision` compared; only then is it moved into place. A failure removes what this run put in
+    place (the whole install folder for an entry of its own)."""
+    if platform_key() != ANDROID_PLATFORM:
+        raise NotInstalled("the Android SDK pieces are pinned for Linux x86_64 only")
+    parent = entry.get("into")
+    if parent is not None:
+        ok, detail = _file_state(parent, _entry(parent, lock), lock, environ)
+        if not ok:
+            raise NotInstalled("%s needs %s: run provision.py install --tool %s --yes first (%s)" % (name, parent, parent, detail))
+    root = android_root(name, lock, environ)
+    directory = install_dir(name, lock, environ)
+    directory.mkdir(parents=True, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True)
+    work = root / (".download-%s" % name)
+    work.mkdir(parents=True, exist_ok=True)
+    max_download, max_extract = _entry_caps(entry)
+    placed: List[Path] = []
+    try:
+        _check_licence(name, entry, work)
+        for package, spec in entry["packages"].items():
+            archive = work / ("%s.zip" % package)
+            try:
+                DOWNLOAD(spec["url"], archive, max_download)
+            except IntegrityError:
+                raise
+            except (OSError, ValueError, urllib.error.URLError) as exc:
+                _warn("download failed: %s" % type(exc).__name__)
+                _cleanup_android(directory, work, placed, parent is None)
+                return 4
+            for kind, found, wanted in (("sha256", _sha256_file(archive), spec["sha256"]), ("sha1", _sha1_file(archive), spec["sha1"])):
+                if found != wanted:
+                    raise IntegrityError("%s: %s %s does not match the pin (%s)" % (package, kind, found[:16], wanted[:16]))
+            stage = work / ("stage-%s" % package)
+            stage.mkdir()
+            safe_extract_zip(archive, stage, MAX_ARCHIVE_MEMBERS_CEILING, max_extract, tuple(spec.get("exec_dirs", DEFAULT_EXEC_DIRS)))
+            archive.unlink()
+            top = _single_folder(stage)
+            revision = _source_revision(top)
+            if revision != spec["revision"]:
+                raise IntegrityError("%s: Pkg.Revision is %s, pinned %s" % (package, str(revision)[:20], spec["revision"]))
+            final = root.joinpath(*spec["path"].split(";"))
+            if final.exists() or final.is_symlink():
+                shutil.rmtree(final) if final.is_dir() and not final.is_symlink() else final.unlink()
+            final.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(str(top), str(final))
+            placed.append(final)
+            shutil.rmtree(stage, ignore_errors=True)
+        _write_marker(directory, name, entry, licences=",".join(entry["licences"]), licence_sha256=entry["licence_sha256"],
+                      packages=",".join("%s=%s" % (p, s["revision"]) for p, s in entry["packages"].items()))
+    except BaseException:
+        _cleanup_android(directory, work, placed, parent is None)
+        raise
+    shutil.rmtree(work, ignore_errors=True)
+    return 0
+
+
+def _cleanup_android(directory: Path, work: Path, placed: Sequence[Path], own_folder: bool) -> None:
+    shutil.rmtree(work, ignore_errors=True)
+    if own_folder:
+        _discard(directory)
+        return
+    for folder in placed:
+        shutil.rmtree(folder, ignore_errors=True)
+    _discard(directory)
 
 
 def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, yes: bool) -> int:
@@ -1015,6 +1483,8 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
             code = _install_browser(name, entry, lock, environ, runner)
         elif source == "pypi":
             code = _install_pypi(name, entry, lock, environ, runner)
+        elif source == "android-sdk":
+            code = _install_android_sdk(name, entry, lock, environ)
         else:
             code = _install_release(name, entry, lock, environ)
     except NotInstalled as exc:
@@ -1070,8 +1540,15 @@ def _cmd_which(args: argparse.Namespace, lock: dict, environ: Mapping[str, str])
             if not ok:
                 raise NotInstalled("%s: %s" % (args.tool, detail))
             _say(image_ref(args.tool, lock))
+        elif entry["source"] == "release" and args.bin:
+            _say(str(bin_path(args.tool, args.bin, lock, environ)))
         elif entry["source"] == "release":
             _say(str(release_path(args.tool, lock, environ)))
+        elif entry["source"] == "android-sdk":
+            ok, detail = _file_state(args.tool, entry, lock, environ)
+            if not ok:
+                raise NotInstalled("%s: %s" % (args.tool, detail))
+            _say(str(android_root(args.tool, lock, environ)))
         elif entry["source"] == "playwright-browser":
             ok, detail = _file_state(args.tool, entry, lock, environ)
             if not ok:

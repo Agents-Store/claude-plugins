@@ -45,9 +45,19 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" which --tool web-node --bin p
 | `squid` | image digest | image tag `ubuntu/squid:7.2-26.04` (the binary inside reports Squid 7.7) | GPL-2.0-or-later | the per-run egress allow-list proxy |
 | `opengrep` | release binary, sha256 | 2.1.0 | LGPL-2.1 | static rules |
 | `cats` | release archive, sha256 | 15.6.0 | Apache-2.0 | API fuzzing, class `active-scan` |
+| `android-sdk` | six Google zips, sha256 and sha1 | api35: cmdline-tools 24.0, platform-tools 37.0.3, emulator 37.3.10, platform 35 r02, build-tools 36.0.0, image android-35 `google_apis` x86_64 r09 | Android SDK License Agreement | the Android SDK folder (`ANDROID_HOME`); Linux x86_64 only |
+| `android-image-34` | one Google zip, sha256 and sha1 | image android-34 `google_apis` x86_64 r14 | Android SDK License Agreement | the fallback image; unpacked into the folder of `android-sdk`, which must be installed first |
+| `temurin-jdk` | release archive per platform, sha256 | 17.0.21.1_2 | GPL-2.0 with Classpath Exception | `JAVA_HOME` for Maestro, jadx and Gradle |
+| `node` | release archive per platform, sha256 | 24.24.0 (LTS) | MIT | Node for the Expo build of a demo app |
+| `maestro` | release zip, sha256 | 2.13.0 | Apache-2.0 | mobile UI flows, class `mutate` |
+| `jadx` | release zip, sha256 | 1.5.7 | Apache-2.0 | decompiling an APK |
+| `mobsfscan` | uv or venv, hashed requirements | 1.2.0 on Python 3.12 | LGPL-3.0 | mobile source scan (runs Semgrep, which must be first on `PATH`) |
+| `mobsf` | image digest | 4.7.1 | GPL-3.0 | mobile static analysis, offline; 6 GB and 2 CPUs |
+| `mitmproxy` | uv or venv, hashed requirements | 12.3.1 on Python 3.12 | MIT | capturing an app's traffic, class `observe` |
 
 AGPL, GPL and LGPL tools (TruffleHog, Opengrep and Squid) run only as downloaded processes or images; Squid only as an image. Nothing of theirs is
-committed to the plugin, and the committed asset folders hold lockfiles and a requirements file only.
+committed to the plugin, and the committed asset folders hold lockfiles and requirements files only. MobSF (GPL-3.0) is
+an image only; mobsfscan (LGPL-3.0) is a hash-pinned package of a virtual environment that is never committed.
 
 ## How each source is installed and checked
 
@@ -57,12 +67,35 @@ committed to the plugin, and the committed asset folders hold lockfiles and a re
 - Playwright browser: `playwright install chromium` with `PLAYWRIGHT_BROWSERS_PATH` set to the entry's own install
   folder. The pinned Playwright decides which Chromium build that is.
 - Python: `uv venv --python 3.12`, then `uv pip install --require-hashes --no-deps -r <requirements>`; the installed
-  version is read back. Without uv the install exits 4.
+  version is read back. Without uv, when the interpreter that runs `provision.py` is the entry's `python` (major.minor),
+  `python3 -m venv` and `pip install --require-hashes --no-deps -r <requirements>` do the same (a leased machine has no uv); with
+  another interpreter the install says so and exits 4. The two requirement sets of the mobile tools come from
+  `uv pip compile --python-version 3.12 --generate-hashes --universal --no-header` and install with `--only-binary :all:` as well in a
+  scratch check: no source build runs.
 - Image: `docker pull <image>@<index digest>`, then `docker image inspect` must list that digest in `RepoDigests`
   (exit 5 otherwise). `docker run` always uses `--pull never`, so a missing image fails instead of fetching.
-- Release binary: HTTPS only, at most 300 MiB, sha256 compared with the pin. On a mismatch the download and its
-  folder are deleted and the install exits 5. Archives go through `safe_extract`, which refuses absolute names,
-  `..`, links, devices, FIFOs and repeated members.
+- Release binary: HTTPS only, at most 300 MiB (an entry may raise `max_download_bytes` to 2 GiB and `max_extract_bytes`
+  to 8 GiB; Maestro's zip is 350 MB), sha256 compared with the pin. On a mismatch the download and its
+  folder are deleted and the install exits 5. A tar.gz goes through `safe_extract`, a zip through `safe_extract_zip`; both refuse
+  absolute names, `..`, devices, FIFOs, repeated members and archives over the caps (the zip also counts the bytes it writes). A zip
+  keeps the exec bit its archive gives a file only under a folder named in `exec_dirs` (default `bin`), and never accepts a link.
+  A tar.gz accepts relative symbolic links only when the entry says `"links": "inside"` (the JDK and Node archives hold some): they
+  are made after every file, and one that points outside the folder, resolved on the disk, refuses the archive. A zip without a
+  folder of its own unpacks into the folder the asset's `into` names. `darwin-arm64` assets exist only for tools that serve `ios`.
+- Android SDK (`android-sdk`, `android-image-34`): the plan, without `--yes`, lists the licence ids, `licence_sha256`, the
+  address of the terms (`https://developer.android.com/studio/terms`), where the hashed licence text is (the licence element of Google's repository XML) and one `package:` line each (path, revision, sha256, sha1) and exits 3; `lease.py create` prints it beside
+  the price. With `--yes` the installer first fetches Google's repository XML and compares the sha256 of the licence text with
+  `licence_sha256` (exit 5, nothing unpacked, when it differs); then, for each package, downloads the zip, compares the sha256
+  the lock computed and Google's sha1, unpacks it into a new empty folder, compares `Pkg.Revision` of its `source.properties`
+  with the lock, and moves it into the SDK layout (the sdkmanager path with `;` as a folder separator: `cmdline-tools/latest`,
+  `platform-tools`, `emulator`, `platforms/android-35`, `build-tools/36.0.0`, `system-images/android-35/google_apis/x86_64`).
+  A failure removes what this run put in place.
+- `provision.mobile_env(lock, environ)` gives a mobile tool `ANDROID_HOME`, `JAVA_HOME`, `ANDROID_USER_HOME` and `ANDROID_AVD_HOME`
+  inside the tools folder, and every telemetry switch (`DO_NOT_TRACK`, `MAESTRO_CLI_NO_ANALYTICS=1`, `MAESTRO_DISABLE_UPDATE_CHECK`,
+  `MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED`, `EXPO_NO_TELEMETRY`, `SEMGREP_SEND_METRICS=off`). Maestro turns analytics off for any value of
+  `MAESTRO_CLI_NO_ANALYTICS`, even `0` or `false`, so only `1` is ever written. The user's
+  own `ANDROID_HOME` and `JAVA_HOME` pass the install allow-list but `mobile_env` ignores them; `provision.user_toolchain` returns them
+  for `build_app` on a `local` target alone, and the doctor row `mobile_toolchain` warns that their versions are not pinned.
 
 ## How a container runs
 
@@ -124,6 +157,32 @@ there would hide, so the proxy starts from the Squid binary directly (`--entrypo
   1.66 alpha that npm installs beside the pinned 1.65.2 runner. The lockfile fixes both.
 - The install layout is `<tools dir>/<name>/<version>`, so two versions never share a folder.
 - `web-node` records its `packages` map in the lock so the version check needs no extra file.
+
+## The Android command-line tools: never run from this pin
+
+Found on 2026-12-10 by a real run of the pinned `cmdline-tools` 24.0 with the pinned JDK, in a scratch home folder
+(`tests/fixtures/android/sdkmanager-*-output.txt` hold what it printed):
+
+- `bin/sdkmanager` is no longer the Java tool. It is a shell shim (its own text: "The SDK Manager CLI tool (sdkmanager) is
+  deprecated. Android CLI will be used instead") that runs `bin/android --sdk=<root> sdk ...`. `--licenses` prints "The --licenses
+  option is no longer needed" and exits 0: it asks nothing, writes no `licenses/` folder, and there is no prompt to answer.
+- Any other call (here `--list_installed`) makes `bin/android` print "Downloading Android CLI...", write a 67 MB binary to
+  `~/.android/bin/` (not pinned, not checksummed by the lock; whether it came over the network or out of the 5 MB stub was not
+  traced), unpack a bundled JRE under `~/.android/cli/`, print the SDK terms and the notice
+  "Google collects usage data for the Android CLI ... Disable Android CLI metrics collection by using the --no-metrics flag", and
+  spool a metrics record under `~/.android/cli/analytics/`. The shim text offers no switch that disables the metrics or the
+  download; its one environment variable, `ANDROID_CLI_BIN` (lines 93 to 96 and 184 to 186 of the script), only names another
+  binary to run instead of `bin/android`.
+- `bin/avdmanager` and `bin/apkanalyzer` are the classic start scripts: they `exec` the JVM on `com.android.sdklib.tool.AvdManagerCli`
+  and `com.android.tools.apk.analyzer.ApkAnalyzerCli` (lines 165 and 180) and do not go through the shim.
+- `sdkmanager --list_installed` does list packages that were unzipped by hand (a `source.properties` is enough): the
+  hand-unzip install is recognised.
+
+So the plugin never runs `sdkmanager`, `android` or any script of `cmdline-tools/latest/bin` that is a shim, and writes no
+`licenses/` file; consent is the human's `--yes` on the plan, recorded in the install's `.installed.json` with the sha256 of the
+licence text. A build that needs a part the lock does not pin fails on the missing licence file instead of downloading it. If
+that proves too strict, the fallback is hash files for the listed licence ids only, with `android.builder.sdkDownload=false` in
+Gradle; it is not built.
 
 ## Refreshing a pin
 
