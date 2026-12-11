@@ -48,6 +48,10 @@ Values come from the environment only. No value is printed, written to `leases.j
    deadline is armed by the machine's id when the order answered, and by its exact name when it did not. Only then does anything else run: the ledger entry `lease.created`, the check
    of the answer (it must carry the plugin's tag and run id or the ordered name; a machine that came back with neither is recorded as the order's own and deleted at once), the look for a
    lost machine, a delete, the waits. A failed or interrupted delete therefore always leaves a deadline in charge, and the message says so.
+   **One thing inside the held section does wait:** when the deadline cannot be armed at all (or the record cannot be saved), the machine is deleted right there, and that delete polls the
+   machine until it is gone, for up to about 5 minutes (30 looks, 10 seconds apart). A signal that arrives meanwhile is raised afterwards. Every handler on this path catches every `Exception`
+   (and a `BaseException` where a signal can land), never a list of types, so a failure nobody listed still ends in a delete or a deadline. Whatever fails, the reservation reaches the ledger or the
+   lease record, even when the arm failed and the delete failed too.
 6. Waits for the machine to be `ready` with its install `completed` (every 30 seconds, gives up at 60 minutes or at the deadline), then for SSH (back-off, 15 minutes).
 7. Any failure after the order (a timeout, an install that errors, SSH that never answers, a ledger that cannot be written, a signal) runs the delete path before the command
    ends, with the record the command holds in memory, so a damaged `leases.json` never stops it.
@@ -77,7 +81,9 @@ An independent deadline is armed when the machine exists, before the first wait:
 - Where systemd runs (`systemctl is-system-running` answers `running`, `degraded`, `starting` or `maintenance`), a transient `systemd-run --on-active=<seconds>` timer named
   `deepqa-lease-<lease id>` runs `lease.py delete`. Root gets a system timer. Another user gets a system timer where a policy allows it, else a user timer **only when `loginctl` reports
   `Linger=yes`** for that user, else the sleeper. The key reaches the timer through a mode-0600 `EnvironmentFile` (`.deep-qa/leases/<lease id>.env`), never a command line or the unit.
-  The service retries after 60 seconds while the delete fails, which stays inside the five-minute margin.
+  The service retries after 60 seconds while the delete fails, which stays inside the five-minute margin. `EnvironmentFile` has a leading minus, so a file that is already gone does
+  not make the unit fail to start. When the manager fails after it may have created the unit (a timeout), the unit is stopped by its name before the next way is tried, so two deadlines never
+  exist; one that survives anyway finds the lease closed and exits 0, which ends the retry loop.
 - Without systemd, or when no timer could be set, a detached sleeper (`lease.py deadline-sleeper`, started in its own session) reads the same file, sleeps to the deadline and deletes,
   retrying every minute until the delete works, for up to a day (a machine that is still there costs more than a process that sleeps).
 - If neither can be armed the machine is deleted at once and `create` exits 4.

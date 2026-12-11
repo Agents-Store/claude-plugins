@@ -17,6 +17,7 @@ from unittest import mock
 import shutil
 import signal
 import threading
+import time
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
 import common
 import ipaddress
@@ -440,7 +441,7 @@ class Order(Base):
         self.assertIn("--timer-property=AccuracySec=1s", argv)
         self.assertIn("RestartSec=60", argv)                                                        # a retry stays inside the margin before the last reserved hour ends
         env_file = self.root / ".deep-qa/leases/lease-1a2b3c4d.env"
-        self.assertIn("EnvironmentFile=%s" % env_file, argv)
+        self.assertIn("EnvironmentFile=-%s" % env_file, argv)
         self.assertIn("--unit=deepqa-lease-lease-1a2b3c4d", argv)
         start = argv.index("-B")
         self.assertEqual(argv[start + 1], LEASE_PY)
@@ -1351,8 +1352,14 @@ class SmallThings(Base):
                 lease.read_env_file(env_file)
         os.chmod(env_file, 0o640)
         code, _out, err = self.lease("deadline-sleeper", "--lease", "lease-1a2b3c4d", "--at", "1", "--env-file", str(env_file))
-        self.assertEqual(code, 5, err)
+        self.assertEqual(code, 4, err)                                                              # the sleeper never reads it, and keeps looking for a day in case its mode is put right
+        self.assertIn("not mode 0600", err)
         self.assertEqual(self.deletes(), [])
+        os.chmod(env_file, 0o600)
+        code, _out, err = self.lease("deadline-sleeper", "--lease", "lease-1a2b3c4d", "--at", "1", "--env-file", str(env_file),
+                                     environ={k: v for k, v in self.environ.items() if not k.startswith("SCW_")})
+        self.assertEqual(code, 0, err)                                                              # and with the mode right it deletes
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
 
     def test_the_environment_file_carries_what_the_deadline_needs_and_no_more(self):
         self.create()
@@ -1654,6 +1661,10 @@ class RoundThree(Base):
             os.kill(os.getpid(), signal.SIGTERM)
             os.kill(os.getpid(), signal.SIGHUP)
             self.assertEqual(calls, [])                                                              # none was acted on inside the block
+        for _ in range(200):                                                                         # a signal the kernel gave to another thread reaches this one a moment later
+            if len(calls) >= 2:
+                break
+            time.sleep(0.01)
         self.assertEqual(sorted(calls), sorted([signal.SIGTERM, signal.SIGHUP]))                    # both were, once the block ended
 
     def test_the_signals_that_were_noted_are_each_sent_again_exactly_once(self):                     # deterministic: the noting handler is called by hand
@@ -1755,6 +1766,370 @@ class RoundThree(Base):
             code, _out, err = self.order()
         self.assertEqual(code, 4, err)
         self.assertLessEqual(sum(sleeps), lease.RECOVER_WALL_S + lease.RECOVER_POLL_S)
+
+
+class RoundFour(Base):
+    """Fix round 4: a handler on a money path catches every `Exception` (and every `BaseException` where a signal can land), never a list of types somebody has seen."""
+
+    BARE = None
+
+    def setUp(self):
+        super().setUp()
+        self.bare = {k: v for k, v in self.environ.items() if not k.startswith("SCW_")}
+
+    def order(self, *extra):
+        return self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes", *extra)
+
+    def sleeper_args(self, past=False):
+        self.systemd = False
+        self.create()
+        argv = self.spawned[0][0]
+        at = int(argv[argv.index("--at") + 1])
+        if past:
+            self.clock.now_s = at + 1
+        return ["deadline-sleeper", "--lease", "lease-1a2b3c4d", "--at", str(at), "--env-file", argv[argv.index("--env-file") + 1]]
+
+    def failing_first(self, name, error, times=1):
+        """Patch `lease.<name>` so that its first `times` calls raise `error()` and the later ones are the real thing."""
+        real = getattr(lease, name)
+        calls = []
+
+        def flaky(*args, **kwargs):
+            calls.append(1)
+            if len(calls) <= times:
+                raise error()
+            return real(*args, **kwargs)
+        patcher = mock.patch.object(lease, name, flaky)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    # ---- the sleeper: its whole turn is under one handler
+
+    def test_the_sleeper_survives_a_lock_that_times_out_once(self):
+        args = self.sleeper_args(past=True)
+        real = lease.locked
+        seen = []
+
+        def flaky(path, *a, **kw):
+            if str(path).endswith(".delete") and not seen:
+                seen.append(1)
+                raise lease.LockTimeout("another delete holds the lock")
+            return real(path, *a, **kw)
+        with mock.patch.object(lease, "locked", flaky):
+            code, _out, err = self.lease(*args, environ=self.bare)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertIn(lease.SLEEPER_RETRY_S, self.clock.slept)
+
+    def test_the_sleeper_survives_a_state_folder_that_cannot_be_read_once(self):
+        args = self.sleeper_args(past=True)
+        self.failing_first("record_or_env", lambda: OSError("denied"), times=2)
+        code, _out, err = self.lease(*args, environ=self.bare)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_the_sleeper_survives_a_state_folder_that_cannot_be_read_while_it_waits(self):
+        args = self.sleeper_args()
+        self.failing_first("record_or_env", lambda: OSError("denied"), times=3)
+        code, _out, err = self.lease(*args, environ=self.bare)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertGreaterEqual(self.clock.now_s, int(args[args.index("--at") + 1]))               # it still waited for the deadline
+
+    def test_the_sleeper_survives_credentials_that_cannot_be_checked_once(self):
+        args = self.sleeper_args(past=True)
+        self.failing_first("need_credentials", lambda: lease.Stop(4, "set SCW_SECRET_KEY"))
+        code, _out, err = self.lease(*args, environ=self.bare)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_the_sleeper_survives_an_environment_file_that_cannot_be_read_once(self):
+        args = self.sleeper_args(past=True)
+        self.failing_first("read_env_file", lambda: OSError("denied"))
+        code, _out, err = self.lease(*args, environ=self.bare)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_the_sleeper_survives_an_error_nobody_listed(self):
+        args = self.sleeper_args(past=True)
+        self.failing_first("delete_lease", lambda: ValueError("odd"), times=3)
+        code, _out, err = self.lease(*args, environ=self.bare)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    # ---- the delete path finishes what it can
+
+    def test_a_state_folder_that_cannot_be_prepared_does_not_stop_the_delete(self):
+        self.create()
+        with mock.patch.object(lease, "ensure_lease_dir", side_effect=OSError("read-only")):
+            code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_no_state_folder_at_all_does_not_stop_the_arm_failure_delete(self):
+        calls = []
+        real = lease.ensure_lease_dir
+
+        def breaking(root):
+            calls.append(1)
+            if len(calls) > 1:                                                                       # the first call (before the order) works; later ones do not
+                raise OSError("read-only")
+            return real(root)
+        with mock.patch.object(lease, "write_env_file", side_effect=OSError("read-only")), mock.patch.object(lease, "ensure_lease_dir", breaking):
+            code, _out, err = self.order()
+        self.assertEqual(code, 5, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_a_manager_that_cannot_stop_the_timer_does_not_leave_the_key_file_behind(self):
+        self.create()
+        self.runner.explode(lambda a: a[0] == "systemctl", subprocess.TimeoutExpired("systemctl", 30))
+        code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["state"], "deleted")
+        self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())
+        self.assertIsNotNone(self.record()["deleted_at"])
+
+    def test_a_ledger_that_fails_in_a_way_nobody_listed_does_not_stop_the_cleanup(self):
+        self.create()
+        with mock.patch.object(lease, "log", side_effect=RuntimeError("odd")):
+            code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 0, err)
+        self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())
+
+    def test_a_file_that_cannot_be_removed_does_not_fail_a_delete_that_worked(self):
+        self.create()
+        with mock.patch.object(lease, "_unlink", side_effect=PermissionError("denied")):
+            code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 0, err)
+        self.assertIn("could not be removed", err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_an_unreadable_leases_file_does_not_stop_a_delete_that_the_environment_describes(self):
+        self.create()
+        env = lease.read_env_file(self.root / ".deep-qa/leases/lease-1a2b3c4d.env")
+        with mock.patch.object(lease, "load_records", side_effect=OSError("denied")):
+            code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d", environ={**self.bare, **env})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_the_timer_command_exits_zero_for_a_lease_that_is_already_closed_even_without_a_key(self):
+        self.create()
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        before = len(self.fake.calls)
+        code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d", environ=self.bare)       # the env file is gone and so is the key
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["state"], "deleted")
+        self.assertEqual(len(self.fake.calls), before)
+
+    def test_the_timer_does_not_fail_to_start_when_the_environment_file_is_gone(self):
+        self.create()
+        argv, = self.runner.of("systemd-run")
+        env_file = self.root / ".deep-qa/leases/lease-1a2b3c4d.env"
+        self.assertIn("EnvironmentFile=-%s" % env_file, argv)                                       # a leading minus: a missing file is not a failed start
+
+    def test_an_unexpected_error_in_a_command_is_a_clean_nonzero_exit_that_prints_no_detail(self):
+        self.create()
+        with mock.patch.object(lease, "delete_lease", side_effect=RuntimeError("detail-of-the-failure")):
+            code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertNotEqual(code, 0)
+        self.assertIn("RuntimeError", err)
+        self.assertNotIn("detail-of-the-failure", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_delete_or_shout_says_so_and_goes_on_when_a_signal_lands_in_the_delete(self):
+        self.create()
+        rec = self.record()
+        client, project = lease.need_credentials(self.environ)
+        with mock.patch.object(lease, "delete_lease", side_effect=Runaway("signal")):
+            with self.assertRaises(Runaway):
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    lease.delete_or_shout(self.root, rec, self.environ, client, project)
+        self.assertIn("THE MACHINE MAY STILL BE RUNNING", err.getvalue())
+
+    # ---- create: after the POST answered with an id, whatever else fails
+
+    def test_a_failure_while_reading_the_order_answer_still_arms_and_deletes(self):
+        calls = self.failing_first("ours", lambda: RuntimeError("odd"))
+        code, _out, err = self.order()
+        self.assertEqual(code, 4, err)
+        self.assertEqual(len(self.runner.of("systemd-run")), 1)                                      # armed first
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_a_signal_class_error_in_the_arm_of_an_order_with_no_answer_still_finds_the_machine(self):
+        self.fake.post_lost = True
+        with mock.patch.object(lease, "write_env_file", side_effect=Runaway("signal")):
+            with self.assertRaises(Runaway):
+                self.order()
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_a_signal_class_error_in_the_arm_of_an_answered_order_deletes_the_machine(self):
+        with mock.patch.object(lease, "write_env_file", side_effect=Runaway("signal")):
+            with self.assertRaises(Runaway):
+                self.order()
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertEqual(len(self.ledger_entries("lease.created")), 1)
+
+    def test_the_reservation_is_in_the_ledger_when_the_arm_failed_and_the_delete_failed_too(self):
+        self.fake.delete_failures = 10 ** 6
+        with mock.patch.object(lease, "write_env_file", side_effect=RuntimeError("odd")):
+            code, _out, err = self.order()
+        self.assertEqual(code, 5, err)
+        self.assertIn("could NOT be deleted", err)
+        self.assertEqual(self.fake.deleted, [])
+        created, = self.ledger_entries("lease.created")
+        self.assertGreater(created["eur"], 0)
+        self.assertGreaterEqual(lease.spent_eur(self.root, self.run_id), created["eur"])
+        self.assertEqual(self.record()["server_id"], "server-fake-1")                                # and the record names the machine that is still there
+
+    def test_the_reservation_is_in_the_record_when_the_ledger_cannot_be_written_either(self):
+        self.fake.delete_failures = 10 ** 6
+        real = lease.log
+
+        def refusing(root, run_id, event, record, eur):
+            raise lease.Stop(5, "the guard refused the ledger entry")
+        with mock.patch.object(lease, "write_env_file", side_effect=RuntimeError("odd")), mock.patch.object(lease, "log", refusing):
+            code, _out, err = self.order()
+        self.assertEqual(code, 5, err)
+        self.assertGreater(self.record()["estimated_eur"], 0)
+        self.assertGreater(lease.spent_eur(self.root, self.run_id), 0)
+
+    def test_the_reservation_and_the_deleted_entry_are_in_the_ledger_when_the_arm_failed_and_the_delete_worked(self):
+        with mock.patch.object(lease, "write_env_file", side_effect=RuntimeError("odd")):
+            code, _out, err = self.order()
+        self.assertEqual(code, 5, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertEqual(len(self.ledger_entries("lease.created")), 1)
+        self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
+        self.assertIsNotNone(self.record()["deleted_at"])                                            # the delete's record is not overwritten by the reservation
+
+    # ---- a timer that may exist is stopped before the sleeper takes over
+
+    def tracking_manager(self, timeouts=1, linger=False):
+        """A fake manager that remembers which timers exist: `systemd-run` makes one (and then times out `timeouts` times), `systemctl stop` removes it."""
+        units = set()
+        left = [timeouts]
+
+        def run(argv, **kw):
+            argv = list(argv)
+            self.timeline.events.append(("cmd", argv))
+            scope = "user" if "--user" in argv else "system"
+            if argv[0] == "systemd-run":
+                units.add((scope, next(a for a in argv if a.startswith("--unit=")).split("=", 1)[1] + ".timer"))
+                if left[0] > 0:
+                    left[0] -= 1
+                    raise subprocess.TimeoutExpired(argv, 60)
+            elif argv[0] == "systemctl" and "stop" in argv:
+                for name in argv:
+                    units.discard((scope, name))
+            elif argv[0] == "loginctl":
+                return 0, "Linger=yes\n" if linger else "Linger=no\n", ""
+            return 0, "", ""
+        patcher = mock.patch.object(lease, "RUNNER", run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return units
+
+    def test_a_timer_that_may_exist_after_a_timeout_is_stopped_by_name_before_the_sleeper_is_started(self):
+        units = self.tracking_manager()
+        self.create()
+        self.assertEqual(self.record()["deadline_how"], "sleeper:4242")
+        self.assertEqual(units, set())                                                               # no second deadline remains
+        t = self.timeline
+        armed = t.index(lambda e: e[0] == "cmd" and e[1][0] == "systemd-run")
+        stopped = t.index(lambda e: e[0] == "cmd" and e[1][:2] == ["systemctl", "stop"])
+        spawned = t.index(lambda e: e[0] == "spawn")
+        self.assertLess(armed, stopped)
+        self.assertLess(stopped, spawned)
+        stop = next(e[1] for e in t.events if e[0] == "cmd" and e[1][:2] == ["systemctl", "stop"])
+        self.assertIn("deepqa-lease-lease-1a2b3c4d.timer", stop)
+        self.assertIn("deepqa-lease-lease-1a2b3c4d.service", stop)
+
+    def test_the_system_timer_that_may_exist_is_stopped_before_the_user_timer_is_tried(self):
+        mock.patch.multiple(lease.os, geteuid=lambda: 1000, getuid=lambda: 1000).start()
+        self.addCleanup(mock.patch.stopall)
+        units = self.tracking_manager(timeouts=1, linger=True)
+        self.create()
+        self.assertTrue(self.record()["deadline_how"].startswith("systemd-run-user:"))
+        self.assertEqual(units, {("user", "deepqa-lease-lease-1a2b3c4d.timer")})                    # one deadline, and it is the one that is recorded
+
+    def test_a_manager_that_fails_in_a_way_nobody_listed_after_creating_a_timer_is_cleaned_up_too(self):
+        units = set()
+
+        def run(argv, **kw):
+            argv = list(argv)
+            if argv[0] == "systemd-run":
+                units.add("timer")
+                raise ValueError("odd")
+            if argv[0] == "systemctl" and "stop" in argv:
+                units.discard("timer")
+            return 0, "", ""
+        with mock.patch.object(lease, "RUNNER", run):
+            code, _out, err = self.order()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.record()["deadline_how"], "sleeper:4242")                              # the next way was tried
+        self.assertEqual(units, set())                                                               # and the unit the manager made before it failed is gone
+
+    def test_a_stray_timer_that_fires_later_does_nothing_and_exits_zero(self):
+        self.tracking_manager()
+        self.create()
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)                   # the sleeper's delete
+        before = len(self.fake.calls)
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d", environ=self.bare)[0], 0)  # what a stray timer would run: the key file is gone
+        self.assertEqual(len(self.fake.calls), before)
+
+    # ---- sweep --delete
+
+    def two_overdue_leases(self):
+        seeds = iter(["1a2b3c4d", "2b3c4d5e"])
+        with mock.patch.object(lease, "RANDOM", lambda n: bytes.fromhex(next(seeds))[:n]):
+            self.create()
+            self.create()
+        self.clock.now_s += 241 * 60
+
+    def test_sweep_delete_goes_on_to_the_next_lease_when_one_fails_in_a_way_nobody_listed(self):
+        self.two_overdue_leases()
+        real = lease.delete_lease
+
+        def flaky(root, rec, *a, **kw):
+            if rec["id"] == "lease-1a2b3c4d":
+                raise lease.LockTimeout("busy")
+            return real(root, rec, *a, **kw)
+        with mock.patch.object(lease, "delete_lease", flaky):
+            code, out, err = self.lease("sweep", "--delete")
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-2"])
+        results = {r["lease"]: r for r in json.loads(out)["deleted"]}
+        self.assertIn("error", results["lease-1a2b3c4d"])
+        self.assertEqual(results["lease-2b3c4d5e"]["state"], "deleted")
+
+    def test_sweep_delete_goes_on_when_one_record_cannot_be_read(self):
+        self.two_overdue_leases()
+        real = lease.get_record
+
+        def flaky(root, lease_id, *a, **kw):
+            if lease_id == "lease-1a2b3c4d":
+                raise OSError("denied")
+            return real(root, lease_id, *a, **kw)
+        with mock.patch.object(lease, "get_record", flaky):
+            code, _out, _err = self.lease("sweep", "--delete")
+        self.assertEqual(code, 4)
+        self.assertEqual(self.fake.deleted, ["server-fake-2"])
+
+    def test_a_zone_that_fails_in_a_way_nobody_listed_does_not_hide_the_other_zones(self):
+        self.create()
+        real = scw_api.Client.get
+
+        def flaky(client, path, **query):
+            if "fr-par-1" in path:
+                raise ValueError("odd")
+            return real(client, path, **query)
+        with mock.patch.object(scw_api.Client, "get", flaky):
+            code, out, _err = self.lease("sweep")
+        report = json.loads(out)
+        self.assertEqual(code, 4)
+        self.assertTrue(report["errors"])
+        self.assertEqual([m["server_id"] for m in report["machines"]], ["server-fake-1"])
 
 
 if __name__ == "__main__":

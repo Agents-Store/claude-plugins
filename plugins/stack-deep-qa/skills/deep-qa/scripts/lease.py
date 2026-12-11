@@ -541,7 +541,7 @@ def record_or_env(root: Path, lease_id: str, environ: Mapping[str, str]) -> dict
     """`get_record`, or the record the environment describes when the file has none (or cannot be read)."""
     try:
         return get_record(root, lease_id)
-    except Stop:
+    except Exception:                       # a Stop, an OSError from a state file nobody can read: the environment may still describe the lease
         found = record_from_env(environ, lease_id)
         if found is None:
             raise
@@ -781,9 +781,19 @@ def _lingering(environ: Mapping[str, str]) -> bool:
     """Whether this user's systemd manager keeps running after the last logout (`Linger=yes`): only then does a user timer survive a logout."""
     try:
         code, out, _err = RUNNER(["loginctl", "show-user", str(os.getuid()), "--property=Linger"], env=_manager_env(environ), cwd=None, timeout=15.0)
-    except (OSError, subprocess.SubprocessError):
+    except Exception:                                                  # a manager that cannot be asked is a manager that does not linger
         return False
     return code == 0 and out.strip() == "Linger=yes"
+
+
+def _stop_stray_timer(lease_id: str, scope: Sequence[str], environ: Mapping[str, str]) -> None:
+    """Stop the timer and service units of `lease_id` by their deterministic name, whether or not they exist: used when the manager failed after it may have
+    created them. Best effort, it never raises. A stray that survives anyway is harmless: the delete command exits 0 for a lease that is already closed."""
+    unit = unit_name(lease_id)
+    try:
+        RUNNER(["systemctl"] + list(scope) + ["stop", unit + ".timer", unit + ".service"], env=_manager_env(environ), cwd=None, timeout=30.0)
+    except Exception:
+        pass
 
 
 def arm_deadline(root: Path, rec: Mapping[str, Any], env_file: Path, at: float, environ: Mapping[str, str]) -> str:
@@ -801,18 +811,21 @@ def arm_deadline(root: Path, rec: Mapping[str, Any], env_file: Path, at: float, 
                 continue
             argv = ["systemd-run"] + scope + [
                 "--quiet", "--collect", "--on-active=%ds" % seconds, "--timer-property=AccuracySec=1s", "--unit=%s" % unit_name(lease_id),
-                "-p", "EnvironmentFile=%s" % env_file, "-p", "Restart=on-failure", "-p", "RestartSec=60"] + command
+                "-p", "EnvironmentFile=-%s" % env_file, "-p", "Restart=on-failure", "-p", "RestartSec=60"] + command
             try:
                 code, _out, _err = RUNNER(argv, env=env, cwd=None, timeout=60.0)
-            except (OSError, subprocess.SubprocessError):
-                code = 1                                                   # a manager that cannot be run is a manager that did not arm: try the next way
+            except BaseException as exc:                                   # the manager may have created the unit before it failed (a timeout, a cut connection)
+                _stop_stray_timer(lease_id, scope, environ)                # so it is stopped by its name before anything else is armed: never two deadlines
+                if not isinstance(exc, Exception):
+                    raise
+                code = 1                                                   # a manager that failed is a manager that did not arm: try the next way
             if code == 0:
                 return "%s:%s" % (how, unit_name(lease_id))
     sleeper = [sys.executable, "-B", _script(), "deadline-sleeper", "--root", str(root), "--lease", lease_id,
                "--at", str(int(at)), "--env-file", str(env_file)]
     try:
         pid = SPAWN(sleeper, env)
-    except (OSError, subprocess.SubprocessError):
+    except Exception:
         raise Stop(4, "the deletion deadline could not be armed (no systemd timer, no sleeper)") from None
     return "sleeper:%d" % pid
 
@@ -950,11 +963,18 @@ def delete_lease(root: Path, rec: dict, environ: Mapping[str, str], client: Opti
     file and known-hosts file, stop the deadline. Idempotent (a closed record returns `deleted` at once). Stop 4 when the machine is still there.
     The record is read from `leases.json`; when that cannot be read the `rec` the caller holds is used, so a damaged state file never stops a delete."""
     lease_id = str(rec["id"])
-    ensure_lease_dir(root)
-    with locked(lease_dir(root) / (lease_id + ".delete"), timeout_s=DELETE_POLL_S * DELETE_POLLS + 120):
+    guard = contextlib.ExitStack()
+    try:
+        ensure_lease_dir(root)
+        guard.enter_context(locked(lease_dir(root) / (lease_id + ".delete"), timeout_s=DELETE_POLL_S * DELETE_POLLS + 120))
+    except LockTimeout:
+        raise                                               # another delete of this lease holds the lock: it is the one working, this one is tried again later
+    except Exception as exc:                                # a state folder that cannot be prepared or locked must not stop the delete: DELETE is idempotent
+        warn_line("the delete of %s runs without its lock (%s)" % (lease_id, getattr(exc, "message", type(exc).__name__)))
+    with guard:
         try:
             current = get_record(root, lease_id)
-        except Stop:
+        except Exception:                                   # a damaged or unreadable leases.json: the record in hand is used
             current = _checked(dict(rec))
         if current.get("deleted_at"):
             _cleanup_files(root, current)
@@ -975,9 +995,12 @@ def delete_lease(root: Path, rec: dict, environ: Mapping[str, str], client: Opti
         _try_save(root, current)
         try:
             log(root, current["run_id"], "lease.deleted", current, current["actual_eur"])
-        except Stop as exc:
-            warn_line("the machine is deleted, but the ledger entry was not written: %s" % exc.message)
-        disarm_deadline(current, environ)
+        except Exception as exc:
+            warn_line("the machine is deleted, but the ledger entry was not written: %s" % getattr(exc, "message", type(exc).__name__))
+        try:
+            disarm_deadline(current, environ)
+        except Exception as exc:                            # the machine is gone: a deadline that cannot be stopped now finds a closed lease and ends
+            warn_line("the machine is deleted, but its deadline could not be stopped (%s); it finds the lease closed and ends" % type(exc).__name__)
         _cleanup_files(root, current)
         return result
 
@@ -994,9 +1017,11 @@ def _cleanup_files(root: Path, rec: Mapping[str, Any]) -> None:
     lease_id = str(rec.get("id"))
     if paths.ID_RE.fullmatch(lease_id) is None:
         return
-    _unlink(_env_path(root, lease_id))
-    _unlink(_env_path(root, lease_id).with_name(lease_id + ".env.new"))
-    _unlink(_hosts_path(root, lease_id))
+    for path in (_env_path(root, lease_id), _env_path(root, lease_id).with_name(lease_id + ".env.new"), _hosts_path(root, lease_id)):
+        try:
+            _unlink(path)
+        except Exception as exc:                            # a file that stays is said; the others are still removed and the delete that worked still counts
+            warn_line("%s could not be removed (%s)" % (path.name, type(exc).__name__))
 
 
 def warn_line(text: str) -> None:
@@ -1005,17 +1030,22 @@ def warn_line(text: str) -> None:
 
 def delete_or_shout(root: Path, rec: dict, environ: Mapping[str, str], client: scw_api.Client, project: str) -> bool:
     """The delete path of a failed create or prepare: it never raises. True when the machine is deleted; otherwise it says loudly that the machine
-    may still be running (the deadline stays armed) and returns False."""
+    may still be running (the deadline stays armed) and returns False. Anything that can go wrong is caught, not a list of what has been seen: an
+    `Exception` of any type, and a `BaseException` too (a signal that lands inside the delete); that one is said and then raised again."""
+    interrupted: Optional[BaseException] = None
     try:
         delete_lease(root, rec, environ, client, project)
         return True
     except Stop as exc:
-        armed = ("its deletion deadline stays armed (%s)" % rec["deadline_how"]) if rec.get("deadline_how") else "NO deletion deadline is armed for it"
-        warn_line("THE MACHINE MAY STILL BE RUNNING (lease %s, server %s): %s; %s; check the Scaleway console"
-                  % (rec.get("id"), rec.get("server_id"), exc.message, armed))
-    except Exception as exc:       # the delete path must not hide the first failure
-        warn_line("THE MACHINE MAY STILL BE RUNNING (lease %s): the delete path failed with %s; check the Scaleway console"
-                  % (rec.get("id"), type(exc).__name__))
+        reason = exc.message
+    except BaseException as exc:
+        reason = "the delete path failed with %s" % type(exc).__name__
+        if not isinstance(exc, Exception):
+            interrupted = exc
+    armed = ("its deletion deadline stays armed (%s)" % rec["deadline_how"]) if rec.get("deadline_how") else "NO deletion deadline is armed for it"
+    warn_line("THE MACHINE MAY STILL BE RUNNING (lease %s, server %s): %s; %s; check the Scaleway console" % (rec.get("id"), rec.get("server_id"), reason, armed))
+    if interrupted is not None:
+        raise interrupted
     return False
 
 
@@ -1132,29 +1162,41 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
                         cause = "the order was interrupted (%s)" % type(exc).__name__
                         if not isinstance(exc, Exception):
                             interrupted = exc
+                    # From here on the machine may exist: everything up to the end of the arm is one try, whatever it raises (a Stop, any Exception, a
+                    # BaseException), so that nothing between the order's answer and the deadline can end the section with a machine and neither a delete nor a deadline.
                     found = answer.get("id") if isinstance(answer, dict) else None
                     sid = found if isinstance(found, str) and _ID_RE.fullmatch(found) is not None else None
-                    if answer is not None and sid is None:
-                        cause = "the order was answered without a server id"
-                    if sid is not None and answer is not None:
-                        mismatch = ours(KIND_METAL, answer) != args.run and answer.get("name") != name
-                        if mismatch:
-                            record["trusted_id"] = True                      # we ordered this id: the deadline and `delete` may remove it although its tags are wrong
                     record["server_id"] = sid
                     try:
+                        if answer is not None and sid is None:
+                            cause = "the order was answered without a server id"
+                        if sid is not None and answer is not None:
+                            try:
+                                mismatch = ours(KIND_METAL, answer) != args.run and answer.get("name") != name
+                            except Exception:
+                                mismatch = True                              # an answer that cannot be read is not known to be ours: it is deleted after the arm
+                            if mismatch:
+                                record["trusted_id"] = True                  # we ordered this id: the deadline and `delete` may remove it although its tags are wrong
                         _arm_and_save(root, record, environ, project, at)
                     except Stop as exc:
                         arm_error = exc
-                    except Exception as exc:                                 # a lock that timed out, a manager that failed, anything: no deadline is armed
+                    except BaseException as exc:                             # a lock that timed out, a manager that failed, a signal, anything: no deadline is armed
                         arm_error = Stop(5, "the lease could not be recorded or its deadline armed (%s)" % type(exc).__name__)
+                        if not isinstance(exc, Exception) and interrupted is None:
+                            interrupted = exc
                     if arm_error is not None and sid is not None:
                         deleted_unarmed = delete_or_shout(root, record, environ, client, project)   # nothing is armed for it: the only thing left is to delete it now
         # ---- the signals are allowed again; one that came in meanwhile is raised here, with the deadline armed
         if cancelled:
             raise Stop(4, "stopped by a signal before the order was sent: nothing was ordered")
-        if arm_error is not None and sid is not None:
-            raise Settled(arm_error.code, "%s; the machine %s" % (arm_error.message, "was deleted" if deleted_unarmed else "could NOT be deleted: see the warning above"))
-        _announce_created(root, record)                                     # the reservation (when the machine is unknown a failed entry is only a warning)
+        if arm_error is not None:
+            _reserve(root, record)                                          # whatever else failed, the reservation reaches the ledger or the record
+            if sid is not None:
+                if interrupted is not None:
+                    raise interrupted
+                raise Settled(arm_error.code, "%s; the machine %s" % (arm_error.message, "was deleted" if deleted_unarmed else "could NOT be deleted: see the warning above"))
+        else:
+            _announce_created(root, record)                                 # the reservation (when the machine is unknown a failed entry is only a warning)
         if sid is None:
             outcome = _find_lost_machine(root, client, project, record, environ, armed=bool(record.get("deadline_how")))
             if interrupted is not None:
@@ -1197,6 +1239,20 @@ def _arm_and_save(root: Path, record: Dict[str, Any], environ: Mapping[str, str]
     record["env_file"] = str(env_file)
     record["deadline_how"] = arm_deadline(root, record, env_file, at, environ)
     save_record(root, record)
+
+
+def _reserve(root: Path, record: Dict[str, Any]) -> None:
+    """The reservation of a lease whose arm failed: it reaches the record (when the arm failed before the record was saved) and the ledger, and nothing here can
+    raise. A delete that succeeded has already closed the record, which is then left alone."""
+    try:
+        get_record(root, str(record["id"]))
+    except Exception:
+        _try_save(root, record)
+    try:
+        log(root, record["run_id"], "lease.created", record, float(record["estimated_eur"]))
+    except Exception as exc:
+        warn_line("the ledger entry of lease %s was not written (%s); the lease record still counts against the budget"
+                  % (record["id"], getattr(exc, "message", type(exc).__name__)))
 
 
 def _announce_created(root: Path, record: Dict[str, Any]) -> None:
@@ -1306,12 +1362,17 @@ def cmd_prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
 def cmd_delete(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     if (args.lease is None) == (args.server is None):
         raise Stop(2, "name one machine: --lease ID, or --server ID --yes for a tagged machine that leases.json does not know")
-    client, project = need_credentials(environ)
     if args.lease is not None:
-        rec = record_or_env(root, args.lease, environ)
+        rec = record_or_env(root, args.lease, environ)                  # no key needed to see that a lease is closed: a deadline that fires late ends quietly (exit 0)
+        if rec.get("deleted_at"):
+            _cleanup_files(root, rec)
+            sys.stdout.write(json.dumps({"lease": args.lease, "state": "deleted"}) + "\n")
+            return 0
+        client, project = need_credentials(environ)
         result = delete_lease(root, rec, environ, client, project)
         sys.stdout.write(json.dumps({"lease": args.lease, "state": result}) + "\n")
         return 0
+    client, project = need_credentials(environ)
     if not args.yes:
         raise Stop(3, "deleting a machine that no lease record names needs --yes: run `lease.py sweep` and check the list first")
     if args.zone is None:
@@ -1361,6 +1422,8 @@ def remote_machines(client: scw_api.Client, project: str) -> Tuple[List[dict], L
                     clean.append((kind, zone))
             except scw_api.ApiError as exc:
                 errors.append("%s %s: %s" % (kind, zone, exc.message))
+            except Exception as exc:                                       # a zone that fails in a way nobody listed does not hide the others
+                errors.append("%s %s: %s" % (kind, zone, type(exc).__name__))
     return machines, errors, clean
 
 
@@ -1408,6 +1471,9 @@ def sweep_report(root: Path, environ: Mapping[str, str], client: Optional[scw_ap
             else:
                 errors.append("%s %s: %s" % (rec["kind"], rec["zone"], exc.message))
             continue
+        except Exception as exc:
+            errors.append("%s %s: %s" % (rec["kind"], rec["zone"], type(exc).__name__))
+            continue
         if server.get("id") == rec["server_id"] and server.get("name") == rec.get("name") and server.get("project_id") == project:
             machines.append(_known_machine(rec, server, now))     # it exists but does not carry the tag the list filters on
     result.update(machines=machines, errors=errors, checked=not errors, gone=sorted(gone))
@@ -1423,21 +1489,24 @@ def cmd_sweep(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
         for machine in result["machines"]:
             if machine["state"] != "known" or not machine["overdue"]:
                 continue                                    # an unknown machine is deleted only by `delete --server ID --yes`
-            rec = get_record(root, machine["lease"])
-            try:
+            try:                                            # one lease that fails, in any way, never keeps the next overdue machine from being deleted
+                rec = get_record(root, machine["lease"])
                 deleted.append({"lease": machine["lease"], "state": delete_lease(root, rec, environ, client, project)})
-            except Stop as exc:
+            except Exception as exc:
                 failed = True
-                deleted.append({"lease": machine["lease"], "error": exc.message})
+                deleted.append({"lease": machine["lease"], "error": _what(exc)})
         for lease_id in result.get("gone", []):               # a record whose machine is no longer there: close it
-            rec = get_record(root, lease_id)
-            if not rec.get("deleted_at"):
-                rec["deleted_at"] = iso(CLOCK())
-                rec["state"] = "gone"
-                rec["actual_eur"] = round(actual_eur(rec, CLOCK()), 4)
-                save_record(root, rec)
-                _cleanup_files(root, rec)
-                disarm_deadline(rec, environ)
+            try:
+                rec = get_record(root, lease_id)
+                if not rec.get("deleted_at"):
+                    rec["deleted_at"] = iso(CLOCK())
+                    rec["state"] = "gone"
+                    rec["actual_eur"] = round(actual_eur(rec, CLOCK()), 4)
+                    save_record(root, rec)
+                    _cleanup_files(root, rec)
+                    disarm_deadline(rec, environ)
+            except Exception as exc:
+                result["errors"].append("closing %s: %s" % (lease_id, _what(exc)))
         result["deleted"] = deleted
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
     if failed or result["errors"] or (result.get("skipped") and result.get("local")):
@@ -1480,28 +1549,49 @@ def cmd_offers(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     return 0 if chosen is not None else 4
 
 
+def _what(exc: BaseException) -> str:
+    """What may be said about a failure: a Stop's own message (written by this plugin, no secret), else only the type of the exception."""
+    return exc.message if isinstance(exc, Stop) else type(exc).__name__
+
+
+def _sleeper_turn(root: Path, args: argparse.Namespace, environ: Mapping[str, str], env_file: Path) -> bool:
+    """One try of the sleeper, all of it (the environment file, the record, the credentials, the delete): True when there is nothing more to do."""
+    merged = {**environ, **read_env_file(env_file)}
+    rec = record_or_env(root, args.lease, merged)
+    if rec.get("deleted_at"):
+        return True
+    client, project = need_credentials(merged)
+    return delete_lease(root, rec, merged, client, project) in ("deleted", "gone")
+
+
+def _sleeper_turn_closed(root: Path, args: argparse.Namespace, environ: Mapping[str, str], env_file: Path) -> bool:
+    """One look while the sleeper waits: True when the lease was closed meanwhile."""
+    merged = {**environ, **read_env_file(env_file)}
+    return bool(record_or_env(root, args.lease, merged).get("deleted_at"))
+
+
 def cmd_deadline_sleeper(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     """The detached sleeper of a lease on a machine without systemd: waits for the deadline, then runs the delete path, again every minute until it works (for a day).
-    It needs only its own environment file: the lease record is read when `leases.json` has it, else rebuilt from that file."""
+    It needs only its own environment file: the lease record is read when `leases.json` has it, else rebuilt from that file. Every turn, the waiting ones and the
+    deleting ones, sits under `except Exception`: nothing that goes wrong in one turn (a lock that timed out, a state folder that cannot be read, a file that is
+    gone for a moment) may end the only process that is in charge of the machine."""
     env_file = Path(args.env_file)
     if env_file != _env_path(root, args.lease):
         raise Stop(2, "the environment file is not the lease's own")
-    merged = {**environ, **read_env_file(env_file)}
     while CLOCK() < args.at:
-        if record_or_env(root, args.lease, merged).get("deleted_at"):
-            return 0
+        try:
+            if _sleeper_turn_closed(root, args, environ, env_file):
+                return 0
+        except Exception as exc:
+            warn_line("deadline sleeper of %s: %s" % (args.lease, _what(exc)))
         SLEEP(min(POLL_S, max(1.0, args.at - CLOCK())))
     first = CLOCK()
     while True:
-        rec = record_or_env(root, args.lease, merged)
-        if rec.get("deleted_at"):
-            return 0
         try:
-            client, project = need_credentials(merged)
-            if delete_lease(root, rec, merged, client, project) in ("deleted", "gone"):
+            if _sleeper_turn(root, args, environ, env_file):
                 return 0
-        except Stop as exc:
-            warn_line("deadline delete of %s: %s" % (args.lease, exc.message))
+        except Exception as exc:
+            warn_line("deadline delete of %s: %s" % (args.lease, _what(exc)))
         if CLOCK() - first >= SLEEPER_GIVE_UP_S:                            # a day of trying: a machine that is still there costs more than a process that sleeps
             return 4
         SLEEP(SLEEPER_RETRY_S)
@@ -1575,6 +1665,9 @@ def main(argv: Optional[Sequence[str]] = None, environ: Optional[Mapping[str, st
         return 2
     except OSError as exc:
         cmdkit.warn("cannot read or write state: %s" % type(exc).__name__)
+        return 5
+    except Exception as exc:                  # anything else: a clean nonzero exit (the timer's service is started again), the type only, never a traceback that could hold a key
+        cmdkit.warn("unexpected error: %s" % type(exc).__name__)
         return 5
 
 
