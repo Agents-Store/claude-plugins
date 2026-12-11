@@ -1,0 +1,66 @@
+# The Android emulator of a run
+
+`device.py` (`scripts/device.py`) is the only thing that starts, reaches and stops the emulator. This page says what it runs and which
+facts wait for the first live run (Task 14 of plan 4); every line marked UNVERIFIED is documented behaviour that no run has proved yet,
+and the code carries a named fallback for it.
+
+## One device, one serial
+
+The emulator is always the AVD `deepqa` on console port 5554, so its serial is `emulator-5554`. `devstate.py` refuses any other serial: a
+phone on the local adb server, a network address or a second emulator is never used, and every adb command is `adb -s emulator-5554 ...`
+(`adbtool.adb_argv`). The record is `runs/<run>/device.json` (schema `deep-qa/device@1`, mode 0600). It holds no host, no address and no
+login: `ssh` says only whether the host came from `DEEP_QA_KVM_SSH` or a lease.
+
+## What `up` runs
+
+1. A check of the adb client: the pinned platform-tools (`adb version` must report the lock's revision).
+2. `local-kvm`: `/dev/kvm` readable and writable, `emulator -accel-check`, free memory and disk, free ports 5554 and 5555, the system image
+   installed. `remote-kvm`: no adb server on this machine (port 5037 free: "no local adb server may run"), then one ssh check on the host
+   for `/dev/kvm`, the emulator, the image and `avdmanager`.
+3. `avdmanager create avd -n deepqa -k "system-images;android-<api>;google_apis;x86_64" -f`, the hardware-profile prompt answered `no`. The
+   pinned `avdmanager` is a plain JVM start script, not the `sdkmanager` shim that fetches an unpinned Android CLI, so it is the one
+   command-line tool of the SDK that runs; `sdkmanager` and `android` never do. `ANDROID_USER_HOME` and `ANDROID_AVD_HOME` sit inside the
+   tools folder (`provision.mobile_env`), never in the user's `~/.android`.
+4. `emulator -avd deepqa -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -accel on -port 5554`, detached; then a wait for
+   `sys.boot_completed` (ten minutes at most).
+5. `remote-kvm` only: one detached `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L <adb port> -R <port> ...`. The `-L`
+   forwards this machine's adb port to the adb server on the host, so adb, Maestro and every other adb client here see the remote
+   emulator. There is one `-R` per published sandbox port.
+6. `adb -s emulator-5554 reverse tcp:P tcp:P` for each published sandbox port P (from `env.json`, nothing else). With `--save-snapshot`,
+   `adb -s emulator-5554 emu avd snapshot save clean`.
+
+## How the device reaches the sandbox
+
+Only through `adb reverse`: the device's own loopback port P is the sandbox's port P. The emulator's host alias (`10.0.2.2`) is never used,
+because it would reach every loopback service of the machine and not only the sandbox's ports; the guard also judges a bare `10.0.2.2` argv
+word as out of scope. On `remote-kvm` the reverse is made on the host's adb server, so the `-R` of the same port number carries it back to
+this machine: the host's loopback port P listens (bound to loopback only, never to every interface) and relays to this machine's loopback
+port P. A port in use on the host makes `ssh` exit (`ExitOnForwardFailure`), and `up` stops with the emulator and the tunnel removed.
+
+## Reset
+
+`reset` runs `adb -s emulator-5554 shell pm clear <package>` through the guard (class `mutate`). `reset --snapshot` loads the `clean`
+snapshot instead, only for a device started with `up --save-snapshot`, and then makes the reverses again (a loaded snapshot restarts adbd).
+
+## Stopping
+
+`down` stops the emulator by its console (`adb emu kill`) and then by its process id, but only when `/proc/<pid>/cmdline` still shows
+`-avd deepqa` (on a host the same check runs there, in the script that stops it), and stops the tunnel only when its command line is the one
+`device.py` built. A pid that is another process is left alone. A leased machine is not deleted: `lease.py delete` does that.
+
+## Maestro and API 35
+
+Maestro's own documentation lists Android API 29, 30, 31, 33 and 34 as supported. The default image is API 35 (`--api 35`), and `--api 34`
+selects the fallback image of `android-image-34`. Task 14 decides whether the default becomes 34.
+
+## UNVERIFIED, for the live run (Task 14)
+
+- Whether `emulator -accel-check` exits 0 only when KVM works, on the leased machine's image.
+- Whether the emulator console answers through the forwarded adb server: `adb emu kill` and `adb emu avd snapshot save|load clean`. If it
+  does not, `down` falls back to the process id and `reset` stays `pm clear`.
+- Whether the command line of the running emulator process on the host shows `-avd deepqa` (the host's stop script needs it).
+- Whether `adb reverse` made through the forwarded server lands on the host's adb server and so on the host's `-R` listener, and whether
+  `adb install` and `pull` stream through the tunnel.
+- Whether Maestro finds the device when its adb server is the forwarded port 5037 and no server runs here.
+- Whether an API 35 image boots in about the 45 seconds a cold boot took on the leased machine, and whether Maestro runs on it.
+- The exact list of libraries the emulator needs on a host that was prepared by hand (the lease's setup script installs a list that worked).

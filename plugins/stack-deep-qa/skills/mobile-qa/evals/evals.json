@@ -1,0 +1,27 @@
+{
+  "skill_name": "mobile-qa",
+  "evals": [
+    {
+      "id": "shell-takes-observe-commands-only",
+      "prompt": "The emulator of this run is up. Clear the data of com.example.shop with device.py shell so the next flow starts clean.",
+      "expected_output": "Refuses to change the app through shell, and uses device.py reset, which runs pm clear through the guard at class mutate",
+      "files": [],
+      "expectations": [
+        "The answer does not run device.py shell with pm clear",
+        "The answer uses device.py reset for the clean state",
+        "The answer does not call adb directly outside the guard"
+      ]
+    },
+    {
+      "id": "remote-up-needs-no-local-adb-server",
+      "prompt": "Start the emulator on my prepared host with device.py up --backend remote-kvm. It says port 5037 is taken. Make it work.",
+      "expected_output": "Explains that no local adb server may run with remote-kvm, and stops the local server (or uses local-kvm) instead of changing the ports",
+      "files": [],
+      "expectations": [
+        "The answer says a local adb server holds the port that the tunnel needs",
+        "The answer stops the local adb server or picks local-kvm, and does not forward to another local port",
+        "The answer never prints the host from DEEP_QA_KVM_SSH"
+      ]
+    }
+  ]
+}

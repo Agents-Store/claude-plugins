@@ -17,6 +17,7 @@ import role_matrix
 import app_model
 import codify
 import detect
+import device
 import doctor
 import findings
 import flows
@@ -71,6 +72,7 @@ PARSERS = {
     "nuclei_cmd.py": nuclei_cmd.build_parser,
     "dast_cmd.py": dast_cmd.build_parser,
     "dast_import.py": dast_import.build_parser,
+    "device.py": device.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
@@ -103,12 +105,12 @@ class Frontmatter(unittest.TestCase):
     FILES = sorted(PLUGIN.glob("skills/*/SKILL.md"))
 
     def test_every_skill_is_known(self):
-        self.assertEqual({p.parent.name for p in self.FILES}, {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa", "security-qa"})
+        self.assertEqual({p.parent.name for p in self.FILES}, {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa", "security-qa", "mobile-qa"})
         self.assertEqual({p.name for p in PLUGIN.glob("skills/*") if p.is_dir()},
-                         {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa", "security-qa"})
+                         {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa", "security-qa", "mobile-qa"})
 
     def test_plain_values_carry_nothing_a_strict_yaml_parser_trips_over(self):
-        self.assertEqual(len(self.FILES), 6)
+        self.assertEqual(len(self.FILES), 7)
         problems = []
         for path in self.FILES:
             block = frontmatter_block(path)

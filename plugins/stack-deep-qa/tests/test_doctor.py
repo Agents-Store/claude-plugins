@@ -24,6 +24,7 @@ def make_which(present=ALL_TOOLS):
 
 
 LOCK = provision.load_lock()
+MOBILE_TOOLS = ("android-sdk", "android-image-34", "maestro", "temurin-jdk")
 ALL_IMAGES = tuple(provision.image_ref(name, LOCK) for name, entry in LOCK["tools"].items() if entry["source"] == "docker")
 FIREFOX = (0, "Mozilla Firefox 128.5.0esr\n")
 
@@ -83,6 +84,14 @@ class Base(unittest.TestCase):
         def no_network(*_args, **_kwargs):
             raise AssertionError("a doctor test reached the Scaleway API: patch lease.OPENER with a fake")
         patcher = mock.patch.object(lease, "OPENER", no_network)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        real_status = provision.status
+
+        def with_mobile_tools(lock, environ, runner, *args, **kwargs):          # the pinned SDK, Maestro and JDK count as installed: the backends are about the rest
+            rows = real_status(lock, environ, runner, *args, **kwargs)
+            return [{**row, "installed": True} if row["name"] in MOBILE_TOOLS else row for row in rows]
+        patcher = mock.patch.object(provision, "status", with_mobile_tools)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -991,8 +1000,8 @@ class Cli(unittest.TestCase):
     def test_text_names_every_check_and_surface(self):
         text = render_text(run_checks(make_project(self, {}), {}, which=make_which(), runner=make_runner(), host=host(),
                                       skills_dir=make_project(self, {})))
-        for word in ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "kvm", "disk", "memory",
-                     "mac_ssh", "kvm_ssh", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases", "leases_remote", "gateway_isolation", "zap", "nuclei", "dalfox",
+        for word in ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "adb", "android_sdk", "maestro", "kvm", "disk", "memory",
+                     "mac_ssh", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases", "leases_remote", "gateway_isolation", "zap", "nuclei", "dalfox",
                      "egress", "web", "android", "ios", "api", "mcp", "cli", "telegram", "security-static", "security-dynamic"):
             self.assertIn(word, text)
 

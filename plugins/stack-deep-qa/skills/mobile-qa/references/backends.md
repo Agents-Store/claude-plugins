@@ -1,0 +1,55 @@
+# Device backends
+
+`device.py up --backend` takes `local-kvm` or `remote-kvm`. A third, `mac-ssh`, comes with iOS.
+
+| Backend | Where the emulator runs | What this machine needs |
+|---|---|---|
+| `local-kvm` | this machine | KVM, the pinned SDK, Maestro and the pinned JDK, free ports 5554 and 5555 |
+| `remote-kvm` | a host reached over ssh | the pinned adb and Maestro, no adb server, a host (below) |
+
+Run `doctor.py` first: its rows `adb`, `android_sdk`, `maestro`, `kvm` and `kvm_adb` say what is missing, and the `android` capability lists
+only the backends whose parts are all there.
+
+## local-kvm
+
+`/dev/kvm` must be readable and writable for the user that runs the emulator (on Ubuntu: the group `kvm`; add the user and log in again).
+`up` checks it, `emulator -accel-check`, memory, disk, the two ports and the installed image, and names every part that is missing. The
+server of the agent is not an emulator machine: use it only when it has KVM, and keep the emulator off the machine that holds other work.
+
+## remote-kvm
+
+The adb server runs on the host. This machine forwards its own adb port to it with one ssh tunnel, so no adb server may run here: `up`
+refuses when port 5037 is taken ("no local adb server may run"). Stop a local server with `adb kill-server`, or use `local-kvm`.
+
+The host comes from one of two places:
+
+- a lease (`--lease ID`): a machine this plugin rented with `lease.py create` and prepared with `lease.py prepare --surface android`. Its
+  login, key and private known-hosts file come from the lease record; the machine is deleted by `lease.py delete`, never by `device.py down`.
+- `DEEP_QA_KVM_SSH`: a host the user names, as `host` or `login@host` (a name from the user's ssh configuration works too). The plugin does not rent,
+  prepare or delete it: it is prepared by hand.
+
+A host named in `DEEP_QA_KVM_SSH` needs:
+
+- Linux x86_64 with `/dev/kvm`, and the login in the group `kvm` (readable and writable for that login);
+- the X11 and xcb libraries the emulator links against (the lease's setup script installs `libx11-xcb1`, `libxcb-cursor0`, `libxdamage1`,
+  `libxcomposite1`, `libxcursor1`, `libxi6`, `libxtst6`, `libxkbfile1`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libnss3`, `libpulse0`, `libasound2t64`,
+  `libgl1`, `libegl1` and `libdbus-1-3` on Ubuntu 24.04), plus `unzip` and `python3-venv`;
+- Python 3.12 (the plugin's installer runs there);
+- the plugin's `deep-qa` scripts copied there, and the pinned toolchain installed as `provision.py` lays it out under the login's home folder
+  (`~/.cache/deep-qa/tools`): `python3 -B provision.py install --tool temurin-jdk --yes`, then the same with `--tool android-sdk`, which prints the
+  SDK terms first (Maestro runs on this machine, not on the host);
+- an ssh login by key, with no passphrase prompt (`BatchMode`), and loopback ports free for every sandbox port the run publishes.
+
+`ssh` runs with `BatchMode=yes`, `StrictHostKeyChecking=accept-new`, a private known-hosts file in the run's folder, `IdentitiesOnly=yes`,
+`ForwardAgent=no` and, when `DEEP_QA_SSH_KEY` is set, that key; the host follows `--`. A lease's ssh command also ignores the user's ssh
+configuration. `doctor.py --probe` checks `/dev/kvm` and the emulator on the host and reports the exit status only: the host is never shown in a
+message, a file or the ledger.
+
+The only thing that reaches the host from this machine is the tunnel: one `-L` of the adb port and one `-R` per published sandbox port,
+all bound to loopback. Nothing else of this machine is exposed, and `adb reverse` gives the device those ports and no others.
+
+```bash
+python3 skills/mobile-qa/scripts/device.py up --run "$RUN" --backend remote-kvm --lease "$LEASE"
+python3 skills/mobile-qa/scripts/device.py up --run "$RUN" --backend remote-kvm
+python3 skills/mobile-qa/scripts/device.py down --run "$RUN"
+```

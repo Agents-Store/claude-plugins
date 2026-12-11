@@ -1,0 +1,15 @@
+[
+  {"query": "Start an Android emulator for my app and run the QA on it", "should_trigger": true},
+  {"query": "Test my Android app on a device, the sandbox is already up", "should_trigger": true},
+  {"query": "Boot the emulator on a rented KVM machine and reach the sandbox from it", "should_trigger": true},
+  {"query": "Reset the app on the emulator to a clean state between two flows", "should_trigger": true},
+  {"query": "Take a screenshot of the Android emulator and dump the view hierarchy", "should_trigger": true},
+  {"query": "запусти эмулятор Android и проверь мое приложение", "should_trigger": true},
+  {"query": "подними эмулятор на арендованной машине с KVM", "should_trigger": true},
+  {"query": "Write a Jetpack Compose screen for a login form", "should_trigger": false},
+  {"query": "How do I publish my Android app to the Play Store?", "should_trigger": false},
+  {"query": "Test my web app in a browser with Playwright", "should_trigger": false},
+  {"query": "Pentest the REST API of my service with Schemathesis", "should_trigger": false},
+  {"query": "Is com.example.shop in scope for an active scan?", "should_trigger": false},
+  {"query": "объясни, как работает Gradle в Android-проекте", "should_trigger": false}
+]

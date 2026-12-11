@@ -19,6 +19,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -55,10 +56,11 @@ SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": 
             "cli": "cli-qa", "telegram": "telegram-qa", "security-static": "security-qa", "security-dynamic": "security-qa"}
 MAX_MISSING_TOOLS = 10
 CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "gateway_isolation", "zap", "nuclei",
-             "dalfox", "egress", "mobile_toolchain", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
+             "dalfox", "egress", "mobile_toolchain", "adb", "android_sdk", "maestro", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
              "leases_remote", "scrub")
 # the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
 DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
+KVM_CODE, EMULATOR_CODE = 11, 12                         # the exit codes of the host check below, as `kvm.py` (mobile-qa) uses them
 PROBE_LEFT = ": remove it with docker network rm"       # ends the gateway row when only the probe's removal failed
 FIREFOX_BINARY = "firefox-esr"
 FIREFOX_MEMORY, FIREFOX_CPUS = "512m", "1"
@@ -287,6 +289,84 @@ def _mobile_toolchain_check(environ: Mapping[str, str]) -> Check:
     if not own:
         return _check("ok", "no ANDROID_HOME or JAVA_HOME of your own: the pinned toolchain is used")
     return _check("warn", "%s set: only build_app on a local target uses it, and its versions are not pinned" % " and ".join(own))
+
+
+def _row(rows: Optional[List[dict]], name: str) -> Optional[dict]:
+    return next((row for row in rows or [] if row.get("name") == name), None)
+
+
+def _installed(rows: Optional[List[dict]], *names: str) -> List[str]:
+    """The names among `names` that the lock's status rows show as not installed."""
+    return [name for name in names if not (_row(rows, name) or {}).get("installed")]
+
+
+def _adb_check(rows: Optional[List[dict]], lock: Optional[dict], which: Callable[[str], Optional[str]], runner: Runner) -> Check:
+    """The adb client the device wrapper uses: the pinned platform-tools (part of `android-sdk`), or an `adb` on PATH that reports the pinned
+    version. Another version is not used: a client that differs from the server it talks to restarts that server, and a remote server is not ours to restart."""
+    if rows is None or lock is None:
+        return _check("warn", "the tools lock could not be read")
+    pinned = (lock["tools"].get("android-sdk", {}).get("packages", {}).get("platform-tools") or {}).get("revision", "?")
+    if _installed(rows, "android-sdk"):
+        if which("adb") is None:
+            return _check("missing", "adb not found: provision.py install --tool android-sdk (platform-tools %s)" % pinned)
+        code, out = runner(["adb", "version"])
+        found = re.search(r"Version (\d+\.\d+\.\d+)", out)
+        if code == 0 and found and found.group(1) == pinned:
+            return _check("ok", "adb %s on PATH, the pinned version" % pinned)
+        return _check("warn", "adb on PATH is not the pinned platform-tools %s: provision.py install --tool android-sdk" % pinned)
+    return _check("ok", "pinned adb %s (platform-tools of android-sdk)" % pinned)
+
+
+def _android_sdk_check(rows: Optional[List[dict]]) -> Check:
+    if rows is None:
+        return _check("warn", "the tools lock could not be read")
+    if _installed(rows, "android-sdk"):
+        return _check("missing", "the pinned Android SDK is not installed: provision.py install --tool android-sdk (shows the terms first)")
+    fallback = "" if not _installed(rows, "android-image-34") else "; the API 34 fallback image is not installed (provision.py install --tool android-image-34)"
+    return _check("ok", "pinned Android SDK installed (emulator, platform-tools, system image)" + fallback)
+
+
+def _maestro_check(rows: Optional[List[dict]]) -> Check:
+    if rows is None:
+        return _check("warn", "the tools lock could not be read")
+    lacking = _installed(rows, "maestro", "temurin-jdk")
+    if lacking:
+        return _check("missing", "not installed: %s (Maestro needs the pinned JDK 17)" % "; ".join("provision.py install --tool %s" % name for name in lacking))
+    return _check("ok", "pinned Maestro and JDK installed")
+
+
+def _kvm_adb_script(lock: Optional[dict]) -> Optional[str]:
+    """The host check of `remote-kvm`: `/dev/kvm` readable and writable, the pinned emulator under the login's home as `provision.py` lays it out."""
+    if lock is None:
+        return None
+    mark = "/__home__"
+    try:
+        home = str(provision.android_root("android-sdk", lock, {"HOME": mark}))
+    except (ValueError, KeyError, provision.IntegrityError):
+        return None
+    folder = shlex.quote(home.split(mark, 1)[1] + "/emulator/emulator")
+    return "test -r /dev/kvm && test -w /dev/kvm || exit %d; test -x \"$HOME\"%s || exit %d" % (KVM_CODE, folder, EMULATOR_CODE)
+
+
+def _kvm_adb_check(environ: Mapping[str, str], runner: Runner, probe: bool, lock: Optional[dict]) -> Check:
+    """The host in `DEEP_QA_KVM_SSH` as an emulator host: with `--probe`, `/dev/kvm` and the pinned emulator are looked for there (ssh's exit
+    status only, never its text: the host never reaches the report)."""
+    value = _value(environ, ENV_KVM)
+    if not value:
+        return _check("missing", "%s not set" % ENV_KVM)
+    if not probe:
+        return _check("ok", "set, not probed (use --probe)")
+    script = _kvm_adb_script(lock)
+    if script is None:
+        return _check("warn", "the tools lock could not be read, so the host was not checked")
+    code, _ = runner(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", value, script])
+    if code == 0:
+        return _check("ok", "host ready: /dev/kvm readable and writable, the pinned emulator installed")
+    if code == KVM_CODE:
+        return _check("fail", "/dev/kvm on the host is not readable and writable for the login (add it to the group kvm)")
+    if code == EMULATOR_CODE:
+        return _check("fail", "the pinned emulator is not installed on the host (provision.py install --tool android-sdk there; see backends.md)")
+    return _check("fail", "the host could not be checked over ssh (exit %d)" % code)
 
 
 def _gateway_check(which: Callable[[str], Optional[str]], runner: Runner, environ: Mapping[str, str]) -> Check:
@@ -611,11 +691,15 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "gateway_isolation": _gateway_check(which, runner, environ),
         **{name: _dynamic_check(name, lock, rows, answered, which, runner) for name in DYNAMIC_TOOLS},
         "mobile_toolchain": _mobile_toolchain_check(environ),
+        "adb": _adb_check(rows, lock, which, runner),
+        "android_sdk": _android_sdk_check(rows),
+        "maestro": _maestro_check(rows),
         "kvm": _kvm_check(host),
         "disk": _disk_check(host),
         "memory": _memory_check(host),
         "mac_ssh": _ssh_check(ENV_MAC, environ, runner, probe),
         "kvm_ssh": _ssh_check(ENV_KVM, environ, runner, probe),
+        "kvm_adb": _kvm_adb_check(environ, runner, probe, lock),
         "scaleway": _scaleway_check(environ),
         "lease_ssh_key": _lease_ssh_key_check(environ),
         "git": _check("ok", "git found") if which("git") else _check("missing", "git not found"),
@@ -644,18 +728,22 @@ def _best_of(checks: dict, names: Sequence[str]) -> dict:
 
 
 def _android(checks: dict, configured: Callable[[str], bool]) -> dict:
+    """An emulator backend needs the pinned adb and Maestro on this machine; `local-kvm` also KVM, Java, disk and the SDK with its emulator and
+    image, a remote backend a host (the host's own check is `kvm_adb`)."""
     backends = []
-    lacking = [label for name, label in (("kvm", "KVM"), ("java", "Java 17+"), ("disk", "30 GB free disk"))
-               if checks[name]["status"] != "ok"]
-    if not lacking:
+    here = [label for name, label in (("kvm", "KVM"), ("java", "Java 17+"), ("disk", "30 GB free disk"), ("adb", "the pinned adb"),
+                                      ("android_sdk", "the Android SDK"), ("maestro", "Maestro")) if checks[name]["status"] != "ok"]
+    client = [label for name, label in (("adb", "the pinned adb"), ("maestro", "Maestro")) if checks[name]["status"] != "ok"]
+    if not here:
         backends.append("local-kvm")
-    if configured("kvm_ssh"):
+    if configured("kvm_ssh") and checks["kvm_adb"]["status"] != "fail" and not client:
         backends.append("remote-kvm")
-    if configured("scaleway"):
+    if configured("scaleway") and not client:
         backends.append("remote-kvm (lease)")
     if backends:
         return _cap("ok", "emulator backend available", backends)
-    reason = "no emulator backend: local needs %s; or set %s or the Scaleway keys" % (", ".join(lacking), ENV_KVM)
+    reason = "no emulator backend: local needs %s; a remote one needs %s here and %s or the Scaleway keys" % (
+        ", ".join(here) or "nothing more", ", ".join(client) or "nothing more", ENV_KVM)
     return _cap("unavailable", reason)
 
 

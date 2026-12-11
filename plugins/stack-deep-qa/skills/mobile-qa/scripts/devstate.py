@@ -1,0 +1,171 @@
+"""The device of a run: `runs/<run>/device.json` (schema `deep-qa/device@1`, mode 0600), written by `device.py up` and read by every
+command that touches the device.
+
+The file names the emulator, its adb serial, the app under test, the ssh tunnel processes and the ports they carry. It never holds a
+host, an address or a login of a leased machine: `ssh` says only where the host comes from (`DEEP_QA_KVM_SSH`, or `lease` with the
+lease id in `lease`). It is the run's own state, never part of `app-model.json`. What it holds drives a `kill` and an `ssh`, so a
+file that does not validate is refused whole (`DeviceStateError`, exit 5), and a process id in it is trusted only after its command
+line was read (`kvm.py`).
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import json
+import os
+import re
+import stat
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional
+
+_HERE = Path(__file__).resolve().parent
+for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
+    if str(_folder) not in sys.path:
+        sys.path.insert(0, str(_folder))
+
+from common import paths, write_json_atomic  # noqa: E402
+
+SCHEMA = "deep-qa/device@1"
+BACKENDS = ("local-kvm", "remote-kvm")
+APIS = (35, 34)
+SSH_SOURCES = ("DEEP_QA_KVM_SSH", "lease")
+SERIAL_RE = re.compile(r"emulator-[0-9]+", re.ASCII)                       # an emulator of the run: never a phone, never a network address
+APP_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+", re.ASCII)
+LEASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)       # as lease.py names its ids
+MAX_PID = 4194304
+FILE_NAME = "device.json"
+FIELDS = ("backend", "serial", "api", "adb_server", "app", "ssh", "lease", "tunnels", "emulator_pid", "udid", "ports", "snapshot")
+
+
+class DeviceStateError(Exception):
+    """`device.json` is damaged or holds a value that would be unsafe to act on (exit 5)."""
+
+
+def check_serial(serial: object) -> str:
+    """The serial when it is `emulator-<digits>`; ValueError otherwise (a physical device, an address, anything with a space or a line break)."""
+    if not isinstance(serial, str) or SERIAL_RE.fullmatch(serial) is None:
+        raise ValueError("a device serial is emulator-<number>: a physical device or a network address is never used")
+    return serial
+
+
+def _port(value: object, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 < value < 65536:
+        raise ValueError("%s is a port number" % what)
+    return value
+
+
+def _pid(value: object, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 < value <= MAX_PID:
+        raise ValueError("%s is a process id" % what)
+    return value
+
+
+@dataclass
+class Device:
+    backend: str
+    serial: str
+    api: int
+    adb_server: int                      # the loopback port of the adb server the client talks to (5037; remote-kvm forwards it)
+    app: str                             # the package of the scope's app target
+    ssh: Optional[str]                   # where the host comes from, never the host itself
+    lease: Optional[str]
+    tunnels: List[int]                   # process ids of the ssh tunnel, each checked against /proc before a kill
+    emulator_pid: Optional[int]          # on this machine (local-kvm) or on the host (remote-kvm)
+    udid: Optional[str] = None           # iOS only
+    ports: List[int] = field(default_factory=list)       # the published sandbox ports that were reversed to the device
+    snapshot: bool = False               # whether `up --save-snapshot` saved the `clean` snapshot
+
+    def __post_init__(self) -> None:
+        if self.backend not in BACKENDS:
+            raise ValueError("backend is one of %s" % ", ".join(BACKENDS))
+        check_serial(self.serial)
+        if isinstance(self.api, bool) or self.api not in APIS:
+            raise ValueError("api is one of %s" % ", ".join(str(a) for a in APIS))
+        _port(self.adb_server, "adb_server")
+        if not isinstance(self.app, str) or APP_RE.fullmatch(self.app) is None:
+            raise ValueError("app is an Android package name")
+        if self.ssh not in (None,) + SSH_SOURCES:
+            raise ValueError("ssh names where the host comes from")
+        if self.lease is not None and (not isinstance(self.lease, str) or LEASE_ID_RE.fullmatch(self.lease) is None):
+            raise ValueError("lease is a lease id")
+        if (self.backend == "remote-kvm") != (self.ssh is not None):
+            raise ValueError("only remote-kvm has an ssh source")
+        if (self.ssh == "lease") != (self.lease is not None):
+            raise ValueError("a lease id goes with the lease source and nothing else")
+        if not isinstance(self.tunnels, list) or len(self.tunnels) > 4:
+            raise ValueError("tunnels is a short list of process ids")
+        self.tunnels = [_pid(p, "a tunnel") for p in self.tunnels]
+        if self.emulator_pid is not None:
+            _pid(self.emulator_pid, "emulator_pid")
+        if self.udid is not None and (not isinstance(self.udid, str) or re.fullmatch(r"[A-Za-z0-9-]{1,64}", self.udid, re.ASCII) is None):
+            raise ValueError("udid is a simulator id")
+        if not isinstance(self.ports, list) or len(self.ports) > 64:
+            raise ValueError("ports is a list of ports")
+        self.ports = [_port(p, "a forwarded port") for p in self.ports]
+        if not isinstance(self.snapshot, bool):
+            raise ValueError("snapshot is true or false")
+
+    def to_json(self) -> Dict[str, Any]:
+        data: Dict[str, Any] = {"schema": SCHEMA}
+        data.update({name: getattr(self, name) for name in FIELDS})
+        return data
+
+    @classmethod
+    def from_json(cls, data: object) -> "Device":
+        if not isinstance(data, dict) or data.get("schema") != SCHEMA or set(data) != set(FIELDS) | {"schema"}:
+            raise DeviceStateError("device.json is not %s" % SCHEMA)
+        try:
+            return cls(**{name: data[name] for name in FIELDS})
+        except (ValueError, TypeError) as exc:
+            raise DeviceStateError("device.json: %s" % exc) from None
+
+
+def file_path(root: Path, run_id: str) -> Path:
+    return paths.run_dir(root, run_id) / FILE_NAME
+
+
+def load(root: Path, run_id: str) -> Optional[Device]:
+    """The run's device, or None when `up` has not run. DeviceStateError for a file that is a link, unreadable or not valid."""
+    path = file_path(root, run_id)
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise DeviceStateError("device.json cannot be opened (a link or no permission)") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise DeviceStateError("device.json is not a regular file")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1
+            text = handle.read(1 << 20)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        return Device.from_json(json.loads(text))
+    except ValueError as exc:
+        if isinstance(exc, DeviceStateError):
+            raise
+        raise DeviceStateError("device.json is not valid JSON") from None
+
+
+def write_raw(root: Path, run_id: str, data: Mapping[str, Any]) -> None:
+    """Write `data` as it is (a test plants a damaged file with it). The file is mode 0600 like the real one."""
+    path = file_path(root, run_id)
+    write_json_atomic(path, dict(data))
+    os.chmod(str(path), 0o600)
+
+
+def save(root: Path, run_id: str, device: Device) -> None:
+    write_raw(root, run_id, device.to_json())
+
+
+def remove(root: Path, run_id: str) -> None:
+    try:
+        os.unlink(str(file_path(root, run_id)))
+    except FileNotFoundError:
+        pass
