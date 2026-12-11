@@ -1,0 +1,1013 @@
+"""Plan 4 task 5: `lease.py`, the machines that cost money. No test creates, changes or deletes a real machine: the HTTP seam, the
+command runner, the detached sleeper, the tar copy, systemd and the clock are all fakes (`scw_fake.py`)."""
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+import os
+import re
+import stat
+import subprocess
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
+import common
+import ipaddress
+import ledger
+import lease
+import provision
+import scw_api
+import state
+from lease import KIND_APPLE, KIND_METAL, Minimums, Offer, pick_offer
+from scw_fake import PROJECT, RUN, SECRET, Clock, FakeRunner, FakeScaleway, fixture, ssh_command
+
+SCOPE = """version: 1
+project: demo-shop
+capability_level: L0
+lease_budget_eur: %s
+targets:
+  - id: local
+    kind: host
+    match: localhost
+    env: local
+    classes: [observe]
+    rate: {rps: 5, burst: 10}
+"""
+START = lease.parse_stamp("2026-12-10T12:00:00Z")
+PUBKEY = fixture("iam-ssh-keys.json")["ssh_keys"][0]["public_key"]
+PLANTED_SUDO = "PLANTED-SUDO-PASSWORD-0042"
+LOCK = provision.load_lock()
+LEASE_PY = str(Path(lease.__file__).resolve())
+
+
+def offers_of(zone):
+    return [{**o, "zone": zone} for o in fixture("offers.json")[zone]["offers"]]
+
+
+def by_name(zone, name):
+    return next(o for o in offers_of(zone) if o["name"] == name)
+
+
+class Timeline:
+    """One list that records the API calls and the commands in the order they happened."""
+
+    def __init__(self):
+        self.events = []
+
+    def index(self, predicate):
+        return next(i for i, e in enumerate(self.events) if predicate(e))
+
+
+class Base(unittest.TestCase):
+    BUDGET = "20"
+
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/scope.yml": SCOPE % self.BUDGET})
+        self.run_id = state.new_run(self.root, "standard")
+        self.keys = make_project(self, {"id_demo": "", "id_demo.pub": PUBKEY + "\n"})
+        self.environ = {"SCW_ACCESS_KEY": "SCWACCESSDEMO12345678", "SCW_SECRET_KEY": SECRET, "SCW_DEFAULT_PROJECT_ID": PROJECT,
+                        "DEEP_QA_SSH_KEY": str(self.keys / "id_demo"), "PATH": os.environ.get("PATH", "")}
+        self.clock = Clock(START)
+        self.timeline = Timeline()
+        self.fake = FakeScaleway()
+        self.runner = FakeRunner()
+        self.pushes = []
+        self.spawned = []
+        self.systemd = True
+
+        def opener(method, url, headers, body, timeout):
+            self.timeline.events.append(("api", method, url.split("api.scaleway.com", 1)[1].split("?")[0]))
+            return self.fake(method, url, headers, body, timeout)
+
+        def runner(argv, **kw):
+            self.timeline.events.append(("cmd", list(argv)))
+            return self.runner(argv, **kw)
+
+        def push(tar_argv, ssh_argv, timeout):
+            self.timeline.events.append(("push", list(tar_argv), list(ssh_argv)))
+            self.pushes.append((list(tar_argv), list(ssh_argv)))
+            return self.push_result
+
+        def spawn(argv, env):
+            self.timeline.events.append(("spawn", list(argv)))
+            self.spawned.append((list(argv), dict(env)))
+            return 4242
+
+        self.push_result = (0, "")
+        for target, name, value in ((lease, "OPENER", opener), (lease, "RUNNER", runner), (lease, "PUSH", push), (lease, "SPAWN", spawn),
+                                    (lease, "CLOCK", self.clock.now), (lease, "SLEEP", self.clock.sleep), (scw_api, "SLEEP", self.clock.sleep),
+                                    (lease, "HAS_SYSTEMD", lambda: self.systemd), (lease, "RANDOM", lambda n: bytes.fromhex("1a2b3c4d")[:n])):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    # ------------------------------------------------------------ helpers
+
+    def lease(self, *args, environ=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = lease.main(["--root", str(self.root), *args], self.environ if environ is None else environ)
+        return code, out.getvalue(), err.getvalue()
+
+    def create(self, *extra, ok=True):
+        code, out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes", *extra)
+        if ok:
+            self.assertEqual(code, 0, err + out)
+        return code, out, err
+
+    def record(self, lease_id="lease-1a2b3c4d"):
+        rows = json.loads((self.root / ".deep-qa/leases.json").read_text())
+        return next(r for r in rows if r["id"] == lease_id)
+
+    def ledger_entries(self, event=None):
+        entries = ledger.read(self.root / ".deep-qa/runs" / self.run_id / "ledger.jsonl")
+        return [e for e in entries if event is None or e["event"] == event]
+
+    def append(self, event, eur, lease_id):
+        done = subprocess.run(common.guard_argv("--root", str(self.root), "ledger", "append", "--run", self.run_id, "--event", event,
+                                                "--surface", "android", "--eur", str(eur), "--detail", json.dumps({"lease": lease_id})),
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def posts(self):
+        return [c for c in self.fake.calls if c[0] == "POST"]
+
+    def deletes(self):
+        return [c for c in self.fake.calls if c[0] == "DELETE"]
+
+    def assertNoSpend(self):
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.ledger_entries("lease.created"), [])
+
+
+# ---------------------------------------------------------------- the offer
+
+class Offers(unittest.TestCase):
+    def test_the_recorded_offer_shapes_are_what_the_parser_reads(self):
+        for zone in ("fr-par-1", "fr-par-2"):
+            for raw in fixture("offers.json")[zone]["offers"]:
+                self.assertIsNotNone(lease.money(raw["price_per_hour"]), raw["name"])
+                self.assertIsNotNone(lease.money(raw["fee"]), raw["name"])
+                self.assertIn(raw["stock"], ("empty", "low", "available"))
+                self.assertTrue(all(isinstance(c["core_count"], int) for c in raw["cpus"]))
+                self.assertTrue(all(isinstance(m["capacity"], int) for m in raw["memories"]))
+                self.assertTrue(all(isinstance(d["type"], str) for d in raw["disks"]))
+                self.assertEqual(raw["subscription_period"], "hourly")
+
+    def test_pick_offer_is_the_cheapest_in_stock_that_meets_the_minimums(self):
+        offers = offers_of("fr-par-2")
+        self.assertEqual(by_name("fr-par-2", "EM-A610R-NVME")["stock"], "empty")                  # the cheaper machine is out of stock
+        chosen = pick_offer(offers, Minimums())
+        self.assertEqual((chosen.name, chosen.zone), ("EM-B112X-SSD", "fr-par-2"))
+        self.assertAlmostEqual(chosen.price_per_hour, 0.263)
+        self.assertEqual(chosen.fee, 0.0)
+        offers[[o["name"] for o in offers].index("EM-A610R-NVME")]["stock"] = "available"        # it comes back
+        self.assertEqual(pick_offer(offers, Minimums()).name, "EM-A610R-NVME")
+
+    def test_an_out_of_stock_or_disabled_offer_is_never_picked(self):
+        offers = offers_of("fr-par-2")
+        for o in offers:
+            if o["name"] == "EM-B112X-SSD":
+                o["stock"] = "empty"
+        with self.assertRaises(lease.Stop) as caught:
+            pick_offer(offers, Minimums())
+        self.assertEqual(caught.exception.code, 4)
+        offers = offers_of("fr-par-2")
+        for o in offers:
+            if o["name"] == "EM-B112X-SSD":
+                o["enable"] = False
+        with self.assertRaises(lease.Stop):
+            pick_offer(offers, Minimums())
+        offers = offers_of("fr-par-2")
+        for o in offers:
+            if o["name"] == "EM-A610R-NVME":
+                o["stock"] = "low"
+        self.assertEqual(pick_offer(offers, Minimums()).name, "EM-A610R-NVME")                    # `low` is still in stock
+
+    def test_the_minimums_and_the_architecture_decide(self):
+        offers = offers_of("fr-par-2")
+        self.assertEqual(pick_offer(offers, Minimums(cpus=7)).name, "EM-B112X-SSD")               # 12 cores over two CPUs
+        with self.assertRaises(lease.Stop):
+            pick_offer(offers, Minimums(cpus=13, memory_gb=32))                                   # nothing in stock has 13 cores of SSD
+        with self.assertRaises(lease.Stop):
+            pick_offer(offers, Minimums(memory_gb=200))                                           # 192 GB is the most in stock
+        self.assertEqual(pick_offer(offers, Minimums(cpus=1, memory_gb=1, disks=("hdd",))).name, "EM-L101X-SATA")       # the disk rule is the caller's
+        # an HDD or MMC machine, an ARM or RISC-V machine and a foreign currency never qualify
+        hdd = by_name("fr-par-2", "EM-L101X-SATA")
+        self.assertEqual({d["type"] for d in hdd["disks"]}, {"HDD"})
+        self.assertNotEqual(pick_offer(offers, Minimums()).name, "EM-L101X-SATA")
+        arm = copy.deepcopy(by_name("fr-par-2", "EM-B112X-SSD"))
+        arm["tags"] = ["arm64"]
+        arm["price_per_hour"] = {"currency_code": "EUR", "units": 0, "nanos": 1000000}
+        self.assertEqual(pick_offer([arm] + offers, Minimums()).name, "EM-B112X-SSD")
+        usd = copy.deepcopy(arm)
+        usd["tags"], usd["price_per_hour"] = [], {"currency_code": "USD", "units": 0, "nanos": 1000000}
+        self.assertEqual(pick_offer([usd] + offers, Minimums()).name, "EM-B112X-SSD")
+
+    def test_an_offer_that_cannot_install_the_os_is_skipped(self):
+        offers = offers_of("fr-par-2")
+        for o in offers:
+            if o["name"] == "EM-B112X-SSD":
+                o["incompatible_os_ids"] = ["os-ubuntu-2404-demo"]
+        with self.assertRaises(lease.Stop):
+            pick_offer(offers, Minimums(), os_by_zone={"fr-par-2": "os-ubuntu-2404-demo"})
+        self.assertEqual(pick_offer(offers, Minimums()).name, "EM-B112X-SSD")                     # without the OS the list is not consulted
+
+    def test_the_minimum_term_and_the_reserve(self):
+        offer = Offer("o", "EM-B112X-SSD", "fr-par-2", 0.263, 0.5)
+        self.assertAlmostEqual(lease.min_term_eur(offer), 0.763)
+        self.assertAlmostEqual(lease.reserve_eur(offer, 240), 4 * 0.263 + 0.5)                    # PF-C13: ceil(ttl/60) started hours
+        self.assertAlmostEqual(lease.reserve_eur(offer, 61), 2 * 0.263 + 0.5)
+        self.assertAlmostEqual(lease.reserve_eur(offer, 30, min_hours=24), 24 * 0.263 + 0.5)
+
+    def test_tags_and_names(self):
+        self.assertEqual(lease.tags_for(RUN), ["deep-qa", "run:%s" % RUN])
+        self.assertEqual(lease.tags_for(RUN, "-"), ["deep-qa", "run-%s" % RUN])
+        with self.assertRaises(ValueError):
+            lease.tags_for("not-a-run")
+        self.assertEqual(lease.run_of_tags(["deep-qa", "run:%s" % RUN]), RUN)
+        self.assertEqual(lease.run_of_tags(["deep-qa", "run-%s" % RUN]), RUN)                     # the fallback spelling is read too
+        for tags in ([], ["deep-qa"], ["run:%s" % RUN], ["deep-qa", "run:x"], "deep-qa", None, ["deep-qa", "xrun:%s" % RUN]):
+            self.assertIsNone(lease.run_of_tags(tags), tags)
+
+
+# ---------------------------------------------------------------- consent, price, budget
+
+class Consent(Base):
+    def test_create_is_refused_without_yes_and_prints_the_price_of_the_minimum_term(self):
+        code, out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2")
+        self.assertEqual(code, 3, err)
+        self.assertIn("EM-B112X-SSD", out)
+        self.assertIn("0.263", out)                                                              # the price of the minimum term
+        self.assertIn("minimum term", out)
+        self.assertIn("1.052", out)                                                              # what 240 minutes can cost
+        self.assertIn("--yes", out)
+        self.assertNoSpend()
+        self.assertFalse((self.root / ".deep-qa/leases.json").exists())
+
+    def test_create_prints_the_licence_plan_and_records_its_hash(self):                           # PF-C7
+        code, out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2")
+        self.assertEqual(code, 3)
+        sha = LOCK["tools"]["android-sdk"]["licence_sha256"]
+        self.assertIn("licence_sha256: " + sha, out)
+        self.assertIn("terms:", out)
+        self.assertIn("package:", out)
+        self.create()
+        rec = self.record()
+        self.assertIs(rec["licence_plan_shown"], True)
+        self.assertEqual(rec["licence_sha256"], sha)
+
+    def test_the_hook_consent_row_is_create(self):                                               # PF-C10: this half reads lease.py's own parser
+        self.assertEqual(lease.CONSENT_SUBCOMMAND, "create")
+        parser = lease.build_parser()
+        choices = next(a for a in parser._actions if getattr(a, "choices", None) and "create" in a.choices).choices
+        self.assertEqual(set(choices) - {"deadline-sleeper"}, {"offers", "create", "status", "prepare", "delete", "sweep"})
+        self.assertIn("--yes", choices["create"].format_help())
+        for name in ("offers", "status", "prepare", "sweep"):                                     # no other command spends on a bare --yes
+            self.assertNotIn("--yes", choices[name].format_help(), name)
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                parser.parse_args(["create", "--run", RUN, "--yes", "--yes-please"])             # no abbreviations of the consent flag
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                parser.parse_args(["create", "--run", RUN, "--ye"])
+        code, _out, _err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2")
+        self.assertEqual(code, 3)
+
+    def test_budget_is_cumulative_per_run(self):
+        self.append("lease.created", 19.5, "lease-earlier")                                       # an earlier lease of this run reserved 19.50
+        code, out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 4, err)
+        self.assertIn("lease_budget_eur", err)
+        self.assertEqual(self.posts(), [])
+        # the actual cost of a deleted lease replaces its reservation (PF-C13)
+        self.append("lease.deleted", 0.3, "lease-earlier")
+        code, out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.posts()), 1)
+        self.assertAlmostEqual(self.ledger_entries("lease.created")[-1]["eur"], 4 * 0.263)
+
+    def test_a_lease_that_overran_its_reservation_counts_what_it_cost(self):
+        self.append("lease.created", 1.0, "lease-late")
+        self.append("lease.deleted", 19.5, "lease-late")
+        code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 4, err)
+
+    def test_the_budget_of_another_run_is_not_counted(self):
+        other = state.new_run(self.root, "standard")
+        subprocess.run(common.guard_argv("--root", str(self.root), "ledger", "append", "--run", other, "--event", "lease.created", "--surface",
+                                         "android", "--eur", "19.9", "--detail", json.dumps({"lease": "lease-other"})), check=True,
+                       capture_output=True)
+        code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 0, err)
+
+
+class ZeroBudget(Base):
+    BUDGET = "0"
+
+    def test_zero_budget_refuses_every_create(self):                                              # the draft scope writes lease_budget_eur: 0
+        for extra in (("--yes",), ()):
+            code, out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", *extra)
+            self.assertEqual(code, 4, err)
+            self.assertIn("lease_budget_eur", err)
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.deletes(), [])
+
+
+class Preconditions(Base):
+    def test_no_key_no_project_no_ssh_key_no_run_no_scope(self):
+        for name in ("SCW_SECRET_KEY", "SCW_DEFAULT_PROJECT_ID", "DEEP_QA_SSH_KEY"):
+            environ = dict(self.environ)
+            del environ[name]
+            code, _out, err = self.lease("create", "--run", self.run_id, "--yes", environ=environ)
+            self.assertEqual(code, 4, name)
+            self.assertNotIn(SECRET, err)
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.lease("create", "--run", "20200101-000000-0000", "--yes")[0], 2)
+        (self.root / ".deep-qa/scope.yml").unlink()
+        self.assertEqual(self.lease("create", "--run", self.run_id, "--yes")[0], 5)
+        self.assertEqual(self.posts(), [])
+
+    def test_ttl_and_zone_are_bounded(self):
+        for extra in (("--ttl-minutes", "5"), ("--ttl-minutes", "100000"), ("--zone", "us-east-1")):
+            code, _out, _err = self.lease("create", "--run", self.run_id, "--yes", *extra)
+            self.assertEqual(code, 2, extra)
+        self.assertEqual(self.posts(), [])
+
+    def test_an_ssh_key_that_is_not_in_the_project_is_refused(self):
+        (self.keys / "id_demo.pub").write_text("ssh-ed25519 AAAAdifferentkeymaterial other@example.test\n")
+        code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 4)
+        self.assertIn("register", err)
+        self.assertEqual(self.posts(), [])
+
+    def test_the_project_key_is_found_by_its_public_half_not_by_a_name(self):
+        self.fake.keys["ssh_keys"].insert(0, {**self.fake.keys["ssh_keys"][0], "id": "ssh-key-by-name-only", "name": "deep-qa-demo",
+                                              "public_key": "ssh-ed25519 AAAAothermaterial deep-qa-demo@example.test"})
+        self.create()
+        body = self.posts()[0][3]
+        self.assertEqual(body["install"]["ssh_key_ids"], ["ssh-key-demo-1"])
+
+
+# ---------------------------------------------------------------- the order
+
+class Order(Base):
+    def test_create_sends_tags_name_install_and_the_project_key(self):
+        self.create()
+        (method, path, _query, body), = self.posts()
+        self.assertEqual(path, "/baremetal/v1/zones/fr-par-2/servers")
+        self.assertEqual(body["tags"], ["deep-qa", "run:%s" % self.run_id])
+        self.assertTrue(re.fullmatch(r"deepqa-%s-[a-z0-9]{4,12}" % self.run_id, body["name"]), body["name"])
+        self.assertEqual(body["install"]["os_id"], "os-ubuntu-2404-demo")                        # Ubuntu 24.04, from GET /os (not 22.04, not 26.04)
+        self.assertEqual(body["install"]["ssh_key_ids"], ["ssh-key-demo-1"])
+        self.assertEqual(body["offer_id"], "offer-em-b112x-ssd-fr-par-2")
+        self.assertEqual(body["project_id"], PROJECT)
+        self.assertIs(body["protected"], False)
+        self.assertEqual(self.fake.leaks, [])
+        self.assertTrue(any(c[1].endswith("/os") for c in self.fake.calls))
+        rec = self.record()
+        self.assertEqual((rec["provider"], rec["kind"], rec["zone"], rec["run_id"], rec["offer"]), ("scaleway", KIND_METAL, "fr-par-2", self.run_id, "EM-B112X-SSD"))
+        self.assertEqual((rec["ssh_user"], rec["ip"], rec["server_id"]), ("ubuntu", "203.0.113.20", "server-fake-1"))
+        self.assertAlmostEqual(rec["estimated_eur"], 1.052)
+        self.assertEqual(rec["deadline_at"], lease.iso(START + 240 * 60))
+        self.assertIsNone(rec["deleted_at"])
+
+    def test_a_zone_without_the_os_is_not_a_candidate(self):
+        self.fake.os["os"] = [o for o in self.fake.os["os"] if not o["version"].startswith("24.04")]
+        code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 4, err)
+        self.assertIn("24.04", err)
+        self.assertEqual(self.posts(), [])
+
+    def test_the_default_zone_is_the_cheapest_and_ties_go_to_the_first_zone(self):
+        code, out, err = self.lease("create", "--run", self.run_id, "--yes")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.posts()[0][1], "/baremetal/v1/zones/fr-par-1/servers")             # the same price in both zones: the first one
+
+    def test_the_login_user_comes_from_the_os_record(self):                                       # PF-C25
+        self.fake.os["os"][1]["user"]["default_value"] = "deepqa-login"
+        self.create()
+        self.assertEqual(self.record()["ssh_user"], "deepqa-login")
+        self.assertIn("deepqa-login", next(c for c in self.runner.of("ssh"))[:-3])
+
+    def test_a_ledger_entry_reserves_the_price_of_the_whole_deadline(self):
+        self.create("--ttl-minutes", "90")
+        entry, = self.ledger_entries("lease.created")
+        self.assertAlmostEqual(entry["eur"], 2 * 0.263)
+        self.assertEqual(entry["surface"], "android")
+        self.assertEqual(entry["detail"]["lease"], "lease-1a2b3c4d")
+        self.assertNotIn(SECRET, json.dumps(entry))
+
+    def test_a_refused_order_leaves_nothing(self):
+        self.fake.fail_post = 422
+        code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.deletes(), [])
+        self.assertEqual(self.runner.calls, [])                                                    # no deadline was armed for a machine that does not exist
+        self.assertEqual(self.ledger_entries("lease.created"), [])
+
+    def test_an_order_with_no_clear_answer_looks_for_the_machine_and_deletes_it(self):            # Review Focus 1
+        self.fake.post_lost = True                                                                 # the machine exists, the answer was a 503
+        code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertTrue(any(c[0] == "GET" and c[2].get("name") for c in self.fake.calls))
+
+    def test_deadline_is_armed_before_waiting(self):                                              # Review Focus 1
+        self.create()
+        t = self.timeline
+        order = t.index(lambda e: e[:2] == ("api", "POST") and e[2].endswith("/servers"))
+        armed = t.index(lambda e: e[0] == "cmd" and e[1][0] == "systemd-run")
+        first_wait = t.index(lambda e: e[:2] == ("api", "GET") and "/servers/server-fake-1" in e[2])
+        self.assertLess(order, armed)
+        self.assertLess(armed, first_wait)
+        created = self.ledger_entries("lease.created")
+        self.assertEqual(len(created), 1)
+
+    def test_deadline_uses_systemd_run_on_active_where_systemd_exists(self):
+        self.create()
+        argv, = self.runner.of("systemd-run")
+        self.assertIn("--on-active=%ds" % (240 * 60), argv)
+        env_file = self.root / ".deep-qa/leases/lease-1a2b3c4d.env"
+        self.assertIn("EnvironmentFile=%s" % env_file, argv)
+        self.assertIn("--unit=deepqa-lease-lease-1a2b3c4d", argv)
+        start = argv.index("-B")
+        self.assertEqual(argv[start + 1], LEASE_PY)
+        self.assertEqual(argv[start + 2:], ["delete", "--root", str(self.root), "--lease", "lease-1a2b3c4d"])
+        self.assertEqual(stat.S_IMODE(os.stat(env_file).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.stat(env_file.parent).st_mode), 0o700)
+        text = env_file.read_text()
+        self.assertIn("SCW_SECRET_KEY=%s" % SECRET, text)
+        self.assertIn("SCW_DEFAULT_PROJECT_ID=%s" % PROJECT, text)
+        for call in self.runner.calls:                                                             # never the key on argv
+            self.assertNotIn(SECRET, " ".join(call))
+        for env in self.runner.envs:
+            self.assertNotIn(SECRET, json.dumps(env or {}))
+        self.assertEqual(self.record()["deadline_how"], "systemd-run:deepqa-lease-lease-1a2b3c4d")
+        self.assertEqual(self.record()["env_file"], str(env_file))
+
+    def test_deadline_falls_back_to_a_detached_sleeper_without_systemd(self):
+        self.systemd = False
+        self.create()
+        self.assertEqual(self.runner.of("systemd-run"), [])
+        (argv, env), = self.spawned
+        self.assertEqual(argv[1:4], ["-B", LEASE_PY, "deadline-sleeper"])
+        self.assertIn(str(self.root / ".deep-qa/leases/lease-1a2b3c4d.env"), argv)
+        self.assertEqual(argv[argv.index("--at") + 1], str(int(START + 240 * 60)))
+        self.assertNotIn(SECRET, " ".join(argv))
+        self.assertNotIn(SECRET, json.dumps(env))
+        self.assertNotIn("SCW_SECRET_KEY", env)
+        self.assertEqual(self.record()["deadline_how"], "sleeper:4242")
+
+    def test_systemd_run_that_fails_falls_back_to_the_sleeper(self):
+        self.runner.fail(lambda argv: argv[0] == "systemd-run", [1])
+        self.create()
+        self.assertEqual(self.record()["deadline_how"], "sleeper:4242")
+
+    def test_no_deadline_no_machine(self):
+        self.runner.fail(lambda argv: argv[0] == "systemd-run", [1])
+        with mock.patch.object(lease, "SPAWN", side_effect=OSError("no fork")):
+            code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertIsNotNone(self.record()["deleted_at"])
+        self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())
+
+    def test_a_record_that_cannot_be_written_still_deletes_the_machine(self):
+        with mock.patch.object(lease, "save_record", side_effect=OSError("disk full")):
+            code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 5, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_a_ledger_that_cannot_record_the_lease_deletes_the_machine(self):
+        real = lease.log
+
+        def failing(root, run_id, event, record, eur):
+            if event == "lease.created":
+                raise lease.Stop(5, "the guard refused")
+            return real(root, run_id, event, record, eur)
+        with mock.patch.object(lease, "log", failing):
+            code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 5, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+
+class WaitFailures(Base):
+    """Review Focus 1: whatever goes wrong after the order, the machine is deleted before the command ends."""
+
+    def assertDeletedEverywhere(self, code, err):
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        rec = self.record()
+        self.assertIsNotNone(rec["deleted_at"])
+        self.assertEqual(self.ledger_entries("lease.created")[0]["detail"]["lease"], "lease-1a2b3c4d")
+        self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
+        self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())            # the deadline's key file is gone
+        self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.known_hosts").exists())
+        self.assertTrue(any(c[0] == "systemctl" and "stop" in c for c in self.runner.calls))
+        self.assertEqual(self.fake.leaks, [])
+        self.assertIn("the machine was deleted", err)
+
+    def order(self):
+        return self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+
+    def test_a_wait_that_times_out_deletes_the_machine(self):
+        self.fake.ready_after = 10 ** 6
+        code, _out, err = self.order()
+        self.assertDeletedEverywhere(code, err)
+        self.assertGreaterEqual(self.clock.now_s - START, lease.READY_TIMEOUT_S)
+
+    def test_an_install_that_fails_deletes_the_machine(self):
+        self.fake.install_error = True
+        code, _out, err = self.order()
+        self.assertDeletedEverywhere(code, err)
+        self.assertIn("install", err)
+
+    def test_ssh_that_never_answers_deletes_the_machine(self):
+        self.runner.fail(lambda argv: argv[0] == "ssh", [255])
+        code, _out, err = self.order()
+        self.assertDeletedEverywhere(code, err)
+        self.assertGreaterEqual(self.clock.now_s - START, lease.SSH_TIMEOUT_S)
+
+    def test_a_failed_wait_deletes_the_machine(self):                                              # the name the plan gives; the cases are the tests above
+        self.fake.install_error = True
+        code, _out, err = self.order()
+        self.assertDeletedEverywhere(code, err)
+
+    def test_the_wait_is_bounded_by_the_deadline(self):
+        self.fake.ready_after = 10 ** 6
+        self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes", "--ttl-minutes", "30")
+        self.assertLessEqual(self.clock.now_s - START, 30 * 60 + lease.POLL_S)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_a_signal_while_waiting_deletes_the_machine(self):
+        calls = []
+
+        def sleeping(seconds):
+            calls.append(seconds)
+            raise SystemExit(143)                                                                  # what `unwind_on_signals` turns SIGTERM into
+        self.fake.ready_after = 10
+        with mock.patch.object(lease, "SLEEP", sleeping):
+            with self.assertRaises(SystemExit):
+                self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertIsNotNone(self.record()["deleted_at"])
+
+    def test_a_delete_that_fails_says_the_machine_may_still_run_and_keeps_the_deadline(self):
+        self.fake.install_error = True
+        self.fake.delete_failures = 100
+        code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 4)
+        self.assertIn("MAY STILL BE RUNNING", err)
+        self.assertIn("server-fake-1", err)
+        self.assertIsNone(self.record()["deleted_at"])
+        self.assertTrue((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())              # the deadline still has its key
+        self.assertFalse(any(c[:2] == ["systemctl", "stop"] for c in self.runner.calls))
+        self.assertEqual(self.ledger_entries("lease.deleted"), [])
+
+    def test_a_delete_that_the_api_accepts_but_the_machine_survives_is_not_a_success(self):
+        self.fake.install_error = True
+        self.fake.delete_stays_alive = True
+        code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 4)
+        self.assertIn("MAY STILL BE RUNNING", err)
+        self.assertIsNone(self.record()["deleted_at"])
+
+
+# ---------------------------------------------------------------- prepare
+
+class Prepare(Base):
+    def setUp(self):
+        super().setUp()
+        self.create()
+        self.runner.calls.clear()
+        self.timeline.events.clear()
+
+    def prepare(self):
+        return self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "android")
+
+    def test_prepare_installs_the_x11_list_and_the_kvm_group(self):
+        script = (DEEPQA.parent / "assets/lease/prepare-linux.sh").read_text()
+        for package in ("libx11-xcb1 libxcb-cursor0 libxdamage1 libxcomposite1 libxcursor1 libxi6 libxtst6 libxkbfile1 libxkbcommon0 "
+                        "libxkbcommon-x11-0 libnss3 libpulse0 libasound2t64 libgl1 libegl1 libdbus-1-3 unzip python3-venv").split():
+            self.assertRegex(script, r"(?<![\w-])%s(?![\w-])" % re.escape(package))
+        self.assertIn('usermod -aG kvm "$(id -un)"', script)                                      # the ssh user, not a literal login
+        self.assertNotIn("ubuntu", script.lower())
+        self.assertTrue(os.access(DEEPQA.parent / "assets/lease/prepare-linux.sh", os.X_OK))
+        code, out, err = self.prepare()
+        self.assertEqual(code, 0, err)
+        (tar, push), = self.pushes
+        self.assertEqual(tar[0], "tar")
+        self.assertEqual(tar[-2:], ["deep-qa", "qa-guard"])
+        self.assertIn("--exclude=__pycache__", tar)
+        commands = [ssh_command(c) for c in self.runner.of("ssh")]
+        self.assertEqual(commands[0], "bash deep-qa-run/deep-qa/assets/lease/prepare-linux.sh")
+        self.assertEqual(commands[1], "test -r /dev/kvm && test -w /dev/kvm")
+        installs = [c for c in commands[2:] if "provision.py install --tool" in c]
+        self.assertEqual(len(installs), len(commands) - 2)
+        tools = [re.search(r"--tool (\S+) --yes", c).group(1) for c in installs]
+        self.assertEqual(tools, ["android-sdk", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mitmproxy"])
+        self.assertNotIn("mobsf", tools)                                                           # a container runs on the agent's machine
+        self.assertNotIn("android-image-34", tools)
+
+    def test_the_kvm_test_runs_in_a_new_login(self):                                              # PF-C25
+        self.prepare()
+        ssh_calls = self.runner.of("ssh")
+        setup = next(i for i, c in enumerate(ssh_calls) if "prepare-linux.sh" in c[-1])
+        kvm = next(i for i, c in enumerate(ssh_calls) if "/dev/kvm" in c[-1])
+        self.assertGreater(kvm, setup)                                                             # its own ssh process, started after the script ended
+        self.assertNotIn("prepare-linux.sh", ssh_calls[kvm][-1])
+        self.assertTrue(all("ControlMaster" not in " ".join(c) for c in ssh_calls))                # no shared connection that would keep the old groups
+
+    def test_the_login_in_every_ssh_call_is_the_os_user_not_a_literal(self):
+        rec = self.record()
+        rec["ssh_user"] = "deepqa-login"
+        (self.root / ".deep-qa/leases.json").write_text(json.dumps([rec]))
+        self.prepare()
+        for call in self.runner.of("ssh"):
+            self.assertEqual(call[call.index("-l") + 1], "deepqa-login")
+        self.assertEqual(self.pushes[0][1][self.pushes[0][1].index("-l") + 1], "deepqa-login")
+
+    def test_ssh_uses_a_private_known_hosts_file_and_accept_new(self):
+        self.prepare()
+        hosts = str(self.root / ".deep-qa/leases/lease-1a2b3c4d.known_hosts")
+        self.assertEqual(self.record()["known_hosts"], hosts)
+        for call in self.runner.of("ssh") + [self.pushes[0][1]]:
+            joined = " ".join(call)
+            self.assertIn("UserKnownHostsFile=" + hosts, joined)
+            self.assertIn("StrictHostKeyChecking=accept-new", joined)
+            self.assertIn("BatchMode=yes", joined)
+            self.assertIn("IdentitiesOnly=yes", joined)
+            self.assertIn("IdentityAgent=none", joined)
+            self.assertEqual(call[call.index("-i") + 1], self.environ["DEEP_QA_SSH_KEY"])
+            self.assertNotIn("/dev/null", joined)
+            self.assertNotIn("StrictHostKeyChecking=no", joined)
+            self.assertEqual(call[-2], "203.0.113.20")
+            self.assertEqual(call[-3], "--")
+        for env in self.runner.envs:
+            self.assertNotIn("SCW_SECRET_KEY", env or {})                                          # ssh never sees the API key
+
+    def test_a_failed_prepare_deletes_the_machine(self):
+        for name, break_it in (("the copy", lambda: setattr(self, "push_result", (1, "tar failed"))),
+                               ("the setup script", lambda: self.runner.fail(lambda a: a[0] == "ssh" and "prepare-linux" in a[-1], [100])),
+                               ("the kvm test", lambda: self.runner.fail(lambda a: a[0] == "ssh" and "/dev/kvm" in a[-1], [1])),
+                               ("a tool install", lambda: self.runner.fail(lambda a: a[0] == "ssh" and "--tool maestro" in a[-1], [1]))):
+            with self.subTest(name):
+                self.setUp()
+                break_it()
+                code, _out, err = self.prepare()
+                self.assertEqual(code, 4, err)
+                self.assertEqual(self.fake.deleted, ["server-fake-1"])
+                self.assertIsNotNone(self.record()["deleted_at"])
+                self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
+                self.assertNotIn(SECRET, err)
+
+    def test_prepare_refuses_without_the_licence_hash_or_when_it_differs(self):                   # PF-C7
+        for change in ({"licence_plan_shown": False}, {"licence_sha256": "0" * 64}, {"licence_sha256": None}):
+            with self.subTest(change):
+                self.setUp()
+                rec = {**self.record(), **change}
+                (self.root / ".deep-qa/leases.json").write_text(json.dumps([rec]))
+                code, _out, err = self.prepare()
+                self.assertEqual(code, 4, err)
+                self.assertIn("licence", err)
+                self.assertEqual(self.runner.of("ssh"), [])                                        # nothing was installed
+                self.assertEqual(self.pushes, [])
+                self.assertEqual(self.fake.deleted, ["server-fake-1"])                              # and the machine is not left idle
+
+    def test_prepare_refuses_another_runs_lease_and_a_deleted_one(self):
+        other = state.new_run(self.root, "standard")
+        code, _out, _err = self.lease("prepare", "--run", other, "--lease", "lease-1a2b3c4d", "--surface", "android")
+        self.assertEqual(code, 2)
+        self.assertEqual(self.fake.deleted, [])
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        self.assertEqual(self.prepare()[0], 4)
+        self.assertEqual(self.pushes, [])
+
+
+# ---------------------------------------------------------------- delete
+
+class Delete(Base):
+    def test_delete_records_deleted_at_and_the_actual_cost(self):
+        self.create()
+        self.clock.now_s += 2 * 3600 + 600                                                        # two hours and ten minutes: three started hours
+        code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"lease": "lease-1a2b3c4d", "state": "deleted"})
+        rec = self.record()
+        self.assertEqual(rec["deleted_at"], lease.iso(self.clock.now_s))
+        self.assertAlmostEqual(rec["actual_eur"], 3 * 0.263, places=4)
+        entry, = self.ledger_entries("lease.deleted")
+        self.assertAlmostEqual(entry["eur"], 3 * 0.263, places=3)
+        self.assertEqual(entry["detail"]["lease"], "lease-1a2b3c4d")
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        env_file = self.root / ".deep-qa/leases/lease-1a2b3c4d.env"
+        self.assertFalse(env_file.exists())                                                        # PF-C22: removed in the delete path
+        self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.known_hosts").exists())
+        stop = next(c for c in self.runner.calls if c[:1] == ["systemctl"])
+        self.assertIn("deepqa-lease-lease-1a2b3c4d.timer", stop)                                   # the deadline is cancelled
+
+    def test_the_cost_of_a_fast_delete_is_one_started_hour(self):
+        self.create()
+        self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertAlmostEqual(self.record()["actual_eur"], 0.263, places=4)
+
+    def test_delete_is_idempotent_and_survives_a_busy_api(self):
+        self.create()
+        self.fake.delete_failures = 2                                                              # two 503s, then it works (the client repeats DELETE)
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        before = len(self.deletes())
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        self.assertEqual(len(self.deletes()), before)
+        self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
+
+    def test_a_machine_that_is_already_gone_closes_the_record(self):
+        self.create()
+        self.fake.deleted.append("server-fake-1")
+        code, out, _err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["state"], "gone")
+        self.assertIsNotNone(self.record()["deleted_at"])
+
+    def test_delete_refuses_a_server_without_our_tag_and_a_run_id(self):                          # the key touches only the plugin's machines
+        run = "run:%s" % RUN
+        cases = {"no tag at all": dict(tags=[]), "our tag, no run": dict(tags=["deep-qa"]), "a run tag, not our tag": dict(tags=[run]),
+                 "a malformed run id": dict(tags=["deep-qa", "run:nope"]), "another project": dict(tags=["deep-qa", run], project="project-other"),
+                 "a name that looks ours but no tags": dict(tags=[], name="deepqa-%s-abcdef" % RUN)}
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.fake.add_metal("server-foreign", **kw)
+                code, _out, err = self.lease("delete", "--server", "server-foreign", "--zone", "fr-par-2", "--yes")
+                self.assertEqual(code, 4, err)
+                self.assertIn("refused", err)
+                self.assertEqual(self.deletes(), [])
+        self.fake.add_metal("server-foreign", tags=["deep-qa", "run-%s" % RUN])                    # the fallback tag spelling is ours too
+        self.assertEqual(self.lease("delete", "--server", "server-foreign", "--zone", "fr-par-2", "--yes")[0], 0)
+
+    def test_a_record_that_names_a_foreign_server_deletes_nothing(self):
+        self.create()
+        rec = self.record()
+        rec["server_id"] = "server-foreign"
+        (self.root / ".deep-qa/leases.json").write_text(json.dumps([rec]))
+        self.fake.add_metal("server-foreign", tags=["deep-qa"])
+        code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.deletes(), [])
+        self.fake.add_metal("server-foreign", tags=["deep-qa", "run:20200101-000000-aaaa"])      # ours, but another run than the lease's
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 4)
+        self.assertEqual(self.deletes(), [])
+
+    def test_a_tampered_record_is_refused_before_anything_is_sent(self):
+        self.create()
+        for change in ({"zone": "../../x"}, {"server_id": "a/../b"}, {"kind": "other"}, {"run_id": "nope"}):
+            rec = {**self.record(), **change}
+            (self.root / ".deep-qa/leases.json").write_text(json.dumps([rec]))
+            self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 5, change)
+        self.assertEqual(self.deletes(), [])
+
+    def test_delete_needs_exactly_one_target_and_yes_for_a_server(self):
+        self.assertEqual(self.lease("delete")[0], 2)
+        self.assertEqual(self.lease("delete", "--lease", "lease-x", "--server", "s")[0], 2)
+        self.fake.add_metal("server-orphan", tags=["deep-qa", "run:%s" % RUN])
+        code, _out, _err = self.lease("delete", "--server", "server-orphan", "--zone", "fr-par-2")
+        self.assertEqual(code, 3)                                                                  # --yes is the human's, after the sweep list
+        self.assertEqual(self.deletes(), [])
+        self.assertEqual(self.lease("delete", "--lease", "lease-0000dead")[0], 2)
+
+    def test_apple_machines_have_no_tags_so_the_name_prefix_decides(self):                         # PF-C14
+        self.fake.add_apple("mac-ours", deletable_at="2026-12-09T00:00:00Z")
+        self.fake.add_apple("mac-foreign", name="my-own-mac")
+        self.fake.add_apple("mac-lookalike", name="xdeepqa-%s-4d5e6f" % RUN)
+        for ident in ("mac-foreign", "mac-lookalike"):
+            code, _out, err = self.lease("delete", "--server", ident, "--zone", "fr-par-3", "--yes")
+            self.assertEqual(code, 4, ident + err)
+        self.assertEqual(self.deletes(), [])
+        self.assertEqual(self.lease("delete", "--server", "mac-ours", "--zone", "fr-par-3", "--yes")[0], 0)
+        self.assertEqual(self.fake.deleted, ["mac-ours"])
+
+    def test_a_mac_inside_its_minimum_lease_is_scheduled_not_deleted(self):
+        self.fake.add_apple("mac-ours", deletable_at="2026-12-11T12:00:00Z")                        # a day after the fake clock's start
+        rec = {"id": "lease-mac00001", "provider": "scaleway", "kind": KIND_APPLE, "zone": "fr-par-3", "run_id": RUN, "server_id": "mac-ours",
+               "name": "deepqa-%s-4d5e6f" % RUN, "price_per_hour": 0.17, "fee": 0.0, "min_hours": 24, "created_at": lease.iso(START),
+               "deleted_at": None}
+        (self.root / ".deep-qa").mkdir(exist_ok=True)
+        (self.root / ".deep-qa/leases.json").write_text(json.dumps([rec]))
+        code, out, err = self.lease("delete", "--lease", "lease-mac00001")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["state"], "scheduled")
+        self.assertEqual(self.fake.patched, [("mac-ours", {"schedule_deletion": True})])
+        self.assertEqual(self.deletes(), [])
+        self.assertIsNone(self.record("lease-mac00001")["deleted_at"])                             # it still exists, and the sweep still lists it
+        self.clock.now_s += 25 * 3600
+        self.assertEqual(self.lease("delete", "--lease", "lease-mac00001")[0], 0)
+        self.assertEqual(self.fake.deleted, ["mac-ours"])
+        self.assertGreaterEqual(self.record("lease-mac00001")["actual_eur"], 24 * 0.17 - 1e-9)    # Apple's 24 hour minimum is paid
+
+
+# ---------------------------------------------------------------- sweep
+
+class Sweep(Base):
+    def test_sweep_finds_a_tagged_machine_missing_from_leases_json(self):                          # Review Focus 1
+        self.fake.add_metal("server-forgotten", tags=["deep-qa", "run:%s" % RUN], name="deepqa-%s-f0f0f0" % RUN)
+        self.fake.add_metal("server-unrelated", tags=["web"], name="web-1")
+        self.fake.add_metal("server-untagged-but-named", tags=[], name="deepqa-%s-aaaaaa" % RUN)
+        code, out, err = self.lease("sweep")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        self.assertEqual(report["schema"], "deep-qa/lease-sweep@1")
+        found = {m["server_id"]: m for m in report["machines"]}
+        self.assertEqual(set(found), {"server-forgotten"})
+        self.assertEqual((found["server-forgotten"]["state"], found["server-forgotten"]["lease"]), ("unknown", None))
+        self.assertEqual(self.deletes(), [])                                                       # list only
+        self.assertEqual([c for c in self.fake.calls if c[0] != "GET"], [])
+        code, out, _err = self.lease("sweep", "--delete")
+        self.assertEqual(self.deletes(), [])                                                       # an unknown machine is not deleted by sweep
+        self.assertEqual(json.loads(out)["machines"][0]["state"], "unknown")
+        self.assertEqual(self.lease("delete", "--server", "server-forgotten", "--zone", "fr-par-2", "--yes")[0], 0)
+        self.assertEqual(self.fake.deleted, ["server-forgotten"])
+
+    def test_sweep_marks_an_overdue_lease_and_deletes_it_with_delete(self):
+        self.create()
+        code, out, _err = self.lease("sweep")
+        machine, = json.loads(out)["machines"]
+        self.assertEqual((machine["state"], machine["lease"], machine["overdue"]), ("known", "lease-1a2b3c4d", False))
+        self.lease("sweep", "--delete")
+        self.assertEqual(self.deletes(), [])                                                       # a lease inside its deadline may be in use
+        self.clock.now_s += 241 * 60
+        code, out, _err = self.lease("sweep")
+        self.assertTrue(json.loads(out)["machines"][0]["overdue"])
+        self.assertEqual(self.deletes(), [])
+        code, out, err = self.lease("sweep", "--delete")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertEqual(json.loads(out)["deleted"], [{"lease": "lease-1a2b3c4d", "state": "deleted"}])
+        self.assertIsNotNone(self.record()["deleted_at"])
+        self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
+
+    def test_sweep_closes_a_record_whose_machine_is_no_longer_there(self):
+        self.create()
+        self.fake.deleted.append("server-fake-1")
+        code, out, _err = self.lease("sweep")
+        self.assertEqual(json.loads(out)["gone"], ["lease-1a2b3c4d"])
+        self.lease("sweep", "--delete")
+        self.assertIsNotNone(self.record()["deleted_at"])
+
+    def test_sweep_sees_apple_machines_by_name_and_ignores_others(self):                            # PF-C14
+        self.fake.add_apple("mac-ours")
+        self.fake.add_apple("mac-other", name="some-other-mac")
+        report = json.loads(self.lease("sweep")[1])
+        self.assertEqual([(m["kind"], m["server_id"]) for m in report["machines"]], [(KIND_APPLE, "mac-ours")])
+
+    def test_sweep_without_keys_and_without_records_is_quiet_and_with_records_asks_for_attention(self):
+        environ = {k: v for k, v in self.environ.items() if not k.startswith("SCW_")}
+        code, out, _err = self.lease("sweep", environ=environ)
+        self.assertEqual(code, 0)
+        self.assertIn("skipped", json.loads(out))
+        self.assertEqual(self.fake.calls, [])
+        self.create()
+        code, out, _err = self.lease("sweep", environ=environ)
+        self.assertEqual(code, 4)
+        self.assertEqual(json.loads(out)["local"], ["lease-1a2b3c4d"])
+
+    def test_an_api_that_cannot_be_read_is_exit_4(self):
+        self.fake.secret = "another-key-than-ours-0001"
+        code, out, _err = self.lease("sweep")
+        self.assertEqual(code, 4)
+        self.assertTrue(json.loads(out)["errors"])
+
+
+class DeadlineSleeper(Base):
+    def test_the_sleeper_waits_for_the_deadline_then_deletes_with_the_key_from_its_file(self):
+        self.systemd = False
+        self.create()
+        (argv, _env), = self.spawned
+        bare = {k: v for k, v in self.environ.items() if not k.startswith("SCW_")}                  # the sleeper has no key of its own
+        at = int(argv[argv.index("--at") + 1])
+        code, _out, err = self.lease("deadline-sleeper", "--lease", "lease-1a2b3c4d", "--at", str(at), "--env-file",
+                                     argv[argv.index("--env-file") + 1], environ=bare)
+        self.assertEqual(code, 0, err)
+        self.assertGreaterEqual(self.clock.now_s, at)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+        self.assertIsNotNone(self.record()["deleted_at"])
+        self.assertFalse((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())
+
+    def test_the_sleeper_ends_when_the_lease_was_deleted_meanwhile(self):
+        self.systemd = False
+        self.create()
+        argv = self.spawned[0][0]
+        self.lease("delete", "--lease", "lease-1a2b3c4d")
+        before = len(self.deletes())
+        env_file = self.root / ".deep-qa/leases/lease-1a2b3c4d.env"
+        env_file.write_text("SCW_SECRET_KEY=%s\nSCW_DEFAULT_PROJECT_ID=%s\n" % (SECRET, PROJECT))
+        os.chmod(env_file, 0o600)
+        code, _out, _err = self.lease("deadline-sleeper", "--lease", "lease-1a2b3c4d", "--at", str(int(START + 10 ** 6)), "--env-file", str(env_file))
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.deletes()), before)
+
+    def test_the_sleeper_reads_only_the_leases_own_file(self):
+        self.systemd = False
+        self.create()
+        other = self.keys / "other.env"
+        other.write_text("SCW_SECRET_KEY=%s\n" % SECRET)
+        code, _out, _err = self.lease("deadline-sleeper", "--lease", "lease-1a2b3c4d", "--at", "1", "--env-file", str(other))
+        self.assertEqual(code, 2)
+        self.assertEqual(self.deletes(), [])
+
+    def test_a_sleeper_is_killed_by_pid_only_when_it_is_that_leases_sleeper(self):
+        self.systemd = False
+        self.create()
+        rec = self.record()
+        killed = []
+        with mock.patch.object(lease.os, "kill", lambda pid, sig: killed.append((pid, sig))):
+            with mock.patch("builtins.open", mock.mock_open(read_data=b"python3\0lease.py\0deadline-sleeper\0--lease\0lease-1a2b3c4d\0")):
+                lease.disarm_deadline(rec, self.environ)
+            self.assertEqual([p for p, _ in killed], [4242])
+            killed.clear()
+            with mock.patch("builtins.open", mock.mock_open(read_data=b"sleep\0100\0")):
+                lease.disarm_deadline(rec, self.environ)                                           # a recycled PID of another program
+            self.assertEqual(killed, [])
+
+
+# ---------------------------------------------------------------- secrets, fixtures, listings
+
+class NoSecrets(Base):
+    def test_leases_json_and_logs_hold_no_secret(self):
+        self.fake.add_apple("mac-ours")
+        self.fake.apple["mac-ours"]["sudo_password"] = PLANTED_SUDO
+        self.fake.apple["mac-ours"]["vnc_url"] = "vnc://demo:%s@203.0.113.21:5900" % PLANTED_SUDO
+        outputs = []
+        outputs.append(self.create()[1:])
+        outputs.append(self.lease("sweep")[1:])
+        outputs.append(self.lease("status")[1:])
+        outputs.append(self.lease("offers")[1:])
+        outputs.append(self.lease("delete", "--server", "mac-ours", "--zone", "fr-par-3", "--yes")[1:])
+        outputs.append(self.lease("delete", "--lease", "lease-1a2b3c4d")[1:])
+        outputs.append(self.lease("create", "--run", self.run_id, "--zone", "fr-par-2")[1:])
+        for text in (t for pair in outputs for t in pair):
+            for secret in (SECRET, PLANTED_SUDO, self.environ["SCW_ACCESS_KEY"]):
+                self.assertNotIn(secret, text)
+        for path in (self.root / ".deep-qa").rglob("*"):
+            if path.is_file():
+                data = path.read_text(errors="replace")
+                for secret in (SECRET, PLANTED_SUDO):
+                    self.assertNotIn(secret, data, str(path))
+        self.assertEqual(self.fake.leaks, [])
+        for call in self.runner.calls:
+            self.assertNotIn(SECRET, " ".join(call))
+        rec = self.record()
+        self.assertEqual(set(rec) & {"password", "sudo_password", "vnc_url", "vnc_password", "secret", "token", "key"}, set())
+
+    def test_status_prints_no_address_and_no_user(self):
+        self.create()
+        out = self.lease("status")[1]
+        self.assertNotIn("203.0.113", out)
+        self.assertNotIn("ubuntu", out)
+        self.assertEqual(json.loads(out)["leases"][0]["id"], "lease-1a2b3c4d")
+
+    def test_the_recorded_fixtures_carry_no_secret_and_only_documentation_addresses(self):          # PF-C26
+        uuid = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
+        for name in ("offers.json", "os.json", "iam-ssh-keys.json", "server-ready.json", "apple-server.json"):
+            text = (FIXTURES / "scaleway" / name).read_text()
+            for found in uuid.findall(text):
+                self.assertEqual(len(set(found.replace("-", ""))), 1, (name, found))               # all-zero placeholders only
+            for address in re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text):
+                self.assertIn(ipaddress.ip_address(address), ipaddress.ip_network("203.0.113.0/24"), (name, address))
+            self.assertNotIn("scw.cloud", text)
+            self.assertNotIn("scw.eu", text)
+        apple = fixture("apple-server.json")
+        self.assertIn("placeholder", apple["sudo_password"])
+        self.assertIn("placeholder", apple["vnc_url"])
+        key = fixture("iam-ssh-keys.json")["ssh_keys"][0]
+        self.assertIn("placeholder", key["fingerprint"])
+
+
+class Misc(Base):
+    def test_offers_lists_the_candidates_and_the_one_create_would_pick(self):
+        code, out, err = self.lease("offers", "--zone", "fr-par-2")
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual((data["chosen"]["name"], data["chosen"]["zone"]), ("EM-B112X-SSD", "fr-par-2"))
+        self.assertAlmostEqual(data["chosen"]["minimum_term_eur"], 0.263)
+        self.assertEqual([c for c in self.fake.calls if c[0] != "GET"], [])
+        self.assertEqual(self.lease("offers", "--zone", "nowhere")[0], 2)
+
+    def test_leases_json_is_read_defensively(self):
+        (self.root / ".deep-qa/leases.json").write_text("{not json")
+        self.assertEqual(self.lease("status")[0], 5)
+        (self.root / ".deep-qa/leases.json").write_text(json.dumps({"id": "x"}))
+        self.assertEqual(self.lease("status")[0], 5)
+        (self.root / ".deep-qa/leases.json").write_text("[]")
+        self.assertEqual(self.lease("status")[0], 0)
+
+    def test_a_state_folder_that_is_a_link_is_refused(self):
+        shutil_target = make_project(self, {})
+        (self.root / ".deep-qa/leases").symlink_to(shutil_target)
+        code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 5, err)
+        self.assertEqual(self.posts(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

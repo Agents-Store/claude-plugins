@@ -22,6 +22,7 @@ What works now:
 - Secrets hidden by value as well as by name in every text a tool leaves behind (`secrets_scrub.py`); a value under six characters is not scrubbed (see the residual risks).
 - Three agents for Claude Code: `explorer`, `verifier` and `triager`.
 - Regression tests left on a local branch (`codify.py`); nothing is pushed.
+- Rented machines for the Android emulator (`lease.py`, plan 4): a price and the SDK terms shown before any spend, a budget in `scope.yml`, a deletion deadline armed before anything waits, a sweep for forgotten machines and a cost record in the ledger and the report. See `skills/deep-qa/references/leases.md`.
 - A `PreToolUse` hook that is the guard's second layer (Claude Code): it denies a scanner started outside the guard, and asks before `--yes` and before a bare browser driver.
 
 **Where it ran live.** Every pinned tool has run against a real target: the plan-2 tools in plan 3's first task, then ZAP, Nuclei, dalfox, the role matrix, the egress proxy and the scanner networks, end to end. All of it ran on a Docker host with tool containers capped at 4 CPUs and 8 GB, against demo apps (OWASP Juice Shop, Mailpit and small fake servers) started inside the run's own sandbox. Nothing ran against a real staging or production target, and no pilot project has used the plugin yet; that is plan 6. The live tests are in `tests/live/` and skip unless `DEEP_QA_LIVE=1`.
@@ -210,12 +211,13 @@ None are required. Set them in the environment the agent runs in, next to the pr
 |---|---|
 | `DEEP_QA_MAC_SSH` | SSH destination of a Mac, for iOS testing (plan 4) |
 | `DEEP_QA_KVM_SSH` | SSH destination of a Linux host with KVM, for Android emulators (plan 4) |
+| `DEEP_QA_SSH_KEY` | the private key whose `.pub` is registered in the Scaleway project; `lease.py` finds the project's key by its public half and uses the private key for every ssh to a rented machine; the doctor reports it as set or unset |
 | `DEEP_QA_TOOLS_DIR` | where `provision.py` installs the pinned tools (default `$XDG_CACHE_HOME/deep-qa/tools`, else `~/.cache/deep-qa/tools`) |
 | `DOCKER_HOST` | a remote Docker engine; the doctor runs `docker version`, which contacts that engine, and the sandbox refuses a non-local engine until plan 6 |
-| `SCW_ACCESS_KEY`, `SCW_SECRET_KEY` | a separate Scaleway project, used only for rented machines (plan 6); the doctor checks that both are set |
-| `SCW_DEFAULT_PROJECT_ID` | the same project's id; documented now, not read yet |
+| `SCW_ACCESS_KEY`, `SCW_SECRET_KEY` | a separate Scaleway project, used only for rented machines (`lease.py`); the doctor checks that both are set |
+| `SCW_DEFAULT_PROJECT_ID` | the same project's id; `lease.py` and the doctor's `leases_remote` row read it, and with the secret key set the doctor lists this plugin's machines at Scaleway on every run (read only) |
 
-`doctor.py --probe` is the only switch that opens ssh to `DEEP_QA_MAC_SSH` and `DEEP_QA_KVM_SSH`; without it nothing connects to those hosts. Other `DEEP_QA_*` names in a project's `scope.yml` (test account references, a bot name, an app id) are that project's own variables. The catalogue of the repository's variables is `.env.example`.
+`doctor.py --probe` is the only switch that opens ssh to `DEEP_QA_MAC_SSH` and `DEEP_QA_KVM_SSH`; without it nothing connects to those hosts. The one network read without it is the `leases_remote` row, a read-only search of the Scaleway project for forgotten rented machines, made only when `SCW_SECRET_KEY` and `SCW_DEFAULT_PROJECT_ID` are set. Other `DEEP_QA_*` names in a project's `scope.yml` (test account references, a bot name, an app id) are that project's own variables. The catalogue of the repository's variables is `.env.example`.
 
 ## Requirements
 

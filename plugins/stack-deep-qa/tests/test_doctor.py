@@ -6,7 +6,10 @@ from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
 import doctor
+import lease
 import provision
+import scw_api
+from scw_fake import PROJECT, RUN, SECRET, FakeScaleway
 from doctor import Host, capabilities, render_text, run_checks, run_cmd
 
 DOCTOR_PY = DEEPQA / "doctor.py"
@@ -75,6 +78,12 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.root = make_project(self, {})
         self.skills = make_project(self, {})
+
+        def no_network(*_args, **_kwargs):
+            raise AssertionError("a doctor test reached the Scaleway API: patch lease.OPENER with a fake")
+        patcher = mock.patch.object(lease, "OPENER", no_network)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def run_doctor(self, environ=None, **kw):
         kw.setdefault("which", make_which())
@@ -599,7 +608,62 @@ roles:
         self.assertEqual(self.status("scrub"), "warn")
 
     def test_scrub_is_the_last_row(self):
-        self.assertEqual(doctor.CHECK_IDS[-2:], ("leases", "scrub"))
+        self.assertEqual(doctor.CHECK_IDS[-3:], ("leases", "leases_remote", "scrub"))
+
+
+class LeasesRemote(Base):
+    """Plan 4 task 5 (PF-C23, spec 11): every doctor run searches for forgotten machines when the Scaleway keys are set, without `--probe`; the row only reads."""
+
+    ENV = {"SCW_ACCESS_KEY": "SCWACCESSDEMO12345678", "SCW_SECRET_KEY": SECRET, "SCW_DEFAULT_PROJECT_ID": PROJECT}
+
+    def fake(self, **kw):
+        fake = FakeScaleway(**kw)
+        patcher = mock.patch.object(lease, "OPENER", fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return fake
+
+    def test_doctor_leases_remote_reads_the_api_when_scw_is_set(self):
+        fake = self.fake()
+        fake.add_metal("server-forgotten", tags=["deep-qa", "run:%s" % RUN], name="deepqa-%s-f0f0f0" % RUN)
+        result = self.run_doctor(self.ENV)                                          # no probe=True
+        row = result["checks"]["leases_remote"]
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("server-forgotten", row["detail"])
+        self.assertIn("no lease record names", row["detail"])
+        self.assertTrue(fake.calls)
+        self.assertEqual({c[0] for c in fake.calls}, {"GET"})                       # the row is read only
+        for text in (json.dumps(result), render_text(result)):
+            self.assertNotIn(SECRET, text)
+            self.assertNotIn("deepqa-%s" % RUN, text)                               # a name is not echoed, only an id
+
+    def test_nothing_forgotten_is_ok_and_an_unreadable_api_warns(self):
+        self.fake()
+        self.assertEqual(self.run_doctor(self.ENV)["checks"]["leases_remote"]["status"], "ok")
+        self.fake(secret="another-key-than-ours-0001")
+        row = self.run_doctor(self.ENV)["checks"]["leases_remote"]
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("failed", row["detail"])
+
+    def test_without_the_keys_or_the_project_it_does_not_touch_the_network(self):
+        for env in ({}, {"SCW_SECRET_KEY": SECRET}, {"SCW_DEFAULT_PROJECT_ID": PROJECT}):
+            self.assertEqual(self.status("leases_remote", env), "missing")          # `no_network` in setUp would raise
+
+    def test_a_machine_that_is_being_deleted_is_not_a_forgotten_one(self):
+        self.fake().add_metal("server-going", tags=["deep-qa", "run:%s" % RUN], status="deleting")
+        self.assertEqual(self.status("leases_remote", self.ENV), "ok")
+
+    def test_an_unreadable_leases_file_is_a_warning_not_a_crash(self):
+        self.fake()
+        (self.root / ".deep-qa").mkdir()
+        (self.root / ".deep-qa/leases.json").write_text("{not json")
+        self.assertEqual(self.status("leases_remote", self.ENV), "warn")
+
+    def test_the_ssh_key_row_reports_presence_only(self):
+        self.assertEqual(self.status("lease_ssh_key", {}), "missing")
+        result = self.run_doctor({"DEEP_QA_SSH_KEY": "/keys/sentinel-private-key"})
+        self.assertEqual(result["checks"]["lease_ssh_key"]["status"], "ok")
+        self.assertNotIn("sentinel", json.dumps(result))
 
 
 class Capabilities(Base):
@@ -822,7 +886,7 @@ class Cli(unittest.TestCase):
         text = render_text(run_checks(make_project(self, {}), {}, which=make_which(), runner=make_runner(), host=host(),
                                       skills_dir=make_project(self, {})))
         for word in ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "kvm", "disk", "memory",
-                     "mac_ssh", "kvm_ssh", "scaleway", "git", "state", "guard", "leases", "gateway_isolation", "zap", "nuclei", "dalfox",
+                     "mac_ssh", "kvm_ssh", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases", "leases_remote", "gateway_isolation", "zap", "nuclei", "dalfox",
                      "egress", "web", "android", "ios", "api", "mcp", "cli", "telegram", "security-static", "security-dynamic"):
             self.assertIn(word, text)
 

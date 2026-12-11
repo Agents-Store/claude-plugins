@@ -17,11 +17,13 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import calendar
 import json
 import math
 import os
 import re
 import tempfile
+import time
 import unicodedata
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -85,6 +87,9 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "limit_matrix": "role matrix: %d of %d operations have no cells (%d with several path parameters, %d with no owner recorded)",
         "limit_matrix_unreadable": "role matrix could not be read: its cell counts are not shown",
         "redirect_risk": "residual risk, IP-literal redirect: the guard reads command lines, not responses, so only the browser's host-resolver rule and the sandbox network stop a redirect from an allowed host to an IP literal",
+        "machines": "Machines", "th_lease": "Lease", "th_kind": "Kind", "th_lifetime": "Lifetime", "th_eur": "EUR", "th_state": "State",
+        "lease_deleted": "deleted", "lease_running": "RUNNING", "lease_minutes": "min",
+        "lease_running_note": "a rented machine has no deletion entry in the ledger and may still be running and billed: run lease.py sweep, delete it with lease.py delete, and check the provider console",
     },
     "ru": {
         "title": "Отчёт глубокого QA", "coverage": "Покрытие", "findings": "Находки",
@@ -115,6 +120,9 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "limit_replay": "ограничение: кандидат, чей запрос не GET, в этой версии нельзя повторить по его доказательствам, поэтому он не подтверждается и остаётся неподтверждённым",
         "limit_matrix": "матрица ролей: у %d из %d операций нет ячеек (%d с несколькими параметрами пути, %d без записанного владельца)",
         "limit_matrix_unreadable": "матрицу ролей не удалось прочитать: числа ячеек не показаны",
+        "machines": "Машины", "th_lease": "Аренда", "th_kind": "Вид", "th_lifetime": "Время жизни", "th_eur": "EUR", "th_state": "Состояние",
+        "lease_deleted": "удалена", "lease_running": "РАБОТАЕТ", "lease_minutes": "мин",
+        "lease_running_note": "у арендованной машины нет записи об удалении в журнале: она может ещё работать и оплачиваться; запустите lease.py sweep, удалите её через lease.py delete и проверьте консоль провайдера",
         "redirect_risk": "остаточный риск, редирект на IP-адрес: охрана читает командные строки, а не ответы, поэтому редирект с разрешённого хоста на IP-адрес останавливают только правило разрешения имён браузера и сеть песочницы",
     },
 }
@@ -203,6 +211,43 @@ def _number(value: object) -> float:
     if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
         return float(value)
     return 0.0
+
+
+# ---------------------------------------------------------------- machines
+
+LEASE_EVENTS = ("lease.created", "lease.deleted")
+
+
+def _stamp(value: object) -> Optional[float]:
+    try:
+        return float(calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ"))) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
+def _machines(entries: List[dict]) -> List[Dict[str, object]]:
+    """One row per rented machine of the run, from its `lease.created` and `lease.deleted` ledger entries: id, kind, minutes it lived (None while
+    it has no deletion entry), EUR (what the deletion entry says it cost, else what the creation reserved) and whether it is `running`."""
+    rows: Dict[str, Dict[str, object]] = {}
+    for e in entries:
+        event = e.get("event")
+        if event not in LEASE_EVENTS:
+            continue
+        detail = e.get("detail") if isinstance(e.get("detail"), dict) else {}
+        raw = detail.get("lease")
+        key = raw if isinstance(raw, str) and paths.ID_RE.fullmatch(raw) else "(unnamed %s)" % e.get("seq")
+        row = rows.setdefault(key, {"id": key, "kind": _flat(detail.get("kind"), 40) or "-", "created": None, "deleted": None, "eur": 0.0})
+        if event == "lease.created":
+            row["created"] = _stamp(e.get("ts"))
+            row["eur"] = _number(e.get("eur"))
+        else:
+            row["deleted"] = _stamp(e.get("ts"))
+            row["eur"] = _number(e.get("eur"))
+    for row in rows.values():
+        created, deleted = row["created"], row["deleted"]
+        row["running"] = deleted is None
+        row["minutes"] = None if deleted is None or created is None else max(0, int(round((deleted - created) / 60.0)))   # type: ignore[operator]
+    return list(rows.values())
 
 
 # ---------------------------------------------------------------- coverage
@@ -462,9 +507,20 @@ def _render(run_id: str, rows: List[Dict[str, str]], found: List[dict], entries:
                                           _md(path) if isinstance(path, str) and path.strip() else "(no path)"))
     out += ["", "## " + text["generated"], ""] + (generated or [none])
 
+    machines = _machines(entries)
+    if machines:
+        out += ["", "## " + text["machines"], "",
+                "| %s |" % " | ".join(text["th_" + k] for k in ("lease", "kind", "lifetime", "eur", "state")), "|---|---|---|---|---|"]
+        for m in machines:
+            life = text["lease_running"] if m["running"] else ("%d %s" % (m["minutes"], text["lease_minutes"]) if m["minutes"] is not None else text["unknown"])
+            out.append("| %s | %s | %s | %.2f | %s |" % (_md(m["id"]), _md(m["kind"]), life, m["eur"],
+                                                         text["lease_running"] if m["running"] else text["lease_deleted"]))
+        if any(m["running"] for m in machines):
+            out += ["", "- " + text["lease_running_note"]]
+
     tokens = sum(int(_number(e.get("tokens"))) for e in entries)
     usd = sum(_number(e.get("usd")) for e in entries)
-    eur = sum(_number(e.get("eur")) for e in entries)
+    eur = sum(_number(e.get("eur")) for e in entries if e.get("event") not in LEASE_EVENTS) + sum(m["eur"] for m in machines)   # type: ignore[misc]
     per_bug = "USD %.2f" % (usd / len(confirmed)) if confirmed else text["na"]
     out += ["", "## " + text["cost"], "", "- %s: %d" % (text["tokens"], tokens),
             "- %s: USD %.2f / EUR %.2f" % (text["spend"], usd, eur),

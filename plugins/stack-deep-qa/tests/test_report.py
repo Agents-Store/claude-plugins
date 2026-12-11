@@ -649,6 +649,59 @@ class QuotedSecrets(unittest.TestCase):                                         
             self.assertNotIn(PLANTED, (run / name).read_text(encoding="utf-8"), name)
 
 
+class Machines(unittest.TestCase):
+    """Plan 4 task 5: the rented machines of a run, from the ledger's `lease.created` and `lease.deleted` entries."""
+
+    T0 = 1_790_000_000.0
+
+    def lease_event(self, run, event, lease_id, eur, at, **detail):
+        ledger.append(run / "ledger.jsonl", event, {"surface": "android", "eur": eur, "detail": {"lease": lease_id, "kind": "elastic-metal", **detail}},
+                      clock=lambda: self.T0 + at)
+
+    def test_report_lists_machines_and_flags_a_running_one(self):
+        root, rid, run = make_run(self)
+        self.lease_event(run, "lease.created", "lease-aaaa0001", 1.052, 0)
+        self.lease_event(run, "lease.deleted", "lease-aaaa0001", 0.789, 42 * 60)
+        self.lease_event(run, "lease.created", "lease-bbbb0002", 1.052, 60)
+        text = render_run(root, rid, run)
+        section = section_of(text, "Machines", "Cost")
+        self.assertIn("| lease-aaaa0001 | elastic-metal | 42 min | 0.79 | deleted |", section)             # the actual cost, not the reservation
+        self.assertIn("| lease-bbbb0002 | elastic-metal | RUNNING | 1.05 | RUNNING |", section)
+        self.assertIn("lease.py sweep", section)
+        self.assertIn("provider console", section)
+        self.assertIn("EUR 1.84", text)                                                                     # 0.789 actual + 1.052 still reserved, no double count
+
+    def test_without_leases_there_is_no_machines_section_and_nothing_changes(self):
+        root, rid, run = make_run(self)
+        text = render_run(root, rid, run)
+        self.assertNotIn("## Machines", text)
+        self.assertIn("EUR 0.00", text)
+
+    def test_a_deleted_machine_raises_no_warning(self):
+        root, rid, run = make_run(self)
+        self.lease_event(run, "lease.created", "lease-aaaa0001", 1.0, 0)
+        self.lease_event(run, "lease.deleted", "lease-aaaa0001", 0.3, 600)
+        section = section_of(render_run(root, rid, run), "Machines", "Cost")
+        self.assertNotIn("RUNNING", section)
+        self.assertNotIn("sweep", section)
+
+    def test_machine_text_from_the_ledger_is_flattened_and_escaped(self):
+        root, rid, run = make_run(self)
+        self.lease_event(run, "lease.created", "../x\nline | [evil](http://example.test)", 1.0, 0, kind="elastic\x1b[31m|metal")
+        section = section_of(render_run(root, rid, run), "Machines", "Cost")
+        self.assertIn("(unnamed", section)
+        self.assertNotIn("[evil]", section)
+        self.assertNotIn("\x1b", section)
+        self.assertEqual(len([line for line in section.splitlines() if line.startswith("|")]), 3)           # header, rule, one row
+
+    def test_russian_headings_for_the_machines(self):
+        root, rid, run = make_run(self)
+        self.lease_event(run, "lease.created", "lease-aaaa0001", 1.0, 0)
+        text = render_run(root, rid, run, lang="ru")
+        self.assertIn("## Машины", text)
+        self.assertIn("РАБОТАЕТ", text)
+
+
 class Junit(unittest.TestCase):
     def test_junit_has_one_case_per_task(self):
         root, rid, run = make_run(self)

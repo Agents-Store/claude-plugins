@@ -22,6 +22,7 @@ import findings
 import flows
 import forwarder
 import heal_check
+import lease
 import origins
 import provision
 import pw_project
@@ -57,6 +58,7 @@ PARSERS = {
     "pw_results.py": pw_results.build_parser,
     "heal_check.py": heal_check.build_parser,
     "provision.py": provision.build_parser,
+    "lease.py": lease.build_parser,
     "sandbox.py": sandbox.build_parser,
     "totp.py": totp.build_parser,
     "forwarder.py": forwarder.build_parser,
@@ -402,8 +404,8 @@ class DynamicSecurityDocs(unittest.TestCase):                            # plan 
 
     def test_plan_numbers_follow_the_owner_decision_of_2026_12_08(self):         # rented machines and the remote engine are plan 6
         state = flat(self.DEEP / "references/state-protocol.md")
-        self.assertIn("leases.json reserved for plan 6 (rented machines)", state)
-        self.assertIn("`lease.created`, `lease.deleted` | reserved for plan 6", state)
+        self.assertIn("leases.json rented machines (lease.py)", state)                  # plan 4 moved the leases to `lease.py`; the remote engine stays plan 6
+        self.assertIn("`lease.created`, `lease.deleted` | `lease.py`", state)
         env = flat(self.DEEP / "references/environment.md")
         self.assertIn("`remote Docker engine: needs plan 6`", env)
         self.assertNotIn("plan 3", env)
@@ -415,7 +417,7 @@ class DynamicSecurityDocs(unittest.TestCase):                            # plan 
         self.assertIn("ZAP", pipeline)
         readme = flat(PLUGIN / "README.md")
         self.assertIn("refuses a non-local engine until plan 6", readme)
-        self.assertIn("used only for rented machines (plan 6)", readme)
+        self.assertIn("used only for rented machines (`lease.py`)", readme)
         self.assertIn("A remote Docker engine is refused until plan 6.", readme)
 
     def test_the_security_skill_covers_the_dynamic_half(self):

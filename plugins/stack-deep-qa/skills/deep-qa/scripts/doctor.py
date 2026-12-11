@@ -4,7 +4,9 @@ Prints `deep-qa/doctor@1` as JSON or text. Environment variables are only ever t
 no raw command output and no host name taken from the environment reaches the output or `doctor.json`, because
 every detail is a parsed version or a fixed phrase. Without `--save` nothing is written under `--root`;
 `--save` stores `.deep-qa/cache/doctor.json`. `--probe` also opens an ssh connection to `DEEP_QA_MAC_SSH` and
-`DEEP_QA_KVM_SSH` and reports only ssh's exit status. Exit codes: 0 ok, 2 bad argument, 5 state could not be written.
+`DEEP_QA_KVM_SSH` and reports only ssh's exit status. The one network read without `--probe` is the `leases_remote` row: when the Scaleway
+keys and project are set it lists this plugin's machines at Scaleway (GET only, through `lease.py`'s sweep), because a forgotten rented
+machine costs money. Exit codes: 0 ok, 2 bad argument, 5 state could not be written.
 """
 from __future__ import annotations
 
@@ -30,6 +32,7 @@ if _HERE not in sys.path:
 from common import guard_argv, paths, read_json, write_json_atomic  # noqa: E402
 from masking import MIN_SECRET_LEN  # noqa: E402
 from scope import VAR_RE, ScopeError, parse_scope  # noqa: E402
+import lease  # noqa: E402
 import provision  # noqa: E402
 import sandbox  # noqa: E402
 from sandbox import MIN_COMPOSE  # noqa: E402
@@ -47,11 +50,13 @@ _SCRUB_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,60}")
 LEASES_HINT = "check the provider console for running machines"
 ENV_MAC, ENV_KVM, ENV_DOCKER = "DEEP_QA_MAC_SSH", "DEEP_QA_KVM_SSH", "DOCKER_HOST"
 ENV_SCW = ("SCW_ACCESS_KEY", "SCW_SECRET_KEY")
+ENV_SCW_PROJECT, ENV_SSH_KEY = "SCW_DEFAULT_PROJECT_ID", lease.SSH_KEY_VAR
 SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": "api-qa", "mcp": "mcp-qa",
             "cli": "cli-qa", "telegram": "telegram-qa", "security-static": "security-qa", "security-dynamic": "security-qa"}
 MAX_MISSING_TOOLS = 10
 CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "gateway_isolation", "zap", "nuclei",
-             "dalfox", "egress", "mobile_toolchain", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "scaleway", "git", "state", "guard", "leases", "scrub")
+             "dalfox", "egress", "mobile_toolchain", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
+             "leases_remote", "scrub")
 # the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
 DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
 PROBE_LEFT = ": remove it with docker network rm"       # ends the gateway row when only the probe's removal failed
@@ -402,6 +407,13 @@ def _scaleway_check(environ: Mapping[str, str]) -> Check:
     return _check("warn", "%s not set" % absent[0])
 
 
+def _lease_ssh_key_check(environ: Mapping[str, str]) -> Check:
+    """`lease.py create` needs the private key whose public half is registered in the Scaleway project; only its presence is reported."""
+    if _value(environ, ENV_SSH_KEY):
+        return _check("ok", "%s set" % ENV_SSH_KEY)
+    return _check("missing", "%s not set: a leased machine cannot be reached" % ENV_SSH_KEY)
+
+
 def _state_check(root: Path) -> Check:
     try:
         paths.check_state_dir(root)
@@ -448,6 +460,31 @@ def _leases_check(root: Path) -> Check:
         names.append(ident if isinstance(ident, str) and paths.ID_RE.fullmatch(ident) else "(unnamed)")
     more = " and %d more" % (len(live) - MAX_LEASE_IDS) if len(live) > MAX_LEASE_IDS else ""
     return _check("warn", "%d live lease(s) not deleted: %s%s" % (len(live), ", ".join(names), more))
+
+
+def _leases_remote_check(root: Path, environ: Mapping[str, str]) -> Check:
+    """Search Scaleway for this plugin's machines that are still there (read only): a forgotten machine is billed per started hour.
+    Runs whenever the secret key and the project id are set; the row names server ids only (checked against a plain pattern), never a name or an address."""
+    if not (_value(environ, "SCW_SECRET_KEY") and _value(environ, ENV_SCW_PROJECT)):
+        return _check("missing", "SCW_SECRET_KEY and %s not set: forgotten machines are not searched" % ENV_SCW_PROJECT)
+    try:
+        paths.check_state_dir(root)
+        report = lease.sweep_report(root, environ)
+    except (paths.StateDirError, lease.Stop):
+        return _check("warn", "leases.json or the state folder cannot be read, so the search for forgotten machines was not run")
+    if report.get("skipped"):
+        return _check("warn", "the Scaleway keys cannot be used, so forgotten machines were not searched")
+    machines = [m for m in report["machines"] if m.get("status") != "deleting"]
+    problems = len(report["errors"])
+    if machines:
+        shown = ", ".join(m["server_id"] for m in machines[:MAX_LEASE_IDS])
+        more = " and %d more" % (len(machines) - MAX_LEASE_IDS) if len(machines) > MAX_LEASE_IDS else ""
+        unknown = sum(1 for m in machines if m["state"] == "unknown")
+        extra = "; %d no lease record names" % unknown if unknown else ""
+        return _check("warn", "%d machine(s) of this plugin at Scaleway: %s%s%s; delete them with lease.py" % (len(machines), shown, more, extra))
+    if problems:
+        return _check("warn", "the search for forgotten machines failed in %d place(s)" % problems)
+    return _check("ok", "no machine of this plugin at Scaleway")
 
 
 def _scrub_name(value: object) -> str:
@@ -516,10 +553,12 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "mac_ssh": _ssh_check(ENV_MAC, environ, runner, probe),
         "kvm_ssh": _ssh_check(ENV_KVM, environ, runner, probe),
         "scaleway": _scaleway_check(environ),
+        "lease_ssh_key": _lease_ssh_key_check(environ),
         "git": _check("ok", "git found") if which("git") else _check("missing", "git not found"),
         "state": _state_check(root),
         "guard": guard_check,
         "leases": _leases_check(root),
+        "leases_remote": _leases_remote_check(root, environ),
         "scrub": _scrub_check(root, environ),
     }
     return {"schema": SCHEMA, "checks": checks, "capabilities": capabilities(checks, environ, Path(skills_dir)),

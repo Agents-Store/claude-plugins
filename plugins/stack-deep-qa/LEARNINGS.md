@@ -383,3 +383,15 @@ Live-suite notes: `mailpit version` checks for a release online, so the demo see
 - mobsfscan runs Semgrep as a child process named `semgrep`, so its virtual environment's `bin` must be first on `PATH`; libsast passes `--metrics=off`, and `mobile_env` also sets `SEMGREP_SEND_METRICS=off`.
 **Root cause:** The plan was written from the 2025 behaviour of sdkmanager; Google replaced the tool's body with a shim in the 2026 cmdline-tools while keeping its name and options.
 **Severity:** Major
+
+## 2026-12-11 — plan 4, task 5: what the read-only Scaleway calls showed, and why a machine is deleted on every failure path
+
+**Problem:** The plan wrote the lease module from the SDK sources and the public catalogue only. Three of its guesses were wrong, and one design point decides whether money is lost.
+**Fix:**
+- Read-only `GET`s of 2026-12-11 (offers in two zones, the OS list, the project's SSH keys) set the parser: prices and fees are money objects (`units`, `nanos`), not numbers; `cpus`, `memories` and `disks` are lists (two CPUs make 12 cores on the `EM-B112X-SSD`, memory is decimal bytes, a disk `type` is `SSD`, `NVMe`, `HDD` or `MMC`); the offer name is `EM-A610R-NVME`, not `NVMe`; the OS list names the system `Ubuntu` with the version `24.04 LTS (Noble Numbat)` (the plan's `version == "24.04"` matches nothing) and carries the login user as `user.default_value`, so the user is read from there and never written as a literal; the project's SSH key carries `public_key`, which is what `DEEP_QA_SSH_KEY.pub` is matched against.
+- A machine is deleted on every path after the order: the deadline is armed before the first wait, any exception (a timeout, an install error, SSH that never answers, a ledger that cannot be written, a signal) runs the delete path, and an order that got no clear answer is looked for by name and tag. A GPU, ARM or RISC-V offer is never picked. `POST` is never repeated (it could rent twice); `GET` and `DELETE` are.
+- A prepare script cannot test `/dev/kvm` in the session that added the group, so `lease.py prepare` reconnects first.
+**Root cause:** The plan could not see a real answer before the first read-only call, and a spend control that depends on one happy path loses money on the others.
+**Severity:** Major
+
+Not yet checked live (needs a paid run): whether a tag with a colon is accepted, the exact shape of a created server, the error a Mac gives before `deletable_at`.

@@ -1,0 +1,1140 @@
+{
+  "fr-par-1": {
+    "total_count": 5,
+    "offers": [
+      {
+        "id": "offer-em-a116x-ssd-fr-par-1",
+        "name": "EM-A116X-SSD",
+        "stock": "empty",
+        "bandwidth": 500000000,
+        "max_bandwidth": 1000000000,
+        "commercial_range": "aluminium",
+        "disks": [
+          {
+            "capacity": 1024209543168,
+            "type": "SSD"
+          },
+          {
+            "capacity": 1024209543168,
+            "type": "SSD"
+          }
+        ],
+        "enable": true,
+        "cpus": [
+          {
+            "name": "Intel Xeon E3 1220 or equivalent",
+            "core_count": 4,
+            "thread_count": 4,
+            "frequency": 3100,
+            "benchmark": "3895"
+          }
+        ],
+        "memories": [
+          {
+            "capacity": 32000000000,
+            "type": "DDR3",
+            "frequency": 1600,
+            "is_ecc": true,
+            "ecc_type": "standard"
+          }
+        ],
+        "quota_name": "EM_A116X_SSD",
+        "price_per_hour": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 77000000
+        },
+        "price_per_month": null,
+        "persistent_memories": [],
+        "raid_controllers": [],
+        "incompatible_os_ids": [
+          "os-incompatible-demo-1",
+          "os-incompatible-demo-2"
+        ],
+        "subscription_period": "hourly",
+        "operation_path": "",
+        "fee": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 0
+        },
+        "options": [
+          {
+            "id": "option-demo-0",
+            "name": "Private Network",
+            "price": {
+              "currency_code": "EUR",
+              "units": 0,
+              "nanos": 30000000
+            },
+            "enabled": false,
+            "subscription_period": "hourly",
+            "manageable": true,
+            "os_id": "00000000-0000-0000-0000-000000000000",
+            "private_network": {
+              "bandwidth_in_bps": 1000000000
+            },
+            "type": "private_network"
+          }
+        ],
+        "private_bandwidth": 1000000000,
+        "shared_bandwidth": true,
+        "tags": [
+          "install-system-v2",
+          "cloud-init"
+        ],
+        "gpus": [],
+        "monthly_offer_id": "offer-em-a116x-ssd-monthly-fr-par-1",
+        "dual_attach": false,
+        "commitments_available": [],
+        "zone": "fr-par-1"
+      },
+      {
+        "id": "offer-em-a610r-nvme-fr-par-1",
+        "name": "EM-A610R-NVME",
+        "stock": "empty",
+        "bandwidth": 500000000,
+        "max_bandwidth": 1000000000,
+        "commercial_range": "aluminium",
+        "disks": [
+          {
+            "capacity": 1024209543168,
+            "type": "NVMe"
+          },
+          {
+            "capacity": 1024209543168,
+            "type": "NVMe"
+          }
+        ],
+        "enable": true,
+        "cpus": [
+          {
+            "name": "AMD Ryzen PRO 3600",
+            "core_count": 6,
+            "thread_count": 12,
+            "frequency": 3600,
+            "benchmark": "17202"
+          }
+        ],
+        "memories": [
+          {
+            "capacity": 32000000000,
+            "type": "DDR4",
+            "frequency": 3200,
+            "is_ecc": true,
+            "ecc_type": "standard"
+          }
+        ],
+        "quota_name": "EM_A610R_NVMe",
+        "price_per_hour": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 110000000
+        },
+        "price_per_month": null,
+        "persistent_memories": [],
+        "raid_controllers": [],
+        "incompatible_os_ids": [
+          "os-incompatible-demo-1",
+          "os-incompatible-demo-2"
+        ],
+        "subscription_period": "hourly",
+        "operation_path": "",
+        "fee": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 0
+        },
+        "options": [
+          {
+            "id": "option-demo-0",
+            "name": "Windows 2019 standard",
+            "price": {
+              "currency_code": "EUR",
+              "units": 25,
+              "nanos": 200000000
+            },
+            "enabled": false,
+            "subscription_period": "monthly",
+            "manageable": false,
+            "os_id": "os-demo-license",
+            "license": {
+              "os_id": "os-demo-license"
+            },
+            "type": "license"
+          }
+        ],
+        "private_bandwidth": 1000000000,
+        "shared_bandwidth": true,
+        "tags": [
+          "new",
+          "install-system-v2",
+          "cloud-init"
+        ],
+        "gpus": [],
+        "monthly_offer_id": "offer-em-a610r-nvme-monthly-fr-par-1",
+        "dual_attach": false,
+        "commitments_available": [],
+        "zone": "fr-par-1"
+      },
+      {
+        "id": "offer-em-l101x-sata-fr-par-1",
+        "name": "EM-L101X-SATA",
+        "stock": "low",
+        "bandwidth": 1000000000,
+        "max_bandwidth": 1000000000,
+        "commercial_range": "lithium",
+        "disks": [
+          {
+            "capacity": 6001175126016,
+            "type": "HDD"
+          },
+          {
+            "capacity": 6001175126016,
+            "type": "HDD"
+          }
+        ],
+        "enable": true,
+        "cpus": [
+          {
+            "name": "Intel Xeon E5 1410 v2",
+            "core_count": 4,
+            "thread_count": 8,
+            "frequency": 2800,
+            "benchmark": "5715"
+          }
+        ],
+        "memories": [
+          {
+            "capacity": 96000000000,
+            "type": "DDR3",
+            "frequency": 1600,
+            "is_ecc": true,
+            "ecc_type": "standard"
+          }
+        ],
+        "quota_name": "EM_L101X_SATA",
+        "price_per_hour": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 122000000
+        },
+        "price_per_month": null,
+        "persistent_memories": [],
+        "raid_controllers": [],
+        "incompatible_os_ids": [
+          "os-incompatible-demo-1",
+          "os-incompatible-demo-2"
+        ],
+        "subscription_period": "hourly",
+        "operation_path": "",
+        "fee": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 0
+        },
+        "options": [
+          {
+            "id": "option-demo-0",
+            "name": "Windows 2019 standard",
+            "price": {
+              "currency_code": "EUR",
+              "units": 25,
+              "nanos": 200000000
+            },
+            "enabled": false,
+            "subscription_period": "monthly",
+            "manageable": false,
+            "os_id": "os-demo-license",
+            "license": {
+              "os_id": "os-demo-license"
+            },
+            "type": "license"
+          }
+        ],
+        "private_bandwidth": 1000000000,
+        "shared_bandwidth": true,
+        "tags": [
+          "install-system-v2",
+          "cloud-init"
+        ],
+        "gpus": [],
+        "monthly_offer_id": "offer-em-l101x-sata-monthly-fr-par-1",
+        "dual_attach": false,
+        "commitments_available": [],
+        "zone": "fr-par-1"
+      },
+      {
+        "id": "offer-em-b111x-sata-fr-par-1",
+        "name": "EM-B111X-SATA",
+        "stock": "available",
+        "bandwidth": 1000000000,
+        "max_bandwidth": 1000000000,
+        "commercial_range": "beryllium",
+        "disks": [
+          {
+            "capacity": 8000000000000,
+            "type": "HDD"
+          },
+          {
+            "capacity": 8000000000000,
+            "type": "HDD"
+          }
+        ],
+        "enable": true,
+        "cpus": [
+          {
+            "name": "Intel Xeon E5 2620 or equivalent",
+            "core_count": 6,
+            "thread_count": 12,
+            "frequency": 2000,
+            "benchmark": "5295"
+          },
+          {
+            "name": "Intel Xeon E5 2620 or equivalent",
+            "core_count": 6,
+            "thread_count": 12,
+            "frequency": 2000,
+            "benchmark": "5295"
+          }
+        ],
+        "memories": [
+          {
+            "capacity": 192000000000,
+            "type": "DDR3",
+            "frequency": 1600,
+            "is_ecc": true,
+            "ecc_type": "standard"
+          }
+        ],
+        "quota_name": "EM_B111X_SATA",
+        "price_per_hour": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 263000000
+        },
+        "price_per_month": null,
+        "persistent_memories": [],
+        "raid_controllers": [],
+        "incompatible_os_ids": [
+          "os-incompatible-demo-1",
+          "os-incompatible-demo-2"
+        ],
+        "subscription_period": "hourly",
+        "operation_path": "",
+        "fee": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 0
+        },
+        "options": [
+          {
+            "id": "option-demo-0",
+            "name": "Windows 2019 standard",
+            "price": {
+              "currency_code": "EUR",
+              "units": 50,
+              "nanos": 400000000
+            },
+            "enabled": false,
+            "subscription_period": "monthly",
+            "manageable": false,
+            "os_id": "os-demo-license",
+            "license": {
+              "os_id": "os-demo-license"
+            },
+            "type": "license"
+          }
+        ],
+        "private_bandwidth": 1000000000,
+        "shared_bandwidth": true,
+        "tags": [
+          "install-system-v2",
+          "cloud-init"
+        ],
+        "gpus": [],
+        "monthly_offer_id": "offer-em-b111x-sata-monthly-fr-par-1",
+        "dual_attach": false,
+        "commitments_available": [],
+        "zone": "fr-par-1"
+      },
+      {
+        "id": "offer-em-b112x-ssd-fr-par-1",
+        "name": "EM-B112X-SSD",
+        "stock": "low",
+        "bandwidth": 1000000000,
+        "max_bandwidth": 1000000000,
+        "commercial_range": "beryllium",
+        "disks": [
+          {
+            "capacity": 1000204886016,
+            "type": "SSD"
+          },
+          {
+            "capacity": 1000204886016,
+            "type": "SSD"
+          }
+        ],
+        "enable": true,
+        "cpus": [
+          {
+            "name": "Intel Xeon E5 2620 or equivalent",
+            "core_count": 6,
+            "thread_count": 12,
+            "frequency": 2000,
+            "benchmark": "5295"
+          },
+          {
+            "name": "Intel Xeon E5 2620 or equivalent",
+            "core_count": 6,
+            "thread_count": 12,
+            "frequency": 2000,
+            "benchmark": "5295"
+          }
+        ],
+        "memories": [
+          {
+            "capacity": 192000000000,
+            "type": "DDR3",
+            "frequency": 1600,
+            "is_ecc": true,
+            "ecc_type": "standard"
+          }
+        ],
+        "quota_name": "EM_B112X_SSD",
+        "price_per_hour": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 263000000
+        },
+        "price_per_month": null,
+        "persistent_memories": [],
+        "raid_controllers": [],
+        "incompatible_os_ids": [
+          "os-incompatible-demo-1",
+          "os-incompatible-demo-2"
+        ],
+        "subscription_period": "hourly",
+        "operation_path": "",
+        "fee": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 0
+        },
+        "options": [
+          {
+            "id": "option-demo-0",
+            "name": "Windows 2025 datacenter",
+            "price": {
+              "currency_code": "EUR",
+              "units": 336,
+              "nanos": 0
+            },
+            "enabled": false,
+            "subscription_period": "monthly",
+            "manageable": false,
+            "os_id": "os-demo-license",
+            "license": {
+              "os_id": "os-demo-license"
+            },
+            "type": "license"
+          }
+        ],
+        "private_bandwidth": 1000000000,
+        "shared_bandwidth": true,
+        "tags": [
+          "install-system-v2",
+          "cloud-init"
+        ],
+        "gpus": [],
+        "monthly_offer_id": "offer-em-b112x-ssd-monthly-fr-par-1",
+        "dual_attach": false,
+        "commitments_available": [],
+        "zone": "fr-par-1"
+      }
+    ]
+  },
+  "fr-par-2": {
+    "total_count": 7,
+    "offers": [
+      {
+        "id": "offer-em-rv1-c4m16s128-a-fr-par-2",
+        "name": "EM-RV1-C4M16S128-A",
+        "stock": "empty",
+        "bandwidth": 100000000,
+        "max_bandwidth": 100000000,
+        "commercial_range": "labs",
+        "disks": [
+          {
+            "capacity": 128000000000,
+            "type": "MMC"
+          }
+        ],
+        "enable": true,
+        "cpus": [
+          {
+            "name": "TH1520",
+            "core_count": 4,
+            "thread_count": 4,
+            "frequency": 1850,
+            "benchmark": ""
+          }
+        ],
+        "memories": [
+          {
+            "capacity": 16000000000,
+            "type": "DDR4",
+            "frequency": 3733,
+            "is_ecc": true,
+            "ecc_type": "standard"
+          }
+        ],
+        "quota_name": "EM_RV1_C4M16S128_A",
+        "price_per_hour": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 42000000
+        },
+        "price_per_month": null,
+        "persistent_memories": [],
+        "raid_controllers": [],
+        "incompatible_os_ids": [
+          "os-incompatible-demo-1",
+          "os-incompatible-demo-2"
+        ],
+        "subscription_period": "hourly",
+        "operation_path": "",
+        "fee": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 0
+        },
+        "options": [
+          {
+            "id": "option-demo-0",
+            "name": "Private Network",
+            "price": {
+              "currency_code": "EUR",
+              "units": 0,
+              "nanos": 0
+            },
+            "enabled": false,
+            "subscription_period": "hourly",
+            "manageable": true,
+            "os_id": "00000000-0000-0000-0000-000000000000",
+            "private_network": {
+              "bandwidth_in_bps": 100000000
+            },
+            "type": "private_network"
+          }
+        ],
+        "private_bandwidth": 100000000,
+        "shared_bandwidth": true,
+        "tags": [
+          "riscv"
+        ],
+        "gpus": [],
+        "monthly_offer_id": "offer-em-rv1-c4m16s128-a-monthly-fr-par-2",
+        "dual_attach": false,
+        "commitments_available": [],
+        "zone": "fr-par-2"
+      },
+      {
+        "id": "offer-em-a116x-ssd-fr-par-2",
+        "name": "EM-A116X-SSD",
+        "stock": "empty",
+        "bandwidth": 500000000,
+        "max_bandwidth": 1000000000,
+        "commercial_range": "aluminium",
+        "disks": [
+          {
+            "capacity": 1024209543168,
+            "type": "SSD"
+          },
+          {
+            "capacity": 1024209543168,
+            "type": "SSD"
+          }
+        ],
+        "enable": true,
+        "cpus": [
+          {
+            "name": "Intel Xeon E3 1220 or equivalent",
+            "core_count": 4,
+            "thread_count": 4,
+            "frequency": 3100,
+            "benchmark": "3895"
+          }
+        ],
+        "memories": [
+          {
+            "capacity": 32000000000,
+            "type": "DDR3",
+            "frequency": 1600,
+            "is_ecc": true,
+            "ecc_type": "standard"
+          }
+        ],
+        "quota_name": "EM_A116X_SSD",
+        "price_per_hour": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 77000000
+        },
+        "price_per_month": null,
+        "persistent_memories": [],
+        "raid_controllers": [],
+        "incompatible_os_ids": [
+          "os-incompatible-demo-1",
+          "os-incompatible-demo-2"
+        ],
+        "subscription_period": "hourly",
+        "operation_path": "",
+        "fee": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 0
+        },
+        "options": [
+          {
+            "id": "option-demo-0",
+            "name": "Remote Access",
+            "price": {
+              "currency_code": "EUR",
+              "units": 0,
+              "nanos": 0
+            },
+            "enabled": false,
+            "subscription_period": "hourly",
+            "manageable": true,
+            "os_id": "00000000-0000-0000-0000-000000000000",
+            "remote_access": {},
+            "type": "remote_access"
+          }
+        ],
+        "private_bandwidth": 1000000000,
+        "shared_bandwidth": true,
+        "tags": [
+          "install-system-v2",
+          "cloud-init"
+        ],
+        "gpus": [],
+        "monthly_offer_id": "offer-em-a116x-ssd-monthly-fr-par-2",
+        "dual_attach": false,
+        "commitments_available": [],
+        "zone": "fr-par-2"
+      },
+      {
+        "id": "offer-em-a610r-nvme-fr-par-2",
+        "name": "EM-A610R-NVME",
+        "stock": "empty",
+        "bandwidth": 500000000,
+        "max_bandwidth": 1000000000,
+        "commercial_range": "aluminium",
+        "disks": [
+          {
+            "capacity": 1024209543168,
+            "type": "NVMe"
+          },
+          {
+            "capacity": 1024209543168,
+            "type": "NVMe"
+          }
+        ],
+        "enable": true,
+        "cpus": [
+          {
+            "name": "AMD Ryzen PRO 3600",
+            "core_count": 6,
+            "thread_count": 12,
+            "frequency": 3600,
+            "benchmark": "17202"
+          }
+        ],
+        "memories": [
+          {
+            "capacity": 32000000000,
+            "type": "DDR4",
+            "frequency": 3200,
+            "is_ecc": true,
+            "ecc_type": "standard"
+          }
+        ],
+        "quota_name": "EM_A610R_NVMe",
+        "price_per_hour": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 110000000
+        },
+        "price_per_month": null,
+        "persistent_memories": [],
+        "raid_controllers": [],
+        "incompatible_os_ids": [
+          "os-incompatible-demo-1",
+          "os-incompatible-demo-2"
+        ],
+        "subscription_period": "hourly",
+        "operation_path": "",
+        "fee": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 0
+        },
+        "options": [
+          {
+            "id": "option-demo-0",
+            "name": "Windows 2025 datacenter",
+            "price": {
+              "currency_code": "EUR",
+              "units": 168,
+              "nanos": 0
+            },
+            "enabled": false,
+            "subscription_period": "monthly",
+            "manageable": false,
+            "os_id": "os-demo-license",
+            "license": {
+              "os_id": "os-demo-license"
+            },
+            "type": "license"
+          }
+        ],
+        "private_bandwidth": 1000000000,
+        "shared_bandwidth": true,
+        "tags": [
+          "new",
+          "install-system-v2",
+          "cloud-init"
+        ],
+        "gpus": [],
+        "monthly_offer_id": "offer-em-a610r-nvme-monthly-fr-par-2",
+        "dual_attach": false,
+        "commitments_available": [],
+        "zone": "fr-par-2"
+      },
+      {
+        "id": "offer-em-l101x-sata-fr-par-2",
+        "name": "EM-L101X-SATA",
+        "stock": "available",
+        "bandwidth": 1000000000,
+        "max_bandwidth": 1000000000,
+        "commercial_range": "lithium",
+        "disks": [
+          {
+            "capacity": 6001175126016,
+            "type": "HDD"
+          },
+          {
+            "capacity": 6001175126016,
+            "type": "HDD"
+          }
+        ],
+        "enable": true,
+        "cpus": [
+          {
+            "name": "Intel Xeon E5 1410 v2",
+            "core_count": 4,
+            "thread_count": 8,
+            "frequency": 2800,
+            "benchmark": "5715"
+          }
+        ],
+        "memories": [
+          {
+            "capacity": 96000000000,
+            "type": "DDR3",
+            "frequency": 1600,
+            "is_ecc": true,
+            "ecc_type": "standard"
+          }
+        ],
+        "quota_name": "EM_L101X_SATA",
+        "price_per_hour": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 122000000
+        },
+        "price_per_month": null,
+        "persistent_memories": [],
+        "raid_controllers": [],
+        "incompatible_os_ids": [
+          "os-incompatible-demo-1",
+          "os-incompatible-demo-2"
+        ],
+        "subscription_period": "hourly",
+        "operation_path": "",
+        "fee": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 0
+        },
+        "options": [
+          {
+            "id": "option-demo-0",
+            "name": "HDS",
+            "price": {
+              "currency_code": "EUR",
+              "units": 15,
+              "nanos": 0
+            },
+            "enabled": false,
+            "subscription_period": "monthly",
+            "manageable": false,
+            "os_id": "00000000-0000-0000-0000-000000000000",
+            "certification": {},
+            "type": "certification"
+          }
+        ],
+        "private_bandwidth": 1000000000,
+        "shared_bandwidth": true,
+        "tags": [
+          "install-system-v2",
+          "cloud-init"
+        ],
+        "gpus": [],
+        "monthly_offer_id": "offer-em-l101x-sata-monthly-fr-par-2",
+        "dual_attach": false,
+        "commitments_available": [],
+        "zone": "fr-par-2"
+      },
+      {
+        "id": "offer-em-b111x-sata-fr-par-2",
+        "name": "EM-B111X-SATA",
+        "stock": "available",
+        "bandwidth": 1000000000,
+        "max_bandwidth": 1000000000,
+        "commercial_range": "beryllium",
+        "disks": [
+          {
+            "capacity": 8000000000000,
+            "type": "HDD"
+          },
+          {
+            "capacity": 8000000000000,
+            "type": "HDD"
+          }
+        ],
+        "enable": true,
+        "cpus": [
+          {
+            "name": "Intel Xeon E5 2620 or equivalent",
+            "core_count": 6,
+            "thread_count": 12,
+            "frequency": 2000,
+            "benchmark": "5295"
+          },
+          {
+            "name": "Intel Xeon E5 2620 or equivalent",
+            "core_count": 6,
+            "thread_count": 12,
+            "frequency": 2000,
+            "benchmark": "5295"
+          }
+        ],
+        "memories": [
+          {
+            "capacity": 192000000000,
+            "type": "DDR3",
+            "frequency": 1600,
+            "is_ecc": true,
+            "ecc_type": "standard"
+          }
+        ],
+        "quota_name": "EM_B111X_SATA",
+        "price_per_hour": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 263000000
+        },
+        "price_per_month": null,
+        "persistent_memories": [],
+        "raid_controllers": [],
+        "incompatible_os_ids": [
+          "os-incompatible-demo-1",
+          "os-incompatible-demo-2"
+        ],
+        "subscription_period": "hourly",
+        "operation_path": "",
+        "fee": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 0
+        },
+        "options": [
+          {
+            "id": "option-demo-0",
+            "name": "Windows 2019 datacenter",
+            "price": {
+              "currency_code": "EUR",
+              "units": 336,
+              "nanos": 0
+            },
+            "enabled": false,
+            "subscription_period": "monthly",
+            "manageable": false,
+            "os_id": "os-demo-license",
+            "license": {
+              "os_id": "os-demo-license"
+            },
+            "type": "license"
+          }
+        ],
+        "private_bandwidth": 1000000000,
+        "shared_bandwidth": true,
+        "tags": [
+          "install-system-v2",
+          "cloud-init"
+        ],
+        "gpus": [],
+        "monthly_offer_id": "offer-em-b111x-sata-monthly-fr-par-2",
+        "dual_attach": false,
+        "commitments_available": [],
+        "zone": "fr-par-2"
+      },
+      {
+        "id": "offer-em-b112x-ssd-fr-par-2",
+        "name": "EM-B112X-SSD",
+        "stock": "available",
+        "bandwidth": 1000000000,
+        "max_bandwidth": 1000000000,
+        "commercial_range": "beryllium",
+        "disks": [
+          {
+            "capacity": 1000204886016,
+            "type": "SSD"
+          },
+          {
+            "capacity": 1000204886016,
+            "type": "SSD"
+          }
+        ],
+        "enable": true,
+        "cpus": [
+          {
+            "name": "Intel Xeon E5 2620 or equivalent",
+            "core_count": 6,
+            "thread_count": 12,
+            "frequency": 2000,
+            "benchmark": "5295"
+          },
+          {
+            "name": "Intel Xeon E5 2620 or equivalent",
+            "core_count": 6,
+            "thread_count": 12,
+            "frequency": 2000,
+            "benchmark": "5295"
+          }
+        ],
+        "memories": [
+          {
+            "capacity": 192000000000,
+            "type": "DDR3",
+            "frequency": 1600,
+            "is_ecc": true,
+            "ecc_type": "standard"
+          }
+        ],
+        "quota_name": "EM_B112X_SSD",
+        "price_per_hour": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 263000000
+        },
+        "price_per_month": null,
+        "persistent_memories": [],
+        "raid_controllers": [],
+        "incompatible_os_ids": [
+          "os-incompatible-demo-1",
+          "os-incompatible-demo-2"
+        ],
+        "subscription_period": "hourly",
+        "operation_path": "",
+        "fee": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 0
+        },
+        "options": [
+          {
+            "id": "option-demo-0",
+            "name": "Remote Access",
+            "price": {
+              "currency_code": "EUR",
+              "units": 0,
+              "nanos": 0
+            },
+            "enabled": false,
+            "subscription_period": "hourly",
+            "manageable": true,
+            "os_id": "00000000-0000-0000-0000-000000000000",
+            "remote_access": {},
+            "type": "remote_access"
+          }
+        ],
+        "private_bandwidth": 1000000000,
+        "shared_bandwidth": true,
+        "tags": [
+          "install-system-v2",
+          "cloud-init"
+        ],
+        "gpus": [],
+        "monthly_offer_id": "offer-em-b112x-ssd-monthly-fr-par-2",
+        "dual_attach": false,
+        "commitments_available": [],
+        "zone": "fr-par-2"
+      },
+      {
+        "id": "offer-em-t830e-mi325x-fr-par-2",
+        "name": "EM-T830E-MI325X",
+        "stock": "low",
+        "bandwidth": 3000000000,
+        "max_bandwidth": 25000000000,
+        "commercial_range": "titanium",
+        "disks": [
+          {
+            "capacity": 960000000000,
+            "type": "NVMe"
+          },
+          {
+            "capacity": 960000000000,
+            "type": "NVMe"
+          },
+          {
+            "capacity": 15360000000000,
+            "type": "NVMe"
+          },
+          {
+            "capacity": 15360000000000,
+            "type": "NVMe"
+          },
+          {
+            "capacity": 15360000000000,
+            "type": "NVMe"
+          },
+          {
+            "capacity": 15360000000000,
+            "type": "NVMe"
+          },
+          {
+            "capacity": 15360000000000,
+            "type": "NVMe"
+          },
+          {
+            "capacity": 15360000000000,
+            "type": "NVMe"
+          }
+        ],
+        "enable": true,
+        "cpus": [
+          {
+            "name": "AMD EPYC 9575F",
+            "core_count": 64,
+            "thread_count": 128,
+            "frequency": 3300,
+            "benchmark": "194739"
+          },
+          {
+            "name": "AMD EPYC 9575F",
+            "core_count": 64,
+            "thread_count": 128,
+            "frequency": 3300,
+            "benchmark": "194739"
+          }
+        ],
+        "memories": [
+          {
+            "capacity": 3000000000000,
+            "type": "DDR5",
+            "frequency": 6400,
+            "is_ecc": true,
+            "ecc_type": "standard"
+          }
+        ],
+        "quota_name": "EM_T830E_MI325X",
+        "price_per_hour": {
+          "currency_code": "EUR",
+          "units": 36,
+          "nanos": 0
+        },
+        "price_per_month": null,
+        "persistent_memories": [],
+        "raid_controllers": [],
+        "incompatible_os_ids": [
+          "os-incompatible-demo-1",
+          "os-incompatible-demo-2"
+        ],
+        "subscription_period": "hourly",
+        "operation_path": "",
+        "fee": {
+          "currency_code": "EUR",
+          "units": 0,
+          "nanos": 0
+        },
+        "options": [
+          {
+            "id": "option-demo-0",
+            "name": "Windows 2022 datacenter",
+            "price": {
+              "currency_code": "EUR",
+              "units": 2688,
+              "nanos": 0
+            },
+            "enabled": false,
+            "subscription_period": "monthly",
+            "manageable": false,
+            "os_id": "os-demo-license",
+            "license": {
+              "os_id": "os-demo-license"
+            },
+            "type": "license"
+          }
+        ],
+        "private_bandwidth": 25000000000,
+        "shared_bandwidth": true,
+        "tags": [
+          "new",
+          "install-system-v2",
+          "cloud-init"
+        ],
+        "gpus": [
+          {
+            "name": "AMD MI325X",
+            "vram": 256000000000
+          },
+          {
+            "name": "AMD MI325X",
+            "vram": 256000000000
+          },
+          {
+            "name": "AMD MI325X",
+            "vram": 256000000000
+          },
+          {
+            "name": "AMD MI325X",
+            "vram": 256000000000
+          },
+          {
+            "name": "AMD MI325X",
+            "vram": 256000000000
+          },
+          {
+            "name": "AMD MI325X",
+            "vram": 256000000000
+          },
+          {
+            "name": "AMD MI325X",
+            "vram": 256000000000
+          },
+          {
+            "name": "AMD MI325X",
+            "vram": 256000000000
+          }
+        ],
+        "monthly_offer_id": "offer-em-t830e-mi325x-monthly-fr-par-2",
+        "dual_attach": false,
+        "commitments_available": [],
+        "zone": "fr-par-2"
+      }
+    ]
+  }
+}
