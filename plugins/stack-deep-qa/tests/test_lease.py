@@ -3344,5 +3344,182 @@ class LostAndTrusted(Base):
         self.assertEqual([c for c in self.runner.calls[before:] if c[:1] == ["systemctl"]], [])      # no deadline disarmed
 
 
+class LostGuard(Base):
+    """Task 5b, fix round 4: a lost marker goes only on a completed delete or on a 404 for a server id the state home vouches for, never on the project's word;
+    an open record past its deadline with no proof of a delete is reported; a key file refused for its mode leaves the lost marker at once."""
+
+    LEASE = "lease-1a2b3c4d"
+    PAST = "is past its deadline with no proof it was deleted: check the Scaleway console"
+
+    def setUp(self):
+        super().setUp()
+        self.bare = {"PATH": self.environ["PATH"], "XDG_STATE_HOME": os.path.realpath(str(self.state_home))}
+
+    def done(self):
+        return self.secret_folder() / (self.LEASE + ".done")
+
+    def lost(self):
+        return self.secret_folder() / (self.LEASE + ".lost")
+
+    def forge(self, **fields):
+        path = self.root / ".deep-qa/leases.json"
+        rows = json.loads(path.read_text())
+        rows[0].update(fields)
+        path.write_text(json.dumps(rows))
+
+    def put_marker(self, server_id="server-fake-1", state="deleted"):
+        path = self.done()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"lease": self.LEASE, "state": state, "at": lease.iso(START), "server_id": server_id}))
+        os.chmod(path, 0o600)
+
+    def lost_key_file(self, marker=False):
+        """A lease whose sleeper lost its key file (so it left a lost marker), and whose record the project then forged as closed."""
+        self.systemd = False
+        self.create()
+        args = self.sleeper_args()
+        self.env_file().unlink()
+        self.assertEqual(self.run_as_written(args, self.bare)[0], 5)
+        self.assertTrue(self.lost().exists())
+        self.forge(deleted_at="2026-12-10T12:01:00Z", state="deleted")
+        if marker:
+            self.put_marker()
+
+    def assertLostStays(self):
+        self.assertTrue(self.lost().exists(), "the lost marker was removed on the project's word")
+
+    # ---- finding 1: the lost marker is not removed on the record's word
+
+    def test_a_forged_deleted_at_and_a_lost_key_file_cannot_erase_the_lost_marker(self):
+        self.lost_key_file()
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertLostStays()
+        self.assertNotEqual(code, 0, out)
+        self.assertNotIn("deleted", out)
+        self.assertEqual(self.deletes(), [])
+        self.assertIn("check the Scaleway console", err)
+
+    def test_the_delete_path_itself_does_not_erase_it_either(self):
+        self.lost_key_file()
+        rec = lease.get_record(self.root, self.LEASE)
+        client, project = lease.need_credentials(self.environ)
+        with self.assertRaises(lease.Stop):
+            lease.delete_lease(self.root, rec, self.environ, client, project)
+        self.assertLostStays()
+
+    def test_a_valid_marker_and_a_404_for_its_server_id_clear_the_lost_marker(self):
+        self.lost_key_file(marker=True)
+        self.fake.deleted.append("server-fake-1")
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertEqual((code, json.loads(out)["state"]), (0, "deleted"), err)
+        self.assertFalse(self.lost().exists())
+
+    def test_a_valid_marker_whose_machine_is_still_there_keeps_the_lost_marker(self):
+        self.lost_key_file(marker=True)                                                              # the API does not answer 404 for it
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertLostStays()
+        self.assertNotEqual(code, 0, out)
+        self.assertNotIn("deleted", out)
+
+    def test_an_answer_that_is_not_a_404_proves_nothing(self):
+        for status in (403, 500):
+            with self.subTest(status):
+                self.setUp()
+                self.lost_key_file(marker=True)
+                with mock.patch.object(lease, "OPENER", lambda method, url, headers, body, timeout: (status, b"{}")):
+                    code, out, err = self.lease("delete", "--lease", self.LEASE)
+                self.assertLostStays()
+                self.assertNotIn("deleted", out)
+
+    def test_no_credentials_means_no_proof_and_the_lost_marker_stays(self):
+        self.lost_key_file(marker=True)
+        code, out, err = self.lease("delete", "--lease", self.LEASE, environ={k: v for k, v in self.environ.items() if not k.startswith("SCW_")})
+        self.assertLostStays()
+        self.assertNotEqual(code, 0)
+
+    def test_an_invalid_marker_is_no_proof(self):
+        self.lost_key_file()
+        self.done().write_text("{}")
+        os.chmod(self.done(), 0o600)
+        self.fake.deleted.append("server-fake-1")
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertLostStays()
+        self.assertNotIn("deleted", out)
+
+    def test_a_closed_record_with_no_lost_marker_still_ends_quietly(self):
+        self.create()
+        self.env_file().unlink()
+        self.forge(deleted_at="2026-12-10T12:01:00Z", state="deleted")
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertEqual((code, json.loads(out)["state"]), (0, "deleted"), err)
+
+    def test_a_completed_delete_clears_it_as_before(self):
+        self.systemd = False
+        self.create()
+        self.env_file().unlink()
+        self.run_as_written(self.sleeper_args(), self.bare)
+        self.assertTrue(self.lost().exists())
+        code, out, err = self.lease("delete", "--lease", self.LEASE)                                 # the record is open: the API deletes the machine
+        self.assertEqual(code, 0, err)
+        self.assertFalse(self.lost().exists())
+
+    # ---- finding 2: an open record past its deadline with no proof of a delete
+
+    def test_sweep_names_an_open_record_past_its_deadline_with_no_proof(self):
+        self.create()
+        deadline = lease.parse_stamp(self.record()["deadline_at"])
+        self.clock.now_s = deadline + 16 * 60
+        code, out, err = self.lease("sweep", environ={k: v for k, v in self.environ.items() if not k.startswith("SCW_")})
+        self.assertEqual(code, 4, err)
+        self.assertIn("lease %s %s" % (self.LEASE, self.PAST), err)
+        self.assertEqual(json.loads(out)["unproven"], [self.LEASE])
+
+    def test_fifteen_minutes_of_grace_a_valid_marker_or_a_closed_record_are_no_warning(self):
+        self.create()
+        deadline = lease.parse_stamp(self.record()["deadline_at"])
+        self.clock.now_s = deadline + 14 * 60
+        code, out, err = self.lease("sweep")
+        self.assertNotIn(self.PAST, err)
+        self.assertEqual(json.loads(out)["unproven"], [])
+        self.clock.now_s = deadline + 3600
+        self.put_marker()
+        code, out, err = self.lease("sweep")
+        self.assertEqual(json.loads(out)["unproven"], [])
+        self.done().unlink()
+        self.forge(deleted_at="2026-12-10T12:01:00Z", state="deleted")                               # a closed record is not an open one
+        self.assertEqual(json.loads(self.lease("sweep")[1])["unproven"], [])
+
+    def test_a_marker_that_is_not_valid_is_no_proof(self):
+        self.create()
+        self.clock.now_s = lease.parse_stamp(self.record()["deadline_at"]) + 3600
+        self.done().parent.mkdir(parents=True, exist_ok=True)
+        self.done().write_text("{}")
+        os.chmod(self.done(), 0o600)
+        self.assertEqual(json.loads(self.lease("sweep")[1])["unproven"], [self.LEASE])
+
+    # ---- finding 3: a key file refused for its mode leaves the lost marker at once
+
+    def test_a_key_file_refused_for_its_mode_leaves_the_lost_marker_at_once_and_the_retries_go_on(self):
+        self.systemd = False
+        self.create()
+        args = self.sleeper_args()
+        os.chmod(self.env_file(), 0o644)
+        seen = []
+        real_sleep = lease.SLEEP
+
+        def sleep(seconds):
+            self.clock.sleep(seconds)
+            if self.lost().exists() and not seen:
+                seen.append(json.loads(self.lost().read_text()))
+                os.chmod(self.env_file(), 0o600)                                                     # the person fixes the mode
+        with mock.patch.object(lease, "SLEEP", sleep):
+            code, out, err = self.run_as_written(args, self.bare)
+        self.assertTrue(seen, "no lost marker was left while the key file was refused")
+        self.assertIn("key file", seen[0]["reason"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])                                       # the retries went on and the delete worked
+        self.assertFalse(self.lost().exists())                                                       # a completed delete removed it
+
+
 if __name__ == "__main__":
     unittest.main()

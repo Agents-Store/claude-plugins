@@ -624,15 +624,19 @@ def write_env_file(root: Path, record: Mapping[str, Any], secret: str, project: 
     return path
 
 
+class KeyFileRefused(Stop):
+    """The deadline's key file exists but is refused (not a plain file, or not mode 0600 and this user's): the deadline cannot run until a person fixes it."""
+
+
 def read_env_file(path: Path) -> Dict[str, str]:
     """The known, well-formed lines of a deadline environment file. Stop 5 when it is not a plain file of this user with mode 0600 (it holds the key)."""
     fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
-            raise Stop(5, "the deadline's environment file is not a plain file")
+            raise KeyFileRefused(5, "the deadline's environment file is not a plain file")
         if stat.S_IMODE(info.st_mode) != 0o600 or info.st_uid != os.geteuid():
-            raise Stop(5, "the deadline's environment file is not mode 0600 and owned by this user: it holds the key, so it is not read")
+            raise KeyFileRefused(5, "the deadline's environment file is not mode 0600 and owned by this user: it holds the key, so it is not read")
         text = os.read(fd, 8192).decode("utf-8", "replace")
     finally:
         os.close(fd)
@@ -1170,6 +1174,7 @@ def delete_lease(root: Optional[Path], rec: dict, environ: Mapping[str, str], cl
     has_root = _has_root(root)
     current, key_present, closed = load_lease(root if has_root else None, lease_id, environ, key_file, fallback=rec)          # phase 1
     if closed and not key_present:
+        _settle_lost(key_file, current, environ, client, project)
         _cleanup_files(root, current, environ, key_file)
         return "deleted"
     if client is None or project is None:
@@ -1296,11 +1301,40 @@ def _read_marker(key_file: Path, lease_id: str) -> Optional[dict]:
     return data
 
 
+LOST_MARKER_STAYS = "a deadline could not run for lease %s and nothing proves its machine is gone: check the Scaleway console"
+
+
+def _settle_lost(key_file: Optional[Path], current: Mapping[str, Any], environ: Mapping[str, str], client: Optional[scw_api.Client] = None,
+                 project: Optional[str] = None) -> None:
+    """A lease that `leases.json` calls closed, with no key file left, may still have a lost marker (its deadline could not run). The record is the project's word
+    and proves nothing, so the marker goes only when the API answers 404 for the server id of a valid marker (written by a completed delete, in the state home).
+    Stop 4 when it stays: nothing is said to be deleted and nothing is erased."""
+    lease_id = str(current.get("id"))
+    if key_file is None or not os.path.lexists(str(_lost_path(key_file, lease_id))):
+        return
+    marker = _read_marker(key_file, lease_id)
+    server_id = marker.get("server_id") if marker is not None else None
+    if server_id:
+        try:
+            if client is None or project is None:
+                client, project = need_credentials(environ)
+            client.get(_server_path(str(current.get("kind")), str(current.get("zone")), server_id))
+        except scw_api.ApiError as exc:
+            if exc.status == 404:
+                _unlink(_lost_path(key_file, lease_id))
+                return
+        except Exception:
+            pass                                             # no keys, an answer that is no answer: that proves nothing either
+    raise Stop(4, LOST_MARKER_STAYS % lease_id)
+
+
 def _cleanup_files(root: Optional[Path], rec: Mapping[str, Any], environ: Mapping[str, str], key_file: Optional[Path] = None,
                    outcome: Optional[str] = None, now: float = 0.0) -> None:
     """Remove the key file (the path that was checked, or the one recomputed from the project root and the lease id: never a path read from a record), its
     scratch copy and, with a project, the known-hosts file; then the project's folder in the state home when it is empty (a marker or a lock file keeps it).
-    With an `outcome` the marker is left first. The lock file is never removed here (it may be held): the next `create` or `sweep` removes stale ones."""
+    With an `outcome` (a delete that completed) the marker is left first and the lost marker goes too; without one the lost marker stays whatever the project says
+    (`_settle_lost` removes it on a 404 for a server id the state home vouches for). The lock file is never removed here (it may be held): the next `create` or
+    `sweep` removes stale ones."""
     lease_id = str(rec.get("id"))
     if paths.ID_RE.fullmatch(lease_id) is None:
         return
@@ -1319,8 +1353,8 @@ def _cleanup_files(root: Optional[Path], rec: Mapping[str, Any], environ: Mappin
         wanted += [key_file, key_file.with_name(lease_id + ".env.new")]
     if _has_root(root):
         wanted.append(_hosts_path(root, lease_id))
-    if key_file is not None and (outcome is not None or _has_root(root)):
-        wanted.append(_lost_path(key_file, lease_id))        # a person (or a finished delete) deals with a lost deadline's marker; the deadline's own cleanup never does
+    if key_file is not None and outcome is not None:
+        wanted.append(_lost_path(key_file, lease_id))        # only a completed delete removes it: never a closed record, whoever wrote it
     for path in wanted:                                      # a file that stays is said; the others are still removed and the delete that worked still counts
         try:
             _unlink(path)
@@ -1793,6 +1827,7 @@ def cmd_delete(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
                 key_file = None
         rec, key_present, closed = load_lease(root, args.lease, environ, key_file)
         if closed and not key_present:                                  # no key needed to see that a lease is closed: a deadline that fires late ends quietly (exit 0)
+            _settle_lost(key_file, rec, environ)                        # (unless a lost marker says the deadline never ran: the record's word does not erase that)
             _cleanup_files(root, rec, environ, key_file)
             sys.stdout.write(json.dumps({"lease": args.lease, "state": "deleted"}) + "\n")
             return 0
@@ -1880,6 +1915,34 @@ def _effective(root: Path, environ: Mapping[str, str], rec: Mapping[str, Any]) -
     return merged, True
 
 
+PAST_DEADLINE_GRACE_S = 900
+PAST_DEADLINE = "lease %s is past its deadline with no proof it was deleted: check the Scaleway console"
+
+
+def unproven_ids(root: Path, environ: Mapping[str, str]) -> List[str]:
+    """The ids of the open records in `leases.json` whose deadline passed more than 15 minutes ago and that have no valid done marker in the state home: the net
+    for any silent failure of a deadline (a sleeper that could not even write its lost marker). Names only; best effort (an unreadable file is no list)."""
+    try:
+        records = load_records(root)
+    except Exception:
+        return []
+    now, found = CLOCK(), []
+    for rec in records:
+        ident = rec.get("id")
+        if rec.get("deleted_at") or not isinstance(ident, str) or paths.ID_RE.fullmatch(ident) is None:
+            continue
+        deadline = parse_stamp(rec.get("deadline_at"))
+        if deadline is None or now <= deadline + PAST_DEADLINE_GRACE_S:
+            continue
+        try:
+            proven = _read_marker(_env_path(root, ident, environ), ident) is not None
+        except Exception:
+            proven = False
+        if not proven:
+            found.append(ident)
+    return sorted(set(found))
+
+
 def _lost_ids(root: Path, environ: Mapping[str, str]) -> List[str]:
     """The leases whose deadline left a lost marker in this project's folder of the state home (names only)."""
     try:
@@ -1897,7 +1960,8 @@ def sweep_report(root: Path, environ: Mapping[str, str], client: Optional[scw_ap
     effective = [_effective(root, environ, r) for r in load_records(root) if isinstance(r, dict) and not r.get("deleted_at")]
     records = [rec for rec, _verified in effective]
     verified_ids = {str(rec.get("id")) for rec, verified in effective if verified}
-    result: Dict[str, Any] = {"schema": SCHEMA_SWEEP, "machines": [], "errors": [], "checked": False, "lost": _lost_ids(root, environ)}
+    result: Dict[str, Any] = {"schema": SCHEMA_SWEEP, "machines": [], "errors": [], "checked": False, "lost": _lost_ids(root, environ),
+                              "unproven": unproven_ids(root, environ)}
     if client is None or project is None:
         try:
             client, project = need_credentials(environ)
@@ -1966,10 +2030,13 @@ def cmd_sweep(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
             except Exception as exc:
                 result["errors"].append("closing %s: %s" % (lease_id, _what(exc)))
         result["deleted"] = deleted
+        result["unproven"] = unproven_ids(root, environ)       # what this sweep just deleted left its marker
     sys.stdout.write(json.dumps(result, indent=2) + "\n")
     for lease_id in result.get("lost", []):
         warn_line("a deadline could not run for lease %s; check the Scaleway console" % lease_id)
-    if failed or result["errors"] or result.get("lost") or (result.get("skipped") and result.get("local")):
+    for lease_id in result.get("unproven", []):
+        warn_line(PAST_DEADLINE % lease_id)
+    if failed or result["errors"] or result.get("lost") or result.get("unproven") or (result.get("skipped") and result.get("local")):
         return 4
     return 0
 
@@ -2044,12 +2111,18 @@ def cmd_deadline_sleeper(args: argparse.Namespace, root: Optional[Path], environ
             return _key_file_gone(env_file, args.lease)
         SLEEP(min(POLL_S, max(1.0, args.at - CLOCK())))
     first = CLOCK()
+    refused = False
     while True:
         if not os.path.lexists(str(env_file)):
             return _key_file_gone(env_file, args.lease)
         try:
             if _sleeper_turn(args, environ, env_file):
                 return 0
+        except KeyFileRefused as exc:                                       # it will be refused again next minute: say so at once, and go on trying (a person may fix the mode)
+            warn_line("deadline delete of %s: %s" % (args.lease, exc.message))
+            if not refused:
+                refused = True
+                _leave_lost(env_file, args.lease, "the key file is refused (not a plain file of mode 0600 owned by this user): the machine may still be running")
         except Exception as exc:
             warn_line("deadline delete of %s: %s" % (args.lease, _what(exc)))
         if CLOCK() - first >= SLEEPER_GIVE_UP_S:                            # a day of trying: a machine that is still there costs more than a process that sleeps

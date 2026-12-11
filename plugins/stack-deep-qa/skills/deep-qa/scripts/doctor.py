@@ -502,9 +502,7 @@ def _leases_check(root: Path, environ: Mapping[str, str]) -> Check:
     hold the key and a deadline), and the key files of other projects are only counted: no path, no name, no value."""
     row, opened = _leases_records(root)
     keys = _key_files(root, environ)
-    if keys is None:
-        return row
-    own, other, lost = keys
+    own, other, lost = keys if keys is not None else ([], 0, [])
     orphans = [ident for ident in own if ident not in opened]
     status, detail = row["status"], row["detail"]
     if orphans:
@@ -514,6 +512,14 @@ def _leases_check(root: Path, environ: Mapping[str, str]) -> Check:
         status = "warn"
     for ident in lost[:MAX_LEASE_IDS]:
         detail += "; a deadline could not run for lease %s; check the Scaleway console" % ident
+        status = "warn"
+    try:
+        paths.check_state_dir(root)
+        unproven = lease.unproven_ids(root, environ)
+    except paths.StateDirError:
+        unproven = []
+    for ident in unproven[:MAX_LEASE_IDS]:                             # the net for a deadline that failed without a trace
+        detail += "; " + lease.PAST_DEADLINE % ident
         status = "warn"
     if other:
         detail += "; %d key file(s) of other projects are in the same place" % other

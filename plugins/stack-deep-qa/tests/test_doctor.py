@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from unittest import mock
 
@@ -516,7 +517,7 @@ class Guard(Base):
 class Leases(Base):
     def write(self, text):
         d = self.root / ".deep-qa"
-        d.mkdir()
+        d.mkdir(exist_ok=True)
         (d / "leases.json").write_text(text)
 
     def test_no_file_is_ok(self):
@@ -583,6 +584,44 @@ class Leases(Base):
         for hidden in (folder.name, str(other), str(home), "lease-aaaa0001", SECRET):
             self.assertNotIn(hidden, c["detail"])
         self.assertNotIn(folder.name, json.dumps(self.run_doctor(environ)))                         # not anywhere in the report
+
+    # ---- an open record past its deadline with no proof of a delete (the net for any silent failure; Task 5b round 4)
+
+    PAST = "lease lease-open0001 is past its deadline with no proof it was deleted: check the Scaleway console"
+
+    def open_record(self, deadline_at, **fields):
+        self.write(json.dumps([{"id": "lease-open0001", "deleted_at": None, "deadline_at": deadline_at, **fields}]))
+
+    def test_an_open_record_far_past_its_deadline_with_no_marker_warns(self):
+        environ, _home = self.state_env()
+        self.open_record("2020-01-01T00:00:00Z")
+        c = self.run_doctor(environ)["checks"]["leases"]
+        self.assertEqual(c["status"], "warn")
+        self.assertIn(self.PAST, c["detail"])
+
+    def test_it_warns_even_when_no_state_home_can_be_used(self):
+        self.open_record("2020-01-01T00:00:00Z")
+        c = self.run_doctor({})["checks"]["leases"]
+        self.assertIn(self.PAST, c["detail"])
+
+    def test_fifteen_minutes_of_grace_a_valid_marker_or_a_closed_record_do_not_warn(self):
+        environ, _home = self.state_env()
+        now = lease.CLOCK()
+        self.open_record(lease.iso(now - 14 * 60))
+        self.assertNotIn("past its deadline", self.run_doctor(environ)["checks"]["leases"]["detail"])
+        self.open_record(lease.iso(now - 16 * 60))
+        self.assertIn(self.PAST, self.run_doctor(environ)["checks"]["leases"]["detail"])
+        folder = lease.secret_folder(self.root, environ)
+        folder.mkdir(parents=True)
+        marker = folder / "lease-open0001.done"
+        marker.write_text(json.dumps({"lease": "lease-open0001", "state": "deleted", "at": lease.iso(now), "server_id": "server-1"}))
+        os.chmod(marker, 0o600)
+        self.assertNotIn("past its deadline", self.run_doctor(environ)["checks"]["leases"]["detail"])
+        marker.write_text("{}")                                                                    # an invalid marker is no proof
+        self.assertIn(self.PAST, self.run_doctor(environ)["checks"]["leases"]["detail"])
+        marker.unlink()
+        self.open_record(lease.iso(now - 3600), deleted_at=lease.iso(now - 1800))
+        self.assertNotIn("past its deadline", self.run_doctor(environ)["checks"]["leases"]["detail"])
 
     def test_a_lost_marker_is_reported_loudly_by_name(self):
         environ, _home = self.state_env()
