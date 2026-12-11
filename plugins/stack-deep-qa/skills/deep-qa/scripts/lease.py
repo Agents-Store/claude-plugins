@@ -42,10 +42,11 @@ import shutil
 import signal
 import stat
 import subprocess
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -77,11 +78,12 @@ POLL_S = 30.0                           # between two looks at a machine that is
 READY_TIMEOUT_S = 60 * 60
 SSH_TIMEOUT_S = 15 * 60
 DEADLINE_MARGIN_S = 300                 # the deadline fires this long before the end of the last reserved hour: the delete itself takes minutes, and a started hour is paid
-RECOVER_LOOKUPS = 7                     # after an order with no clear answer: seven looks, ten seconds apart, about a minute
-RECOVER_POLL_S = 10.0
+RECOVER_WALL_S = 90.0                   # after an order with no clear answer: the whole look for the machine ends by the clock, whatever the API does
+RECOVER_POLL_S = 10.0                   # between two looks
+RECOVER_GET_TIMEOUT_S = 10.0            # each look is one attempt with this timeout (no retries that would stretch the bound)
 DELETE_POLL_S = 10.0
 DELETE_POLLS = 30
-SLEEPER_RETRY_S = 300.0
+SLEEPER_RETRY_S = 60.0
 SLEEPER_TRIES = 12
 SSH_KEY_VAR = "DEEP_QA_SSH_KEY"
 LEASE_FOLDER = "leases"
@@ -127,10 +129,47 @@ def _has_systemd() -> bool:
 HAS_SYSTEMD: Callable[[], bool] = _has_systemd
 
 
+def _unblock_signals() -> None:
+    signal.pthread_sigmask(signal.SIG_SETMASK, ())
+
+
 def _spawn(argv: Sequence[str], env: Mapping[str, str]) -> int:
+    """Start the detached sleeper in its own session with no signal blocked (it is started inside the critical section of `create`, whose mask it would inherit)."""
     process = subprocess.Popen(list(argv), env=dict(env), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+                               stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True,
+                               preexec_fn=_unblock_signals if hasattr(signal, "pthread_sigmask") else None)
     return process.pid
+
+
+@contextlib.contextmanager
+def signals_blocked() -> Iterator[None]:
+    """Hold SIGINT, SIGTERM and SIGHUP back for the block, so that none is acted on until it ends. `create` holds this from before the order until the record is
+    saved and the deadline is armed, so no signal can split an order from its deadline.
+
+    Two layers, because either alone has a hole: the main thread's mask keeps the kernel from delivering to it, but a signal sent to the process can be taken by
+    another thread, and Python then runs its handler in the main thread at once; so the handlers are also replaced by one that only notes the signal. When the
+    block ends the old handlers come back first, the mask is lifted (a signal that stayed pending is raised now, by the old handler) and a signal that was only
+    noted is sent again to this process, so the old handler raises it."""
+    numbers = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    if not hasattr(signal, "pthread_sigmask") or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    received: List[int] = []
+
+    def note(number: int, frame: object) -> None:
+        received.append(number)
+    handlers = {number: signal.getsignal(number) for number in numbers}
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set(numbers))
+    try:
+        for number in numbers:
+            signal.signal(number, note)
+        yield
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        if received:
+            os.kill(os.getpid(), received[0])
 
 
 SPAWN: Callable[[Sequence[str], Mapping[str, str]], int] = _spawn
@@ -356,16 +395,17 @@ def save_record(root: Path, record: Mapping[str, Any]) -> None:
         write_json_atomic(leases_file(root), rows)
 
 
-def get_record(root: Path, lease_id: str) -> dict:
+def get_record(root: Path, lease_id: str, need_server: bool = False) -> dict:
+    """The validated record of a lease. `need_server`: refuse (exit 4) one whose order had no clear answer and so has no server id yet."""
     if not isinstance(lease_id, str) or paths.ID_RE.fullmatch(lease_id) is None:
         raise Stop(2, "invalid lease id")
     for row in load_records(root):
         if row.get("id") == lease_id:
-            return _checked(row)
+            return _checked(row, need_server)
     raise Stop(2, "no such lease: %s" % lease_id)
 
 
-def _checked(rec: dict) -> dict:
+def _checked(rec: dict, need_server: bool = False) -> dict:
     """A record read from disk is untrusted: the fields that reach a path, an argv or a request are validated here. `server_id` may be None
     (an order that got no clear answer): the machine is then found by its exact `name`."""
     label = plain_text(rec.get("id"), 40)
@@ -379,6 +419,10 @@ def _checked(rec: dict) -> dict:
         raise Stop(5, "lease %s has an invalid name" % label)
     if sid is None and name is None:
         raise Stop(5, "lease %s has neither a server id nor a name" % label)
+    if need_server and sid is None:
+        raise Stop(4, "lease %s has no machine yet: its order got no clear answer, and its deletion deadline looks for the machine by name" % label)
+    if rec.get("trusted_id") not in (None, True, False):
+        raise Stop(5, "lease %s has an invalid trusted_id" % label)
     if not isinstance(rec.get("run_id"), str) or paths.RUN_ID_RE.fullmatch(rec["run_id"]) is None:
         raise Stop(5, "lease %s has an invalid run id" % label)
     return rec
@@ -416,6 +460,7 @@ _ENV_RULES = {
     "DEEP_QA_LEASE_FEE": re.compile(r"[0-9]{1,6}\.[0-9]{1,6}", re.ASCII),
     "DEEP_QA_LEASE_CREATED": _STAMP_RE,
     "DEEP_QA_LEASE_HOURS": re.compile(r"[0-9]{1,3}", re.ASCII),
+    "DEEP_QA_LEASE_TRUSTED": re.compile(r"[01]", re.ASCII),
 }
 
 
@@ -428,7 +473,7 @@ def write_env_file(root: Path, record: Mapping[str, Any], secret: str, project: 
         "DEEP_QA_LEASE_ZONE": str(record["zone"]), "DEEP_QA_LEASE_RUN": str(record["run_id"]), "DEEP_QA_LEASE_NAME": str(record.get("name") or ""),
         "DEEP_QA_LEASE_SERVER": str(record.get("server_id") or ""), "DEEP_QA_LEASE_PRICE": "%.6f" % float(record.get("price_per_hour") or 0),
         "DEEP_QA_LEASE_FEE": "%.6f" % float(record.get("fee") or 0), "DEEP_QA_LEASE_CREATED": str(record.get("created_at")),
-        "DEEP_QA_LEASE_HOURS": str(int(record.get("min_hours") or 1)),
+        "DEEP_QA_LEASE_HOURS": str(int(record.get("min_hours") or 1)), "DEEP_QA_LEASE_TRUSTED": "1" if record.get("trusted_id") is True else "0",
     }
     for name, value in values.items():
         if _ENV_RULES[name].fullmatch(value) is None:
@@ -437,8 +482,11 @@ def write_env_file(root: Path, record: Mapping[str, Any], secret: str, project: 
     path = folder / (str(record["id"]) + ".env")
     scratch = folder / (str(record["id"]) + ".env.new")
     _unlink(scratch)
-    _write_private(scratch, "".join("%s=%s\n" % item for item in values.items()))
-    os.replace(str(scratch), str(path))
+    try:
+        _write_private(scratch, "".join("%s=%s\n" % item for item in values.items()))
+        os.replace(str(scratch), str(path))
+    finally:
+        _unlink(scratch)                                   # a crash between the write and the replace must not leave a file that holds the key
     return path
 
 
@@ -473,7 +521,7 @@ def record_from_env(environ: Mapping[str, str], lease_id: str) -> Optional[dict]
             "run_id": values["DEEP_QA_LEASE_RUN"], "server_id": server, "name": values["DEEP_QA_LEASE_NAME"],
             "price_per_hour": float(values["DEEP_QA_LEASE_PRICE"]), "fee": float(values["DEEP_QA_LEASE_FEE"]),
             "min_hours": int(values["DEEP_QA_LEASE_HOURS"]), "created_at": values["DEEP_QA_LEASE_CREATED"], "deleted_at": None,
-            "from_environment": True}
+            "trusted_id": values["DEEP_QA_LEASE_TRUSTED"] == "1", "from_environment": True}
 
 
 def record_or_env(root: Path, lease_id: str, environ: Mapping[str, str]) -> dict:
@@ -737,7 +785,7 @@ def arm_deadline(root: Path, rec: Mapping[str, Any], env_file: Path, at: float, 
                 continue
             argv = ["systemd-run"] + scope + [
                 "--quiet", "--collect", "--on-active=%ds" % seconds, "--timer-property=AccuracySec=1s", "--unit=%s" % unit_name(lease_id),
-                "-p", "EnvironmentFile=%s" % env_file, "-p", "Restart=on-failure", "-p", "RestartSec=300"] + command
+                "-p", "EnvironmentFile=%s" % env_file, "-p", "Restart=on-failure", "-p", "RestartSec=60"] + command
             code, _out, _err = RUNNER(argv, env=env, cwd=None, timeout=60.0)
             if code == 0:
                 return "%s:%s" % (how, unit_name(lease_id))
@@ -803,13 +851,16 @@ def _confirm_gone(client: scw_api.Client, kind: str, zone: str, server_id: str) 
     return False
 
 
-def _named(server: Mapping[str, Any], server_id: Optional[str], name: Optional[str]) -> bool:
-    """A server that this lease's own record names: the id equals the record's `server_id` and the name equals the record's name exactly."""
-    return bool(name) and isinstance(server_id, str) and server.get("id") == server_id and server.get("name") == name
+def _named(server: Mapping[str, Any], server_id: Optional[str], name: Optional[str], trusted: bool = False) -> bool:
+    """A server that this lease's own record names: the id equals the record's `server_id` and the name equals the record's name exactly. `trusted`
+    (set only when the answer to this command's own order came back with other tags and another name) accepts the id alone."""
+    if not isinstance(server_id, str) or server.get("id") != server_id:
+        return False
+    return trusted or (bool(name) and server.get("name") == name)
 
 
 def _remove_one(client: scw_api.Client, project: str, kind: str, zone: str, server_id: str, run_id: Optional[str],
-                name: Optional[str]) -> Tuple[str, Optional[str]]:
+                name: Optional[str], trusted: bool = False) -> Tuple[str, Optional[str]]:
     path = _server_path(kind, zone, server_id)
     try:
         server = client.get(path)
@@ -819,7 +870,7 @@ def _remove_one(client: scw_api.Client, project: str, kind: str, zone: str, serv
         raise Stop(4, "cannot look at the machine before deleting it: %s" % exc.message)
     found = ours(kind, server)
     if found is None:
-        if not _named(server, server_id, name):
+        if not _named(server, server_id, name, trusted):
             raise Stop(4, "refused: that server is not a machine of this plugin (its tag or name does not say so)")
     elif run_id is not None and found != run_id:
         raise Stop(4, "refused: that server belongs to another run")
@@ -844,15 +895,17 @@ def _remove_one(client: scw_api.Client, project: str, kind: str, zone: str, serv
     return "deleted", None
 
 
-def _lookup_by_name(client: scw_api.Client, project: str, kind: str, zone: str, name: str) -> List[str]:
-    """The ids of the servers of the project in `zone` whose name is exactly `name` (an order whose answer was lost has no id to delete by)."""
-    data = client.get(_server_path(kind, zone), project_id=project, name=name, page_size=50)
+def _lookup_by_name(client: scw_api.Client, project: str, kind: str, zone: str, name: str, once: bool = False) -> List[str]:
+    """The ids of the servers of the project in `zone` whose name is exactly `name` (an order whose answer was lost has no id to delete by). `once`: one
+    attempt with a short timeout, for a caller that bounds the whole search by the clock."""
+    query = {"project_id": project, "name": name, "page_size": 50}
+    data = client.get_once(_server_path(kind, zone), timeout=RECOVER_GET_TIMEOUT_S, **query) if once else client.get(_server_path(kind, zone), **query)
     return [s["id"] for s in data.get("servers", []) if isinstance(s, dict) and s.get("name") == name and s.get("project_id") == project
             and isinstance(s.get("id"), str) and _ID_RE.fullmatch(s["id"]) is not None]
 
 
 def remove_machine(client: scw_api.Client, project: str, kind: str, zone: str, server_id: Optional[str],
-                   run_id: Optional[str], name: Optional[str] = None) -> Tuple[str, Optional[str]]:
+                   run_id: Optional[str], name: Optional[str] = None, trusted: bool = False) -> Tuple[str, Optional[str]]:
     """Delete one machine of this plugin. Returns `(state, deletable_at)`: `deleted`, `gone` (it was not there any more) or `scheduled`
     (an Apple machine inside its minimum lease: deletion is scheduled and the machine still exists). A server is the plugin's own when it carries the
     tag and a run id (Elastic Metal) or the `deepqa-<run>-` name (Apple silicon), or when its id and its exact name are the lease record's (`name`).
@@ -867,9 +920,9 @@ def remove_machine(client: scw_api.Client, project: str, kind: str, zone: str, s
             raise Stop(4, "cannot look for the machine by its name: %s" % exc.message)
         result: Tuple[str, Optional[str]] = ("gone", None)
         for ident in ids:
-            result = _remove_one(client, project, kind, zone, ident, run_id, name)
+            result = _remove_one(client, project, kind, zone, ident, run_id, name, trusted)
         return result
-    return _remove_one(client, project, kind, zone, server_id, run_id, name)
+    return _remove_one(client, project, kind, zone, server_id, run_id, name, trusted)
 
 
 def delete_lease(root: Path, rec: dict, environ: Mapping[str, str], client: Optional[scw_api.Client] = None,
@@ -890,7 +943,7 @@ def delete_lease(root: Path, rec: dict, environ: Mapping[str, str], client: Opti
         if client is None or project is None:
             client, project = need_credentials(environ)
         result, deletable_at = remove_machine(client, project, current["kind"], current["zone"], current.get("server_id"), current["run_id"],
-                                              current.get("name"))
+                                              current.get("name"), current.get("trusted_id") is True)
         now = CLOCK()
         if result == "scheduled":
             current["deletion_scheduled_at"] = iso(now)
@@ -923,6 +976,7 @@ def _cleanup_files(root: Path, rec: Mapping[str, Any]) -> None:
     if paths.ID_RE.fullmatch(lease_id) is None:
         return
     _unlink(_env_path(root, lease_id))
+    _unlink(_env_path(root, lease_id).with_name(lease_id + ".env.new"))
     _unlink(_hosts_path(root, lease_id))
 
 
@@ -1030,49 +1084,75 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     body = {"offer_id": offer.id, "project_id": project, "name": name, "description": "deep-qa lease %s" % lease_id,
             "tags": tags_for(args.run), "protected": False,
             "install": {"os_id": os_id, "hostname": name, "ssh_key_ids": [ssh_key_id]}}
-    with locked(lease_dir(root) / "budget"):
-        if reserve + spent_eur(root, args.run) > budget + 1e-9:     # another create of this run ran while we asked
-            raise Stop(4, "refused: the run's budget was used up by another lease")
-        try:
-            server = client.post(_server_path(KIND_METAL, offer.zone), body)
-        except scw_api.ApiError as exc:
-            if exc.definite:
-                raise Stop(4, "Scaleway refused the order: %s" % exc.message)
-            raise Stop(4, "the order got no clear answer (%s); %s" % (exc.message, _resolve_unknown_order(root, client, project, record, environ, at)))
-        except BaseException:                                       # a signal turned into SystemExit while the order was on its way: the machine may exist
-            _resolve_unknown_order(root, client, project, record, environ, at)
-            raise
-        server_id = server.get("id")
-        if not isinstance(server_id, str) or _ID_RE.fullmatch(server_id) is None:
-            raise Stop(4, "the order was answered without a server id; %s" % _resolve_unknown_order(root, client, project, record, environ, at))
-        if ours(KIND_METAL, server) != args.run and server.get("name") != name:
-            gone = _delete_unchecked(client, offer.zone, server_id)    # we ordered it, so it is ours to remove even though the answer does not say so
-            raise Stop(4, "the machine came back without this plugin's tag and run id and without the ordered name (tags %s); it was %s by its id"
-                       % (plain_text(server.get("tags"), 80), "deleted" if gone else "NOT deleted: it may still be running, check the Scaleway console"))
-        record["server_id"] = server_id
-        try:
-            save_record(root, record)                               # from here on every path deletes the machine
-        except BaseException:
-            try:                                                    # no record to delete by: the machine is deleted by its id
-                remove_machine(client, project, KIND_METAL, offer.zone, server_id, args.run, name)
-            except Stop as exc:
-                warn_line("THE MACHINE MAY STILL BE RUNNING (server %s in %s): %s; check the Scaleway console" % (server_id, offer.zone, exc.message))
-            raise
-        try:
-            _arm_and_announce(root, record, environ, client, project, at)
-        except BaseException as exc:
-            deleted = delete_or_shout(root, record, environ, client, project)
-            if isinstance(exc, Stop):
-                raise _failure(exc, deleted)
-            raise
+    # ---- the critical section: nothing here may be split by a signal, and nothing here waits or retries.
+    # It runs from before the order until the record is saved and a deadline is armed (by the machine's id when the order answered, else by its name).
+    # Only after a deadline exists may anything else that can fail or wait run: the tag check, the look for a lost machine, a delete, the waits.
+    answer: Optional[dict] = None
+    sid: Optional[str] = None
+    mismatch = False
+    cause = ""                      # why the order has no usable answer ("" when it has one)
+    interrupted: Optional[BaseException] = None
+    arm_error: Optional[Stop] = None
+    deleted_unarmed = False         # the machine had to be deleted at once because no deadline could be armed for it
+    ordered = False
     try:
+        with signals_blocked():
+            with locked(lease_dir(root) / "budget"):
+                if reserve + spent_eur(root, args.run) > budget + 1e-9:     # another create of this run ran while we asked
+                    raise Stop(4, "refused: the run's budget was used up by another lease")
+                try:
+                    answer = client.post(_server_path(KIND_METAL, offer.zone), body)
+                except scw_api.ApiError as exc:
+                    if exc.definite:
+                        raise Stop(4, "Scaleway refused the order: %s" % exc.message)
+                    cause = exc.message
+                except BaseException as exc:                                 # not an API error: the order may have gone out; arm first, then say so
+                    cause = "the order was interrupted (%s)" % type(exc).__name__
+                    if not isinstance(exc, Exception):
+                        interrupted = exc
+                found = answer.get("id") if isinstance(answer, dict) else None
+                sid = found if isinstance(found, str) and _ID_RE.fullmatch(found) is not None else None
+                if answer is not None and sid is None:
+                    cause = "the order was answered without a server id"
+                if sid is not None and answer is not None:
+                    mismatch = ours(KIND_METAL, answer) != args.run and answer.get("name") != name
+                    if mismatch:
+                        record["trusted_id"] = True                          # we ordered this id: the deadline and `delete` may remove it although its tags are wrong
+                record["server_id"] = sid
+                try:
+                    _arm_and_save(root, record, environ, project, at)
+                except Stop as exc:
+                    arm_error = exc
+                except (OSError, ValueError) as exc:
+                    arm_error = Stop(5, "the lease could not be recorded or its deadline armed (%s)" % type(exc).__name__)
+                if arm_error is not None and sid is not None:
+                    deleted_unarmed = delete_or_shout(root, record, environ, client, project)   # nothing is armed for it: the only thing left is to delete it now
+            ordered = True
+        # ---- the signals are allowed again; one that came in meanwhile is raised here, with the deadline armed
+        if arm_error is not None and sid is not None:
+            raise Settled(arm_error.code, "%s; the machine %s" % (arm_error.message, "was deleted" if deleted_unarmed else "could NOT be deleted: see the warning above"))
+        _announce_created(root, record)                                     # the reservation (when the machine is unknown a failed entry is only a warning)
+        if sid is None:
+            outcome = _find_lost_machine(root, client, project, record, environ, armed=arm_error is None)
+            if interrupted is not None:
+                raise interrupted
+            raise Settled(4, "the order got no clear answer (%s); %s" % (cause, outcome))
+        if mismatch:
+            deleted = delete_or_shout(root, record, environ, client, project)
+            raise Settled(4, "the machine came back without this plugin's tag and run id and without the ordered name (tags %s); it %s"
+                          % (plain_text(answer.get("tags") if answer else None, 80),
+                             "was deleted" if deleted else "could NOT be deleted (its deadline stays armed): check the Scaleway console"))
         wait_ready(client, record, at)
         server = _api(lambda: client.get(_server_path(KIND_METAL, record["zone"], record["server_id"])))
         record["ip"] = _ipv4(server)
         _try_save(root, record)
         wait_ssh(root, record, environ, at)
+    except Settled:
+        raise
     except BaseException as exc:
-        deleted = delete_or_shout(root, record, environ, client, project)      # the record in memory: a damaged leases.json must not stop the delete
+        if not ordered or record.get("server_id") is None:
+            raise                                                           # nothing was ordered, or only a deadline that finds it by name holds
+        deleted = delete_or_shout(root, record, environ, client, project)    # the record in memory: a damaged leases.json must not stop the delete
         if isinstance(exc, Stop):
             raise _failure(exc, deleted)
         raise
@@ -1083,61 +1163,60 @@ def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     return 0
 
 
-def _arm_and_announce(root: Path, record: Dict[str, Any], environ: Mapping[str, str], client: scw_api.Client, project: str, at: float) -> None:
-    """Record the lease, write the deadline's environment file, arm the deadline, then the ledger entry that reserves the money (a failed entry still
-    leaves the record's `estimated_eur`, which the budget counts too)."""
-    save_record(root, record)
+class Settled(Stop):
+    """A failure of `create` that has already dealt with the machine and says exactly what holds."""
+
+
+def _arm_and_save(root: Path, record: Dict[str, Any], environ: Mapping[str, str], project: str, at: float) -> None:
+    """Write the deadline's environment file, arm the deadline, then save the record with its reservation (`estimated_eur`, which the budget counts).
+    In this order: the deadline needs nothing but its own file, so a state file that cannot be written leaves it armed."""
     env_file = write_env_file(root, record, environ.get("SCW_SECRET_KEY", ""), project)
     record["env_file"] = str(env_file)
     record["deadline_how"] = arm_deadline(root, record, env_file, at, environ)
     save_record(root, record)
-    log(root, record["run_id"], "lease.created", record, float(record["estimated_eur"]))
 
 
-def _delete_unchecked(client: scw_api.Client, zone: str, server_id: str) -> bool:
-    """Delete a machine this very command just ordered, by the id the order answered with, without the tag check (the answer's tags are what is wrong)."""
+def _announce_created(root: Path, record: Dict[str, Any]) -> None:
+    """The ledger entry that reserves the money. When the machine is known a failed entry is an error (the delete path runs); when it is not, only a warning."""
     try:
-        client.delete(_server_path(KIND_METAL, zone, server_id))
-    except scw_api.ApiError as exc:
-        if exc.status != 404:
-            return False
-    return _confirm_gone(client, KIND_METAL, zone, server_id)
+        log(root, record["run_id"], "lease.created", record, float(record["estimated_eur"]))
+    except Stop as exc:
+        if record.get("server_id") is not None:
+            raise
+        warn_line("the ledger entry of lease %s was not written (%s); the lease record still counts against the budget" % (record["id"], exc.message))
 
 
 def _poll_for_machine(client: scw_api.Client, project: str, record: Mapping[str, Any]) -> Optional[str]:
-    """The id of the machine of this lease, looked for by its exact name about a minute long: a machine just ordered can be listed late."""
-    for attempt in range(RECOVER_LOOKUPS):
+    """The id of the machine of this lease, looked for by its exact name until `RECOVER_WALL_S` have passed by the clock: a machine just ordered can be listed
+    late. Each look is one attempt with a short timeout, so the bound holds whatever the API does."""
+    end = CLOCK() + RECOVER_WALL_S
+    while True:
         try:
-            ids = _lookup_by_name(client, project, KIND_METAL, record["zone"], record["name"])
+            ids = _lookup_by_name(client, project, KIND_METAL, record["zone"], record["name"], once=True)
         except scw_api.ApiError:
             ids = []
         if ids:
             return ids[0]
-        if attempt < RECOVER_LOOKUPS - 1:
-            SLEEP(RECOVER_POLL_S)
-    return None
+        remaining = end - CLOCK()
+        if remaining <= 0:
+            return None
+        SLEEP(min(RECOVER_POLL_S, remaining))
 
 
-def _resolve_unknown_order(root: Path, client: scw_api.Client, project: str, record: Dict[str, Any], environ: Mapping[str, str], at: float) -> str:
-    """An order that may or may not have created a machine (a timeout, a 5xx, a signal, an answer that could not be read). Look for the machine by name
-    for about a minute. Either way the deadline is armed and the money reserved before anything is deleted: a machine found is deleted at once; when none
-    is found the deadline (which finds it by name) deletes one that appears late. Never raises; the returned sentence says exactly what holds."""
+def _find_lost_machine(root: Path, client: scw_api.Client, project: str, record: Dict[str, Any], environ: Mapping[str, str], armed: bool) -> str:
+    """Look for the machine of an order that has no usable answer, and delete it if found. Runs after the deadline was armed (`armed`), so whatever happens
+    here (a failed delete, a signal) leaves a deadline in charge. Returns a sentence that says exactly what holds."""
     try:
         found = _poll_for_machine(client, project, record)
     except Exception:
         found = None
-    record["server_id"] = found
-    armed = True
-    try:
-        _arm_and_announce(root, record, environ, client, project, at)
-    except Exception as exc:
-        armed = bool(record.get("deadline_how"))
-        warn_line("the deletion deadline or the ledger entry of lease %s failed: %s" % (record["id"], getattr(exc, "message", type(exc).__name__)))
     if found is None:
         if armed:
             return ("no machine of this lease was listed yet; a deletion deadline at %s looks for it by name and deletes it if it appears late"
                     % record["deadline_at"])
         return "no machine of this lease was listed and NO deletion deadline could be armed: check the Scaleway console for %s" % record["name"]
+    record["server_id"] = found
+    _try_save(root, record)
     if delete_or_shout(root, record, environ, client, project):
         return "the machine that was ordered was found and deleted"
     return "the machine that was ordered was found but could NOT be deleted: see the warning above"
@@ -1158,7 +1237,7 @@ def prepare_tools(lock: dict, surface: str) -> List[str]:
 
 
 def cmd_prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
-    rec = get_record(root, args.lease)
+    rec = get_record(root, args.lease, need_server=True)
     if rec.get("run_id") != args.run:
         raise Stop(2, "that lease belongs to another run")
     if rec.get("deleted_at"):
@@ -1349,6 +1428,9 @@ def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
         raise Stop(2, "no such lease: %s" % plain_text(args.lease, 40))
     shown = [{k: r.get(k) for k in ("id", "kind", "zone", "run_id", "offer", "estimated_eur", "actual_eur", "created_at", "deadline_at",
                                     "deadline_how", "deleted_at", "state", "prepared_at") if r.get(k) is not None} for r in rows]
+    for row, record in zip(shown, rows):
+        if record.get("server_id") is None and not record.get("deleted_at"):
+            row["unresolved"] = "the order had no clear answer: no machine is known yet, and the deletion deadline looks for it by name"
     sys.stdout.write(json.dumps({"leases": shown}, indent=2) + "\n")
     return 0
 

@@ -43,14 +43,17 @@ Values come from the environment only. No value is printed, written to `leases.j
 2. Shows the price and the licence plan. Exit 3 without `--yes`.
 3. Checks the budget (below). A budget of `0`, which the draft scope carries, refuses every create.
 4. Orders the machine with the tags `deep-qa` and `run:<run id>`, the name `deepqa-<run id>-<random>`, Ubuntu 24.04 and the project's SSH key.
-5. **Writes the record, then arms the deletion deadline, before anything waits** (the ledger entry `lease.created` follows). The answer to the order is checked first: it must carry the
-   plugin's tag and run id or the ordered name; a machine that came back without both is deleted at once by the id of the order.
+5. **Arms first.** From just before the order until the record is saved and a deletion deadline is armed, `create` runs as one critical section with SIGINT, SIGTERM and SIGHUP blocked
+   (a signal that arrives meanwhile is raised when the section ends, with the deadline already armed; two layers hold it, the thread's signal mask and a handler that only notes the signal, because a signal sent to the process can be taken by another thread), and nothing in it waits or retries (the order has one attempt and one timeout). The
+   deadline is armed by the machine's id when the order answered, and by its exact name when it did not. Only then does anything else run: the ledger entry `lease.created`, the check
+   of the answer (it must carry the plugin's tag and run id or the ordered name; a machine that came back with neither is recorded as the order's own and deleted at once), the look for a
+   lost machine, a delete, the waits. A failed or interrupted delete therefore always leaves a deadline in charge, and the message says so.
 6. Waits for the machine to be `ready` with its install `completed` (every 30 seconds, gives up at 60 minutes or at the deadline), then for SSH (back-off, 15 minutes).
 7. Any failure after the order (a timeout, an install that errors, SSH that never answers, a ledger that cannot be written, a signal) runs the delete path before the command
    ends, with the record the command holds in memory, so a damaged `leases.json` never stops it.
-8. An order that got no clear answer (a timeout, a 5xx, a cut connection, a signal while the order was on its way) is looked for by its exact name for about a minute, because a
-   machine just ordered can be listed late. A machine found gets its deadline armed and its money reserved, then it is deleted. When none is found, the deadline is armed anyway, with no
-   server id: when it fires it looks for the machine by name and deletes it if it appeared late. The message of the command says which of these holds.
+8. An order that got no clear answer (a timeout, a 5xx, a cut connection, an answer without an id) has its deadline armed by name, its money reserved, and is then looked for by its exact
+   name until 90 seconds have passed by the clock (each look is one attempt with a 10-second timeout, so retries cannot stretch the bound), because a machine just ordered can be listed
+   late. A machine found is deleted. When none is found, the deadline that looks for it by name deletes it if it appears late. The message of the command says which of these holds.
 
 `prepare` copies `deep-qa` and `qa-guard` to the machine (`tar | ssh`), runs `assets/lease/prepare-linux.sh` (the X11 and audio libraries the emulator needs, `unzip`, `python3-venv`, and
 the login in the `kvm` group), opens a **new** SSH session and tests `/dev/kvm`, then runs `provision.py install --tool NAME --yes` there for each pinned tool of the surface that is not a
@@ -74,9 +77,9 @@ An independent deadline is armed when the machine exists, before the first wait:
 - Where systemd runs (`systemctl is-system-running` answers `running`, `degraded`, `starting` or `maintenance`), a transient `systemd-run --on-active=<seconds>` timer named
   `deepqa-lease-<lease id>` runs `lease.py delete`. Root gets a system timer. Another user gets a system timer where a policy allows it, else a user timer **only when `loginctl` reports
   `Linger=yes`** for that user, else the sleeper. The key reaches the timer through a mode-0600 `EnvironmentFile` (`.deep-qa/leases/<lease id>.env`), never a command line or the unit.
-  The service restarts every five minutes while the delete fails.
+  The service retries after 60 seconds while the delete fails, which stays inside the five-minute margin.
 - Without systemd, or when no timer could be set, a detached sleeper (`lease.py deadline-sleeper`, started in its own session) reads the same file, sleeps to the deadline and deletes,
-  retrying every five minutes.
+  retrying every minute.
 - If neither can be armed the machine is deleted at once and `create` exits 4.
 - The environment file also holds what the deadline needs to find the machine without `leases.json`: the lease id, kind, zone, run, exact name, server id (empty while unknown), price,
   fee and start. It is read only when it is the user's own file with mode 0600. `delete --lease` builds the record from it when `leases.json` has none or cannot be read.

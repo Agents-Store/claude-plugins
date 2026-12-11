@@ -407,3 +407,13 @@ Not yet checked live (needs a paid run): whether a tag with a colon is accepted,
 - The spend per lease is the larger of the ledger's and the record's figure.
 **Root cause:** The first version treated the order as one call that either answers or raises `ApiError`, and kept the only copy of what the deadline needs in the file the deadline was meant to outlive.
 **Severity:** Critical
+
+## 2026-12-11 — plan 4, task 5, fix round 2: arm first, then do anything that can fail or wait
+
+**Problem:** Round 1 armed the deadline after the look for a lost machine, and the look sat in a handler that a signal could pass through (`except Exception`), could last minutes (each look was a GET with three attempts) and ran in the `except ApiError` branch that its `BaseException` sibling does not cover. The tag-mismatch delete ran before any record, deadline or ledger entry existed, and a signal between the order's answer and the first save was unguarded. A crash between the write and the replace of the environment file left a file with the key.
+**Fix:**
+- One critical section from before the order until the record is saved and a deadline is armed, with SIGINT, SIGTERM and SIGHUP blocked (`pthread_sigmask`) and no retry inside: a signal is raised after the section, with the deadline armed (by id when the order answered, by name when it did not). The mask alone is not enough: a signal sent to a process can be taken by another thread, and Python then runs the handler in the main thread at once (a full test run showed it), so the handlers are also swapped for one that only notes the signal. The detached sleeper is started with the mask cleared.
+- After it: the ledger reservation, the tag check (a mismatching answer is recorded as the order's own, `trusted_id`, so the deadline can remove it), the look for a lost machine (90 seconds by the clock, one attempt per look), deletes and waits. A failed delete leaves the deadline in charge, and the message says so.
+- The environment file is written through a temporary file removed in a `finally`; the delete path also removes a stray `<id>.env.new`; the deadline unit retries after 60 seconds; `prepare` refuses a lease that has no machine yet.
+**Root cause:** The order of the steps put work that can fail, wait or be interrupted ahead of the one step that makes any of it safe.
+**Severity:** Critical

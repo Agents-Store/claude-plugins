@@ -15,6 +15,8 @@ import types
 from unittest import mock
 
 import shutil
+import signal
+import threading
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
 import common
 import ipaddress
@@ -436,6 +438,7 @@ class Order(Base):
         argv, = self.runner.of("systemd-run")
         self.assertIn("--on-active=%ds" % (240 * 60 - lease.DEADLINE_MARGIN_S), argv)
         self.assertIn("--timer-property=AccuracySec=1s", argv)
+        self.assertIn("RestartSec=60", argv)                                                        # a retry stays inside the margin before the last reserved hour ends
         env_file = self.root / ".deep-qa/leases/lease-1a2b3c4d.env"
         self.assertIn("EnvironmentFile=%s" % env_file, argv)
         self.assertIn("--unit=deepqa-lease-lease-1a2b3c4d", argv)
@@ -1132,7 +1135,9 @@ class OrderWithoutAnAnswer(Base):
         self.assertIn("tag", err)
         self.assertIn("deleted", err)
         self.assertEqual(self.fake.deleted, ["server-fake-1"])
-        self.assertEqual(self.ledger_entries("lease.created"), [])
+        self.armed_before_delete()                                                                  # the record and the deadline exist before the delete runs
+        self.assertEqual(len(self.ledger_entries("lease.created")), 1)                              # and the money is reserved
+        self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
 
     def test_an_answer_with_the_exact_name_is_accepted_even_without_tags(self):
         self.fake.answer_tags = []
@@ -1371,6 +1376,187 @@ class SmallThings(Base):
         added = subprocess.run([git, "-C", str(self.root), "add", "-A", "--dry-run"], capture_output=True, text=True).stdout
         self.assertNotIn("leases", added)
         self.assertNotIn(".env", added)
+
+
+class ArmFirst(Base):
+    """Fix round 2: arm first, then do anything that can fail or wait. Real signals, sent only to this test process."""
+
+    SIGNALS = ((signal.SIGTERM, SystemExit), (signal.SIGHUP, SystemExit), (signal.SIGINT, KeyboardInterrupt))
+
+    def setUp(self):
+        super().setUp()
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)                         # a test runner started in the background may have SIGINT ignored
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        # another thread that does not block the signals: the kernel may hand a signal sent to the process to it (as happens whenever the test runner or
+        # a library has a thread), and Python still runs the handler in the main thread at once. The mask alone does not defer that signal.
+        stop = threading.Event()
+        bystander = threading.Thread(target=stop.wait, daemon=True)
+        bystander.start()
+        self.addCleanup(bystander.join, 5)
+        self.addCleanup(stop.set)
+
+    def around(self, matches, before=None, after=None):
+        """Wrap the HTTP seam: for a request that `matches(method, url)`, run `before()` ahead of it and `after()` once the fake has answered."""
+        inner = lease.OPENER
+
+        def opener(method, url, headers, body, timeout):
+            hit = matches(method, url)
+            if hit and before:
+                before()
+            result = inner(method, url, headers, body, timeout)
+            if hit and after:
+                after()
+            return result
+        patcher = mock.patch.object(lease, "OPENER", opener)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def send(self, number):
+        self.timeline.events.append(("signal", number))
+        os.kill(os.getpid(), number)
+
+    def index_of(self, predicate):
+        return self.timeline.index(predicate)
+
+    def armed(self):
+        return self.index_of(lambda e: e[0] == "cmd" and e[1][0] == "systemd-run")
+
+    def create_raising(self, error):
+        with self.assertRaises(error):
+            self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+
+    def test_a_signal_during_the_recovery_poll_leaves_a_deadline_armed_before_any_look(self):
+        for number, error in self.SIGNALS:
+            with self.subTest(signal=int(number)):
+                self.setUp()
+                self.fake.post_lost = True
+                self.fake.late_list = 10 ** 6
+                inner = lease.OPENER
+
+                def opener(method, url, headers, body, timeout, inner=inner, number=number):
+                    if method == "GET" and "name=" in url:
+                        self.send(number)                                                           # raised inside the very look for the machine
+                    return inner(method, url, headers, body, timeout)
+                with mock.patch.object(lease, "OPENER", opener):
+                    self.create_raising(error)
+                self.assertLess(self.armed(), self.index_of(lambda e: e[0] == "signal"))             # the deadline is armed before the first look, where the signal lands
+                rec = self.record()
+                self.assertIsNone(rec["server_id"])
+                self.assertTrue(rec["deadline_how"].startswith("systemd-run:"))
+                self.assertTrue((self.root / ".deep-qa/leases/lease-1a2b3c4d.env").exists())
+                self.assertEqual(self.deletes(), [])                                                 # nothing was deleted: the deadline finds the machine by name
+                self.assertEqual(len(self.ledger_entries("lease.created")), 1)
+
+    def test_a_signal_during_the_order_is_deferred_until_the_deadline_is_armed(self):          # proves that the mask really holds
+        for number, error in self.SIGNALS:
+            with self.subTest(signal=int(number)):
+                self.setUp()
+                self.around(lambda m, u: m == "POST", after=lambda number=number: self.send(number))
+                self.create_raising(error)
+                self.assertLess(self.index_of(lambda e: e[0] == "signal"), self.armed())             # sent while the order was on its way
+                self.assertLess(self.armed(), self.index_of(lambda e: e[:2] == ("api", "DELETE")))   # and acted on only after the deadline was armed
+                rec = self.record()
+                self.assertEqual(rec["server_id"], "server-fake-1")                                   # the answer to the order was used: the signal did not tear it away
+                self.assertEqual([c for c in self.fake.calls if c[0] == "GET" and c[2].get("name")], [])   # so no look by name was needed
+                self.assertEqual(self.fake.deleted, ["server-fake-1"])                                # the handler deleted it after the arm
+                self.assertIsNotNone(rec["deleted_at"])
+
+    def test_a_signal_between_the_order_answer_and_the_save_is_deferred_too(self):
+        for number, error in self.SIGNALS:
+            with self.subTest(signal=int(number)):
+                self.setUp()
+                real = lease.write_env_file
+
+                def writing(*args, number=number, real=real, **kwargs):
+                    self.send(number)                                                                 # after the answer, before the record is saved
+                    return real(*args, **kwargs)
+                with mock.patch.object(lease, "write_env_file", writing):
+                    self.create_raising(error)
+                self.assertLess(self.armed(), self.index_of(lambda e: e[:2] == ("api", "DELETE")))
+                self.assertEqual(self.record()["server_id"], "server-fake-1")
+                self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_a_failed_delete_on_the_tag_mismatch_path_leaves_the_armed_deadline_in_charge(self):
+        self.fake.answer_tags = []
+        self.fake.answer_name = "renamed-by-someone"
+        self.fake.delete_failures = 100
+        code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 4, err)
+        self.assertIn("could NOT be deleted", err)
+        self.assertIn("MAY STILL BE RUNNING", err)
+        self.assertIn("its deletion deadline stays armed (systemd-run:", err)
+        self.assertLess(self.armed(), self.index_of(lambda e: e[:2] == ("api", "DELETE")))
+        rec = self.record()
+        self.assertIs(rec["trusted_id"], True)
+        self.assertEqual(len(self.ledger_entries("lease.created")), 1)                                # the money is reserved
+        # the deadline fires later: the machine really has the wrong tags and name, and the deadline still removes the id the order returned
+        self.fake.delete_failures = 0
+        self.fake.servers["server-fake-1"].update(tags=[], name="renamed-by-someone")
+        values = lease.read_env_file(self.root / ".deep-qa/leases/lease-1a2b3c4d.env")
+        self.assertEqual(values["DEEP_QA_LEASE_TRUSTED"], "1")
+        (self.root / ".deep-qa/leases.json").unlink()
+        code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d", environ={**values, "PATH": os.environ.get("PATH", "")})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.deleted, ["server-fake-1"])
+
+    def test_a_slow_look_for_a_lost_machine_ends_by_the_clock(self):
+        self.fake.post_lost = True
+        self.fake.late_list = 10 ** 6
+        timeouts = []
+        inner = lease.OPENER
+
+        def slow(method, url, headers, body, timeout):
+            if method == "GET" and "name=" in url:
+                timeouts.append(timeout)
+                self.clock.sleep(40)                                                                  # each look takes 40 s
+            return inner(method, url, headers, body, timeout)
+        with mock.patch.object(lease, "OPENER", slow):
+            code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 4, err)
+        self.assertLessEqual(self.clock.now_s - START, lease.RECOVER_WALL_S + 40 + lease.RECOVER_POLL_S)
+        self.assertLessEqual(len(timeouts), 3)
+        self.assertEqual(set(timeouts), {lease.RECOVER_GET_TIMEOUT_S})                              # each look has its own short timeout
+        self.assertIn("a deletion deadline at", err)
+
+    def test_failing_looks_are_not_retried_into_a_longer_search(self):
+        self.fake.post_lost = True
+        looks = []
+        inner = lease.OPENER
+
+        def failing(method, url, headers, body, timeout):
+            if method == "GET" and "name=" in url:
+                looks.append(timeout)
+                self.clock.sleep(20)
+                return 503, b'{"message": "busy"}'
+            return inner(method, url, headers, body, timeout)
+        with mock.patch.object(lease, "OPENER", failing):
+            code, _out, err = self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        self.assertEqual(code, 4, err)
+        self.assertLessEqual(len(looks), 4)                                                           # one attempt per look: three attempts per look would make it 9 or more
+        self.assertLessEqual(self.clock.now_s - START, lease.RECOVER_WALL_S + 20 + lease.RECOVER_POLL_S)
+
+    def test_the_environment_file_leaves_no_temporary_copy_of_the_key(self):
+        self.create()
+        rec = self.record()
+        folder = self.root / ".deep-qa/leases"
+        with mock.patch.object(lease.os, "replace", side_effect=OSError("disk gone")):
+            with self.assertRaises(OSError):
+                lease.write_env_file(self.root, rec, SECRET, PROJECT)
+        self.assertEqual([p.name for p in folder.iterdir() if p.name.endswith(".new")], [])
+        (folder / "lease-1a2b3c4d.env.new").write_text("SCW_SECRET_KEY=%s\n" % SECRET)               # a stray one from a crash
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        self.assertEqual([p.name for p in folder.iterdir() if not p.name.endswith(".lock")], [])             # no key file of any kind is left behind
+
+    def test_prepare_refuses_a_lease_that_has_no_machine_yet_and_status_says_so(self):
+        self.fake.post_lost = True
+        self.fake.late_list = 10 ** 6
+        self.lease("create", "--run", self.run_id, "--zone", "fr-par-2", "--yes")
+        code, _out, err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "android")
+        self.assertEqual(code, 4, err)
+        self.assertIn("no machine yet", err)
+        self.assertEqual(self.runner.of("ssh"), [])
+        row = json.loads(self.lease("status")[1])["leases"][0]
+        self.assertIn("unresolved", row)
 
 
 if __name__ == "__main__":

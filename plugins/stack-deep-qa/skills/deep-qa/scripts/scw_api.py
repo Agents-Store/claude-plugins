@@ -119,12 +119,12 @@ class Client:
                 pairs.append((str(name), str(item)))
         return BASE_URL + path + ("?" + urllib.parse.urlencode(pairs) if pairs else "")
 
-    def _once(self, method: str, url: str, body: Optional[bytes]) -> dict:
+    def _once(self, method: str, url: str, body: Optional[bytes], timeout: Optional[float] = None) -> dict:
         headers = {"X-Auth-Token": self._key, "Accept": "application/json", "User-Agent": "deep-qa-lease"}
         if body is not None:
             headers["Content-Type"] = "application/json"
         try:
-            status, raw = self._opener(method, url, headers, body, self._timeout)
+            status, raw = self._opener(method, url, headers, body, self._timeout if timeout is None else timeout)
         except (OSError, http.client.HTTPException) as exc:        # a cut connection or a half answer (IncompleteRead, BadStatusLine) is no answer either
             raise ApiError(0, "no answer from the Scaleway API (%s)" % self._mask(type(exc).__name__)) from None
         if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_BODY:
@@ -146,13 +146,16 @@ class Client:
             raise ApiError(status, "the Scaleway API answered with something that is not a JSON object")
         return parsed
 
-    def request(self, method: str, path: str, body: Optional[Mapping[str, Any]] = None, **query: Any) -> dict:
+    def request(self, method: str, path: str, body: Optional[Mapping[str, Any]] = None, *, attempts: Optional[int] = None,
+                timeout: Optional[float] = None, **query: Any) -> dict:
+        """One request. `attempts` (default 3 for GET and DELETE, 1 for the others) and `timeout` (default `TIMEOUT`) let a caller that has a wall-time
+        budget bound the call: `get_once` is one attempt with a short timeout."""
         url = self._url(path, query)
         data = None if body is None else json.dumps(dict(body)).encode("utf-8")
-        attempts = ATTEMPTS if method in ("GET", "DELETE") else 1
+        attempts = (ATTEMPTS if method in ("GET", "DELETE") else 1) if attempts is None else attempts
         for attempt in range(attempts):
             try:
-                return self._once(method, url, data)
+                return self._once(method, url, data, timeout)
             except ApiError as exc:
                 last = attempt == attempts - 1
                 if last or not (exc.status == 0 or exc.status in RETRY_STATUS):
@@ -164,6 +167,10 @@ class Client:
 
     def get(self, path: str, **query: Any) -> dict:
         return self.request("GET", path, None, **query)
+
+    def get_once(self, path: str, *, timeout: float, **query: Any) -> dict:
+        """A `GET` with one attempt and its own `timeout`: for a loop that must end by the clock, whatever the API does."""
+        return self.request("GET", path, None, attempts=1, timeout=timeout, **query)
 
     def post(self, path: str, body: Optional[Mapping[str, Any]] = None, **query: Any) -> dict:
         return self.request("POST", path, {} if body is None else body, **query)
