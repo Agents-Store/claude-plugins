@@ -166,7 +166,7 @@ class Docker:
             self.containers = {n: b for n, b in self.containers.items() if b is not box}
             return 0, "", ""
         if argv[:2] == ["docker", "logs"]:
-            return 0, self.logs, ""
+            return 0, self.logs(self) if callable(self.logs) else self.logs, ""
         return 0, "", ""
 
     def _find(self, ref):
@@ -805,6 +805,40 @@ class Mobsf(Base):
             self.assertEqual([p.name for p in (self.run_dir / "mobile").glob(".app-*")], [], label)   # the staged copy too
             removed = [c[-1] for c in docker.calls if c[:3] == ["docker", "network", "rm"]]
             self.assertTrue(all(n == NET for n in removed), (label, removed))                       # only MobSF's own network was ever removed
+
+    def test_the_run_key_is_hidden_in_every_text_that_comes_back_from_the_container(self):         # fix round 1
+        import base64
+        key = "c0ffee" * 10 + "abcd"                                                                # what `secrets.token_hex(32)` would give: 64 lower-case hex digits
+        encoded = base64.b64encode(key.encode()).decode()
+        echo = "booting\nMOBSF_API_KEY=%s\nAuthorization: %s\nencoded %s" % (key, key, encoded)
+
+        class Echoed(mobsec_cmd.ApiError):                     # a server's answer echoed into an exception
+            def __str__(self):
+                return "the server said: Authorization %s" % key
+        cases = (("logs after a failed scan", dict(docker=Docker(logs=echo), api=Api(fail_at=mobsec_cmd.SCAN))),
+                 ("the engine's answer to docker run", dict(docker=Docker(fail=lambda argv: (1, "", "docker: error near MOBSF_API_KEY=%s" % key)
+                                                                          if argv[:2] == ["docker", "run"] and "--env-file" in argv else None), api=Api())),
+                 ("a network that cannot be removed", dict(docker=Docker(logs=echo, fail=lambda argv: (1, "", "cannot remove, %s" % key)
+                                                                         if argv[:3] == ["docker", "network", "rm"] else None), api=Api(fail_at=mobsec_cmd.SCAN))),
+                 ("an exception text", dict(docker=Docker(), api=Api(fail_at=mobsec_cmd.SCAN, error=Echoed()))))
+        for label, parts in cases:
+            self.run_dir.joinpath("ledger.jsonl").unlink(missing_ok=True)
+            self.stderr.seek(0)
+            self.stderr.truncate()
+            with mock.patch.object(mobsec_cmd.secrets, "token_hex", return_value=key):
+                code, out = self.run_mobsf(api=parts["api"], docker=parts["docker"])
+            self.assertEqual((code, out["status"]), (4, "failed"), label)
+            everything = json.dumps(out) + self.stderr.getvalue() + "".join(self.everything().values())
+            for spelling in (key, encoded, encoded.rstrip("=")):
+                self.assertNotIn(spelling, everything, label)
+            self.assertIn("***", everything, label)                                                  # hidden, not dropped
+            self.assertEqual(mobsec_cmd._HIDDEN, [], label)                                          # and not kept after the command
+            if label == "logs after a failed scan":
+                (note,) = [n for n in self.notes() if n.get("scanner") == "mobsf"]
+                self.assertIn("MobSF said: booting", note["error"])
+                self.assertIn("MOBSF_API_KEY=***", note["error"])
+                self.assertIn("Authorization: ***", note["error"])
+        self.assertEqual(mobsec_cmd.clean("no key here"), "no key here")                              # outside a MobSF run nothing is replaced
 
     def test_an_interrupt_unwinds_the_cleanup_too(self):
         for error in (SystemExit(143), KeyboardInterrupt()):
