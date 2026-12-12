@@ -152,6 +152,9 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
         raise Stop(4, "this run already has a device: run device.py down first")
     if args.lease is not None and args.backend != "remote-kvm":
         raise Stop(2, "--lease goes with --backend remote-kvm")
+    if args.save_snapshot and args.backend == "remote-kvm":
+        raise Stop(2, "--save-snapshot is for local-kvm: on remote-kvm the emulator console is on the host, and adb emu through the forwarded server connects to this machine's port 5554 "
+                      "(live run, Task 14); reset on a remote device is pm clear")
     app = devstate.android_app(root, args.app)
     lock = cmdkit.lock_or_stop()
     ports = _published_ports(root, args.run)

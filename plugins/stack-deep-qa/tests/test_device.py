@@ -871,9 +871,19 @@ class AppCommands(Base):
         self.assertIn("--save-snapshot", err)
         self.assertEqual(len(self.guarded()), 1)
 
+    def test_a_snapshot_on_a_remote_device_is_refused_before_anything_starts(self):               # Task 14: the live run, `adb emu avd snapshot list` -> could not connect to TCP port 5554
+        recorded = (FIXTURES / "android/live/emu-snapshot-list.txt").read_text(encoding="utf-8")
+        self.assertIn("could not connect to TCP port 5554", recorded)
+        self.main("down", "--run", self.run_id)
+        self.fake.timeline.clear()
+        out, err = self.up("--save-snapshot", backend="remote-kvm", expect=2)
+        self.assertIn("local-kvm", err)
+        self.assertEqual(self.fake.timeline, [])                                                    # no ssh, no spawn, no avdmanager
+        self.assertIsNone(self.device())
+
     def test_a_snapshot_saved_at_up_is_loaded_by_reset_and_the_reverses_are_made_again(self):
         self.main("down", "--run", self.run_id)
-        self.up("--save-snapshot")
+        self.up("--save-snapshot", backend="local-kvm")                                          # only here: on a remote host `adb emu` does not reach the console (Task 14)
         self.assertTrue(self.device().snapshot)
         save = [e[1] for e in self.fake.timeline if e[0] == "run" and "snapshot" in " ".join(e[1])]
         self.assertEqual(save[-1], ["adb", "-s", SERIAL, "emu", "avd", "snapshot", "save", "clean"])
