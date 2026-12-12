@@ -77,8 +77,7 @@ fetched, the private folder deleted. A signal unwinds the same way. A proxy that
 names first (the device's proxy is cleared whatever the marker holds, also when its port or token is not valid; a reverse that `adb reverse --list` no longer shows counts as removed),
 and removes the run's CA (run `ca-install` again). `device.py down` does the same first, while the device is still up, on the host too. Every result of that recovery is checked: if the
 device's proxy could not be cleared, a reverse is still listed, a folder could not be removed or the CA could not be deleted, the marker stays, stderr says what is left and the command stops
-with exit 4 (`down` keeps the device record, so it can be run again). The way out by hand: clear the proxy on the device (`adb -s emulator-5554 shell settings put global http_proxy :0`), then delete
-`runs/<run>/mobile/traffic/active.json`, and the folders it names (`deep-qa-traffic-<token>` here, `~/.cache/deep-qa/traffic-<token>` on the host).
+with exit 4 (`down` keeps the device record, so it can be run again). The way out by hand: read `runs/<run>/mobile/traffic/active.json` first (it names the token and the port). Clear the proxy on the device (`adb -s emulator-5554 shell settings put global http_proxy :0`; skip this when the device is gone), then delete the folders the marker names (`deep-qa-traffic-<token>` in this machine's temporary folder, `~/.cache/deep-qa/traffic-<token>` on the host), and last the marker itself.
 
 The raw flows (`mitmdump --set hardump=...`) go to the private folder of the session and nowhere else: a 0700 folder of this machine's temporary folder, or `~/.cache/deep-qa/traffic-<token>`
 (0700) on the host. A host's file is fetched over the same ssh with a sha256 check (at most 32 MiB; a longer capture is a shorter window) into memory only, and the folder is deleted on both

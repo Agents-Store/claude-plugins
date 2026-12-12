@@ -416,6 +416,13 @@ class Strip(unittest.TestCase):
         self.assertEqual(response[4][1], "/v1/me/1?ticket=")
         self.assertTrue(response[5][1].startswith("0; url=/next?session2="))
 
+    def test_a_token_in_the_first_segment_or_after_whitespace_is_not_kept(self):
+        token = "0123456789abcdef0123456789abcdef01234567"
+        for value, expected in (("/" + token, "/***"), ("0; url=/" + token + "?a=1", "0; url=/***?a="), ("see /%s/x" % token, "see /***/x"), ("/%s" % token + "/", "/***/"),
+                                ("https://%s.example.test/p" % token[:30], "https://%s.example.test/p" % token[:30])):        # a host after // is not a path segment
+            self.assertEqual(traffic_cmd._links_cleaned(value), expected, value)
+            self.assertNotIn(token, traffic_cmd._header_value(value) if "//" not in value else "")
+
     def test_a_token_in_a_path_and_a_bearer_credential_next_to_a_link_do_not_reach_the_file(self):
         jwt = ".".join(["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0In0", "demoSignature0001abc"])        # written in pieces: the gate reads a whole one as a secret
         value = "https://web.shop.example.test/reset/%s?lang=en&token=demo-q-0001 Bearer demo-bearer-0010" % jwt
@@ -800,6 +807,39 @@ class Local(Base):
         common.write_json_atomic(marker / "active.json", {"token": token, "port": port, "remote": False})
         self.plant_ca()
         return folder, marker / "active.json"
+
+    def clear_mobile(self):
+        mobile = self.run_dir / "mobile"
+        if mobile.is_symlink():
+            mobile.unlink()
+        else:
+            shutil.rmtree(str(mobile), ignore_errors=True)
+
+    def test_a_link_at_any_level_of_the_ca_folder_is_refused_and_nothing_is_written_through_it(self):
+        elsewhere = make_project(self, {"mobile/.keep": "", "traffic/.keep": "", "ca/.keep": ""})
+        run = self.run_dir
+        for level, parent, name, target in (("mobile", run, "mobile", elsewhere / "mobile"), ("traffic", run / "mobile", "traffic", elsewhere / "traffic"),
+                                            ("ca", run / "mobile" / "traffic", "ca", elsewhere / "ca")):
+            with self.subTest(level):
+                self.fake.reset()
+                self.clear_mobile()
+                parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(str(target), str(parent / name))
+                code, _out, err = self.main("ca-install", "--run", self.run_id)
+                self.assertEqual(code, 4, err)
+                self.assertIn(level, err)
+                self.assertIn("link", err)
+                self.assertEqual(sorted(p.name for p in target.iterdir()), [".keep"], level)                  # nothing was written where the link points
+                self.assertEqual([e for e in self.fake.timeline if e[0] == "run" and e[1][:2] == ["openssl", "req"]], [])
+                self.assertEqual(self.fake.steps(), [])
+        self.fake.reset()
+        self.clear_mobile()
+        (run / "mobile").mkdir()
+        os.symlink(str(elsewhere / "traffic"), str(run / "mobile" / "traffic"))
+        code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")                       # a capture writes its marker there too
+        self.assertEqual(code, 4)
+        self.assertEqual(sorted(p.name for p in (elsewhere / "traffic").iterdir()), [".keep"])
+        self.assertEqual(self.fake.spawns(), [])
 
     def test_a_killed_capture_is_recovered_by_the_next_command_and_its_ca_goes_with_it(self):
         folder, marker = self.plant_killed_capture()

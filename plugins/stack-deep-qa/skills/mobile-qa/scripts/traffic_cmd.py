@@ -230,7 +230,7 @@ _FRAGMENT_IN_TEXT = re.compile(r"#[^\s\"'<>]*")
 _USERINFO_IN_TEXT = re.compile(r"(//)[^/\s\"'<>@]*@")
 
 
-_TOKEN_SEGMENT = re.compile(r"(?<=[^/\s])/([A-Za-z0-9._~-]{24,})(?=$|[/?#\s\"'<>;,])")
+_TOKEN_SEGMENT = re.compile(r"(?<!/)/([A-Za-z0-9._~-]{24,})(?=$|[/?#\s\"'<>;,])")
 
 
 def _token_segment(found: "re.Match[str]") -> str:
@@ -327,13 +327,28 @@ def store_har(root: Path, run_dir: Path, har: dict) -> Path:
 
 # ---------------------------------------------------------------- the CA
 
+def private_folder(run_dir: Path, parts: Sequence[str]) -> Path:
+    """The folder `run_dir/<parts>`, made with mode 0700 where it is missing, one component at a time with `lstat`: a link at any component (`mobile`, `traffic`, `ca`) is refused
+    (Stop 4), the rule of `devstate.forget_authority`, so that a key is never written outside the run through one. The mode of the last component is set after that check."""
+    here = run_dir
+    for part in parts:
+        here = here / part
+        try:
+            mode = os.lstat(str(here)).st_mode
+        except FileNotFoundError:
+            os.mkdir(str(here), 0o700)
+            continue
+        if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
+            raise Stop(4, "%s of the run is a link or not a folder: remove it by hand, the capture will not write through it" % "/".join(parts[:parts.index(part) + 1]))
+    os.chmod(str(here), 0o700)
+    return here
+
+
 def make_ca(run_dir: Path, environ: Mapping[str, str]) -> Tuple[Path, str]:
     """`(the folder of the run's CA, the file name the system store gives it)`. The CA is made once per run (a later call reuses it, so a capture after a second `ca-install`
     still signs with the certificate the device trusts; `device.py down` and `recover` delete it, so the key does not outlive the device; one that is expired or ends within an hour is made again): `openssl req` writes a
     certificate good for a day and its key, and the two are joined into the file mitmproxy loads as its own authority. The name is `<subject_hash_old>.0`. Problem when openssl cannot do it."""
-    folder = run_dir.joinpath(*FOLDER, CA_FOLDER)
-    os.makedirs(str(folder), mode=0o700, exist_ok=True)
-    os.chmod(str(folder), 0o700)
+    folder = private_folder(run_dir, FOLDER + (CA_FOLDER,))
     env = kvm.ssh_env(environ)
     cert = folder / CA_CERT
     if (folder / CA_PEM).is_file() and cert.is_file() and not authority_valid(cert, environ, RENEW_BEFORE_S):
@@ -691,7 +706,7 @@ class Session:
         site = self.site
         mitmdump = site.mitmdump_path()
         site.preflight()
-        os.makedirs(str(c.traffic_dir()), mode=0o700, exist_ok=True)
+        private_folder(c.run_dir, FOLDER)
         self._mark()
         site.make()
         site.put("allowlist.py", ADDON.read_bytes())

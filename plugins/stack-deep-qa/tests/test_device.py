@@ -295,6 +295,19 @@ class Stale(Base):
                 self.assertLess(cleared, min(own))                                    # the run's own reverses come after the clearing
                 self.main("down", "--run", self.run_id)
 
+    def test_the_real_gate_takes_the_clearing_commands_of_up_and_the_recovery(self):                       # plan 3 ruling J1
+        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
+        self.assertEqual(judge.state.status, "ok")
+        dev = self.plant_device()
+        for args in (["shell", "settings", "put", "global", "http_proxy", ":0"], ["reverse", "--remove-all"], ["reverse", "--list"], ["reverse", "--remove", "tcp:40999"]):
+            argv = adbtool.guarded(self.root, self.run_id, dev, args, timeout=60.0)
+            cut = argv.index("--")
+            cls = argv[argv.index("--class") + 1]
+            self.assertEqual(cls, "mutate", args)                                                   # the guard's own class: `reverse --list` is not read as `observe`
+            self.assertIsNone(qa_guard._gate(judge, argv[cut + 1:], "app:" + APP, cls)[0], args)
+            self.assertEqual(qa_guard._gate(judge, argv[cut + 1:], "app:com.example.other", cls)[0]["reason"], "out-of-scope", args)
+            self.assertEqual(qa_guard._gate(judge, argv[cut + 1:], "app:" + APP, "observe")[0]["reason"], "class-too-low", args)
+
     def test_a_device_that_will_not_clear_a_stale_setting_is_not_used_and_its_emulator_is_stopped(self):
         self.fake.guard_answer = (1, "", "")
         code, _out, err = self.main("up", "--run", self.run_id, "--backend", "remote-kvm")
