@@ -32,7 +32,7 @@
 12-12 14:03:54.218     0     0 I binder  : undelivered transaction 306716, process died.
 12-12 14:03:54.373   584   597 I system_server: Background concurrent mark compact GC freed 17MB AllocSpace bytes, 41(1124KB) LOS objects, 45% free, 28MB/52MB, paused 12.086ms,8.554ms total 323.143ms
 12-12 14:03:54.421   584   599 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /product/app/GoogleTTS/GoogleTTS.apk' with 1 weak references
-12-12 14:03:54.422   584   599 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /data/app/~~_GnCwYl5JqhwsyJJ6cZ1mg==/dev.mobile.maestro-rYMsRoCqN_tuRhn_XwX2sw==/base.apk' with 1 weak references
+12-12 14:03:54.422   584   599 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and <app folder>/~~_GnCwYl5JqhwsyJJ6cZ1mg==/dev.mobile.maestro-rYMsRoCqN_tuRhn_XwX2sw==/base.apk' with 1 weak references
 12-12 14:03:54.427   584   599 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /system/priv-app/InputDevices/InputDevices.apk' with 1 weak references
 12-12 14:03:54.730     0     0 I servicemanager: Caller(pid=584,uid=1000,sid=u:r:system_server:s0) Since 'android.system.virtualizationmaintenance' could not be found trying to start it as a lazy AIDL service. (if it's not configured to be a lazy service, it may be stuck starting or still starting).
 12-12 14:03:54.588   584   610 I DropBoxManagerService: add tag=system_server_strictmode isTagEnabled=true flags=0x2
@@ -77,9 +77,6 @@ Mem:          193368        5848      179431           4        9415      187520
 12-12 13:55:32.237  4327  4327 I adb     : blame_kill.cpp:283 kill-server process callchain
 12-12 13:55:32.237  4327  4327 I adb     : blame_kill.cpp:297 pid:6563 cmdline:adb kill-server
 12-12 13:55:32.237  4327  4327 I adb     : blame_kill.cpp:297 pid:6529 cmdline:bash -c export ANDROID_AVD_HOME="$HOME"/.cache/deep-qa/tools/.android/avd; export ANDROID_HOME="$HOME"/.cache/deep-qa/tools/android-sdk/api35; export ANDROID_USER_HOME="$HOME"/.cache/deep-qa/tools/.android; export DO_NOT_TRACK=1; export EXPO_NO_TELEMETRY=1; export JAVA_HOME="$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2; export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true; export MAESTRO_CLI_NO_ANALYTICS=1; export MAESTRO_DISABLE_UPDATE_CHECK=true; export SEMGREP_ENABLE_VERSION_CHECK=0; export SEMGREP_SEND_METRICS=off; export PATH="$HOME"/.cache/deep-qa/tools/android-sdk/api35/platform-tools:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/emulator:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/cmdline-tools/latest/bin:"$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2/bin:"$PATH"; for p in 4335; do if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then adb -s emulator-5554 emu kill >/dev/null 2>&1; sleep 5; if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then kill $p; fi; fi; done; adb kill-server >/dev/null 2>&1
-12-12 13:55:32.237  4327  4327 I adb     : blame_kill.cpp:297 pid:6528 cmdline:sshd: demo-user@notty
-12-12 13:55:32.237  4327  4327 I adb     : blame_kill.cpp:297 pid:6480 cmdline:sshd: demo-user [priv]
-12-12 13:55:32.237  4327  4327 I adb     : blame_kill.cpp:297 pid:1812 cmdline:sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups
 12-12 13:55:32.238  4327  4327 I adb     : transport.cpp:1127 kicking transport 0x7fc5b8004100 emulator-5554
 12-12 13:55:32.238  4327  6475 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
 --- adb starting (pid 6797) ---
@@ -92,9 +89,6 @@ Mem:          193368        5848      179431           4        9415      187520
 12-12 14:01:52.950  6797  6797 I adb     : blame_kill.cpp:283 kill-server process callchain
 12-12 14:01:52.950  6797  6797 I adb     : blame_kill.cpp:297 pid:8707 cmdline:adb kill-server
 12-12 14:01:52.950  6797  6797 I adb     : blame_kill.cpp:297 pid:8673 cmdline:bash -c export ANDROID_AVD_HOME="$HOME"/.cache/deep-qa/tools/.android/avd; export ANDROID_HOME="$HOME"/.cache/deep-qa/tools/android-sdk/api35; export ANDROID_USER_HOME="$HOME"/.cache/deep-qa/tools/.android; export DO_NOT_TRACK=1; export EXPO_NO_TELEMETRY=1; export JAVA_HOME="$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2; export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true; export MAESTRO_CLI_NO_ANALYTICS=1; export MAESTRO_DISABLE_UPDATE_CHECK=true; export SEMGREP_ENABLE_VERSION_CHECK=0; export SEMGREP_SEND_METRICS=off; export PATH="$HOME"/.cache/deep-qa/tools/android-sdk/api35/platform-tools:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/emulator:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/cmdline-tools/latest/bin:"$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2/bin:"$PATH"; for p in 6805; do if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then adb -s emulator-5554 emu kill >/dev/null 2>&1; sleep 5; if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then kill $p; fi; fi; done; adb kill-server >/dev/null 2>&1
-12-12 14:01:52.950  6797  6797 I adb     : blame_kill.cpp:297 pid:8672 cmdline:sshd: demo-user@notty
-12-12 14:01:52.950  6797  6797 I adb     : blame_kill.cpp:297 pid:8615 cmdline:sshd: demo-user [priv]
-12-12 14:01:52.950  6797  6797 I adb     : blame_kill.cpp:297 pid:1812 cmdline:sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups
 12-12 14:01:52.950  6797  6797 I adb     : transport.cpp:1127 kicking transport 0x72afb8001b90 emulator-5554
 12-12 14:01:52.950  6797  6985 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
 --- adb starting (pid 8941) ---
@@ -113,7 +107,6 @@ Mem:          193368        5848      179431           4        9415      187520
 INFO         |   androidboot.logcat=*:V
 INFO         |   androidboot.opengles.version=196608
 INFO         |   androidboot.qemu=1
-INFO         |   androidboot.qemu.adb.pubkey=QAAAAK+Zn4Sxono/bGpNjCThc8UeqfmWH1k/0q7wevM++g5PoYd2KymGJKzG3KcWLunxeOj1sIAGwYb7b/dmTY6mDIzItj04CvzHyKWWY9CQkhEUtXS+CgGwU39opXp6x+PZ/sJ0i73woXE7O1kBhNdGB1VN+MFlYZGas7Nw9V/928u9z+/qq2PfoGQWD3hL6o3Zwk79E3oB/6gqMmDL30Hd+DivUKZQRxqd/+2EDI0EzGEitpFL6Ia9bCbIcTqPmnTDePhCxiP0x6g+a16se7reaaU42WkdobOAjGbcSQqEKo2iWhwgQawXuHvJA2iwtDfnzECqfULSo6IOlpjsiubYTdJIokPgL87HW9ZmnBvp5mY76zNsDPDNOqwXqPxV6koQ4SdXzehk2gjyvLDb+hKLfdS+DYTFcfRne7TP2sV0QOTMH8X+hECNhNJk24rwMIv5eYAdy9z6V8GVOiSXpNOnP6CNMht9x0+eHa7PSl2Mye2LLJyfOyPPthr1P8hb4IHLkjW5Y+j6Yny22xo01V+B0qNribb0fd6VDWQtCAtV14tNOoWyMJgOuOjFJ+1u7lySOJT2srqCziBbKdeIC7fLq6Asdx5NQ0bNugioeja+opz6HD9MifXgBqayp9pyLXWAqvLWOM6/L7o7AOwYVUcfFdt6ZTE907j4KL45VU68K6KjDzlfEgEAAQA= demo-user@unknown
 INFO         |   androidboot.qemu.avd_name=deepqa
 INFO         |   androidboot.qemu.camera_hq_edge_processing=0
 INFO         |   androidboot.qemu.camera_protocol_ver=1

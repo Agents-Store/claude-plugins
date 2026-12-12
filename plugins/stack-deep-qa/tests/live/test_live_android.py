@@ -646,7 +646,8 @@ class AndroidLive(unittest.TestCase):
                 "echo '== processes'; pgrep -a -u $(id -u) 'adb|emulator|qemu' | cut -c1-140" % self.run_id)
         code, out, err = self.session.ssh(host, 120.0)
         parts.append("== on the leased machine (exit %d)\n%s" % (code, out))
-        self.record("android", "loss-evidence-%s.txt" % tag, "\n".join(parts)[-30000:])
+        text = "\n".join(line.replace("/".join(("", "data", "app")), "<app folder>") for line in "\n".join(parts).splitlines() if "adb.pubkey" not in line and "sshd" not in line)   # the emulator's own key and the login's ssh processes are not evidence
+        self.record("android", "loss-evidence-%s.txt" % tag, text[-30000:])
 
     def test_05b_why_the_device_is_lost_under_maestro(self):
         """Round 2, item 11. Control: a boot, then Maestro at once, three runs (forwarded server). On the first loss the evidence is collected and `adb reconnect offline` is tried once.

@@ -36,7 +36,7 @@
 12-12 14:10:57.385   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /product/priv-app/Velvet/Velvet.apk' with 1 weak references
 12-12 14:10:57.405   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and ZGVtbyByZXNwb25zZSBib2R5.apk' with 1 weak references
 12-12 14:10:57.408   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /product/app/GoogleTTS/GoogleTTS.apk' with 1 weak references
-12-12 14:10:57.416   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /data/app/~~8R02zGFy1oDtp1RvKGWO0w==/dev.mobile.maestro-UfeAwGrzC6jluE2BFjCwYg==/base.apk' with 1 weak references
+12-12 14:10:57.416   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and <app folder>/~~8R02zGFy1oDtp1RvKGWO0w==/dev.mobile.maestro-UfeAwGrzC6jluE2BFjCwYg==/base.apk' with 1 weak references
 12-12 14:10:57.491   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk' with 1 weak references
 12-12 14:10:57.516   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and /system/priv-app/InputDevices/InputDevices.apk' with 1 weak references
 12-12 14:10:57.516   582   595 W system_server: ApkAssets: Deleting an ApkAssets object '<empty> and ZGVtbyByZXNwb25zZSBib2R5.apk' with 1 weak references
@@ -72,9 +72,6 @@ Mem:          193368        5918      178500           4       10288      187449
 12-12 14:04:20.677  8941  8941 I adb     : blame_kill.cpp:283 kill-server process callchain
 12-12 14:04:20.677  8941  8941 I adb     : blame_kill.cpp:297 pid:10647 cmdline:adb kill-server
 12-12 14:04:20.677  8941  8941 I adb     : blame_kill.cpp:297 pid:10614 cmdline:bash -c export ANDROID_AVD_HOME="$HOME"/.cache/deep-qa/tools/.android/avd; export ANDROID_HOME="$HOME"/.cache/deep-qa/tools/android-sdk/api35; export ANDROID_USER_HOME="$HOME"/.cache/deep-qa/tools/.android; export DO_NOT_TRACK=1; export EXPO_NO_TELEMETRY=1; export JAVA_HOME="$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2; export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true; export MAESTRO_CLI_NO_ANALYTICS=1; export MAESTRO_DISABLE_UPDATE_CHECK=true; export SEMGREP_ENABLE_VERSION_CHECK=0; export SEMGREP_SEND_METRICS=off; export PATH="$HOME"/.cache/deep-qa/tools/android-sdk/api35/platform-tools:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/emulator:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/cmdline-tools/latest/bin:"$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2/bin:"$PATH"; for p in 8949; do if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then adb -s emulator-5554 emu kill >/dev/null 2>&1; sleep 5; if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then kill $p; fi; fi; done; adb kill-server >/dev/null 2>&1
-12-12 14:04:20.677  8941  8941 I adb     : blame_kill.cpp:297 pid:10613 cmdline:sshd: demo-user@notty
-12-12 14:04:20.677  8941  8941 I adb     : blame_kill.cpp:297 pid:10563 cmdline:sshd: demo-user [priv]
-12-12 14:04:20.677  8941  8941 I adb     : blame_kill.cpp:297 pid: 1812 cmdline:sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups
 12-12 14:04:20.678  8941  8941 I adb     : transport.cpp:1127 kicking transport 0x7b13b40016a0 emulator-5554
 12-12 14:04:20.678  8941 10552 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
 --- adb starting (pid 10880) ---
@@ -93,9 +90,6 @@ Mem:          193368        5918      178500           4       10288      187449
 12-12 14:06:30.830 10880 10880 I adb     : blame_kill.cpp:283 kill-server process callchain
 12-12 14:06:30.830 10880 10880 I adb     : blame_kill.cpp:297 pid:13589 cmdline:adb kill-server
 12-12 14:06:30.830 10880 10880 I adb     : blame_kill.cpp:297 pid:13555 cmdline:bash -c export ANDROID_AVD_HOME="$HOME"/.cache/deep-qa/tools/.android/avd; export ANDROID_HOME="$HOME"/.cache/deep-qa/tools/android-sdk/api35; export ANDROID_USER_HOME="$HOME"/.cache/deep-qa/tools/.android; export DO_NOT_TRACK=1; export EXPO_NO_TELEMETRY=1; export JAVA_HOME="$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2; export MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true; export MAESTRO_CLI_NO_ANALYTICS=1; export MAESTRO_DISABLE_UPDATE_CHECK=true; export SEMGREP_ENABLE_VERSION_CHECK=0; export SEMGREP_SEND_METRICS=off; export PATH="$HOME"/.cache/deep-qa/tools/android-sdk/api35/platform-tools:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/emulator:"$HOME"/.cache/deep-qa/tools/android-sdk/api35/cmdline-tools/latest/bin:"$HOME"/.cache/deep-qa/tools/temurin-jdk/17.0.21.1_2/jdk-192.0.2.1+2/bin:"$PATH"; for p in 10888; do if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then adb -s emulator-5554 emu kill >/dev/null 2>&1; sleep 5; if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q -E '^([^ ]*/)?(emulator[A-Za-z0-9_.-]*|qemu-system-[A-Za-z0-9_.-]*) (.* )?-avd deepqa( |$)'; then kill $p; fi; fi; done; adb kill-server >/dev/null 2>&1
-12-12 14:06:30.830 10880 10880 I adb     : blame_kill.cpp:297 pid:13554 cmdline:sshd: demo-user@notty
-12-12 14:06:30.830 10880 10880 I adb     : blame_kill.cpp:297 pid:13506 cmdline:sshd: demo-user [priv]
-12-12 14:06:30.830 10880 10880 I adb     : blame_kill.cpp:297 pid: 1812 cmdline:sshd: /usr/sbin/sshd -D [listener] 0 of 10-100 startups
 12-12 14:06:30.831 10880 10880 I adb     : transport.cpp:1127 kicking transport 0x7bace80041d0 emulator-5554
 12-12 14:06:30.831 10880 13431 I adb     : transport.cpp:1226 emulator-5554: connection terminated: read failed
 --- adb starting (pid 13821) ---
@@ -110,7 +104,6 @@ Mem:          193368        5918      178500           4       10288      187449
 INFO         |   androidboot.logcat=*:V
 INFO         |   androidboot.opengles.version=196608
 INFO         |   androidboot.qemu=1
-INFO         |   androidboot.qemu.adb.pubkey=QAAAAK+Zn4Sxono/bGpNjCThc8UeqfmWH1k/0q7wevM++g5PoYd2KymGJKzG3KcWLunxeOj1sIAGwYb7b/dmTY6mDIzItj04CvzHyKWWY9CQkhEUtXS+CgGwU39opXp6x+PZ/sJ0i73woXE7O1kBhNdGB1VN+MFlYZGas7Nw9V/928u9z+/qq2PfoGQWD3hL6o3Zwk79E3oB/6gqMmDL30Hd+DivUKZQRxqd/+2EDI0EzGEitpFL6Ia9bCbIcTqPmnTDePhCxiP0x6g+a16se7reaaU42WkdobOAjGbcSQqEKo2iWhwgQawXuHvJA2iwtDfnzECqfULSo6IOlpjsiubYTdJIokPgL87HW9ZmnBvp5mY76zNsDPDNOqwXqPxV6koQ4SdXzehk2gjyvLDb+hKLfdS+DYTFcfRne7TP2sV0QOTMH8X+hECNhNJk24rwMIv5eYAdy9z6V8GVOiSXpNOnP6CNMht9x0+eHa7PSl2Mye2LLJyfOyPPthr1P8hb4IHLkjW5Y+j6Yny22xo01V+B0qNribb0fd6VDWQtCAtV14tNOoWyMJgOuOjFJ+1u7lySOJT2srqCziBbKdeIC7fLq6Asdx5NQ0bNugioeja+opz6HD9MifXgBqayp9pyLXWAqvLWOM6/L7o7AOwYVUcfFdt6ZTE907j4KL45VU68K6KjDzlfEgEAAQA= demo-user@unknown
 INFO         |   androidboot.qemu.avd_name=deepqa
 INFO         |   androidboot.qemu.camera_hq_edge_processing=0
 INFO         |   androidboot.qemu.camera_protocol_ver=1
