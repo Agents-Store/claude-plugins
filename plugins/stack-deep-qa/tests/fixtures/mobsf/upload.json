@@ -1,0 +1,7 @@
+{
+  "analyzer": "static_analyzer",
+  "status": "success",
+  "hash": "0123456789abcdef0123456789abcdef",
+  "scan_type": "apk",
+  "file_name": "app.apk"
+}

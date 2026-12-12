@@ -1,11 +1,12 @@
 """Static scanner results as finding candidates, and the triage decisions that turn candidates into findings.
 
-`candidates` reads what `static_scan.py run` left under `runs/<run>/evidence/security/<tool>/` (every `.sarif` file, and
-TruffleHog's `.ndjson`) and returns `{candidates, skipped, files, over_limit}`. The tool of a result is the name of the
-folder it is in, never what the file says about itself, and only the six tools of `ORACLE_OF` are read. A candidate has
+`candidates` reads what `static_scan.py run` and `mobsec_cmd.py` left under `runs/<run>/evidence/security/<tool>/` (every `.sarif` file,
+TruffleHog's `.ndjson` and MobSF's reduced report `mobsf.json`) and returns `{candidates, skipped, files, over_limit}`. The tool of a
+result is the name of the folder it is in, never what the file says about itself, and only the tools of `ORACLE_OF` are read. A candidate has
 the finding fields of `findings.CANDIDATE_FIELDS` plus `id` (`SEC-` and 8 hex digits of the sha16 of tool and
 signature), `tool`, `oracle_level` 1 and `reproductions` `{"passed": 1, "attempts": 1}`. The signature is
-`ruleId|file|startLine`: a secret value never takes part in it, and a secret candidate's title is the rule's name, never
+`ruleId|file|startLine`, with `|MASTG-TEST-nnnn` after it when the tool gives the OWASP MASTG test of the rule (a SARIF rule that
+names one in its properties or its help, and a MobSF rule that names one in its metadata): a secret value never takes part in it, and a secret candidate's title is the rule's name, never
 the scanner's message, which some scanners fill with the match. A found secret is at least `high`.
 
 Everything read here is untrusted: files are regular files that are not links, at most 32 MiB of strict UTF-8, nested at
@@ -44,7 +45,7 @@ import findings  # noqa: E402
 import secrets_scrub  # noqa: E402
 
 ORACLE_OF = {"opengrep": "sast", "osv-scanner": "sca", "trivy": "sca", "zizmor": "iac", "betterleaks": "secrets",
-             "trufflehog": "secrets"}                       # trivy: the default; `oracle_of` tells its IaC rules apart
+             "trufflehog": "secrets", "mobsfscan": "sast", "mobsf": "sast"}     # trivy: the default; `oracle_of` tells its IaC rules apart
 MAX_CANDIDATES = 2000
 LIMITS = {"file_bytes": 32 * 1024 * 1024, "line_bytes": 1024 * 1024, "depth": 64, "results_per_file": 50000,
           "decisions_bytes": 1024 * 1024}
@@ -56,6 +57,9 @@ SEVERITY_RANK = {name: n for n, name in enumerate(findings.SEVERITIES)}
 LEVELS = {"error": "high", "warning": "medium", "note": "low", "none": "info"}
 SCHEMA = "deep-qa/static-triage@1"
 ID_RE = re.compile(r"SEC-[0-9a-f]{8}", re.ASCII)
+MOBSF_SCHEMA = "deep-qa/mobsf-report@1"                    # the document `static_scan.reduce_mobsf` writes (a test keeps the two equal)
+MOBSF_FILE = "mobsf.json"
+_MASTG = re.compile(r"MASTG-TEST-[0-9]{4}", re.ASCII)
 _CWE_TAG = re.compile(r"cwe-0*([1-9][0-9]{0,5})(?![0-9])", re.I | re.ASCII)
 _IAC_RULE = re.compile(r"(?:AVD-|DS-?[0-9]|KSV-?[0-9])")     # `DS-0002` (Trivy 0.69) and `DS002`; not `DSA-`, a Debian advisory
 # Opengrep names a rule after the config path it was given (`rules.dq-python-pickle-load` for `/rules/dq-python-pickle-load.json`)
@@ -190,14 +194,14 @@ class _Builder:
         self.over = 0
 
     def add(self, tool: str, rule_id: str, file: str, line: Optional[int], *, severity: str, message: str,
-            cwe: Optional[str]) -> None:
+            cwe: Optional[str], mastg: Optional[str] = None) -> None:
         oracle = oracle_of(tool, rule_id)
         secret = oracle == "secrets"
         if secret and SEVERITY_RANK[severity] > SEVERITY_RANK["high"]:
             severity = "high"
         if secret and cwe is None:
             cwe = "CWE-798"
-        signature = "%s|%s|%d" % (_part(rule_id), _part(file), line or 0)
+        signature = "%s|%s|%d" % (_part(rule_id), _part(file), line or 0) + ("|" + mastg if mastg else "")
         cid = "SEC-" + _sha16("%s|%s" % (tool, signature))[:8]
         known = self.found.get(cid)
         if known is not None:
@@ -235,6 +239,27 @@ class _Builder:
         return ordered[:MAX_CANDIDATES]
 
 
+def _texts(node: object, depth: int = 4) -> List[str]:
+    """Every string of a small JSON value (a rule's properties), at most four levels down."""
+    if isinstance(node, str):
+        return [node]
+    if depth and isinstance(node, list):
+        return [t for item in node[:100] for t in _texts(item, depth - 1)]
+    if depth and isinstance(node, dict):
+        return [t for item in list(node.values())[:100] for t in _texts(item, depth - 1)]
+    return []
+
+
+def mastg_of(*nodes: object) -> Optional[str]:
+    """The first OWASP MASTG test id (`MASTG-TEST-0235`) that a rule names in the strings of `nodes` (its properties and tags, its help text)."""
+    for node in nodes:
+        for text in _texts(node):
+            found = _MASTG.search(text)
+            if found:
+                return found.group(0)
+    return None
+
+
 def _read_sarif(builder: _Builder, tool: str, data: bytes) -> None:
     document = _dict(loads_bounded(data.decode("utf-8"), LIMITS["depth"]))
     for run in _list(document.get("runs")):
@@ -263,7 +288,33 @@ def _read_sarif(builder: _Builder, tool: str, data: bytes) -> None:
                                    else None)
             builder.add(tool, rule_id, relative_path(uri) if isinstance(uri, str) else "", line if line and line > 0 else None,
                         severity=severity_of(result, rule), message=_str(_dict(result.get("message")).get("text")),
-                        cwe=cwe)
+                        cwe=cwe, mastg=mastg_of(_properties(rule), _dict(rule.get("help")).get("text")))
+
+
+def _read_mobsf(builder: _Builder, data: bytes) -> None:
+    """The findings of `mobsf.json`, the reduced report (`static_scan.reduce_mobsf`): one candidate per rule, file and line (a rule with no file is one
+    candidate for the app). A document of another schema is refused (ValueError)."""
+    document = _dict(loads_bounded(data.decode("utf-8"), LIMITS["depth"]))
+    if document.get("schema") != MOBSF_SCHEMA:
+        raise ValueError("not a MobSF evidence document")
+    rows = _list(document.get("findings"))
+    builder.over += max(0, len(rows) - LIMITS["results_per_file"])
+    for row in rows[:LIMITS["results_per_file"]]:
+        row = _dict(row)
+        rule = _str(row.get("rule"))
+        severity = _str(row.get("severity"))
+        if not rule or severity not in SEVERITY_RANK:
+            builder.invalid += 1
+            continue
+        cwe = _str(row.get("cwe"))
+        mastg = _str(row.get("mastg"))
+        where = [(_str(_dict(f).get("file")), _list(_dict(f).get("lines"))) for f in _list(row.get("files"))] or [("", [])]
+        for file, lines in where:
+            numbers = [n for n in lines if _int(n) and n > 0] or [None]            # one candidate per line, one for a file with none
+            for number in numbers:
+                builder.add("mobsf", "%s.%s" % (_str(row.get("section")), rule) if row.get("section") else rule, relative_path(file), number,
+                            severity=severity, message=_str(row.get("description")),
+                            cwe=cwe if _CWE_TAG.fullmatch(cwe) else None, mastg=mastg if _MASTG.fullmatch(mastg) else None)
 
 
 def _read_trufflehog(builder: _Builder, data: bytes) -> int:
@@ -314,7 +365,7 @@ def _candidates(run_dir: Path) -> dict:
         except OSError:
             names = []
         for path in names:
-            if path.suffix not in (".sarif", ".ndjson"):
+            if not (path.suffix in (".sarif", ".ndjson") or (folder.name == "mobsf" and path.name == MOBSF_FILE)):
                 continue
             if folder.name not in ORACLE_OF:
                 skipped += 1
@@ -323,7 +374,9 @@ def _candidates(run_dir: Path) -> dict:
             try:
                 if data is None:
                     raise ValueError("not a regular file within the limits")
-                if path.suffix == ".sarif":
+                if path.name == MOBSF_FILE:
+                    _read_mobsf(builder, data)
+                elif path.suffix == ".sarif":
                     _read_sarif(builder, folder.name, data)
                 elif folder.name == "trufflehog":
                     skipped += _read_trufflehog(builder, data)

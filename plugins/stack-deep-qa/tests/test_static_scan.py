@@ -9,6 +9,7 @@ from unittest import mock
 
 from helpers import *  # noqa: F401,F403
 import provision
+import secrets_scrub
 import static_scan
 
 setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
@@ -88,8 +89,12 @@ class Scan(unittest.TestCase):
         trufflehog = argv_of("trufflehog", self.root)
         self.assertEqual(trufflehog[trufflehog.index("--entrypoint") + 1], "trufflehog")      # not the bash wrapper
         self.assertEqual(trufflehog[-5:], ["filesystem", "/src", "--json", "--no-verification", "--no-update"])
-        for name in static_scan.SCANNERS:
-            self.assertIn("HOME=/tmp", argv_of(name, self.root), name)
+        for name in static_scan.SCANNERS:                       # a tool with a lock `home` has that memory folder, the others `/tmp` (A5)
+            self.assertEqual([w for w in argv_of(name, self.root) if w.startswith("HOME=")], ["HOME=" + LOCK["tools"][name].get("home", "/tmp")], name)
+        mobsfscan = argv_of("mobsfscan", self.root)
+        self.assertEqual(mobsfscan[mobsfscan.index("--entrypoint") + 1], "python3")
+        self.assertEqual(mobsfscan[mobsfscan.index("python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"):][1:],
+                         ["-B", "-m", "mobsfscan", "--sarif", "-o", "/out/mobsfscan.sarif", "--no-fail", "/src"])
 
     def test_unknown_scanner_is_a_value_error(self):
         with self.assertRaises(ValueError):
@@ -365,7 +370,7 @@ class Scan(unittest.TestCase):
                    env=self.environ)
         self.assertEqual(r.returncode, 0, r.stderr)
         plan = json.loads(r.stdout)
-        self.assertEqual([p["tool"] for p in plan["scanners"] if p["applies"]], list(static_scan.SCANNERS))
+        self.assertEqual([p["tool"] for p in plan["scanners"] if p["applies"]], [n for n in static_scan.SCANNERS if n != "mobsfscan"])   # no mobile surface
         bare = make_project(self, {"main.py": "x = 1\n"})
         (bare / ".deep-qa/runs" / RUN).mkdir(parents=True)
         r = run_py(SECQA / "static_scan.py", "--root", str(bare), "plan", "--run", RUN, cwd=bare, env=self.environ)
@@ -394,7 +399,7 @@ class Scan(unittest.TestCase):
             path.write_bytes(b"x")
         with mock.patch.object(provision, "release_path", lambda *a, **kw: self.tools / "opengrep"):
             plan = self.plan(lambda argv, **kw: (0, "", ""))
-        self.assertEqual({t: p["missing"] for t, p in plan.items()}, {t: [] for t in static_scan.SCANNERS})
+        self.assertEqual({t: p["missing"] for t, p in plan.items() if p["applies"]}, {t: [] for t in static_scan.SCANNERS if t != "mobsfscan"})
 
     def test_a_skipped_opengrep_names_the_binary_and_the_image(self):
         with mock.patch.object(static_scan, "RUNNER", lambda argv, **kw: (1, "", "")):
@@ -406,7 +411,7 @@ class Scan(unittest.TestCase):
     def test_skill_step_two_installs_everything_the_scans_need(self):
         text = (SECQA.parent / "SKILL.md").read_text().split("## Order of work: static")[1].split("## Dynamic security")[0]   # the dynamic tools have their own section
         installed = set(re.findall(r"provision\.py\" install --tool ([a-z0-9-]+) --yes", text))
-        needed = {"debian-slim" if name == "opengrep" else name for name in static_scan.SCANNERS} | {"opengrep"}
+        needed = set(static_scan.SCANNERS) | {static_scan._image_tool(name) for name in static_scan.SCANNERS}     # opengrep and mobsfscan each run in another image
         self.assertEqual(installed, needed)
         order = [m.group(0) for m in re.finditer(r"install --tool osv-scanner|update-db --tool osv-scanner", text)]
         self.assertEqual(order, ["install --tool osv-scanner", "update-db --tool osv-scanner"])   # the image comes first
@@ -414,6 +419,85 @@ class Scan(unittest.TestCase):
     def test_unknown_tool_and_missing_run_are_usage_errors(self):
         self.assertEqual(call(["--root", str(self.root), "run", "--run", RUN, "--tool", "semgrep"]), 2)
         self.assertEqual(call(["--root", str(self.root), "run", "--run", "20261204-101500-ffff"]), 2)
+
+
+class MobsfReport(unittest.TestCase):
+    """Plan 4 task 12: MobSF's report is reduced to a closed list of fields before anything is kept."""
+
+    def reduced(self, document):
+        return static_scan.reduce_mobsf(document)
+
+    def report(self):
+        return json.loads((PLUGIN / "tests/fixtures/mobsf/report.json").read_text())
+
+    def test_what_a_report_may_keep_is_a_closed_list(self):
+        out = self.reduced(self.report())
+        self.assertEqual(sorted(out), ["app", "dropped", "findings", "schema"])
+        self.assertEqual(out["app"], {"app_name": "Demo Shop", "package_name": "com.example.shop", "version_name": "1.4.2", "version_code": "142",
+                                      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "target_sdk": "35", "min_sdk": "26",
+                                      "max_sdk": ""})
+        for row in out["findings"]:
+            self.assertEqual(sorted(k for k in row if k not in ("cwe", "masvs", "mastg")), ["description", "files", "rule", "section", "severity"])
+            self.assertIn(row["severity"], ("critical", "high", "medium", "low"))
+        text = json.dumps(out)
+        for gone in ('"strings"', '"urls"', '"permissions"', "shop_api_key", FAKE, "api.example.test", '"owasp-mobile"', '"cvss"', '"ref"', '"secrets"'):
+            self.assertNotIn(gone, text, gone)
+        self.assertEqual(out["dropped"], {"possible_secrets": 1, "findings_over_limit": 0})
+
+    def test_severities_are_normalised_and_a_secure_row_is_no_finding(self):
+        out = self.reduced(self.report())
+        by_rule = {(r["section"], r["rule"]): r["severity"] for r in out["findings"]}
+        self.assertEqual(by_rule[("code_analysis", "android_logging")], "low")                     # MobSF's `info`
+        self.assertEqual(by_rule[("code_analysis", "android_hardcoded")], "medium")                # its `warning`
+        self.assertEqual(by_rule[("code_analysis", "android_aes_ecb")], "high")
+        self.assertNotIn(("code_analysis", "android_safe_random"), by_rule)                        # `secure`
+        self.assertNotIn(("network_security", "shop.example.test"), by_rule)                       # `good`
+        self.assertEqual(sum(1 for r in out["findings"] if r["section"] == "certificate_analysis"), 2)
+
+    def test_the_files_and_lines_of_a_rule_are_bounded(self):
+        document = {"package_name": "p", "code_analysis": {"findings": {"r": {"files": {"f%d.java" % n: ",".join(str(i) for i in range(1, 100)) for n in range(200)},
+                                                                              "metadata": {"severity": "high", "description": "x" * 5000}}}}}
+        (row,) = self.reduced(document)["findings"]
+        self.assertEqual(len(row["files"]), static_scan.MOBSF_MAX_FILES)
+        self.assertEqual(len(row["files"][0]["lines"]), static_scan.MOBSF_MAX_LINES)
+        self.assertEqual(len(row["description"]), 500)
+        many = {"package_name": "p", "android_api": {"r%d" % n: {"files": {}, "metadata": {"severity": "high"}} for n in range(static_scan.MOBSF_MAX_FINDINGS + 10)}}
+        out = self.reduced(many)
+        self.assertEqual((len(out["findings"]), out["dropped"]["findings_over_limit"]), (static_scan.MOBSF_MAX_FINDINGS, 0))   # the table is cut as it is read
+
+    def test_a_document_that_is_not_a_report_is_refused(self):
+        for bad in (None, [], "x", 3, {}, {"hello": 1}):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                self.reduced(bad)
+
+    def test_an_entity_spelling_of_a_secret_value_is_found_on_the_decoded_text(self):
+        value = "Sh0p-demo-pass"
+        scope = ("version: 1\nproject: demo\ncapability_level: L0\nlease_budget_eur: 0\ntargets:\n  - id: local\n    kind: host\n    match: localhost\n"
+                 "    env: local\n    classes: [observe]\n    rate: {rps: 5, burst: 10}\nroles:\n  - name: shopper\n    password: ${DQ_DEMO_PASSWORD}\n")
+        root = make_project(self, {".deep-qa/scope.yml": scope})
+        with mock.patch.dict(os.environ, {"DQ_DEMO_PASSWORD": value}):
+            secrets_scrub.clear_cache()
+            self.addCleanup(secrets_scrub.clear_cache)
+            for spelling in ("Sh0p&#x2d;demo&#x2d;pass", "Sh0p&#45;demo&#45;pass", "Sh0p&amp;#45;demo&amp;#45;pass", "&quot;Sh0p-demo-pass&quot;", value):
+                document = {"package_name": "p", "android_api": {"r": {"files": {}, "metadata": {"severity": "high", "description": "token " + spelling}}}}
+                with secrets_scrub.active(root):
+                    (row,) = self.reduced(document)["findings"]
+                self.assertEqual(row["description"].replace("&quot;", '"').replace('"', ""), "token ***", spelling)
+
+    def test_a_string_without_a_secret_keeps_its_own_spelling(self):
+        document = {"package_name": "p", "android_api": {"r": {"files": {}, "metadata": {"severity": "high", "description": "a &lt;b&gt; &amp; c"}}}}
+        (row,) = self.reduced(document)["findings"]
+        self.assertEqual(row["description"], "a &lt;b&gt; &amp; c")
+
+    def test_scrub_dir_keeps_the_reduced_report_under_its_own_name(self):
+        raw = Path(make_project(self, {"mobsf.report.json": (PLUGIN / "tests/fixtures/mobsf/report.json").read_text(), "other.json": "{}"}))
+        dest = Path(make_project(self, {})) / "out"
+        kept, skipped = static_scan.scrub_dir("mobsf", raw, dest)
+        self.assertEqual((kept, skipped), (9, 1))                                                      # the other file is not what its name says
+        self.assertEqual(sorted(p.name for p in dest.iterdir()), ["mobsf.json"])
+        # the same file under another tool's name is not a report
+        other = Path(make_project(self, {})) / "other"
+        self.assertEqual(static_scan.scrub_dir("opengrep", raw, other), (0, 2))
 
 
 class ConsentFlag(unittest.TestCase):

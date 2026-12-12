@@ -25,7 +25,7 @@ PINNED = {"web-node": "1.65.2", "ast-grep": "0.51.3", "mitmproxy2swagger": "0.15
           "android-sdk": "api35", "android-image-34": "api34", "temurin-jdk": "17.0.21.1_2", "node": "24.24.0",
           "maestro": "2.13.0", "jadx": "1.5.7", "mobsfscan": "1.2.0", "mobsf": "4.7.1", "mitmproxy": "12.3.1"}
 NEW_SCRIPTS = ("provision", "sandbox", "compose_read", "forwarder", "publish", "totp", "secret_file", "app_model", "flows", "codify", "origins",
-               "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import", "zap_cmd", "dast_import", "nuclei_cmd", "dast_cmd")
+               "pw_project", "pw_results", "heal_check", "api_cmd", "api_results", "static_scan", "static_import", "zap_cmd", "dast_import", "nuclei_cmd", "dast_cmd", "mobsec_cmd")
 RUN = "20261204-101500-a1b2"
 
 
@@ -938,6 +938,66 @@ class PublisherArgv(unittest.TestCase):
                                    ("qa-%s_back" % RUN, self.PUB + "; rm"), ("", self.PUB), ("qa-%s_back" % RUN, "")):
             with self.assertRaises(ValueError, msg=(network, container)):
                 provision.connect_argv(network, container)
+
+
+class MobsfArgv(unittest.TestCase):
+    """Plan 4 task 12: MobSF's own internal network, the profile of a tool that runs in another tool's image, and the lock's `home`."""
+    NET = "qa-%s_mobsf" % RUN
+    BOX = "qa-%s-mobsf" % RUN
+    PUB = "qa-%s-pub-mobsf" % RUN
+
+    def test_mobsf_runs_on_its_own_network_under_its_own_name_and_publishes_nothing(self):
+        argv = provision.docker_argv("mobsf", [], lock=LOCK, network=self.NET, name=self.BOX, detach=True, labels={"deep-qa.run": RUN})
+        self.assertEqual(argv[argv.index("--network") + 1], self.NET)
+        self.assertEqual(argv[argv.index("--name") + 1], self.BOX)
+        self.assertEqual(argv[:4], ["docker", "run", "--rm", "-d"])
+        self.assertNotIn("-p", argv)
+        self.assertIn("HOME=" + LOCK["tools"]["mobsf"]["home"], argv)
+        self.assertEqual((argv[argv.index("--memory") + 1], argv[argv.index("--cpus") + 1]), ("6g", "2"))
+        with self.assertRaises(ValueError):                                          # the image runs on that network and no other, and under that name
+            provision.docker_argv("mobsf", [], lock=LOCK, network=self.NET, name=self.BOX, publish=[provision.Publish(8000)])
+        for bad in (dict(network="bridge", name=self.BOX), dict(network="host", name=self.BOX), dict(network="qa-%s_publish" % RUN, name=self.BOX),
+                    dict(network="qa-%s_qa_scan" % RUN, name=self.BOX), dict(network="container:qa-%s-fwd" % RUN, name=self.BOX),
+                    dict(network=self.NET), dict(network=self.NET, name="qa-%s-fwd" % RUN), dict(network=self.NET, name=self.PUB),
+                    dict(network=self.NET, name="qa-20261204-101501-beef-mobsf"), dict(network="qa-20261204-101501-beef_mobsf", name=self.BOX),
+                    dict(network=self.NET + "2", name=self.BOX), dict(network=self.NET, name=self.BOX + "-x"), dict(network=self.NET, name=self.BOX.upper())):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                provision.docker_argv("mobsf", [], lock=LOCK, **bad)
+
+    def test_no_other_tool_joins_mobsfs_network_or_takes_its_name(self):
+        for tool in sorted(provision.SCAN_NET_TOOLS) + ["python-slim", "squid", "syft", "noir", "trivy", "betterleaks"]:
+            for network, name in ((self.NET, None), (self.NET, self.BOX), ("none", self.BOX)):
+                with self.assertRaises(ValueError, msg=(tool, network, name)):
+                    provision.docker_argv(tool, [], lock=LOCK, network=network, name=name)
+
+    def test_a_publisher_joins_the_mobsf_network_of_its_own_run_only(self):
+        self.assertEqual(provision.connect_argv(self.NET, self.PUB), ["docker", "network", "connect", self.NET, self.PUB])
+        self.assertEqual(provision.disconnect_argv(self.NET, self.PUB)[-2:], [self.NET, self.PUB])
+        for network, container in (("qa-20261204-101501-beef_mobsf", self.PUB), (self.NET, "qa-20261204-101501-beef-pub-mobsf"), (self.NET, self.BOX)):
+            with self.assertRaises(ValueError, msg=(network, container)):
+                provision.connect_argv(network, container)
+
+    def test_a_profile_gives_the_limits_and_the_home_of_the_tool_that_runs_in_the_image(self):
+        for image, profile in (("python-slim", "mobsfscan"), ("debian-slim", "jadx")):
+            entry = LOCK["tools"][profile]
+            argv = provision.docker_argv(image, ["x"], lock=LOCK, profile=profile)
+            self.assertEqual((argv[argv.index("--memory") + 1], argv[argv.index("--cpus") + 1]), (entry["memory"], entry["cpus"]), profile)
+            self.assertIn("HOME=" + entry["home"], argv, profile)
+            self.assertIn(provision.image_ref(image, LOCK), argv, profile)                  # the image is the tool's, the limits are the profile's
+        plain = provision.docker_argv("debian-slim", ["x"], lock=LOCK)
+        self.assertNotIn("HOME=/jadx-home", plain)
+        self.assertEqual(plain[plain.index("--memory") + 1], provision.DEFAULT_MEMORY)
+        with self.assertRaises(ValueError):
+            provision.docker_argv("debian-slim", [], lock=LOCK, profile="nope")
+        for profile in ("mobsfscan", "jadx", "mobsf"):                                       # a lock entry's own limits never exceed the owner's
+            self.assertLessEqual(provision._memory_bytes(LOCK["tools"][profile].get("memory", provision.DEFAULT_MEMORY)), provision.MAX_MEMORY_BYTES)
+
+    def test_every_lock_home_is_a_plain_container_folder_and_no_two_tools_share_one(self):
+        homes = {name: entry["home"] for name, entry in LOCK["tools"].items() if "home" in entry}
+        self.assertTrue({"mobsfscan", "jadx", "mobsf", "zap", "nuclei", "dalfox"} <= set(homes))
+        self.assertEqual(len(set(homes.values())), len(homes))
+        for path in homes.values():
+            self.assertEqual(provision._check_home(path), path)
 
 
 class EnvFile(unittest.TestCase):

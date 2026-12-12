@@ -1,7 +1,9 @@
-"""Static security scanners: seven open-source tools run in containers without a network, over a read-only copy of the project.
+"""Static security scanners: eight open-source tools run in containers without a network, over a read-only copy of the project.
 
 The tools are Opengrep (SAST, with our own rules), OSV-Scanner and Trivy (dependencies and misconfiguration), Syft
-(an SBOM), zizmor (GitHub Actions workflows), and Betterleaks and TruffleHog (secrets). None of them touches a target,
+(an SBOM), zizmor (GitHub Actions workflows), Betterleaks and TruffleHog (secrets), and mobsfscan (mobile SAST, run only for a project
+with an Android or iOS surface: it runs in the `python-slim` image with its hash-pinned virtual environment mounted read-only, and
+`mobsec_cmd.py mobsfscan` runs it on a folder of the run, such as jadx's output). None of them touches a target,
 so none needs a scope. Every container runs as `provision.docker_argv` builds it: `--network none`, a read-only root,
 no capabilities, the project mounted `:ro` at `/src`, one folder mounted `:rw` at `/out`. The one networked run is
 `update-db`: it downloads the vulnerability databases of Trivy and OSV-Scanner into `DEEP_QA_TOOLS_DIR`, and needs the
@@ -29,8 +31,10 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import html
 import json
 import os
+import re
 import shutil
 import time
 from pathlib import Path
@@ -51,7 +55,7 @@ import sandbox  # noqa: E402
 from provision import Mount  # noqa: E402
 from secret_file import private_dir  # noqa: E402
 
-SCANNERS = ("opengrep", "osv-scanner", "syft", "trivy", "zizmor", "betterleaks", "trufflehog")
+SCANNERS = ("opengrep", "osv-scanner", "syft", "trivy", "zizmor", "betterleaks", "trufflehog", "mobsfscan")
 SKILL_DIR = _HERE.parent
 RULES_DIR = SKILL_DIR / "assets" / "opengrep"
 EVIDENCE = ("evidence", "security")
@@ -66,7 +70,7 @@ UPDATE_TIMEOUT = 1800.0
 STDOUT_REPORTS = {"zizmor": "zizmor.sarif", "trufflehog": "trufflehog.ndjson"}
 # the file each scanner always writes when it ran; TruffleHog prints nothing when it found nothing, so none is expected of it
 REPORT_FILES = {"opengrep": "opengrep.sarif", "osv-scanner": "osv.sarif", "syft": "sbom.cdx.json", "trivy": "trivy.sarif",
-                "zizmor": "zizmor.sarif", "betterleaks": "betterleaks.sarif", "trufflehog": None}
+                "zizmor": "zizmor.sarif", "betterleaks": "betterleaks.sarif", "trufflehog": None, "mobsfscan": "mobsfscan.sarif"}
 # what each tool needs from the project, and the folder of the vulnerability database it reads
 LOCKFILES = frozenset((
     "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb", "Pipfile.lock",
@@ -84,6 +88,14 @@ MASKED_TEXT_HOLDERS = frozenset(("message", "shortDescription", "fullDescription
 TRUFFLEHOG_KEEP = ("SourceType", "SourceName", "DetectorType", "DetectorName", "DetectorDescription", "DecoderName",
                    "Verified")
 
+# MobSF's report is read as a document of this schema only after it was reduced here: `reduce_mobsf` keeps a closed list of sections and fields
+MOBSF_SCHEMA = "deep-qa/mobsf-report@1"
+MOBSF_RAW = "mobsf.report.json"                  # what `mobsec_cmd.py mobsf` writes into its private folder
+MOBSF_EVIDENCE = "mobsf.json"                    # what `scrub_dir` keeps
+MOBSFSCAN_VENV = ".venv"                         # inside the install of the `mobsfscan` lock entry
+CONTAINER_VENV = "/venv"
+SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"                  # what the python and Debian images need of their own PATH: no system-administration folder
+
 RUNNER = provision.RUNNER            # patchable, as in provision.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
 
 
@@ -94,18 +106,34 @@ def _warn(text: str) -> None:
 # ---------------------------------------------------------------- the container commands
 
 def _image_tool(name: str) -> str:
-    """The lock entry whose image runs the scanner: Opengrep is a release binary that runs in the Debian image."""
-    return "debian-slim" if name == "opengrep" else name
+    """The lock entry whose image runs the scanner: Opengrep is a release binary that runs in the Debian image, mobsfscan a Python
+    package that runs in the `python-slim` image."""
+    return {"opengrep": "debian-slim", "mobsfscan": provision.FORWARDER_TOOL}.get(name, name)
 
 
-def _container_env(name: str) -> Dict[str, str]:
+def _container_env(name: str, lock: Optional[dict] = None) -> Dict[str, str]:
     """Constants that go into the container: `HOME` is a writable folder (the root is read-only, and a user without
-    a passwd entry gets `/`), and each tool's own switch that turns its update check or its network off."""
-    env = {"HOME": "/tmp"}
+    a passwd entry gets `/`), and each tool's own switch that turns its update check or its network off. A tool whose lock entry has a `home`
+    gets that memory folder as `HOME` from `provision.docker_argv`, and is not given `/tmp` here: the second `-e HOME` would win (plan 4 task 12, A5)."""
+    env: Dict[str, str] = {}
+    if lock is None or "home" not in lock["tools"].get(name, {}):
+        env["HOME"] = "/tmp"
+    if name == "mobsfscan":
+        env.update(_mobsfscan_env(lock))
     if name == "osv-scanner":
         env["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"] = "/db"
     if name == "syft":
         env["SYFT_CHECK_FOR_APP_UPDATE"] = "false"
+    return env
+
+
+def _mobsfscan_env(lock: Optional[dict]) -> Dict[str, str]:
+    """What the mobsfscan container reads: the virtual environment's `site-packages` on `PYTHONPATH` and its `bin` first on `PATH` (mobsfscan finds
+    Semgrep by name, and the pinned one is the one in that folder), and Semgrep's own switches against metrics and version checks."""
+    version = lock["tools"]["mobsfscan"]["python"] if lock is not None else "3.12"
+    env = {"PYTHONPATH": "%s/lib/python%s/site-packages" % (CONTAINER_VENV, version),
+           "PATH": "%s/bin:%s" % (CONTAINER_VENV, SYSTEM_PATH)}
+    env.update({key: value for key, value in provision.TELEMETRY_OFF.items() if key.startswith("SEMGREP_")})
     return env
 
 
@@ -120,11 +148,11 @@ def _with_env(argv: List[str], ref: str, env: Mapping[str, str]) -> List[str]:
 
 def _run_docker(tool: str, args: Sequence[str], *, lock: dict, mounts: Sequence[Mount], env: Mapping[str, str],
                 network: str = "none", entrypoint: Optional[str] = None, run: Optional[str] = None,
-                tmpfs: Sequence[str] = ()) -> List[str]:
+                tmpfs: Sequence[str] = (), profile: Optional[str] = None) -> List[str]:
     """The `docker run` command; with `run` the container carries the run label, so `sandbox.py status` lists it and `down`
-    (or a timed-out scan) removes it."""
+    (or a timed-out scan) removes it. `profile` is the lock entry that shapes the container when it is not `tool`'s own."""
     argv = provision.docker_argv(tool, args, lock=lock, network=network, mounts=mounts, entrypoint=entrypoint,
-                                 labels={sandbox.LABEL: run} if run else None, tmpfs=tmpfs)
+                                 labels={sandbox.LABEL: run} if run else None, tmpfs=tmpfs, profile=profile)
     return _with_env(argv, provision.image_ref(tool, lock), env)
 
 
@@ -164,6 +192,14 @@ def scanner_argv(name: str, *, root: Path, out: Path, lock: dict, environ: Mappi
         # the whole project, not its workflows folder: zizmor writes each file's path relative to the input it was given, so
         # `/src/.github/workflows` would name the file `ci.yml` and lose where it is (it finds the workflows itself)
         args = ["--offline", "--format", "sarif", "/src"]
+    elif name == "mobsfscan":
+        # The hash-pinned virtual environment is mounted read-only; Python is the image's own (`python3 -m mobsfscan`, because the environment's
+        # scripts name the interpreter by a host path), and the environment's `bin` is first on PATH so that the pinned Semgrep is the one found. Semgrep
+        # writes its settings and log to the memory folder `home`. mobsfscan exits 1 for a finding unless `--no-fail`: a crash is told apart by the
+        # missing report file instead.
+        mounts.append(Mount(provision.install_dir("mobsfscan", lock, environ) / MOBSFSCAN_VENV, CONTAINER_VENV, "ro"))
+        entrypoint = "python3"
+        args = ["-B", "-m", "mobsfscan", "--sarif", "-o", "/out/mobsfscan.sarif", "--no-fail", "/src"]
     elif name == "betterleaks":
         # `--redact=100` hides the value in the findings the report is built from; `scrub_secrets` does not rely on it
         args = ["dir", "/src", "--report-format", "sarif", "--report-path", "/out/betterleaks.sarif", "--no-banner",
@@ -176,8 +212,8 @@ def scanner_argv(name: str, *, root: Path, out: Path, lock: dict, environ: Mappi
     # memory folder hides it from the scanner. Only when it exists: the engine cannot create a mount point inside a
     # read-only mount (a live check), and a project without the folder has nothing to hide.
     hidden = ["/src/%s" % paths.STATE_DIR] if (Path(root) / paths.STATE_DIR).is_dir() else []
-    return _run_docker(_image_tool(name), args, lock=lock, mounts=mounts, env=_container_env(name),
-                       entrypoint=entrypoint, run=run, tmpfs=hidden)
+    return _run_docker(_image_tool(name), args, lock=lock, mounts=mounts, env=_container_env(name, lock),
+                       entrypoint=entrypoint, run=run, tmpfs=hidden, profile=name)
 
 
 # ---------------------------------------------------------------- scrubbing what a scanner wrote
@@ -269,9 +305,178 @@ def _copy_sbom(path: Path, dest: Path) -> int:
     return len(components)
 
 
+# ---------------------------------------------------------------- MobSF's report: a closed list of what is kept
+
+MOBSF_MAX_FINDINGS = 5000
+MOBSF_MAX_FILES = 50                                 # files named by one rule
+MOBSF_MAX_LINES = 20                                 # lines named in one file
+MOBSF_SEVERITY = {"high": "high", "critical": "critical", "warning": "medium", "medium": "medium", "info": "low", "low": "low"}
+# the sections of the report that become findings; everything else (the strings, URLs, e-mail addresses, Firebase URLs, the secrets the scan
+# found in code, the trackers, the permissions' texts, the store listing, the app's own icon and screenshots) is dropped, and only the number of
+# possible secrets is kept: a secret that a tool found in an app is the app's, and the report must not become a second copy of it
+MOBSF_APP_KEYS = ("app_name", "package_name", "bundle_id", "version_name", "version_code", "version", "build", "sha256", "target_sdk", "min_sdk",
+                  "max_sdk", "min_os_version", "platform")
+_MOBSF_MASTG = re.compile(r"MASTG-TEST-[0-9]{4}", re.ASCII)
+_MOBSF_CWE = re.compile(r"CWE-?([0-9]{1,6})(?![0-9])", re.I | re.ASCII)
+_MOBSF_LINE = re.compile(r"[0-9]{1,7}", re.ASCII)
+_MOBSF_PLATFORM = re.compile(r"[a-z]{2,10}", re.ASCII)
+
+
+def _mtext(value: object, limit: int) -> str:
+    """One string of the report, masked on its decoded text: JSON has decoded it already (a `\\u002d` is a hyphen here), and MobSF's strings are HTML,
+    so the entities are decoded too (`&quot;`, `&#x2d;`, `&amp;#45;`, up to three layers) and the value pass and the shape pass run on that
+    text as well: a value spelled with entities is found, and the string is kept in its decoded form only when that found one. One line, at most
+    `limit` characters."""
+    if not isinstance(value, str):
+        return ""
+    text = secrets_scrub.scrub(value)
+    plain = text
+    for _layer in range(3):
+        decoded = html.unescape(plain)
+        if decoded == plain:
+            break
+        plain = decoded
+    if plain != text:
+        masked = secrets_scrub.scrub(plain)
+        if masked != plain:
+            text = masked
+    return " ".join(text.split())[:limit]
+
+
+def _mdict(value: object) -> Dict[str, object]:
+    return value if isinstance(value, dict) else {}
+
+
+def _mlist(value: object) -> List[object]:
+    return value if isinstance(value, list) else []
+
+
+def _mlines(value: object) -> List[int]:
+    """The line numbers MobSF writes for a file (`"12,40"` or `"12"`), at most `MOBSF_MAX_LINES` of them."""
+    found: List[int] = []
+    if isinstance(value, str):
+        for part in value.split(",")[:MOBSF_MAX_LINES * 4]:
+            part = part.strip()
+            if _MOBSF_LINE.fullmatch(part) and int(part) > 0 and int(part) not in found:
+                found.append(int(part))
+    return sorted(found)[:MOBSF_MAX_LINES]
+
+
+def _mobsf_meta(metadata: Dict[str, object]) -> Dict[str, object]:
+    """The `cwe`, `masvs` and `mastg` of one rule's metadata (the MASTG id only when some text of it names one)."""
+    out: Dict[str, object] = {}
+    cwe = _MOBSF_CWE.search(metadata.get("cwe")) if isinstance(metadata.get("cwe"), str) else None
+    if cwe:
+        out["cwe"] = "CWE-%d" % int(cwe.group(1))
+    masvs = _mtext(metadata.get("masvs"), 60)
+    if masvs:
+        out["masvs"] = masvs
+    for value in metadata.values():
+        found = _MOBSF_MASTG.search(value) if isinstance(value, str) else None
+        if found:
+            out["mastg"] = found.group(0)
+            break
+    return out
+
+
+def _mobsf_rules(section: object, name: str) -> List[Dict[str, object]]:
+    """The findings of a rule table: `{rule: {files: {path: "12,40"}, metadata: {description, severity, cwe, masvs, ...}}}` (`code_analysis` of an
+    Android report keeps it under `findings`)."""
+    table = _mdict(section)
+    if isinstance(table.get("findings"), dict):
+        table = _mdict(table.get("findings"))
+    out: List[Dict[str, object]] = []
+    for rule, body in list(table.items())[:MOBSF_MAX_FINDINGS]:
+        body = _mdict(body)
+        metadata = _mdict(body.get("metadata"))
+        severity = MOBSF_SEVERITY.get(str(metadata.get("severity", "")).lower())
+        if severity is None or not isinstance(rule, str):
+            continue                                # `good`, `secure`, `hotspot` and anything unknown are no finding
+        files = []
+        for path, lines in list(_mdict(body.get("files")).items())[:MOBSF_MAX_FILES]:
+            shown = _mtext(path, 300)
+            if shown:
+                files.append({"file": shown, "lines": _mlines(lines)})
+        item: Dict[str, object] = {"section": name, "rule": _mtext(rule, 100) or "-", "severity": severity,
+                                   "description": _mtext(metadata.get("description"), 500), "files": files}
+        item.update(_mobsf_meta(metadata))
+        out.append(item)
+    return out
+
+
+def _mobsf_list(entries: object, name: str, rule: str, text: str, where: str) -> List[Dict[str, object]]:
+    """The findings of a list section: manifest findings, network findings and ATS findings are lists of objects."""
+    out: List[Dict[str, object]] = []
+    for entry in _mlist(entries)[:MOBSF_MAX_FINDINGS]:
+        entry = _mdict(entry)
+        severity = MOBSF_SEVERITY.get(str(entry.get("severity", "")).lower())
+        if severity is None:
+            continue
+        label = entry.get(rule)
+        scope = entry.get("scope")
+        if not isinstance(label, str):
+            label = scope[0] if isinstance(scope, list) and scope and isinstance(scope[0], str) else name
+        title = _mtext(entry.get(text), 300) or _mtext(label, 300)
+        component = entry.get("name") if isinstance(entry.get("name"), str) else where
+        out.append({"section": name, "rule": _mtext(label, 100) or name, "severity": severity,
+                    "description": _mtext(entry.get("description"), 500) or title, "files": [{"file": _mtext(component, 300) or where, "lines": []}]})
+    return out
+
+
+def _mobsf_certificate(entries: object) -> List[Dict[str, object]]:
+    """The certificate findings are lists `[severity, title, description]`."""
+    out: List[Dict[str, object]] = []
+    for entry in _mlist(entries)[:MOBSF_MAX_FINDINGS]:
+        if not isinstance(entry, list) or len(entry) < 2 or not isinstance(entry[0], str):
+            continue
+        severity = MOBSF_SEVERITY.get(entry[0].lower())
+        if severity is None:
+            continue
+        title = _mtext(entry[1], 100) or "certificate"
+        out.append({"section": "certificate_analysis", "rule": title, "severity": severity,
+                    "description": _mtext(entry[2], 500) if len(entry) > 2 else title, "files": [{"file": "certificate", "lines": []}]})
+    return out
+
+
+def reduce_mobsf(document: object) -> Dict[str, object]:
+    """The evidence document of one MobSF report (`MOBSF_SCHEMA`): the app's identity, the findings of the sections named above (each with its
+    rule, a normalised severity, a masked description, CWE, MASVS and MASTG ids when MobSF gives them, and the files and lines), and a count of
+    what was dropped. Every string is masked by value and by shape on its decoded text. ValueError for a document that is not a report."""
+    report = _mdict(document)
+    if not report or not any(key in report for key in ("code_analysis", "android_api", "manifest_analysis", "network_security",
+                                                      "certificate_analysis", "ats_analysis", "package_name", "bundle_id")):
+        raise ValueError("not a MobSF report")
+    app: Dict[str, object] = {}
+    for key in MOBSF_APP_KEYS:
+        value = report.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            app[key] = value
+        elif isinstance(value, str) and (key != "platform" or _MOBSF_PLATFORM.fullmatch(value)):
+            app[key] = _mtext(value, 100)
+    found: List[Dict[str, object]] = []
+    found += _mobsf_rules(report.get("code_analysis"), "code_analysis")
+    found += _mobsf_rules(report.get("android_api"), "android_api")
+    found += _mobsf_list(_mdict(report.get("manifest_analysis")).get("manifest_findings"), "manifest_analysis", "rule", "title", "AndroidManifest.xml")
+    found += _mobsf_list(_mdict(report.get("network_security")).get("network_findings"), "network_security", "scope", "description", "network_security_config")
+    found += _mobsf_certificate(_mdict(report.get("certificate_analysis")).get("certificate_findings"))
+    found += _mobsf_list(_mdict(report.get("ats_analysis")).get("ats_findings"), "ats_analysis", "issue", "issue", "Info.plist")
+    secrets = report.get("secrets")
+    dropped = {"possible_secrets": len(secrets) if isinstance(secrets, (list, dict)) else 0,
+               "findings_over_limit": max(0, len(found) - MOBSF_MAX_FINDINGS)}
+    return {"schema": MOBSF_SCHEMA, "app": app, "findings": found[:MOBSF_MAX_FINDINGS], "dropped": dropped}
+
+
+def _scrub_mobsf(path: Path, dest: Path) -> int:
+    document = read_bounded_json(path, MAX_OUTPUT_BYTES, MAX_DEPTH)
+    clean = secrets_scrub.scrub_json(reduce_mobsf(document))          # every string once more by value, keys included
+    write_json_atomic(dest / MOBSF_EVIDENCE, clean)
+    return len(clean["findings"])  # type: ignore[arg-type]
+
+
 def scrub_dir(tool: str, raw_dir: Path, dest: Path, root: Optional[Path] = None,
               environ: Optional[Mapping[str, str]] = None) -> Tuple[int, int]:
-    """Copy what `tool` wrote into `raw_dir` to `dest`, without anything that can hold a secret value: returns
+    """Copy what `tool` wrote into `raw_dir` to `dest`, without anything that can hold a secret value (MobSF's report, `mobsf.report.json` of the tool
+    `mobsf`, is reduced to a closed list of fields first: `reduce_mobsf`): returns
     `(results kept, files or rows skipped)`. A file that is a link, too large, too deep or not what its name says is
     skipped; nothing of it is copied. The secret values of the project are hidden in the copy: pass its `root` (and the
     `environ` the `${VAR}` of its roles are read from, default the process's), or call inside `secrets_scrub.active(root)`
@@ -291,7 +496,9 @@ def scrub_dir(tool: str, raw_dir: Path, dest: Path, root: Optional[Path] = None,
             os.makedirs(str(dest), mode=0o755, exist_ok=True)
             created = True
         try:
-            if path.suffix == ".sarif":
+            if tool == "mobsf" and path.name == MOBSF_RAW:
+                kept += _scrub_mobsf(path, dest)
+            elif path.suffix == ".sarif":
                 kept += _scrub_sarif(path, dest)
             elif path.suffix == ".ndjson":
                 count, bad = _scrub_trufflehog(path, dest)
@@ -338,8 +545,30 @@ def has_workflows(root: Path) -> bool:
         return False
 
 
+def mobile_surfaces(root: Path) -> List[str]:
+    """The mobile surfaces (`android`, `ios`) of the project: what `detect.py --write` cached for it, else a fresh `detect.detect` (at most four folders
+    deep, as the detector is). Empty when the project has none."""
+    import detect                                                       # the detector is a deep-qa script: imported where it is used
+    found: object = None
+    try:
+        paths.check_state_dir(root)
+        found = read_bounded_json(paths.cache_dir(root) / "surfaces.json", MAX_OUTPUT_BYTES, MAX_DEPTH)
+    except (paths.StateDirError, ValueError, OSError):
+        found = None
+    if not isinstance(found, dict) or not isinstance(found.get("surfaces"), list):
+        try:
+            found = detect.detect(root)
+        except (OSError, ValueError):
+            return []
+    names = {e.get("surface") for e in found["surfaces"] if isinstance(e, dict)}  # type: ignore[index]
+    return [surface for surface in ("android", "ios") if surface in names]
+
+
 def applies(name: str, root: Path) -> Tuple[bool, str]:
     """Whether a scanner has anything to read in the project, and why."""
+    if name == "mobsfscan":
+        found = mobile_surfaces(root)
+        return (True, "%s surface" % " and ".join(found)) if found else (False, "no android or ios surface")
     if name in NEEDS_LOCKFILE:
         found = find_lockfile(root)
         return (True, "lockfile %s" % found) if found else (False, "no lockfile of a supported ecosystem")
@@ -381,6 +610,11 @@ def _missing(name: str, root: Path, lock: dict, environ: Mapping[str, str]) -> L
             provision.release_path("opengrep", lock, environ)
         except (provision.NotInstalled, provision.IntegrityError):
             needs.append(("install", "opengrep"))
+    if name == "mobsfscan":
+        try:
+            provision.bin_path("mobsfscan", "mobsfscan", lock, environ)
+        except (provision.NotInstalled, provision.IntegrityError):
+            needs.append(("install", "mobsfscan"))
     image = _image_tool(name)
     if not image_present(root, image, lock, environ, RUNNER):
         needs.append(("install", image))
@@ -403,19 +637,20 @@ def _unavailable(name: str, root: Path, lock: dict, environ: Mapping[str, str]) 
     return "%s needs: %s (the human must agree to each)" % (name, "; ".join(_command(k, t) for k, t in needs))
 
 
-def _fresh_folder(dest: Path) -> None:
+def fresh_folder(dest: Path) -> None:
     if dest.is_symlink():
         raise Stop(5, "%s is a link: remove it" % dest.name)
     if dest.is_dir():
         shutil.rmtree(str(dest))
 
 
-def _scan(name: str, root: Path, run_dir: Path, lock: dict, environ: Mapping[str, str]) -> dict:
-    """Run one scanner into a private folder and copy the scrubbed result into the run's evidence."""
+def _scan(name: str, root: Path, run_dir: Path, lock: dict, environ: Mapping[str, str], src: Optional[Path] = None) -> dict:
+    """Run one scanner into a private folder and copy the scrubbed result into the run's evidence. `src` is the folder the scanner reads
+    (default: the project `root`)."""
     timeout = TIMEOUTS.get(name, DEFAULT_TIMEOUT)
     dest = run_dir.joinpath(*EVIDENCE) / name
     with private_dir() as raw:
-        argv = scanner_argv(name, root=root, out=raw, lock=lock, environ=environ, run=run_dir.name)
+        argv = scanner_argv(name, root=src if src is not None else root, out=raw, lock=lock, environ=environ, run=run_dir.name)
         started = time.monotonic()
         code, out, err = RUNNER(argv, env=provision._env(environ), cwd=str(root), timeout=timeout)
         if code == 124:                   # the runner timed out and killed the docker client: the container may still scan
@@ -427,7 +662,7 @@ def _scan(name: str, root: Path, run_dir: Path, lock: dict, environ: Mapping[str
         reasons = []
         if wanted is not None and not (raw / wanted).is_file():
             reasons.append("no report file %s" % wanted)
-        _fresh_folder(dest)
+        fresh_folder(dest)
         failed = code not in (0, 1) or bool(reasons)
         # a scanner that crashed, timed out or left no report did not scan: it counts as not run and leaves nothing
         results, skipped = (0, 0) if failed else scrub_dir(name, raw, dest)
@@ -461,22 +696,27 @@ def _run_scanners(args: argparse.Namespace, root: Path, environ: Mapping[str, st
                 _note(root, args.run, {"scanner": name, "skipped": "does not apply: %s" % why})
                 summary.append({"tool": name, "status": "not-applicable", "why": why})
             continue
-        missing = _unavailable(name, root, lock, environ)
-        if missing is not None:
-            _note(root, args.run, {"scanner": name, "skipped": missing})
-            summary.append({"tool": name, "status": "skipped", "why": missing})
-            continue
-        done = _scan(name, root, run_dir, lock, environ)
-        _note(root, args.run, {k: v for k, v in done.items() if not k.startswith("_")})
-        row = {"tool": name, "status": done["status"], "exit": done["exit"], "results": done["results"],
-               "seconds": done["seconds"]}
-        if done["_skipped"]:
-            row["unreadable"] = done["_skipped"]
-        if done.get("error"):
-            row["error"] = done["error"]
-        summary.append(row)
+        summary.append(run_one(name, root, run_dir, lock, environ))
     sys.stdout.write(json.dumps({"run": args.run, "scanners": summary}) + "\n")
     return 0
+
+
+def run_one(name: str, root: Path, run_dir: Path, lock: dict, environ: Mapping[str, str], src: Optional[Path] = None) -> dict:
+    """One scanner that applies: skipped with a ledger note when it is not installed, else run (over `src`, default the project), its scrubbed result
+    kept as evidence and one ledger note written. The row `run` prints: `{tool, status, ...}`, `status` `skipped`, `ran` or `failed`."""
+    run_id = run_dir.name
+    missing = _unavailable(name, root, lock, environ)
+    if missing is not None:
+        _note(root, run_id, {"scanner": name, "skipped": missing})
+        return {"tool": name, "status": "skipped", "why": missing}
+    done = _scan(name, root, run_dir, lock, environ, src)
+    _note(root, run_id, {k: v for k, v in done.items() if not k.startswith("_")})
+    row = {"tool": name, "status": done["status"], "exit": done["exit"], "results": done["results"], "seconds": done["seconds"]}
+    if done["_skipped"]:
+        row["unreadable"] = done["_skipped"]
+    if done.get("error"):
+        row["error"] = done["error"]
+    return row
 
 
 def cmd_plan(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:

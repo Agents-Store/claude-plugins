@@ -230,11 +230,7 @@ def network_isolated(inspect_output: str) -> bool:
     what counts, so no IPAM entry may carry a gateway address either. Anything else, an unreadable answer included, is no."""
     try:
         described = json.loads(inspect_output)[0]
-        options = described.get("Options") or {}
-        configs = ((described.get("IPAM") or {}).get("Config")) or []
-        bare = isinstance(configs, list) and all(isinstance(c, dict) and not c.get("Gateway") for c in configs)
-        return bool(described.get("Internal")) and bare and all(
-            options.get(key) == value for key, value in provision.GATEWAY_ISOLATION.items())
+        return bool(described.get("Internal")) and publish.isolation_problem(described) is None     # the one check, shared with `publish.start`
     except (ValueError, LookupError, TypeError, AttributeError):
         return False
 

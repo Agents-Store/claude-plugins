@@ -6,7 +6,8 @@ description: "Security scanning for a deep QA run: static scanners over the proj
 # security-qa
 
 The security surface of a deep QA run has two halves. The static half runs seven open-source scanners over the project's
-files, with no network, turns what they report into finding candidates, and stores only the candidates that the triage
+files (and mobsfscan when the project has an Android or iOS surface; the mobile tools are in
+[mobile-qa](../mobile-qa/references/mobile-security.md)), with no network, turns what they report into finding candidates, and stores only the candidates that the triage
 accepts. The dynamic half ([below](#dynamic-security)) runs ZAP and Nuclei against a running target, the run's own sandbox or a
 staging host, behind the guard and a scanner network with one route, and stores only the candidates that reproduce twice. The
 orchestrator is [deep-qa](../deep-qa/SKILL.md).
@@ -57,7 +58,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/static_scan.py" --root "$ROOT" plan --run "
 ```
 
 2. **Install** what `plan` lists under `missing` for each scanner that applies, after the human agreed. Opengrep is a
-   binary that runs in the `debian-slim` image, so it needs both; the others are images named like the tool. Download the
+   binary that runs in the `debian-slim` image, so it needs both; mobsfscan (only for a project with an Android or iOS surface) is a pinned
+   virtual environment that runs in the `python-slim` image, so it needs both too; the others are images named like the tool. Download the
    two vulnerability databases last, after the human agreed to that too (they come from the internet; the scans never
    touch it, and each download needs its tool's image first):
 
@@ -70,6 +72,8 @@ python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool tri
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool zizmor --yes
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool betterleaks --yes
 python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool trufflehog --yes
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool python-slim --yes
+python3 "${CLAUDE_SKILL_DIR}/../deep-qa/scripts/provision.py" install --tool mobsfscan --yes
 python3 "${CLAUDE_SKILL_DIR}/scripts/static_scan.py" --root "$ROOT" update-db --tool trivy --yes
 python3 "${CLAUDE_SKILL_DIR}/scripts/static_scan.py" --root "$ROOT" update-db --tool osv-scanner --yes
 ```

@@ -112,7 +112,9 @@ list below, `--read-only --cap-drop ALL --security-opt no-new-privileges`, `--pi
 the caller's own `--user`, and `-e DO_NOT_TRACK=1`. The owner's limits are 4 cores and 8 GB: `memory` and `cpus` come
 from the call, else from the tool's lock entry, else from those defaults, and a value above the limit is refused.
 Optional lock keys per tool: `memory`, `cpus`, `user`, `tmpfs` (container paths, each `rw,noexec,nosuid,size=512m`)
-and `home` (a container path that becomes a tmpfs and `HOME`). Every tmpfs but the fixed `/tmp` is owned by the container's user
+and `home` (a container path that becomes a tmpfs and `HOME`; a caller must not add a second `HOME`, which would win over it). A tool that
+runs in another tool's image (mobsfscan in `python-slim`, jadx in `debian-slim`) names its own lock entry as the `profile` of the call: the image is
+one's, the limits and the home are the other's. Every tmpfs but the fixed `/tmp` is owned by the container's user
 (`uid=` and `gid=` of a numeric `--user`; a user given by name gets `mode=1777`): on Docker 29 a tmpfs over an image folder
 otherwise keeps that folder's root owner and mode, and a user that is not root could not write it. Environment variables go by name only (`-e NAME`), so
 a value never appears in a command line; `DO_NOT_TRACK` and `HOME` cannot be passed. A mount source is normalised
@@ -131,9 +133,13 @@ update, carries the value `unscoped`. `sandbox.py down` removes only what the ru
 
 - `qa-<run id>_egress_in`, the internal network of the egress proxy, only for the tools that may share the forwarder's
   namespace (`schemathesis`, `debian-slim`, `hurl`): a scanner that reaches a staging host through the proxy;
-- `qa-<run id>_egress_out`, the proxy's outbound network, only for `squid`, only under the name `qa-<run id>-egress`.
+- `qa-<run id>_egress_out`, the proxy's outbound network, only for `squid`, only under the name `qa-<run id>-egress`;
+- `qa-<run id>_mobsf`, MobSF's own internal, gateway-isolated network, only for `mobsf`, only under the name `qa-<run id>-mobsf`. Nothing else joins it but the
+  publisher of purpose `mobsf` (`qa-<run id>-pub-mobsf`), which `publish.start` joins after checking that the network is this run's, internal and
+  gateway-isolated.
 
-A container name is only ever `qa-<run id>-fwd`, or `qa-<run id>-egress` for `squid`. Anything else raises `ValueError`.
+A container name is only ever `qa-<run id>-fwd`, `qa-<run id>-pub[-<purpose>]` for a publisher, `qa-<run id>-egress` for `squid` or `qa-<run id>-mobsf` for
+`mobsf`. Anything else raises `ValueError`.
 Squid is GPL-2.0-or-later and runs only as the downloaded image; nothing of it is committed. Its lock entry carries `user`
 (`584792:584792`, the image's own unprivileged user: Squid refuses to run as root, and a session may be root) and caps of 1 GB
 and 2 cores. It has no `tmpfs` key: the image keeps its service manager's layers in a folder under its `var/lib`, which a memory folder

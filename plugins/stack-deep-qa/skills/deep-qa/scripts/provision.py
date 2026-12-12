@@ -110,9 +110,12 @@ _EGRESS_OUT_RE = re.compile(r"qa-(%s)_egress_out" % _RUN_PART, re.ASCII)      # 
 _EGRESS_NAME_RE = re.compile(r"qa-(%s)-egress" % _RUN_PART, re.ASCII)
 _PUBLISH_NET_RE = re.compile(r"qa-(%s)_publish" % _RUN_PART, re.ASCII)      # the one plain bridge of a run: only a publisher joins it
 _PUB_NAME_RE = re.compile(r"qa-(%s)-pub(-[a-z][a-z0-9]{0,19})?" % _RUN_PART, re.ASCII)     # `-pub`, or `-pub-<purpose>`
+_MOBSF_NET_RE = re.compile(r"qa-(%s)_mobsf" % _RUN_PART, re.ASCII)          # the internal network of MobSF: no route out
+_MOBSF_NAME_RE = re.compile(r"qa-(%s)-mobsf" % _RUN_PART, re.ASCII)
 _RUN_NET_RE = re.compile(r"qa-(%s)_[A-Za-z0-9_][A-Za-z0-9._-]{0,127}" % _RUN_PART, re.ASCII)  # any network that belongs to a run
 MAX_PUBLISH = 64
 EGRESS_TOOL = "squid"
+MOBSF_TOOL = "mobsf"
 _MEMORY_RE = re.compile(r"([1-9][0-9]{0,15})([bkmg]?)", re.ASCII | re.IGNORECASE)
 _CPUS_RE = re.compile(r"[0-9]{1,2}(\.[0-9]{1,3})?", re.ASCII)
 _USER_RE = re.compile(r"([0-9]{1,10}|[a-z_][a-z0-9_-]{0,31})(:([0-9]{1,10}|[a-z_][a-z0-9_-]{0,31}))?", re.ASCII)
@@ -724,18 +727,25 @@ def _check_limits(entry: Mapping[str, object]) -> None:
 
 
 def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
-    """A tool's network is `none`, or one of six named routes (the sixth, below, is the publisher's): `bridge` for `BRIDGE_OK`; the forwarder's namespace
+    """A tool's network is `none`, or one of seven named routes (the sixth, below, is the publisher's, the seventh MobSF's): `bridge` for `BRIDGE_OK`; the forwarder's namespace
     (`container:qa-<run>-fwd`) for `SCAN_NET_TOOLS`; the run's internal `qa-<run>_qa_scan` for the forwarder alone, and
     then only under its own name; the run's internal `qa-<run>_egress_in` for `SCAN_NET_TOOLS` (a scanner that reaches a
     staging host through the proxy); the run's outbound `qa-<run>_egress_out` for the egress proxy (`squid`) alone, and
     then only under its own name `qa-<run>-egress`; the run's plain bridge `qa-<run>_publish` for the forwarder's image
     (`python-slim`) alone, and then only as a publisher under its own name `qa-<run>-pub` or `qa-<run>-pub-<purpose>`: the one run
-    container with a route out, which only relays mapped service ports to the host's loopback. A scanner never joins it."""
+    container with a route out, which only relays mapped service ports to the host's loopback. A scanner never joins it. The seventh route is
+    the run's internal `qa-<run>_mobsf` for MobSF (`mobsf`) alone, and then only under its own name `qa-<run>-mobsf`: the network has no route
+    out, and the publisher of purpose `mobsf` is the one container that reaches into it."""
     if network == "none":
         return
     if network == "bridge" and tool in BRIDGE_OK:
         return
     if isinstance(network, str):
+        offline = _MOBSF_NET_RE.fullmatch(network)
+        if offline and tool == MOBSF_TOOL:
+            named = _MOBSF_NAME_RE.fullmatch(name) if isinstance(name, str) else None
+            if named and named.group(1) == offline.group(1):
+                return
         shared = _SHARED_NET_RE.fullmatch(network)
         if shared and tool in SCAN_NET_TOOLS:
             return
@@ -803,7 +813,7 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
                 labels: Optional[Mapping[str, str]] = None, name: Optional[str] = None,
                 detach: bool = False, memory: Optional[str] = None, cpus: Optional[str] = None,
                 user: Optional[str] = None, tmpfs: Sequence[str] = (), exec_tmpfs: Sequence[str] = (),
-                env_file: Optional[Path] = None, publish: Sequence[Publish] = ()) -> List[str]:
+                env_file: Optional[Path] = None, publish: Sequence[Publish] = (), profile: Optional[str] = None) -> List[str]:
     """The `docker run` command for a pinned image: no network of its own, read-only root, no capabilities,
     capped CPU and memory (swap included), nothing the caller did not name. `tool` is the lock entry; `name` is
     the container name and must be the run's forwarder (`qa-<run>-fwd`), for `squid` the run's proxy
@@ -820,16 +830,21 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     time (ZAP's browser driver) needs it, and no other folder gets it.
     Environment variables are passed by name only. A credential that a tool reads only from its environment (ZAP's
     authentication header) goes in `env_file`: a private file of `NAME=value` lines that `docker run --env-file`
-    reads (`_check_env_file`); the value is never on the command line."""
+    reads (`_check_env_file`); the value is never on the command line.
+    `profile` names the lock entry whose `memory`, `cpus`, `user`, `tmpfs` and `home` shape the container, for a tool that runs in
+    another tool's image (mobsfscan in `python-slim`, jadx in `debian-slim`): the image is `tool`'s, the limits and the home folder are the
+    profile's. `mobsf` runs the container `qa-<run>-mobsf` on `qa-<run>_mobsf` and no other."""
     ref = image_ref(tool, lock)
-    entry = _entry(tool, lock)
+    entry = _entry(profile if profile is not None else tool, lock)
     _check_network(tool, network, name)
     publisher = isinstance(name, str) and _PUB_NAME_RE.fullmatch(name) is not None
     if publisher and not (tool == FORWARDER_TOOL and isinstance(network, str) and _PUBLISH_NET_RE.fullmatch(network)):
         raise ValueError("a publisher runs the forwarder's image on the run's own publish network")
     if name is not None and not (_FWD_NAME_RE.fullmatch(name) or publisher
-                                 or (tool == EGRESS_TOOL and _EGRESS_NAME_RE.fullmatch(name))):
-        raise ValueError("a container name is qa-<run id>-fwd, qa-<run id>-pub[-<purpose>], or qa-<run id>-egress for the egress proxy")
+                                 or (tool == EGRESS_TOOL and _EGRESS_NAME_RE.fullmatch(name))
+                                 or (tool == MOBSF_TOOL and _MOBSF_NAME_RE.fullmatch(name))):
+        raise ValueError("a container name is qa-<run id>-fwd, qa-<run id>-pub[-<purpose>], qa-<run id>-egress for the egress proxy, "
+                         "or qa-<run id>-mobsf for MobSF")
     publish_args: List[str] = []
     if publish:
         if not publisher:

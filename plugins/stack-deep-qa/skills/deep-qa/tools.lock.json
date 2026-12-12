@@ -769,7 +769,10 @@
           "into": "jadx-1.5.7"
         }
       },
-      "note": "The command-line build; the zip has no folder of its own, so it unpacks into jadx-1.5.7."
+      "memory": "4g",
+      "cpus": "2",
+      "home": "/jadx-home",
+      "note": "The command-line build; the zip has no folder of its own, so it unpacks into jadx-1.5.7. It runs in the debian-slim image with the pinned JDK and this folder mounted read-only; it writes its cache to the memory folder `home` and its output to one folder of the run."
     },
     "mobsfscan": {
       "version": "1.2.0",
@@ -792,7 +795,10 @@
       "bins": {
         "mobsfscan": ".venv/bin/mobsfscan"
       },
-      "note": "Runs Semgrep as a child process found on PATH, so a caller puts .venv/bin first on PATH; the requirement set pins Semgrep 1.172.0 with the hashes of uv pip compile for Python 3.12."
+      "memory": "2g",
+      "cpus": "2",
+      "home": "/mobsfscan-home",
+      "note": "Runs Semgrep as a child process found on PATH, so a caller puts .venv/bin first on PATH; the requirement set pins Semgrep 1.172.0 with the hashes of uv pip compile for Python 3.12. It runs in the python-slim image with the virtual environment mounted read-only; Semgrep writes its settings and log to the memory folder `home`."
     },
     "mobsf": {
       "version": "4.7.1",
@@ -814,6 +820,7 @@
       "digest": "sha256:1b45341273da0e3e520a979903b5c75a5814d165e31e3093fe20540ae70dec96",
       "memory": "6g",
       "cpus": "2",
+      "home": "/mobsf-home",
       "note": "The multi-arch index of v4.7.1, read from the registry with docker buildx imagetools inspect on 2026-12-10; `latest` is another digest. GPL-3.0: runs only as this container, offline, never in the tree. The image was not pulled by this task."
     },
     "mitmproxy": {

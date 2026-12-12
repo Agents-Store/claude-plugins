@@ -286,6 +286,56 @@ class Import(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
 
 
+class Mobile(unittest.TestCase):
+    """Plan 4 task 12: mobsfscan's SARIF and MobSF's reduced report as `SEC-` candidates."""
+
+    def setUp(self):
+        self.root = make_project(self, {})
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+
+    def put(self, tool, name, text):
+        folder = self.run_dir / "evidence/security" / tool
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text)
+
+    def test_the_mastg_id_of_a_rule_goes_into_the_signature_only_when_the_tool_gives_one(self):
+        self.put("mobsfscan", "mobsfscan.sarif", (PLUGIN / "tests/fixtures/mobsfscan/out.sarif.json").read_text())
+        found = {c["rule_id"]: c for c in static_import.candidates(self.run_dir)["candidates"]}
+        self.assertTrue(found["android_logging"]["signature"].endswith("|42|MASTG-TEST-0231"))
+        self.assertTrue(found["android_hardcoded"]["signature"].endswith("|17"))
+        self.assertEqual(static_import.mastg_of({"tags": ["a", ["x MASTG-TEST-0235 y"]]}), "MASTG-TEST-0235")
+        self.assertEqual(static_import.mastg_of("none", {"a": 1}, ["MASTG-TEST-12"]), None)         # four digits, as the MASTG numbers them
+        self.assertEqual(static_import.mastg_of({"a": {"b": {"c": {"d": {"e": "MASTG-TEST-0001"}}}}}), None)   # four levels down at most
+        # a signature that differs by the MASTG id is another candidate id, one that does not stays the same
+        again = static_import.candidates(self.run_dir)["candidates"]
+        self.assertEqual({c["id"] for c in again}, {c["id"] for c in found.values()})
+
+    def test_a_mobsf_document_of_another_schema_or_a_bad_row_is_skipped_and_counted(self):
+        rows = [{"section": "code_analysis", "rule": "a", "severity": "high", "files": [{"file": "A.java", "lines": [3]}]},
+                {"section": "code_analysis", "rule": "", "severity": "high", "files": []},
+                {"section": "code_analysis", "rule": "b", "severity": "catastrophic", "files": []}, "x",
+                {"section": "manifest_analysis", "rule": "c", "severity": "low", "description": "d", "files": [], "cwe": "not a cwe", "mastg": "nope"}]
+        self.put("mobsf", "mobsf.json", json.dumps({"schema": static_import.MOBSF_SCHEMA, "findings": rows}))
+        out = static_import.candidates(self.run_dir)
+        self.assertEqual(sorted(c["rule_id"] for c in out["candidates"]), ["code_analysis.a", "manifest_analysis.c"])
+        self.assertEqual((out["files"], out["skipped"]), (1, 3))
+        by_rule = {c["rule_id"]: c for c in out["candidates"]}
+        self.assertNotIn("cwe", by_rule["manifest_analysis.c"])
+        self.assertEqual(by_rule["manifest_analysis.c"]["signature"], "manifest_analysis.c|-|0")
+        self.assertEqual(by_rule["manifest_analysis.c"]["route"], "(project)")
+        self.put("mobsf", "mobsf.json", json.dumps({"schema": "something/else@1", "findings": rows}))
+        out = static_import.candidates(self.run_dir)
+        self.assertEqual((out["candidates"], out["files"], out["skipped"]), ([], 0, 1))
+
+    def test_only_mobsf_json_is_read_as_a_mobsf_document(self):
+        document = json.dumps({"schema": static_import.MOBSF_SCHEMA, "findings": [{"section": "code_analysis", "rule": "a", "severity": "high", "files": []}]})
+        self.put("syft", "mobsf.json", document)                         # the name of a MobSF file in another tool's folder
+        self.put("mobsf", "other.json", document)                        # another name in MobSF's own
+        self.put("trivy", "sbom.cdx.json", document)
+        out = static_import.candidates(self.run_dir)
+        self.assertEqual((out["candidates"], out["files"]), ([], 0))
+
+
 class Clip(unittest.TestCase):
     def test_clip_scrubs_once(self):                                        # plan 4 task 1 (A4)
         with mock.patch.object(secrets_scrub, "scrub", wraps=secrets_scrub.scrub) as scrub, \

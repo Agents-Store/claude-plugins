@@ -7,7 +7,9 @@ pinned tag (a shallow clone of the tag). The first live run of every static tool
 it changed is listed at the end of the static part.
 
 Every container gets `HOME=/tmp` (the root is read-only and a user without a passwd entry has `/` as its home) and
-`DO_NOT_TRACK=1`. `scanner_argv` builds each command; `static_scan.py plan` and `run` use it.
+`DO_NOT_TRACK=1`, except a tool whose lock entry has a `home`: that memory folder (owned by the container user, never executable) is its `HOME` and
+`/tmp` is not set on top of it. `scanner_argv` builds each command; `static_scan.py plan` and `run` use it. An eighth tool, mobsfscan, runs only for a
+project with an Android or iOS surface; it is in [Mobile](#mobile) below.
 
 ## Commands and where each flag was checked
 
@@ -88,6 +90,16 @@ password; Opengrep's `snippet`, `codeFlows` and `fixes` quote the matched code. 
 ## Still open
 
 - A killed scan leaves its container running until `--rm` fires: the runner kills the `docker` client on a timeout.
+
+## Mobile
+
+mobsfscan 1.2.0 (LGPL-3.0) is a hash-pinned virtual environment, never committed, that runs in the `python-slim` image: `python3 -B -m mobsfscan --sarif -o
+/out/mobsfscan.sarif --no-fail /src`, `--network none`, the environment at `/venv` read-only with `/venv/bin` first on `PATH` (it finds Semgrep by name) and its
+`site-packages` on `PYTHONPATH`, the lock's `home` as `HOME`, Semgrep's metrics and version check off. `static_scan.applies` runs it when the project's surfaces
+(`detect.py`) include `android` or `ios`; `mobsec_cmd.py mobsfscan --run R --src DIR` runs it on a folder of the project or of this run's jadx output. Its SARIF is
+scrubbed like the others (no snippet, masked messages); a rule's MASTG test id, when its tags name one, ends the signature of the candidate. MobSF and jadx are not
+static scanners of the project: they read an APK or an IPA. Both are in [mobile-security](../../mobile-qa/references/mobile-security.md), which also lists what
+plan 4 task 14 still has to verify live (Semgrep's native binary in `python-slim`, among them).
 
 ## Dynamic scanners
 

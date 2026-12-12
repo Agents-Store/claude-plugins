@@ -199,7 +199,8 @@ the project, so it finds each service by name (resolved when a connection comes,
 again). It relays the mapped ports and routes nothing, so an app service still has no way out. The sandbox reads the host
 ports with `docker port`; an address that is not `127.0.0.1` stops the run. The result is
 `services: {service: {target_port: host_port}}` in `env.json` (and `publisher` names the container); `ports` prints it.
-The same module serves any other container that needs a loopback port (MobSF later, `qa-<run>-pub-mobsf`): `publish.stop`
+The same module serves any other container that needs a loopback port (MobSF, `qa-<run>-pub-mobsf`, started by `mobsec_cmd.py mobsf`): `publish.start`
+checks, for every network it joins, that it is this run's, internal and gateway-isolated; `publish.stop`
 removes one publisher alone, and only `sandbox.py down` removes the publish network.
 
 A scanner container has its own loopback, so it cannot reach a port the host publishes. The forwarder fixes that.

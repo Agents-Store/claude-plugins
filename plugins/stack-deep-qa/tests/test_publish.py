@@ -35,7 +35,8 @@ class Engine:
         self.calls, self.networks, self.containers, self.fail, self.port_text = [], {}, {}, fail, port_text
         self.next_port = first_port
         for name in (SCAN, BACK):                                                   # the internal networks Compose made for the run's project
-            self.networks[name] = {"labels": {"com.docker.compose.project": "qa-" + RUN, "deep-qa.run": RUN}, "internal": True, "driver": "bridge"}
+            self.networks[name] = {"labels": {"com.docker.compose.project": "qa-" + RUN, "deep-qa.run": RUN}, "internal": True, "driver": "bridge",
+                                   "isolated": True}
 
     def __call__(self, argv, **kw):
         self.calls.append(list(argv))
@@ -51,14 +52,18 @@ class Engine:
             if name in self.networks:
                 return 1, "", "Error response from daemon: network with name %s already exists" % name
             labels = dict(a.split("=", 1) for i, a in enumerate(argv) if i and argv[i - 1] == "--label")
-            self.networks[name] = {"labels": labels, "internal": "--internal" in argv, "driver": "bridge"}
+            options = dict(a.split("=", 1) for i, a in enumerate(argv) if i and argv[i - 1] == "-o")
+            self.networks[name] = {"labels": labels, "internal": "--internal" in argv, "driver": "bridge",
+                                   "isolated": all(options.get(k) == v for k, v in provision.GATEWAY_ISOLATION.items())}
             return 0, "0123456789ab\n", ""
         if head == ["docker", "network", "inspect"]:
             found = self.networks.get(argv[-1])
             if found is None:
                 return 1, "[]", "Error: No such network: " + argv[-1]
-            return 0, json.dumps([{"Name": argv[-1], "Labels": found["labels"], "Internal": found["internal"],
-                                   "Driver": found["driver"]}]), ""
+            kept = found.get("isolated", found["internal"])            # a network of a test that says nothing about it is isolated when it is internal
+            return 0, json.dumps([{"Name": argv[-1], "Labels": found["labels"], "Internal": found["internal"], "Driver": found["driver"],
+                                   "Options": dict(provision.GATEWAY_ISOLATION) if kept else {},
+                                   "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"} if kept else {"Subnet": "198.51.100.0/24", "Gateway": "198.51.100.1"}]}}]), ""
         if head == ["docker", "network", "connect"]:
             container = self.containers.get(argv[-1])
             if container is None:
@@ -361,6 +366,26 @@ class Publisher(unittest.TestCase):
         engine.networks["shared-net"] = {"labels": {"deep-qa.run": RUN}, "internal": True, "driver": "bridge"}
         self.assertEqual(self.start(networks=(SCAN, "shared-net"), engine=engine).container, PUB)       # so is the run label alone
 
+    def test_every_network_is_checked_for_the_gateway_isolation_options_whoever_calls(self):     # plan 4 task 12, ruling 3
+        """Only `sandbox up` checked them before; MobSF's caller creates its own network and `start` must not trust it."""
+        for label, record in (("options lost", {"labels": {"deep-qa.run": RUN}, "internal": True, "driver": "bridge", "isolated": False}),):
+            engine = Engine()
+            engine.networks["mobsf-net"] = record
+            with self.assertRaises(publish.PublishError, msg=label) as caught:
+                self.start(networks=(SCAN, "mobsf-net"), engine=engine)
+            self.assertIn("mobsf-net", str(caught.exception), label)
+            self.assertIn("gateway-isolation", str(caught.exception), label)
+            self.assertEqual([c for c in engine.calls if c[:2] in (["docker", "run"], ["docker", "rm"]) or c[:3] in (
+                ["docker", "network", "connect"], ["docker", "network", "create"])], [], label)       # nothing created, nothing joined
+            self.assertEqual(engine.containers, {}, label)
+        self.assertIsNone(publish.isolation_problem({"Options": dict(provision.GATEWAY_ISOLATION), "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}]}}))
+        self.assertIsNone(publish.isolation_problem({"Options": dict(provision.GATEWAY_ISOLATION), "IPAM": {"Config": []}}))
+        kept = dict(provision.GATEWAY_ISOLATION)
+        for bad in (None, [], "x", {}, {"Options": {}}, {"Options": None}, {"Options": kept, "IPAM": {"Config": [{"Gateway": "198.51.100.1"}]}},
+                    {"Options": kept, "IPAM": {"Config": ["x"]}}, {"Options": kept, "IPAM": {"Config": "x"}}, {"Options": "x"},
+                    {"Options": dict(kept, **{next(iter(kept)): "nat"})}):
+            self.assertIsNotNone(publish.isolation_problem(bad), bad)
+
     def test_a_network_the_engine_names_differently_is_refused(self):
         engine = Engine()
         base = engine.__call__
@@ -369,7 +394,8 @@ class Publisher(unittest.TestCase):
             if argv[:3] == ["docker", "network", "inspect"] and argv[-1] == BACK:
                 engine.calls.append(list(argv))
                 found = engine.networks[BACK]
-                return 0, json.dumps([{"Name": "some-other-network", "Labels": found["labels"], "Internal": True, "Driver": "bridge"}]), ""
+                return 0, json.dumps([{"Name": "some-other-network", "Labels": found["labels"], "Internal": True, "Driver": "bridge",
+                                       "Options": dict(provision.GATEWAY_ISOLATION)}]), ""
             return base(argv, **kw)
         with self.assertRaises(publish.PublishError) as caught:
             self.start(engine=renamed)
@@ -380,7 +406,7 @@ class Publisher(unittest.TestCase):
             self.start(networks=(SCAN, "missing-net"))
 
     def test_the_label_rule_on_its_own(self):
-        good = {"Name": "n", "Labels": {"deep-qa.run": RUN}, "Internal": True}
+        good = {"Name": "n", "Labels": {"deep-qa.run": RUN}, "Internal": True, "Options": dict(provision.GATEWAY_ISOLATION)}
         self.assertIsNone(publish.network_problem(good, "n", RUN))
         self.assertIsNone(publish.network_problem(dict(good, Labels={"com.docker.compose.project": "qa-" + RUN}), "n", RUN))
         for bad in (dict(good, Name="m"), dict(good, Labels={}), dict(good, Labels=None), dict(good, Labels={"deep-qa.run": RUN2}),

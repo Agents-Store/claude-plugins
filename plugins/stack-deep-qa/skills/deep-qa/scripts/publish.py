@@ -130,11 +130,35 @@ def refuse_remote_engine(root: Path, runner: Any = None) -> None:
         raise PublishError(REMOTE_ENGINE)
 
 
+ISOLATION_PROBLEM = "did not keep the gateway-isolation options or has a gateway address"
+
+
+def isolation_problem(described: object) -> Optional[str]:
+    """Why the inspected network `described` is not gateway-isolated, or None: it must have kept every option of `provision.GATEWAY_ISOLATION`
+    (`Options` is what the caller passed in, and a driver may ignore a key it does not know) and no IPAM entry may carry a gateway address (the
+    effect is what counts). Anything else, an unreadable answer included, is a problem. Internal-ness is a separate question (`network_problem`)."""
+    if not isinstance(described, dict):
+        return "could not be read"
+    options = described.get("Options") or {}
+    ipam = described.get("IPAM") or {}
+    configs = ipam.get("Config") if isinstance(ipam, dict) else None
+    configs = configs or []
+    if not isinstance(options, dict) or not isinstance(configs, list):
+        return ISOLATION_PROBLEM
+    if not all(isinstance(c, dict) and not c.get("Gateway") for c in configs):
+        return ISOLATION_PROBLEM
+    if not all(options.get(key) == value for key, value in provision.GATEWAY_ISOLATION.items()):
+        return ISOLATION_PROBLEM
+    return None
+
+
 def network_problem(described: object, name: str, run_id: str) -> Optional[str]:
     """Why the inspected network `described` (the first element of `docker network inspect NAME`) is not one a publisher of `run_id` may join,
     or None. The inspected `Name` must be `name` itself (an ID prefix is not a name); the network must carry this run's label or the Compose
-    project label of this run (`qa-<run>`), which is what Compose puts on every network it creates, an explicit `name:` included; and it must
-    be internal. A network that Compose adopted from another project by its explicit name keeps that project's labels, so it fails here."""
+    project label of this run (`qa-<run>`), which is what Compose puts on every network it creates, an explicit `name:` included; it must
+    be internal; and it must be gateway-isolated (`isolation_problem`): the host holds no address on its bridge, so the publisher is the only
+    way in, whoever created the network. A network that Compose adopted from another project by its explicit name keeps that project's labels,
+    so it fails here."""
     if not isinstance(described, dict):
         return "could not be read"
     if described.get("Name") != name:
@@ -145,11 +169,11 @@ def network_problem(described: object, name: str, run_id: str) -> Optional[str]:
         return "carries neither this run's label nor this run's Compose project label (it belongs to another run or project)"
     if described.get("Internal") is not True:
         return "is not internal"
-    return None
+    return isolation_problem(described)
 
 
 def check_networks(root: Path, run_id: str, names: Sequence[str], runner: Any = None) -> None:
-    """PublishError unless every network in `names` passes `network_problem`; nothing is created or joined by this check."""
+    """PublishError unless every network in `names` passes `network_problem` (this run's, internal, gateway-isolated); nothing is created or joined by this check."""
     for name in names:
         code, out, err = _ask(runner, Path(root), ["docker", "network", "inspect", name])
         try:
@@ -160,7 +184,7 @@ def check_networks(root: Path, run_id: str, names: Sequence[str], runner: Any = 
             raise PublishError("cannot inspect the network %s: %s" % (mask_text(name)[:80], _brief(err)))
         problem = network_problem(described, name, run_id)
         if problem is not None:
-            raise PublishError("the network %s %s: a publisher joins only internal networks of its own run" % (mask_text(name)[:80], problem))
+            raise PublishError("the network %s %s: a publisher joins only internal, gateway-isolated networks of its own run" % (mask_text(name)[:80], problem))
 
 
 def _check_maps(maps: Sequence[Map]) -> List[Map]:

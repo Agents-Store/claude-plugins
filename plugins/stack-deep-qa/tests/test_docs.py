@@ -27,6 +27,7 @@ import heal_check
 import lease
 import maestro_cmd
 import mobile_results
+import mobsec_cmd
 import monkey_cmd
 import origins
 import provision
@@ -80,6 +81,7 @@ PARSERS = {
     "build_app.py": build_app.build_parser,
     "maestro_cmd.py": maestro_cmd.build_parser,
     "mobile_results.py": mobile_results.build_parser,
+    "mobsec_cmd.py": mobsec_cmd.build_parser,
     "monkey_cmd.py": monkey_cmd.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)

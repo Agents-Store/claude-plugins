@@ -7,8 +7,8 @@ description: "Android device of a deep QA run: start an emulator on a KVM machin
 
 The mobile surface of a deep QA run. This version carries the device, the build and the Maestro flows: `scripts/device.py` starts an Android emulator, brings the
 sandbox's ports to it, runs observe commands on it, resets the app and stops everything; `scripts/build_app.py` makes the debug APK it runs; `scripts/maestro_cmd.py` installs it and runs
-flows, and `scripts/mobile_results.py` turns their results into candidates; `scripts/monkey_cmd.py` runs Monkey with a seed and replays a candidate by it. The other wrappers that drive the app
-(static security, traffic) and the full instructions arrive with the rest of plan 4; until then the orchestrator ([deep-qa](../deep-qa/SKILL.md)) records the surface as skipped with that reason. iOS comes last.
+flows, and `scripts/mobile_results.py` turns their results into candidates; `scripts/monkey_cmd.py` runs Monkey with a seed and replays a candidate by it; `scripts/mobsec_cmd.py` reads an app without running it (mobsfscan, an offline MobSF, jadx). The other wrapper that drives the app
+(traffic) and the full instructions arrive with the rest of plan 4; until then the orchestrator ([deep-qa](../deep-qa/SKILL.md)) records the surface as skipped with that reason. iOS comes last.
 
 ## The device
 
@@ -66,3 +66,19 @@ python3 skills/mobile-qa/scripts/monkey_cmd.py replay --run "$RUN" --candidate M
 - `replay` prints one document, `{"steps": [...]}`: the reset of the app and then the same run, to be run in order, from the candidate's own evidence and never from an argument. Two of three replays with the same
   signature confirm a candidate (`monkey_cmd.verdict`); a replay that does not crash is "not reproduced", never "fixed". [references/monkey.md](references/monkey.md) has the rules, the pipe that
   runs the pair and what is still unverified.
+
+## Static security
+
+```bash
+python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsfscan --run "$RUN"
+python3 skills/mobile-qa/scripts/mobsec_cmd.py jadx --run "$RUN" --apk app/build/outputs/apk/debug/app-debug.apk
+python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsf --run "$RUN" --apk app/build/outputs/apk/debug/app-debug.apk
+python3 skills/security-qa/scripts/static_import.py candidates --run "$RUN"
+```
+
+- No device, no target, no scope: each tool runs in a container with `--network none` (MobSF on an internal network with no route out, reached only through
+  the run's publisher), read-only mounts and the run label. `--apk` and `--ipa` are files inside the project with those extensions; the tool reads a staged copy.
+- What each tool reports is the app's text: it is read bounded, masked by value and by shape on its decoded text, and kept as evidence in a closed shape
+  (MobSF's strings, URLs and the secrets it found are dropped). A secret value is never in a candidate. The candidates are `SEC-` with oracle `sast`; the
+  [triager](../../agents/triager.md) rules on them. [references/mobile-security.md](references/mobile-security.md) has the commands, the networks, the
+  limits, the cleanup and what is still unverified.
