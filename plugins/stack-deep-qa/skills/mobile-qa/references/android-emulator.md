@@ -58,8 +58,10 @@ never written through) and read the dump back without following links; a pull th
 
 `dump --screen NAME` hands what it read back to `app_model.import_hierarchy` (a function call) and prints the counts instead of the dump: the model keeps the
 resource ids, classes and flags of the screen and never a `text` or a `content-desc`, and deletes `evidence/android/ui-dump.xml` after a successful import (after a failed
-one it stays). A dump that is kept, with or without `--screen`, is masked by value with the scope's role and target secrets before it gets its name; one that cannot be
-masked is removed and the command exits 4.
+one it stays). A dump that is kept, with or without `--screen`, is masked before it gets its name: uiautomator writes an attribute XML-escaped (`P&ss"w` is `P&amp;ss&quot;w`), so the dump
+is parsed, every attribute value and text node is masked by value on its decoded text (the scope's role and target secrets, then the credential shapes) and the tree is
+written back with proper escaping. A dump that cannot be parsed or masked is removed and the command exits 4. Only values of six characters or more are masked
+(the masker's own rule, so that it never hides ordinary words): a shorter role value stays in the dump.
 
 ## Stopping
 

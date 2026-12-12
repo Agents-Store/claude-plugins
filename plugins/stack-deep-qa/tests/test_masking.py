@@ -102,6 +102,28 @@ class ByValue(unittest.TestCase):                                              #
         self.assertEqual(value_forms("abc12"), frozenset())
         self.assertEqual(mask_values("abc12", {"abc12"}), "abc12")
 
+    def test_the_xml_and_html_spellings_of_a_value_are_hidden_too(self):               # a JUnit file, a uiautomator dump or a MobSF report escapes what it holds
+        for value, spellings in (('P&ss"w', ('P&amp;ss&quot;w', 'P&amp;ss"w', "P&amp;ss&#34;w", 'P&ss&quot;w')),
+                                 ("<a>b'c", ("&lt;a&gt;b&#39;c", "&lt;a&gt;b&apos;c", "&lt;a&gt;b&#x27;c", "&lt;a&gt;b'c", "<a>b&#39;c", "&lt;a>b'c")),
+                                 ("Pässwörd-ü&1", ("Pässwörd-ü&amp;1",))):
+            forms = value_forms(value)
+            self.assertIn(value, forms)
+            for spelling in spellings:
+                self.assertIn(spelling, forms, spelling)
+                self.assertEqual(mask_values('<node a="%s" b="x"/>' % spelling, forms), '<node a="***" b="x"/>', spelling)
+        self.assertEqual(mask_values('<node t="P&amp;ss&quot;w"/>', value_forms('P&ss"w')), '<node t="***"/>')
+        self.assertNotIn("Sh0p&amp;", "".join(value_forms("Sh0p-demo-pass")))               # a value with no special character gains no form
+
+    def test_the_markup_forms_stay_bounded_and_the_masker_stays_linear(self):
+        import time
+        value = "a&<>\"'bcdef" * 200                                                          # every special character, many times: still one spelling per kind
+        forms = value_forms(value)
+        self.assertLess(len(forms), 400)
+        text = ("x" * 100 + value) * 50 + "&amp;" * 100000
+        start = time.process_time()
+        mask_values(text, forms)
+        self.assertLess(time.process_time() - start, 5.0)
+
     def test_mask_values_deep_walks_lists_dicts_and_keys_and_keeps_other_types(self):
         node = {"k": [self.VALUE, 1, None, True, {self.VALUE: "x " + self.VALUE}]}
         self.assertEqual(mask_values_deep(node, value_forms(self.VALUE)), {"k": ["***", 1, None, True, {"***": "x ***"}]})

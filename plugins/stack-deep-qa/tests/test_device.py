@@ -1315,13 +1315,93 @@ class Evidence(Base):
 
     def test_a_failed_import_removes_the_device_file_and_leaves_only_a_masked_local_dump(self):
         folder = self.with_role()
-        self.fake.pull_bytes = b'<!DOCTYPE hierarchy [<!ENTITY a "b">]><hierarchy><node text="Pw-demo-ZZ-4471-secret"/></hierarchy>'
+        self.fake.pull_bytes = b'<manifest package="com.example.shop"><node text="Pw-demo-ZZ-4471-secret"/></manifest>'      # XML the model refuses: not a hierarchy
         code, out, err = self.main("dump", "--run", self.run_id, "--screen", "Login")
         self.assertEqual(code, 5, err)
         self.assertTrue([e for e in self.fake.timeline if e[0] == "run" and e[1][3:6] == ["shell", "rm", "-f"]])
         kept = (folder / "ui-dump.xml").read_bytes()
         self.assertNotIn(self.TYPED[1].encode(), kept)
-        self.assertIn(b"hierarchy", kept)
+        self.assertIn(b"manifest", kept)
+
+    ESCAPED = ('P&ss"w', "<a>b'c", "Pässwörd-ü-42")
+
+    def with_escaped_roles(self):
+        scope = self.root / ".deep-qa/scope.yml"
+        scope.write_text(SCOPE.replace("roles: []", "roles:\n  - name: alice\n    username: ${DEEP_QA_ALICE_USER}\n    password: ${DEEP_QA_ALICE_PASSWORD}\n"
+                                       "  - name: bob\n    username: ${DEEP_QA_BOB_USER}"))
+        patch = mock.patch.dict(os.environ, {"DEEP_QA_ALICE_USER": self.ESCAPED[0], "DEEP_QA_ALICE_PASSWORD": self.ESCAPED[1], "DEEP_QA_BOB_USER": self.ESCAPED[2]})
+        patch.start()
+        self.addCleanup(patch.stop)
+        node = ('<node index="0" text="%s" resource-id="com.example.shop:id/user" class="android.widget.EditText" content-desc="%s" password="false" bounds="[0,0][1,1]"/>')
+        import xml.sax.saxutils as saxutils
+        attr = lambda v: saxutils.escape(v, {'"': "&quot;"})        # what uiautomator writes into a double-quoted attribute
+        self.fake.pull_bytes = ('<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\' ?><hierarchy rotation="0">' + node % (attr(self.ESCAPED[0]), attr(self.ESCAPED[1]))
+                                + "<node class=\"android.widget.TextView\" resource-id=\"com.example.shop:id/note\">%s then %s</node>" % (saxutils.escape(self.ESCAPED[1]), self.ESCAPED[2])
+                                + node % (attr(self.ESCAPED[2]), "plain") + "</hierarchy>").encode("utf-8")
+        return paths_run(self.root, self.run_id) / "evidence/android"
+
+    def assert_no_spelling(self, data, label):
+        import xml.sax.saxutils as saxutils
+        spellings = set()
+        for value in self.ESCAPED:
+            spellings |= {value, saxutils.escape(value), saxutils.quoteattr(value)[1:-1], saxutils.escape(value, {'"': "&quot;", "'": "&#39;"}),
+                          saxutils.escape(value, {"'": "&apos;"})}
+        for spelling in spellings:
+            self.assertNotIn(spelling.encode("utf-8") if isinstance(data, bytes) else spelling, data, "%s: %r" % (label, spelling))
+
+    def test_values_with_xml_special_characters_or_non_ascii_letters_are_masked_in_the_kept_dump_and_in_the_output(self):
+        folder = self.with_escaped_roles()
+        self.assertIn(b"P&amp;ss&quot;w", self.fake.pull_bytes)                                   # the dump spells the first value escaped
+        code, out, err = self.main("dump", "--run", self.run_id)
+        self.assertEqual(code, 0, err)
+        kept = (folder / "ui-dump.xml").read_bytes()
+        self.assert_no_spelling(kept, "the kept file")
+        self.assert_no_spelling(out + err, "the output")
+        self.assertIn(b"com.example.shop:id/user", kept)
+        self.assertIn(b"***", kept)
+        import xml.etree.ElementTree as ET
+        ET.fromstring(kept.decode("utf-8").split("?>", 1)[1])                                     # still well-formed XML after the rewrite
+        self.assertEqual(list(folder.glob(".*")), [])
+
+    def test_a_failed_import_keeps_a_dump_with_no_escaped_value_in_it(self):
+        folder = self.with_escaped_roles()
+        self.fake.pull_bytes = self.fake.pull_bytes.replace(b"<hierarchy", b"<manifest").replace(b"</hierarchy>", b"</manifest>")      # parses, but is no hierarchy
+        code, out, err = self.main("dump", "--run", self.run_id, "--screen", "Login")
+        self.assertEqual(code, 5, err)
+        self.assert_no_spelling((folder / "ui-dump.xml").read_bytes(), "the kept file")
+        self.assert_no_spelling((out + err).encode("utf-8"), "the output")
+
+    def test_a_dump_that_cannot_be_parsed_leaves_no_file_and_the_device_file_goes(self):
+        folder = self.with_role()
+        for bad in (b"<hierarchy><node text='Pw-demo-ZZ-4471-secret'", b'<!DOCTYPE a [<!ENTITY x "y">]><hierarchy/>', b"", b"not xml at all Pw-demo-ZZ-4471-secret"):
+            self.fake.timeline.clear()
+            self.fake.pull_bytes = bad
+            code, out, err = self.main("dump", "--run", self.run_id)
+            self.assertEqual(code, 4, (bad, err))
+            self.assertIn("could not be masked", err)
+            self.assertEqual(sorted(p.name for p in folder.glob("*")) + sorted(p.name for p in folder.glob(".*")), [], bad)
+            self.assertTrue([e for e in self.fake.timeline if e[0] == "run" and e[1][3:6] == ["shell", "rm", "-f"]])
+            self.assertNotIn("Pw-demo-ZZ-4471-secret", out + err)
+
+    def test_a_skipped_outcome_is_a_refusal_too(self):
+        folder = self.with_role()
+        for outcome in ("skipped", "failed", "removed"):
+            with mock.patch.object(device.secrets_scrub, "scrub_file", return_value=(outcome, "")):
+                code, _out, err = self.main("dump", "--run", self.run_id)
+            self.assertEqual(code, 4, (outcome, err))
+            self.assertFalse((folder / "ui-dump.xml").exists(), outcome)
+        victim = make_project(self, {"victim.xml": "<hierarchy/>"}) / "victim.xml"             # the pull left a link where the file should be: skipped by the scrub, refused here
+        self.fake.make_pull = False
+
+        def plant(argv):
+            if "pull" in argv:
+                Path(argv[-1]).symlink_to(victim)
+        self.fake.on_guard = plant
+        code, _out, err = self.main("dump", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertEqual(victim.read_text(), "<hierarchy/>")
+        self.assertFalse((folder / "ui-dump.xml").exists())
+        self.assertEqual(sorted(p.name for p in folder.glob(".*")), [])
 
     def test_a_dump_that_cannot_be_masked_is_not_kept(self):
         folder = self.with_role()
@@ -1339,7 +1419,7 @@ class Evidence(Base):
             self.assertEqual([e for e in self.fake.timeline if e[0] == "run"], [], screen)
 
     def test_a_hierarchy_the_model_refuses_is_exit_five_and_the_device_file_is_still_removed(self):
-        self.fake.pull_bytes = b'<!DOCTYPE hierarchy [<!ENTITY a "b">]><hierarchy/>'
+        self.fake.pull_bytes = b'<manifest package="com.example.shop"/>'
         code, out, err = self.main("dump", "--run", self.run_id, "--screen", "Login")
         self.assertEqual(code, 5, err)
         self.assertNotIn("Traceback", err)

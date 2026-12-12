@@ -385,10 +385,24 @@ def _json_forms(text: str) -> Set[str]:
     return forms
 
 
+_HTML_SPECIALS = (("&", ("&amp;",)), ("<", ("&lt;",)), (">", ("&gt;",)), ('"', ("&quot;", "&#34;")), ("'", ("&#39;", "&apos;", "&#x27;")))
+
+
+def _markup_forms(text: str) -> Set[str]:
+    """`text` as an XML or HTML attribute or text node may spell it: each of `& < > " '` that it holds raw, or as one of its entities, the same way at every occurrence
+    (an attribute escapes the quote, a text node does not). `&` goes first so that the `&` of an entity is never escaped again. At most 96 forms, whatever the length."""
+    forms = {text}
+    for char, spellings in _HTML_SPECIALS:
+        if char in text:
+            forms |= {form.replace(char, spelling) for form in forms for spelling in spellings}
+    return forms
+
+
 def value_forms(value: str) -> FrozenSet[str]:
     """Every spelling of one secret value that a target is likely to echo: the value, its URL-encoded forms (`quote`,
     `quote_plus` and the lower-case hex of each), its base64 forms (standard and URL-safe, with and without padding), and
-    each of those as the inside of a JSON string. A value shorter than `MIN_SECRET_LEN` has no forms."""
+    each of those as the inside of a JSON string, and the value as XML or HTML escapes it (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&apos;`: a JUnit file, a
+    `uiautomator` dump or a MobSF report spells `P&ss"w` as `P&amp;ss&quot;w`). A value shorter than `MIN_SECRET_LEN` has no forms."""
     if not isinstance(value, str) or len(value) < MIN_SECRET_LEN:
         return frozenset()
     raw = value.encode("utf-8")
@@ -400,6 +414,7 @@ def value_forms(value: str) -> FrozenSet[str]:
     forms: Set[str] = set(bases)
     for base in bases:
         forms |= _json_forms(base)
+    forms |= _markup_forms(value)
     return frozenset(form for form in forms if len(form) >= MIN_SECRET_LEN and form.strip("*"))
 
 

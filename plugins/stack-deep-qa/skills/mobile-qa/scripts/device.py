@@ -11,7 +11,7 @@ What starts, forwards or stops the device is the run's infrastructure and is not
 touch the app and every one of their commands is `qa_guard.py run --target app:<package> --surface android --class <class> -- adb -s
 <serial> ...` (`adbtool.guarded`). `--dry-run` prints those commands and runs none. `shell` allows `observe` commands only. `dump --screen NAME` hands the hierarchy to `app_model.import_hierarchy`
 (a function call) and prints the counts instead of the dump: the page `android:/NAME` keeps resource ids, classes and flags, never a `text` or `content-desc`, and the
-dump file is deleted after a successful import. A dump that is kept is masked by the scope's secret values before it gets its name.
+dump file is deleted after a successful import. A dump that is kept is parsed and masked by the scope's secret values, on the decoded text of each attribute and text node, before it gets its name.
 
 The host is never shown: not in a message, a file (the tunnel's ssh output goes nowhere, and the known-hosts file of the run holds hashed names) or
 the ledger. Exit codes: 0 ok, 2 usage, 4 refused or unavailable, 5 bad state, 124-127 as the guard reports them. A serial in `device.json` that is not
@@ -29,6 +29,7 @@ import json
 import os
 import secrets
 import stat
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import List, Mapping, Optional, Sequence
 
@@ -49,6 +50,7 @@ from locking import LockTimeout  # noqa: E402
 import provision  # noqa: E402
 import sandbox  # noqa: E402
 import secrets_scrub  # noqa: E402
+import xmlsafe  # noqa: E402
 
 SURFACE = "android"
 DRY_SCHEMA = "deep-qa/device-dry-run@1"
@@ -368,13 +370,63 @@ def _run_steps(root: Path, args: argparse.Namespace, dev: Device, steps: List[Li
     return 0
 
 
+DUMP_LIMIT = 4 << 20            # the most of a dump that is read, masked and kept
+DUMP_DEPTH = 200
+DUMP_ELEMENTS = 100000
+
+
 def _mask_pulled(temp: Path, root: Path, what: str) -> None:
-    """Mask the role and target secret values of the scope in a file that was just pulled, in place (`secrets_scrub.scrub_file`, as the importers' raw
-    output is). A file that cannot be masked is removed, and then the dump is refused: it must never land holding a value."""
-    outcome, _why = secrets_scrub.scrub_file(temp, root)
-    if outcome in ("removed", "failed"):
+    """Mask the role and target secret values of the scope in a file that was just pulled, before it gets its name. uiautomator writes an attribute XML-escaped
+    (`P&ss"w` is `P&amp;ss&quot;w` in the file), so the dump is parsed (`xmlsafe`), every attribute value and text node is masked on its decoded text (values, then the
+    credential shapes, as `secrets_scrub.scrub` does) and the tree is written back with proper escaping; a dump that holds no value is left as it was pulled. Then
+    `secrets_scrub.scrub_file` runs over the file as well, for any plain spelling the tree walk cannot see (a comment). Only a clean or rewritten result is kept: a file that
+    is missing, a link, not regular, too big, not XML or not maskable is removed and the command exits 4."""
+    refusal = Stop(4, "the %s could not be masked, so it was not kept" % what)
+    try:
+        info = os.lstat(str(temp))
+    except OSError:
+        raise Stop(4, "the pull left no file: the view hierarchy was not dumped") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > DUMP_LIMIT:
         _discard(temp)
-        raise Stop(4, "the %s held a secret value that could not be masked, so it was not kept" % what)
+        raise refusal
+    try:
+        fd = os.open(str(temp), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as handle:
+            text = handle.read(DUMP_LIMIT + 1).decode("utf-8", "replace")
+        tree = xmlsafe.parse(text, max_depth=DUMP_DEPTH, max_elements=DUMP_ELEMENTS)
+    except (OSError, xmlsafe.XmlRefused):
+        _discard(temp)
+        raise refusal from None
+    changed = False
+    for element in tree.iter():
+        for key, value in list(element.attrib.items()):
+            masked = secrets_scrub.scrub(value, root)
+            if masked != value:
+                element.set(key, masked)
+                changed = True
+        for field in ("text", "tail"):
+            value = getattr(element, field)
+            if value:
+                masked = secrets_scrub.scrub(value, root)
+                if masked != value:
+                    setattr(element, field, masked)
+                    changed = True
+    if changed:
+        data = ET.tostring(tree, encoding="utf-8", xml_declaration=True)
+        side = temp.with_name(temp.name + ".masked")
+        try:
+            fd = os.open(str(side), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.replace(str(side), str(temp))
+        except OSError:
+            _discard(side)
+            _discard(temp)
+            raise refusal from None
+    outcome, _why = secrets_scrub.scrub_file(temp, root)
+    if outcome not in ("clean", "scrubbed"):                        # removed, failed or skipped: refused, whatever the reason
+        _discard(temp)
+        raise refusal
 
 
 def _import_screen(root: Path, text: str, screen: str) -> None:
