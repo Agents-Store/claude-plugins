@@ -180,6 +180,7 @@ present, and never a token.
   (`device.py up --backend mac-ssh --lease`) goes through that inner sshd (`ClearAllForwardings=no` on the command line, the configuration's own `yes` would clear it): the gateway refuses `-L` and `-R` itself, and the nested hop's `-R 127.0.0.1:P:127.0.0.1:P` works.
 - `nsc ssh <instance> <command...>` is a remote shell like `ssh`: the guard and the hook read the words after the instance id as they read them after an ssh host. Every other `nsc` subcommand is not a scanner.
 - Namespace bills per minute; make sure your use fits Apple's macOS licence.
+- Signals are held for the whole `nsc create`, up to the create timeout (15 minutes): a terminal Ctrl-C still reaches the `nsc` child, which ends the call, but a bare `kill -TERM` of `lease.py` waits until `nsc` returns, and then the instance that was made is destroyed and the signal is raised.
 - Checked live on 2026-12-12 (six sessions of 4 to 6 minutes, destroyed each time): the label key `deepqa-run` is accepted; `--ssh_key` takes the path of the `.pub` file; `create` waits for the Mac and returns in about 30 s; `nsc list -o json` names an instance by `cluster_id` and
   prints `labels` as an object; `nsc describe` prints `null` for a running ephemeral instance, so ownership is read from the list filtered by both labels and `describe` only has to find nothing after a destroy. `ios-mac.md` has the rest.
 

@@ -559,6 +559,28 @@ class Prepare(NsBase):
             self.assertNotIn(value, err)
         self.assertIn("<hidden>", err)
 
+    def test_an_id_that_straddles_the_cut_of_the_message_leaves_no_fragment(self):               # fix round 2: hide first, then slice
+        self.order()
+        rec = self.record()
+        sid, cluster = rec["server_id"], rec["cluster"]
+        through = lease.RUNNER
+        gateway = "%s@ssh.%s.namespace.so" % (sid, cluster)
+        for pad in range(0, 60):                                                                      # the name starts the text and the cut falls at every place inside it
+            noise = gateway + "y" * (200 - len(gateway) + pad)
+            def speak(argv, noise=noise, **kw):
+                if argv[0] == "ssh" and argv[-2] == "127.0.0.1" and "prepare-macos.sh" in argv[-1]:
+                    return 1, "", noise
+                return through(argv, **kw)
+            with mock.patch.object(lease, "RUNNER", speak):
+                code, _out, err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "ios")
+            self.assertEqual(code, 4)
+            for part in (sid[:5], sid[-5:], cluster, "namespace.so"):
+                self.assertNotIn(part, err, (pad, part))
+            self.nsc.instances.setdefault(sid, {"labels": {"app": "deep-qa", "deepqa-run": self.run_id}})        # prepare destroyed it: bring it back for the next try
+            rows = json.loads((self.root / ".deep-qa/leases.json").read_text())
+            rows[0]["deleted_at"] = None
+            (self.root / ".deep-qa/leases.json").write_text(json.dumps(rows))
+
     def test_hide_replaces_the_longest_form_first(self):
         rec = {"server_id": "xx0000000001", "cluster": "demo1-a", "ip": "203.0.113.9", "ssh_user": "m1"}
         text = "to xx0000000001" + chr(64) + "ssh.demo1-a.namespace.so via ssh.demo1-a.namespace.so id xx0000000001 cluster demo1-a ip 203.0.113.9 user m1 pw hunter2"       # (the @ is built: a gateway name is not a mailbox)

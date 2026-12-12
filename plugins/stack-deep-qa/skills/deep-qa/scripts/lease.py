@@ -2679,7 +2679,7 @@ def _mac_remote(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], 
     kwargs: Dict[str, Any] = {} if input is None else {"input": input}
     code, out, err = RUNNER(lease_argv(root, rec, environ, command), env=_ssh_env(environ), cwd=None, timeout=timeout, **kwargs)
     if code != 0:
-        tail = _hide(err.strip()[-200:], rec, mask)
+        tail = _hide(err.strip(), rec, mask)[-200:]                  # hidden first, cut after: a name cut at the edge of the slice would leave a fragment
         raise Stop(4, "%s failed (exit %d)%s" % (what, code, ": " + plain_text(tail, 200) if tail else ""))
     return out
 

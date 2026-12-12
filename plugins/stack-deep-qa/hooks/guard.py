@@ -324,19 +324,27 @@ _SSH_FORWARD_OPTIONS = frozenset(("-L", "-R", "-D", "-w", "-W"))          # a tu
 _SSH_FORWARD_SETTING_RE = re.compile(r"\s*(?:ProxyCommand|LocalCommand|PermitLocalCommand|RemoteForward|LocalForward|DynamicForward|Tunnel|TunnelDevice)(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
+class _NscSpent(Exception):
+    """The walk over an `nsc` command ran past the bound that its word count allows (it cannot, by construction): the command is then unreadable."""
+
+
 def _nsc_walk(words: List[str], i: int, stage: int, goal: str) -> Tuple[List[int], bool]:
     """Walk the words of an `nsc` command from `i`. Options are read by the tables above; an option nobody listed may take the next word or not, so both readings are followed (at most 64 states).
     `goal` `subcommand`: the indexes where the first positional word is `ssh`; `goal` `command`: the indexes where the command of `nsc ssh` may start, given that the stage 0 positional is the
-    instance id (`stage` 1: the id is already read). Returns `(indexes, an agent or one-shot option was seen)`."""
+    instance id (`stage` 1: the id is already read). Returns `(indexes, an agent or one-shot option was seen)`. A state is `(word index, stage)`, each visited once, so the work is at most twice the number
+    of words; the bound is by word count, never by a fixed number of states. `_NscSpent` when even that bound is passed."""
     found: List[int] = []
     carried = False
     stack = [(i, stage)]
     seen: set = set()
-    while stack and len(seen) < 64:
+    bound = 2 * (len(words) + 2)
+    while stack:
         idx, st = stack.pop()
         if (idx, st) in seen or idx >= len(words):
             continue
         seen.add((idx, st))
+        if len(seen) > bound:
+            raise _NscSpent()
         word = words[idx]
         if word == "--":
             if idx + 1 < len(words):
@@ -853,7 +861,10 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
                 if k < len(words):
                     p.strings.append(" ".join(words[k:]))
         elif name == "nsc":                                     # `nsc [global options] ssh [options] INSTANCE [--] COMMAND...`: a remote shell, read like `ssh HOST COMMAND...`
-            found, starts, carried = _nsc_ssh(words, i + 1)
+            try:
+                found, starts, carried = _nsc_ssh(words, i + 1)
+            except _NscSpent:
+                found, starts, carried = None, [], False
             if found is None and "ssh" in words[i + 1:]:
                 p.unreadable = " ".join(words[i:])              # the subcommand cannot be told: the human is asked
                 p.forward = True

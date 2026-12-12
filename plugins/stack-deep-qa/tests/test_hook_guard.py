@@ -227,7 +227,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 99)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 103)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -1816,6 +1816,20 @@ class MobileTools(unittest.TestCase):                                           
             self.assertEqual(decide_bash(command, cwd=self.root) and permission(decide_bash(command, cwd=self.root)), "deny", command)
             if twin:
                 self.assertEqual(decision(twin.replace("ssh host ssh ", "ssh ", 1)), "deny")
+
+    def test_a_long_run_of_flags_never_hides_a_scanner_behind_nsc_ssh(self):                  # fix round 2: the walk is bounded by word count, not by a state cap
+        scanner = "nuclei -u http://x.example.test"
+        for count in (1, 61, 62, 63, 64, 65, 200, 1500):
+            flags = "-T " * count
+            for command in ("nsc ssh %sabc123def456 %s" % (flags, scanner), "nsc %sssh abc123def456 %s" % (flags, scanner), "ssh %shost %s" % (flags, scanner),
+                            "nsc ssh %sabc123def456 -- %s" % (flags, scanner), "nsc ssh --zz %s abc123def456 %s" % (flags, scanner)):
+                self.assertEqual(decision(command), "deny", command[:60] + " x%d" % count)
+        for command in ("nsc --some_global v ssh abc123def456 " + scanner, "nsc --some_global=v ssh abc123def456 " + scanner,
+                        "nsc --a --b --c v ssh abc123def456 " + scanner, "nsc --some_global v ssh --other=w abc123def456 -- " + scanner):
+            self.assertEqual(decision(command), "deny", command)
+        started = time.monotonic()
+        self.assertEqual(decision("nsc ssh " + "--zz " * 3000 + "abc123def456 " + scanner), "deny")
+        self.assertLess(time.monotonic() - started, 5)                                           # linear: each (word, stage) is visited once
 
     def test_nsc_ssh_with_the_agent_or_a_one_shot_instance_asks_like_an_ssh_tunnel(self):       # plan 4, task 16
         for command in ("nsc ssh -A abc123def456 true", "nsc ssh --ssh_agent abc123def456 true", "nsc ssh --oneshot uname", "nsc ssh -tA abc123def456 true",
