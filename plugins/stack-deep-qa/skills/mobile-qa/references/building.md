@@ -1,5 +1,7 @@
 # Building the debug APK
 
+(The iOS simulator build, `build_app.py build-ios-simulator`, runs on a Mac and is described in [ios-mac.md](ios-mac.md).)
+
 `build_app.py` (`scripts/build_app.py`) turns the project into the debug APK that the device runs. It does nothing else: it never installs the
 APK on a device (the Maestro wrapper does that, and it reads the package again with the same `package_of`), and it never installs, downloads or
 accepts anything for the toolchain.

@@ -2,8 +2,9 @@
 command that touches the device.
 
 The file names the emulator, its adb serial, the app under test, the ssh tunnel processes and the ports they carry. It never holds a
-host, an address or a login of a leased machine: `ssh` says only where the host comes from (`DEEP_QA_KVM_SSH`, or `lease` with the
-lease id in `lease`). It is the run's own state, never part of `app-model.json`. What it holds drives a `kill` and an `ssh`, so a
+host, an address or a login of a leased machine: `ssh` says only where the host comes from (`DEEP_QA_KVM_SSH`, `DEEP_QA_MAC_SSH`, or `lease` with the
+lease id in `lease`). A device of the `mac-ssh` backend is an iOS simulator on a Mac: it has no adb serial and no adb server (`serial` and `adb_server` are null), `udid` names the
+simulator, `api` is the major version of its iOS runtime and `app` is the bundle id of the scope's iOS app. It is the run's own state, never part of `app-model.json`. What it holds drives a `kill` and an `ssh`, so a
 file that does not validate is refused whole (`DeviceStateError`, exit 5), and a process id in it is trusted only after its command
 line was read (`kvm.py`).
 """
@@ -32,11 +33,16 @@ from cmdkit import Stop  # noqa: E402
 from common import paths, write_json_atomic  # noqa: E402
 
 SCHEMA = "deep-qa/device@1"
-BACKENDS = ("local-kvm", "remote-kvm")
+BACKENDS = ("local-kvm", "remote-kvm", "mac-ssh")
+REMOTE_BACKENDS = ("remote-kvm", "mac-ssh")                                 # the backends whose device is on a machine reached over ssh
 APIS = (35, 34)
-SSH_SOURCES = ("DEEP_QA_KVM_SSH", "lease")
+IOS_MAJORS = range(15, 100)                                                 # the major version of an iOS runtime
+SSH_SOURCES = ("DEEP_QA_KVM_SSH", "DEEP_QA_MAC_SSH", "lease")
+SSH_SOURCE_OF = {"remote-kvm": ("DEEP_QA_KVM_SSH", "lease"), "mac-ssh": ("DEEP_QA_MAC_SSH", "lease")}
 SERIAL_RE = re.compile(r"emulator-[0-9]+", re.ASCII)                       # an emulator of the run: never a phone, never a network address
 APP_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+", re.ASCII)
+BUNDLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*(?:\.[A-Za-z0-9-]+)+", re.ASCII)           # an iOS bundle id: reverse-DNS, letters, digits, hyphens and dots
+UDID_RE = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
 LEASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)       # as lease.py names its ids
 MAX_PID = 4194304
 FILE_NAME = "device.json"
@@ -69,10 +75,10 @@ def _pid(value: object, what: str) -> int:
 @dataclass
 class Device:
     backend: str
-    serial: str
-    api: int
-    adb_server: int                      # the loopback port of the adb server the client talks to (5037; remote-kvm forwards it)
-    app: str                             # the package of the scope's app target
+    serial: Optional[str]                # `emulator-<n>`; None for an iOS simulator (it has no adb)
+    api: int                             # the Android API level; for mac-ssh the major version of the iOS runtime
+    adb_server: Optional[int]            # the loopback port of the adb server the client talks to (5037; remote-kvm forwards it); None for mac-ssh
+    app: str                             # the package of the scope's Android app target, or the bundle id of its iOS app
     ssh: Optional[str]                   # where the host comes from, never the host itself
     lease: Optional[str]
     tunnels: List[int]                   # process ids of the ssh tunnel, each checked against /proc before a kill
@@ -85,18 +91,35 @@ class Device:
     def __post_init__(self) -> None:
         if self.backend not in BACKENDS:
             raise ValueError("backend is one of %s" % ", ".join(BACKENDS))
-        check_serial(self.serial)
-        if isinstance(self.api, bool) or self.api not in APIS:
-            raise ValueError("api is one of %s" % ", ".join(str(a) for a in APIS))
-        _port(self.adb_server, "adb_server")
-        if not isinstance(self.app, str) or APP_RE.fullmatch(self.app) is None:
-            raise ValueError("app is an Android package name")
+        ios = self.backend == "mac-ssh"
+        if ios:
+            if self.serial is not None or self.adb_server is not None:
+                raise ValueError("an iOS simulator has no adb serial and no adb server")
+            if isinstance(self.api, bool) or not isinstance(self.api, int) or self.api not in IOS_MAJORS:
+                raise ValueError("api is the major version of an iOS runtime")
+            if not isinstance(self.app, str) or BUNDLE_RE.fullmatch(self.app) is None:
+                raise ValueError("app is an iOS bundle id")
+            if not isinstance(self.udid, str) or UDID_RE.fullmatch(self.udid) is None:
+                raise ValueError("an iOS simulator is named by its UDID")
+            if self.snapshot or self.adb_started or self.emulator_pid is not None:
+                raise ValueError("an iOS simulator has no snapshot, no adb server of ours and no emulator process")
+        else:
+            check_serial(self.serial)
+            if isinstance(self.api, bool) or self.api not in APIS:
+                raise ValueError("api is one of %s" % ", ".join(str(a) for a in APIS))
+            _port(self.adb_server, "adb_server")
+            if not isinstance(self.app, str) or APP_RE.fullmatch(self.app) is None:
+                raise ValueError("app is an Android package name")
+            if self.udid is not None:
+                raise ValueError("a simulator id belongs to an iOS device")
         if self.ssh not in (None,) + SSH_SOURCES:
             raise ValueError("ssh names where the host comes from")
         if self.lease is not None and (not isinstance(self.lease, str) or LEASE_ID_RE.fullmatch(self.lease) is None):
             raise ValueError("lease is a lease id")
-        if (self.backend == "remote-kvm") != (self.ssh is not None):
-            raise ValueError("only remote-kvm has an ssh source")
+        if (self.backend in REMOTE_BACKENDS) != (self.ssh is not None):
+            raise ValueError("only a remote backend has an ssh source")
+        if self.ssh is not None and self.ssh not in SSH_SOURCE_OF[self.backend]:
+            raise ValueError("this backend does not take that ssh source")
         if (self.ssh == "lease") != (self.lease is not None):
             raise ValueError("a lease id goes with the lease source and nothing else")
         if not isinstance(self.tunnels, list) or len(self.tunnels) > 4:
@@ -104,8 +127,6 @@ class Device:
         self.tunnels = [_pid(p, "a tunnel") for p in self.tunnels]
         if self.emulator_pid is not None:
             _pid(self.emulator_pid, "emulator_pid")
-        if self.udid is not None and (not isinstance(self.udid, str) or re.fullmatch(r"[A-Za-z0-9-]{1,64}", self.udid, re.ASCII) is None):
-            raise ValueError("udid is a simulator id")
         if not isinstance(self.ports, list) or len(self.ports) > 64:
             raise ValueError("ports is a list of ports")
         self.ports = [_port(p, "a forwarded port") for p in self.ports]
@@ -141,6 +162,26 @@ def android_app(root: Path, choice: Optional[str]) -> str:
     if len(apps) > 1:
         raise Stop(2, "the scope has several android app targets: choose one with --app TARGET_ID")
     return apps[0].match
+
+
+def ios_app(root: Path, choice: Optional[str]) -> str:
+    """The bundle id of the scope's iOS app target: the only one, or the one whose target id `--app` names (`device.py up --backend mac-ssh`, `build_app.py build-ios-simulator`)."""
+    scope = cmdkit.need_scope(root)
+    apps = [t for t in scope.targets if t.kind == "app" and t.platform == "ios"]
+    if not apps:
+        raise Stop(4, "the scope has no ios app target: add one (kind: app, platform: ios) before a simulator is started")
+    if choice is not None:
+        found = [t for t in apps if t.id == choice]
+        if not found:
+            raise Stop(2, "--app names no ios app target of the scope")
+        chosen = found[0].match
+    elif len(apps) > 1:
+        raise Stop(2, "the scope has several ios app targets: choose one with --app TARGET_ID")
+    else:
+        chosen = apps[0].match
+    if BUNDLE_RE.fullmatch(chosen) is None:
+        raise Stop(4, "the scope's ios app is not a bundle id (letters, digits, hyphens and dots)")
+    return chosen
 
 
 def file_path(root: Path, run_id: str) -> Path:

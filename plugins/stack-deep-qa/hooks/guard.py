@@ -4,7 +4,7 @@
 It denies a scanner that is started outside the guard (`qa_guard.py run ... -- <tool>` is the only
 sanctioned way) and asks the human before a change to the QA scope, an approval, a run's ledger, the cached ownership
 proof or the rate-limit buckets, before a `--yes` that installs, downloads or writes into the project, and before a browser driver that is
-started outside the guard in a project under test. The mobile developer tools (`adb`, `emulator`, `maestro`, the mitmproxy family) and an `ssh` with a
+started outside the guard in a project under test. The mobile developer tools (`adb`, `emulator`, `xcrun`, `maestro`, the mitmproxy family) and an `ssh` with a
 tunnel option are asked about in the same place and never denied; writes to `.deep-qa/leases.json` and `.deep-qa/leases/` ask everywhere, and so does
 `lease.py create --yes`; so does any command word whose path names the state-home folder of the lease key files (`deep-qa`, then `leases`, or `deep-qa` itself under `state`), for a read as well as a write.
 It reads command text only. It is a defence against the agent's own mistakes and against injected
@@ -72,7 +72,7 @@ ATTACK_TOOLS: FrozenSet[str] = frozenset((
     "shannon", "k6", "hydra", "msfconsole", "wfuzz", "dirb", "slowhttptest", "siege", "vegeta", "locust", "wrk"))
 # The developer tools of the mobile half. With `ATTACK_TOOLS` they must equal `set(tools.TOOL_MIN_CLASS)` (a test holds them to that). They are
 # ordinary work in other projects, so the hook never denies them: it asks about one only where a browser driver is asked about, in a project under test.
-DEV_TOOLS: FrozenSet[str] = frozenset(("adb", "emulator", "maestro", "mitmproxy", "mitmdump", "mitmweb"))
+DEV_TOOLS: FrozenSet[str] = frozenset(("adb", "emulator", "xcrun", "maestro", "mitmproxy", "mitmdump", "mitmweb"))
 # Must equal `tools.AMBIGUOUS_NAMES`: scanner names that are also ordinary words; text that only mentions one asks nothing.
 AMBIGUOUS_NAMES: FrozenSet[str] = frozenset((
     "st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator"))
@@ -88,7 +88,7 @@ UNREADABLE_MESSAGE = ("stack-deep-qa: could not read this command; confirm it do
 CONSENT_MESSAGE = ("stack-deep-qa: --yes is the human's consent to install, download or write into the project; "
                    "the human confirms it.")
 DRIVER_MESSAGE = "stack-deep-qa: drive the browser through qa_guard.py run, so scope, rate limit and ledger apply."
-DEVICE_MESSAGE = "stack-deep-qa: run adb, maestro, the emulator or mitmproxy on the app through qa_guard.py run, so scope, rate limit and ledger apply."
+DEVICE_MESSAGE = "stack-deep-qa: run adb, xcrun simctl, maestro, the emulator or mitmproxy on the app through qa_guard.py run, so scope, rate limit and ledger apply."
 TUNNEL_MESSAGE = "stack-deep-qa: this ssh command opens a tunnel or runs a local command; only the human confirms it."
 LEASE_KEY_MESSAGE = "stack-deep-qa: this command names the folder of the lease key files; only lease.py handles them, and the human confirms anything else."
 TOO_LONG_MESSAGE = "stack-deep-qa: this command is too long to read; confirm it does not run a scanner around the guard."
@@ -1908,7 +1908,7 @@ _EMULATOR_PROGRAM_RE = re.compile(r"emulator(?:64)?(?:-[A-Za-z][A-Za-z0-9_.-]*)?
 
 
 def _runs_dev_tool(p: _Peel) -> bool:
-    """Whether a segment runs `adb`, `emulator` (or another emulator binary: `emulator-headless`, `qemu-system-...`), `maestro`, `mitmproxy`, `mitmdump` or `mitmweb` (by its
+    """Whether a segment runs `adb`, `xcrun`, `emulator` (or another emulator binary: `emulator-headless`, `qemu-system-...`), `maestro`, `mitmproxy`, `mitmdump` or `mitmweb` (by its
     program, or the image of a container)."""
     return (p.name in DEV_TOOLS or p.image in DEV_TOOLS or p.dev_name
             or (p.name is not None and _EMULATOR_PROGRAM_RE.fullmatch(p.name) is not None))

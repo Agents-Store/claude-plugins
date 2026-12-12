@@ -20,7 +20,7 @@ BRIEF_TABLE = {
         "strix", "shannon", "hydra", "msfconsole")},
     **{t: "load" for t in ("k6", "slowhttptest", "siege", "vegeta", "locust", "wrk")},
     # plan 4, task 6: the developer tools of the mobile half
-    "adb": "observe", "emulator": "observe", "maestro": "mutate",
+    "adb": "observe", "emulator": "observe", "xcrun": "observe", "maestro": "mutate",
     **{t: "observe" for t in ("mitmproxy", "mitmdump", "mitmweb")},
 }
 
@@ -708,6 +708,53 @@ class DockerArgvIsReadByTheGuard(unittest.TestCase):                           #
         argv = self.argv("debian-slim", ["/tools/cats/cats", "-c", "x", "-s", "http://127.0.0.1:1"], entrypoint=None)
         self.assertEqual(tool_of(argv), "cats")
         self.assertEqual(required_class(argv), "active-scan")
+
+
+class XcrunClasses(unittest.TestCase):                                          # plan 4, task 15: `xcrun simctl` on a Mac
+    U = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+    V = "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"
+    OBSERVE = (["simctl", "list"], ["simctl", "list", "devices", "available", "-j"], ["simctl", "list", "runtimes", "--json"], ["simctl", "list", "devices", U],
+               ["simctl", "bootstatus", U], ["simctl", "bootstatus", U, "-d"], ["simctl", "io", U, "screenshot", "/tmp/s.png"],
+               ["simctl", "io", U, "screenshot", "--type=png", "/tmp/s.png"], ["simctl"], [])
+    MUTATE = (["simctl", "install", U, "/tmp/App.app"], ["simctl", "launch", U, "com.example.shop"], ["simctl", "openurl", U, "https://shop.example.test"],
+              ["simctl", "terminate", U, "com.example.shop"], ["simctl", "uninstall", U, "com.example.shop"], ["simctl", "keychain", U, "reset"],
+              ["simctl", "boot", U], ["simctl", "shutdown", U], ["simctl", "shutdown", "all"], ["simctl", "erase", "all"], ["simctl", "delete", "unavailable"],
+              ["simctl", "create", "x", "y", "z"], ["simctl", "spawn", U, "sh"], ["simctl", "privacy", U, "grant", "all", "com.example.shop"], ["simctl", "frobnicate"],
+              ["simctl", "bootstatus", U, "-b"], ["simctl", "bootstatus", "booted"], ["simctl", "bootstatus"], ["simctl", "bootstatus", U, "-d", "x"],
+              ["simctl", "io", U, "recordVideo", "/tmp/v.mp4"], ["simctl", "io", "booted", "screenshot", "/tmp/s.png"], ["simctl", "io", U, "screenshot"],
+              ["simctl", "io", U, "screenshot", "--evil=x y", "/tmp/s.png"], ["simctl", "io", U, "screenshot", "-o", "/tmp/s.png"],
+              ["simctl", "list", "devices", "booted;rm"], ["simctl", "list", "-x"], ["simctl", "list", "devices", "iPhone"],
+              ["xcodebuild", "-version"], ["swift", "build"], ["--sdk", "iphonesimulator", "--show-sdk-path"], ["-v", "simctl", "list"], ["simctl", "list", ";", "x"],
+              ["simctl", "list", "|", "sh"], ["simctl", "list", "$", "x"], ["SIMCTL", "list"])
+
+    def test_xcrun_class_table(self):
+        for words in self.OBSERVE:
+            self.assertEqual(tools.xcrun_class(words), "observe", words)
+        for words in self.MUTATE:
+            self.assertEqual(tools.xcrun_class(words), "mutate", words)
+
+    def test_required_class_reads_the_simctl_subcommand_whatever_stands_before_or_around_it(self):
+        cases = {("xcrun", "simctl", "list", "devices", "available", "-j"): "observe", ("xcrun", "simctl", "install", self.U, "/x/App.app"): "mutate",
+                 ("env", "A=1", "xcrun", "simctl", "uninstall", self.U, "a.b"): "mutate", ("timeout", "30", "xcrun", "simctl", "list"): "observe",
+                 ("/usr/bin/xcrun", "simctl", "launch", self.U, "a.b"): "mutate", ("xcrun",): "observe", ("xcrun", "xcodebuild"): "mutate",
+                 ("ssh", "-F", "c", "--", "a", "xcrun simctl install %s /x/App.app" % self.U): "mutate",
+                 ("ssh", "-F", "c", "--", "a", "/bin/sh -c 'xcrun simctl install %s /x/App.app'" % self.U): "mutate",
+                 ("ssh", "-F", "c", "--", "a", "/bin/sh -c 'xcrun simctl list devices available -j'"): "observe",
+                 ("ssh", "-F", "c", "--", "a", "/bin/sh -c 'xcrun simctl list devices;xcrun simctl erase all'"): "mutate",
+                 ("ssh", "-F", "c", "--", "a", "true;'xcrun' simctl uninstall %s a.b" % self.U): "mutate", ("ssh", "-F", "c", "--", "a", "echo $(xcrun simctl erase all)"): "mutate",
+                 ("ssh", "-F", "c", "--", "a", "xcrun simctl list|sh"): "mutate", ("xargs", "xcrun", "simctl", "erase"): "mutate",
+                 ("find", ".", "-exec", "xcrun", "simctl", "erase", "all", ";"): "mutate", ("sh", "-c", "xcrun simctl list"): "observe",
+                 ("cat", "xcrun.log"): None, ("echo", "xcrun"): "observe"}
+        for words, wanted in cases.items():
+            self.assertEqual(tools.required_class(list(words)), wanted, words)
+        self.assertEqual(tools.required_class(["nuclei", "-u", "x", "xcrun", "simctl", "list"]), "active-scan")        # the strictest still wins
+        self.assertEqual(tools.required_class(["xcrun", "simctl", "erase", "all", ";", "k6"]), "mixed")
+
+    def test_a_guarded_simctl_command_declares_what_the_guard_reads(self):                # the class a wrapper passes to the guard is the one `required_class` gives
+        for words in self.OBSERVE[:7]:
+            self.assertEqual(tools.required_class(["xcrun"] + list(words)), "observe", words)
+        for words in self.MUTATE[:6]:
+            self.assertEqual(tools.required_class(["xcrun"] + list(words)), "mutate", words)
 
 
 class AdbClasses(unittest.TestCase):                                            # plan 4, task 6

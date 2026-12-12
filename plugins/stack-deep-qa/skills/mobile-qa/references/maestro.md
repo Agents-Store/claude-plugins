@@ -1,5 +1,8 @@
 # Maestro flows
 
+(On an iOS simulator Maestro runs on the Mac: `maestro_cmd.py test --where mac`, see [ios-mac.md](ios-mac.md). The flow rules below hold there as well; the adb, logcat and
+device-lost parts are Android's.)
+
 `maestro_cmd.py` (`scripts/maestro_cmd.py`) installs the run's APK on its device, reads a flow and runs it with the pinned Maestro. `mobile_results.py`
 turns what the run left behind into `MOB-` finding candidates. A passing flow gives no finding. A failed assertion is a candidate, never a healed one:
 the agent may adjust a locator or a wait in a flow, and the assertion stays as it is.

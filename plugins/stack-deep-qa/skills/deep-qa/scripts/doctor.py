@@ -57,10 +57,12 @@ SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": 
             "cli": "cli-qa", "telegram": "telegram-qa", "security-static": "security-qa", "security-dynamic": "security-qa"}
 MAX_MISSING_TOOLS = 10
 CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "gateway_isolation", "zap", "nuclei",
-             "dalfox", "egress", "mobile_toolchain", "adb", "android_sdk", "android_build", "aapt2", "maestro", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
+             "dalfox", "egress", "mobile_toolchain", "adb", "android_sdk", "android_build", "aapt2", "maestro", "kvm", "disk", "memory", "mac_ssh", "mac_ios", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
              "leases_remote", "scrub")
 # the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
 DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
+MAC_IOS_COMMAND = "/bin/sh -c 'xcrun simctl list devices available -j'"       # one `/bin/sh -c` with a single quoted string: the login shell of a Mac is zsh, which does not split an unquoted variable
+IOS_RUNTIME_PREFIX = "com.apple.CoreSimulator.SimRuntime.iOS-"
 KVM_CODE, EMULATOR_CODE = 11, 12                         # the exit codes of the host check below, as `kvm.py` (mobile-qa) uses them
 PROBE_LEFT = ": remove it with docker network rm"       # ends the gateway row when only the probe's removal failed
 FIREFOX_BINARY = "firefox-esr"
@@ -426,6 +428,44 @@ def _kvm_adb_check(environ: Mapping[str, str], runner: Runner, probe: bool, lock
     return _check("fail", "the host could not be checked over ssh (exit %d)" % code)
 
 
+def _simulator_counts(text: str) -> Tuple[int, int]:
+    """`(iOS runtimes with a simulator, iPhone simulators)` in the JSON of `xcrun simctl list devices available -j`: a mapping keyed by runtime identifier (under `devices` in the real output).
+    Only these two numbers leave this function; (0, 0) for text that is no such list."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return 0, 0
+    mapping = data.get("devices") if isinstance(data, dict) and isinstance(data.get("devices"), dict) else data
+    if not isinstance(mapping, dict):
+        return 0, 0
+    runtimes = iphones = 0
+    for runtime, devices in mapping.items():
+        if not isinstance(runtime, str) or not runtime.startswith(IOS_RUNTIME_PREFIX) or not isinstance(devices, list) or not devices:
+            continue
+        runtimes += 1
+        iphones += sum(1 for d in devices if isinstance(d, dict) and isinstance(d.get("name"), str) and d["name"].startswith("iPhone") and d.get("isAvailable") is not False)
+    return runtimes, iphones
+
+
+def _mac_ios_check(environ: Mapping[str, str], runner: Runner, probe: bool) -> Check:
+    """The Mac in `DEEP_QA_MAC_SSH` as a simulator host: with `--probe`, `xcrun simctl list devices available -j` is run there (as `/bin/sh -c '...'`, whatever the login shell is) and only
+    the number of iOS runtimes and iPhone simulators is reported, never ssh's text, the Mac or its login."""
+    value = _value(environ, ENV_MAC)
+    if not value:
+        return _check("missing", "%s not set" % ENV_MAC)
+    if not probe:
+        return _check("ok", "set, not probed (use --probe)")
+    code, out = runner(probe_argv(value, MAC_IOS_COMMAND))
+    if code != 0:
+        return _check("fail", "the Mac could not be asked for its simulators over ssh (exit %d)" % code)
+    runtimes, iphones = _simulator_counts(out)
+    if runtimes == 0:
+        return _check("fail", "the Mac has no iOS simulator runtime (xcodebuild -downloadPlatform iOS there, or its output could not be read)")
+    if iphones == 0:
+        return _check("fail", "the Mac has an iOS runtime but no iPhone simulator for it")
+    return _check("ok", "Mac ready: %d iOS runtime(s) and %d iPhone simulator(s) available" % (runtimes, iphones))
+
+
 def _gateway_check(which: Callable[[str], Optional[str]], runner: Runner, environ: Mapping[str, str]) -> Check:
     """Whether this engine can create the internal network with an isolated gateway that every scanner joins: the sandbox's own
     probe (`sandbox.probe_gateway_isolation`), on a network named for this process and labelled `unscoped`, removed at once.
@@ -757,6 +797,7 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "disk": _disk_check(host),
         "memory": _memory_check(host),
         "mac_ssh": _ssh_check(ENV_MAC, environ, runner, probe),
+        "mac_ios": _mac_ios_check(environ, runner, probe),
         "kvm_ssh": _ssh_check(ENV_KVM, environ, runner, probe),
         "kvm_adb": _kvm_adb_check(environ, runner, probe, lock),
         "scaleway": _scaleway_check(environ),
@@ -808,7 +849,7 @@ def _android(checks: dict, configured: Callable[[str], bool]) -> dict:
 
 def _ios(configured: Callable[[str], bool]) -> dict:
     backends = ["static"]
-    if configured("mac_ssh"):
+    if configured("mac_ssh") and configured("mac_ios"):
         backends.append("mac-ssh")
     if configured("scaleway"):
         backends.append("mac-ssh (lease)")
@@ -854,7 +895,7 @@ def _security_dynamic(checks: dict) -> dict:
 
 def capabilities(checks: dict, environ: Mapping[str, str], skills_dir: Path) -> dict:
     """The surfaces this machine can test, derived from `checks`; `environ` says which remote hosts are configured."""
-    env_of = {"mac_ssh": ENV_MAC, "kvm_ssh": ENV_KVM}
+    env_of = {"mac_ssh": ENV_MAC, "mac_ios": ENV_MAC, "kvm_ssh": ENV_KVM}
 
     def configured(name: str) -> bool:
         if name == "scaleway":

@@ -1,4 +1,8 @@
-"""Maestro flows on the run's device: install the APK, check a flow, run flows. `maestro_cmd.py install`, `check` and `test`.
+"""Maestro flows on the run's device: install the APK, check a flow, run flows. `maestro_cmd.py install`, `check` and `test`. On an iOS simulator (`device.py up --backend mac-ssh`) the same three
+commands act on the Mac: `install` puts the `.app` that `build_app.py build-ios-simulator` left there onto the simulator (`simctl install`, after its bundle id was read again on the Mac), and `test
+[--where mac]` runs the pinned darwin-arm64 Maestro ON THE MAC against the simulator's UDID (`maestro --device <udid> test ...`, a checked private copy of the flows shipped to a folder of the Mac,
+the role's values in a mode-0600 file there that is sourced and removed, never on a command line), then fetches the JUnit report and the artifacts back (`macssh.safe_untar`) and removes the folder.
+A custom-scheme `openLink` is refused on iOS (no Info.plist is imported into the app model), and the on-device driver of an iOS run is not stopped by name (UNVERIFIED: Task 16).
 
 Every command that touches the app goes through `qa_guard.py run --target app:<package> --surface android --class <class>`: the install and the
 logcat capture through `adbtool.guarded` (the class is the guard's own: `mutate` and `observe`), the Maestro run through the guard at class `mutate`
@@ -36,6 +40,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import time
@@ -59,6 +64,7 @@ from common import paths, write_json_atomic  # noqa: E402
 import devstate  # noqa: E402
 from devstate import Device, DeviceStateError  # noqa: E402
 import kvm  # noqa: E402
+import macssh  # noqa: E402
 import mobile_results  # noqa: E402
 from masking import plain_text  # noqa: E402
 import provision  # noqa: E402
@@ -67,6 +73,7 @@ import secrets_scrub  # noqa: E402
 from scope import TargetError, match_targets  # noqa: E402
 
 SURFACE = "android"
+IOS_SURFACE = macssh.SURFACE
 TOOL = "maestro"
 DRY_SCHEMA = "deep-qa/maestro-dry-run@1"
 FOLDER = ("mobile", "maestro")
@@ -86,6 +93,7 @@ ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
 TELEMETRY = ("DO_NOT_TRACK", "MAESTRO_CLI_NO_ANALYTICS", "MAESTRO_DISABLE_UPDATE_CHECK", "MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED")
 RESERVED_ROLE_FIELDS = ("cli_", "disable_", "driver_")          # `MAESTRO_CLI_*`, `MAESTRO_DISABLE_*` and `MAESTRO_DRIVER_*` are Maestro's own switches
 DRIVER_HINT = "try an API 34 emulator: device.py up --api 34"
+IOS_DRIVER_HINT = "check the Mac: the Xcode licence and first-launch tasks (xcodebuild -runFirstLaunch), Java 17, the pinned Maestro and a booted simulator (Maestro builds its iOS driver on first use)"
 LOST_HINT = "check the device (device.py status; device.py down then up if it does not answer) and run the flow once more through the guard; the plugin never re-runs it itself: the failure is the infrastructure's, never a finding"
 DRIVER_PACKAGES = ("dev.mobile.maestro", "dev.mobile.maestro.test")     # Maestro's on-device driver and its instrumentation: still running after a run (live, Task 14)
 STOP_TIMEOUT_S = 60.0
@@ -549,6 +557,8 @@ def _need_device(root: Path, run_id: str) -> Device:
 def _need_tunnel(dev: Device) -> None:
     if dev.backend == "remote-kvm" and not kvm.tunnel_alive(dev.tunnels):
         raise Stop(4, "the ssh tunnel to the host is not running: without it adb and Maestro would reach a server of their own here; run device.py down, then up again")
+    if dev.backend == "mac-ssh" and dev.ports and not macssh.tunnel_alive(dev.tunnels):
+        raise Stop(4, "the ssh tunnel to the Mac is not running: the simulator would not reach the sandbox; run device.py down, then up again")
 
 
 def _dry(commands: List[List[str]]) -> int:
@@ -565,9 +575,50 @@ def _remove(path: Path) -> None:
 
 # ---------------------------------------------------------------- install
 
+def _ios_build_record(run_dir: Path, run_id: str, dev: Device) -> Dict[str, Any]:
+    """`mobile/ios-build.json` of this run: its bundle id is the device's app, and the place of the `.app` on the Mac is this run's own folder (nothing else is ever installed)."""
+    try:
+        record = common.read_json(run_dir / build_app.FOLDER / build_app.IOS_RESULT_FILE, None)
+    except ValueError:
+        raise Stop(5, "mobile/%s is not valid JSON" % build_app.IOS_RESULT_FILE)
+    if not isinstance(record, dict) or record.get("schema") != build_app.IOS_SCHEMA:
+        raise Stop(4, "this run has no simulator build: run build_app.py build-ios-simulator first")
+    place = record.get("app_on_mac")
+    folder = macssh.FOLDER % run_id
+    if not isinstance(place, str) or not place.startswith(folder + "/") or build_app._APP_NAME_RE.fullmatch(place[len(folder) + 1:]) is None:
+        raise Stop(5, "mobile/%s names a place that is not this run's folder on the Mac" % build_app.IOS_RESULT_FILE)
+    if record.get("bundle_id") != dev.app:
+        raise Stop(4, "the simulator build is of another app than the device's: nothing was installed")
+    return record
+
+
+def _install_ios(args: argparse.Namespace, root: Path, run_dir: Path, dev: Device, environ: Mapping[str, str]) -> int:
+    if args.apk is not None:
+        raise Stop(2, "--apk is Android's: the app of an iOS run is the one build_app.py build-ios-simulator left on the Mac")
+    record = _ios_build_record(run_dir, args.run, dev)
+    place = str(record["app_on_mac"])
+    host, config = macssh.mac_of(root, args.run, dev, environ)
+    step = macssh.simctl_argv("install", str(dev.udid), place)
+    command = macssh.guarded_argv(root, args.run, dev, host, config, step, timeout=INSTALL_TIMEOUT_S)
+    if args.dry_run:
+        return _dry([command])
+    _need_tunnel(dev)
+    code, out = macssh.remote_run(host, ["plutil", "-extract", "CFBundleIdentifier", "raw", "-o", "-", place + "/Info.plist"], environ, 60.0, config)      # the bundle id is read again, on the Mac, before anything is installed
+    if code != 0 or out.strip() != dev.app:
+        raise Stop(4, "the app on the Mac is not of the scope's app %s (plutil exit %d): nothing was installed" % (dev.app, code))
+    code, out, err = kvm.run(command, macssh.ssh_env(environ), INSTALL_TIMEOUT_S)
+    sys.stdout.write(secrets_scrub.scrub(out))
+    sys.stderr.write(secrets_scrub.scrub(err))
+    if code == 0:
+        cmdkit.ledger_note(root, args.run, {"install": dev.app, "sha256": record.get("sha256"), "source": "build"}, surface=IOS_SURFACE)
+    return code
+
+
 def cmd_install(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = cmdkit.need_run(root, args.run)
     dev = _need_device(root, args.run)
+    if dev.backend == "mac-ssh":
+        return _install_ios(args, root, run_dir, dev, environ)
     lock = cmdkit.lock_or_stop()
     tc = build_app.toolchain(environ, lock)
     env = build_app.build_env(environ, tc)
@@ -764,7 +815,11 @@ def log_text(out: Path) -> str:
 def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = cmdkit.need_run(root, args.run)
     dev = _need_device(root, args.run)
+    if args.where is not None and dev.backend != "mac-ssh":
+        raise Stop(2, "--where mac runs Maestro on the Mac of an iOS simulator (device.py up --backend mac-ssh); an Android device runs it here")
     lock = cmdkit.lock_or_stop()
+    if dev.backend == "mac-ssh":
+        return _test_on_mac(args, root, environ, run_dir, dev, lock)
     tags = args.include_tags
     if tags is not None and _TAGS.fullmatch(tags) is None:
         raise Stop(2, "--include-tags is a comma-separated list of tags of letters, digits, '.', '_' and '-'")
@@ -829,6 +884,145 @@ def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         note_fields={"hint": "driver-start"} if driver else {"hint": "device-lost"} if lost else None)
 
 
+# ---------------------------------------------------------------- test on the Mac (an iOS simulator)
+
+MAC_TOOLS_TIMEOUT_S = 120.0
+FETCH_TIMEOUT_S = 600.0
+FETCH_NAME = ".fetched.tar"
+
+
+def mac_paths(run_id: str, number: int) -> Dict[str, str]:
+    """Where a Maestro run lives on the Mac, relative to the login's home: its folder, the flows copy, the report, the artifacts, the debug output and the environment file."""
+    folder = macssh.MAESTRO_FOLDER % (run_id, number)
+    return {"folder": folder, "flows": folder + "/flows", "report": folder + "/" + mobile_results.REPORT_FILE, "artifacts": folder + "/artifacts", "debug": folder + "/debug",
+            "env": folder + "/env.sh"}
+
+
+def mac_test_argv(maestro: str, dev: Device, where: Mapping[str, str], flow_name: Optional[str], tags: Optional[str]) -> List[str]:
+    """`maestro --device <udid> test --format junit ...` for the Mac: the global `--device` (the simulator's UDID) goes before `test`, every path is the Mac's, no `-e`, no `--analyze`."""
+    argv = [maestro, "--device", str(dev.udid), "test", "--format", "junit", "--output", where["report"], "--test-output-dir", where["artifacts"], "--debug-output", where["debug"]]
+    if tags is not None:
+        argv += ["--include-tags", tags]
+    return argv + [where["flows"] + ("/" + flow_name if flow_name else "")]
+
+
+def mac_command(maestro: str, dev: Device, where: Mapping[str, str], flow_name: Optional[str], tags: Optional[str]) -> str:
+    """The line of the remote command: the environment file is sourced (the pinned JDK, the telemetry switches and the role's values), then Maestro replaces the shell."""
+    return ". ./%s && exec %s" % (shlex.quote(where["env"]), macssh.sh_line(mac_test_argv(maestro, dev, where, flow_name, tags)))
+
+
+def mac_maestro_path(lock: dict) -> str:
+    """The pinned darwin-arm64 `maestro` as it sits under the login's home on the Mac, relative to that home."""
+    env = macssh.tools_env(lock)
+    return env["MAESTRO"].replace(kvm.HOME_MARK + "/", "")
+
+
+def mac_env_text(lock: dict, values: Mapping[str, str]) -> str:
+    """The environment file of a run on the Mac (mode 0600 there): `JAVA_HOME` of the pinned JDK 17, `PATH`, the telemetry switches of `TELEMETRY` and the role's `MAESTRO_<NAME>` values, each one
+    `export NAME='value'`. A value holds no line break (`role_env` refuses one)."""
+    java = macssh.tools_env(lock)["JAVA_HOME"].replace(kvm.HOME_MARK, "$HOME")
+    lines = ['export JAVA_HOME="%s"' % java, 'export PATH="$JAVA_HOME/bin:%s"' % build_app.MAC_PATH]
+    lines += ["export %s=%s" % (name, shlex.quote(provision.TELEMETRY_OFF[name])) for name in TELEMETRY]
+    lines += ["export %s=%s" % (name, shlex.quote(value)) for name, value in sorted(values.items())]
+    return "\n".join(lines) + "\n"
+
+
+def _mac_ship(root: Path, host, config, environ: Mapping[str, str], where: Mapping[str, str], copy: Path, env_text: str) -> None:
+    """The run's folder on the Mac (mode 0700), the environment file in it (mode 0600, written from standard input) and a tar of the checked copy of the flows."""
+    line = "umask 077 && mkdir -m 0700 -- %s && mkdir -m 0700 -- %s && cat > %s" % (shlex.quote(where["folder"]), shlex.quote(where["flows"]), shlex.quote(where["env"]))
+    code, _out, _err = kvm.run(macssh.ssh_argv(host, config, macssh.sh_command_line(line)), macssh.ssh_env(environ), MAC_TOOLS_TIMEOUT_S, env_text)
+    if code != 0:
+        raise macssh.ssh_failure("making the run's folder on the Mac", code)
+    remote = macssh.sh_command(["tar", "-x", "--no-same-owner", "-f", "-", "-C", where["flows"]])
+    code, message = build_app.PIPE(["tar", "-c", "-f", "-", "-C", str(copy), "."], macssh.ssh_argv(host, config, remote), macssh.ssh_env(environ), str(root), build_app.COPY_TIMEOUT_S)
+    if code != 0:
+        raise Stop(124 if code == 124 else 4, "copying the flows to the Mac failed: %s" % message)
+
+
+def _mac_fetch(host, config, environ: Mapping[str, str], where: Mapping[str, str], out: Path) -> bool:
+    """The report, the artifacts and the debug output of the run, as one tar of the Mac's run folder (the flows and the environment file left out), unpacked into `out` by `macssh.safe_untar`.
+    False when nothing could be fetched or unpacked."""
+    remote = macssh.sh_command(["tar", "-c", "-f", "-", "--exclude", "./env.sh", "--exclude", "./flows", "-C", where["folder"], "."])
+    target = out / FETCH_NAME
+    code = build_app.FETCH(macssh.ssh_argv(host, config, remote), target, macssh.ssh_env(environ), FETCH_TIMEOUT_S)
+    try:
+        if code != 0:
+            return False
+        macssh.safe_untar(target, out)
+        return True
+    except (Stop, OSError, ValueError):
+        cmdkit.warn("what the Mac holds of the run could not be fetched safely: the report may be missing")
+        return False
+    finally:
+        _remove(target)
+
+
+def _mac_remove(host, config, environ: Mapping[str, str], where: Mapping[str, str]) -> None:
+    code, _out = macssh.remote_run(host, ["rm", "-rf", "--", where["folder"]], environ, 60.0, config)
+    if code != 0:
+        cmdkit.warn("the run's folder on the Mac (it holds the role's values) could not be removed (exit %d)" % code)
+
+
+def _test_on_mac(args: argparse.Namespace, root: Path, environ: Mapping[str, str], run_dir: Path, dev: Device, lock: dict) -> int:
+    tags = args.include_tags
+    if tags is not None and _TAGS.fullmatch(tags) is None:
+        raise Stop(2, "--include-tags is a comma-separated list of tags of letters, digits, '.', '_' and '-'")
+    scope, app = cmdkit.need_scope(root), dev.app
+    values = role_env(scope, args.role, environ) if args.role else {}
+    files, flow = _flow_files(root, args.flow)
+    host, config = macssh.mac_of(root, args.run, dev, environ)
+    maestro = mac_maestro_path(lock)
+    src = flow if flow.is_dir() else flow.parent
+    number, out = cmdkit.out_dir(run_dir.joinpath(*FOLDER), create=not args.dry_run)
+    where = mac_paths(args.run, number)
+    name = None if flow.is_dir() else flow.name
+    line = mac_command(maestro, dev, where, name, tags)
+    guarded = common.guarded(root, "app:" + dev.app, "mutate", args.run, IOS_SURFACE, TEST_TIMEOUT_S, macssh.ssh_argv(host, config, macssh.sh_command_line(line)))
+    if args.dry_run:
+        _check_flows(root, args.run, files, scope, app)
+        return _dry([guarded])
+    copy = out / FLOWS_COPY
+    os.chmod(str(out), 0o700)
+    os.mkdir(str(copy), 0o700)
+    snapshot = Snapshot(args.run, src, copy)
+    try:
+        results, typed = _check_flows(root, args.run, files, scope, app, snapshot.read)
+        _need_tunnel(dev)
+        snapshot.verify()
+    except BaseException:
+        shutil.rmtree(str(out), ignore_errors=True)
+        raise
+    write_json_atomic(out / mobile_results.TYPED_FILE, {"schema": mobile_results.TYPED_SCHEMA, "flows": typed})
+    raw = out / ".run.raw"
+    started = CLOCK()
+    sent = False
+    try:
+        sent = True                                                           # from here on the Mac holds a folder (and the role's values): it is removed whatever happens
+        _mac_ship(root, host, config, environ, where, copy, mac_env_text(lock, values))
+        code = RUN(guarded, macssh.ssh_env(environ), str(root), TEST_TIMEOUT_S, raw)
+        text = build_app.read_tail(raw, LOG_LIMIT)
+        fetched = _mac_fetch(host, config, environ, where, out)
+    finally:
+        _remove(raw)
+        if sent:
+            _mac_remove(host, config, environ, where)
+        mobile_results.purge_images(out)                                      # a picture of a flow that typed a role value is not kept on disk either
+    seconds = round(CLOCK() - started, 1)
+    report = out / mobile_results.REPORT_FILE
+    driver = _DRIVER_FAILURE.search(text) is not None and not report.is_file()
+    fact = "the Maestro driver did not start on the simulator (iOS %d)" % dev.api
+    hint = "%s: %s" % (fact, IOS_DRIVER_HINT)
+    if driver:
+        cmdkit.warn(hint)
+    return scanrun.finish(
+        root, args.run, tool=TOOL, label="Maestro", surface=IOS_SURFACE, folder=out, code=code, out=text, err="", seconds=seconds, ok_codes=(0, 1),
+        count=lambda: mobile_results.failed_count(report), reported=lambda folder, log: report.is_file(),
+        missing_text=(fact if driver else "no %s: Maestro did not reach its report%s" % (mobile_results.REPORT_FILE, "" if fetched else " (and nothing could be fetched from the Mac)")),
+        timeout_note="maestro timed out (exit 124, the budget was %d minutes)" % int(TEST_TIMEOUT_S // 60),
+        summary_extra={"flows": [r.name for r in results], "where": "mac", **({"hint": hint} if driver else {})},
+        note_fields={"hint": "driver-start"} if driver else None)
+
+
 # ---------------------------------------------------------------- command line
 
 def build_parser() -> argparse.ArgumentParser:
@@ -851,6 +1045,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--flow", required=True, metavar="FILE|DIR")
     p.add_argument("--include-tags", metavar="T", help="run only the flows with these tags (comma-separated)")
     p.add_argument("--role", metavar="NAME", help="pass this scope role's values to the flows as MAESTRO_<NAME> variables")
+    p.add_argument("--where", choices=("mac",), help="mac: run Maestro on the Mac of an iOS simulator (the default there); an Android device runs it here")
     p.add_argument("--dry-run", action="store_true", help="print the guarded commands and run none")
     return parser
 

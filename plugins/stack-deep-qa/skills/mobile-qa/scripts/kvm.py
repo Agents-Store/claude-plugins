@@ -292,7 +292,13 @@ class Host:
         lines += ["    IdentitiesOnly yes", "    IdentityAgent none", "    StrictHostKeyChecking accept-new", "    BatchMode yes", "    ConnectTimeout 15", "    ServerAliveInterval 30",
                   "    LogLevel ERROR"]
         lines += ["    " + words[1].replace("=", " ", 1) for words in zip(*[iter(sshopts.safe_options())] * 2)]
+        lines += ["    " + extra for extra in self.alias_extra()]
         return "\n".join(lines) + "\n"
+
+    def alias_extra(self) -> List[str]:
+        """Further lines of the alias block, each one validated by the subclass that adds it: none here. A Mac that is reached through a gateway needs a `ProxyCommand` line, and this is where
+        a Mac lease's host adds it (plan 4, Task 16); nothing in `Host` reads or writes one."""
+        return []
 
     def alias_command(self, config: str, remote: str) -> List[str]:
         """`ssh -F <config> -- <alias> <remote>`: a command-only call to a lease's machine whose command line holds neither its address nor its login."""
@@ -313,8 +319,9 @@ class Host:
             index += 1
         return ["ssh", "-G"] + options + ["--", self.target]
 
-    def tunnel(self, ports: Sequence[int]) -> List[str]:
-        forwards: List[str] = ["-L", forward(ADB_PORT)]
+    def tunnel(self, ports: Sequence[int], adb: bool = True) -> List[str]:
+        """The one `ssh -N`: this machine's adb port to the host's (`adb`, remote-kvm) and one `-R` per published sandbox port. A Mac has no adb server: `adb=False` keeps the `-R` forwards alone."""
+        forwards: List[str] = ["-L", forward(ADB_PORT)] if adb else []
         for port in ports:
             forwards += ["-R", forward(port)]
         return ["ssh", "-N"] + self.options + ["-o", "ExitOnForwardFailure=yes"] + forwards + ["--", self.target]
@@ -339,16 +346,19 @@ def _private_file(path: Path) -> None:
     os.chmod(str(path), 0o600)
 
 
-def host_from_env(root: Path, run_id: str, environ: Mapping[str, str]) -> Host:
-    value = (environ.get("DEEP_QA_KVM_SSH") or "").strip()
+def host_from_env(root: Path, run_id: str, environ: Mapping[str, str], variable: str = "DEEP_QA_KVM_SSH") -> Host:
+    """The host the user named in `variable`: `DEEP_QA_KVM_SSH` for an emulator host, `DEEP_QA_MAC_SSH` for a Mac (`macssh.py`). The two are read, checked and pinned alike."""
+    value = (environ.get(variable) or "").strip()
     if not value:
-        raise Stop(4, "remote-kvm needs a host: set DEEP_QA_KVM_SSH to one you prepared, or rent one with lease.py create and pass --lease")
+        if variable == "DEEP_QA_KVM_SSH":
+            raise Stop(4, "remote-kvm needs a host: set DEEP_QA_KVM_SSH to one you prepared, or rent one with lease.py create and pass --lease")
+        raise Stop(4, "mac-ssh needs a Mac: set %s to one you prepared (a name of your ssh configuration or login@host)" % variable)
     if _HOST_RE.fullmatch(value) is None:
-        raise Stop(4, "DEEP_QA_KVM_SSH is not a host name, address or login@host (it must not start with a dash or hold a space)")
+        raise Stop(4, "%s is not a host name, address or login@host (it must not start with a dash or hold a space)" % variable)
     known = paths.run_dir(root, run_id) / "device.known_hosts"
     _private_file(known)
     key = lease.ssh_key_path(environ) if environ.get(lease.SSH_KEY_VAR) else None
-    return Host("DEEP_QA_KVM_SSH", None, _pinned(str(known), key), value)
+    return Host(variable, None, _pinned(str(known), key), value)
 
 
 def host_from_lease(root: Path, run_id: str, lease_id: str, environ: Mapping[str, str]) -> Host:
@@ -377,9 +387,9 @@ _FORWARD_SETTINGS = {"localforward": "LocalForward", "remoteforward": "RemoteFor
 
 
 def check_ssh_config(host: Host, environ: Mapping[str, str]) -> None:
-    """The user's ssh configuration for `DEEP_QA_KVM_SSH` may add forwards or run a local command next to the tunnel's own: refuse it, naming the
+    """The user's ssh configuration for `DEEP_QA_KVM_SSH` (or `DEEP_QA_MAC_SSH`) may add forwards or run a local command next to the tunnel's own: refuse it, naming the
     setting (never the host). `ProxyJump` and `ProxyCommand` are the user's way to reach the host and stay allowed. A lease ignores the configuration (`-F`)."""
-    if host.source != "DEEP_QA_KVM_SSH":
+    if host.source not in ("DEEP_QA_KVM_SSH", "DEEP_QA_MAC_SSH"):
         return
     code, out, _err = run(host.config(), ssh_env(environ), 30.0)
     if code != 0:
@@ -388,12 +398,12 @@ def check_ssh_config(host: Host, environ: Mapping[str, str]) -> None:
         key, _space, value = line.strip().partition(" ")
         key, value = key.lower(), value.strip()
         if key in _FORWARD_SETTINGS and value and value.lower() != "none":
-            raise Stop(4, "your ssh configuration for DEEP_QA_KVM_SSH sets %s: the tunnel's own forwards are the only ones allowed (remove it for this host; "
-                          "ProxyJump and ProxyCommand are fine)" % _FORWARD_SETTINGS[key])
+            raise Stop(4, "your ssh configuration for %s sets %s: the tunnel's own forwards are the only ones allowed (remove it for this host; "
+                          "ProxyJump and ProxyCommand are fine)" % (host.source, _FORWARD_SETTINGS[key]))
         if key == "localcommand" and value and value.lower() != "none":
-            raise Stop(4, "your ssh configuration for DEEP_QA_KVM_SSH sets LocalCommand: remove it for this host")
+            raise Stop(4, "your ssh configuration for %s sets LocalCommand: remove it for this host" % host.source)
         if key == "permitlocalcommand" and value.lower() == "yes":
-            raise Stop(4, "your ssh configuration for DEEP_QA_KVM_SSH sets PermitLocalCommand yes: remove it for this host")
+            raise Stop(4, "your ssh configuration for %s sets PermitLocalCommand yes: remove it for this host" % host.source)
 
 
 LISTEN_WAIT_S = 10.0

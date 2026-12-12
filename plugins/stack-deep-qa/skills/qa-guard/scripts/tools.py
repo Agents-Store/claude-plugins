@@ -4,8 +4,8 @@
 `docker run`, ...) to the program that really runs and returns its lower-case basename. Shells
 are not unwrapped: a command line handed to `bash -c` is the shell's business and the guard
 treats the shell itself as the tool (see `SHELLS`). `TOOL_MIN_CLASS` is the table of attack
-tools and of the mobile developer tools (`adb`, `emulator`, `maestro`, the mitmproxy family); `adb_class` reads an `adb` command by its
-subcommand and `required_class` is the strictest class of any table tool named on the command line, and None
+tools and of the mobile developer tools (`adb`, `emulator`, `xcrun`, `maestro`, the mitmproxy family); `adb_class` reads an `adb` command by its
+subcommand, `xcrun_class` an `xcrun simctl` command by its subcommand, and `required_class` is the strictest class of any table tool named on the command line, and None
 when none is named. A short name that is also an ordinary word (`AMBIGUOUS_NAMES`) counts where a command
 starts (`command_names`) and as a whole argv word anywhere (a launcher this module does not know hides the command);
 only inside a longer string is it prose.
@@ -42,12 +42,13 @@ TOOL_MIN_CLASS: Dict[str, str] = {
     # plan 4: the developer tools of the mobile half. The class is the floor; `adb` is read by its subcommand (`adb_class`).
     "adb": "observe",
     "emulator": "observe",
+    "xcrun": "observe",
     "maestro": "mutate",
     **{name: "observe" for name in ("mitmproxy", "mitmdump", "mitmweb")},
 }
 
 # The mobile developer tools of the table: the guard reads `adb` by its subcommand, and the hook asks about them only in a project under test.
-DEV_TOOLS: FrozenSet[str] = frozenset(("adb", "emulator", "maestro", "mitmproxy", "mitmdump", "mitmweb"))
+DEV_TOOLS: FrozenSet[str] = frozenset(("adb", "emulator", "xcrun", "maestro", "mitmproxy", "mitmdump", "mitmweb"))
 
 # Names that are also ordinary words (`st`, `cats`, `zap`): they raise the class only at a command position.
 AMBIGUOUS_NAMES: FrozenSet[str] = frozenset((
@@ -825,6 +826,7 @@ def _string_classes(word: str) -> set:
     if len(pieces) < 2 and word == (pieces[0] if pieces else ""):
         return found
     found.update(_tool_classes(pieces, "adb", adb_class))
+    found.update(_tool_classes(pieces, "xcrun", xcrun_class))
     for segment in string_commands(word):
         names = command_names(segment)
         for name in names:                       # an ambiguous name inside a string is prose (`echo cats and dogs`), except `emulator`, whose flags decide the class
@@ -1060,6 +1062,47 @@ def emulator_class(words: Sequence[str]) -> str:
     return "observe" if all(word in _EMULATOR_READ or word.startswith("-help-") for word in words) else "mutate"
 
 
+# `xcrun simctl` (the iOS simulator's command line, on a Mac): a closed list of read-only forms, everything else is `mutate`. A simulator is named by its UDID only: `booted` and `all` are other
+# simulators' names and are never a read.
+_UDID_RE = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
+_SIMCTL_LIST_WORDS = frozenset(("devices", "runtimes", "devicetypes", "pairs", "available", "booted", "shutdown", "-j", "--json", "-v", "--verbose", "-e", "--equal"))
+_SIMCTL_SCREENSHOT_OPTION = re.compile(r"--(?:type|display|mask)=[A-Za-z0-9._-]{1,20}")
+_XCRUN_META = frozenset(";|&<>$`()\\\n")
+
+
+def _simctl_class(args: Sequence[str]) -> str:
+    """The class of the words after `simctl`. `observe`: `list` with only the words of `_SIMCTL_LIST_WORDS` and UDIDs, `bootstatus UDID` (without `-b`, which boots the device), and
+    `io UDID screenshot [--type=T] FILE`. `mutate`: every other subcommand (`install`, `launch`, `openurl`, `terminate`, `uninstall`, `keychain`, `boot`, `shutdown`, `erase`, `delete`, `create`,
+    `spawn`, `privacy`, `push`, `addmedia`, a subcommand nobody listed), a simulator named by anything but its UDID, and any word cut at a shell metacharacter."""
+    args = [str(word) for word in args]
+    if not args:
+        return "observe"                                         # the usage text
+    sub, rest = args[0], args[1:]
+    if sub == "list":
+        return "observe" if all(word in _SIMCTL_LIST_WORDS or _UDID_RE.fullmatch(word) for word in rest) else "mutate"
+    if sub == "bootstatus":
+        named = bool(rest) and _UDID_RE.fullmatch(rest[0]) is not None
+        return "observe" if named and (len(rest) == 1 or (len(rest) == 2 and rest[1] == "-d")) else "mutate"
+    if sub == "io":
+        if len(rest) >= 3 and _UDID_RE.fullmatch(rest[0]) and rest[1] == "screenshot" and rest[-1][:1] != "-" and all(_SIMCTL_SCREENSHOT_OPTION.fullmatch(w) for w in rest[2:-1]):
+            return "observe"
+        return "mutate"
+    return "mutate"
+
+
+def xcrun_class(words: Sequence[str]) -> str:
+    """The least class of an `xcrun` command, from the words after `xcrun`: `observe` for no word at all (the usage text) and for the read-only forms of `simctl` (`_simctl_class`); every other
+    program or option (`xcrun xcodebuild`, `xcrun --sdk ...`, `xcrun swift`) is `mutate`, as is any word that is a shell metacharacter on its own (a string cut at one: `xcrun simctl list;x`). Linear."""
+    args = [str(word) for word in words]
+    if not args:
+        return "observe"
+    if any(len(word) == 1 and word in _XCRUN_META for word in args):
+        return "mutate"
+    if args[0] != "simctl":
+        return "mutate"
+    return _simctl_class(args[1:])
+
+
 def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = frozenset()) -> List[str]:
     """The class `read` gives for every occurrence of `name` among `items` (a whole word, by basename; for `emulator` any program `is_emulator_program` knows), from the
     words after it. The first one reads to the end, so that a word anywhere after it counts; each later one reads up to the next occurrence, so that the words are read
@@ -1083,6 +1126,7 @@ def required_class(argv: Sequence[str]) -> Optional[str]:
     found = {cls for cls in (_named_class(name, True) for name in command_names(words)) if cls is not None}
     data = _data_words(words)
     found.update(_tool_classes(words, "adb", adb_class, data))                # `adb` is read by its subcommand, whatever stands before it; the strictest class still wins
+    found.update(_tool_classes(words, "xcrun", xcrun_class, data))            # `xcrun simctl install` changes the simulator; `xcrun simctl list` reads
     found.update(_tool_classes(words, "emulator", emulator_class, data))      # `emulator -wipe-data` changes the device
     for index, word in enumerate(words):
         if index in data:

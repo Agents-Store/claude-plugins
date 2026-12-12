@@ -46,6 +46,7 @@ roles:
     password: ${DQ_DEMO_PASSWORD}
     token: ${DQ_DEMO_TOKEN}
 """
+IPA_BYTES = None            # set below, once `make_ipa` exists
 ENV = {"DQ_DEMO_PASSWORD": DEMO_PASS, "DQ_DEMO_TOKEN": DEMO_TOKEN, "DOCKER_HOST": "unix:///tmp/engine.sock"}
 NET = "qa-%s_mobsf" % RUN
 BOX = "qa-%s-mobsf" % RUN
@@ -53,6 +54,18 @@ PUB = "qa-%s-pub-mobsf" % RUN
 SANDBOX_PUB = "qa-%s-pub" % RUN
 PUBLISH_NET = "qa-%s_publish" % RUN
 ANDROID = {"build.gradle": "plugins { id 'com.android.application' }\nandroid { defaultConfig { applicationId \"com.example.shop\" } }\n"}
+
+
+def make_ipa(bundle="com.example.shop", app="Shop.app", binary=True, extra=()):
+    """The bytes of an `.ipa` with one app (`Payload/<App>.app/Info.plist`, a binary plist as Xcode writes it)."""
+    import plistlib, zipfile
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("Payload/%s/Info.plist" % app, plistlib.dumps({"CFBundleIdentifier": bundle, "CFBundleName": "Shop"}, fmt=plistlib.FMT_BINARY if binary else plistlib.FMT_XML))
+        archive.writestr("Payload/%s/Shop" % app, b"\xcf\xfa\xed\xfe")
+        for name in extra:
+            archive.writestr(name, b"x")
+    return buffer.getvalue()
 
 
 def at(host, port):
@@ -240,8 +253,8 @@ class Base(unittest.TestCase):
         self.addCleanup(patcher.stop)
         secrets_scrub.clear_cache()
         self.addCleanup(secrets_scrub.clear_cache)
-        self.root = make_project(self, {".deep-qa/scope.yml": SCOPE, "app/demo.apk": "PK-apk-bytes", "app/demo.ipa": "PK-ipa-bytes",
-                                        "app/demo.zip": "PK-zip-bytes", "main.py": "print(1)\n"})
+        self.root = make_project(self, {".deep-qa/scope.yml": SCOPE, "app/demo.apk": "PK-apk-bytes", "app/demo.zip": "PK-zip-bytes", "main.py": "print(1)\n"})
+        (self.root / "app/demo.ipa").write_bytes(IPA_BYTES)
         self.run_dir = self.root / ".deep-qa/runs" / RUN
         self.run_dir.mkdir(parents=True)
         self.tools = make_project(self, {})
@@ -671,6 +684,9 @@ class Jadx(Base):
         self.assertEqual(engine.runs(), [])
 
 
+IPA_BYTES = make_ipa()
+
+
 def cmdkit_stop():
     import cmdkit
     return cmdkit.Stop
@@ -683,7 +699,7 @@ class Inputs(Base):
         self.patch(mobsec_cmd, "HTTP", api)
         code, out = self.call("mobsf", "--run", RUN, "--ipa", "app/demo.ipa")
         self.assertEqual(code, 0, self.stderr.getvalue())
-        self.assertEqual(api.calls[0]["upload"], ("file", "app.ipa", b"PK-ipa-bytes"))
+        self.assertEqual(api.calls[0]["upload"], ("file", "app.ipa", IPA_BYTES))
         self.assertEqual(api.calls[1]["form"]["scan_type"], "ipa")
         self.assertEqual(out["status"], "ran")
         # an extension of another kind is refused with nothing started: a zip, an .ipa given as --apk, an .apk given as --ipa
@@ -695,6 +711,46 @@ class Inputs(Base):
             self.assertEqual(self.call("jadx", "--run", RUN, "--apk", name)[0], 2, name)
         self.assertEqual(self.docker.calls, [])
         self.assertEqual(len(api.calls), before)
+
+    IOS_SCOPE = SCOPE.replace("roles:", """  - id: shop-ios
+    kind: app
+    match: com.example.shop
+    platform: ios
+    env: local
+    classes: [observe, mutate]
+    rate: {rps: 5, burst: 10}
+roles:""")
+
+    def put_scope(self, text):
+        (self.root / ".deep-qa/scope.yml").write_text(text, encoding="utf-8")
+
+    def test_an_ipa_that_is_not_one_app_is_refused_before_anything_starts(self):               # plan 4 task 15
+        api = Api(scan_type="ipa")
+        self.engine(Docker())
+        self.patch(mobsec_cmd, "HTTP", api)
+        for name, data in (("none.ipa", make_ipa(app="X.app").replace(b"Info.plist", b"Info.xxxxx")), ("junk.ipa", b"PK-not-a-zip"), ("two.ipa", make_ipa(extra=("Payload/Other.app/Info.plist",))),
+                           ("deep.ipa", make_ipa(extra=("Payload/Shop.app/Frameworks/F.framework/Info.plist",)))):
+            (self.root / "app" / name).write_bytes(data)
+        for name in ("junk.ipa", "two.ipa"):
+            self.assertEqual(self.call("mobsf", "--run", RUN, "--ipa", "app/" + name)[0], 4, name)
+        self.assertEqual(self.call("mobsf", "--run", RUN, "--ipa", "app/deep.ipa")[0], 0)        # a framework's own Info.plist is not an app
+        self.assertEqual(self.docker.calls[:0], [])
+
+    def test_an_ipa_of_another_app_than_the_scopes_ios_app_is_refused_and_a_plain_one_is_read(self):
+        api = Api(scan_type="ipa")
+        self.engine(Docker())
+        self.patch(mobsec_cmd, "HTTP", api)
+        self.put_scope(self.IOS_SCOPE)
+        (self.root / "app/other.ipa").write_bytes(make_ipa(bundle="com.example.other"))
+        (self.root / "app/xml.ipa").write_bytes(make_ipa(binary=False))
+        self.docker.calls.clear()
+        before = len(api.calls)
+        code, _out = self.call("mobsf", "--run", RUN, "--ipa", "app/other.ipa")
+        self.assertEqual(code, 4)
+        self.assertIn("com.example.other", self.stderr.getvalue())
+        self.assertEqual((self.docker.calls, len(api.calls)), ([], before))                      # nothing started, nothing uploaded
+        self.assertEqual(self.call("mobsf", "--run", RUN, "--ipa", "app/xml.ipa")[0], 0)           # an XML plist is read as well
+        self.assertEqual(self.call("mobsf", "--run", RUN, "--ipa", "app/demo.ipa")[0], 0)
 
     def test_a_link_or_a_file_outside_the_project_is_refused(self):
         self.engine(Docker())

@@ -1,5 +1,10 @@
-"""The Android device of a run: start an emulator on this machine or on a host reached over ssh, give it the sandbox's ports, run observe
-commands and reset the app on it, and stop it.
+"""The device of a run: an Android emulator on this machine or on a host reached over ssh, or an iOS simulator on a Mac reached over ssh (`--backend mac-ssh`, `macssh.py`). Start it,
+give it the sandbox's ports, run observe commands and reset the app on it, and stop it.
+
+`--backend mac-ssh` picks an existing, shut down iPhone simulator of the newest iOS runtime on the Mac in `DEEP_QA_MAC_SSH` (or of a Mac lease), boots it (`simctl boot`, `simctl bootstatus -b`) and
+opens one `ssh -N` with an `-R` per published sandbox port: the simulator shares the Mac's network, so `localhost` on it is the Mac and there is no `adb reverse`. Nothing is created (`simctl create` is
+UNVERIFIED), and a Mac without a runtime is a refusal that names the step that fixes it. The commands on the app are `qa_guard.py run --target app:<bundle id> --surface ios --class <class> -- ssh ...
+/bin/sh -c '<xcrun simctl ...>'` (`macssh.guarded_argv`): `screenshot`, `launch` and `reset` (an uninstall: install the app again with `maestro_cmd.py install`). `shell` and `dump` are Android's.
 
 `up` starts the emulator (`--backend local-kvm`, or `remote-kvm` on the host in `DEEP_QA_KVM_SSH` or on a lease), waits for
 `sys.boot_completed`, and saves `runs/<run>/device.json` (`devstate.py`). On `remote-kvm` the adb server runs on the host; one
@@ -40,12 +45,14 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 import adbtool  # noqa: E402
 import app_model  # noqa: E402
+import build_app  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop  # noqa: E402
 from common import paths, read_json  # noqa: E402
 import devstate  # noqa: E402
 from devstate import Device, DeviceStateError  # noqa: E402
 import kvm  # noqa: E402
+import macssh  # noqa: E402
 from locking import LockTimeout  # noqa: E402
 import provision  # noqa: E402
 import sandbox  # noqa: E402
@@ -53,6 +60,7 @@ import secrets_scrub  # noqa: E402
 import xmlsafe  # noqa: E402
 
 SURFACE = "android"
+IOS_SURFACE = macssh.SURFACE
 DRY_SCHEMA = "deep-qa/device-dry-run@1"
 APP_TIMEOUT_S = 120.0
 SNAPSHOT_TIMEOUT_S = 300.0
@@ -81,6 +89,9 @@ def _published_ports(root: Path, run_id: str) -> List[int]:
 
 
 def _note(root: Path, run_id: str, event: str, dev: Device) -> None:
+    if dev.backend == "mac-ssh":
+        cmdkit.ledger_note(root, run_id, {"device": event, "backend": dev.backend, "udid": dev.udid, "ios": dev.api}, surface=IOS_SURFACE)
+        return
     cmdkit.ledger_note(root, run_id, {"device": event, "backend": dev.backend, "serial": dev.serial, "api": dev.api}, surface=SURFACE)
 
 
@@ -95,6 +106,11 @@ def _host(root: Path, run_id: str, dev_or_choice, environ: Mapping[str, str]) ->
     return kvm.host_from_env(root, run_id, environ)
 
 
+def _mac(root: Path, run_id: str, dev: Device, environ: Mapping[str, str]):
+    """`(the Mac's host, the alias configuration of a lease or None)` of an iOS device."""
+    return macssh.mac_of(root, run_id, dev, environ)
+
+
 def _tools_env(root: Path, run_id: str, environ: Mapping[str, str]) -> dict:
     return kvm.local_env(cmdkit.lock_or_stop(), environ)
 
@@ -102,6 +118,8 @@ def _tools_env(root: Path, run_id: str, environ: Mapping[str, str]) -> dict:
 def _need_tunnel(dev: Device) -> None:
     if dev.backend == "remote-kvm" and not kvm.tunnel_alive(dev.tunnels):
         raise Stop(4, "the ssh tunnel to the host is not running: without it adb would start a server of its own here; run device.py down, then up again")
+    if dev.backend == "mac-ssh" and dev.ports and not macssh.tunnel_alive(dev.tunnels):
+        raise Stop(4, "the ssh tunnel to the Mac is not running: the simulator would not reach the sandbox; run device.py down, then up again")
 
 
 def _scrub(text: str, root: Path) -> str:
@@ -150,8 +168,15 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
         raise Stop(5, str(exc))
     if existing is not None:
         raise Stop(4, "this run already has a device: run device.py down first")
-    if args.lease is not None and args.backend != "remote-kvm":
-        raise Stop(2, "--lease goes with --backend remote-kvm")
+    if args.lease is not None and args.backend not in devstate.REMOTE_BACKENDS:
+        raise Stop(2, "--lease goes with --backend remote-kvm or mac-ssh")
+    if args.backend == "mac-ssh":
+        if args.api is not None or args.save_snapshot or args.gpu is not None or args.memory_mb is not None or args.cores is not None:
+            raise Stop(2, "--api, --save-snapshot, --gpu, --memory-mb and --cores are for an Android emulator: mac-ssh picks an existing simulator")
+        app = devstate.ios_app(root, args.app)
+        return _up_mac(args, root, environ, app, _published_ports(root, args.run), run_dir / "device")
+    if args.api is None:
+        args.api = devstate.APIS[0]
     if args.save_snapshot and args.backend == "remote-kvm":
         raise Stop(2, "--save-snapshot is for local-kvm: on remote-kvm the emulator console is on the host, and adb emu through the forwarded server connects to this machine's port 5554 "
                       "(live run, Task 14); reset on a remote device is pm clear")
@@ -235,6 +260,31 @@ def _up_local(args, root: Path, environ, lock: dict, app: str, ports: List[int],
     return _report(dev)
 
 
+def _up_mac(args, root: Path, environ, app: str, ports: List[int], work: Path) -> int:
+    host = macssh.host_of(root, args.run, args.lease, environ)
+    kvm.check_ssh_config(host, environ)
+    _folder(work)
+    config = macssh.write_alias_config(host, work)
+    chosen = macssh.choose_simulator(macssh.list_simulators(host, environ, config))
+    tunnel: Optional[int] = None
+    booted = False
+    try:
+        macssh.boot_device(host, chosen.udid, environ, config)
+        booted = True                                                    # from here on the Mac runs our simulator: a failure shuts it down again (a boot that failed left nothing of ours)
+        macssh.wait_booted(host, chosen.udid, environ, config)
+        tunnel = macssh.start_tunnel(host, ports, environ)
+        dev = Device("mac-ssh", None, chosen.major, None, app, host.source, host.lease_id, [tunnel] if tunnel is not None else [], None, chosen.udid, ports, False, False)
+        devstate.save(root, args.run, dev)
+    except BaseException:
+        if tunnel is not None:
+            kvm.stop_process(tunnel, macssh.is_our_tunnel)
+        if booted:
+            macssh.shutdown(host, chosen.udid, environ, config)
+        raise
+    _note(root, args.run, "up", dev)
+    return _report(dev)
+
+
 def _clear_stale(root: Path, run_id: str, dev: Device, env: Mapping[str, str]) -> None:
     """Right after the boot, before the run's own reverses: no proxy and no reverse that a persisted AVD kept from an earlier run (guarded adb commands, class `mutate`). Stop 4 when
     the device does not take them away: a capture would otherwise go through a proxy that is not its own."""
@@ -254,8 +304,10 @@ def _save_snapshot(env: Mapping[str, str], serial: str) -> bool:
 
 
 def _report(dev: Device) -> int:
-    sys.stdout.write(json.dumps({"schema": "deep-qa/device-up@1", "backend": dev.backend, "serial": dev.serial, "api": dev.api, "app": dev.app,
-                                 "ports": dev.ports, "snapshot": dev.snapshot}, indent=2) + "\n")
+    shown = {"schema": "deep-qa/device-up@1", "backend": dev.backend, "serial": dev.serial, "api": dev.api, "app": dev.app, "ports": dev.ports, "snapshot": dev.snapshot}
+    if dev.backend == "mac-ssh":
+        shown["udid"] = dev.udid
+    sys.stdout.write(json.dumps(shown, indent=2) + "\n")
     return 0
 
 
@@ -271,7 +323,15 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         traffic_cmd.recover_run(root, args.run, environ)                      # Stop 4 keeps the record, so that `down` can be run again
     if not devstate.forget_authority(root, args.run):                       # the CA of the traffic capture lives as long as the device that trusts it
         problems.append("the capture's CA could not be removed")
-    if dev.backend == "remote-kvm":
+    is_ours = macssh.is_our_tunnel if dev.backend == "mac-ssh" else kvm.is_our_tunnel
+    if dev.backend == "mac-ssh":
+        host, config = _mac(root, args.run, dev, environ)
+        if macssh.shutdown(host, str(dev.udid), environ, config) != 0 and not _simulator_is_off(host, dev, environ, config):
+            stopped = False
+            problems.append("the simulator on the Mac could not be shut down")
+        elif macssh.remove_folders(host, args.run, environ, config) != 0:
+            cmdkit.warn("the run's folders on the Mac could not be removed: they go with the Mac")
+    elif dev.backend == "remote-kvm":
         host = _host(root, args.run, dev, environ)
         if kvm.remote_stop_emulator(host, dev.emulator_pid, lock, environ, dev.serial, dev.adb_started) != 0:
             stopped = False
@@ -280,7 +340,7 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         stopped = kvm.local_stop_emulator(dev.emulator_pid, _tools_env(root, args.run, environ), dev.serial, dev.adb_started)
         if not stopped:
             problems.append("the emulator could not be stopped")
-    left = [pid for pid in dev.tunnels if not kvm.stop_process(pid, kvm.is_our_tunnel)]
+    left = [pid for pid in dev.tunnels if not kvm.stop_process(pid, is_ours)]
     if left:
         problems.append("a tunnel process could not be stopped")
     if problems:
@@ -288,6 +348,8 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         devstate.save(root, args.run, remaining)
         raise Stop(4, "; ".join(problems) + ": run device.py down again")
     devstate.remove(root, args.run)
+    if dev.backend == "mac-ssh":
+        macssh.forget_alias_config(paths.run_dir(root, args.run) / "device")
     _note(root, args.run, "down", dev)
     sys.stdout.write("device stopped\n")
     if dev.lease:
@@ -295,11 +357,25 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     return 0
 
 
+def _simulator_is_off(host, dev: Device, environ: Mapping[str, str], config) -> bool:
+    """After a `shutdown` that failed: whether the simulator is shut down anyway (simctl refuses to shut down one that is off already)."""
+    try:
+        mine = [sim for sim in macssh.list_simulators(host, environ, config) if sim.udid == dev.udid]
+    except Stop:
+        return False
+    return not mine or mine[0].state != "Booted"
+
+
 def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     dev = _need_device(root, args.run)
     info = dev.to_json()
-    info["tunnels_alive"] = [kvm.process_state(pid, kvm.is_our_tunnel) == "ours" for pid in dev.tunnels]
-    if dev.backend == "remote-kvm" and not kvm.tunnel_alive(dev.tunnels):
+    info["tunnels_alive"] = [kvm.process_state(pid, macssh.is_our_tunnel if dev.backend == "mac-ssh" else kvm.is_our_tunnel) == "ours" for pid in dev.tunnels]
+    if dev.backend == "mac-ssh":
+        host, config = _mac(root, args.run, dev, environ)
+        mine = [sim for sim in macssh.list_simulators(host, environ, config) if sim.udid == dev.udid]
+        info["simulator_state"] = mine[0].state if mine else "unknown"
+        info["adb_state"] = "none (an iOS simulator has no adb)"
+    elif dev.backend == "remote-kvm" and not kvm.tunnel_alive(dev.tunnels):
         info["adb_state"] = "tunnel-down"
     else:
         info["adb_state"] = kvm.adb_state(_tools_env(root, args.run, environ), dev.serial)
@@ -309,8 +385,14 @@ def cmd_status(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
 
 # ---------------------------------------------------------------- the commands on the app
 
+def _android_only(dev: Device, what: str) -> None:
+    if dev.backend == "mac-ssh":
+        raise Stop(2, "%s is for an Android device: this run's device is an iOS simulator (screenshot, launch and reset are its commands; Maestro reads its screen)" % what)
+
+
 def cmd_shell(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     dev = _need_device(root, args.run)
+    _android_only(dev, "shell")
     words = list(args.command)
     if words[:1] == ["--"]:
         words = words[1:]
@@ -468,6 +550,7 @@ def cmd_dump(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         except app_model.Exit as exc:
             raise Stop(exc.code, exc.message)
     dev = _need_device(root, args.run)
+    _android_only(dev, "dump")
     folder = _evidence_dir(root, args.run)
     local = folder / "ui-dump.xml"
     temp = _temp_name(folder, "ui-dump")
@@ -497,8 +580,73 @@ def cmd_dump(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     return 0
 
 
+IOS_FETCH_TIMEOUT_S = 120.0
+IOS_LIMIT = 64 << 20
+
+
+def _ios_run(root: Path, args: argparse.Namespace, dev: Device, steps: List[List[str]], environ: Mapping[str, str]) -> int:
+    """The guarded `simctl` steps of an iOS device, each one `qa_guard.py run ... -- ssh ... /bin/sh -c '<xcrun simctl ...>'`; the dry run prints them and runs none."""
+    host, config = _mac(root, args.run, dev, environ)
+    commands = [macssh.guarded_argv(root, args.run, dev, host, config, step, timeout=APP_TIMEOUT_S) for step in steps]
+    if args.dry_run:
+        return _dry(commands)
+    _need_tunnel(dev)
+    for argv in commands:
+        code, out, err = kvm.run(argv, macssh.ssh_env(environ), APP_TIMEOUT_S)
+        if code != 0:
+            return _emit(code, out, err, root)
+    return 0
+
+
+def _ios_screenshot(args: argparse.Namespace, root: Path, environ: Mapping[str, str], dev: Device) -> int:
+    run_dir = paths.run_dir(root, args.run)
+    target = evidence_file(run_dir, args.out)
+    mac_file = "%s/shot-%s.png" % (macssh.FOLDER % args.run, secrets.token_hex(6))
+    step = macssh.simctl_argv("io", str(dev.udid), "screenshot", mac_file)
+    if args.dry_run:
+        return _ios_run(root, args, dev, [step], environ)
+    host, config = _mac(root, args.run, dev, environ)
+    temp = _temp_name(target.parent, "screen")
+    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    code, _out = macssh.remote_run(host, ["mkdir", "-p", macssh.FOLDER % args.run], environ, 60.0, config)
+    if code != 0:
+        raise macssh.ssh_failure("making the run's folder on the Mac", code)
+    try:
+        code = _ios_run(root, args, dev, [step], environ)
+        if code != 0:
+            return code
+        fetched = build_app.FETCH(macssh.ssh_argv(host, config, macssh.sh_command(["head", "-c", str(IOS_LIMIT + 1), "--", mac_file])), temp, macssh.ssh_env(environ), IOS_FETCH_TIMEOUT_S)
+        if fetched != 0 or os.path.getsize(str(temp)) > IOS_LIMIT:
+            raise Stop(4, "the screenshot could not be fetched from the Mac")
+        if not _adopt(temp, target):
+            raise Stop(4, "the pull left no file: the screenshot was not taken")
+    finally:
+        _discard(temp)
+        macssh.remote_run(host, ["rm", "-f", "--", mac_file], environ, 60.0, config)
+    sys.stdout.write(json.dumps({"screenshot": str(target)}) + "\n")
+    return 0
+
+
+def _ios_reset(root: Path, args: argparse.Namespace, dev: Device, environ: Mapping[str, str]) -> int:
+    """`simctl terminate` (a failure is not one: the app may not be running), then `simctl uninstall`."""
+    _ios_run(root, args, dev, [macssh.simctl_argv("terminate", str(dev.udid), dev.app)], environ)
+    return _ios_run(root, args, dev, [macssh.simctl_argv("uninstall", str(dev.udid), dev.app)], environ)
+
+
+def cmd_launch(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    dev = _need_device(root, args.run)
+    if dev.backend != "mac-ssh":
+        raise Stop(2, "launch is for an iOS simulator: Maestro's launchApp starts an Android app")
+    code = _ios_run(root, args, dev, [macssh.simctl_argv("launch", str(dev.udid), dev.app)], environ)
+    if code == 0 and not args.dry_run:
+        sys.stdout.write(json.dumps({"launched": dev.app}) + "\n")
+    return code
+
+
 def cmd_screenshot(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     dev = _need_device(root, args.run)
+    if dev.backend == "mac-ssh":
+        return _ios_screenshot(args, root, environ, dev)
     run_dir = paths.run_dir(root, args.run)
     target = evidence_file(run_dir, args.out)
     temp = _temp_name(target.parent, "screen")
@@ -522,6 +670,14 @@ def cmd_screenshot(args: argparse.Namespace, root: Path, environ: Mapping[str, s
 
 def cmd_reset(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     dev = _need_device(root, args.run)
+    if dev.backend == "mac-ssh":
+        if args.snapshot:
+            raise Stop(2, "--snapshot is for an Android emulator: an iOS app is reset by uninstalling it (install it again with maestro_cmd.py install)")
+        code = _ios_run(root, args, dev, [macssh.simctl_argv("terminate", str(dev.udid), dev.app), macssh.simctl_argv("uninstall", str(dev.udid), dev.app)], environ) \
+            if args.dry_run else _ios_reset(root, args, dev, environ)
+        if code == 0 and not args.dry_run:
+            sys.stdout.write(json.dumps({"reset": "uninstall", "app": dev.app}) + "\n")
+        return code
     if args.snapshot:
         if not dev.snapshot:
             raise Stop(4, "this device has no clean snapshot: start it with up --save-snapshot, or reset without --snapshot (pm clear)")
@@ -548,7 +704,7 @@ def cmd_reset(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="device.py", allow_abbrev=False,
-                                     description="The Android emulator of a run: up, down, status, shell, dump, screenshot, reset.")
+                                     description="The device of a run (an Android emulator or an iOS simulator): up, down, status, shell, dump, screenshot, launch, reset.")
     parser.add_argument("--root", help="project under test (default: the current directory)")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -560,9 +716,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("up", cmd_up, "start the emulator, wait for the boot, forward the sandbox's ports")
     p.add_argument("--backend", choices=devstate.BACKENDS, required=True)
-    p.add_argument("--api", type=int, choices=devstate.APIS, default=devstate.APIS[0], help="Android API level (default 35; 34 is the fallback image)")
-    p.add_argument("--lease", help="the lease whose machine runs the emulator (remote-kvm); without it the host is DEEP_QA_KVM_SSH")
-    p.add_argument("--app", metavar="TARGET_ID", help="the scope's android app target, when it has more than one")
+    p.add_argument("--api", type=int, choices=devstate.APIS, help="Android API level (default 35; 34 is the fallback image)")
+    p.add_argument("--lease", help="the lease whose machine runs the emulator (remote-kvm) or the simulator (mac-ssh); without it the host is DEEP_QA_KVM_SSH or DEEP_QA_MAC_SSH")
+    p.add_argument("--app", metavar="TARGET_ID", help="the scope's app target, when it has more than one of the platform")
     p.add_argument("--save-snapshot", action="store_true", help="save the clean snapshot after the boot, for reset --snapshot")
     p.add_argument("--gpu", choices=kvm.GPU_MODES, help="the emulator's software renderer (default swiftshader_indirect)")
     p.add_argument("--memory-mb", type=int, help="the emulator's RAM in MB, %d to %d (default %d)" % (kvm.MEMORY_MB_RANGE + (kvm.DEFAULT_MEMORY_MB,)))
@@ -578,7 +734,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("screenshot", cmd_screenshot, "take a screenshot into runs/<run>/evidence/")
     p.add_argument("--out", required=True, help="a new .png file inside runs/<run>/evidence/")
     p.add_argument("--dry-run", action="store_true")
-    p = add("reset", cmd_reset, "clear the app's data (pm clear), or load the clean snapshot")
+    p = add("launch", cmd_launch, "start the app on an iOS simulator (simctl launch)")
+    p.add_argument("--dry-run", action="store_true")
+    p = add("reset", cmd_reset, "clear the app's data (pm clear, or an uninstall on an iOS simulator), or load the clean snapshot")
     p.add_argument("--snapshot", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     return parser

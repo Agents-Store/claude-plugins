@@ -694,12 +694,12 @@
         "darwin-arm64": {
           "url": "https://github.com/adoptium/temurin17-binaries/releases/download/jdk-17.0.21.1%2B2/OpenJDK17U-jdk_aarch64_mac_hotspot_17.0.21.1_2.tar.gz",
           "sha256": "2a88ccb044a8fb00957be93245da6357c11b55717511509d147cbcc5d93b2109",
-          "sha256_source": "vendor",
+          "sha256_source": "recorded",
           "archive": "tar.gz",
           "path": "jdk-17.0.21.1+2"
         }
       },
-      "note": "The JDK that runs Maestro, jadx and the Gradle builds. The archive holds relative links under legal/, allowed only inside the folder. The linux-x86_64 sha256 was recomputed from the download on 2026-12-10 and equals the one Adoptium publishes; the other two are Adoptium's own, not downloaded."
+      "note": "The JDK that runs Maestro, jadx and the Gradle builds. The archive holds relative links under legal/, allowed only inside the folder. The linux-x86_64 sha256 was recomputed from the download on 2026-12-10 and the darwin-arm64 one on 2026-12-12 (its archive holds jdk-17.0.21.1+2/Contents/Home/bin/java); both equal the ones Adoptium's API publishes; the linux-aarch64 one is Adoptium's own, not downloaded."
     },
     "node": {
       "version": "24.24.0",

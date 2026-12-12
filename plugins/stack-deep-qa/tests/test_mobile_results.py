@@ -155,6 +155,20 @@ class Assertions(Base):
         self.assertEqual(evidence["id"], candidate["id"])
         self.assertEqual(os.stat(str(self.run_dir / candidate["evidence"][0])).st_mode & 0o777, 0o600)
 
+    def test_a_run_on_an_ios_simulator_is_the_ios_surface_with_its_evidence_under_evidence_ios(self):        # plan 4 task 15
+        udid = "-".join("a" * n for n in (8, 4, 4, 4, 12))
+        devstate.save(self.root, self.run_id, devstate.Device(backend="mac-ssh", serial=None, api=26, adb_server=None, app=APP, ssh="DEEP_QA_MAC_SSH", lease=None,
+                                                              tunnels=[], emulator_pid=None, udid=udid))
+        out = self.candidates()
+        (candidate,) = self.by_oracle(out)["maestro-assertion"]
+        self.assertEqual((candidate["surface"], candidate["env"]), ("ios", {"device": "iOS 26 simulator"}))
+        key = sha16("ios|checkout|maestro-assertion|" + candidate["signature"])
+        self.assertEqual(candidate["id"], "MOB-" + key[:8])
+        self.assertEqual(candidate["evidence"][0], "evidence/ios/%s.json" % key)
+        self.assertTrue((self.run_dir / "evidence/ios" / (key + ".json")).is_file())
+        self.assertFalse((self.run_dir / "evidence/android").exists())
+        self.assertTrue(all(name.startswith("evidence/ios/") for name in candidate["evidence"]))
+
     def test_a_passing_flow_gives_no_finding_and_a_locator_failure_is_not_a_candidate(self):
         out = self.candidates()
         self.assertNotIn("login", json.dumps(out["candidates"]))

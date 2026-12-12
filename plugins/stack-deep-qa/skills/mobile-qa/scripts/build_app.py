@@ -1,4 +1,5 @@
-"""A debug APK of the app under test, built after a preflight: `build_app.py preflight` and `build_app.py build-android-debug`.
+"""A debug APK of the app under test, built after a preflight: `build_app.py preflight` and `build_app.py build-android-debug`; and a simulator build of its iOS app on a Mac:
+`build_app.py build-ios-simulator`.
 
 The build never touches the owner's tree. `git archive HEAD` is extracted into a fresh mode-0700 folder outside the project (`.deep-qa` is
 removed from it before any build step), the target's own steps run there, and the folder is removed afterwards, on a failure too. The steps
@@ -20,6 +21,14 @@ allow-list (`build_env`); the plugin's own secrets never reach it.
 - A build on a lease ships `git archive HEAD` over ssh into `~/deepqa-build-<run>`, builds there with the pinned SDK, fetches the APK and
   compares its sha256 with the lease's own `sha256sum` (a mismatch is exit 5). Every ssh command line comes from `kvm.Host`, and the host,
   address and login of the lease never reach an output: whatever text comes back from it is masked by value first (`mask_lease`).
+
+- `build-ios-simulator --run R [--where mac|mac:LEASE_ID] [--scheme NAME]` builds on the Mac of the run's iOS device (`mac-ssh`), else on the one in `DEEP_QA_MAC_SSH` or a Mac lease; Xcode needs a Mac and
+  nothing is built here. `git archive HEAD | ssh mac tar -x` puts the tracked files only into `deepqa-build-<run>` under the login's home (`.deep-qa` is removed from it first), the steps run
+  there (`expo`: `npm ci --ignore-scripts`, the project's own `expo prebuild --platform ios --no-install`, `pod install`; `react-native`: `npm ci --ignore-scripts`, `pod install`; `flutter`:
+  `flutter --suppress-analytics build ios --simulator`; a native project: `pod install` when it has a Podfile), then `xcodebuild -workspace W -scheme S -configuration Debug -sdk iphonesimulator
+  -derivedDataPath D CODE_SIGNING_ALLOWED=NO`. The `.app` is found by glob under `Build/Products/Debug-iphonesimulator/` and must be exactly one; its `CFBundleIdentifier` (`plutil` on the Mac, then
+  `plistlib` on the fetched file) must be the scope's iOS app, or the command exits 4 and writes nothing. `runs/<run>/mobile/app.ipa` (the `.app` zipped as `Payload/<App>.app`, for MobSF; sha256
+  compared with the Mac's own `shasum`) and `ios-build.json` are written only then; the `.app` itself stays on the Mac in `deepqa-ios-<run>` for `maestro_cmd.py install`.
 
 Exit codes: 0 ok, 2 usage, 4 refused (a failed preflight, an APK of another package, a missing tool, a failed build step), 5 bad state or a checksum
 mismatch, 124 a step past its time limit.
@@ -46,6 +55,8 @@ import subprocess
 import tempfile
 import time
 import unicodedata
+import plistlib
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
@@ -63,6 +74,7 @@ from devstate import DeviceStateError  # noqa: E402
 from execute import kill_group  # noqa: E402
 import kvm  # noqa: E402
 import lease  # noqa: E402
+import macssh  # noqa: E402
 from masking import MIN_SECRET_LEN, mask_values, plain_text  # noqa: E402
 import provision  # noqa: E402
 import secrets_scrub  # noqa: E402
@@ -94,6 +106,7 @@ GRADLE_ARGS = ("assembleDebug", "--no-daemon", "-P%s=false" % GRADLE_PROPERTY)
 BUILD_TOOLS_PACKAGE = "build-tools-36.0.0"
 INSTALL_AAPT2 = "provision.py install --tool android-sdk --packages platform-tools,%s" % BUILD_TOOLS_PACKAGE
 FRAMEWORKS = {"expo": "expo", "react-native": "react-native", "flutter": "flutter", "native-android": "native", "native": "native"}
+IOS_FRAMEWORKS = {"expo": "expo", "react-native": "react-native", "flutter": "flutter", "native-ios": "native"}
 WRAPPER_FILE = "gradle/wrapper/gradle-wrapper.properties"
 # Where a framework's debug APK lands, relative to the project folder, and the glob that finds it. The output file name is UNVERIFIED per project
 # (TOOLS 6.1-6.2): the glob, with exactly one match, is the contract.
@@ -450,28 +463,32 @@ class Project:
         return _join(self.rel, folder), pattern
 
 
-def find_project(root: Path, package: str, has_file: Callable[[str], bool]) -> Project:
-    """The Android project of the scope's app, from `.deep-qa/cache/surfaces.json` (`detect.py --write`); Stop 4 when there is none or it cannot be built.
-    `has_file(path)` says whether a file is in the commit that is built."""
+def find_project(root: Path, package: str, has_file: Callable[[str], bool], surface: str = "android") -> Project:
+    """The Android (or, with `surface="ios"`, the iOS) project of the scope's app, from `.deep-qa/cache/surfaces.json` (`detect.py --write`); Stop 4 when there is none or it cannot be built.
+    `has_file(path)` says whether a file is in the commit that is built. An iOS project has no Gradle wrapper: `gradle_rel` is None."""
+    ios = surface == "ios"
+    what, frameworks, yourself = ("ios", IOS_FRAMEWORKS, "the simulator build yourself") if ios else ("android", FRAMEWORKS, "the APK yourself and pass it with --apk")
     try:
         found = read_json(paths.cache_dir(root) / SURFACES_FILE, None)
     except ValueError:
         found = None
     if not isinstance(found, dict) or not isinstance(found.get("surfaces"), list):
-        raise Stop(4, "no project was detected: run detect.py --write first, or build the APK yourself and pass it with --apk")
-    entries = [e for e in found["surfaces"] if isinstance(e, dict) and e.get("surface") == "android"]
-    named = [e for e in entries if isinstance(e.get("ids"), dict) and e["ids"].get("android") == package]
+        raise Stop(4, "no project was detected: run detect.py --write first, or build %s" % yourself)
+    entries = [e for e in found["surfaces"] if isinstance(e, dict) and e.get("surface") == what]
+    named = [e for e in entries if isinstance(e.get("ids"), dict) and e["ids"].get(what) == package]
     chosen = named if named else (entries if len(entries) == 1 else [])
     if len(chosen) != 1:
-        raise Stop(4, "detect.py found no single android project for the scope's app: build the APK yourself and pass it with --apk")
+        raise Stop(4, "detect.py found no single %s project for the scope's app: build %s" % (what, yourself))
     entry = chosen[0]
-    framework = FRAMEWORKS.get(str(entry.get("framework")))
+    framework = frameworks.get(str(entry.get("framework")))
     if framework is None:
-        raise Stop(4, "building a %s project is not supported: build the debug APK yourself and pass it with --apk" % plain_text(entry.get("framework"), 40))
+        raise Stop(4, "building a %s project is not supported: build %s" % (plain_text(entry.get("framework"), 40), "the debug APK yourself and pass it with --apk" if not ios else yourself))
     try:
         rel = _safe_relative(entry.get("path"))
     except ValueError as exc:
         raise Stop(4, "the detected project folder is not usable: %s" % exc)
+    if ios:
+        return Project(framework, rel, None)
     gradle_rel: Optional[str] = _join(rel, "android")
     if framework == "flutter":
         gradle_rel = None
@@ -806,8 +823,13 @@ def resolve_app(root: Path, run_id: str, choice: Optional[str]) -> str:
     except DeviceStateError as exc:
         raise Stop(5, str(exc))
     if dev is None:
-        return devstate.android_app(root, choice)
-    if choice is not None and devstate.android_app(root, choice) != dev.app:
+        try:
+            return devstate.android_app(root, choice)
+        except Stop:
+            if choice is None and not any(t.kind == "app" and t.platform in (None, "android") for t in cmdkit.need_scope(root).targets):
+                return devstate.ios_app(root, None)                    # an iOS-only scope: a flow is checked against its bundle id before a simulator is up
+            raise
+    if choice is not None and (devstate.ios_app if dev.backend == "mac-ssh" else devstate.android_app)(root, choice) != dev.app:
         raise Stop(2, "--app names another app than the device of this run: run device.py down first")
     return dev.app
 
@@ -1097,6 +1119,379 @@ def finish(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any]) -
     return 0
 
 
+# ---------------------------------------------------------------- iOS: the simulator build on a Mac
+
+IOS_SCHEMA = "deep-qa/ios-build@1"
+IOS_RESULT_FILE = "ios-build.json"
+IPA_FILE = "app.ipa"
+IOS_TIMEOUTS = {"npm ci": 1200.0, "expo prebuild": 600.0, "pod install": 1800.0, "xcodebuild": 3600.0, "flutter build ios": 3600.0}
+IOS_DERIVED = "deepqa-derived"                                   # `-derivedDataPath`, relative to the folder `xcodebuild` runs in
+IOS_PRODUCTS = IOS_DERIVED + "/Build/Products/Debug-iphonesimulator"
+FLUTTER_PRODUCTS = "build/ios/iphonesimulator"
+IOS_ENV = {"CI": "1", "EXPO_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1", "COCOAPODS_DISABLE_STATS": "true", "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}
+MAC_PATH = ":".join("/" + "/".join(parts) for parts in (("opt", "homebrew", "bin"), ("opt", "homebrew", "sbin"), ("usr", "local", "bin"), ("usr", "bin"), ("bin",), ("usr", "sbin"), ("sbin",)))       # Homebrew's folders, then the system's
+IPA_LIMIT = APK_LIMIT
+_APP_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+-]{0,99}\.app")
+_SCHEME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+-]{0,99}")
+_ENTRY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._+-]{0,99}\.(xcworkspace|xcodeproj)")
+_IPA_PLIST_RE = re.compile(r"Payload/([^/]+\.app)/Info\.plist")
+PLIST_LIMIT = 1 << 20
+MAX_ZIP_ENTRIES = 200_000
+
+
+def ipa_bundle_id(path: Path) -> str:
+    """The `CFBundleIdentifier` of the one app in an `.ipa` (`Payload/<App>.app/Info.plist`, binary or XML), read without unpacking anything; Stop 4 for a file that is no such archive or holds more
+    than one app. This is the check that decides whether a simulator build may be kept, installed or scanned."""
+    try:
+        with zipfile.ZipFile(str(path)) as archive:
+            infos = archive.infolist()
+            if len(infos) > MAX_ZIP_ENTRIES:
+                raise Stop(4, "the .ipa holds more than %d entries" % MAX_ZIP_ENTRIES)
+            found = [info for info in infos if _IPA_PLIST_RE.fullmatch(info.filename)]
+            if len(found) != 1:
+                raise Stop(4, "the .ipa holds %s: exactly one Payload/<App>.app/Info.plist is expected" % ("no app" if not found else "%d apps" % len(found)))
+            if found[0].file_size > PLIST_LIMIT:
+                raise Stop(4, "the app's Info.plist is larger than %d bytes" % PLIST_LIMIT)
+            data = archive.read(found[0])
+        plist = plistlib.loads(data)
+    except (zipfile.BadZipFile, plistlib.InvalidFileException, ValueError, OSError, KeyError):
+        raise Stop(4, "the file is not an .ipa whose Info.plist can be read") from None
+    name = plist.get("CFBundleIdentifier") if isinstance(plist, dict) else None
+    if not isinstance(name, str) or devstate.BUNDLE_RE.fullmatch(name) is None:
+        raise Stop(4, "the bundle id of the app in the .ipa could not be read")
+    return name
+
+
+def parse_mac_where(value: Optional[str]) -> Optional[str]:
+    """`None` for `mac` (the Mac of the run's device, else `DEEP_QA_MAC_SSH`) or no value; the lease id for `mac:ID`; Stop 2 for anything else (`local` and `lease:` are Android's)."""
+    if value in (None, "mac"):
+        return None
+    if value.startswith("mac:") and devstate.LEASE_ID_RE.fullmatch(value[len("mac:"):]):
+        return value[len("mac:"):]
+    raise Stop(2, "--where is mac or mac:LEASE_ID: Xcode runs on a Mac, never here")
+
+
+def resolve_ios_app(root: Path, run_id: str, choice: Optional[str]) -> str:
+    """The bundle id of the scope's iOS app. A device of this run decides (`--app` may only repeat it); without one, the scope's single iOS target or `--app`."""
+    try:
+        dev = devstate.load(root, run_id)
+    except DeviceStateError as exc:
+        raise Stop(5, str(exc))
+    if dev is None or dev.backend != "mac-ssh":
+        return devstate.ios_app(root, choice)
+    if choice is not None and devstate.ios_app(root, choice) != dev.app:
+        raise Stop(2, "--app names another app than the device of this run: run device.py down first")
+    return dev.app
+
+
+def ios_steps(project: Project, has_podfile: bool) -> List[Step]:
+    """The steps before `xcodebuild`, in the copy on the Mac (`cwd` relative to it)."""
+    ios_dir = _join(project.rel, "ios")
+    npm = Step("npm ci", ("npm", "ci", "--ignore-scripts"), project.rel, IOS_TIMEOUTS["npm ci"])
+    pods = Step("pod install", ("pod", "install"), ios_dir if project.framework != "native" else project.rel, IOS_TIMEOUTS["pod install"])
+    if project.framework == "flutter":
+        return [Step("flutter build ios", FLUTTER + ("build", "ios", "--simulator"), project.rel, IOS_TIMEOUTS["flutter build ios"], FLUTTER_ENV)]
+    if project.framework == "expo":
+        prebuild = Step("expo prebuild", ("node_modules/.bin/expo", "prebuild", "--platform", "ios", "--no-install"), project.rel, IOS_TIMEOUTS["expo prebuild"])
+        return [npm, prebuild, pods]
+    if project.framework == "react-native":
+        return [npm, pods]
+    return [pods] if has_podfile else []
+
+
+def xcodebuild_step(project: Project, entry: str, scheme: str) -> Step:
+    """`xcodebuild -workspace|-project ENTRY -scheme S -configuration Debug -sdk iphonesimulator -derivedDataPath D CODE_SIGNING_ALLOWED=NO`, in the folder of the Xcode project."""
+    flag = "-workspace" if entry.endswith(".xcworkspace") else "-project"
+    folder = project.rel if project.framework == "native" else _join(project.rel, "ios")
+    argv = ("xcodebuild", flag, entry, "-scheme", scheme, "-configuration", "Debug", "-sdk", "iphonesimulator", "-derivedDataPath", IOS_DERIVED, "CODE_SIGNING_ALLOWED=NO")
+    return Step("xcodebuild", argv, folder, IOS_TIMEOUTS["xcodebuild"])
+
+
+def pick_entry(names: Sequence[str]) -> str:
+    """The workspace (else the project) of a folder listing: exactly one, `Pods.xcworkspace` never. Stop 4 for none or several: the scheme and the workspace are named by the project."""
+    found = [n for n in names if _ENTRY_RE.fullmatch(n) and n != "Pods.xcworkspace"]
+    spaces = [n for n in found if n.endswith(".xcworkspace")]
+    chosen = spaces if spaces else [n for n in found if n.endswith(".xcodeproj")]
+    if len(chosen) != 1:
+        raise Stop(4, "the folder of the Xcode project holds %s: exactly one .xcworkspace (or .xcodeproj) is expected" % ("none" if not chosen else "%d" % len(chosen)))
+    return chosen[0]
+
+
+def ios_rows(project: Optional[Project], project_error: str, facts: Mapping[str, Any]) -> List[Row]:
+    """The preflight rows of a Mac, from its facts (`MacMachine.facts`)."""
+    rows = [Row("project", "ok", "%s project" % project.framework) if project is not None else Row("project", "FAIL", project_error)]
+    rows.append(Row("xcode", "ok", "xcodebuild answers") if facts["xcode"] else Row("xcode", "FAIL", "xcodebuild does not answer on the Mac: Xcode and its command line tools are needed (xcode-select -p, xcodebuild -runFirstLaunch)"))
+    rows.append(Row("simulator sdk", "ok", "iOS Simulator SDK %s" % facts["sim_sdk"]) if facts["sim_sdk"] else
+                Row("simulator sdk", "FAIL", "xcodebuild -showsdks lists no iOS Simulator SDK on the Mac: the iOS platform is not installed (xcodebuild -downloadPlatform iOS)"))
+    framework = project.framework if project is not None else ""
+    if framework in ("expo", "react-native"):
+        rows.append(Row("node", "ok", "node and npm are on the Mac") if facts["node"] else Row("node", "FAIL", "node and npm are not available on the Mac"))
+    if framework in ("expo", "react-native", "native"):
+        rows.append(Row("cocoapods", "ok", "pod is on the Mac") if facts["pod"] else Row("cocoapods", "FAIL" if framework != "native" else "WARN", "pod is not available on the Mac"))
+    if framework == "flutter":
+        rows.append(Row("flutter", "ok", "flutter is on the Mac's PATH") if facts["flutter"] else Row("flutter", "FAIL", "flutter is not available on the Mac: it is not pinned, install it there"))
+    free = facts["free"]
+    rows.append(Row("free disk", "ok", "%.1f GiB free" % (free / 1024 ** 3)) if free >= MIN_FREE_BYTES else
+                Row("free disk", "FAIL", "%.1f GiB free on the Mac, at least %d GiB is needed" % (free / 1024 ** 3, MIN_FREE_BYTES // 1024 ** 3)))
+    return rows
+
+
+class MacMachine:
+    """A Mac that builds: every command goes through `macssh` (the remote forms of a zsh login shell), and every text that comes back is masked by the Mac's host, address and login. Paths
+    are relative to the login's home (`deepqa-build-<run>`); the login's name is on no command line."""
+
+    def __init__(self, root: Path, run_id: str, host: kvm.Host, config: Optional[str], environ: Mapping[str, str], lock: dict, secrets_: Sequence[str]) -> None:
+        self.rdir = remote_dir(run_id)
+        self.run_id, self.host, self.config, self.environ, self.lock = run_id, host, config, environ, lock
+        self.secrets = [v for v in secrets_ if v] + [str(host.target)]
+        self.shipped = False
+        try:
+            node = provision.release_target("node", lock, {"HOME": kvm.HOME_MARK}, macssh.REMOTE_PLATFORM) / "bin"
+            self.node_bin = str(node).replace(kvm.HOME_MARK, "$HOME")
+        except (provision.NotInstalled, ValueError, KeyError):
+            self.node_bin = ""
+
+    def mask(self, text: str) -> str:
+        return mask_lease(text, self.secrets)
+
+    def script(self, text: str, timeout: float) -> Tuple[int, str]:
+        code, out = macssh.remote_script(self.host, text, self.environ, timeout, self.config)
+        return code, self.mask(out)
+
+    def env(self) -> Dict[str, str]:
+        return macssh.ssh_env(self.environ)
+
+    def facts(self) -> Dict[str, Any]:
+        text = ('printf "xcode=%s\\n" "$(xcodebuild -version >/dev/null 2>&1 && echo 1 || echo 0)"\n'
+                'printf "node=%s\\n" "$(PATH=' + self.path_value() + ' command -v node >/dev/null 2>&1 && PATH=' + self.path_value() + ' command -v npm >/dev/null 2>&1 && echo 1 || echo 0)"\n'
+                'printf "pod=%s\\n" "$(PATH=' + self.path_value() + ' command -v pod >/dev/null 2>&1 && echo 1 || echo 0)"\n'
+                'printf "flutter=%s\\n" "$(PATH=' + self.path_value() + ' command -v flutter >/dev/null 2>&1 && echo 1 || echo 0)"\n'
+                'printf "free_kb=%s\\n" "$(df -Pk "$HOME" | awk \'NR==2 {print $4}\')"\n')
+        code, out = self.script(text, SHORT_TIMEOUT_S + 60)
+        if code != 0:
+            raise kvm.ssh_failure("the preflight check", code)
+        found = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        try:
+            free_kb = int(found.get("free_kb", "0").strip())
+        except ValueError:
+            free_kb = 0
+        sdk_code, sdks = macssh.remote_run(self.host, ["xcodebuild", "-showsdks"], self.environ, SHORT_TIMEOUT_S + 60, self.config)
+        return {"sim_sdk": macssh.simulator_sdk(self.mask(sdks)) if sdk_code == 0 else None, "xcode": found.get("xcode", "0").strip() == "1", "node": found.get("node", "0").strip() == "1", "pod": found.get("pod", "0").strip() == "1",
+                "flutter": found.get("flutter", "0").strip() == "1", "free": free_kb * 1024}
+
+    def path_value(self) -> str:
+        return '"%s"' % ((self.node_bin + ":" if self.node_bin else "") + MAC_PATH)
+
+    def ship(self, root: Path) -> None:
+        self.shipped = True
+        line = "rm -rf -- %s && mkdir -m 0700 -- %s && tar -x --no-same-owner -f - -C %s && rm -rf -- %s/.deep-qa" % ((shlex.quote(self.rdir),) * 4)
+        remote = macssh.sh_command(["/bin/sh", "-c", line])
+        code, message = PIPE(["git", "-c", "core.fsmonitor=false", "archive", "HEAD"], macssh.ssh_argv(self.host, self.config, remote), self.env(), str(root), COPY_TIMEOUT_S)
+        if code != 0:
+            raise Stop(124 if code == 124 else 4, "copying the project to the Mac failed: %s" % self.mask(message))
+
+    def step_script(self, step: Step) -> str:
+        """The script of one step (it goes to the Mac as `/bin/bash -s`): `env -i` and the allow-listed environment, the time limit by `perl` (macOS has no `timeout`), the log in a file of the build folder,
+        its tail on the output."""
+        words = " ".join(shlex.quote("%s=%s" % item) for item in list(IOS_ENV.items()) + list(step.env))
+        run = "/usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' %d env -i HOME=\"$HOME\" PATH=%s %s %s" % (int(step.timeout), self.path_value(), words, " ".join(shlex.quote(a) for a in step.argv))
+        return ('D="$HOME"/%s\nL="$HOME"/%s.log\ncd "$D"/%s || exit 97\n%s > "$L" 2>&1\nrc=$?\ntail -c %d "$L"\nexit $rc\n' % (self.rdir, self.rdir, shlex.quote(step.cwd), run, LOG_TAIL_BYTES))
+
+    def listing(self, folder: str) -> List[str]:
+        code, out = self.script('cd "$HOME"/%s/%s 2>/dev/null && ls -1\n' % (self.rdir, shlex.quote(folder)), SHORT_TIMEOUT_S + 30)
+        if code != 0:
+            raise kvm.ssh_failure("listing the Xcode project's folder", code)
+        return [line for line in out.splitlines() if _NAME_RE.fullmatch(line)]
+
+    def has_file(self, relative: str) -> bool:
+        code, _out = self.script('test -f "$HOME"/%s/%s\n' % (self.rdir, shlex.quote(relative)), SHORT_TIMEOUT_S + 30)
+        return code == 0
+
+    def app_names(self, folder: str) -> List[str]:
+        """The `.app` folders (plain, no link) of `folder`."""
+        script = 'cd "$HOME"/%s/%s 2>/dev/null || exit 0\nfor f in *.app; do if [ -d "$f" ] && [ ! -L "$f" ]; then echo "$f"; fi; done\n' % (self.rdir, shlex.quote(folder))
+        code, out = self.script(script, SHORT_TIMEOUT_S + 30)
+        if code != 0:
+            raise kvm.ssh_failure("looking for the .app", code)
+        return [line for line in out.splitlines() if _APP_NAME_RE.fullmatch(line)]
+
+    def bundle_id(self, folder: str, app: str) -> str:
+        code, out = self.script('plutil -extract CFBundleIdentifier raw -o - "$HOME"/%s/%s/%s/Info.plist\n' % (self.rdir, shlex.quote(folder), shlex.quote(app)), SHORT_TIMEOUT_S + 30)
+        name = out.strip()
+        if code != 0 or devstate.BUNDLE_RE.fullmatch(name) is None:
+            raise Stop(4, "the bundle id of the built app could not be read on the Mac (plutil exit %d): it is not accepted" % code)
+        return name
+
+    def package(self, folder: str, app: str) -> str:
+        """Keep the `.app` where `maestro_cmd.py install` finds it (`deepqa-ios-<run>/<App>.app`) and zip it as `Payload/<App>.app` into the build folder's `app.ipa`; the `.app`'s place relative to the
+        login's home."""
+        keep = macssh.FOLDER % self.run_id
+        text = ('set -e\nD="$HOME"/%s\nK="$HOME"/%s\nrm -rf -- "$K" "$D"/ipa "$D"/%s\nmkdir -m 0700 -- "$K" "$D"/ipa "$D"/ipa/Payload\n'
+                'ditto -- "$D"/%s/%s "$K"/%s\nditto -- "$D"/%s/%s "$D"/ipa/Payload/%s\ncd "$D"/ipa && /usr/bin/zip -qry "$D"/%s Payload\n'
+                % (self.rdir, shlex.quote(keep), IPA_FILE, shlex.quote(folder), shlex.quote(app), shlex.quote(app), shlex.quote(folder), shlex.quote(app), shlex.quote(app), IPA_FILE))
+        code, _out = self.script(text, 600.0)
+        if code != 0:
+            raise kvm.ssh_failure("zipping the app", code)
+        return "%s/%s" % (keep, app)
+
+    def sha256(self) -> str:
+        code, out = self.script('cd "$HOME"/%s && shasum -a 256 -- %s\n' % (self.rdir, IPA_FILE), SHORT_TIMEOUT_S + 30)
+        found = out.split()[:1]
+        if code != 0 or not found or _SHA_RE.fullmatch(found[0]) is None:
+            raise kvm.ssh_failure("the checksum of the .ipa", code)
+        return found[0]
+
+    def fetch(self, dest: Path) -> None:
+        remote = macssh.sh_command(["head", "-c", str(IPA_LIMIT + 1), "--", "%s/%s" % (self.rdir, IPA_FILE)])
+        code = FETCH(macssh.ssh_argv(self.host, self.config, remote), dest, self.env(), FETCH_TIMEOUT_S)
+        if code != 0:
+            raise Stop(124 if code == 124 else 4, "fetching the .ipa from the Mac failed (exit %d)" % code)
+        if dest.stat().st_size > IPA_LIMIT:
+            raise Stop(4, "the .ipa is larger than %d bytes" % IPA_LIMIT)
+
+    def text(self, relative: str) -> str:
+        code, out = self.script('head -c 20000 -- "$HOME"/%s/%s 2>/dev/null\n' % (self.rdir, shlex.quote(relative)), SHORT_TIMEOUT_S + 30)
+        return out if code == 0 else ""
+
+    def flutter_version(self) -> Optional[str]:
+        code, out = self.script("%s=true PATH=%s %s --version --machine 2>/dev/null\n" % ("FLUTTER_SUPPRESS_ANALYTICS", self.path_value(), " ".join(FLUTTER)), SHORT_TIMEOUT_S + 30)
+        return _flutter_version(out) if code == 0 else None
+
+    def kill_build(self) -> None:
+        """After a step that ran past its limit: what still runs from the build folder (the `perl` alarm ends only its own child). Best effort, by the folder's exact name."""
+        self.script('pkill -u "$(id -u)" -f -- %s 2>/dev/null\nexit 0\n' % shlex.quote("/" + self.rdir + "/"), 60.0)
+
+    def remove(self) -> None:
+        code, _out = self.script('rm -rf -- "$HOME"/%s "$HOME"/%s.log\n' % (shlex.quote(self.rdir), shlex.quote(self.rdir)), SHORT_TIMEOUT_S + 30)
+        if code != 0:
+            cmdkit.warn("the build folder on the Mac could not be removed (exit %d): it goes with the Mac" % code)
+
+
+def ios_host(root: Path, run_id: str, lease_id: Optional[str], environ: Mapping[str, str], work: Path) -> Tuple[kvm.Host, Optional[str]]:
+    """The Mac that builds: a lease named by `--where mac:ID`, else the Mac of this run's iOS device, else `DEEP_QA_MAC_SSH`."""
+    if lease_id is not None:
+        host = macssh.host_from_lease(root, run_id, lease_id, environ)
+    else:
+        try:
+            dev = devstate.load(root, run_id)
+        except DeviceStateError as exc:
+            raise Stop(5, str(exc))
+        host = macssh.host_of(root, run_id, dev if dev is not None and dev.backend == "mac-ssh" else None, environ)
+    work.mkdir(mode=0o700, exist_ok=True)
+    return host, macssh.write_alias_config(host, work)
+
+
+def one_app(names: Sequence[str]) -> str:
+    if len(names) != 1:
+        raise Stop(4, "the build left %s: exactly one .app is expected" % ("no .app" if not names else "%d apps" % len(names)))
+    return names[0]
+
+
+def run_step(ctx: Context, machine: MacMachine, step: Step) -> None:
+    """One step on the Mac. A step that ran its whole limit also has what it started stopped (`MacMachine.kill_build`); the failure is `step_failure`'s."""
+    started = CLOCK()
+    code, tail = machine.script(machine.step_script(step), step.timeout + 120)
+    if code != 0:
+        if CLOCK() - started >= step.timeout:
+            machine.kill_build()
+        raise step_failure(step, code, clean_tail(tail), ctx.root, CLOCK() - started)
+
+
+def build_on_mac(ctx: Context, machine: MacMachine, project: Project, scheme: Optional[str], work: Path) -> Tuple[Path, str, str, Optional[str]]:
+    """Ship `git archive HEAD`, run the steps, find the one `.app`, check its bundle id on the Mac, keep it there and zip it. `(the fetched .ipa, the .app's place on the Mac, its sha256, Flutter's version)`."""
+    machine.ship(ctx.root)
+    version: Optional[str] = machine.flutter_version() if project.framework == "flutter" else None
+    for step in ios_steps(project, machine.has_file(_join(project.rel, "Podfile"))):
+        run_step(ctx, machine, step)
+    if project.framework == "flutter":
+        products = _join(project.rel, FLUTTER_PRODUCTS)
+    else:
+        entry = pick_entry(machine.listing(project.rel if project.framework == "native" else _join(project.rel, "ios")))
+        name = scheme if scheme is not None else entry.rsplit(".", 1)[0]
+        if _SCHEME_RE.fullmatch(name) is None:
+            raise Stop(2, "--scheme is a plain name")
+        build = xcodebuild_step(project, entry, name)
+        run_step(ctx, machine, build)
+        products = _join(build.cwd, IOS_PRODUCTS)
+    app = one_app(machine.app_names(products))
+    found = machine.bundle_id(products, app)
+    if found != ctx.package:
+        raise Stop(4, "that app is of bundle id %s, not of the scope's app %s: nothing was written" % (found, ctx.package))
+    place = machine.package(products, app)
+    expected = machine.sha256()
+    dest = work / "fetched.ipa"
+    machine.fetch(dest)
+    if _sha256_file(dest) != expected:
+        raise Stop(5, "the .ipa fetched from the Mac does not match the checksum the Mac computed: nothing was written")
+    return dest, place, expected, version
+
+
+def finish_ios(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any]) -> int:
+    """Check the bundle id of `source`, then (only then) write `mobile/app.ipa` and `mobile/ios-build.json`, tell the ledger and print the result."""
+    temp, sha = stage(run_dir, source)
+    try:
+        found = ipa_bundle_id(temp)
+        if found != ctx.package:
+            raise Stop(4, "that .ipa is of bundle id %s, not of the scope's app %s: nothing was written" % (found, ctx.package))
+        result: Dict[str, Any] = {"schema": IOS_SCHEMA, "ipa": "%s/%s" % (FOLDER, IPA_FILE), "sha256": sha, "bundle_id": found, "framework": info["framework"], "where": info["where"],
+                                  "dirty": info["dirty"], "app_on_mac": info["app_on_mac"], "warnings": list(ctx.warnings)}
+        if info.get("flutter_version"):
+            result["flutter_version"] = info["flutter_version"]
+        os.replace(str(temp), str(run_dir / FOLDER / IPA_FILE))
+        write_json_atomic(run_dir / FOLDER / IOS_RESULT_FILE, result)
+    finally:
+        _discard(temp)
+    cmdkit.ledger_note(ctx.root, ctx.run_id, {"build": "ios-simulator", "where": result["where"], "framework": result["framework"], "bundle_id": found, "sha256": sha,
+                                              "dirty": result["dirty"]}, surface="ios")
+    sys.stdout.write(json.dumps(result, indent=2) + "\n")
+    return 0
+
+
+def cmd_build_ios(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    run_dir = cmdkit.need_run(root, args.run)
+    bundle = resolve_ios_app(root, args.run, args.app)
+    lease_id = parse_mac_where(args.where)
+    scheme = args.scheme
+    if scheme is not None and _SCHEME_RE.fullmatch(scheme) is None:
+        raise Stop(2, "--scheme is a plain name of letters, digits, space, '.', '_', '+' and '-'")
+    lock = cmdkit.lock_or_stop()
+    host, config = ios_host(root, args.run, lease_id, environ, run_dir / "device")
+    record = lease.get_record(root, lease_id, need_server=True) if lease_id is not None else {}
+    ctx = Context(root, args.run, bundle, environ, lock, None, macssh.ssh_env(environ), lease_id)       # type: ignore[arg-type]  (no Android toolchain: the Mac builds)
+    machine = MacMachine(root, args.run, host, config, environ, lock, [str(record.get("ip") or ""), str(record.get("ssh_user") or "")])
+    try:
+        error, project = "", None
+        if not has_commit(ctx):
+            error = "the project is not a git repository with a commit: commit it (the build is of `git archive HEAD`)"
+        else:
+            try:
+                project = find_project(root, bundle, lambda rel: head_has(ctx, rel), "ios")
+            except Stop as exc:
+                error = exc.message
+        rows = ios_rows(project, error, machine.facts())
+        failed = [row for row in rows if row.status == "FAIL"]
+        if failed or project is None:
+            sys.stderr.write(render(rows))
+            return 4
+        for row in rows:
+            if row.status == "WARN":
+                ctx.warn("%s: %s" % (row.name, row.detail))
+                cmdkit.warn("warning: %s: %s" % (row.name, row.detail))
+        dirty = is_dirty(ctx)
+        with scratch(environ) as work:
+            source, place, _sha, version = build_on_mac(ctx, machine, project, scheme, work)
+            return finish_ios(ctx, run_dir, source, {"framework": project.framework, "where": "mac" if lease_id is None else "mac:" + lease_id, "dirty": dirty, "app_on_mac": place,
+                                                     "flutter_version": version})
+    finally:
+        if machine.shipped:
+            machine.remove()
+        try:
+            if devstate.load(root, args.run) is None:                            # no simulator of this run will remove the lease's private ssh configuration: this command does
+                macssh.forget_alias_config(run_dir / "device")
+        except DeviceStateError:
+            pass
+
+
 # ---------------------------------------------------------------- the commands
 
 def cmd_preflight(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -1146,7 +1541,7 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="build_app.py", allow_abbrev=False, description="A debug APK of the app under test: preflight and build-android-debug.")
+    parser = argparse.ArgumentParser(prog="build_app.py", allow_abbrev=False, description="A debug APK of the app under test (preflight, build-android-debug) and its iOS simulator build (build-ios-simulator).")
     parser.add_argument("--root", help="project under test (default: the current directory)")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1154,7 +1549,7 @@ def build_parser() -> argparse.ArgumentParser:
         p = sub.add_parser(name, help=text, allow_abbrev=False)
         p.set_defaults(func=func)
         p.add_argument("--run", required=True)
-        p.add_argument("--app", metavar="TARGET_ID", help="the scope's android app target, when it has more than one")
+        p.add_argument("--app", metavar="TARGET_ID", help="the scope's app target of the platform, when it has more than one")
         return p
 
     p = add("preflight", cmd_preflight, "check what a debug build needs, and name what is missing")
@@ -1163,6 +1558,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--install-sdk-parts", action="store_true", help="the human agreed to the Android SDK terms: install the pinned parts a React Native build asks for (platform, build-tools, NDK, CMake) when they are missing")
     p.add_argument("--apk", metavar="PATH", help="an APK you built: skip the build, read its package, and keep it as the run's app (inside the project folder)")
     p.add_argument("--where", help="local (default) or lease:ID, a prepared lease of this run")
+    p = add("build-ios-simulator", cmd_build_ios, "build the iOS simulator app on a Mac and check that it is the scope's app")
+    p.add_argument("--where", help="mac (default: the Mac of this run's iOS device, else DEEP_QA_MAC_SSH) or mac:LEASE_ID, a Mac lease of this run")
+    p.add_argument("--scheme", metavar="NAME", help="the Xcode scheme (default: the name of the workspace)")
     return parser
 
 

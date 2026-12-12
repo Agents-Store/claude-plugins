@@ -1,6 +1,6 @@
 ---
 name: mobile-qa
-description: "Android device of a deep QA run: start an emulator on a KVM machine, local or rented, reach the sandbox from it, run observe commands and reset the app. Use for 'test my Android app', 'start the emulator', 'run it on a device'."
+description: "Mobile device of a deep QA run: an Android emulator on a KVM machine, or an iOS simulator on a Mac over ssh; reach the sandbox from it, run observe commands, reset the app. Use for 'test my Android app', 'test my iOS app', 'start the emulator', 'run it on a device'."
 ---
 
 # mobile-qa
@@ -8,7 +8,8 @@ description: "Android device of a deep QA run: start an emulator on a KVM machin
 The mobile surface of a deep QA run. This version carries the device, the build and the Maestro flows: `scripts/device.py` starts an Android emulator, brings the
 sandbox's ports to it, runs observe commands on it, resets the app and stops everything; `scripts/build_app.py` makes the debug APK it runs; `scripts/maestro_cmd.py` installs it and runs
 flows, and `scripts/mobile_results.py` turns their results into candidates; `scripts/monkey_cmd.py` runs Monkey with a seed and replays a candidate by it; `scripts/mobsec_cmd.py` reads an app without running it (mobsfscan, an offline MobSF, jadx); `scripts/traffic_cmd.py` captures the app's traffic through an allowlisted proxy and draws its API. The
-full instructions arrive with the rest of plan 4; until then the orchestrator ([deep-qa](../deep-qa/SKILL.md)) records the surface as skipped with that reason. iOS comes last.
+full instructions arrive with the rest of plan 4; until then the orchestrator ([deep-qa](../deep-qa/SKILL.md)) records the surface as skipped with that reason. An iOS simulator on a Mac over ssh (`--backend mac-ssh`) is the
+same device with its own build and Maestro on the Mac: [references/ios-mac.md](references/ios-mac.md).
 
 ## The device
 
@@ -28,6 +29,9 @@ python3 skills/mobile-qa/scripts/device.py down --run "$RUN"
   [lease.py](../deep-qa/references/leases.md), and `down` does not delete one.
 - [references/backends.md](references/backends.md) names what each backend needs, [references/android-emulator.md](references/android-emulator.md)
   the emulator's flags, the ports and what is still unverified.
+- `--backend mac-ssh` boots an existing iPhone simulator on the Mac in `DEEP_QA_MAC_SSH` (or a Mac lease) and forwards the published sandbox ports with one `ssh -N -R`; the commands on the app are
+  `qa_guard.py run --surface ios` around `ssh ... /bin/sh -c '<xcrun simctl ...>'` (the guard reads `xcrun simctl` by its subcommand). `screenshot`, `launch` and `reset` work on it; `shell` and `dump` do not.
+  `build_app.py build-ios-simulator` builds on the Mac, `maestro_cmd.py test --where mac` runs Maestro there, and `mobsec_cmd.py mobsf --ipa` reads the `.ipa` it makes ([references/ios-mac.md](references/ios-mac.md)).
 
 ## The app
 

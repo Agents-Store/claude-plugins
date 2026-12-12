@@ -2,7 +2,8 @@
 
 Three tools read an app without running it and without a device: mobsfscan (source), MobSF (an APK or an IPA) and jadx (a
 decompiler). `scripts/mobsec_cmd.py` runs each in a container, keeps a scrubbed result as evidence under
-`runs/<run>/evidence/security/<tool>/` and writes one ledger note per tool. None of them touches a target, so none needs a scope or goes
+`runs/<run>/evidence/security/<tool>/` and writes one ledger note per tool. An `.ipa` given to `mobsf --ipa` must hold exactly one `Payload/<App>.app/Info.plist` and, when the
+scope names an iOS app, be that app; `build_app.py build-ios-simulator` makes one by zipping the simulator `.app` ([ios-mac.md](ios-mac.md); whether MobSF accepts a simulator build is unverified). None of them touches a target, so none needs a scope or goes
 through `qa_guard.py run` (the static scanners of [security-qa](../../security-qa/SKILL.md) do not either). Results become
 `SEC-` candidates with oracle `sast` (`static_import.py candidates`), and the triager rules on them like any static candidate.
 

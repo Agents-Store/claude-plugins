@@ -21,7 +21,9 @@ in a container that `provision.docker_argv` builds: a read-only root, no capabil
   MobSF's own lookups during a scan are UNVERIFIED (plan 4 task 14): the internal network makes them fail instead of leaving.
 
 `--apk` and `--ipa` go through `build_app.stage` (no link, a regular file, at most 1 GiB) after `cmdkit.file_arg` (inside the project); the extension must be
-`.apk` or `.ipa`. Results become `SEC-` candidates with oracle `sast` (`static_import.py candidates`); the MASTG id of a rule goes into the signature when the
+`.apk` or `.ipa`. An `.ipa` must hold exactly one `Payload/<App>.app/Info.plist` (read with `plistlib`, nothing is unpacked), and when the scope has an iOS app target its bundle id must
+be one of theirs (exit 4 otherwise): `build_app.py build-ios-simulator` makes such a file by zipping the simulator `.app` as `Payload/<App>.app`. Whether MobSF's static analysis accepts a
+simulator build is UNVERIFIED (plan 4 task 16). Results become `SEC-` candidates with oracle `sast` (`static_import.py candidates`); the MASTG id of a rule goes into the signature when the
 tool gives one.
 
 Exit codes: 0 ran, 2 usage (a bad run, file or extension), 4 a tool or image is missing, or the tool failed (its note says why), 5 bad state or a file that
@@ -338,6 +340,18 @@ def _input(root: Path, value: str, kind: str) -> Path:
     return path
 
 
+def _check_ipa(root: Path, source: Path) -> None:
+    """An `.ipa` that is one app, and, when the scope names iOS app targets, one of them (Stop 4: nothing is staged, started or scanned)."""
+    found = build_app.ipa_bundle_id(source)
+    try:
+        scope = cmdkit.need_scope(root)
+    except Stop:
+        return                                               # no scope to judge by: a scan of a file touches no target
+    apps = [target.match for target in scope.targets if target.kind == "app" and target.platform == "ios"]
+    if apps and found not in apps:
+        raise Stop(4, "that .ipa is of bundle id %s, which is no iOS app of the scope: nothing was scanned" % plain_text(found, 80))
+
+
 def _discard(path: Optional[Path]) -> None:
     if path is not None:
         with contextlib.suppress(OSError):
@@ -565,6 +579,8 @@ def cmd_mobsf(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     lock = cmdkit.lock_or_stop()
     kind = "apk" if args.apk is not None else "ipa"
     source = _input(root, args.apk if kind == "apk" else args.ipa, kind)
+    if kind == "ipa":
+        _check_ipa(root, source)
     needs = _needs(root, lock, environ, (MOBSF,), (JADX,))
     if needs:
         raise Stop(4, "mobsf needs: %s (the human must agree)" % "; ".join(needs))

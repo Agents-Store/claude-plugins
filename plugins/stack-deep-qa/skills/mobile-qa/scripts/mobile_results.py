@@ -15,7 +15,7 @@
 - `typed.json`, which `maestro_cmd.py test` wrote from the flows' own text: which flows put a role variable into `inputText`.
 
 A candidate id is `MOB-` and 8 hex digits of the sha256 of `android|screen|oracle|signature`; its evidence is
-`evidence/android/<sig16>.json` (the failing step, a masked excerpt of at most 2 KB) and, for a flow that typed no role value, the
+`evidence/android/<sig16>.json` (`evidence/ios/...` and the surface `ios` for a run on an iOS simulator; the failing step, a masked excerpt of at most 2 KB) and, for a flow that typed no role value, the
 screenshot of the failing step under `evidence/android/<sig16>/`. A screenshot cannot be scrubbed by text, so a flow that typed a role
 value keeps no image, and neither does a flow `typed.json` does not list (no sidecar means no image). Screens: Maestro names none, so
 the screen is the flow's name; a fatal exception from the logcat has the screen `app`.
@@ -55,6 +55,7 @@ import secrets_scrub  # noqa: E402
 import xmlsafe  # noqa: E402
 
 SURFACE = "android"
+IOS_SURFACE = "ios"
 REPORT_FILE = "report.xml"
 LOGCAT_FILE = "logcat.txt"
 TYPED_FILE = "typed.json"
@@ -402,10 +403,11 @@ class _Collector:
         self.skipped = 0
         self.files = 0
         self.over = 0
-        self.evidence_bytes = _tree_bytes(run_dir / "evidence" / SURFACE)
         dev = self._device()
+        self.surface = IOS_SURFACE if dev is not None and dev.backend == "mac-ssh" else SURFACE            # a run on an iOS simulator is the ios surface: its evidence lives under `evidence/ios`
+        self.evidence_bytes = _tree_bytes(run_dir / "evidence" / self.surface)
         self.package = dev.app if dev is not None else None
-        self.env = {"device": "%s api %d" % (dev.serial, dev.api)} if dev is not None else {}
+        self.env = ({"device": "iOS %d simulator" % dev.api} if dev.backend == "mac-ssh" else {"device": "%s api %d" % (dev.serial, dev.api)}) if dev is not None else {}
 
     def _device(self) -> Optional["devstate.Device"]:
         if self.root is None:
@@ -432,7 +434,7 @@ class _Collector:
     # ---- one candidate
     def add(self, oracle: str, flow: str, screen: str, sig: str, *, title: str, expected: str, actual: str, step: Optional[Step], excerpt: str,
             images: Sequence[Path], monkey: Optional[Dict[str, Any]] = None) -> None:
-        identity = "%s|%s|%s|%s" % (SURFACE, screen, oracle, sig)
+        identity = "%s|%s|%s|%s" % (self.surface, screen, oracle, sig)
         key = _sha16(identity)
         cid = "MOB-" + key[:8]
         if cid in self.built:
@@ -447,7 +449,7 @@ class _Collector:
                 monkey["seed"], monkey["count"], monkey["throttle"]), "replay it: monkey_cmd.py replay --candidate %s" % cid]
         if step is not None:
             steps.append(_clip("step %d: %s %s" % (step.index, step.command, step.args), 200))
-        raw: Dict[str, Any] = {"title": title[:TITLE_CHARS], "surface": SURFACE, "kind": "bug", "severity": SEVERITY[oracle], "oracle": oracle,
+        raw: Dict[str, Any] = {"title": title[:TITLE_CHARS], "surface": self.surface, "kind": "bug", "severity": SEVERITY[oracle], "oracle": oracle,
                                "route": screen, "signature": sig, "oracle_level": LEVEL[oracle], "steps": steps, "evidence": evidence,
                                "reproductions": {"passed": 1, "attempts": 1}, "confidence": "low"}
         if flow and paths.FLOW_RE.fullmatch(flow):
@@ -469,7 +471,7 @@ class _Collector:
 
     def _write_evidence(self, key: str, cid: str, oracle: str, flow: str, screen: str, sig: str, step: Optional[Step], excerpt: str,
                         images: Sequence[Path], monkey: Optional[Dict[str, Any]] = None) -> List[str]:
-        names = ["evidence/%s/%s.json" % (SURFACE, key)]
+        names = ["evidence/%s/%s.json" % (self.surface, key)]
         copied = self._copy_images(key, images)
         document = {"schema": EVIDENCE_SCHEMA, "id": cid, "oracle": oracle, "flow": flow, "screen": screen, "signature": sig,
                     "step": None if step is None else {"index": step.index, "command": step.command, "args": step.args, "status": step.status,
@@ -478,7 +480,7 @@ class _Collector:
         if monkey is not None:                                         # what `monkey_cmd.py replay` reads: the seed, the count and the throttle, and the command that ran
             document["monkey"] = {name: monkey[name] for name in ("seed", "count", "throttle")}
             document["command"] = list(monkey["command"])
-        target = self.run_dir / "evidence" / SURFACE / (key + ".json")
+        target = self.run_dir / "evidence" / self.surface / (key + ".json")
         target.parent.mkdir(parents=True, exist_ok=True)
         write_json_atomic(target, secrets_scrub.scrub_json(document))
         return names + copied
@@ -497,7 +499,7 @@ class _Collector:
                         or secrets_scrub.file_holds_value(source):
                     self.skipped += 1
                     continue
-                target = self.run_dir / "evidence" / SURFACE / key / name
+                target = self.run_dir / "evidence" / self.surface / key / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 _copy(source, target)
                 self.evidence_bytes += info.st_size
@@ -505,7 +507,7 @@ class _Collector:
                 self.skipped += 1
                 continue
             taken.add(name)
-            out.append("evidence/%s/%s/%s" % (SURFACE, key, name))
+            out.append("evidence/%s/%s/%s" % (self.surface, key, name))
         return out
 
     # ---- the files

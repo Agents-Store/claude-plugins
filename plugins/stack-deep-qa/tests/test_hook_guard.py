@@ -227,7 +227,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 91)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 93)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -1780,13 +1780,16 @@ class MobileTools(unittest.TestCase):                                           
            "bash <<EOF\nadb devices\nEOF", "echo adb devices | sh", "FOO=bar adb devices", ">/dev/null adb devices", "2>&1 mitmdump", "stdbuf -oL adb logcat",
            "unbuffer adb logcat", "proxychains4 adb devices", "doas adb root", "exec adb devices", "nohup emulator -avd x &", "command adb devices", "time adb devices",
            "python3 -m mitmproxy.tools.main", "python3 -m mitmproxy", "emulator-headless -avd x", "qemu-system-x86_64 -m 1", "/sdk/emulator/emulator64-arm -avd x",
-           "sudo emulator-headless -avd x", "docker run img emulator-headless")
+           "sudo emulator-headless -avd x", "docker run img emulator-headless",
+           "xcrun simctl list devices available -j", "xcrun simctl install AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA App.app", "/usr/bin/xcrun simctl boot x", "env A=1 xcrun simctl list",
+           "ssh host xcrun simctl erase all", "bash -c 'xcrun simctl list'", "coproc xcrun simctl list", "sudo -n xcrun simctl shutdown all")
     SILENT = ("echo adb", "echo emulator", "cat adb.log", "git commit -m 'fix the adb reverse step'", "which adb", "command -v adb", "type adb", "grep -n maestro README.md",
               "ls emulator", "ls platform-tools/adb", "pip install mitmproxy", "pip install mitmproxy==12.3.1", "npm install -g maestro", "man adb", "adbd", "adb2 devices",
               "mymaestro test", "maestro-cli test", "mitm-dump", "cat mitmproxy.log", "echo 'the emulator is slow'", "echo $(echo hi)", "ssh host true", "true",
-              "python3 report.py build", "python3 device.py status", "docker ps", "docker run --rm img echo adb", "python3 -c 'print(1)'", "sleep 1; echo maestro")
+              "echo xcrun", "cat xcrun.log", "which xcrun", "ls xcrunner", "xcrun2 simctl list", "git commit -m 'xcrun simctl is the simulator'", "python3 report.py build", "python3 device.py status", "docker ps", "docker run --rm img echo adb", "python3 -c 'print(1)'", "sleep 1; echo maestro")
     GUARDED = ("python3 qa_guard.py run --target app:com.example.shop --class observe --run R -- adb -s emulator-5554 devices",
                "python3 qa_guard.py run --target app:com.example.shop --class mutate --run R --surface android -- maestro test flow.yaml",
+               "python3 qa_guard.py run --target app:com.example.shop --class observe --run R --surface ios -- xcrun simctl list devices available -j",
                "python3 /p/qa_guard.py --root . run --target app:x --class observe --run R -- mitmdump --listen-host 127.0.0.1",
                "env A=1 python3 qa_guard.py run --target app:x --class observe --run R -- emulator -avd x",
                "python3 qa_guard.py run --target app:x --class mutate --run R -- ssh -L 5037:db:5037 host",
@@ -1799,7 +1802,7 @@ class MobileTools(unittest.TestCase):                                           
         self.plain = make_project(self, {"README.md": "x\n"})
 
     def test_hook_table_equals_the_guard_table(self):
-        self.assertEqual(guard.DEV_TOOLS, frozenset(("adb", "emulator", "maestro", "mitmproxy", "mitmdump", "mitmweb")))
+        self.assertEqual(guard.DEV_TOOLS, frozenset(("adb", "emulator", "xcrun", "maestro", "mitmproxy", "mitmdump", "mitmweb")))
         self.assertEqual(guard.DEV_TOOLS, tools.DEV_TOOLS)
         self.assertEqual(guard._EMULATOR_PROGRAM_RE.pattern, tools._EMULATOR_PROGRAM_RE.pattern)
         self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
