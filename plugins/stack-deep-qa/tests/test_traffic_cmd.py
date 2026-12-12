@@ -1520,6 +1520,36 @@ class Script(unittest.TestCase):
         self.assertIsNone(re.search(r"\bread\b[^;]*\bPPID\b", text))                  # PPID is a read-only variable of the device's shell: a `read` into it fails
         self.assertIsNone(re.search(r"\b(?:curl|wget|nc)\b|https?://|10\.0\.2\.2|\beval\b", text))               # nothing in it reaches a network
 
+    def test_a_process_that_ends_before_its_bind_is_skipped_and_one_that_refuses_is_a_failure(self):        # Task 14, live: "bind mount into 2088", a process of the list that was gone
+        import subprocess
+        import tempfile
+        recorded = (FIXTURES / "mitm/live/ca-install-bind-race.txt").read_text()
+        self.assertIn("bind mount into 2088", recorded)
+        self.assertIn("installs", recorded)                                                 # alone, on the same image, the method worked: API 35 is not the cause
+        text = self.PATH.read_text(encoding="utf-8")
+        function = text[text.index("bind() {"):text.index("\n}\n", text.index("bind() {")) + 3]
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "proc"
+            for pid in ("10", "30"):
+                (proc / pid / "ns").mkdir(parents=True)
+                (proc / pid / "ns" / "mnt").write_text("")
+            fake = Path(tmp) / "bin"
+            fake.mkdir()
+            nsenter = fake / "nsenter"
+            nsenter.write_text('#!/bin/sh\ncase "$1" in *proc/20/*) rm -rf "%s/20"; exit 1;; *proc/30/*) exit 1;; esac\nexit 0\n' % proc)       # 20 ends while nsenter looks at it; 30 refuses and stays
+            os.chmod(str(nsenter), 0o755)
+            (proc / "20" / "ns").mkdir(parents=True)
+            (proc / "20" / "ns" / "mnt").write_text("")
+
+            def run(*pids):
+                program = 'PROC=%s; STORE=s; APEX=a; fail() { echo "deep-qa-ca: failed: $1"; exit 1; }\n%s\n%s\necho done' % (
+                    proc, function, "\n".join("bind %s" % pid for pid in pids))
+                return subprocess.run(["sh", "-c", program], capture_output=True, text=True, env={"PATH": "%s:%s" % (fake, os.environ["PATH"])}, timeout=30)
+            self.assertEqual(run("10", "99").stdout.strip(), "done")                           # one that works, one that never existed
+            self.assertEqual(run("20").stdout.strip(), "done")                                 # gone while nsenter looked: skipped
+            refused = run("30", "10")
+            self.assertEqual(refused.stdout.strip(), "deep-qa-ca: failed: bind mount into 30")  # still there and refusing: the script stops
+
     def test_the_install_script_is_valid_shell_and_stops_at_once_without_arguments(self):
         import subprocess
         self.assertEqual(subprocess.run(["sh", "-n", str(self.PATH)], capture_output=True).returncode, 0)

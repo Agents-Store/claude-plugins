@@ -44,8 +44,13 @@ ZYGOTE=$(pidof zygote || true)
 ZYGOTE64=$(pidof zygote64 || true)
 [ -n "$ZYGOTE$ZYGOTE64" ] || fail "no zygote"
 
+PROC=/proc
+
+# An app process can end between the list of the zygote's children and the bind (the live run: "bind mount into 2088" while the package installer and Maestro's driver
+# started and stopped): a process that is gone has no namespace to bind, so it is skipped; a process that is still there and refuses is a failure.
 bind() {
-    nsenter --mount=/proc/"$1"/ns/mnt -- /bin/mount --bind "$STORE" "$APEX" || fail "bind mount into $1"
+    [ -e "$PROC/$1/ns/mnt" ] || return 0
+    nsenter --mount=/proc/"$1"/ns/mnt -- /bin/mount --bind "$STORE" "$APEX" || { [ -e "$PROC/$1/ns/mnt" ] || return 0; fail "bind mount into $1"; }
 }
 
 for Z in $ZYGOTE $ZYGOTE64; do
