@@ -62,7 +62,7 @@ TYPED_SCHEMA = "deep-qa/maestro-typed@1"
 EVIDENCE_SCHEMA = "deep-qa/android-evidence@1"
 LIMITS = {"xml_bytes": 4 * 1024 ** 2, "xml_depth": 12, "xml_elements": 100000, "cases": 5000, "json_bytes": 8 * 1024 ** 2, "json_depth": 32,
           "commands": 20000, "text_bytes": 256 * 1024, "logcat_bytes": 4 * 1024 ** 2, "image_bytes": 5 * 1024 ** 2, "flow_dirs": 500,
-          "monkey_bytes": 4 * 1024 ** 2, "monkey_lines": 120, "log_hits": 50, "signal_lines": 500}
+          "monkey_bytes": 4 * 1024 ** 2, "monkey_lines": 120, "log_hits": 50, "log_signatures": 20000}
 MAX_CANDIDATES = 500
 MAX_OTHER = 100
 MAX_IMAGES = 2
@@ -792,21 +792,41 @@ def _logcat_entries(text: str) -> List[Tuple[str, str, str, str]]:
     return entries
 
 
-def _logcat_java(entries: Sequence[Tuple[str, str, str, str]], app: str) -> List[Dict[str, str]]:
-    """The uncaught exceptions of the app's own processes in a logcat dump: a `FATAL EXCEPTION` block names its process (`Process: <name>, PID: <n>`), so the
-    process need not have been started after the dump began."""
-    found: List[Dict[str, str]] = []
-    seen: Set[str] = set()
+def _keep(sig: str, seen: Set[str], kept: List[str]) -> bool:
+    """Whether a signature gets a hit of its own: the first `LIMITS["log_hits"]` distinct ones do. Distinct signatures are only counted up to `LIMITS["log_signatures"]`, so that
+    the set stays small however many a hostile app forges; `kept` and `seen` are the caller's. False for a signature seen before or past the cap."""
+    if sig in seen:
+        return False
+    if len(seen) < LIMITS["log_signatures"]:
+        seen.add(sig)
+    if len(kept) >= LIMITS["log_hits"]:
+        return False
+    kept.append(sig)
+    return True
+
+
+def _logcat_java(entries: Sequence[Tuple[str, str, str, str]], app: str) -> Tuple[List[Dict[str, str]], int]:
+    """`(hits, truncated)`: the uncaught exceptions of the app's own processes in a logcat dump, newest first. A `FATAL EXCEPTION` block names its process (`Process: <name>,
+    PID: <n>`), so the process need not have been started after the dump began. The blocks are found by a cheap prefix test over the whole dump; the signature of each is read
+    from the newest back, the text of a hit is built only for the first `LIMITS["log_hits"]` distinct signatures, and `truncated` counts the distinct ones that were left out
+    (at least that many: an app that forges thousands of blocks, and the real crash that came last, which Monkey stops at, is still read first)."""
+    blocks: List[Tuple[int, int]] = []
     index = 0
-    while index < len(entries) and len(found) < LIMITS["log_hits"]:
-        pid, tag, message, raw = entries[index]
+    while index < len(entries):
+        pid, tag, message, _raw = entries[index]
+        start = index
         index += 1
         if tag != "AndroidRuntime" or not message.startswith("FATAL EXCEPTION"):
             continue
-        block = [(message, raw)]
-        while index < len(entries) and len(block) < FATAL_LINES and entries[index][0] == pid and entries[index][1] == "AndroidRuntime":
-            block.append((entries[index][2], entries[index][3]))
+        while index < len(entries) and index - start < FATAL_LINES and entries[index][0] == pid and entries[index][1] == "AndroidRuntime":
             index += 1
+        blocks.append((start, index))
+    found: List[Dict[str, str]] = []
+    seen: Set[str] = set()
+    kept: List[str] = []
+    distinct = 0
+    for start, end in reversed(blocks):
+        block = [(entries[i][2], entries[i][3]) for i in range(start, end)]
         process = next((m.group(1) for line, _raw in block for m in [re.match(r"Process:\s*([^,\s]+)", line)] if m), "")
         if not _own_process(process, app):
             continue
@@ -815,37 +835,40 @@ def _logcat_java(entries: Sequence[Tuple[str, str, str, str]], app: str) -> List
         exception = re.split(r"[:\s]", head.strip(), 1)[0]
         frames = [m.group(1) for line in lines for m in [_FRAME.match(line)] if m]
         sig = _java_signature(exception, frames, app)
-        if sig not in seen:                                              # one hit per signature: a flood of the same crash is one candidate, and no text is built twice
-            seen.add(sig)
+        fresh = sig not in seen
+        if _keep(sig, seen, kept):
             found.append({"signature": sig, "text": "\n".join(raw for _line, raw in block)})
-    return found
+        elif fresh:
+            distinct += 1
+    return found, distinct
 
 
-def _logcat_native(entries: Sequence[Tuple[str, str, str, str]], app: str) -> List[Dict[str, str]]:
-    """The fatal signals of the app's own processes in a logcat dump: `Fatal signal N (SIGNAME) ... pid P (<process>)`, owned when the process is the app's, or
-    when the tombstone that follows says `>>> <process> <<<`. The signature is the signal and the first frame in the app's own files (its library and symbol,
-    never the address). One hit per signature, at most `LIMITS["log_hits"]` of them, and only the first `LIMITS["signal_lines"]` signal lines are read, so that an app
-    that logs them by the thousand costs a bounded time and memory."""
+def _logcat_native(entries: Sequence[Tuple[str, str, str, str]], app: str) -> Tuple[List[Dict[str, str]], int]:
+    """`(hits, truncated)`: the fatal signals of the app's own processes in a logcat dump, newest first: `Fatal signal N (SIGNAME) ... pid P (<process>)`, owned when the
+    process is the app's, or when the tombstone right after it says `>>> <process> <<<`. The signature is the signal and the first frame in the app's own files (its library
+    and symbol, never the address). Every signal line is read, from the newest back, behind a cheap substring test; only the first `LIMITS["log_hits"]` distinct signatures get
+    their text built, and `truncated` counts the distinct ones left out (at least that many). The real crash is the last in the dump, so a flood of forged lines before it never
+    crowds it out."""
     found: List[Dict[str, str]] = []
     seen: Set[str] = set()
-    examined = 0
-    for at, (_pid, _tag, message, _raw) in enumerate(entries):
-        if len(found) >= LIMITS["log_hits"] or examined >= LIMITS["signal_lines"]:
-            break                                                        # an app can log as many of these lines as the dump holds: the first few hundred are read
+    kept: List[str] = []
+    distinct = 0
+    for at in range(len(entries) - 1, -1, -1):
+        message = entries[at][2]
+        if "Fatal signal" not in message:
+            continue
         signal = _SIGNAL.search(message)
         if signal is None:
             continue
-        examined += 1
-        window = entries[at + 1:at + 60]
         named = _SIGNAL_PROCESS.search(message)
         own = named is not None and _own_process(named.group(1), app)
         if not own:
-            owner = next((m.group(1) for _p, _t, text, _r in window for m in [_SIGNAL_OWNER.search(text)] if m), None)
+            owner = next((m.group(1) for _p, _t, text, _r in entries[at + 1:at + 12] for m in [_SIGNAL_OWNER.search(text)] if m), None)
             own = owner is not None and _own_process(owner, app)
         if not own:
             continue
         frame = None
-        for _p, _t, text, _r in window:
+        for _p, _t, text, _r in entries[at + 1:at + 40]:
             parsed = _NATIVE_FRAME.search(text)
             if parsed is not None and ("/%s-" % app in parsed.group(1) or "/%s/" % app in parsed.group(1)):
                 frame = parsed
@@ -855,15 +878,16 @@ def _logcat_native(entries: Sequence[Tuple[str, str, str, str]], app: str) -> Li
             library = re.sub(r"[^\w.+-]", "_", frame.group(1).rsplit("/", 1)[-1])
             sig = "%s @ %s%s" % (sig, library, "!" + frame.group(2) if frame.group(2) else "")
         sig = sig[:SIGNATURE_CHARS]
-        if sig in seen:                                                  # the text of a hit is built once per signature, after the signature is known
-            continue
-        seen.add(sig)
-        found.append({"signature": sig, "text": "\n".join(r for _p, _t, _m, r in entries[at:at + 40])})
-    return found
+        fresh = sig not in seen
+        if _keep(sig, seen, kept):
+            found.append({"signature": sig, "text": "\n".join(r for _p, _t, _m, r in entries[at:at + 40])})
+        elif fresh:
+            distinct += 1
+    return found, distinct
 
 
 def monkey_candidates(output: str, logcat: str, *, app: str, run_dir: Path, command: Optional[Sequence[str]] = None) -> dict:
-    """The candidates of one Monkey run: `{candidates, skipped, files, over_limit, other, failure}`.
+    """The candidates of one Monkey run: `{candidates, skipped, files, over_limit, other, failure, truncated}`.
 
     `output` is what `adb shell monkey -v -v` printed (stdout and stderr together), `logcat` the dump of the device log since the run began, `command` the adb command
     line that ran (the seed, the count and the throttle of the evidence come from it; a candidate made without it cannot be replayed). Both texts are tool output
@@ -878,7 +902,8 @@ def monkey_candidates(output: str, logcat: str, *, app: str, run_dir: Path, comm
 
     `failure` is None, or why the run is not a result and gives no candidate: `adb-offline` (the device went away), `system-crash` (`** System appears to have
     crashed` with no crash, hang or native crash of the app's own before it: Monkey also prints that line when it stops on the app's own crash), `incomplete`
-    (no `Events injected:` line and nothing of the app's own: Monkey did not reach its end)."""
+    (no `Events injected:` line and nothing of the app's own: Monkey did not reach its end). `truncated` counts the distinct signatures of the device log that were read and
+    not kept (the log gives at most `LIMITS["log_hits"]` of each kind, newest first); 0 when nothing was left out."""
     run_dir = Path(run_dir)
     with secrets_scrub.active(secrets_scrub.root_of(run_dir)):
         collector = _Collector(run_dir, run_dir / "mobile" / "monkey")
@@ -887,10 +912,11 @@ def monkey_candidates(output: str, logcat: str, *, app: str, run_dir: Path, comm
         log = secrets_scrub.scrub(logcat[-LIMITS["logcat_bytes"]:])
         entries = _logcat_entries(log)
         own, others = _monkey_blocks(lines, app)
-        native = _logcat_native(entries, app)
+        native, native_left = _logcat_native(entries, app)
         marker = _MK_NATIVE.search(text) is not None
         events = _MK_EVENTS.search(text) is not None
         failure: Optional[str] = None
+        truncated = 0
         if any(_MK_OFFLINE.fullmatch(line.strip()) for line in lines):
             failure = "adb-offline"
         elif _MK_SYSTEM.search(text) is not None and not own and not native:
@@ -909,7 +935,9 @@ def monkey_candidates(output: str, logcat: str, *, app: str, run_dir: Path, comm
             params = monkey_params(command) if command else None
             monkey = None if params is None else {**params, "command": [str(w) for w in command or ()]}
             sources: List[Tuple[str, str, str]] = [(b["oracle"], b["signature"], b["text"]) for b in own]
-            sources += [("crash", b["signature"], b["text"]) for b in _logcat_java(entries, app)]
+            java, java_left = _logcat_java(entries, app)
+            truncated = java_left + native_left
+            sources += [("crash", b["signature"], b["text"]) for b in java]
             sources += [("native-crash", b["signature"], b["text"]) for b in native]
             for oracle, sig, block in sources:
                 expected = {"crash": "the app keeps running", "anr": "the app keeps responding", "native-crash": "the app's native code does not crash"}[oracle]
@@ -917,7 +945,7 @@ def monkey_candidates(output: str, logcat: str, *, app: str, run_dir: Path, comm
                               monkey=monkey)
         built = sorted(collector.built.values(), key=lambda c: (findings.SEVERITIES.index(c["severity"]), c["oracle"], c["signature"]))
         return {"candidates": built, "skipped": collector.skipped, "files": collector.files, "over_limit": collector.over,
-                "other": sorted(collector.other, key=lambda o: (o["flow"], o["message"])), "failure": failure}
+                "other": sorted(collector.other, key=lambda o: (o["flow"], o["message"])), "failure": failure, "truncated": truncated}
 
 
 # ---------------------------------------------------------------- command line

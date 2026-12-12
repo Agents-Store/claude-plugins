@@ -55,7 +55,12 @@ another file inside the run's `candidates/` or `verify/`). An id that another `c
 - **The signature** is the exception class plus the first frame inside the app's package, `java.lang.NullPointerException @ com.example.shop.cart.CartViewModel.total`; an ANR
   is `anr @ <component>: <kind of reason>`; a native crash is `SIGSEGV @ <library>!<symbol>`. No address, process id, line number or message is in it, so the same crash in two runs is one id
   (`MOB-` and 8 hex digits of the sha256 of `android|app|oracle|signature`). The screen is `app`.
-- **A flood of forged log lines is bounded.** At most the first 500 `Fatal signal` lines are read, one hit per signature, 50 hits at most (the same for `FATAL EXCEPTION` blocks).
+- **A flood of forged log lines is bounded, and never crowds out the real crash.** The device log is read whole (its last 4 MiB), newest first, behind a cheap prefix test, and the real
+  crash, which Monkey stops at, is the last in the dump. Only the building of text is capped: at most 50 distinct signatures of `Fatal signal` lines and 50 of `FATAL EXCEPTION`
+  blocks get a hit (distinct ones are counted up to 20,000, so the count is a lower bound), the same signature is one hit however often it is logged, and what was left out is
+  `truncated: N` in the summary and the ledger note, a warning on stderr and the hint `candidates-truncated` (a `monkey-still-running` hint takes the `hint` key, `truncated` stays its
+  own field). A truncated run is a reason to read the log by hand. The native signature looks at the 11 lines after the signal for `>>> <package> <<<` and the next 39 for the first frame
+  in the app's own files.
 - **Evidence** is `evidence/android/<sig16>.json`: the oracle, the signature, a masked excerpt of at most 2 KB, the adb command that ran and `monkey` (the seed, the count and the
   throttle). The excerpt has no control or bidi character.
 - **Hostile text.** Monkey's output and the log carry exception messages that the app controls. Both are read bounded (the last 4 MiB of each), masked before anything is written,
@@ -90,8 +95,9 @@ run. `run` then stops it: `adb shell pidof com.android.commands.monkey` names th
 commands go through `adbtool.guarded`; the guard's table classes them `mutate` (not `observe`: `pidof` is not on its read-only list), and the scope's app target lists `mutate`. An empty answer
 means "no Monkey" only when `pidof` exited 0 or 1 with nothing on stderr and `adb get-state` (class `observe`) still says `device`; an adb client that failed exits 1 with nothing on stdout
 too, so anything else is "could not be told", before the kill and after it. It never kills by a name pattern, and when `pidof` names several processes or an answer that is not a list of
-process ids, nothing is killed. A run cut short by an exception does the same, best effort, writes a `failed` note (`the run was cut short (KeyboardInterrupt)`) and raises the exception
-again. A Monkey that is still there afterwards, or whose state could not be told, makes the
+process ids, nothing is killed. The run and this stop are one protected block: an interrupt, a signal or an `OSError` in either (also in the stop that follows a timeout) calls the stop again, best effort, writes a `failed` note (`the run was cut short (KeyboardInterrupt)`) and raises the exception
+again. There is a window between `pidof` and `kill` (two adb round trips, tens to hundreds of milliseconds): if Monkey exits in it and the number is reused by another process of the device, the
+kill hits that one. The emulator is disposable and the numbers are handed out in order, so a reuse inside the window is very unlikely; there is no stronger form, because the guard's table allows no kill by name and a pid cannot be pinned. A Monkey that is still there afterwards, or whose state could not be told, makes the
 ledger note `failed`, with the hint code `monkey-still-running` and the reason in `monkey_stop`, and `run` says so on stderr: stop it on the device by hand or restart the emulator.
 
 ## Unverified

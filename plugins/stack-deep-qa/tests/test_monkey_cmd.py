@@ -45,6 +45,20 @@ CLOCK = "12-10 09:59:59.900  900  900 I ActivityManager: idle\n" + STAMP + "  90
 ARGS = monkey_cmd.monkey_args(APP, 1234, 500, 500)
 COMMAND = adbtool.adb_argv(devstate.Device(backend="local-kvm", serial=SERIAL, api=35, adb_server=5037, app=APP, ssh=None, lease=None, tunnels=[], emulator_pid=None), *ARGS)
 
+INSTALL_DIR = "/dat" "a/app"                                  # written in two pieces: the publication gate reads the whole as an absolute path
+NATIVE_OWN = "12-10 10:00:03.000 12345 12380 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 12380 (RenderThread), pid 12345 (%s)"
+NATIVE_FRAME = "12-10 10:00:03.100 12399 12399 F DEBUG   :       #00 pc 0000000000012345  " + INSTALL_DIR + "/~~x/com.example.shop-y/lib/arm64/lib%s.so (sym_%s+24)"
+
+
+def forged_native(names):
+    return [line for n in names for line in (NATIVE_OWN % APP, NATIVE_FRAME % (n, n))]
+
+
+def forged_java(names):
+    return [line for n in names for line in (
+        "12-10 10:00:03.500  4242  4242 E AndroidRuntime: FATAL EXCEPTION: main", "12-10 10:00:03.500  4242  4242 E AndroidRuntime: Process: %s, PID: 4242" % APP,
+        "12-10 10:00:03.500  4242  4242 E AndroidRuntime: java.lang.Boom%s: x" % n, "12-10 10:00:04.000     1     1 I Other: separator")]
+
 
 def fixture(name):
     return (FIX / name).read_text(encoding="utf-8")
@@ -429,23 +443,32 @@ class Results(Base):
 
     def test_a_flood_of_forged_fatal_lines_costs_bounded_time_and_memory(self):
         import time
-        own = "12-10 10:00:03.000 12345 12380 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 12380 (RenderThread), pid 12345 (%s)"
-        other = own % "zygote64"
-        frame = "12-10 10:00:03.100 12399 12399 F DEBUG   :       #00 pc 0000000000012345  " + INSTALL_DIR + "/~~x/com.example.shop-y/lib/arm64/lib%s.so (sym_%s+24)"
-        same = "\n".join([other] * 30000 + [own % APP, frame % ("a", "a")] * 30000)           # the dump keeps its last 4 MiB: the app's lines come last
+        other = NATIVE_OWN % "zygote64"
         started = time.process_time()
+        same = "\n".join([other] * 30000 + forged_native(["a"] * 30000))
         result = self.reader("Events injected: 3\n", same)
-        self.assertEqual([c["signature"] for c in result["candidates"]], ["SIGSEGV @ liba.so!sym_a"])
-        distinct = "\n".join(line for n in range(30000) for line in (own % APP, frame % (n, n)))
-        many = self.reader("Events injected: 3\n", distinct)
-        self.assertLessEqual(len(many["candidates"]), 50)
-        java = "\n".join(line for n in range(30000) for line in (
-            "12-10 10:00:03.500  4242  4242 E AndroidRuntime: FATAL EXCEPTION: main", "12-10 10:00:03.500  4242  4242 E AndroidRuntime: Process: %s, PID: 4242" % APP,
-            "12-10 10:00:03.500  4242  4242 E AndroidRuntime: java.lang.Boom%d: x" % n, "12-10 10:00:04.000  1  1 I Other: separator"))
-        flooded = self.reader("Events injected: 3\n", java)
-        self.assertLessEqual(len(flooded["candidates"]), 50)
-        self.assertLess(time.process_time() - started, 20)                                # a few seconds at most, whatever the app logs
+        self.assertEqual(([c["signature"] for c in result["candidates"]], result["truncated"]), (["SIGSEGV @ liba.so!sym_a"], 0))
+        many = self.reader("Events injected: 3\n", "\n".join(forged_native(range(30000))))
+        self.assertEqual(len(many["candidates"]), 50)                                     # the cap on the text that is built is really reached
+        self.assertGreater(many["truncated"], 1000)                                       # and what it left out is counted
+        flooded = self.reader("Events injected: 3\n", "\n".join(forged_java(range(30000))))
+        self.assertEqual(len(flooded["candidates"]), 50)
+        self.assertGreater(flooded["truncated"], 1000)
+        self.assertLess(time.process_time() - started, 25)                                # seconds at most, whatever the app logs
         self.assertLessEqual(len(self.everything_written().encode("utf-8")), 400 * 1024)
+
+    def test_a_real_crash_after_a_flood_of_forged_unique_signatures_is_still_a_candidate(self):
+        native = "\n".join(forged_native(["f%d" % n for n in range(60)] + ["real"]))
+        result = self.reader("Events injected: 3\n", native)                           # Monkey stops at the crash: the real one is the last of the dump
+        sigs = [c["signature"] for c in result["candidates"]]
+        self.assertIn("SIGSEGV @ libreal.so!sym_real", sigs)
+        self.assertEqual((len(sigs), result["truncated"]), (50, 11))                      # 61 distinct, 50 kept: the 11 oldest forged ones are reported as left out
+        java = "\n".join(forged_java(["F%d" % n for n in range(60)] + ["Real"]))
+        found = self.reader("Events injected: 3\n", java)
+        self.assertIn("java.lang.BoomReal", [c["signature"] for c in found["candidates"]])
+        self.assertEqual((len(found["candidates"]), found["truncated"]), (50, 11))
+        small = self.reader("Events injected: 3\n", "\n".join(forged_native(["a", "b"])))
+        self.assertEqual((len(small["candidates"]), small["truncated"]), (2, 0))
 
     def test_the_command_is_not_taken_from_the_output(self):
         result = self.reader(crash_text())
@@ -455,7 +478,6 @@ class Results(Base):
         self.assertNotIn("monkey", document)                                                  # no command, no seed to replay by: such a candidate cannot be replayed
 
 
-INSTALL_DIR = "/dat" "a/app"                                  # written in two pieces: the publication gate reads the whole as an absolute path
 NATIVE_LOGCAT = "\n".join([
     "12-10 10:00:01.000 12345 12345 I libshopnative: decoding",
     "12-10 10:00:03.000 12345 12380 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 12380 (RenderThread), pid 12345 (com.example.shop)",
@@ -532,12 +554,34 @@ class Run(Base):
         self.run_monkey()
         self.assertNotIn("hint", [n["detail"] for n in self.notes() if n["detail"].get("scanner") == "monkey"][-1])
 
+    def test_a_truncated_log_is_reported_in_the_summary_the_note_and_on_stderr(self):
+        flood = forged_native(["f%d" % n for n in range(60)] + ["real"])
+        self.fake.dump_text = "\n".join(flood) + "\n"
+        code, out, err = self.main("run", "--run", self.run_id, "--seed", "1234", "--count", "500")
+        self.assertEqual(code, 0, out + err)
+        summary = json.loads(out)
+        self.assertEqual((summary["truncated"], summary["hint"], summary["results"]), (11, "candidates-truncated", 50))
+        self.assertIn("11 more", err)
+        note = [n["detail"] for n in self.notes() if n["detail"].get("scanner") == "monkey"][-1]
+        self.assertEqual((note["truncated"], note["hint"]), (11, "candidates-truncated"))
+        self.assertIn("SIGSEGV @ libreal.so!sym_real", [c["signature"] for c in summary["candidates"]])
+        self.fake.step_exit = 124                                                         # a Monkey that stays alive wins the hint key; truncated stays its own field
+        self.fake.pidof = ["4321\n"]
+        self.run_monkey(expect=124)
+        note = self.note_of_monkey()
+        self.assertEqual((note["hint"], note["truncated"]), ("monkey-still-running", 11))
+
+    def note_of_monkey(self):
+        return [n["detail"] for n in self.notes() if n["detail"].get("scanner") == "monkey"][-1]
+
     def test_a_role_value_in_the_dump_never_reaches_the_log_file(self):
-        self.fake.dump_text = "12-10 10:00:01.000  4242  4242 D App: login password=%s token=%s\n" % (SECRET, TOKEN)
+        self.fake.dump_text = ("12-10 10:00:01.000  4242  4242 D App: login password=%s token=%s\n" % (SECRET, TOKEN)
+                               + "12-10 10:00:02.000  4242  4242 D App: the user typed %s into the field\n" % SECRET)       # one behind a key, one bare: the value path
         summary = self.run_monkey()
         self.assertTrue(summary["logcat"])
         written = (self.run_dir / "mobile/monkey/1/logcat.txt").read_text(encoding="utf-8")
         self.assertIn("login", written)
+        self.assertIn("the user typed", written)
         self.assertNotIn(SECRET, written)
         self.assertNotIn(TOKEN, written)
         self.assertNotIn(SECRET, self.everything_written())
@@ -679,6 +723,26 @@ class Leftover(Base):
         with self.assertRaises(KeyboardInterrupt):
             self.main("run", "--run", self.run_id, "--seed", "1234", "--count", "500")
         self.assertEqual(self.note()["hint"], "monkey-still-running")
+
+    def test_an_exception_in_the_stop_after_a_timeout_leaves_a_note_with_the_hint_and_is_raised_again(self):
+        for exc, expect in ((KeyboardInterrupt(), None), (OSError("adb"), 5)):
+            self.fake.timeline.clear()
+            self.fake.step_exit = 124                                                     # the timeout: Monkey is most likely still running
+            original = self.fake.runner
+
+            def runner(argv, **kw):
+                if "pidof" in argv:
+                    raise exc
+                return original(argv, **kw)
+            with mock.patch.object(kvm, "RUNNER", runner):
+                if expect is None:
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.main("run", "--run", self.run_id, "--seed", "1234", "--count", "500")
+                else:
+                    self.assertEqual(self.main("run", "--run", self.run_id, "--seed", "1234", "--count", "500")[0], expect)
+            note = self.note()
+            self.assertEqual((note["status"], note["hint"]), ("failed", "monkey-still-running"), repr(exc))
+            self.assertIn(type(exc).__name__, note["error"])
 
     def test_a_second_interrupt_while_stopping_monkey_does_not_hide_the_first(self):
         self.fake.step_raises = KeyboardInterrupt()

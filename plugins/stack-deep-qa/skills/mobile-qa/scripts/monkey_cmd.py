@@ -15,7 +15,7 @@ event sequence, not the same timing.
   native crash of the app's own process, all level 1. A crash of another process is ignored. The emulator going away (`adb` offline, or Monkey's `** System appears to have
   crashed` with nothing of the app's own before it) is a failed run with no candidate; so is an output with no event count. Everything Monkey and the log print is the
   app's text, so it is read bounded, masked and kept out of every field of a finding but as an identifier.
-- A run that did not end cleanly (exit not 0: the timeout, a crash, a refusal) or was cut short by an exception stops the Monkey that may still run on the device: `adb shell pidof com.android.commands.monkey`
+- A run that did not end cleanly (exit not 0: the timeout, a crash, a refusal) or was cut short by an exception (the run and the stop share one protected block) stops the Monkey that may still run on the device: `adb shell pidof com.android.commands.monkey`
   names its pid, `adb shell kill <that pid>` stops exactly it (never by a name pattern, never when several processes answer), and a second `pidof` checks that it is gone. Both go
   through `adbtool.guarded` (the guard's table says `mutate` for them). "None runs" needs `pidof` to exit 0 or 1 with nothing on stderr and `get-state` to answer `device`. A Monkey
   that cannot be stopped, or whose state cannot be told, makes the note `failed` with the hint `monkey-still-running`. A dump of the log that fails is a warning and the hint `logcat-missing`.
@@ -313,17 +313,17 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     guarded = adbtool.guarded(root, args.run, dev, words, timeout=timeout)
     raw = out / ".run.raw"
     started = CLOCK()
-    try:
+    try:                                                    # the run and the stop that follows it are one block: whatever interrupts either leaves a note and a Monkey that is stopped if it can be
         try:
             code = RUN(guarded, env, str(root), timeout, raw)
             text = build_app.read_tail(raw, OUTPUT_LIMIT)
         finally:
             _remove(raw)
+        seconds = round(CLOCK() - started, 1)
+        stuck = stop_monkey(root, args.run, dev, env) if code != 0 else None
     except BaseException as exc:
         _abort(root, args.run, dev, env, exc, CLOCK() - started)
         raise
-    seconds = round(CLOCK() - started, 1)
-    stuck = stop_monkey(root, args.run, dev, env) if code != 0 else None
     log = _dump_logcat(root, args.run, dev, env, stamp)
     if log is not None:
         _write_private(out / LOGCAT_FILE, log)
@@ -344,6 +344,13 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         cmdkit.warn(warning)
         marks.update({"hint": "logcat-missing", "logcat_note": warning})
         extra["hint"] = "logcat-missing"
+    truncated = result["truncated"]
+    if truncated:
+        warning = ("%d more distinct crash signatures of the device log were left out (at most 50 are kept of each kind, newest first): the log may hold forged lines, "
+                   "read it by hand" % truncated)
+        cmdkit.warn(warning)
+        marks.update({"hint": "candidates-truncated", "truncated": truncated})
+        extra.update({"hint": "candidates-truncated", "truncated": truncated})
     if stuck is not None:
         cmdkit.warn(stuck)
         extra["monkey_stop"], extra["hint"] = stuck, "monkey-still-running"
