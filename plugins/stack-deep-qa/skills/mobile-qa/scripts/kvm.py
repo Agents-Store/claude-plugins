@@ -59,7 +59,7 @@ EMULATOR_FLAGS = ("-no-window", "-no-audio", "-no-boot-anim", "-gpu", "swiftshad
 GPU_MODES = ("swiftshader_indirect", "swangle_indirect", "guest")      # the software renderers of a headless machine (`-gpu host` needs a display and a GPU)
 MEMORY_MB_RANGE = (1536, 16384)
 CORES_RANGE = (1, 16)
-# The AVD's own RAM and cores lost the device under Maestro in 9 of 10 runs; 4096 MB and 6 cores lost it in none of 10 (third live session, fixtures/maestro/live/loss-rates.json), and another renderer
+# The AVD's own RAM and cores lost the device under Maestro in 9 of 10 runs; 4096 MB and 6 cores lost it in none of 10 (fourth live session, fixtures/maestro/live/loss-rates.json), and another renderer
 # or `adb reconnect offline` changed nothing. So these are the defaults; a machine with fewer cores gets all it has.
 DEFAULT_MEMORY_MB = 4096
 DEFAULT_CORES = 6

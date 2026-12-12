@@ -100,7 +100,7 @@ seconds (`device.py up` about 90 seconds end to end), the demo apps of `tests/li
 ### What the live run showed
 
 - **A leased Elastic Metal machine takes 13 to 20 minutes to be usable**: in the first session the API said `ready` in under a minute and the install of the operating system (`install.status`) ran until minute 16,
-  then ssh answered at once; in the second the watcher saw the install finish after 769 seconds and ssh answered 277 seconds later (`prepare` 216 s); in the third (recorded in `fixtures/android/live/lease-timings.json`) after 921 and 284 seconds (`prepare` 271 s). `lease.py` waits for both, as designed. Tags with a colon (`run:<id>`) are kept as written; the timer of the deadline was active before the machine was ready.
+  then ssh answered at once; in the second the watcher saw the install finish after 769 seconds and ssh answered 277 seconds later (`prepare` 216 s); in the third after 921 and 284 seconds (`prepare` 271 s; that session's figures are history, no fixture holds them any more); in the fourth (recorded in `fixtures/android/live/lease-timings.json`, which that session re-recorded) after 748.9 and 281.1 seconds (`prepare` 220.3 s). `lease.py` waits for both, as designed. Tags with a colon (`run:<id>`) are kept as written; the timer of the deadline was active before the machine was ready.
 - **The deadline fires**: a lease with `--ttl-minutes 30` that nothing touched was deleted by its own systemd timer, the API answered 404 36 seconds after the deadline
   (`tests/live/test_live_deadline.py`, recorded in `fixtures/android/live/deadline-proof.json`).
 - **Maestro lost the device in most runs on the AVD's own size, and a bigger AVD cured it in the one measurement made.** Third measurement (`test_05c`, `fixtures/maestro/live/loss-rates.json`): ten runs of the
@@ -114,6 +114,9 @@ seconds (`device.py up` about 90 seconds end to end), the demo apps of `tests/li
   | `-gpu guest` | 0 of 10 | 10 | 0 | 9 of 9 |
   | **`-memory 4096 -cores 6`** | **10 of 10** | **0** | **0** | |
 
+  **What `flags: []` means in that recording.** The four candidates that are not the larger AVD ran when `device.py up` passed no `-memory` and no `-cores` (before the 4096 MB and 6 cores defaults), so an empty
+  `flags` list there, and the `--gpu` flags alone, mean the AVD's own RAM and cores; the AVD's size was not written into the recording. `test_05c` now reads `hw.ramSize` and `hw.cpu.ncore` from the AVD's `config.ini`,
+  gives them to every candidate but the larger AVD as explicit `--memory-mb` and `--cores`, and records them as `avd_own`, so a re-run measures that size and a default of `device.py up` cannot change it.
   The `x` runs are failures the plugin did not recognise as a lost device (the marked shapes were not in their console or logs): the pass rate is the honest number, the loss rate counts only what the marker saw.
   So 4096 MB and 6 cores are **the defaults of `device.py up` now**; another renderer and `adb reconnect offline` did nothing. Caveats: one measurement of ten runs per candidate, the bigger AVD ran last on a
   machine of 24 cores and 189 GB, and the same default AVD size is what the other sessions' failures happened on, which agrees. A second measurement is not made. The earlier findings stay true: the same loss with
