@@ -427,15 +427,14 @@ class AndroidLive(unittest.TestCase):
                 passed = False
             if passed:
                 tries.append("passed")
-                self.answers.setdefault("flow_tries", {})[name] = tries
+                self.answers.setdefault("flow_tries", {}).setdefault(name, []).extend(tries)
                 return folder
-            text = (report.read_text(encoding="utf-8", errors="replace") if report.is_file() else "") + ((folder / "run.log").read_text(errors="replace") if (folder / "run.log").is_file() else "")
-            infra = maestro_cmd.device_lost(text, maestro_cmd.log_text(folder)) or not report.is_file()          # the plugin's own reading: the report may say only `Unknown error`
+            infra = (folder / mobile_results.LOST_MARKER).is_file()                        # the plugin's own reading of Maestro's console and logs, never of the report; no report is no reason to retry
             tries.append("infrastructure" if infra else "failed")
             if not infra or attempt == attempts:
                 break
             self.restart_device()
-        self.answers.setdefault("flow_tries", {})[name] = tries
+        self.answers.setdefault("flow_tries", {}).setdefault(name, []).extend(tries)
         raise AssertionError("the flow %s did not pass (%s): %s" % (name, ", ".join(tries), tail(err or out)))
 
     def ensure_app(self) -> None:
@@ -777,12 +776,13 @@ class AndroidLive(unittest.TestCase):
         self.record("android", "logcat-anr.txt", excerpt(anr, r"ANR in %s" % re.escape(package), before=1, after=12))
         self.assertRegex(anr, r"ANR in %s" % re.escape(package))
         self.assertRegex(anr, r"Reason: ")
-        try:                                                                                    # what the plugin's own reader makes of the three recorded windows
-            found = mobile_results.monkey_candidates("Events injected: 60\n", java + "\n" + native + "\n" + anr, app=package, run_dir=paths.run_dir(self.root, self.run_id),
-                                                     command=["adb", "-s", SERIAL, "shell", "monkey"])
-            self.answers["crash_candidates"] = sorted(c["oracle"] for c in found["candidates"])
-        except Exception as exc:
-            self.answers["crash_candidates"] = "reader raised %s" % type(exc).__name__
+        command = ["adb", "-s", SERIAL, "shell", "monkey", "-p", package, "-s", "7", "--throttle", "200", "-v", "-v", "60"]                # the full command: the candidate needs its seed to be replayed
+        reader = {}
+        for name, window in (("java", java), ("native", native), ("anr", anr)):                # the plugin's own reader on each recorded window, each on its own
+            found = mobile_results.monkey_candidates("Events injected: 60\n", window, app=package, run_dir=paths.run_dir(self.root, self.run_id), command=command)
+            reader[name] = sorted(c["oracle"] for c in found["candidates"])
+        self.answers["crash_candidates"] = reader
+        self.assertEqual(reader, {"java": ["crash"], "native": ["native-crash"], "anr": []})        # `am crash` is a crash, `kill -SEGV` a native crash; a log-only ANR is no oracle
         self.restart_device()                                                                    # adb root was used: the device goes back to its normal state
 
     # ------------------------------------------------------------------ 11 App B's build

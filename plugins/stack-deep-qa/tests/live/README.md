@@ -98,7 +98,6 @@ machine are installed first, each with the human's yes: `provision.py install --
 | `DEEP_QA_LIVE_TTL_MINUTES` | the machine's deletion deadline, default 180 (the owner's ceiling is about three hours) |
 | `DEEP_QA_LIVE_ZONE` | one zone instead of the cheapest in stock |
 | `DEEP_QA_LIVE_RECORD=1` | keep the recorded outputs under `fixtures/<tool>/live/` (through `record.rewrite`; a recording that still holds the machine's address or login is refused) |
-| `DEEP_QA_LIVE_KEEP=<folder>` | development only: keep the project and the machine between runs of the class, so a fix can be tried on the same machine; the class then deletes nothing until `DEEP_QA_LIVE_FINISH=1`. The machine's deadline stays armed |
 | `DEEP_QA_LIVE_LOCAL_ONLY=1` | development only: the free half of the set-up (downloads, image, repository, sandbox) and no machine |
 
 Everything free is done before the order (so a failure there costs nothing), the machine lives only as long as the class, and `docker ps -a --filter label=deep-qa.run` must print nothing afterwards.
