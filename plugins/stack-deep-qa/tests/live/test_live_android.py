@@ -23,7 +23,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -62,6 +62,7 @@ APP_A, APP_B = "app-a", "app-b"
 ROLE = "shopper"
 DEFAULT_API = devstate.APIS[0]
 UP_TIMEOUT_S = 1500.0
+LOSS_RUNS = 10
 TOOLS_NEEDED = ("android-sdk", "temurin-jdk", "maestro", "jadx", "mobsfscan", "mobsf", "yq", "python-slim", "debian-slim", "node", "mitmproxy2swagger")
 
 HEALTH_FLOW = """appId: {package}
@@ -318,13 +319,20 @@ class AndroidLive(unittest.TestCase):
 
     @classmethod
     def save_answers(cls) -> None:
-        """What the run counted, as recordings: the tries of every flow (a restart is counted) and the answers dictionary of the class, both without a host or a login."""
+        """What the run counted, as recordings: the tries of every flow (a restart is counted) and the answers dictionary of the class, both without a host or a login. A run of a few tests of the
+        class keeps what an earlier full run recorded for the others: the answers are merged into the fixture that is there, and the ones this run made replace theirs."""
         live = cls.session
         try:
             tries = cls.answers.pop("flow_tries", {})
             if tries:
-                lh.record_output(live, "maestro", "flow-tries.json", json.dumps({"retried_on": list(cls.INFRA_MARKS), "tries": tries}, indent=2, sort_keys=True))
-            lh.record_output(live, "android", "answers.json", json.dumps(cls.answers, indent=2, sort_keys=True, default=str))
+                lh.record_output(live, "maestro", "flow-tries.json", json.dumps({"retried_on": "a run that the plugin marked device-lost (maestro_cmd.py: two exact line shapes of Maestro's console and logs)",
+                                                                                "tries": tries}, indent=2, sort_keys=True))
+            merged: Dict[str, Any] = {}
+            old = lh.FIXTURES / "android" / "live" / "answers.json"
+            if old.is_file():
+                merged.update(json.loads(old.read_text(encoding="utf-8")))
+            merged.update(cls.answers)
+            lh.record_output(live, "android", "answers.json", json.dumps(merged, indent=2, sort_keys=True, default=str))
         except Exception as exc:                                                                    # a recording that cannot be made never hides the run's own result
             sys.stderr.write("[answers] not recorded: %s\n" % type(exc).__name__)
 
@@ -596,11 +604,11 @@ class AndroidLive(unittest.TestCase):
         time.sleep(15)
         return "bootanim %.1fs, dexopt %.1fs, quiet 15s" % (anim, dexopt)
 
-    def boot(self, settle: bool) -> Dict[str, Any]:
-        """The emulator of this run stopped and started again, with or without the settle step, and App A on it."""
+    def boot(self, settle: bool, flags: Sequence[str] = ()) -> Dict[str, Any]:
+        """The emulator of this run stopped and started again (with `flags` for `device.py up`, and with or without the settle step), and App A on it."""
         self.script(DEVICE, "down", "--run", self.run_id, ok=None)
         started = time.monotonic()
-        self.script(DEVICE, "up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", str(self.session.lease_id), "--api", str(DEFAULT_API), "--app", APP_A, timeout=UP_TIMEOUT_S)
+        self.script(DEVICE, "up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", str(self.session.lease_id), "--api", str(DEFAULT_API), "--app", APP_A, *flags, timeout=UP_TIMEOUT_S)
         up_s = round(time.monotonic() - started, 1)
         self.ensure_app()                                                                        # the AVD is made again by `up`: App A is installed again
         settled = self.settle_device() if settle else None
@@ -690,6 +698,37 @@ class AndroidLive(unittest.TestCase):
         self.record("maestro", "loss-investigation.json", json.dumps(summary, indent=2, default=str))
         # An investigation, not an acceptance test: its answer is the recording (the settle step did not hold when it was run, see android-emulator.md). What it asserts is that it ran.
         self.assertEqual(len(records), 9 if records[1].get("tag") == "adb reconnect offline" else 8, json.dumps(records, default=str)[:600])
+
+    CANDIDATES = (("baseline", (), False), ("adb reconnect offline after a loss", (), True), ("gpu swangle_indirect", ("--gpu", "swangle_indirect"), False),
+                  ("gpu guest", ("--gpu", "guest"), False), ("memory 4096 MB and 6 cores", ("--memory-mb", "4096", "--cores", "6"), False))
+
+    def test_05c_the_loss_rate_of_each_candidate_cure(self):
+        """Round 3. Each candidate gets a fresh boot and the health flow ten times in a row, no restart and no retry: the baseline, `adb reconnect offline` after each loss, another software renderer
+        (`swangle_indirect`, `guest`) and a larger AVD (4096 MB, 6 cores). Recorded: the loss rate of each, and the rate of a loss after a loss and after a pass. A cure that lowers the rate becomes
+        the default of `device.py up`; the test asserts only that the runs were made (the answer is the recording)."""
+        facts = self.lease_ssh("nproc; free -m | head -n 2; uptime")
+        self.record("android", "lease-capacity.txt", facts)
+        report: Dict[str, Any] = {"runs_each": LOSS_RUNS, "candidates": {}}
+        for label, flags, reconnect in self.CANDIDATES:
+            boot = self.boot(settle=False, flags=flags)
+            outcomes: List[Dict[str, Any]] = []
+            for number in range(1, LOSS_RUNS + 1):
+                result = self.run_once(boot, "%s-%d" % (label, number))
+                outcomes.append({"n": number, "since_boot_s": result["since_boot_s"], "passed": result["passed"], "lost": result["lost"]})
+                if reconnect and result["lost"]:
+                    self.adb("reconnect", "offline")
+                    time.sleep(8)
+                    self.adb("wait-for-device", timeout=120.0)
+            lost = [o["lost"] for o in outcomes]
+            after_loss = [lost[i + 1] for i in range(len(lost) - 1) if lost[i]]
+            after_pass = [lost[i + 1] for i in range(len(lost) - 1) if not lost[i]]
+            report["candidates"][label] = {"flags": list(flags), "reconnect_after_each_loss": reconnect, "up_s": boot["up_s"], "lost": sum(lost), "runs": len(lost),
+                                           "loss_rate": round(sum(lost) / float(len(lost)), 2), "loss_after_a_loss": "%d of %d" % (sum(after_loss), len(after_loss)),
+                                           "loss_after_a_pass": "%d of %d" % (sum(after_pass), len(after_pass)), "outcomes": outcomes,
+                                           "passed_but_not_lost": [o["n"] for o in outcomes if not o["passed"] and not o["lost"]]}
+        self.answers["loss_rates"] = {k: v["loss_rate"] for k, v in report["candidates"].items()}
+        self.record("maestro", "loss-rates.json", json.dumps(report, indent=2, default=str))
+        self.assertEqual([c["runs"] for c in report["candidates"].values()], [LOSS_RUNS] * len(self.CANDIDATES))
 
     # ------------------------------------------------------------------ 06 Monkey
 

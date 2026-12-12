@@ -876,10 +876,13 @@ class Run(Base):
         out, err = self.run_test()
         summary = json.loads(out)
         self.assertEqual(summary["status"], "failed")
-        self.assertIn("device.py down", summary["hint"])
+        self.assertIn("device.py status", summary["hint"])
+        self.assertIn("run the flow once more through the guard", summary["hint"])
+        self.assertIn("never re-runs it itself", summary["hint"])
         self.assertIn("lost during the run", summary["error"])
         note = [n for n in self.notes() if n["detail"].get("scanner") == "maestro"][0]["detail"]
         self.assertEqual((note["status"], note["hint"]), ("failed", "device-lost"))
+        self.assertEqual(len(self.fake.steps()), 1)                                    # one run: nothing re-runs the flow behind the agent's back
         folder = self.run_dir / "mobile/maestro/1"
         with secrets_scrub.active(self.root):
             found = mobile_results.candidates(folder, run_dir=self.run_dir)

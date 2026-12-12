@@ -86,7 +86,7 @@ ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
 TELEMETRY = ("DO_NOT_TRACK", "MAESTRO_CLI_NO_ANALYTICS", "MAESTRO_DISABLE_UPDATE_CHECK", "MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED")
 RESERVED_ROLE_FIELDS = ("cli_", "disable_", "driver_")          # `MAESTRO_CLI_*`, `MAESTRO_DISABLE_*` and `MAESTRO_DRIVER_*` are Maestro's own switches
 DRIVER_HINT = "try an API 34 emulator: device.py up --api 34"
-LOST_HINT = "restart the device (device.py down, then up) and run the flow again: the failure is the infrastructure's, never a finding"
+LOST_HINT = "check the device (device.py status; device.py down then up if it does not answer) and run the flow once more through the guard; the plugin never re-runs it itself: the failure is the infrastructure's, never a finding"
 DRIVER_PACKAGES = ("dev.mobile.maestro", "dev.mobile.maestro.test")     # Maestro's on-device driver and its instrumentation: still running after a run (live, Task 14)
 STOP_TIMEOUT_S = 60.0
 

@@ -871,6 +871,25 @@ class AppCommands(Base):
         self.assertIn("--save-snapshot", err)
         self.assertEqual(len(self.guarded()), 1)
 
+    def test_the_emulators_renderer_memory_and_cores_are_options_with_limits(self):             # Task 14, round 3: the candidates measured against the lost device
+        self.assertEqual(kvm.emulator_flags(), kvm.EMULATOR_FLAGS)
+        flags = kvm.emulator_flags("swangle_indirect", 4096, 6)
+        self.assertEqual(flags[flags.index("-gpu") + 1], "swangle_indirect")
+        self.assertEqual(flags[-4:], ("-memory", "4096", "-cores", "6"))
+        for bad in (("host", None, None), (None, 100, None), (None, None, 0), (None, True, None), (None, None, 99)):
+            with self.assertRaises(kvm.Stop, msg=bad):
+                kvm.emulator_flags(*bad)
+        self.main("down", "--run", self.run_id)
+        self.fake.timeline.clear()
+        self.up("--gpu", "swangle_indirect", "--memory-mb", "4096", "--cores", "6")
+        started = next(" ".join(argv) for kind, argv, *_r in self.fake.timeline if kind == "run" and "emulator -avd" in " ".join(argv))
+        self.assertIn("-gpu swangle_indirect", started)
+        self.assertIn("-memory 4096 -cores 6", started)
+        self.main("down", "--run", self.run_id)
+        self.fake.timeline.clear()
+        self.up("--memory-mb", "10", expect=2)                                                    # refused before the host is touched
+        self.assertEqual(self.fake.timeline, [])
+
     def test_a_snapshot_on_a_remote_device_is_refused_before_anything_starts(self):               # Task 14: the live run, `adb emu avd snapshot list` -> could not connect to TCP port 5554
         recorded = (FIXTURES / "android/live/emu-snapshot-list.txt").read_text(encoding="utf-8")
         self.assertIn("could not connect to TCP port 5554", recorded)

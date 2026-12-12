@@ -56,6 +56,24 @@ SNAPSHOT = "clean"
 IMAGE = "system-images;android-%d;google_apis;x86_64"
 IMAGE_PACKAGES = {35: ("android-sdk", "system-image-35"), 34: ("android-image-34", "system-image-34")}
 EMULATOR_FLAGS = ("-no-window", "-no-audio", "-no-boot-anim", "-gpu", "swiftshader_indirect", "-accel", "on", "-port", str(CONSOLE_PORT))
+GPU_MODES = ("swiftshader_indirect", "swangle_indirect", "guest")      # the software renderers of a headless machine (`-gpu host` needs a display and a GPU)
+MEMORY_MB_RANGE = (1536, 16384)
+CORES_RANGE = (1, 16)
+
+
+def emulator_flags(gpu: Optional[str] = None, memory_mb: Optional[int] = None, cores: Optional[int] = None) -> Tuple[str, ...]:
+    """The emulator's command line flags: the defaults, with the renderer, the RAM (`-memory`, MB) and the cores (`-cores`) of the AVD changed when asked. Stop 2 for a value out of its list or range."""
+    flags = list(EMULATOR_FLAGS)
+    if gpu is not None:
+        if gpu not in GPU_MODES:
+            raise Stop(2, "--gpu is one of %s" % ", ".join(GPU_MODES))
+        flags[flags.index("-gpu") + 1] = gpu
+    for flag, value, (low, high) in (("-memory", memory_mb, MEMORY_MB_RANGE), ("-cores", cores, CORES_RANGE)):
+        if value is not None:
+            if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
+                raise Stop(2, "%s is a whole number from %d to %d" % (flag, low, high))
+            flags += [flag, str(value)]
+    return tuple(flags)
 BOOT_TIMEOUT_S = 600.0
 BOOT_POLL_S = 3.0
 TUNNEL_WAIT_S = 30.0
@@ -439,7 +457,7 @@ def remote_create_avd(host: Host, api: int, lock: dict, environ: Mapping[str, st
         raise ssh_failure("avdmanager create avd", code)
 
 
-def remote_start_emulator(host: Host, run_id: str, lock: dict, environ: Mapping[str, str]) -> Tuple[Optional[int], bool, int]:
+def remote_start_emulator(host: Host, run_id: str, lock: dict, environ: Mapping[str, str], flags: Sequence[str] = EMULATOR_FLAGS) -> Tuple[Optional[int], bool, int]:
     """Start the emulator on the host, detached: `(its process id there or None when the answer could not be read, whether this call started the host's adb
     server, the exit code of the ssh call)`. The three come back whatever the code is, so a caller that fails afterwards still knows what to stop: by process
     id, or by AVD name when the id is None. The server counts as started by this call only when `pgrep` there proved that none ran before it (no `pgrep`
@@ -450,7 +468,7 @@ def remote_start_emulator(host: Host, run_id: str, lock: dict, environ: Mapping[
     script = ("mkdir -p \"$HOME\"/.cache/deep-qa; if command -v pgrep >/dev/null 2>&1; then "
               "if pgrep -u \"$(id -u)\" -x adb >/dev/null 2>&1; then echo server=old; else echo server=new; fi; else echo server=unknown; fi; "
               "adb start-server >/dev/null 2>&1; nohup emulator -avd %s %s </dev/null >%s 2>&1 & echo pid=$!"
-              % (AVD_NAME, " ".join(EMULATOR_FLAGS), log))
+              % (AVD_NAME, " ".join(shlex.quote(f) for f in flags), log))
     code, out = remote(host, lock, script, 120.0, environ=environ)
     pid = re.search(r"^pid=([0-9]{2,7})\s*$", out or "", re.M)
     server = re.search(r"^server=(old|new|unknown)\s*$", out or "", re.M)
@@ -495,8 +513,8 @@ def local_start_adb(env: Mapping[str, str]) -> bool:
     return "daemon not running" in text or "daemon started successfully" in text
 
 
-def local_spawn_emulator(env: Mapping[str, str], log: Path) -> int:
-    return SPAWN(["emulator", "-avd", AVD_NAME] + list(EMULATOR_FLAGS), env=dict(env), log=log)
+def local_spawn_emulator(env: Mapping[str, str], log: Path, flags: Sequence[str] = EMULATOR_FLAGS) -> int:
+    return SPAWN(["emulator", "-avd", AVD_NAME] + list(flags), env=dict(env), log=log)
 
 
 def local_booted(env: Mapping[str, str], serial: str = SERIAL) -> bool:

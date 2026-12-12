@@ -155,6 +155,7 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
     if args.save_snapshot and args.backend == "remote-kvm":
         raise Stop(2, "--save-snapshot is for local-kvm: on remote-kvm the emulator console is on the host, and adb emu through the forwarded server connects to this machine's port 5554 "
                       "(live run, Task 14); reset on a remote device is pm clear")
+    kvm.emulator_flags(args.gpu, args.memory_mb, args.cores)               # a value out of its list or range stops here, before anything starts
     app = devstate.android_app(root, args.app)
     lock = cmdkit.lock_or_stop()
     ports = _published_ports(root, args.run)
@@ -183,7 +184,7 @@ def _up_remote(args, root: Path, environ, lock: dict, app: str, ports: List[int]
     try:
         kvm.remote_create_avd(host, args.api, lock, environ)
         emulator_started = True                                          # from here on the host may run an emulator: a failure stops it
-        pid, adb_started, code = kvm.remote_start_emulator(host, args.run, lock, environ)
+        pid, adb_started, code = kvm.remote_start_emulator(host, args.run, lock, environ, kvm.emulator_flags(args.gpu, args.memory_mb, args.cores))
         if code != 0:
             raise kvm.ssh_failure("starting the emulator", code)
         kvm.wait_booted(lambda: kvm.remote_booted(host, lock, environ), "the host")
@@ -218,7 +219,7 @@ def _up_local(args, root: Path, environ, lock: dict, app: str, ports: List[int],
     try:
         kvm.local_create_avd(args.api, env)
         adb_started = kvm.local_start_adb(env)
-        pid = kvm.local_spawn_emulator(env, work / "emulator.log")
+        pid = kvm.local_spawn_emulator(env, work / "emulator.log", kvm.emulator_flags(args.gpu, args.memory_mb, args.cores))
         kvm.wait_booted(lambda: kvm.local_booted(env), "this machine")
         dev = Device("local-kvm", kvm.SERIAL, args.api, kvm.ADB_PORT, app, None, None, [], pid, None, ports, False, adb_started)
         _clear_stale(root, args.run, dev, env)
@@ -563,6 +564,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lease", help="the lease whose machine runs the emulator (remote-kvm); without it the host is DEEP_QA_KVM_SSH")
     p.add_argument("--app", metavar="TARGET_ID", help="the scope's android app target, when it has more than one")
     p.add_argument("--save-snapshot", action="store_true", help="save the clean snapshot after the boot, for reset --snapshot")
+    p.add_argument("--gpu", choices=kvm.GPU_MODES, help="the emulator's software renderer (default swiftshader_indirect)")
+    p.add_argument("--memory-mb", type=int, help="the emulator's RAM in MB, %d to %d (default: the AVD's own)" % kvm.MEMORY_MB_RANGE)
+    p.add_argument("--cores", type=int, help="the emulator's CPU cores, %d to %d (default: the AVD's own)" % kvm.CORES_RANGE)
     add("down", cmd_down, "stop the emulator and the tunnel of this run's device")
     add("status", cmd_status, "show the device record and whether its tunnel and adb answer")
     p = add("shell", cmd_shell, "run one observe command on the device (anything else exits 4)")
