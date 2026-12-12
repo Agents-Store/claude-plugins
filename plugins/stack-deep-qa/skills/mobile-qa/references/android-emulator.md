@@ -26,8 +26,9 @@ login: `ssh` says only whether the host came from `DEEP_QA_KVM_SSH` or a lease.
    `sys.boot_completed` (ten minutes at most).
 5. `remote-kvm` only: one detached `ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -L <adb port> -R <port> ...`. The `-L`
    forwards this machine's adb port to the adb server on the host, so adb, Maestro and every other adb client here see the remote
-   emulator. There is one `-R` per published sandbox port. What this ssh process prints is discarded. Then one `ss -ltn` on the host proves each `-R`
-   port listens on the host's loopback address only.
+   emulator. There is one `-R` per published sandbox port. What this ssh process prints is discarded, and `ControlMaster`, `ControlPath` and
+   `ControlPersist` are switched off on every ssh call, so the tracked process owns the forwards. Then `ss -ltn` on the host (polled for ten seconds at
+   most while a port has not appeared) proves each `-R` port listens on the host's loopback address only.
 6. `adb -s emulator-5554 reverse tcp:P tcp:P` for each published sandbox port P (from `env.json`, nothing else). With `--save-snapshot`,
    `adb -s emulator-5554 emu avd snapshot save clean`.
 
@@ -52,8 +53,8 @@ snapshot instead, only for a device started with `up --save-snapshot`, and then 
 ## Screen files
 
 `dump` and `screenshot` write a file on the device with a random name (`/sdcard/deepqa-window-<hex>.xml`, `/sdcard/deepqa-screen-<hex>.png`), pull it with
-the guarded `adb pull` into `runs/<run>/evidence/android/` (a link or an old file at the target is removed first, and the dump is read back without
-following links) and remove the device file afterwards with a plain `adb shell rm -f` that is not guarded, because the file is the wrapper's own.
+the guarded `adb pull` into a random temporary name in `runs/<run>/evidence/android/`, rename it over the real name (a link or an old file there is replaced,
+never written through) and read the dump back without following links; a pull that left nothing, or a read that fails, is exit 4 and remove the device file afterwards with a plain `adb shell rm -f` that is not guarded, because the file is the wrapper's own.
 
 ## Stopping
 
@@ -61,8 +62,8 @@ following links) and remove the device file afterwards with a plain `adb shell r
 the script that stops it, and the program name is matched as well as the AVD): it asks the console to quit (`adb emu kill`) and then signals the
 process. A pid that is another process is left alone and its console is not asked to quit. When the host's answer to the start could not be read, the
 run goes on with no pid and `down` finds the process by the AVD name on the host, with the same check on each one it finds. `down` stops the tunnel only
-when its command line is the one `device.py` built. An adb server (here for `local-kvm`, on the host for `remote-kvm`) is stopped only when `up` started
-it (`adb_started` in `device.json`). Every infrastructure adb call names the serial of the record, never a constant. A leased machine is not deleted: `lease.py delete` does that.
+when its command line is the one `device.py` built. An adb server (here for `local-kvm`, on the host for `remote-kvm`) is stopped only when `up` can prove it started it (`adb_started` in `device.json`): on
+this machine `adb start-server` says "daemon not running" or "daemon started successfully" when it started one; on the host `pgrep` found none before. Every infrastructure adb call names the serial of the record, never a constant. A leased machine is not deleted: `lease.py delete` does that.
 
 ## Maestro and API 35
 
@@ -79,4 +80,6 @@ selects the fallback image of `android-image-34`. Task 14 decides whether the de
   `adb install` and `pull` stream through the tunnel.
 - Whether Maestro finds the device when its adb server is the forwarded port 5037 and no server runs here.
 - Whether an API 35 image boots in about the 45 seconds a cold boot took on the leased machine, and whether Maestro runs on it.
+- Whether `adb start-server` prints "daemon not running" / "daemon started successfully" on stdout or stderr, and nothing when a daemon answered (both streams are
+  read), and whether `ss -ltn` lists `LISTEN` rows in the column layout the parser expects on the host's iproute2.
 - The exact list of libraries the emulator needs on a host that was prepared by hand (the lease's setup script installs a list that worked).

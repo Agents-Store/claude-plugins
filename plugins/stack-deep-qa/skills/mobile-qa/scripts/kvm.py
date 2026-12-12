@@ -259,10 +259,15 @@ def forward(port: int) -> str:
     return "%s:%d:%s:%d" % (LOOPBACK, port, LOOPBACK, port)
 
 
+# A multiplexing master (`ControlMaster`, `ControlPersist`) would fork the tunnel's forwards into a process this plugin does not track: command-line options
+# win over the user's configuration, so these three stay off for every call (and the tunnel's pid is the process that owns the forwards).
+CONTROL_OFF = ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no"]
+
+
 def _pinned(known_hosts: str, key: Optional[str]) -> List[str]:
     options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=%s" % known_hosts,
                "-o", "IdentitiesOnly=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR",
-               "-o", "HashKnownHosts=yes"]
+               "-o", "HashKnownHosts=yes"] + CONTROL_OFF
     if key is not None:
         options += ["-i", key]
     return options
@@ -310,7 +315,7 @@ def host_from_lease(root: Path, run_id: str, lease_id: str, environ: Mapping[str
             continue
         options.append(words[index])
         index += 1
-    options += ["-o", "ServerAliveInterval=15", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "HashKnownHosts=yes"]
+    options += ["-o", "ServerAliveInterval=15", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "HashKnownHosts=yes"] + CONTROL_OFF
     return Host("lease", lease_id, options, base[-2])
 
 
@@ -342,26 +347,38 @@ def check_ssh_config(host: Host, environ: Mapping[str, str]) -> None:
             raise Stop(4, "your ssh configuration for DEEP_QA_KVM_SSH sets PermitLocalCommand yes: remove it for this host")
 
 
+LISTEN_WAIT_S = 10.0
+LISTEN_POLL_S = 1.0
+
+
 def check_reverse_listeners(host: Host, ports: Sequence[int], lock: dict, environ: Mapping[str, str]) -> None:
-    """Each `-R` port must listen on the host's loopback address only: with `GatewayPorts` set in sshd the forward would be open to the host's network."""
+    """Each `-R` port must listen on the host's loopback address only: with `GatewayPorts` set in sshd the forward would be open to the host's network.
+
+    ssh opens its local forwards first and asks for the remote ones afterwards, so a port that is not listening yet is waited for (ten seconds at most,
+    one `ss -ltn` a second). A listener on any other address fails the moment it is seen, without waiting for the rest."""
     if not ports:
         return
-    code, out = remote(host, lock, "ss -ltn", 30.0, environ=environ)
-    if code != 0:
-        raise Stop(4, "the listeners on the host could not be read (ss exit %d): the tunnel's ports are not proven to be loopback only" % code)
-    listening: Dict[int, List[str]] = {}
-    for line in out.splitlines():
-        columns = line.split()
-        if len(columns) >= 5 and columns[0] == "LISTEN":
-            address, _colon, port = columns[3].rpartition(":")
-            if port.isdigit():
-                listening.setdefault(int(port), []).append(address)
-    for port in ports:
-        addresses = listening.get(port)
-        if not addresses:
-            raise Stop(4, "port %d is not listening on the host after the tunnel opened" % port)
-        if addresses != [LOOPBACK]:
-            raise Stop(4, "port %d listens beyond the host's loopback address (sshd GatewayPorts is on): the tunnel is torn down" % port)
+    deadline = CLOCK() + LISTEN_WAIT_S
+    while True:
+        code, out = remote(host, lock, "ss -ltn", 30.0, environ=environ)
+        if code != 0:
+            raise Stop(4, "the listeners on the host could not be read (ss exit %d): the tunnel's ports are not proven to be loopback only (the host needs ss, from iproute2)" % code)
+        listening: Dict[int, List[str]] = {}
+        for line in out.splitlines():
+            columns = line.split()
+            if len(columns) >= 5 and columns[0] == "LISTEN":
+                address, _colon, port = columns[3].rpartition(":")
+                if port.isdigit():
+                    listening.setdefault(int(port), []).append(address)
+        for port in ports:
+            if any(address != LOOPBACK for address in listening.get(port, ())):
+                raise Stop(4, "port %d listens beyond the host's loopback address (sshd GatewayPorts is on): the tunnel is torn down" % port)
+        absent = [port for port in ports if port not in listening]
+        if not absent:
+            return
+        if CLOCK() >= deadline:
+            raise Stop(4, "port %d is not listening on the host after the tunnel opened" % absent[0])
+        SLEEP(LISTEN_POLL_S)
 
 
 def remote(host: Host, lock: dict, script: str, timeout: float = SSH_TIMEOUT_S, input: Optional[str] = None, environ: Optional[Mapping[str, str]] = None) -> Tuple[int, str]:
@@ -399,21 +416,22 @@ def remote_create_avd(host: Host, api: int, lock: dict, environ: Mapping[str, st
         raise ssh_failure("avdmanager create avd", code)
 
 
-def remote_start_emulator(host: Host, run_id: str, lock: dict, environ: Mapping[str, str]) -> Tuple[Optional[int], bool]:
-    """Start the emulator on the host, detached: `(its process id there or None when the answer could not be read, whether this call started the
-    host's adb server)`. The caller stops the emulator by its AVD name when the id is None."""
+def remote_start_emulator(host: Host, run_id: str, lock: dict, environ: Mapping[str, str]) -> Tuple[Optional[int], bool, int]:
+    """Start the emulator on the host, detached: `(its process id there or None when the answer could not be read, whether this call started the host's adb
+    server, the exit code of the ssh call)`. The three come back whatever the code is, so a caller that fails afterwards still knows what to stop: by process
+    id, or by AVD name when the id is None. The server counts as started by this call only when `pgrep` there proved that none ran before it (no `pgrep`
+    is `server=unknown`, and an adb server that cannot be proven ours is never killed)."""
     if _RUN_RE.fullmatch(run_id) is None:
         raise Stop(2, "invalid run id")
     log = '"$HOME"/.cache/deep-qa/emulator-%s.log' % run_id
-    script = ("mkdir -p \"$HOME\"/.cache/deep-qa; if pgrep -u \"$(id -u)\" -x adb >/dev/null 2>&1; then echo server=old; else echo server=new; fi; "
+    script = ("mkdir -p \"$HOME\"/.cache/deep-qa; if command -v pgrep >/dev/null 2>&1; then "
+              "if pgrep -u \"$(id -u)\" -x adb >/dev/null 2>&1; then echo server=old; else echo server=new; fi; else echo server=unknown; fi; "
               "adb start-server >/dev/null 2>&1; nohup emulator -avd %s %s </dev/null >%s 2>&1 & echo pid=$!"
               % (AVD_NAME, " ".join(EMULATOR_FLAGS), log))
     code, out = remote(host, lock, script, 120.0, environ=environ)
     pid = re.search(r"^pid=([0-9]{2,7})\s*$", out or "", re.M)
-    server = re.search(r"^server=(old|new)\s*$", out or "", re.M)
-    if code != 0:
-        raise ssh_failure("starting the emulator", code)
-    return (int(pid.group(1)) if pid else None), (server is not None and server.group(1) == "new")
+    server = re.search(r"^server=(old|new|unknown)\s*$", out or "", re.M)
+    return (int(pid.group(1)) if pid else None), (server is not None and server.group(1) == "new"), code
 
 
 def remote_booted(host: Host, lock: dict, environ: Mapping[str, str], serial: str = SERIAL) -> bool:
@@ -446,11 +464,16 @@ def local_create_avd(api: int, env: Mapping[str, str]) -> None:
         raise Stop(4, "avdmanager create avd failed (exit %d)" % code)
 
 
-def local_start_emulator(env: Mapping[str, str], log: Path) -> Tuple[int, bool]:
-    """Start the emulator detached: `(its process id, whether this call started the adb server of this machine)`."""
-    started = PORT_FREE(ADB_PORT)
-    run(["adb", "start-server"], env, 60.0)
-    return SPAWN(["emulator", "-avd", AVD_NAME] + list(EMULATOR_FLAGS), env=dict(env), log=log), started
+def local_start_adb(env: Mapping[str, str]) -> bool:
+    """`adb start-server`: True when this call started the daemon (adb says "daemon not running" and "daemon started successfully" then, and prints nothing
+    when one already answered), so `down` stops only a server `up` started. Both streams are read: which one adb uses is not proven (Task 14)."""
+    _code, out, err = run(["adb", "start-server"], env, 60.0)
+    text = (out or "") + (err or "")
+    return "daemon not running" in text or "daemon started successfully" in text
+
+
+def local_spawn_emulator(env: Mapping[str, str], log: Path) -> int:
+    return SPAWN(["emulator", "-avd", AVD_NAME] + list(EMULATOR_FLAGS), env=dict(env), log=log)
 
 
 def local_booted(env: Mapping[str, str], serial: str = SERIAL) -> bool:
@@ -459,10 +482,10 @@ def local_booted(env: Mapping[str, str], serial: str = SERIAL) -> bool:
 
 
 def local_stop_emulator(pid: Optional[int], env: Mapping[str, str], serial: str = SERIAL, adb_started: bool = False) -> bool:
-    """Stop the emulator of this machine, but only when its process id still shows our emulator: its console first, then SIGTERM. A process that is
+    """Stop the emulator of this machine, but only when its process id is known and still shows our emulator: its console first, then SIGTERM. A process that is
     another program is left alone (and its console is not asked to quit), and counts as gone. The adb server is killed only when `up` started it."""
     serial = check_serial(serial)
-    state = process_state(pid, is_our_emulator) if pid is not None else "ours"
+    state = process_state(pid, is_our_emulator) if pid is not None else "gone"      # no pid: nothing proves a console on this serial is ours, so it is not asked to quit
     if state == "ours":
         run(["adb", "-s", serial, "emu", "kill"], env, 30.0)
     done = True if pid is None or state != "ours" else stop_process(pid, is_our_emulator)

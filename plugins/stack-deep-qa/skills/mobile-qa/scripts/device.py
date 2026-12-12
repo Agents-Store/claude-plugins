@@ -26,6 +26,7 @@ import argparse
 import json
 import os
 import secrets
+import stat
 from pathlib import Path
 from typing import List, Mapping, Optional, Sequence
 
@@ -189,7 +190,9 @@ def _up_remote(args, root: Path, environ, lock: dict, app: str, ports: List[int]
     try:
         kvm.remote_create_avd(host, args.api, lock, environ)
         emulator_started = True                                          # from here on the host may run an emulator: a failure stops it
-        pid, adb_started = kvm.remote_start_emulator(host, args.run, lock, environ)
+        pid, adb_started, code = kvm.remote_start_emulator(host, args.run, lock, environ)
+        if code != 0:
+            raise kvm.ssh_failure("starting the emulator", code)
         kvm.wait_booted(lambda: kvm.remote_booted(host, lock, environ), "the host")
         tunnel = kvm.start_tunnel(host, ports, environ)
         kvm.check_reverse_listeners(host, ports, lock, environ)
@@ -220,7 +223,8 @@ def _up_local(args, root: Path, environ, lock: dict, app: str, ports: List[int],
     adb_started = False
     try:
         kvm.local_create_avd(args.api, env)
-        pid, adb_started = kvm.local_start_emulator(env, work / "emulator.log")
+        adb_started = kvm.local_start_adb(env)
+        pid = kvm.local_spawn_emulator(env, work / "emulator.log")
         kvm.wait_booted(lambda: kvm.local_booted(env), "this machine")
         kvm.reverse_ports(ports, env)
         dev = Device("local-kvm", kvm.SERIAL, args.api, kvm.ADB_PORT, app, None, None, [], pid, None, ports, False, adb_started)
@@ -228,7 +232,7 @@ def _up_local(args, root: Path, environ, lock: dict, app: str, ports: List[int],
             dev.snapshot = _save_snapshot(env, dev.serial)
         devstate.save(root, args.run, dev)
     except BaseException:
-        if pid is not None:
+        if pid is not None or adb_started:
             kvm.local_stop_emulator(pid, env, adb_started=adb_started)
         raise
     _note(root, args.run, "up", dev)
@@ -320,10 +324,30 @@ def _device_file(kind: str, extension: str) -> str:
     return "/sdcard/deepqa-%s-%s.%s" % (kind, secrets.token_hex(6), extension)
 
 
-def _clear_local(path: Path) -> None:
-    """`adb pull` writes through a link, so a link or an old file at the target is removed first."""
-    if path.is_symlink() or path.is_file():
-        path.unlink()
+def _temp_name(folder: Path, kind: str) -> Path:
+    """A new name in the evidence folder that nothing planted can be waiting at: `adb pull` writes here, and the result is renamed over the real name."""
+    return folder / (".%s-%s.tmp" % (kind, secrets.token_hex(6)))
+
+
+def _discard(path: Path) -> None:
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def _adopt(temp: Path, final: Path) -> bool:
+    """Rename the pulled file over `final` (a link or an old file there is replaced, never written through). False when nothing regular was pulled."""
+    try:
+        mode = os.lstat(str(temp)).st_mode
+    except OSError:
+        return False
+    if not stat.S_ISREG(mode):
+        _discard(temp)
+        return False
+    os.replace(str(temp), str(final))
+    return True
 
 
 def _read_plain(path: Path) -> Optional[str]:
@@ -360,39 +384,49 @@ def cmd_dump(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     dev = _need_device(root, args.run)
     folder = _evidence_dir(root, args.run)
     local = folder / "ui-dump.xml"
+    temp = _temp_name(folder, "ui-dump")
     remote_file = _device_file("window", "xml")
-    steps = _pull_steps(["shell", "uiautomator", "dump", remote_file], remote_file, local)
+    steps = _pull_steps(["shell", "uiautomator", "dump", remote_file], remote_file, temp)
     if args.dry_run:
         return _run_steps(root, args, dev, steps, environ)
     folder.mkdir(mode=0o755, parents=True, exist_ok=True)
-    _clear_local(local)
     try:
         code = _run_steps(root, args, dev, steps, environ)
+        if code != 0:
+            return code
+        if not _adopt(temp, local):
+            raise Stop(4, "the pull left no file: the view hierarchy was not dumped")
     finally:
+        _discard(temp)
         _remove_device_file(dev, remote_file, root, args.run, environ)
-    text = _read_plain(local) if code == 0 else None
-    if text is not None:
-        sys.stdout.write(_scrub(text, root))
-    return code
+    text = _read_plain(local)
+    if text is None:
+        raise Stop(4, "the dump could not be read back (a link or a missing file at its place)")
+    sys.stdout.write(_scrub(text, root))
+    return 0
 
 
 def cmd_screenshot(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     dev = _need_device(root, args.run)
     run_dir = paths.run_dir(root, args.run)
     target = evidence_file(run_dir, args.out)
+    temp = _temp_name(target.parent, "screen")
     remote_file = _device_file("screen", "png")
-    steps = _pull_steps(["shell", "screencap", "-p", remote_file], remote_file, target)
+    steps = _pull_steps(["shell", "screencap", "-p", remote_file], remote_file, temp)
     if args.dry_run:
         return _run_steps(root, args, dev, steps, environ)
     target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    _clear_local(target)
     try:
         code = _run_steps(root, args, dev, steps, environ)
+        if code != 0:
+            return code
+        if not _adopt(temp, target):
+            raise Stop(4, "the pull left no file: the screenshot was not taken")
     finally:
+        _discard(temp)
         _remove_device_file(dev, remote_file, root, args.run, environ)
-    if code == 0:
-        sys.stdout.write(json.dumps({"screenshot": str(target)}) + "\n")
-    return code
+    sys.stdout.write(json.dumps({"screenshot": str(target)}) + "\n")
+    return 0
 
 
 def cmd_reset(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:

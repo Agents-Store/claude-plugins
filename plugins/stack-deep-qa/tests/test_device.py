@@ -30,6 +30,7 @@ import qa_guard
 import sandbox
 import state
 import tools
+from cmdkit import Stop
 from scope import draft_text
 
 HOST = "203.0.113.7"
@@ -84,6 +85,11 @@ class Fake:
         self.adb_version = None
         self.state = "device"
         self.on_guard = None
+        self.adb_daemon_new = True                       # `adb start-server` starts a daemon (and says so) when none answered
+        self.start_code = 0
+        self.listing_after = 0                           # the -R ports show up in `ss` only from this call on
+        self.ss_calls = 0
+        self.make_pull = True
 
     # ---- the seams
     def runner(self, argv, *, env=None, cwd=None, timeout=None, **kw):
@@ -97,9 +103,13 @@ class Fake:
             return 0, "Android Debug Bridge version 1.0.41\nVersion %s-14000000\n" % kvm.pinned_adb_revision(LOCK), ""
         if argv[:2] == ["ssh", "-G"]:
             return 0, self.ssh_config, ""
+        if argv[:2] == ["adb", "start-server"]:
+            return 0, ("* daemon not running; starting now at tcp:5037\n* daemon started successfully\n" if self.adb_daemon_new else ""), ""
         if argv[0] == "ssh" and argv[-1].endswith("ss -ltn"):
+            self.ss_calls += 1
             address = "0.0.0.0" if self.gateway_ports else LOOP
-            lines = "".join("LISTEN 0 128 %s:%d 0.0.0.0:*\n" % (address, port) for port in sorted(self.listening)) if not self.no_listener else ""
+            shown = sorted(self.listening) if self.ss_calls > self.listing_after else []
+            lines = "".join("LISTEN 0 128 %s:%d 0.0.0.0:*\n" % (address, port) for port in shown) if not self.no_listener else ""
             return 0, "State Recv-Q Send-Q Local Address:Port Peer Address:Port\n" + lines, ""
         if argv[:1] == ["adb"] and "reverse" in argv and self.reverse_code:
             return self.reverse_code, "", ""
@@ -114,10 +124,13 @@ class Fake:
             if marker in words:
                 return code, "", "ssh: connect to host %s port 22: Connection refused (%s)" % (HOST, LOGIN)
         if argv[0] == "ssh" and "emulator -avd" in words:
-            return 0, "server=%s\n%s\n" % (self.server, self.pid_line) if self.pid_line else "server=%s\n" % self.server, ""
+            return self.start_code, "server=%s\n%s\n" % (self.server, self.pid_line) if self.pid_line else "server=%s\n" % self.server, ""
         if "qa_guard.py" in words:
+            tail = argv[argv.index("--") + 1:]
             if self.on_guard is not None:
                 self.on_guard(argv)
+            if "pull" in tail and self.make_pull and self.guard_answer[0] == 0:
+                Path(tail[-1]).write_bytes(b"<hierarchy/>")                     # what `adb pull` leaves at its target
             return self.guard_answer
         return 0, "", ""
 
@@ -489,6 +502,8 @@ class SshOptions(Base):
         known = [o for o in options if o.startswith("UserKnownHostsFile=")]
         self.assertEqual(len(known), 1, argv)
         self.assertNotIn(known[0].split("=", 1)[1], ("/dev/null", ""), argv)                # a private file, never the user's own and never none
+        for pin in ("ControlMaster=no", "ControlPath=none", "ControlPersist=no"):          # a multiplexing master would own the forwards in a process nobody tracks
+            self.assertIn(pin, options, (where, argv))
         self.assertNotIn("-A", argv)
         self.assertEqual(argv[argv.index("--") - 0], "--")
         self.assertNotIn("-oProxyCommand", " ".join(argv))
@@ -733,7 +748,8 @@ class AppCommands(Base):
         argvs = self.guarded()
         self.assertEqual(argvs[0][argvs[0].index("--") + 1:][3:6], ["shell", "screencap", "-p"])
         self.assertEqual([a[a.index("--class") + 1] for a in argvs], ["observe", "observe"])
-        self.assertEqual(argvs[1][-1], str(out_png))
+        self.assertRegex(argvs[1][-1], r"/evidence/android/\.screen-[0-9a-f]{12}\.tmp$")
+        self.assertTrue(out_png.is_file())
         for outside in (str(self.root / "elsewhere.png"), "/tmp/x.png", str(paths_run(self.root, self.run_id) / "ledger.jsonl"), "../x.png"):
             self.assertEqual(self.main("screenshot", "--run", self.run_id, "--out", outside)[0], 2, outside)
 
@@ -951,6 +967,48 @@ class GatewayPorts(Base):
         self.assertEqual(code, 4, err)
         self.assertIn("not listening", err)
 
+    def test_a_remote_forward_that_comes_up_a_little_after_the_local_one_is_waited_for(self):
+        self.fake.listing_after = 3                                                     # ssh opens -L first and asks for the -R forwards afterwards
+        before = self.fake.now
+        self.up()
+        self.assertEqual(self.fake.ss_calls, 4)
+        self.assertGreaterEqual(self.fake.now - before, 3 * kvm.LISTEN_POLL_S)
+        self.assertLess(self.fake.now - before, kvm.BOOT_TIMEOUT_S)
+
+    def test_a_port_that_never_appears_ends_the_wait_in_about_ten_seconds(self):
+        self.fake.no_listener = True
+        before = self.fake.now
+        code, _out, err = self.main("up", "--run", self.run_id, "--backend", "remote-kvm")
+        self.assertEqual(code, 4, err)
+        self.assertIn("not listening", err)
+        self.assertGreaterEqual(self.fake.ss_calls, 10)
+        self.assertLess(self.fake.ss_calls, 14)
+        self.assertIsNone(self.device())
+
+    def test_a_listener_beyond_loopback_fails_on_first_sight_without_waiting(self):
+        self.fake.gateway_ports = True
+        self.fake.listing_after = 0
+        before = self.fake.now
+        code, _out, err = self.main("up", "--run", self.run_id, "--backend", "remote-kvm")
+        self.assertEqual(code, 4, err)
+        self.assertIn("GatewayPorts", err)
+        self.assertEqual(self.fake.ss_calls, 1)
+        self.assertLess(self.fake.now - before, kvm.BOOT_TIMEOUT_S)                    # no listener poll slept (only the boot poll did)
+
+    def test_a_wide_listener_is_refused_even_while_another_port_has_not_appeared(self):
+        listings = iter(["LISTEN 0 128 %s:41001 0.0.0.0:*\n" % LOOP, "LISTEN 0 128 %s:41001 0.0.0.0:*\nLISTEN 0 128 %s:41002 0.0.0.0:*\n" % (LOOP, "0.0.0.0")])
+        original = self.fake.runner
+
+        def staged(argv, **kw):
+            if argv[0] == "ssh" and argv[-1].endswith("ss -ltn"):
+                self.fake.timeline.append(("run", list(argv), kw))
+                return 0, "State Recv-Q Send-Q Local Address:Port Peer\n" + next(listings), ""
+            return original(argv, **kw)
+        with mock.patch.object(kvm, "RUNNER", staged):
+            code, _out, err = self.main("up", "--run", self.run_id, "--backend", "remote-kvm")
+        self.assertEqual(code, 4, err)
+        self.assertIn("port 41002 listens beyond", err)
+
     def test_the_listeners_are_read_once_and_only_when_ports_are_forwarded(self):
         self.up()
         self.assertEqual(len([e for e in self.fake.timeline if e[0] == "run" and e[1][-1].endswith("ss -ltn")]), 1)
@@ -1020,6 +1078,28 @@ class Cleanup(Base):
         self.assertLess(script.index("emu kill"), script.index("then kill $p"))
         self.assertIn("emulator[A-Za-z0-9_.-]*|qemu-system-", script)                  # the program name, not only the AVD name
 
+    def test_a_host_without_pgrep_is_never_credited_with_a_server_it_cannot_prove_it_started(self):
+        self.fake.server = "unknown"
+        self.up()
+        self.assertFalse(self.device().adb_started)
+        start = next(e[1][-1] for e in self.fake.timeline if e[0] == "run" and e[1][0] == "ssh" and "nohup emulator" in e[1][-1])
+        self.assertIn("command -v pgrep", start)
+        self.assertIn("server=unknown", start)
+        self.fake.timeline.clear()
+        self.main("down", "--run", self.run_id)
+        stop = next(e[1][-1] for e in self.fake.timeline if e[0] == "run" and e[1][0] == "ssh" and "emu kill" in e[1][-1])
+        self.assertNotIn("kill-server", stop)
+
+    def test_a_start_that_fails_after_it_started_the_hosts_server_still_stops_that_server(self):
+        self.fake.start_code = 255                                                       # the answer is complete, the ssh call still ends badly
+        self.fake.server = "new"
+        code, _out, err = self.main("up", "--run", self.run_id, "--backend", "remote-kvm")
+        self.assertEqual(code, 4, err)
+        stops = [e[1][-1] for e in self.fake.timeline if e[0] == "run" and e[1][0] == "ssh" and "emu kill" in e[1][-1]]
+        self.assertEqual(len(stops), 1)
+        self.assertIn("for p in 4242;", stops[0])
+        self.assertIn("adb kill-server", stops[0])
+
     def test_the_hosts_adb_server_is_stopped_only_when_up_started_it(self):
         for server, expect in (("new", True), ("old", False)):
             self.fake.server = server
@@ -1056,12 +1136,35 @@ class LocalCleanup(Base):
         self.fake.timeline.clear()
         self.main("down", "--run", self.run_id)
         self.assertIn(["adb", "kill-server"], [e[1] for e in self.fake.timeline if e[0] == "run"])
-        self.fake.taken = {5037}                                                         # the user's own adb server
+        self.fake.adb_daemon_new = False                                                 # the user's own adb server answered: `adb start-server` printed nothing
         self.up()
         self.assertFalse(self.device().adb_started)
         self.fake.timeline.clear()
         self.main("down", "--run", self.run_id)
         self.assertNotIn(["adb", "kill-server"], [e[1] for e in self.fake.timeline if e[0] == "run"])
+
+    def test_the_local_server_counts_as_started_only_when_adb_says_it_started_a_daemon(self):
+        for says, expect in ((True, True), (False, False)):
+            self.fake.adb_daemon_new = says
+            self.fake.taken = set()                                                      # whatever the port looked like earlier, adb's own answer decides
+            self.up()
+            self.assertEqual(self.device().adb_started, expect)
+            self.fake.timeline.clear()
+            self.main("down", "--run", self.run_id)
+            self.assertEqual(["adb", "kill-server"] in [e[1] for e in self.fake.timeline if e[0] == "run"], expect)
+        self.fake.adb_daemon_new = False
+        self.fake.taken = {5037}                                                         # a busy port is not proof of anything either way
+        self.up()
+        self.assertFalse(self.device().adb_started)
+
+    def test_a_server_started_by_up_is_stopped_when_the_emulator_cannot_even_be_spawned(self):
+        with mock.patch.object(kvm, "SPAWN", side_effect=Stop(4, "cannot start")):
+            code, _out, err = self.main("up", "--run", self.run_id, "--backend", "local-kvm")
+        self.assertEqual(code, 4, err)
+        runs = [e[1] for e in self.fake.timeline if e[0] == "run"]
+        self.assertIn(["adb", "kill-server"], runs)
+        self.assertNotIn(["adb", "-s", SERIAL, "emu", "kill"], runs)                    # no pid proves any console to be ours
+        self.assertIsNone(self.device())
 
     def test_the_serial_of_the_record_is_the_one_every_infrastructure_call_uses(self):
         dev = self.plant_device(serial="emulator-5556", emulator_pid=None, ports=[41001])
@@ -1123,6 +1226,9 @@ class Evidence(Base):
             remote = steps[0][-1]
             self.assertRegex(remote, r"^/sdcard/deepqa-window-[0-9a-f]{12}\.xml$")
             self.assertEqual(steps[1][3:5], ["pull", remote])
+            self.assertRegex(steps[1][-1], r"/evidence/android/\.ui-dump-[0-9a-f]{12}\.tmp$")          # a new name nothing could be waiting at
+            self.assertTrue((paths_run(self.root, self.run_id) / "evidence/android/ui-dump.xml").is_file())
+            self.assertFalse(list((paths_run(self.root, self.run_id) / "evidence/android").glob(".*.tmp")))
             names.append(remote)
             removal = [e[1] for e in self.fake.timeline if e[0] == "run" and e[1][:3] == ["adb", "-s", SERIAL] and e[1][3:6] == ["shell", "rm", "-f"]]
             self.assertEqual(removal, [["adb", "-s", SERIAL, "shell", "rm", "-f", remote]])
@@ -1140,33 +1246,58 @@ class Evidence(Base):
         self.assertRegex(remote, r"^/sdcard/deepqa-screen-[0-9a-f]{12}\.png$")
         self.assertIn(["adb", "-s", SERIAL, "shell", "rm", "-f", remote], [e[1] for e in self.fake.timeline if e[0] == "run"])
 
-    def test_a_link_at_the_local_file_is_removed_before_adb_pull_writes_there(self):
+    def test_a_link_at_the_local_name_is_replaced_and_never_written_through(self):
         folder = paths_run(self.root, self.run_id) / "evidence/android"
         folder.mkdir(parents=True, exist_ok=True)
         victim = make_project(self, {"victim.txt": "keep"}) / "victim.txt"
         link = folder / "ui-dump.xml"
         link.symlink_to(victim)
-        seen = []
-        self.fake.on_guard = lambda argv: seen.append(link.is_symlink())
-        self.assertEqual(self.main("dump", "--run", self.run_id)[0], 0)
-        self.assertEqual(seen, [False, False])                                         # gone before the first and the second step
+        code, out, _err = self.main("dump", "--run", self.run_id)
+        self.assertEqual((code, out), (0, "<hierarchy/>"))
         self.assertEqual(victim.read_text(), "keep")
-        out = folder / "home.png"
-        out.symlink_to(victim)                                                          # a link at --out is refused by the path check already
-        self.assertEqual(self.main("screenshot", "--run", self.run_id, "--out", str(out))[0], 2)
+        self.assertFalse(link.is_symlink())                                              # the rename replaced the link itself
+        shot = folder / "home.png"
+        shot.symlink_to(victim)                                                          # a link at --out is refused by the path check already
+        self.assertEqual(self.main("screenshot", "--run", self.run_id, "--out", str(shot))[0], 2)
 
-    def test_the_local_file_is_not_read_through_a_link(self):
+    def test_a_link_planted_while_adb_pulls_is_replaced_too(self):
         folder = paths_run(self.root, self.run_id) / "evidence/android"
         folder.mkdir(parents=True, exist_ok=True)
         secret = make_project(self, {"secret.txt": "SECRET-OUTSIDE"}) / "secret.txt"
 
         def plant(argv):
-            link = folder / "ui-dump.xml"
-            if argv[-2] == "pull" or "pull" in argv:
-                link.symlink_to(secret)
+            if "pull" in argv:
+                link = folder / "ui-dump.xml"
+                if not link.is_symlink():
+                    link.symlink_to(secret)
         self.fake.on_guard = plant
         code, out, _err = self.main("dump", "--run", self.run_id)
+        self.assertEqual((code, out), (0, "<hierarchy/>"))
         self.assertNotIn("SECRET-OUTSIDE", out)
+        self.assertEqual(secret.read_text(), "SECRET-OUTSIDE")
+
+    def test_a_pull_that_leaves_nothing_and_a_read_that_fails_are_not_success(self):
+        self.fake.make_pull = False
+        code, _out, err = self.main("dump", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("not dumped", err)
+        out = paths_run(self.root, self.run_id) / "evidence/android/home.png"
+        self.assertEqual(self.main("screenshot", "--run", self.run_id, "--out", str(out))[0], 4)
+        self.assertFalse(out.exists())
+        self.assertTrue([e for e in self.fake.timeline if e[0] == "run" and e[1][3:6] == ["shell", "rm", "-f"]])       # the device file is removed anyway
+        self.fake.make_pull = True
+        with mock.patch.object(device, "_read_plain", return_value=None):
+            code, _out, err = self.main("dump", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("could not be read", err)
+
+    def test_screenshot_is_pulled_to_a_temporary_name_and_renamed(self):
+        out = paths_run(self.root, self.run_id) / "evidence/android/home.png"
+        self.assertEqual(self.main("screenshot", "--run", self.run_id, "--out", str(out))[0], 0)
+        pull = self.guarded_steps()[1]
+        self.assertRegex(pull[-1], r"/evidence/android/\.screen-[0-9a-f]{12}\.tmp$")
+        self.assertTrue(out.is_file())
+        self.assertEqual(list(out.parent.glob(".*.tmp")), [])
 
 
 # ---------------------------------------------------------------- the doctor
@@ -1286,7 +1417,7 @@ class Docs(unittest.TestCase):
         self.assertIn("device.py", test_docs.PARSERS)
         reference = (PLUGIN / "skills/mobile-qa/references/backends.md").read_text(encoding="utf-8")
         for needle in ("DEEP_QA_KVM_SSH", "kvm", "Python 3.12", "xcb", "prepared by hand", "adb reverse", "no local adb server", "--packages platform-tools",
-                       "GatewayPorts", "LocalForward", "ProxyJump", "hashed", "ClearAllForwardings"):
+                       "GatewayPorts", "LocalForward", "ProxyJump", "hashed", "ClearAllForwardings", "iproute2", "procps", "pgrep", "ControlMaster", "ControlPersist"):
             self.assertIn(needle, reference)
         text = " ".join((PLUGIN / "skills/mobile-qa/references/android-emulator.md").read_text(encoding="utf-8").split())
         for needle in ("UNVERIFIED", "avdmanager", "-accel on", "adb reverse", "10.0.2.2", "exit 5", "ss -ltn", "ssh -G", "adb_started"):

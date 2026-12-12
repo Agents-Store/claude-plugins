@@ -44,13 +44,18 @@ A host named in `DEEP_QA_KVM_SSH` needs:
   `libxcomposite1`, `libxcursor1`, `libxi6`, `libxtst6`, `libxkbfile1`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libnss3`, `libpulse0`, `libasound2t64`,
   `libgl1`, `libegl1` and `libdbus-1-3` on Ubuntu 24.04), plus `unzip` and `python3-venv`;
 - Python 3.12 (the plugin's installer runs there);
+- `ss` (iproute2) and `pgrep` (procps): `up` reads the listeners with `ss -ltn`, and uses `pgrep` to know whether the host's adb server was there before.
+  Without `ss`, `up` stops (it cannot prove the ports are loopback only). Without `pgrep`, `up` records the server as not its own and `down` never stops an adb
+  server it cannot prove it started, and it cannot find an emulator by name;
 - the plugin's `deep-qa` scripts copied there, and the pinned toolchain installed as `provision.py` lays it out under the login's home folder
   (`~/.cache/deep-qa/tools`): `python3 -B provision.py install --tool temurin-jdk --yes`, then the same with `--tool android-sdk`, which prints the
   SDK terms first (Maestro runs on this machine, not on the host);
 - an ssh login by key, with no passphrase prompt (`BatchMode`), and loopback ports free for every sandbox port the run publishes.
 
 `ssh` runs with `BatchMode=yes`, `StrictHostKeyChecking=accept-new`, a private known-hosts file in the run's folder, `HashKnownHosts=yes`,
-`IdentitiesOnly=yes`, `ForwardAgent=no` and, when `DEEP_QA_SSH_KEY` is set, that key; the host follows `--`. The known-hosts file of a run holds
+`IdentitiesOnly=yes`, `ForwardAgent=no`, `ControlMaster=no`, `ControlPath=none`, `ControlPersist=no` and, when `DEEP_QA_SSH_KEY` is set, that key; the host follows `--`.
+The three `Control` options are on the command line, which wins over the user's configuration: a multiplexing master would fork the tunnel's forwards into a
+process that nothing tracks, and the teardown would stop a process that does not own them. The known-hosts file of a run holds
 hashed names only. Every ssh call that is not the tunnel also passes `ClearAllForwardings=yes`. A lease's ssh command ignores the user's ssh
 configuration (`-F`). `doctor.py --probe` checks `/dev/kvm` and the emulator on the host and reports the exit status only: the host is never shown in a
 message, a file or the ledger, and what the tunnel's ssh prints is not kept anywhere.
@@ -58,8 +63,10 @@ message, a file or the ledger, and what the tunnel's ssh prints is not kept anyw
 For a host named in `DEEP_QA_KVM_SSH` the user's own ssh configuration still applies, so `up` reads the effective configuration for it (`ssh -G`) before
 anything starts and stops with exit 4, naming the setting, when it holds a `LocalForward`, `RemoteForward` or `DynamicForward`, a `LocalCommand` or
 `PermitLocalCommand yes`: those would add to the tunnel's own forwards. `ProxyJump` and `ProxyCommand` stay allowed: they are the way to reach the
-host. After the tunnel is up, `up` runs `ss -ltn` on the host once and requires every `-R` port to listen on the host's loopback address only; sshd's
-`GatewayPorts` makes it listen on every address, and then `up` tears the tunnel and the emulator down and exits 4.
+host. After the tunnel is up, `up` runs `ss -ltn` on the host and requires every `-R` port to listen on the host's loopback address only. ssh opens its local
+forwards before it asks for the remote ones, so a port that is not listening yet is waited for, a second at a time for ten seconds at most. A listener on any
+other address is refused the moment it is seen: sshd's `GatewayPorts` makes it listen on every address, and then `up` tears the tunnel and the emulator
+down and exits 4.
 
 The only thing that reaches the host from this machine is the tunnel: one `-L` of the adb port and one `-R` per published sandbox port,
 all bound to loopback. Nothing else of this machine is exposed, and `adb reverse` gives the device those ports and no others.
