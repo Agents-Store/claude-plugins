@@ -731,6 +731,23 @@ def device_lost(*texts: str) -> bool:
     return any(mobile_results.DEVICE_LOST_RE.search(text or "") for text in texts)
 
 
+LOG_GLOBS = ("debug/.maestro/tests/*/maestro.log", "artifacts/*/*/logs/maestro.log")
+LOG_FILES = 6
+LOG_TAIL = 262144
+
+
+def log_text(out: Path) -> str:
+    """The tail of Maestro's own logs of one run (`debug/.maestro/tests/<time>/maestro.log`, `artifacts/<time>/<flow>/logs/maestro.log`): the live run found a report that says only
+    `Unknown error` while these two say `device offline` and `Device server died`. Plain files only, at most six, the last 256 KiB of each."""
+    found: List[str] = []
+    for pattern in LOG_GLOBS:
+        for path in sorted(out.glob(pattern))[:LOG_FILES]:
+            if os.path.islink(str(path)) or not path.is_file():
+                continue
+            found.append(build_app.read_tail(path, LOG_TAIL))
+    return "\n".join(found)
+
+
 def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = cmdkit.need_run(root, args.run)
     dev = _need_device(root, args.run)
@@ -784,7 +801,7 @@ def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         report_text = report.read_text(encoding="utf-8", errors="replace")[:1_000_000] if report.is_file() else ""
     except OSError:
         report_text = ""
-    lost = not driver and device_lost(text, report_text)                              # the adb connection went away under Maestro: a failed run, hint `device-lost`, no candidate
+    lost = not driver and code != 0 and device_lost(text, report_text, log_text(out))      # the adb connection went away under Maestro: a failed run, hint `device-lost`, no candidate
     fact = "the Maestro driver did not start on the device (api %d)" % dev.api
     hint = "%s: %s" % (fact, DRIVER_HINT)
     if driver:

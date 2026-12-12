@@ -885,6 +885,35 @@ class Run(Base):
             found = mobile_results.candidates(folder, run_dir=self.run_dir)
         self.assertEqual(found["candidates"], [])                                      # never a finding
 
+    def test_a_report_that_says_only_unknown_error_is_a_lost_device_when_maestros_own_log_says_so(self):     # Task 14, round 1: the first run after a first boot
+        def plant(command, out):
+            (out / "report.xml").write_text((FIXTURES / "maestro/live/report-unknown-error.xml").read_text(encoding="utf-8"), encoding="utf-8")
+            log = out / "debug/.maestro/tests/2026-12-12_123636"
+            log.mkdir(parents=True)
+            (log / "maestro.log").write_text((FIXTURES / "maestro/live/maestro-log-device-offline.txt").read_text(encoding="utf-8"), encoding="utf-8")
+        self.fake.on_step, self.fake.step_exit = plant, 1
+        self.fake.step_log = "\nWaiting for flows to complete...\n[Failed] health (3s)\n\n1/1 Flow Failed\n"                      # the console shows neither word
+        out, err = self.run_test()
+        summary = json.loads(out)
+        self.assertEqual(summary["status"], "failed")
+        self.assertIn("lost during the run", summary["error"])
+        note = [n for n in self.notes() if n["detail"].get("scanner") == "maestro"][0]["detail"]
+        self.assertEqual((note["status"], note["hint"]), ("failed", "device-lost"))
+        with secrets_scrub.active(self.root):
+            found = mobile_results.candidates(self.run_dir / "mobile/maestro/1", run_dir=self.run_dir)
+        self.assertEqual(found["candidates"], [])
+
+    def test_a_run_that_passed_is_not_a_lost_device_whatever_its_log_says_on_the_way(self):
+        def plant(command, out):
+            (out / "report.xml").write_text((FIXTURES / "maestro/report.xml").read_text(encoding="utf-8"), encoding="utf-8")
+            log = out / "debug/.maestro/tests/t"
+            log.mkdir(parents=True)
+            (log / "maestro.log").write_text("device offline\n", encoding="utf-8")
+        self.fake.on_step, self.fake.step_exit = plant, 0
+        summary = json.loads(self.run_test()[0])
+        self.assertEqual(summary["status"], "ran")
+        self.assertNotIn("hint", summary)
+
     def test_not_found_is_an_ordinary_failure_and_the_two_marks_are_exactly_these(self):
         self.assertTrue(maestro_cmd.device_lost("Command failed (host:transport:emulator-5554): device offline"))
         self.assertTrue(maestro_cmd.device_lost("DeviceServerDiedException: Device server died during 'viewHierarchy'"))

@@ -1,0 +1,8 @@
+# excerpt of debug/.maestro/tests/<time>/maestro.log of the run whose report.xml is report-unknown-error.xml (the first run after the first boot of the emulator, 2026-12-12); lines cut by hand to the ones that name the cause
+12:36:47.452 [ INFO] maestro.cli.runner.CliConsoleListener.onCommandStart: Launch app "com.app.damnvulnerablebank" with clear state RUNNING
+12:36:48.309 [ INFO] maestro.Maestro.launchApp$lambda$6: Stopping com.app.damnvulnerablebank app during launch
+12:36:48.421 [ERROR] maestro.orchestra.Orchestra.executeCommands: [Command execution] CommandFailed: Command failed (host:transport:emulator-5554): device offline
+12:36:48.480 [ WARN] maestro.orchestra.debug.ArtifactsGenerator.captureStepHierarchy: Failed to capture step hierarchy
+maestro.android.DeviceServerDiedException: Device server died during 'deviceInfo' on emulator-5554 (421ms since last byte, connection age 9365ms): StatusRuntimeException: UNAVAILABLE
+Caused by: io.grpc.StatusRuntimeException: UNAVAILABLE
+Caused by: java.io.IOException: Command failed (host:transport:emulator-5554): device offline
