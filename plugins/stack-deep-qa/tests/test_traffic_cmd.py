@@ -1378,11 +1378,21 @@ class Ca(Base):
         self.assertEqual((note["hint"], note["verified"]), ("ca-unverified", False))
         self.assertEqual(self.fake.steps()[-2:], ["proxy-clear", "reverse-remove"])
         http_only = SCOPE.replace("      - https://api.shop.example.test\n      - https://auth.shop.example.test:8443\n      - https://old.legacy.example.test\n", "")
-        (self.root / ".deep-qa" / "scope.yml").write_text(http_only, encoding="utf-8")
+        (self.root / ".deep-qa" / "scope.yml").write_text(http_only.replace("third_party:\n  - https://cdn.example.test", "third_party: []"), encoding="utf-8")
         self.fake.timeline.clear()
         out, _err = self.install()
         self.assertIn("no https backend", json.loads(out)["unverified"])
         self.assertEqual([c for c in self.fake.steps() if c in ("curl", "proxy-set")], [])
+
+    def test_an_app_with_only_http_backends_is_verified_through_an_https_third_party_origin(self):          # Task 14, round 1: the CA's trust is asked of the one https host the scope allows
+        http_only = SCOPE.replace("      - https://api.shop.example.test\n      - https://auth.shop.example.test:8443\n      - https://old.legacy.example.test\n", "")
+        (self.root / ".deep-qa" / "scope.yml").write_text(http_only, encoding="utf-8")
+        self.fake.timeline.clear()
+        out, _err = self.install()
+        summary = json.loads(out)
+        self.assertEqual((summary["verified"], summary["status"]), (True, "ran"))
+        curl = [e[1] for e in self.fake.timeline if e[0] == "run" and "curl" in e[1]]
+        self.assertTrue(curl and curl[0][-1] == "https://cdn.example.test/", curl)
 
     def test_an_image_that_gives_no_root_never_gets_a_push(self):
         self.fake.adb_answers["root"] = (1, "adbd cannot run as root in production builds\n", "")
@@ -1547,6 +1557,9 @@ class Script(unittest.TestCase):
                 return subprocess.run(["sh", "-c", program], capture_output=True, text=True, env={"PATH": "%s:%s" % (fake, os.environ["PATH"])}, timeout=30)
             self.assertEqual(run("10", "99").stdout.strip(), "done")                           # one that works, one that never existed
             self.assertEqual(run("20").stdout.strip(), "done")                                 # gone while nsenter looked: skipped
+            (proc / "40").mkdir()                                                               # a live process whose namespace file is missing cannot be bound: not "installed"
+            (nsenter).write_text('#!/bin/sh\ncase "$1" in *proc/20/*) rm -rf "%s/20"; exit 1;; *proc/30/*|*proc/40/*) exit 1;; esac\nexit 0\n' % proc)
+            self.assertEqual(run("40").stdout.strip(), "deep-qa-ca: failed: bind mount into 40")
             refused = run("30", "10")
             self.assertEqual(refused.stdout.strip(), "deep-qa-ca: failed: bind mount into 30")  # still there and refusing: the script stops
 
