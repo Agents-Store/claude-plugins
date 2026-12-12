@@ -220,7 +220,7 @@ class IosLive(unittest.TestCase):
         if gaps:
             raise unittest.SkipTest("a live Namespace run needs: %s" % ", ".join(gaps))
         cls.pins = apps.targets()
-        cls.A, cls.B = cls.pins["app_a"], cls.pins["app_b"]
+        cls.A, cls.B = cls.pins["app_a"], cls.pins["app_b_ios"]
         cls.bundle = cls.B["package"]
         cls.answers = {}
         cls.minutes = min(MAX_MINUTES, int(os.environ.get(MINUTES_VAR) or DEFAULT_MINUTES))
@@ -270,16 +270,16 @@ class IosLive(unittest.TestCase):
 
     @classmethod
     def verify_ours(cls) -> Dict[str, Any]:
-        """Read only: the instance carries this run's two labels (`lease.ns_has_labels`), and `nsc list` with both labels finds it."""
+        """Read only: `nsc list` with both labels holds the created instance, and the labels it prints are this run's (`lease.ns_find`)."""
         live = cls.session
         rec = live.record()
-        alive, item = lease.ns_describe(str(rec["server_id"]), lease_environment(live.environ))
-        if not alive or item is None or not lease.ns_has_labels(lease.ns_labels(item), cls.run_id):
-            raise AssertionError("the created instance does not carry both labels of this run")
+        found, item = lease.ns_find(str(rec["server_id"]), cls.run_id, lease_environment(live.environ))
+        if found != "ours":
+            raise AssertionError("the created instance is not listed with both labels of this run (%s)" % found)
         listed = [lease.ns_item_id(i) for i in live.run_instances()]
         if rec["server_id"] not in listed:
             raise AssertionError("nsc list with both labels does not find the created instance")
-        return {"labels": lease.ns_labels(item), "listed": True, "cluster_first_label_shape": bool(re.fullmatch(r"[a-z0-9-]{2,40}", str(rec.get("cluster"))))}
+        return {"labels": lease.ns_labels(item or {}), "listed": True, "cluster_first_label_shape": bool(re.fullmatch(r"[a-z0-9-]{2,40}", str(rec.get("cluster"))))}
 
     @classmethod
     def tool_path(cls) -> str:
@@ -386,7 +386,11 @@ class IosLive(unittest.TestCase):
             if old.is_file():
                 merged.update(json.loads(old.read_text(encoding="utf-8")))
             merged.update(cls.answers)
-            lh.record_output(live, "ios", "answers.json", json.dumps(merged, indent=2, sort_keys=True, default=str))
+            text = json.dumps(merged, indent=2, sort_keys=True, default=str)
+            copy_to = os.environ.get("DEEP_QA_LIVE_ANSWERS_TO")
+            if copy_to:                                                       # a private copy for the person who reads the run: the same text that is recorded (rewritten)
+                Path(copy_to).write_text(lh.rewrite_recorded(live, text), encoding="utf-8")
+            lh.record_output(live, "ios", "answers.json", text)
         except Exception as exc:
             sys.stderr.write("[answers] not recorded: %s\n" % type(exc).__name__)
 
@@ -420,7 +424,11 @@ class IosLive(unittest.TestCase):
         return code, out, err
 
     def record(self, tool: str, name: str, text: str) -> None:
-        lh.record_output(self.session, tool, name, text)
+        """A recording that is refused (the Mac's id or cluster still in it) is said and skipped: it never fails the test that settles the item."""
+        try:
+            lh.record_output(self.session, tool, name, text)
+        except AssertionError as exc:
+            sys.stderr.write("[record] %s/%s refused: %s\n" % (tool, name, exc))
 
     def mac(self, script: str, timeout: float = 300.0) -> Tuple[int, str]:
         """A script on the Mac (`/bin/bash -s`, the text on standard input) through the lease's hop, as the plugin does it; the output is the Mac's."""
@@ -445,6 +453,9 @@ class IosLive(unittest.TestCase):
         self.assertTrue(rec.get("prepared_at"))
         self.assertEqual(rec["kind"], "namespace-macos")
         self.assertEqual(rec["labels"], {"app": "deep-qa", lease.NS_RUN_LABEL: self.run_id})
+        for verb, args in (("describe", ("describe", str(rec["server_id"]), "-o", "json")), ("list", ("list", "--all", "--label", "app=deep-qa", "--label", "%s=%s" % (lease.NS_RUN_LABEL, self.run_id), "-o", "json"))):
+            code, out, _err = live.nsc(*args)
+            self.record("namespace", "%s.json" % verb, out)                                  # the shapes the parser reads (recorded rewritten: the id and the cluster become demo values)
         started = time.monotonic()
         code, out, err = self.script(DEVICE, "up", "--run", self.run_id, "--backend", "mac-ssh", "--lease", str(live.lease_id), "--app", APP_B, timeout=UP_TIMEOUT_S, ok=None)
         self.answers["device_up_s"] = round(time.monotonic() - started, 1)
@@ -502,6 +513,13 @@ class IosLive(unittest.TestCase):
         shot.parent.mkdir(parents=True, exist_ok=True)
         self.script(DEVICE, "screenshot", "--run", self.run_id, "--out", str(shot), ok=None)
         self.answers["screenshot_png"] = shot.is_file() and shot.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+        keep = os.environ.get("DEEP_QA_LIVE_ARTIFACTS_TO")
+        if keep:                                                              # a private copy for the person who reads the run (the simulator's screen, Maestro's folder): never committed
+            Path(keep).mkdir(parents=True, exist_ok=True)
+            if shot.is_file():
+                shutil.copy(str(shot), str(Path(keep) / "screen.png"))
+            if folders:
+                shutil.copytree(str(base / str(folders[0])), str(Path(keep) / "maestro"), dirs_exist_ok=True)
 
     # ------------------------------------------------------------------ 03 static iOS
 
@@ -525,7 +543,7 @@ class IosLive(unittest.TestCase):
         self.assertNotIn("create", macssh.SIMCTL_SUBCOMMANDS if hasattr(macssh, "SIMCTL_SUBCOMMANDS") else ())
         with self.assertRaises(Exception):
             macssh.simctl_argv("create", "x")
-        out = self.mac("xcrun simctl list devices available -j < /dev/null | head -c 20000\n")[1]
+        out = self.mac("xcrun simctl list devices available -j < /dev/null\n")[1]
         sims = macssh.parse_devices(out) if out else []
         self.answers["existing_iphones"] = len([s for s in sims if s.name.startswith("iPhone")])
         self.assertGreater(self.answers["existing_iphones"], 0)

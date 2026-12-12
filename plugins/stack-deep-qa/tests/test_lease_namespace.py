@@ -11,6 +11,7 @@ import sys
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
+from pathlib import Path
 import kvm
 import lease
 import macssh
@@ -111,7 +112,8 @@ class Create(NsBase):
         self.assertEqual(flag("--selectors"), "macos.version=26.x,image.with=xcode-26")
         self.assertEqual(flag("--duration"), "75m")                                                  # the server-side deadline
         self.assertIn("--ephemeral", words)
-        self.assertEqual(flag("--ssh_key"), PUBKEY)                                                  # the lease key's PUBLIC half
+        self.assertEqual(flag("--ssh_key"), self.environ["DEEP_QA_SSH_KEY"] + ".pub")               # the PATH of the lease key's public half (live run: `nsc create --ssh_key` reads a file)
+        self.assertNotIn(PUBKEY, create)
         self.assertEqual(flag("--wait_timeout"), "12m")
         self.assertEqual([words[i + 1] for i in range(len(words)) if words[i] == "--label"], ["app=deep-qa", "deepqa-run=%s" % self.run_id])
         self.assertTrue(flag("--cidfile").startswith(str(self.state_home)))                          # both private files live in the state home, never in the project
@@ -189,6 +191,20 @@ class Create(NsBase):
             self.assertTrue(lease.ns_has_labels(lease.ns_labels(item), RUN))
             self.assertFalse(lease.ns_has_labels(lease.ns_labels(item), "20261210-000000-ffff"))
 
+    def test_a_create_json_without_the_cluster_is_completed_by_describe(self):
+        self.nsc.create_json_has_domain = False
+        self.order()
+        self.assertEqual(self.record()["cluster"], "iad3-a")
+
+    def test_labels_that_describe_does_not_print_are_read_from_the_filtered_list(self):
+        self.nsc.show_labels = False
+        self.order()                                                                                  # ours: the list filtered by both labels names it
+        foreign = self.nsc.add({"app": "other"})
+        self.assertEqual(self.lease("sweep", "--kind", "namespace-macos", "--run", self.run_id, "--delete")[0], 0)
+        self.assertIn(foreign, self.nsc.instances)                                                    # the filter never returns it, so it is never touched
+        self.assertEqual(len(self.nsc.instances), 1)
+        self.assertIsNotNone(self.record()["deleted_at"])
+
     def test_prerequisites_nsc_on_path_and_a_readable_token_file(self):
         with mock.patch.object(lease, "WHICH", lambda name, path=None: None):
             code, _out, err = self.lease("create", "--kind", "namespace-macos", "--run", self.run_id, "--minutes", "30", "--yes")
@@ -214,7 +230,9 @@ class Delete(NsBase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["state"], "deleted")
         verbs = [c[1] for c in self.nsc.calls]
-        self.assertEqual(verbs[-3:], ["describe", "destroy", "describe"])                            # looked at first, destroyed, then asked again
+        at = verbs.index("destroy")
+        self.assertEqual(verbs[at - 1], "list")                                                     # listed with both labels first
+        self.assertEqual(verbs[at + 1:], ["list", "describe"])                                      # then asked again: the list lacks it and `nsc describe` finds nothing
         self.assertEqual(self.nsc_calls("destroy")[0][2:], [sid, "--force"])
         self.assertEqual(self.nsc.instances, {})
         rec = self.record()
@@ -243,19 +261,21 @@ class Delete(NsBase):
         self.nsc.destroy_stays = True
         code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
         self.assertEqual(code, 4)
-        self.assertIn("still shows in nsc describe", err)
+        self.assertIn("still shows in nsc describe or nsc list", err)
         self.assertIsNone(self.record()["deleted_at"])
-        self.assertEqual(len(self.nsc_calls("describe")), 2 + lease.NS_DESTROY_POLLS)                 # the create's own look, the delete's look, then the bounded polls
+        self.assertEqual(len(self.nsc_calls("destroy")), 1)
+        self.assertGreaterEqual(len(self.nsc_calls("list")), lease.NS_DESTROY_POLLS)                  # the bounded polls
 
-    def test_delete_refuses_an_instance_that_lost_a_label(self):
+    def test_delete_never_touches_an_instance_that_lost_a_label(self):
         self.order()
         sid = self.record()["server_id"]
-        self.nsc.instances[sid]["labels"].pop("deepqa-run")
-        code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
-        self.assertEqual(code, 4)
-        self.assertIn("two labels", err)
+        self.nsc.instances[sid]["labels"].pop("deepqa-run")                                          # the list filtered by both labels no longer holds it
+        code, out, _err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual((code, json.loads(out)["state"]), (0, "gone"))
         self.assertEqual(self.nsc_calls("destroy"), [])
         self.assertIn(sid, self.nsc.instances)
+        self.nsc.describe_null = False                                                               # a describe that does show it (an instance that exists) is refused by name
+        self.assertEqual(lease.ns_find(sid, self.run_id, {"PATH": "", "NSC_TOKEN_FILE": self.token_path})[0], "foreign")
 
     def test_delete_twice_is_quiet(self):
         self.order()
@@ -269,9 +289,9 @@ class Delete(NsBase):
         self.nsc.describe_code = 1                                                                   # not a not-found answer: an expired token, a network error
         code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
         self.assertEqual(code, 4)
-        self.assertIn("nsc describe failed", err)
+        self.assertIn("nsc describe failed", err)                                                    # the destroy went out, and "nothing is left" was not proven
         self.assertIsNone(self.record()["deleted_at"])
-        self.assertEqual(self.nsc_calls("destroy"), [])
+        self.assertEqual(len(self.nsc_calls("destroy")), 1)
 
     def test_files_of_the_hop_go_with_the_lease(self):
         self.prepared()
@@ -510,3 +530,32 @@ class Doctor(unittest.TestCase):
         self.assertEqual(self.check({}, lambda n: None, True)["status"], "missing")
         self.assertEqual(self.check({"NSC_TOKEN_FILE": "/no/such/file"}, lambda n: "/x/nsc", True)["status"], "fail")
         self.assertIn("login", self.check({}, lambda n: "/x/nsc", True)["detail"])
+
+
+class LiveShapes(unittest.TestCase):
+    """What `nsc` printed on 2026-12-12 (`tests/fixtures/namespace/live/`, rewritten to demo values): the list names an instance by `cluster_id`, carries `labels` as an object and the cluster as the first label
+    of `ingress_domain`; `describe` printed `null` for a running ephemeral instance and for a destroyed one."""
+
+    def fixture(self, name):
+        return json.loads((Path(__file__).resolve().parent / "fixtures" / "namespace" / "live" / name).read_text(encoding="utf-8"))
+
+    def test_the_recorded_list_is_read_by_the_parsers(self):
+        items = lease.ns_items(self.fixture("list.json"))
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(lease.ns_item_id(item), "xx0000000001")
+        self.assertEqual(lease.ns_cluster(item), "iad3-a")
+        self.assertEqual(lease.ns_labels(item), {"app": "deep-qa", "deepqa-run": "20260101-000000-0000"})
+        self.assertTrue(lease.ns_has_labels(lease.ns_labels(item), "20260101-000000-0000"))
+        self.assertFalse(lease.ns_has_labels(lease.ns_labels(item), "20260101-000000-0001"))
+
+    def test_null_means_no_instance(self):
+        self.assertEqual(lease.ns_items(self.fixture("describe.json")), [])
+        self.assertEqual(lease.ns_items(lease._ns_json("null")), [])
+        self.assertEqual(lease.ns_items(lease._ns_json("")), [])
+
+    def test_the_recorded_files_hold_no_account_or_instance_of_ours(self):
+        for path in (Path(__file__).resolve().parent / "fixtures" / "namespace" / "live").iterdir():
+            text = path.read_text(encoding="utf-8")
+            self.assertNotRegex(text, r"user_01[0-9a-z]{20,}")
+            self.assertNotRegex(text, r"[a-z0-9]{13}\.nscluster")

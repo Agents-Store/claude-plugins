@@ -305,6 +305,9 @@ class FakeNsc:
         self.describe_code = 0
         self.describe_text = ""
         self.list_code = 0
+        self.show_labels = True                   # False: `describe` and `list` print no labels (only the server-side filter of `list` tells them)
+        self.describe_null = True                 # live behaviour of 2026-12-12: `describe` prints `null` for a running ephemeral instance (the list is what shows it)
+        self.create_json_has_domain = True        # False: the JSON file of `create` has no ingress_domain (`describe` has it)
 
     def _labels(self, labels: Dict[str, str]) -> Any:
         if self.label_style == "dict":
@@ -315,7 +318,10 @@ class FakeNsc:
 
     def _view(self, ident: str) -> dict:
         data = self.instances[ident]
-        return {"instance_id": ident, "ingress_domain": self.DOMAIN, "labels": self._labels(data["labels"])}
+        view = {"instance_id": ident, "ingress_domain": self.DOMAIN}
+        if self.show_labels:
+            view["labels"] = self._labels(data["labels"])
+        return view
 
     def add(self, labels: Dict[str, str], ident: Optional[str] = None) -> str:
         self.counter += 1
@@ -346,8 +352,10 @@ class FakeNsc:
                 return self.describe_code, self.describe_text, "stderr"
             ident = rest[0]
             if ident not in self.instances:
-                return 1, "", "rpc error: code = NotFound desc = instance not found"
-            return 0, json.dumps({"instance": self._view(ident)}), ""
+                return 1, "", "Failed: %s: does not exist." % ident
+            if self.describe_null:
+                return 0, "null", ""
+            return 0, json.dumps({"instance": self._view(ident), "containers": [{"name": "main"}]}), ""
         if verb == "destroy":
             ident = rest[0]
             assert "--force" in rest, rest
@@ -378,5 +386,8 @@ class FakeNsc:
             return self.create_code, "", "stderr of a failing create"
         ident = self.add({} if self.drop_labels else flags["label"])
         Path(flags["cidfile"]).write_text(ident + "\n", encoding="utf-8")
-        Path(flags["output_json_to"]).write_text(json.dumps({"instance_id": ident, "ingress_domain": self.DOMAIN, "labels": self._labels(self.instances[ident]["labels"])}), encoding="utf-8")
+        document = {"instance_id": ident, "labels": self._labels(self.instances[ident]["labels"])}
+        if self.create_json_has_domain:
+            document["ingress_domain"] = self.DOMAIN
+        Path(flags["output_json_to"]).write_text(json.dumps(document), encoding="utf-8")
         return 0, "created %s\n" % ident, ""

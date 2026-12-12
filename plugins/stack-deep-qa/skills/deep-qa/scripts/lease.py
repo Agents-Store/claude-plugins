@@ -2183,7 +2183,7 @@ def ns_labels(item: object) -> Dict[str, str]:
 
 
 def ns_item_id(item: object) -> Optional[str]:
-    for key in ("instance_id", "instanceId", "id"):
+    for key in ("instance_id", "instanceId", "id", "cluster_id"):                 # `nsc list` names an instance by its `cluster_id` (live run, 2026-12-12)
         value = _ns_find(item, (key,))
         if isinstance(value, str) and _NS_ID_RE.fullmatch(value) is not None:
             return value
@@ -2197,6 +2197,8 @@ def ns_items(obj: object) -> List[dict]:
     if isinstance(obj, list):
         return [o for o in obj if isinstance(o, dict)]
     if isinstance(obj, dict):
+        if any(key in obj for key in ("labels", "cluster_id", "instance_id", "instanceId")):          # an instance itself (its own lists, of containers and the like, are not instances)
+            return [obj]
         for value in obj.values():
             if isinstance(value, list) and value and all(isinstance(v, dict) for v in value):
                 return list(value)
@@ -2242,6 +2244,8 @@ def ns_describe(instance_id: str, environ: Mapping[str, str]) -> Tuple[bool, Opt
     code, out, err = ns_run(["describe", instance_id, "-o", "json"], environ)
     if code == 0:
         obj = _ns_json(out)
+        if isinstance(obj, dict) and obj:
+            return True, obj                                           # one instance's own description, whatever lists it holds
         items = ns_items(obj)
         return (True, items[0]) if items else (False, None)
     if _NS_NOT_FOUND.search(out + "\n" + err):
@@ -2249,16 +2253,34 @@ def ns_describe(instance_id: str, environ: Mapping[str, str]) -> Tuple[bool, Opt
     raise Stop(4, "nsc describe failed (exit %d)" % code)
 
 
+def ns_find(instance_id: str, run_id: str, environ: Mapping[str, str]) -> Tuple[str, Optional[dict]]:
+    """What `nsc` says about one instance: `ours` (the list filtered by both labels of `run_id` holds it, and the labels it prints, if any, agree), `foreign` (it exists, as `describe` answers, but is not
+    in that list) or `gone` (neither the list nor `describe` knows it). The list is the first word: on 2026-12-12 `nsc describe` printed `null` for a running ephemeral instance, so it can only say "exists"
+    for one the list does not hold, and "nothing" after a destroy."""
+    for item in ns_list(environ, run_id):
+        if ns_item_id(item) == instance_id:
+            labels = ns_labels(item)
+            return ("ours" if (not labels or ns_has_labels(labels, run_id)) else "foreign"), item
+    alive, item = ns_describe(instance_id, environ)
+    return ("foreign", item) if alive else ("gone", None)
+
+
+def ns_gone(instance_id: str, environ: Mapping[str, str]) -> bool:
+    """The instance is in no list of this plugin's (the app label alone, any run) and `nsc describe` finds nothing."""
+    if any(ns_item_id(item) == instance_id for item in ns_list(environ, None)):
+        return False
+    return not ns_describe(instance_id, environ)[0]
+
+
 def ns_destroy_confirmed(instance_id: str, environ: Mapping[str, str]) -> None:
-    """`nsc destroy ID --force`, then `nsc describe ID` until it finds nothing. Stop 4 when the instance is still there after the polls."""
+    """`nsc destroy ID --force`, then `nsc describe ID` (and the list) until they find nothing. Stop 4 when the instance is still there after the polls."""
     code, _out, _err = ns_run(["destroy", instance_id, "--force"], environ)
     for attempt in range(NS_DESTROY_POLLS):
-        alive, _item = ns_describe(instance_id, environ)
-        if not alive:
+        if ns_gone(instance_id, environ):
             return
         if attempt + 1 < NS_DESTROY_POLLS:
             SLEEP(NS_DESTROY_POLL_S)
-    raise Stop(4, "the instance was asked to go (nsc destroy exit %d) and still shows in nsc describe" % code)
+    raise Stop(4, "the instance was asked to go (nsc destroy exit %d) and still shows in nsc describe or nsc list" % code)
 
 
 def ns_destroy_run(environ: Mapping[str, str], run_id: str) -> List[str]:
@@ -2266,7 +2288,8 @@ def ns_destroy_run(environ: Mapping[str, str], run_id: str) -> List[str]:
     done: List[str] = []
     for item in ns_list(environ, run_id):
         ident = ns_item_id(item)
-        if ident is None or not ns_has_labels(ns_labels(item), run_id):
+        labels = ns_labels(item)
+        if ident is None or (labels and not ns_has_labels(labels, run_id)):         # the list is filtered by both labels by the server; labels it prints must agree, and one that prints none is the filter's word
             continue
         ns_destroy_confirmed(ident, environ)
         done.append(ident)
@@ -2380,7 +2403,7 @@ def cmd_create_ns(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     minutes = args.minutes
     if minutes is None or not NS_MINUTES[0] <= minutes <= NS_MINUTES[1]:
         raise Stop(2, "--minutes is needed, between %d and %d" % NS_MINUTES)
-    pub = _ns_read_public_key(environ)
+    pub = _ns_read_public_key(environ)                                  # read here only to refuse a key file that is not a public key; `nsc create --ssh_key` takes the file's path
     secret_folder(root, environ)
     total = ns_total_eur(shape, minutes)
     budget = float(scope.lease_budget_eur)
@@ -2411,12 +2434,12 @@ def cmd_create_ns(args: argparse.Namespace, root: Path, environ: Mapping[str, st
             raise Stop(4, "refused: the run's budget was used up by another lease")
         save_record(root, record)
         _announce_created(root, record)
-    argv = ["create", "--machine_type", "macos/arm64:%s" % shape, "--selectors", NS_SELECTORS, "--duration", "%dm" % minutes, "--ephemeral", "--ssh_key", pub,
+    argv = ["create", "--machine_type", "macos/arm64:%s" % shape, "--selectors", NS_SELECTORS, "--duration", "%dm" % minutes, "--ephemeral", "--ssh_key", _ns_path(ssh_key_path(environ) + ".pub", "public key path"),
             "--label", "%s=%s" % NS_LABEL_APP, "--label", "%s=%s" % (NS_RUN_LABEL, record["run_id"]), "--cidfile", str(cid), "--output_json_to", str(meta),
             "--wait_timeout", NS_WAIT_TIMEOUT]
     try:
         try:
-            code, _out, _err = ns_run(argv, environ, NS_CREATE_TIMEOUT_S)
+            code, _out, create_err = ns_run(argv, environ, NS_CREATE_TIMEOUT_S)
             found_id = _ns_read_private(cid).strip()
             document = _ns_json(_ns_read_private(meta))
         finally:
@@ -2425,22 +2448,25 @@ def cmd_create_ns(args: argparse.Namespace, root: Path, environ: Mapping[str, st
         sid = found_id if _NS_ID_RE.fullmatch(found_id) is not None else (ns_item_id(document) if document is not None else None)
         record["server_id"], record["cluster"] = sid, ns_cluster(document) if document is not None else None
         if code != 0:
-            raise Stop(4, "nsc create failed (exit %d)" % code)
-        if sid is None or record["cluster"] is None:
-            raise Stop(4, "nsc create did not name the instance and its cluster")
+            said = plain_text(create_err.strip()[-300:], 300).replace(pub, "<public key>") if create_err.strip() else ""          # what the CLI said: no token is ever in it, and the public key is hidden
+            raise Stop(4, "nsc create failed (exit %d)%s" % (code, ": " + said if said else ""))
+        if sid is None:
+            raise Stop(4, "nsc create did not name the instance")
+        found_state, item = ns_find(sid, run_id, environ)
+        if record["cluster"] is None and item is not None:
+            record["cluster"] = ns_cluster(item)                        # the JSON file of `create` did not name it: the list or `describe` does
+        if record["cluster"] is None:
+            raise Stop(4, "nsc create did not name the instance's cluster (ingress_domain)")
         _try_save(root, record)
-        alive, item = ns_describe(sid, environ)
-        if not alive or item is None or not ns_has_labels(ns_labels(item), run_id):
+        if found_state != "ours":
             raise Stop(4, "the instance does not carry this run's two labels (app and %s): it is destroyed" % NS_RUN_LABEL)
     except BaseException as exc:
         gone: List[str] = []
         try:
             gone = ns_destroy_run(environ, run_id)
             if record.get("server_id") and record["server_id"] not in gone:           # created by this very call, and named by its own cidfile: destroyed whatever the labels say
-                alive, _item = ns_describe(record["server_id"], environ)
-                if alive:
-                    ns_destroy_confirmed(record["server_id"], environ)
-                    gone.append(record["server_id"])
+                ns_destroy_confirmed(record["server_id"], environ)
+                gone.append(record["server_id"])
         except BaseException as inner:
             warn_line("THE INSTANCE MAY STILL BE RUNNING (lease %s): %s; its --duration of %d minutes ends it; check `nsc list --all --label app=deep-qa`"
                       % (lease_id, getattr(inner, "message", type(inner).__name__), minutes))
@@ -2478,7 +2504,7 @@ def _close_ns(root: Path, rec: dict, environ: Mapping[str, str], state: str) -> 
 
 
 def delete_ns(root: Path, rec: dict, environ: Mapping[str, str]) -> str:
-    """Destroy a Namespace lease's instance: `nsc describe` first (both labels of this run must be on it), `nsc destroy ID --force`, then `nsc describe` must find nothing. `deleted`
+    """Destroy a Namespace lease's instance: first it must be listed with both labels of this run, then `nsc destroy ID --force`, then `nsc describe` (and the list) must find nothing. `deleted`
     or `gone`. Idempotent. An instance without both labels is refused (exit 4) whatever its id."""
     if rec.get("deleted_at"):
         return "deleted"
@@ -2488,10 +2514,10 @@ def delete_ns(root: Path, rec: dict, environ: Mapping[str, str]) -> str:
         done = ns_destroy_run(environ, rec["run_id"])
         state = "deleted" if done else "gone"
     else:
-        alive, item = ns_describe(sid, environ)
-        if alive:
-            if item is None or not ns_has_labels(ns_labels(item), rec["run_id"]):
-                raise Stop(4, "refused: that instance does not carry this run's two labels (app=%s and %s)" % (NS_LABEL_APP[1], NS_RUN_LABEL))
+        found_state, _item = ns_find(sid, rec["run_id"], environ)
+        if found_state == "foreign":
+            raise Stop(4, "refused: that instance does not carry this run's two labels (app=%s and %s)" % (NS_LABEL_APP[1], NS_RUN_LABEL))
+        if found_state == "ours":
             ns_destroy_confirmed(sid, environ)
             state = "deleted"
         else:
@@ -2503,7 +2529,7 @@ def delete_ns(root: Path, rec: dict, environ: Mapping[str, str]) -> str:
 def ns_sweep(root: Path, environ: Mapping[str, str], run_id: str, delete: bool) -> dict:
     """The instances that carry both labels of `run_id`; with `delete`, each is destroyed and confirmed gone. An instance with one label only is neither listed nor touched."""
     ns_prerequisites(environ)
-    found = [ns_item_id(i) for i in ns_list(environ, run_id) if ns_has_labels(ns_labels(i), run_id) and ns_item_id(i) is not None]
+    found = [ns_item_id(i) for i in ns_list(environ, run_id) if (not ns_labels(i) or ns_has_labels(ns_labels(i), run_id)) and ns_item_id(i) is not None]
     result: Dict[str, Any] = {"schema": SCHEMA_SWEEP, "kind": KIND_NS, "run_id": run_id, "instances": len(found), "deleted": 0}
     if delete:
         result["deleted"] = len(ns_destroy_run(environ, run_id))

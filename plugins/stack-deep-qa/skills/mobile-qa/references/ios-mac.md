@@ -99,11 +99,11 @@ python3 skills/mobile-qa/scripts/maestro_cmd.py install --run "$RUN"
 | `flutter` | `flutter --suppress-analytics build ios --simulator` (Flutter is not pinned: install it on the Mac) |
 | native iOS | `pod install` when the project has a Podfile, `xcodebuild` |
 
-- `xcodebuild -workspace W -scheme S -configuration Debug -sdk iphonesimulator -derivedDataPath deepqa-derived CODE_SIGNING_ALLOWED=NO` (`-project` when there is no workspace). The workspace is the
+- `xcodebuild -workspace W -scheme S -configuration Release -sdk iphonesimulator -derivedDataPath deepqa-derived CODE_SIGNING_ALLOWED=NO` (`-project` when there is no workspace). The workspace is the
   one `.xcworkspace` of the folder (`Pods.xcworkspace` never counts), the scheme is its name unless `--scheme` says otherwise. Each step runs under `env -i` with an allow-listed environment
   (`CI=1`, `EXPO_NO_TELEMETRY=1`, `DO_NOT_TRACK=1`, `COCOAPODS_DISABLE_STATS=true`, a UTF-8 locale); no `SCW_*` and no `DEEP_QA_*` reach it. macOS has no `timeout`: the limit is `perl`'s alarm
   (`npm ci` 20 minutes, the prebuild 10, `pod install` 30, `xcodebuild` and Flutter 60), and a step that ran its whole limit also has what it started stopped by the folder's exact name; exit 124.
-- The `.app` is found by glob under `Build/Products/Debug-iphonesimulator/` (Flutter: `build/ios/iphonesimulator/`) and must be exactly one. Its `CFBundleIdentifier` is read with `plutil` on the Mac and
+- The `.app` is found by glob under `Build/Products/Release-iphonesimulator/` (Debug for a native project; Flutter: `build/ios/iphonesimulator/`) and must be exactly one. Its `CFBundleIdentifier` is read with `plutil` on the Mac and
   again with `plistlib` on the fetched `.ipa`: it must equal the scope's iOS app, or the command exits 4 and writes nothing.
 - `runs/<run>/mobile/app.ipa` is the `.app` zipped as `Payload/<App>.app` (for MobSF), compared by sha256 with the Mac's own `shasum` (a mismatch is exit 5); `ios-build.json` records the bundle id,
   the framework, `where`, `dirty` and `app_on_mac` (`deepqa-ios-<run>/<App>.app`, relative to the login's home: the `.app` that `install` puts on the simulator). No host, address or login is written.
@@ -135,19 +135,28 @@ python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsf --run "$RUN" --ipa .deep-qa
   unpacked) and, when the scope names an iOS app, be that app (exit 4 otherwise). MobSF's static analysis of an `.ipa` runs on Linux in the offline container; whether it accepts a simulator build is
   UNVERIFIED.
 
-## The first live session (plan 4 task 16)
+## The first live session (plan 4 task 16), 2026-12-12
 
-Each item is a named live check; the code carries the documented behaviour and the fallback in the second column.
+One Namespace Mac (`6x14`, macOS 26.3.1 arm64, Xcode 26.1.1, iOS runtimes 17.5 to 26.2 with 25 iPhone simulators), rented through `lease.py create --kind namespace-macos`, used for six minutes by the last run and destroyed right after
+(`nsc list --all --label app=deep-qa -o json` printed `null`). The demo app is the Expo blank template of SDK 54 (MIT; `tests/live/android_targets.json`, `app_b_ios`); its backend ran in the sandbox of the agent's machine and was reached through the nested `-R`.
+Recordings (rewritten to demo values): `tests/fixtures/ios/live/`, `namespace/live/`, `maestro/live/report-ios.xml`, `mobsf/live/ipa-run-note.json`.
 
-| Item | Fallback |
+| Item | Result |
 |---|---|
-| `simctl install` and `simctl io screenshot` take a path relative to the ssh command's folder | an absolute path read from the Mac once per run (it names the login: the guard's ledger would hold it) |
-| `bsdtar` of macOS takes `--no-same-owner` and `--exclude` as used | `-o`, and a list of names instead of `--exclude` |
-| `xcodebuild` finds the scheme named like the workspace (Expo and React Native), and `-sdk iphonesimulator` alone builds a simulator `.app` | `--scheme`, and `-destination 'generic/platform=iOS Simulator'` (documented for `platform=iOS Simulator,name=...` only) |
-| `expo prebuild --no-install` leaves the `ios/` folder for `pod install`, and does not delete files that the copy needs | `--no-clean` is not used: the copy is always new |
-| Maestro's iOS driver builds and runs over bare ssh, with no GUI session (Maestro 2.12.0 notes that Xcode 27 ships without Simulator.app) | a logged-in session on the Mac (VNC or autologin) and a LaunchAgent |
-| the iOS driver of Maestro is left on the simulator after a run (Android's two packages are force-stopped) | `simctl terminate` of its bundle id, once it is known |
-| `simctl bootstatus -b` after `simctl boot` returns in about 20 s on a Mac with a warm runtime; `perl -e 'alarm shift; exec @ARGV'` kills only its own child | a longer `BOOT_TIMEOUT_S`; `pkill` by the build folder's name |
-| a Mac behind a gateway that refuses `-R` (the `-R` tunnel is the only way the sandbox reaches the simulator) | a gateway lease adds `ProxyCommand` through `Host.alias_extra` (Task 16); without a way to forward, a sandbox on this machine cannot be reached from that Mac |
-| `netstat -an -p tcp` lists the `-R` listeners the way `parse_listeners` reads them | `lsof -nP -iTCP -sTCP:LISTEN` |
-| MobSF takes a simulator build as an `.ipa` | a device build is not possible without signing: report "not supported" |
+| Maestro over bare ssh, no GUI session (spec section 14, TOOLS 8.5) | **Works.** The iOS driver starts, the flow ran (`launchApp` with `clearState`, `assertVisible`) and passed in 6.5 s of flow time (30 s for the whole `maestro_cmd.py test --where mac`). No autologin, no VNC session and no LaunchAgent were needed |
+| `xcodebuild test` over ssh | not reached: the demo app has no test target |
+| the gateway steps (`launchctl enable`/`bootstrap`, the key, `nc -z`), `sudo -n`, the inner hop | work as ruled; `prepare` took 26 s with the JDK and Maestro (iOS runtimes were present, so `xcodebuild -downloadPlatform iOS` was skipped and said so) |
+| `simctl boot` and `bootstatus -b`, the nested `-R` | `device.py up` took 30 s; the Mac's loopback port answered the sandbox backend (HTTP 200) through the `-R` of the inner sshd, and the listener check (`netstat -an -p tcp`, loopback only) passed |
+| `simctl install` and `io screenshot` with a path relative to the ssh command's folder | work |
+| the build over `git archive | tar -x --no-same-owner`, `-sdk iphonesimulator` with no `-destination`, the scheme named like the workspace, `expo prebuild --no-install` then `pod install` | work: 118 to 127 s |
+| a **Debug** build of an Expo or React Native app | shows a red "No script URL provided" screen (it asks a Metro server that a rented Mac does not have): `build-ios-simulator` now builds **Release** for them. A native project stays Debug |
+| the newest Expo (SDK 58) on Xcode 26.1.1 | does not compile (`sending 'slot' risks causing data races` in expo-modules-core): the iOS run uses SDK 54 |
+| MobSF on the simulator build's `.ipa` | accepted: the static analysis ran offline in 47 s (exit 0, one result) |
+| `simctl create` | stays unused: the Mac has 25 iPhones, and the closed list of subcommands has no `create` |
+| the iOS driver left on the simulator after a run | not checked (the simulator is shut down by `down`, and the Mac goes with the lease) |
+| `perl`'s `alarm` kills only its child | not checked |
+| a Scaleway Mac mini | **pending**: no Apple silicon stock on 2026-12-12; tests ran on Namespace |
+
+What `nsc` printed, for the parsers: `create --output_json_to` and `--cidfile` name the instance and `ingress_domain`; `list -o json` names an instance by `cluster_id`, prints `labels` as an object and `ingress_domain` (`<cluster>.nscluster...`); `describe -o json` printed `null` for a
+running ephemeral instance and for a destroyed one, and `Failed: <id>: does not exist.` for an id that never existed, so the **list** is what shows an instance and a destroy is confirmed by the list lacking it and `describe` finding nothing. `nsc create --ssh_key` takes the **path** of
+the public key file, and the label key `deepqa-run` is accepted. `nsc create` returned in about 30 s.

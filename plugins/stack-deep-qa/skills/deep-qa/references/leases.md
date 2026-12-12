@@ -148,7 +148,7 @@ with their `stock` word (`no_stock`, `low_stock`, `high_stock`), the minimum lea
   slowly: thirty seconds apart, at most ten tries (repeated failed logins trigger `fail2ban` on the Mac);
 - never stores the sudo password: `prepare` reads it from the server object and sends it to `sudo -S` on standard input, as the first line that `assets/lease/prepare-macos.sh --sudo-stdin` reads.
 
-The live check of this kind is **pending**: no Mac mini was in stock on 2026-12-12, so the tests ran on Namespace. The unit tests cover it against fixtures recorded with read-only calls (`tests/fixtures/scaleway/`).
+The live check of this kind is **pending**: skipped, with the reason "no Apple silicon stock on 2026-12-12; tests ran on Namespace" (2026-12-12). The unit tests cover it against fixtures recorded with read-only calls (`tests/fixtures/scaleway/`).
 
 ## A Namespace Mac (`--kind namespace-macos`)
 
@@ -166,7 +166,7 @@ present, and never a token.
 | `12x28` | 0.12 | 0.18 |
 
 - Minutes are 10 to 180. The consent shows the shape, the minutes and the total **at the overage price**; the budget counts USD as EUR, which is conservative.
-- The call is `nsc create --machine_type macos/arm64:<shape> --selectors macos.version=26.x,image.with=xcode-26 --duration <N>m --ephemeral --ssh_key <the lease key's public half> --label app=deep-qa --label deepqa-run=<run> --cidfile <private> --output_json_to <private> --wait_timeout 12m`.
+- The call is `nsc create --machine_type macos/arm64:<shape> --selectors macos.version=26.x,image.with=xcode-26 --duration <N>m --ephemeral --ssh_key <the path of the lease key's .pub> --label app=deep-qa --label deepqa-run=<run> --cidfile <private> --output_json_to <private> --wait_timeout 12m`.
   The record and the reservation are written before it runs. The two private files hold the instance id and its cluster; they are read once and removed.
 - **The deadline is the server's**: `--duration` ends the instance by itself, so there is no local timer. It is the backstop, never the plan: the instance is destroyed right after the tests.
 - An instance is the plugin's own only when **both** labels are on it, read back with `nsc describe` (and `nsc list --all --label ... -o json`). `delete` is `nsc destroy <id> --force`, and afterwards `nsc describe <id>` must find nothing;
@@ -180,6 +180,8 @@ present, and never a token.
   (`device.py up --backend mac-ssh --lease`) goes through that inner sshd (`ClearAllForwardings=no` on the command line, the configuration's own `yes` would clear it): the gateway refuses `-L` and `-R` itself, and the nested hop's `-R 127.0.0.1:P:127.0.0.1:P` works.
 - `nsc ssh <instance> <command...>` is a remote shell like `ssh`: the guard and the hook read the words after the instance id as they read them after an ssh host. Every other `nsc` subcommand is not a scanner.
 - Namespace bills per minute; make sure your use fits Apple's macOS licence.
+- Checked live on 2026-12-12 (six sessions of 4 to 6 minutes, destroyed each time): the label key `deepqa-run` is accepted; `--ssh_key` takes the path of the `.pub` file; `create` waits for the Mac and returns in about 30 s; `nsc list -o json` names an instance by `cluster_id` and
+  prints `labels` as an object; `nsc describe` prints `null` for a running ephemeral instance, so ownership is read from the list filtered by both labels and `describe` only has to find nothing after a destroy. `ios-mac.md` has the rest.
 
 ## State
 

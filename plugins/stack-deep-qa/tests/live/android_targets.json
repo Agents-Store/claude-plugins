@@ -50,5 +50,17 @@
     },
     "package": "com.example.expoblank",
     "note": "Generated at test time into a temporary git repository, for the build path only (npm pack of the template, one lockfile, one commit). Nothing of it is committed."
+  },
+  "app_b_ios": {
+    "name": "Expo blank template (SDK 54, the iOS run)",
+    "license": "MIT",
+    "expo": "54.0.38",
+    "template": {
+      "package": "expo-template-blank",
+      "version": "54.0.47",
+      "note": "the dist-tag sdk-54 of the template package; its `expo` dependency is replaced by the exact pin above before the lockfile is made"
+    },
+    "package": "com.example.expoblank",
+    "note": "The iOS run (Task 16) builds this one: the Expo blank template of SDK 58 (app_b) did not compile on Xcode 26.1.1 of the Namespace image (a Swift 6 data-race error in expo-modules-core, 2026-12-12). Generated at test time into a temporary git repository; nothing of it is committed."
   }
 }

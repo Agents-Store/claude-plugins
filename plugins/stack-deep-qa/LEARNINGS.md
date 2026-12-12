@@ -527,3 +527,11 @@ with every earlier session, and it is not a proof.
 what a retry means now (a run the plugin marked device-lost); the settle wait is recorded as tested and not helpful.
 **Disclosure 2:** `flags: []` in `fixtures/maestro/live/loss-rates.json` means the AVD's own RAM and cores, as `device.py` worked before the 4096 MB and 6 cores defaults; the size itself was not recorded. `test_05c` could not reproduce that after the defaults (an empty list would have measured 4096 MB and 6 cores), so it now reads the AVD's size from `config.ini`, passes it to every candidate but the larger AVD as explicit flags, and records it as `avd_own` (`tests/live/android_apps.py` `loss_candidates`, unit-tested). Figures of the third session that the fourth session's recordings replaced (lease timings 921 s, 284 s, `prepare` 271 s; a tombstone 34 lines after the signal) are history in the references, with no fixture pointer.
 **Severity:** Major
+
+## 2026-12-12 — mobile-qa, deep-qa: the iOS live run on a Namespace Mac
+
+**Problem:** A Scaleway Mac mini was not in stock, so the Apple silicon live check could not run; the first paid iOS run found four faults that the unit tests could not.
+**Fix:** `lease.py` gained the kind `namespace-macos` (through `nsc`) and the Apple silicon kind at unit level. The live check ran on Namespace, six sessions of 4 to 6 minutes, each destroyed right after: `nsc create --ssh_key` takes the path of the `.pub` file (not its text); `nsc describe` prints `null` for a running ephemeral instance, so an instance is read from `nsc list` filtered by both labels (`cluster_id` is its id), and the id is also looked for under `cluster_id`; an Expo or React Native Debug build shows "No script URL provided" without a Metro server, so `build-ios-simulator` builds Release for them; a failed step's output now also shows the log lines that name an error (the tail alone ended in notes). Settled: Maestro runs over bare ssh with no GUI session, and MobSF takes a simulator `.ipa`.
+**Root cause:** the documented shapes of `nsc` were guessed; the Debug configuration was chosen for Android's sake; the Expo SDK of the Android demo (58) needs a newer Xcode than the Namespace image's 26.1.1, so the iOS run uses SDK 54.
+**Severity:** Major
+**Pending:** the Scaleway Apple silicon live check (no stock on 2026-12-12; tests ran on Namespace).

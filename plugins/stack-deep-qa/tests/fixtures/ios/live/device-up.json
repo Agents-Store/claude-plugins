@@ -1,0 +1,12 @@
+{
+  "schema": "deep-qa/device-up@1",
+  "backend": "mac-ssh",
+  "serial": null,
+  "api": 26,
+  "app": "com.example.expoblank",
+  "ports": [
+    35401
+  ],
+  "snapshot": false,
+  "udid": "id-0001"
+}
