@@ -477,6 +477,52 @@ class Passed(Base):
             mobile_results.flow_outcomes(self.folder / "report.xml")
 
 
+class Monkey(Base):
+    """The reader of Monkey's output (`monkey_candidates`): the cases of `test_monkey_cmd.py` run it through the command; these are the ones about the reader alone."""
+
+    COMMAND = ["adb", "-s", SERIAL, "shell", "monkey", "-p", APP, "-s", "1234", "--throttle", "500", "-v", "-v", "--pct-syskeys", "0", "--pct-appswitch", "5",
+               "--ignore-security-exceptions", "--monitor-native-crashes", "500"]
+    CRASH = "// CRASH: com.example.shop (pid 1)\n// Short Msg: java.lang.IllegalStateException\n// \tat com.example.shop.Cart.total(Cart.kt:1)\n//\nEvents injected: 3\n"
+
+    def read(self, text, logcat="", command=COMMAND):
+        return mobile_results.monkey_candidates(text, logcat, app=APP, run_dir=self.run_dir, command=command)
+
+    def test_monkey_params_come_from_the_command_and_nowhere_else(self):
+        self.assertEqual(mobile_results.monkey_params(self.COMMAND), {"seed": 1234, "count": 500, "throttle": 500})
+        for bad in ([], ["adb", "shell", "ls"], ["monkey"], ["monkey", "-s", "x", "--throttle", "1", "5"], ["monkey", "-s", "1", "5"], ["monkey", "--throttle", "5", "-s"]):
+            self.assertIsNone(mobile_results.monkey_params(bad), bad)
+
+    def test_the_input_is_bounded_and_the_last_report_is_the_one_found(self):
+        filler = "// \tat com.example.shop.Filler.fill(Filler.kt:1)\n" * 120000                  # about 6 MB: more than the reader keeps
+        found = self.read(self.CRASH.replace("(pid 1)", "(pid 2)").replace("IllegalStateException", "OldException") + filler + self.CRASH)
+        self.assertEqual([c["signature"] for c in found["candidates"]], ["java.lang.IllegalStateException @ com.example.shop.Cart.total"])
+        self.assertEqual(self.read("x" * (20 * 1024 * 1024), "y" * (20 * 1024 * 1024))["failure"], "incomplete")
+
+    def test_a_fatal_signal_needs_the_apps_own_process_and_the_log_names_no_other(self):
+        line = "12-10 10:00:03.000 12345 12380 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 12380 (RenderThread), pid 12345 (%s)"
+        for process, count in ((APP, 1), (APP + ":remote", 1), ("com.example.shopping", 0), ("zygote64", 0)):
+            found = self.read("** New native crash detected.\nEvents injected: 3\n", line % process + "\n")
+            self.assertEqual(len(found["candidates"]), count, process)
+        owned = self.read("Events injected: 3\n", line % "com.example.sho" + "\n12-10 10:00:03.100 12399 12399 F DEBUG   : pid: 12345, tid: 1, name: x  >>> com.example.shop <<<\n")
+        self.assertEqual([c["signature"] for c in owned["candidates"]], ["SIGSEGV"])           # the tombstone's own line names the process when the log's name is cut short
+
+    def test_a_candidate_made_without_the_command_cannot_be_replayed(self):
+        made = self.read(self.CRASH, command=None)["candidates"][0]
+        with self.assertRaises(ValueError):
+            mobile_results.monkey_evidence(self.run_dir, made)
+        full = self.read(self.CRASH)["candidates"][0]
+        self.assertEqual(mobile_results.monkey_evidence(self.run_dir, full), {"seed": 1234, "count": 500, "throttle": 500, "signature": full["signature"]})
+        for bad in ({"oracle": "maestro-assertion"}, {"id": "MOB-00000000"}, {"evidence": []}, {"evidence": ["evidence/android/../../x.json"]}, {"signature": 5}):
+            with self.assertRaises(ValueError, msg=bad):
+                mobile_results.monkey_evidence(self.run_dir, dict(full, **bad))
+
+    def test_the_excerpt_of_a_monkey_report_carries_no_control_or_bidi_character(self):
+        text = self.CRASH.replace("//\n", "// Long Msg: a\x1b[31mb\u202ec\x07d\n//\n")
+        document = json.loads((self.run_dir / self.read(text)["candidates"][0]["evidence"][0]).read_text(encoding="utf-8"))
+        self.assertNotRegex(document["excerpt"], r"[\x00-\x08\x0b-\x1f\x7f\u202e]")
+        self.assertIn("Long Msg: a", document["excerpt"])
+
+
 class Cli(Base):
     def main(self, *args):
         out, err = io.StringIO(), io.StringIO()

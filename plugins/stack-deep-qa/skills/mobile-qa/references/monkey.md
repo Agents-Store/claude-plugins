@@ -1,0 +1,94 @@
+# Monkey with a seed
+
+`monkey_cmd.py` (`scripts/monkey_cmd.py`) runs Android's Monkey on the app's package of the run's device with a seed, turns what it printed and what the device log shows into
+`MOB-` finding candidates, and prints the commands that repeat a candidate by its seed. The same seed gives the same event sequence and not the same timing, so a replay that
+does not crash is "not reproduced", never "fixed".
+
+```bash
+RUN=<run id>
+python3 skills/mobile-qa/scripts/device.py reset --run "$RUN"
+python3 skills/mobile-qa/scripts/monkey_cmd.py run --run "$RUN" --seed 1234 --count 500
+python3 skills/mobile-qa/scripts/monkey_cmd.py run --run "$RUN" --seed 1234 --count 500 --throttle 800 --dry-run
+python3 skills/mobile-qa/scripts/monkey_cmd.py replay --run "$RUN" --candidate MOB-0a1b2c3d --attempts 3
+```
+
+Reset the app first (`device.py reset`): a replay starts from a clean state, so a run that starts from another one may not repeat.
+
+## The command
+
+`run` is `adb -s <serial> shell monkey -p <package> -s <seed> --throttle <ms> -v -v --pct-syskeys 0 --pct-appswitch 5 --ignore-security-exceptions
+--monitor-native-crashes <count>`, through `qa_guard.py run --target app:<package> --surface android --class active-scan` (`adbtool.guarded`). The class is the guard's own:
+`tools.adb_class` reads `monkey` anywhere in an adb command as `active-scan`, so the scope's app target must list `active-scan` (the draft scope for an Android app does; without
+it the guard refuses with `class-not-allowed`, exit 125).
+
+- `-p` is always there. Monkey without it may start any package of the device, so a command for a name that is not a package is refused, and there is no option that names another one.
+- `--seed` is a whole number from 0 to 2^63 - 1. `--count` is from 1 to 5000 (`MAX_MONKEY_EVENTS`).
+- `--throttle` is at least `max(200, ceil(1000 / rps))` milliseconds, where `rps` is the declared rate of the scope's app target (2 requests a second in the draft scope: 500 ms). Left
+  out, it is that value; a smaller one is exit 2. A run that would take more than four hours is exit 2.
+- The timeout is `count x throttle x 1.5 / 1000 + 60` seconds.
+- None of Monkey's other switches exist (`--ignore-crashes`, `--pct-*`, a second package): the run stops at the first crash or hang, which is the finding.
+
+## The device log
+
+The device log is never cleared: `logcat -c` changes the state of the device. Before the run, `run` reads the device clock through the guard at class `observe`: the time of the newest
+line of `adb logcat -d -v threadtime -t 20` (`date` is not an observe command). After the run it dumps only the lines since then, `adb logcat -d -v threadtime -T '<that time>'`,
+at class `observe`, cuts the dump to its last 4 MiB and masks it. A clock that cannot be read is exit 4 and Monkey does not run (the log could not be bounded).
+
+## Results
+
+`run` writes `runs/<run>/mobile/monkey/<n>/` (mode 0700): `logcat.txt` (masked), `monkey.json` (the seed, the count, the throttle and the command that ran), `run.log` (Monkey's output,
+masked) and a ledger note of the scanner `monkey`; and `candidates/mobile-monkey-<n>.json` (`{candidates, skipped, files, over_limit, other, failure}`; `--out FILE` names
+another file inside the run's `candidates/` or `verify/`). An id that another `candidates/mobile-*.json` already lists is left out of the new file.
+
+| Oracle | Level | From |
+|---|---|---|
+| `crash` | 1 | `// CRASH: <process> (pid N)` in Monkey's output, or a `FATAL EXCEPTION` of the app's own process in the log |
+| `anr` | 1 | `// NOT RESPONDING: <process> (pid N)` with its `ANR in` and `Reason:` lines |
+| `native-crash` | 1 | a `Fatal signal N (SIGNAME)` of the app's own process in the log (Monkey's `** New native crash detected.` only points at it) |
+
+- **The app's own process only.** The process is the package or one of its own processes (`package:name`). `// CRASH: com.android.systemui` is listed under `other` and is never a candidate; so
+  is a native crash that the log does not name as the app's.
+- **A failed run is not a result.** `adb` going offline, Monkey's `** System appears to have crashed` with no crash, hang or native crash of the app's own, and an output with no `Events
+  injected:` line are `failure` (`adb-offline`, `system-crash`, `incomplete`): the ledger note is `failed` with the reason, and there is no candidate. A crash of the app's own that
+  Monkey reports before that same line (it prints it whenever it stops early: UNVERIFIED) is a candidate, and the replays decide.
+- **The signature** is the exception class plus the first frame inside the app's package, `java.lang.NullPointerException @ com.example.shop.cart.CartViewModel.total`; an ANR
+  is `anr @ <component>: <kind of reason>`; a native crash is `SIGSEGV @ <library>!<symbol>`. No address, process id, line number or message is in it, so the same crash in two runs is one id
+  (`MOB-` and 8 hex digits of the sha256 of `android|app|oracle|signature`). The screen is `app`.
+- **Evidence** is `evidence/android/<sig16>.json`: the oracle, the signature, a masked excerpt of at most 2 KB, the adb command that ran and `monkey` (the seed, the count and the
+  throttle). The excerpt has no control or bidi character.
+- **Hostile text.** Monkey's output and the log carry exception messages that the app controls. Both are read bounded (the last 4 MiB of each), masked before anything is written,
+  and reach a field of a finding only as an identifier through `findings.normalize`; the message itself stays out of the title, the signature and `actual`. A message with a line
+  break can still forge a marker line of Monkey's own, so a candidate is a hypothesis until the replays agree.
+
+## Replay
+
+`replay` prints two lines, one JSON object each, in the order to run them: `{"step": "reset", "argv": [...]}` (`device.py reset`, to the `clean` snapshot when the device has one, else
+`pm clear`) and `{"step": "run", "argv": [...], ...}` (`monkey_cmd.py run` with the candidate's own seed, count and throttle, writing to `verify/monkey-replay-<id>.json`). Neither is run
+by `replay`, and the arguments cannot change them: the three numbers are read from the candidate's evidence file (a bounded read of a plain file, checked against the candidate's id and
+against the scope's current rate), never from an argument. A candidate that Monkey did not make, or whose evidence is missing or changed, is exit 2 and prints nothing.
+
+The verifier runs the pair `--attempts` times (2 or 3; 3 by default) and counts itself. For every attempt it takes the signature of the candidate that carries the original's id in
+`verify/monkey-replay-<id>.json` (None for an attempt with none), and the candidate stands when `monkey_cmd.verdict(signatures)` is true: at least 2 of 3 attempts show the same
+signature. No crash in the replays means "not reproduced" and the candidate stays at the confidence it has; the event sequence repeats, the timing does not, and a crash that needs a
+slow device or a lucky moment may not come back. The pair is executed without a shell, one line at a time, from the project root, stopping at the first line that fails:
+
+```bash
+python3 skills/mobile-qa/scripts/monkey_cmd.py replay --run "$RUN" --candidate "$ID" | python3 -c 'import json, subprocess, sys; [sys.exit(r) for r in (subprocess.run(json.loads(line)["argv"], cwd=sys.argv[1]).returncode for line in sys.stdin) if r]' "$ROOT"
+```
+
+The pipe hides the exit code of `replay` itself: a replay that refuses prints nothing and the executor then does nothing and exits 0. An attempt counts only when its
+`verify/monkey-replay-<id>.json` exists (`run` removes the file of the attempt before it, so a run that stopped early leaves none); a missing file is a blocked replay, never a pass.
+Run `replay` alone and read its message.
+
+## Unverified
+
+`tests/fixtures/maestro/monkey-{crash,anr,clean}.txt` are the documented shapes of Monkey's output (the strings of `Monkey.java`), written by hand, not recordings. Task 14 runs Monkey on a real emulator
+and replaces them. What it must settle:
+
+- Whether `adb logcat -d -v threadtime -T '<MM-DD HH:MM:SS.mmm>'` takes that time, in the device's time zone, on API 35 and API 34, and whether the newest line of `-t 20` is always a time
+  `-T` accepts (the fallback is `-t 20000`, the bounded dump the Maestro capture takes).
+- Whether Monkey prints `** System appears to have crashed at event N of M` after the report of the app's own crash (the reader treats it as the loss of the emulator only when nothing
+  of the app's own came before it), and which exit codes Monkey returns for a clean end, a crash and a hang (the run treats 0 to 122 as a run that ran and decides by the text).
+- The real lines of `// CRASH:`, `// Short Msg:`, `// NOT RESPONDING:`, `ANR in` and `Reason:`, and of `** New native crash detected.`; whether the native crash then shows in the log as a
+  `Fatal signal` with `pid N (<package>)` or only as `>>> <package> <<<`; and whether `stdout` and `stderr` keep their order through `adb shell`.
+- Whether the same seed gives the same injected events on this emulator, and how often a crash repeats (`test_a_monkey_seed_is_replayed`).

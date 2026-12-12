@@ -7,8 +7,8 @@ description: "Android device of a deep QA run: start an emulator on a KVM machin
 
 The mobile surface of a deep QA run. This version carries the device, the build and the Maestro flows: `scripts/device.py` starts an Android emulator, brings the
 sandbox's ports to it, runs observe commands on it, resets the app and stops everything; `scripts/build_app.py` makes the debug APK it runs; `scripts/maestro_cmd.py` installs it and runs
-flows, and `scripts/mobile_results.py` turns their results into candidates. The other wrappers that drive the app (Monkey, static security, traffic) and the full instructions arrive with the
-rest of plan 4; until then the orchestrator ([deep-qa](../deep-qa/SKILL.md)) records the surface as skipped with that reason. iOS comes last.
+flows, and `scripts/mobile_results.py` turns their results into candidates; `scripts/monkey_cmd.py` runs Monkey with a seed and replays a candidate by it. The other wrappers that drive the app
+(static security, traffic) and the full instructions arrive with the rest of plan 4; until then the orchestrator ([deep-qa](../deep-qa/SKILL.md)) records the surface as skipped with that reason. iOS comes last.
 
 ## The device
 
@@ -53,3 +53,16 @@ python3 skills/mobile-qa/scripts/mobile_results.py candidates --run "$RUN" --dir
 - `install` reads the package of the APK again and installs it only when it is the scope's app. `test` reads every flow first (a closed list of commands; no script, no `*WithAI`, no
   `${...}` but a role variable) and runs the pinned Maestro through the guard; a failed assertion becomes a `MOB-` candidate and is never healed.
   [references/maestro.md](references/maestro.md) has the rules, the environment, the evidence and what is still unverified.
+
+## Monkey
+
+```bash
+python3 skills/mobile-qa/scripts/monkey_cmd.py run --run "$RUN" --seed 1234 --count 500
+python3 skills/mobile-qa/scripts/monkey_cmd.py replay --run "$RUN" --candidate MOB-0a1b2c3d
+```
+
+- `run` is Monkey restricted to the app's package (`-p`), at class `active-scan` through the guard: at most 5000 events and a throttle of at least `max(200, ceil(1000 / rps))` ms of the
+  scope's rate. A crash, a hang or a native crash of the app's own process becomes a level 1 `MOB-` candidate; a crash of another process is ignored, and a lost emulator is a failed run.
+- `replay` prints the reset of the app and then the same run, each as `{"argv": [...]}`, from the candidate's own evidence and never from an argument. Two of three replays with the same
+  signature confirm a candidate (`monkey_cmd.verdict`); a replay that does not crash is "not reproduced", never "fixed". [references/monkey.md](references/monkey.md) has the rules, the pipe that
+  runs the pair and what is still unverified.

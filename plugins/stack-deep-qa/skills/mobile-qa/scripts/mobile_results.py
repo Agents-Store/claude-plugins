@@ -22,7 +22,8 @@ the screen is the flow's name; a fatal exception from the logcat has the screen 
 
 Everything read is tool output, so untrusted: the XML is read with the standard library only after a `<!DOCTYPE` or `<!ENTITY` was refused,
 and is bounded in size, nesting and cases; invalid UTF-8 is read with replacement; a file that is a link or not regular is skipped; every text
-passes `secrets_scrub.scrub` (`masking.mask_text` plus the value of every role and target secret). `passed_flows(junit)` is the list of
+passes `secrets_scrub.scrub` (`masking.mask_text` plus the value of every role and target secret). `monkey_candidates(output, logcat, ...)` reads what
+`monkey_cmd.py run` captured instead (see its own text). `passed_flows(junit)` is the list of
 flow names that passed, for `codify` (a flow's name is its file's stem, `maestro_cmd.check_flow` sees to that). Exit codes: 0 ok, 2 usage, 5
 nothing could be read.
 """
@@ -60,7 +61,8 @@ TYPED_FILE = "typed.json"
 TYPED_SCHEMA = "deep-qa/maestro-typed@1"
 EVIDENCE_SCHEMA = "deep-qa/android-evidence@1"
 LIMITS = {"xml_bytes": 4 * 1024 ** 2, "xml_depth": 12, "xml_elements": 100000, "cases": 5000, "json_bytes": 8 * 1024 ** 2, "json_depth": 32,
-          "commands": 20000, "text_bytes": 256 * 1024, "logcat_bytes": 4 * 1024 ** 2, "image_bytes": 5 * 1024 ** 2, "flow_dirs": 500}
+          "commands": 20000, "text_bytes": 256 * 1024, "logcat_bytes": 4 * 1024 ** 2, "image_bytes": 5 * 1024 ** 2, "flow_dirs": 500,
+          "monkey_bytes": 4 * 1024 ** 2, "monkey_lines": 120}
 MAX_CANDIDATES = 500
 MAX_OTHER = 100
 MAX_IMAGES = 2
@@ -70,8 +72,10 @@ SIGNATURE_CHARS = 200
 TITLE_CHARS = 120
 TEXT_CHARS = 300
 FATAL_LINES = 40
-SEVERITY = {"maestro-assertion": "high", "crash": "high", "anr": "medium", "logcat-fatal": "high"}
-LEVEL = {"maestro-assertion": 2, "crash": 1, "anr": 1, "logcat-fatal": 1}
+SEVERITY = {"maestro-assertion": "high", "crash": "high", "anr": "medium", "logcat-fatal": "high", "native-crash": "high"}
+LEVEL = {"maestro-assertion": 2, "crash": 1, "anr": 1, "logcat-fatal": 1, "native-crash": 1}
+MONKEY_ORACLES = ("crash", "anr", "native-crash")
+MONKEY_SCREEN = "app"
 FAILED_STATUSES = ("ERROR", "FAILED", "FAILURE")
 PASSED_STATUSES = ("SUCCESS", "PASSED")
 PROBLEM_TAGS = ("failure", "error", "skipped")
@@ -419,7 +423,7 @@ class _Collector:
 
     # ---- one candidate
     def add(self, oracle: str, flow: str, screen: str, sig: str, *, title: str, expected: str, actual: str, step: Optional[Step], excerpt: str,
-            images: Sequence[Path]) -> None:
+            images: Sequence[Path], monkey: Optional[Dict[str, Any]] = None) -> None:
         identity = "%s|%s|%s|%s" % (SURFACE, screen, oracle, sig)
         key = _sha16(identity)
         cid = "MOB-" + key[:8]
@@ -428,8 +432,11 @@ class _Collector:
         if len(self.built) >= MAX_CANDIDATES:
             self.over += 1
             return
-        evidence = self._write_evidence(key, cid, oracle, flow, screen, sig, step, excerpt, images)
+        evidence = self._write_evidence(key, cid, oracle, flow, screen, sig, step, excerpt, images, monkey)
         steps = ["run flow %s" % flow] if flow else ["run the flows and read the device's logcat"]
+        if monkey is not None:
+            steps = ["run Monkey on the app's package with seed %d, %d events and a throttle of %d ms" % (
+                monkey["seed"], monkey["count"], monkey["throttle"]), "replay it: monkey_cmd.py replay --candidate %s" % cid]
         if step is not None:
             steps.append(_clip("step %d: %s %s" % (step.index, step.command, step.args), 200))
         raw: Dict[str, Any] = {"title": title[:TITLE_CHARS], "surface": SURFACE, "kind": "bug", "severity": SEVERITY[oracle], "oracle": oracle,
@@ -439,6 +446,8 @@ class _Collector:
             raw["flow"] = flow
         if self.env:
             raw["env"] = dict(self.env)
+        if monkey is not None:
+            raw["env"] = {**raw.get("env", {}), "seed": monkey["seed"]}
         for name, value in (("expected", expected), ("actual", actual)):
             if value:
                 raw[name] = value
@@ -451,13 +460,16 @@ class _Collector:
         self.built[cid] = item
 
     def _write_evidence(self, key: str, cid: str, oracle: str, flow: str, screen: str, sig: str, step: Optional[Step], excerpt: str,
-                        images: Sequence[Path]) -> List[str]:
+                        images: Sequence[Path], monkey: Optional[Dict[str, Any]] = None) -> List[str]:
         names = ["evidence/%s/%s.json" % (SURFACE, key)]
         copied = self._copy_images(key, images)
         document = {"schema": EVIDENCE_SCHEMA, "id": cid, "oracle": oracle, "flow": flow, "screen": screen, "signature": sig,
                     "step": None if step is None else {"index": step.index, "command": step.command, "args": step.args, "status": step.status,
                                                        "message": _clip(step.message)},
                     "excerpt": _excerpt(excerpt), "images": copied}
+        if monkey is not None:                                         # what `monkey_cmd.py replay` reads: the seed, the count and the throttle, and the command that ran
+            document["monkey"] = {name: monkey[name] for name in ("seed", "count", "throttle")}
+            document["command"] = list(monkey["command"])
         target = self.run_dir / "evidence" / SURFACE / (key + ".json")
         target.parent.mkdir(parents=True, exist_ok=True)
         write_json_atomic(target, secrets_scrub.scrub_json(document))
@@ -657,6 +669,240 @@ def candidates(folder: Path, *, run_dir: Path) -> dict:
                 "other": sorted(collector.other, key=lambda o: (o["flow"], o["message"]))}
 
 
+# ---------------------------------------------------------------- Monkey
+
+_MK_CRASH = re.compile(r"//\s*CRASH:\s+(\S+)\s+\(pid\s+\d+\)")
+_MK_ANR = re.compile(r"//\s*NOT RESPONDING:\s+(\S+)\s+\(pid\s+\d+\)")
+_MK_NATIVE = re.compile(r"\*\* New native crash detected\.")
+_MK_SYSTEM = re.compile(r"\*\* System appears to have crashed\b")
+_MK_EVENTS = re.compile(r"^\s*Events injected: \d+", re.M)
+_MK_OFFLINE = re.compile(r"(?:adb: )?(?:error: )?(?:device (?:offline|unauthorized|'[^']{0,80}' not found)|no devices/emulators found|closed)")
+_CLASS = re.compile(r"[A-Za-z_$][\w$]*(?:\.[\w$]+)*", re.ASCII)
+_FRAME = re.compile(r"\s*at\s+([\w$.<>]+)\(")
+_COMPONENT = re.compile(r"[\w.$]+/[\w.$]+", re.ASCII)
+_SIGNAL = re.compile(r"Fatal signal \d+ \((SIG[A-Z0-9]+)\)")
+_SIGNAL_PROCESS = re.compile(r"\bpid \d+ \(([^)]*)\)")
+_SIGNAL_OWNER = re.compile(r">>> (\S+) <<<")
+_NATIVE_FRAME = re.compile(r"#\d+\s+pc\s+[0-9a-fA-F]+\s+(\S+)(?:\s+\(([\w$.<>:~@-]+?)(?:\+\d+)?\))?")
+_EVIDENCE_FILE = re.compile(r"evidence/android/[0-9a-f]{16}\.json")
+_INVISIBLE = re.compile(r"[^\S\n]|[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]")
+
+
+def _visible(text: str) -> str:
+    """`text` with every control, format and separator character but the line break replaced by a space or dropped: text an app wrote never carries a bidi
+    override or an escape into a file that a reader opens."""
+    return re.sub(r"[ ]{2,}", " ", _INVISIBLE.sub(" ", text.replace("\t", " ")))
+
+
+def _own_process(name: str, app: str) -> bool:
+    """Whether a process name is the app's: its package, or one of its own processes (`package:name`)."""
+    return name == app or (name.startswith(app + ":") and re.fullmatch(r"[A-Za-z0-9_.-]{1,60}", name[len(app) + 1:], re.ASCII) is not None)
+
+
+def _java_signature(exception: str, frames: Sequence[str], app: str) -> str:
+    """The exception class plus the first frame inside the app's package, written `Class @ package.Type.method`. Only identifiers get in: the message, the
+    addresses, the process ids and the line numbers (everything that changes between two runs, and every word an app controls) stay out."""
+    name = exception if _CLASS.fullmatch(exception) else "exception"
+    frame = next((f for f in frames if f.startswith(app + ".")), None)
+    return ("%s @ %s" % (name, frame) if frame else name)[:SIGNATURE_CHARS]
+
+
+def monkey_params(command: Sequence[str]) -> Optional[Dict[str, int]]:
+    """`{seed, count, throttle}` of an `adb ... shell monkey ...` command line (the count is its last word), or None when it has none of the three."""
+    words = [str(w) for w in command]
+    try:
+        rest = words[words.index("monkey") + 1:]
+        found = {"seed": int(rest[rest.index("-s") + 1]), "count": int(rest[-1]), "throttle": int(rest[rest.index("--throttle") + 1])}
+    except (ValueError, IndexError):
+        return None
+    return found
+
+
+def _int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def monkey_evidence(run_dir: Path, candidate: Dict[str, Any]) -> Dict[str, Any]:
+    """What `monkey_cmd.py replay` repeats a Monkey candidate by: `{seed, count, throttle, signature}`, read from the candidate's own evidence file (never from the
+    agent's arguments). ValueError for a candidate that Monkey did not make, an evidence file that is missing, a link, bigger than the limit, not JSON, of another id
+    or without three integers. The ranges are the caller's to check."""
+    run_dir = Path(run_dir)
+    cid, oracle = candidate.get("id"), candidate.get("oracle")
+    if not isinstance(cid, str) or oracle not in MONKEY_ORACLES or not isinstance(candidate.get("signature"), str):
+        raise ValueError("that candidate was not made by monkey_cmd.py run (its oracle is not crash, anr or native-crash)")
+    names = [n for n in _list(candidate.get("evidence")) if isinstance(n, str) and _EVIDENCE_FILE.fullmatch(n)]
+    if len(names) != 1 or names[0][len("evidence/android/"):][:8] != cid[4:]:
+        raise ValueError("the candidate names no evidence file of its own")
+    try:
+        document = _dict(_json(run_dir / names[0], run_dir))
+    except _Skip as exc:
+        raise ValueError("the candidate's evidence file cannot be read: %s" % exc) from None
+    monkey = _dict(document.get("monkey"))
+    if document.get("schema") != EVIDENCE_SCHEMA or document.get("id") != cid or document.get("oracle") != oracle or set(monkey) != {"seed", "count", "throttle"} \
+            or not all(_int(v) for v in monkey.values()):
+        raise ValueError("the candidate's evidence file holds no seed, count and throttle to replay by")
+    return {"seed": monkey["seed"], "count": monkey["count"], "throttle": monkey["throttle"], "signature": candidate["signature"]}
+
+
+def _block(lines: Sequence[str], at: int) -> List[str]:
+    """The `//` lines that follow the header at `at` (a Monkey report of a crash or a hang), without their `//`, at most `LIMITS["monkey_lines"]`."""
+    body: List[str] = []
+    for line in lines[at + 1:at + 1 + LIMITS["monkey_lines"]]:
+        text = line.strip()
+        if not text.startswith("//") or _MK_CRASH.match(text) or _MK_ANR.match(text):
+            break
+        body.append(re.sub(r"^//[ \t]?", "", text))
+    return body
+
+
+def _monkey_blocks(lines: Sequence[str], app: str) -> Tuple[List[Dict[str, str]], List[str]]:
+    """`(the app's own crashes and hangs, the other processes that Monkey named)` from Monkey's output."""
+    own: List[Dict[str, str]] = []
+    others: List[str] = []
+    for at, line in enumerate(lines):
+        text = line.strip()
+        crash, hang = _MK_CRASH.match(text), _MK_ANR.match(text)
+        found = crash or hang
+        if found is None:
+            continue
+        process = found.group(1)
+        if not _own_process(process, app):
+            others.append(process)
+            continue
+        body = _block(lines, at)
+        if crash:
+            short = next((m.group(1).strip() for ln in body for m in [re.match(r"Short Msg:\s*(.*)$", ln)] if m), "")
+            frames = [m.group(1) for ln in body for m in [_FRAME.match(ln)] if m]
+            own.append({"oracle": "crash", "signature": _java_signature(short, frames, app), "text": "\n".join([text] + body)})
+        else:
+            where = next((m.group(1) for ln in body for m in [re.match(r"ANR in \S+ \(([^)]*)\)", ln)] if m), "")
+            reason = next((m.group(1) for ln in body for m in [re.match(r"Reason:\s*(.*)$", ln)] if m), "")
+            head = " ".join(re.sub(r"[^A-Za-z ]", "", re.split(r"[(:]", reason, 1)[0]).split())[:60] or "unknown reason"
+            component = where if _COMPONENT.fullmatch(where) else "unknown"
+            own.append({"oracle": "anr", "signature": "anr @ %s: %s" % (component, head), "text": "\n".join([text] + body)})
+    return own, others
+
+
+def _logcat_entries(text: str) -> List[Tuple[str, str, str, str]]:
+    entries = []
+    for raw in text.split("\n"):
+        match = _LOGCAT_LINE.match(raw.rstrip("\r"))
+        if match is not None:
+            entries.append((match.group(1), match.group(3), match.group(4), raw.rstrip("\r")))
+    return entries
+
+
+def _logcat_java(entries: Sequence[Tuple[str, str, str, str]], app: str) -> List[Dict[str, str]]:
+    """The uncaught exceptions of the app's own processes in a logcat dump: a `FATAL EXCEPTION` block names its process (`Process: <name>, PID: <n>`), so the
+    process need not have been started after the dump began."""
+    found: List[Dict[str, str]] = []
+    index = 0
+    while index < len(entries):
+        pid, tag, message, raw = entries[index]
+        index += 1
+        if tag != "AndroidRuntime" or not message.startswith("FATAL EXCEPTION"):
+            continue
+        block = [(message, raw)]
+        while index < len(entries) and len(block) < FATAL_LINES and entries[index][0] == pid and entries[index][1] == "AndroidRuntime":
+            block.append((entries[index][2], entries[index][3]))
+            index += 1
+        process = next((m.group(1) for line, _raw in block for m in [re.match(r"Process:\s*([^,\s]+)", line)] if m), "")
+        if not _own_process(process, app):
+            continue
+        lines = [line for line, _raw in block[1:] if not line.startswith("Process:")]
+        head = next((line for line in lines if not _FRAME.match(line)), "")
+        exception = re.split(r"[:\s]", head.strip(), 1)[0]
+        frames = [m.group(1) for line in lines for m in [_FRAME.match(line)] if m]
+        found.append({"signature": _java_signature(exception, frames, app), "text": "\n".join(raw for _line, raw in block)})
+    return found
+
+
+def _logcat_native(entries: Sequence[Tuple[str, str, str, str]], app: str) -> List[Dict[str, str]]:
+    """The fatal signals of the app's own processes in a logcat dump: `Fatal signal N (SIGNAME) ... pid P (<process>)`, owned when the process is the app's, or
+    when the tombstone that follows says `>>> <process> <<<`. The signature is the signal and the first frame in the app's own files (its library and symbol,
+    never the address)."""
+    found: List[Dict[str, str]] = []
+    for at, (_pid, _tag, message, raw) in enumerate(entries):
+        signal = _SIGNAL.search(message)
+        if signal is None:
+            continue
+        window = entries[at:at + 60]
+        named = _SIGNAL_PROCESS.search(message)
+        owner = next((m.group(1) for _p, _t, text, _r in window[1:] for m in [_SIGNAL_OWNER.search(text)] if m), None)
+        if not ((named is not None and _own_process(named.group(1), app)) or (owner is not None and _own_process(owner, app))):
+            continue
+        frame = None
+        for _p, _t, text, _r in window[1:]:
+            parsed = _NATIVE_FRAME.search(text)
+            if parsed is not None and ("/%s-" % app in parsed.group(1) or "/%s/" % app in parsed.group(1)):
+                frame = parsed
+                break
+        sig = signal.group(1)
+        if frame is not None:
+            library = re.sub(r"[^\w.+-]", "_", frame.group(1).rsplit("/", 1)[-1])
+            sig = "%s @ %s%s" % (sig, library, "!" + frame.group(2) if frame.group(2) else "")
+        found.append({"signature": sig[:SIGNATURE_CHARS], "text": "\n".join(r for _p, _t, _m, r in window[:40])})
+    return found
+
+
+def monkey_candidates(output: str, logcat: str, *, app: str, run_dir: Path, command: Optional[Sequence[str]] = None) -> dict:
+    """The candidates of one Monkey run: `{candidates, skipped, files, over_limit, other, failure}`.
+
+    `output` is what `adb shell monkey -v -v` printed (stdout and stderr together), `logcat` the dump of the device log since the run began, `command` the adb command
+    line that ran (the seed, the count and the throttle of the evidence come from it; a candidate made without it cannot be replayed). Both texts are tool output
+    and untrusted: they are cut to their last `LIMITS["monkey_bytes"]` and `LIMITS["logcat_bytes"]` characters, masked, and reach a field of a finding only as an
+    identifier (the exception class, the first frame in the app's package, a component, a library and a symbol) through `findings.normalize`.
+
+    Oracles, all level 1: `crash` (`// CRASH:` of the app's process, or a `FATAL EXCEPTION` of it in the log), `anr` (`// NOT RESPONDING:`), `native-crash`
+    (a fatal signal of the app's process in the log, which Monkey's `** New native crash detected.` only points at). The signature is the exception class plus the
+    first frame inside the app's package (an ANR: its component and the kind of reason; a native crash: the signal, library and symbol), with no address, process id,
+    line number or message, so that the same crash in two runs is one id. A process other than the app's own (`// CRASH: com.android.systemui`) is listed under
+    `other` and never becomes a candidate.
+
+    `failure` is None, or why the run is not a result and gives no candidate: `adb-offline` (the device went away), `system-crash` (`** System appears to have
+    crashed` with no crash, hang or native crash of the app's own before it: Monkey also prints that line when it stops on the app's own crash), `incomplete`
+    (no `Events injected:` line and nothing of the app's own: Monkey did not reach its end)."""
+    run_dir = Path(run_dir)
+    with secrets_scrub.active(secrets_scrub.root_of(run_dir)):
+        collector = _Collector(run_dir, run_dir / "mobile" / "monkey")
+        text = _ANSI.sub("", secrets_scrub.scrub(output[-LIMITS["monkey_bytes"]:]))
+        lines = text.replace("\r\n", "\n").split("\n")
+        log = secrets_scrub.scrub(logcat[-LIMITS["logcat_bytes"]:])
+        entries = _logcat_entries(log)
+        own, others = _monkey_blocks(lines, app)
+        native = _logcat_native(entries, app)
+        marker = _MK_NATIVE.search(text) is not None
+        events = _MK_EVENTS.search(text) is not None
+        failure: Optional[str] = None
+        if any(_MK_OFFLINE.fullmatch(line.strip()) for line in lines):
+            failure = "adb-offline"
+        elif _MK_SYSTEM.search(text) is not None and not own and not native:
+            failure = "system-crash"
+        elif not events and not own and not native:
+            failure = "incomplete"
+        collector.files = 1 if text.strip() else 0
+        if log.strip():
+            collector.files += 1
+        for process in sorted(set(others))[:MAX_OTHER]:
+            collector.other.append({"flow": "", "message": _clip("a crash or hang of another process was ignored: %s" % process, 200), "step": None})
+        if marker and not native:
+            collector.other.append({"flow": "", "message": "a native crash was reported and the device log names no fatal signal of the app's own process: not a candidate",
+                                    "step": None})
+        if failure is None:
+            params = monkey_params(command) if command else None
+            monkey = None if params is None else {**params, "command": [str(w) for w in command or ()]}
+            sources: List[Tuple[str, str, str]] = [(b["oracle"], b["signature"], b["text"]) for b in own]
+            sources += [("crash", b["signature"], b["text"]) for b in _logcat_java(entries, app)]
+            sources += [("native-crash", b["signature"], b["text"]) for b in native]
+            for oracle, sig, block in sources:
+                expected = {"crash": "the app keeps running", "anr": "the app keeps responding", "native-crash": "the app's native code does not crash"}[oracle]
+                collector.add(oracle, "", MONKEY_SCREEN, sig, title="%s: %s" % (oracle, sig), expected=expected, actual=sig, step=None, excerpt=_visible(block), images=[],
+                              monkey=monkey)
+        built = sorted(collector.built.values(), key=lambda c: (findings.SEVERITIES.index(c["severity"]), c["oracle"], c["signature"]))
+        return {"candidates": built, "skipped": collector.skipped, "files": collector.files, "over_limit": collector.over,
+                "other": sorted(collector.other, key=lambda o: (o["flow"], o["message"])), "failure": failure}
+
+
 # ---------------------------------------------------------------- command line
 
 def _need_folder(run_dir: Path, raw: str) -> Path:
@@ -668,7 +914,7 @@ def _need_folder(run_dir: Path, raw: str) -> Path:
     return Path(target)
 
 
-def _listed_elsewhere(run_dir: Path, out: Path) -> Set[str]:
+def listed_elsewhere(run_dir: Path, out: Path) -> Set[str]:
     """The ids of the other `candidates/mobile-*.json` files: `findings.find_candidate` refuses an id that two files carry."""
     ids: Set[str] = set()
     for other in sorted((run_dir / "candidates").glob("mobile-*.json")):
@@ -692,7 +938,7 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     default = "mobile-%s.json" % _FILE_NAME.sub("_", folder.name)
     out = confine_out(run_dir, args.out or str(run_dir / "candidates" / default))
     result = candidates(folder, run_dir=run_dir)
-    already = _listed_elsewhere(run_dir, out)
+    already = listed_elsewhere(run_dir, out)
     kept = [c for c in result["candidates"] if c["id"] not in already]
     dropped = len(result["candidates"]) - len(kept)
     result["candidates"] = kept

@@ -10,3 +10,6 @@ plan 4 runs Maestro on a real emulator and replaces each file with the recorded 
 | `manifest.json` | `manifest.json` of the flow `checkout`: the index of its files |
 | `crash-report.txt` | `logs/crash-report.txt` of a flow whose app crashed |
 | `anr-report.txt` | `logs/anr-report.txt` of a flow whose app did not respond |
+| `monkey-crash.txt` | the output of `adb shell monkey ...` (stdout and stderr together, `-v -v`) when the app crashed: the `// CRASH:` block with its stack, `** Monkey aborted due to error.`, the event count and the trailing `** System appears to have crashed` line (UNVERIFIED that Monkey prints it after an app crash) |
+| `monkey-anr.txt` | the same when the app did not respond: the `// NOT RESPONDING:` block with its `ANR in` and `Reason:` lines |
+| `monkey-clean.txt` | the same for a run that ended on its own: `Events injected: N` and `// Monkey finished` |
