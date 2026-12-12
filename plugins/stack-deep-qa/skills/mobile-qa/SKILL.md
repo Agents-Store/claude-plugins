@@ -5,8 +5,8 @@ description: "Android device of a deep QA run: start an emulator on a KVM machin
 
 # mobile-qa
 
-The mobile surface of a deep QA run. This version carries the device: `scripts/device.py` starts an Android emulator, brings the
-sandbox's ports to it, runs observe commands on it, resets the app and stops everything. The wrappers that drive the app (Maestro
+The mobile surface of a deep QA run. This version carries the device and the build: `scripts/device.py` starts an Android emulator, brings the
+sandbox's ports to it, runs observe commands on it, resets the app and stops everything; `scripts/build_app.py` makes the debug APK it runs. The wrappers that drive the app (Maestro
 flows, Monkey, static security, traffic) and the full instructions arrive with the rest of plan 4; until then the orchestrator
 ([deep-qa](../deep-qa/SKILL.md)) records the surface as skipped with that reason. iOS comes last.
 
@@ -28,3 +28,16 @@ python3 skills/mobile-qa/scripts/device.py down --run "$RUN"
   [lease.py](../deep-qa/references/leases.md), and `down` does not delete one.
 - [references/backends.md](references/backends.md) names what each backend needs, [references/android-emulator.md](references/android-emulator.md)
   the emulator's flags, the ports and what is still unverified.
+
+## The app
+
+```bash
+python3 skills/mobile-qa/scripts/build_app.py preflight --run "$RUN"
+python3 skills/mobile-qa/scripts/build_app.py build-android-debug --run "$RUN"
+```
+
+- `build-android-debug` builds `git archive HEAD` in a temporary copy (Expo, React Native, Flutter or a native Gradle project), checks that the
+  package of the APK is the scope's app, and writes `runs/<run>/mobile/app.apk` and `build.json`. It installs nothing and accepts no licence.
+- A local build runs the project's own code as the user. A repository you do not trust is built on a lease (`--where lease:ID`); a debug build that
+  needs a secret is built by the user and passed in with `--apk`. [references/building.md](references/building.md) has the steps, the environment
+  the build sees, the exit codes and what is still unverified.

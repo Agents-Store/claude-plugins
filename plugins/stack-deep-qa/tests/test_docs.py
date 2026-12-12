@@ -12,6 +12,7 @@ from typing import Iterator, List, Optional, Tuple
 
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
 import api_cmd
+import build_app
 import api_results
 import role_matrix
 import app_model
@@ -73,6 +74,7 @@ PARSERS = {
     "dast_cmd.py": dast_cmd.build_parser,
     "dast_import.py": dast_import.build_parser,
     "device.py": device.build_parser,
+    "build_app.py": build_app.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)

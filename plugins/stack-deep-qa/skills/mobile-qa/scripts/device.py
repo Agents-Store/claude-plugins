@@ -66,22 +66,6 @@ def _need_device(root: Path, run_id: str) -> Device:
     return dev
 
 
-def _android_app(root: Path, choice: Optional[str]) -> str:
-    """The package of the scope's Android app target: the only one, or the one whose target id `--app` names."""
-    scope = cmdkit.need_scope(root)
-    apps = [t for t in scope.targets if t.kind == "app" and t.platform in (None, "android")]
-    if not apps:
-        raise Stop(4, "the scope has no android app target: add one (kind: app, platform: android) before a device is started")
-    if choice is not None:
-        found = [t for t in apps if t.id == choice]
-        if not found:
-            raise Stop(2, "--app names no android app target of the scope")
-        return found[0].match
-    if len(apps) > 1:
-        raise Stop(2, "the scope has several android app targets: choose one with --app TARGET_ID")
-    return apps[0].match
-
-
 def _published_ports(root: Path, run_id: str) -> List[int]:
     try:
         found = sandbox.published_ports(root, run_id)
@@ -162,7 +146,7 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
         raise Stop(4, "this run already has a device: run device.py down first")
     if args.lease is not None and args.backend != "remote-kvm":
         raise Stop(2, "--lease goes with --backend remote-kvm")
-    app = _android_app(root, args.app)
+    app = devstate.android_app(root, args.app)
     lock = cmdkit.lock_or_stop()
     ports = _published_ports(root, args.run)
     work = run_dir / "device"

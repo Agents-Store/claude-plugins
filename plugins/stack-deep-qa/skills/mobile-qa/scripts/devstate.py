@@ -26,6 +26,8 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
+import cmdkit  # noqa: E402
+from cmdkit import Stop  # noqa: E402
 from common import paths, write_json_atomic  # noqa: E402
 
 SCHEMA = "deep-qa/device@1"
@@ -122,6 +124,22 @@ class Device:
             return cls(**{name: data[name] for name in FIELDS})
         except (ValueError, TypeError) as exc:
             raise DeviceStateError("device.json: %s" % exc) from None
+
+
+def android_app(root: Path, choice: Optional[str]) -> str:
+    """The package of the scope's Android app target: the only one, or the one whose target id `--app` names (`device.py` and `build_app.py`)."""
+    scope = cmdkit.need_scope(root)
+    apps = [t for t in scope.targets if t.kind == "app" and t.platform in (None, "android")]
+    if not apps:
+        raise Stop(4, "the scope has no android app target: add one (kind: app, platform: android) before a device is started")
+    if choice is not None:
+        found = [t for t in apps if t.id == choice]
+        if not found:
+            raise Stop(2, "--app names no android app target of the scope")
+        return found[0].match
+    if len(apps) > 1:
+        raise Stop(2, "the scope has several android app targets: choose one with --app TARGET_ID")
+    return apps[0].match
 
 
 def file_path(root: Path, run_id: str) -> Path:
