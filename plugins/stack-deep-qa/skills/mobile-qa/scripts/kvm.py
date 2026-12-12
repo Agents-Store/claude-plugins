@@ -606,6 +606,39 @@ def wait_booted(booted: Callable[[], bool], what: str) -> None:
         SLEEP(BOOT_POLL_S)
 
 
+SETTLE_ANIM_S = 120.0
+SETTLE_DEXOPT_S = 900.0
+SETTLE_QUIET_S = 15.0
+SETTLE_POLL_S = 3.0
+
+
+def settle(shell: Callable[[str, float], Tuple[int, str]]) -> Dict[str, object]:
+    """After `sys.boot_completed`, wait for the emulator to stop working on its own boot: the boot animation stopped (`init.svc.bootanim`), the package manager's background dexopt job
+    run to its end (`cmd package bg-dexopt-job`, which returns when the job is done) and a short quiet wait. `shell(command, timeout)` runs one `adb shell` command on the device and returns
+    `(exit code, output)`. Nothing here fails an `up`: a step that does not end in time is a warning in `notes` and the next one goes on. `{"seconds": {step: s}, "notes": [str]}`."""
+    seconds: Dict[str, float] = {}
+    notes: List[str] = []
+    began = CLOCK()
+    deadline = began + SETTLE_ANIM_S
+    while True:
+        code, out = shell("getprop init.svc.bootanim", 30.0)
+        if code == 0 and out.strip() in ("stopped", ""):                 # a property that is not there is no animation
+            break
+        if CLOCK() >= deadline:
+            notes.append("the boot animation was still %s after %d seconds" % (out.strip()[:20] or "unknown", SETTLE_ANIM_S))
+            break
+        SLEEP(SETTLE_POLL_S)
+    seconds["bootanim"] = round(CLOCK() - began, 1)
+    began = CLOCK()
+    code, out = shell("cmd package bg-dexopt-job", SETTLE_DEXOPT_S)
+    if code != 0:
+        notes.append("cmd package bg-dexopt-job ended with exit %d: %s" % (code, " ".join(out.split())[:100]))
+    seconds["dexopt"] = round(CLOCK() - began, 1)
+    SLEEP(SETTLE_QUIET_S)
+    seconds["quiet"] = SETTLE_QUIET_S
+    return {"seconds": seconds, "notes": notes}
+
+
 def adb_state(env: Mapping[str, str], serial: str = SERIAL) -> str:
     code, out, _err = run(["adb", "-s", check_serial(serial), "get-state"], env, 30.0)
     return out.strip() if code == 0 and out.strip() else "unknown"

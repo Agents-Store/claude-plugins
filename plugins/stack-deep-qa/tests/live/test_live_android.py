@@ -570,36 +570,110 @@ class AndroidLive(unittest.TestCase):
         self.script(MAESTRO, "check", "--run", self.run_id, "--flow", "flows/balance.yaml")
         self.run_flow("flows/balance.yaml", "balance", role=ROLE)                                      # a role variable typed the demo account's name and password
         self.assertEqual(devstate.APIS[0], self.answers["maestro_api"])                                  # the default API is the one that works
-        # the proof asked for in round 1: three runs one after another on one boot, no restart and no retry; the plugin stops Maestro's driver between them (maestro_cmd.stop_driver)
-        outcomes = self.consecutive_runs()
-        self.answers["consecutive_runs_driver_stopped"] = outcomes
-        evidence: Dict[str, Any] = {"flow": "health", "mitigation": "driver stopped through the guard before and after each run (plugin)", "device_restarts_between": 0,
-                                    "passed": outcomes}
-        if outcomes != [True, True, True]:                                  # the other candidate, measured so that the answer is not a guess: a restart of the device between runs
-            restart = self.consecutive_runs(restart_between=True)
-            self.answers["consecutive_runs_restart_between"] = restart
-            evidence["alternative"] = {"mitigation": "device restarted between runs", "passed": restart}
-        self.record("maestro", "consecutive-runs.json", json.dumps(evidence, indent=2))
-        self.assertEqual(outcomes, [True, True, True], "Maestro lost the device between runs although its driver is stopped between them: %s" % json.dumps(evidence))
-
-    def consecutive_runs(self, restart_between: bool = False) -> List[bool]:
-        outcomes: List[bool] = []
-        for number in range(3):
-            if restart_between and number:
-                self.restart_device()
-            self.script(MAESTRO, "test", "--run", self.run_id, "--flow", "flows/health.yaml", timeout=900.0, ok=None)
-            folder = self.latest_maestro_dir()
-            try:
-                outcomes.append("health" in mobile_results.passed_flows(folder / "report.xml"))
-            except (ValueError, OSError):
-                outcomes.append(False)
-        return outcomes
 
     def latest_maestro_dir(self) -> Path:
         base = paths.run_dir(self.root, self.run_id) / "mobile" / "maestro"
         numbers = sorted(int(p.name) for p in base.iterdir() if p.name.isdigit())
         self.assertTrue(numbers, "Maestro left no folder")
         return base / str(numbers[-1])
+
+    # ------------------------------------------------------------------ 05b why the device is lost under Maestro
+
+    LOSS_PATTERN = re.compile(r"adbd|lmkd|Killing|killed|has died|died|lowmemory|low memory|oom|OOM|system_server|SurfaceFlinger|Zygote|crash_dump|qemu|BOOT_COMPLETED|offline", re.I)
+
+    def boot(self, settle: bool) -> Dict[str, Any]:
+        """The emulator of this run stopped and started again, with or without the settle step, and App A on it; what `up` printed about the settle is returned."""
+        self.script(DEVICE, "down", "--run", self.run_id, ok=None)
+        started = time.monotonic()
+        code, out, err = self.script(DEVICE, "up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", str(self.session.lease_id), "--api", str(DEFAULT_API),
+                                     "--app", APP_A, *([] if settle else ["--no-settle"]), timeout=UP_TIMEOUT_S)
+        up_s = round(time.monotonic() - started, 1)
+        found = re.search(r"settled after the boot \(([^)]*)\)", err)
+        self.ensure_app()                                                                        # the AVD is made again by `up`: App A is installed again
+        return {"settle": settle, "up_s": up_s, "settled": found.group(1) if found else None, "booted_at": time.monotonic()}
+
+    def run_once(self, boot: Dict[str, Any], tag: str, direct: bool = False) -> Dict[str, Any]:
+        """One Maestro run of the health flow, no retry: whether it passed, whether the plugin saw a lost device (its marker), how long after the boot it started. `direct` runs Maestro on the
+        leased machine against the adb server there (the diagnostic: is the forwarded server the cause?)."""
+        since = round(time.monotonic() - boot["booted_at"], 1)
+        if direct:
+            passed, lost, detail = self.direct_run()
+            return {"tag": tag, "how": "on the leased machine", "since_boot_s": since, "passed": passed, "lost": lost, "detail": detail}
+        self.script(MAESTRO, "test", "--run", self.run_id, "--flow", "flows/health.yaml", timeout=900.0, ok=None)
+        folder = self.latest_maestro_dir()
+        try:
+            passed = "health" in mobile_results.passed_flows(folder / "report.xml")
+        except (ValueError, OSError):
+            passed = False
+        return {"tag": tag, "how": "forwarded adb server", "since_boot_s": since, "passed": passed, "lost": (folder / mobile_results.LOST_MARKER).is_file(), "folder": folder}
+
+    def direct_run(self) -> Tuple[bool, bool, str]:
+        """Maestro on the leased machine itself, against the adb server there: the pinned Maestro and JDK that `lease.py prepare` installed, the health flow written there. `(passed, device lost, tail)`."""
+        flow = HEALTH_FLOW.format(package=self.A["package"], url=self.backend_url)
+        script = ("%s cd \"$HOME\" && mkdir -p direct && cat > direct/health.yaml <<'DEEPQAEOF'\n%sDEEPQAEOF\n"
+                  "M=$(cd \"$HOME\"/%s/deep-qa/scripts && python3 -B provision.py which --tool maestro --bin maestro) && "
+                  "MAESTRO_CLI_NO_ANALYTICS=1 MAESTRO_DISABLE_UPDATE_CHECK=true \"$M\" --device %s test --format junit --output direct/report.xml direct/health.yaml > direct/run.log 2>&1; "
+                  "echo exit=$?; tail -n 12 direct/run.log; "
+                  "for f in $(ls -d \"$HOME\"/.maestro/tests/*/maestro.log 2>/dev/null | tail -n 1); do grep -E 'device offline|Device server died' \"$f\" | head -n 3; done"
+                  % (kvm.remote_env(provision.load_lock()), flow, lease.REMOTE_DIR, SERIAL))
+        out = self.lease_ssh(script, 900.0)
+        passed = "[Passed] health" in out
+        return passed, maestro_cmd.device_lost(SERIAL, out) or ("device offline" in out and not passed), out.strip()[-600:]
+
+    def loss_evidence(self, tag: str, folder: Optional[Path]) -> None:
+        """What the device, the leased machine and the emulator say around a loss, as one recording: the device log's lines about adbd, the low-memory killer and the system server, and on the machine the
+        adb server's log, the emulator's log, the load and the memory, the kernel's last lines and the processes of adb and the emulator."""
+        parts = []
+        if folder is not None and (folder / "logcat.txt").is_file():
+            lines = [line for line in (folder / "logcat.txt").read_text(encoding="utf-8", errors="replace").splitlines() if self.LOSS_PATTERN.search(line)]
+            parts.append("== the device log, lines about adbd, lmkd, deaths and the boot (%d of them, the last 60)\n%s" % (len(lines), "\n".join(lines[-60:])))
+        host = ("echo '== uptime and memory'; uptime; free -m | head -n 2; echo '== adb server log'; tail -n 50 /tmp/adb.$(id -u).log 2>/dev/null; "
+                "echo '== emulator log'; tail -n 40 \"$HOME\"/.cache/deep-qa/emulator-%s.log 2>/dev/null; echo '== kernel'; dmesg 2>/dev/null | tail -n 15; "
+                "echo '== processes'; pgrep -a -u $(id -u) 'adb|emulator|qemu' | cut -c1-140" % self.run_id)
+        code, out, err = self.session.ssh(host, 120.0)
+        parts.append("== on the leased machine (exit %d)\n%s" % (code, out))
+        self.record("android", "loss-evidence-%s.txt" % tag, "\n".join(parts)[-30000:])
+
+    def test_05b_why_the_device_is_lost_under_maestro(self):
+        """Round 2, item 11. Control: a boot with no settle step, then Maestro at once, twice (forwarded server). On the first loss the evidence is collected and `adb reconnect offline` is tried once.
+        Diagnostic: a boot with no settle step, Maestro run on the leased machine itself. Candidate cure: a boot with the settle step (the default of `up`), three runs one after another."""
+        records: List[Dict[str, Any]] = []
+        control = self.boot(settle=False)
+        first = self.run_once(control, "control-1")
+        records.append({k: v for k, v in first.items() if k != "folder"})
+        if first["lost"] or not first["passed"]:
+            self.loss_evidence("control-1", first.get("folder"))
+            code, out, err = self.adb("reconnect", "offline")
+            time.sleep(8)
+            self.adb("wait-for-device", timeout=120.0)
+            records.append({"tag": "adb reconnect offline", "exit": code, "state": self.adb("get-state")[1].strip()})
+            second = self.run_once(control, "control-2-after-reconnect")
+        else:
+            second = self.run_once(control, "control-2")
+        records.append({k: v for k, v in second.items() if k != "folder"})
+        if second["lost"] or not second["passed"]:
+            self.loss_evidence("control-2", second.get("folder"))
+        third = self.run_once(control, "control-3")
+        records.append({k: v for k, v in third.items() if k != "folder"})
+        direct_boot = self.boot(settle=False)
+        for number in (1, 2):
+            result = self.run_once(direct_boot, "direct-%d" % number, direct=True)
+            records.append(result)
+            if not result["passed"]:
+                self.loss_evidence("direct-%d" % number, None)
+        settled = self.boot(settle=True)
+        outcomes = []
+        for number in (1, 2, 3):
+            result = self.run_once(settled, "settled-%d" % number)
+            records.append({k: v for k, v in result.items() if k != "folder"})
+            outcomes.append(result["passed"])
+            if not result["passed"]:
+                self.loss_evidence("settled-%d" % number, result.get("folder"))
+        summary = {"boots": {"control": {k: v for k, v in control.items() if k != "booted_at"}, "direct": {k: v for k, v in direct_boot.items() if k != "booted_at"},
+                             "settled": {k: v for k, v in settled.items() if k != "booted_at"}}, "runs": records, "settled_runs_passed": outcomes}
+        self.answers["loss_investigation"] = summary
+        self.record("maestro", "loss-investigation.json", json.dumps(summary, indent=2, default=str))
+        self.assertEqual(outcomes, [True, True, True], "three runs in a row after a settled boot: %s" % json.dumps(records, default=str)[:1500])
 
     # ------------------------------------------------------------------ 06 Monkey
 

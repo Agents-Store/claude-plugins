@@ -90,6 +90,8 @@ class Fake:
         self.start_code = 0
         self.listing_after = 0                           # the -R ports show up in `ss` only from this call on
         self.ss_calls = 0
+        self.bootanim = "stopped\n"                      # what `getprop init.svc.bootanim` says
+        self.dexopt = (0, "")                            # the answer of `cmd package bg-dexopt-job`
         self.make_pull = True
         self.pull_bytes = b"<hierarchy/>"                 # what `adb pull` leaves at its target
 
@@ -117,6 +119,10 @@ class Fake:
             return self.reverse_code, "", ""
         if argv[:1] == ["emulator"] and "-accel-check" in argv:
             return self.accel, "accel\n0\nKVM is installed and usable.\naccel\n", ""
+        if "init.svc.bootanim" in words:
+            return 0, self.bootanim, ""
+        if "bg-dexopt-job" in words:
+            return self.dexopt[0], self.dexopt[1], ""
         if "sys.boot_completed" in words:
             self.polls += 1
             return (0, "1\r\n", "") if self.polls > self.boot_after else (0, "\r\n", "")
@@ -870,6 +876,33 @@ class AppCommands(Base):
         self.assertEqual(code, 4, err)
         self.assertIn("--save-snapshot", err)
         self.assertEqual(len(self.guarded()), 1)
+
+    def settle_calls(self):
+        return [(i, " ".join(argv)) for i, (kind, argv, *_r) in enumerate(self.fake.timeline) if kind == "run" and ("bootanim" in " ".join(argv) or "bg-dexopt-job" in " ".join(argv))]
+
+    def test_up_waits_for_the_emulators_own_boot_work_before_the_tunnel_opens(self):                  # Task 14, round 2: the boot animation, the dexopt job, a quiet wait
+        self.main("down", "--run", self.run_id)
+        self.fake.timeline.clear()
+        self.up()
+        calls = self.settle_calls()
+        self.assertEqual(["bootanim" in text for _i, text in calls], [True, False])
+        self.assertIn("bg-dexopt-job", calls[1][1])
+        spawn = next(i for i, (kind, argv, *_r) in enumerate(self.fake.timeline) if kind == "spawn" and argv[0] == "ssh")
+        boot = max(i for i, (kind, argv, *_r) in enumerate(self.fake.timeline) if kind == "run" and "sys.boot_completed" in " ".join(argv))
+        self.assertTrue(boot < calls[0][0] < calls[1][0] < spawn)                                    # after the boot flag, before the tunnel
+        self.assertGreaterEqual(self.fake.now - 1000.0, kvm.SETTLE_QUIET_S)                          # the quiet wait is part of it
+
+    def test_no_settle_skips_it_and_a_step_that_does_not_end_is_a_warning_not_a_failure(self):
+        self.main("down", "--run", self.run_id)
+        self.fake.timeline.clear()
+        self.up("--no-settle")
+        self.assertEqual(self.settle_calls(), [])
+        self.main("down", "--run", self.run_id)
+        self.fake.bootanim, self.fake.dexopt = "running\n", (1, "Error: not found")
+        out, err = self.up()
+        self.assertIn("still running", err)
+        self.assertIn("bg-dexopt-job ended with exit 1", err)
+        self.assertEqual(self.device().backend, "remote-kvm")
 
     def test_a_snapshot_on_a_remote_device_is_refused_before_anything_starts(self):               # Task 14: the live run, `adb emu avd snapshot list` -> could not connect to TCP port 5554
         recorded = (FIXTURES / "android/live/emu-snapshot-list.txt").read_text(encoding="utf-8")
