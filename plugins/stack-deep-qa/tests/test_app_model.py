@@ -815,6 +815,11 @@ class Android(unittest.TestCase):
         r = self.cli("import-hierarchy", "--file", str(DUMP), "--screen", "Home")          # the same screen, seen on a device
         self.assertEqual(self.nodes()["android:/Home"]["source"], "both")
 
+    def test_the_recorded_output_of_the_pinned_ast_grep_gives_the_four_literal_screen_names(self):          # Task 14, round 1: ast-grep 0.51.3 on a file with 4 literal names, a variable, a template and another element
+        r = self.cli("import-astgrep", str(FIX / "astgrep/live/react-navigation.jsonl"))
+        self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"added": 4, "updated": 0, "skipped": 0}), r.stderr)
+        self.assertEqual(sorted(self.nodes()), ["android:/Bare", "android:/Details", "android:/Home", "android:/Settings"])
+
     def test_the_react_navigation_rule_is_a_screen_name_attribute_of_a_screen_element(self):
         rule_file = DEEPQA.parent / "assets/ast-grep/react-navigation.yml"
         doc = scope_yaml.loads(rule_file.read_text())
