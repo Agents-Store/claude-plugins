@@ -316,6 +316,61 @@ class Images(Base):
         self.assertEqual(self.kept(self.candidates()), [])
 
 
+class Purge(Base):
+    """`purge_images`: what a typed flow's run left on disk. Default deny: no sidecar, no picture."""
+    SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".mp4", ".mov")
+
+    def plant(self):
+        for sub, flows in (("artifacts", ("login", "checkout", "unlisted")), ("debug", ("",))):
+            for flow in flows:
+                for name in ("shot.png", "shot.JPG", "shot.jpeg", "a.gif", "a.webp", "rec/v.mp4", "rec/v.mov", "log.txt"):
+                    self.write("/".join(p for p in (sub, flow, name) if p), b"data", binary=True)
+
+    def pictures(self):
+        return sorted(str(p.relative_to(self.folder)) for p in self.folder.rglob("*")
+                      if p.is_file() and p.suffix.lower() in self.SUFFIXES and str(p.relative_to(self.folder)).startswith(("artifacts/", "debug/")))
+
+    def test_the_pictures_of_a_typed_flow_and_of_an_unlisted_one_are_deleted_and_a_clean_flows_are_kept(self):
+        self.plant()
+        before = len(self.pictures())
+        self.sidecar({"login": True, "checkout": False})
+        deleted = mobile_results.purge_images(self.folder)
+        kept = self.pictures()
+        self.assertEqual(sorted({n.split("/")[1] for n in kept}), ["checkout"])               # the typed flow, the unlisted one and debug/ (a flow typed) are gone
+        self.assertEqual(deleted, before - len(kept))
+        self.assertTrue((self.folder / "artifacts/login/log.txt").is_file())                    # only pictures and recordings are deleted
+        self.assertEqual(mobile_results.purge_images(self.folder), 0)
+
+    def test_without_a_typed_flow_debug_pictures_stay_and_a_missing_or_bad_sidecar_deletes_everything(self):
+        self.plant()
+        self.sidecar({"login": False, "checkout": False})
+        mobile_results.purge_images(self.folder)
+        kept = self.pictures()
+        self.assertEqual(sorted({n.split("/")[1] for n in kept if n.startswith("artifacts/")}), ["checkout", "login"])
+        self.assertEqual(len([n for n in kept if n.startswith("debug/")]), 7)
+        for broken in (None, "not json", json.dumps({"schema": "x", "flows": {}}), json.dumps({"schema": "deep-qa/maestro-typed@1", "flows": {"login": "no"}})):
+            self.plant()
+            if broken is None:
+                (self.folder / "typed.json").unlink()
+            else:
+                self.write("typed.json", broken)
+            mobile_results.purge_images(self.folder)
+            self.assertEqual(self.pictures(), [], broken)
+
+    def test_a_link_is_removed_and_never_followed_and_a_linked_artifacts_folder_is_left_alone(self):
+        outside = make_project(self, {"keep.png": "x", "elsewhere/a.png": "x"})
+        self.sidecar({"login": True})
+        self.write("artifacts/login/a.txt", "x")
+        (self.folder / "artifacts/login/link.png").symlink_to(outside / "keep.png")
+        mobile_results.purge_images(self.folder)
+        self.assertFalse((self.folder / "artifacts/login/link.png").is_symlink())
+        self.assertTrue((outside / "keep.png").is_file())
+        shutil.rmtree(str(self.folder / "artifacts"))
+        (self.folder / "artifacts").symlink_to(outside / "elsewhere")
+        mobile_results.purge_images(self.folder)
+        self.assertTrue((outside / "elsewhere/a.png").is_file())
+
+
 class Hostile(Base):
     def test_hostile_report_is_bounded(self):
         cases = {

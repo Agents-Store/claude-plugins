@@ -12,7 +12,8 @@ any value disables it), and no flag of it that sends a screenshot to a cloud is 
 - `check` and `test` first read every flow (`check_flow`): through the pinned yq as two YAML documents, a header and its commands. The header's `appId` is the
   scope's app, its `name` is the file's stem, the commands are a closed list, and `runScript`, `evalScript`, every `*WithAI`, an `openLink` outside the scope, a
   `runFlow` outside the flow's folder, any `${...}` that is not a `${MAESTRO_<NAME>}` variable, and an `appId` of another app are refused. A flow that puts a role
-  variable into `inputText` has typed a role value: its images are never kept (`typed.json`, read by `mobile_results.py`).
+  variable into `inputText` has typed a role value: its images are deleted after the run and never kept as evidence (`typed.json`, read by `mobile_results.py`).
+- `test` reads every flow file once (regular files only, no link) and runs Maestro on a checked private copy of them in `<out>/flows/` (`Snapshot`).
 - `test` runs `maestro --device S test --format junit --output <out>/report.xml --test-output-dir <out>/artifacts --debug-output <out>/debug FLOW` into
   `runs/<run>/mobile/maestro/<n>/`, then captures `adb logcat -d` (masked, bounded) and writes the ledger note of scanner `maestro`. A role's values reach Maestro
   only as `MAESTRO_<NAME>` environment variables (`role_env`), never in a command line. `--dry-run` prints the guarded commands and runs none.
@@ -27,10 +28,13 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import secrets
+import shutil
+import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,6 +66,7 @@ SURFACE = "android"
 TOOL = "maestro"
 DRY_SCHEMA = "deep-qa/maestro-dry-run@1"
 FOLDER = ("mobile", "maestro")
+FLOWS_COPY = "flows"                      # the checked copy of the flows that a run executes, inside its output folder
 TEST_TIMEOUT_S = 1800.0
 INSTALL_TIMEOUT_S = 300.0
 LOGCAT_TIMEOUT_S = 120.0
@@ -183,9 +188,10 @@ def _flow_file(raw: object, folder: Path, ctx: Context) -> Path:
     if not isinstance(raw, str) or not raw or "${" in raw or raw.startswith(("/", "~")) or "\\" in raw or "\x00" in raw \
             or any(part in ("", "..") for part in raw.split("/")) or not raw.lower().endswith(_FLOW_SUFFIXES):
         raise Refused("runFlow names a file that is not a plain relative path of a .yaml or .yml file")
-    real = os.path.realpath(str(folder / raw))
-    if not (real == ctx.top or real.startswith(ctx.top + os.sep)):
-        raise Refused("runFlow names a file outside the flow's folder (a link that leads out counts)")
+    lexical = os.path.normpath(str(folder / raw))
+    real = os.path.realpath(lexical)
+    if not (real == ctx.top or real.startswith(ctx.top + os.sep)) or real != lexical:
+        raise Refused("runFlow names a file outside the flow's folder, or through a link: a subflow is a regular file of that folder")
     path = Path(real)
     if not path.is_file():
         raise Refused("runFlow names a file that does not exist: %s" % plain_text(raw, 80))
@@ -260,7 +266,12 @@ def _check_commands(items: object, folder: Path, ctx: Context, depth: int) -> bo
             typed = _nested(name, argument, folder, ctx, depth) or typed
         if name in TYPING_COMMANDS and any(_ANY_ROLE_REFERENCE.search(text) for text in _texts(argument)):
             typed = True
-        rest = {k: v for k, v in argument.items() if k != "commands"} if isinstance(argument, dict) else argument
+        if name in NESTED_KEYS:
+            rest = {k: v for k, v in argument.items() if k != "commands"} if isinstance(argument, dict) else argument      # the nested commands were judged one by one
+        elif isinstance(argument, dict) and "commands" in argument:
+            raise Refused("the command %s has the key commands, which only runFlow, repeat and retry take" % name)
+        else:
+            rest = argument
         _check_all_texts(rest, "the command %s" % name)
     return typed
 
@@ -304,6 +315,8 @@ def check_flow(path: Path, *, root: Path, run_id: str, app: str, scope: Any,
     stem = path.stem
     if path.suffix.lower() not in _FLOW_SUFFIXES or paths.FLOW_RE.fullmatch(stem) is None:
         raise Refused("a flow file is <name>.yaml or <name>.yml, its name lower-case letters, digits, '.', '_' and '-' only: %s" % plain_text(path.name, 60))
+    if path.is_symlink():
+        raise Refused("a flow file is a regular file, not a link")
     reader = read if read is not None else _yaml_reader(run_id)
     real = Path(os.path.realpath(str(path)))
     ctx = Context(app, scope, reader, os.path.realpath(str(real.parent)))
@@ -328,6 +341,74 @@ def _yaml_reader(run_id: str) -> Callable[[Path], List[object]]:
             raise Refused("a flow file cannot be read: %s" % plain_text(path.name, 60)) from None
         return found if isinstance(found, list) else [found]
     return read
+
+
+def _read_regular(top: Path, path: Path) -> bytes:
+    """The bytes of a flow file, read once: below `top` with no link on the way, opened without following a link, a regular file of at most `FLOW_LIMIT` bytes."""
+    try:
+        relative = path.relative_to(top)
+        here = top
+        for part in relative.parts:
+            here = here / part
+            if stat.S_ISLNK(os.lstat(str(here)).st_mode):
+                raise Refused("%s is a link: a flow is a regular file" % plain_text(str(relative), 80))
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError):
+        raise Refused("a flow file cannot be read as a regular file: %s" % plain_text(path.name, 60)) from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > FLOW_LIMIT:
+            raise Refused("a flow file is a regular file of at most %d bytes: %s" % (FLOW_LIMIT, plain_text(path.name, 60)))
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read(FLOW_LIMIT + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+class Snapshot:
+    """The flows a run executes: each file (and each subflow) is read once, checked, and written with the same relative layout into a fresh private folder, and Maestro
+    is run on that copy. What was judged is what runs: a link that appears later, or an edit made after the check, changes nothing. `verify` compares the copy with
+    what was read just before the run."""
+
+    def __init__(self, run_id: str, src: Path, dst: Path) -> None:
+        self.src, self.dst, self.digests = src, dst, {}                       # type: ignore[var-annotated]
+        self.parse = _yaml_reader(run_id)
+
+    def read(self, path: Path) -> List[object]:
+        data = _read_regular(self.src, path)
+        relative = path.relative_to(self.src)
+        digest = hashlib.sha256(data).hexdigest()
+        target = self.dst / relative
+        if self.digests.get(str(relative), digest) != digest:
+            raise Stop(5, "%s changed while it was being checked" % plain_text(str(relative), 80))
+        if str(relative) not in self.digests:
+            folder = self.dst
+            for part in relative.parts[:-1]:
+                folder = folder / part
+                try:
+                    os.mkdir(str(folder), 0o700)
+                except FileExistsError:
+                    pass
+            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            self.digests[str(relative)] = digest
+        return self.parse(target)
+
+    def verify(self) -> None:
+        """Stop 5 unless every file of the copy is still what was read, and the copy holds nothing else."""
+        found = {}
+        for here, dirs, files in os.walk(str(self.dst), followlinks=False):
+            for name in files + [d for d in dirs if os.path.islink(os.path.join(here, d))]:
+                found[os.path.relpath(os.path.join(here, name), str(self.dst))] = os.path.join(here, name)
+        try:
+            same = set(found) == set(self.digests) and all(hashlib.sha256(Path(found[k]).read_bytes()).hexdigest() == v for k, v in self.digests.items())
+        except OSError:
+            same = False
+        if not same:
+            raise Stop(5, "the copy of the flows changed after it was checked: nothing was run")
 
 
 # ---------------------------------------------------------------- the role's values and Maestro's environment
@@ -496,22 +577,28 @@ def _flow_files(root: Path, value: str) -> Tuple[List[Path], Path]:
         names = sorted(n for n in os.listdir(str(target)) if n.lower().endswith(_FLOW_SUFFIXES))
         if any(n.lower() in _CONFIG_NAMES for n in names):
             raise Stop(4, "the folder holds a config.yaml: a workspace configuration can run hooks and scripts, so a folder of flows is run without one")
-        files = [target / n for n in names if (target / n).is_file() and not (target / n).is_symlink()]
+        for n in names:                                              # Maestro runs every such entry of the folder: each must be a plain file that is read here
+            if not stat.S_ISREG(os.lstat(str(target / n)).st_mode):
+                raise Stop(4, "the folder holds %s, which is not a regular file (a link or a folder): a flow is a regular file" % plain_text(n, 60))
+        files = [target / n for n in names]
         if not files:
             raise Stop(2, "--flow names a folder with no .yaml or .yml flow in it")
         if len(files) > MAX_FLOWS:
             raise Stop(2, "--flow names a folder of more than %d flows" % MAX_FLOWS)
         return files, target
     single = cmdkit.file_arg(root, value, "--flow", FLOW_LIMIT)
+    if os.path.islink(str(base / value)):
+        raise Stop(4, "--flow is a link: a flow is a regular file")
     return [single], single
 
 
-def _check_flows(root: Path, run_id: str, files: Sequence[Path], scope: Any, app: str) -> Tuple[List[FlowResult], Dict[str, bool]]:
+def _check_flows(root: Path, run_id: str, files: Sequence[Path], scope: Any, app: str,
+                 read: Optional[Callable[[Path], List[object]]] = None) -> Tuple[List[FlowResult], Dict[str, bool]]:
     results: List[FlowResult] = []
     typed: Dict[str, bool] = {}
     for path in files:
         try:
-            result = check_flow(path, root=root, run_id=run_id, app=app, scope=scope)
+            result = check_flow(path, root=root, run_id=run_id, app=app, scope=scope, read=read)
         except Refused as exc:
             raise Stop(4, "%s: %s" % (plain_text(path.name, 60), exc))
         if result.name in typed:
@@ -524,7 +611,10 @@ def _check_flows(root: Path, run_id: str, files: Sequence[Path], scope: Any, app
 def cmd_check(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     cmdkit.need_run(root, args.run)
     app = build_app.resolve_app(root, args.run, None)                      # the device's app, else the scope's one Android app: a flow can be checked before an emulator starts
-    results, _typed = _check_flows(root, args.run, [cmdkit.file_arg(root, args.flow, "--flow", FLOW_LIMIT)], cmdkit.need_scope(root), app)
+    files, _flow = _flow_files(root, args.flow)
+    if len(files) != 1 or not files[0].is_file() or Path(args.flow).suffix.lower() not in _FLOW_SUFFIXES:
+        raise Stop(2, "--flow is one flow file")
+    results, _typed = _check_flows(root, args.run, files, cmdkit.need_scope(root), app)
     sys.stdout.write(json.dumps({"flow": results[0].name, "typed_role": results[0].typed, "files": results[0].files}) + "\n")
     return 0
 
@@ -567,16 +657,29 @@ def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     scope, app = cmdkit.need_scope(root), dev.app
     values = role_env(scope, args.role, environ) if args.role else {}
     files, flow = _flow_files(root, args.flow)
-    results, typed = _check_flows(root, args.run, files, scope, app)
     maestro = maestro_path(lock, environ, args.dry_run)
     env = maestro_env(lock, environ, values)
+    src = flow if flow.is_dir() else flow.parent
     _n, out = cmdkit.out_dir(run_dir.joinpath(*FOLDER), create=not args.dry_run)
-    command = test_argv(maestro, dev, out, flow, tags)
-    guarded = common.guarded(root, "app:" + dev.app, "mutate", args.run, SURFACE, TEST_TIMEOUT_S, command)
+    copy = out / FLOWS_COPY
+    shown = copy if flow.is_dir() else copy / flow.name
     if args.dry_run:
+        _check_flows(root, args.run, files, scope, app)
+        command = test_argv(maestro, dev, out, shown, tags)
+        guarded = common.guarded(root, "app:" + dev.app, "mutate", args.run, SURFACE, TEST_TIMEOUT_S, command)
         return _dry([guarded, adbtool.guarded(root, args.run, dev, LOGCAT_ARGS, timeout=LOGCAT_TIMEOUT_S)])
-    _need_tunnel(dev)
     os.chmod(str(out), 0o700)
+    os.mkdir(str(copy), 0o700)
+    snapshot = Snapshot(args.run, src, copy)
+    try:
+        results, typed = _check_flows(root, args.run, files, scope, app, snapshot.read)
+        _need_tunnel(dev)
+        snapshot.verify()                                                  # last thing before the run: the copy is what was read
+    except BaseException:
+        shutil.rmtree(str(out), ignore_errors=True)                       # nothing ran: the folder only holds what was copied
+        raise
+    command = test_argv(maestro, dev, out, shown, tags)
+    guarded = common.guarded(root, "app:" + dev.app, "mutate", args.run, SURFACE, TEST_TIMEOUT_S, command)
     write_json_atomic(out / mobile_results.TYPED_FILE, {"schema": mobile_results.TYPED_SCHEMA, "flows": typed})
     raw = out / ".run.raw"
     started = CLOCK()
@@ -585,6 +688,7 @@ def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         text = build_app.read_tail(raw, LOG_LIMIT)
     finally:
         _remove(raw)
+        mobile_results.purge_images(out)                                  # a picture of a flow that typed a role value is not kept on disk either
     seconds = round(CLOCK() - started, 1)
     taken = _capture_logcat(root, args.run, dev, lock, environ, out)
     report = out / mobile_results.REPORT_FILE

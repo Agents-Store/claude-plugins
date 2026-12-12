@@ -76,6 +76,7 @@ FAILED_STATUSES = ("ERROR", "FAILED", "FAILURE")
 PASSED_STATUSES = ("SUCCESS", "PASSED")
 PROBLEM_TAGS = ("failure", "error", "skipped")
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg")
+PURGE_SUFFIXES = IMAGE_SUFFIXES + (".gif", ".webp", ".mp4", ".mov")        # pictures and recordings: none can be scrubbed by text
 MAX_DEPTH_DIRS = 4
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -602,6 +603,42 @@ def logcat_fatals(text: str, package: str) -> List[Dict[str, str]]:
         exception = next((m.group(0) for ln in block[1:] for m in [_EXCEPTION.search(ln)] if m), block[1] if len(block) > 1 else message)
         found.append({"exception": exception, "text": "\n".join(block)})
     return found
+
+
+def purge_images(folder: Path) -> int:
+    """Delete the pictures and recordings (png, jpg, jpeg, gif, webp, mp4, mov) that a run left under `artifacts/` and `debug/` and that may show a typed role value:
+    those of a flow `typed.json` lists as typed, and every one when `typed.json` is missing or unreadable (default deny). A picture under `artifacts/` is kept only
+    when a folder on its way is named for a flow the sidecar lists as clean; `debug/` has no flow folders, so its pictures are kept only when no flow typed a role value.
+    A link is removed, never followed. Returns how many files were deleted."""
+    folder = Path(folder)
+    try:
+        document = _dict(_json(folder / TYPED_FILE, folder))
+        flows = _dict(document.get("flows"))
+        valid = document.get("schema") == TYPED_SCHEMA and all(isinstance(v, bool) for v in flows.values())
+    except _Skip:
+        valid, flows = False, {}
+    clean = {n for n, v in flows.items() if v is False} if valid else set()
+    typed = {n for n, v in flows.items() if v is True} if valid else set()
+    deleted = 0
+    for sub in ("artifacts", "debug"):
+        base = folder / sub
+        try:
+            if stat.S_ISLNK(os.lstat(str(base)).st_mode):
+                continue
+        except OSError:
+            continue
+        for here, _dirs, files in os.walk(str(base), followlinks=False):
+            parts = set(Path(here).relative_to(base).parts)
+            keep = valid and ((not typed) if sub == "debug" else bool(parts & clean) and not parts & typed)
+            for name in files:
+                if keep or not name.lower().endswith(PURGE_SUFFIXES):
+                    continue
+                try:
+                    os.unlink(os.path.join(here, name))
+                    deleted += 1
+                except OSError:
+                    pass
+    return deleted
 
 
 def candidates(folder: Path, *, run_dir: Path) -> dict:

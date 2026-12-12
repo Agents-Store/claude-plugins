@@ -42,6 +42,9 @@ refuses everything outside this list.
   `true:` expression, and a folder with a `config.yaml`.
 - `runFlow` (or `file:` of `repeat` and `retry`) names a plain relative `.yaml` or `.yml` file inside the folder of the flow, links followed. That file is read and judged
   like the flow itself, and so are the files it runs, up to 50 files and 2000 commands.
+- A flow and every subflow is read once, as a regular file (a link, on the file or on the way, is refused; a folder with a `.yaml` or `.yml` entry that is not a regular file is exit 4),
+  checked, and written with the same layout into `<out>/flows/` (mode 0700). Maestro runs that copy, so an edit or a new link made after the check changes nothing, and a copy that
+  differs from what was read is exit 5. `commands:` is a key of `runFlow`, `repeat` and `retry` only; any other command with it is refused.
 - A `${...}` is allowed only as a role variable, `${MAESTRO_<NAME>}`. Any other `${...}` is a JavaScript expression that Maestro would evaluate here, and is refused
   in every string of the flow.
 
@@ -53,7 +56,8 @@ scope names and reach Maestro only through its environment: never `-e` (a value 
 Maestro's own switches (`cli_*`, `disable_*`, `driver_*`) is refused.
 
 A flow that puts a role variable into `inputText` has typed a role value. Its screenshots cannot be scrubbed by text, so none is kept: `maestro_cmd.py test`
-writes `typed.json` next to the report, and `mobile_results.py` keeps images only for a flow the file lists as clean (no file means no image). Everything else
+writes `typed.json` next to the report, and `mobile_results.py` keeps images only for a flow the file lists as clean (no file means no image). After the run every picture and recording (png, jpg, jpeg, gif, webp, mp4, mov) under `artifacts/` of a flow that typed a role value is deleted, and so is every one under `debug/` when any flow typed one;
+with no `typed.json` all of them go. Everything else
 Maestro wrote is cleaned of the role and target values after the run, and the run's output is masked before it is written.
 
 ## The Maestro process
