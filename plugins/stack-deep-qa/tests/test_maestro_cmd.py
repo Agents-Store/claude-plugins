@@ -538,6 +538,110 @@ class Flows(Base):
         self.assertEqual(self.main("test", "--run", self.run_id, "--flow", "flows", "--dry-run")[0], 4)       # checkout.yaml is named login
 
 
+# ---------------------------------------------------------------- deep links: openLink with the scheme of the app's own manifest
+
+REFUSED_SCHEMES = ("intent", "market", "tel", "sms", "mailto", "file", "content", "javascript")
+
+
+class DeepLinks(Base):
+    def import_manifest(self, text=None, package=None):
+        app_model.import_manifest(self.root, text if text is not None else android_manifest(), "AndroidManifest.xml", package)
+
+    def link(self, link, key="link"):
+        """Check `flows/login.yaml` holding one `openLink` of `link`, through `check_flow` (which reads the app model of the project)."""
+        self.fake.docs["login.yaml"] = flow_docs(commands=["launchApp", {"openLink": {key: link} if key else link}])
+        return maestro_cmd.check_flow(self.root / "flows/login.yaml", root=self.root, run_id=self.run_id, app=APP, scope=qa_guard.need_scope(self.root))
+
+    def refused(self, link, word=None):
+        with self.assertRaises(Refused, msg=link) as raised:
+            self.link(link)
+        if word:
+            self.assertIn(word, str(raised.exception))
+
+    def test_a_scheme_a_manifest_filter_of_the_app_takes_is_allowed(self):
+        self.import_manifest()
+        for link in ("demoshop://orders/42", "demoshop://cart", "demoshop://cart?x=1#top", "DEMOSHOP://Orders", "demopay://anything/else", "demopay:pay",
+                     "demopay://x"):
+            self.assertEqual(self.link(link).name, "login", link)
+        self.assertEqual(self.link("demoshop://orders", key=None).name, "login")                   # the plain-string form of the command
+        self.assertEqual(self.link("https://shop.example.test/cart").name, "login")                # an http(s) link is judged by the scope, as before
+
+    def test_a_scheme_no_filter_declares_is_refused(self):
+        self.import_manifest()
+        for link in ("othershop://orders", "demoshop2://orders", "demo://orders", "demoshop-pay://x", "ftp://shop.example.test/x", "ws://shop.example.test"):
+            self.refused(link, "deep-link")
+
+    def test_a_host_the_filter_does_not_name_is_refused(self):
+        self.import_manifest()
+        for link in ("demoshop://admin/users", "demoshop://orders.evil.example.test/x", "demoshop://", "demoshop:orders", "demoshop://evil@admin/x",
+                     "demoshop://orders:80@evil/x"):
+            self.refused(link, "host")
+        self.assertEqual(self.link("demoshop://evil@orders/x").name, "login")                      # the host Android reads is the one after the @
+
+    def test_a_wildcard_host_of_a_filter_takes_its_subdomains_only(self):
+        self.import_manifest(small_manifest('<activity android:name=".A" android:exported="true"><intent-filter><action android:name="android.intent.action.VIEW"/>'
+                                            '<data android:scheme="wild" android:host="*.example.test"/></intent-filter></activity>'))
+        self.assertEqual(self.link("wild://shop.example.test/x").name, "login")
+        self.assertEqual(self.link("wild://a.b.example.test/x").name, "login")
+        for link in ("wild://example.test/x", "wild://evilexample.test/x", "wild://shop.example.test.evil.example.org/x"):
+            self.refused(link, "host")
+
+    def test_the_schemes_that_leave_the_app_are_refused_even_when_a_manifest_declares_them(self):
+        declared = "".join('<data android:scheme="%s"/>' % scheme for scheme in REFUSED_SCHEMES)
+        self.import_manifest(small_manifest('<activity android:name=".A" android:exported="true"><intent-filter><action android:name="android.intent.action.VIEW"/>%s'
+                                            '</intent-filter></activity>' % declared))
+        self.assertEqual(app_model.deep_links(app_model.load(self.root), APP), sorted((scheme, None) for scheme in REFUSED_SCHEMES))
+        for link in ("intent:#Intent;scheme=demoshop;end", "intent://scan/#Intent;scheme=zxing;end", "market://details?id=com.example.other", "tel:+15550100",
+                     "sms:+15550100?body=hi", "mailto:jane@example.test", "file:///sdcard/x", "content://com.example.provider/x", "javascript:alert(1)",
+                     "INTENT:#Intent;end", "Tel:+15550100", "JavaScript:alert(1)"):
+            self.refused(link, "scheme")
+
+    def test_without_an_imported_manifest_a_custom_scheme_stays_refused(self):
+        for link in ("demoshop://orders", "demopay:pay", "myapp://x"):
+            self.refused(link, "import-android-manifest")
+        self.assertEqual(self.link("https://shop.example.test/cart").name, "login")
+        self.import_manifest()
+        self.assertEqual(self.link("demoshop://orders").name, "login")
+        (self.root / ".deep-qa/app-model.json").write_text("{not json", encoding="utf-8")         # a model that cannot be read is no manifest
+        self.refused("demoshop://orders", "import-android-manifest")
+
+    def test_the_manifest_of_another_package_gives_this_app_no_deep_link(self):
+        self.import_manifest(android_manifest().replace("com.example.shop", OTHER))
+        self.refused("demoshop://orders", "import-android-manifest")
+        self.assertEqual(app_model.deep_links(app_model.load(self.root), OTHER)[0][0], "demopay")
+
+    def test_a_link_with_a_variable_a_space_or_a_control_character_is_refused(self):
+        self.import_manifest()
+        for link in ("demoshop://orders/${MAESTRO_X}", "demoshop://orders/ x", " demoshop://orders", "demoshop://orders/\n", "demoshop://orders\x00",
+                     "demoshop://[::1", "://orders", "1demoshop://orders", ""):
+            self.refused(link)
+        with self.assertRaises(Refused):
+            self.link(["demoshop://orders"], key=None)
+        with self.assertRaises(Refused):
+            maestro_cmd.check_documents(flow_docs(commands=[{"openLink": {"link": 7}}]), self.context(), stem="login", folder=self.root / "flows")
+
+    def test_a_subflow_is_judged_by_the_same_links(self):
+        self.import_manifest()
+        self.write_flow("flows/links.yaml", [["launchApp", {"openLink": "demoshop://cart"}]])
+        self.fake.docs["login.yaml"] = flow_docs(commands=[{"runFlow": "links.yaml"}])
+        self.assertEqual(maestro_cmd.check_flow(self.root / "flows/login.yaml", root=self.root, run_id=self.run_id, app=APP,
+                                                scope=qa_guard.need_scope(self.root)).files, ["links.yaml", "login.yaml"])
+        self.fake.docs["links.yaml"] = [["launchApp", {"openLink": "othershop://cart"}]]
+        with self.assertRaises(Refused):
+            maestro_cmd.check_flow(self.root / "flows/login.yaml", root=self.root, run_id=self.run_id, app=APP, scope=qa_guard.need_scope(self.root))
+
+    def test_the_result_names_the_subflows_below_the_flows_folder(self):                    # codify copies them with the flow
+        self.write_flow("flows/helper.yaml", [["back"]])
+        self.write_flow("flows/sub/enter.yaml", [["back"]])
+        self.fake.docs["login.yaml"] = flow_docs(commands=[{"runFlow": "helper.yaml"}, {"runFlow": {"file": "sub/enter.yaml"}}, {"runFlow": "helper.yaml"}])
+        result = maestro_cmd.check_flow(self.root / "flows/login.yaml", root=self.root, run_id=self.run_id, app=APP, scope=qa_guard.need_scope(self.root))
+        self.assertEqual(result.subflows, ["helper.yaml", "sub/enter.yaml"])
+        self.assertEqual(result.files, ["enter.yaml", "helper.yaml", "login.yaml"])
+        self.fake.docs["login.yaml"] = flow_docs()
+        self.assertEqual(maestro_cmd.check_flow(self.root / "flows/login.yaml", root=self.root, run_id=self.run_id, app=APP,
+                                                scope=qa_guard.need_scope(self.root)).subflows, [])
+
+
 # ---------------------------------------------------------------- the flows that run are the flows that were checked
 
 class Snapshots(Base):

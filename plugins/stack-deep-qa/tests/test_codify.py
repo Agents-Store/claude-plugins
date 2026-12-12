@@ -5,11 +5,14 @@ import io
 import json
 import os
 import stat
+import shutil
 import subprocess
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
 import codify
+import maestro_cmd
+from scope import draft_text
 
 RUN = "20261204-101500-abcd"
 GIT_ENV = {"GIT_AUTHOR_NAME": "qa", "GIT_AUTHOR_EMAIL": "qa@example.test",
@@ -417,6 +420,281 @@ class Codify(unittest.TestCase):
         self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0)
         self.assertEqual(git(self.root, "show", "deep-qa/%s:package.json" % RUN), "{}\n")
         self.assertNotIn("package.json", self.committed())
+
+
+# ---------------------------------------------------------------- Maestro flows
+
+APP = "com.example.shop"
+OTHER_APP = "com.example.other"
+SECRET_VALUE = "Pw-demo-ZZ-4471-secret"
+MOBILE_SCOPE = draft_text({"project": "acme-shop", "surfaces": [{"surface": "android", "path": "apps/mobile", "ids": {"android": APP}},
+                                                                  {"surface": "ios", "path": "apps/mobile", "ids": {"ios": APP}}]}).replace(
+    "roles: []", "roles:\n  - name: alice\n    username: ${DEEP_QA_ALICE_USER}\n    password: ${DEEP_QA_ALICE_PASSWORD}")
+ANDROID_ONLY_SCOPE = draft_text({"project": "acme-shop", "surfaces": [{"surface": "android", "path": "apps/mobile", "ids": {"android": APP}}]})
+LOGIN = "appId: %s\nname: login\ntags: [smoke]\n---\n- launchApp\n- tapOn: Sign in\n- inputText: ${MAESTRO_PASSWORD}\n- assertVisible: Welcome\n" % APP
+CHECKOUT = "appId: %s\nname: checkout\n---\n- launchApp\n- runFlow: helpers/enter.yaml\n- assertVisible: Thank you\n" % APP
+ENTER = "- tapOn: Cart\n- tapOn: Buy\n"
+LEGACY = "appId: %s\nname: legacy\n---\n- launchApp\n- runScript: setup.js\n" % APP
+
+
+def doc(name, *commands, app=APP):
+    return [{"appId": app, "name": name}, list(commands)]
+
+
+def junit(**statuses):
+    cases = "".join('<testcase id="%s" name="%s" classname="%s" time="1" status="%s">%s</testcase>' % (
+        name, name, name, status, "<failure>Assertion is false</failure>" if status == "ERROR" else "") for name, status in statuses.items())
+    return '<?xml version="1.0" encoding="UTF-8"?><testsuites><testsuite name="Test Suite" tests="1">%s</testsuite></testsuites>' % cases
+
+
+class Maestro(unittest.TestCase):
+    """The passed Maestro flows of a run become `.maestro/deep-qa/<name>.yaml`; no Maestro, adb or yq runs (`codify.FLOW_READ` is the reader)."""
+
+    def setUp(self):
+        self.root = make_project(self, {"package.json": "{}\n", ".deep-qa/.gitignore": "*\n!.gitignore\n!scope.yml\n", ".deep-qa/scope.yml": MOBILE_SCOPE})
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "init")
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        self.docs = {}
+        for name, text, docs in (("login", LOGIN, doc("login", "launchApp", {"tapOn": "Sign in"}, {"inputText": "${MAESTRO_PASSWORD}"}, {"assertVisible": "Welcome"})),
+                                 ("checkout", CHECKOUT, doc("checkout", "launchApp", {"runFlow": "helpers/enter.yaml"}, {"assertVisible": "Thank you"})),
+                                 ("legacy", LEGACY, doc("legacy", "launchApp", {"runScript": "setup.js"}))):
+            self.flow_file(name, text, docs)
+        self.flow_file("helpers/enter", ENTER, [[{"tapOn": "Cart"}, {"tapOn": "Buy"}]])
+        self.flows = [self.flow(name, spec="mobile/flows/%s.yaml" % name) for name in ("login", "checkout", "legacy")]
+        self.write_flows()
+        self.report(1, login="SUCCESS", checkout="SUCCESS", legacy="SUCCESS")
+        self.calls = []
+        self.out = self.err = ""
+        for patch in (mock.patch.object(codify, "FLOW_READ", lambda path: self.docs[path.name]),
+                      mock.patch.dict(os.environ, {"DEEP_QA_ALICE_USER": "alice-demo-user-name", "DEEP_QA_ALICE_PASSWORD": SECRET_VALUE})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def flow_file(self, name, text, docs):
+        path = self.run_dir / "mobile/flows" / (name + ".yaml")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        self.docs[path.name] = docs
+
+    def flow(self, name, surface="android", spec=None, status="passed"):
+        return {"id": name, "surface": surface, "role": "guest", "risk": [], "class": "mutate", "title": name, "steps": [], "status": status,
+                "result": None, "spec": spec}
+
+    def write_flows(self):
+        (self.run_dir / "flows.json").write_text(json.dumps({"schema": "deep-qa/flows@1", "flows": self.flows}))
+
+    def report(self, number, raw=None, **statuses):
+        folder = self.run_dir / "mobile/maestro" / str(number)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "report.xml").write_text(raw if raw is not None else junit(**statuses))
+
+    def main(self, *args, guard_code=0):
+        real = codify.RUNNER
+
+        def spy(argv, **kw):
+            self.calls.append(list(argv))
+            return (guard_code, "", "") if any(str(a).endswith("qa_guard.py") for a in argv) else real(argv, **kw)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(codify, "RUNNER", spy), mock.patch.dict(os.environ, GIT_ENV), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = codify.main(["--root", str(self.root), *args])
+        self.out, self.err = out.getvalue(), err.getvalue()
+        return code
+
+    def dsts(self):
+        return sorted(f["dst"] for f in codify.plan(self.root, RUN)["files"])
+
+    def branch_exists(self):
+        return bool(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())
+
+    def test_codify_writes_only_passed_maestro_flows(self):                 # a failed case is not copied
+        self.report(1, login="SUCCESS", checkout="ERROR", legacy="SUCCESS")
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(sorted(f["dst"] for f in plan["files"]), [".maestro/deep-qa/login.yaml"])      # checkout failed, legacy was refused, nothing else ran
+        self.assertEqual([r["flow"] for r in plan["refused"]], ["legacy"])
+        self.assertIn("runScript", plan["refused"][0]["reason"])                  # the plan says why
+        self.assertEqual(plan["dev_dependencies"], {})                           # a Maestro flow has no dev dependency
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split()), [".maestro/deep-qa/login.yaml"])
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:package.json" % RUN), "{}\n")
+        notes = [c for c in self.calls if "test.generated" in c]
+        self.assertEqual([(c[c.index("--surface") + 1], json.loads(c[c.index("--detail") + 1])["path"]) for c in notes], [("android", ".maestro/deep-qa/login.yaml")])
+
+    def test_a_case_that_did_not_pass_is_never_copied(self):                  # PF-C20
+        for status in ("ERROR", "FAILED", "WARNING", "SKIPPED", ""):
+            self.report(1, login=status)
+            self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts(), status)
+        self.report(1, raw=junit(login="SUCCESS").replace("</testcase>", "<skipped/></testcase>"))
+        self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts())
+        self.report(1, raw=junit(login="SUCCESS").replace("</testcase>", '</testcase><testcase name="login" status="ERROR"/>'))
+        self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts())          # one case of the name failed: the flow did
+        self.report(1, login="SUCCESS")
+        self.flows[0]["status"] = "failed"                                      # the report decides, not the agent's own status
+        self.write_flows()
+        self.assertIn(".maestro/deep-qa/login.yaml", self.dsts())
+
+    def test_the_newest_report_that_names_a_flow_decides(self):
+        self.report(2, login="ERROR")
+        self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts())
+        self.report(3, checkout="SUCCESS")                                      # a later run of another flow does not clear login
+        self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts())
+        self.assertIn(".maestro/deep-qa/checkout.yaml", self.dsts())
+        self.report(10, login="SUCCESS")                                        # 10 is newer than 9: numbers, not text
+        self.report(9, login="ERROR")
+        self.assertIn(".maestro/deep-qa/login.yaml", self.dsts())
+        self.flows.append(self.flow("ghost", spec="mobile/flows/ghost.yaml"))      # no report names it
+        self.write_flows()
+        self.flow_file("ghost", LOGIN.replace("login", "ghost"), doc("ghost", "launchApp"))
+        self.assertNotIn(".maestro/deep-qa/ghost.yaml", self.dsts())
+
+    def test_an_unreadable_newest_report_stops_the_search_and_a_missing_one_does_not(self):
+        self.report(2, raw="<testsuites><testcase")
+        plan = codify.plan(self.root, RUN)
+        self.assertNotIn(".maestro/deep-qa/login.yaml", [f["dst"] for f in plan["files"]])      # an older pass must not decide for it
+        self.assertGreaterEqual(plan["skipped"], 1)
+        self.report(2, raw=junit(login="SUCCESS"))
+        (self.run_dir / "mobile/maestro/3").mkdir()                              # a run that never reached its report names no flow
+        plan = codify.plan(self.root, RUN)
+        self.assertIn(".maestro/deep-qa/login.yaml", [f["dst"] for f in plan["files"]])
+        self.assertGreaterEqual(plan["skipped"], 1)
+        (self.run_dir / "mobile/maestro/latest").mkdir()                          # a folder that is no number is counted and ignored
+        self.assertGreaterEqual(codify.plan(self.root, RUN)["skipped"], 2)
+
+    def test_a_linked_or_hostile_report_is_not_read(self):
+        outside = self.root / "outside.xml"
+        outside.write_text(junit(login="SUCCESS", checkout="SUCCESS"))
+        (self.run_dir / "mobile/maestro/1/report.xml").unlink()
+        (self.run_dir / "mobile/maestro/1/report.xml").symlink_to(outside)
+        self.assertEqual(self.dsts(), [])
+        self.report(1, raw='<!DOCTYPE a [<!ENTITY x "y">]><testsuites><testsuite><testcase name="login" status="SUCCESS"/></testsuite></testsuites>')
+        self.assertEqual(self.dsts(), [])
+
+    def test_a_flow_that_fails_the_check_again_is_not_copied_and_the_plan_says_why(self):
+        self.docs["legacy.yaml"] = doc("legacy", "launchApp", {"openLink": "https://evil.example.org/x"})
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([(r["flow"], "outside the scope" in r["reason"]) for r in plan["refused"]], [("legacy", True)])
+        self.docs["legacy.yaml"] = doc("legacy", "launchApp", app=OTHER_APP)
+        self.assertIn("another app", codify.plan(self.root, RUN)["refused"][0]["reason"])
+        self.docs["legacy.yaml"] = doc("legacy", "launchApp", {"assertWithAI": {"assertion": "a cart"}})
+        self.assertIn("not allowed", codify.plan(self.root, RUN)["refused"][0]["reason"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)             # the refused flow does not stop the others
+        self.assertNotIn("legacy", self.out.split('"refused"')[0])
+        self.assertIn('"flow": "legacy"', self.out)
+
+    def test_a_deep_link_is_re_checked_against_the_manifest_of_the_project(self):
+        self.docs["legacy.yaml"] = doc("legacy", "launchApp", {"openLink": "demoshop://orders"})
+        self.assertEqual([r["flow"] for r in codify.plan(self.root, RUN)["refused"]], ["legacy"])
+        import app_model
+        app_model.import_manifest(self.root, android_manifest(), "AndroidManifest.xml")
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["refused"], [])
+        self.assertIn(".maestro/deep-qa/legacy.yaml", [f["dst"] for f in plan["files"]])
+
+    def test_the_subflows_of_a_flow_go_with_it(self):
+        self.assertEqual(self.dsts(), [".maestro/deep-qa/checkout.yaml", ".maestro/deep-qa/helpers/enter.yaml", ".maestro/deep-qa/login.yaml"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:.maestro/deep-qa/helpers/enter.yaml" % RUN), ENTER)
+        notes = [json.loads(c[c.index("--detail") + 1])["path"] for c in self.calls if "test.generated" in c]
+        self.assertEqual(sorted(notes), [".maestro/deep-qa/checkout.yaml", ".maestro/deep-qa/login.yaml"])      # a subflow is no test of its own
+
+    def test_codified_flow_keeps_app_id_and_holds_only_references_to_secrets(self):
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        text = git(self.root, "show", "deep-qa/%s:.maestro/deep-qa/login.yaml" % RUN)
+        self.assertEqual(text, LOGIN)                                           # byte for byte
+        self.assertTrue(text.startswith("appId: %s\n" % APP))
+        self.assertIn("${MAESTRO_PASSWORD}", text)
+        self.assertNotIn(SECRET_VALUE, text)
+        import masking
+        self.assertEqual(masking.mask_text_keep_refs(text), text)
+        git(self.root, "worktree", "remove", "--force", str(self.root / ".deep-qa/codify" / RUN))
+        git(self.root, "branch", "-q", "-D", "deep-qa/" + RUN)
+        for literal in ("- inputText: %s\n" % SECRET_VALUE, "- inputText: 'Authorization: Bearer example-not-a-token'\n", "- inputText: alice-demo-user-name\n"):
+            self.flow_file("login", LOGIN + literal, self.docs["login.yaml"])
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4, literal)
+            self.assertFalse(self.branch_exists(), literal)
+            self.assertNotIn(SECRET_VALUE, self.err + self.out)
+            self.assertNotIn("example-not-a-token", self.err + self.out)
+            self.assertIn("login.yaml", self.err)
+        self.assertFalse((self.root / ".deep-qa/codify" / RUN).exists())
+
+    def test_codify_destination_is_dot_maestro_deep_qa_and_no_link_or_dotdot_is_followed(self):
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual([(f["src"], f["dst"]) for f in plan["files"] if f["dst"].endswith("/login.yaml")],
+                         [("mobile/flows/login.yaml", ".maestro/deep-qa/login.yaml")])
+        for hostile in ("mobile/flows/../../x.yaml", "mobile/flows/./login.yaml", "mobile//flows/login.yaml", "mobile/flows/a/../login.yaml", "/mobile/flows/login.yaml",
+                        "mobile\\flows\\login.yaml", "mobile/flows/a:b.yaml"):
+            self.flows[0]["spec"] = hostile
+            self.write_flows()
+            self.assertEqual(self.main("plan", "--run", RUN), 4, hostile)
+            self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4, hostile)
+            self.assertFalse(self.branch_exists())
+            self.assertFalse((self.root / ".deep-qa/codify").exists())
+        for odd in ("specs/login.spec.ts", "mobile/flows/Login.yaml", "mobile/flows/a/b/c.yaml.yaml", "mobile/other/login.yaml"):     # clean, but not a mobile spec
+            self.flows[0]["spec"] = odd
+            self.write_flows()
+            plan = codify.plan(self.root, RUN)
+            self.assertNotIn("login.yaml", " ".join(f["dst"] for f in plan["files"]), odd)
+            self.assertIn("login", [r["flow"] for r in plan["refused"]], odd)
+        self.flows[0]["spec"] = "mobile/flows/login.yaml"
+        self.write_flows()
+        elsewhere = self.root / "elsewhere.yaml"                                  # a flow file that is a link is not read through
+        elsewhere.write_text(LOGIN)
+        (self.run_dir / "mobile/flows/login.yaml").unlink()
+        (self.run_dir / "mobile/flows/login.yaml").symlink_to(elsewhere)
+        plan = codify.plan(self.root, RUN)
+        self.assertNotIn(".maestro/deep-qa/login.yaml", [f["dst"] for f in plan["files"]])
+        self.assertIn("login", [r["flow"] for r in plan["refused"]])
+        (self.run_dir / "mobile/flows/login.yaml").unlink()
+        (self.run_dir / "mobile/flows/login.yaml").write_text(LOGIN)
+        shutil.rmtree(str(self.run_dir / "mobile/flows/helpers"))                  # a folder of subflows that is a link leads nowhere
+        (self.run_dir / "mobile/flows/helpers").symlink_to(self.root)
+        (self.root / "enter.yaml").write_text(ENTER)
+        plan = codify.plan(self.root, RUN)
+        self.assertNotIn(".maestro/deep-qa/checkout.yaml", [f["dst"] for f in plan["files"]])
+        self.assertIn("checkout", [r["flow"] for r in plan["refused"]])
+
+    def test_the_destination_is_never_a_file_the_project_has(self):
+        (self.root / ".maestro/deep-qa").mkdir(parents=True)
+        (self.root / ".maestro/deep-qa/login.yaml").write_text("appId: %s\n---\n- launchApp\n" % APP)
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "a flow")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertFalse(self.branch_exists())
+
+    def test_an_ios_flow_is_judged_against_the_scope_ios_app(self):
+        self.flows.append(self.flow("login-ios", surface="ios", spec="mobile/flows/login-ios.yaml"))
+        self.write_flows()
+        self.flow_file("login-ios", LOGIN.replace("login", "login-ios"), doc("login-ios", "launchApp"))
+        self.report(2, **{"login-ios": "SUCCESS"})
+        plan = codify.plan(self.root, RUN)
+        self.assertIn(".maestro/deep-qa/login-ios.yaml", [f["dst"] for f in plan["files"]])
+        self.docs["login-ios.yaml"] = doc("login-ios", "launchApp", app=OTHER_APP)
+        self.assertEqual([r["flow"] for r in codify.plan(self.root, RUN)["refused"]].count("login-ios"), 1)
+        (self.root / ".deep-qa/scope.yml").write_text(ANDROID_ONLY_SCOPE)                                                  # no ios app target at all
+        with self.assertRaises(codify.Exit) as raised:
+            codify.plan(self.root, RUN)
+        self.assertEqual(raised.exception.code, 4)
+
+    def test_web_and_hurl_flows_need_no_scope_and_no_mobile_flow_is_touched(self):
+        self.flows.clear()
+        self.write_flows()
+        (self.root / ".deep-qa/scope.yml").unlink()
+        self.assertEqual(codify.plan(self.root, RUN)["refused"], [])
+        self.flows.append(self.flow("login", spec="mobile/flows/login.yaml"))
+        self.write_flows()
+        self.report(1, login="ERROR")
+        self.assertEqual(self.dsts(), [])                                       # nothing passed, so nothing needed the scope
+        self.report(1, login="SUCCESS")
+        with self.assertRaises(codify.Exit) as raised:                           # a flow that passed cannot be re-checked without a scope
+            codify.plan(self.root, RUN)
+        self.assertEqual(raised.exception.code, 5)                               # the guard's own code for a scope that is not there
+        self.assertIn("scope.yml", raised.exception.message)
+
+    def test_nothing_to_codify_names_every_source(self):
+        self.report(1, login="ERROR", checkout="ERROR", legacy="ERROR")
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("Maestro", self.err)
 
 
 if __name__ == "__main__":

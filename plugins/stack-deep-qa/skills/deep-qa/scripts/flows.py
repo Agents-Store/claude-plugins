@@ -2,7 +2,9 @@
 
 A flow is `{id, surface, role, risk, class, title, steps: [{node, action, data}], status, result, spec}`. Every
 step names a node of the app model, and `data` carries no credential value: a `${VAR}` reference is the way to
-name one. Flows are listed by their highest risk first. Writes hold a lock and replace the file atomically.
+name one. The `spec` of an `android` or `ios` flow is its Maestro file, `mobile/flows/<name>.yaml` in the run folder
+(the name is the one a report calls the flow by); the `spec` of any other flow is a relative path as before.
+Flows are listed by their highest risk first. Writes hold a lock and replace the file atomically.
 Exit codes: 0 ok, 2 usage or a flow that is refused, 5 unreadable or invalid state.
 """
 from __future__ import annotations
@@ -38,6 +40,8 @@ MAX_TEXT = 300
 MAX_ARGUMENT = 65536
 FLOW_KEYS = frozenset(("id", "surface", "role", "risk", "class", "title", "steps", "status", "result", "spec"))
 _ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+MOBILE_SURFACES = ("android", "ios")
+MOBILE_SPEC_RE = re.compile(r"mobile/flows/([a-z0-9][a-z0-9._-]{0,62})\.yaml")
 
 
 def flows_file(run_dir: Path) -> Path:
@@ -84,13 +88,18 @@ def _text(value: object, label: str, limit: int = MAX_TEXT, required: bool = Tru
     return mask_text(value)[:limit]
 
 
-def _spec_path(value: object) -> Optional[str]:
+def _spec_path(value: object, surface: Optional[str] = None) -> Optional[str]:
+    """The spec of a flow, or None for none. A mobile flow's is `mobile/flows/<name>.yaml`, the name a flow id may be; any other is a relative path."""
     if value is None:
         return None
     if (not isinstance(value, str) or not value or len(value) > MAX_TEXT or value.startswith("/") or "\\" in value
             or ":" in value or any(ord(c) < 32 or ord(c) == 127 for c in value)
             or any(part in ("", "..") for part in value.split("/"))):
         raise Exit(2, "a spec is a relative path inside the run, without '..'")
+    if surface in MOBILE_SURFACES:
+        found = MOBILE_SPEC_RE.fullmatch(value)
+        if found is None or ".." in found.group(1):
+            raise Exit(2, "the spec of a %s flow is mobile/flows/<name>.yaml, the name in lower-case letters, digits, '.', '_' and '-'" % surface)
     return value
 
 
@@ -132,7 +141,7 @@ def _check_flow(raw: dict, nodes: dict, taken: set) -> dict:
         raise Exit(2, "status must be one of %s" % ", ".join(STATUSES))
     return {"id": fid, "surface": raw["surface"], "role": role, "risk": sorted(set(risk), key=RISKS.index),
             "class": raw["class"], "title": _text(raw.get("title"), "title"), "steps": steps, "status": status,
-            "result": _text(raw.get("result"), "result", required=False), "spec": _spec_path(raw.get("spec"))}
+            "result": _text(raw.get("result"), "result", required=False), "spec": _spec_path(raw.get("spec"), raw["surface"])}
 
 
 def _root(args: argparse.Namespace) -> Path:
@@ -211,11 +220,11 @@ def cmd_set(args: argparse.Namespace) -> int:
     if args.status not in STATUSES:
         raise Exit(2, "status must be one of %s" % ", ".join(STATUSES))
     result = _text(args.result, "result", required=False)
-    spec = _spec_path(args.spec)
 
     def change(doc: dict) -> None:
         for flow in doc["flows"]:
             if flow["id"] == args.flow:
+                spec = _spec_path(args.spec, flow["surface"])             # judged by the flow's own surface, before anything is changed
                 flow["status"] = args.status
                 if result is not None:
                     flow["result"] = result
@@ -260,7 +269,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--flow", required=True)
     p.add_argument("--status", required=True)
     p.add_argument("--result")
-    p.add_argument("--spec", help="a path relative to runs/<run>/web/project/, e.g. specs/<flow>.spec.ts")
+    p.add_argument("--spec", help="a path relative to runs/<run>/web/project/, e.g. specs/<flow>.spec.ts; for an android or ios flow "
+                   "mobile/flows/<name>.yaml in the run folder")
     p.set_defaults(func=cmd_set)
 
     p = sub.add_parser("show", help="print one flow")

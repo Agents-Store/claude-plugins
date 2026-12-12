@@ -56,6 +56,9 @@ snapshot instead, only for a device started with `up --save-snapshot`, and then 
 the guarded `adb pull` into a random temporary name in `runs/<run>/evidence/android/`, rename it over the real name (a link or an old file there is replaced,
 never written through) and read the dump back without following links; a pull that left nothing, or a read that fails, is exit 4 and remove the device file afterwards with a plain `adb shell rm -f` that is not guarded, because the file is the wrapper's own.
 
+`dump --screen NAME` hands what it read back to `app_model.import_hierarchy` (a function call) and prints the counts instead of the dump: the model keeps the
+resource ids, classes and flags of the screen and never a `text` or a `content-desc`. The dump itself stays in `evidence/android/ui-dump.xml`.
+
 ## Stopping
 
 `down` reads `/proc/<pid>/cmdline` first and acts only when it shows the emulator program started with `-avd deepqa` (on a host the same check runs there, in

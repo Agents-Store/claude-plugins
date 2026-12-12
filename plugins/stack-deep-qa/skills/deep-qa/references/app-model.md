@@ -13,12 +13,16 @@ operation also holds `method`, a form its `form` name.
 | Field | Values |
 |---|---|
 | `kind` | `page`, `form`, `operation` |
-| `surface` | one of the plugin's surfaces: `web` for pages and forms, `api` for operations |
+| `surface` | one of the plugin's surfaces: `web` for pages and forms, `api` for operations, `android` for the screens of an Android app |
 | `source` | `static` (read from the source), `dynamic` (seen in traffic or while exploring), `both` |
 | `roles` | the roles seen using the node, sorted |
 | `risk` | any of `auth`, `payment`, `data`, `admin`, sorted |
 | `seen` | the latest dynamic sighting, UTC, or null |
 | `where` | the first place it was found (`file:line`), masked and cut to 300 characters, or null |
+
+An `android` page also holds what the Android importers state about it, and a later sighting replaces it (`exported`, `links`, `package` from a
+manifest; `elements` from a screen; `fields` on its form): see **Android** below. The model may also hold `android`, `{<package>:
+{usesCleartextTraffic, debuggable}}`, the facts of an imported manifest (`true`, `false`, or null where it says nothing).
 
 An edge is `{from, to, kind}` with kind `links`, `submits`, `calls`, `reads`, `writes` or `requires-role`. `from`
 is always a node. `to` is a node for `links`, `submits` and `calls`, and a plain name (an entity, a role) for the
@@ -53,7 +57,9 @@ Every importer reads at most 16 MiB of strict UTF-8 JSON, nested at most 64 leve
 | `import-noir FILE` | the JSON of `noir scan -f json` | Noir, in its pinned image |
 | `import-openapi FILE` | an OpenAPI 3 document: `paths` times the eight methods | JSON directly; `.yml` and `.yaml` through the `yq` image |
 | `import-pages DIR` | `app/` and `src/app/` (page and route files, route groups and slots dropped, intercepting and private folders skipped), `pages/` and `src/pages/` (`pages/api` is operations with method `ANY`; `_app`, `_document`, `_error`, `404`, `500` are skipped) | none, plain files; symlinks are not followed |
-| `import-astgrep FILE [--src DIR]` | `ast-grep --json=stream` output of this plugin's two rules | ast-grep, in the `debian-slim` image |
+| `import-astgrep FILE [--src DIR]` | `ast-grep --json=stream` output of this plugin's three rules | ast-grep, in the `debian-slim` image |
+| `import-android-manifest --file FILE [--package P]` | an `AndroidManifest.xml`: the activities and the facts, see **Android** | none, plain XML (no document type, at most 2 MiB) |
+| `import-hierarchy --file FILE --screen NAME` | a `uiautomator dump`, as the page (and form) of one screen | none, plain XML; `device.py dump --screen NAME` does it in one step |
 | `import-har FILE --run RUN` | a HAR 1.2 file; only entries whose URL a target of `scope.yml` covers; HTML documents are pages, other requests operations, static assets are skipped | none |
 | `add --node JSON` | one node, or `add --edge JSON` for one edge | none |
 
@@ -70,10 +76,41 @@ GET, PATCH and DELETE on `/api/<slug>/{id}`. `directus-endpoint` finds `router.<
 `defineEndpoint(...)`; the mount point is the extension's own `id` when the file declares one, else its folder name,
 and `where` records the file so a wrong guess is visible.
 
+`react-navigation` finds the `name="..."` string of a `<X.Screen>` element (`Stack.Screen`, `Tab.Screen`, a bare `Screen`) in `.tsx` files; each name
+that is a plain string literal beginning with a letter becomes the page `android:/<name>`, source `static`. A name held in a variable or a template, a
+`.jsx` file (the rule's language is `tsx`) and the file-based routes of Expo Router are not found. The rule has not run against a live ast-grep yet.
+
+## Android
+
+An Android screen is a `page` node `android:/<name>`, and a screen with an editable field also has the form `android:/<name>#form`. Three sources fill them.
+
+**The manifest** (`import-android-manifest`) reads whatever manifest the caller gives: the project's source `AndroidManifest.xml`, or a merged one from a
+build. The source manifest lacks the entries that libraries contribute (an activity or a deep-link filter of a library is missing from it), so a merged
+manifest gives the fuller picture. The file is read as plain XML, at most 2 MiB, nested at most 64 levels, and refused (exit 5) when it holds a `<!DOCTYPE` or
+`<!ENTITY`; a link or a file that is not regular is exit 2. Every `activity` and `activity-alias` becomes `android:/<class>`, the class written relative to
+the package (`.ui.Login` and `com.example.shop.ui.Login` are both `ui.Login`; a class of another package keeps its full name). The node holds
+`exported` (the manifest's attribute; with no attribute, true for an activity with an intent filter and false for one without, as before Android 12),
+`package` and `links`: the `{scheme, host}` pairs of its intent filters that accept the VIEW action and name a scheme (host null when the filter names none;
+a placeholder instead of a scheme or host makes the filter unknown, and an unknown filter gives no link). `usesCleartextTraffic` and `debuggable` of the
+`application` go under `android.<package>`. A source manifest of a Gradle project has no `package` attribute: pass `--package`, which may not contradict
+a manifest that has one.
+
+`maestro_cmd.py` reads these links: an `openLink` of a flow may use a custom scheme only when a deep-link filter of the scope's app declares it (and, where the
+filter names a host, that host). Without an imported manifest of the scope's app a custom scheme is refused.
+
+**The view hierarchy** (`import-hierarchy`, or `device.py dump --screen NAME`) keeps for each element only its `resource-id`, its `class` and the boolean
+flags (`checkable`, `checked`, `clickable`, `enabled`, `focusable`, `focused`, `long-clickable`, `password`, `scrollable`, `selected`, those that are true).
+`text` and `content-desc` are dropped everywhere: they can hold what a user typed, a role's values among them. The page lists at most 300 elements that have a
+resource id; the form lists the editable fields (a class ending in `EditText`, or `AutoCompleteTextView`) with their id, class and `password`, and its risk
+holds `auth` when one is a password field. The same screen seen again replaces the page's elements. The raw dump that `device.py dump` pulls stays in
+`evidence/android/ui-dump.xml` as it always did: it is evidence, and it holds the screen's texts.
+
+**React Navigation** (the rule above) gives the screen names of a React Native app.
+
 ## Extracting from the source
 
 `extract` runs the three static steps on one source folder, in order, and writes a summary to
-`runs/<run id>/extract.json`:
+`runs/<run id>/extract.json` (the ast-grep step runs every rule of `assets/ast-grep/`, the React Navigation one included):
 
 1. Noir: `noir scan /src -f json -o /out/noir.json` in its image, with `--network none`, the source mounted read-only
    and a private temporary folder for the output. Never a probe, export or AI flag.
@@ -86,6 +123,11 @@ it, and the command still exits 0; a tool that ran and failed makes the command 
 Install a tool with `provision.py install --tool noir` only after the human agreed.
 
 ```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . import-android-manifest --file ./app/src/main/AndroidManifest.xml --package com.example.shop
+python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . import-hierarchy --file ./ui-dump.xml --screen Login
+```
+
+```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . extract --src ./src --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . import-openapi ./openapi.yaml
 python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . import-har ./network.har --run "$RUN"
@@ -96,7 +138,9 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" --root . coverage --run "$RUN
 
 ## Flows
 
-A flow is `{id, surface, role, risk, class, title, steps: [{node, action, data}], status, result, spec}`. The id
+A flow is `{id, surface, role, risk, class, title, steps: [{node, action, data}], status, result, spec}`. The `spec` of an `android` or `ios` flow is
+its Maestro file, `mobile/flows/<name>.yaml` in the run folder, the name lower-case letters, digits, `.`, `_` and `-` (it is the name the JUnit report calls
+the flow by); `flows.py` refuses (exit 2) any other spec for such a flow. The id
 follows the flow-id pattern of the guard, `class` is one of the guard's action classes, `risk` holds any of the four
 risks, and `status` is `planned`, `running`, `passed`, `failed`, `blocked` or `skipped`.
 

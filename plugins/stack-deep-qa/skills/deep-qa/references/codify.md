@@ -13,6 +13,7 @@ never touched, and `package.json` is never edited.
 | the helpers under `web/project/specs/` that a passed spec imports by a relative path, and the ones they import (at most 100) | `<test dir>/deep-qa/specs/` (same layout) |
 | `web/project/deep-qa-fixture.ts` and `policy.ts`, once, when any spec is copied | `<test dir>/deep-qa/` |
 | `api/flows/<name>.hurl` whose newest report says `success: true` | `tests/hurl/deep-qa/<name>.hurl` |
+| `mobile/flows/<name>.yaml` of every `android` or `ios` flow with that spec whose newest JUnit case passed, and the subflows it runs | `.maestro/deep-qa/<name>.yaml` (subflows: the same path below `.maestro/deep-qa/`) |
 
 - `<test dir>` is the `testDir` of the first of `playwright.config.ts`, `.js`, `.mjs`, `.cjs` in the project root,
   without a leading `./`. A missing file, no `testDir`, an absolute path or one with `..` gives `e2e`.
@@ -22,6 +23,15 @@ never touched, and `package.json` is never edited.
 - The newest Hurl report is the highest-numbered `api/hurl/<n>/report.json`. If that report cannot be read (a link,
   not JSON, too big) no older report decides for a flow it might have named: the flow is not copied, and `plan`
   counts it in `skipped`.
+- A Maestro flow's name is the stem of its spec (`mobile/flows/<name>.yaml`); it is the name the JUnit report calls the flow by. The newest report is
+  the highest-numbered `mobile/maestro/<n>/report.xml` that names the flow, and the flow is copied only when every case of that name in it passed: a failed,
+  skipped or unknown case is never copied, whatever the flow's own `status` says. A report that is there but cannot be read (a link, a `<!DOCTYPE`,
+  not XML) stops the search for older ones, as for Hurl; a run folder with no report names no flow and is passed over. Both count in `skipped`.
+- Before a Maestro flow is copied, `maestro_cmd.check_flow` reads it again as `maestro_cmd.py check` would: the scope's app, the closed list of commands, no
+  script, deep links only of the manifest in the app model. A flow that fails is not copied, and `plan` lists it in `refused` as `{flow, reason}`; the
+  other flows still go. This needs the scope (the app's id) and the pinned `yq`, and is done only when a Maestro flow has passed. The file copied is the flow
+  file as it is now, byte for byte, with its `appId` header; it adds no dev dependency, because Maestro is a tool of the project, not a package. A flow file
+  edited after it ran is still the file that is checked and copied: run it again if it changed.
 - The two dev dependencies the specs need are printed with the versions the plugin pinned: `@playwright/test` and
   `@axe-core/playwright`. Add them to the project's `package.json` yourself.
 
@@ -51,8 +61,8 @@ Every check runs before the first git change; any failure exits 4 and names the 
 
 Then it runs `git worktree add -b deep-qa/<run> .deep-qa/codify/<run> HEAD`, copies the files, runs `git add` and
 `git commit` there (your hooks and signing run as usual), and logs one `test.generated` ledger entry per codified
-test file, each spec (`--surface web`) and each Hurl file (`--surface api`), with `detail` `{path, branch}`; the
-helpers, the fixture and the policy module get no entry. The report lists them under the generated tests. A failure after the worktree exists (a hook, no git identity, the ledger) exits 1 and leaves the
+test file, each spec (`--surface web`), each Hurl file (`--surface api`) and each Maestro flow (`--surface android` or `ios`), with `detail`
+`{path, branch}`; the helpers, the fixture, the policy module and the subflows get no entry. The report lists them under the generated tests. A failure after the worktree exists (a hook, no git identity, the ledger) exits 1 and leaves the
 worktree and the branch for you to look at.
 
 Exit codes: 0 done, 1 git or the ledger failed after the checks, 2 usage, 3 needs `--yes`, 4 refused or nothing

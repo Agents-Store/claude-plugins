@@ -2,10 +2,16 @@
 
 The model is `<project>/.deep-qa/app-model.json`: `nodes` keyed by node id and `edges`. Static extractors fill it
 from the source (Noir, an OpenAPI document, the routes of a Next.js app, the plugin's own ast-grep rules for
-Payload and Directus); dynamic sightings fill it from a HAR file and from exploration (`add`). A node seen both
+Payload, Directus and React Navigation); dynamic sightings fill it from a HAR file and from exploration (`add`). A node seen both
 ways has source `both`. Every importer reads at most 16 MiB of strict UTF-8 JSON, nested at most 64 levels, with
 at most 20000 entries; an entry without the fields it needs is skipped and counted, and every text field is
 masked and cut to 300 characters. Writes hold a lock and replace the file atomically.
+
+Android: `import-android-manifest` reads a manifest (the project's source one, or a merged one from a build): every activity is a `page` node
+`android:/<ActivityName>` that records whether it is exported and which deep links it takes, and `usesCleartextTraffic` and `debuggable` are kept
+as facts of the package under `android`. `import-hierarchy` reads a `uiautomator dump` into the page `android:/<screen>` (the resource id, the
+class and the boolean flags of its elements) and, when the screen has an editable field, the form `android:/<screen>#form`; the dump's `text` and
+`content-desc` are never kept, because they can hold what a user typed. Both XML files are read with `xmlsafe` (no document type, bounded).
 
 Exit codes: 0 ok, 2 usage, 4 unavailable (a tool that was asked for by name, or no valid scope for `import-har`),
 5 bad input file or invalid state.
@@ -20,6 +26,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -36,6 +43,7 @@ from locking import LockTimeout, locked  # noqa: E402
 from masking import mask_text  # noqa: E402
 import provision  # noqa: E402
 import secret_file  # noqa: E402
+import xmlsafe  # noqa: E402
 
 SCHEMA = "deep-qa/app-model@1"
 EXTRACT_SCHEMA = "deep-qa/extract@1"
@@ -56,6 +64,13 @@ MAX_ARGUMENT = 65536
 MAX_SOURCE_FILE = 1024 * 1024
 MAX_SPEC_BYTES = 8 * 1024 * 1024        # an OpenAPI document read through yq
 TOOL_TIMEOUT_S = 600.0
+MAX_XML_BYTES = 2 * 1024 * 1024         # an Android manifest or a `uiautomator dump`
+MAX_XML_DEPTH = 64
+MAX_XML_ELEMENTS = MAX_ENTRIES
+MAX_ELEMENTS = 300                      # elements and fields of one screen that the model keeps
+MAX_LINKS = 50                          # deep links of one activity
+FACT_KEYS = ("exported", "links", "package", "elements", "fields")      # what an Android importer states about a node: the later sighting replaces it
+ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 RULES_DIR = Path(__file__).resolve().parents[1] / "assets" / "ast-grep"
 PAYLOAD_METHODS = (("GET", ""), ("POST", ""), ("GET", "/{id}"), ("PATCH", "/{id}"), ("DELETE", "/{id}"))
 
@@ -82,6 +97,15 @@ _FORM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _ROLE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
 _SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 _FOLDER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_SCREEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]{0,63}")
+_PACKAGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", re.ASCII)
+_CLASS_PATH_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", re.ASCII)
+_SCHEME_RE = re.compile(r"[a-z][a-z0-9+.-]{0,39}", re.ASCII)
+_HOST_RE = re.compile(r"[a-z0-9*][a-z0-9.*-]{0,252}", re.ASCII)
+_RESOURCE_ID_RE = re.compile(r"[A-Za-z0-9_.:/$-]{1,200}", re.ASCII)
+_VIEW_CLASS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.$]{0,199}", re.ASCII)
+_VIEW_ACTION = "android.intent.action.VIEW"
+_HIERARCHY_FLAGS = ("checkable", "checked", "clickable", "enabled", "focusable", "focused", "long-clickable", "password", "scrollable", "selected")
 _ISO_RE = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d{1,9})?(Z|[+-]\d\d:?\d\d)?", re.ASCII)
 _ROUTE_FILE = re.compile(r"(page|route)\.(tsx|ts|jsx|js|mdx)")
 _PAGE_FILE = re.compile(r"(.+)\.(tsx|ts|jsx|js|mdx)")
@@ -196,10 +220,36 @@ def _text(value: object) -> Optional[str]:
     return mask_text(value)[:MAX_TEXT]
 
 
+def _fact_problem(node: Mapping[str, Any]) -> Optional[str]:
+    """Why the Android facts of `node` (`FACT_KEYS`) are not valid, or None."""
+    if node.get("exported") is not None and not isinstance(node["exported"], bool):
+        return "exported is true or false"
+    package = node.get("package")
+    if package is not None and (not isinstance(package, str) or len(package) > 200):
+        return "package is text"
+    links = node.get("links")
+    if links is not None and (not isinstance(links, list) or len(links) > MAX_LINKS or not all(
+            isinstance(link, dict) and isinstance(link.get("scheme"), str) and (link.get("host") is None or isinstance(link.get("host"), str))
+            for link in links)):
+        return "links is a list of {scheme, host}"
+    for key, flag in (("elements", "flags"), ("fields", "password")):
+        found = node.get(key)
+        if found is None:
+            continue
+        if not isinstance(found, list) or len(found) > MAX_ELEMENTS or not all(
+                isinstance(item, dict) and isinstance(item.get("id"), str) and isinstance(item.get("class"), str) for item in found):
+            return "%s is a list of {id, class, ...}" % key
+        if key == "elements" and not all(isinstance(i.get(flag), list) and all(isinstance(f, str) for f in i[flag]) for i in found):
+            return "elements carry a list of flags"
+        if key == "fields" and not all(isinstance(i.get(flag), bool) for i in found):
+            return "fields say whether they are password fields"
+    return None
+
+
 def make_node(kind: str, surface: str, path: str, *, method: Optional[str] = None, form: Optional[str] = None,
               source: str = "dynamic", roles: Iterable[str] = (), risk: Optional[Iterable[str]] = None,
-              seen: Optional[str] = None, where: Optional[str] = None) -> Tuple[str, dict]:
-    """`(id, node)` for one sighting; ValueError when a field is invalid. `risk` defaults to `risk_of`."""
+              seen: Optional[str] = None, where: Optional[str] = None, extra: Optional[Mapping[str, Any]] = None) -> Tuple[str, dict]:
+    """`(id, node)` for one sighting; ValueError when a field is invalid. `risk` defaults to `risk_of`. `extra` holds Android facts (`FACT_KEYS`)."""
     nid = node_id(surface, kind, method=method, path=path, form=form)
     if source not in SOURCES:
         raise ValueError("source must be one of %s" % ", ".join(SOURCES))
@@ -222,6 +272,13 @@ def make_node(kind: str, surface: str, path: str, *, method: Optional[str] = Non
         node["method"] = method.upper() if isinstance(method, str) else "ANY"
     if kind == "form":
         node["form"] = form
+    if extra:
+        if set(extra) - set(FACT_KEYS):
+            raise ValueError("unknown node fact")
+        node.update(extra)
+        problem = _fact_problem(node)
+        if problem:
+            raise ValueError(problem)
     return nid, node
 
 
@@ -239,6 +296,9 @@ def merge_node(old: dict, new: dict) -> dict:
     seen = [s for s in (old.get("seen"), new.get("seen")) if s]
     merged["seen"] = max(seen) if seen else None
     merged["where"] = old.get("where") if old.get("where") is not None else new.get("where")
+    for key in FACT_KEYS:                                       # what a manifest or a screen says now replaces what it said before
+        if new.get(key) is not None:
+            merged[key] = new[key]
     return merged
 
 
@@ -284,6 +344,14 @@ def check_model(model: object) -> List[str]:
         for field in ("seen", "where"):
             if node.get(field) is not None and not isinstance(node.get(field), str):
                 problems.append("%s: %s is text or null" % (key, field))
+        problem = _fact_problem(node)
+        if problem:
+            problems.append("%s: %s" % (str(key)[:80], problem))
+    facts = model.get("android")
+    if facts is not None and (not isinstance(facts, dict) or not all(
+            isinstance(name, str) and isinstance(record, dict) and set(record) == {"usesCleartextTraffic", "debuggable"}
+            and all(value is None or isinstance(value, bool) for value in record.values()) for name, record in facts.items())):
+        problems.append("android is {package: {usesCleartextTraffic, debuggable}}")
     for i, edge in enumerate(edges):
         if (not isinstance(edge, dict) or edge.get("kind") not in EDGE_KINDS or not isinstance(edge.get("from"), str)
                 or not isinstance(edge.get("to"), str)):
@@ -329,10 +397,12 @@ def _update(root: Path, change: Callable[[dict], None]) -> None:
         _write(root, model)
 
 
-def _apply(root: Path, found: Mapping[str, dict], skipped: int) -> Dict[str, int]:
+def _apply(root: Path, found: Mapping[str, dict], skipped: int, facts: Optional[Tuple[str, dict]] = None) -> Dict[str, int]:
     counts = {"added": 0, "updated": 0, "skipped": skipped}
 
     def change(model: dict) -> None:
+        if facts is not None:
+            model.setdefault("android", {})[facts[0]] = facts[1]
         for nid, node in found.items():
             old = model["nodes"].get(nid)
             if old is None:
@@ -593,7 +663,8 @@ def _directus_mount(file: str, src: Optional[Path]) -> Optional[str]:
 
 def astgrep_nodes(text: str, src: Optional[Path] = None) -> Batch:
     """Nodes from `ast-grep --json=stream` output of the plugin's rules, one JSON object per line (a JSON array
-    is read too): Payload collections become their REST routes, Directus endpoints their router calls."""
+    is read too): Payload collections become their REST routes, Directus endpoints their router calls, the `name` of a React
+    Navigation `Screen` an Android page `android:/<name>` (the rule captures no variable: the match is the string literal itself)."""
     stripped = text.lstrip()
     try:
         if stripped.startswith("["):
@@ -609,6 +680,8 @@ def astgrep_nodes(text: str, src: Optional[Path] = None) -> Batch:
         file = item.get("file") if isinstance(item, dict) else None
         meta = item.get("metaVariables") if isinstance(item, dict) else None
         single = meta.get("single") if isinstance(meta, dict) else None
+        if rule == "react-navigation" and not isinstance(single, dict):          # a rule with no metavariable may leave them out
+            single = {}
         if not isinstance(file, str) or not file or not isinstance(single, dict):
             batch.skip()
             continue
@@ -629,6 +702,12 @@ def astgrep_nodes(text: str, src: Optional[Path] = None) -> Batch:
                 continue
             for method, suffix in PAYLOAD_METHODS:
                 batch.add("operation", "api", "/api/%s%s" % (slug, suffix), method=method, source="static", where=where)
+        elif rule == "react-navigation":
+            name = _string_literal(item.get("text"))
+            if name is None or not _SCREEN_RE.fullmatch(name):
+                batch.skip()
+                continue
+            batch.add("page", "android", "/" + name, source="static", where=where)
         elif rule == "directus-endpoint":
             method, route = captured("METHOD"), _string_literal(captured("PATH"))
             verb = {"all": "ANY", "use": "ANY"}.get(method or "", (method or "").upper())
@@ -693,6 +772,190 @@ def har_nodes(data: object, in_scope: Callable[[str], bool]) -> Batch:
         else:
             batch.add("operation", "api", route, method=method, source="dynamic", seen=seen)
     return batch
+
+
+# ---------------------------------------------------------------- Android: the manifest and the view hierarchy
+
+def _read_xml_text(path: str) -> str:
+    """The text of an XML file the caller names: a regular file that is not a link, at most `MAX_XML_BYTES`. Exit 2 for a file that is missing, a link or
+    not regular, exit 5 for one that is too big. Bytes that are not UTF-8 are replaced: the values that matter are ASCII names, and the rest is dropped."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        raise Exit(2, "no such file: %s" % mask_text(path)[:200])
+    except OSError:
+        raise Exit(2, "cannot read the file as a plain file (a link, or no permission)") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Exit(2, "the file is not a regular file")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            data = handle.read(MAX_XML_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > MAX_XML_BYTES:
+        raise Exit(5, "the file is larger than %d bytes" % MAX_XML_BYTES)
+    return data.decode("utf-8", "replace")
+
+
+def _xml_root(text: str, tag: str, what: str):
+    try:
+        root = xmlsafe.parse(text, max_depth=MAX_XML_DEPTH, max_elements=MAX_XML_ELEMENTS)
+    except xmlsafe.XmlRefused as exc:
+        raise Exit(5, "%s: %s" % (what, exc))
+    if xmlsafe.local(root.tag) != tag:
+        raise Exit(5, "%s is not an Android %s: its root element is not <%s>" % (what, what, tag))
+    return root
+
+
+def _bool_attribute(value: Optional[str]) -> Optional[bool]:
+    return {"true": True, "false": False}.get((value or "").strip().lower())
+
+
+def _class_path(name: str, package: str) -> str:
+    """The class an activity names, as the app model spells it: relative to the package when it is in it (`.ui.Login` and `Login` and the full
+    name give `ui.Login` and `Login`), the full name otherwise."""
+    full = package + name if name.startswith(".") else (name if "." in name else package + "." + name)
+    return full[len(package) + 1:] if full.startswith(package + ".") else full
+
+
+def _filter_links(intent_filter: Any) -> List[Tuple[str, Optional[str]]]:
+    """The `(scheme, host)` pairs one intent filter takes as deep links: it must accept the VIEW action and name a scheme. A host or a scheme that is a
+    placeholder or not a name makes the whole filter unknowable, and an unknown filter takes no link. Without a host every host of the scheme is taken."""
+    children = list(intent_filter)
+    if not any(xmlsafe.local(c.tag) == "action" and c.get(ANDROID_NS + "name") == _VIEW_ACTION for c in children):
+        return []
+    schemes: set = set()
+    hosts: set = set()
+    for data in (c for c in children if xmlsafe.local(c.tag) == "data"):
+        scheme, host = data.get(ANDROID_NS + "scheme"), data.get(ANDROID_NS + "host")
+        if scheme is not None:
+            if _SCHEME_RE.fullmatch(scheme.lower()) is None:
+                return []
+            schemes.add(scheme.lower())
+        if host is not None:
+            if _HOST_RE.fullmatch(host.lower()) is None:
+                return []
+            hosts.add(host.lower())
+    return [(scheme, host) for scheme in sorted(schemes) for host in (sorted(hosts) or [None])]
+
+
+def manifest_nodes(text: str, name: str, package: Optional[str] = None) -> Tuple[Batch, str, dict]:
+    """`(batch, package, facts)` of an `AndroidManifest.xml` (a source one or a merged one). Every `activity` and `activity-alias` is a `page` node
+    `android:/<class>`, `exported` as the manifest says (an activity with an intent filter and no attribute is exported, as before Android 12) and its
+    deep links; `facts` is `{usesCleartextTraffic, debuggable}` of the `application`, None where the manifest does not say. The package is the manifest's
+    own; a source manifest of a Gradle project has none, so `package` names it, and a name that contradicts the manifest's is an error (exit 2)."""
+    root = _xml_root(text, "manifest", "manifest")
+    declared = root.get("package")
+    if package is not None and _PACKAGE_RE.fullmatch(package) is None:
+        raise Exit(2, "--package is a package name such as com.example.shop")
+    if declared is not None and _PACKAGE_RE.fullmatch(declared) is None:
+        raise Exit(5, "the manifest's package is not a package name")
+    if declared is not None and package is not None and declared != package:
+        raise Exit(2, "--package is not the package the manifest names")
+    found = declared or package
+    if found is None:
+        raise Exit(2, "the manifest names no package (the source manifest of a Gradle project has none): pass --package")
+    batch = Batch()
+    facts = {"usesCleartextTraffic": None, "debuggable": None}
+    count = 0
+    for application in (c for c in root if xmlsafe.local(c.tag) == "application"):
+        facts = {"usesCleartextTraffic": _bool_attribute(application.get(ANDROID_NS + "usesCleartextTraffic")),
+                 "debuggable": _bool_attribute(application.get(ANDROID_NS + "debuggable"))}
+        for activity in (c for c in application if xmlsafe.local(c.tag) in ("activity", "activity-alias")):
+            count += 1
+            if count > MAX_ENTRIES:
+                raise Exit(5, "the manifest holds more than %d activities" % MAX_ENTRIES)
+            raw = activity.get(ANDROID_NS + "name")
+            short = _class_path(raw, found) if isinstance(raw, str) and raw else ""
+            if not short or _CLASS_PATH_RE.fullmatch(short) is None:
+                batch.skip()
+                continue
+            filters = [c for c in activity if xmlsafe.local(c.tag) == "intent-filter"]
+            exported = _bool_attribute(activity.get(ANDROID_NS + "exported"))
+            links = sorted({pair for f in filters for pair in _filter_links(f)}, key=lambda pair: (pair[0], pair[1] or ""))[:MAX_LINKS]
+            batch.add("page", "android", "/" + short, source="static", where=name[:80],
+                      extra={"exported": bool(filters) if exported is None else exported, "package": found,
+                             "links": [{"scheme": scheme, "host": host} for scheme, host in links]})
+    return batch, found, facts
+
+
+def deep_links(model: Mapping[str, Any], package: str) -> List[Tuple[str, Optional[str]]]:
+    """The `(scheme, host)` deep links that the activities of `package` take, as an imported manifest recorded them: sorted, no repeat, a host of
+    None where the filter names none. Empty when no manifest of that package was imported."""
+    found = set()
+    for node in model.get("nodes", {}).values():
+        if isinstance(node, dict) and node.get("surface") == "android" and node.get("kind") == "page" and node.get("package") == package:
+            for link in node.get("links") or []:
+                found.add((link["scheme"], link["host"]))
+    return sorted(found, key=lambda pair: (pair[0], pair[1] or ""))
+
+
+def import_manifest(root: Path, text: str, name: str, package: Optional[str] = None) -> Dict[str, int]:
+    """Read a manifest and merge its activities and facts into the model; `{added, updated, skipped}`."""
+    batch, found, facts = manifest_nodes(text, name, package)
+    return _apply(root, batch.nodes, batch.skipped, (found, facts))
+
+
+def _editable(view_class: str) -> bool:
+    last = view_class.rsplit(".", 1)[-1]
+    return last.endswith("EditText") or last in ("AutoCompleteTextView", "MultiAutoCompleteTextView")
+
+
+def hierarchy_nodes(text: str, screen: str) -> Batch:
+    """The page `android:/<screen>` and, when a field on it is editable, the form `android:/<screen>#form`, from a `uiautomator dump`. What is kept of an
+    element is its `resource-id`, its `class` and its boolean flags (`password` among them); `text`, `content-desc` and everything else are dropped, as
+    they can hold what a user typed. At most `MAX_ELEMENTS` elements with a resource id and as many editable fields are kept; the rest is counted as skipped."""
+    root = _xml_root(text, "hierarchy", "hierarchy")
+    batch = Batch()
+    elements: Dict[Tuple[str, str], set] = {}
+    fields: List[dict] = []
+    for element in root.iter("node"):
+        view_class = element.get("class") or ""
+        resource = element.get("resource-id") or ""
+        flags = {name for name in _HIERARCHY_FLAGS if _bool_attribute(element.get(name))}
+        if _VIEW_CLASS_RE.fullmatch(view_class) is None:
+            batch.skip()
+            continue
+        valid_id = _RESOURCE_ID_RE.fullmatch(resource) is not None
+        if resource and valid_id:
+            key = (resource, view_class)
+            if key in elements or len(elements) < MAX_ELEMENTS:
+                elements.setdefault(key, set()).update(flags)
+            else:
+                batch.skip()
+        elif resource:
+            batch.skip()
+        if _editable(view_class):
+            if len(fields) < MAX_ELEMENTS:
+                fields.append({"id": resource if valid_id else "", "class": view_class, "password": "password" in flags})
+            else:
+                batch.skip()
+    seen, where = _now(), "uiautomator dump"
+    path = "/" + screen
+    batch.add("page", "android", path, source="dynamic", seen=seen, where=where,
+              extra={"elements": [{"id": rid, "class": cls, "flags": sorted(flags)} for (rid, cls), flags in elements.items()]})
+    if fields:
+        risk = sorted(set(risk_of(None, path)) | ({"auth"} if any(f["password"] for f in fields) else set()))
+        batch.add("form", "android", path, form="form", source="dynamic", seen=seen, where=where, risk=risk, extra={"fields": fields})
+    return batch
+
+
+def screen_name(screen: object) -> str:
+    """`screen` when it is a screen name (it becomes the page `android:/<screen>`); Exit 2 otherwise."""
+    if not isinstance(screen, str) or _SCREEN_RE.fullmatch(screen) is None:
+        raise Exit(2, "--screen is a short name that starts with a letter: letters, digits, '.', '_' and '-'")
+    return screen
+
+
+def import_hierarchy(root: Path, text: str, screen: str) -> Dict[str, int]:
+    """Read a `uiautomator dump` (its text) and merge the screen into the model; `{added, updated, skipped}`. `Exit` as the commands raise it."""
+    screen_name(screen)
+    if len(text.encode("utf-8")) > MAX_XML_BYTES:
+        raise Exit(5, "the hierarchy is larger than %d bytes" % MAX_XML_BYTES)
+    batch = hierarchy_nodes(text, screen)
+    return _apply(root, batch.nodes, batch.skipped)
 
 
 # ---------------------------------------------------------------- commands
@@ -780,6 +1043,16 @@ def cmd_import_astgrep(args: argparse.Namespace) -> int:
     if src is not None and not src.is_dir():
         raise Exit(2, "--src is not a folder")
     return _report(_apply(root, *_found(astgrep_nodes(_read_text_input(args.file), src))))
+
+
+def cmd_import_android_manifest(args: argparse.Namespace) -> int:
+    root = _root(args)
+    return _report(import_manifest(root, _read_xml_text(args.file), Path(args.file).name, args.package))
+
+
+def cmd_import_hierarchy(args: argparse.Namespace) -> int:
+    root = _root(args)
+    return _report(import_hierarchy(root, _read_xml_text(args.file), args.screen))
 
 
 def cmd_import_har(args: argparse.Namespace) -> int:
@@ -1043,6 +1316,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("file")
     p.add_argument("--src", help="the scanned source folder, to read a Directus extension's id")
     p.set_defaults(func=cmd_import_astgrep)
+
+    p = sub.add_parser("import-android-manifest", help="import the activities, exposure and deep links of an AndroidManifest.xml (source or merged)")
+    p.add_argument("--file", required=True)
+    p.add_argument("--package", help="the app's package, when the manifest names none (a Gradle project's source manifest)")
+    p.set_defaults(func=cmd_import_android_manifest)
+
+    p = sub.add_parser("import-hierarchy", help="import a `uiautomator dump` as the page (and form) of one screen; no text value is kept")
+    p.add_argument("--file", required=True)
+    p.add_argument("--screen", required=True, help="the screen's name: it becomes the page android:/<screen>")
+    p.set_defaults(func=cmd_import_hierarchy)
 
     p = sub.add_parser("import-har", help="import the in-scope entries of a HAR file as dynamic sightings")
     p.add_argument("file")

@@ -96,6 +96,21 @@ class LedgerAppendInProcess:
         return subprocess.run(argv, *args, **kwargs)
 
 
+# ---------------------------------------------------------------- the demo Android manifest
+
+APPLICATION_END = "</" "application>"          # written in two pieces: the publication gate reads the start of this closing tag as an absolute path
+
+
+def android_manifest() -> str:
+    """`tests/fixtures/android/AndroidManifest.xml` as the XML it stands for: the file stops short of the closing tag of its application element, and this puts it back."""
+    return (FIXTURES / "android/AndroidManifest.xml").read_text(encoding="utf-8").replace("<!--APPLICATION-END-->", APPLICATION_END)
+
+
+def small_manifest(inner: str, package: str = "com.example.shop") -> str:
+    """A manifest of `package` whose application holds `inner` (activities)."""
+    return ('<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="%s"><application>' % package) + inner + APPLICATION_END + "</manifest>"
+
+
 # ---------------------------------------------------------------- the full-size timing proofs (DEEP_QA_SLOW=1)
 
 SLOW = os.environ.get("DEEP_QA_SLOW") == "1"

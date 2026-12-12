@@ -90,6 +90,7 @@ class Fake:
         self.listing_after = 0                           # the -R ports show up in `ss` only from this call on
         self.ss_calls = 0
         self.make_pull = True
+        self.pull_bytes = b"<hierarchy/>"                 # what `adb pull` leaves at its target
 
     # ---- the seams
     def runner(self, argv, *, env=None, cwd=None, timeout=None, **kw):
@@ -130,7 +131,7 @@ class Fake:
             if self.on_guard is not None:
                 self.on_guard(argv)
             if "pull" in tail and self.make_pull and self.guard_answer[0] == 0:
-                Path(tail[-1]).write_bytes(b"<hierarchy/>")                     # what `adb pull` leaves at its target
+                Path(tail[-1]).write_bytes(self.pull_bytes)
             return self.guard_answer
         return 0, "", ""
 
@@ -1233,6 +1234,52 @@ class Evidence(Base):
             removal = [e[1] for e in self.fake.timeline if e[0] == "run" and e[1][:3] == ["adb", "-s", SERIAL] and e[1][3:6] == ["shell", "rm", "-f"]]
             self.assertEqual(removal, [["adb", "-s", SERIAL, "shell", "rm", "-f", remote]])
         self.assertNotEqual(names[0], names[1])
+
+    # ---- `dump --screen`: the hierarchy goes into the app model by a function call
+
+    def test_dump_with_a_screen_feeds_the_app_model_by_a_function_call_and_keeps_the_guarantees(self):
+        import app_model
+        self.fake.pull_bytes = (FIXTURES / "android/uiautomator-dump.xml").read_bytes()
+        calls = []
+        real = app_model.import_hierarchy
+
+        def spy(root, text, screen):
+            calls.append((root, screen, "alice-demo-user-name" in text))
+            return real(root, text, screen)
+        with mock.patch.object(app_model, "import_hierarchy", spy):
+            code, out, err = self.main("dump", "--run", self.run_id, "--screen", "Login")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads(out), {"added": 2, "updated": 0, "skipped": 0})          # the counts, not the hierarchy
+        self.assertEqual(calls, [(self.root.resolve(), "Login", True)])                      # the text reached the importer, which drops the values
+        steps = self.guarded_steps()
+        self.assertEqual([a[a.index("--class") + 1] for a in [e[1] for e in self.fake.timeline if e[0] == "run" and "qa_guard.py" in " ".join(e[1])]], ["observe", "observe"])
+        remote = steps[0][-1]
+        self.assertRegex(remote, r"^/sdcard/deepqa-window-[0-9a-f]{12}\.xml$")
+        self.assertRegex(steps[1][-1], r"/evidence/android/\.ui-dump-[0-9a-f]{12}\.tmp$")
+        self.assertIn(["adb", "-s", SERIAL, "shell", "rm", "-f", remote], [e[1] for e in self.fake.timeline if e[0] == "run"])   # the device file is removed
+        self.assertFalse([e for e in self.fake.timeline if "app_model" in " ".join(map(str, e[1]))])                  # no shell-out to app_model.py
+        nodes = app_model.load(self.root)["nodes"]
+        self.assertEqual(sorted(nodes), ["android:/Login", "android:/Login#form"])
+        stored = (self.root / ".deep-qa/app-model.json").read_text()
+        for value in ("alice-demo-user-name", "Pw-demo-ZZ-4471-secret", "Welcome back", "Sign in"):
+            self.assertNotIn(value, stored + out + err)
+
+    def test_dump_with_a_screen_judges_the_name_before_it_touches_the_device(self):
+        for screen in ("", "../x", "a b", "1x", "Login#form"):
+            self.fake.timeline.clear()
+            self.assertEqual(self.main("dump", "--run", self.run_id, "--screen", screen)[0], 2, screen)
+            self.assertEqual([e for e in self.fake.timeline if e[0] == "run"], [], screen)
+
+    def test_a_hierarchy_the_model_refuses_is_exit_five_and_the_device_file_is_still_removed(self):
+        self.fake.pull_bytes = b'<!DOCTYPE hierarchy [<!ENTITY a "b">]><hierarchy/>'
+        code, out, err = self.main("dump", "--run", self.run_id, "--screen", "Login")
+        self.assertEqual(code, 5, err)
+        self.assertNotIn("Traceback", err)
+        self.assertTrue([e for e in self.fake.timeline if e[0] == "run" and e[1][3:6] == ["shell", "rm", "-f"]])
+        self.assertFalse((self.root / ".deep-qa/app-model.json").exists())
+        self.fake.pull_bytes = b"<hierarchy/>"
+        (self.root / ".deep-qa/app-model.json").write_text("{not json")
+        self.assertEqual(self.main("dump", "--run", self.run_id, "--screen", "Login")[0], 5)       # a damaged model is a bad state, not a usage error
 
     def test_a_failed_step_still_removes_the_device_file(self):
         self.fake.guard_answer = (125, "", "{}")

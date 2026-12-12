@@ -13,6 +13,7 @@ import compose_read
 import common
 import provision
 import scope_yaml
+import xmlsafe
 
 FIX = PLUGIN / "tests/fixtures"
 APP = DEEPQA / "app_model.py"
@@ -381,7 +382,7 @@ class Extract(unittest.TestCase):
         code, out, err = self.extract(fake)
         self.assertEqual(code, 0, err)
         runs = [c for c in fake.calls if c[:2] == ["docker", "run"]]
-        self.assertEqual(len(runs), 3)                                  # Noir, and one ast-grep run per rule
+        self.assertEqual(len(runs), 4)                                  # Noir, and one ast-grep run per rule (three rules)
         src = str(Path(os.path.realpath(str(self.src))))
         for argv in runs:
             self.assertEqual(argv[argv.index("--network") + 1], "none")
@@ -406,7 +407,7 @@ class Extract(unittest.TestCase):
         code, _out, err = self.extract(fake)
         self.assertEqual(code, 0, err)
         runs = [c for c in fake.calls if c[:2] == ["docker", "run"]]
-        self.assertEqual(len(runs), 3)                                  # Noir and two ast-grep rules
+        self.assertEqual(len(runs), 4)                                  # Noir and three ast-grep rules
         for argv in runs:
             self.assertEqual(argv.count("--label"), 1, argv)
             self.assertEqual(argv[argv.index("--label") + 1], "deep-qa.run=" + RUN)
@@ -559,6 +560,282 @@ class OpenapiYaml(unittest.TestCase):
             raise provision.IntegrityError("tools.lock.json is damaged")
         with mock.patch.object(provision, "load_lock", broken), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(app_model.main(["--root", str(root), "import-openapi", str(root / "spec.yaml")]), 5)
+
+
+DUMP = FIX / "android/uiautomator-dump.xml"
+ANDROID_APP = "com.example.shop"
+TYPED_VALUES = ("alice-demo-user-name", "Pw-demo-ZZ-4471-secret", "Welcome back", "Alice Example", "Sign in", "Remember me",
+                "Promo code", "Greeting for", "User name field")
+
+
+class XmlReading(unittest.TestCase):
+    def test_a_document_type_or_entity_is_refused_however_it_is_spelled(self):
+        for text in ('<!DOCTYPE a [<!ENTITY x "y">]><a/>', "<!doctype a><a/>", '<a><!ENTITY x "y"></a>', "<!  DOCTYPE a><a/>"):
+            with self.assertRaises(xmlsafe.XmlRefused, msg=text):
+                xmlsafe.parse(text, max_depth=8, max_elements=100)
+
+    def test_depth_and_element_counts_are_bounded_and_the_declaration_is_read(self):
+        self.assertEqual(xmlsafe.parse("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><a><b/></a>", max_depth=2, max_elements=2)[0].tag, "b")
+        with self.assertRaises(xmlsafe.XmlRefused):
+            xmlsafe.parse("<a><b><c/></b></a>", max_depth=2, max_elements=10)
+        with self.assertRaises(xmlsafe.XmlRefused):
+            xmlsafe.parse("<a><b/><b/><b/></a>", max_depth=5, max_elements=3)
+        with self.assertRaises(xmlsafe.XmlRefused):
+            xmlsafe.parse("<a><b></a>", max_depth=5, max_elements=10)
+        for text in ("", "<a><b/>", "<a><b", "<a>" + "x" * (xmlsafe.BLOCK + 5)):          # nothing, or a document that ends before its root closes
+            with self.assertRaises(xmlsafe.XmlRefused, msg=text[:20]):
+                xmlsafe.parse(text, max_depth=5, max_elements=10)
+        big = "<a>" + "<b/>" * 40000 + "</a>"                                                   # a document of several blocks is read to its end
+        self.assertEqual(len(xmlsafe.parse(big, max_depth=5, max_elements=50000)), 40000)
+
+
+class Android(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/.gitignore": "*\n"})
+        self.manifest = self.root / "demo/AndroidManifest.xml"                    # the fixture, whole
+        self.manifest.parent.mkdir()
+        self.manifest.write_text(android_manifest(), encoding="utf-8")
+
+    def cli(self, *args):
+        return run_py(APP, "--root", str(self.root), *args, cwd=self.root)
+
+    def model(self):
+        return app_model.load(self.root)
+
+    def nodes(self):
+        return self.model()["nodes"]
+
+    def import_manifest(self, path=None, *extra):
+        r = self.cli("import-android-manifest", "--file", str(path or self.manifest), *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    # ---- the manifest
+
+    def test_manifest_activities_become_page_nodes_with_exposure_facts(self):
+        self.assertEqual(self.import_manifest(), {"added": 5, "updated": 0, "skipped": 0})
+        nodes = self.nodes()
+        self.assertEqual(sorted(nodes), ["android:/Launcher", "android:/LoginActivity", "android:/MainActivity",
+                                         "android:/com.example.lib.PickerActivity", "android:/ui.CheckoutActivity"])
+        main = nodes["android:/MainActivity"]
+        self.assertEqual((main["kind"], main["surface"], main["source"], main["exported"], main["package"], main["where"]),
+                         ("page", "android", "static", True, ANDROID_APP, "AndroidManifest.xml"))
+        self.assertEqual(main["links"], [{"scheme": "demoshop", "host": "cart"}, {"scheme": "demoshop", "host": "orders"}])   # the MAIN filter is no link
+        login = nodes["android:/LoginActivity"]
+        self.assertEqual((login["exported"], login["links"], login["risk"]), (False, [], ["auth"]))
+        checkout = nodes["android:/ui.CheckoutActivity"]
+        self.assertEqual(checkout["links"], [{"scheme": "demopay", "host": None}, {"scheme": "https", "host": "shop.example.test"}])
+        self.assertEqual(checkout["risk"], ["payment"])
+        self.assertIs(nodes["android:/com.example.lib.PickerActivity"]["exported"], False)       # no attribute, no filter
+        self.assertIs(nodes["android:/Launcher"]["exported"], True)                              # an alias is an entry point as well
+        self.assertEqual(self.model()["android"], {ANDROID_APP: {"usesCleartextTraffic": True, "debuggable": True}})
+        self.assertEqual(app_model.check_model(self.model()), [])
+        self.assertEqual(app_model.deep_links(self.model(), ANDROID_APP),
+                         [("demopay", None), ("demoshop", "cart"), ("demoshop", "orders"), ("https", "shop.example.test")])
+        self.assertEqual(app_model.deep_links(self.model(), "com.example.other"), [])
+
+    def test_a_manifest_import_again_updates_what_the_manifest_says(self):
+        self.import_manifest()
+        changed = self.root / "AndroidManifest.xml"
+        changed.write_text(self.manifest.read_text().replace('android:name=".LoginActivity" android:exported="false"',
+                                                        'android:name=".LoginActivity" android:exported="true"')
+                           .replace('android:usesCleartextTraffic="true"', 'android:usesCleartextTraffic="false"')
+                           .replace('android:debuggable="true"', ""))
+        self.assertEqual(self.import_manifest(changed), {"added": 0, "updated": 1, "skipped": 0})
+        self.assertIs(self.nodes()["android:/LoginActivity"]["exported"], True)
+        self.assertEqual(self.model()["android"][ANDROID_APP], {"usesCleartextTraffic": False, "debuggable": None})
+
+    def test_a_dynamic_sighting_does_not_erase_the_manifest_facts(self):
+        self.import_manifest()
+        self.cli("add", "--node", json.dumps({"kind": "page", "surface": "android", "path": "/MainActivity", "source": "dynamic"}))
+        main = self.nodes()["android:/MainActivity"]
+        self.assertEqual((main["source"], main["exported"], len(main["links"])), ("both", True, 2))
+
+    def test_a_manifest_with_an_entity_or_doctype_is_refused(self):         # no XML bombs
+        bomb = '<?xml version="1.0"?>\n<!DOCTYPE manifest [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;">]>\n<manifest package="com.example.shop"><application android:label="&b;"/></manifest>'
+        for text in (bomb, '<manifest package="com.example.shop"><!ENTITY x "y"></manifest>', '<!doctype manifest><manifest package="com.example.shop"/>'):
+            path = self.root / "bad.xml"
+            path.write_text(text)
+            r = self.cli("import-android-manifest", "--file", str(path))
+            self.assertEqual(r.returncode, 5, text)
+            self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(self.nodes(), {})
+        self.assertNotIn("android", self.model())
+
+    def test_a_manifest_that_is_big_deep_a_link_or_not_a_manifest_is_refused(self):
+        path = self.root / "AndroidManifest.xml"
+        path.write_text('<manifest package="com.example.shop">' + "<!-- %s -->" % ("x" * app_model.MAX_XML_BYTES) + "</manifest>")
+        self.assertEqual(self.cli("import-android-manifest", "--file", str(path)).returncode, 5)
+        path.write_text('<manifest package="com.example.shop">' + "<a>" * (app_model.MAX_XML_DEPTH + 2) + "</a>" * (app_model.MAX_XML_DEPTH + 2) + "</manifest>")
+        self.assertEqual(self.cli("import-android-manifest", "--file", str(path)).returncode, 5)
+        path.write_text('<hierarchy package="com.example.shop"/>')
+        self.assertEqual(self.cli("import-android-manifest", "--file", str(path)).returncode, 5)
+        path.write_text("not xml")
+        self.assertEqual(self.cli("import-android-manifest", "--file", str(path)).returncode, 5)
+        link = self.root / "link.xml"
+        link.symlink_to(self.manifest)
+        r = self.cli("import-android-manifest", "--file", str(link))
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertEqual(self.cli("import-android-manifest", "--file", str(self.root / "missing.xml")).returncode, 2)
+        self.assertEqual(self.nodes(), {})
+
+    def test_a_manifest_without_a_package_needs_one_and_may_not_contradict_its_own(self):
+        source = self.root / "AndroidManifest.xml"                          # a Gradle project's source manifest has no package attribute
+        source.write_text(self.manifest.read_text().replace(' package="com.example.shop"', ""))
+        r = self.cli("import-android-manifest", "--file", str(source))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--package", r.stderr)
+        self.assertEqual(self.nodes(), {})
+        self.assertEqual(self.import_manifest(source, "--package", ANDROID_APP)["added"], 5)
+        self.assertEqual(self.nodes()["android:/ui.CheckoutActivity"]["package"], ANDROID_APP)
+        for odd in ("com.example.other", "not a package", "1abc.def"):
+            self.assertEqual(self.cli("import-android-manifest", "--file", str(self.manifest), "--package", odd).returncode, 2, odd)
+
+    def test_activity_names_are_resolved_against_the_package_and_hostile_ones_are_skipped(self):
+        path = self.root / "AndroidManifest.xml"
+        path.write_text(small_manifest('<activity android:name="Plain"/><activity android:name=".ui.Deep"/><activity android:name="com.example.shop.Full"/>'
+                                       '<activity android:name="com.other.Foreign"/><activity android:name="Bad Name"/><activity android:name=".In$ner"/>'
+                                       '<activity/><activity android:name="../x"/>'))
+        self.assertEqual(self.import_manifest(path), {"added": 4, "updated": 0, "skipped": 4})
+        self.assertEqual(sorted(self.nodes()), ["android:/Full", "android:/Plain", "android:/com.other.Foreign", "android:/ui.Deep"])
+
+    def test_a_deep_link_filter_needs_the_view_action_and_a_scheme(self):
+        path = self.root / "AndroidManifest.xml"
+        path.write_text(small_manifest(
+            '<activity android:name=".A" android:exported="true"><intent-filter><action android:name="android.intent.action.SEND"/>'
+            '<data android:scheme="sendonly"/></intent-filter></activity>'
+            '<activity android:name=".B" android:exported="true"><intent-filter><action android:name="android.intent.action.VIEW"/>'
+            '<data android:host="hostonly"/></intent-filter></activity>'
+            '<activity android:name=".C" android:exported="true"><intent-filter><action android:name="android.intent.action.VIEW"/>'
+            '<data android:scheme="Mixed"/><data android:host="*.example.test"/></intent-filter></activity>'
+            '<activity android:name=".D" android:exported="true"><intent-filter><action android:name="android.intent.action.VIEW"/>'
+            '<data android:scheme="placeholder" android:host="${hostName}"/></intent-filter></activity>'))
+        self.import_manifest(path)
+        nodes = self.nodes()
+        self.assertEqual((nodes["android:/A"]["links"], nodes["android:/B"]["links"]), ([], []))
+        self.assertEqual(nodes["android:/C"]["links"], [{"scheme": "mixed", "host": "*.example.test"}])      # schemes compare in lower case
+        self.assertEqual(nodes["android:/D"]["links"], [])                                                   # a host that is a placeholder makes the filter unknown
+
+    # ---- the view hierarchy
+
+    def import_dump(self, *extra, path=DUMP, screen="Login"):
+        r = self.cli("import-hierarchy", "--file", str(path), "--screen", screen, *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_hierarchy_dump_becomes_a_page_and_a_form_without_text_values(self):
+        self.assertEqual(self.import_dump(), {"added": 2, "updated": 0, "skipped": 0})
+        nodes = self.nodes()
+        self.assertEqual(sorted(nodes), ["android:/Login", "android:/Login#form"])
+        page, form = nodes["android:/Login"], nodes["android:/Login#form"]
+        self.assertEqual((page["kind"], page["surface"], page["source"], form["kind"], form["form"]), ("page", "android", "dynamic", "form", "form"))
+        self.assertEqual([e["id"] for e in page["elements"]], [ANDROID_APP + ":id/" + n for n in
+                                                             ("content", "greeting", "username", "password", "sign_in", "remember")])
+        username = next(e for e in page["elements"] if e["id"].endswith("/username"))
+        self.assertEqual(username, {"id": ANDROID_APP + ":id/username", "class": "android.widget.EditText",
+                                    "flags": ["clickable", "enabled", "focusable", "focused", "long-clickable"]})
+        remember = next(e for e in page["elements"] if e["id"].endswith("/remember"))
+        self.assertEqual(remember["flags"], ["checkable", "checked", "clickable", "enabled", "focusable"])
+        self.assertEqual(form["fields"], [{"id": ANDROID_APP + ":id/username", "class": "android.widget.EditText", "password": False},
+                                          {"id": ANDROID_APP + ":id/password", "class": "android.widget.EditText", "password": True},
+                                          {"id": "", "class": "android.widget.EditText", "password": False}])
+        self.assertEqual(form["risk"], ["auth"])                                    # a password field is an authentication form
+        stored = json.dumps(self.model()) + (self.root / ".deep-qa/app-model.json").read_text()
+        for value in TYPED_VALUES:
+            self.assertNotIn(value, stored)
+        for attribute in ("text", "content-desc", "bounds"):
+            self.assertNotIn('"%s"' % attribute, stored)
+        self.assertEqual(app_model.check_model(self.model()), [])
+
+    def test_a_screen_without_an_editable_field_has_no_form_and_an_import_again_replaces_the_elements(self):
+        self.import_dump()
+        plain = self.root / "plain.xml"
+        plain.write_text('<hierarchy rotation="0"><node class="android.widget.FrameLayout" resource-id="a:id/root" text="secret words" clickable="true"/></hierarchy>')
+        self.assertEqual(self.import_dump(path=plain, screen="Home"), {"added": 1, "updated": 0, "skipped": 0})
+        self.assertNotIn("android:/Home#form", self.nodes())
+        self.assertEqual(self.import_dump(path=plain), {"added": 0, "updated": 1, "skipped": 0})       # Login again: the screen now has these elements only
+        self.assertEqual([e["id"] for e in self.nodes()["android:/Login"]["elements"]], ["a:id/root"])
+        self.assertEqual(self.nodes()["android:/Login#form"]["fields"][0]["id"], ANDROID_APP + ":id/username")      # the form node is a sighting, not erased
+
+    def test_a_hierarchy_with_a_document_type_a_bad_screen_or_the_wrong_root_is_refused(self):
+        path = self.root / "dump.xml"
+        path.write_text('<!DOCTYPE hierarchy [<!ENTITY a "b">]><hierarchy><node class="x" text="&a;"/></hierarchy>')
+        self.assertEqual(self.cli("import-hierarchy", "--file", str(path), "--screen", "Login").returncode, 5)
+        path.write_text('<manifest package="com.example.shop"/>')
+        self.assertEqual(self.cli("import-hierarchy", "--file", str(path), "--screen", "Login").returncode, 5)
+        for screen in ("", "../x", "a b", "x" * 80, "-a", "Login#form"):
+            self.assertEqual(self.cli("import-hierarchy", "--file", str(DUMP), "--screen", screen).returncode, 2, screen)
+        self.assertEqual(self.nodes(), {})
+
+    def test_hierarchy_elements_are_capped_and_odd_ids_are_skipped(self):
+        many = "".join('<node class="android.widget.Button" resource-id="a:id/b%d"/>' % n for n in range(app_model.MAX_ELEMENTS + 10))
+        path = self.root / "dump.xml"
+        path.write_text('<hierarchy>%s<node class="android.widget.Button" resource-id="has space"/></hierarchy>' % many)
+        counts = self.import_dump(path=path)
+        self.assertEqual(counts["added"], 1)
+        self.assertEqual(len(self.nodes()["android:/Login"]["elements"]), app_model.MAX_ELEMENTS)
+        self.assertGreaterEqual(counts["skipped"], 11)
+
+    def test_importing_through_a_function_gives_the_same_nodes(self):             # `device.py dump --screen` calls it
+        counts = app_model.import_hierarchy(self.root, DUMP.read_text(), "Login")
+        self.assertEqual(counts, {"added": 2, "updated": 0, "skipped": 0})
+        with self.assertRaises(app_model.Exit) as raised:
+            app_model.import_hierarchy(self.root, "<hierarchy/", "Login")
+        self.assertEqual(raised.exception.code, 5)
+
+    def test_model_check_rejects_odd_android_fields(self):
+        self.import_manifest()
+        self.import_dump()
+        for change in (lambda m: m["nodes"]["android:/MainActivity"].update(exported="yes"),
+                       lambda m: m["nodes"]["android:/MainActivity"].update(links=[{"scheme": 3, "host": None}]),
+                       lambda m: m["nodes"]["android:/MainActivity"].update(links="x"),
+                       lambda m: m["nodes"]["android:/MainActivity"].update(package=5),
+                       lambda m: m["nodes"]["android:/Login"].update(elements=["x"]),
+                       lambda m: m["nodes"]["android:/Login#form"].update(fields=[{"id": "a"}]),
+                       lambda m: m.update(android={ANDROID_APP: {"debuggable": "true"}}),
+                       lambda m: m.update(android=[])):
+            model = self.model()
+            change(model)
+            self.assertTrue(app_model.check_model(model), model.get("android"))
+
+    # ---- React Navigation
+
+    def test_react_navigation_screens_are_found_by_the_ast_grep_rule(self):
+        r = self.cli("import-astgrep", str(FIX / "astgrep/react-navigation.jsonl"))
+        self.assertEqual((r.returncode, json.loads(r.stdout)), (0, {"added": 3, "updated": 0, "skipped": 2}), r.stderr)
+        nodes = self.nodes()
+        self.assertEqual(sorted(nodes), ["android:/Home", "android:/Profile", "android:/Settings.Main"])
+        self.assertEqual((nodes["android:/Home"]["kind"], nodes["android:/Home"]["source"], nodes["android:/Home"]["where"]),
+                         ("page", "static", "src/App.tsx:12"))
+        self.assertEqual(nodes["android:/Profile"]["risk"], [])
+        r = self.cli("import-hierarchy", "--file", str(DUMP), "--screen", "Home")          # the same screen, seen on a device
+        self.assertEqual(self.nodes()["android:/Home"]["source"], "both")
+
+    def test_the_react_navigation_rule_is_a_screen_name_attribute_of_a_screen_element(self):
+        rule_file = DEEPQA.parent / "assets/ast-grep/react-navigation.yml"
+        doc = scope_yaml.loads(rule_file.read_text())
+        self.assertEqual((doc["id"], doc["language"]), ("react-navigation", "tsx"))
+        rule = doc["rule"]
+        self.assertEqual(rule["kind"], "string")
+        inside = rule["inside"]
+        self.assertEqual(inside["kind"], "jsx_attribute")
+        text = json.dumps(doc)
+        for needle in ("property_identifier", "^name$", "jsx_self_closing_element", "jsx_opening_element", "Screen$"):
+            self.assertIn(needle, text)
+
+    @slow_only
+    def test_the_react_navigation_rule_matches_with_the_pinned_ast_grep(self):       # DEEP_QA_SLOW=1: runs the real binary, never in the default suite
+        try:
+            binary = provision.bin_path("ast-grep", "ast-grep", provision.load_lock(), os.environ)
+        except provision.NotInstalled:
+            self.skipTest("the pinned ast-grep is not installed")
+        src = make_project(self, {"src/App.tsx": "export const A = () => (<Stack.Navigator><Stack.Screen name=\"Home\" component={Home} />"
+                                                 "<Tab.Screen name='Feed' options={{ title: 'x' }}>{() => null}</Tab.Screen>"
+                                                 "<Other name=\"Nope\" /></Stack.Navigator>);\n"})
+        out = subprocess.run([str(binary), "scan", "-r", str(DEEPQA.parent / "assets/ast-grep/react-navigation.yml"), "--json=stream", str(src)],
+                             capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode in (0, 1), True, out.stderr)
+        self.assertEqual(sorted(json.loads(line)["text"] for line in out.stdout.splitlines() if line.strip()), ['"Home"', "'Feed'"])
 
 
 if __name__ == "__main__":

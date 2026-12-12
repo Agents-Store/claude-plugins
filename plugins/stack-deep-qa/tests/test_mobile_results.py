@@ -465,6 +465,17 @@ class Passed(Base):
         self.assertEqual(mobile_results.passed_flows(self.folder / "report.xml"), ["a", "b", "g"])
         self.assertEqual(mobile_results.failed_count(self.folder / "report.xml"), 2)
 
+    def test_flow_outcomes_name_every_flow_of_the_report_with_whether_it_passed(self):       # codify: the newest report that names a flow decides
+        self.write("report.xml", '<testsuites><testsuite><testcase name="a" status="SUCCESS"/><testcase name="a" status="SUCCESS"/>'
+                                 '<testcase name="b" status="SUCCESS"/><testcase name="b" status="ERROR"/><testcase name="c" status="WARNING"/>'
+                                 '<testcase name="d" status="SUCCESS"><failure/></testcase><testcase name="e"><skipped/></testcase>'
+                                 '<testcase id="g" status="SUCCESS"/><testcase status="SUCCESS"/></testsuite></testsuites>')
+        self.assertEqual(mobile_results.flow_outcomes(self.folder / "report.xml"),
+                         {"a": True, "b": False, "c": False, "d": False, "e": False, "g": True})
+        self.write("report.xml", '<!DOCTYPE a [<!ENTITY x "y">]><testsuites/>')
+        with self.assertRaises(ValueError):
+            mobile_results.flow_outcomes(self.folder / "report.xml")
+
 
 class Cli(Base):
     def main(self, *args):

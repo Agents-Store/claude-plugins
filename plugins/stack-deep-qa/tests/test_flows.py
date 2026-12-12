@@ -96,6 +96,33 @@ class Flows(unittest.TestCase):
         self.assertEqual(self.cli("show", "--run", RUN, "--flow", "zz").returncode, 2)
         self.assertEqual([f["id"] for f in json.loads(self.cli("list", "--run", RUN, "--status", "failed", "--json").stdout)], ["f1"])
 
+    def test_android_flow_with_a_mobile_spec_validates_and_a_web_spec_path_does_not(self):
+        app_model.save(self.root, {"schema": app_model.SCHEMA, "edges": [], "nodes": dict(app_model.load(self.root)["nodes"], **{
+            "android:/Login": {"kind": "page", "surface": "android", "path": "/Login", "source": "dynamic",
+                               "roles": [], "risk": ["auth"], "seen": None, "where": None}})})
+
+        def mobile(fid, spec, surface="android", node="android:/Login"):
+            return dict(flow(1, ["auth"], node=node), id=fid, surface=surface, spec=spec)
+        ok = self.add(mobile("login", "mobile/flows/login.yaml"))
+        self.assertEqual((ok.returncode, json.loads(ok.stdout)), (0, {"id": "login"}), ok.stderr)
+        self.assertEqual(self.add(mobile("login-ios", "mobile/flows/login-ios.yaml", surface="ios")).returncode, 0)
+        shown = json.loads(self.cli("show", "--run", RUN, "--flow", "login").stdout)
+        self.assertEqual((shown["surface"], shown["spec"]), ("android", "mobile/flows/login.yaml"))
+        for n, spec in enumerate(("specs/login.spec.ts", "web/project/specs/login.spec.ts", "mobile/flows/../login.yaml", "mobile/flows/Login.yaml",
+                                  "mobile/flows/a/b.yaml", "mobile/flows/login.yml", "mobile/other/login.yaml", "mobile/flows/.yaml",
+                                  "mobile/flows/a..b.yaml", "/mobile/flows/login.yaml", "mobile\\flows\\login.yaml", "mobile/flows/login.yaml/", "mobile/flows/")):
+            r = self.add(mobile("bad%d" % n, spec))
+            self.assertEqual(r.returncode, 2, spec)
+        self.assertEqual(self.add(mobile("nospec", None)).returncode, 0)                     # a mobile flow may have no spec yet
+        self.assertEqual(self.add(mobile("nonode", "mobile/flows/nonode.yaml", node="android:/Nowhere")).returncode, 2)     # every step names a node of the model
+        self.assertEqual(self.add(dict(flow(2, []), id="web-flow", spec="specs/checkout.spec.ts")).returncode, 0)          # a web flow is as before
+        # `set --spec` judges the spec by the flow's own surface
+        self.assertEqual(self.cli("set", "--run", RUN, "--flow", "nospec", "--status", "passed", "--spec", "specs/x.spec.ts").returncode, 2)
+        self.assertEqual(json.loads(self.cli("show", "--run", RUN, "--flow", "nospec").stdout)["status"], "planned")        # a refused change changed nothing
+        self.assertEqual(self.cli("set", "--run", RUN, "--flow", "nospec", "--status", "passed", "--spec", "mobile/flows/nospec.yaml").returncode, 0)
+        self.assertEqual(json.loads(self.cli("show", "--run", RUN, "--flow", "nospec").stdout)["spec"], "mobile/flows/nospec.yaml")
+        self.assertEqual(self.cli("set", "--run", RUN, "--flow", "web-flow", "--status", "passed", "--spec", "specs/other.spec.ts").returncode, 0)
+
     def test_a_damaged_flows_file_is_exit_five_not_a_traceback(self):
         good = dict(flow(1, []), status="planned")
         damaged = [{k: v for k, v in good.items() if k != "class"}, {k: v for k, v in good.items() if k != "title"},

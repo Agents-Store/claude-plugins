@@ -38,7 +38,6 @@ import json
 import os
 import re
 import stat
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -52,6 +51,7 @@ from common import confine_out, loads_bounded, paths, write_json_atomic  # noqa:
 import devstate  # noqa: E402
 import findings  # noqa: E402
 import secrets_scrub  # noqa: E402
+import xmlsafe  # noqa: E402
 
 SURFACE = "android"
 REPORT_FILE = "report.xml"
@@ -80,8 +80,6 @@ PURGE_SUFFIXES = IMAGE_SUFFIXES + (".gif", ".webp", ".mp4", ".mov")        # pic
 MAX_DEPTH_DIRS = 4
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-_DOCTYPE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)", re.I)
-_XML_DECLARATION = re.compile(r"^\s*<\?xml[^>]*\?>")
 _NUMBER = re.compile(r"(?<![A-Za-z_\d])\d+(?:\.\d+)?")
 _HEX = re.compile(r"\b(?:0x[0-9a-f]+|(?=[0-9a-f]*\d)[0-9a-f]{8,})\b", re.I)
 _FILE_NAME = re.compile(r"[^A-Za-z0-9._-]")
@@ -177,43 +175,31 @@ class Case:
 
 def read_junit(path: Path) -> Tuple[List[Case], int]:
     """`(cases, cases beyond the limit)` of a JUnit file; `_Skip` for a file that is a link, too big, holds a `<!DOCTYPE` or `<!ENTITY`, nests deeper than
-    `LIMITS["xml_depth"]`, holds too many elements or is not XML. The standard library parses it; invalid UTF-8 is replaced."""
+    `LIMITS["xml_depth"]`, holds too many elements or is not XML. `xmlsafe` reads it (the standard library, after those checks); invalid UTF-8 is replaced."""
     text = _read_plain(path, LIMITS["xml_bytes"]).decode("utf-8", "replace")
-    if _DOCTYPE.search(text):
-        raise _Skip("a document type declaration is never read")
-    parser = ET.XMLPullParser(events=("start", "end"))
     stack: List[Dict[str, Any]] = []
     cases: List[Case] = []
-    over = elements = 0
-    text = _XML_DECLARATION.sub("", text, count=1)
+    over = 0
     try:
-        for offset in range(0, len(text) + 1, 1 << 16):                      # a block at a time: a document that breaks a limit is dropped at the block that shows it
-            if offset < len(text):
-                parser.feed(text[offset:offset + (1 << 16)])
-            else:
-                parser.close()
-            for event, element in parser.read_events():
-                tag = element.tag.rsplit("}", 1)[-1] if isinstance(element.tag, str) else ""
-                if event == "start":
-                    elements += 1
-                    if len(stack) >= LIMITS["xml_depth"] or elements > LIMITS["xml_elements"]:
-                        raise _Skip("nested too deeply or too many elements")
-                    stack.append({"tag": tag, "attrib": dict(element.attrib), "problem": None, "message": ""})
-                    continue
-                node = stack.pop()
-                if tag in PROBLEM_TAGS and stack:
-                    stack[-1]["problem"] = stack[-1]["problem"] or tag
-                    stack[-1]["message"] = stack[-1]["message"] or (element.get("message") or element.text or "")
-                elif tag == "testcase":
-                    if len(cases) >= LIMITS["cases"]:
-                        over += 1
-                    else:
-                        attrib = node["attrib"]
-                        name = _str(attrib.get("name")) or _str(attrib.get("id")) or _str(attrib.get("classname"))
-                        cases.append(Case(name, _str(attrib.get("status")), node["message"], node["problem"]))
-                element.clear()
-    except ET.ParseError:
-        raise _Skip("not XML") from None
+        for event, element, _depth in xmlsafe.events(text, max_depth=LIMITS["xml_depth"], max_elements=LIMITS["xml_elements"]):
+            tag = xmlsafe.local(element.tag)
+            if event == "start":
+                stack.append({"tag": tag, "attrib": dict(element.attrib), "problem": None, "message": ""})
+                continue
+            node = stack.pop()
+            if tag in PROBLEM_TAGS and stack:
+                stack[-1]["problem"] = stack[-1]["problem"] or tag
+                stack[-1]["message"] = stack[-1]["message"] or (element.get("message") or element.text or "")
+            elif tag == "testcase":
+                if len(cases) >= LIMITS["cases"]:
+                    over += 1
+                else:
+                    attrib = node["attrib"]
+                    name = _str(attrib.get("name")) or _str(attrib.get("id")) or _str(attrib.get("classname"))
+                    cases.append(Case(name, _str(attrib.get("status")), node["message"], node["problem"]))
+            element.clear()
+    except xmlsafe.XmlRefused as exc:
+        raise _Skip(str(exc)) from None
     return cases, over
 
 
@@ -225,6 +211,21 @@ def passed_flows(junit: Path) -> List[str]:
     except _Skip as exc:
         raise ValueError("the JUnit file cannot be read: %s" % exc) from None
     return sorted({case.name for case in cases if case.passed and case.name})
+
+
+def flow_outcomes(junit: Path) -> Dict[str, bool]:
+    """Every flow name a JUnit file mentions, with whether it passed: `True` only when every case of that name passed (a flow with a failed, skipped or
+    unknown case is `False`). `codify` reads it to see what the newest report says of a flow, a pass
+    or a failure. ValueError for a file that cannot be read."""
+    try:
+        cases, _over = read_junit(Path(junit))
+    except _Skip as exc:
+        raise ValueError("the JUnit file cannot be read: %s" % exc) from None
+    outcomes: Dict[str, bool] = {}
+    for case in cases:
+        if case.name:
+            outcomes[case.name] = outcomes.get(case.name, True) and case.passed
+    return outcomes
 
 
 def failed_count(junit: Path) -> int:

@@ -11,7 +11,10 @@ any value disables it), and no flag of it that sends a screenshot to a cloud is 
   `--apk PATH` is read the way `build_app.py` reads it. What is installed is a private copy of the file that was checked, not the file.
 - `check` and `test` first read every flow (`check_flow`): through the pinned yq as two YAML documents, a header and its commands. The header's `appId` is the
   scope's app, its `name` is the file's stem, the commands are a closed list, and `runScript`, `evalScript`, every `*WithAI`, an `openLink` outside the scope, a
-  `runFlow` outside the flow's folder, any `${...}` that is not a `${MAESTRO_<NAME>}` variable, and an `appId` of another app are refused. A flow that puts a role
+  `runFlow` outside the flow's folder, any `${...}` that is not a `${MAESTRO_<NAME>}` variable, and an `appId` of another app are refused. An `openLink` is an
+  http(s) URL of a scope target, or a deep link: a custom scheme that a deep-link intent filter of the scope's app declares in the manifest that
+  `app_model.py import-android-manifest` put in the app model (and, where the filter names a host, that host). Without an imported manifest a custom
+  scheme is refused, and `intent:`, `market:`, `tel:`, `sms:`, `mailto:`, `file:`, `content:` and `javascript:` are always refused. A flow that puts a role
   variable into `inputText` has typed a role value: its images are deleted after the run and never kept as evidence (`typed.json`, read by `mobile_results.py`).
 - `test` reads every flow file once (regular files only, no link) and runs Maestro on a checked private copy of them in `<out>/flows/` (`Snapshot`).
 - `test` runs `maestro --device S test --format junit --output <out>/report.xml --test-output-dir <out>/artifacts --debug-output <out>/debug FLOW` into
@@ -39,6 +42,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
 _HERE = Path(__file__).resolve().parent
 for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
@@ -102,6 +106,8 @@ _TAGS = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}(?:,[A-Za-z0-9][A-Za-z0-9._-
 _FIELD = re.compile(r"[a-z][a-z0-9_]{0,39}", re.ASCII)
 _VAR_REFERENCE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 _DRIVER_FAILURE = re.compile(r"driver\b.{0,60}\bdid not start|failed to start\b.{0,40}\bdriver|unable to launch\b.{0,40}\bdriver", re.I | re.S)
+_SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):", re.ASCII)
+REFUSED_SCHEMES = frozenset(("intent", "market", "tel", "sms", "mailto", "file", "content", "javascript"))      # they leave the app or run code: no manifest makes them a deep link
 _FLOW_SUFFIXES = (".yaml", ".yml")
 _CONFIG_NAMES = ("config.yaml", "config.yml")
 
@@ -126,13 +132,15 @@ class Context:
     top: str                                    # the real path of the flow's own folder
     seen: Dict[str, bool] = field(default_factory=dict)       # real path of a file read -> whether it typed a role value
     commands: int = 0
+    links: Tuple[Tuple[str, Optional[str]], ...] = ()          # the `(scheme, host)` deep links of the scope app that an imported manifest declares
 
 
 @dataclass
 class FlowResult:
     name: str
     typed: bool                                  # a role variable goes into `inputText`, in the flow or in a subflow it runs
-    files: List[str]
+    files: List[str]                             # the names of the flow's file and of the subflows it runs
+    subflows: List[str] = field(default_factory=list)     # the subflows, as paths below the flow's own folder ('/'-separated)
 
 
 def _texts(node: object) -> Iterator[str]:
@@ -169,12 +177,46 @@ def _app_id(value: object, ctx: Context, where: str) -> None:
         raise Refused("%s names another app than the scope's: a flow acts on %s only" % (where, ctx.app))
 
 
+def _host_taken(declared: str, host: str) -> bool:
+    """Whether a filter's `android:host` takes `host`: the same name, or any subdomain for `*.name` (Android's one wildcard)."""
+    if declared.startswith("*."):
+        suffix = declared[1:]
+        return len(host) > len(suffix) and host.endswith(suffix)
+    return declared == host
+
+
+def _deep_link(link: str, ctx: Context) -> None:
+    """A link with a custom scheme: refused unless a deep-link filter of the scope app, recorded from its manifest, declares the scheme and (when it
+    names hosts) takes this link's host."""
+    found = _SCHEME.match(link)
+    if found is None or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in link):
+        raise Refused("openLink takes a link that starts with a scheme and a colon, with no space or control character in it")
+    scheme = found.group(1).lower()
+    if scheme in REFUSED_SCHEMES:
+        raise Refused("openLink to a %s: link is never allowed: that scheme leaves the app or runs code, whatever the manifest declares" % scheme)
+    try:
+        host = (urlsplit(link).hostname or "").lower()
+    except ValueError:
+        raise Refused("openLink names a link that cannot be read") from None
+    if not ctx.links:
+        raise Refused("openLink takes an http(s) URL of a scope target, or a deep link of the app's own manifest: no manifest of %s is in the app model, so a link "
+                      "of another scheme cannot be judged (run app_model.py import-android-manifest first)" % ctx.app)
+    declared = [declared_host for declared_scheme, declared_host in ctx.links if declared_scheme == scheme]
+    if not declared:
+        raise Refused("no deep-link intent filter of %s declares the scheme %s: a flow opens the app's own deep links only" % (ctx.app, plain_text(scheme, 40)))
+    if not any(declared_host is None or _host_taken(declared_host, host) for declared_host in declared):
+        raise Refused("the deep-link filters of %s for the scheme %s do not take this host" % (ctx.app, plain_text(scheme, 40)))
+
+
 def _open_link(argument: object, ctx: Context) -> None:
     link = argument.get("link") if isinstance(argument, dict) else argument
     if not isinstance(link, str):
         raise Refused("openLink takes a link")
-    if not link.lower().startswith(("http://", "https://")) or "${" in link:
-        raise Refused("openLink takes an http(s) URL of a scope target, with no variable in it: a link of another scheme cannot be judged against the scope")
+    if "${" in link:
+        raise Refused("openLink takes a link with no variable in it")
+    if not link.lower().startswith(("http://", "https://")):
+        _deep_link(link, ctx)
+        return
     try:
         found = match_targets(ctx.scope, link)
     except TargetError:
@@ -319,10 +361,19 @@ def check_flow(path: Path, *, root: Path, run_id: str, app: str, scope: Any,
         raise Refused("a flow file is a regular file, not a link")
     reader = read if read is not None else _yaml_reader(run_id)
     real = Path(os.path.realpath(str(path)))
-    ctx = Context(app, scope, reader, os.path.realpath(str(real.parent)))
+    ctx = Context(app, scope, reader, os.path.realpath(str(real.parent)), links=_deep_links(root, app))
     ctx.seen[str(real)] = False
     typed = check_documents(reader(real), ctx, stem=stem, folder=real.parent)
-    return FlowResult(stem, typed, sorted(str(Path(p).name) for p in ctx.seen))
+    subflows = sorted(os.path.relpath(p, ctx.top).replace(os.sep, "/") for p in ctx.seen if p != str(real))
+    return FlowResult(stem, typed, sorted(str(Path(p).name) for p in ctx.seen), subflows)
+
+
+def _deep_links(root: Path, app: str) -> Tuple[Tuple[str, Optional[str]], ...]:
+    """The deep links of `app` that a manifest imported into the project's app model declares; none when the model holds no manifest of it or cannot be read."""
+    try:
+        return tuple(app_model.deep_links(app_model.load(Path(root)), app))
+    except (ValueError, OSError):
+        return ()
 
 
 def _yaml_reader(run_id: str) -> Callable[[Path], List[object]]:

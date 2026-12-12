@@ -1,8 +1,10 @@
 """Regression tests from a run: the flows that passed become the project's own tests, on a local branch.
 
 `plan` lists what would be copied: the Playwright specs of passed web flows (with the helpers they import from `specs/`, those
-helpers import in turn, and the fixture and the policy file, so the layout is kept and `../deep-qa-fixture` still resolves) into `<test dir>/deep-qa/`, and the
-Hurl flows whose newest report says `success: true` into `tests/hurl/deep-qa/`. `write` needs `--yes`, which the
+helpers import in turn, and the fixture and the policy file, so the layout is kept and `../deep-qa-fixture` still resolves) into `<test dir>/deep-qa/`, the
+Hurl flows whose newest report says `success: true` into `tests/hurl/deep-qa/`, and the Maestro flows of Android and iOS whose newest JUnit
+case passed into `.maestro/deep-qa/` (with the subflows they run). A Maestro flow is copied only after `maestro_cmd.check_flow` has read it
+again: one that fails the check stays out, and the plan's `refused` says why. `write` needs `--yes`, which the
 agent passes only after the human agreed. It checks everything first, then creates the branch `deep-qa/<run>` in a
 git worktree under `.deep-qa/codify/<run>`, copies the files (never over a file the project already has, never a
 link, never a file with a secret value in it), commits, and logs `test.generated` once per test file. It never pushes, fetches,
@@ -28,12 +30,17 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
 _WEBQA = str(Path(__file__).resolve().parents[2] / "web-qa" / "scripts")
-for _folder in (_HERE, _WEBQA):
+_MOBQA = str(Path(__file__).resolve().parents[2] / "mobile-qa" / "scripts")
+for _folder in (_HERE, _WEBQA, _MOBQA):
     if _folder not in sys.path:
         sys.path.insert(0, _folder)
 
 import app_model  # noqa: E402
+import build_app  # noqa: E402
+import cmdkit  # noqa: E402
 import flows  # noqa: E402
+import maestro_cmd  # noqa: E402
+import mobile_results  # noqa: E402
 import provision  # noqa: E402
 import pw_project  # noqa: E402
 from app_model import Exit  # noqa: E402
@@ -43,6 +50,9 @@ import secrets_scrub  # noqa: E402
 
 BRANCH_PREFIX = "deep-qa/"
 HURL_DIR = "tests/hurl/deep-qa"
+MAESTRO_DIR = ".maestro/deep-qa"
+MAESTRO_RUNS = "mobile/maestro"         # `maestro_cmd.py test` writes runs/<run>/mobile/maestro/<n>/report.xml
+MAESTRO_FLOWS = "mobile/flows"
 DEFAULT_TEST_DIR = "e2e"
 MAX_FILE_BYTES = 1048576
 MAX_CONFIG_BYTES = 256 * 1024
@@ -59,6 +69,7 @@ PINNED = ("@playwright/test", "@axe-core/playwright")
 COMMIT_MESSAGE = "test(deep-qa): regression tests from run %s"
 
 RUNNER = provision.RUNNER          # patchable, as in sandbox.py: runner(argv, *, env, cwd, timeout) -> (code, out, err)
+FLOW_READ = None                   # a test's reader of a Maestro flow file (its YAML documents); None is the pinned yq, as `maestro_cmd` reads it
 
 _TEST_DIR_RE = re.compile(r"testDir\s*:\s*['\"]([^'\"]+)['\"]")
 _HURL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,94}\.hurl", re.ASCII)
@@ -182,9 +193,100 @@ def _passed_hurl(run_dir: Path, names: Sequence[str]) -> Tuple[Set[str], int]:
     return {name for name, ok in decided.items() if ok}, skipped
 
 
+def _passed_maestro(run_dir: Path, names: Sequence[str]) -> Tuple[Set[str], int]:
+    """The flows whose newest JUnit report that names them says they passed, and how many folders or files were unusable. Reports are consulted newest first
+    (the highest integer folder under `mobile/maestro`). A newest report that is there but cannot be read stops the search: it might have named the flow, so
+    an older pass must not decide for it. A folder with no report (a run that never reached one) names nothing and is passed over."""
+    skipped = 0
+    folders = _listing(run_dir / MAESTRO_RUNS) or []
+    numbered = sorted((n for n in folders if re.fullmatch(r"[0-9]{1,9}", n)), key=int, reverse=True)
+    skipped += len(folders) - len(numbered)
+    wanted = set(names)
+    decided: Dict[str, bool] = {}
+    for count, number in enumerate(numbered):
+        rel = "%s/%s/%s" % (MAESTRO_RUNS, number, mobile_results.REPORT_FILE)
+        if not os.path.lexists(str(run_dir / rel)):
+            skipped += 1
+            continue
+        outcomes: Optional[Dict[str, bool]] = None
+        report = _regular(run_dir, rel)
+        if report is not None and count < MAX_REPORTS:
+            try:
+                outcomes = mobile_results.flow_outcomes(report)
+            except (ValueError, OSError):
+                outcomes = None
+        if outcomes is None:
+            skipped += 1
+            break
+        for name, ok in outcomes.items():
+            if name in wanted and name not in decided:
+                decided[name] = ok
+    return {name for name, ok in decided.items() if ok}, skipped
+
+
+def _mobile_app(root: Path, run_id: str, surface: str) -> Tuple[str, object]:
+    """`(the scope's app id for the surface, the scope)`; Exit 4 when the scope has none, or is not usable."""
+    try:
+        scope = cmdkit.need_scope(root)
+        if surface == "android":
+            return build_app.resolve_app(root, run_id, None), scope
+    except cmdkit.Stop as exc:
+        raise Exit(5 if exc.code == 5 else 4, "a Maestro flow is read again before it is copied, and that needs the scope's %s app: %s" % (surface, exc.message))
+    apps = [t for t in scope.targets if t.kind == "app" and t.platform == surface]
+    if len(apps) != 1:
+        raise Exit(4, "a Maestro flow is read again before it is copied, and that needs exactly one %s app target in scope.yml (it has %d)" % (surface, len(apps)))
+    return apps[0].match, scope
+
+
+def _mobile_files(root: Path, run_dir: Path, run_id: str, document: dict, add) -> Tuple[List[Dict[str, str]], int]:
+    """`(refused, skipped)`: the Maestro flows of the run that passed and are read again, added with the subflows they run through `add`; the flows that
+    passed but cannot be copied, each with its reason."""
+    refused: List[Dict[str, str]] = []
+    chosen = [f for f in document["flows"] if f["surface"] in flows.MOBILE_SURFACES and f.get("spec") is not None]
+    for flow in chosen:
+        if not _clean_rel(flow["spec"]):
+            raise Exit(4, "a flow names a spec path that is not a plain relative path: %s" % mask_text(repr(flow["spec"]))[:100])
+    named: Dict[str, dict] = {}
+    for flow in chosen:
+        found = flows.MOBILE_SPEC_RE.fullmatch(flow["spec"])
+        if found is None or ".." in found.group(1):
+            refused.append({"flow": flow["id"], "reason": "its spec is not %s/<name>.yaml" % MAESTRO_FLOWS})
+            continue
+        named.setdefault(found.group(1), flow)
+    if not named:
+        return refused, 0
+    passed, skipped = _passed_maestro(run_dir, sorted(named))
+    contexts: Dict[str, Tuple[str, object]] = {}
+    for name in sorted(passed):
+        flow = named[name]
+        surface = flow["surface"]
+        if surface not in contexts:
+            contexts[surface] = _mobile_app(root, run_id, surface)
+        app, scope = contexts[surface]
+        spec = flow["spec"]
+        path = _regular(run_dir, spec)
+        if path is None:
+            refused.append({"flow": flow["id"], "reason": "the flow file is missing, or a link or not a regular file"})
+            continue
+        try:
+            result = maestro_cmd.check_flow(path, root=root, run_id=run_id, app=app, scope=scope, read=FLOW_READ)
+        except maestro_cmd.Refused as exc:
+            refused.append({"flow": flow["id"], "reason": mask_text(str(exc))[:300]})
+            continue
+        except cmdkit.Stop as exc:
+            raise Exit(5 if exc.code == 5 else 4, "a Maestro flow could not be read again: %s" % _brief(exc.message))
+        add(spec, "%s/%s.yaml" % (MAESTRO_DIR, name), surface=surface)
+        for sub in result.subflows:
+            if not _clean_rel(sub):
+                raise Exit(4, "a flow runs a subflow with an unusable path: %s" % mask_text(repr(sub))[:100])
+            add("%s/%s" % (MAESTRO_FLOWS, sub), "%s/%s" % (MAESTRO_DIR, sub))
+    return refused, skipped
+
+
 def plan(root: Path, run_id: str) -> dict:
-    """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped}`. `src` is
-    relative to the run folder, `dst` to the project root. Raises Exit(2) for a run that does not exist."""
+    """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped, refused}`. `src` is
+    relative to the run folder, `dst` to the project root; a Maestro flow's entry also names its `surface`. `refused` lists the Maestro flows that passed
+    and were not copied, each `{flow, reason}`. Raises Exit(2) for a run that does not exist."""
     root = Path(root)
     run_dir = app_model.need_run(root, run_id)
     try:
@@ -195,10 +297,10 @@ def plan(root: Path, run_id: str) -> dict:
     files: List[Dict[str, str]] = []
     taken: Set[str] = set()
 
-    def add(src: str, dst: str) -> None:
+    def add(src: str, dst: str, **extra: str) -> None:
         if dst not in taken:
             taken.add(dst)
-            files.append({"src": src, "dst": dst})
+            files.append({"src": src, "dst": dst, **extra})
 
     chosen = [f["spec"] for f in document["flows"] if f["surface"] == "web" and f["status"] == "passed"
               and f.get("spec") is not None]
@@ -232,6 +334,9 @@ def plan(root: Path, run_id: str) -> dict:
         if name in passed:
             add("api/flows/" + name, "%s/%s" % (HURL_DIR, name))
 
+    refused, unreadable = _mobile_files(root, run_dir, run_id, document, add)
+    skipped += unreadable
+
     pins: Dict[str, str] = {}
     if specs:
         try:
@@ -241,7 +346,7 @@ def plan(root: Path, run_id: str) -> dict:
             raise Exit(5, "tools.lock.json has no pins for %s (%s)" % (", ".join(PINNED), type(exc).__name__))
     branch = BRANCH_PREFIX + run_id
     return {"branch": branch, "worktree": str(root / STATE_FOLDER / run_id), "files": files,
-            "dev_dependencies": pins, "skipped": skipped}
+            "dev_dependencies": pins, "skipped": skipped, "refused": refused}
 
 
 # ---------------------------------------------------------------- the checks of `write`
@@ -321,11 +426,13 @@ def _commands(worktree: str) -> List[str]:
 
 
 def _log_generated(root: Path, run_id: str, branch: str, files: Sequence[Dict[str, str]]) -> bool:
-    """One `test.generated` entry per codified test file (a spec or a Hurl file, not the fixture or the policy),
+    """One `test.generated` entry per codified test file (a spec, a Hurl file or a Maestro flow, not the fixture, the policy or a subflow),
     with its surface and destination; True when every append worked."""
     ok = True
     for item in files:
-        if item["src"].startswith(PROJECT + "/specs/") and ".spec." in posixpath.basename(item["src"]):
+        if item.get("surface") in flows.MOBILE_SURFACES:
+            surface = item["surface"]
+        elif item["src"].startswith(PROJECT + "/specs/") and ".spec." in posixpath.basename(item["src"]):
             surface = "web"
         elif item["dst"].startswith(HURL_DIR + "/"):
             surface = "api"
@@ -350,7 +457,7 @@ def cmd_write(args: argparse.Namespace) -> int:
     files = result["files"]
     branch, worktree = result["branch"], Path(result["worktree"])
     if not files:
-        raise Exit(4, "no passed web flow with a spec and no passed Hurl flow: nothing to codify")
+        raise Exit(4, "no passed web flow with a spec, no passed Hurl flow and no passed Maestro flow: nothing to codify")
     if len(files) > MAX_FILES:
         raise Exit(4, "%d files is more than the %d codify copies at once" % (len(files), MAX_FILES))
     for item in files:                      # whatever flows.json or a report held, nothing leaves the run or the worktree

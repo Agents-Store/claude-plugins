@@ -37,8 +37,10 @@ refuses everything outside this list.
   `inputRandomEmail`, `inputRandomPersonName`, `eraseText`, `hideKeyboard`, `pressKey`, `back`, `scroll`, `scrollUntilVisible`, `swipe`, `assertVisible`,
   `assertNotVisible`, `takeScreenshot`, `waitForAnimationToEnd`, `extendedWaitUntil`, `openLink`, `runFlow`, `repeat` and `retry`. Nothing else.
 - Refused, whatever the spelling: `runScript` and `evalScript` (they run JavaScript on this machine), every `*WithAI` command and `--analyze` (they send
-  screenshots to a cloud), an `appId` of another app in `launchApp`, `stopApp`, `killApp` or `clearState`, an `openLink` that is not an http(s) URL of a scope
-  target (a deep link of another scheme cannot be judged against the scope), a `takeScreenshot` that names a path, a `when` or `while` condition with a
+  screenshots to a cloud), an `appId` of another app in `launchApp`, `stopApp`, `killApp` or `clearState`, an `openLink` that is neither an http(s) URL of a scope
+  target nor a deep link of the app's own manifest (a custom scheme that a deep-link intent filter of the scope's app declares, and that filter's host where
+  it names one, from the manifest `app_model.py import-android-manifest` put in the app model; with no manifest imported a custom scheme is refused, and
+  `intent:`, `market:`, `tel:`, `sms:`, `mailto:`, `file:`, `content:` and `javascript:` are always refused), a `takeScreenshot` that names a path, a `when` or `while` condition with a
   `true:` expression, and a folder with a `config.yaml`.
 - `runFlow` (or `file:` of `repeat` and `retry`) names a plain relative `.yaml` or `.yml` file inside the folder of the flow, links followed. That file is read and judged
   like the flow itself, and so are the files it runs, up to 50 files and 2000 commands.
