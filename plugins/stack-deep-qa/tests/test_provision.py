@@ -1485,6 +1485,52 @@ class AndroidSdkInstall(unittest.TestCase):
                 provision.sdk_package_xml(path, revision, "x", licence)
         self.assertIn('path="system-images;android-35;google_apis;x86_64"', provision.sdk_package_xml("system-images;android-35;google_apis;x86_64", "9", "x", "android-sdk-license"))
 
+    def serve_build_parts(self):
+        """Stand-in zips of the `android-build` entry in the shapes the live run found: NDK and CMake write `Pkg.Revision = x` with spaces, CMake's zip has no folder of its own."""
+        entry = self.lock["tools"]["android-build"]
+        tops = {"platform-37": "android-37.0", "build-tools-37.0.0": "android-37.0", "ndk-27.1.12297006": "android-ndk-r27b"}
+        for package, spec in entry["packages"].items():
+            prefix = "" if spec.get("flat") else tops[package] + "/"
+            spaced = package.startswith(("ndk", "cmake"))
+            props = ("Pkg.Revision = %s\nPkg.Desc = stand-in\n" if spaced else "Pkg.Revision=%s\nPkg.Desc=stand-in\n") % spec["revision"]
+            data = make_zip({prefix + "source.properties": props.encode(), prefix + "bin/tool": (b"#!/bin/sh\n", 0o755)})
+            self.served[spec["url"]] = data
+            spec["sha256"], spec["sha1"] = hashlib.sha256(data).hexdigest(), hashlib.sha1(data).hexdigest()
+        self.lock["tools"]["android-build"]["licence_sha256"] = self.lock["tools"]["android-sdk"]["licence_sha256"]
+
+    def test_the_build_parts_install_on_demand_with_their_package_xml(self):                       # Task 14 round 1: platform 37.0, build-tools 37, NDK 27.1, CMake 3.22.1
+        import xml.etree.ElementTree as ET
+        self.serve_build_parts()
+        self.assertEqual(self.run_install("android-build", "--yes"), 4)                              # android-sdk is not installed yet
+        self.assertEqual(self.run_install("android-sdk", "--yes"), 0)
+        self.assertEqual(self.run_install("android-build", "--yes"), 0)
+        root = provision.android_root("android-build", self.lock, self.env)
+        packages = self.lock["tools"]["android-build"]["packages"]
+        for name, spec in packages.items():
+            folder = root.joinpath(*spec["path"].split(";"))
+            self.assertEqual(provision._source_revision(folder), spec["revision"], name)             # the spaced form is read too
+            local = ET.parse(str(folder / "package.xml")).getroot().find("localPackage")
+            self.assertEqual(local.get("path"), spec["path"], name)
+        self.assertTrue((root / "cmake/3.22.1/bin/tool").is_file())                                  # a flat zip becomes the package folder itself
+        platform = ET.parse(str(root / "platforms/android-37.0/package.xml")).getroot().find("localPackage")
+        self.assertEqual(platform.find("type-details/api-level").text, "37.0")                       # the minor part the repository loader cannot read from source.properties
+        self.assertTrue(platform.find("type-details").get("{http://www.w3.org/2001/XMLSchema-instance}type").endswith("platformDetailsType"))
+        self.assertEqual(platform.find("dependencies/dependency").get("path"), "tools")
+        self.assertEqual(os.stat(root / "ndk/27.1.12297006/bin/tool").st_mode & 0o777, 0o755)
+        self.assertEqual(os.stat(root / "build-tools/37.0.0/bin/tool").st_mode & 0o777, 0o755)
+
+    def test_the_build_parts_are_never_part_of_a_lease_prepare_and_their_lock_is_checked(self):
+        import lease
+        self.assertNotIn("android-build", lease.prepare_tools(self.lock, "android"))
+        bad = copy.deepcopy(self.lock)
+        bad["tools"]["android-build"]["packages"]["platform-37"]["package_xml"] = {"kind": "platform"}
+        with self.assertRaises(provision.IntegrityError):
+            provision._check_android_entry("android-build", bad["tools"]["android-build"], bad)
+        bad = copy.deepcopy(self.lock)
+        bad["tools"]["android-build"]["packages"]["cmake-3.22.1"]["flat"] = "yes"
+        with self.assertRaises(provision.IntegrityError):
+            provision._check_android_entry("android-build", bad["tools"]["android-build"], bad)
+
     def test_each_checksum_and_the_revision_are_checked_on_their_own(self):
         spec = lambda: self.lock["tools"]["android-sdk"]["packages"]["emulator"]
         for label, change in (("sha256", lambda: spec().update(sha256="0" * 64)),

@@ -109,6 +109,7 @@ Every external engine is listed once in `skills/deep-qa/tools.lock.json`; a vers
 | `squid` | image tag 7.2-26.04 (the binary reports Squid 7.7) | GPL-2.0-or-later | the per-run egress allow-list proxy for targets outside the sandbox |
 | `android-sdk` | api35: cmdline-tools 24.0, platform-tools 37.0.3, emulator 37.3.10, platform 35 r02, build-tools 36.0.0, image android-35 `google_apis` x86_64 r09 | Android SDK License Agreement | the emulator, adb and build tools of the Android surface; downloaded from Google's repository on the machine that uses it, after a human has agreed to the terms (Linux x86_64 only) |
 | `android-image-34` | image android-34 `google_apis` x86_64 r14 | Android SDK License Agreement | the fallback image for Maestro, which lists API 29 to 34 as supported; unpacked into the folder of `android-sdk` |
+| `android-build` | platform 37.0, build-tools 37.0.0, NDK 27.1.12297006 and CMake 3.22.1 (what Expo SDK 58 and React Native 0.88 ask for) | Android SDK License Agreement | installed only when a build asks for them (`build_app.py ... --install-sdk-parts`); unpacked into the folder of `android-sdk` |
 | `temurin-jdk` | 17.0.21.1_2 | GPL-2.0 with Classpath Exception | the JDK that runs Maestro, jadx and Gradle |
 | `node` | 24.24.0 | MIT | Node 24 LTS for the Expo build of an app |
 | `maestro` | 2.13.0 | Apache-2.0 | mobile UI flows (guard class `mutate`); analytics, update check and the AI commands are off or never used |

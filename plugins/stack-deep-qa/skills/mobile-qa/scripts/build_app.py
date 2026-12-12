@@ -255,6 +255,9 @@ def wrapper_warning(text: str) -> Optional[str]:
     return "gradle-wrapper.properties has no distributionSha256Sum: Gradle downloads a distribution that is not verified (reported, never changed)"
 
 
+REMOTE_PLUGIN = lease.REMOTE_DIR                                    # where `lease.py prepare` put the plugin, relative to the login's home
+
+
 def remote_dir(run_id: str) -> str:
     """`deepqa-build-<run>`, the build folder on a lease (under the login's home); ValueError unless `run_id` is exactly a generated run id."""
     if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
@@ -514,6 +517,48 @@ def plan(project: Project) -> List[Step]:
     return [build]
 
 
+# ---------------------------------------------------------------- the SDK parts a React Native build asks for
+
+RN_CATALOG = "node_modules/react-native/gradle/libs.versions.toml"        # the version catalogue Expo and React Native builds read (`compileSdk`, `buildTools`, `ndkVersion`), present after `npm ci`
+CMAKE_FOR_NDK = "cmake;3.22.1"                                              # React Native's native build asks for this CMake wherever it asks for an NDK
+PARTS_ENTRY = "android-build"
+PARTS_TIMEOUT_S = 3600.0
+_CATALOG_RE = re.compile(r'^(compileSdk|buildTools|ndkVersion)\s*=\s*"([0-9][0-9.]*)"\s*$', re.M)
+
+
+def sdk_asks(catalog: str) -> List[str]:
+    """The sdkmanager paths of the parts a build asks for, from the text of the version catalogue: the platform of `compileSdk`, `build-tools;<buildTools>`, `ndk;<ndkVersion>` and, with an NDK,
+    CMake. An empty list for a text with none of them (a build that names its own is not judged here)."""
+    found = dict(_CATALOG_RE.findall(catalog))
+    asks: List[str] = []
+    if "compileSdk" in found:
+        asks.append("platforms;android-%s" % found["compileSdk"])
+    if "buildTools" in found:
+        asks.append("build-tools;%s" % found["buildTools"])
+    if "ndkVersion" in found:
+        asks += ["ndk;%s" % found["ndkVersion"], CMAKE_FOR_NDK]
+    return asks
+
+
+def _plain_platform(path: str) -> str:
+    return re.sub(r"^(platforms;android-[0-9]+)\.0$", r"\1", path)
+
+
+def pinned_parts(asks: Sequence[str], lock: dict) -> Tuple[Dict[str, Tuple[str, str]], List[str]]:
+    """`({ask: (lock entry, package name)}, asks that no entry pins)`: the packages of `android-sdk` and `android-build` that answer each ask (a platform `37.0` answers `android-37`)."""
+    table: Dict[str, Tuple[str, str]] = {}
+    for entry_name in ("android-sdk", PARTS_ENTRY):
+        for name, spec in ((lock["tools"].get(entry_name) or {}).get("packages") or {}).items():
+            table[_plain_platform(spec["path"])] = (entry_name, name)
+    pinned = {ask: table[_plain_platform(ask)] for ask in asks if _plain_platform(ask) in table}
+    return pinned, [ask for ask in asks if ask not in pinned]
+
+
+def parts_message(missing: Sequence[str], command: str) -> str:
+    return ("the build asks for SDK parts that are not installed here and that the lock pins (%s): install them with the human's agreement to the Android SDK terms, "
+            "`%s`, or run this command again with --install-sdk-parts" % (", ".join(missing), command))
+
+
 # ---------------------------------------------------------------- the preflight
 
 @dataclass
@@ -686,6 +731,20 @@ class Lease:
         code, out = self.run('head -c 20000 -- "$HOME"/%s/%s 2>/dev/null' % (self.rdir, shlex.quote(relative)), SHORT_TIMEOUT_S + 30)
         return out if code == 0 else ""
 
+    def parts_present(self, paths_: Sequence[str]) -> List[str]:
+        """The sdkmanager paths (of `paths_`) whose folder on the lease holds a `source.properties`."""
+        script = "for p in %s; do d=$(echo \"$p\" | tr ';' '/'); test -f \"$ANDROID_HOME/$d/source.properties\" && echo \"$p\"; done; true" % " ".join(shlex.quote(p) for p in paths_)
+        code, out = self.run(script, SHORT_TIMEOUT_S + 30)
+        if code != 0:
+            raise kvm.ssh_failure("looking for the SDK parts", code)
+        return [line.strip() for line in out.splitlines() if line.strip() in paths_]
+
+    def install_parts(self, names: Sequence[str]) -> None:
+        script = 'cd "$HOME"/%s/deep-qa/scripts && python3 -B provision.py install --tool %s --packages %s --yes' % (REMOTE_PLUGIN, PARTS_ENTRY, ",".join(names))
+        code, out = self.run(script, PARTS_TIMEOUT_S)
+        if code != 0:
+            raise Stop(4, "installing the SDK parts on the lease failed (exit %d): %s" % (code, clean_tail(out)))
+
     def flutter_version(self) -> Optional[str]:
         code, out = self.run("%s %s --version --machine 2>/dev/null" % (" ".join("%s=%s" % item for item in FLUTTER_ENV), " ".join(FLUTTER)), SHORT_TIMEOUT_S + 30)
         return _flutter_version(out) if code == 0 else None
@@ -718,6 +777,7 @@ class Context:
     env: Dict[str, str]
     lease_id: Optional[str] = None
     machine: Optional[Lease] = None
+    install_parts: bool = False
     warnings: List[str] = field(default_factory=list)
 
     @property
@@ -859,6 +919,39 @@ def one_apk(names: Sequence[str]) -> str:
     return names[0]
 
 
+def ensure_parts(ctx: Context, catalog: str) -> None:
+    """Before Gradle: the parts the project's version catalogue asks for are installed here (or on the lease), the pinned ones named when they are missing and installed when the human
+    agreed (`--install-sdk-parts`); an ask that no lock entry pins stops the build with its name."""
+    asks = sdk_asks(catalog)
+    if not asks:
+        return
+    pinned, unpinned = pinned_parts(asks, ctx.lock)
+    if unpinned:
+        raise Stop(4, "the build asks for SDK parts the lock does not pin: %s (gradle may not download them: sdkDownload is off)" % ", ".join(unpinned))
+    if ctx.machine is not None:
+        have = set(ctx.machine.parts_present(list(pinned)))
+    else:
+        home = ctx.tc.android_home
+        have = {ask for ask in pinned if (home.joinpath(*ask.split(";")) / "source.properties").is_file() or (home.joinpath(*_plain_platform(ask).split(";")) / "source.properties").is_file()}
+    missing = [ask for ask in pinned if ask not in have]
+    if not missing:
+        return
+    entries = {pinned[ask][0] for ask in missing}
+    names = [pinned[ask][1] for ask in missing if pinned[ask][0] == PARTS_ENTRY]
+    if entries != {PARTS_ENTRY}:
+        raise Stop(4, "the build asks for parts of the pinned SDK that are missing (%s): install android-sdk first (provision.py install --tool android-sdk)" % ", ".join(missing))
+    command = "provision.py install --tool %s --packages %s --yes" % (PARTS_ENTRY, ",".join(names))
+    if not ctx.install_parts:
+        raise Stop(4, parts_message(missing, command))
+    ctx.warn("SDK parts installed for this build: %s" % ", ".join(missing))
+    if ctx.machine is not None:
+        ctx.machine.install_parts(names)
+    else:
+        code = provision.main(["install", "--tool", PARTS_ENTRY, "--packages", ",".join(names), "--yes"], environ=ctx.environ)
+        if code != 0:
+            raise Stop(4, "installing the SDK parts failed (exit %d)" % code)
+
+
 def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Optional[str]]:
     """Extract `git archive HEAD` into the scratch folder, run the steps, and return the one APK they left (and Flutter's version)."""
     src = work / "src"
@@ -880,6 +973,7 @@ def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Opt
             message = wrapper_warning(_read_text(cwd / WRAPPER_FILE))
             if message:
                 ctx.warn("gradle wrapper: " + message)
+            ensure_parts(ctx, _read_text(src / project.rel / RN_CATALOG))
         started = CLOCK()
         code = STEP(step.argv, {**ctx.env, **dict(step.env)}, str(cwd), step.timeout, log)
         if code != 0:
@@ -901,6 +995,7 @@ def build_remotely(ctx: Context, project: Project, work: Path) -> Tuple[Path, Op
             message = wrapper_warning(machine.text(_join(step.cwd, WRAPPER_FILE)))
             if message:
                 ctx.warn("gradle wrapper: " + message)
+            ensure_parts(ctx, machine.text(_join(project.rel, RN_CATALOG)))
         started = CLOCK()
         code, tail = machine.run(machine.step_script(step), step.timeout + 120)
         if code != 0:
@@ -1009,6 +1104,7 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     if supplied is not None and _inside(root / paths.STATE_DIR, supplied):
         raise Stop(2, "--apk is a file of the state folder (%s): that is never an APK" % paths.STATE_DIR)
     ctx = _context(root, args.run, package, environ, lease_id)
+    ctx.install_parts = bool(getattr(args, "install_sdk_parts", False))
     if supplied is not None:
         need_aapt2(ctx.tc)
         return finish(ctx, run_dir, supplied, {"framework": None, "where": "supplied", "dirty": None, "sdk": None, "jdk": None})
@@ -1052,6 +1148,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("preflight", cmd_preflight, "check what a debug build needs, and name what is missing")
     p.add_argument("--where", help="local (default) or lease:ID, a prepared lease of this run")
     p = add("build-android-debug", cmd_build, "build the debug APK (or take one with --apk) and check that it is the scope's app")
+    p.add_argument("--install-sdk-parts", action="store_true", help="the human agreed to the Android SDK terms: install the pinned parts a React Native build asks for (platform, build-tools, NDK, CMake) when they are missing")
     p.add_argument("--apk", metavar="PATH", help="an APK you built: skip the build, read its package, and keep it as the run's app (inside the project folder)")
     p.add_argument("--where", help="local (default) or lease:ID, a prepared lease of this run")
     return parser

@@ -1077,6 +1077,81 @@ class Remote(Base):
                 build_app.remote_dir(bad)
 
 
+CATALOG = (FIXTURES / "android" / "live" / "libs.versions.toml").read_text(encoding="utf-8")
+
+
+class Parts(unittest.TestCase):
+    """The SDK parts a React Native build asks for (Task 14, round 1): read from the version catalogue the live run recorded, pinned by the lock, installed only when the human agreed."""
+
+    def test_the_recorded_catalogue_asks_for_four_parts_and_the_lock_pins_all_of_them(self):
+        asks = build_app.sdk_asks(CATALOG)
+        self.assertEqual(asks, ["platforms;android-37", "build-tools;37.0.0", "ndk;27.1.12297006", "cmake;3.22.1"])
+        pinned, unpinned = build_app.pinned_parts(asks, LOCK)
+        self.assertEqual(unpinned, [])
+        self.assertEqual(pinned["platforms;android-37"], ("android-build", "platform-37"))                    # `android-37` is answered by the platform `37.0`
+        self.assertEqual({v[0] for v in pinned.values()}, {"android-build"})
+        self.assertEqual(build_app.sdk_asks("nothing = 1"), [])
+        pinned, unpinned = build_app.pinned_parts(["ndk;99.0.1", "platforms;android-35"], LOCK)
+        self.assertEqual((unpinned, pinned["platforms;android-35"][0]), (["ndk;99.0.1"], "android-sdk"))
+
+    def test_a_catalogue_with_hostile_text_asks_for_nothing_odd(self):
+        text = 'compileSdk = "37; rm -rf /"\nbuildTools = "37.0.0\\n"\nndkVersion = "27.1"\n'
+        self.assertEqual(build_app.sdk_asks(text), ["ndk;27.1", "cmake;3.22.1"])
+
+
+class RemoteParts(Base):
+    def build_remote(self, *extra, expect=0):
+        return self.build("--where", "lease:lease-one", *extra, expect=expect)
+
+    def setUp(self):
+        super().setUp()
+        self.plant_lease()
+        self.calls = []
+        present = []
+        self.present = present
+
+        def text(machine, relative):
+            return CATALOG if relative.endswith("libs.versions.toml") else ""
+
+        def parts_present(machine, paths_):
+            self.calls.append(("present", list(paths_)))
+            return [p for p in paths_ if p in present]
+
+        def install_parts(machine, names):
+            self.calls.append(("install", list(names)))
+        for name, func in (("text", text), ("parts_present", parts_present), ("install_parts", install_parts)):
+            patcher = mock.patch.object(build_app.Lease, name, func)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_missing_parts_stop_the_build_before_gradle_and_name_the_command(self):
+        code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.assertIn("platforms;android-37", err)
+        self.assertIn("provision.py install --tool android-build --packages platform-37,build-tools-37.0.0,ndk-27.1.12297006,cmake-3.22.1 --yes", err)
+        self.assertIn("--install-sdk-parts", err)
+        self.assertEqual([c for c in self.calls if c[0] == "install"], [])
+        self.assertFalse([s for s in self.fake.ssh_scripts() if "gradlew" in s])                 # Gradle never started
+
+    def test_with_the_humans_agreement_they_are_installed_on_the_lease_before_gradle(self):
+        out, err = self.build_remote("--install-sdk-parts")
+        self.assertEqual([c for c in self.calls if c[0] == "install"], [("install", ["platform-37", "build-tools-37.0.0", "ndk-27.1.12297006", "cmake-3.22.1"])])
+        self.assertIn("SDK parts installed", " ".join(self.result()["warnings"]))
+        self.assertTrue([s for s in self.fake.ssh_scripts() if "gradlew" in s])
+
+    def test_parts_that_are_there_are_not_installed_again(self):
+        self.present.extend(["platforms;android-37", "build-tools;37.0.0", "ndk;27.1.12297006", "cmake;3.22.1"])
+        self.build_remote("--install-sdk-parts")
+        self.assertEqual([c for c in self.calls if c[0] == "install"], [])
+
+    def test_a_part_the_lock_does_not_pin_stops_the_build_with_its_name(self):
+        with mock.patch.object(build_app.Lease, "text", lambda machine, relative: 'compileSdk = "37"\nndkVersion = "99.1.1"\n' if relative.endswith("toml") else ""):
+            code, out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one", "--install-sdk-parts")
+        self.assertEqual(code, 4, err)
+        self.assertIn("ndk;99.1.1", err)
+        self.assertIn("does not pin", err)
+
+
 class RemoteFlutter(Base):
     FRAMEWORK = "flutter"
 

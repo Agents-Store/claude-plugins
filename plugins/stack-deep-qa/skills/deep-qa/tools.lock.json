@@ -584,6 +584,71 @@
       },
       "note": "The fallback image for Maestro, which lists API 29 to 34 as supported; it is unpacked into the folder of android-sdk, which must be installed first."
     },
+    "android-build": {
+      "version": "expo58",
+      "source": "android-sdk",
+      "license": "Android SDK License Agreement",
+      "surfaces": [
+        "android"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": null,
+      "into": "android-sdk",
+      "repository": "https://dl.google.com/android/repository/repository2-3.xml",
+      "terms": "https://developer.android.com/studio/terms",
+      "licences": [
+        "android-sdk-license"
+      ],
+      "licence_sha256": "de5fa465e908e7f098e718082f013135b9a36ee706d032cf510f4f1153424b2a",
+      "max_download_bytes": 2147483648,
+      "max_extract_bytes": 5368709120,
+      "packages": {
+        "platform-37": {
+          "path": "platforms;android-37.0",
+          "revision": "2",
+          "url": "https://dl.google.com/android/repository/platform-37.0_r02.zip",
+          "sha256": "840b23e827f96e64aea4c89a1194aac3dc5f6bad37edb231c5c795d890330e8d",
+          "sha1": "ed8ebf7f8822a4de5686d427f237d2fa30ff7410",
+          "package_xml": {
+            "kind": "platform",
+            "api_level": "37.0",
+            "extension_level": 22,
+            "layoutlib": 15,
+            "min_tools": 22
+          }
+        },
+        "build-tools-37.0.0": {
+          "path": "build-tools;37.0.0",
+          "revision": "37.0.0",
+          "url": "https://dl.google.com/android/repository/build-tools_r37_linux.zip",
+          "sha256": "01af179347cbcd9c208b7f8171f7b21f6dd1d2f85bcd15e88caa51d5d7b86060",
+          "sha1": "70954e99f4c3d9d46ee70fa32624672fe7cd6ebe",
+          "exec_dirs": [
+            "android-37.0"
+          ],
+          "package_xml": true
+        },
+        "ndk-27.1.12297006": {
+          "path": "ndk;27.1.12297006",
+          "revision": "27.1.12297006",
+          "url": "https://dl.google.com/android/repository/android-ndk-r27b-linux.zip",
+          "sha256": "33e16af1a6bbabe12cad54b2117085c07eab7e4fa67cdd831805f0e94fd826c1",
+          "sha1": "6fc476b2e57d7c01ac0c95817746b927035b9749",
+          "package_xml": true
+        },
+        "cmake-3.22.1": {
+          "path": "cmake;3.22.1",
+          "revision": "3.22.1",
+          "url": "https://dl.google.com/android/repository/cmake-3.22.1-linux.zip",
+          "sha256": "9196644852a978012caf7a4067ba1898debf6cc204c3341562771e31080d6869",
+          "sha1": "fd0a48b4a758310df8c7aa51f59840ed48fe7ed8",
+          "flat": true,
+          "package_xml": true
+        }
+      },
+      "note": "The parts a current Expo or React Native app asks for (Expo SDK 58, React Native 0.88: compileSdk 37, buildTools 37.0.0, ndkVersion 27.1.12297006, CMake 3.22.1), pinned like the rest: sha256 read on the leased machine and checked against Google's sha1 of repository2-3.xml. Installed on demand by build_app (`--install-sdk-parts`), never by `lease.py prepare`. Platform 37.0 and the NDK/CMake/build-tools carry a package.xml written by the plugin: the platform's source.properties says `AndroidVersion.ApiLevel=37.0`, which the repository loader cannot read, so no target `android-37.0` exists without one."
+    },
     "temurin-jdk": {
       "version": "17.0.21.1_2",
       "source": "release",

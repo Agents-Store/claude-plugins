@@ -1,0 +1,7 @@
+# excerpt of node_modules/react-native/gradle/libs.versions.toml of react-native 0.88.2 (read on the leased machine, 2026-12-12): only the lines that name SDK parts
+[versions]
+minSdk = "24"
+targetSdk = "36"
+compileSdk = "37"
+buildTools = "37.0.0"
+ndkVersion = "27.1.12297006"

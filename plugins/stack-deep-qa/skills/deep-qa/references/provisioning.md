@@ -47,6 +47,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" which --tool web-node --bin p
 | `cats` | release archive, sha256 | 15.6.0 | Apache-2.0 | API fuzzing, class `active-scan` |
 | `android-sdk` | six Google zips, sha256 and sha1 | api35: cmdline-tools 24.0, platform-tools 37.0.3, emulator 37.3.10, platform 35 r02, build-tools 36.0.0, image android-35 `google_apis` x86_64 r09 | Android SDK License Agreement | the Android SDK folder (`ANDROID_HOME`); Linux x86_64 only |
 | `android-image-34` | one Google zip, sha256 and sha1 | image android-34 `google_apis` x86_64 r14 | Android SDK License Agreement | the fallback image; unpacked into the folder of `android-sdk`, which must be installed first |
+| `android-build` | four Google zips, sha256 and sha1 | platform 37.0, build-tools 37.0.0, NDK 27.1.12297006, CMake 3.22.1 | Android SDK License Agreement | the parts of a current Expo or React Native build; installed on demand by `build_app.py --install-sdk-parts`, never by `lease.py prepare`; the platform, the build-tools, the NDK and CMake get a `package.xml` written by the plugin (the platform's `source.properties` says `ApiLevel=37.0`, which the repository loader cannot read) |
 | `temurin-jdk` | release archive per platform, sha256 | 17.0.21.1_2 | GPL-2.0 with Classpath Exception | `JAVA_HOME` for Maestro, jadx and Gradle |
 | `node` | release archive per platform, sha256 | 24.24.0 (LTS) | MIT | Node for the Expo build of a demo app |
 | `maestro` | release zip, sha256 | 2.13.0 | Apache-2.0 | mobile UI flows, class `mutate` |

@@ -281,6 +281,18 @@ _REVISION_RE = re.compile(r"[0-9]+(\.[0-9]+){0,3}", re.ASCII)
 _LICENCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}", re.ASCII)
 
 
+PLATFORM_XML_KEYS = frozenset(("kind", "api_level", "extension_level", "layoutlib", "min_tools"))
+
+
+def _check_package_xml(name: str, pkg: str, value: object) -> None:
+    """`package_xml` of a package: `true` (a generic package) or a platform's details, `{"kind": "platform", "api_level": "37.0", "extension_level": 22, "layoutlib": 15, "min_tools": 22}`."""
+    if value is True:
+        return
+    if (not isinstance(value, dict) or set(value) != PLATFORM_XML_KEYS or value["kind"] != "platform" or not re.fullmatch(r"[0-9]{2}(\.[0-9])?", str(value["api_level"]))
+            or any(isinstance(value[k], bool) or not isinstance(value[k], int) or not 0 < value[k] < 1000 for k in ("extension_level", "layoutlib", "min_tools"))):
+        raise IntegrityError("tools.lock.json: %s: package %s: package_xml is true or a platform's details" % (name, pkg))
+
+
 def _check_android_entry(name: str, entry: dict, lock: dict) -> None:
     """An `android-sdk` entry: Google's zips by url, each with the sha256 the lock computed and the vendor's sha1, the revision
     its `source.properties` must say, and where it goes (`path` is the sdkmanager path; `;` is a folder separator). The licence
@@ -305,8 +317,10 @@ def _check_android_entry(name: str, entry: dict, lock: dict) -> None:
             raise IntegrityError("tools.lock.json: %s: package %s is not downloaded from Google's repository" % (name, pkg))
         if "exec_dirs" in spec:
             _check_exec_dirs(name, spec["exec_dirs"])
-        if "package_xml" in spec and spec["package_xml"] is not True:
-            raise IntegrityError("tools.lock.json: %s: package %s: package_xml is true or absent" % (name, pkg))
+        if "package_xml" in spec:
+            _check_package_xml(name, pkg, spec["package_xml"])
+        if "flat" in spec and spec["flat"] is not True:
+            raise IntegrityError("tools.lock.json: %s: package %s: flat is true or absent" % (name, pkg))
     ids = entry.get("licences")
     if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and _LICENCE_ID_RE.fullmatch(i) for i in ids):
         raise IntegrityError("tools.lock.json: %s: licences is a list of licence ids" % name)
@@ -437,7 +451,7 @@ def _source_revision(directory: Path) -> Optional[str]:
     except OSError:
         return None
     for line in text.splitlines():
-        if line.startswith("Pkg.Revision="):
+        if re.match(r"Pkg\.Revision\s*=", line):                 # the NDK's and CMake's files write `Pkg.Revision = 27.1.12297006`, Google's others `Pkg.Revision=36.0.0`
             return line.split("=", 1)[1].strip()
     return None
 
@@ -1532,15 +1546,26 @@ _PACKAGE_XML = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><ns2:rep
                 '<uses-license ref="%(licence)s"/></localPackage></ns2:repository>')
 
 
-def sdk_package_xml(path: str, revision: str, display_name: str, licence: str) -> str:
+def sdk_package_xml(path: str, revision: str, display_name: str, licence: str, details: object = True) -> str:
     """The `package.xml` that `sdkmanager` writes beside `source.properties`, for a package whose zip does not carry one (the emulator's and the command-line tools' do
     not): `avdmanager` finds the packages of an SDK folder by it and refuses a system image whose `Pkg.Dependencies` names a package without one (`"emulator" package must be
     installed!`, found by the live run). The revision is the lock's, split into major, minor and micro; the licence id is the one the entry names."""
     parts = (revision.split(".") + ["0", "0", "0"])[:3]
-    if not all(re.fullmatch(r"[0-9]{1,6}", part) for part in parts) or not _SDK_PATH_RE.fullmatch(path) or not _LICENCE_ID_RE.fullmatch(licence):
+    if not all(re.fullmatch(r"[0-9]{1,9}", part) for part in parts) or not _SDK_PATH_RE.fullmatch(path) or not _LICENCE_ID_RE.fullmatch(licence):
         raise IntegrityError("a package.xml is written only for a plain path, revision and licence id")
     from xml.sax.saxutils import escape
-    return _PACKAGE_XML % {"path": path, "major": parts[0], "minor": parts[1], "micro": parts[2], "licence": licence, "name": escape(display_name)}
+    text = _PACKAGE_XML % {"path": path, "major": parts[0], "minor": parts[1], "micro": parts[2], "licence": licence, "name": escape(display_name)}
+    if details is True:
+        return text
+    if not isinstance(details, dict) or details.get("kind") != "platform":
+        raise IntegrityError("a package.xml is generic or a platform's")
+    # a platform's own kind: its API level may carry a minor part (`37.0`, which the repository loader cannot read from source.properties: found by the live run)
+    kind = ('<type-details xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="ns6:platformDetailsType"><api-level>%s</api-level><extension-level>%d</extension-level>'
+            '<base-extension>true</base-extension><layoutlib api="%d"/></type-details>' % (details["api_level"], details["extension_level"], details["layoutlib"]))
+    text = text.replace('<type-details xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="ns5:genericDetailsType"/>', kind)
+    text = text.replace('xmlns:ns5="http://schemas.android.com/repository/android/generic/02">', 'xmlns:ns5="http://schemas.android.com/repository/android/generic/02" '
+                        'xmlns:ns6="http://schemas.android.com/sdk/android/repo/repository2/04">')
+    return text.replace("</localPackage>", '<dependencies><dependency path="tools"><min-revision><major>%d</major></min-revision></dependency></dependencies></localPackage>' % details["min_tools"])
 
 
 def _write_package_xml(folder: Path, spec: dict, licence: str) -> bool:
@@ -1548,7 +1573,7 @@ def _write_package_xml(folder: Path, spec: dict, licence: str) -> bool:
     has one (Google's own is kept as it came). The packages of the other zips are found by avdmanager without one: its loader writes theirs from `source.properties` the first time
     it runs, but cannot do it for the emulator's, and a package.xml of this plugin's generic kind would hide a system image's own details (the live run: `contains no system images`)."""
     target = folder / "package.xml"
-    if spec.get("package_xml") is not True or target.exists() or target.is_symlink():
+    if not spec.get("package_xml") or target.exists() or target.is_symlink():
         return False
     description = "Android SDK package"
     try:
@@ -1558,7 +1583,7 @@ def _write_package_xml(folder: Path, spec: dict, licence: str) -> bool:
     except OSError:
         pass
     with open(str(target), "x", encoding="utf-8") as handle:
-        handle.write(sdk_package_xml(spec["path"], spec["revision"], description, licence))
+        handle.write(sdk_package_xml(spec["path"], spec["revision"], description, licence, spec["package_xml"]))
     return True
 
 
@@ -1604,7 +1629,7 @@ def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[st
             stage.mkdir()
             safe_extract_zip(archive, stage, MAX_ARCHIVE_MEMBERS_CEILING, max_extract, tuple(spec.get("exec_dirs", DEFAULT_EXEC_DIRS)))
             archive.unlink()
-            top = _single_folder(stage)
+            top = stage if spec.get("flat") is True else _single_folder(stage)           # CMake's zip has no folder of its own
             revision = _source_revision(top)
             if revision != spec["revision"]:
                 raise IntegrityError("%s: Pkg.Revision is %s, pinned %s" % (package, str(revision)[:20], spec["revision"]))
