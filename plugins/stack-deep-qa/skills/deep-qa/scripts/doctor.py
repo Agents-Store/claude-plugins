@@ -207,7 +207,7 @@ def _compose_check(which: Callable[[str], Optional[str]], runner: Runner) -> Che
 def _uv_check(which: Callable[[str], Optional[str]]) -> Check:
     if which("uv") is not None:
         return _check("ok", "uv found")
-    return _check("warn", "uv not found, the Python scanners and Schemathesis need it")
+    return _check("warn", "uv not found, the Python scanners and Schemathesis need it; mitmproxy needs Python 3.12 (uv fetches it, else run provision.py with python3.12)")
 
 
 def _load_lock() -> Optional[dict]:

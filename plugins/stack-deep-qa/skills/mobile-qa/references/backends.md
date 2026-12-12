@@ -37,7 +37,8 @@ The host comes from one of two places:
 - `DEEP_QA_KVM_SSH`: a host the user names, as `host` or `login@host` (a name from the user's ssh configuration works too). The plugin does not rent,
   prepare or delete it: it is prepared by hand.
 
-A host named in `DEEP_QA_KVM_SSH` needs:
+A host named in `DEEP_QA_KVM_SSH` is named as `login@address` or by a name of the user's ssh configuration, never as a bare IP address (the guard reads an address on a command
+line as a target of its own, and the traffic capture puts the host on a guarded command line). It needs:
 
 - Linux x86_64 with `/dev/kvm`, and the login in the group `kvm` (readable and writable for that login);
 - the X11 and xcb libraries the emulator links against (the lease's setup script installs `libx11-xcb1`, `libxcb-cursor0`, `libxdamage1`,
@@ -50,6 +51,9 @@ A host named in `DEEP_QA_KVM_SSH` needs:
 - the plugin's `deep-qa` scripts copied there, and the pinned toolchain installed as `provision.py` lays it out under the login's home folder
   (`~/.cache/deep-qa/tools`): `python3 -B provision.py install --tool temurin-jdk --yes`, then the same with `--tool android-sdk`, which prints the
   SDK terms first (Maestro runs on this machine, not on the host);
+- for the traffic capture ([traffic.md](traffic.md)): the pinned mitmproxy, `python3 -B provision.py install --tool mitmproxy --yes` there (it needs Python 3.12: uv fetches it, or run
+  `provision.py` with `python3.12`; `lease.py prepare --surface android` installs it on a lease), and `timeout` and `sha256sum` from coreutils. The proxy listens on the host's
+  loopback address only, and its raw flows live in a private folder of the login's home (`~/.cache/deep-qa/traffic-<token>`) that is deleted when the capture ends;
 - an ssh login by key, with no passphrase prompt (`BatchMode`), and loopback ports free for every sandbox port the run publishes.
 
 Every ssh command line of the plugin, whoever builds it (`device.py`, `lease.py`, the `doctor.py` probes), carries one shared set (`sshopts.py`):

@@ -40,6 +40,7 @@ import state
 import static_import
 import static_scan
 import totp
+import traffic_cmd
 import dast_import
 import zap_cmd
 import nuclei_cmd
@@ -83,6 +84,7 @@ PARSERS = {
     "mobile_results.py": mobile_results.build_parser,
     "mobsec_cmd.py": mobsec_cmd.build_parser,
     "monkey_cmd.py": monkey_cmd.build_parser,
+    "traffic_cmd.py": traffic_cmd.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)

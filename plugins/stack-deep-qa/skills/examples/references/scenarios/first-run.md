@@ -95,7 +95,7 @@ Checks
   java              missing  java not found
   docker            missing  docker not found
   compose           missing  docker not found
-  uv                warn     uv not found, the Python scanners and Schemathesis need it
+  uv                warn     uv not found, the Python scanners and Schemathesis need it; mitmproxy needs Python 3.12 (uv fetches it, else run provision.py with python3.12)
   tools             warn     18 of 18 provisioned tools not installed: web-node, playwright-chromium, ast-grep, mitmproxy2swagger, schemathesis, noir, osv-scanner, syft, trivy, zizmor and 8 more (provision.py install; DEEP_QA_TOOLS_DIR unset)
   gateway_isolation missing  docker not found
   zap               missing  docker not found

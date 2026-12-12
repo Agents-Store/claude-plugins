@@ -24,5 +24,20 @@ The draft is a starting point, not a contract:
 3. Save the edited file in the project (a spec under `.deep-qa/` is fine) and pass it to `--spec`.
 4. Say in the report that the spec was derived from traffic: an operation the browser never called is not tested.
 
+## From a mobile app
+
+An Android app has no browser to record, and the traffic that matters is the app's own. `traffic_cmd.py` (the [mobile-qa](../../mobile-qa/SKILL.md) skill) captures it from the run's
+emulator through a proxy that lets only the scope's backends and third-party origins through, keeps a HAR with no body and no credential, and draws the same draft from it:
+
+```bash
+python3 skills/mobile-qa/scripts/traffic_cmd.py ca-install --run "$RUN"
+python3 skills/mobile-qa/scripts/traffic_cmd.py capture --run "$RUN" --seconds 120 --flow flows/login.yaml
+python3 skills/mobile-qa/scripts/traffic_cmd.py openapi --run "$RUN"
+```
+
+`openapi` runs `har2openapi` on `runs/<run>/api/device.har` with the backend that the capture saw most as the prefix and imports the operations into the app model, so steps 1 to 4
+above apply to the draft in the same way. An app that pins its certificates cannot be captured: the note says `pinned` and there is no draft.
+[traffic.md](../../mobile-qa/references/traffic.md) has the rules and what is still unverified.
+
 When there is no HAR either, write Hurl flows for the operations the human names, or ask for the spec: a fuzzer without a
 contract only finds crashes.

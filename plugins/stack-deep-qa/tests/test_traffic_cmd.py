@@ -1,0 +1,1138 @@
+"""Plan 4 task 13: `traffic_cmd.py`, the app's traffic through an allowlisted proxy, turned into an OpenAPI draft and app-model nodes.
+
+No test runs mitmdump, openssl, adb, Maestro or ssh, and none reaches a network: every process seam of `kvm.py` (the runner, the spawner, the port check, the clock, the
+process table and the kill) is a fake, `/proc` is a temporary folder, the pinned mitmproxy2swagger of `api_cmd` is a fake, and the Maestro flow is a fake. The commands go
+through the real gate of the guard (plan 3 ruling J1), not through a fake judge. The demo app is `com.example.shop`, the demo backends `*.shop.example.test`, the demo host
+of a remote run `203.0.113.7` with the login `tester`: neither may ever be printed, written to a file or put in the ledger. The fixture capture is
+`tests/fixtures/mitm/flows.har`; every secret in it is a demo value that must never reach `runs/<run>/api/device.har`.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import tempfile
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403  (puts the guard, the deep-qa and the mobile-qa scripts on sys.path)
+import api_cmd
+import app_model
+import common
+import devstate
+import doctor
+import kvm
+import provision
+import qa_guard
+import state
+import tools
+import traffic_cmd
+from scope import draft_text, parse_scope
+
+APP = "com.example.shop"
+OTHER = "com.example.other"
+SERIAL = "emulator-5554"
+HOST = "203.0.113.7"
+LOGIN = "tester"
+LOCK = provision.load_lock()
+FIXTURES_MITM = FIXTURES / "mitm"
+RAW_HAR = (FIXTURES_MITM / "flows.har").read_bytes()
+DRAFT = (FIXTURES_MITM / "openapi.yaml").read_text(encoding="utf-8")
+ROLE_PASSWORD = "Pw-demo-ZZ-4471-secret"
+KEY_TEXT, CERT_TEXT = "demo-key-material\n", "demo-cert-material\n"
+DEMO_SECRETS = ("demo-bearer-0001", "demo-cookie-0001", "demo-cookie-0002", "demo-api-key-0001", "demo-auth-token-0002", "demo-body-password-0001", "demo-body-secret-0002",
+                "demo-access-token-0003", "query-token-0001", "demo-userinfo-0001", "jane.doe@example.test")
+HASH = "5ed36f99"
+LOOP = "127.0.0.1"
+PORT = 43111
+SCOPE = draft_text({"project": "acme-shop", "surfaces": [{"surface": "android", "path": "apps/mobile", "ids": {"android": APP}}]}).replace(
+    "third_party: []", "third_party:\n  - https://cdn.example.test").replace(
+    "roles: []", "roles:\n  - name: alice\n    password: ${DEEP_QA_ALICE_PASSWORD}").replace(
+    "    backends: []", "    backends:\n      - https://api.shop.example.test\n      - https://auth.shop.example.test:8443\n      - https://old.legacy.example.test\n"
+                       "      - http://203.0.113.20:8080")
+for _n, (_kind, _match) in enumerate((("host", "api.shop.example.test"), ("url", "https://auth.shop.example.test:8443"), ("host", '"*.legacy.example.test"'),
+                                      ("host", "admin.shop.example.test"), ("host", "203.0.113.20"))):
+    SCOPE += "  - id: t%d\n    kind: %s\n    match: %s\n    env: staging\n    classes: [observe, mutate]\n" % (_n, _kind, _match)
+setUpModule, tearDownModule = module_scrub_scope()                 # the writers scrub for a named project
+EXPECTED_ALLOW = [["api.shop.example.test", 443], ["auth.shop.example.test", 8443], ["203.0.113.20", 8080], ["cdn.example.test", 443]]
+HANDSHAKE = "Client TLS handshake failed. The client does not trust the proxy's certificate for api.shop.example.test (OpenSSL Error)\n"
+DEFAULT_ADB = {"root": (0, "restarting adbd as root\n", ""), "wait": (0, "", ""), "id": (0, "0\n", ""), "push": (0, "1 file pushed\n", ""),
+               "install": (0, "copying\ndeep-qa-ca: installed\n", ""), "rm": (0, "", ""), "curl": (0, "200", ""), "reverse": (0, "", ""), "reverse-remove": (0, "", ""),
+               "proxy-set": (0, "", ""), "proxy-clear": (0, "", "")}
+
+
+def adb_key(command):
+    """The step of an adb command (the words after `adb -s SERIAL`)."""
+    if command[:1] == ["root"]:
+        return "root"
+    if command[:1] == ["wait-for-device"]:
+        return "wait"
+    if command[:3] == ["shell", "id", "-u"]:
+        return "id"
+    if command[:1] == ["push"]:
+        return "push"
+    if command[:2] == ["shell", "sh"]:
+        return "install"
+    if command[:3] == ["shell", "rm", "-rf"]:
+        return "rm"
+    if command[:2] == ["shell", "curl"]:
+        return "curl"
+    if command[:1] == ["reverse"]:
+        return "reverse-remove" if "--remove" in command else "reverse"
+    if command[:5] == ["shell", "settings", "put", "global", "http_proxy"]:
+        return "proxy-clear" if command[5] == ":0" else "proxy-set"
+    return "other"
+
+
+class Fake:
+    """Every seam of `kvm.py`, recording what happened in one ordered `timeline`; `proc` is a stand-in for `/proc`. The proxy of a session is a process of the fake table that
+    leaves the HAR file a real one would (at its hardump path here, in the host's folder there) when it is stopped."""
+
+    def __init__(self, test: unittest.TestCase, proc=None) -> None:
+        self.test = test
+        self.timeline = []
+        self.proc = proc if proc is not None else make_project(test, {})
+        self.now = 1000.0
+        self.pids = iter(range(6100, 6300))
+        self.adb_answers = dict(DEFAULT_ADB)
+        self.openssl_req = (0, "", "")
+        self.openssl_hash = (0, HASH + "\n", "")
+        self.har = RAW_HAR                      # what the proxy writes when it is stopped (None: nothing)
+        self.proxy_log = ""
+        self.die_at = None                      # the clock at which the proxy ends by itself
+        self.listening = set()
+        self.proxy_pid = None
+        self.hardump = None
+        self.seen = {}                          # what the proxy's files held when it started
+        self.remote_files = {}                  # the host's private folder: name -> text
+        self.remote_folders = set()
+        self.remote_codes = {}                  # a marker of a remote script -> its exit code
+        self.fetch_digest = None                # replaces the sha256 the host answers with
+        self.gateway_ports = False
+        self.remote_removed = []
+        self.remote_stopped = 0
+
+    def reset(self):
+        """A new session on the same fake: what a test that runs several captures in a row starts each of them with."""
+        proc = self.proc
+        self.__init__(self.test, proc)
+
+    # ---- the seams
+    def runner(self, argv, *, env=None, cwd=None, timeout=None, **kw):
+        argv = [str(w) for w in argv]
+        self.timeline.append(("run", argv, kw.get("input"), dict(env or {})))
+        if argv[0] == "openssl":
+            return self.openssl(argv)
+        if argv[0] == "ssh":
+            return self.ssh(argv, kw.get("input"))
+        if argv[0] == "adb":                                   # infrastructure (not guarded): `adb reverse` of the sandbox's ports
+            return 0, "", ""
+        if len(argv) > 2 and argv[2].endswith("qa_guard.py"):
+            tail = argv[argv.index("--") + 1:]
+            if tail[:1] == ["adb"]:
+                key = adb_key(tail[3:])
+                self.timeline.append(("adb", key, tail[3:]))
+                return self.adb_answers.get(key, (0, "", ""))
+        return 0, "", ""
+
+    def openssl(self, argv):
+        if argv[1] == "req":
+            if self.openssl_req[0] == 0:
+                Path(argv[argv.index("-keyout") + 1]).write_text(KEY_TEXT, encoding="utf-8")
+                Path(argv[argv.index("-out") + 1]).write_text(CERT_TEXT, encoding="utf-8")
+            return self.openssl_req
+        return self.openssl_hash
+
+    def ssh(self, argv, given):
+        script = argv[-1]
+        token = re.search(r"traffic-([0-9a-f]{12})", script)
+        name = re.search(r"traffic-[0-9a-f]{12}/([A-Za-z0-9._/-]+)", script)
+        for marker, code in self.remote_codes.items():
+            if marker in script:
+                return code, "", "ssh: connect to host %s port 22: Connection refused (%s)" % (HOST, LOGIN)
+        if script.endswith("ss -ltn"):
+            address = "0.0.0.0" if self.gateway_ports else LOOP
+            return 0, "State Recv-Q Send-Q Local Address:Port Peer Address:Port\n" + "".join("LISTEN 0 128 %s:%d 0.0.0.0:*\n" % (address, p) for p in sorted(self.listening)), ""
+        if "mkdir -m 700" in script and token:
+            self.remote_folders.add(token.group(1))
+            return 0, "", ""
+        if "cat >" in script and name:
+            self.remote_files[name.group(1)] = given
+            return 0, "", ""
+        if "kill -TERM" in script and token:
+            self.remote_stopped += 1
+            if self.har is not None:
+                self.remote_files["raw.har"] = self.har.decode("utf-8")
+            return 0, "", ""
+        if "sha256sum < \"$f\"" in script and name:
+            data = self.remote_files.get(name.group(1))
+            if data is None:
+                return 3, "", ""
+            digest = self.fetch_digest or hashlib.sha256(data.encode("utf-8")).hexdigest()
+            return 0, digest + "\n" + data, ""
+        if "rm -rf" in script and token:
+            self.remote_removed.append(token.group(1))
+            self.remote_folders.discard(token.group(1))
+            self.remote_files.clear()
+            return 0, "", ""
+        return 0, "", ""
+
+    def spawn(self, argv, *, env=None, log=None):
+        argv = [str(w) for w in argv]
+        pid = next(self.pids)
+        self.timeline.append(("spawn", argv, pid, dict(env or {})))
+        folder = self.proc / str(pid)
+        folder.mkdir()
+        (folder / "cmdline").write_bytes(b"\0".join(w.encode() for w in argv) + b"\0")
+        tail = argv[argv.index("--") + 1:]
+        self.proxy_pid = pid
+        if tail[0] == "ssh":
+            self.listening.add(int(re.search(r"--listen-port (\d+)", tail[-1]).group(1)))
+        else:
+            self.listening.add(int(tail[tail.index("--listen-port") + 1]))
+            options = {w.split("=", 1)[0]: w.split("=", 1)[1] for w in tail if "=" in w and not w.startswith("-")}
+            self.hardump = options.get("hardump")
+            allow = Path(options["allowlist_file"])
+            self.seen = {"allow": json.loads(allow.read_text(encoding="utf-8")), "allow_mode": stat.S_IMODE(allow.stat().st_mode), "allow_path": str(allow),
+                         "addon": Path(tail[tail.index("-s") + 1]).read_bytes(), "ca": (Path(options["confdir"]) / "mitmproxy-ca.pem").read_text(encoding="utf-8"),
+                         "folder_mode": stat.S_IMODE(allow.parent.stat().st_mode)}
+        if log is not None:
+            Path(log).write_text(self.proxy_log, encoding="utf-8")
+        return pid
+
+    def port_free(self, port):
+        return port not in self.listening
+
+    def kill(self, pid, sig):
+        self.timeline.append(("kill", pid, sig))
+        folder = self.proc / str(pid)
+        if folder.is_dir():
+            (folder / "cmdline").unlink()
+            folder.rmdir()
+        if pid == self.proxy_pid and self.hardump and self.har is not None and sig == signal.SIGTERM:
+            Path(self.hardump).write_bytes(self.har)
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if self.die_at is not None and self.now >= self.die_at and self.proxy_pid is not None and (self.proc / str(self.proxy_pid)).is_dir():
+            self.kill(self.proxy_pid, signal.SIGKILL)
+
+    def clock(self):
+        return self.now
+
+    # ---- reading the timeline
+    def steps(self):
+        return [e[1] for e in self.timeline if e[0] == "adb"]
+
+    def adb_commands(self):
+        return [e[2] for e in self.timeline if e[0] == "adb"]
+
+    def spawns(self):
+        return [e for e in self.timeline if e[0] == "spawn"]
+
+    def index(self, kind, key=None):
+        for number, entry in enumerate(self.timeline):
+            if entry[0] == kind and (key is None or entry[1] == key):
+                return number
+        raise AssertionError("no %s %s in %r" % (kind, key, [e[:2] for e in self.timeline]))
+
+    def guarded(self):
+        """The guard command line of every guarded step, spawns included."""
+        found = [e[1] for e in self.timeline if e[0] == "run" and len(e[1]) > 2 and e[1][2].endswith("qa_guard.py") and "--" in e[1]]
+        return found + [e[1] for e in self.timeline if e[0] == "spawn"]
+
+
+class Base(unittest.TestCase):
+    BACKEND = "local-kvm"
+
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/scope.yml": SCOPE})
+        self.run_id = state.new_run(self.root, "standard")
+        self.run_dir = common.paths.run_dir(self.root, self.run_id)
+        self.tools_dir = make_project(self, {})
+        self.home = make_project(self, {})
+        self.tmp = make_project(self, {})
+        self.environ = {"DEEP_QA_TOOLS_DIR": str(self.tools_dir), "PATH": os.environ.get("PATH", ""), "HOME": str(self.home), "TMPDIR": str(self.tmp), "LANG": "C.UTF-8",
+                        "DEEP_QA_ALICE_PASSWORD": ROLE_PASSWORD, "SCW_SECRET_KEY": "scw-demo-secret-value", "DEEP_QA_KVM_SSH": "%s@%s" % (LOGIN, HOST)}
+        self.fake = Fake(self)
+        self.flows = []                                # what the fake Maestro was asked to run
+        self.flow_error = None
+        self.mitmdump = self.tools_dir / "mitmproxy/.venv/bin/mitmdump"
+
+        def bin_path(name, bin_name, lock, environ):
+            return self.tools_dir / name / bin_name if name != "mitmproxy" else self.mitmdump
+
+        def run_flow(root, run_id, flow):
+            self.flows.append(flow)
+            self.fake.timeline.append(("flow", flow))
+            if self.flow_error is not None:
+                raise self.flow_error
+            return 0, "{}"
+
+        patchers = [mock.patch.object(kvm, "RUNNER", self.fake.runner), mock.patch.object(kvm, "SPAWN", self.fake.spawn),
+                    mock.patch.object(kvm, "PORT_FREE", self.fake.port_free), mock.patch.object(kvm, "KILL", self.fake.kill),
+                    mock.patch.object(kvm, "SLEEP", self.fake.sleep), mock.patch.object(kvm, "CLOCK", self.fake.clock),
+                    mock.patch.object(kvm, "PROC_ROOT", self.fake.proc), mock.patch.object(kvm, "tunnel_alive", lambda pids: True),
+                    mock.patch.object(provision, "bin_path", bin_path), mock.patch.object(tempfile, "tempdir", str(self.tmp)),
+                    mock.patch.object(traffic_cmd, "FREE_LOCAL_PORT", lambda: PORT), mock.patch.object(traffic_cmd, "RUN_FLOW", run_flow),
+                    mock.patch.object(common, "subprocess", LedgerAppendInProcess()), mock.patch.dict(os.environ, self.environ, clear=True)]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.plant_device()
+
+    def plant_device(self, **over):
+        found = dict(backend=self.BACKEND, serial=SERIAL, api=35, adb_server=5037, app=APP, ssh="DEEP_QA_KVM_SSH" if self.BACKEND == "remote-kvm" else None, lease=None,
+                     tunnels=[4711] if self.BACKEND == "remote-kvm" else [], emulator_pid=None, ports=[], snapshot=False, adb_started=False)
+        found.update(over)
+        devstate.save(self.root, self.run_id, devstate.Device(**found))
+
+    def plant_ca(self):
+        folder = self.run_dir / "mobile" / "traffic" / "ca"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "mitmproxy-ca.pem").write_text(KEY_TEXT + CERT_TEXT, encoding="utf-8")
+        (folder / "mitmproxy-ca-cert.pem").write_text(CERT_TEXT, encoding="utf-8")
+
+    def main(self, *args, environ=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            if environ is not None:
+                with mock.patch.dict(os.environ, environ, clear=True):
+                    code = traffic_cmd.main(["--root", str(self.root), *args])
+            else:
+                code = traffic_cmd.main(["--root", str(self.root), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def capture(self, seconds=30, *extra, expect=0):
+        code, out, err = self.main("capture", "--run", self.run_id, "--seconds", str(seconds), *extra)
+        self.assertEqual(code, expect, out + err)
+        return out, err
+
+    def notes(self):
+        found = []
+        for line in (self.run_dir / "ledger.jsonl").read_text(encoding="utf-8").splitlines():
+            entry = json.loads(line)
+            if entry.get("event") == "note" and entry.get("detail", {}).get("scanner") == "traffic":
+                found.append(entry["detail"])
+        return found
+
+    def everything_written(self):
+        text = []
+        for path in (self.root / ".deep-qa").rglob("*"):
+            if path.is_file():
+                text.append(path.read_bytes().decode("utf-8", "replace"))
+        return "\n".join(text)
+
+    def har(self):
+        return json.loads((self.run_dir / "api" / "device.har").read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------- what is kept of a capture
+
+class Strip(unittest.TestCase):
+    def stripped(self):
+        return traffic_cmd.strip_har(json.loads(RAW_HAR))
+
+    def test_har_has_no_bodies_and_no_credential_headers(self):             # Review Focus 3
+        har = self.stripped()
+        text = json.dumps(har)
+        for secret in DEMO_SECRETS:
+            self.assertNotIn(secret, text, secret)
+        for entry in har["log"]["entries"]:
+            self.assertNotIn("postData", entry["request"])
+            self.assertNotIn("text", entry["response"]["content"])
+            self.assertEqual(entry["request"]["cookies"], [])
+            self.assertEqual(entry["response"]["cookies"], [])
+            self.assertEqual(set(entry["request"]) - {"method", "url", "httpVersion", "cookies", "headers", "queryString", "headersSize", "bodySize"}, set())
+            for message in (entry["request"], entry["response"]):
+                for header in message["headers"]:
+                    if re.search(r"authorization|cookie|token|key", header["name"], re.I):
+                        self.assertEqual(header["value"], "", header)
+            self.assertNotIn("serverIPAddress", entry)
+            self.assertNotIn("_resourceType", entry)
+        first = har["log"]["entries"][0]
+        by_name = {h["name"]: h["value"] for h in first["request"]["headers"]}
+        self.assertEqual(by_name["Authorization"], "")                          # the header stays, its value does not
+        self.assertEqual(by_name["Cookie"], "")
+        self.assertEqual(by_name["X-Api-Key"], "")
+        self.assertEqual(by_name["Content-Type"], "application/json")           # an ordinary header keeps its value
+        self.assertEqual(by_name["User-Agent"], "okhttp/4.12.0")
+        self.assertEqual({h["name"]: h["value"] for h in first["response"]["headers"]}["Set-Cookie"], "")
+        self.assertEqual({h["name"]: h["value"] for h in first["response"]["headers"]}["X-Auth-Token"], "")
+
+    def test_the_url_keeps_its_path_and_the_names_of_its_query_and_nothing_else(self):
+        entries = self.stripped()["log"]["entries"]
+        first = entries[0]["request"]
+        self.assertEqual(first["url"], "https://api.shop.example.test/v1/orders?token=&page=")
+        self.assertEqual(first["queryString"], [{"name": "token", "value": ""}, {"name": "page", "value": ""}])
+        self.assertEqual(entries[3]["request"]["url"], "https://auth.shop.example.test:8443/oauth/token")       # no user-info, no fragment
+        self.assertEqual([e["request"]["url"] for e in entries][1:3], ["https://api.shop.example.test/v1/orders/1042", "https://api.shop.example.test/v1/orders"])
+
+    def test_what_is_not_an_http_request_is_dropped_and_the_shape_stays_a_har(self):
+        har = self.stripped()
+        entries = har["log"]["entries"]
+        self.assertEqual(len(entries), 5)                                        # the ftp entry and the entry without a request are gone
+        self.assertEqual(set(har), {"log"})
+        self.assertEqual(har["log"]["version"], "1.2")
+        self.assertNotIn("mitmproxy", json.dumps(har["log"]["creator"]))
+        for entry in entries:
+            self.assertEqual(set(entry), {"startedDateTime", "time", "request", "response", "cache", "timings"})
+            self.assertEqual(entry["response"]["content"]["size"] >= 0, True)
+        self.assertEqual(entries[0]["response"]["content"], {"size": len('{"id": 1042, "email": "jane.doe@example.test", "secret": "demo-body-secret-0002"}'),
+                                                              "mimeType": "application/json"})
+        with self.assertRaises(ValueError):
+            traffic_cmd.strip_har({"log": {}})
+        with self.assertRaises(ValueError):
+            traffic_cmd.strip_har([])
+
+    def test_the_result_is_bounded(self):
+        many = {"log": {"entries": [{"startedDateTime": "x" * 500, "time": 1e30, "request": {"method": "get", "url": "https://api.shop.example.test/" + "p" * 5000,
+                                                                                            "headers": [{"name": "X-H%d" % n, "value": "v" * 5000} for n in range(500)]},
+                                     "response": {"status": 200, "statusText": "s" * 500, "headers": [], "content": {"mimeType": "m" * 500}}} for _ in range(40)]}}
+        with mock.patch.object(traffic_cmd, "MAX_ENTRIES", 10):
+            har = traffic_cmd.strip_har(many)
+        self.assertEqual(len(har["log"]["entries"]), 10)
+        self.assertIn("10 of 40", har["log"]["comment"])
+        entry = har["log"]["entries"][0]
+        self.assertLessEqual(len(entry["request"]["headers"]), traffic_cmd.MAX_HEADERS)
+        self.assertLessEqual(max(len(h["value"]) for h in entry["request"]["headers"]), traffic_cmd.MAX_VALUE)
+        self.assertLessEqual(len(entry["request"]["url"]), traffic_cmd.MAX_URL)
+        self.assertEqual(entry["request"]["method"], "GET")
+        self.assertLessEqual(len(entry["startedDateTime"]), 40)
+        self.assertLessEqual(len(entry["response"]["statusText"]), 64)
+        self.assertLessEqual(len(entry["response"]["content"]["mimeType"]), 100)
+        self.assertEqual(entry["time"], 0.0)                                       # a number that is not a plausible duration is not kept
+
+
+# ---------------------------------------------------------------- the allow list
+
+class AllowList(unittest.TestCase):
+    def scope(self, text=SCOPE):
+        scope = parse_scope(text, {"DEEP_QA_ALICE_PASSWORD": ROLE_PASSWORD})
+        self.assertEqual(scope.errors, ())
+        return scope
+
+    def test_allowlist_comes_from_backends_and_third_party_only(self):
+        pairs, left = traffic_cmd.allow_pairs(self.scope(), APP)
+        self.assertEqual([list(p) for p in pairs], EXPECTED_ALLOW)
+        self.assertNotIn(("admin.shop.example.test", 443), pairs)              # a target of the scope that is not a backend of the app
+        self.assertNotIn(("old.legacy.example.test", 443), pairs)              # a backend that only a wildcard host target covers: left out, and named
+        self.assertEqual(left, ["https://old.legacy.example.test"])
+        self.assertEqual(traffic_cmd.allow_pairs(self.scope(), OTHER), ([("cdn.example.test", 443)], []))      # another app's backends are not this app's
+
+    def test_a_host_target_covers_any_port_and_a_url_target_only_its_own(self):
+        text = SCOPE.replace("https://auth.shop.example.test:8443\n      - https://old", "https://auth.shop.example.test:8443\n      - https://api.shop.example.test:9443\n      - https://old")
+        pairs, _left = traffic_cmd.allow_pairs(self.scope(text), APP)
+        self.assertIn(("api.shop.example.test", 9443), pairs)                   # the host target of api.shop.example.test takes any port
+        self.assertIn(("auth.shop.example.test", 8443), pairs)
+
+    def test_a_secure_websocket_backend_is_the_https_port_of_its_host(self):
+        text = SCOPE.replace("      - http://203.0.113.20:8080", "      - wss://api.shop.example.test\n      - ws://203.0.113.20:8080")
+        pairs, left = traffic_cmd.allow_pairs(self.scope(text), APP)
+        self.assertEqual(left, ["https://old.legacy.example.test"])
+        self.assertEqual([list(p) for p in pairs], EXPECTED_ALLOW)            # wss is port 443 of a host target, ws the listed port: no pair twice
+
+
+# ---------------------------------------------------------------- capture, on this machine
+
+class Local(Base):
+    def test_a_capture_keeps_the_stripped_har_and_nothing_else(self):
+        self.plant_ca()
+        out, _err = self.capture(30)
+        summary = json.loads(out)
+        self.assertEqual((summary["status"], summary["entries"]), ("ran", 5))
+        har_file = self.run_dir / "api" / "device.har"
+        self.assertEqual(summary["out"], str(har_file))
+        self.assertEqual(stat.S_IMODE(har_file.stat().st_mode), 0o600)
+        text = self.everything_written() + out
+        for secret in DEMO_SECRETS + (ROLE_PASSWORD,):
+            self.assertNotIn(secret, text, secret)
+        self.assertEqual(len(self.har()["log"]["entries"]), 5)
+        notes = self.notes()
+        self.assertEqual([(n["status"], n["results"]) for n in notes], [("ran", 5)])
+
+    def test_a_role_value_in_a_path_is_scrubbed_before_the_file_lands(self):
+        har = json.loads(RAW_HAR)
+        har["log"]["entries"][1]["request"]["url"] = "https://api.shop.example.test/v1/orders/%s" % ROLE_PASSWORD
+        self.fake.har = json.dumps(har).encode("utf-8")
+        self.plant_ca()
+        self.capture(30)
+        text = (self.run_dir / "api" / "device.har").read_text(encoding="utf-8")
+        self.assertNotIn(ROLE_PASSWORD, text)
+        self.assertIn("/v1/orders/***", text)
+        self.assertEqual(os.listdir(str(self.run_dir / "api")), ["device.har"])       # the staging folder is gone
+
+    def test_the_proxy_listens_on_the_emulators_host_loopback_and_the_device_uses_it(self):
+        self.plant_ca()
+        self.capture(30)
+        proxy = self.fake.spawns()[0][1]
+        tail = proxy[proxy.index("--") + 1:]
+        self.assertEqual(tail[0], str(self.mitmdump))                                # the pinned mitmdump of the lock
+        self.assertEqual(tail[tail.index("--listen-host") + 1], LOOP)
+        self.assertEqual(tail[tail.index("--listen-port") + 1], str(PORT))
+        self.assertEqual(proxy[proxy.index("--class") + 1], "observe")
+        self.assertEqual(proxy[proxy.index("--target") + 1], "app:" + APP)
+        self.assertEqual(self.fake.adb_commands()[:2], [["reverse", "tcp:%d" % PORT, "tcp:%d" % PORT],
+                                                        ["shell", "settings", "put", "global", "http_proxy", "%s:%d" % (LOOP, PORT)]])
+        everything = json.dumps(self.fake.timeline, default=str)
+        self.assertNotIn("10.0.2.2", everything)                                     # the emulator's host alias is never used
+        self.assertNotIn("0.0.0.0", everything)
+        self.assertEqual([e for e in self.fake.timeline if e[0] == "run" and e[1][0] == "ssh"], [])      # no ssh on a local run
+
+    def test_the_proxy_environment_is_an_allow_list(self):
+        self.plant_ca()
+        self.capture(30)
+        env = self.fake.spawns()[0][3]
+        self.assertEqual(set(env) - {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "DO_NOT_TRACK"}, set())
+        self.assertEqual(env["DO_NOT_TRACK"], "1")
+        self.assertNotIn("scw-demo-secret-value", json.dumps(env))
+        self.assertNotIn(ROLE_PASSWORD, json.dumps(env))
+
+    def test_the_proxy_gets_the_list_as_a_private_file_by_path_only(self):
+        self.plant_ca()
+        self.capture(30)
+        seen, proxy = self.fake.seen, self.fake.spawns()[0][1]
+        self.assertEqual(seen["allow"], {"schema": "deep-qa/proxy-allowlist@1", "allow": EXPECTED_ALLOW})
+        self.assertEqual(seen["allow_mode"], 0o600)
+        self.assertEqual(seen["folder_mode"], 0o700)
+        self.assertEqual(seen["addon"], (PLUGIN / "skills/mobile-qa/assets/mitm/allowlist.py").read_bytes())
+        self.assertEqual(seen["ca"], (self.run_dir / "mobile/traffic/ca/mitmproxy-ca.pem").read_text(encoding="utf-8"))
+        self.assertIn("allowlist_file=" + seen["allow_path"], proxy)
+        for host, _port in EXPECTED_ALLOW:
+            self.assertFalse([w for w in proxy if host in w], host)                  # the origins are in the file and in no command line
+
+    def test_raw_flows_are_removed_after_conversion_and_on_failure(self):
+        self.plant_ca()
+        self.capture(30)
+        self.assertEqual(os.listdir(str(self.tmp)), [])                              # the private folder, with the raw flows, is gone
+        self.assertNotIn("demo-body-secret-0002", self.everything_written())
+        self.assertFalse(list((self.root / ".deep-qa").rglob("raw.har")))
+        for how in ("the proxy ends early", "the capture is not a HAR file", "the flow raises", "no file"):
+            with self.subTest(how):
+                self.fake.reset()
+                self.flow_error = None
+                if how == "the proxy ends early":
+                    self.fake.die_at = self.fake.now + 5
+                elif how == "the capture is not a HAR file":
+                    self.fake.har = b"{ this is not json"
+                elif how == "no file":
+                    self.fake.har = None
+                else:
+                    self.flow_error = RuntimeError("the flow broke")
+                args = ["capture", "--run", self.run_id, "--seconds", "30"] + (["--flow", "flows/login.yaml"] if self.flow_error is not None else [])
+                if self.flow_error is not None:
+                    with self.assertRaises(RuntimeError):
+                        self.main(*args)
+                else:
+                    self.assertEqual(self.main(*args)[0], 4)
+                self.assertEqual(os.listdir(str(self.tmp)), [], how)
+                self.assertFalse(list((self.root / ".deep-qa").rglob("raw.har")), how)
+                self.assertNotIn("demo-body-secret-0002", self.everything_written(), how)
+                self.assertNotIn("demo-bearer-0001", self.everything_written(), how)
+
+    def test_the_proxy_setting_is_cleared_in_finally(self):
+        self.plant_ca()
+        self.capture(30)
+        steps = self.fake.steps()
+        self.assertEqual(steps, ["reverse", "proxy-set", "proxy-clear", "reverse-remove"])
+        self.assertLess(self.fake.index("adb", "proxy-clear"), self.fake.index("kill"))      # the device is released before the proxy goes
+        self.assertEqual(self.fake.adb_commands()[2], ["shell", "settings", "put", "global", "http_proxy", ":0"])
+        self.assertEqual(self.fake.adb_commands()[3], ["reverse", "--remove", "tcp:%d" % PORT])
+        for how in ("the flow raises", "the proxy ends early", "a signal"):
+            with self.subTest(how):
+                self.fake.reset()
+                self.flow_error = None
+                if how == "the flow raises":
+                    self.flow_error = RuntimeError("the flow broke")
+                elif how == "a signal":
+                    self.flow_error = SystemExit(128 + signal.SIGTERM)
+                else:
+                    self.fake.die_at = self.fake.now + 3
+                args = ["capture", "--run", self.run_id, "--seconds", "30"] + (["--flow", "flows/login.yaml"] if self.flow_error is not None else [])
+                if self.flow_error is not None:
+                    with self.assertRaises(type(self.flow_error)):
+                        self.main(*args)
+                else:
+                    self.assertEqual(self.main(*args)[0], 4)
+                self.assertEqual(self.fake.steps(), ["reverse", "proxy-set", "proxy-clear", "reverse-remove"], how)
+                self.assertEqual(os.listdir(str(self.tmp)), [], how)
+
+    def test_a_proxy_that_cannot_be_cleared_is_a_failed_capture_that_says_so(self):
+        self.plant_ca()
+        self.fake.adb_answers["proxy-clear"] = (1, "", "settings: error")
+        code, out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("http_proxy :0", err)
+        note = self.notes()[-1]
+        self.assertEqual((note["status"], note["hint"]), ("failed", "proxy-still-set"))
+        self.assertFalse((self.run_dir / "api" / "device.har").exists())
+        self.assertIn("reverse-remove", self.fake.steps())                           # the rest of the cleanup still ran
+
+    def test_capture_is_bounded_by_its_window_and_the_guard_timeout(self):
+        self.plant_ca()
+        began = self.fake.now
+        self.capture(30)
+        proxy = self.fake.spawns()[0][1]
+        self.assertEqual(int(proxy[proxy.index("--timeout") + 1]), int(30 + traffic_cmd.SETUP_S))       # the guard stops the proxy at the window plus its start and shutdown
+        self.assertLessEqual(self.fake.now - began, 30 + 2)
+        self.assertGreaterEqual(self.fake.now - began, 30)
+        for bad in ("4", "901", "0", "-1", "x", "30.5"):
+            self.assertEqual(self.main("capture", "--run", self.run_id, "--seconds", bad)[0], 2, bad)
+        self.assertEqual(self.main("capture", "--run", self.run_id)[0], 2)
+        for good in (5, 900):
+            self.fake.listening.clear()
+            self.assertEqual(self.main("capture", "--run", self.run_id, "--seconds", str(good))[0], 0)
+        self.assertEqual(int(self.fake.spawns()[-1][1][self.fake.spawns()[-1][1].index("--timeout") + 1]), int(900 + traffic_cmd.SETUP_S))
+
+    def test_a_flow_runs_inside_the_window(self):
+        self.plant_ca()
+        out, _err = self.capture(30, "--flow", "flows/login.yaml")
+        self.assertEqual(self.flows, ["flows/login.yaml"])
+        self.assertLess(self.fake.index("adb", "proxy-set"), self.fake.index("flow"))
+        self.assertLess(self.fake.index("flow"), self.fake.index("adb", "proxy-clear"))
+        self.assertEqual(json.loads(out)["flow_exit"], 0)
+
+    def test_a_pinned_app_is_reported_as_pinned(self):                      # TLS handshake failures only -> note, no HAR entries, no claim
+        self.fake.har = json.dumps({"log": {"version": "1.2", "creator": {"name": "x", "version": "1"}, "entries": []}}).encode("utf-8")
+        self.fake.proxy_log = HANDSHAKE * 3 + "deep-qa-blocked tracker.example.test:443\n"
+        self.plant_ca()
+        out, err = self.capture(30)
+        summary = json.loads(out)
+        self.assertEqual((summary["status"], summary["entries"], summary["tls_handshake_failures"]), ("pinned", 0, 3))
+        self.assertFalse((self.run_dir / "api" / "device.har").exists())
+        note = self.notes()[-1]
+        self.assertEqual(note["hint"], "pinned")
+        self.assertIn("nothing is claimed", note["skipped"])
+        self.assertNotIn("status", note)                                             # a skipped scanner: the report says so, and no result is claimed
+        self.assertEqual(note["results"], 0)
+        self.assertIn("pins its certificates", err)
+
+    def test_an_empty_capture_without_handshake_failures_is_a_failed_run(self):
+        self.fake.har = json.dumps({"log": {"entries": []}}).encode("utf-8")
+        self.plant_ca()
+        code, out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4)
+        note = self.notes()[-1]
+        self.assertEqual((note["status"], note["hint"]), ("failed", "no-traffic"))
+        self.assertFalse((self.run_dir / "api" / "device.har").exists())
+
+    def test_some_entries_and_some_handshake_failures_are_a_run_not_a_pin(self):
+        self.fake.proxy_log = HANDSHAKE
+        self.plant_ca()
+        out, _err = self.capture(30)
+        summary = json.loads(out)
+        self.assertEqual((summary["status"], summary["tls_handshake_failures"]), ("ran", 1))
+        self.assertEqual(self.notes()[-1]["tls_handshake_failures"], 1)
+
+    def test_blocked_origins_are_counted_and_named(self):
+        self.fake.proxy_log = "deep-qa-blocked tracker.example.test:443\ndeep-qa-blocked 203.0.113.99:443\ndeep-qa-blocked tracker.example.test:443\nnoise\n"
+        self.plant_ca()
+        out, _err = self.capture(30)
+        self.assertEqual(json.loads(out)["blocked"], ["tracker.example.test:443", "203.0.113.99:443"])
+        self.assertEqual(self.notes()[-1]["blocked"], 2)
+
+    def test_unlisted_backends_are_named_and_a_scope_without_any_origin_is_refused(self):
+        self.plant_ca()
+        out, _err = self.capture(30)
+        self.assertEqual(json.loads(out)["unlisted_backends"], ["https://old.legacy.example.test"])
+        bare = SCOPE.replace("third_party:\n  - https://cdn.example.test", "third_party: []")
+        bare = re.sub(r"    backends:\n(      - .*\n)+", "    backends: []\n", bare)
+        (self.root / ".deep-qa" / "scope.yml").write_text(bare, encoding="utf-8")
+        code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4)
+        self.assertIn("refuse everything", err)
+
+    def test_capture_needs_the_ca_the_device_trusts(self):
+        code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4)
+        self.assertIn("ca-install", err)
+        self.assertEqual(self.fake.spawns(), [])
+        self.assertEqual(self.fake.steps(), [])
+
+    def test_a_missing_mitmproxy_is_refused_with_the_install_command(self):
+        self.plant_ca()
+        with mock.patch.object(provision, "bin_path", mock.Mock(side_effect=provision.NotInstalled("mitmproxy: not installed"))):
+            code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4)
+        self.assertIn("provision.py install --tool mitmproxy", err)
+        self.assertIn("Python 3.12", err)
+        self.assertEqual(self.fake.spawns(), [])
+
+    def test_a_proxy_that_never_listens_is_a_failed_run_and_everything_is_undone(self):
+        self.plant_ca()
+        with mock.patch.object(kvm, "PORT_FREE", lambda port: True):
+            code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4)
+        self.assertIn("did not start listening", err)
+        self.assertEqual(self.fake.steps(), [])                                      # the device was never touched
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertIn("kill", [e[0] for e in self.fake.timeline])                    # and the proxy that was started is stopped
+        self.assertEqual(self.notes()[-1]["hint"], "proxy-not-listening")
+
+    def test_a_proxy_that_ends_at_once_says_why_from_its_own_log(self):
+        self.plant_ca()
+        self.fake.proxy_log = "Error: [Errno 98] Address already in use\n"
+        self.fake.die_at = self.fake.now
+        with mock.patch.object(kvm, "PORT_FREE", lambda port: True):
+            code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4)
+        self.assertIn("Address already in use", err)
+
+    def test_dry_run_prints_the_guarded_commands_and_runs_nothing(self):
+        for command in (("capture", "--seconds", "30"), ("ca-install",)):
+            code, out, err = self.main(command[0], "--run", self.run_id, "--dry-run", *command[1:])
+            self.assertEqual(code, 0, err)
+            document = json.loads(out)
+            self.assertEqual(document["schema"], "deep-qa/traffic-dry-run@1")
+            self.assertTrue(all(argv[2].endswith("qa_guard.py") and "--" in argv for argv in document["commands"]))
+        self.assertEqual(self.fake.spawns(), [])
+        self.assertEqual(self.fake.timeline, [])
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+
+    def test_capture_through_the_proxy_passes_the_real_gate(self):                      # plan 3 ruling J1
+        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
+        self.assertEqual(judge.state.status, "ok")
+        self.plant_ca()
+        code, out, err = self.main("capture", "--run", self.run_id, "--seconds", "30", "--dry-run")
+        self.assertEqual(code, 0, err)
+        ran = json.loads(out)["commands"]
+        self.capture(30)
+        self.main("ca-install", "--run", self.run_id)
+        ran += self.fake.guarded()
+        shown = classes = 0
+        for argv in ran:
+            cut = argv.index("--")
+            guard, command = argv[:cut], argv[cut + 1:]
+            cls = guard[guard.index("--class") + 1]
+            self.assertEqual(guard[guard.index("--target") + 1], "app:" + APP)
+            self.assertIsNone(qa_guard._gate(judge, command, "app:" + APP, cls)[0], argv)
+            self.assertEqual(qa_guard._gate(judge, command, "app:" + OTHER, cls)[0]["reason"], "out-of-scope", argv)
+            low = qa_guard._gate(judge, command, "app:" + APP, "observe")[0]
+            if cls == "mutate":
+                self.assertEqual(low["reason"], "class-too-low", argv)                    # the class of the wrapper is the one the gate needs, not more
+                classes += 1
+            else:
+                self.assertEqual((cls, tools.required_class(command)), ("observe", "observe"))
+            shown += 1
+        self.assertGreaterEqual(shown, 14)
+        self.assertGreaterEqual(classes, 10)
+
+    def test_a_scope_whose_app_target_lacks_mutate_is_refused_by_the_gate(self):
+        judge_scope = SCOPE.replace("classes: [observe, mutate, active-scan]", "classes: [observe]")
+        (self.root / ".deep-qa" / "scope.yml").write_text(judge_scope, encoding="utf-8")
+        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
+        code, out, _err = self.main("capture", "--run", self.run_id, "--seconds", "30", "--dry-run")
+        proxy, reverse = json.loads(out)["commands"][:2]
+        self.assertIsNone(qa_guard._gate(judge, proxy[proxy.index("--") + 1:], "app:" + APP, "observe")[0])
+        self.assertEqual(qa_guard._gate(judge, reverse[reverse.index("--") + 1:], "app:" + APP, "mutate")[0]["reason"], "class-not-allowed")
+
+    def test_a_killed_capture_is_recovered_by_the_next_command(self):
+        token = "a1b2c3d4e5f6"
+        folder = self.tmp / ("deep-qa-traffic-%s-xyz" % token)
+        folder.mkdir()
+        (folder / "raw.har").write_text("RAW-LEFTOVER", encoding="utf-8")
+        marker = self.run_dir / "mobile" / "traffic"
+        marker.mkdir(parents=True)
+        common.write_json_atomic(marker / "active.json", {"token": token, "port": 40999, "remote": False})
+        self.plant_ca()
+        self.capture(30)
+        first = self.fake.adb_commands()[:2]
+        self.assertEqual(first, [["shell", "settings", "put", "global", "http_proxy", ":0"], ["reverse", "--remove", "tcp:40999"]])
+        self.assertFalse(folder.exists())
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertFalse((marker / "active.json").exists())
+
+
+# ---------------------------------------------------------------- capture, on the host of a remote device
+
+class Remote(Base):
+    BACKEND = "remote-kvm"
+
+    def setUp(self):
+        super().setUp()
+        self.plant_ca()
+
+    def ssh_calls(self):
+        return [e for e in self.fake.timeline if e[0] == "run" and e[1][0] == "ssh"]
+
+    def test_the_proxy_runs_on_the_host_through_the_kvm_ssh_builder(self):
+        self.capture(30)
+        proxy = self.fake.spawns()[0][1]
+        cut = proxy.index("--")
+        command = proxy[cut + 1:]
+        host = kvm.host_from_env(self.root, self.run_id, os.environ)
+        self.assertEqual(command[:-1], host.command("x")[:-1])                       # the words of `Host.command`: the shared options, the forwards cleared, `--`, the target
+        self.assertIn("ClearAllForwardings=yes", command)
+        self.assertEqual(command[0], "ssh")
+        script = command[-1]
+        self.assertIn("--listen-host %s " % LOOP, script)
+        self.assertRegex(script, r"--listen-port [0-9]{5} ")
+        self.assertIn('"$HOME"', script)
+        self.assertIn(".cache/deep-qa/tools/mitmproxy/12.3.1/.venv/bin/mitmdump", script)       # the pinned install on the host, not this machine's
+        self.assertNotIn(str(self.tools_dir), script)
+        self.assertIn("exec timeout --signal=TERM %d " % int(30 + traffic_cmd.SETUP_S), script)      # the host ends the proxy by itself when the guard's limit does
+        self.assertIn("allowlist_file=", script)
+        self.assertEqual(proxy[proxy.index("--class") + 1], "observe")
+        self.assertEqual(int(proxy[proxy.index("--timeout") + 1]), int(30 + traffic_cmd.SETUP_S))
+        self.assertEqual(self.fake.steps(), ["reverse", "proxy-set", "proxy-clear", "reverse-remove"])
+        self.assertNotIn("10.0.2.2", json.dumps(self.fake.timeline, default=str))
+
+    def test_the_files_reach_the_host_by_stdin_and_never_by_a_command_line(self):
+        self.capture(30)
+        files = self.fake.remote_files
+        self.assertEqual(set(files) - {"raw.har"}, set())                            # removed with the folder at the end
+        uploads = [e for e in self.ssh_calls() if e[2] is not None]
+        self.assertEqual(sorted(re.search(r"traffic-[0-9a-f]{12}/([\w./-]+)", e[1][-1]).group(1) for e in uploads), ["allow.json", "allowlist.py", "conf/mitmproxy-ca.pem"])
+        for _kind, argv, given, _env in [e for e in self.ssh_calls() if e[2] is not None]:
+            self.assertNotIn(KEY_TEXT.strip(), " ".join(argv))
+            self.assertTrue(given)
+        allow = next(e for e in uploads if "allow.json" in e[1][-1])[2]
+        self.assertEqual(json.loads(allow), {"schema": "deep-qa/proxy-allowlist@1", "allow": EXPECTED_ALLOW})
+        self.assertTrue(all("umask 077" in e[1][-1] for e in uploads))
+
+    def test_raw_flows_are_fetched_with_a_checksum_and_deleted_on_both_sides(self):
+        out, _err = self.capture(30)
+        self.assertEqual(json.loads(out)["entries"], 5)
+        self.assertEqual(self.fake.remote_stopped, 1)
+        self.assertEqual(len(self.fake.remote_removed), 1)
+        self.assertEqual(self.fake.remote_folders, set())
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+        fetch = next(e for e in self.ssh_calls() if "sha256sum" in e[1][-1] and "cat \"$f\"" in e[1][-1])
+        self.assertIn("-le %d" % traffic_cmd.RAW_LIMIT, fetch[1][-1])                # bounded on the host before anything is read
+        self.assertLess(self.fake.timeline.index(fetch), max(i for i, e in enumerate(self.fake.timeline) if e[0] == "run" and e[1][0] == "ssh" and "rm -rf" in e[1][-1]))
+        self.assertNotIn("demo-body-secret-0002", self.everything_written())
+
+    def test_a_capture_that_does_not_match_its_checksum_is_not_read_and_the_folders_still_go(self):
+        self.fake.fetch_digest = "0" * 64
+        code, out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4, out + err)
+        self.assertIn("sha256", err)
+        self.assertFalse((self.run_dir / "api" / "device.har").exists())
+        self.assertEqual(len(self.fake.remote_removed), 1)
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+
+    def test_the_host_folder_is_removed_when_the_capture_fails_too(self):
+        self.fake.die_at = self.fake.now + 5
+        code, _out, _err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4)
+        self.assertEqual(len(self.fake.remote_removed), 1)
+        self.assertEqual(self.fake.remote_stopped, 1)
+        self.assertEqual(self.fake.steps(), ["reverse", "proxy-set", "proxy-clear", "reverse-remove"])
+
+    def test_a_folder_that_cannot_be_removed_is_said_loudly(self):
+        self.fake.remote_codes["rm -rf"] = 255
+        code, out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertIn("a private folder is left on the host", err)
+        self.assertIn("folder-left", json.loads(out)["hints"])
+        self.assertTrue((self.run_dir / "mobile" / "traffic" / "active.json").exists())      # the next command finds it again
+        self.assertNotIn(HOST, err + out)
+
+    def test_a_host_without_the_pinned_mitmproxy_is_refused_before_anything_starts(self):
+        self.fake.remote_codes["exit 21"] = 21
+        code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4)
+        self.assertIn("not installed on the host", err)
+        self.assertIn("lease.py prepare", err)
+        self.assertEqual(self.fake.spawns(), [])
+        self.assertEqual(self.fake.remote_folders, set())
+        self.assertNotIn(HOST, err)
+
+    def test_a_proxy_that_listens_beyond_the_hosts_loopback_is_refused_and_undone(self):
+        self.fake.gateway_ports = True
+        code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4)
+        self.assertIn("listens beyond the host's loopback address", err)
+        self.assertEqual(self.fake.steps(), [])
+        self.assertEqual(len(self.fake.remote_removed), 1)
+
+    def test_a_host_named_by_a_bare_ip_address_is_refused_with_the_reason(self):
+        for named in (HOST, "2001:db8::7"):
+            code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30", environ=dict(self.environ, DEEP_QA_KVM_SSH=named))
+            self.assertEqual(code, 4, named)
+            self.assertIn("bare IP address", err)
+            self.assertIn("login@address", err)
+            self.assertNotIn(named, err)
+        self.assertEqual(self.fake.spawns(), [])
+        code, _out, _err = self.main("capture", "--run", self.run_id, "--seconds", "30", environ=dict(self.environ, DEEP_QA_KVM_SSH="ci-host"))        # a name of the ssh configuration is fine
+        self.assertEqual(code, 0)
+
+    def test_a_remote_ca_install_verifies_through_the_proxy_on_the_host(self):
+        out, _err = self.main("ca-install", "--run", self.run_id)[1:]
+        self.assertTrue(json.loads(out)["verified"])
+        self.assertEqual(len(self.fake.remote_removed), 1)
+        self.assertEqual(self.fake.steps()[7:], ["reverse", "proxy-set", "curl", "proxy-clear", "reverse-remove"])
+        self.assertEqual(self.fake.steps()[:2], ["root", "wait"])
+
+    def test_the_host_is_never_shown_or_kept(self):
+        self.capture(30)
+        self.main("ca-install", "--run", self.run_id)
+        text = self.everything_written()
+        self.assertNotIn(HOST, text)
+        self.assertNotIn(LOGIN, text)
+
+    def test_a_dead_tunnel_is_refused(self):
+        with mock.patch.object(kvm, "tunnel_alive", lambda pids: False):
+            code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4)
+        self.assertIn("tunnel", err)
+        self.assertEqual(self.fake.spawns(), [])
+
+    def test_remote_dry_run_shows_the_ssh_command_and_runs_nothing(self):
+        code, out, err = self.main("capture", "--run", self.run_id, "--seconds", "30", "--dry-run")
+        self.assertEqual(code, 0, err)
+        proxy = json.loads(out)["commands"][0]
+        self.assertEqual(proxy[proxy.index("--") + 1], "ssh")
+        self.assertEqual(self.ssh_calls(), [])
+        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
+        self.assertIsNone(qa_guard._gate(judge, proxy[proxy.index("--") + 1:], "app:" + APP, "observe")[0])
+
+
+# ---------------------------------------------------------------- the CA
+
+class Ca(Base):
+    def install(self, *extra, expect=0):
+        code, out, err = self.main("ca-install", "--run", self.run_id, *extra)
+        self.assertEqual(code, expect, out + err)
+        return out, err
+
+    def test_ca_install_makes_the_ca_pushes_it_removes_it_and_verifies_through_the_proxy(self):
+        self.plant_device(ports=[41001])
+        out, _err = self.install()
+        summary = json.loads(out)
+        self.assertEqual((summary["status"], summary["ca"], summary["verified"]), ("ran", HASH + ".0", True))
+        folder = self.run_dir / "mobile" / "traffic" / "ca"
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+        self.assertEqual(sorted(os.listdir(str(folder))), ["mitmproxy-ca-cert.pem", "mitmproxy-ca.pem"])           # the key alone is not left
+        self.assertEqual((folder / "mitmproxy-ca.pem").read_text(encoding="utf-8"), KEY_TEXT + CERT_TEXT)          # the key and the certificate, as mitmproxy loads its authority
+        self.assertEqual((folder / "mitmproxy-ca-cert.pem").read_text(encoding="utf-8"), CERT_TEXT)             # what goes to the device carries no key
+        self.assertEqual(stat.S_IMODE((folder / "mitmproxy-ca.pem").stat().st_mode), 0o600)
+        req = next(e[1] for e in self.fake.timeline if e[0] == "run" and e[1][:2] == ["openssl", "req"])
+        self.assertIn("basicConstraints=critical,CA:TRUE", req)
+        self.assertEqual(req[req.index("-days") + 1], "7")
+        steps = self.fake.steps()
+        self.assertEqual(steps[:6], ["root", "wait", "id", "push", "push", "install"])
+        self.assertEqual(steps[6], "rm")                                              # the files of the install are removed from the device
+        commands = self.fake.adb_commands()
+        cert, script = commands[3][2], commands[4][2]
+        for path in (cert, script):
+            self.assertRegex(path, r"^/sdcard/deepqa-[0-9a-f]{12}\.(pem|sh)$")
+        self.assertEqual(commands[3][1], str(folder / "mitmproxy-ca-cert.pem"))
+        self.assertEqual(commands[4][1], str(PLUGIN / "skills/mobile-qa/assets/android/install-system-ca.sh"))
+        self.assertEqual(commands[5], ["shell", "sh", script, cert, HASH + ".0"])
+        self.assertEqual(commands[6], ["shell", "rm", "-rf", cert, script])
+        self.assertTrue(any(e[0] == "run" and e[1][:5] == ["adb", "-s", SERIAL, "reverse", "tcp:41001"] for e in self.fake.timeline))      # adbd restarted: the sandbox's ports again
+        curl = next(c for c in commands if c[:2] == ["shell", "curl"])
+        self.assertEqual(curl[curl.index("-x") + 1], "%s:%d" % (LOOP, PORT))
+        self.assertTrue(curl[-1].startswith("https://") and curl[-1].endswith("/"))
+        self.assertEqual(steps[7:], ["reverse", "proxy-set", "curl", "proxy-clear", "reverse-remove"])
+        note = self.notes()[-1]
+        self.assertEqual((note["status"], note["results"], note["ca"], note["verified"]), ("ran", 1, HASH + ".0", True))
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+
+    def test_the_ca_is_made_once_per_run(self):
+        self.install()
+        self.fake.listening.clear()
+        self.install()
+        self.assertEqual(len([e for e in self.fake.timeline if e[0] == "run" and e[1][:2] == ["openssl", "req"]]), 1)      # the device and the proxy keep trusting one certificate
+
+    def test_ca_install_failure_is_a_failed_note_not_an_empty_capture(self):    # "system CA not installable on this image" -> hint to use the API 34 image
+        cases = (("adb root is refused", {"root": (1, "adbd cannot run as root in production builds\n", "")}),
+                 ("the shell is not root", {"id": (0, "2000\n", "")}),
+                 ("the script fails", {"install": (1, "deep-qa-ca: failed: chcon\n", "")}),
+                 ("the script ends early", {"install": (0, "copying\n", "")}),
+                 ("the proxy rejects the certificate", {"curl": (60, "", "curl: (60) SSL certificate problem")}))
+        for name, answers in cases:
+            with self.subTest(name):
+                self.fake.timeline.clear()
+                self.fake.listening.clear()
+                self.fake.adb_answers = dict(DEFAULT_ADB, **answers)
+                code, out, err = self.main("ca-install", "--run", self.run_id)
+                self.assertEqual(code, 4, out + err)
+                self.assertIn("API 34", err)
+                self.assertIn("device.py up --api 34", err)
+                note = self.notes()[-1]
+                self.assertEqual((note["status"], note["exit"], note["results"]), ("failed", 4, 0))
+                self.assertIn("device.py up --api 34", note["error"])
+                self.assertEqual(note["hint"], "system-ca")
+                self.assertFalse((self.run_dir / "api" / "device.har").exists())
+                if "install" in answers:
+                    self.assertIn("rm", self.fake.steps())                           # the pushed files are removed on the failure path too
+                if "curl" in answers:
+                    self.assertEqual(self.fake.steps()[-2:], ["proxy-clear", "reverse-remove"])
+                self.assertEqual(os.listdir(str(self.tmp)), [])
+                self.assertEqual(json.loads(out)["status"], "failed")
+
+    def test_a_device_without_curl_or_an_app_without_an_https_backend_is_installed_but_unverified(self):
+        self.fake.adb_answers["curl"] = (127, "", "curl: inaccessible or not found")
+        out, err = self.install()
+        summary = json.loads(out)
+        self.assertEqual((summary["verified"], summary["status"]), (False, "ran"))
+        self.assertIn("no curl", summary["unverified"])
+        note = self.notes()[-1]
+        self.assertEqual((note["hint"], note["verified"]), ("ca-unverified", False))
+        self.assertEqual(self.fake.steps()[-2:], ["proxy-clear", "reverse-remove"])
+        http_only = SCOPE.replace("      - https://api.shop.example.test\n      - https://auth.shop.example.test:8443\n      - https://old.legacy.example.test\n", "")
+        (self.root / ".deep-qa" / "scope.yml").write_text(http_only, encoding="utf-8")
+        self.fake.timeline.clear()
+        out, _err = self.install()
+        self.assertIn("no https backend", json.loads(out)["unverified"])
+        self.assertEqual([c for c in self.fake.steps() if c in ("curl", "proxy-set")], [])
+
+    def test_an_image_that_gives_no_root_never_gets_a_push(self):
+        self.fake.adb_answers["root"] = (1, "adbd cannot run as root in production builds\n", "")
+        self.install(expect=4)
+        self.assertEqual(self.fake.steps(), ["root"])
+
+    def test_openssl_that_fails_is_a_failed_note(self):
+        self.fake.openssl_req = (1, "", "openssl: error")
+        code, out, err = self.main("ca-install", "--run", self.run_id)
+        self.assertEqual(code, 4)
+        self.assertIn("openssl", err)
+        self.assertEqual(self.notes()[-1]["status"], "failed")
+        self.assertEqual(self.fake.steps(), [])
+        self.fake.openssl_req = (0, "", "")
+        self.fake.openssl_hash = (0, "not a hash\n", "")
+        shutil.rmtree(str(self.run_dir / "mobile" / "traffic"))
+        code, _out, err = self.main("ca-install", "--run", self.run_id)
+        self.assertEqual(code, 4)
+        self.assertIn("could not name", err)
+        self.assertEqual(self.fake.steps(), [])
+
+
+# ---------------------------------------------------------------- the API model
+
+class Openapi(Base):
+    def setUp(self):
+        super().setUp()
+        self.plant_ca()
+        self.seen = []
+
+        def fake(argv, **kw):
+            argv = [str(w) for w in argv]
+            self.seen.append(argv)
+            out = Path(argv[argv.index("-o") + 1])
+            if len(self.seen) % 2 == 1:                                         # the first pass of a command lists the paths it saw, the second writes the draft
+                out.write_text("x-path-templates:\n- ignore:/v1/orders\n- ignore:/v1/orders/{id}\n", encoding="utf-8")
+            else:
+                out.write_text(DRAFT, encoding="utf-8")
+            return 0, "", ""
+        patcher = mock.patch.object(api_cmd, "RUNNER", fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.capture(30)
+
+    def openapi(self, *extra, expect=0):
+        code, out, err = self.main("openapi", "--run", self.run_id, *extra)
+        self.assertEqual(code, expect, out + err)
+        return out, err
+
+    def test_openapi_from_traffic_reads_the_stripped_har(self):             # har2openapi argv; the prefix is the backend origin
+        out, _err = self.openapi()
+        har = self.run_dir / "api" / "device.har"
+        self.assertEqual(len(self.seen), 2)                                          # mitmproxy2swagger runs in two passes
+        for argv in self.seen:
+            self.assertEqual(argv[argv.index("-i") + 1], str(har))                   # the stripped file, never a raw one
+            self.assertEqual(argv[argv.index("-p") + 1], "https://api.shop.example.test")      # the backend the capture saw most
+            self.assertEqual(argv[argv.index("-f") + 1], "har")
+            self.assertFalse({"-e", "--examples", "--headers", "-hd"} & set(argv))
+        self.assertEqual((self.run_dir / "api" / "openapi-from-har.yml").read_text(encoding="utf-8"), DRAFT)
+        summary = json.loads(out)
+        self.assertEqual((summary["prefix"], summary["entries"]), ("https://api.shop.example.test", 3))
+        self.assertEqual(summary["draft"]["tool"], "mitmproxy2swagger")
+        model = app_model.load(self.root)
+        text = json.dumps(model)
+        self.assertIn("/v1/orders", text)
+        self.assertIn("dynamic", text)
+        self.assertIn("api", text)
+
+    def test_the_backend_can_be_named_and_has_to_be_one_of_the_apps(self):
+        self.openapi("--backend", "https://auth.shop.example.test:8443/")
+        self.assertEqual(self.seen[-1][self.seen[-1].index("-p") + 1], "https://auth.shop.example.test:8443")
+        self.openapi("--backend", "https://cdn.example.test", expect=2)               # a third party is not a backend of the app
+        self.openapi("--backend", "https://evil.example.test", expect=2)
+
+    def test_keep_decides_which_paths_become_templates(self):
+        out, _err = self.openapi("--keep", r"^/v1/orders$")
+        self.assertEqual((json.loads(out)["draft"]["kept"], json.loads(out)["draft"]["ignored"]), (1, 1))      # the second path of the first pass stays ignored
+        out, _err = self.openapi()
+        self.assertEqual((json.loads(out)["draft"]["kept"], json.loads(out)["draft"]["ignored"]), (2, 0))      # the default keeps every path
+        self.assertEqual(self.main("openapi", "--run", self.run_id, "--keep", "(")[0], 2)
+
+    def test_no_capture_no_draft(self):
+        (self.run_dir / "api" / "device.har").unlink()
+        seen = len(self.seen)
+        self.openapi(expect=4)
+        self.assertEqual(len(self.seen), seen)                                          # nothing ran
+
+    def test_a_capture_without_a_backend_request_draws_nothing(self):
+        only_cdn = {"log": {"entries": [e for e in self.har()["log"]["entries"] if "cdn.example.test" in e["request"]["url"]]}}
+        common.write_json_atomic(self.run_dir / "api" / "device.har", only_cdn)
+        code, _out, err = self.main("openapi", "--run", self.run_id)
+        self.assertEqual(code, 4)
+        self.assertIn("no request to a backend", err)
+
+
+# ---------------------------------------------------------------- the script that runs on the device
+
+class Script(unittest.TestCase):
+    PATH = PLUGIN / "skills/mobile-qa/assets/android/install-system-ca.sh"
+
+    def test_the_install_script_follows_the_documented_method(self):                # TOOLS 5.6; the method itself is run live in Task 14
+        text = self.PATH.read_text(encoding="utf-8")
+        steps = ["STORE=/system/etc/security/cacerts", "APEX=/apex/com.android.conscrypt/cacerts", "WORK=$(mktemp -d)", "trap 'rm -rf \"$WORK\"' EXIT",
+                 "cp \"$APEX\"/* \"$WORK\"/", "mount -t tmpfs tmpfs \"$STORE\"",
+                 "cp \"$CERT\" \"$STORE/$NAME\"", "chmod 644", "chcon u:object_r:system_file:s0", "pidof zygote", "pidof zygote64",
+                 "nsenter --mount=/proc/\"$1\"/ns/mnt -- /bin/mount --bind \"$STORE\" \"$APEX\""]
+        position = -1
+        for step in steps:
+            found = text.find(step)
+            self.assertGreater(found, -1, step)
+            self.assertGreater(found + 1, position, step)                               # in the order of the method
+            position = found
+        self.assertTrue(text.startswith("#!/system/bin/sh\n"))
+        self.assertIn("set -e", text)
+        self.assertIn('[ "$(id -u)" = "0" ] || fail "not root"', text)                 # nothing is changed unless the shell is root
+        self.assertIn('echo "%s"' % traffic_cmd.CA_DONE, text)
+        self.assertTrue(text.rstrip().endswith('echo "deep-qa-ca: installed"'))        # the last line is the only proof of success the wrapper accepts
+        self.assertIsNone(re.search(r"\bread\b[^;]*\bPPID\b", text))                  # PPID is a read-only variable of the device's shell: a `read` into it fails
+        self.assertIsNone(re.search(r"\b(?:curl|wget|nc)\b|https?://|10\.0\.2\.2|\beval\b", text))               # nothing in it reaches a network
+
+    def test_the_install_script_is_valid_shell_and_stops_at_once_without_arguments(self):
+        import subprocess
+        self.assertEqual(subprocess.run(["sh", "-n", str(self.PATH)], capture_output=True).returncode, 0)
+        done = subprocess.run(["sh", str(self.PATH)], capture_output=True, text=True, stdin=subprocess.DEVNULL)               # the usage check comes before anything is touched
+        self.assertEqual((done.returncode, done.stdout.strip()), (1, "deep-qa-ca: failed: usage"))
+
+
+# ---------------------------------------------------------------- the pins
+
+class Pins(unittest.TestCase):
+    def test_mitmproxy_needs_python_3_12_and_the_doctor_says_so(self):
+        entry = LOCK["tools"]["mitmproxy"]
+        self.assertEqual((entry["source"], entry["python"], entry["version"]), ("pypi", "3.12", "12.3.1"))
+        self.assertEqual(entry["bins"]["mitmdump"], ".venv/bin/mitmdump")
+        self.assertIn("android", entry["surfaces"])                                  # `lease.py prepare --surface android` installs it on the host
+        import lease
+        self.assertIn("mitmproxy", lease.prepare_tools(LOCK, "android"))
+        # without uv, an interpreter that is not 3.12 cannot make the environment, and the installer says which one it needs
+        said = []
+        with mock.patch.object(provision, "running_python", lambda: "3.11"), mock.patch.object(provision, "_warn", said.append), \
+                mock.patch.object(provision.shutil, "which", lambda *a, **k: None):
+            steps = provision._venv_steps("mitmproxy", entry, {"PATH": ""}, Path("/nonexistent/venv"), Path("/nonexistent/req.txt"), lambda *a, **k: (0, "", ""), {})
+        self.assertIsNone(steps)
+        self.assertIn("3.12", " ".join(said))
+        self.assertIn("mitmproxy", " ".join(said))
+        # and the doctor's row for uv names the tool and the interpreter it needs
+        detail = doctor._uv_check(lambda name: None)["detail"]
+        self.assertIn("mitmproxy", detail)
+        self.assertIn("Python 3.12", detail)
+        self.assertEqual(doctor._uv_check(lambda name: "/usr/bin/uv")["status"], "ok")
+
+
+if __name__ == "__main__":
+    unittest.main()

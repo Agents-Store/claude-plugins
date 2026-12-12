@@ -1,0 +1,121 @@
+# The app's traffic
+
+`traffic_cmd.py` (`scripts/traffic_cmd.py`) captures what the app sends and receives through a proxy that only lets the scope's origins through, keeps a HAR file with no body
+and no credential in it, and turns it into an OpenAPI draft and into nodes of the app model. The app's own API then joins the api surface: the draft is a spec for
+`role_matrix.py build --spec`, and the model lists its operations as dynamic sightings.
+
+```bash
+RUN=<run id>
+python3 skills/mobile-qa/scripts/traffic_cmd.py ca-install --run "$RUN"
+python3 skills/mobile-qa/scripts/traffic_cmd.py capture --run "$RUN" --seconds 120
+python3 skills/mobile-qa/scripts/traffic_cmd.py capture --run "$RUN" --seconds 120 --flow flows/login.yaml
+python3 skills/mobile-qa/scripts/traffic_cmd.py capture --run "$RUN" --seconds 120 --dry-run
+python3 skills/mobile-qa/scripts/traffic_cmd.py openapi --run "$RUN"
+python3 skills/mobile-qa/scripts/traffic_cmd.py openapi --run "$RUN" --backend https://api.example.test --keep '^/v1/'
+```
+
+Start with `device.py up` and `maestro_cmd.py install`: the capture needs a running device with the app on it, and a scope whose app target lists `observe` and `mutate` and names the
+app's `backends`. One capture at a time per run.
+
+## Where the proxy runs
+
+The proxy is the pinned `mitmdump` (`provision.py install --tool mitmproxy`; it needs Python 3.12, which uv fetches when `python3` is older) and it runs where the emulator runs:
+
+- `local-kvm`: on this machine, from the pinned install.
+- `remote-kvm`: on the host, from the pinned install under the login's home folder (`lease.py prepare --surface android` installs it; a host named in `DEEP_QA_KVM_SSH` needs
+  `provision.py install --tool mitmproxy` there, plus `timeout` and `sha256sum` from coreutils and `ss`). It is started with the ssh command line of `kvm.Host.command`, and
+  `capture` checks first that the installed `mitmdump`, `timeout` and `sha256sum` are there. A host named by a bare IP address is refused: the guard reads an address on a command line
+  as a target, so use `login@address` or a name of your ssh configuration.
+
+It listens on `127.0.0.1` of that machine and nowhere else (`--listen-host`; on a host `ss -ltn` proves it, as for the tunnel's ports). The device reaches it with
+`adb reverse tcp:P tcp:P` and the global proxy `127.0.0.1:P`; the emulator's host alias `10.0.2.2` is never used. The app's traffic leaves from the emulator's host, and never passes
+through this machine, whatever the backend. P is drawn at run time and never one of the sandbox's published ports.
+
+The whole proxy command runs through `qa_guard.py run --target app:<package> --surface android --class observe`, with the guard's limit at the window plus `SETUP_S` (60 s) for the
+proxy's start and shutdown. The adb steps are `mutate` (`adbtool.guarded`). On a host the proxy is also run under `timeout` for the same time, so that it ends by itself if the
+guard's ssh does not.
+
+## The allow list
+
+The addon `assets/mitm/allowlist.py` (standard library and mitmproxy only; copied to the machine of the proxy with the rest of the session's files) kills a connection that is not on
+the list before the proxy opens one upstream: at the `CONNECT`, when the proxy is about to connect to a server, and at a plain request. The list is:
+
+- the `backends` of the app target, each covered by a `host` target (any scheme and port) or a `url` target of the same scheme, host and port: the rule of `origins.build` and of the
+  scope's own check. A backend that only a wildcard host target covers cannot be listed (the browser policy does not expand it either): it is left out and named in `unlisted_backends`.
+- every `third_party` origin of the scope.
+
+The pairs are host and port, compared as written: nothing is resolved, so an IP literal passes only when it is listed itself, and a listed name never lets its address through. The list
+is a 0600 JSON file in the session's private folder (0700), given to the addon with `--set allowlist_file=<path>`: no origin is on a command line. A missing or damaged file allows
+nothing. What was refused is counted (`deep-qa-blocked` lines of the proxy's log): the summary lists the first 20, so that the human can decide whether one belongs in `third_party`.
+
+## The CA
+
+`ca-install` makes the run's CA once (`openssl req`, a certificate good for a week, joined with its key into the `mitmproxy-ca.pem` that mitmproxy loads as its own authority;
+`runs/<run>/mobile/traffic/ca/`, mode 0700; a capture copies the file into its own private folder, on the host too, and deletes that copy with the folder) and puts it into the system trust store of the emulator. It needs `openssl`
+1.1.1 or newer on this machine.
+
+On the device (all guarded adb commands, class `mutate`): `adb root`, `wait-for-device`, the sandbox's `adb reverse` made again (adbd restarted), `id -u` must say `0`, the
+certificate and `assets/android/install-system-ca.sh` pushed to random names on the device's shared storage, the script run, and the files removed (also when it failed). The
+script copies the conscrypt APEX store (into a folder of `mktemp -d`, removed when the script ends) and then into a tmpfs over `/system/etc/security/cacerts`, adds the certificate as `<subject_hash_old>.0` and bind-mounts the result over the APEX path in
+the mount namespaces of the zygotes and of every app process (TOOLS 5.6). It lasts until the device reboots, so run `ca-install` again after a reboot or a snapshot load. The device
+stays rooted until `device.py down`.
+
+It then verifies the install with one request through the proxy: `curl -x 127.0.0.1:P` from the device to the first https backend of the app, through the guard. A TLS failure, a refused
+`adb root`, a script that does not end with `deep-qa-ca: installed`, or a shell that is not root is a **failed note** with the hint to use the API 34 image, exit 4: `device.py up
+--api 34`. It is never left to show up later as an empty capture. A device with no `curl`, or an app with no https backend, is installed and reported `verified: false` with the hint
+`ca-unverified` (exit 0): the first capture then shows whether the CA works.
+
+## Capture
+
+`capture` starts the proxy, makes the reverse, sets the device's proxy (`settings put global http_proxy 127.0.0.1:P`), optionally runs one Maestro flow inside the window
+(`maestro_cmd.py test`; a flow that fails does not lose the capture, and a flow that outlasts the window by more than the guard's 60 seconds loses the traffic after that), waits for the window (5 to 900 seconds, counted from the
+moment the device's proxy was set) and undoes everything in a `finally`, in this order: `settings put global http_proxy :0`, `adb reverse --remove tcp:P`, the proxy stopped, the raw flows
+fetched, the private folder deleted. A signal unwinds the same way. A proxy that is still set on the device, or a folder that is left, is said on stderr and in the note
+(`proxy-still-set` is a failed run, `folder-left` a hint); a capture that was killed hard leaves a marker (`mobile/traffic/active.json`) and the next `capture` or `ca-install` undoes what it
+names first.
+
+The raw flows (`mitmdump --set hardump=...`) go to the private folder of the session and nowhere else: a 0700 folder of this machine's temporary folder, or `~/.cache/deep-qa/traffic-<token>`
+(0700) on the host. A host's file is fetched over the same ssh with a sha256 check (at most 32 MiB; a longer capture is a shorter window) into memory only, and the folder is deleted on both
+sides on every path. `strip_har` then keeps, per entry, the time, the method, the URL **without** user-info, query values and fragment (the query's names stay), the status, the protocol
+versions, the sizes, the media type and the headers; it drops every body, every cookie, and the value of `Authorization`, `Cookie`, `Set-Cookie` and every header whose name says token,
+secret, key, password, session, signature and the like (the header stays, its value is empty). At most 5000 entries, 64 headers each, strings cut. `secrets_scrub.scrub_tree` then removes the
+run's role and target secret values from the result before `runs/<run>/api/device.har` (mode 0600) lands.
+
+| Result | Note | Exit |
+|---|---|---|
+| entries kept | `ran`, `results` = entries | 0 |
+| no entry, TLS handshakes failed | `skipped`, hint `pinned`: the app does not accept the proxy's certificate; nothing is claimed | 0 |
+| no entry, nothing failed | `failed`, hint `no-traffic`: the app did not run, or ignores the device's proxy | 4 |
+| no capture file, an unreadable one, one that is too large | `failed`, hint `hardump-missing`, `capture-unreadable`, `capture-too-large` | 4 |
+| the proxy did not start, or ended early | `failed`, hint `proxy-not-listening` or `proxy-exited` | 4 |
+
+An app that pins its certificates ignores the system store: frida and `android-unpinner` are not part of this plugin (plan 4 defers them), so a pinned app is reported as pinned and its API
+is not drawn from traffic.
+
+## The API draft
+
+`openapi` takes the backend of the app that the capture saw most (or `--backend`, one of the app target's) as the prefix, runs `api_cmd.py har2openapi` on `runs/<run>/api/device.har`
+(two passes of mitmproxy2swagger, never `-e` or `--headers`; `--keep` is passed on) and then `app_model.py import-har`, which puts the entries of in-scope origins into the model as dynamic
+operations. The draft is `runs/<run>/api/openapi-from-har.yml`: read it, name the path parameters, add the security schemes, and save it as the spec for the role matrix, as
+[no-spec.md](../../api-qa/references/no-spec.md) says. Say in the report that the spec was derived from traffic: an operation the app never called is not tested.
+
+## Exit codes
+
+0 ok, 2 usage, 4 refused or unavailable (a failed capture, a CA that could not be installed, a missing tool, a dead tunnel), 5 bad state or a capture that does not match its checksum, 124 to
+127 as the guard reports them.
+
+## What is still unverified
+
+Each one is a live check of Task 14 of plan 4, and the code carries the documented behaviour and a fallback:
+
+- The system-CA method on API 35 (`google_apis`, x86_64) and whether a saved snapshot keeps the mounts. Fallback: the API 34 image (`device.py up --api 34`), the method of the HTTP Toolkit
+  article. The same check says whether `curl` exists on the image.
+- That mitmproxy loads a `mitmproxy-ca.pem` made by `openssl req` as its own authority (documented for custom CAs). Fallback: let mitmproxy make the CA (`mitmdump -n -r /dev/null --set
+  confdir=...` once) and take its `mitmproxy-ca-cert.pem`.
+- The `hardump` option of mitmproxy 12.3.1: that it writes the HAR when the proxy is stopped by SIGTERM within the guard's 3 s grace, and that `stream_large_bodies` keeps big bodies out of
+  it. Fallback: `mitmdump -w FLOWS`, then `mitmdump -nr FLOWS --set hardump=FILE`, or `mitmproxy2swagger -f flow` on the flow file.
+- That `flow.kill()` in the addon's `http_connect` hook closes a `CONNECT` before any upstream connection (the `server_connect` hook, which sets `server.error`, is the second line) and that
+  `-s` loads the addon as a script of mitmproxy 12.3.1 with the option `allowlist_file`. Fallback: an `Allowlist` that answers the `CONNECT` itself with a 403 response.
+- Whether the global proxy of the device applies to a loopback destination (a backend on the sandbox's published port). Fallback: point the app at the proxy as a reverse proxy.
+- The wording of the proxy's log for a failed client handshake (`Client TLS handshake failed`), which decides "pinned"; and whether `mitmproxy` sends any telemetry (none is documented;
+  the proxy runs with `DO_NOT_TRACK=1` and only the allow-listed environment).

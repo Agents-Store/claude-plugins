@@ -7,8 +7,8 @@ description: "Android device of a deep QA run: start an emulator on a KVM machin
 
 The mobile surface of a deep QA run. This version carries the device, the build and the Maestro flows: `scripts/device.py` starts an Android emulator, brings the
 sandbox's ports to it, runs observe commands on it, resets the app and stops everything; `scripts/build_app.py` makes the debug APK it runs; `scripts/maestro_cmd.py` installs it and runs
-flows, and `scripts/mobile_results.py` turns their results into candidates; `scripts/monkey_cmd.py` runs Monkey with a seed and replays a candidate by it; `scripts/mobsec_cmd.py` reads an app without running it (mobsfscan, an offline MobSF, jadx). The other wrapper that drives the app
-(traffic) and the full instructions arrive with the rest of plan 4; until then the orchestrator ([deep-qa](../deep-qa/SKILL.md)) records the surface as skipped with that reason. iOS comes last.
+flows, and `scripts/mobile_results.py` turns their results into candidates; `scripts/monkey_cmd.py` runs Monkey with a seed and replays a candidate by it; `scripts/mobsec_cmd.py` reads an app without running it (mobsfscan, an offline MobSF, jadx); `scripts/traffic_cmd.py` captures the app's traffic through an allowlisted proxy and draws its API. The
+full instructions arrive with the rest of plan 4; until then the orchestrator ([deep-qa](../deep-qa/SKILL.md)) records the surface as skipped with that reason. iOS comes last.
 
 ## The device
 
@@ -82,3 +82,18 @@ python3 skills/security-qa/scripts/static_import.py candidates --run "$RUN"
   (MobSF's strings, URLs and the secrets it found are dropped). A secret value is never in a candidate. The candidates are `SEC-` with oracle `sast`; the
   [triager](../../agents/triager.md) rules on them. [references/mobile-security.md](references/mobile-security.md) has the commands, the networks, the
   limits, the cleanup and what is still unverified.
+
+## Traffic
+
+```bash
+python3 skills/mobile-qa/scripts/traffic_cmd.py ca-install --run "$RUN"
+python3 skills/mobile-qa/scripts/traffic_cmd.py capture --run "$RUN" --seconds 120 --flow flows/login.yaml
+python3 skills/mobile-qa/scripts/traffic_cmd.py openapi --run "$RUN"
+```
+
+- `ca-install` puts a CA of the run into the emulator's system trust store (`adb root`, a `google_apis` image) and verifies it through the proxy; a failure is a failed note that says to use the API 34 image.
+- `capture` runs the pinned `mitmdump` where the emulator runs (this machine, or the host), on that machine's loopback address, through the guard at class `observe`. The device reaches it
+  through `adb reverse` and the global proxy `127.0.0.1:P`; the addon kills a connection to anything but the app's `backends` and the scope's `third_party` origins. The proxy setting is cleared and the raw
+  flows are deleted on every path; `runs/<run>/api/device.har` has no body and no credential. An app that pins its certificates is reported as pinned and claims nothing.
+- `openapi` draws an OpenAPI draft from that file (`api_cmd.py har2openapi`) and puts its operations into the app model (`app_model.py import-har`): the app's API joins the api surface and the role matrix.
+  [references/traffic.md](references/traffic.md) has the rules and what is still unverified.
