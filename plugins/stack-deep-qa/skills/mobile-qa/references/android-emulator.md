@@ -75,10 +75,10 @@ this machine `adb start-server` says "daemon not running" or "daemon started suc
 
 ## Maestro and API 35
 
-Maestro's own documentation lists Android API 29, 30, 31, 33 and 34 as supported. The default image is API 35 (`--api 35`), and `--api 34`
-selects the fallback image of `android-image-34`. **The live run settled it: Maestro 2.13.0 runs on the API 35 `google_apis` image** through the forwarded adb server with no
-adb server on this machine (a health-check flow and a login flow that types a role's name and password pass), so the default stays 35 and the API 34 image is only the fallback for a
-system CA that API 35 would refuse (it did not, see [traffic.md](traffic.md)). A caveat that the run also showed: the Maestro runs were not steady, see "What the live run showed".
+Maestro's own documentation lists Android API 29, 30, 31, 33 and 34 as supported. The default image is API 35 (`--api 35`), and `--api 34` selects the fallback image of `android-image-34`.
+**Maestro 2.13.0 ran a health-check flow and a login flow on both images through the forwarded adb server** with no adb server on this machine (API 35 in the first live run, a health-check flow
+also on API 34 in the second), so the default stays 35; but **it was not steady**, see "What the live run showed": the device went offline under Maestro in the first runs after a first boot, and the
+cause is not known. The API 34 image was not tried as a cure for it (it ran one flow, once).
 
 ## What the first live run settled (Task 14, 2026-12-12)
 
@@ -92,22 +92,25 @@ seconds (`device.py up` about 90 seconds end to end), the demo apps of `tests/li
 | item 3, `avdmanager` | one prompt, `Do you wish to create a custom hardware profile? [no]`, answered `no` on stdin; no `-d` is needed and the AVD gets the plain 320x640 profile. `emulator -read-only` and `-no-metrics` exist; `~/.android/analytics.settings` says `hasOptedIn: false` on a fresh machine, so the emulator sends nothing unless asked. `emulator -accel-check` prints `KVM (version 12) is installed and usable.` and exits 0. The boot wait (`getprop sys.boot_completed`) works as written. |
 | item 4, `/dev/kvm` | `crw-rw---- root:kvm` on the leased Ubuntu 24.04, not `0666`: the login must be in the group `kvm`, which `prepare-linux.sh` does and `lease.py` checks in a new login (`test -r -w /dev/kvm` passed). |
 | item 5, recipe A and D | the `-L` forward of port 5037 and the `-R` of the sandbox's port work: `adb devices` here lists `emulator-5554 device`, `getprop`, `input tap`, `screencap`, `adb install -r -t` of the APK (streamed through the tunnel) and the screenshot pull all work, and `adb reverse` made through the forwarded server lands on the host's server and its `-R` listener (the app's health check reached the sandbox backend on this machine). |
-| console | **`adb emu ...` does not work through the forwarded server**: the adb client connects to the console port on the machine that runs the client, so `adb emu avd snapshot list` answers `could not connect to TCP port 5554`. `device.py up --save-snapshot` therefore warns and saves nothing, `down` stops the emulator by the host's script and its pid, and `reset` stays `pm clear` (the documented fallback held). |
+| console | **`adb emu ...` does not work through the forwarded server**: the adb client connects to the console port on the machine that runs the client, so `adb emu avd snapshot list` answers `could not connect to TCP port 5554`. `device.py up --save-snapshot` is therefore **refused up front on `remote-kvm`** (exit 2, nothing started; the live harness met the refusal), `down` stops the emulator by the host's script and its pid, and `reset` stays `pm clear` (the documented fallback held). The snapshot is for `local-kvm`. |
 | the emulator process | the host shows `qemu-system-x86_64-headless -avd deepqa -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -accel on -port 5554`: `-avd deepqa` is in its command line and the program name is `qemu-system-x86_64-headless`, which the stop script's pattern (`emulator*` or `qemu-system-*`) accepts. |
 | `ss -ltn`, `adb start-server` | the `ss -ltn` rows of Ubuntu 24.04's iproute2 are read by the listener check (the `-R` port is found on `127.0.0.1` only); the host's adb server was started by `up` (`adb_started` true) and stopped by `down`. |
 | libraries | the list of `prepare-linux.sh` is enough for the emulator to boot headless on Ubuntu 24.04. |
 
 ### What the live run showed
 
-- **A leased Elastic Metal machine takes about 16 minutes to be ready**: the API said `ready` in under a minute and the install of the operating system (`install.status`) ran until minute 16,
-  then ssh answered at once. `lease.py` waits for both, as designed. Tags with a colon (`run:<id>`) are kept as written; the timer of the deadline was active before the machine was ready.
+- **A leased Elastic Metal machine takes 13 to 17 minutes to be usable**: in the first session the API said `ready` in under a minute and the install of the operating system (`install.status`) ran until minute 16,
+  then ssh answered at once; in the second (recorded in `fixtures/android/live/lease-timings.json`) the watcher saw the install finish after 769 seconds and ssh answered 277 seconds later, and `prepare` took 216 seconds. `lease.py` waits for both, as designed. Tags with a colon (`run:<id>`) are kept as written; the timer of the deadline was active before the machine was ready.
 - **The deadline fires**: a lease with `--ttl-minutes 30` that nothing touched was deleted by its own systemd timer, the API answered 404 36 seconds after the deadline
   (`tests/live/test_live_deadline.py`, recorded in `fixtures/android/live/deadline-proof.json`).
-- **Maestro was not steady over the tunnel.** The first Maestro run after a boot of the emulator passed; the next one almost always failed at its first `launchApp` (with `clearState`) with `Command failed
-  (host:transport:emulator-5554): device offline` or `Device server died ... UNAVAILABLE` (seven failures in the eight runs that followed another run on the same boot, a folder of two flows included), and a run
-  after a device restart passed again. The emulator itself stayed `device` when idle (watched four minutes), `pm clear` by hand did not take it offline, and a concurrent Gradle build was not the cause. What was seen
-  on the device after a run: Maestro's driver process `dev.mobile.maestro` (and its instrumentation) is still there, and `uiautomator dump` (`device.py dump`) run after it was killed at the guard's limit (exit 137), so
-  a screen is dumped before the first Maestro run. The cause of the offline state is not known. The live suite restarts the device and runs the flow again, at most three times, and counts the tries (`run_flow` in
-  `tests/live/test_live_android.py`); the plugin does not retry. Recorded: `fixtures/maestro/live/report-device-offline.xml` and `commands-device-offline.json`. Open: whether `device up --api 34` is steadier, whether
-  stopping the driver between runs helps (a hand `am force-stop` of it was followed by the emulator shutting down, unexplained), and a larger hardware profile (the plain AVD is 320x640, which puts the demo app's `Health Check`
-  button below the fold).
+- **Maestro was not steady over the tunnel, and the cause is not known.** In the first session the first run after a boot passed and the next failed at its first `launchApp` (with `clearState`) with
+  `Command failed (host:transport:emulator-5554): device offline` or `Device server died ... UNAVAILABLE` (seven failures in eight runs that followed another run on the same boot); a run after a device
+  restart passed again. In the second session, with Maestro's driver stopped through the guard before and after every run (`am force-stop dev.mobile.maestro` and `.test`, exit 0 each time), the **first two
+  runs after the first boot both failed** (the second one right after a driver stop), then a restart of the device gave a run that passed and the next ones (a flow, another flow and a copy of the first, API 34
+  included) passed without another restart. So stopping the driver is neither shown to be needed nor shown to be enough. What the device log says at each failure: `adbd: host-N: connection terminated: write failed`,
+  `offline`, and a new transport `host-N+1` a few hundred milliseconds later, i.e. the adb server of the leased machine dropped and remade its link to the emulator while Maestro was talking to it; the
+  `BOOT_COMPLETED` broadcast was still being delivered in the first failing run. Not known: what makes the server drop the link, and whether a wait after boot (or a larger profile) avoids it; the
+  recorded evidence is `fixtures/maestro/live/{report-device-offline.xml, commands-device-offline.json, report-unknown-error.xml, maestro-log-device-offline.txt}`. **The plugin reports it, it does not hide it**:
+  a run that exits non-zero and whose console, report or own logs (`debug/.maestro/tests/*/maestro.log`, which say `device offline` when the report says only `Unknown error`) name a lost device is a failed note
+  with the hint `device-lost` and no candidate; the live suite restarts the device and runs the flow again, at most three times, and counts the tries.
+- Open: whether a larger hardware profile helps (the plain AVD is 320x640, which puts the demo app's `Health Check` button below the fold), whether a wait after boot avoids the dropped link, and a hand `am force-stop` of the driver, which in the first session was followed by the emulator shutting down (not seen again when the plugin does it through the guard).

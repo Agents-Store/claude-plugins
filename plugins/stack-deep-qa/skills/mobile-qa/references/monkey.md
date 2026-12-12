@@ -59,7 +59,7 @@ another file inside the run's `candidates/` or `verify/`). An id that another `c
   crash, which Monkey stops at, is the last in the dump. Only the building of text is capped: at most 50 distinct signatures of `Fatal signal` lines and 50 of `FATAL EXCEPTION`
   blocks get a hit (distinct ones are counted up to 20,000, so the count is a lower bound), the same signature is one hit however often it is logged, and what was left out is
   `truncated: N` in the summary and the ledger note, a warning on stderr and the hint `candidates-truncated` (a `monkey-still-running` hint takes the `hint` key, `truncated` stays its
-  own field). A truncated run is a reason to read the log by hand. The native signature looks at the 11 lines after the signal for `>>> <package> <<<` and the next 39 for the first frame
+  own field). A truncated run is a reason to read the log by hand. The native signature looks at the 400 log lines after the signal (up to the next `Fatal signal` line) for `>>> <package> <<<` and the 40 lines from there for the first frame
   in the app's own files.
 - **Evidence** is `evidence/android/<sig16>.json`: the oracle, the signature, a masked excerpt of at most 2 KB, the adb command that ran and `monkey` (the seed, the count and the
   throttle). The excerpt has no control or bidi character.
@@ -105,9 +105,14 @@ ledger note `failed`, with the hint code `monkey-still-running` and the reason i
 Monkey ran on the API 35 emulator of the leased machine against the demo app (`-p com.app.damnvulnerablebank -s 1234 --throttle 200 -v -v ... 60`); the recording is `tests/fixtures/monkey/live/run-output.txt`.
 
 - **The same seed gives the same events**: two runs from a reset app printed the same `:Sending ...` lines and the same `Events injected: 60`, and ended with `// Monkey finished`, exit 0 (the wording of the
-  clean end is the recorded one). The run printed no crash, no ANR and no `System appears to have crashed`: the demo app did not crash under 60 events, so the lines of `// CRASH:`, `// Short Msg:`,
-  `// NOT RESPONDING:`, `ANR in`, `Reason:`, `** New native crash detected.`, the exit codes of a crash and a hang, the tombstone window (the 11 lines after a `Fatal signal`) and how often a crash repeats
-  **stay as documented and unverified**: they need an app that crashes under Monkey.
+  clean end is the recorded one). The run printed no crash, no ANR and no `System appears to have crashed`: the demo app did not crash under 60 events, so Monkey's own report lines (`// CRASH:`,
+  `// Short Msg:`, `// NOT RESPONDING:`, `** New native crash detected.`), their exit codes and how often a crash repeats **stay as documented and unverified**: they need an app that crashes under Monkey.
+- **The device log of a crash made on purpose** (`am crash`, `kill -SEGV` as root, a process stopped with `kill -STOP` and sent input; recordings `fixtures/android/live/logcat-{java-crash,native-crash,anr}.txt`):
+  `am crash` gives `FATAL EXCEPTION: main` and `Process: <package>, PID: n` with `android.app.RemoteServiceException$CrashedByAdbException`, and the reader makes a `crash` candidate from it. `kill -SEGV` gives `Fatal signal 11
+  (SIGSEGV), code 0 (SI_USER ...) in tid n (<name cut to 15 characters>), pid n (<name>)`; the process name there is cut (`nvulnerablebank`), the tombstone's `>>> <package> <<<` line names it, and **that line was
+  42 log lines after the signal line** on this emulator (one `crash_dump64: failed to get the guest state header` per thread), not within the 11 that the reader looked at, so the first live read found no candidate. The reader now
+  looks 400 entries on, stopping at the next `Fatal signal` line, and makes a `native-crash` candidate. A stopped process that is sent input gives `ANR in <package> (<package>/.MainActivity)` and `Reason: Input
+  dispatching timed out` after about five seconds in the device log; **the reader makes no candidate from that**, because the ANR oracle is Monkey's `// NOT RESPONDING:` block (a log-only ANR is a possible later oracle).
 - **The device log since the run began** was taken (`logcat: true` in the note): `adb logcat -d -v threadtime -T '<MM-DD HH:MM:SS.mmm>'` was accepted on API 35 with the time read from the newest line of
   `-t 20`. API 34 was not tried. The two streams of `adb shell monkey` came back as one text in the recorded order, with the wrapper's own `bash arg:` echo lines first (the importer ignores lines it does
   not know).

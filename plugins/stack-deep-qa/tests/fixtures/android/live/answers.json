@@ -1,0 +1,52 @@
+{
+  "api34_flow": "passed",
+  "crash_candidates": [],
+  "create": {
+    "deadline_at": "2026-12-12T15:09:26Z",
+    "estimated_eur": 0.789,
+    "kind": "elastic-metal",
+    "lease": "lease-04a517a0",
+    "next": "lease.py prepare --run 20260101-000000-0000 --lease lease-04a517a0 --surface android",
+    "offer": "EM-B112X-SSD",
+    "schema": "deep-qa/lease-created@1",
+    "zone": "fr-par-1"
+  },
+  "expo_build_s": 34.7,
+  "licenses_folder": "none",
+  "mobsf_scan_s": 28.9,
+  "ours": {
+    "found_by_name": true,
+    "name_prefix": "deepqa-",
+    "offer": "EM-B112X-SSD",
+    "status": "ready",
+    "tags": [
+      "deep-qa",
+      "run:20260101-000000-0000"
+    ],
+    "zone": "fr-par-1"
+  },
+  "prepare": {
+    "kvm": "rw",
+    "lease": "lease-04a517a0",
+    "schema": "deep-qa/lease-prepared@1",
+    "tools": [
+      "android-sdk",
+      "temurin-jdk",
+      "node",
+      "maestro",
+      "jadx",
+      "mobsfscan",
+      "mitmproxy"
+    ]
+  },
+  "prepare_s": 215.5,
+  "timings": {
+    "armed_before_ready": true,
+    "create_total_s": 1045.5,
+    "order_to_ready_s": 768.9,
+    "ours_checked_before_ready": true,
+    "ours_failure": null,
+    "ready_to_ssh_s": 276.5
+  },
+  "tombstone_owner_distance_lines": 42
+}

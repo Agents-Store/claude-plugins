@@ -1,0 +1,14 @@
+{
+  "retried_on": [
+    "device offline",
+    "Device server died"
+  ],
+  "tries": {
+    "balance": [
+      "passed"
+    ],
+    "health": [
+      "passed"
+    ]
+  }
+}

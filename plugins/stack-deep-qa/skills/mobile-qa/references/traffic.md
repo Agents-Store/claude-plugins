@@ -62,10 +62,11 @@ script copies the conscrypt APEX store (into a folder of `mktemp -d`, removed wh
 the mount namespaces of the zygotes and of every app process (TOOLS 5.6). It lasts until the device reboots, so run `ca-install` again after a reboot or a snapshot load. The device
 stays rooted until `device.py down`.
 
-It then verifies the install with one request through the proxy: `curl -x 127.0.0.1:P` from the device to the first https backend of the app, through the guard. A TLS failure, a refused
+It then tries to verify the install with one request through the proxy: `curl -x 127.0.0.1:P` from the device to the first https backend of the app, through the guard. A TLS failure, a refused
 `adb root`, a script that does not end with `deep-qa-ca: installed`, or a shell that is not root is a **failed note** with the hint to use the API 34 image, exit 4: `device.py up
---api 34`. It is never left to show up later as an empty capture. A device with no `curl`, or an app with no https backend, is installed and reported `verified: false` with the hint
-`ca-unverified` (exit 0): the first capture then shows whether the CA works.
+--api 34`. It is never left to show up later as an empty capture. A device with no `curl`, an app with no https backend, or a check request that the guard refuses is installed and reported
+`verified: false` with the hint `ca-unverified` (exit 0): **the trust of the CA is then not verified**, and the first capture of an https app is what shows whether it works. A `third_party`
+https origin is not a way round: the guard lets the device ask it at class `observe` only, and the check request is `mutate` (recorded in `fixtures/mitm/live/ca-install.txt`).
 
 ## Capture
 
@@ -113,18 +114,21 @@ operations. The draft is `runs/<run>/api/openapi-from-har.yml`: read it, name th
 
 Run on the leased machine, API 35 `google_apis`, against the demo backend of the run's sandbox (plain http); recordings under `tests/fixtures/{mitm,har,openapi}/live/`.
 
-- **The system CA on API 35 works.** `ca-install` put `3efd346d.0` into the store and the zygotes' mount namespaces (`adb root`, the tmpfs and the bind mounts of TOOLS 5.6); the reverses of the
-  sandbox's ports were made again after `adb root` restarted adbd, and the tunnel of the remote run survived it. One failure was seen and fixed: a process of the zygote's children that ended
-  between the list and its bind made the script fail (`bind mount into 2088`); a process that is gone is skipped now. Whether a snapshot keeps the mounts is not tested (the snapshot console does not
-  work through the forwarded server, see [android-emulator.md](android-emulator.md)). Whether the image has `curl` is open: the demo app's backend is http, so `ca-install` could not ask through the
-  proxy and said so (`verified: false`, hint `ca-unverified`); an https backend in the scope is what verifies it.
-- **mitmproxy 12.3.1 loads the CA made by `openssl req`**, starts with `-s` and the option `allowlist_file`, and the addon's `http_connect` kill refuses a `CONNECT` before any upstream connection: the capture
-  lists the Google Play services hosts the emulator talks to (`blocked`: 15 of them, port 443) and records only the app's backend. No client handshake failed (`tls_handshake_failures: 0`), so the wording
-  of "pinned" is still unverified, and so is whether mitmproxy sends telemetry (none was seen: it ran with `DO_NOT_TRACK=1`).
+- **The system CA install script ran to its end on API 35**: `ca-install` put `3efd346d.0` into the store and the mount namespaces of the zygotes and the app processes (`adb root`, the tmpfs and the
+  bind mounts of TOOLS 5.6), and printed `deep-qa-ca: installed`. **Whether the app's TLS now trusts the CA is not proven**: the demo backend is plain http, no https request went through the proxy
+  in any run, and the check request is refused by the guard when it names a `third_party` origin (see above); whether the image has `curl` was not looked at. The reverses of the sandbox's ports were made
+  again after `adb root` restarted adbd, and the tunnel of the remote run survived it. One failure was seen and fixed: a process of the zygote's children that ended between the list and its bind made
+  the script fail (`bind mount into 2088`); the bind step now skips a process only when its folder under `/proc` is gone, and a live process that cannot be bound is a failure. Whether a snapshot keeps
+  the mounts is not tested (the snapshot console does not work through the forwarded server, see [android-emulator.md](android-emulator.md)).
+- **mitmproxy 12.3.1 started with the run's CA file as its authority** (`mitmproxy-ca.pem`, made by `openssl req`), took `-s` and the option `allowlist_file`, and the addon's `http_connect` kill refuses a
+  `CONNECT` before any upstream connection: the capture lists the Google Play services hosts the emulator talks to (`blocked`: 15 of them, port 443) and records only the app's backend. **That mitmproxy loads
+  the certificate and signs with it is not proven**: no client opened a TLS connection to the proxy that was let through, so `tls_handshake_failures: 0` says nothing about the CA. The wording of "pinned" is still
+  unverified, and so is whether mitmproxy sends telemetry (none was seen: it ran with `DO_NOT_TRACK=1`).
 - **`hardump` writes the HAR when the proxy is stopped by SIGTERM** inside the guard's grace: `runs/<run>/api/device.har` held 2 to 4 entries after a 120-second window with the login flow, with no body
   and no credential. **The device's global proxy applies to a loopback destination**: the backend on the sandbox's published port reached the proxy through the reverse and was recorded.
 - **`adb shell` returns the exit code of the script** on API 35 (a failing install script gave exit 1 with its last line), and `har2openapi` drew a draft of the two operations the capture held
   (`GET /api/health/check`, `POST /api/user/login`; mitmproxy2swagger names the title from the file path, which the importer ignores).
-- **The role matrix of that draft has no cell**: the demo backend addresses its objects by the token and the body, never by a path, so the draft holds two collections and `role_matrix.py build --spec`
-  reports `cells: 0, collections_left_out: 2`. One cell run against the demo backend stays open: it needs an app whose routes carry an object id.
-- Open: the `Client TLS handshake failed` wording (needs an app that pins), the telemetry check, `curl` on the image and the snapshot question above.
+- **The role matrix of that draft has no cell, and App A cannot give one**: the backend of Damn Vulnerable Bank (read from its source at the pinned commit) mounts five routers and every route is a `POST` on the
+  router's root (`/api/user`, `/api/balance`, `/api/transactions`, `/api/beneficiary`, `/api/health`), so no URL carries an object id; the draft holds two collections and `role_matrix.py build --spec`
+  reports `cells: 0, collections_left_out: 2`. One cell run against a demo backend stays open: it needs an app whose routes carry an object id.
+- Open: the trust of the CA (it needs an app with an https backend in the scope), the `Client TLS handshake failed` wording (needs an app that pins), the telemetry check, `curl` on the image and the snapshot question above.

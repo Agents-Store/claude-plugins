@@ -102,11 +102,14 @@ Maestro 2.13.0 ran on the API 35 `google_apis` emulator of a leased machine, thr
 `tests/fixtures/maestro/live/` (`report.xml`, `commands.json`, `manifest.json`, the folder listing, a report and a commands file of a run that lost the device); the older hand-written files
 under `tests/fixtures/maestro/` stay as the shapes of a crash and an ANR, which no run produced.
 
-- **Maestro finds the device through the forwarded server on port 5037 and runs on API 35**: a health-check flow (`launchApp` with `clearState`, `tapOn` by id, `inputText`, `hideKeyboard`,
-  `assertVisible`) and a login flow pass. Maestro's own list of supported API levels (29 to 34) is out of date for this image, so the default stays 35. But **runs were not steady**: about half of them
-  lost the device at the flow's first `launchApp` (`Command failed (host:transport:emulator-5554): device offline`, or `Device server died ... UNAVAILABLE`), a folder of two flows failed its second flow, and the
-  same flows passed in the next run. The importer reads such a run as an error that is a locator or a wait, never a finding (`failing_step` says `launchAppCommand`, not an assertion). See
-  [android-emulator.md](android-emulator.md); the plugin does not retry, the live suite does.
+- **Maestro finds the device through the forwarded server on port 5037 and runs on API 35 and on API 34**: a health-check flow (`launchApp` with `clearState`, `tapOn` by id, `inputText`, `hideKeyboard`,
+  `assertVisible`) and a login flow pass on API 35; the health-check flow passed on API 34. Maestro's own list of supported API levels (29 to 34) is out of date for the API 35 image, so the default stays 35.
+  **Runs were not steady**: some lost the device at the flow's first `launchApp` (`Command failed (host:transport:emulator-5554): device offline`, or `Device server died ... UNAVAILABLE`), and
+  the same flows passed in the next run; the report of such a run can say only `Unknown error` while Maestro's own log says `device offline`. The plugin therefore reads the run's logs too: a run that
+  exits non-zero and names a lost device is a **failed note with the hint `device-lost` and no candidate** (`not found` and `Unknown error` alone are ordinary failures), and it stops Maestro's on-device driver
+  through the guard before and after each run. Whether that stop helps is **not shown** (the first two runs after a first boot failed with it in place); the cause is not known, see
+  [android-emulator.md](android-emulator.md). The importer reads such a run as an error that is a locator or a wait, never a finding (`failing_step` says `launchAppCommand`, not an assertion); the plugin does
+  not retry, the live suite does.
 - **`MAESTRO_<NAME>` variables reach a flow.** `--role shopper` gave the flow `${MAESTRO_USERNAME}` and `${MAESTRO_PASSWORD}` (the role's fields), and the login that typed them succeeded; the
   fallback of a private inlined copy is not needed. The environment of the flow (the first command of `commands.json`, `defineVariablesCommand`) holds the plugin's switches
   (`MAESTRO_CLI_NO_ANALYTICS=1`, `MAESTRO_DISABLE_UPDATE_CHECK=true`) and Maestro's own `MAESTRO_FILENAME`, `MAESTRO_DEVICE_UDID`, `MAESTRO_SHARD_ID`, `MAESTRO_SHARD_INDEX`.
@@ -118,5 +121,5 @@ under `tests/fixtures/maestro/` stay as the shapes of a crash and an ANR, which 
   logs/device-logcat.txt}`, and `debug/.maestro/tests/<time>/maestro.log`.
 - **Pictures outside `artifacts/` and `debug/`**: none. Maestro writes `~/.maestro/` (`analytics.json` with `enabled: false`, `deps/`, `promotion-state.json`, `sessions`) and `~/.cache/maestro/logs/`
   under the caller's home, never a picture or a recording there.
-- Open: the text of `crash-report.txt` and `anr-report.txt` and the `logcat -v threadtime` lines of a crash (no run of the demo app crashed), the differential of YAML scalar typing between the pinned `yq`
+- The device log of a crash made on purpose (`am crash`, `kill -SEGV`, a stopped process sent input) was recorded (`fixtures/android/live/logcat-{java-crash,native-crash,anr}.txt`, see [monkey.md](monkey.md)). Open: the text of Maestro's own `crash-report.txt` and `anr-report.txt` (no flow crashed the app), the differential of YAML scalar typing between the pinned `yq`
   and Maestro's SnakeYAML, and a folder copy with subflows run exactly as the original.

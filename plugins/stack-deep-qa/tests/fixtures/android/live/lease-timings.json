@@ -1,13 +1,8 @@
 {
   "deadline_how": "systemd-run",
   "fee": 0.0,
-  "observed": {
-    "install_completed_to_ssh_s": "<300",
-    "order_to_install_completed_s": "about 960",
-    "order_to_status_ready_s": "<60"
-  },
   "offer": "EM-B112X-SSD",
-  "prepare_s": 280.0,
+  "prepare_s": 215.5,
   "prepared_tools": [
     "android-sdk",
     "temurin-jdk",
@@ -22,7 +17,13 @@
     "deep-qa",
     "run:20260101-000000-0000"
   ],
-  "timings": {},
-  "timings_note": "read by hand on 2026-12-12 (the class attached to a machine ordered by an earlier run, so the watcher has none): the API said ready under one minute after the order, install.status stayed installing for about 16 minutes, ssh answered within five minutes of that, prepare took 280 seconds",
-  "zone": "fr-par-2"
+  "timings": {
+    "armed_before_ready": true,
+    "create_total_s": 1045.5,
+    "order_to_ready_s": 768.9,
+    "ours_checked_before_ready": true,
+    "ours_failure": null,
+    "ready_to_ssh_s": 276.5
+  },
+  "zone": "fr-par-1"
 }

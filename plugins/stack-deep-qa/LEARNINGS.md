@@ -481,3 +481,20 @@ green on one machine in one go (every other test passed on the machine, one afte
 **Fix:** none yet; each is written up in the reference it belongs to (`android-emulator.md`, `building.md`, `traffic.md`, `monkey.md`, `maestro.md`) with what a fix needs.
 **Root cause:** (1) unknown; (2) the lock was written before an app was built; (3) the choice of a demo app; (4) the adb client connects to the console on its own machine.
 **Severity:** Major for (1) and (2), Minor for the rest.
+
+## 2026-12-12 — plan 4, task 14, fix round 1: what the second live session found
+
+**Problem:** The second session (one lease, 13 tests, 33 minutes, EUR 0.263) was run to answer the list of the first one. It passed 8 tests, and the 5 that failed each found something that the unit tests had not:
+(1) The guard refuses a check request from the device to a `third_party` https origin (`third-party-observe-only`; the request is class `mutate`), and `ca-install` read the refusal as a TLS failure and failed. The
+CA's trust is therefore **still not verified**: the demo backend is http, no https request went through the proxy, and the refusal is now a `verified: false` note, not a failure.
+(2) The NDK zip is not extractable by `provision.py`: it holds 35 relative symbolic links and two header files that differ in case alone. `build_app.py --install-sdk-parts` stopped with exit 5 and no message. The
+lock entry says `"links": "inside"`, the zip extractor makes such links with the check of a tar link, and these Linux-only packages are compared case-exactly.
+(3) Maestro's report said only `Unknown error` while its own log said `device offline`, so neither the plugin nor the live suite saw a lost device; both read `debug/.maestro/tests/*/maestro.log` now. The first
+two runs after the first boot failed even with the driver stopped through the guard, and later runs passed with no restart, so stopping the driver is neither shown to be needed nor to be enough; the cause is not known.
+(4) The tombstone's `>>> <package> <<<` line is 42 log lines after `Fatal signal` on the emulator (one `crash_dump64` line per thread), and the reader looked 11 on: a real `kill -SEGV` gave no candidate. The reader
+looks 400 entries on and stops at the next `Fatal signal` line.
+(5) `device.py up --save-snapshot` on `remote-kvm` is refused up front (the live suite's own step met the refusal).
+**Fix:** `provision.py`, `tools.lock.json`, `traffic_cmd.py`, `maestro_cmd.py`, `mobile_results.py`, `device.py`, `tests/live/`; recordings `fixtures/android/live/logcat-*.txt`, `maestro/live/{report-unknown-error.xml,maestro-log-device-offline.txt}`.
+**Root cause:** A fix made from documentation or from one session (a third-party origin as the CA check, a zip with no links, a report that names its cause, an 11-line window) is a guess until the next real run; the
+Expo acceptance build and the CA's trust are still not proven on a machine.
+**Severity:** Major

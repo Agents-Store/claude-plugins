@@ -1,4 +1,3 @@
-# excerpt of three commands run on the leased machine (the mode of /dev/kvm, the groups and the user), joined by hand; the login is replaced by demo-user
 660 root:kvm
 demo-user adm cdrom sudo dip lxd kvm
 demo-user

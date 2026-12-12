@@ -39,6 +39,7 @@ import build_app  # noqa: E402
 import devstate  # noqa: E402
 import kvm  # noqa: E402
 import lease  # noqa: E402
+import maestro_cmd  # noqa: E402
 import mobile_results  # noqa: E402
 import monkey_cmd  # noqa: E402
 import paths  # noqa: E402
@@ -59,7 +60,6 @@ ROLE_MATRIX = APIQA / "role_matrix.py"
 SERIAL = kvm.SERIAL
 APP_A, APP_B = "app-a", "app-b"
 ROLE = "shopper"
-THIRD_PARTY = "https://example.org"          # the one https host the scope lets the proxy reach: the CA's trust is asked of it
 DEFAULT_API = devstate.APIS[0]
 UP_TIMEOUT_S = 1500.0
 TOOLS_NEEDED = ("android-sdk", "temurin-jdk", "maestro", "jadx", "mobsfscan", "mobsf", "yq", "python-slim", "debian-slim", "node", "mitmproxy2swagger")
@@ -132,7 +132,7 @@ class AndroidLive(unittest.TestCase):
         cls.pins = apps.targets()
         cls.A, cls.B = cls.pins["app_a"], cls.pins["app_b"]
         cls.answers = {}
-        cls.session = lh.leased(cls, apps=[(APP_A, cls.A["package"]), (APP_B, cls.B["package"])], third_party=[THIRD_PARTY])
+        cls.session = lh.leased(cls, apps=[(APP_A, cls.A["package"]), (APP_B, cls.B["package"])])
         live = cls.session
         cls.root = live.root
         cls.run_id = live.run_id
@@ -269,7 +269,7 @@ class AndroidLive(unittest.TestCase):
         cls.wait_backend()
         live.environ.update(cls.register_accounts())
         text = lh.scope_text(budget=live_budget(live), apps=[(APP_A, cls.A["package"]), (APP_B, cls.B["package"])], backend_port=cls.backend_port,
-                             roles=["shopper", "neighbour"], third_party=[THIRD_PARTY])
+                             roles=["shopper", "neighbour"])
         text = text.replace("  - name: shopper\n", "  - name: shopper\n    token: ${DQ_LIVE_TOKEN_SHOPPER}\n", 1)
         text = text.replace("  - name: neighbour\n", "  - name: neighbour\n    token: ${DQ_LIVE_TOKEN_NEIGHBOUR}\n", 1)
         os.environ.update({k: v for k, v in live.environ.items() if k.startswith("DQ_LIVE_")})          # the guard parses the scope in this process too
@@ -430,7 +430,7 @@ class AndroidLive(unittest.TestCase):
                 self.answers.setdefault("flow_tries", {})[name] = tries
                 return folder
             text = (report.read_text(encoding="utf-8", errors="replace") if report.is_file() else "") + ((folder / "run.log").read_text(errors="replace") if (folder / "run.log").is_file() else "")
-            infra = any(mark in text for mark in self.INFRA_MARKS) or not report.is_file()
+            infra = maestro_cmd.device_lost(text, maestro_cmd.log_text(folder)) or not report.is_file()          # the plugin's own reading: the report may say only `Unknown error`
             tries.append("infrastructure" if infra else "failed")
             if not infra or attempt == attempts:
                 break
@@ -480,9 +480,14 @@ class AndroidLive(unittest.TestCase):
         self.record("android", "kvm-mode.txt", facts)
         mode, _groups, _user = facts.strip().splitlines()[:3]
         self.assertTrue(self.lease_ssh("test -r /dev/kvm && test -w /dev/kvm && echo rw").strip() == "rw")
+        code, out, err = self.script(DEVICE, "up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", str(live.lease_id), "--api", str(DEFAULT_API), "--app", APP_A,
+                                     "--save-snapshot", ok=None)                                   # refused up front: the console is not reachable through the forwarded server
+        self.assertEqual(code, 2, tail(err or out))
+        self.assertIn("local-kvm", err)
+        self.assertFalse(self.device_up())                                                         # and nothing was started
         started = time.monotonic()
         code, out, err = self.script(DEVICE, "up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", str(live.lease_id), "--api", str(DEFAULT_API), "--app", APP_A,
-                                     "--save-snapshot", timeout=UP_TIMEOUT_S)
+                                     timeout=UP_TIMEOUT_S)
         up_s = round(time.monotonic() - started, 1)
         self.record("android", "device-up.json", out)
         self.answers["device_up_s"] = up_s
@@ -650,8 +655,8 @@ class AndroidLive(unittest.TestCase):
             self.assertEqual(code, 0, tail(err or out))
             installed = lh.last_json(out)
             self.answers["ca_verified"], self.answers["ca_unverified"] = installed.get("verified"), installed.get("unverified")
-            if installed.get("verified") is not True:                                                   # the image has no curl (toybox): then the docs say so, and nothing more is claimed
-                self.assertIn("no curl", str(installed.get("unverified")))
+            if installed.get("verified") is not True:                                                   # App A's backend is http: the trust of the CA stays unverified, and the note says why
+                self.assertIn("no https backend", str(installed.get("unverified")))
             code, out, err = self.script(TRAFFIC, "capture", "--run", self.run_id, "--seconds", "120", "--flow", "flows/balance.yaml", timeout=1500.0, ok=None)
             self.record("mitm", "capture.txt", out + err)
             self.answers["capture_tries"] = attempt
@@ -773,7 +778,7 @@ class AndroidLive(unittest.TestCase):
         self.assertRegex(anr, r"ANR in %s" % re.escape(package))
         self.assertRegex(anr, r"Reason: ")
         try:                                                                                    # what the plugin's own reader makes of the three recorded windows
-            found = mobile_results.monkey_candidates("", java + "\n" + native + "\n" + anr, app=package, run_dir=paths.run_dir(self.root, self.run_id),
+            found = mobile_results.monkey_candidates("Events injected: 60\n", java + "\n" + native + "\n" + anr, app=package, run_dir=paths.run_dir(self.root, self.run_id),
                                                      command=["adb", "-s", SERIAL, "shell", "monkey"])
             self.answers["crash_candidates"] = sorted(c["oracle"] for c in found["candidates"])
         except Exception as exc:

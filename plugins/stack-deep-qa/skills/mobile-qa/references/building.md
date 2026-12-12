@@ -114,14 +114,19 @@ with `--where lease:ID`.
 
 - **`expo prebuild` is clean by default** in the pinned `@expo/cli`: `npm ci --ignore-scripts` and `expo prebuild --platform android --no-install` ran in the copy, `android/` was made there and the
   project had none afterwards (the live test asserts it).
-- **The pinned SDK cannot build a current Expo app.** Gradle (AGP 9, Gradle 9.4.1) reached the configuration of `:app` and stopped: first `NDK not configured ... Preferred NDK version is '28.2.13676358'`.
-  React Native 0.88's version catalog asks for `compileSdk 37` (the package `platforms;android-37.0`), `buildTools 37.0.0`, `ndkVersion 27.1.12297006` and CMake 3.22.1, none of which the lock pins (it pins
-  `platforms;android-35` and `build-tools;36.0.0`), and `sdkDownload=false` forbids Gradle to fetch them. With the NDK 27.1.12297006, CMake 3.22.1, build-tools 37.0.0 and platform 37.0 unpacked by hand on the
-  lease, AGP still did not find the target: `Failed to find target with hash string 'android-37.0'`, because that platform's `source.properties` says `AndroidVersion.ApiLevel=37.0` and the repository
-  loader that writes `package.xml` for the other packages cannot read it. Neither Gradle nor AGP asked for a licence before that point.
-  **This task stops here and the item stays open, for the owner**: pinning the pieces an Expo or React Native version asks for (a lock entry per Expo SDK, with each package's `package.xml`, sha256 and
-  sha1 of Google's repository), or building the debug APK by the user and passing it in with `--apk`. The hashes read on the lease match Google's sha1: `android-ndk-r28c-linux.zip`
-  `a7b54a5d...`, `android-ndk-r27b-linux.zip` `6fc476b2...`, `platform-37.0_r02.zip` `ed8ebf7f...`, `build-tools_r37_linux.zip` `70954e99...`, `cmake-3.22.1-linux.zip` `fd0a48b4...`.
+- **The first pinned SDK could not build a current Expo app, and the second try stopped earlier than planned.** Gradle (AGP 9, Gradle 9.4.1) reached the configuration of `:app` and stopped: first
+  `NDK not configured ... Preferred NDK version is '28.2.13676358'`. React Native 0.88's version catalog asks for `compileSdk 37` (the package `platforms;android-37.0`), `buildTools 37.0.0`,
+  `ndkVersion 27.1.12297006` and CMake 3.22.1, and `sdkDownload=false` forbids Gradle to fetch them. With those four unpacked by hand on the lease, AGP still did not find the target (`Failed to find target
+  with hash string 'android-37.0'`): that platform's `source.properties` says `AndroidVersion.ApiLevel=37.0`, which the repository loader that writes `package.xml` for the other packages cannot read.
+  The lock now pins the four pieces as the entry **`android-build`** (sha256 read on the lease, sha1 of Google's repository, `Pkg.Revision`, the licence plan; never installed by `lease.py prepare`), the platform's
+  `package.xml` is written by `provision.py` with `api-level 37.0` (checked with `avdmanager` on a scratch SDK), and `build_app.py` reads `compileSdk`, `buildTools` and `ndkVersion` from the project's version
+  catalogue before Gradle: it names the missing pinned parts and the command (live: `fixtures/android/live/build-preflight.txt`), and **`--install-sdk-parts`** (the human's agreement to Google's SDK terms; the
+  live test gives it, the owner having ruled so for rented machines) installs them on the lease first. A part that no lock entry pins stops the build with its name.
+  **The acceptance build has not passed yet.** The second session's install of the parts stopped with `provision.py` exit 5: the NDK zip holds 35 relative symbolic links (all inside its own folder) and two
+  header files that differ in case alone (`xt_CONNMARK.h` and `xt_connmark.h`), and the extractor refused the links and compared names case-folded. The lock entry of the NDK now says `"links": "inside"` and the
+  extractor makes such links with the check of a tar link (resolved by the file system, refused when it leaves the folder), and names are compared exactly for these Linux-only packages; the four packages
+  were unpacked locally from the recorded zips with this code (all four installed, 35 links inside). **Not run on a lease since**: whether Gradle then finds every piece and builds an APK, and the APK
+  names, stay open until one more live run (`test_11` is the acceptance test and fails until the APK exists).
 - Open: the output names of Gradle and Flutter (no APK was built), AGP with no `licenses/` folder (not reached), the dotted `ORG_GRADLE_PROJECT_android.builder.sdkDownload` through Expo's wrapper,
   Flutter's analytics switch, `git archive` on a repository with `export-ignore`, and AGP's default build-tools version (the project asked for its own: 37.0.0).
 - The `aapt2` transcript is recorded now (`tests/fixtures/android/live/aapt2-badging.txt`, build-tools 36.0.0 on the demo APK) and `package_of` reads it.
