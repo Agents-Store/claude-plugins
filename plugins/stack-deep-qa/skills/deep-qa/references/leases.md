@@ -1,7 +1,8 @@
-# Leases: renting a machine for the Android emulator
+# Leases: renting a machine for the Android emulator or an iOS simulator
 
 The Android emulator needs KVM and never runs on the machine of the agent. A run that tests an Android app rents a bare-metal Linux
-machine from Scaleway (Elastic Metal), tests there and deletes it. `scripts/lease.py` does all of it; `scripts/scw_api.py` is its client of
+machine from Scaleway (Elastic Metal), tests there and deletes it. An iOS simulator needs a Mac: a run that tests an iOS app rents one (a Namespace macOS instance, or a Scaleway Mac mini,
+below) and does the same. `scripts/lease.py` does all of it; `scripts/scw_api.py` is its client of
 the Scaleway API (one host, bounded JSON, the key in one header and nowhere else). The owner's rule, which every choice below follows:
 **every machine is deleted right after its tests, and an independent deadline deletes it if nothing else does.**
 
@@ -18,6 +19,13 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --delete
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" delete --server "$SERVER" --zone fr-par-2 --yes
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" forget --lease "$LEASE" --yes
+# a Mac (the iOS surface)
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --kind namespace-macos --run "$RUN" --shape 6x14 --minutes 90
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --kind namespace-macos --run "$RUN" --shape 6x14 --minutes 90 --yes
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" prepare --run "$RUN" --lease "$LEASE" --surface ios
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --kind namespace-macos --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" stock --kind apple-silicon
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --kind apple-silicon --run "$RUN" --type M2-M --yes
 ```
 
 - `create` without `--yes` prints the offer it would order, the price of the minimum term, what the whole deadline can cost, and the Android SDK
@@ -32,7 +40,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" forget --lease "$LEASE" --yes
 |---|---|
 | `SCW_SECRET_KEY`, `SCW_DEFAULT_PROJECT_ID` | the API key and the id of the separate Scaleway project; the key touches only that project |
 | `SCW_ACCESS_KEY` | the key's access half; checked by the doctor, not sent |
-| `DEEP_QA_SSH_KEY` | the private key whose `.pub` is registered in the project; the project key is found by matching the public half, never by a name |
+| `DEEP_QA_SSH_KEY` | the private key whose `.pub` is registered in the project; the project key is found by matching the public half, never by a name. For a Namespace Mac the key is not registered anywhere: its public half is given to the instance at create |
+| `NSC_TOKEN_FILE` | a Namespace Mac only: the path of a token file for the `nsc` CLI (or log in with `nsc login` and leave it unset); the file is passed by path and never read or printed here |
 
 Values come from the environment only. No value is printed, written to `leases.json`, the ledger, the report or any command line.
 
@@ -124,13 +133,60 @@ The timer is transient: **a reboot of the machine that runs the agent drops it.*
 - `delete` and `sweep` touch only machines that carry the plugin's tag and a run id (or the name prefix) and belong to the configured project (an answer with no project id is refused too);
   any other server is refused whatever its id. A machine whose id equals the lease record's `server_id` and whose name equals the record's name exactly is also accepted, even if its tags are gone.
 - `sweep --delete` closes a record as gone only after a `GET` of that machine answered 404; a list that merely lacks a machine proves nothing.
-  A Mac inside Apple's 24-hour minimum cannot be deleted yet: `delete` schedules the deletion (`PATCH schedule_deletion`) and reports `scheduled`; the machine still exists and the sweep still lists it.
+  A Mac inside Apple's 24-hour minimum cannot be deleted yet: `delete` schedules the deletion (`PATCH schedule_deletion`), prints `scheduled`, **refuses with exit 4 and names the time** (`deletable_at`); the machine still exists and the sweep still lists it. The local deadline (below) deletes it ten minutes after `deletable_at`.
+
+## A Scaleway Mac mini (`--kind apple-silicon`)
+
+A Mac mini is the Apple silicon product of the same API (`apple-silicon`). `lease.py stock --kind apple-silicon` reads the types of both zones (`fr-par-1`, `fr-par-3`: the zone is data, taken from the zone that has the stock)
+with their `stock` word (`no_stock`, `low_stock`, `high_stock`), the minimum lease and what it costs; it creates nothing. `create --kind apple-silicon --run R --type M2-M|M4-S [--yes]`:
+
+- takes the type string from `GET /server-types` (upper case) and a type with `low_stock` or `high_stock`; the price shown at consent is the public catalogue's hourly price (read without the key) times the
+  `minimum_lease_duration` of that type: **Apple's 24 hour minimum is paid whatever is done**, and the budget counts it whole (`lease_budget_eur`);
+- orders the default OS (another OS adds about an hour of delivery), `commitment_type: duration_24h`, `enable_vpc: false`. Apple silicon has no tags, so the run is in the name `deepqa-<run id>-<random>`; the SSH
+  keys of the project's IAM are what the Mac gets, and `create` checks that `DEEP_QA_SSH_KEY` is one of them;
+- calls `PATCH {"schedule_deletion": true}` right after the order, arms a local deadline for `deletable_at` plus ten minutes (the same timer or sleeper as an Elastic Metal lease), and waits for `ready`, then for ssh
+  slowly: thirty seconds apart, at most ten tries (repeated failed logins trigger `fail2ban` on the Mac);
+- never stores the sudo password: `prepare` reads it from the server object and sends it to `sudo -S` on standard input, as the first line that `assets/lease/prepare-macos.sh --sudo-stdin` reads.
+
+The live check of this kind is **pending**: no Mac mini was in stock on 2026-12-12, so the tests ran on Namespace. The unit tests cover it against fixtures recorded with read-only calls (`tests/fixtures/scaleway/`).
+
+## A Namespace Mac (`--kind namespace-macos`)
+
+Namespace rents macOS instances by the minute, driven through its `nsc` CLI (there is no HTTP client of our own). Prerequisites: `nsc` on `PATH`, and either the CLI logged in (`nsc login`) or `NSC_TOKEN_FILE` naming a token file
+made with `nsc token create --user` and instance grants (create, destroy, exec, get, list, refresh, ssh and wait; see `nsc token create --help` for the grant format). `doctor.py --probe` reports whether `nsc` and a token file are
+present, and never a token.
+
+`create --kind namespace-macos --run R --shape 6x14 --minutes N [--yes]`. USD per minute, from the Namespace documentation of 2026-12-12 (the price table has a date: look it up again before a large run):
+
+| Shape (CPU x GB) | Prepaid | Overage |
+|---|---|---|
+| `4x7` | 0.04 | 0.06 |
+| `6x14` | 0.06 | 0.09 |
+| `6x28` | 0.075 | 0.1125 |
+| `12x28` | 0.12 | 0.18 |
+
+- Minutes are 10 to 180. The consent shows the shape, the minutes and the total **at the overage price**; the budget counts USD as EUR, which is conservative.
+- The call is `nsc create --machine_type macos/arm64:<shape> --selectors macos.version=26.x,image.with=xcode-26 --duration <N>m --ephemeral --ssh_key <the lease key's public half> --label app=deep-qa --label deepqa-run=<run> --cidfile <private> --output_json_to <private> --wait_timeout 12m`.
+  The record and the reservation are written before it runs. The two private files hold the instance id and its cluster; they are read once and removed.
+- **The deadline is the server's**: `--duration` ends the instance by itself, so there is no local timer. It is the backstop, never the plan: the instance is destroyed right after the tests.
+- An instance is the plugin's own only when **both** labels are on it, read back with `nsc describe` (and `nsc list --all --label ... -o json`). `delete` is `nsc destroy <id> --force`, and afterwards `nsc describe <id>` must find nothing;
+  an instance with one label, or with another run's, is never touched. `sweep --kind namespace-macos --run R [--delete]` lists or destroys the instances that carry both labels of that run.
+- The record keeps the instance id, the cluster (the first label of the instance's `ingress_domain`) and the deadline; `status` never prints the cluster.
+- **Prepare** goes through the plain-SSH gateway `<instance id>@ssh.<cluster>.namespace.so`, which allows command channels only (no `-L`, no `-R`): it enables the Mac's own sshd (`sudo -n launchctl enable system/com.openssh.sshd` and `bootstrap system
+  /System/Library/LaunchDaemons/ssh.plist`, an already loaded service is no failure), appends the lease's public key to the login's key file (folder 700, file 600), checks `nc -z 127.0.0.1 22`, and then runs `prepare-macos.sh --sudo-n`
+  (sudo needs no password there) through the inner hop, and `provision.py install` for the darwin-arm64 JDK and Maestro.
+- **The hop.** Every later command reaches the Mac's sshd through a `ProxyCommand` that runs `ssh -F /dev/null -i <lease key> -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o UserKnownHostsFile=<gateway known_hosts> -o StrictHostKeyChecking=accept-new ... -- <id>@ssh.<cluster>.namespace.so nc 127.0.0.1 22`;
+  the inner hop is `User runner` with `HostKeyAlias deepqa-lease-<lease id>`, its own known-hosts file and the lease key. The instance id must match `^[a-z0-9]{6,40}$`, the cluster `^[a-z0-9-]{2,40}$`, and no path may hold a control character, quote, blank or `%`. The simulator's `-R` tunnel
+  (`device.py up --backend mac-ssh --lease`) goes through that inner sshd (`ClearAllForwardings=no` on the command line, the configuration's own `yes` would clear it): the gateway refuses `-L` and `-R` itself, and the nested hop's `-R 127.0.0.1:P:127.0.0.1:P` works.
+- `nsc ssh <instance> <command...>` is a remote shell like `ssh`: the guard and the hook read the words after the instance id as they read them after an ssh host. Every other `nsc` subcommand is not a scanner.
+- Namespace bills per minute; make sure your use fits Apple's macOS licence.
 
 ## State
 
 `.deep-qa/leases.json` holds one record per lease (`server_id` is null while an order has no known machine): `id`, `provider`, `kind`, `zone`, `run_id`, `server_id`, `name`, `ip`, `ssh_user`, `offer`, `price_per_hour`, `fee`, `estimated_eur`, `created_at`,
 `deadline_at`, `deadline_how`, `deleted_at`, `licence_plan_shown`, `licence_sha256`, `known_hosts`, `env_file`. No password, no sudo password and no VNC data. `.deep-qa/leases/` (mode 0700) holds the
-known-hosts file (and lock files); the deadline's environment file is in the state home, outside the project. Both files are removed when the machine is deleted. SSH runs with `StrictHostKeyChecking=accept-new` and that private known-hosts file, `IdentitiesOnly`,
+known-hosts file (and lock files); the deadline's environment file is in the state home, outside the project. A Namespace record has `kind`, `run_id`, `shape`, `minutes`, `price_per_minute`, `labels`, `server_id` (the instance id), `cluster`,
+`deadline_at` and `deadline_how: server-duration`; it has no key file. Both files are removed when the machine is deleted. SSH runs with `StrictHostKeyChecking=accept-new` and that private known-hosts file, `IdentitiesOnly`,
 no agent and no shared connection.
 
 ## Checked live on 2026-12-10, and not yet checked

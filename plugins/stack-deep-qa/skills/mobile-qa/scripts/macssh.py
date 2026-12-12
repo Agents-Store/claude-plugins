@@ -228,8 +228,13 @@ def host_from_lease(root: Path, run_id: str, lease_id: str, environ: Mapping[str
         raise Stop(4, "that lease belongs to another run")
     if rec.get("deleted_at"):
         raise Stop(4, "that lease is already deleted")
+    if rec.get("kind") == lease.KIND_NS:
+        if not rec.get("prepared_at"):
+            raise Stop(4, "that lease is not prepared: run lease.py prepare first (it switches the Mac's sshd on and installs the pinned tools)")
+        facts = lease.ns_facts(rec, environ, root)                  # validated: the instance id, the cluster and every path of the ProxyCommand
+        return kvm.Host("lease", lease_id, [], kvm.LOOPBACK, {"user": facts["user"], "key": facts["key"], "known_hosts": facts["known_hosts"]}, gateway=facts)
     if rec.get("kind") != lease.KIND_APPLE:
-        raise Stop(4, "a simulator runs on a Mac lease (apple-silicon)")
+        raise Stop(4, "a simulator runs on a Mac lease (apple-silicon or namespace-macos)")
     if not rec.get("ip") or not rec.get("ssh_user"):
         raise Stop(4, "that lease has no address yet: its machine is not ready")
     facts = lease.ssh_facts(rec, environ, root)
@@ -420,19 +425,19 @@ def check_listeners(host: kvm.Host, ports: Sequence[int], environ: Mapping[str, 
         kvm.SLEEP(LISTEN_POLL_S)
 
 
-def start_tunnel(host: kvm.Host, ports: Sequence[int], environ: Mapping[str, str]) -> Optional[int]:
+def start_tunnel(host: kvm.Host, ports: Sequence[int], environ: Mapping[str, str], config: Optional[str] = None) -> Optional[int]:
     """Open the one tunnel (`-R` per published port, no `-L`: a Mac has no adb server) and check that it stays up and listens on the loopback address only; None when no port is published.
     What ssh prints goes nowhere: it can name the Mac. The process is stopped when a check fails."""
     if not ports:
         return None
-    pid = kvm.SPAWN(host.tunnel(sorted(ports), adb=False), env=dict(ssh_env(environ)), log=None)
+    pid = kvm.SPAWN(host.tunnel(sorted(ports), adb=False, config=config), env=dict(ssh_env(environ)), log=None)
     try:
         started = kvm.CLOCK()
         while kvm.process_state(pid, is_our_tunnel) == "ours" and kvm.CLOCK() - started < 1.0:
             kvm.SLEEP(0.5)
         if kvm.process_state(pid, is_our_tunnel) != "ours":
             raise Stop(4, "the ssh tunnel ended before it was ready (a forward was refused or the login failed)")
-        check_listeners(host, ports, environ, alive=lambda: kvm.process_state(pid, is_our_tunnel) == "ours")
+        check_listeners(host, ports, environ, config, alive=lambda: kvm.process_state(pid, is_our_tunnel) == "ours")
         if kvm.process_state(pid, is_our_tunnel) != "ours":
             raise Stop(4, "the ssh tunnel ended right after it opened")
     except BaseException:

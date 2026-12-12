@@ -727,6 +727,18 @@ class XcrunClasses(unittest.TestCase):                                          
               ["xcodebuild", "-version"], ["swift", "build"], ["--sdk", "iphonesimulator", "--show-sdk-path"], ["-v", "simctl", "list"], ["simctl", "list", ";", "x"],
               ["simctl", "list", "|", "sh"], ["simctl", "list", "$", "x"], ["SIMCTL", "list"])
 
+    def test_nsc_ssh_is_a_remote_shell_read_by_the_words_after_the_instance_id(self):          # plan 4, task 16: `nsc ssh INSTANCE COMMAND...`
+        cases = {("nsc", "ssh", "abc123def456", "xcrun", "simctl", "install", self.U, "App.app"): "mutate", ("nsc", "ssh", "abc123def456", "xcrun simctl list devices"): "observe",
+                 ("nsc", "ssh", "--keychain", "k", "abc123def456", "maestro", "test", "f.yaml"): "mutate", ("nsc", "ssh", "abc123def456", "adb shell pm clear x"): "mutate",
+                 ("nsc", "ssh", "-T", "abc123def456", "xcrun", "simctl", "list"): "observe", ("nsc", "ssh", "abc123def456", "uname", "-a"): None, ("nsc", "list", "-o", "json"): None,
+                 ("nsc", "describe", "abc123def456"): None, ("nsc", "destroy", "abc123def456", "--force"): None,
+                 ("ssh", "host", "xcrun", "simctl", "install", self.U, "App.app"): "mutate"}
+        for argv, want in cases.items():
+            self.assertEqual(required_class(list(argv)), want, argv)
+            if argv[0] == "nsc" and argv[1] == "ssh":
+                twin = ["ssh", "host"] + [w for w in argv[3:]]
+                self.assertEqual(required_class(list(argv)), required_class(twin), argv)           # the same reading as for ssh, word for word
+
     def test_xcrun_class_table(self):
         for words in self.OBSERVE:
             self.assertEqual(tools.xcrun_class(words), "observe", words)

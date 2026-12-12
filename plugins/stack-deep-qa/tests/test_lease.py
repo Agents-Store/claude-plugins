@@ -338,7 +338,7 @@ class Consent(Base):
         self.assertEqual(lease.CONSENT_SUBCOMMAND, "create")
         parser = lease.build_parser()
         choices = next(a for a in parser._actions if getattr(a, "choices", None) and "create" in a.choices).choices
-        self.assertEqual(set(choices) - {"deadline-sleeper", "bookkeep"}, {"offers", "create", "status", "prepare", "delete", "sweep", "forget"})
+        self.assertEqual(set(choices) - {"deadline-sleeper", "bookkeep"}, {"offers", "create", "status", "prepare", "delete", "sweep", "forget", "stock"})
         self.assertIn("--yes", choices["create"].format_help())
         for name in ("offers", "status", "prepare", "sweep"):                                     # no other command spends on a bare --yes
             self.assertNotIn("--yes", choices[name].format_help(), name)
@@ -889,7 +889,8 @@ class Delete(Base):
         (self.root / ".deep-qa").mkdir(exist_ok=True)
         (self.root / ".deep-qa/leases.json").write_text(json.dumps([rec]))
         code, out, err = self.lease("delete", "--lease", "lease-mac00001")
-        self.assertEqual(code, 0, err)
+        self.assertEqual(code, 4, err)                                                              # refused, and the time is named (Task 16)
+        self.assertIn("2026-12-11T12:00:00Z", err)
         self.assertEqual(json.loads(out)["state"], "scheduled")
         self.assertEqual(self.fake.patched, [("mac-ours", {"schedule_deletion": True})])
         self.assertEqual(self.deletes(), [])
@@ -3740,6 +3741,208 @@ class VouchedFacts(Base):
         self.env_file().unlink()                                                                     # nothing names it now
         code, out, err = self.lease("sweep")
         self.assertEqual((code, json.loads(out)["unvouched"]), (4, ["server-fake-1"]))
+
+
+# ---------------------------------------------------------------- Apple silicon (plan 4, Task 16)
+
+class AppleBase(Base):
+    TYPE = "M2-M"
+
+    def setUp(self):
+        super().setUp()
+        self.fake.apple_now = self.clock.now
+        self.fake.stock[("fr-par-1", "M2-M")] = "low_stock"
+        self.fake.stock[("fr-par-1", "M4-S")] = "high_stock"
+
+    def order(self, *extra, type_=None, ok=True):
+        code, out, err = self.lease("create", "--kind", "apple-silicon", "--run", self.run_id, "--type", type_ or self.TYPE, "--yes", *extra)
+        if ok:
+            self.assertEqual(code, 0, err + out)
+        return code, out, err
+
+    def machine_posts(self):
+        return [c for c in self.posts() if "apple-silicon" in c[1]]
+
+
+class AppleSilicon(AppleBase):
+    def test_deletion_is_scheduled_right_after_create(self):                                       # Review Focus 1: the PATCH is the call after the POST
+        self.order()
+        events = [e for e in self.timeline.events if e[0] == "api" and "apple-silicon" in e[2] and "/servers" in e[2]]
+        self.assertEqual([e[1] for e in events[:2]], ["POST", "PATCH"])
+        self.assertEqual(self.fake.patched, [("mac-fake-1", {"schedule_deletion": True})])
+        self.assertTrue(self.record()["deletion_scheduled"])
+
+    def test_the_label_is_in_the_name_and_the_default_os_is_used(self):
+        self.order()
+        body = self.machine_posts()[0][3]
+        self.assertEqual(body["type"], "M2-M")                                                      # the type string is the API's own, upper case
+        self.assertTrue(lease.run_of_name(body["name"]) == self.run_id and body["name"].startswith("deepqa-%s-" % self.run_id))
+        self.assertNotIn("os_id", body)                                                             # another OS adds about an hour of delivery
+        self.assertEqual(body["commitment_type"], "duration_24h")
+        self.assertIs(body["enable_vpc"], False)
+        self.assertNotIn("tags", body)                                                              # Apple silicon has no tags
+        self.assertEqual(body["project_id"], PROJECT)
+        self.assertEqual(self.record()["zone"], "fr-par-1")                                         # the zone is data: the one that has stock
+
+    def test_delete_before_deletable_at_refuses_and_names_the_time(self):
+        self.order()
+        deletable = self.fake.apple["mac-fake-1"]["deletable_at"]
+        code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 4, err)
+        self.assertIn(deletable, err)
+        self.assertEqual(json.loads(out)["state"], "scheduled")
+        self.assertEqual(self.deletes(), [])
+        self.assertIsNone(self.record()["deleted_at"])
+        self.clock.now_s += 24 * 3600 + 1                                                           # the minimum is over: the delete goes through
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        self.assertEqual(self.fake.deleted, ["mac-fake-1"])
+
+    def test_a_timer_is_armed_for_deletable_at(self):
+        self.order()
+        argv, = self.runner.of("systemd-run")
+        seconds = int(next(a for a in argv if a.startswith("--on-active=")).split("=")[1].rstrip("s"))
+        self.assertEqual(seconds, 24 * 3600 + 600)                                                  # deletable_at plus ten minutes, from the order
+        self.assertEqual(self.record()["deadline_at"], lease.iso(START + 24 * 3600 + 600))
+        self.assertTrue(self.record()["deadline_how"].startswith("systemd-run"))
+        order = [e[0] + (e[1] if e[0] == "api" else "") for e in self.timeline.events if e[0] == "api" or (e[0] == "cmd" and e[1][0] == "systemd-run")]
+        self.assertLess(order.index("apiPOST"), order.index("cmd"))                                 # armed after the order, before anything waits for the Mac
+
+    def test_the_consent_shows_the_24_hour_minimum_in_euro(self):
+        code, out, err = self.lease("create", "--kind", "apple-silicon", "--run", self.run_id, "--type", "M2-M")
+        self.assertEqual(code, 3, err)
+        self.assertIn("M2-M", out)
+        self.assertIn("24 hours", out)
+        self.assertIn("4.080", out)                                                                 # the catalogue's 0.17 an hour times the minimum
+        self.assertIn("--yes", out)
+        self.assertEqual(self.machine_posts(), [])
+        self.assertEqual(self.fake.public_headers[0].get("X-Auth-Token"), None)                     # the price list is read without the key
+        code, out, _err = self.lease("create", "--kind", "apple-silicon", "--run", self.run_id, "--type", "M4-S")
+        self.assertIn("5.280", out)
+
+    def test_the_budget_counts_the_mac_minimum(self):
+        low = make_project(self, {".deep-qa/scope.yml": SCOPE % "4.00"})
+        run = state.new_run(low, "standard")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = lease.main(["--root", str(low), "create", "--kind", "apple-silicon", "--run", run, "--type", "M2-M", "--yes"], self.environ)
+        self.assertEqual(code, 4, err.getvalue())                                                   # 4.08 over a budget of 4.00
+        self.assertIn("lease_budget_eur", err.getvalue())
+        self.assertEqual(self.machine_posts(), [])
+        self.order()                                                                                # 4.08 of 20.00: fine
+        self.assertAlmostEqual(self.record()["estimated_eur"], 4.08)
+        self.assertEqual(lease.spent_eur(self.root, self.run_id), 4.08)
+
+    def test_no_stock_orders_nothing(self):
+        self.fake.stock[("fr-par-1", "M2-M")] = "no_stock"
+        code, _out, err = self.order(ok=False)
+        self.assertEqual(code, 4)
+        self.assertIn("no stock", err)
+        self.assertEqual(self.machine_posts(), [])
+
+    def test_sudo_password_goes_to_stdin_only(self):
+        self.fake.apple_ready_after = 0
+        self.order()
+        self.fake.apple["mac-fake-1"]["sudo_password"] = PLANTED_SUDO                               # what the API shows once the Mac is delivered
+        self.fake.apple["mac-fake-1"]["vnc_url"] = "vnc://demo:%s@203.0.113.21:5900" % PLANTED_SUDO
+        code, out, err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "ios")
+        self.assertEqual(code, 0, err)
+        script = [i for i, argv in enumerate(self.runner.calls) if argv[0] == "ssh" and "prepare-macos.sh" in argv[-1]]
+        self.assertEqual(len(script), 1)
+        self.assertEqual(self.runner.inputs[script[0]], PLANTED_SUDO + "\n")                        # one line of standard input
+        self.assertIn("--sudo-stdin", self.runner.calls[script[0]][-1])
+        for argv in self.runner.calls + [c[0] for c in self.pushes] + [c[1] for c in self.pushes]:
+            self.assertNotIn(PLANTED_SUDO, " ".join(argv))
+        for env in self.runner.envs + self.push_envs:
+            self.assertNotIn(PLANTED_SUDO, json.dumps(env or {}))
+        stored = "".join(p.read_text(errors="replace") for p in self.root.rglob("*") if p.is_file()) + "".join(p.read_text(errors="replace") for p in self.state_home.rglob("*") if p.is_file())
+        self.assertNotIn(PLANTED_SUDO, stored + out + err)                                          # not in the record, the ledger, the key file or any output
+        self.assertIn("prepared_at", self.record())
+
+    def test_ssh_retries_are_slow_and_bounded(self):
+        self.runner.fail(lambda argv: argv[0] == "ssh", [255])
+        with mock.patch.object(lease, "POLL_S", 5.0):                                               # the wait for the Mac's delivery is told apart from the wait between logins
+            code, _out, err = self.order(ok=False)
+        self.assertEqual(code, 4)
+        attempts = [a for a in self.runner.calls if a[0] == "ssh"]
+        self.assertEqual(len(attempts), lease.APPLE_SSH_TRIES)                                      # at most ten
+        waits = [s for s in self.clock.slept if s == lease.APPLE_SSH_RETRY_S]
+        self.assertEqual(len(waits), lease.APPLE_SSH_TRIES - 1)                                     # thirty seconds apart
+        self.assertEqual(lease.APPLE_SSH_RETRY_S, 30.0)
+        self.assertEqual(lease.APPLE_SSH_TRIES, 10)
+        self.assertIn("cannot be deleted before", err)                                              # the failure path says the Mac stays until its minimum is over
+        self.assertEqual(self.deletes(), [])
+        self.assertTrue(self.record()["deadline_how"])
+
+    def test_stock_lists_types_in_every_zone_and_creates_nothing(self):
+        code, out, err = self.lease("stock", "--kind", "apple-silicon")
+        self.assertEqual(code, 0, err)
+        report = json.loads(out)
+        zones = {row["zone"] for row in report["types"]}
+        self.assertEqual(zones, {"fr-par-1", "fr-par-3"})                                           # both zones are read
+        by_type = {(r["zone"], r["type"]): r for r in report["types"]}
+        self.assertEqual(by_type[("fr-par-1", "M2-M")]["stock"], "low_stock")
+        self.assertTrue(by_type[("fr-par-1", "M4-S")]["in_stock"])
+        self.assertFalse(by_type[("fr-par-3", "M1-M")]["in_stock"])
+        self.assertAlmostEqual(by_type[("fr-par-1", "M2-M")]["minimum_eur"], 4.08)
+        self.assertAlmostEqual(by_type[("fr-par-1", "M4-S")]["minimum_eur"], 5.28)
+        self.assertTrue(report["any_in_stock"])
+        self.assertEqual([c[0] for c in self.fake.calls if "public-catalog" not in c[1]], ["GET", "GET"])      # only reads
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.fake.patched, [])
+        self.assertFalse((self.root / ".deep-qa/leases.json").exists())
+
+    def test_the_recorded_fixtures_hold_the_shapes_the_code_reads(self):
+        types = fixture("server-types.json")
+        self.assertEqual(set(types), {"fr-par-1", "fr-par-3"})
+        names = {t["name"] for z in types.values() for t in z["server_types"]}
+        self.assertIn("M2-M", names)
+        self.assertIn("M4-S", names)
+        for zone in types.values():
+            for item in zone["server_types"]:
+                self.assertIsNotNone(lease._seconds(item["minimum_lease_duration"]))
+                self.assertIn(item["stock"], ("no_stock", "low_stock", "high_stock"))
+        client = scw_api.Client(SECRET, opener=self.fake)
+        prices, errors = lease.apple_prices(client)
+        self.assertEqual(errors, [])
+        self.assertAlmostEqual(prices[("fr-par-1", "M2-M")], 0.17)
+        self.assertAlmostEqual(prices[("fr-par-1", "M4-S")], 0.22)
+        for text in (json.dumps(types), json.dumps(fixture("apple-os.json")), json.dumps(fixture("catalogue-apple.json"))):
+            self.assertNotRegex(text, r"[0-9a-f]{8}-[0-9a-f]{4}-")                                  # no real id of the vendor's: demo values only
+
+    def test_prepare_macos_runs_the_licence_first_launch_and_runtime_steps_in_order(self):
+        self.assertEqual(self.mac_script_calls(False, "--sudo-n"), [
+            "sudo -n xcodebuild -license accept", "sudo -n xcodebuild -runFirstLaunch", "xcrun simctl list runtimes available",
+            "xcodebuild -downloadPlatform iOS", "xcodebuild -version", "xcrun simctl list runtimes available"])
+
+    def test_prepare_macos_skips_the_runtime_download_when_one_is_present_and_says_so(self):
+        calls, output = self.mac_script_calls(True, "--sudo-n", with_output=True)
+        self.assertNotIn("xcodebuild -downloadPlatform iOS", calls)
+        self.assertIn("skipped", output)
+
+    def test_prepare_macos_sudo_stdin_mode_reads_one_line_and_pipes_it_to_sudo_s(self):
+        calls = self.mac_script_calls(False, "--sudo-stdin", stdin="demo-password-0001\n")
+        self.assertTrue(all(c.startswith("sudo -S ") or not c.startswith("sudo") for c in calls), calls)
+        self.assertEqual(calls[0], "sudo -S -p  xcodebuild -license accept")
+        self.assertNotIn("demo-password-0001", " ".join(calls))                                     # the password is on sudo's standard input, never on a command line
+
+    def mac_script_calls(self, has_runtime, mode, stdin="", with_output=False):
+        """Run `prepare-macos.sh` for real under `bash` with stand-ins for `sudo`, `xcodebuild` and `xcrun` that write down what they were asked, in order."""
+        script = Path(lease.__file__).resolve().parents[1] / "assets/lease/prepare-macos.sh"
+        stub = make_project(self, {})
+        log = stub / "calls.log"
+        for name in ("xcodebuild", "xcrun", "sudo"):
+            body = '#!/bin/sh\nprintf "%%s\\n" "%s $*" >> %s\n' % ("$(basename $0)" if name != "sudo" else "sudo", log)
+            if name == "sudo":
+                body += 'if [ "$1" = "-S" ]; then IFS= read -r _pw; fi\n'
+            if name == "xcrun" and has_runtime:
+                body += 'echo "iOS 26.0 - 23A000 (com.apple.CoreSimulator.SimRuntime.iOS-26-0)"\n'
+            (stub / name).write_text(body + "exit 0\n")
+            (stub / name).chmod(0o755)
+        env = {"PATH": "%s:/usr/bin:/bin" % stub, "HOME": str(stub)}
+        done = subprocess.run(["bash", str(script), mode], input=stdin, capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        calls = log.read_text().splitlines()
+        return (calls, done.stdout) if with_output else calls
 
 
 if __name__ == "__main__":

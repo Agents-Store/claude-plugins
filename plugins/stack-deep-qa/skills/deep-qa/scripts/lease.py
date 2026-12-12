@@ -17,6 +17,13 @@ early" over "left running":
 - Elastic Metal is billed per started hour while the machine exists, even powered off; the cost record is
   `ceil(hours) x price + fee`, written to the ledger as `lease.created` (what is reserved) and `lease.deleted` (the actual).
 
+- `create --kind apple-silicon --type M2-M|M4-S` orders a Scaleway Mac mini (default OS; Apple's 24 hour minimum is paid and the machine
+  cannot be deleted before `deletable_at`): deletion is scheduled right after the order, and a local deadline fires at `deletable_at` plus
+  ten minutes. `stock --kind apple-silicon` is read only and creates nothing.
+- `create --kind namespace-macos --shape 6x14 --minutes N` rents a macOS instance through the `nsc` CLI (no HTTP client of our own). The deadline is
+  the server's own `--duration`; the instance carries two labels (`app=deep-qa`, `deepqa-run=<run>`) and only an instance with both is ever
+  destroyed.
+
 Exit codes: 0 ok, 2 usage, 3 ask (consent missing), 4 refused or unavailable, 5 bad state or integrity.
 Secrets: the key and the project id come from the environment only; no value is printed, written to `leases.json`, the
 ledger or any argv. The state is `.deep-qa/leases.json` and `.deep-qa/leases/` (a mode-0700 folder holding the private known-hosts file of each
@@ -70,11 +77,13 @@ import state as state_mod  # noqa: E402
 PROVIDER = "scaleway"
 KIND_METAL = "elastic-metal"
 KIND_APPLE = "apple-silicon"
+KIND_NS = "namespace-macos"
+NS_PROVIDER = "namespace"
 ZONES = ("fr-par-1", "fr-par-2", "nl-ams-1", "nl-ams-2")
 APPLE_ZONES = ("fr-par-1", "fr-par-3")
 TAG = "deep-qa"
 NAME_PREFIX = "deepqa-"
-SURFACES = ("android",)
+SURFACES = ("android", "ios")
 CONSENT_SUBCOMMAND = "create"           # `create --yes` is the human's consent to the price and the licence; the hook's table says the same (Task 6)
 DEFAULT_TTL_MINUTES = 240
 TTL_RANGE = (30, 720)
@@ -98,6 +107,31 @@ LEDGER_TIMEOUT_S = 60.0
 BAD_STATES = ("error", "out_of_stock", "locked")
 SCHEMA_SWEEP = "deep-qa/lease-sweep@1"
 
+APPLE_STOCK_OK = ("low_stock", "high_stock")
+APPLE_TYPE_RE = re.compile(r"[A-Z][A-Z0-9-]{1,14}", re.ASCII)
+APPLE_COMMITMENT = "duration_24h"
+APPLE_TIMER_AFTER_S = 600               # the local timer fires this long after `deletable_at`: the minimum is over then, and the delete is not racing the clock of the API
+APPLE_READY_TIMEOUT_S = 90 * 60         # a Mac is delivered in minutes, not seconds
+APPLE_SSH_RETRY_S = 30.0                # repeated failed logins trigger fail2ban on the Mac (TOOLS section 8.6): slow, and few
+APPLE_SSH_TRIES = 10
+# Namespace: USD per minute, from the docs of 2026-12-12 as (prepaid, overage). The consent shows the overage price; the budget counts USD as EUR, which is conservative.
+NS_PRICES_DATE = "2026-12-12"
+NS_SHAPES: Dict[str, Tuple[float, float]] = {"4x7": (0.04, 0.06), "6x14": (0.06, 0.09), "6x28": (0.075, 0.1125), "12x28": (0.12, 0.18)}
+NS_MINUTES = (10, 180)
+NS_LABEL_APP = ("app", "deep-qa")
+NS_RUN_LABEL = "deepqa-run"
+NS_SELECTORS = "macos.version=26.x,image.with=xcode-26"
+NS_WAIT_TIMEOUT = "12m"
+NS_CREATE_TIMEOUT_S = 15 * 60.0
+NS_CALL_TIMEOUT_S = 120.0
+NS_DESTROY_POLLS = 12
+NS_DESTROY_POLL_S = 5.0
+NS_LOGIN = "runner"
+NS_NOTICE = "Namespace bills per minute; make sure your use fits Apple's macOS licence."
+_NS_ID_RE = re.compile(r"[a-z0-9]{6,40}", re.ASCII)
+_NS_CLUSTER_RE = re.compile(r"[a-z0-9-]{2,40}", re.ASCII)
+_NS_PATH_RE = re.compile(r"/[A-Za-z0-9._/+@=,:-]{1,400}", re.ASCII)          # a path the ProxyCommand can carry as it is: no blank, quote, `%`, `$` or control character
+_NS_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "NSC_TOKEN_FILE", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
 _RUN_ID = r"\d{8}-\d{6}-[0-9a-f]{4}"
 _RUN_TAG_RE = re.compile(r"run[:-](%s)" % _RUN_ID, re.ASCII)
@@ -445,11 +479,27 @@ def get_record(root: Path, lease_id: str, need_server: bool = False) -> dict:
     raise Stop(2, "no such lease: %s" % lease_id)
 
 
+def _checked_ns(rec: dict, label: str, need_server: bool) -> dict:
+    """A Namespace record read from disk: the instance id and the cluster reach an argv and a gateway name, so both are validated. The id is None until `nsc create` answered."""
+    sid, cluster = rec.get("server_id"), rec.get("cluster")
+    if sid is not None and (not isinstance(sid, str) or _NS_ID_RE.fullmatch(sid) is None):
+        raise Stop(5, "lease %s has an invalid instance id" % label)
+    if cluster is not None and (not isinstance(cluster, str) or _NS_CLUSTER_RE.fullmatch(cluster) is None):
+        raise Stop(5, "lease %s has an invalid cluster" % label)
+    if need_server and (sid is None or cluster is None):
+        raise Stop(4, "lease %s has no instance yet: `nsc create` did not answer, and `lease.py delete` looks for it by its labels" % label)
+    if not isinstance(rec.get("run_id"), str) or paths.RUN_ID_RE.fullmatch(rec["run_id"]) is None:
+        raise Stop(5, "lease %s has an invalid run id" % label)
+    return rec
+
+
 def _checked(rec: dict, need_server: bool = False) -> dict:
     """A record read from disk is untrusted: the fields that reach a path, an argv or a request are validated here. `server_id` may be None
     (an order that got no clear answer): the machine is then found by its exact `name`."""
     label = plain_text(rec.get("id"), 40)
     kind, zone = rec.get("kind"), rec.get("zone")
+    if kind == KIND_NS:
+        return _checked_ns(rec, label, need_server)
     if kind not in (KIND_METAL, KIND_APPLE) or zone not in (ZONES if kind == KIND_METAL else APPLE_ZONES):
         raise Stop(5, "lease %s has an unknown kind or zone" % label)
     sid, name = rec.get("server_id"), rec.get("name")
@@ -553,6 +603,11 @@ def _hosts_path(root: Path, lease_id: str) -> Path:
     return lease_dir(root) / (lease_id + ".known_hosts")
 
 
+def _gateway_hosts_path(root: Path, lease_id: str) -> Path:
+    """The known-hosts file of a Namespace lease's gateway (the inner Mac has the one above)."""
+    return lease_dir(root) / (lease_id + ".gateway_known_hosts")
+
+
 def _write_private(path: Path, text: str) -> None:
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
@@ -568,7 +623,7 @@ def _write_private(path: Path, text: str) -> None:
 _ENV_RULES = {
     "SCW_SECRET_KEY": _ENV_VALUE_RE, "SCW_DEFAULT_PROJECT_ID": _ENV_VALUE_RE,
     "DEEP_QA_LEASE": re.compile(r"[a-z0-9][a-z0-9-]{0,62}", re.ASCII),
-    "DEEP_QA_LEASE_KIND": re.compile(r"elastic-metal|apple-silicon", re.ASCII),
+    "DEEP_QA_LEASE_KIND": re.compile(r"elastic-metal|apple-silicon", re.ASCII),     # a Namespace lease has no key file: its deadline is the server's
     "DEEP_QA_LEASE_ZONE": re.compile(r"[a-z]{2}-[a-z]{3}-[0-9]", re.ASCII),
     "DEEP_QA_LEASE_RUN": re.compile(_RUN_ID, re.ASCII),
     "DEEP_QA_LEASE_NAME": _NAME_RE,
@@ -1429,6 +1484,7 @@ def _cleanup_files(root: Optional[Path], rec: Mapping[str, Any], environ: Mappin
         wanted += [key_file, key_file.with_name(lease_id + ".env.new")]
     if _has_root(root):
         wanted.append(_hosts_path(root, lease_id))
+        wanted.append(_gateway_hosts_path(root, lease_id))
     if key_file is not None and proven:
         wanted.append(_lost_path(key_file, lease_id))        # only a completed delete on vouched facts removes it: never a closed record, whoever wrote it
     for path in wanted:                                      # a file that stays is said; the others are still removed and the delete that worked still counts
@@ -1534,6 +1590,14 @@ def _plan_text(offer: Offer, ttl: int, deadline_s: int, budget: float, already: 
 
 
 def cmd_create(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    wanted = "android" if args.kind == KIND_METAL else "ios"                     # the surface a kind of machine serves
+    if args.surface is not None and args.surface != wanted:
+        raise Stop(2, "a %s lease serves the %s surface" % (args.kind, wanted))
+    args.surface = wanted
+    if args.kind == KIND_APPLE:
+        return cmd_create_apple(args, root, environ)
+    if args.kind == KIND_NS:
+        return cmd_create_ns(args, root, environ)
     cmdkit.need_run(root, args.run)
     scope = cmdkit.need_scope(root)
     client, project = need_credentials(environ)
@@ -1739,7 +1803,7 @@ def _poll_for_machine(client: scw_api.Client, project: str, record: Mapping[str,
     end = MONOTONIC() + RECOVER_WALL_S
     while True:
         try:
-            ids = _lookup_by_name(client, project, KIND_METAL, record["zone"], record["name"], once=True)
+            ids = _lookup_by_name(client, project, record.get("kind", KIND_METAL), record["zone"], record["name"], once=True)
         except scw_api.ApiError:
             ids = []
         if ids:
@@ -1773,6 +1837,682 @@ def _find_lost_machine(root: Path, client: scw_api.Client, project: str, record:
     return "the machine that was ordered was found but could NOT be deleted: see the warning above"
 
 
+# ---------------------------------------------------------------- Apple silicon (Scaleway)
+
+def _seconds(text: object) -> Optional[int]:
+    found = re.fullmatch(r"(\d{1,9})(?:\.\d+)?s", text) if isinstance(text, str) else None
+    return int(found.group(1)) if found is not None else None
+
+
+def _apple_path(zone: str, what: str) -> str:
+    if zone not in APPLE_ZONES or what not in ("server-types", "os"):
+        raise ValueError("unknown zone or resource")
+    return "/%s/zones/%s/%s" % (scw_api.APPLE, zone, what)
+
+
+def list_apple_types(client: scw_api.Client, zones: Sequence[str]) -> Tuple[List[dict], List[str]]:
+    """The Mac mini types of the zones with their stock (`GET /server-types`, read only): `{zone, name, stock, minimum_s}`. The type string is the API's own (upper case);
+    a zone that cannot be read is one message."""
+    rows: List[dict] = []
+    errors: List[str] = []
+    for zone in zones:
+        try:
+            data = client.get(_apple_path(zone, "server-types"))
+        except scw_api.ApiError as exc:
+            errors.append("%s: %s" % (zone, exc.message))
+            continue
+        for item in data.get("server_types", []):
+            if not isinstance(item, dict):
+                continue
+            name, stock, minimum = item.get("name"), item.get("stock"), _seconds(item.get("minimum_lease_duration"))
+            if not isinstance(name, str) or APPLE_TYPE_RE.fullmatch(name) is None or not isinstance(stock, str) or minimum is None:
+                continue
+            rows.append({"zone": zone, "name": name, "stock": plain_text(stock, 30), "minimum_s": minimum})
+    return rows, errors
+
+
+def apple_prices(client: scw_api.Client) -> Tuple[Dict[Tuple[str, str], float], List[str]]:
+    """The hourly price in EUR of each `(zone, type)`, from the public catalogue (`GET .../public-catalog/products?product_types=apple_silicon`, sent without the key)."""
+    prices: Dict[Tuple[str, str], float] = {}
+    errors: List[str] = []
+    page = 1
+    try:
+        while page <= 5:
+            data = client.get_public("/%s/public-catalog/products" % scw_api.CATALOG, product_types="apple_silicon", page=page, page_size=100)
+            items = [p for p in data.get("products", []) if isinstance(p, dict)]
+            for product in items:
+                unit = product.get("unit_of_measure") if isinstance(product.get("unit_of_measure"), dict) else {}
+                zone = (product.get("locality") or {}).get("zone") if isinstance(product.get("locality"), dict) else None
+                server_type = (product.get("properties") or {}).get("apple_silicon", {}).get("server_type") if isinstance(product.get("properties"), dict) else None
+                price = money((product.get("price") or {}).get("retail_price")) if isinstance(product.get("price"), dict) else None
+                if unit.get("unit") == "hour" and unit.get("size") == 1 and zone in APPLE_ZONES and isinstance(server_type, str) and price is not None:
+                    prices[(zone, server_type)] = price
+            total = data.get("total_count")
+            if not items or not isinstance(total, int) or page * 100 >= total:
+                break
+            page += 1
+    except scw_api.ApiError as exc:
+        errors.append("the price catalogue: %s" % exc.message)
+    return prices, errors
+
+
+def cmd_stock(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    """Read only: the Mac mini types of every zone, their stock word, Apple's minimum and what that minimum costs. Orders nothing."""
+    if args.kind != KIND_APPLE:
+        raise Stop(2, "stock reads Apple silicon only: --kind apple-silicon")
+    client, _project = need_credentials(environ)
+    if args.zone is not None and args.zone not in APPLE_ZONES:
+        raise Stop(2, "--zone is one of %s" % ", ".join(APPLE_ZONES))
+    zones = (args.zone,) if args.zone else APPLE_ZONES
+    rows, errors = list_apple_types(client, zones)
+    prices, price_errors = apple_prices(client)
+    shown = []
+    for row in rows:
+        hours = max(1, math.ceil(row["minimum_s"] / 3600))
+        price = prices.get((row["zone"], row["name"]))
+        shown.append({"zone": row["zone"], "type": row["name"], "stock": row["stock"], "in_stock": row["stock"] in APPLE_STOCK_OK,
+                      "minimum_lease_hours": hours, "eur_per_hour": price, "minimum_eur": None if price is None else round(price * hours, 4)})
+    sys.stdout.write(json.dumps({"schema": "deep-qa/lease-stock@1", "kind": KIND_APPLE, "types": shown,
+                                 "any_in_stock": any(item["in_stock"] for item in shown), "errors": errors + price_errors}, indent=2) + "\n")
+    return 0 if shown else 4
+
+
+def _apple_plan_text(zone: str, name: str, stock: str, price: float, hours: int, reserve: float, budget: float, already: float, deletable_after_s: int) -> str:
+    return "\n".join([
+        "offer: Mac mini %s in %s (%s), EUR %.3f per hour, default OS, no VPC" % (name, zone, stock, price),
+        "Apple's minimum is %d hours and is paid whatever is done: EUR %.3f at least; the machine cannot be deleted before that" % (hours, reserve),
+        "reserved for this lease: EUR %.3f; budget EUR %.2f, already used or reserved in this run EUR %.3f" % (reserve, budget, already),
+        "deletion is scheduled right after the order, and a local deadline deletes the Mac %d minutes after the minimum ends" % (deletable_after_s // 60),
+        "prepare accepts the Xcode licence on the Mac in your name: make sure your use fits Apple's macOS licence",
+    ]) + "\n"
+
+
+def wait_ready_apple(client: scw_api.Client, rec: Mapping[str, Any], give_up_at: float) -> dict:
+    """Poll the Mac until it is `ready` with an address; its failure states and the time limit end it."""
+    start = CLOCK()
+    while True:
+        server = _api(lambda: client.get(_server_path(KIND_APPLE, rec["zone"], rec["server_id"])))
+        status = server.get("status")
+        if status in BAD_STATES:
+            raise Stop(4, "the Mac did not come up (status %s)" % plain_text(status, 30))
+        if status == "ready" and _plain_ip(server.get("ip")) is not None:
+            return server
+        if CLOCK() - start >= APPLE_READY_TIMEOUT_S or CLOCK() >= give_up_at:
+            raise Stop(4, "the Mac was not ready in time (status %s)" % plain_text(status, 30))
+        SLEEP(POLL_S)
+
+
+def _plain_ip(value: object) -> Optional[str]:
+    try:
+        return str(ipaddress.IPv4Address(value))
+    except ValueError:
+        return None
+
+
+def wait_ssh_apple(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], give_up_at: float) -> None:
+    """The first login, slow and bounded: `APPLE_SSH_RETRY_S` apart and at most `APPLE_SSH_TRIES` times (repeated failed logins trigger fail2ban on a Mac, TOOLS section 8.6)."""
+    code = 1
+    for attempt in range(APPLE_SSH_TRIES):
+        code, _out, _err = RUNNER(ssh_argv(rec, environ, "true", root), env=_ssh_env(environ), cwd=None, timeout=60.0)
+        if code == 0:
+            return
+        if attempt + 1 < APPLE_SSH_TRIES:
+            if CLOCK() >= give_up_at:
+                break
+            SLEEP(APPLE_SSH_RETRY_S)
+    raise Stop(4, "SSH never answered on the Mac after %d tries (last exit %d)" % (APPLE_SSH_TRIES, code))
+
+
+def _apple_failure(exc: "Stop", rec: Mapping[str, Any]) -> "Stop":
+    return Stop(exc.code, "%s; the Mac cannot be deleted before %s (Apple's minimum): its deletion is scheduled and a local deadline at %s deletes it"
+                % (exc.message, rec.get("deletable_at") or "the end of the minimum", rec.get("deadline_at")))
+
+
+def cmd_create_apple(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    cmdkit.need_run(root, args.run)
+    scope = cmdkit.need_scope(root)
+    client, project = need_credentials(environ)
+    key = ssh_key_path(environ)
+    if not args.type or APPLE_TYPE_RE.fullmatch(args.type) is None:
+        raise Stop(2, "--type names a Mac mini type from `lease.py stock --kind apple-silicon` (for example M2-M or M4-S)")
+    if args.zone is not None and args.zone not in APPLE_ZONES:
+        raise Stop(2, "--zone is one of %s" % ", ".join(APPLE_ZONES))
+    secret_folder(root, environ)
+    zones = (args.zone,) if args.zone else APPLE_ZONES
+    rows, errors = list_apple_types(client, zones)
+    stocked = [r for r in rows if r["name"] == args.type and r["stock"] in APPLE_STOCK_OK]
+    if not stocked:
+        raise Stop(4, "no stock of %s in %s%s" % (args.type, ", ".join(zones), "; " + "; ".join(errors[:2]) if errors else ""))
+    choice = sorted(stocked, key=lambda r: APPLE_ZONES.index(r["zone"]))[0]
+    prices, price_errors = apple_prices(client)
+    price = prices.get((choice["zone"], choice["name"]))
+    if price is None:
+        raise Stop(4, "the public catalogue has no hourly price for %s in %s%s" % (choice["name"], choice["zone"], "; " + price_errors[0] if price_errors else ""))
+    hours = max(1, math.ceil(choice["minimum_s"] / 3600))
+    reserve = price * hours
+    budget = float(scope.lease_budget_eur)
+    already = spent_eur(root, args.run)
+    sys.stdout.write(_apple_plan_text(choice["zone"], choice["name"], choice["stock"], price, hours, reserve, budget, already, APPLE_TIMER_AFTER_S))
+    if reserve + already > budget + 1e-9:
+        raise Stop(4, "refused: this lease would reserve EUR %.3f (Apple's %d hour minimum) and the run has used EUR %.3f, over lease_budget_eur %.2f in scope.yml "
+                      "(a budget of 0 refuses every create)" % (reserve, hours, already, budget))
+    if not args.yes:
+        sys.stdout.write("not created: run again with --yes once the human has agreed to this price (the %d hour minimum is paid whatever is done)\n" % hours)
+        return 3
+
+    ensure_secret_dir(root, environ)
+    prune_finished(root, environ)
+    find_ssh_key(client, project, key)                                  # the project's IAM keys are what the Mac gets: ours must be one of them
+    ensure_lease_dir(root)
+    rand = RANDOM(4).hex()
+    lease_id = "lease-%s" % rand
+    name = machine_name(args.run, rand[:6])
+    now = CLOCK()
+    at = now + choice["minimum_s"] + APPLE_TIMER_AFTER_S
+    record: Dict[str, Any] = {
+        "id": lease_id, "provider": PROVIDER, "kind": KIND_APPLE, "surface": args.surface, "zone": choice["zone"], "run_id": args.run,
+        "server_id": None, "name": name, "ip": None, "ssh_user": None, "offer": choice["name"], "price_per_hour": price, "fee": 0.0, "min_hours": hours,
+        "estimated_eur": round(reserve, 4), "created_at": iso(now), "deadline_at": iso(at), "deadline_how": None, "deadline_after_deletable_s": APPLE_TIMER_AFTER_S,
+        "deletable_at": None, "deletion_scheduled": False, "deleted_at": None, "known_hosts": str(_hosts_path(root, lease_id)),
+    }
+    body = {"name": name, "project_id": project, "type": choice["name"], "enable_vpc": False, "commitment_type": APPLE_COMMITMENT}
+    answer: Optional[dict] = None
+    sid: Optional[str] = None
+    cause = ""
+    interrupted: Optional[BaseException] = None
+    arm_error: Optional[Stop] = None
+    deleted_unarmed = False
+    cancelled = False
+    try:
+        with locked(lease_dir(root) / "budget"):
+            with signals_blocked() as held:
+                if reserve + spent_eur(root, args.run) > budget + 1e-9:
+                    raise Stop(4, "refused: the run's budget was used up by another lease")
+                if held.arrived():
+                    cancelled = True
+                else:
+                    try:
+                        answer = client.post(_server_path(KIND_APPLE, choice["zone"]), body)
+                    except scw_api.ApiError as exc:
+                        if exc.definite:
+                            raise Stop(4, "Scaleway refused the order: %s" % exc.message)
+                        cause = exc.message
+                    except BaseException as exc:
+                        cause = "the order was interrupted (%s)" % type(exc).__name__
+                        if not isinstance(exc, Exception):
+                            interrupted = exc
+                    found = answer.get("id") if isinstance(answer, dict) else None
+                    sid = found if isinstance(found, str) and _ID_RE.fullmatch(found) is not None else None
+                    record["server_id"] = sid
+                    try:
+                        if answer is not None and sid is None:
+                            cause = "the order was answered without a server id"
+                        if sid is not None:
+                            try:                                           # the call right after the order: the Mac is deleted at its deletable_at without anyone asking again
+                                client.patch(_server_path(KIND_APPLE, choice["zone"], sid), {"schedule_deletion": True})
+                                record["deletion_scheduled"] = True
+                            except Exception as exc:
+                                warn_line("the deletion of the Mac could not be scheduled (%s); the local deadline still deletes it" % getattr(exc, "message", type(exc).__name__))
+                            deletable = parse_stamp(answer.get("deletable_at")) if isinstance(answer, dict) else None
+                            if deletable is not None:
+                                record["deletable_at"] = answer["deletable_at"]
+                                at = max(at, deletable + APPLE_TIMER_AFTER_S)
+                                record["deadline_at"] = iso(at)
+                        _arm_and_save(root, record, environ, project, at)
+                    except Stop as exc:
+                        arm_error = exc
+                    except BaseException as exc:
+                        arm_error = Stop(5, "the lease could not be recorded or its deadline armed (%s)" % type(exc).__name__)
+                        if not isinstance(exc, Exception) and interrupted is None:
+                            interrupted = exc
+                    if arm_error is not None and sid is not None:
+                        deleted_unarmed = delete_or_shout(root, record, environ, client, project)
+        if cancelled:
+            raise Stop(4, "stopped by a signal before the order was sent: nothing was ordered")
+        if arm_error is not None:
+            _reserve(root, record)
+            if sid is not None:
+                if interrupted is not None:
+                    raise interrupted
+                raise Settled(arm_error.code, "%s; the Mac %s" % (arm_error.message, "is scheduled for deletion at %s" % record.get("deletable_at") if deleted_unarmed
+                                                                  else "could NOT be deleted: see the warning above"))
+        else:
+            _announce_created(root, record)
+        if sid is None:
+            outcome = _find_lost_machine(root, client, project, record, environ, armed=bool(record.get("deadline_how")))
+            if interrupted is not None:
+                raise interrupted
+            raise Settled(4, "the order got no clear answer (%s); %s" % (cause, outcome))
+        server = wait_ready_apple(client, record, at)
+        user = server.get("ssh_username")
+        if not isinstance(user, str) or _USER_RE.fullmatch(user) is None:
+            raise Stop(4, "the Mac has no valid login name")
+        record["ip"], record["ssh_user"] = _plain_ip(server.get("ip")), user
+        _try_save(root, record)
+        wait_ssh_apple(root, record, environ, at)
+    except Settled:
+        raise
+    except BaseException as exc:
+        if record.get("server_id") is None:
+            raise
+        delete_or_shout(root, record, environ, client, project)
+        if isinstance(exc, Stop):
+            raise _apple_failure(exc, record)
+        raise
+    sys.stdout.write(json.dumps({"schema": "deep-qa/lease-created@1", "lease": lease_id, "kind": KIND_APPLE, "zone": choice["zone"], "offer": choice["name"],
+                                 "deletable_at": record.get("deletable_at"), "deadline_at": record["deadline_at"], "estimated_eur": record["estimated_eur"],
+                                 "next": "lease.py prepare --run %s --lease %s --surface ios" % (args.run, lease_id)}, indent=2) + "\n")
+    return 0
+
+
+# ---------------------------------------------------------------- Namespace macOS (the `nsc` CLI)
+
+NSC_BIN = "nsc"
+WHICH: Callable[..., Optional[str]] = shutil.which                 # patchable: a test never needs a real `nsc`
+
+
+def ns_env(environ: Mapping[str, str]) -> Dict[str, str]:
+    """What `nsc` is given: the allow-listed part of the environment (the token file by path, never a token value)."""
+    return {k: environ[k] for k in _NS_ENV_KEYS if k in environ}
+
+
+def ns_run(args: Sequence[str], environ: Mapping[str, str], timeout: float = NS_CALL_TIMEOUT_S) -> Tuple[int, str, str]:
+    return RUNNER([NSC_BIN] + list(args), env=ns_env(environ), cwd=None, timeout=timeout)
+
+
+def ns_prerequisites(environ: Mapping[str, str]) -> None:
+    """`nsc` is on PATH, and either the CLI is logged in or `NSC_TOKEN_FILE` names a readable file (a login is proved by the first call). Stop 4 otherwise; no value is read or shown."""
+    if WHICH(NSC_BIN, path=environ.get("PATH")) is None:
+        raise Stop(4, "nsc (the Namespace CLI) is not on PATH: install it and log in, or point NSC_TOKEN_FILE at a token file")
+    token = environ.get("NSC_TOKEN_FILE")
+    if token and not (os.path.isabs(token) and os.path.isfile(token) and os.access(token, os.R_OK)):
+        raise Stop(4, "NSC_TOKEN_FILE names no readable file")
+
+
+def ns_total_eur(shape: str, minutes: int) -> float:
+    """The cost of `minutes` at the overage price of `shape`: what the consent shows and the budget counts (USD counted as EUR, which is conservative)."""
+    return round(NS_SHAPES[shape][1] * minutes, 4)
+
+
+def _ns_json(text: str) -> object:
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def _ns_find(obj: object, keys: Sequence[str], depth: int = 0) -> object:
+    """The first value of any of `keys` in a nested JSON value (the keys in the order given, each searched breadth first, a few levels deep)."""
+    if depth > 6:
+        return None
+    queue: List[object] = [obj]
+    for key in keys:
+        level = list(queue)
+        for _ in range(7):
+            nxt: List[object] = []
+            for item in level:
+                if isinstance(item, dict):
+                    if key in item and item[key] not in (None, ""):
+                        return item[key]
+                    nxt.extend(item.values())
+                elif isinstance(item, list):
+                    nxt.extend(item)
+            level = nxt
+    return None
+
+
+def ns_labels(item: object) -> Dict[str, str]:
+    """The labels of an instance as `{key: value}`, whatever shape the CLI printed them in: an object, a list of `{key|name, value}` objects, or `key=value` strings."""
+    raw = _ns_find(item, ("labels", "label"))
+    found: Dict[str, str] = {}
+    if isinstance(raw, dict):
+        found = {str(k): str(v) for k, v in raw.items()}
+    elif isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, dict):
+                name = entry.get("key", entry.get("name"))
+                if isinstance(name, str) and "value" in entry:
+                    found[name] = str(entry["value"])
+            elif isinstance(entry, str) and "=" in entry:
+                name, _eq, value = entry.partition("=")
+                found[name] = value
+    return found
+
+
+def ns_item_id(item: object) -> Optional[str]:
+    for key in ("instance_id", "instanceId", "id"):
+        value = _ns_find(item, (key,))
+        if isinstance(value, str) and _NS_ID_RE.fullmatch(value) is not None:
+            return value
+    return None
+
+
+def ns_items(obj: object) -> List[dict]:
+    """The instances in what `nsc list -o json` or `nsc describe -o json` printed: nothing for `null`, a list, an object that holds a list of objects, or the object itself."""
+    if obj is None:
+        return []
+    if isinstance(obj, list):
+        return [o for o in obj if isinstance(o, dict)]
+    if isinstance(obj, dict):
+        for value in obj.values():
+            if isinstance(value, list) and value and all(isinstance(v, dict) for v in value):
+                return list(value)
+        return [obj]
+    return []
+
+
+def ns_has_labels(labels: Mapping[str, str], run_id: str) -> bool:
+    """Both labels of this plugin and this run, and nothing less: this is the only thing that makes an instance ours."""
+    return labels.get(NS_LABEL_APP[0]) == NS_LABEL_APP[1] and labels.get(NS_RUN_LABEL) == run_id
+
+
+def ns_cluster(obj: object) -> Optional[str]:
+    """The cluster of an instance: the first label of its `ingress_domain` (for example `iad3-a`)."""
+    domain = _ns_find(obj, ("ingress_domain", "ingressDomain"))
+    if not isinstance(domain, str):
+        return None
+    first = domain.strip().lower().split(".", 1)[0]
+    return first if _NS_CLUSTER_RE.fullmatch(first) is not None else None
+
+
+def ns_list(environ: Mapping[str, str], run_id: Optional[str]) -> List[dict]:
+    """The instances that carry `app=deep-qa` (and this run's label when `run_id` is given), as the CLI lists them. Stop 4 when the call fails."""
+    args = ["list", "--all", "--label", "%s=%s" % NS_LABEL_APP]
+    if run_id is not None:
+        args += ["--label", "%s=%s" % (NS_RUN_LABEL, run_id)]
+    code, out, _err = ns_run(args + ["-o", "json"], environ)
+    if code != 0:
+        raise Stop(4, "nsc list failed (exit %d)" % code)
+    obj = _ns_json(out)
+    if out.strip() not in ("", "null") and obj is None:
+        raise Stop(4, "nsc list answered with something that is not JSON")
+    return ns_items(obj)
+
+
+_NS_NOT_FOUND = re.compile(r"not.?found|does not exist|no such|unknown instance|not_found|NotFound", re.IGNORECASE)
+
+
+def ns_describe(instance_id: str, environ: Mapping[str, str]) -> Tuple[bool, Optional[dict]]:
+    """`(alive, instance)`: `(False, None)` when `nsc describe` finds nothing. Any other failure is Stop 4: an instance that cannot be read is not known to be gone."""
+    if _NS_ID_RE.fullmatch(instance_id) is None:
+        raise ValueError("invalid instance id")
+    code, out, err = ns_run(["describe", instance_id, "-o", "json"], environ)
+    if code == 0:
+        obj = _ns_json(out)
+        items = ns_items(obj)
+        return (True, items[0]) if items else (False, None)
+    if _NS_NOT_FOUND.search(out + "\n" + err):
+        return False, None
+    raise Stop(4, "nsc describe failed (exit %d)" % code)
+
+
+def ns_destroy_confirmed(instance_id: str, environ: Mapping[str, str]) -> None:
+    """`nsc destroy ID --force`, then `nsc describe ID` until it finds nothing. Stop 4 when the instance is still there after the polls."""
+    code, _out, _err = ns_run(["destroy", instance_id, "--force"], environ)
+    for attempt in range(NS_DESTROY_POLLS):
+        alive, _item = ns_describe(instance_id, environ)
+        if not alive:
+            return
+        if attempt + 1 < NS_DESTROY_POLLS:
+            SLEEP(NS_DESTROY_POLL_S)
+    raise Stop(4, "the instance was asked to go (nsc destroy exit %d) and still shows in nsc describe" % code)
+
+
+def ns_destroy_run(environ: Mapping[str, str], run_id: str) -> List[str]:
+    """Destroy every instance that carries both labels of `run_id` and nothing else (a list that holds an instance with only one label is not touched). The ids destroyed."""
+    done: List[str] = []
+    for item in ns_list(environ, run_id):
+        ident = ns_item_id(item)
+        if ident is None or not ns_has_labels(ns_labels(item), run_id):
+            continue
+        ns_destroy_confirmed(ident, environ)
+        done.append(ident)
+    return done
+
+
+def ns_gateway_host(cluster: str) -> str:
+    return "ssh.%s.namespace.so" % cluster
+
+
+def _ns_path(value: object, what: str) -> str:
+    if not isinstance(value, str) or _NS_PATH_RE.fullmatch(value) is None:
+        raise Stop(4, "the %s cannot be put into a ProxyCommand (a path of plain characters is needed: no blank, quote, %% or control character)" % what)
+    return value
+
+
+def ns_facts(rec: Mapping[str, Any], environ: Mapping[str, str], root: Path) -> Dict[str, str]:
+    """What it takes to reach a Namespace lease's Mac: the instance id, the cluster, the lease key, the known-hosts files of the gateway and of the Mac, and the login. Every part is
+    validated here, because the ProxyCommand is one line that a shell reads. Stop 5 for a record without a valid id or cluster, Stop 4 for a path that cannot be carried."""
+    sid, cluster, lease_id = rec.get("server_id"), rec.get("cluster"), str(rec.get("id"))
+    if not isinstance(sid, str) or _NS_ID_RE.fullmatch(sid) is None or not isinstance(cluster, str) or _NS_CLUSTER_RE.fullmatch(cluster) is None:
+        raise Stop(5, "the lease has no valid instance id and cluster")
+    if paths.ID_RE.fullmatch(lease_id) is None:
+        raise Stop(5, "invalid lease id")
+    return {"id": sid, "cluster": cluster, "user": NS_LOGIN, "alias": unit_name(lease_id), "key": _ns_path(ssh_key_path(environ), "lease key path"),
+            "gateway_known_hosts": _ns_path(str(_gateway_hosts_path(root, lease_id)), "gateway known-hosts path"),
+            "known_hosts": _ns_path(str(_hosts_path(root, lease_id)), "known-hosts path")}
+
+
+def _ns_check_facts(facts: Mapping[str, str]) -> None:
+    if _NS_ID_RE.fullmatch(str(facts.get("id"))) is None or _NS_CLUSTER_RE.fullmatch(str(facts.get("cluster"))) is None:
+        raise Stop(4, "the gateway name is not valid")
+    for key in ("key", "gateway_known_hosts", "known_hosts"):
+        _ns_path(facts.get(key), key)
+
+
+def ns_proxy_command(facts: Mapping[str, str]) -> str:
+    """The `ProxyCommand` line of the hop to a Namespace Mac: a plain `ssh` to the gateway (`<id>@ssh.<cluster>.namespace.so`) that runs `nc 127.0.0.1 22` there, because the gateway
+    allows command channels only (no `-L`, no `-R`, no `-W`). Every part is validated; nothing here is a user's ssh configuration (`-F /dev/null`)."""
+    _ns_check_facts(facts)
+    words = ["ssh", "-F", os.devnull, "-i", facts["key"], "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes",
+             "-o", "UserKnownHostsFile=%s" % facts["gateway_known_hosts"], "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=15",
+             "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR"] + sshopts.safe_options() + ["--", "%s@%s" % (facts["id"], ns_gateway_host(facts["cluster"])), "nc", "127.0.0.1", "22"]
+    return " ".join(words)
+
+
+def ns_gateway_argv(facts: Mapping[str, str], command: str) -> List[str]:
+    """`ssh` to the gateway for one command channel (the first steps of `prepare`: the gateway is all there is until the Mac's own sshd runs)."""
+    _ns_check_facts(facts)
+    return ["ssh", "-F", os.devnull, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "UserKnownHostsFile=%s" % facts["gateway_known_hosts"], "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+            "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR"] + sshopts.safe_options() + ["-i", facts["key"], "-l", facts["id"], "--", ns_gateway_host(facts["cluster"]), command]
+
+
+def ns_inner_argv(facts: Mapping[str, str], command: str) -> List[str]:
+    """`ssh` to the Mac's own sshd through the gateway hop: the `runner` login, the lease key, the Mac's private known-hosts file under a `HostKeyAlias` of the lease."""
+    return ["ssh", "-F", os.devnull, "-o", "ProxyCommand=%s" % ns_proxy_command(facts), "-o", "HostKeyAlias=%s" % facts["alias"], "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=%s" % facts["known_hosts"], "-o", "IdentitiesOnly=yes",
+            "-o", "IdentityAgent=none", "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR"] + sshopts.safe_options() \
+        + ["-i", facts["key"], "-l", facts["user"], "--", "127.0.0.1", command]
+
+
+def _ns_plan_text(shape: str, minutes: int, budget: float, already: float) -> str:
+    prepaid, overage = NS_SHAPES[shape]
+    total = ns_total_eur(shape, minutes)
+    return "\n".join([
+        "offer: Namespace macOS %s (arm64, Xcode 26) for %d minutes, ephemeral" % (shape, minutes),
+        "price in USD per minute (Namespace docs of %s): prepaid %.4f, overage %.4f" % (NS_PRICES_DATE, prepaid, overage),
+        "total at the overage price: USD %.2f (the budget counts USD as EUR); budget EUR %.2f, already used or reserved in this run EUR %.3f" % (total, budget, already),
+        "the deadline is the server's own (--duration %dm): the instance ends by itself, and it is destroyed right after the tests" % minutes,
+        NS_NOTICE,
+    ]) + "\n"
+
+
+def _ns_read_public_key(environ: Mapping[str, str]) -> str:
+    key = ssh_key_path(environ)
+    try:
+        with open(key + ".pub", "r", encoding="utf-8") as handle:
+            line = handle.readline().strip()
+    except OSError:
+        raise Stop(4, "cannot read %s.pub" % SSH_KEY_VAR) from None
+    if len(line.split()) < 2 or any(ord(c) < 32 or ord(c) == 127 for c in line):
+        raise Stop(4, "%s.pub is not a public key" % SSH_KEY_VAR)
+    return line
+
+
+def _ns_read_private(path: Path) -> str:
+    try:
+        with open(str(path), "r", encoding="utf-8") as handle:
+            return handle.read(200_000)
+    except OSError:
+        return ""
+
+
+def ns_actual_eur(rec: Mapping[str, Any], now: float) -> float:
+    """What the instance has cost: the minutes since the order (started minutes, at least one, at most `--duration`) at the overage price."""
+    created = parse_stamp(rec.get("created_at")) or now
+    limit = int(rec.get("minutes") or 1)
+    minutes = min(limit, max(1, math.ceil(max(0.0, now - created) / 60.0)))
+    return round(minutes * float(rec.get("price_per_minute") or 0.0), 4)
+
+
+def cmd_create_ns(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    run_id = args.run
+    cmdkit.need_run(root, run_id)
+    scope = cmdkit.need_scope(root)
+    ns_prerequisites(environ)
+    shape = args.shape or "6x14"
+    if shape not in NS_SHAPES:
+        raise Stop(2, "--shape is one of %s" % ", ".join(NS_SHAPES))
+    minutes = args.minutes
+    if minutes is None or not NS_MINUTES[0] <= minutes <= NS_MINUTES[1]:
+        raise Stop(2, "--minutes is needed, between %d and %d" % NS_MINUTES)
+    pub = _ns_read_public_key(environ)
+    secret_folder(root, environ)
+    total = ns_total_eur(shape, minutes)
+    budget = float(scope.lease_budget_eur)
+    already = spent_eur(root, run_id)
+    sys.stdout.write(_ns_plan_text(shape, minutes, budget, already))
+    if total + already > budget + 1e-9:
+        raise Stop(4, "refused: this lease would reserve EUR %.3f and the run has used EUR %.3f, over lease_budget_eur %.2f in scope.yml "
+                      "(a budget of 0 refuses every create)" % (total, already, budget))
+    if not args.yes:
+        sys.stdout.write("not created: run again with --yes once the human has agreed to this price and to Apple's macOS licence for this use\n")
+        return 3
+
+    prune_finished(root, environ)                                     # (it removes an empty folder of the state home, so the folder is made after it)
+    folder = ensure_secret_dir(root, environ)
+    ensure_lease_dir(root)
+    rand = RANDOM(4).hex()
+    lease_id = "lease-%s" % rand
+    cid, meta = folder / (lease_id + ".cid"), folder / (lease_id + ".json")
+    now = CLOCK()
+    record: Dict[str, Any] = {
+        "id": lease_id, "provider": NS_PROVIDER, "kind": KIND_NS, "surface": args.surface, "run_id": run_id, "server_id": None, "cluster": None, "name": None,
+        "shape": shape, "minutes": minutes, "price_per_minute": NS_SHAPES[shape][1], "price_date": NS_PRICES_DATE, "estimated_eur": total, "created_at": iso(now),
+        "deadline_at": iso(now + minutes * 60), "deadline_how": "server-duration", "deleted_at": None, "ssh_user": NS_LOGIN,
+        "labels": {NS_LABEL_APP[0]: NS_LABEL_APP[1], NS_RUN_LABEL: run_id}, "known_hosts": str(_hosts_path(root, lease_id)),
+    }
+    with locked(lease_dir(root) / "budget"):                              # the record and the reservation are written before the order: a signal in the middle of `nsc create` leaves both
+        if total + spent_eur(root, run_id) > budget + 1e-9:
+            raise Stop(4, "refused: the run's budget was used up by another lease")
+        save_record(root, record)
+        _announce_created(root, record)
+    argv = ["create", "--machine_type", "macos/arm64:%s" % shape, "--selectors", NS_SELECTORS, "--duration", "%dm" % minutes, "--ephemeral", "--ssh_key", pub,
+            "--label", "%s=%s" % NS_LABEL_APP, "--label", "%s=%s" % (NS_RUN_LABEL, record["run_id"]), "--cidfile", str(cid), "--output_json_to", str(meta),
+            "--wait_timeout", NS_WAIT_TIMEOUT]
+    try:
+        try:
+            code, _out, _err = ns_run(argv, environ, NS_CREATE_TIMEOUT_S)
+            found_id = _ns_read_private(cid).strip()
+            document = _ns_json(_ns_read_private(meta))
+        finally:
+            _unlink(cid)
+            _unlink(meta)                                                 # both name the instance and its cluster: they are read once and removed
+        sid = found_id if _NS_ID_RE.fullmatch(found_id) is not None else (ns_item_id(document) if document is not None else None)
+        record["server_id"], record["cluster"] = sid, ns_cluster(document) if document is not None else None
+        if code != 0:
+            raise Stop(4, "nsc create failed (exit %d)" % code)
+        if sid is None or record["cluster"] is None:
+            raise Stop(4, "nsc create did not name the instance and its cluster")
+        _try_save(root, record)
+        alive, item = ns_describe(sid, environ)
+        if not alive or item is None or not ns_has_labels(ns_labels(item), run_id):
+            raise Stop(4, "the instance does not carry this run's two labels (app and %s): it is destroyed" % NS_RUN_LABEL)
+    except BaseException as exc:
+        gone: List[str] = []
+        try:
+            gone = ns_destroy_run(environ, run_id)
+            if record.get("server_id") and record["server_id"] not in gone:           # created by this very call, and named by its own cidfile: destroyed whatever the labels say
+                alive, _item = ns_describe(record["server_id"], environ)
+                if alive:
+                    ns_destroy_confirmed(record["server_id"], environ)
+                    gone.append(record["server_id"])
+        except BaseException as inner:
+            warn_line("THE INSTANCE MAY STILL BE RUNNING (lease %s): %s; its --duration of %d minutes ends it; check `nsc list --all --label app=deep-qa`"
+                      % (lease_id, getattr(inner, "message", type(inner).__name__), minutes))
+        _close_ns(root, record, environ, "deleted" if gone else "gone")
+        if isinstance(exc, Stop):
+            raise Stop(exc.code, "%s; %s" % (exc.message, "the instance was destroyed" if gone else "no instance of this run was found"))
+        raise
+    sys.stdout.write(json.dumps({"schema": "deep-qa/lease-created@1", "lease": lease_id, "kind": KIND_NS, "shape": shape, "deadline_at": record["deadline_at"],
+                                 "estimated_eur": record["estimated_eur"], "next": "lease.py prepare --run %s --lease %s --surface ios" % (run_id, lease_id)}, indent=2) + "\n")
+    return 0
+
+
+def _close_ns(root: Path, rec: dict, environ: Mapping[str, str], state: str) -> None:
+    """The project's side of a finished Namespace lease: the record, the ledger entry, the known-hosts files. The instance is gone before this runs."""
+    now = CLOCK()
+    rec["deleted_at"] = iso(now)
+    rec["state"] = state
+    rec["actual_eur"] = ns_actual_eur(rec, now)
+    _try_save(root, rec)
+    try:
+        log(root, rec["run_id"], "lease.deleted", rec, rec["actual_eur"])
+    except Exception as exc:
+        warn_line("the instance is destroyed, but the ledger entry was not written: %s" % getattr(exc, "message", type(exc).__name__))
+    lease_id = str(rec.get("id"))
+    if paths.ID_RE.fullmatch(lease_id) is not None and _has_root(root):
+        _unlink(_hosts_path(root, lease_id))
+        _unlink(_gateway_hosts_path(root, lease_id))
+        try:
+            folder = secret_folder(root, environ)
+            _unlink(folder / (lease_id + ".cid"))
+            _unlink(folder / (lease_id + ".json"))
+            os.rmdir(str(folder))
+        except Exception:
+            pass
+
+
+def delete_ns(root: Path, rec: dict, environ: Mapping[str, str]) -> str:
+    """Destroy a Namespace lease's instance: `nsc describe` first (both labels of this run must be on it), `nsc destroy ID --force`, then `nsc describe` must find nothing. `deleted`
+    or `gone`. Idempotent. An instance without both labels is refused (exit 4) whatever its id."""
+    if rec.get("deleted_at"):
+        return "deleted"
+    ns_prerequisites(environ)
+    sid = rec.get("server_id")
+    if sid is None:
+        done = ns_destroy_run(environ, rec["run_id"])
+        state = "deleted" if done else "gone"
+    else:
+        alive, item = ns_describe(sid, environ)
+        if alive:
+            if item is None or not ns_has_labels(ns_labels(item), rec["run_id"]):
+                raise Stop(4, "refused: that instance does not carry this run's two labels (app=%s and %s)" % (NS_LABEL_APP[1], NS_RUN_LABEL))
+            ns_destroy_confirmed(sid, environ)
+            state = "deleted"
+        else:
+            state = "gone"
+    _close_ns(root, rec, environ, state)
+    return state
+
+
+def ns_sweep(root: Path, environ: Mapping[str, str], run_id: str, delete: bool) -> dict:
+    """The instances that carry both labels of `run_id`; with `delete`, each is destroyed and confirmed gone. An instance with one label only is neither listed nor touched."""
+    ns_prerequisites(environ)
+    found = [ns_item_id(i) for i in ns_list(environ, run_id) if ns_has_labels(ns_labels(i), run_id) and ns_item_id(i) is not None]
+    result: Dict[str, Any] = {"schema": SCHEMA_SWEEP, "kind": KIND_NS, "run_id": run_id, "instances": len(found), "deleted": 0}
+    if delete:
+        result["deleted"] = len(ns_destroy_run(environ, run_id))
+        for row in load_records(root):
+            if row.get("kind") == KIND_NS and row.get("run_id") == run_id and not row.get("deleted_at"):
+                _close_ns(root, row, environ, "deleted")
+    return result
+
+
 # ---------------------------------------------------------------- prepare
 
 def _remote(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, timeout: float, what: str) -> None:
@@ -1793,6 +2533,8 @@ def cmd_prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
         raise Stop(2, "that lease belongs to another run")
     if rec.get("deleted_at"):
         raise Stop(4, "that lease is already deleted")
+    if rec.get("kind") in (KIND_APPLE, KIND_NS):
+        return cmd_prepare_mac(args, root, rec, environ)
     client, project = need_credentials(environ)
     try:
         lock = load_lock()
@@ -1826,6 +2568,129 @@ def cmd_prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str]
     rec["prepared_at"] = iso(CLOCK())
     _try_save(root, rec)
     sys.stdout.write(json.dumps({"schema": "deep-qa/lease-prepared@1", "lease": args.lease, "tools": tools, "kvm": "rw"}, indent=2) + "\n")
+    return 0
+
+
+# ---------------------------------------------------------------- prepare a Mac
+
+MAC_SCRIPT = "deep-qa/assets/lease/prepare-macos.sh"
+MAC_TOOLS = ("temurin-jdk", "maestro")
+MAC_TOOLS_TIMEOUT_S = 3600.0
+MAC_SCRIPT_TIMEOUT_S = 3600.0
+
+
+def lease_argv(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str) -> List[str]:
+    """`ssh` to a lease's machine for one command: the address for Elastic Metal and Apple silicon, the gateway hop for a Namespace Mac."""
+    if rec.get("kind") == KIND_NS:
+        return ns_inner_argv(ns_facts(rec, environ, root), command)
+    return ssh_argv(rec, environ, command, root)
+
+
+def _mac_remote(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, timeout: float, what: str, *, input: Optional[str] = None,
+                mask: Sequence[str] = ()) -> str:
+    kwargs: Dict[str, Any] = {} if input is None else {"input": input}
+    code, out, err = RUNNER(lease_argv(root, rec, environ, command), env=_ssh_env(environ), cwd=None, timeout=timeout, **kwargs)
+    if code != 0:
+        tail = err.strip()[-200:]
+        for secret in mask:
+            tail = tail.replace(secret, "<hidden>")
+        raise Stop(4, "%s failed (exit %d)%s" % (what, code, ": " + plain_text(tail, 200) if tail else ""))
+    return out
+
+
+def _gateway_step(rec: Mapping[str, Any], environ: Mapping[str, str], root: Path, command: str, what: str, *, input: Optional[str] = None, tolerate: bool = False) -> int:
+    kwargs: Dict[str, Any] = {} if input is None else {"input": input}
+    code, _out, _err = RUNNER(ns_gateway_argv(ns_facts(rec, environ, root), command), env=_ssh_env(environ), cwd=None, timeout=300.0, **kwargs)
+    if code != 0 and not tolerate:
+        raise Stop(4, "%s failed through the gateway (exit %d)" % (what, code))
+    return code
+
+
+AUTHORIZED_FILE = ".ssh/authorized_keys"       # relative to the login's home, where an ssh command starts
+AUTHORIZE_SCRIPT = ("umask 077; mkdir -p .ssh && chmod 700 .ssh && touch %(f)s && chmod 600 %(f)s "
+                    "&& IFS= read -r key && { grep -qxF -- \"$key\" %(f)s || printf '%%s\\n' \"$key\" >> %(f)s; }") % {"f": AUTHORIZED_FILE}
+
+
+AUTHORIZE_SCRIPT_COMMAND = "/bin/sh -c '%s'" % AUTHORIZE_SCRIPT.replace("'", "'\\''")
+
+
+def ns_enable_sshd(rec: Mapping[str, Any], environ: Mapping[str, str], root: Path) -> None:
+    """The gateway allows command channels only, so the Mac's own sshd is switched on through it: `launchctl enable` and `bootstrap` (an already loaded service is no failure), the
+    lease's public key appended to the login's key file (`AUTHORIZED_FILE`: folder 700, file 600), and `nc -z` on the Mac's loopback port 22 must succeed before the inner hop is tried."""
+    _gateway_step(rec, environ, root, "sudo -n launchctl enable system/com.openssh.sshd", "enabling the Mac's sshd")
+    _gateway_step(rec, environ, root, "sudo -n launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist", "starting the Mac's sshd", tolerate=True)
+    _gateway_step(rec, environ, root, AUTHORIZE_SCRIPT_COMMAND, "adding the lease key to the Mac's login", input=_ns_read_public_key(environ) + "\n")
+    deadline = CLOCK() + 120.0
+    while True:
+        code = _gateway_step(rec, environ, root, "nc -z 127.0.0.1 22", "checking the Mac's sshd", tolerate=True)
+        if code == 0:
+            return
+        if CLOCK() >= deadline:
+            raise Stop(4, "the Mac's sshd does not listen on its loopback port 22 after launchctl bootstrap")
+        SLEEP(5.0)
+
+
+def _prepare_mac(root: Path, rec: dict, args: argparse.Namespace, environ: Mapping[str, str], lock: dict, *, sudo_password: Optional[str]) -> List[str]:
+    """What `prepare` does on a Mac, once it can be reached by ssh: copy the plugin, run `prepare-macos.sh` (the sudo password, when there is one, is its first line of standard input
+    and nowhere else), then `provision.py install` of the pinned darwin-arm64 tools for the surface."""
+    skills = Path(__file__).resolve().parents[2]
+    tools = [name for name in MAC_TOOLS if args.surface in (lock["tools"].get(name) or {}).get("surfaces", [])]     # the darwin-arm64 JDK and Maestro; the rest of the surface's tools run on this machine
+    tar = ["tar", "-C", str(skills), "--exclude=__pycache__", "--exclude=evals", "--exclude=*.pyc", "-cf", "-", "deep-qa", "qa-guard"]
+    push = lease_argv(root, rec, environ, "mkdir -p %s && tar -xf - -C %s" % (REMOTE_DIR, REMOTE_DIR))
+    code, message = PUSH(tar, push, 900.0, _ssh_env(environ))
+    if code != 0:
+        raise Stop(4, "copying the plugin to the Mac failed: %s" % message)
+    script = "bash %s/%s %s" % (REMOTE_DIR, MAC_SCRIPT, "--sudo-n" if sudo_password is None else "--sudo-stdin")
+    _mac_remote(root, rec, environ, script, MAC_SCRIPT_TIMEOUT_S, "the Mac's setup script", input=None if sudo_password is None else sudo_password + "\n",
+                mask=[sudo_password] if sudo_password else [])
+    for tool in tools:
+        _mac_remote(root, rec, environ, "cd %s/deep-qa/scripts && python3 -B provision.py install --tool %s --yes" % (REMOTE_DIR, shlex.quote(tool)),
+                    MAC_TOOLS_TIMEOUT_S, "installing %s" % tool)
+    return tools
+
+
+def cmd_prepare_mac(args: argparse.Namespace, root: Path, rec: dict, environ: Mapping[str, str]) -> int:
+    """`prepare` for an Apple silicon or Namespace lease (surface `ios`). A failure deletes what can be deleted (a Namespace instance now, a Scaleway Mac at its `deletable_at`)."""
+    if args.surface != "ios":
+        raise Stop(2, "a Mac lease is prepared for the ios surface")
+    try:
+        lock = load_lock()
+    except LockError as exc:
+        raise Stop(5, "tools.lock.json: %s" % exc)
+    client: Optional[scw_api.Client] = None
+    project: Optional[str] = None
+    try:
+        if rec["kind"] == KIND_NS:
+            ns_prerequisites(environ)
+            ns_enable_sshd(rec, environ, root)
+            tools = _prepare_mac(root, rec, args, environ, lock, sudo_password=None)
+        else:
+            client, project = need_credentials(environ)
+            server = _api(lambda: client.get(_server_path(KIND_APPLE, rec["zone"], rec["server_id"])))
+            password = server.get("sudo_password")                       # read from the server object, used on standard input only, never stored
+            if not isinstance(password, str) or not password or len(password) > 200 or any(c in password for c in "\r\n\x00"):
+                raise Stop(4, "the Mac's sudo password is not usable on one line of standard input")
+            tools = _prepare_mac(root, rec, args, environ, lock, sudo_password=password)
+    except BaseException as exc:
+        if rec["kind"] == KIND_NS:
+            try:
+                delete_ns(root, rec, environ)
+                outcome = "the instance was destroyed"
+            except BaseException as inner:
+                outcome = "the instance could NOT be destroyed (%s): its --duration ends it" % getattr(inner, "message", type(inner).__name__)
+            if isinstance(exc, Stop):
+                raise Stop(exc.code, "%s; %s" % (exc.message, outcome))
+            raise
+        assert client is not None or rec["kind"] == KIND_APPLE
+        if client is None:
+            client, project = need_credentials(environ)
+        delete_or_shout(root, rec, environ, client, str(project))
+        if isinstance(exc, Stop):
+            raise _apple_failure(exc, rec)
+        raise
+    rec["prepared_at"] = iso(CLOCK())
+    _try_save(root, rec)
+    sys.stdout.write(json.dumps({"schema": "deep-qa/lease-prepared@1", "lease": rec["id"], "tools": tools, "kind": rec["kind"]}, indent=2) + "\n")
     return 0
 
 
@@ -1895,6 +2760,14 @@ def cmd_delete(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     if args.lease is not None and args.env_file:
         return _deadline_delete(args, environ)
     if args.lease is not None:
+        try:
+            stored: Optional[dict] = get_record(root, args.lease)
+        except Exception:                                    # a damaged leases.json is not a reason to stop: the key file may still speak for an Elastic Metal or Apple lease
+            stored = None
+        if stored is not None and stored.get("kind") == KIND_NS:
+            result = delete_ns(root, stored, environ)
+            sys.stdout.write(json.dumps({"lease": args.lease, "state": result}) + "\n")
+            return 0
         key_file = None
         if key_file is None and _has_root(root):
             try:
@@ -1909,6 +2782,14 @@ def cmd_delete(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
             return 0
         client, project = need_credentials(environ)
         result = delete_lease(root, rec, environ, client, project, key_file)
+        if result == "scheduled":                                                    # a Mac inside Apple's minimum: the delete is refused, the schedule stands, and the time is named
+            until = rec.get("deletable_at")
+            try:
+                until = get_record(root, args.lease).get("deletable_at") or until
+            except Exception:
+                pass
+            sys.stdout.write(json.dumps({"lease": args.lease, "state": "scheduled", "deletable_at": until}) + "\n")
+            raise Stop(4, "refused: this Mac cannot be deleted before %s (Apple's 24 hour minimum); its deletion is scheduled and its local deadline deletes it" % until)
         sys.stdout.write(json.dumps({"lease": args.lease, "state": result}) + "\n")
         return 0
     client, project = need_credentials(environ)
@@ -2028,7 +2909,7 @@ def unproven_ids(root: Path, environ: Mapping[str, str]) -> List[str]:
     now, found = CLOCK(), []
     for rec in records:
         ident = rec.get("id")
-        if rec.get("deleted_at") or not isinstance(ident, str) or paths.ID_RE.fullmatch(ident) is None:
+        if rec.get("deleted_at") or rec.get("kind") == KIND_NS or not isinstance(ident, str) or paths.ID_RE.fullmatch(ident) is None:
             continue
         key_file: Optional[Path] = None
         try:
@@ -2083,7 +2964,7 @@ def sweep_report(root: Path, environ: Mapping[str, str], client: Optional[scw_ap
     """The list of this plugin's machines that exist at Scaleway, matched with `leases.json`: `known` (a live record names it, by id or by exact name)
     or `unknown` (none does), and each one's `overdue` flag (past its deadline). `gone` lists the live records whose machine a `GET` answered 404 for
     (a list that merely lacks a machine proves nothing). Read only."""
-    effective = [_effective(root, environ, r) for r in load_records(root) if isinstance(r, dict) and not r.get("deleted_at")]
+    effective = [_effective(root, environ, r) for r in load_records(root) if isinstance(r, dict) and not r.get("deleted_at") and r.get("kind") != KIND_NS]
     records = [rec for rec, _verified in effective]
     verified_ids = {str(rec.get("id")) for rec, verified in effective if verified}
     result: Dict[str, Any] = {"schema": SCHEMA_SWEEP, "machines": [], "errors": [], "checked": False, "lost": _lost_ids(root, environ),
@@ -2132,6 +3013,12 @@ def sweep_report(root: Path, environ: Mapping[str, str], client: Optional[scw_ap
 
 
 def cmd_sweep(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    if args.kind == KIND_NS:
+        if not args.run:
+            raise Stop(2, "sweeping Namespace instances needs --run: only an instance with both labels of that run is touched")
+        cmdkit.need_run(root, args.run)
+        sys.stdout.write(json.dumps(ns_sweep(root, environ, args.run, args.delete), indent=2) + "\n")
+        return 0
     prune_finished(root, environ)
     result = sweep_report(root, environ)
     failed = False
@@ -2284,10 +3171,14 @@ def build_parser() -> argparse.ArgumentParser:
     add("offers", cmd_offers, "list the hourly offers and the one create would pick (read only)").add_argument("--zone", help="one of %s" % ", ".join(ZONES))
     p = add("create", cmd_create, "order a machine; exit 3 until --yes (the price and the SDK terms are shown first)")
     p.add_argument("--run", required=True)
-    p.add_argument("--surface", choices=SURFACES, default="android")
-    p.add_argument("--zone", help="one of %s (default: the cheapest in stock)" % ", ".join(ZONES))
+    p.add_argument("--kind", choices=(KIND_METAL, KIND_APPLE, KIND_NS), default=KIND_METAL, help="elastic-metal (Android emulator), apple-silicon (Scaleway Mac) or namespace-macos (default %s)" % KIND_METAL)
+    p.add_argument("--surface", choices=SURFACES, default=None)
+    p.add_argument("--zone", help="one of %s (an Apple silicon zone: %s); default: the cheapest in stock" % (", ".join(ZONES), ", ".join(APPLE_ZONES)))
     p.add_argument("--ttl-minutes", type=int, default=DEFAULT_TTL_MINUTES, help="the deletion deadline, %d to %d (default %d)" % (*TTL_RANGE, DEFAULT_TTL_MINUTES))
-    p.add_argument("--yes", action="store_true", help="the human agreed to the price and to the Android SDK terms")
+    p.add_argument("--type", help="apple-silicon: the Mac mini type from `stock`, for example M2-M or M4-S")
+    p.add_argument("--shape", help="namespace-macos: one of %s (default 6x14)" % ", ".join(NS_SHAPES))
+    p.add_argument("--minutes", type=int, help="namespace-macos: the server-side deadline, %d to %d" % NS_MINUTES)
+    p.add_argument("--yes", action="store_true", help="the human agreed to the price (and to the Android SDK terms, or Apple's macOS licence for a Mac)")
     p = add("status", cmd_status, "the lease records, without secrets")
     p.add_argument("--lease")
     p = add("prepare", cmd_prepare, "copy the plugin to the machine and install the surface's tools; deletes the machine when it fails")
@@ -2306,6 +3197,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes", action="store_true", help="the human checked the console")
     p = add("sweep", cmd_sweep, "list this plugin's machines at Scaleway; --delete removes the overdue ones that a record names")
     p.add_argument("--delete", action="store_true")
+    p.add_argument("--kind", choices=(KIND_METAL, KIND_NS), default=KIND_METAL, help="namespace-macos sweeps the instances of --run that carry both labels")
+    p.add_argument("--run", help="with --kind namespace-macos: the run whose instances are swept")
+    p = add("stock", cmd_stock, "read only: the Mac mini types, their stock and the price of Apple's minimum; orders nothing")
+    p.add_argument("--kind", choices=(KIND_APPLE,), default=KIND_APPLE)
+    p.add_argument("--zone", help="one of %s" % ", ".join(APPLE_ZONES))
     p = add("bookkeep", cmd_bookkeep, argparse.SUPPRESS)
     p.add_argument("--lease", required=True)
     p.add_argument("--state", choices=("deleted", "gone", "scheduled"), required=True)

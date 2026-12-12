@@ -52,12 +52,14 @@ _SCRUB_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,60}")
 LEASES_HINT = "check the provider console for running machines"
 ENV_MAC, ENV_KVM, ENV_DOCKER = "DEEP_QA_MAC_SSH", "DEEP_QA_KVM_SSH", "DOCKER_HOST"
 ENV_SCW = ("SCW_ACCESS_KEY", "SCW_SECRET_KEY")
+ENV_NSC_TOKEN = "NSC_TOKEN_FILE"
+NAMESPACE_READY = "ready"
 ENV_SCW_PROJECT, ENV_SSH_KEY = "SCW_DEFAULT_PROJECT_ID", lease.SSH_KEY_VAR
 SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": "api-qa", "mcp": "mcp-qa",
             "cli": "cli-qa", "telegram": "telegram-qa", "security-static": "security-qa", "security-dynamic": "security-qa"}
 MAX_MISSING_TOOLS = 10
 CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "gateway_isolation", "zap", "nuclei",
-             "dalfox", "egress", "mobile_toolchain", "adb", "android_sdk", "android_build", "aapt2", "maestro", "kvm", "disk", "memory", "mac_ssh", "mac_ios", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
+             "dalfox", "egress", "mobile_toolchain", "adb", "android_sdk", "android_build", "aapt2", "maestro", "kvm", "disk", "memory", "mac_ssh", "mac_ios", "namespace", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
              "leases_remote", "scrub")
 # the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
 DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
@@ -466,6 +468,21 @@ def _mac_ios_check(environ: Mapping[str, str], runner: Runner, probe: bool) -> C
     return _check("ok", "Mac ready: %d iOS runtime(s) and %d iPhone simulator(s) available" % (runtimes, iphones))
 
 
+def _namespace_check(environ: Mapping[str, str], which: Callable[[str], Optional[str]], probe: bool) -> Check:
+    """Namespace Macs (`lease.py create --kind namespace-macos`): with `--probe` only, whether `nsc` is on PATH and `NSC_TOKEN_FILE` names a readable token file (or, with no such variable, that
+    the CLI's own login is to be used). Nothing is asked of the network and a token is never read or shown."""
+    if not probe:
+        return _check("ok", "not probed (use --probe)")
+    if which("nsc") is None:
+        return _check("missing", "nsc (the Namespace CLI) not found")
+    token = _value(environ, ENV_NSC_TOKEN)
+    if not token:
+        return _check("ok", "%s: nsc found, no %s set (the CLI's own login is used)" % (NAMESPACE_READY, ENV_NSC_TOKEN))
+    if os.path.isabs(token) and os.path.isfile(token) and os.access(token, os.R_OK):
+        return _check("ok", "%s: nsc found, token file present" % NAMESPACE_READY)
+    return _check("fail", "%s names no readable file" % ENV_NSC_TOKEN)
+
+
 def _gateway_check(which: Callable[[str], Optional[str]], runner: Runner, environ: Mapping[str, str]) -> Check:
     """Whether this engine can create the internal network with an isolated gateway that every scanner joins: the sandbox's own
     probe (`sandbox.probe_gateway_isolation`), on a network named for this process and labelled `unscoped`, removed at once.
@@ -798,6 +815,7 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "memory": _memory_check(host),
         "mac_ssh": _ssh_check(ENV_MAC, environ, runner, probe),
         "mac_ios": _mac_ios_check(environ, runner, probe),
+        "namespace": _namespace_check(environ, which, probe),
         "kvm_ssh": _ssh_check(ENV_KVM, environ, runner, probe),
         "kvm_adb": _kvm_adb_check(environ, runner, probe, lock),
         "scaleway": _scaleway_check(environ),
@@ -847,12 +865,14 @@ def _android(checks: dict, configured: Callable[[str], bool]) -> dict:
     return _cap("unavailable", reason)
 
 
-def _ios(configured: Callable[[str], bool]) -> dict:
+def _ios(configured: Callable[[str], bool], namespace_ready: bool = False) -> dict:
     backends = ["static"]
     if configured("mac_ssh") and configured("mac_ios"):
         backends.append("mac-ssh")
     if configured("scaleway"):
         backends.append("mac-ssh (lease)")
+    if namespace_ready:
+        backends.append("mac-ssh (namespace lease)")
     if len(backends) > 1:
         return _cap("ok", "Mac backend available", backends)
     return _cap("limited", "iOS: static analysis only", backends)
@@ -908,7 +928,7 @@ def capabilities(checks: dict, environ: Mapping[str, str], skills_dir: Path) -> 
     caps = {
         "web": _web(checks),
         "android": _android(checks, configured),
-        "ios": _ios(configured),
+        "ios": _ios(configured, checks["namespace"]["status"] == "ok" and checks["namespace"]["detail"].startswith(NAMESPACE_READY)),
         "api": _api(checks),
         "mcp": _best_of(checks, ["node", "tools_python"]),
         "cli": _cap("ok", "docker available") if docker_ok

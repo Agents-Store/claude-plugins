@@ -11,7 +11,26 @@ session must check is at the end, and the unit tests use the documented shapes i
 The Mac is a host like the host of `remote-kvm`, with the same ssh model (`kvm.Host`): it comes from `DEEP_QA_MAC_SSH` (a name of your ssh configuration or `login@host`,
 never a bare IP address) or from a Mac lease record (`--lease ID`, reached through an alias in a run-private ssh configuration, so that no address is on a command line the guard
 reads; `down` removes that file). The same shared ssh options apply (`sshopts.py`), your configuration for `DEEP_QA_MAC_SSH` may not forward ports or run a local command, and the
-host, the address and the login are never printed, written to a file of the run or put in the ledger. The plugin does not rent, prepare or delete the Mac; `down` never deletes a leased one.
+host, the address and the login are never printed, written to a file of the run or put in the ledger. `device.py` does not rent, prepare or delete the Mac; `down` never deletes a leased one. A Mac is rented, prepared and deleted by
+`lease.py` (below).
+
+### A leased Mac
+
+A Mac for the tests comes from a lease: `lease.py create --kind namespace-macos --run "$RUN" --shape 6x14 --minutes 90` (a Namespace macOS instance, billed per minute, USD per minute 0.06 prepaid / 0.09 overage for `6x14`
+on 2026-12-12; the consent shows the total at the overage price) or `--kind apple-silicon` (a Scaleway Mac mini, with Apple's 24 hour minimum). Both are described in [leases.md](../../deep-qa/references/leases.md), with the
+deadline (the server's own `--duration` for Namespace) and the prerequisites: `nsc` on `PATH` and either `nsc login` or a token file named by `NSC_TOKEN_FILE`, made with `nsc token create --user` and instance grants.
+
+```bash
+# --yes is the human's consent to the price; delete right after the tests
+python3 skills/deep-qa/scripts/lease.py create --kind namespace-macos --run "$RUN" --shape 6x14 --minutes 90 --yes
+python3 skills/deep-qa/scripts/lease.py prepare --run "$RUN" --lease "$LEASE" --surface ios
+python3 skills/mobile-qa/scripts/device.py up --run "$RUN" --backend mac-ssh --lease "$LEASE"
+python3 skills/deep-qa/scripts/lease.py delete --lease "$LEASE"
+```
+
+`prepare` runs `assets/lease/prepare-macos.sh`: the Xcode licence and first launch (`sudo -n` on a Namespace Mac; a Scaleway Mac's password goes to `sudo -S` on standard input only), and `xcodebuild -downloadPlatform iOS` **unless an iOS
+runtime is present** (it says so when it skips), then the pinned darwin-arm64 JDK and Maestro. A Namespace Mac is reached through its gateway: a `ProxyCommand` hop that `kvm.Host` carries in the run-private ssh configuration (`HostKeyAlias`,
+`ProxyCommand`; the instance id, the cluster and every path are validated), and the simulator's `-R` tunnel goes through the Mac's own sshd behind it. Namespace bills per minute; make sure your use fits Apple's macOS licence.
 
 The login shell of a Mac is zsh, where an unquoted `$VAR` is not split into words. So nothing relies on word splitting:
 
@@ -116,7 +135,7 @@ python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsf --run "$RUN" --ipa .deep-qa
   unpacked) and, when the scope names an iOS app, be that app (exit 4 otherwise). MobSF's static analysis of an `.ipa` runs on Linux in the offline container; whether it accepts a simulator build is
   UNVERIFIED.
 
-## Unverified: the first live session (plan 4 task 16)
+## The first live session (plan 4 task 16)
 
 Each item is a named live check; the code carries the documented behaviour and the fallback in the second column.
 

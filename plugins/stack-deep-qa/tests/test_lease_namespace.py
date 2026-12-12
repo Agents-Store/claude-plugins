@@ -1,0 +1,512 @@
+"""Plan 4 task 16: the `namespace-macos` lease kind of `lease.py`. No test creates, changes or destroys a real instance: the `nsc` command line is a fake (`scw_fake.FakeNsc`),
+and so are ssh, the tar copy, the clock and the ledger's process (as in `test_lease.py`)."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import sys
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
+import kvm
+import lease
+import macssh
+import scw_api  # noqa: F401
+import state
+from scw_fake import RUN, FakeNsc, FakeRunner
+from test_lease import PUBKEY, SCOPE, Base, START
+
+INSTANCE = "xx0000000001"
+LABELS = {"app": "deep-qa", "deepqa-run": None}
+
+
+class Dispatch:
+    """`nsc` goes to the fake CLI, everything else (ssh, systemd-run, ...) to the ordinary fake runner; the attributes of the latter stay reachable."""
+
+    def __init__(self, nsc: FakeNsc, other: FakeRunner) -> None:
+        self.nsc, self.other = nsc, other
+
+    def __call__(self, argv, **kw):
+        return (self.nsc if list(argv)[0] == "nsc" else self.other)(argv, **kw)
+
+    def __getattr__(self, name):
+        return getattr(self.other, name)
+
+
+class NsBase(Base):
+    def setUp(self):
+        super().setUp()
+        self.nsc = FakeNsc()
+        self.runner = Dispatch(self.nsc, self.runner)
+        token = self.keys / "nsc-token.json"
+        token.write_text("{}")
+        self.token_path = str(token)
+        self.environ["NSC_TOKEN_FILE"] = self.token_path
+        patcher = mock.patch.object(lease, "WHICH", lambda name, path=None: "/usr/bin/" + name)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def order(self, *extra, ok=True, minutes="60", shape="6x14"):
+        code, out, err = self.lease("create", "--kind", "namespace-macos", "--run", self.run_id, "--shape", shape, "--minutes", minutes, "--yes", *extra)
+        if ok:
+            self.assertEqual(code, 0, err + out)
+        return code, out, err
+
+    def nsc_calls(self, verb=None):
+        return [c for c in self.nsc.calls if verb is None or c[1] == verb]
+
+    def prepared(self):
+        self.order()
+        code, out, err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "ios")
+        self.assertEqual(code, 0, err + out)
+
+
+class Create(NsBase):
+    def test_the_consent_shows_the_shape_the_minutes_and_the_total_at_the_overage_price(self):
+        code, out, err = self.lease("create", "--kind", "namespace-macos", "--run", self.run_id, "--shape", "6x14", "--minutes", "90")
+        self.assertEqual(code, 3, err)
+        self.assertIn("6x14", out)
+        self.assertIn("90 minutes", out)
+        self.assertIn("USD 8.10", out)                                                               # 90 minutes at 0.09
+        self.assertIn("overage 0.0900", out)
+        self.assertIn("prepaid 0.0600", out)
+        self.assertIn("2026-12-12", out)                                                             # the date of the price table
+        self.assertIn("Namespace bills per minute; make sure your use fits Apple's macOS licence.", out)
+        self.assertEqual(self.nsc.calls, [])                                                         # nothing is asked of Namespace before the consent
+        self.assertFalse((self.root / ".deep-qa/leases.json").exists())
+
+    def test_the_price_table_is_the_documented_one(self):
+        self.assertEqual(lease.NS_SHAPES, {"4x7": (0.04, 0.06), "6x14": (0.06, 0.09), "6x28": (0.075, 0.1125), "12x28": (0.12, 0.18)})
+        self.assertEqual(lease.ns_total_eur("12x28", 10), 1.8)
+        self.assertEqual(lease.ns_total_eur("6x28", 100), 11.25)
+
+    def test_minutes_are_bounded_10_to_180_and_the_shape_is_one_of_the_table(self):
+        for minutes in ("9", "181", "0", "-5"):
+            self.assertEqual(self.lease("create", "--kind", "namespace-macos", "--run", self.run_id, "--minutes", minutes, "--yes")[0], 2, minutes)
+        self.assertEqual(self.lease("create", "--kind", "namespace-macos", "--run", self.run_id, "--yes")[0], 2)                  # --minutes is needed
+        self.assertEqual(self.lease("create", "--kind", "namespace-macos", "--run", self.run_id, "--shape", "99x99", "--minutes", "30", "--yes")[0], 2)
+        self.assertEqual(self.nsc.calls, [])
+        for minutes in ("10", "180"):
+            self.assertEqual(self.lease("create", "--kind", "namespace-macos", "--run", self.run_id, "--minutes", minutes)[0], 3, minutes)
+
+    def test_the_budget_counts_usd_as_eur_at_the_overage_price(self):
+        low = make_project(self, {".deep-qa/scope.yml": SCOPE % "5.00"})
+        run = state.new_run(low, "standard")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = lease.main(["--root", str(low), "create", "--kind", "namespace-macos", "--run", run, "--shape", "6x14", "--minutes", "60", "--yes"], self.environ)
+        self.assertEqual(code, 4, err.getvalue())                                                    # 60 minutes is 5.40
+        self.assertIn("lease_budget_eur", err.getvalue())
+        self.assertEqual(self.nsc.calls, [])
+
+    def test_the_create_call_is_exactly_the_ruled_one(self):
+        self.order(minutes="75")
+        create, = self.nsc_calls("create")
+        words = create[2:]
+        flag = lambda name: words[words.index(name) + 1]
+        self.assertEqual(flag("--machine_type"), "macos/arm64:6x14")
+        self.assertEqual(flag("--selectors"), "macos.version=26.x,image.with=xcode-26")
+        self.assertEqual(flag("--duration"), "75m")                                                  # the server-side deadline
+        self.assertIn("--ephemeral", words)
+        self.assertEqual(flag("--ssh_key"), PUBKEY)                                                  # the lease key's PUBLIC half
+        self.assertEqual(flag("--wait_timeout"), "12m")
+        self.assertEqual([words[i + 1] for i in range(len(words)) if words[i] == "--label"], ["app=deep-qa", "deepqa-run=%s" % self.run_id])
+        self.assertTrue(flag("--cidfile").startswith(str(self.state_home)))                          # both private files live in the state home, never in the project
+        self.assertTrue(flag("--output_json_to").startswith(str(self.state_home)))
+        self.assertFalse(os.path.exists(flag("--cidfile")) or os.path.exists(flag("--output_json_to")))      # read once, then removed: they name the instance and its cluster
+
+    def test_the_token_file_is_passed_by_path_only_and_nothing_else_of_the_environment(self):
+        self.order()
+        for env in self.nsc.envs:
+            self.assertEqual(env["NSC_TOKEN_FILE"], self.token_path)
+            self.assertLessEqual(set(env), set(lease._NS_ENV_KEYS))
+            self.assertNotIn("SCW_SECRET_KEY", env)
+        code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertNotIn(self.token_path, out + err)
+
+    def test_the_record_holds_the_instance_the_cluster_and_the_server_side_deadline(self):
+        self.order(minutes="90")
+        rec = self.record()
+        self.assertEqual((rec["kind"], rec["provider"]), ("namespace-macos", "namespace"))
+        self.assertIn(rec["server_id"], self.nsc.instances)
+        self.assertRegex(rec["server_id"], r"^[a-z0-9]{6,40}$")
+        self.assertEqual(rec["cluster"], "iad3-a")                                                   # the first label of ingress_domain
+        self.assertEqual(rec["deadline_at"], lease.iso(START + 90 * 60))
+        self.assertEqual(rec["deadline_how"], "server-duration")
+        self.assertEqual(rec["labels"], {"app": "deep-qa", "deepqa-run": self.run_id})
+        self.assertEqual(rec["estimated_eur"], 8.1)
+        self.assertEqual(self.runner.of("systemd-run"), [])                                          # no local timer: the server's --duration is the deadline
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(lease.spent_eur(self.root, self.run_id), 8.1)
+        self.assertEqual([e["event"] for e in self.ledger_entries() if e["event"].startswith("lease.")], ["lease.created"])
+        shown = self.lease("status")[1]
+        self.assertNotIn("iad3-a", shown)                                                            # the cluster is host data: status never prints it
+
+    def test_the_record_and_the_reservation_are_written_before_nsc_create_runs(self):
+        seen = {}
+        real = self.nsc.__call__
+
+        def spy(argv, **kw):
+            if argv[1] == "create":
+                seen["record"] = [r for r in json.loads((self.root / ".deep-qa/leases.json").read_text())]
+                seen["ledger"] = [e["event"] for e in self.ledger_entries() if e["event"].startswith("lease.")]
+            return real(argv, **kw)
+        self.runner.nsc = mock.Mock(side_effect=spy)
+        self.order()
+        self.assertEqual(len(seen["record"]), 1)
+        self.assertIsNone(seen["record"][0]["server_id"])
+        self.assertEqual(seen["ledger"], ["lease.created"])
+
+    def test_a_failed_create_destroys_what_carries_both_labels_and_nothing_else(self):
+        foreign = self.nsc.add({"app": "other"})                                                     # somebody else's instance
+        half = self.nsc.add({"app": "deep-qa"})                                                      # ours by one label only: not this run's
+        self.nsc.create_code = 1
+        code, _out, err = self.order(ok=False)
+        self.assertEqual(code, 4)
+        self.assertIn("nsc create failed", err)
+        self.assertIn("destroyed", err)
+        self.assertEqual(set(self.nsc.instances), {foreign, half})                                   # the half-created instance went, the others stay
+        destroyed = [c[2] for c in self.nsc_calls("destroy")]
+        self.assertEqual(len(destroyed), 1)
+        self.assertNotIn(foreign, destroyed + [half])
+        self.assertIsNotNone(self.record()["deleted_at"])
+
+    def test_an_instance_without_both_labels_is_destroyed_by_the_create_that_made_it_and_refused_otherwise(self):
+        self.nsc.drop_labels = True
+        code, _out, err = self.order(ok=False)
+        self.assertEqual(code, 4)
+        self.assertIn("two labels", err)
+        self.assertEqual(self.nsc.instances, {})                                                     # it was made by this very call, and is destroyed
+
+    def test_all_three_label_spellings_of_the_cli_are_read(self):
+        for style in ("list", "dict", "strings"):
+            self.nsc.label_style = style
+            item = self.nsc._view(self.nsc.add({"app": "deep-qa", "deepqa-run": RUN}))
+            self.assertEqual(lease.ns_labels(item), {"app": "deep-qa", "deepqa-run": RUN}, style)
+            self.assertTrue(lease.ns_has_labels(lease.ns_labels(item), RUN))
+            self.assertFalse(lease.ns_has_labels(lease.ns_labels(item), "20261210-000000-ffff"))
+
+    def test_prerequisites_nsc_on_path_and_a_readable_token_file(self):
+        with mock.patch.object(lease, "WHICH", lambda name, path=None: None):
+            code, _out, err = self.lease("create", "--kind", "namespace-macos", "--run", self.run_id, "--minutes", "30", "--yes")
+        self.assertEqual(code, 4)
+        self.assertIn("nsc", err)
+        env = dict(self.environ, NSC_TOKEN_FILE=str(self.keys / "no-such-token"))
+        code, _out, err = self.lease("create", "--kind", "namespace-macos", "--run", self.run_id, "--minutes", "30", "--yes", environ=env)
+        self.assertEqual(code, 4)
+        self.assertIn("NSC_TOKEN_FILE", err)
+        self.assertNotIn("no-such-token", err)
+        self.assertEqual(self.nsc.calls, [])
+
+    def test_a_namespace_lease_serves_the_ios_surface_only(self):
+        code, _out, err = self.lease("create", "--kind", "namespace-macos", "--run", self.run_id, "--surface", "android", "--minutes", "30", "--yes")
+        self.assertEqual(code, 2, err)
+
+
+class Delete(NsBase):
+    def test_delete_is_nsc_destroy_and_describe_must_find_nothing(self):
+        self.order()
+        sid = self.record()["server_id"]
+        code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["state"], "deleted")
+        verbs = [c[1] for c in self.nsc.calls]
+        self.assertEqual(verbs[-3:], ["describe", "destroy", "describe"])                            # looked at first, destroyed, then asked again
+        self.assertEqual(self.nsc_calls("destroy")[0][2:], [sid, "--force"])
+        self.assertEqual(self.nsc.instances, {})
+        rec = self.record()
+        self.assertIsNotNone(rec["deleted_at"])
+        self.assertEqual(rec["state"], "deleted")
+        self.assertEqual(rec["actual_eur"], 0.09)                                                    # a started minute at least (the fake clock did not move)
+        self.assertEqual(self.ledger_entries("lease.deleted")[0]["eur"], rec["actual_eur"])
+
+    def test_the_actual_cost_is_the_started_minutes_at_the_overage_price_capped_by_duration(self):
+        self.order(minutes="30")
+        self.clock.now_s += 10 * 60 + 1
+        self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(self.record()["actual_eur"], round(11 * 0.09, 4))
+        self.assertEqual(lease.ns_actual_eur({"created_at": lease.iso(START), "minutes": 30, "price_per_minute": 0.09}, START + 3 * 3600), 2.7)
+
+    def test_an_instance_that_is_gone_is_closed_without_a_destroy(self):
+        self.order()
+        self.nsc.instances.clear()                                                                   # its --duration ended it
+        code, out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["state"], "gone")
+        self.assertEqual(self.nsc_calls("destroy"), [])
+
+    def test_an_instance_that_survives_destroy_is_an_error_and_the_record_stays_open(self):
+        self.order()
+        self.nsc.destroy_stays = True
+        code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 4)
+        self.assertIn("still shows in nsc describe", err)
+        self.assertIsNone(self.record()["deleted_at"])
+        self.assertEqual(len(self.nsc_calls("describe")), 2 + lease.NS_DESTROY_POLLS)                 # the create's own look, the delete's look, then the bounded polls
+
+    def test_delete_refuses_an_instance_that_lost_a_label(self):
+        self.order()
+        sid = self.record()["server_id"]
+        self.nsc.instances[sid]["labels"].pop("deepqa-run")
+        code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 4)
+        self.assertIn("two labels", err)
+        self.assertEqual(self.nsc_calls("destroy"), [])
+        self.assertIn(sid, self.nsc.instances)
+
+    def test_delete_twice_is_quiet(self):
+        self.order()
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        calls = len(self.nsc.calls)
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        self.assertEqual(len(self.nsc.calls), calls)
+
+    def test_a_describe_that_fails_for_another_reason_is_not_a_proof_of_absence(self):
+        self.order()
+        self.nsc.describe_code = 1                                                                   # not a not-found answer: an expired token, a network error
+        code, _out, err = self.lease("delete", "--lease", "lease-1a2b3c4d")
+        self.assertEqual(code, 4)
+        self.assertIn("nsc describe failed", err)
+        self.assertIsNone(self.record()["deleted_at"])
+        self.assertEqual(self.nsc_calls("destroy"), [])
+
+    def test_files_of_the_hop_go_with_the_lease(self):
+        self.prepared()
+        gateway = self.root / ".deep-qa/leases/lease-1a2b3c4d.gateway_known_hosts"
+        gateway.write_text("x")
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        self.assertFalse(gateway.exists())
+
+
+class Sweep(NsBase):
+    def test_sweep_destroys_only_instances_with_both_labels_of_this_run(self):
+        self.order()
+        mine = self.record()["server_id"]
+        other_run = self.nsc.add({"app": "deep-qa", "deepqa-run": "20260101-000000-aaaa"})
+        half = self.nsc.add({"deepqa-run": self.run_id})
+        foreign = self.nsc.add({"team": "somebody-else"})
+        code, out, err = self.lease("sweep", "--kind", "namespace-macos", "--run", self.run_id)
+        self.assertEqual((code, json.loads(out)["instances"], json.loads(out)["deleted"]), (0, 1, 0), err)          # listing destroys nothing
+        self.assertEqual(self.nsc_calls("destroy"), [])
+        code, out, err = self.lease("sweep", "--kind", "namespace-macos", "--run", self.run_id, "--delete")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["deleted"], 1)
+        self.assertEqual(set(self.nsc.instances), {other_run, half, foreign})
+        self.assertNotIn(mine, self.nsc.instances)
+        self.assertIsNotNone(self.record()["deleted_at"])
+
+    def test_sweep_needs_a_run_and_never_lists_everything(self):
+        self.assertEqual(self.lease("sweep", "--kind", "namespace-macos")[0], 2)
+        self.assertEqual(self.lease("sweep", "--kind", "namespace-macos", "--run", "not-a-run")[0], 2)
+
+    def test_the_list_call_names_both_labels(self):
+        self.lease("sweep", "--kind", "namespace-macos", "--run", self.run_id)
+        call, = self.nsc_calls("list")
+        self.assertEqual(call[2:], ["--all", "--label", "app=deep-qa", "--label", "deepqa-run=%s" % self.run_id, "-o", "json"])
+
+    def test_a_list_that_fails_is_an_error_not_an_empty_answer(self):
+        self.nsc.list_code = 1
+        self.assertEqual(self.lease("sweep", "--kind", "namespace-macos", "--run", self.run_id, "--delete")[0], 4)
+
+    def test_the_scaleway_sweep_never_sees_a_namespace_record(self):
+        self.order()
+        code, out, _err = self.lease("sweep")
+        self.assertEqual(json.loads(out)["machines"], [])
+        self.assertEqual(json.loads(out)["unproven"], [])
+
+
+class Hop(NsBase):
+    FACTS = {"id": INSTANCE, "cluster": "iad3-a", "key": "/keys/id_demo", "gateway_known_hosts": "/p/.deep-qa/leases/l.gateway_known_hosts",
+             "known_hosts": "/p/.deep-qa/leases/l.known_hosts", "user": "runner", "alias": "deepqa-lease-lease-1a2b3c4d"}
+
+    def test_the_proxy_command_is_the_ruled_one(self):
+        command = lease.ns_proxy_command(self.FACTS)
+        words = command.split(" ")
+        self.assertEqual(words[:4], ["ssh", "-F", "/dev/null", "-i"])
+        for part in ("-o IdentitiesOnly=yes", "-o IdentityAgent=none", "-o BatchMode=yes", "-o UserKnownHostsFile=/p/.deep-qa/leases/l.gateway_known_hosts",
+                     "-o StrictHostKeyChecking=accept-new"):
+            self.assertIn(part, command)
+        self.assertTrue(command.endswith(" nc 127.0.0.1 22"))
+        self.assertIn(" -- " + INSTANCE + "@ssh.iad3-a.namespace.so ", command)                        # the gateway is `<id>@ssh.<cluster>.namespace.so`
+        self.assertIn("ClearAllForwardings=yes", command)                                            # the shared safe options
+        self.assertNotIn("%", command)
+
+    def test_every_part_is_validated(self):
+        for field, value in (("id", "UPPER123"), ("id", "ab"), ("id", "a" * 41), ("id", "ab cdef"), ("id", "abc;rm1"), ("id", "abc$(x)1"), ("cluster", "iad3_a"), ("cluster", "a"),
+                             ("cluster", "iad3-a.evil.test"), ("cluster", "iad3 a"), ("cluster", "x" * 41)):
+            with self.assertRaises(lease.Stop, msg=(field, value)):
+                lease.ns_proxy_command({**self.FACTS, field: value})
+        for field in ("key", "gateway_known_hosts", "known_hosts"):
+            for bad in ("/p/with space/k", "/p/with'quote", '/p/with"dq', "/p/with\nnl", "/p/with\tnl", "/p/100%/k", "/p/$HOME/k", "/p/a;b", "/p/`x`", "relative/path", "/p/\\x"):
+                with self.assertRaises(lease.Stop, msg=(field, bad)):
+                    lease.ns_proxy_command({**self.FACTS, field: bad})
+        with self.assertRaises(lease.Stop):
+            lease.ns_gateway_argv({**self.FACTS, "id": "bad id"}, "true")
+
+    def test_the_record_of_an_instance_is_validated_when_it_is_read(self):
+        self.order()
+        rows = json.loads((self.root / ".deep-qa/leases.json").read_text())
+        for field, value in (("server_id", "Bad;Id"), ("cluster", "evil.test/x"), ("server_id", "ab")):
+            rows[0][field] = value
+            (self.root / ".deep-qa/leases.json").write_text(json.dumps(rows))
+            with self.assertRaises(lease.Stop, msg=field):
+                lease.get_record(self.root, "lease-1a2b3c4d")
+            rows = json.loads(json.dumps(rows))
+            rows[0]["server_id"], rows[0]["cluster"] = INSTANCE, "iad3-a"
+
+    def test_the_inner_hop_uses_runner_the_alias_key_and_its_own_known_hosts(self):
+        argv = lease.ns_inner_argv(self.FACTS, "true")
+        self.assertEqual(argv[0], "ssh")
+        self.assertIn("HostKeyAlias=deepqa-lease-lease-1a2b3c4d", argv)
+        self.assertEqual(argv[argv.index("-l") + 1], "runner")
+        self.assertIn("UserKnownHostsFile=/p/.deep-qa/leases/l.known_hosts", argv)
+        self.assertEqual(argv[argv.index("-i") + 1], "/keys/id_demo")
+        self.assertIn("ProxyCommand=" + lease.ns_proxy_command(self.FACTS), argv)
+        self.assertEqual(argv[-3:], ["--", "127.0.0.1", "true"])
+        self.assertEqual(argv[1:3], ["-F", "/dev/null"])
+
+    def test_the_gateway_call_is_a_plain_command_channel(self):
+        argv = lease.ns_gateway_argv(self.FACTS, "nc -z 127.0.0.1 22")
+        self.assertEqual(argv[-3:], ["--", "ssh.iad3-a.namespace.so", "nc -z 127.0.0.1 22"])
+        self.assertEqual(argv[argv.index("-l") + 1], INSTANCE)
+        self.assertNotIn("-L", argv)
+        self.assertNotIn("-R", argv)
+        self.assertNotIn("-W", argv)
+
+
+class Prepare(NsBase):
+    def test_prepare_goes_through_the_gateway_first_then_the_inner_hop(self):
+        self.prepared()
+        ssh = [a for a in self.runner.calls if a[0] == "ssh"]
+        gateway = [a for a in ssh if a[-2] == "ssh.iad3-a.namespace.so"]
+        commands = [a[-1] for a in gateway]
+        self.assertEqual(commands[0], "sudo -n launchctl enable system/com.openssh.sshd")
+        self.assertEqual(commands[1], "sudo -n launchctl bootstrap system /System/Library/LaunchDaemons/ssh.plist")
+        self.assertIn(lease.AUTHORIZED_FILE, commands[2])
+        self.assertIn("chmod 700", commands[2])
+        self.assertIn("chmod 600", commands[2])
+        self.assertEqual(commands[3], "nc -z 127.0.0.1 22")
+        inner = [a for a in ssh if a[-2] == "127.0.0.1"]
+        self.assertTrue(inner)
+        self.assertLess(self.runner.calls.index(gateway[-1]), self.runner.calls.index(inner[0]))     # the sshd is checked before the inner hop is tried
+        script = [a for a in inner if "prepare-macos.sh" in a[-1]]
+        self.assertEqual(len(script), 1)
+        self.assertTrue(script[0][-1].endswith("--sudo-n"))                                          # no password on a Namespace Mac
+        tools = [a[-1] for a in inner if "provision.py install" in a[-1]]
+        self.assertEqual(len(tools), 2, tools)                                                       # the darwin-arm64 JDK and Maestro, nothing else (jadx and mitmproxy run on this machine)
+        self.assertTrue("--tool temurin-jdk" in tools[0] and "--tool maestro" in tools[1], tools)
+        self.assertIn("prepared_at", self.record())
+
+    def test_the_lease_public_key_goes_on_standard_input_of_the_authorize_step(self):
+        self.prepared()
+        index = next(i for i, a in enumerate(self.runner.calls) if a[0] == "ssh" and lease.AUTHORIZED_FILE in a[-1])
+        self.assertEqual(self.runner.inputs[index], PUBKEY + "\n")
+        self.assertNotIn(PUBKEY, " ".join(self.runner.calls[index]))
+
+    def test_an_already_loaded_sshd_is_no_failure_but_a_dead_one_is(self):
+        self.runner.fail(lambda a: a[0] == "ssh" and "launchctl bootstrap" in a[-1], [37])           # "already loaded" style exit
+        self.order()
+        self.assertEqual(self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "ios")[0], 0)
+
+    def test_a_failed_prepare_destroys_the_instance(self):
+        self.order()
+        self.runner.fail(lambda a: a[0] == "ssh" and a[-1] == "nc -z 127.0.0.1 22", [1])
+        code, _out, err = self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "ios")
+        self.assertEqual(code, 4)
+        self.assertIn("instance was destroyed", err)
+        self.assertEqual(self.nsc.instances, {})
+        self.assertIsNotNone(self.record()["deleted_at"])
+
+    def test_prepare_refuses_the_android_surface_and_another_runs_lease(self):
+        self.order()
+        self.assertEqual(self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "android")[0], 2)
+        other = state.new_run(self.root, "standard")
+        self.assertEqual(self.lease("prepare", "--run", other, "--lease", "lease-1a2b3c4d", "--surface", "ios")[0], 2)
+        self.assertEqual(len(self.nsc.instances), 1)
+
+
+class HostModel(NsBase):
+    def host(self):
+        self.prepared()
+        return macssh.host_from_lease(self.root, self.run_id, "lease-1a2b3c4d", self.environ)
+
+    def test_the_alias_config_carries_the_proxy_command_and_the_host_key_alias(self):
+        host = self.host()
+        config = host.alias_config()
+        self.assertIn("Host deepqa-lease-lease-1a2b3c4d", config)
+        self.assertIn("    HostKeyAlias deepqa-lease-lease-1a2b3c4d", config)
+        self.assertIn("    User runner", config)
+        proxy = [l for l in config.splitlines() if l.strip().startswith("ProxyCommand ")]
+        self.assertEqual(len(proxy), 1)
+        self.assertIn("nc 127.0.0.1 22", proxy[0])
+        self.assertIn("-i %s " % self.environ["DEEP_QA_SSH_KEY"], proxy[0])
+        self.assertIn("    UserKnownHostsFile %s" % (self.root / ".deep-qa/leases/lease-1a2b3c4d.known_hosts"), config)         # the inner hop's own file
+        self.assertIn(".gateway_known_hosts", proxy[0])
+        self.assertEqual(host.target, kvm.LOOPBACK)
+
+    def test_a_host_without_a_gateway_has_no_such_lines(self):
+        self.assertEqual(kvm.Host("lease", "lease-x", [], "192.0.2.1", {"user": "u", "key": "/k", "known_hosts": "/h"}).alias_extra(), [])
+
+    def test_a_gateway_host_is_reached_through_its_configuration_only(self):
+        host = self.host()
+        with self.assertRaises(lease.Stop):
+            host.command("true")                                                                      # `ssh 127.0.0.1` would reach this machine's own sshd
+        with self.assertRaises(lease.Stop):
+            host.tunnel([3000], adb=False)
+        with self.assertRaises(lease.Stop):
+            host.tunnel([3000], adb=True, config="/c")
+        words = host.alias_command("/c", "true")
+        self.assertEqual(words, ["ssh", "-F", "/c", "--", "deepqa-lease-lease-1a2b3c4d", "true"])
+
+    def test_the_tunnel_goes_through_the_alias_and_is_ours(self):
+        host = self.host()
+        words = host.tunnel([3000, 3001], adb=False, config="/c")
+        self.assertEqual(words[:3], ["ssh", "-F", "/c"])
+        self.assertIn("-N", words)
+        self.assertIn("ExitOnForwardFailure=yes", words)
+        self.assertIn("ClearAllForwardings=no", words)                                                # the configuration's own `yes` would clear the -R
+        self.assertEqual([words[i + 1] for i in range(len(words)) if words[i] == "-R"], [kvm.forward(3000), kvm.forward(3001)])
+        self.assertNotIn("-L", words)
+        self.assertEqual(words[-2:], ["--", "deepqa-lease-lease-1a2b3c4d"])
+        self.assertTrue(macssh.is_our_tunnel(words))
+
+    def test_an_unprepared_or_deleted_or_foreign_lease_gives_no_host(self):
+        self.order()
+        with self.assertRaises(lease.Stop):
+            macssh.host_from_lease(self.root, self.run_id, "lease-1a2b3c4d", self.environ)
+        self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "ios")
+        with self.assertRaises(lease.Stop):
+            macssh.host_from_lease(self.root, "20261210-999999-ffff", "lease-1a2b3c4d", self.environ)
+        self.lease("delete", "--lease", "lease-1a2b3c4d")
+        with self.assertRaises(lease.Stop):
+            macssh.host_from_lease(self.root, self.run_id, "lease-1a2b3c4d", self.environ)
+
+    def test_a_path_that_cannot_be_put_into_the_proxy_command_is_refused_when_the_host_is_built(self):
+        self.order()
+        self.lease("prepare", "--run", self.run_id, "--lease", "lease-1a2b3c4d", "--surface", "ios")
+        env = dict(self.environ, DEEP_QA_SSH_KEY=str(self.keys / "id demo"))                           # a blank in the key's path
+        with self.assertRaises(lease.Stop):
+            macssh.host_from_lease(self.root, self.run_id, "lease-1a2b3c4d", env)
+
+
+class Doctor(unittest.TestCase):
+    def check(self, environ, which, probe):
+        import doctor
+        return doctor._namespace_check(environ, which, probe)
+
+    def test_without_probe_nothing_is_looked_at(self):
+        self.assertEqual(self.check({}, lambda n: None, False)["detail"], "not probed (use --probe)")
+
+    def test_with_probe_nsc_and_a_token_file_are_reported_and_a_token_never(self):
+        token = make_project(self, {"t.json": "SECRET-TOKEN-VALUE-0001"}) / "t.json"
+        row = self.check({"NSC_TOKEN_FILE": str(token)}, lambda n: "/x/nsc", True)
+        self.assertEqual(row["status"], "ok")
+        self.assertIn("token file present", row["detail"])
+        self.assertNotIn("SECRET-TOKEN-VALUE-0001", json.dumps(row))
+        self.assertNotIn(str(token), json.dumps(row))
+        self.assertEqual(self.check({}, lambda n: None, True)["status"], "missing")
+        self.assertEqual(self.check({"NSC_TOKEN_FILE": "/no/such/file"}, lambda n: "/x/nsc", True)["status"], "fail")
+        self.assertIn("login", self.check({}, lambda n: "/x/nsc", True)["detail"])

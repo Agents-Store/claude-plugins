@@ -265,12 +265,16 @@ class Host:
     """How to reach the host: the ssh options, the login/key words and the target. Built from `DEEP_QA_KVM_SSH` or from a lease record; the
     target is only ever put in an argv, after `--`."""
 
-    def __init__(self, source: str, lease_id: Optional[str], options: List[str], target: str, facts: Optional[Mapping[str, str]] = None) -> None:
+    def __init__(self, source: str, lease_id: Optional[str], options: List[str], target: str, facts: Optional[Mapping[str, str]] = None,
+                 gateway: Optional[Mapping[str, str]] = None) -> None:
         self.source, self.lease_id, self.options, self.target = source, lease_id, options, target
         self.facts = dict(facts) if facts else None            # a lease's login, key and known-hosts file, for `alias_config`: never printed or written outside a private folder
+        self.gateway = dict(gateway) if gateway else None      # a Namespace Mac: the facts of its gateway hop (`lease.ns_facts`); such a host is reached through its alias configuration only
 
     def command(self, remote: str) -> List[str]:
         """A command-only call: whatever forward the user's ssh configuration holds is cleared, so only the tunnel opens ports."""
+        if self.gateway is not None:
+            raise Stop(4, "a Mac behind a gateway is reached through its ssh configuration (the alias of its lease), never by an address on a command line")
         return ["ssh"] + self.options + ["-o", sshopts.CLEAR_FORWARDINGS, "--", self.target, remote]
 
     @property
@@ -296,9 +300,12 @@ class Host:
         return "\n".join(lines) + "\n"
 
     def alias_extra(self) -> List[str]:
-        """Further lines of the alias block, each one validated by the subclass that adds it: none here. A Mac that is reached through a gateway needs a `ProxyCommand` line, and this is where
-        a Mac lease's host adds it (plan 4, Task 16); nothing in `Host` reads or writes one."""
-        return []
+        """Further lines of the alias block: none for a host that is reached directly. A Mac behind the Namespace gateway gets the `HostKeyAlias` of its lease (the inner sshd's key is kept
+        under that name) and the `ProxyCommand` of the hop, built and validated by `lease.ns_proxy_command` (the instance id, the cluster and every path are checked there, and a `%`, quote,
+        blank or control character in a path is refused)."""
+        if self.gateway is None or self.alias is None:
+            return []
+        return ["HostKeyAlias %s" % self.alias, "ProxyCommand %s" % lease.ns_proxy_command(self.gateway)]
 
     def alias_command(self, config: str, remote: str) -> List[str]:
         """`ssh -F <config> -- <alias> <remote>`: a command-only call to a lease's machine whose command line holds neither its address nor its login."""
@@ -319,11 +326,17 @@ class Host:
             index += 1
         return ["ssh", "-G"] + options + ["--", self.target]
 
-    def tunnel(self, ports: Sequence[int], adb: bool = True) -> List[str]:
-        """The one `ssh -N`: this machine's adb port to the host's (`adb`, remote-kvm) and one `-R` per published sandbox port. A Mac has no adb server: `adb=False` keeps the `-R` forwards alone."""
+    def tunnel(self, ports: Sequence[int], adb: bool = True, config: Optional[str] = None) -> List[str]:
+        """The one `ssh -N`: this machine's adb port to the host's (`adb`, remote-kvm) and one `-R` per published sandbox port. A Mac has no adb server: `adb=False` keeps the `-R` forwards alone.
+        A Mac behind a gateway is reached through the alias of its run-private ssh configuration (`config`): the configuration clears every forward, so the tunnel turns that off for itself
+        (`ClearAllForwardings=no` on the command line wins), and the `-R` goes through the Mac's own sshd, which the gateway's command channel leads to."""
         forwards: List[str] = ["-L", forward(ADB_PORT)] if adb else []
         for port in ports:
             forwards += ["-R", forward(port)]
+        if self.gateway is not None:
+            if adb or config is None or self.alias is None:
+                raise Stop(4, "a Mac behind a gateway is reached through its ssh configuration, and has no adb server")
+            return ["ssh", "-F", config, "-N", "-o", "ExitOnForwardFailure=yes", "-o", "ClearAllForwardings=no"] + forwards + ["--", self.alias]
         return ["ssh", "-N"] + self.options + ["-o", "ExitOnForwardFailure=yes"] + forwards + ["--", self.target]
 
 

@@ -214,13 +214,15 @@ def patch_expo_package_json(text: str, expo_version: str, name: str) -> str:
     return json.dumps(data, indent=2) + "\n"
 
 
-def patch_expo_app_json(text: str, package: str, name: str) -> str:
-    """app.json with an Android package id (so the build can name it) and plain names."""
+def patch_expo_app_json(text: str, package: str, name: str, ios_bundle: Optional[str] = None) -> str:
+    """app.json with an Android package id (so the build can name it) and plain names; `ios_bundle` also gives the iOS app its bundle identifier (the iOS run, Task 16)."""
     data = json.loads(text)
     expo = data.setdefault("expo", {})
     expo["name"] = name
     expo["slug"] = name
     expo.setdefault("android", {})["package"] = package
+    if ios_bundle is not None:
+        expo.setdefault("ios", {})["bundleIdentifier"] = ios_bundle
     return json.dumps(data, indent=2) + "\n"
 
 

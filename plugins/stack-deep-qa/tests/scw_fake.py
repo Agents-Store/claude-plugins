@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -62,6 +63,12 @@ class FakeScaleway:
         self.apple: Dict[str, dict] = {}
         self.apple_zone: Dict[str, str] = {}
         self.patched: List[Tuple[str, dict]] = []
+        self.stock: Dict[Tuple[str, str], str] = {}                       # (zone, type) -> stock word, over the recorded server types
+        self.apple_ready_after = 2
+        self.apple_polls: Dict[str, int] = {}
+        self.apple_now: Callable[[], float] = lambda: 0.0                 # the test sets the fake clock: `deletable_at` is a day after the order
+        self.apple_post_status: Optional[int] = None
+        self.public_headers: List[Dict[str, str]] = []
 
     # ------------------------------------------------------------ seeding
 
@@ -95,6 +102,9 @@ class FakeScaleway:
         data = json.loads(body.decode("utf-8")) if body else None
         self.calls.append((method, parts.path, query, data))
         assert parts.scheme == "https" and parts.netloc == "api.scaleway.com", url
+        if parts.path.startswith("/product-catalog/"):                    # the public price list: no key goes with it
+            self.public_headers.append(dict(headers))
+            return 200, json.dumps(fixture("catalogue-apple.json")).encode("utf-8")
         if headers.get("X-Auth-Token") != self.secret:
             return 401, json.dumps({"message": "denied"}).encode()
         for text in (url, body.decode("utf-8") if body else ""):
@@ -116,6 +126,9 @@ class FakeScaleway:
             return self._servers(method, zone, ident, query, data)
         if path == "/iam/v1alpha1/ssh-keys":
             return 200, copy.deepcopy(self.keys)
+        found = re.fullmatch(r"/%s/zones/([a-z0-9-]+)/(server-types|os)" % re.escape(scw_api.APPLE), path)
+        if found:
+            return self._apple_catalogue(found.group(1), found.group(2))
         found = re.fullmatch(r"/%s/zones/([a-z0-9-]+)/servers(?:/([A-Za-z0-9._-]+))?" % re.escape(scw_api.APPLE), path)
         if found:
             return self._apple(method, found.group(1), found.group(2), data)
@@ -184,7 +197,32 @@ class FakeScaleway:
             server["ips"] = copy.deepcopy(fixture("server-ready.json")["ips"])
         return server
 
+    def _apple_catalogue(self, zone: str, what: str) -> Tuple[int, dict]:
+        if what == "os":
+            return 200, copy.deepcopy(fixture("apple-os.json").get(zone, {"total_count": 0, "os": []}))
+        block = copy.deepcopy(fixture("server-types.json").get(zone, {"server_types": []}))
+        for item in block["server_types"]:
+            item["stock"] = self.stock.get((zone, item["name"]), item["stock"])
+        return 200, block
+
     def _apple(self, method: str, zone: str, ident: Optional[str], data: Optional[dict]) -> Tuple[int, dict]:
+        if ident is None and method == "POST":
+            if self.apple_post_status is not None:
+                return self.apple_post_status, {"message": "the order failed"}
+            self.counter += 1
+            new_id = "mac-fake-%d" % self.counter
+            server = copy.deepcopy(fixture("apple-server.json"))
+            created = self.apple_now()
+            server.update(id=new_id, name=data["name"], zone=zone, type=data["type"], project_id=data["project_id"], status="starting", ip="",
+                          deletable_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(created + 24 * 3600)),
+                          created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(created)), deletion_scheduled=False)
+            server["commitment"] = {"type": data.get("commitment_type", ""), "cancelled": False}
+            if "os_id" in data:
+                server["os"] = {**server["os"], "id": data["os_id"]}
+            self.apple[new_id] = server
+            self.apple_zone[new_id] = zone
+            self.apple_polls[new_id] = 0
+            return 200, copy.deepcopy(server)
         if ident is None:
             items = [copy.deepcopy(s) for i, s in self.apple.items() if self.apple_zone[i] == zone]
             return 200, {"total_count": len(items), "servers": items}
@@ -198,6 +236,11 @@ class FakeScaleway:
             self.deleted.append(ident)
             del self.apple[ident]
             return 200, {}
+        if ident in self.apple_polls:
+            self.apple_polls[ident] += 1
+            if self.apple_polls[ident] > self.apple_ready_after and self.apple[ident]["status"] == "starting":
+                self.apple[ident]["status"] = "ready"
+                self.apple[ident]["ip"] = fixture("apple-server.json")["ip"]
         return 200, copy.deepcopy(self.apple[ident])
 
 
@@ -207,6 +250,7 @@ class FakeRunner:
     def __init__(self) -> None:
         self.calls: List[List[str]] = []
         self.envs: List[Optional[dict]] = []
+        self.inputs: List[Optional[str]] = []                          # the standard input each call was given (a sudo password goes only here)
         self.rules: List[Tuple[Callable[[List[str]], bool], List[int], str]] = []
         self.explosions: List[Tuple[Callable[[List[str]], bool], BaseException]] = []
 
@@ -218,10 +262,11 @@ class FakeRunner:
         """For argv that `when` matches, answer the codes in order (the last one is repeated), with `out` as standard output."""
         self.rules.append((when, list(codes), out))
 
-    def __call__(self, argv, *, env=None, cwd=None, timeout=60.0):
+    def __call__(self, argv, *, env=None, cwd=None, timeout=60.0, input=None):
         argv = list(argv)
         self.calls.append(argv)
         self.envs.append(env)
+        self.inputs.append(input)
         for when, error in self.explosions:
             if when(argv):
                 raise error
@@ -238,3 +283,100 @@ class FakeRunner:
 def ssh_command(argv: List[str]) -> str:
     """The remote command of an ssh argv built by `lease.ssh_argv` (its last word)."""
     return argv[-1]
+
+
+class FakeNsc:
+    """The `nsc` command line as `lease.py` runs it, on demo data: one table of instances, every call recorded in `calls`. The shapes follow the documented ones (the fixtures of a
+    live run replace them where the live output differs): a `create` writes the cidfile and the JSON file it was given, `list` and `describe` print JSON, `destroy` removes."""
+
+    CLUSTER = "iad3-a"
+    DOMAIN = "iad3-a.cluster.example.test"
+
+    def __init__(self) -> None:
+        self.calls: List[List[str]] = []
+        self.envs: List[Optional[dict]] = []
+        self.instances: Dict[str, dict] = {}
+        self.counter = 0
+        self.create_code = 0
+        self.create_makes_instance = True
+        self.drop_labels = False                  # the instance is created without the labels that were asked for
+        self.label_style = "list"                 # how `describe` and `list` print the labels: list (key/value objects), dict, or strings
+        self.destroy_stays = False
+        self.describe_code = 0
+        self.describe_text = ""
+        self.list_code = 0
+
+    def _labels(self, labels: Dict[str, str]) -> Any:
+        if self.label_style == "dict":
+            return dict(labels)
+        if self.label_style == "strings":
+            return ["%s=%s" % item for item in labels.items()]
+        return [{"key": k, "value": v} for k, v in labels.items()]
+
+    def _view(self, ident: str) -> dict:
+        data = self.instances[ident]
+        return {"instance_id": ident, "ingress_domain": self.DOMAIN, "labels": self._labels(data["labels"])}
+
+    def add(self, labels: Dict[str, str], ident: Optional[str] = None) -> str:
+        self.counter += 1
+        ident = ident or "xx%010d" % self.counter
+        self.instances[ident] = {"labels": dict(labels)}
+        return ident
+
+    def __call__(self, argv, *, env=None, cwd=None, timeout=60.0, input=None):
+        argv = list(argv)
+        self.calls.append(argv)
+        self.envs.append(env)
+        assert argv[0] == "nsc", argv
+        verb, rest = argv[1], argv[2:]
+        if verb == "create":
+            return self._create(rest)
+        if verb == "list":
+            wanted = {}
+            for index, word in enumerate(rest):
+                if word == "--label":
+                    key, _eq, value = rest[index + 1].partition("=")
+                    wanted[key] = value
+            if self.list_code:
+                return self.list_code, "", "stderr of a failing list"
+            items = [self._view(i) for i, d in self.instances.items() if all(d["labels"].get(k) == v for k, v in wanted.items())]
+            return 0, json.dumps(items) if items else "null", ""
+        if verb == "describe":
+            if self.describe_code:
+                return self.describe_code, self.describe_text, "stderr"
+            ident = rest[0]
+            if ident not in self.instances:
+                return 1, "", "rpc error: code = NotFound desc = instance not found"
+            return 0, json.dumps({"instance": self._view(ident)}), ""
+        if verb == "destroy":
+            ident = rest[0]
+            assert "--force" in rest, rest
+            if not self.destroy_stays:
+                self.instances.pop(ident, None)
+            return 0, "", ""
+        raise AssertionError("unexpected nsc command %s" % argv)
+
+    def _create(self, rest: List[str]) -> Tuple[int, str, str]:
+        flags: Dict[str, Any] = {"label": {}}
+        index = 0
+        while index < len(rest):
+            word = rest[index]
+            if word == "--label":
+                key, _eq, value = rest[index + 1].partition("=")
+                flags["label"][key] = value
+                index += 2
+            elif word == "--ephemeral":
+                flags["ephemeral"] = True
+                index += 1
+            else:
+                flags[word.lstrip("-")] = rest[index + 1]
+                index += 2
+        self.last_create = flags
+        if self.create_code:
+            if self.create_makes_instance:
+                self.add({} if self.drop_labels else flags["label"])
+            return self.create_code, "", "stderr of a failing create"
+        ident = self.add({} if self.drop_labels else flags["label"])
+        Path(flags["cidfile"]).write_text(ident + "\n", encoding="utf-8")
+        Path(flags["output_json_to"]).write_text(json.dumps({"instance_id": ident, "ingress_domain": self.DOMAIN, "labels": self._labels(self.instances[ident]["labels"])}), encoding="utf-8")
+        return 0, "created %s\n" % ident, ""

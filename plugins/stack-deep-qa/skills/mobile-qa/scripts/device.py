@@ -272,7 +272,7 @@ def _up_mac(args, root: Path, environ, app: str, ports: List[int], work: Path) -
         macssh.boot_device(host, chosen.udid, environ, config)
         booted = True                                                    # from here on the Mac runs our simulator: a failure shuts it down again (a boot that failed left nothing of ours)
         macssh.wait_booted(host, chosen.udid, environ, config)
-        tunnel = macssh.start_tunnel(host, ports, environ)
+        tunnel = macssh.start_tunnel(host, ports, environ, config)
         dev = Device("mac-ssh", None, chosen.major, None, app, host.source, host.lease_id, [tunnel] if tunnel is not None else [], None, chosen.udid, ports, False, False)
         devstate.save(root, args.run, dev)
     except BaseException:

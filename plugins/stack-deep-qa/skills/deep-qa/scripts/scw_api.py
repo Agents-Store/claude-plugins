@@ -3,8 +3,8 @@
 `Client(secret_key, opener=None)` has `get`, `post`, `patch` and `delete`; each returns the parsed JSON object (an empty
 dict for an empty answer) or raises `ApiError`. What it refuses:
 
-- any host but the API's own (`BASE_URL`), any path outside the three products the plugin uses (Elastic Metal, Apple
-  silicon, IAM), a path with `..`, `//` or a character a path needs not carry;
+- any host but the API's own (`BASE_URL`), any path outside the four products the plugin uses (Elastic Metal, Apple
+  silicon, IAM, the public price catalogue), a path with `..`, `//` or a character a path needs not carry;
 - a redirect (the key would travel with it), an answer larger than `MAX_BODY` bytes, an answer that is not a JSON object;
 - a key that holds anything but plain token characters (it goes into one header).
 
@@ -44,7 +44,8 @@ METAL = "baremetal/v1"
 APPLE = "apple-silicon/v1alpha1"       # a constant, not a literal URL path: the publication gate's abs-path rule reads a string path that begins with these letters as a file system path
 
 IAM = "iam/v1alpha1"
-PRODUCTS = tuple("/%s/" % product for product in (METAL, APPLE, IAM))
+CATALOG = "product-catalog/v2alpha1"                  # the public price list: read without the key (`Client.get_public`)
+PRODUCTS = tuple("/%s/" % product for product in (METAL, APPLE, IAM, CATALOG))
 MAX_BODY = 8 * 1024 * 1024
 TIMEOUT = 30.0
 ATTEMPTS = 3                                         # for GET and DELETE
@@ -119,8 +120,9 @@ class Client:
                 pairs.append((str(name), str(item)))
         return BASE_URL + path + ("?" + urllib.parse.urlencode(pairs) if pairs else "")
 
-    def _once(self, method: str, url: str, body: Optional[bytes], timeout: Optional[float] = None) -> dict:
-        headers = {"X-Auth-Token": self._key, "Accept": "application/json", "User-Agent": "deep-qa-lease"}
+    def _once(self, method: str, url: str, body: Optional[bytes], timeout: Optional[float] = None, public: bool = False) -> dict:
+        headers = {"Accept": "application/json", "User-Agent": "deep-qa-lease"} if public else \
+            {"X-Auth-Token": self._key, "Accept": "application/json", "User-Agent": "deep-qa-lease"}
         if body is not None:
             headers["Content-Type"] = "application/json"
         try:
@@ -147,15 +149,17 @@ class Client:
         return parsed
 
     def request(self, method: str, path: str, body: Optional[Mapping[str, Any]] = None, *, attempts: Optional[int] = None,
-                timeout: Optional[float] = None, **query: Any) -> dict:
+                timeout: Optional[float] = None, public: bool = False, **query: Any) -> dict:
         """One request. `attempts` (default 3 for GET and DELETE, 1 for the others) and `timeout` (default `TIMEOUT`) let a caller that has a wall-time
         budget bound the call: `get_once` is one attempt with a short timeout."""
         url = self._url(path, query)
         data = None if body is None else json.dumps(dict(body)).encode("utf-8")
         attempts = (ATTEMPTS if method in ("GET", "DELETE") else 1) if attempts is None else attempts
+        if public and (method != "GET" or not path.startswith("/%s/" % CATALOG)):
+            raise ValueError("only a GET of the public catalogue is sent without the key")
         for attempt in range(attempts):
             try:
-                return self._once(method, url, data, timeout)
+                return self._once(method, url, data, timeout, public)
             except ApiError as exc:
                 last = attempt == attempts - 1
                 if last or not (exc.status == 0 or exc.status in RETRY_STATUS):
@@ -167,6 +171,10 @@ class Client:
 
     def get(self, path: str, **query: Any) -> dict:
         return self.request("GET", path, None, **query)
+
+    def get_public(self, path: str, **query: Any) -> dict:
+        """A `GET` of the public price catalogue, sent without the key (the list is public; the key has no business there)."""
+        return self.request("GET", path, None, public=True, **query)
 
     def get_once(self, path: str, *, timeout: float, **query: Any) -> dict:
         """A `GET` with one attempt and its own `timeout`: for a loop that must end by the clock, whatever the API does."""

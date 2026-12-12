@@ -317,6 +317,7 @@ _KUBECTL_WORDS = frozenset(("exec", "run", "debug", "attach", "create", "rsh"))
 _URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _SSH_VALUE = frozenset(("-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p",
                         "-Q", "-R", "-S", "-W", "-w"))
+_NSC_VALUE = frozenset(("--endpoint", "--keychain", "--region", "--container_name", "--unique_tag"))      # `nsc` options that take the next word, global ones and those of `nsc ssh`
 _SSH_FORWARD_OPTIONS = frozenset(("-L", "-R", "-D", "-w", "-W"))          # a tunnel to or from this machine (`-W` forwards standard input and output)
 # `-o KEY=value` or `-o "KEY value"` of a setting that opens a tunnel or runs a local command (ssh_config keywords are case-insensitive)
 _SSH_FORWARD_SETTING_RE = re.compile(r"\s*(?:ProxyCommand|LocalCommand|PermitLocalCommand|RemoteForward|LocalForward|DynamicForward|Tunnel|TunnelDevice)(?![A-Za-z0-9_])", re.IGNORECASE)
@@ -788,6 +789,15 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
                 p.forward = p.forward or _ssh_forwards(options)
                 if k < len(words):
                     p.strings.append(" ".join(words[k:]))
+        elif name == "nsc":                                     # `nsc [global options] ssh [options] INSTANCE COMMAND...`: a remote shell, read like `ssh HOST COMMAND...`
+            j, _options = _scan_options(words, i + 1, _NSC_VALUE)
+            if j < len(words) and words[j] == "ssh":
+                k, _options = _scan_options(words, j + 1, _NSC_VALUE)
+                carried = [w for w in words[j + 1:k] if w == "--ssh_agent" or w == "--oneshot" or (w.startswith("-") and not w.startswith("--") and "A" in w)]
+                p.forward = p.forward or bool(carried)           # the agent forwarded to the instance, or an instance that is created and paid for by the call: the human confirms it
+                start = k if "--oneshot" in carried else k + 1   # words[k] is the instance id (a one-shot call names none, so the command starts there)
+                if start < len(words):
+                    p.strings.append(" ".join(words[start:]))
         return p
     p.name, p.words = None, []
     p.unreadable = " ".join(words[i:])                          # a wrapper chain longer than the cap
