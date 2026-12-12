@@ -97,9 +97,7 @@
     {
       "description": "",
       "inputSchema": {
-        "required": [
-          "datasetId"
-        ],
+        "required": [],
         "type": "object"
       },
       "name": "get-dataset-items"
@@ -108,7 +106,6 @@
       "description": "",
       "inputSchema": {
         "required": [
-          "keyValueStoreId",
           "recordKey"
         ],
         "type": "object"
