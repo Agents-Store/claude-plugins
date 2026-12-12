@@ -336,3 +336,9 @@
 **Root cause:** The hit count mixed the account's voices, which are always ranked anyway, with the library results the relaxation exists for.
 **Severity:** Minor
 
+## 2026-12-12 — refresh: Google Ads turns on image extraction, video text overlay and Demand Gen Display targeting by default
+
+**Problem:** The Performance Max and Demand Gen samples of `launch-campaign` relied on older defaults. A new Performance Max campaign now takes images from the landing page unless it opts out, a new Demand Gen video ad gets text laid over the video, and `networkSettings.targetContentNetwork: false` on a Demand Gen campaign is refused.
+**Fix:** The Performance Max sample sends `GENERATE_IMAGE_EXTRACTION` as `OPTED_OUT`, the Demand Gen video sample sends `OVERLAY_TEXT_ON_VIDEOS` as `OPTED_OUT`, and the Demand Gen table says Display is switched on the ad group only. The two opt-outs have not been through Google's validation on a live account: the first dry run is their test.
+**Source:** https://developers.google.com/ads/blog/posts/2026/10/upcoming-changes-to-image-extraction-in ; https://developers.google.com/google-ads/api/docs/release-notes (v26.2) ; https://developers.google.com/ads/blog/posts/2026/11/display-targeting-changes-in-demand-gen
+**Severity:** Major
