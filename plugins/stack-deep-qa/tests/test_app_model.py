@@ -688,8 +688,12 @@ class Android(unittest.TestCase):
         self.assertEqual(self.nodes(), {})
         self.assertEqual(self.import_manifest(source, "--package", ANDROID_APP)["added"], 5)
         self.assertEqual(self.nodes()["android:/ui.CheckoutActivity"]["package"], ANDROID_APP)
+        self.assertEqual(self.import_manifest(self.manifest, "--package", ANDROID_APP)["added"], 0)         # the manifest's own package, said again, is fine
+        self.assertEqual(self.import_manifest(self.manifest)["updated"], 0)
+        before = (self.root / ".deep-qa/app-model.json").read_text()
         for odd in ("com.example.other", "not a package", "1abc.def"):
             self.assertEqual(self.cli("import-android-manifest", "--file", str(self.manifest), "--package", odd).returncode, 2, odd)
+        self.assertEqual((self.root / ".deep-qa/app-model.json").read_text(), before)                    # a refused import changed nothing
 
     def test_activity_names_are_resolved_against_the_package_and_hostile_ones_are_skipped(self):
         path = self.root / "AndroidManifest.xml"

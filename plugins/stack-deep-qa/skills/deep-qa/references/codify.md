@@ -13,7 +13,7 @@ never touched, and `package.json` is never edited.
 | the helpers under `web/project/specs/` that a passed spec imports by a relative path, and the ones they import (at most 100) | `<test dir>/deep-qa/specs/` (same layout) |
 | `web/project/deep-qa-fixture.ts` and `policy.ts`, once, when any spec is copied | `<test dir>/deep-qa/` |
 | `api/flows/<name>.hurl` whose newest report says `success: true` | `tests/hurl/deep-qa/<name>.hurl` |
-| `mobile/flows/<name>.yaml` of every `android` or `ios` flow with that spec whose newest JUnit case passed, and the subflows it runs | `.maestro/deep-qa/<name>.yaml` (subflows: the same path below `.maestro/deep-qa/`) |
+| `mobile/maestro/<n>/flows/<name>.yaml`, the copy the run kept, of every `android` or `ios` flow whose spec is `mobile/flows/<name>.yaml` and whose newest JUnit case passed (run `<n>`), and the subflows it runs | `.maestro/deep-qa/<name>.yaml` (subflows: the same path below `.maestro/deep-qa/`) |
 
 - `<test dir>` is the `testDir` of the first of `playwright.config.ts`, `.js`, `.mjs`, `.cjs` in the project root,
   without a leading `./`. A missing file, no `testDir`, an absolute path or one with `..` gives `e2e`.
@@ -27,11 +27,14 @@ never touched, and `package.json` is never edited.
   the highest-numbered `mobile/maestro/<n>/report.xml` that names the flow, and the flow is copied only when every case of that name in it passed: a failed,
   skipped or unknown case is never copied, whatever the flow's own `status` says. A report that is there but cannot be read (a link, a `<!DOCTYPE`,
   not XML) stops the search for older ones, as for Hurl; a run folder with no report names no flow and is passed over. Both count in `skipped`.
-- Before a Maestro flow is copied, `maestro_cmd.check_flow` reads it again as `maestro_cmd.py check` would: the scope's app, the closed list of commands, no
-  script, deep links only of the manifest in the app model. A flow that fails is not copied, and `plan` lists it in `refused` as `{flow, reason}`; the
-  other flows still go. This needs the scope (the app's id) and the pinned `yq`, and is done only when a Maestro flow has passed. The file copied is the flow
-  file as it is now, byte for byte, with its `appId` header; it adds no dev dependency, because Maestro is a tool of the project, not a package. A flow file
-  edited after it ran is still the file that is checked and copied: run it again if it changed.
+- What is copied is what ran. `maestro_cmd.py test` keeps a private copy of the flows it ran in `mobile/maestro/<n>/flows/`, next to the report. For a flow whose
+  newest report passed it, `plan` reads that copy (and the subflows it runs) once, the way `maestro_cmd.py` does: regular files, no link on the way, at most
+  256 KiB each, into a private folder; `maestro_cmd.check_flow` judges those bytes (the scope's app, the closed list of commands, no script, deep links only of the
+  manifest in the app model); and those bytes are what is written to `.maestro/deep-qa/<name>.yaml`, `appId` header and all. `write` checks the bytes against
+  the digest `plan` took. The flow file in `mobile/flows/` (and every subflow) must still be byte for byte the copy: if not, the flow is not copied and `refused` says
+  "edited since its run" (run it again). A flow whose run kept no copy, or a copy that is a link or too big, or one that fails the check, is refused with its reason;
+  the other flows still go. This needs the scope (the app's id) and the pinned `yq`, and only when a Maestro flow has passed. A Maestro flow adds no dev
+  dependency, because Maestro is a tool of the project, not a package.
 - The two dev dependencies the specs need are printed with the versions the plugin pinned: `@playwright/test` and
   `@axe-core/playwright`. Add them to the project's `package.json` yourself.
 

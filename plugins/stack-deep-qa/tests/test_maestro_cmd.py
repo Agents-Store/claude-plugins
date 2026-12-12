@@ -610,6 +610,23 @@ class DeepLinks(Base):
         self.refused("demoshop://orders", "import-android-manifest")
         self.assertEqual(app_model.deep_links(app_model.load(self.root), OTHER)[0][0], "demopay")
 
+    def test_only_the_manifest_of_the_scope_apps_own_package_gives_deep_links(self):
+        self.import_manifest()
+        foreign = small_manifest('<activity android:name=".F" android:exported="true"><intent-filter><action android:name="android.intent.action.VIEW"/>'
+                                 '<data android:scheme="foreignscheme"/></intent-filter></activity>', package=OTHER)
+        self.import_manifest(foreign)
+        model = app_model.load(self.root)
+        self.assertEqual(app_model.deep_links(model, OTHER), [("foreignscheme", None)])
+        self.assertNotIn(("foreignscheme", None), app_model.deep_links(model, APP))
+        self.assertEqual(self.link("demoshop://orders").name, "login")                          # this app's links still work with another app's manifest in the model
+        self.refused("foreignscheme://x", "deep-link")
+        self.assertEqual(sorted(model["android"]), sorted([APP, OTHER]))
+        for node in model["nodes"].values():                                                      # a dynamic sighting with no package gives no link either
+            self.assertIn(node.get("package"), (APP, OTHER, None))
+        with contextlib.redirect_stdout(io.StringIO()):
+            app_model.main(["--root", str(self.root), "add", "--node", json.dumps({"kind": "page", "surface": "android", "path": "/Anon", "source": "dynamic"})])
+        self.assertEqual(app_model.deep_links(app_model.load(self.root), APP), app_model.deep_links(model, APP))
+
     def test_a_link_with_a_variable_a_space_or_a_control_character_is_refused(self):
         self.import_manifest()
         for link in ("demoshop://orders/${MAESTRO_X}", "demoshop://orders/ x", " demoshop://orders", "demoshop://orders/\n", "demoshop://orders\x00",

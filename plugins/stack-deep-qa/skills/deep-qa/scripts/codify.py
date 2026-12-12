@@ -3,8 +3,10 @@
 `plan` lists what would be copied: the Playwright specs of passed web flows (with the helpers they import from `specs/`, those
 helpers import in turn, and the fixture and the policy file, so the layout is kept and `../deep-qa-fixture` still resolves) into `<test dir>/deep-qa/`, the
 Hurl flows whose newest report says `success: true` into `tests/hurl/deep-qa/`, and the Maestro flows of Android and iOS whose newest JUnit
-case passed into `.maestro/deep-qa/` (with the subflows they run). A Maestro flow is copied only after `maestro_cmd.check_flow` has read it
-again: one that fails the check stays out, and the plan's `refused` says why. `write` needs `--yes`, which the
+case passed into `.maestro/deep-qa/` (with the subflows they run). What is copied is what ran: the private copy of the flows that `maestro_cmd.py test`
+kept next to the report that passed them (`mobile/maestro/<n>/flows/`), read the way `maestro_cmd.Snapshot` reads it and checked again with
+`maestro_cmd.check_flow`; a flow file of `mobile/flows/` that has changed since is refused ("edited since its run"). A flow that fails the check stays out,
+and the plan's `refused` says why. `write` needs `--yes`, which the
 agent passes only after the human agreed. It checks everything first, then creates the branch `deep-qa/<run>` in a
 git worktree under `.deep-qa/codify/<run>`, copies the files (never over a file the project already has, never a
 link, never a file with a secret value in it), commits, and logs `test.generated` once per test file. It never pushes, fetches,
@@ -19,6 +21,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import hashlib
 import json
 import os
 import posixpath
@@ -46,6 +49,7 @@ import pw_project  # noqa: E402
 from app_model import Exit  # noqa: E402
 from common import guard_argv, paths, read_bounded_json  # noqa: E402
 from masking import mask_text, mask_text_keep_refs  # noqa: E402
+import secret_file  # noqa: E402
 import secrets_scrub  # noqa: E402
 
 BRANCH_PREFIX = "deep-qa/"
@@ -193,8 +197,8 @@ def _passed_hurl(run_dir: Path, names: Sequence[str]) -> Tuple[Set[str], int]:
     return {name for name, ok in decided.items() if ok}, skipped
 
 
-def _passed_maestro(run_dir: Path, names: Sequence[str]) -> Tuple[Set[str], int]:
-    """The flows whose newest JUnit report that names them says they passed, and how many folders or files were unusable. Reports are consulted newest first
+def _passed_maestro(run_dir: Path, names: Sequence[str]) -> Tuple[Dict[str, str], int]:
+    """`{flow: the number of the run folder whose report passed it}` for the flows whose newest JUnit report that names them says they passed, and how many folders or files were unusable. Reports are consulted newest first
     (the highest integer folder under `mobile/maestro`). A newest report that is there but cannot be read stops the search: it might have named the flow, so
     an older pass must not decide for it. A folder with no report (a run that never reached one) names nothing and is passed over."""
     skipped = 0
@@ -202,7 +206,7 @@ def _passed_maestro(run_dir: Path, names: Sequence[str]) -> Tuple[Set[str], int]
     numbered = sorted((n for n in folders if re.fullmatch(r"[0-9]{1,9}", n)), key=int, reverse=True)
     skipped += len(folders) - len(numbered)
     wanted = set(names)
-    decided: Dict[str, bool] = {}
+    decided: Dict[str, Tuple[bool, str]] = {}
     for count, number in enumerate(numbered):
         rel = "%s/%s/%s" % (MAESTRO_RUNS, number, mobile_results.REPORT_FILE)
         if not os.path.lexists(str(run_dir / rel)):
@@ -220,8 +224,8 @@ def _passed_maestro(run_dir: Path, names: Sequence[str]) -> Tuple[Set[str], int]
             break
         for name, ok in outcomes.items():
             if name in wanted and name not in decided:
-                decided[name] = ok
-    return {name for name, ok in decided.items() if ok}, skipped
+                decided[name] = (ok, number)
+    return {name: number for name, (ok, number) in decided.items() if ok}, skipped
 
 
 def _mobile_app(root: Path, run_id: str, surface: str) -> Tuple[str, object]:
@@ -238,9 +242,46 @@ def _mobile_app(root: Path, run_id: str, surface: str) -> Tuple[str, object]:
     return apps[0].match, scope
 
 
+def _same_as_now(run_dir: Path, rel: str, kept: bytes) -> Optional[str]:
+    """None when `mobile/flows/<rel>` is, byte for byte, what the run kept; else the reason it is not."""
+    gone = "edited since its run: %s/%s is gone, or is a link or not a regular file" % (MAESTRO_FLOWS, rel)
+    if _regular(run_dir, "%s/%s" % (MAESTRO_FLOWS, rel)) is None:                 # no link on the way from the run folder
+        return gone
+    try:
+        now = maestro_cmd._read_regular(run_dir / MAESTRO_FLOWS, run_dir / MAESTRO_FLOWS / rel)
+    except maestro_cmd.Refused:
+        return gone
+    return None if now == kept else "edited since its run: %s/%s is not the file that ran" % (MAESTRO_FLOWS, rel)
+
+
+def _checked_copy(root: Path, run_dir: Path, run_id: str, number: str, name: str, app: str, scope: object) -> Tuple[List[Tuple[str, bytes]], Optional[str]]:
+    """`([(path below the flows folder, bytes)], None)` for the flow `name` and its subflows as run `number` ran them (`mobile/maestro/<number>/flows/`), read once through
+    `maestro_cmd.Snapshot` (no link, regular files, at most `FLOW_LIMIT` bytes) and judged by `check_flow` on that very copy; `([], reason)` when it cannot be copied.
+    Stop is `maestro_cmd`'s own for a reader that cannot run (no yq, a damaged lock) and ends the plan."""
+    kept = "%s/%s/flows" % (MAESTRO_RUNS, number)
+    if _regular(run_dir, "%s/%s.yaml" % (kept, name)) is None:
+        return [], "the run kept no copy of this flow (%s/%s.yaml is missing, or a link)" % (kept, name)
+    source = Path(os.path.realpath(str(run_dir / kept)))
+    with secret_file.private_dir() as private:
+        snapshot = maestro_cmd.Snapshot(run_id, source, private)
+        if FLOW_READ is not None:
+            snapshot.parse = FLOW_READ
+        try:
+            result = maestro_cmd.check_flow(source / (name + ".yaml"), root=root, run_id=run_id, app=app, scope=scope, read=snapshot.read)
+            snapshot.verify()
+        except maestro_cmd.Refused as exc:
+            return [], mask_text(str(exc))[:300]
+        found = []
+        for rel in [name + ".yaml"] + list(result.subflows):
+            if not _clean_rel(rel):
+                return [], "it runs a subflow with an unusable path: %s" % mask_text(repr(rel))[:100]
+            found.append((rel, (private / rel).read_bytes()))
+    return found, None
+
+
 def _mobile_files(root: Path, run_dir: Path, run_id: str, document: dict, add) -> Tuple[List[Dict[str, str]], int]:
-    """`(refused, skipped)`: the Maestro flows of the run that passed and are read again, added with the subflows they run through `add`; the flows that
-    passed but cannot be copied, each with its reason."""
+    """`(refused, skipped)`: the Maestro flows of the run that passed, added with the subflows they run through `add`; the flows that passed but cannot be
+    copied, each with its reason. A copied file is the one the passing run kept (`_checked_copy`), after `mobile/flows/` is shown to hold the same bytes."""
     refused: List[Dict[str, str]] = []
     chosen = [f for f in document["flows"] if f["surface"] in flows.MOBILE_SURFACES and f.get("spec") is not None]
     for flow in chosen:
@@ -263,29 +304,26 @@ def _mobile_files(root: Path, run_dir: Path, run_id: str, document: dict, add) -
         if surface not in contexts:
             contexts[surface] = _mobile_app(root, run_id, surface)
         app, scope = contexts[surface]
-        spec = flow["spec"]
-        path = _regular(run_dir, spec)
-        if path is None:
-            refused.append({"flow": flow["id"], "reason": "the flow file is missing, or a link or not a regular file"})
-            continue
         try:
-            result = maestro_cmd.check_flow(path, root=root, run_id=run_id, app=app, scope=scope, read=FLOW_READ)
-        except maestro_cmd.Refused as exc:
-            refused.append({"flow": flow["id"], "reason": mask_text(str(exc))[:300]})
-            continue
+            copy, reason = _checked_copy(root, run_dir, run_id, passed[name], name, app, scope)
         except cmdkit.Stop as exc:
             raise Exit(5 if exc.code == 5 else 4, "a Maestro flow could not be read again: %s" % _brief(exc.message))
-        add(spec, "%s/%s.yaml" % (MAESTRO_DIR, name), surface=surface)
-        for sub in result.subflows:
-            if not _clean_rel(sub):
-                raise Exit(4, "a flow runs a subflow with an unusable path: %s" % mask_text(repr(sub))[:100])
-            add("%s/%s" % (MAESTRO_FLOWS, sub), "%s/%s" % (MAESTRO_DIR, sub))
+        for rel, data in copy:
+            reason = reason or _same_as_now(run_dir, rel, data)
+        if reason is not None:
+            refused.append({"flow": flow["id"], "reason": reason})
+            continue
+        kept = "%s/%s/flows" % (MAESTRO_RUNS, passed[name])
+        for rel, data in copy:
+            digest = hashlib.sha256(data).hexdigest()
+            extra = {"surface": surface} if rel == name + ".yaml" else {}
+            add("%s/%s" % (kept, rel), "%s/%s" % (MAESTRO_DIR, rel), sha256=digest, **extra)
     return refused, skipped
 
 
 def plan(root: Path, run_id: str) -> dict:
     """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped, refused}`. `src` is
-    relative to the run folder, `dst` to the project root; a Maestro flow's entry also names its `surface`. `refused` lists the Maestro flows that passed
+    relative to the run folder, `dst` to the project root; a Maestro file's entry also holds the `sha256` of the bytes that were checked, a flow's its `surface`. `refused` lists the Maestro flows that passed
     and were not copied, each `{flow, reason}`. Raises Exit(2) for a run that does not exist."""
     root = Path(root)
     run_dir = app_model.need_run(root, run_id)
@@ -404,6 +442,8 @@ def _read_sources(run_dir: Path, files: Sequence[Dict[str, str]]) -> Dict[str, b
             data = handle.read(MAX_FILE_BYTES + 1)
         if len(data) > MAX_FILE_BYTES:
             raise Exit(4, "%s is larger than %d bytes" % (mask_text(src), MAX_FILE_BYTES))
+        if "sha256" in item and hashlib.sha256(data).hexdigest() != item["sha256"]:
+            raise Exit(4, "%s changed after it was checked" % mask_text(src))
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:

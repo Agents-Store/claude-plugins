@@ -5,6 +5,7 @@ import io
 import json
 import os
 import stat
+import hashlib
 import shutil
 import subprocess
 from unittest import mock
@@ -489,6 +490,13 @@ class Maestro(unittest.TestCase):
         folder = self.run_dir / "mobile/maestro" / str(number)
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "report.xml").write_text(raw if raw is not None else junit(**statuses))
+        self.keep(number)
+
+    def keep(self, number):
+        """What `maestro_cmd.py test` leaves next to its report: the private copy of the flows it ran, in `<n>/flows/` (here, the flows as they are now)."""
+        target = self.run_dir / "mobile/maestro" / str(number) / "flows"
+        shutil.rmtree(str(target), ignore_errors=True)
+        shutil.copytree(str(self.run_dir / "mobile/flows"), str(target), symlinks=True)
 
     def main(self, *args, guard_code=0):
         real = codify.RUNNER
@@ -611,6 +619,7 @@ class Maestro(unittest.TestCase):
         git(self.root, "branch", "-q", "-D", "deep-qa/" + RUN)
         for literal in ("- inputText: %s\n" % SECRET_VALUE, "- inputText: 'Authorization: Bearer example-not-a-token'\n", "- inputText: alice-demo-user-name\n"):
             self.flow_file("login", LOGIN + literal, self.docs["login.yaml"])
+            self.keep(1)                                                         # the run ran this very file
             self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4, literal)
             self.assertFalse(self.branch_exists(), literal)
             self.assertNotIn(SECRET_VALUE, self.err + self.out)
@@ -621,7 +630,7 @@ class Maestro(unittest.TestCase):
     def test_codify_destination_is_dot_maestro_deep_qa_and_no_link_or_dotdot_is_followed(self):
         plan = codify.plan(self.root, RUN)
         self.assertEqual([(f["src"], f["dst"]) for f in plan["files"] if f["dst"].endswith("/login.yaml")],
-                         [("mobile/flows/login.yaml", ".maestro/deep-qa/login.yaml")])
+                         [("mobile/maestro/1/flows/login.yaml", ".maestro/deep-qa/login.yaml")])      # the copy the run kept, not the file of mobile/flows
         for hostile in ("mobile/flows/../../x.yaml", "mobile/flows/./login.yaml", "mobile//flows/login.yaml", "mobile/flows/a/../login.yaml", "/mobile/flows/login.yaml",
                         "mobile\\flows\\login.yaml", "mobile/flows/a:b.yaml"):
             self.flows[0]["spec"] = hostile
@@ -690,6 +699,89 @@ class Maestro(unittest.TestCase):
             codify.plan(self.root, RUN)
         self.assertEqual(raised.exception.code, 5)                               # the guard's own code for a scope that is not there
         self.assertIn("scope.yml", raised.exception.message)
+
+    # ---- what is written is what ran
+
+    def refusal(self, name):
+        found = [r["reason"] for r in codify.plan(self.root, RUN)["refused"] if r["flow"] == name]
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
+    def test_a_flow_edited_since_its_run_is_refused_and_the_others_still_go(self):
+        (self.run_dir / "mobile/flows/login.yaml").write_text(LOGIN + "# edited after the run\n")
+        plan = codify.plan(self.root, RUN)
+        self.assertIn("edited since its run", self.refusal("login"))
+        self.assertEqual(sorted(f["dst"] for f in plan["files"]), [".maestro/deep-qa/checkout.yaml", ".maestro/deep-qa/helpers/enter.yaml"])
+        (self.run_dir / "mobile/flows/login.yaml").write_text(LOGIN)
+        (self.run_dir / "mobile/flows/helpers/enter.yaml").write_text(ENTER + "- back\n")          # a subflow counts as much as the flow
+        self.assertIn("edited since its run", self.refusal("checkout"))
+        self.assertIn(".maestro/deep-qa/login.yaml", self.dsts())
+        (self.run_dir / "mobile/flows/helpers/enter.yaml").unlink()
+        self.assertIn("edited since its run", self.refusal("checkout"))
+        (self.run_dir / "mobile/flows/helpers/enter.yaml").write_text(ENTER)
+        self.assertEqual(codify.plan(self.root, RUN)["refused"], [{"flow": "legacy", "reason": codify.plan(self.root, RUN)["refused"][0]["reason"]}])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)               # nothing is edited now: the flows go
+        for name in ("login", "checkout"):
+            self.assertEqual(git(self.root, "show", "deep-qa/%s:.maestro/deep-qa/%s.yaml" % (RUN, name)), {"login": LOGIN, "checkout": CHECKOUT}[name])
+
+    def test_the_bytes_written_are_the_bytes_the_run_kept_and_the_newest_passing_run_is_the_one(self):
+        edited = LOGIN + "# a comment that ran\n"
+        self.flow_file("login", edited, self.docs["login.yaml"])
+        self.report(2, login="SUCCESS")                                             # run 2 ran the edited file and passed it
+        plan = codify.plan(self.root, RUN)
+        login = next(f for f in plan["files"] if f["dst"].endswith("/login.yaml"))
+        self.assertEqual((login["src"], login["surface"], login["sha256"]), ("mobile/maestro/2/flows/login.yaml", "android", hashlib.sha256(edited.encode()).hexdigest()))
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:.maestro/deep-qa/login.yaml" % RUN), edited)
+        self.report(3, login="ERROR")                                                # a newer failure: the flow is no longer copied
+        self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts())
+
+    def test_a_copy_that_changes_between_the_check_and_the_write_is_refused(self):
+        plan = codify.plan(self.root, RUN)
+        kept = self.run_dir / "mobile/maestro/1/flows/login.yaml"
+        kept.write_text(LOGIN.replace("Welcome", "Elsewhere"))
+        with self.assertRaises(codify.Exit) as raised:
+            codify._read_sources(self.run_dir, plan["files"])
+        self.assertEqual(raised.exception.code, 4)
+        self.assertIn("changed after it was checked", raised.exception.message)
+
+    def test_the_check_reads_a_private_copy_of_what_the_run_kept_not_a_file_of_the_run_folder(self):
+        seen = []
+
+        def reader(path):
+            top = path.parent.parent if path.parent.name == "helpers" else path.parent
+            seen.append((str(path), oct(os.stat(str(top)).st_mode & 0o777)))
+            return self.docs[path.name]
+        with mock.patch.object(codify, "FLOW_READ", reader):
+            codify.plan(self.root, RUN)
+        self.assertEqual(sorted(os.path.basename(p) for p, _mode in seen), ["checkout.yaml", "enter.yaml", "legacy.yaml", "login.yaml"])
+        for path, mode in seen:
+            self.assertNotIn(str(self.run_dir), path)                              # a private folder, mode 0700
+            self.assertEqual(mode, "0o700")
+
+    def test_a_missing_linked_or_oversized_copy_is_refused(self):
+        kept = self.run_dir / "mobile/maestro/1/flows"
+        shutil.rmtree(str(kept))
+        self.assertIn("kept no copy", self.refusal("login"))
+        self.keep(1)
+        outside = self.root / "outside.yaml"
+        outside.write_text(LOGIN)
+        (kept / "login.yaml").unlink()
+        (kept / "login.yaml").symlink_to(outside)
+        self.assertIn("kept no copy", self.refusal("login"))
+        (kept / "login.yaml").unlink()
+        (kept / "login.yaml").write_text(LOGIN + "# " + "x" * maestro_cmd.FLOW_LIMIT + "\n")
+        self.assertNotIn(".maestro/deep-qa/login.yaml", self.dsts())
+        self.assertTrue(self.refusal("login"))
+        self.keep(1)
+        (kept / "helpers/enter.yaml").unlink()                                       # a subflow kept as a link leads nowhere
+        (kept / "helpers/enter.yaml").symlink_to(self.root / "outside.yaml")
+        self.assertTrue(self.refusal("checkout"))
+        self.keep(1)
+        shutil.rmtree(str(kept))
+        kept.symlink_to(self.run_dir / "mobile/flows")                                # the whole folder of copies is a link
+        self.assertIn("kept no copy", self.refusal("login"))
+        self.assertEqual(self.dsts(), [])
 
     def test_nothing_to_codify_names_every_source(self):
         self.report(1, login="ERROR", checkout="ERROR", legacy="ERROR")
