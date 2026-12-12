@@ -2,7 +2,7 @@
   "deadline_how": "systemd-run",
   "fee": 0.0,
   "offer": "EM-B112X-SSD",
-  "prepare_s": 271.1,
+  "prepare_s": 220.3,
   "prepared_tools": [
     "android-sdk",
     "temurin-jdk",
@@ -19,11 +19,11 @@
   ],
   "timings": {
     "armed_before_ready": true,
-    "create_total_s": 1205.0,
-    "order_to_ready_s": 920.8,
+    "create_total_s": 1030.0,
+    "order_to_ready_s": 748.9,
     "ours_checked_before_ready": true,
     "ours_failure": null,
-    "ready_to_ssh_s": 284.2
+    "ready_to_ssh_s": 281.1
   },
   "zone": "fr-par-1"
 }

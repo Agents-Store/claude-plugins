@@ -505,11 +505,24 @@ Expo acceptance build and the CA's trust are still not proven on a machine.
 refusal of `--save-snapshot`) and test 09 pass. Not held: (1) The settle step (boot animation, background dexopt, quiet wait) added to `device.py up` did not stop the loss of the device under Maestro (3 of 3 runs lost after
 it) and was removed again; the same loss happens with Maestro run on the leased machine itself, so the forwarded adb server is not the cause; at every loss the adb server logs `connection terminated: read failed` and the
 device's `adbd` `write failed`, and a new transport appears 300 ms later. The cause is unknown. (2) The CA's trust is still not verified. (3) `test_08` failed once more because the capture's flow lost the device.
-(4) My `test_10` fed whole logs to the reader and expected one oracle per window: a whole log holds all three.
+(4) My `test_10` fed whole logs to the reader and expected one oracle per window: a whole log holds all three (corrected, and re-run live in the fourth session: it passes, `crash_candidates` is `java: crash, native: native-crash, anr: none`).
 Found offline on the way: a tombstone line was not tied to the signal's pid (a foreign crash could borrow the app's `>>> package <<<` line: a forged native-crash candidate); a lost run's report text, which is the app's, could demote
 a real assertion finding, and `candidates()` did not know a run was lost (now: two exact line shapes of Maestro's own console and logs, a marker file, nothing built from a marked folder); the platform folder of the SDK parts check
 was never found (`android-37.0` on disk, `android-37` asked); a zip link made early could be redirected by a later one (every link is resolved again after the last); case-exact names were allowed for every Android zip (now
 only the NDK, by the lock); the doctor counted `android-build` as a missing tool.
 **Fix:** `mobile_results.py`, `maestro_cmd.py`, `build_app.py`, `provision.py`, `tools.lock.json`, `doctor.py`, `tests/live/`; recordings `fixtures/android/live/loss-evidence-*.txt`, `fixtures/maestro/live/loss-investigation.json`.
 **Root cause:** A cure guessed from one session (stop the driver, settle the boot) is a guess until it is measured: both were measured and neither held.
+**Severity:** Major
+
+## 2026-12-12 — plan 4, task 14, fix round 3: the size of the AVD
+
+**Problem:** Maestro lost the device in most runs, in three sessions, and the cures tried (a driver stop, a settle step after the boot, `adb reconnect offline`, another renderer) did nothing. The fourth session ran
+ten health-flow runs in a row for each candidate on a fresh boot (`fixtures/maestro/live/loss-rates.json`): the AVD's own RAM and cores passed 1 of 10, `adb reconnect offline` after each loss 1 of 10, `swangle_indirect` 1 of 10,
+`guest` 0 of 10, and **4096 MB with 6 cores 10 of 10**. The loss rate alone understated it: 4 of the baseline's 9 failures carried neither line shape of a lost device, so the pass rate is the number to quote.
+**Fix:** `device.py up` gives the emulator `-memory 4096 -cores 6` (all of the cores a local machine has when it has fewer than six; the free-memory preflight asks for 6 GB), with `--gpu`, `--memory-mb` and `--cores` to change them;
+the note of a lost device tells the agent to check the device and run the flow once more through the guard, and the plugin never re-runs a flow itself.
+**Root cause:** Not known beyond the size: the link between the emulator and the adb server drops and is made again on a small AVD. One measurement of ten runs per candidate, the winner last on a 24-core machine: it agrees
+with every earlier session, and it is not a proof.
+**Disclosure:** the answers file `fixtures/android/live/answers.json` is merged from the full run of the third session and this one (the stale whole-log `crash_candidates` is replaced by the re-run's); `flow-tries.json` says
+what a retry means now (a run the plugin marked device-lost); the settle wait is recorded as tested and not helpful.
 **Severity:** Major
