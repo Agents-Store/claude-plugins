@@ -817,21 +817,33 @@ class Context:
 
 
 def resolve_app(root: Path, run_id: str, choice: Optional[str]) -> str:
-    """The package of the scope's app. A device of this run decides (`--app` may only repeat it); without one, the scope's single Android target or `--app`."""
+    """The package of the scope's Android app. A device of this run decides (`--app` may only repeat it); without one, the scope's single Android target or `--app`. Strict: an iOS target
+    is never an Android app, whatever its id, and the device of an iOS run is not an Android device (`resolve_flow_app` is the one that reads both)."""
     try:
         dev = devstate.load(root, run_id)
     except DeviceStateError as exc:
         raise Stop(5, str(exc))
     if dev is None:
-        try:
-            return devstate.android_app(root, choice)
-        except Stop:
-            if choice is None and not any(t.kind == "app" and t.platform in (None, "android") for t in cmdkit.need_scope(root).targets):
-                return devstate.ios_app(root, None)                    # an iOS-only scope: a flow is checked against its bundle id before a simulator is up
-            raise
-    if choice is not None and (devstate.ios_app if dev.backend == "mac-ssh" else devstate.android_app)(root, choice) != dev.app:
+        return devstate.android_app(root, choice)
+    if dev.backend == "mac-ssh":
+        raise Stop(4, "this run's device is an iOS simulator: an Android build and the Android commands need an Android device (device.py down, then up with an Android backend)")
+    if choice is not None and devstate.android_app(root, choice) != dev.app:
         raise Stop(2, "--app names another app than the device of this run: run device.py down first")
     return dev.app
+
+
+def resolve_flow_app(root: Path, run_id: str) -> str:
+    """The app a flow is checked against (`maestro_cmd.py check`): the device's app, whatever the platform; without a device, the scope's one Android app, and only when the scope has no Android
+    app target at all, its one iOS app (a flow is checked before a simulator is up). Nothing else reads an iOS target through this."""
+    try:
+        dev = devstate.load(root, run_id)
+    except DeviceStateError as exc:
+        raise Stop(5, str(exc))
+    if dev is not None:
+        return dev.app
+    if any(t.kind == "app" and t.platform in (None, "android") for t in cmdkit.need_scope(root).targets):
+        return devstate.android_app(root, None)
+    return devstate.ios_app(root, None)
 
 
 def parse_where(value: Optional[str], apk: Optional[str] = None) -> Optional[str]:
@@ -1262,7 +1274,7 @@ class MacMachine:
         return macssh.ssh_env(self.environ)
 
     def facts(self) -> Dict[str, Any]:
-        text = ('printf "xcode=%s\\n" "$(xcodebuild -version >/dev/null 2>&1 && echo 1 || echo 0)"\n'
+        text = ('printf "xcode=%s\\n" "$(xcodebuild -version >/dev/null 2>&1 </dev/null && echo 1 || echo 0)"\n'
                 'printf "node=%s\\n" "$(PATH=' + self.path_value() + ' command -v node >/dev/null 2>&1 && PATH=' + self.path_value() + ' command -v npm >/dev/null 2>&1 && echo 1 || echo 0)"\n'
                 'printf "pod=%s\\n" "$(PATH=' + self.path_value() + ' command -v pod >/dev/null 2>&1 && echo 1 || echo 0)"\n'
                 'printf "flutter=%s\\n" "$(PATH=' + self.path_value() + ' command -v flutter >/dev/null 2>&1 && echo 1 || echo 0)"\n'
@@ -1292,10 +1304,11 @@ class MacMachine:
 
     def step_script(self, step: Step) -> str:
         """The script of one step (it goes to the Mac as `/bin/bash -s`): `env -i` and the allow-listed environment, the time limit by `perl` (macOS has no `timeout`), the log in a file of the build folder,
-        its tail on the output."""
+        its tail on the output. The script is read from the pipe of `bash -s`, so the step's own standard input is `/dev/null`: a child that reads it (a prompt of npm, pod or xcodebuild) would otherwise
+        swallow the lines that follow it, the tail and the exit code."""
         words = " ".join(shlex.quote("%s=%s" % item) for item in list(IOS_ENV.items()) + list(step.env))
         run = "/usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' %d env -i HOME=\"$HOME\" PATH=%s %s %s" % (int(step.timeout), self.path_value(), words, " ".join(shlex.quote(a) for a in step.argv))
-        return ('D="$HOME"/%s\nL="$HOME"/%s.log\ncd "$D"/%s || exit 97\n%s > "$L" 2>&1\nrc=$?\ntail -c %d "$L"\nexit $rc\n' % (self.rdir, self.rdir, shlex.quote(step.cwd), run, LOG_TAIL_BYTES))
+        return ('D="$HOME"/%s\nL="$HOME"/%s.log\ncd "$D"/%s || exit 97\n%s > "$L" 2>&1 < /dev/null\nrc=$?\ntail -c %d "$L"\nexit $rc\n' % (self.rdir, self.rdir, shlex.quote(step.cwd), run, LOG_TAIL_BYTES))
 
     def listing(self, folder: str) -> List[str]:
         code, out = self.script('cd "$HOME"/%s/%s 2>/dev/null && ls -1\n' % (self.rdir, shlex.quote(folder)), SHORT_TIMEOUT_S + 30)
@@ -1316,7 +1329,7 @@ class MacMachine:
         return [line for line in out.splitlines() if _APP_NAME_RE.fullmatch(line)]
 
     def bundle_id(self, folder: str, app: str) -> str:
-        code, out = self.script('plutil -extract CFBundleIdentifier raw -o - "$HOME"/%s/%s/%s/Info.plist\n' % (self.rdir, shlex.quote(folder), shlex.quote(app)), SHORT_TIMEOUT_S + 30)
+        code, out = self.script('plutil -extract CFBundleIdentifier raw -o - "$HOME"/%s/%s/%s/Info.plist </dev/null\n' % (self.rdir, shlex.quote(folder), shlex.quote(app)), SHORT_TIMEOUT_S + 30)
         name = out.strip()
         if code != 0 or devstate.BUNDLE_RE.fullmatch(name) is None:
             raise Stop(4, "the bundle id of the built app could not be read on the Mac (plutil exit %d): it is not accepted" % code)
@@ -1327,7 +1340,7 @@ class MacMachine:
         login's home."""
         keep = macssh.FOLDER % self.run_id
         text = ('set -e\nD="$HOME"/%s\nK="$HOME"/%s\nrm -rf -- "$K" "$D"/ipa "$D"/%s\nmkdir -m 0700 -- "$K" "$D"/ipa "$D"/ipa/Payload\n'
-                'ditto -- "$D"/%s/%s "$K"/%s\nditto -- "$D"/%s/%s "$D"/ipa/Payload/%s\ncd "$D"/ipa && /usr/bin/zip -qry "$D"/%s Payload\n'
+                'ditto -- "$D"/%s/%s "$K"/%s </dev/null\nditto -- "$D"/%s/%s "$D"/ipa/Payload/%s </dev/null\ncd "$D"/ipa && /usr/bin/zip -qry "$D"/%s Payload </dev/null\n'
                 % (self.rdir, shlex.quote(keep), IPA_FILE, shlex.quote(folder), shlex.quote(app), shlex.quote(app), shlex.quote(folder), shlex.quote(app), shlex.quote(app), IPA_FILE))
         code, _out = self.script(text, 600.0)
         if code != 0:
@@ -1335,7 +1348,7 @@ class MacMachine:
         return "%s/%s" % (keep, app)
 
     def sha256(self) -> str:
-        code, out = self.script('cd "$HOME"/%s && shasum -a 256 -- %s\n' % (self.rdir, IPA_FILE), SHORT_TIMEOUT_S + 30)
+        code, out = self.script('cd "$HOME"/%s && shasum -a 256 -- %s </dev/null\n' % (self.rdir, IPA_FILE), SHORT_TIMEOUT_S + 30)
         found = out.split()[:1]
         if code != 0 or not found or _SHA_RE.fullmatch(found[0]) is None:
             raise kvm.ssh_failure("the checksum of the .ipa", code)
@@ -1354,12 +1367,12 @@ class MacMachine:
         return out if code == 0 else ""
 
     def flutter_version(self) -> Optional[str]:
-        code, out = self.script("%s=true PATH=%s %s --version --machine 2>/dev/null\n" % ("FLUTTER_SUPPRESS_ANALYTICS", self.path_value(), " ".join(FLUTTER)), SHORT_TIMEOUT_S + 30)
+        code, out = self.script("%s=true PATH=%s %s --version --machine 2>/dev/null </dev/null\n" % ("FLUTTER_SUPPRESS_ANALYTICS", self.path_value(), " ".join(FLUTTER)), SHORT_TIMEOUT_S + 30)
         return _flutter_version(out) if code == 0 else None
 
     def kill_build(self) -> None:
         """After a step that ran past its limit: what still runs from the build folder (the `perl` alarm ends only its own child). Best effort, by the folder's exact name."""
-        self.script('pkill -u "$(id -u)" -f -- %s 2>/dev/null\nexit 0\n' % shlex.quote("/" + self.rdir + "/"), 60.0)
+        self.script('pkill -u "$(id -u)" -f -- %s 2>/dev/null </dev/null\nexit 0\n' % shlex.quote("/" + self.rdir + "/"), 60.0)
 
     def remove(self) -> None:
         code, _out = self.script('rm -rf -- "$HOME"/%s "$HOME"/%s.log\n' % (shlex.quote(self.rdir), shlex.quote(self.rdir)), SHORT_TIMEOUT_S + 30)

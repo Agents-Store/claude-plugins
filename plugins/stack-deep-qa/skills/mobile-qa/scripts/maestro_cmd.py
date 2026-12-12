@@ -721,7 +721,7 @@ def _check_flows(root: Path, run_id: str, files: Sequence[Path], scope: Any, app
 
 def cmd_check(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     cmdkit.need_run(root, args.run)
-    app = build_app.resolve_app(root, args.run, None)                      # the device's app, else the scope's one Android app: a flow can be checked before an emulator starts
+    app = build_app.resolve_flow_app(root, args.run)                      # the device's app, else the scope's one Android (or, with no Android target, iOS) app: a flow can be checked before a device starts
     files, _flow = _flow_files(root, args.flow)
     if len(files) != 1 or not files[0].is_file() or Path(args.flow).suffix.lower() not in _FLOW_SUFFIXES:
         raise Stop(2, "--flow is one flow file")
@@ -939,22 +939,43 @@ def _mac_ship(root: Path, host, config, environ: Mapping[str, str], where: Mappi
         raise Stop(124 if code == 124 else 4, "copying the flows to the Mac failed: %s" % message)
 
 
+UNPACKED = ".unpacked"                    # where a fetched tar is unpacked first: its entries join the run's folder only when the whole tar was good
+
+
 def _mac_fetch(host, config, environ: Mapping[str, str], where: Mapping[str, str], out: Path) -> bool:
-    """The report, the artifacts and the debug output of the run, as one tar of the Mac's run folder (the flows and the environment file left out), unpacked into `out` by `macssh.safe_untar`.
-    False when nothing could be fetched or unpacked."""
-    remote = macssh.sh_command(["tar", "-c", "-f", "-", "--exclude", "./env.sh", "--exclude", "./flows", "-C", where["folder"], "."])
+    """The report, the artifacts and the debug output of the run, as one tar of the Mac's run folder (the flows and the environment file left out), bounded on the Mac (`head -c`, one byte more than
+    `macssh.FETCH_LIMIT`, so that a larger stream is seen and refused), checked for its size, unpacked by `macssh.safe_untar` into a new folder and moved into `out` only when every member was good: a
+    truncated, empty or damaged tar, or one that fails mid-member, leaves nothing of it in `out`. False, with a warning that names the check that refused, when nothing could be used."""
+    line = "%s | %s" % (macssh.sh_line(["tar", "-c", "-f", "-", "--exclude", "./env.sh", "--exclude", "./flows", "-C", where["folder"], "."]),
+                        macssh.sh_line(["head", "-c", str(macssh.FETCH_LIMIT + 1)]))
     target = out / FETCH_NAME
-    code = build_app.FETCH(macssh.ssh_argv(host, config, remote), target, macssh.ssh_env(environ), FETCH_TIMEOUT_S)
+    side = out / UNPACKED
+    code = build_app.FETCH(macssh.ssh_argv(host, config, macssh.sh_command_line(line)), target, macssh.ssh_env(environ), FETCH_TIMEOUT_S)
     try:
         if code != 0:
+            cmdkit.warn("what the Mac holds of the run could not be fetched (the transfer failed, exit %d): the report may be missing" % code)
             return False
-        macssh.safe_untar(target, out)
+        if os.path.getsize(str(target)) > macssh.FETCH_LIMIT:
+            cmdkit.warn("what the Mac holds of the run is larger than %d bytes (the size limit of the fetch): nothing was kept" % macssh.FETCH_LIMIT)
+            return False
+        os.mkdir(str(side), 0o700)
+        macssh.safe_untar(target, side)
+        names = sorted(os.listdir(str(side)))
+        if any(os.path.lexists(str(out / name)) for name in names):
+            cmdkit.warn("what the Mac sent back names a file or folder the run's folder has already (the unpack check): nothing was kept")
+            return False
+        for name in names:
+            os.replace(str(side / name), str(out / name))
         return True
-    except (Stop, OSError, ValueError):
-        cmdkit.warn("what the Mac holds of the run could not be fetched safely: the report may be missing")
+    except Stop as exc:
+        cmdkit.warn("what the Mac holds of the run was refused by the unpack check: %s" % exc.message)
+        return False
+    except OSError:
+        cmdkit.warn("what the Mac holds of the run could not be written here (the unpack check): the report may be missing")
         return False
     finally:
         _remove(target)
+        shutil.rmtree(str(side), ignore_errors=True)
 
 
 def _mac_remove(host, config, environ: Mapping[str, str], where: Mapping[str, str]) -> None:

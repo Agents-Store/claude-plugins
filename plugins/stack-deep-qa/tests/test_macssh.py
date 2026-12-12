@@ -1066,6 +1066,39 @@ class IosBuild(Base):
         self.assertEqual(code, 4, err)                                                                    # the device's Mac is named by DEEP_QA_MAC_SSH: gone, so no host
         self.assertIn("DEEP_QA_MAC_SSH", err)
 
+    def test_the_android_commands_stay_strict_about_their_app(self):
+        # an iOS target whose id is also an Android applicationId is not an Android target
+        self.assertEqual(devstate.ios_app(self.root, None), BUNDLE)
+        with self.assertRaises(Stop) as caught:
+            build_app.resolve_app(self.root, self.run_id, None)
+        self.assertEqual(caught.exception.code, 4)
+        self.assertIn("no android app target", caught.exception.message)
+        with self.assertRaises(Stop):
+            build_app.resolve_app(self.root, self.run_id, "ios-app")
+        apk = self.root / "app-debug.apk"
+        apk.write_bytes(b"PK-apk")
+        for args in (("preflight",), ("build-android-debug",), ("build-android-debug", "--apk", "app-debug.apk")):
+            code, out, err = self.call(build_app, args[0], "--run", self.run_id, *args[1:])
+            self.assertEqual(code, 4, (args, out, err))
+            self.assertIn("no android app target", err)
+            self.assertFalse((self.run_dir / "mobile" / build_app.APK_FILE).exists())
+        self.assertEqual(self.mac.runs(), [])
+        self.plant_device()                                                                              # and the device of an iOS run is not an Android device
+        with self.assertRaises(Stop) as caught:
+            build_app.resolve_app(self.root, self.run_id, None)
+        self.assertEqual(caught.exception.code, 4)
+        self.assertIn("iOS simulator", caught.exception.message)
+        self.assertEqual(self.call(build_app, "build-android-debug", "--run", self.run_id)[0], 4)
+        self.assertFalse((self.run_dir / "mobile" / build_app.APK_FILE).exists())
+        self.assertEqual(build_app.resolve_flow_app(self.root, self.run_id), BUNDLE)                    # only the flow check reads both
+        devstate.remove(self.root, self.run_id)
+        self.assertEqual(build_app.resolve_flow_app(self.root, self.run_id), BUNDLE)
+
+    def test_a_flow_check_still_prefers_the_android_app_when_the_scope_has_one(self):
+        both = SCOPE.replace("targets:\n", "targets:\n  - id: android-app\n    kind: app\n    match: com.example.droid\n    env: local\n    classes: [observe, mutate, active-scan]\n    platform: android\n    backends: []\n")
+        (self.root / ".deep-qa/scope.yml").write_text(both, encoding="utf-8")
+        self.assertEqual(build_app.resolve_flow_app(self.root, self.run_id), "com.example.droid")
+
     def test_the_android_build_still_finds_the_android_project(self):
         common.write_json_atomic(self.root / ".deep-qa/cache/surfaces.json", {"surfaces": [{"surface": "android", "framework": "native-android", "path": "app", "ids": {"android": BUNDLE}},
                                                                                        {"surface": "ios", "framework": "native-ios", "path": "ios", "ids": {"ios": BUNDLE}}]})
@@ -1084,6 +1117,64 @@ class IosBuild(Base):
             path.write_bytes(data)
             with self.assertRaises(Stop):
                 build_app.ipa_bundle_id(path)
+
+
+class ScriptsKeepTheirStdin(Base):
+    """A script reaches the Mac as `/bin/bash -s`, which reads the rest of it from the same pipe: a child that reads standard input would swallow the lines after it (the tail of the log,
+    the exit code). Run for real, with children that do read it."""
+
+    def machine(self):
+        host = kvm.Host("DEEP_QA_MAC_SSH", None, [], MAC)
+        return build_app.MacMachine(self.root, self.run_id, host, None, self.environ, LOCK, [])
+
+    def bash(self, text, home, path=None):
+        env = {"HOME": str(home), "PATH": path or os.environ["PATH"], "LANG": "C"}
+        return subprocess.run(["bash", "-s"], input=text, capture_output=True, text=True, timeout=60, env=env, cwd="/")
+
+    def test_a_step_whose_child_reads_standard_input_still_reports_its_tail_and_its_exit_code(self):
+        machine = self.machine()
+        home = make_project(self, {})
+        (home / machine.rdir / "sub").mkdir(parents=True)
+        step = build_app.Step("demo", ("sh", "-c", "cat > /dev/null; echo child-ran; exit 7"), "sub", 30)
+        done = self.bash(machine.step_script(step), home)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (7, "child-ran\n", ""))
+        self.assertIn("< /dev/null", machine.step_script(step))
+        broken = self.bash(machine.step_script(step).replace(" < /dev/null", ""), home)                 # the control: without the redirect the lines after the child are gone
+        self.assertNotEqual((broken.returncode, broken.stdout), (7, "child-ran\n"))
+        ok = self.bash(machine.step_script(build_app.Step("demo", ("sh", "-c", "cat > /dev/null; echo fine"), "sub", 30)), home)
+        self.assertEqual((ok.returncode, ok.stdout), (0, "fine\n"))
+        self.assertEqual(self.bash(machine.step_script(build_app.Step("demo", ("true",), "missing", 30)), home).returncode, 97)
+
+    def test_every_other_script_of_the_build_runs_to_its_end_with_commands_that_read_standard_input(self):
+        machine = self.machine()
+        stubs = make_project(self, {})
+        home = make_project(self, {})
+        (home / machine.rdir / "ios").mkdir(parents=True)
+        for name in ("xcodebuild", "plutil", "flutter", "shasum", "pkill", "ditto", "zip"):
+            stub = stubs / name
+            stub.write_text("#!/bin/sh\ncat > /dev/null\necho stub-%s\n" % name, encoding="utf-8")
+            stub.chmod(0o755)
+        path = "%s:%s" % (stubs, os.environ["PATH"])
+        seen = []
+        machine.script = lambda text, timeout: seen.append(text) or (0, "")
+        for call in (machine.facts, lambda: machine.has_file("Podfile"), lambda: machine.listing("ios"), lambda: machine.app_names("ios"), lambda: machine.bundle_id("ios", "Shop.app"),
+                     lambda: machine.package("ios", "Shop.app"), machine.sha256, machine.flutter_version, machine.kill_build, machine.remove):
+            try:
+                call()
+            except Stop:
+                pass                                                  # the canned answer is empty: only the script's text matters here
+        self.assertEqual(len(seen), 10)
+        for text in seen:
+            body = text.replace("/usr/bin/zip", str(stubs / "zip"))
+            if "exit 0" in body:
+                body = body.replace("exit 0", "")
+            done = self.bash(body + "echo END\n", home, path)
+            self.assertTrue(done.stdout.rstrip().endswith("END"), (text, done.stdout, done.stderr))     # the last line ran: nothing after a child was swallowed
+        for external in ("xcodebuild -version", "ditto --", "-qry", "plutil -extract", "--version --machine", "shasum -a 256", "pkill -u"):
+            for text in seen:
+                for line in text.splitlines():
+                    if external in line:
+                        self.assertIn("/dev/null", line.split(external, 1)[1] if external != "xcodebuild -version" else line, line)
 
 
 # ---------------------------------------------------------------- Maestro on the Mac
@@ -1186,6 +1277,46 @@ class MaestroOnMac(Guarded):
         self.write_flow([{"appId": OTHER, "name": "login"}, ["launchApp"]])
         self.assertEqual(self.call(maestro_cmd, "check", "--run", self.run_id, "--flow", "flows/login.yaml")[0], 4)
 
+    def run_fetching(self, data):
+        self.mac.maestro_tar = data
+        code, out, err = self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--where", "mac")
+        folder = self.run_dir / "mobile/maestro/1"
+        self.assertEqual(code, 0, out + err)                                                          # an allowed exit code, never a traceback (exit 1)
+        summary = json.loads(out)
+        self.assertEqual(summary["status"], "failed", out)                                           # the run's record is written, and it is a failed run, never a pass
+        self.assertIn("nothing could be fetched", summary["error"])
+        for name in (maestro_cmd.FETCH_NAME, maestro_cmd.UNPACKED, "report.xml", "artifacts"):         # nothing of a bad tar is kept, and no temporary file is left
+            self.assertFalse((folder / name).exists(), name)
+        self.assertTrue([w for w in self.mac.remotes() if w[:3] == ["rm", "-rf", "--"]])
+        return err
+
+    def test_the_fetch_is_bounded_on_the_mac_and_a_larger_stream_is_refused(self):
+        report = (FIXTURES / "maestro/report.xml").read_bytes()
+        with mock.patch.object(macssh, "FETCH_LIMIT", 600):
+            err = self.run_fetching(make_tar({"./report.xml": report, "./artifacts/video.mp4": b"v" * 4000}))
+        self.assertIn("size limit of the fetch", err)
+        fetches = [e[1] for e in self.mac.timeline if e[0] == "fetch"]
+        self.assertEqual(len(fetches), 1)
+        line = shlex.split(fetches[0][-1])[2]
+        self.assertIn("| head -c %d" % 601, line)                                                    # the remote stream stops one byte past the limit
+        self.assertTrue(line.startswith("tar -c -f - --exclude ./env.sh --exclude ./flows -C deepqa-maestro-%s-1 ." % self.run_id))
+
+    def test_an_empty_a_truncated_or_a_mid_member_tar_is_a_failed_run_and_keeps_nothing(self):
+        report = (FIXTURES / "maestro/report.xml").read_bytes()
+        whole = make_tar({"./report.xml": report, "./artifacts/big.bin": b"b" * 9000})
+        for label, data in (("empty", b""), ("a header only", whole[:300]), ("cut inside a member", whole[:512 + -(-len(report) // 512) * 512 + 512 + 3000]), ("garbage", b"not a tar at all" * 100)):
+            with self.subTest(label):
+                self.mac.timeline.clear()
+                shutil.rmtree(str(self.run_dir / "mobile/maestro"), ignore_errors=True)
+                err = self.run_fetching(data)
+                self.assertIn("unpack check", err)
+                self.assertIn("not a readable tar", err)
+
+    def test_a_tar_with_a_name_the_run_already_has_is_refused_whole(self):
+        err = self.run_fetching(make_tar({"./report.xml": (FIXTURES / "maestro/report.xml").read_bytes(), "./typed.json": b"{}"}))
+        self.assertIn("has already", err)
+        self.assertEqual(json.loads((self.run_dir / "mobile/maestro/1/typed.json").read_text())["schema"], "deep-qa/maestro-typed@1")           # the run's own file is not replaced
+
     def test_where_mac_is_for_a_simulator_only(self):
         self.plant_device(backend="local-kvm", serial="emulator-5554", api=35, adb_server=5037, ssh=None, udid=None)
         self.assertEqual(self.call(maestro_cmd, "test", "--run", self.run_id, "--flow", "flows/login.yaml", "--where", "mac")[0], 2)
@@ -1270,6 +1401,15 @@ class Untar(unittest.TestCase):
         target, run = self.unpack(make_tar({"a": b"12345"}))
         with self.assertRaises(Stop):
             run(max_bytes=4)
+
+    def test_a_damaged_tar_is_a_stop_and_never_a_tarfile_error(self):
+        whole = make_tar({"a": b"1" * 9000})
+        for data in (b"", b"x" * 20, whole[:700], whole[:512 + 3000]):
+            target, run = self.unpack(data)
+            with self.assertRaises(Stop) as caught:
+                run()
+            self.assertEqual(caught.exception.code, 4)
+            self.assertIn("not a readable tar", caught.exception.message)
 
     def test_a_file_that_is_there_is_never_written_through(self):
         target, run = self.unpack(make_tar({"report.xml": b"new"}))

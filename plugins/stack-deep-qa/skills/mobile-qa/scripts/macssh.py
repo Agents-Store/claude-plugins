@@ -449,36 +449,39 @@ def safe_untar(archive: Path, dest: Path, *, max_members: int = FETCH_MEMBERS, m
     files."""
     count = total = 0
     base = os.path.realpath(str(dest))
-    with tarfile.open(str(archive), "r:") as bundle:
-        for member in bundle:
-            count += 1
-            if count > max_members:
-                raise Stop(4, "what the Mac sent back holds more than %d entries" % max_members)
-            name = member.name
-            parts = [part for part in name.split("/") if part not in ("", ".")]
-            if not parts and member.isdir():
-                continue                                          # the folder's own entry (`./`)
-            if not parts or name.startswith("/") or ".." in parts or any("\x00" in part or "\\" in part for part in parts):
-                raise Stop(4, "what the Mac sent back holds a name that leaves its folder")
-            target = os.path.join(base, *parts)
-            if os.path.commonpath([base, os.path.realpath(os.path.dirname(target))]) != base:
-                raise Stop(4, "what the Mac sent back would be written outside its folder")
-            if member.isdir():
-                os.makedirs(target, mode=0o700, exist_ok=True)
-                continue
-            if not member.isreg():
-                raise Stop(4, "what the Mac sent back holds something that is not a plain file or folder")
-            total += member.size
-            if total > max_bytes:
-                raise Stop(4, "what the Mac sent back is larger than %d bytes" % max_bytes)
-            os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
-            source = bundle.extractfile(member)
-            if source is None:
-                raise Stop(4, "what the Mac sent back cannot be read")
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            with os.fdopen(fd, "wb") as out:
-                for block in iter(lambda: source.read(1 << 20), b""):
-                    out.write(block)
+    try:
+        with tarfile.open(str(archive), "r:") as bundle:
+            for member in bundle:
+                count += 1
+                if count > max_members:
+                    raise Stop(4, "what the Mac sent back holds more than %d entries" % max_members)
+                name = member.name
+                parts = [part for part in name.split("/") if part not in ("", ".")]
+                if not parts and member.isdir():
+                    continue                                          # the folder's own entry (`./`)
+                if not parts or name.startswith("/") or ".." in parts or any("\x00" in part or "\\" in part for part in parts):
+                    raise Stop(4, "what the Mac sent back holds a name that leaves its folder")
+                target = os.path.join(base, *parts)
+                if os.path.commonpath([base, os.path.realpath(os.path.dirname(target))]) != base:
+                    raise Stop(4, "what the Mac sent back would be written outside its folder")
+                if member.isdir():
+                    os.makedirs(target, mode=0o700, exist_ok=True)
+                    continue
+                if not member.isreg():
+                    raise Stop(4, "what the Mac sent back holds something that is not a plain file or folder")
+                total += member.size
+                if total > max_bytes:
+                    raise Stop(4, "what the Mac sent back is larger than %d bytes" % max_bytes)
+                os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
+                source = bundle.extractfile(member)
+                if source is None:
+                    raise Stop(4, "what the Mac sent back cannot be read")
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                with os.fdopen(fd, "wb") as out:
+                    for block in iter(lambda: source.read(1 << 20), b""):
+                        out.write(block)
+    except (tarfile.TarError, EOFError):
+        raise Stop(4, "what the Mac sent back is not a readable tar (it is empty, truncated or damaged)") from None
     return count
 
 
