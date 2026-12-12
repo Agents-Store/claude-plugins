@@ -683,16 +683,20 @@ def _check_user(value: object) -> str:
     return value  # type: ignore[return-value]
 
 
-def _tmpfs_options(user: str, executable: bool = False) -> str:
+def _tmpfs_options(user: str, executable: bool = False, size: Optional[str] = None) -> str:
     """The options of a tmpfs that the container user must write. On Docker 29 a tmpfs mounted over an image folder keeps
     that folder's owner and mode (root, 0755 for many folders), so the folder is made the user's: `uid` and `gid` of a numeric
     `--user` (a bare uid sets the uid only). A user that is a name cannot be turned into numbers without the image, so its
-    folder is world-writable (`mode=1777`, what Docker documents as the default) instead."""
+    folder is world-writable (`mode=1777`, what Docker documents as the default) instead. With `size` (a folder named in `tmpfs_limits`) the
+    cap is that size and a numeric user's folder is private to it (`mode=0700`)."""
     base = EXEC_TMPFS_OPTIONS if executable else TMPFS_OPTIONS
+    if size is not None:
+        base = base.replace("size=512m", "size=%s" % size)
     found = re.fullmatch(r"([0-9]+)(?::([0-9]+))?", user, re.ASCII)
     if found is None:
         return base + ",mode=1777"
-    return base + ",uid=%s" % found.group(1) + (",gid=%s" % found.group(2) if found.group(2) else "")
+    return (base + ",uid=%s" % found.group(1) + (",gid=%s" % found.group(2) if found.group(2) else "")
+            + (",mode=0700" if size is not None else ""))
 
 
 def _check_tmpfs_path(path: object) -> str:
@@ -813,7 +817,8 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
                 labels: Optional[Mapping[str, str]] = None, name: Optional[str] = None,
                 detach: bool = False, memory: Optional[str] = None, cpus: Optional[str] = None,
                 user: Optional[str] = None, tmpfs: Sequence[str] = (), exec_tmpfs: Sequence[str] = (),
-                env_file: Optional[Path] = None, publish: Sequence[Publish] = (), profile: Optional[str] = None) -> List[str]:
+                env_file: Optional[Path] = None, publish: Sequence[Publish] = (), profile: Optional[str] = None,
+                tmpfs_limits: Optional[Mapping[str, str]] = None) -> List[str]:
     """The `docker run` command for a pinned image: no network of its own, read-only root, no capabilities,
     capped CPU and memory (swap included), nothing the caller did not name. `tool` is the lock entry; `name` is
     the container name and must be the run's forwarder (`qa-<run>-fwd`), for `squid` the run's proxy
@@ -833,7 +838,10 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     reads (`_check_env_file`); the value is never on the command line.
     `profile` names the lock entry whose `memory`, `cpus`, `user`, `tmpfs` and `home` shape the container, for a tool that runs in
     another tool's image (mobsfscan in `python-slim`, jadx in `debian-slim`): the image is `tool`'s, the limits and the home folder are the
-    profile's. `mobsf` runs the container `qa-<run>-mobsf` on `qa-<run>_mobsf` and no other."""
+    profile's. `mobsf` runs the container `qa-<run>-mobsf` on `qa-<run>_mobsf` and no other.
+    `tmpfs_limits` maps a memory folder of the tool (one of its `tmpfs` entries, the call's `tmpfs` or its `home`; never `/tmp`) to a size such as `2g`
+    in place of the usual 512 MB, owned by the user and private to it (`mode=0700`): a tool that writes a large tree (jadx) fills a folder with a cap
+    instead of the host's disk. A memory folder counts against the container's memory, so the sizes together must fit under it (ValueError otherwise)."""
     ref = image_ref(tool, lock)
     entry = _entry(profile if profile is not None else tool, lock)
     _check_network(tool, network, name)
@@ -873,6 +881,15 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
         if path not in folders or path == "/tmp":
             raise ValueError("an executable memory folder is one of the tool's own folders and never /tmp: %r" % (path,))
     owned_exec = _tmpfs_options(user_text, executable=True)
+    sized: Dict[str, str] = {}
+    for path, size in (tmpfs_limits or {}).items():
+        path = _check_tmpfs_path(path)
+        _memory_bytes(size)
+        if path not in folders or path == "/tmp" or path in executable:
+            raise ValueError("a sized memory folder is one of the tool's own folders, never /tmp and never an executable one: %r" % (path,))
+        sized[path] = size
+    if sum(_memory_bytes(size) for size in sized.values()) >= _memory_bytes(memory_text):
+        raise ValueError("memory folders of %s do not fit under the container's memory of %s" % (", ".join(sized.values()), memory_text))
     mount_args: List[str] = []
     for mount in mounts:
         mount_args += ["-v", _check_mount(mount)]
@@ -900,7 +917,9 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     argv += ["--network", network, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
              "--pids-limit", "512", "--cpus", cpus_text, "--memory", memory_text, "--memory-swap", memory_text]
     for folder in folders:
-        argv += ["--tmpfs", "%s:%s" % (folder, TMPFS_OPTIONS if folder == "/tmp" else (owned_exec if folder in executable else owned))]
+        options = (TMPFS_OPTIONS if folder == "/tmp" else _tmpfs_options(user_text, size=sized[folder]) if folder in sized
+                   else (owned_exec if folder in executable else owned))
+        argv += ["--tmpfs", "%s:%s" % (folder, options)]
     argv += ["--user", user_text, "-e", "DO_NOT_TRACK=1"]
     argv += env_args + mount_args + label_args
     if workdir is not None:

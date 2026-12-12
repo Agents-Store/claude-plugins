@@ -769,10 +769,10 @@
           "into": "jadx-1.5.7"
         }
       },
-      "memory": "4g",
+      "memory": "6g",
       "cpus": "2",
       "home": "/jadx-home",
-      "note": "The command-line build; the zip has no folder of its own, so it unpacks into jadx-1.5.7. It runs in the debian-slim image with the pinned JDK and this folder mounted read-only; it writes its cache to the memory folder `home` and its output to one folder of the run."
+      "note": "The command-line build; the zip has no folder of its own, so it unpacks into jadx-1.5.7. It runs in the debian-slim image with the pinned JDK and this folder mounted read-only; it writes its cache to the memory folder `home` and its tree to a 2 GiB memory folder that is copied to the run folder only when jadx has finished. The 6g are the 3 GiB heap, the 2 GiB tree and about 1 GiB for the JVM itself and the cache."
     },
     "mobsfscan": {
       "version": "1.2.0",

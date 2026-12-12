@@ -38,9 +38,12 @@ last part of the candidate's signature.
 
 ## jadx
 
-`/jadx/bin/jadx -d /out -r /in/app.apk` in `debian-slim`: `--network none`, the pinned JDK at `/jdk` and jadx at `/jadx` read-only, `JAVA_HOME=/jdk`, the lock's `home`
-(`/jadx-home`), the APK as a staged copy (`build_app.stage`: not a link, a regular file, at most 1 GiB) mounted read-only, and one read-write folder,
-`runs/<run>/mobile/jadx/<n>/out`. The extension must be `.apk`. Afterwards:
+`sh -c` over `/jadx/bin/jadx -d /out -r /in/app.apk` in `debian-slim`: `--network none`, the pinned JDK at `/jdk` and jadx at `/jadx` read-only, `JAVA_HOME=/jdk`, an explicit
+heap (`JADX_OPTS=-Xmx3g`), the lock's `home` (`/jadx-home`), the APK as a staged copy (`build_app.stage`: not a link, a regular file, at most 1 GiB) mounted read-only,
+and one read-write mount, `runs/<run>/mobile/jadx/<n>/out` at `/dest`. jadx does not write there: its tree goes to `/out`, a 2 GiB memory folder private to the container's
+user (`tmpfs_limits`), and only when jadx has finished does the script check that the folder did not fill up (under 1 MiB free) and copy the tree to `/dest` (`cp -a`:
+a link is copied as a link). The container has 6 GB (3 GiB heap, 2 GiB tree, about 1 GiB for the JVM), under the owner's ceiling of 8 GB and 4 CPUs. A full folder is
+exit 97, a failed note `decompiled tree over 2 GiB`, and nothing of the partial tree is kept. The extension must be `.apk`. Afterwards:
 
 - every link below the folder is removed (the link, never what it leads to), and nothing is read or removed unless the folder resolves inside the run;
 - every file is scrubbed by value (`secrets_scrub.scrub_tree`: the role and target secret values; a binary that holds one is removed);
@@ -82,8 +85,8 @@ of decompiled files (jadx).
 
 ## What this does not hold
 
-- **jadx's output folder has no size cap.** A container's memory is capped, a bind-mounted folder on the host's disk is not: a hostile APK that decompiles to a
-  very large tree fills the disk until jadx's 30-minute limit. Decompile an APK you do not trust on a machine that can lose its disk (a lease), not here.
+- **jadx's tree is capped at 2 GiB, not what it costs in time.** A decompilation bomb fills the memory folder, ends as a failed note and keeps nothing; it can still
+  use the container's CPUs and memory until the 30-minute limit.
 - **The decompiled sources are scrubbed by value only.** A secret the app itself holds is in them; the evidence (`tree.txt`) holds file names alone.
 - **Time and memory of MobSF** are the lock's (6 GB, 2 CPUs) and the runner's (the scan call waits 40 minutes); a scan that outlives them is a failed run, and its
   container is removed.
@@ -99,4 +102,4 @@ Each is a live check that records its result here. The code carries the document
 3. **MobSF's outbound lookups during a scan** (domain reputation and the like): the internal network makes them fail instead of leaving; does the scan still complete?
 4. **The shapes**: the fixtures under `tests/fixtures/mobsfscan`, `mobsf` and `jadx` are the documented shapes, not recorded output; the SARIF of mobsfscan 1.2.0
    (is there a MASTG id in a rule's tags?), the `upload` and `report_json` answers of MobSF 4.7.1 (also for an `.ipa`: `ats_analysis`) and the folders jadx 1.5.7 writes with `-r`.
-5. **jadx's Java requirement** with the pinned JDK 17, and jadx in `debian-slim` with a read-only root and a memory `HOME`.
+5. **jadx's Java requirement** with the pinned JDK 17, jadx in `debian-slim` with a read-only root and a memory `HOME`, `JADX_OPTS` as the way to set its heap, and `df`, `tr`, `cut` and `cp -a` in that image as the script uses them.

@@ -8,7 +8,8 @@ in a container that `provision.docker_argv` builds: a read-only root, no capabil
   (mobsfscan finds Semgrep by name, and the pinned one is the one in that folder). Its SARIF becomes evidence like any scanner's. Whether Semgrep's native
   binary runs in that image is UNVERIFIED (plan 4 task 14); the fallback, a host virtual environment run under `unshare -n`, is built only if it does not.
 - `jadx --run R --apk FILE` decompiles an APK in `debian-slim` with the pinned JDK and jadx mounted read-only, `--network none`, and only the staged copy of
-  the APK mounted (read-only). jadx writes into one folder of the run (`mobile/jadx/<n>/out`, the only read-write mount): every file is scrubbed by value,
+  the APK mounted (read-only). jadx writes its tree into a 2 GiB memory folder of the container (a full one is a failed note, `decompiled tree over 2 GiB`, with nothing
+  kept) and, once it has finished, the script copies the tree to the one read-write mount, `mobile/jadx/<n>/out` of the run: every file is scrubbed by value,
   nothing is read through a link or a path outside the run, and the list of the decompiled files is the evidence (`evidence/security/jadx/tree.txt`).
 - `mobsf --run R (--apk FILE | --ipa FILE)` runs the pinned MobSF image as `qa-<run>-mobsf` on the run's internal network `qa-<run>_mobsf` (gateway-isolated,
   no route out) and reaches its REST API through the publisher `qa-<run>-pub-mobsf`, the one container that touches both that network and the host's loopback.
@@ -77,6 +78,17 @@ READY_S = 300.0                                                  # how long a st
 READY_PAUSE_S = 5.0
 TIMEOUTS = {UPLOAD: 900.0, SCAN: 2400.0, REPORT_JSON: 300.0, DELETE_SCAN: 120.0}
 JADX_TIMEOUT_S = 1800.0
+JADX_TREE_SIZE = "2g"                                            # the memory folder jadx writes its tree into
+JADX_HEAP = "-Xmx3g"                                             # with the tree and about a gigabyte for the JVM itself, the 6g of the lock entry
+JADX_TOO_BIG, JADX_NOT_COPIED = 97, 98                           # exit codes of `JADX_SCRIPT`; jadx's own are 0 and 1
+JADX_OVER_TEXT = "decompiled tree over 2 GiB"
+# What the container runs: jadx into the memory folder, and only when it is done, a check that the folder did not fill up and a copy to the run's folder.
+# A folder that is full stops here with nothing copied (the tree is incomplete: no partial tree is kept); `cp -a` copies a link as a link, never what it points to.
+JADX_SCRIPT = """"$1" -d "$3" -r "$2"; code=$?
+free=$(df -Pk "$3" | tail -n 1 | tr -s ' ' | cut -d ' ' -f 4)
+if [ "${free:-0}" -lt 1024 ]; then echo "%s" >&2; exit %d; fi
+cp -a "$3"/. "$4"/ || exit %d
+exit $code""" % (JADX_OVER_TEXT, JADX_TOO_BIG, JADX_NOT_COPIED)
 START_TIMEOUT_S = 120.0
 MAX_BODY_BYTES = static_scan.MAX_OUTPUT_BYTES                    # the report, and every other answer, is read at most this far
 MAX_SMALL_BYTES = 1024 * 1024                                    # upload and delete answers
@@ -242,14 +254,17 @@ def mobsf_argv(run_id: str, lock: dict, env_file: Path) -> List[str]:
 
 
 def jadx_argv(run_id: str, lock: dict, environ: Mapping[str, str], staged: Path, out: Path) -> List[str]:
-    """`docker run` of jadx in `debian-slim`: no network, the pinned JDK and jadx read-only, the staged APK read-only, `out` read-write, and nothing else."""
+    """`docker run` of jadx in `debian-slim`: no network, the pinned JDK and jadx read-only, the staged APK read-only, and `out` read-write at `/dest`, where
+    the finished tree is copied to. jadx itself writes into `/out`, a 2 GiB memory folder private to the container's user (its size counts against the
+    memory of the lock entry, with an explicit heap), so a decompilation bomb fills a folder with a cap and not the host's disk (`JADX_SCRIPT`)."""
     jdk = provision.java_home(lock, environ)
     mounts = [Mount(jdk, "/jdk", "ro"), Mount(provision.release_path(JADX, lock, environ), "/jadx", "ro"),
-              Mount(staged, "/in/%s.apk" % STAGED_NAME, "ro"), Mount(out, "/out", "rw")]
-    argv = provision.docker_argv("debian-slim", ["/jadx/bin/jadx", "-d", "/out", "-r", "/in/%s.apk" % STAGED_NAME], lock=lock, network="none",
-                                 mounts=mounts, labels=labels(run_id, JADX), profile=JADX)
+              Mount(staged, "/in/%s.apk" % STAGED_NAME, "ro"), Mount(out, "/dest", "rw")]
+    argv = provision.docker_argv("debian-slim", ["-c", JADX_SCRIPT, "sh", "/jadx/bin/jadx", "/in/%s.apk" % STAGED_NAME, "/out", "/dest"], lock=lock,
+                                 network="none", mounts=mounts, entrypoint="sh", labels=labels(run_id, JADX), profile=JADX, tmpfs=["/out"],
+                                 tmpfs_limits={"/out": JADX_TREE_SIZE})
     return static_scan._with_env(argv, provision.image_ref("debian-slim", lock),
-                                 {"JAVA_HOME": "/jdk", "PATH": "/jdk/bin:" + static_scan.SYSTEM_PATH})
+                                 {"JAVA_HOME": "/jdk", "PATH": "/jdk/bin:" + static_scan.SYSTEM_PATH, "JADX_OPTS": JADX_HEAP})
 
 
 def _rows(text: str) -> List[Dict[str, Any]]:
@@ -434,6 +449,10 @@ def cmd_jadx(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     left = drop_links(out, run_dir)
     lines, more = tree_lines(out, run_dir)
     left += more
+    if code in (JADX_TOO_BIG, JADX_NOT_COPIED):                 # the tree is incomplete or not whole in the run's folder: nothing of it is kept
+        shutil.rmtree(str(out), ignore_errors=True)
+        os.mkdir(str(out), 0o700)
+        lines = []
     failed = code not in (0, 1) or not lines                    # jadx exits 1 when it could not decompile every class, and still writes the rest
     dest = run_dir.joinpath(*static_scan.EVIDENCE) / JADX
     static_scan.fresh_folder(dest)
@@ -443,7 +462,7 @@ def cmd_jadx(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     note: Dict[str, Any] = {"scanner": JADX, "status": "failed" if failed else "ran", "exit": code, "results": 0 if failed else len(lines), "seconds": seconds}
     if failed:
         tail = secrets_scrub.scrub((err or text).strip()[-300:])
-        note["error"] = "; ".join(([] if lines else ["no decompiled file"]) + ([tail] if tail else []))
+        note["error"] = JADX_OVER_TEXT if code == JADX_TOO_BIG else "; ".join(([] if lines else ["no decompiled file"]) + ([tail] if tail else []))
     cmdkit.ledger_note(root, args.run, note, surface=SURFACE)
     result = dict(note, run=args.run, out="mobile/jadx/%s/out" % folder.name, left_out=left)
     sys.stdout.write(json.dumps(result) + "\n")

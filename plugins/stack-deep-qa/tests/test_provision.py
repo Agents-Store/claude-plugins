@@ -992,6 +992,23 @@ class MobsfArgv(unittest.TestCase):
         for profile in ("mobsfscan", "jadx", "mobsf"):                                       # a lock entry's own limits never exceed the owner's
             self.assertLessEqual(provision._memory_bytes(LOCK["tools"][profile].get("memory", provision.DEFAULT_MEMORY)), provision.MAX_MEMORY_BYTES)
 
+    def test_a_sized_memory_folder_is_capped_private_and_counted_against_the_memory(self):
+        argv = provision.docker_argv("debian-slim", [], lock=LOCK, profile="jadx", tmpfs=["/out"], tmpfs_limits={"/out": "2g"}, user="1000:1001")
+        self.assertIn("/out:rw,noexec,nosuid,size=2g,uid=1000,gid=1001,mode=0700", argv)
+        self.assertIn("/jadx-home:rw,noexec,nosuid,size=512m,uid=1000,gid=1001", argv)               # the other folders keep the usual cap
+        self.assertIn("/tmp:rw,noexec,nosuid,size=512m", argv)
+        named = provision.docker_argv("debian-slim", [], lock=LOCK, profile="jadx", tmpfs=["/out"], tmpfs_limits={"/out": "2g"}, user="nobody")
+        self.assertIn("/out:rw,noexec,nosuid,size=2g,mode=1777", named)                              # a name has no number to own the folder with
+        plain = provision.docker_argv("debian-slim", [], lock=LOCK, tmpfs=["/out"])
+        self.assertTrue(any(w.startswith("/out:rw,noexec,nosuid,size=512m") for w in plain))
+        memory = provision._memory_bytes(LOCK["tools"]["jadx"]["memory"])
+        self.assertLessEqual(memory, provision.MAX_MEMORY_BYTES)
+        for bad in ({"/out": "6g"}, {"/out": "9g"}, {"/tmp": "1g"}, {"/nope": "1g"}, {"/out": "x"}):
+            with self.assertRaises(ValueError, msg=bad):
+                provision.docker_argv("debian-slim", [], lock=LOCK, profile="jadx", tmpfs=["/out"], tmpfs_limits=bad)
+        with self.assertRaises(ValueError):                                                          # an executable folder is not a sized one
+            provision.docker_argv("debian-slim", [], lock=LOCK, profile="jadx", tmpfs=["/out"], exec_tmpfs=["/out"], tmpfs_limits={"/out": "1g"})
+
     def test_every_lock_home_is_a_plain_container_folder_and_no_two_tools_share_one(self):
         homes = {name: entry["home"] for name, entry in LOCK["tools"].items() if "home" in entry}
         self.assertTrue({"mobsfscan", "jadx", "mobsf", "zap", "nuclei", "dalfox"} <= set(homes))

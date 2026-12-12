@@ -452,9 +452,9 @@ class Jadx(Base):
         self.outside = make_project(self, {"secret.txt": "token %s here\n" % DEMO_PASS})
 
     def decompile(self, files=None, links=True, code=0, seen=None):
-        """A fake `docker run` of jadx: writes sources into the folder mounted at `/out`, and a link to a file outside the run."""
+        """A fake `docker run` of jadx: what its script leaves in the folder mounted at `/dest` (the run's own): sources, and a link to a file outside the run."""
         def hook(argv):
-            out = Path(next(w for w in argv if w.endswith(":/out:rw")).split(":")[0])
+            out = Path(next(w for w in argv if w.endswith(":/dest:rw")).split(":")[0])
             if seen is not None:
                 seen.append(argv)
             for rel, text in (files if files is not None else {
@@ -481,9 +481,11 @@ class Jadx(Base):
         mounts = [w for w in argv if w.startswith("/") and re.search(r":(ro|rw)$", w)]
         self.assertEqual(sorted(m.rsplit(":", 1)[1] for m in mounts), ["ro", "ro", "ro", "rw"])         # the JDK, jadx, the staged APK and one output folder
         (rw,) = [m for m in mounts if m.endswith(":rw")]
-        self.assertEqual(rw, "%s/.deep-qa/runs/%s/mobile/jadx/1/out:/out:rw" % (self.root, RUN))        # under the run folder
+        self.assertEqual(rw, "%s/.deep-qa/runs/%s/mobile/jadx/1/out:/dest:rw" % (self.root, RUN))       # under the run folder
         self.assertEqual(argv[argv.index("--label") + 1:argv.index("--label") + 2], ["deep-qa.run=" + RUN])
-        self.assertEqual(argv[argv.index(provision.image_ref("debian-slim", LOCK)) + 1:], ["/jadx/bin/jadx", "-d", "/out", "-r", "/in/app.apk"])
+        self.assertEqual(argv[argv.index(provision.image_ref("debian-slim", LOCK)) + 1:],
+                         ["-c", mobsec_cmd.JADX_SCRIPT, "sh", "/jadx/bin/jadx", "/in/app.apk", "/out", "/dest"])
+        self.assertEqual(argv[argv.index("--entrypoint") + 1], "sh")
         env = dict(w.split("=", 1) for i, w in enumerate(argv) if i and argv[i - 1] == "-e")
         self.assertEqual((env["JAVA_HOME"], env["HOME"]), ("/jdk", "/jadx-home"))
         # the sources are scrubbed by value, in place; a link that leads out is neither followed nor listed nor changed
@@ -504,6 +506,76 @@ class Jadx(Base):
         for name, body in self.everything().items():
             if not name.endswith("ledger.jsonl"):
                 self.assertNotIn(DEMO_PASS, body, name)
+
+    def test_jadx_writes_into_a_capped_memory_folder_that_fits_the_memory_and_the_ceiling(self):
+        seen = []
+        self.engine(Docker(hook=self.decompile(links=False, seen=seen)))
+        self.assertEqual(self.call("jadx", "--run", RUN, "--apk", "app/demo.apk")[0], 0)
+        (argv,) = seen
+        (tree,) = [w for w in argv if w.startswith("/out:")]
+        self.assertEqual(argv[argv.index(tree) - 1], "--tmpfs")
+        self.assertEqual(tree, "/out:rw,noexec,nosuid,size=2g,uid=%d,gid=%d,mode=0700" % (os.getuid(), os.getgid()))       # a cap, private to the user, never executable
+        self.assertFalse([w for w in argv if w.endswith(":/out:rw") or w.endswith(":/out:ro")])                          # not a mount of the host
+        env = dict(w.split("=", 1) for i, w in enumerate(argv) if i and argv[i - 1] == "-e")
+        self.assertEqual(env["JADX_OPTS"], "-Xmx3g")
+        gib = 1024 ** 3
+        memory = provision._memory_bytes(argv[argv.index("--memory") + 1])
+        heap = int(re.fullmatch(r"-Xmx([0-9]+)g", env["JADX_OPTS"]).group(1)) * gib
+        tmpfs = provision._memory_bytes(mobsec_cmd.JADX_TREE_SIZE)
+        self.assertEqual(tmpfs, 2 * gib)
+        self.assertGreater(memory, heap + tmpfs)                                                      # the heap, the tree and room for the JVM itself
+        self.assertLessEqual(memory, provision.MAX_MEMORY_BYTES)                                      # the owner's ceiling: 8 GB and 4 CPUs
+        self.assertLessEqual(float(argv[argv.index("--cpus") + 1]), float(provision.MAX_CPUS))
+        self.assertEqual(argv[argv.index("--memory-swap") + 1], argv[argv.index("--memory") + 1])
+        # a tree that cannot fit under the memory is refused when the command is built
+        with self.assertRaises(ValueError):
+            provision.docker_argv("debian-slim", [], lock=LOCK, profile="jadx", tmpfs=["/out"], tmpfs_limits={"/out": "8g"})
+        for bad in ({"/tmp": "1g"}, {"/elsewhere": "1g"}, {"/out": "9g"}, {"/out": "lots"}):
+            with self.assertRaises(ValueError, msg=bad):
+                provision.docker_argv("debian-slim", [], lock=LOCK, profile="jadx", tmpfs=["/out"], tmpfs_limits=bad)
+
+    def test_a_full_memory_folder_is_a_failed_note_and_keeps_no_partial_tree(self):
+        def full(argv):                                   # the script's own answer when the tree filled the folder: it stops before it copies, but an earlier copy would be partial too
+            out = Path(next(w for w in argv if w.endswith(":/dest:rw")).split(":")[0])
+            (out / "sources").mkdir()
+            (out / "sources/Partial.java").write_text("class Partial {}\n")
+            return mobsec_cmd.JADX_TOO_BIG, "", mobsec_cmd.JADX_OVER_TEXT
+        self.engine(Docker(hook=full))
+        code, out = self.call("jadx", "--run", RUN, "--apk", "app/demo.apk")
+        self.assertEqual((code, out["status"]), (4, "failed"))
+        self.assertEqual(out["error"], "decompiled tree over 2 GiB")
+        self.assertEqual(list((self.run_dir / "mobile/jadx/1/out").iterdir()), [])                      # nothing partial is kept
+        self.assertFalse((self.run_dir / "evidence/security/jadx").exists())
+        (note,) = [n for n in self.notes() if n.get("scanner") == "jadx"]
+        self.assertEqual((note["status"], note["results"], note["error"]), ("failed", 0, "decompiled tree over 2 GiB"))
+
+    def test_the_script_copies_a_finished_tree_and_stops_before_copying_a_full_one(self):
+        """The container's `sh -c` step, run by the real `sh` over a fake jadx and a fake `df`: no container, no jadx."""
+        import subprocess
+        bin_dir = make_project(self, {})
+        (bin_dir / "jadx").write_text('#!/bin/sh\nmkdir -p "$2/sources"\necho "class A {}" > "$2/sources/A.java"\nexit ${FAKE_JADX_EXIT:-0}\n')
+        (bin_dir / "df").write_text('#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "tmpfs 2097152 2097152 ${FAKE_FREE:-1000000} 50% /out"\n')
+        for name in ("jadx", "df"):
+            os.chmod(str(bin_dir / name), 0o755)
+        apk = bin_dir / "app.apk"
+        apk.write_text("x")
+
+        def run(free, jadx_exit=0):
+            work, dest = make_project(self, {}), make_project(self, {})
+            env = dict(os.environ, PATH="%s:%s" % (bin_dir, os.environ["PATH"]), FAKE_FREE=str(free), FAKE_JADX_EXIT=str(jadx_exit))
+            done = subprocess.run(["sh", "-c", mobsec_cmd.JADX_SCRIPT, "sh", str(bin_dir / "jadx"), str(apk), str(work), str(dest)],
+                                  env=env, capture_output=True, text=True, timeout=30)
+            return done, sorted(str(p.relative_to(dest)) for p in dest.rglob("*") if p.is_file())
+        done, copied = run(free=1000000)
+        self.assertEqual((done.returncode, copied), (0, ["sources/A.java"]))
+        done, copied = run(free=1000000, jadx_exit=1)                                                   # jadx's own exit code is passed on, after the copy
+        self.assertEqual((done.returncode, copied), (1, ["sources/A.java"]))
+        for free in (0, 1023):                                                                          # under a mebibyte free: the folder filled up
+            done, copied = run(free=free)
+            self.assertEqual((done.returncode, copied), (mobsec_cmd.JADX_TOO_BIG, []))
+            self.assertIn("decompiled tree over 2 GiB", done.stderr)
+        done, copied = run(free=1024)
+        self.assertEqual((done.returncode, copied), (0, ["sources/A.java"]))
 
     def test_only_the_staged_copy_of_the_apk_is_mounted_and_it_is_removed_afterwards(self):
         seen = []
