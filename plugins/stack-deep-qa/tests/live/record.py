@@ -55,6 +55,9 @@ _VENDOR_RULE = re.compile(r"(?i)\b(?:mistral|deepseek|gemini|claude|llama|gpt-?\
 _COPYRIGHT = re.compile(r"(?i)((?:copyright|\(c\)|\u00a9)[ \t]*(?:\(c\)|\u00a9)?[ \t]*[0-9]{4}(?:[ \t]*[-\u2013][ \t]*[0-9]{4})?)[^\"\\\n<>]*")
 COPYRIGHT_HOLDER = " Demo Authors"
 _AUTHOR_META = re.compile(r'(?i)(name=\\?"author\\?"[^>]*?content=\\?")[^"\\]*')
+# The hosts a device's own services talk to (a capture lists them as blocked or records the connectivity check): a real vendor host that a demo fixture has no use for.
+_SERVICE_HOST = re.compile(r"(?<![\w.-])(?:[A-Za-z0-9-]+\.)+(?:gstatic|googleapis|googlesyndication|google|googleusercontent)\.com(?![\w-])")
+SERVICE_HOST = "service.example.test"
 _ABS_PATH = re.compile(r"(?:%s)(?:/[A-Za-z0-9._@+-]+)+" % _ROOTS)
 
 
@@ -94,6 +97,7 @@ def rewrite(text: str) -> str:
     text = _COPYRIGHT.sub(lambda m: m.group(1) + COPYRIGHT_HOLDER, text)
     text = _AUTHOR_META.sub(lambda m: m.group(1) + "Demo Author", text)
     text = _BASE64.sub(_BASE64_DEMO, text)
+    text = _SERVICE_HOST.sub(SERVICE_HOST, text)
     text = _URL_HOST.sub(_site, text)
     text = _VENDOR_RULE.sub("vendor-api-key", text)
     text = _MAILBOX.sub("user@example.test", text)

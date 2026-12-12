@@ -109,18 +109,22 @@ operations. The draft is `runs/<run>/api/openapi-from-har.yml`: read it, name th
 0 ok, 2 usage, 4 refused or unavailable (a failed capture, a CA that could not be installed, a missing tool, a dead tunnel), 5 bad state or a capture that does not match its checksum, 124 to
 127 as the guard reports them.
 
-## What is still unverified
+## What the live run settled (Task 14, 2026-12-12) and what it left open
 
-Each one is a live check of Task 14 of plan 4, and the code carries the documented behaviour and a fallback:
+Run on the leased machine, API 35 `google_apis`, against the demo backend of the run's sandbox (plain http); recordings under `tests/fixtures/{mitm,har,openapi}/live/`.
 
-- The system-CA method on API 35 (`google_apis`, x86_64) and whether a saved snapshot keeps the mounts. Fallback: the API 34 image (`device.py up --api 34`), the method of the HTTP Toolkit
-  article. The same check says whether `curl` exists on the image.
-- That mitmproxy loads a `mitmproxy-ca.pem` made by `openssl req` as its own authority (documented for custom CAs). Fallback: let mitmproxy make the CA (`mitmdump -n -r /dev/null --set
-  confdir=...` once) and take its `mitmproxy-ca-cert.pem`.
-- The `hardump` option of mitmproxy 12.3.1: that it writes the HAR when the proxy is stopped by SIGTERM within the guard's 3 s grace, and that `stream_large_bodies` keeps big bodies out of
-  it. Fallback: `mitmdump -w FLOWS`, then `mitmdump -nr FLOWS --set hardump=FILE`, or `mitmproxy2swagger -f flow` on the flow file.
-- That `flow.kill()` in the addon's `http_connect` hook closes a `CONNECT` before any upstream connection (the `server_connect` hook, which sets `server.error`, is the second line) and that
-  `-s` loads the addon as a script of mitmproxy 12.3.1 with the option `allowlist_file`. Fallback: an `Allowlist` that answers the `CONNECT` itself with a 403 response.
-- Whether the global proxy of the device applies to a loopback destination (a backend on the sandbox's published port). Fallback: point the app at the proxy as a reverse proxy.
-- The wording of the proxy's log for a failed client handshake (`Client TLS handshake failed`), which decides "pinned"; and whether `mitmproxy` sends any telemetry (none is documented;
-  the proxy runs with `DO_NOT_TRACK=1` and only the allow-listed environment).
+- **The system CA on API 35 works.** `ca-install` put `3efd346d.0` into the store and the zygotes' mount namespaces (`adb root`, the tmpfs and the bind mounts of TOOLS 5.6); the reverses of the
+  sandbox's ports were made again after `adb root` restarted adbd, and the tunnel of the remote run survived it. One failure was seen and fixed: a process of the zygote's children that ended
+  between the list and its bind made the script fail (`bind mount into 2088`); a process that is gone is skipped now. Whether a snapshot keeps the mounts is not tested (the snapshot console does not
+  work through the forwarded server, see [android-emulator.md](android-emulator.md)). Whether the image has `curl` is open: the demo app's backend is http, so `ca-install` could not ask through the
+  proxy and said so (`verified: false`, hint `ca-unverified`); an https backend in the scope is what verifies it.
+- **mitmproxy 12.3.1 loads the CA made by `openssl req`**, starts with `-s` and the option `allowlist_file`, and the addon's `http_connect` kill refuses a `CONNECT` before any upstream connection: the capture
+  lists the Google Play services hosts the emulator talks to (`blocked`: 15 of them, port 443) and records only the app's backend. No client handshake failed (`tls_handshake_failures: 0`), so the wording
+  of "pinned" is still unverified, and so is whether mitmproxy sends telemetry (none was seen: it ran with `DO_NOT_TRACK=1`).
+- **`hardump` writes the HAR when the proxy is stopped by SIGTERM** inside the guard's grace: `runs/<run>/api/device.har` held 2 to 4 entries after a 120-second window with the login flow, with no body
+  and no credential. **The device's global proxy applies to a loopback destination**: the backend on the sandbox's published port reached the proxy through the reverse and was recorded.
+- **`adb shell` returns the exit code of the script** on API 35 (a failing install script gave exit 1 with its last line), and `har2openapi` drew a draft of the two operations the capture held
+  (`GET /api/health/check`, `POST /api/user/login`; mitmproxy2swagger names the title from the file path, which the importer ignores).
+- **The role matrix of that draft has no cell**: the demo backend addresses its objects by the token and the body, never by a path, so the draft holds two collections and `role_matrix.py build --spec`
+  reports `cells: 0, collections_left_out: 2`. One cell run against the demo backend stays open: it needs an app whose routes carry an object id.
+- Open: the `Client TLS handshake failed` wording (needs an app that pins), the telemetry check, `curl` on the image and the snapshot question above.

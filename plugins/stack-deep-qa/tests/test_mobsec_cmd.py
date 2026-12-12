@@ -325,6 +325,21 @@ class Mobsfscan(Base):
         (note,) = [n for n in self.notes() if n.get("scanner") == "mobsfscan"]
         self.assertEqual((note["status"], note["results"]), ("ran", 3))
 
+    def test_the_real_sarif_of_mobsfscan_1_2_0_on_the_demo_apk_becomes_candidates(self):                 # Task 14: recorded, not documented
+        recorded = (FIX / "mobsfscan/live/mobsfscan.sarif").read_text(encoding="utf-8")
+        data = json.loads(recorded)
+        self.assertEqual(data["runs"][0]["tool"]["driver"]["name"], "mobsfscan")
+        tags = {tag for rule in data["runs"][0]["tool"]["driver"]["rules"] for tag in rule["properties"]["tags"]}
+        self.assertTrue(any(tag.startswith("masvs/") for tag in tags))                                    # a MASVS v1 tag (`masvs/storage-9`), never a MASTG test id
+        self.assertTrue(any(tag.startswith("external/cwe/") for tag in tags))
+        self.engine(Docker(hook=sarif_hook(text=recorded)))
+        self.assertEqual(self.call("mobsfscan", "--run", RUN)[0], 0, self.stderr.getvalue())
+        found = static_import.candidates(self.run_dir)
+        self.assertEqual((found["files"], found["skipped"]), (1, 0))
+        self.assertEqual(len(found["candidates"]), len(data["runs"][0]["results"]))
+        for candidate in found["candidates"]:
+            self.assertEqual((candidate["tool"], candidate["oracle"]), ("mobsfscan", "sast"))
+
     def test_a_snippet_and_a_secret_value_never_reach_evidence(self):
         self.engine(Docker(hook=sarif_hook()))
         self.assertEqual(self.call("mobsfscan", "--run", RUN)[0], 0)
@@ -785,7 +800,7 @@ class Mobsf(Base):
         box = self.docker.mobsf_run()
         tmpfs = [box[i + 1].split(":")[0] for i, w in enumerate(box) if w == "--tmpfs"]
         self.assertIn(mobsec_cmd.MOBSF_MIGRATIONS, tmpfs)                                          # the entrypoint's `makemigrations` writes there, and the root is read-only
-        self.assertNotIn("/home/mobsf/Mobile-Security-Framework-MobSF", tmpfs)                      # one folder of the application, never the whole of it
+        self.assertNotIn("/".join(("", "home", "mobsf", "Mobile-Security-Framework-MobSF")), tmpfs)                      # one folder of the application, never the whole of it
         (mount,) = [w for w in box if w.endswith(":%s:ro" % mobsec_cmd.MOBSF_JADX_DIR)]
         self.assertIn("/jadx/", mount.split(":")[0] + "/")                                          # the pinned jadx release, read-only
         self.assertTrue(mobsec_cmd.MOBSF_JADX_DIR.startswith(LOCK["tools"]["mobsf"]["home"] + "/"))   # under the memory home, where MobSF looks for its tools

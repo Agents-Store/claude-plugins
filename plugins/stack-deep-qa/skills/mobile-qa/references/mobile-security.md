@@ -92,15 +92,21 @@ of decompiled files (jadx).
 - **Time and memory of MobSF** are the lock's (6 GB, 2 CPUs) and the runner's (the scan call waits 40 minutes); a scan that outlives them is a failed run, and its
   container is removed.
 
-## Unverified until plan 4 task 14
+## What the live run settled (Task 14, 2026-12-12)
 
-Each is a live check that records its result here. The code carries the documented behaviour and the fallback.
+The three tools ran on the pinned demo APK (Damn Vulnerable Bank, MIT) and on the generated Expo repository; the recordings are under `tests/fixtures/{mobsfscan,mobsf,jadx}/live/`.
 
-1. **Semgrep's native binary in `python-slim`**, and `python3 -m mobsfscan` as the entry point (the virtual environment's own scripts name a host interpreter, so they
-   are not used). Fallback, built only if this fails: a host virtual environment run under `unshare -n`.
-2. **MobSF as an arbitrary user on a read-only root**, with its home as a 512 MB memory folder: does it start, is the folder large enough for an app's unpacked
-   sources, and where does `MOBSF_API_ONLY=1` leave the UI (nowhere). The start time (the wait is 5 minutes).
-3. **MobSF's outbound lookups during a scan** (domain reputation and the like): the internal network makes them fail instead of leaving; does the scan still complete?
-4. **The shapes**: the fixtures under `tests/fixtures/mobsfscan`, `mobsf` and `jadx` are the documented shapes, not recorded output; the SARIF of mobsfscan 1.2.0
-   (is there a MASTG id in a rule's tags?), the `upload` and `report_json` answers of MobSF 4.7.1 (also for an `.ipa`: `ats_analysis`) and the folders jadx 1.5.7 writes with `-r`.
-5. **jadx's Java requirement** with the pinned JDK 17, jadx in `debian-slim` with a read-only root and a memory `HOME`, `JADX_OPTS` as the way to set its heap, and `df`, `tr`, `cut` and `cp -a` in that image as the script uses them.
+1. **mobsfscan in `python-slim`**: Semgrep's native binary and `python3 -m mobsfscan` work as written (6 results over jadx's tree of the APK, 0 over the Expo repository, about one second). The fallback
+   (a host environment under `unshare -n`) was not needed.
+2. **MobSF on a read-only root with a memory home**: it did not work as first built. Its entrypoint writes a Django migration for the static analyser into the application's own folder
+   (`mobsf/StaticAnalyzer/migrations`, read-only here), so every scan answered 500 `no such table: StaticAnalyzer_recentscansdb`, and it tried to download its own jadx at every start. The fix is
+   one more memory folder for that migration and the pinned jadx mounted read-only where MobSF 4.7.1 looks for it (`/mobsf-home/.MobSF/tools/jadx/jadx-1.5.6`). Then it starts in about 25 seconds and
+   a scan of the APK takes about 30 seconds in all. The 512 MB home was large enough for the demo APK. `MOBSF_API_ONLY=1` leaves only the REST API.
+3. **MobSF with no route out**: the scan completes. MobSF's lookups fail at once (`Temporary failure in name resolution`, `Internet Not Available. Skipping Update check`) and are not needed for the static
+   analysis; Docker's embedded resolver on an internal network answers nothing outside, and nothing left the machine. MobSF reads `MOBSF_API_KEY` from its environment (`API Key read from environment
+   variable`) and accepts it in the `Authorization` header.
+4. **The shapes**: mobsfscan 1.2.0's SARIF carries `masvs/storage-9`, `owasp-mobile/m2` and `external/cwe/...` tags and a `masvs` property in each result (MASVS v1 ids), **no MASTG test id**; the importer
+   reads it unchanged. jadx writes `sources/` and `resources/` under the output folder with `-r`.
+5. **jadx**: it needs a writable `user.home`, which java takes from the password file (`/root` for uid 0), not from `$HOME`: `JADX_OPTS` now names `-Duser.home=/jadx-home`. It exits **3**, not 1, when
+   it finished with errors (13 classes of the demo APK) and still writes the tree; a note counts 0, 1 and 3 as a run with a tree, and no file as a failure. With JDK 17, `debian-slim`, a read-only
+   root and a memory home it decompiled the 652 classes in about seven seconds; `df`, `tr`, `cut` and `cp -a` behave as the script uses them.

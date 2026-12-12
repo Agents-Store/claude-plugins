@@ -76,18 +76,38 @@ this machine `adb start-server` says "daemon not running" or "daemon started suc
 ## Maestro and API 35
 
 Maestro's own documentation lists Android API 29, 30, 31, 33 and 34 as supported. The default image is API 35 (`--api 35`), and `--api 34`
-selects the fallback image of `android-image-34`. Task 14 decides whether the default becomes 34.
+selects the fallback image of `android-image-34`. **The live run settled it: Maestro 2.13.0 runs on the API 35 `google_apis` image** through the forwarded adb server with no
+adb server on this machine (a health-check flow and a login flow that types a role's name and password pass), so the default stays 35 and the API 34 image is only the fallback for a
+system CA that API 35 would refuse (it did not, see [traffic.md](traffic.md)). A caveat that the run also showed: the Maestro runs were not steady, see "What the live run showed".
 
-## UNVERIFIED, for the live run (Task 14)
+## What the first live run settled (Task 14, 2026-12-12)
 
-- Whether `emulator -accel-check` exits 0 only when KVM works, on the leased machine's image.
-- Whether the emulator console answers through the forwarded adb server: `adb emu kill` and `adb emu avd snapshot save|load clean`. If it
-  does not, `down` falls back to the process id and `reset` stays `pm clear`.
-- Whether the command line of the running emulator process on the host shows `-avd deepqa` (the host's stop script needs it).
-- Whether `adb reverse` made through the forwarded server lands on the host's adb server and so on the host's `-R` listener, and whether
-  `adb install` and `pull` stream through the tunnel.
-- Whether Maestro finds the device when its adb server is the forwarded port 5037 and no server runs here.
-- Whether an API 35 image boots in about the 45 seconds a cold boot took on the leased machine, and whether Maestro runs on it.
-- Whether `adb start-server` prints "daemon not running" / "daemon started successfully" on stdout or stderr, and nothing when a daemon answered (both streams are
-  read), and whether `ss -ltn` lists `LISTEN` rows in the column layout the parser expects on the host's iproute2.
-- The exact list of libraries the emulator needs on a host that was prepared by hand (the lease's setup script installs a list that worked).
+One Elastic Metal machine (`EM-B112X-SSD`, six cores or more, Ubuntu 24.04, `fr-par-2`), the pinned SDK installed by `provision.py` there, a cold boot of the API 35 image in about 50
+seconds (`device.py up` about 90 seconds end to end), the demo apps of `tests/live/android_targets.json`. The recordings are under `tests/fixtures/*/live/`.
+
+| Item | Answer |
+|---|---|
+| TOOLS 10 item 1, a hand-unzipped package | `avdmanager` found `platform-tools`, `build-tools`, the platform and the system image (it writes their `package.xml` from `source.properties` itself the first time it loads the repository) and refused the **emulator** (`"emulator" package must be installed!`): its zip has no `package.xml` and the loader does not make one. `provision.py` now writes that one file (the lock marks the emulator `package_xml: true`); a generic file of ours for the system image hid its details (`contains no system images`), so no other package gets one. `sdkmanager` never ran. |
+| item 2, licences | `avdmanager`, the emulator and the cold boot asked for no licence and there is no `licenses/` folder. The Gradle side is in [building.md](building.md). |
+| item 3, `avdmanager` | one prompt, `Do you wish to create a custom hardware profile? [no]`, answered `no` on stdin; no `-d` is needed and the AVD gets the plain 320x640 profile. `emulator -read-only` and `-no-metrics` exist; `~/.android/analytics.settings` says `hasOptedIn: false` on a fresh machine, so the emulator sends nothing unless asked. `emulator -accel-check` prints `KVM (version 12) is installed and usable.` and exits 0. The boot wait (`getprop sys.boot_completed`) works as written. |
+| item 4, `/dev/kvm` | `crw-rw---- root:kvm` on the leased Ubuntu 24.04, not `0666`: the login must be in the group `kvm`, which `prepare-linux.sh` does and `lease.py` checks in a new login (`test -r -w /dev/kvm` passed). |
+| item 5, recipe A and D | the `-L` forward of port 5037 and the `-R` of the sandbox's port work: `adb devices` here lists `emulator-5554 device`, `getprop`, `input tap`, `screencap`, `adb install -r -t` of the APK (streamed through the tunnel) and the screenshot pull all work, and `adb reverse` made through the forwarded server lands on the host's server and its `-R` listener (the app's health check reached the sandbox backend on this machine). |
+| console | **`adb emu ...` does not work through the forwarded server**: the adb client connects to the console port on the machine that runs the client, so `adb emu avd snapshot list` answers `could not connect to TCP port 5554`. `device.py up --save-snapshot` therefore warns and saves nothing, `down` stops the emulator by the host's script and its pid, and `reset` stays `pm clear` (the documented fallback held). |
+| the emulator process | the host shows `qemu-system-x86_64-headless -avd deepqa -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -accel on -port 5554`: `-avd deepqa` is in its command line and the program name is `qemu-system-x86_64-headless`, which the stop script's pattern (`emulator*` or `qemu-system-*`) accepts. |
+| `ss -ltn`, `adb start-server` | the `ss -ltn` rows of Ubuntu 24.04's iproute2 are read by the listener check (the `-R` port is found on `127.0.0.1` only); the host's adb server was started by `up` (`adb_started` true) and stopped by `down`. |
+| libraries | the list of `prepare-linux.sh` is enough for the emulator to boot headless on Ubuntu 24.04. |
+
+### What the live run showed
+
+- **A leased Elastic Metal machine takes about 16 minutes to be ready**: the API said `ready` in under a minute and the install of the operating system (`install.status`) ran until minute 16,
+  then ssh answered at once. `lease.py` waits for both, as designed. Tags with a colon (`run:<id>`) are kept as written; the timer of the deadline was active before the machine was ready.
+- **The deadline fires**: a lease with `--ttl-minutes 30` that nothing touched was deleted by its own systemd timer, the API answered 404 36 seconds after the deadline
+  (`tests/live/test_live_deadline.py`, recorded in `fixtures/android/live/deadline-proof.json`).
+- **Maestro was not steady over the tunnel.** The first Maestro run after a boot of the emulator passed; the next one almost always failed at its first `launchApp` (with `clearState`) with `Command failed
+  (host:transport:emulator-5554): device offline` or `Device server died ... UNAVAILABLE` (seven failures in the eight runs that followed another run on the same boot, a folder of two flows included), and a run
+  after a device restart passed again. The emulator itself stayed `device` when idle (watched four minutes), `pm clear` by hand did not take it offline, and a concurrent Gradle build was not the cause. What was seen
+  on the device after a run: Maestro's driver process `dev.mobile.maestro` (and its instrumentation) is still there, and `uiautomator dump` (`device.py dump`) run after it was killed at the guard's limit (exit 137), so
+  a screen is dumped before the first Maestro run. The cause of the offline state is not known. The live suite restarts the device and runs the flow again, at most three times, and counts the tries (`run_flow` in
+  `tests/live/test_live_android.py`); the plugin does not retry. Recorded: `fixtures/maestro/live/report-device-offline.xml` and `commands-device-offline.json`. Open: whether `device up --api 34` is steadier, whether
+  stopping the driver between runs helps (a hand `am force-stop` of it was followed by the emulator shutting down, unexplained), and a larger hardware profile (the plain AVD is 320x640, which puts the demo app's `Health Check`
+  button below the fold).

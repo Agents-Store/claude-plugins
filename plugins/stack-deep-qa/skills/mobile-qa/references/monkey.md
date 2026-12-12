@@ -100,15 +100,15 @@ again. There is a window between `pidof` and `kill` (two adb round trips, tens t
 kill hits that one. The emulator is disposable and the numbers are handed out in order, so a reuse inside the window is very unlikely; there is no stronger form, because the guard's table allows no kill by name and a pid cannot be pinned. A Monkey that is still there afterwards, or whose state could not be told, makes the
 ledger note `failed`, with the hint code `monkey-still-running` and the reason in `monkey_stop`, and `run` says so on stderr: stop it on the device by hand or restart the emulator.
 
-## Unverified
+## What the live run settled (Task 14, 2026-12-12) and what it left open
 
-`tests/fixtures/maestro/monkey-{crash,anr,clean}.txt` are the documented shapes of Monkey's output (the strings of `Monkey.java`), written by hand, not recordings. Task 14 runs Monkey on a real emulator
-and replaces them. What it must settle:
+Monkey ran on the API 35 emulator of the leased machine against the demo app (`-p com.app.damnvulnerablebank -s 1234 --throttle 200 -v -v ... 60`); the recording is `tests/fixtures/monkey/live/run-output.txt`.
 
-- Whether `adb logcat -d -v threadtime -T '<MM-DD HH:MM:SS.mmm>'` takes that time, in the device's time zone, on API 35 and API 34, and whether the newest line of `-t 20` is always a time
-  `-T` accepts (the fallback is `-t 20000`, the bounded dump the Maestro capture takes).
-- Whether Monkey prints `** System appears to have crashed at event N of M` after the report of the app's own crash (the reader treats it as the loss of the emulator only when nothing
-  of the app's own came before it), and which exit codes Monkey returns for a clean end, a crash and a hang (the run treats 0 to 122 as a run that ran and decides by the text).
-- The real lines of `// CRASH:`, `// Short Msg:`, `// NOT RESPONDING:`, `ANR in` and `Reason:`, and of `** New native crash detected.`; whether the native crash then shows in the log as a
-  `Fatal signal` with `pid N (<package>)` or only as `>>> <package> <<<`; and whether `stdout` and `stderr` keep their order through `adb shell`.
-- Whether the same seed gives the same injected events on this emulator, and how often a crash repeats (`test_a_monkey_seed_is_replayed`).
+- **The same seed gives the same events**: two runs from a reset app printed the same `:Sending ...` lines and the same `Events injected: 60`, and ended with `// Monkey finished`, exit 0 (the wording of the
+  clean end is the recorded one). The run printed no crash, no ANR and no `System appears to have crashed`: the demo app did not crash under 60 events, so the lines of `// CRASH:`, `// Short Msg:`,
+  `// NOT RESPONDING:`, `ANR in`, `Reason:`, `** New native crash detected.`, the exit codes of a crash and a hang, the tombstone window (the 11 lines after a `Fatal signal`) and how often a crash repeats
+  **stay as documented and unverified**: they need an app that crashes under Monkey.
+- **The device log since the run began** was taken (`logcat: true` in the note): `adb logcat -d -v threadtime -T '<MM-DD HH:MM:SS.mmm>'` was accepted on API 35 with the time read from the newest line of
+  `-t 20`. API 34 was not tried. The two streams of `adb shell monkey` came back as one text in the recorded order, with the wrapper's own `bash arg:` echo lines first (the importer ignores lines it does
+  not know).
+- `pidof` / `kill` of a Monkey that outlives its run were not exercised (no run ended with a non-zero code); they stay unverified.

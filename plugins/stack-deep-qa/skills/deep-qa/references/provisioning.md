@@ -191,6 +191,11 @@ Found on 2026-12-10 by a real run of the pinned `cmdline-tools` 24.0 with the pi
 - `sdkmanager --list_installed` does list packages that were unzipped by hand (a `source.properties` is enough): the
   hand-unzip install is recognised.
 
+Found by the live run on 2026-12-12: `avdmanager` (which is not a shim) writes the `package.xml` of every unpacked package from its `source.properties` the first time it loads the repository, except the
+**emulator's**: it then refuses the system image whose `Pkg.Dependencies` names the emulator (`"emulator" package must be installed!`). The lock marks the emulator `package_xml: true` and `provision.py install` writes
+that one file (the one `sdkmanager` would write: path, revision, display name, the entry's licence id); it writes none for another package, because a generic file for the system image hides its details
+(`contains no system images`). A platform whose `source.properties` says `AndroidVersion.ApiLevel=37.0` is not read by that loader either (see [building.md](../../mobile-qa/references/building.md)).
+
 So the plugin never runs `sdkmanager`, `android` or any script of `cmdline-tools/latest/bin` that is a shim, and writes no
 `licenses/` file; consent is the human's `--yes` on the plan, recorded in the install's `.installed.json` with the sha256 of the
 licence text. A build that needs a part the lock does not pin fails on the missing licence file instead of downloading it. If

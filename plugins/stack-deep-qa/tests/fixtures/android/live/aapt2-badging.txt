@@ -1,0 +1,17 @@
+# aapt2 dump badging of the pinned demo APK, build-tools 36.0.0; the per-language and per-density lines are left out (recorded 2026-12-12)
+package: name='com.app.damnvulnerablebank' versionCode='1' versionName='1.0' platformBuildVersionName='10' platformBuildVersionCode='29' compileSdkVersion='29' compileSdkVersionCodename='10'
+minSdkVersion:'21'
+targetSdkVersion:'29'
+uses-permission: name='android.permission.INTERNET'
+uses-permission: name='android.permission.USE_BIOMETRIC'
+uses-permission: name='android.permission.USE_FINGERPRINT'
+application-label:'DamnVulnerableBank'
+application: label='DamnVulnerableBank' icon='res/mipmap-anydpi-v26/ic_launcher.xml'
+launchable-activity: name='com.app.damnvulnerablebank.SplashScreen'  label='' icon=''
+feature-group: label=''
+  uses-feature: name='android.hardware.faketouch'
+  uses-implied-feature: name='android.hardware.faketouch' reason='default feature for all apps'
+main
+other-activities
+other-services
+native-code: 'arm64-v8a' 'armeabi-v7a' 'x86' 'x86_64'

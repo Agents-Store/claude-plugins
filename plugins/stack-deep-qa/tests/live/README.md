@@ -71,6 +71,39 @@ test opens its own listener on an ephemeral port); Schemathesis, Hurl, CATS, ZAP
 through the proxy; and `sandbox.py down` leaves nothing with the run label. The proxy of a staging run is removed when its scan ends, so the
 harness follows its access log while a wrapper runs (`harness.ProxyLog`).
 
+## The leased Android run (plan 4, Task 14)
+
+`test_live_android.py` is one class on one rented Elastic Metal machine (an emulator needs KVM, and never runs on this machine): `lease_harness.py` orders the machine, checks that it
+is ours (`lease.ours()` with the colon tags and the list API's name filter), prepares it, and, from a cleanup registered **before** the order, deletes it and runs a sweep by tag that must
+find nothing of this run. Two demo apps, pinned in `android_targets.json`: App A is Damn Vulnerable Bank (MIT; its release APK by sha256, its backend built from the pinned source with a
+base image by digest and a database password made at run time, in the run's sandbox on this machine and reached from the device through `ssh -R` plus `adb reverse`), App B is the Expo
+blank template generated at test time from the pinned npm packages (the build path only). `test_live_deadline.py` is the proof that the deadline fires: one unprepared lease with the
+shortest deadline `lease.py` allows, left alone until its own timer deletes it and the API answers 404.
+
+```bash
+set -a; . <the workspace .env>; set +a                       # SCW_ACCESS_KEY, SCW_SECRET_KEY, SCW_DEFAULT_PROJECT_ID
+export DEEP_QA_SSH_KEY=<a private key whose .pub is registered in the Scaleway project> DEEP_QA_TOOLS_DIR=<a folder you can delete afterwards>
+DEEP_QA_LIVE=1 DEEP_QA_LIVE_LEASE=1 python3 -B -m unittest discover -s tests/live -p test_live_android.py -v    # from the plugin folder
+DEEP_QA_LIVE=1 DEEP_QA_LIVE_LEASE=1 python3 -B -m unittest discover -s tests/live -p test_live_deadline.py -v   # about 35 minutes, its own process
+```
+
+Both skip by themselves unless `DEEP_QA_LIVE=1`, `DEEP_QA_LIVE_LEASE=1`, the three `SCW_*` names and `DEEP_QA_SSH_KEY` (with its `.pub`) are set and an offer that meets the minimums is
+in stock. (`python3 -m unittest tests.live.test_live_android` does not work where another package named `tests` is installed: use `discover`.) The tools the class needs on this
+machine are installed first, each with the human's yes: `provision.py install --tool android-sdk --packages platform-tools,build-tools-36.0.0 --yes`, then `temurin-jdk`, `node`,
+`maestro`, `jadx`, `mobsfscan`, `yq`, `python-slim`, `debian-slim`, `mobsf`, `mitmproxy2swagger`. The machine's own tools are installed by `lease.py prepare`.
+
+| Variable | Meaning |
+|---|---|
+| `DEEP_QA_LIVE_LEASE=1` | the consent to spend money on one machine (about EUR 0.26 per started hour; the budget of the run's scope is one reservation plus EUR 1) |
+| `DEEP_QA_LIVE_TTL_MINUTES` | the machine's deletion deadline, default 180 (the owner's ceiling is about three hours) |
+| `DEEP_QA_LIVE_ZONE` | one zone instead of the cheapest in stock |
+| `DEEP_QA_LIVE_RECORD=1` | keep the recorded outputs under `fixtures/<tool>/live/` (through `record.rewrite`; a recording that still holds the machine's address or login is refused) |
+| `DEEP_QA_LIVE_KEEP=<folder>` | development only: keep the project and the machine between runs of the class, so a fix can be tried on the same machine; the class then deletes nothing until `DEEP_QA_LIVE_FINISH=1`. The machine's deadline stays armed |
+| `DEEP_QA_LIVE_LOCAL_ONLY=1` | development only: the free half of the set-up (downloads, image, repository, sandbox) and no machine |
+
+Everything free is done before the order (so a failure there costs nothing), the machine lives only as long as the class, and `docker ps -a --filter label=deep-qa.run` must print nothing afterwards.
+No host, address or login of the machine is ever written: the recordings go through `record.rewrite` and are refused when they still hold either.
+
 ## The demo target and its consent
 
 `targets.json` pins OWASP Juice Shop (MIT) and Mailpit (MIT), each by digest with its tag, licence and source. They are not in

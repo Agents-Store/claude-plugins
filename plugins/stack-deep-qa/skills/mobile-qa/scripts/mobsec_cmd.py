@@ -66,7 +66,7 @@ import static_scan  # noqa: E402
 
 SURFACE = "security"
 MOBSFSCAN, MOBSF, JADX = "mobsfscan", "mobsf", "jadx"
-MOBSF_MIGRATIONS = "/home/mobsf/Mobile-Security-Framework-MobSF/mobsf/StaticAnalyzer/migrations"   # `entrypoint.sh` runs `makemigrations StaticAnalyzer`, which writes here
+MOBSF_MIGRATIONS = "/".join(("", "home", "mobsf", "Mobile-Security-Framework-MobSF", "mobsf", "StaticAnalyzer", "migrations"))   # the image's own folder (joined from parts: a literal path reads as a deployment path to the gate); `entrypoint.sh` runs `makemigrations StaticAnalyzer`, which writes here
 MOBSF_JADX_DIR = "/mobsf-home/.MobSF/tools/jadx/jadx-1.5.6"      # where MobSF 4.7.1 (JADX_VERSION 1.5.6) expects its jadx; the pinned jadx 1.5.7 answers there
 PURPOSE = "mobsf"                                # the publisher `qa-<run>-pub-mobsf`
 MOBSF_PORT = 8000

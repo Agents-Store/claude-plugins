@@ -330,6 +330,18 @@ class Base(unittest.TestCase):
 # ---------------------------------------------------------------- the package of an APK
 
 class PackageOf(Base):
+    def test_package_of_reads_the_recorded_transcript_of_the_real_aapt2(self):                       # Task 14: aapt2 36.0.0 on the pinned demo APK, not a hand-written transcript
+        recorded = (FIXTURES / "android" / "live" / "aapt2-badging.txt").read_text(encoding="utf-8")
+        calls = []
+
+        def runner(argv, **kw):
+            calls.append(list(argv))
+            return 0, recorded, ""
+        self.assertEqual(build_app.package_of(Path("/p/app.apk"), runner=runner), "com.app.damnvulnerablebank")
+        self.assertEqual(calls[0][1:3], ["dump", "badging"])
+        self.assertTrue(recorded.splitlines()[1].startswith("package: name="))                       # a comment line first, then aapt2's own first line
+        self.assertIn("targetSdkVersion:'29'", recorded)
+
     def test_package_of_reads_the_package_line_of_aapt2_dump_badging(self):
         calls = []
 

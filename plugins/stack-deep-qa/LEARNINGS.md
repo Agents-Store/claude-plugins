@@ -451,3 +451,33 @@ Not yet checked live (needs a paid run): whether a tag with a colon is accepted,
 **Problem:** The probe wrote a full copy of `.deep-qa` into a temporary folder (`--output type=local`) whenever the ignore file did not keep it out, and a SIGTERM during the probe left that copy behind; a `BUILDX_BUILDER` naming a remote builder would have received the state; the "cannot be checked" message quoted the first line of the build output (progress); an additional-context name reached the probe Dockerfile unchecked.
 **Fix:** `--output type=cacheonly` (checked live: the same verdicts, nothing written), `--builder default`, the Compose allow-listed environment (no `BUILDX_*`), the last `ERROR:` line in the message, and the context name matched against `[A-Za-z0-9][A-Za-z0-9._-]{0,62}` (anything else refuses with "rename it" and no build).
 **Severity:** Minor
+
+## 2026-12-12 — plan 4, task 14: the first live Android run on a leased machine
+
+**Problem:** Everything in the mobile surface had been built against documented behaviour and fakes. One Elastic Metal machine (EM-B112X-SSD, `fr-par-2`, about EUR 0.26 per started hour), one API 35 emulator, two
+demo apps (Damn Vulnerable Bank, MIT; an Expo blank template) and the pinned tools answered the UNVERIFIED lists of tasks 4 to 13. Five things were wrong and are fixed, each with a test built from the recorded output:
+- `avdmanager` refused the unpacked emulator (`"emulator" package must be installed!`): its zip has no `package.xml` and avdmanager's own loader writes one for every other package but not for it. The lock marks
+  the emulator `package_xml: true` and `provision.py` writes that one file; a file of ours for the system image as well hid its details (`contains no system images`), so no other package gets one.
+- jadx failed at its first directory in the read-only container: java takes `user.home` from the password file (`/root` for uid 0), not from `$HOME`; `JADX_OPTS` names `-Duser.home=/jadx-home`.
+  And jadx 1.5.7 exits **3**, not 1, when it finished with errors and wrote its tree.
+- MobSF answered 500 `no such table` on every scan: its entrypoint writes a Django migration into the application folder (read-only here) and it tries to download its own jadx at each start. A memory folder for
+  `mobsf/StaticAnalyzer/migrations` and the pinned jadx mounted where MobSF 4.7.1 looks for it make an offline scan complete in about 30 seconds.
+- The system-CA script failed with `bind mount into <pid>` when an app process of the zygote's children ended between the list and its bind; a process that is gone is skipped.
+- The live harness itself: `lease.py create` prints the price and the licence plan before its JSON, a sweep right after a delete lists the machine as `deleting`, and a cleanup that is a `tearDownClass` line is
+  skipped by a failed `setUpClass` (the first proof lease was deleted by its own cleanup for that reason: the cleanup is `addClassCleanup`, registered before the order).
+**Fix:** `provision.py`, `tools.lock.json`, `mobsec_cmd.py`, `install-system-ca.sh`, `tests/live/lease_harness.py`; recordings under `tests/fixtures/*/live/` and the answers in the references of `mobile-qa`.
+**Root cause:** Each of them was a fact of the real tool (a zip layout, a JVM default, an image entrypoint, a race with the device's processes) that a manual page does not state.
+**Severity:** Major
+
+## 2026-12-12 — plan 4, task 14: what the live run left open
+
+**Problem:** (1) Maestro over the forwarded adb server was not steady: about half of the runs lost the device at the first `launchApp` (`device offline`, `Device server died`), a folder of two flows failed its second flow,
+and the same flows passed in the next run; the emulator itself stayed online when idle. The live suite restarts the device and runs the flow again (at most three times) and counts the tries; the plugin does not. (2) The pinned SDK
+(platform 35, build-tools 36.0.0) cannot build an Expo SDK 58 app: React Native 0.88 asks for compileSdk 37, build-tools 37.0.0, NDK 27.1.12297006 and CMake 3.22.1, and Gradle may not download them. (3) The demo backend has no
+object ids in its paths, so the role matrix of its traffic has no cell to run. (4) `adb emu` (snapshots, the console) does not work through the forwarded server. (5) Not exercised because nothing crashed: Monkey's crash and
+ANR text, `crash-report.txt`, a pinned app's handshake wording, `curl` on the image for the CA check. (6) `test_09` (`device.py dump --screen`, `flows.py add`, `codify.py plan` and `write`, then `maestro check` and a re-run of the written file) was
+never run to a pass: the machine of the run was deleted by the class before it was fixed, and a second order was refused by Scaleway twice (`HTTP 403: quota(s) exceeded for this resource`, right after the delete), so the whole class has not run
+green on one machine in one go (every other test passed on the machine, one after another).
+**Fix:** none yet; each is written up in the reference it belongs to (`android-emulator.md`, `building.md`, `traffic.md`, `monkey.md`, `maestro.md`) with what a fix needs.
+**Root cause:** (1) unknown; (2) the lock was written before an app was built; (3) the choice of a demo app; (4) the adb client connects to the console on its own machine.
+**Severity:** Major for (1) and (2), Minor for the rest.

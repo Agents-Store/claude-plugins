@@ -1,0 +1,1 @@
+{"tool": "monkey", "out": "/work", "scanner": "monkey", "status": "ran", "exit": 0, "results": 0, "seconds": 4.6, "seed": 1234, "count": 60, "throttle": 200, "logcat": true, "candidates_file": "/work", "candidates": [], "already_listed": 0, "other": 0}

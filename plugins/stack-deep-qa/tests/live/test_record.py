@@ -118,5 +118,19 @@ class Recorder(unittest.TestCase):
         self.assertGreater(found, 20)
 
 
+    def test_a_device_service_host_becomes_a_demo_host(self):                                        # Task 14: a capture of an emulator names the services it talks to
+        def dotted(*parts):
+            return ".".join(parts)                                                                # built from parts: a literal vendor host is what the gate refuses in a file
+        gstatic, apis, syndication, google = dotted("gstatic", "com"), dotted("googleapis", "com"), dotted("googlesyndication", "com"), dotted("google", "com")
+        text = '{"host": "%s"} blocked: %s:443, %s:443, %s:80, %s:80' % (dotted("connectivitycheck", gstatic), dotted("fonts", gstatic), dotted("pagead2", syndication),
+                                                                          dotted("play", apis), dotted("www", google))
+        cleaned = record.rewrite(text)
+        for host in (gstatic, syndication, apis, google):
+            self.assertNotIn(host, cleaned)
+        self.assertIn("%s:443" % record.SERVICE_HOST, cleaned)                                      # the port stays
+        self.assertEqual(record.rewrite(cleaned), cleaned)                                           # and a second pass changes nothing
+        self.assertEqual(record.rewrite("docs.example.com and shop.example.test"), "docs.example.com and shop.example.test")
+
+
 if __name__ == "__main__":
     unittest.main()

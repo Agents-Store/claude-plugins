@@ -1,0 +1,1 @@
+{"tool": "traffic", "entries": 2, "tls_handshake_failures": 0, "blocked": ["service.example.test:443", "service.example.test:443", "service.example.test:443"], "hints": [], "flow_exit": 0, "status": "ran", "out": "/work"}

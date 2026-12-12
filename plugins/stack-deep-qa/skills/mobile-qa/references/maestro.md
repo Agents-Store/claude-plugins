@@ -96,12 +96,27 @@ A flow that failed on anything else (an element that was not found, a timeout) i
 when the flow typed no role value. The importer reads only files that are plain and not links, with strict limits (4 MB of XML, 12 levels, 5000 cases, no `<!DOCTYPE` or `<!ENTITY`),
 and replaces invalid UTF-8. `mobile_results.passed_flows(report.xml)` lists the names of the flows that passed, which are their files' stems.
 
-## Unverified
+## What the live run settled (Task 14, 2026-12-12) and what it left open
 
-Fixtures under `tests/fixtures/maestro/` are the documented shapes of Maestro 2.13.0's files, not recordings. Task 14 runs them live and replaces them. What it must settle:
+Maestro 2.13.0 ran on the API 35 `google_apis` emulator of a leased machine, through the forwarded adb server (no adb server on this machine), against the demo app. Recordings:
+`tests/fixtures/maestro/live/` (`report.xml`, `commands.json`, `manifest.json`, the folder listing, a report and a commands file of a run that lost the device); the older hand-written files
+under `tests/fixtures/maestro/` stay as the shapes of a crash and an ANR, which no run produced.
 
-- Whether Maestro 2.13.0 exposes the shell variables `MAESTRO_<NAME>` to a flow as `${MAESTRO_<NAME>}`. If it does not, the fallback is a mode-0600 copy of the flow with the values written
-  in, removed after the run, with the same rule for images.
-- Whether Maestro reaches the device through the forwarded adb server on `remote-kvm`, and whether it runs on an API 35 emulator at all (its documentation lists 29 to 34).
-- The real shape of `manifest.json`, `commands.json` and the JUnit file (the `status` values, where a failure's text sits), and the exact message of a driver that did not start.
-- The names of the files under `logs/` and `screenshots/`, and whether a flow's folder is named by its `name` or by its file.
+- **Maestro finds the device through the forwarded server on port 5037 and runs on API 35**: a health-check flow (`launchApp` with `clearState`, `tapOn` by id, `inputText`, `hideKeyboard`,
+  `assertVisible`) and a login flow pass. Maestro's own list of supported API levels (29 to 34) is out of date for this image, so the default stays 35. But **runs were not steady**: about half of them
+  lost the device at the flow's first `launchApp` (`Command failed (host:transport:emulator-5554): device offline`, or `Device server died ... UNAVAILABLE`), a folder of two flows failed its second flow, and the
+  same flows passed in the next run. The importer reads such a run as an error that is a locator or a wait, never a finding (`failing_step` says `launchAppCommand`, not an assertion). See
+  [android-emulator.md](android-emulator.md); the plugin does not retry, the live suite does.
+- **`MAESTRO_<NAME>` variables reach a flow.** `--role shopper` gave the flow `${MAESTRO_USERNAME}` and `${MAESTRO_PASSWORD}` (the role's fields), and the login that typed them succeeded; the
+  fallback of a private inlined copy is not needed. The environment of the flow (the first command of `commands.json`, `defineVariablesCommand`) holds the plugin's switches
+  (`MAESTRO_CLI_NO_ANALYTICS=1`, `MAESTRO_DISABLE_UPDATE_CHECK=true`) and Maestro's own `MAESTRO_FILENAME`, `MAESTRO_DEVICE_UDID`, `MAESTRO_SHARD_ID`, `MAESTRO_SHARD_INDEX`.
+- **The shapes**: `report.xml` is `<testsuites><testsuite name="Test Suite" device="..." tests failures time timestamp><testcase id name classname file time timestamp status>`, `status` is `SUCCESS` or
+  `ERROR`, a failed case has a `<failure>` child (`Assertion is false: ...`, `Unknown error`, or the stack of a `DeviceServerDiedException`); the `device` attribute of the suite holds an error text
+  (`could not connect to TCP port 5554`: Maestro asks the console through the client). `commands.json` is a list of `{command: {<name>: {...}}, metadata: {status, timestamp, duration, sequenceNumber, depth,
+  evaluatedCommand, error?}}`, `status` `COMPLETED` or `FAILED`, the names `defineVariablesCommand`, `applyConfigurationCommand`, `launchAppCommand`, `tapOnElement`, `inputTextCommand`,
+  `hideKeyboardCommand`, `assertConditionCommand`. A flow's folder is named by its `name` (the file's stem): `artifacts/<YYYY-MM-DD_HHMMSS>/<name>/{commands.json, manifest.json, logs/maestro.log,
+  logs/device-logcat.txt}`, and `debug/.maestro/tests/<time>/maestro.log`.
+- **Pictures outside `artifacts/` and `debug/`**: none. Maestro writes `~/.maestro/` (`analytics.json` with `enabled: false`, `deps/`, `promotion-state.json`, `sessions`) and `~/.cache/maestro/logs/`
+  under the caller's home, never a picture or a recording there.
+- Open: the text of `crash-report.txt` and `anr-report.txt` and the `logcat -v threadtime` lines of a crash (no run of the demo app crashed), the differential of YAML scalar typing between the pinned `yq`
+  and Maestro's SnakeYAML, and a folder copy with subflows run exactly as the original.

@@ -1,2 +1,2 @@
-{"tool": "traffic", "status": "failed", "error": "the install script did not finish (exit 1, deep-qa-ca: failed: bind mount into 2088): the system CA could not be installed on this image: use the API 34 google_apis image (device.py up --api 34); the method of TOOLS 5.6 is unverified on API 35"}
-the install script did not finish (exit 1, deep-qa-ca: failed: bind mount into 2088): the system CA could not be installed on this image: use the API 34 google_apis image (device.py up --api 34); the method of TOOLS 5.6 is unverified on API 35
+{"tool": "traffic", "status": "ran", "ca": "3efd346d.0", "verified": false, "unverified": "the app target lists no https backend to ask through the proxy"}
+the CA is installed but was not verified: the app target lists no https backend to ask through the proxy
