@@ -915,10 +915,45 @@ class Run(Base):
         self.assertNotIn("hint", summary)
 
     def test_not_found_is_an_ordinary_failure_and_the_two_marks_are_exactly_these(self):
-        self.assertTrue(maestro_cmd.device_lost("Command failed (host:transport:emulator-5554): device offline"))
-        self.assertTrue(maestro_cmd.device_lost("DeviceServerDiedException: Device server died during 'viewHierarchy'"))
-        for text in ("Element not found: Text matching regex: Login", "device 'emulator-5554' not found", "Assertion is false: \"Api is Up\" is visible", ""):
-            self.assertFalse(maestro_cmd.device_lost(text), text)
+        serial = "emulator-5554"
+        self.assertTrue(maestro_cmd.device_lost(serial, "Caused by: java.io.IOException: Command failed (host:transport:emulator-5554): device offline\n"))
+        self.assertTrue(maestro_cmd.device_lost(serial, (FIXTURES / "maestro/live/maestro-log-device-offline.txt").read_text(encoding="utf-8")))
+        self.assertTrue(maestro_cmd.device_lost(serial, "maestro.android.DeviceServerDiedException: Device server died during 'deviceInfo' on emulator-5554 (421ms since last byte)\n"))
+        for text in ("Element not found: Text matching regex: Login", "device 'emulator-5554' not found", "Assertion is false: \"Api is Up\" is visible", "",
+                     "Assertion is false: \"Command failed (host:transport:emulator-5554): device offline\" is visible",       # the app's own text inside an assertion message
+                     "Assertion is false: \"Device offline\" is visible", "Device server died", "device offline",
+                     "Caused by: java.io.IOException: Command failed (host:transport:emulator-5556): device offline"):         # another serial is not this run's device
+            self.assertFalse(maestro_cmd.device_lost(serial, text), text)
+
+    def test_an_assertion_that_mentions_a_lost_device_is_still_an_assertion_candidate(self):          # the words are the app's: they must not demote a real finding
+        def plant(command, out):
+            (out / "report.xml").write_text((FIXTURES / "maestro/report.xml").read_text(encoding="utf-8").replace('"Order placed" is visible', '"Device offline" is visible'), encoding="utf-8")
+        self.fake.on_step, self.fake.step_exit = plant, 1
+        self.fake.step_log = 'Assertion is false: "Device offline" is visible\nAssertion is false: "Command failed (host:transport:emulator-5554): device offline" is visible\n'
+        out, err = self.run_test()
+        self.assertEqual(json.loads(out)["status"], "ran")
+        self.assertNotIn("hint", json.loads(out))
+        folder = self.run_dir / "mobile/maestro/1"
+        self.assertFalse((folder / mobile_results.LOST_MARKER).exists())
+        with secrets_scrub.active(self.root):
+            found = mobile_results.candidates(folder, run_dir=self.run_dir)
+        self.assertIn("maestro-assertion", [c["oracle"] for c in found["candidates"]])
+
+    def test_a_lost_run_leaves_a_marker_and_builds_no_candidate_even_with_an_assert_step(self):
+        def plant(command, out):
+            (out / "report.xml").write_text((FIXTURES / "maestro/report.xml").read_text(encoding="utf-8"), encoding="utf-8")           # holds real assertion failures
+        self.fake.on_step, self.fake.step_exit = plant, 1
+        self.fake.step_log = "Waiting for flows to complete...\nCaused by: java.io.IOException: Command failed (host:transport:emulator-5554): device offline\n"
+        out, err = self.run_test()
+        self.assertEqual(json.loads(out)["status"], "failed")
+        folder = self.run_dir / "mobile/maestro/1"
+        self.assertTrue((folder / mobile_results.LOST_MARKER).is_file())
+        with secrets_scrub.active(self.root):
+            found = mobile_results.candidates(folder, run_dir=self.run_dir)
+        self.assertEqual((found["candidates"], found.get("lost")), ([], True))
+        (folder / mobile_results.LOST_MARKER).unlink()
+        with secrets_scrub.active(self.root):
+            self.assertTrue(mobile_results.candidates(folder, run_dir=self.run_dir)["candidates"])         # without the marker the same folder gives its candidates: the gate is the marker
 
     def test_maestros_driver_is_stopped_through_the_guard_before_and_after_every_run(self):
         self.run_test()

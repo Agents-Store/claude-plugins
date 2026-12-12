@@ -164,8 +164,9 @@ def _str(value: object) -> str:
 
 # ---------------------------------------------------------------- the JUnit file
 
-# What Maestro says when the adb connection to the device went away under it (live run, Task 14): the device is the infrastructure's, so such a failure is never a finding.
-DEVICE_LOST_RE = re.compile(r"device offline|Device server died", re.I)
+# A run whose device was lost leaves this file in its output folder (`maestro_cmd.py test`); `candidates` builds nothing from such a folder: a flow that lost its device proved nothing about the app,
+# whatever the report says (its text is the app's, so it is never read for this).
+LOST_MARKER = ".device-lost"
 
 
 @dataclass
@@ -526,8 +527,6 @@ class _Collector:
         step = failing_step(entries)
         message = (step.message if step is not None and step.message else case.message) or "failed"
         is_assertion = (step is not None and step.command.lower().startswith("assert")) or message.lstrip().startswith("Assertion is false")
-        if DEVICE_LOST_RE.search(message) or DEVICE_LOST_RE.search(case.message or ""):
-            is_assertion = False                                       # a flow that lost its device proved nothing about the app
         if not is_assertion:
             if len(self.other) < MAX_OTHER:
                 self.other.append({"flow": _clip(case.name, 100), "message": _clip(message), "step": None if step is None else step.index})
@@ -668,6 +667,10 @@ def candidates(folder: Path, *, run_dir: Path) -> dict:
     read (the report and the app's own reports, not the logcat), `skipped` those that were not (and the images that were not copied), `over_limit` what the limits cut, `other` the failures that are not an
     assertion (a locator or a wait: not candidates)."""
     run_dir, folder = Path(run_dir), Path(folder)
+    marker = folder / LOST_MARKER
+    if marker.is_file() and not marker.is_symlink():
+        return {"candidates": [], "skipped": 0, "files": 0, "over_limit": 0, "lost": True,
+                "other": [{"flow": "", "message": "the run lost its device: nothing is read from it", "step": None}]}
     with secrets_scrub.active(secrets_scrub.root_of(run_dir)):
         collector = _Collector(run_dir, folder)
         collector.read_report()
@@ -691,7 +694,8 @@ _FRAME = re.compile(r"\s*at\s+([\w$.<>]+)\(")
 _COMPONENT = re.compile(r"[\w.$]+/[\w.$]+", re.ASCII)
 _SIGNAL = re.compile(r"Fatal signal \d+ \((SIG[A-Z0-9]+)\)")
 _SIGNAL_PROCESS = re.compile(r"\bpid \d+ \(([^)]*)\)")
-_SIGNAL_OWNER = re.compile(r">>> (\S+) <<<")
+_SIGNAL_OWNER = re.compile(r"\bpid: (\d+),.*>>> (\S+) <<<")             # a tombstone's own line: its pid and its process, both on the one line
+_SIGNAL_PID = re.compile(r"\bpid (\d+) \(")
 _NATIVE_FRAME = re.compile(r"#\d+\s+pc\s+[0-9a-fA-F]+\s+(\S+)(?:\s+\(([\w$.<>:~@-]+?)(?:\+\d+)?\))?")
 _EVIDENCE_FILE = re.compile(r"evidence/android/[0-9a-f]{16}\.json")
 _INVISIBLE = re.compile(r"[^\S\n]|[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]")
@@ -873,12 +877,13 @@ def _logcat_native(entries: Sequence[Tuple[str, str, str, str]], app: str) -> Tu
         own = named is not None and _own_process(named.group(1), app)
         owner_at = None
         if not own:
+            signal_pid = _SIGNAL_PID.search(message)
             for offset, (_p, _t, text, _r) in enumerate(entries[at + 1:at + 1 + NATIVE_OWNER_WINDOW], start=at + 1):
                 if "Fatal signal" in text:
                     break                                       # the next crash begins: its tombstone is not this one's
                 found_owner = _SIGNAL_OWNER.search(text)
-                if found_owner is not None:
-                    own = _own_process(found_owner.group(1), app)
+                if found_owner is not None and signal_pid is not None and found_owner.group(1) == signal_pid.group(1):
+                    own = _own_process(found_owner.group(2), app)      # only the tombstone of this very process: a foreign crash never borrows the app's `>>> package <<<`
                     owner_at = offset
                     break
         if not own:

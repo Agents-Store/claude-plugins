@@ -727,8 +727,21 @@ def stop_driver(root: Path, run_id: str, dev: Device, lock: dict, environ: Mappi
     return failed
 
 
-def device_lost(*texts: str) -> bool:
-    return any(mobile_results.DEVICE_LOST_RE.search(text or "") for text in texts)
+_LOST_PREFIX = r"(?:\d\d:\d\d:\d\d\.\d+ \[[ A-Z]{1,6}\] [\w.$]+: \[Command execution\] CommandFailed: |(?:Caused by: )?(?:java\.io\.)?IOException: )"
+
+
+def _lost_shapes(serial: str) -> "re.Pattern[str]":
+    """The two exact shapes in which Maestro's own console and logs say that the adb connection was lost, each alone on its line after Maestro's own prefix:
+    `Command failed (host:transport:<serial>): device offline` and `maestro.android.DeviceServerDiedException: Device server died during '<call>' on <serial> (...)`.
+    A word in a flow's assertion or in the report (text of the app under test) is never read, and a line that merely contains the words, as an assertion message does, does not match."""
+    one = re.escape(serial)
+    return re.compile(r"^(?:%s)?Command failed \(host:transport:%s\): device offline[ \t]*$|^(?:maestro\.android\.)?DeviceServerDiedException: Device server died during '[\w ]{1,40}' on %s \("
+                      % (_LOST_PREFIX, one, one), re.M)
+
+
+def device_lost(serial: str, *texts: str) -> bool:
+    shapes = _lost_shapes(serial)
+    return any(shapes.search(text or "") is not None for text in texts)
 
 
 LOG_GLOBS = ("debug/.maestro/tests/*/maestro.log", "artifacts/*/*/logs/maestro.log")
@@ -797,11 +810,9 @@ def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     taken = _capture_logcat(root, args.run, dev, lock, environ, out)
     report = out / mobile_results.REPORT_FILE
     driver = _DRIVER_FAILURE.search(text) is not None and not report.is_file()       # a driver that never came up: no flow ran, no report was written
-    try:
-        report_text = report.read_text(encoding="utf-8", errors="replace")[:1_000_000] if report.is_file() else ""
-    except OSError:
-        report_text = ""
-    lost = not driver and code != 0 and device_lost(text, report_text, log_text(out))      # the adb connection went away under Maestro: a failed run, hint `device-lost`, no candidate
+    lost = not driver and code != 0 and device_lost(dev.serial, text, log_text(out))      # the adb connection went away under Maestro (its own console and logs say so, never the report): a failed run, hint `device-lost`, no candidate
+    if lost:
+        (out / mobile_results.LOST_MARKER).write_text("device lost\n", encoding="utf-8")        # `mobile_results.candidates` builds nothing from this folder
     fact = "the Maestro driver did not start on the device (api %d)" % dev.api
     hint = "%s: %s" % (fact, DRIVER_HINT)
     if driver:

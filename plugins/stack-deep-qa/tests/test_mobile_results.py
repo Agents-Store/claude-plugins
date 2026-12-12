@@ -548,9 +548,16 @@ class LiveWindows(Base):
         signal = next(line for line in window if "Fatal signal" in line)
         other = signal.replace("pid 6635 (nvulnerablebank)", "pid 99 (surfaceflinger)").replace("tid 6635", "tid 99")
         owner = next(line for line in window if ">>>" in line)
-        text = "\n".join([other, signal.replace("pid 6635", "pid 98"), owner]) + "\n"         # the first crash is another process's; the second one's tombstone names the app
-        found = mobile_results.monkey_candidates("Events injected: 60\n", text, app=self.DEMO, run_dir=self.run_dir, command=self.COMMAND)
-        self.assertEqual([c["oracle"] for c in found["candidates"]], ["native-crash"])         # one: the second signal line owns the tombstone, the first does not borrow it
+        self.assertIn("pid: 6635,", owner)
+        # a foreign process's signal, then the app-only tombstone line of another pid: the foreign crash must not borrow it (a forged native-crash candidate)
+        self.assertEqual(self.read_text("\n".join([other, owner]) + "\n")["candidates"], [])
+        # the app's own crash: its tombstone names its own pid
+        self.assertEqual([c["oracle"] for c in self.read_text("\n".join([signal, owner]) + "\n")["candidates"]], ["native-crash"])
+        # a foreign crash first, then the app's: one candidate, from the second
+        self.assertEqual([c["oracle"] for c in self.read_text("\n".join([other, signal, owner]) + "\n")["candidates"]], ["native-crash"])
+        # a tombstone line with no pid, or with another pid, is nobody's
+        self.assertEqual(self.read_text("\n".join([signal, owner.replace("pid: 6635,", "pid: 6636,")]) + "\n")["candidates"], [])
+        self.assertEqual(self.read_text("\n".join([signal, owner.replace("pid: 6635, ", "")]) + "\n")["candidates"], [])
         flood = "\n".join([owner] + [other] * 20000) + "\n"
         self.assertEqual(self.read_text(flood)["candidates"], [])
 
