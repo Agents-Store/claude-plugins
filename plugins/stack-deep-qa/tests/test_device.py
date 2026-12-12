@@ -296,10 +296,20 @@ class Stale(Base):
                 self.main("down", "--run", self.run_id)
 
     def test_the_real_gate_takes_the_clearing_commands_of_up_and_the_recovery(self):                       # plan 3 ruling J1
-        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
-        self.assertEqual(judge.state.status, "ok")
+        """The judge is built as `qa_guard run` builds it, with the run id: without one the `scope-unconfirmed` question is never asked."""
         dev = self.plant_device()
-        for args in (["shell", "settings", "put", "global", "http_proxy", ":0"], ["reverse", "--remove-all"], ["reverse", "--list"], ["reverse", "--remove", "tcp:40999"]):
+        commands = (["shell", "settings", "put", "global", "http_proxy", ":0"], ["reverse", "--remove-all"], ["reverse", "--list"], ["reverse", "--remove", "tcp:40999"])
+        unconfirmed = qa_guard.Judge(self.root, qa_guard.load_state(self.root), self.run_id, None)
+        self.assertEqual(unconfirmed.state.status, "ok")
+        for args in commands:
+            argv = adbtool.guarded(self.root, self.run_id, dev, args, timeout=60.0)
+            cut = argv.index("--")
+            refusal = qa_guard._gate(unconfirmed, argv[cut + 1:], "app:" + APP, "mutate")[0]
+            self.assertIsNotNone(refusal, args)                                                      # the scope is not confirmed: the gate asks, it does not allow
+            self.assertEqual(refusal["reason"], "scope-unconfirmed", args)
+        confirm_scope(self.root, self.run_id)
+        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), self.run_id, None)         # a new judge: the confirmation is read once per judge
+        for args in commands:
             argv = adbtool.guarded(self.root, self.run_id, dev, args, timeout=60.0)
             cut = argv.index("--")
             cls = argv[argv.index("--class") + 1]

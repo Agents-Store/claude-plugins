@@ -105,6 +105,7 @@ class Fake:
         self.adb_answers = dict(DEFAULT_ADB)
         self.openssl_req = (0, "", "")
         self.openssl_hash = (0, HASH + "\n", "")
+        self.on_req = None                      # called after `openssl req` has written its files (a test plants a link there)
         self.checkend = (0, "Certificate will not expire\n", "")
         self.har = RAW_HAR                      # what the proxy writes when it is stopped (None: nothing)
         self.proxy_log = ""
@@ -150,6 +151,8 @@ class Fake:
             if self.openssl_req[0] == 0:
                 Path(argv[argv.index("-keyout") + 1]).write_text(KEY_TEXT, encoding="utf-8")
                 Path(argv[argv.index("-out") + 1]).write_text(CERT_TEXT, encoding="utf-8")
+                if self.on_req is not None:
+                    self.on_req(argv)
             return self.openssl_req
         if "-checkend" in argv:
             return self.checkend
@@ -832,14 +835,40 @@ class Local(Base):
                 self.assertEqual(sorted(p.name for p in target.iterdir()), [".keep"], level)                  # nothing was written where the link points
                 self.assertEqual([e for e in self.fake.timeline if e[0] == "run" and e[1][:2] == ["openssl", "req"]], [])
                 self.assertEqual(self.fake.steps(), [])
-        self.fake.reset()
-        self.clear_mobile()
-        (run / "mobile").mkdir()
-        os.symlink(str(elsewhere / "traffic"), str(run / "mobile" / "traffic"))
-        code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")                       # a capture writes its marker there too
-        self.assertEqual(code, 4)
-        self.assertEqual(sorted(p.name for p in (elsewhere / "traffic").iterdir()), [".keep"])
-        self.assertEqual(self.fake.spawns(), [])
+
+    def test_a_capture_refuses_a_link_in_the_chain_before_it_reads_the_ca(self):
+        """The CA is really there behind the link, so the old `is_file()` found it and went on; the refusal must come from the walk, not from "this run has no CA"."""
+        for level in ("mobile", "traffic", "ca"):
+            with self.subTest(level):
+                self.fake.reset()
+                self.clear_mobile()
+                elsewhere = make_project(self, {})
+                target = elsewhere / level
+                if level == "mobile":
+                    (target / "traffic" / "ca").mkdir(parents=True)
+                    ca = target / "traffic" / "ca"
+                    os.symlink(str(target), str(self.run_dir / "mobile"))
+                elif level == "traffic":
+                    (target / "ca").mkdir(parents=True)
+                    ca = target / "ca"
+                    (self.run_dir / "mobile").mkdir()
+                    os.symlink(str(target), str(self.run_dir / "mobile" / "traffic"))
+                else:
+                    target.mkdir()
+                    ca = target
+                    (self.run_dir / "mobile" / "traffic").mkdir(parents=True)
+                    os.symlink(str(target), str(self.run_dir / "mobile" / "traffic" / "ca"))
+                (ca / "mitmproxy-ca.pem").write_text(KEY_TEXT + CERT_TEXT, encoding="utf-8")
+                (ca / "mitmproxy-ca-cert.pem").write_text(CERT_TEXT, encoding="utf-8")
+                before = sorted(str(p.relative_to(elsewhere)) for p in elsewhere.rglob("*"))
+                code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+                self.assertEqual(code, 4, err)
+                self.assertIn("link", err)
+                self.assertIn(level, err)
+                self.assertNotIn("no CA", err)
+                self.assertEqual(sorted(str(p.relative_to(elsewhere)) for p in elsewhere.rglob("*")), before)       # no marker, no folder made where the link points
+                self.assertEqual(self.fake.spawns(), [])
+                self.assertEqual(self.fake.steps(), [])
 
     def test_a_killed_capture_is_recovered_by_the_next_command_and_its_ca_goes_with_it(self):
         folder, marker = self.plant_killed_capture()
@@ -877,6 +906,11 @@ class Local(Base):
                 self.assertFalse(folder.exists())                                                  # what could be removed is removed
                 self.assertFalse((self.run_dir / "mobile" / "traffic" / "ca").exists())
                 self.assertEqual(code, 4)
+                self.assertIn("read mobile/traffic/active.json of the run first", err)                # the hint reads the marker before it deletes anything
+                self.assertIn("(skip them when the device is gone)", err)
+                self.assertIn("mobile/traffic/ca", err)
+                self.assertIn("delete the marker last", err)
+                self.assertNotIn("and delete mobile/traffic/active.json", err)
                 marker.unlink()
 
     def test_a_reverse_that_is_no_longer_listed_counts_as_removed(self):               # a restarted device, or a `down` and an `up`: `reverse --remove` fails for it
@@ -1245,6 +1279,62 @@ class Ca(Base):
         self.assertEqual((note["status"], note["results"], note["ca"], note["verified"]), ("ran", 1, HASH + ".0", True))
         self.assertEqual(os.listdir(str(self.tmp)), [])
 
+    def test_a_link_at_a_file_of_the_ca_folder_is_refused_and_nothing_is_written_through_it(self):
+        folder = self.run_dir / "mobile" / "traffic" / "ca"
+        for name in ("mitmproxy-ca.pem", "mitmproxy-ca-cert.pem", "key.pem"):
+            with self.subTest(name):
+                self.fake.reset()
+                shutil.rmtree(str(self.run_dir / "mobile"), ignore_errors=True)
+                folder.mkdir(parents=True)
+                outside = make_project(self, {"keep.txt": "outside-sentinel"}) / "keep.txt"
+                os.symlink(str(outside), str(folder / name))
+                code, _out, err = self.main("ca-install", "--run", self.run_id)
+                self.assertEqual(code, 4, err)
+                self.assertIn(name, err)
+                self.assertEqual(outside.read_text(encoding="utf-8"), "outside-sentinel")
+                self.assertEqual([e for e in self.fake.timeline if e[0] == "run" and e[1][:2] == ["openssl", "req"]], [])
+                self.assertEqual(self.fake.steps(), [])
+                self.assertEqual(sorted(os.listdir(str(folder))), [name])                  # the link is still there and is all there is: nothing was made beside it
+
+    def test_a_link_planted_while_openssl_runs_is_not_followed(self):
+        folder = self.run_dir / "mobile" / "traffic" / "ca"
+        for name in ("mitmproxy-ca.pem", "mitmproxy-ca-cert.pem"):
+            with self.subTest(name):
+                self.fake.reset()
+                shutil.rmtree(str(self.run_dir / "mobile"), ignore_errors=True)
+                outside = make_project(self, {"keep.txt": "outside-sentinel"}) / "keep.txt"
+                self.fake.on_req = lambda argv, n=name, o=outside: os.symlink(str(o), str(folder / n))
+                code, _out, err = self.main("ca-install", "--run", self.run_id)
+                self.assertEqual(code, 4, err)
+                self.assertIn(name, err)
+                self.assertEqual(outside.read_text(encoding="utf-8"), "outside-sentinel")
+                self.assertEqual([n for n in os.listdir(str(folder)) if n.startswith(".make-")], [])        # the work folder is removed on this path too
+
+    def test_openssl_writes_into_a_work_folder_of_its_own_that_never_outlives_the_call(self):
+        folder = self.run_dir / "mobile" / "traffic" / "ca"
+        self.install()
+        req = next(e[1] for e in self.fake.timeline if e[0] == "run" and e[1][:2] == ["openssl", "req"])
+        key, cert = Path(req[req.index("-keyout") + 1]), Path(req[req.index("-out") + 1])
+        self.assertEqual(key.parent, cert.parent)
+        self.assertEqual(key.parent.parent, folder)                                      # a fresh folder inside the CA's folder, never the folder itself
+        self.assertTrue(key.parent.name.startswith(".make-"))
+        self.assertNotIn(key.name, os.listdir(str(folder)))
+        self.assertEqual(sorted(os.listdir(str(folder))), ["mitmproxy-ca-cert.pem", "mitmproxy-ca.pem"])
+        self.assertEqual(stat.S_IMODE((folder / "mitmproxy-ca-cert.pem").stat().st_mode), 0o600)
+        shutil.rmtree(str(self.run_dir / "mobile" / "traffic"))
+        self.fake.openssl_req = (1, "", "openssl: error")                                # and on the failure path
+        self.install(expect=4)
+        self.assertEqual(os.listdir(str(folder)), [])
+
+    def test_an_expired_ca_is_replaced_without_following_anything(self):
+        self.install()
+        folder = self.run_dir / "mobile" / "traffic" / "ca"
+        self.fake.checkend = (1, "Certificate will expire\n", "")
+        self.fake.listening.clear()
+        self.install()
+        self.assertEqual(len([e for e in self.fake.timeline if e[0] == "run" and e[1][:2] == ["openssl", "req"]]), 2)
+        self.assertEqual(sorted(os.listdir(str(folder))), ["mitmproxy-ca-cert.pem", "mitmproxy-ca.pem"])
+
     def test_the_ca_is_made_once_per_run(self):
         self.install()
         self.fake.listening.clear()
@@ -1389,6 +1479,23 @@ class Openapi(Base):
 
 
 # ---------------------------------------------------------------- the script that runs on the device
+
+class ManualWayOut(unittest.TestCase):
+    """The way out by hand in `traffic.md` names what the code really makes and undoes, in an order that reads the marker first and deletes it last."""
+
+    def test_the_doc_names_the_real_folders_the_reverse_the_ca_and_the_order(self):
+        text = (PLUGIN / "skills/mobile-qa/references/traffic.md").read_text(encoding="utf-8")
+        start = text.index("The way out by hand")
+        section = text[start:text.index("\n", start)]
+        self.assertIn("deep-qa-traffic-<token>-*", section)                                        # `mkdtemp(prefix="deep-qa-traffic-<token>-")` adds a random part
+        self.assertIn("reverse --remove tcp:<port>", section)
+        self.assertIn("runs/<run>/mobile/traffic/ca", section)
+        self.assertIn("~/.cache/deep-qa/traffic-<token>", section)
+        order = [section.index(word) for word in ("(1) read", "http_proxy :0", "reverse --remove", "(3) Delete the private folders", "(4) Delete the CA folder", "(5) Delete the marker")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("last", section[order[-1]:])
+        self.assertIn("deep-qa-traffic-%s-", Path(traffic_cmd.__file__).read_text(encoding="utf-8"))   # the doc's pattern is the code's prefix
+
 
 class Script(unittest.TestCase):
     PATH = PLUGIN / "skills/mobile-qa/assets/android/install-system-ca.sh"

@@ -327,42 +327,86 @@ def store_har(root: Path, run_dir: Path, har: dict) -> Path:
 
 # ---------------------------------------------------------------- the CA
 
-def private_folder(run_dir: Path, parts: Sequence[str]) -> Path:
+def private_folder(run_dir: Path, parts: Sequence[str], create: bool = True) -> Optional[Path]:
     """The folder `run_dir/<parts>`, made with mode 0700 where it is missing, one component at a time with `lstat`: a link at any component (`mobile`, `traffic`, `ca`) is refused
-    (Stop 4), the rule of `devstate.forget_authority`, so that a key is never written outside the run through one. The mode of the last component is set after that check."""
+    (Stop 4), the rule of `devstate.forget_authority`, so that a key is never written outside the run through one. The mode of the last component is set after that check.
+    With `create=False` nothing is made or changed: a missing component gives None, a link is still refused."""
     here = run_dir
     for part in parts:
         here = here / part
         try:
             mode = os.lstat(str(here)).st_mode
         except FileNotFoundError:
+            if not create:
+                return None
             os.mkdir(str(here), 0o700)
             continue
         if stat.S_ISLNK(mode) or not stat.S_ISDIR(mode):
             raise Stop(4, "%s of the run is a link or not a folder: remove it by hand, the capture will not write through it" % "/".join(parts[:parts.index(part) + 1]))
-    os.chmod(str(here), 0o700)
+    if create:
+        os.chmod(str(here), 0o700)
     return here
+
+
+CA_KEY = "key.pem"                                   # a name the CA's folder never keeps: openssl writes it into a folder of its own, and a link planted here is refused
+
+
+def _kind(path: Path) -> Optional[str]:
+    """`None` for a path that is not there, `"file"` for a regular file, `"other"` for anything else (a link is never followed: `lstat`)."""
+    try:
+        mode = os.lstat(str(path)).st_mode
+    except FileNotFoundError:
+        return None
+    return "file" if stat.S_ISREG(mode) else "other"
+
+
+def _refuse_other(path: Path) -> str:
+    kind = _kind(path)
+    if kind == "other":
+        raise Stop(4, "%s of the run's CA folder is a link or not a regular file: remove it by hand, the key will not be written through it" % path.name)
+    return kind or ""
+
+
+def authority_files(folder: Path) -> bool:
+    """Whether the CA's two files are both there as regular files; Stop 4 naming a file that is a link or something else (checked with `lstat`, never followed)."""
+    kinds = (_refuse_other(folder / CA_PEM), _refuse_other(folder / CA_CERT))          # both are looked at, so a link at the second is refused too
+    return kinds == ("file", "file")
 
 
 def make_ca(run_dir: Path, environ: Mapping[str, str]) -> Tuple[Path, str]:
     """`(the folder of the run's CA, the file name the system store gives it)`. The CA is made once per run (a later call reuses it, so a capture after a second `ca-install`
     still signs with the certificate the device trusts; `device.py down` and `recover` delete it, so the key does not outlive the device; one that is expired or ends within an hour is made again): `openssl req` writes a
-    certificate good for a day and its key, and the two are joined into the file mitmproxy loads as its own authority. The name is `<subject_hash_old>.0`. Problem when openssl cannot do it."""
+    certificate good for a day and its key into a fresh private folder inside the CA's folder, and the two are joined into the file mitmproxy loads as its own authority and
+    placed with `O_EXCL|O_NOFOLLOW`; a link at any of the three names is refused (Stop 4). The name is `<subject_hash_old>.0`. Problem when openssl cannot do it."""
     folder = private_folder(run_dir, FOLDER + (CA_FOLDER,))
+    assert folder is not None
     env = kvm.ssh_env(environ)
     cert = folder / CA_CERT
-    if (folder / CA_PEM).is_file() and cert.is_file() and not authority_valid(cert, environ, RENEW_BEFORE_S):
-        for stale in (folder / CA_PEM, cert):                              # expired, or about to: a new one (and `ca-install` puts it on the device)
-            os.unlink(str(stale))
-    if not (folder / CA_PEM).is_file() or not cert.is_file():
-        key = folder / "key.pem"
-        argv = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "1", "-subj", "/CN=deep-qa proxy CA",
-                "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-keyout", str(key), "-out", str(cert)]
-        code, _out, _err = kvm.run(argv, env, OPENSSL_TIMEOUT_S)
-        if code != 0 or not key.is_file() or not cert.is_file():
-            raise Problem("openssl could not make the proxy's CA (exit %d): this machine needs openssl 1.1.1 or newer" % code)
-        _write_private(folder / CA_PEM, key.read_bytes() + cert.read_bytes())
-        os.unlink(str(key))
+    _refuse_other(folder / CA_KEY)
+    have = authority_files(folder)
+    if have and not authority_valid(cert, environ, RENEW_BEFORE_S):
+        have = False                                                        # expired, or about to: a new one (and `ca-install` puts it on the device)
+    if not have:
+        for stale in (folder / CA_PEM, cert, folder / CA_KEY):             # a regular file only: `_refuse_other` stopped a link above
+            if _kind(stale) == "file":
+                os.unlink(str(stale))
+        work = Path(tempfile.mkdtemp(prefix=".make-", dir=str(folder)))
+        try:
+            os.chmod(str(work), 0o700)
+            key, made = work / CA_KEY, work / CA_CERT
+            argv = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "1", "-subj", "/CN=deep-qa proxy CA",
+                    "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-keyout", str(key), "-out", str(made)]
+            code, _out, _err = kvm.run(argv, env, OPENSSL_TIMEOUT_S)
+            if code != 0 or _kind(key) != "file" or _kind(made) != "file":
+                raise Problem("openssl could not make the proxy's CA (exit %d): this machine needs openssl 1.1.1 or newer" % code)
+            key_bytes, cert_bytes = _read_regular(key, 1 << 20), _read_regular(made, 1 << 20)
+            for target in (folder / CA_PEM, cert):                          # the names were checked above; the open itself refuses a link and anything that exists
+                if _kind(target) is not None:
+                    raise Stop(4, "%s of the run's CA folder appeared while the CA was made: remove it by hand" % target.name)
+            _write_new(folder / CA_PEM, key_bytes + cert_bytes)
+            _write_new(cert, cert_bytes)
+        finally:
+            shutil.rmtree(str(work), ignore_errors=True)
     code, out, _err = kvm.run(["openssl", "x509", "-inform", "PEM", "-subject_hash_old", "-noout", "-in", str(cert)], env, OPENSSL_TIMEOUT_S)
     name = out.strip().splitlines()[0] if out.strip() else ""
     if code != 0 or HASH_RE.fullmatch(name) is None:
@@ -378,6 +422,14 @@ def authority_valid(cert: Path, environ: Mapping[str, str], margin: int) -> bool
 
 def _write_private(path: Path, data: bytes) -> None:
     fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        os.fchmod(handle.fileno(), 0o600)
+        handle.write(data)
+
+
+def _write_new(path: Path, data: bytes) -> None:
+    """A new 0600 file that must not exist: `O_EXCL` fails on any existing name, a link included, and `O_NOFOLLOW` refuses one in the last place."""
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "wb") as handle:
         os.fchmod(handle.fileno(), 0o600)
         handle.write(data)
@@ -698,9 +750,10 @@ class Session:
         pairs, self.unlisted = allow_pairs(c.scope, device.app)
         if not pairs:
             raise Stop(4, "the scope names no backend of the app and no third-party origin: the proxy would refuse everything (add `backends` to the app target in scope.yml)")
-        authority = c.traffic_dir() / CA_FOLDER / CA_PEM
-        if not authority.is_file():
+        ca_folder = private_folder(c.run_dir, FOLDER + (CA_FOLDER,), create=False)        # a link at `mobile`, `traffic` or `ca` is refused before anything is read or made
+        if ca_folder is None or not authority_files(ca_folder):
             raise Stop(4, "this run has no CA: run traffic_cmd.py ca-install first")
+        authority = ca_folder / CA_PEM
         if not authority_valid(authority.with_name(CA_CERT), c.environ, 0):
             raise Stop(4, "the run's CA has expired (it is good for a day): run traffic_cmd.py ca-install again")
         site = self.site
@@ -846,8 +899,9 @@ def recover(ctx: Ctx) -> None:
     if not devstate.forget_authority(ctx.root, ctx.run_id):
         left.append("the CA of the run could not be removed")
     if left:
-        raise Stop(4, "a capture that was killed left something that could not be undone: %s; fix it and run the command again (by hand: clear the proxy on the device and delete "
-                      "mobile/traffic/active.json of the run)" % "; ".join(left))
+        raise Stop(4, "a capture that was killed left something that could not be undone: %s; fix it and run the command again (by hand: read mobile/traffic/active.json of the run first, "
+                      "undo the device's proxy and the reverse it names (skip them when the device is gone), delete the folders it names and mobile/traffic/ca, delete the marker last; "
+                      "references/traffic.md has the steps)" % "; ".join(left))
     unknown = "" if token is not None and port is not None else " (its marker named no valid %s)" % ("port or token" if token is None and port is None else "token" if token is None else "port")
     cmdkit.warn("a capture that was killed was cleaned up%s, and the run's CA was removed: run traffic_cmd.py ca-install again" % unknown)
     try:
