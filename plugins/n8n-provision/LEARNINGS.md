@@ -29,3 +29,11 @@
 **Source:** n8n GitHub releases `n8n@3.5.0` to `n8n@3.5.5` and the Docker Hub tag listing for `n8nio/n8n` (2026-12-09); n8n-mcp 2.106.0 is still the latest npm release.
 **Root cause:** A dated "current version" example moved with the stable line.
 **Severity:** Minor
+
+## 2026-12-12 — refresh: n8n 3.5.6, n8n-mcp 2.107.0
+
+**Problem:** n8n 3.5 made Webhook 2.3 and Form Trigger 2.8 the defaults. n8n-mcp 2.106.0, the release the plugin named for 3.x, rejects them as too high, and its autofix proposes lowering them.
+**Fix:** `troubleshoot` has a row for the error; `workflow-analysis`, `instance-readiness` and the README name n8n-mcp 2.107.0 for n8n 3.5. The n8n 3.5.6 changes touch nothing the plugin describes.
+**Source:** n8n-mcp changelog 2.107.0, the node databases and autofix code of packages 2.106.0 and 2.107.0, n8n releases and the `n8n@3.5.5...n8n@3.5.6` comparison (2026-12-12).
+**Root cause:** The n8n-mcp node database follows one n8n minor line, and the plugin named only the major.
+**Severity:** Minor

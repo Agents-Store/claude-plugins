@@ -52,7 +52,7 @@ This plugin uses the CONNECTORS pattern (`~~capability` placeholders) for tool-n
 ## Prerequisites
 
 - n8n MCP server connected. Importing JSON workflows (templates from `api.n8n.io`, community JSON) and the credential, health, audit and autofix tools need `n8n-mcp-external` configured with `N8N_API_URL` and `N8N_API_KEY`; the native `n8n-native-mcp` server takes TypeScript SDK code, not JSON, and covers listing, credentials (read-only) and publishing
-- An n8n-mcp release that matches the instance: 2.106.0 and later are built for n8n 3.x; for a 2.x instance stay on 2.105.x
+- An n8n-mcp release that matches the instance: 2.106.0 and later are built for n8n 3.x (use 2.107.0 or later with n8n 3.5); for a 2.x instance stay on 2.105.x
 - An n8n API key from Settings > n8n API (a Label and an Expiration are required; an expired key answers 401)
 - Web search tools available (Exa, Firecrawl, Jina, or Perplexity) for community source discovery
 - `curl` available to the agent for the `api.n8n.io` template fallback
