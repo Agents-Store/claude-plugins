@@ -898,9 +898,10 @@ def _ssh_env(environ: Mapping[str, str]) -> Dict[str, str]:
     return {k: environ[k] for k in ("PATH", "HOME", "LANG", "LC_ALL") if k in environ}
 
 
-def ssh_argv(rec: Mapping[str, Any], environ: Mapping[str, str], command: str, root: Path) -> List[str]:
-    """`ssh` to the lease's machine with a private known-hosts file, `accept-new`, one key and no agent, no user configuration (`-F`), and the shared options
-    of `sshopts` (no multiplexing master, no forward, hashed known hosts); the remote command is one string."""
+def ssh_facts(rec: Mapping[str, Any], environ: Mapping[str, str], root: Path) -> Dict[str, str]:
+    """What it takes to reach a lease's machine, as values and not as a command line: `address`, `user` (the login), `key` (the private key's path, `DEEP_QA_SSH_KEY`) and
+    `known_hosts` (the lease's private file). Stop 5 for a record without a valid address or login, Stop 4 for no key. Every ssh command line of a lease, and the alias
+    configuration of the traffic capture (`kvm.Host.alias_config`), is built from these."""
     ip, user = rec.get("ip"), rec.get("ssh_user")
     try:
         ip = str(ipaddress.IPv4Address(ip))
@@ -908,9 +909,21 @@ def ssh_argv(rec: Mapping[str, Any], environ: Mapping[str, str], command: str, r
         raise Stop(5, "the lease has no valid address") from None
     if not isinstance(user, str) or _USER_RE.fullmatch(user) is None:
         raise Stop(5, "the lease has no valid login")
-    return ["ssh", "-F", os.devnull, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "UserKnownHostsFile=%s" % _hosts_path(root, str(rec["id"])), "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-            "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR"] + sshopts.safe_options() + ["-i", ssh_key_path(environ), "-l", user, "--", ip, command]
+    return {"address": ip, "user": user, "key": ssh_key_path(environ), "known_hosts": str(_hosts_path(root, str(rec["id"])))}
+
+
+def ssh_options(facts: Mapping[str, str], *, keepalive: int = 30, clear_forwards: bool = True) -> List[str]:
+    """The ssh words that come before `--` for `facts`: no user configuration (`-F`), a private known-hosts file with `accept-new`, one key and no agent, the shared options of
+    `sshopts` (`clear_forwards=False` is the tunnel's: it keeps the forwards it names itself) and the login."""
+    return ["-F", os.devnull, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "UserKnownHostsFile=%s" % facts["known_hosts"], "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+            "-o", "ServerAliveInterval=%d" % keepalive, "-o", "LogLevel=ERROR"] + sshopts.safe_options(forwards=not clear_forwards) + ["-i", facts["key"], "-l", facts["user"]]
+
+
+def ssh_argv(rec: Mapping[str, Any], environ: Mapping[str, str], command: str, root: Path) -> List[str]:
+    """`ssh` to the lease's machine (`ssh_facts`, `ssh_options`); the remote command is one string."""
+    facts = ssh_facts(rec, environ, root)
+    return ["ssh"] + ssh_options(facts) + ["--", facts["address"], command]
 
 
 def wait_ssh(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], give_up_at: float) -> None:

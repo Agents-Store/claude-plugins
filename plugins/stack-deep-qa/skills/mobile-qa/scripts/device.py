@@ -251,6 +251,8 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     lock = cmdkit.lock_or_stop()
     problems: List[str] = []
     stopped = True
+    if not devstate.forget_authority(root, args.run):                       # the CA of the traffic capture lives as long as the device that trusts it
+        problems.append("the capture's CA could not be removed")
     if dev.backend == "remote-kvm":
         host = _host(root, args.run, dev, environ)
         if kvm.remote_stop_emulator(host, dev.emulator_pid, lock, environ, dev.serial, dev.adb_started) != 0:

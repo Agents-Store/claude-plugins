@@ -379,6 +379,40 @@ class Strip(unittest.TestCase):
         self.assertEqual(entries[3]["request"]["url"], "https://auth.shop.example.test:8443/oauth/token")       # no user-info, no fragment
         self.assertEqual([e["request"]["url"] for e in entries][1:3], ["https://api.shop.example.test/v1/orders/1042", "https://api.shop.example.test/v1/orders"])
 
+    def test_a_link_in_a_header_value_loses_its_query_values_fragment_and_user_info(self):
+        def header(name, value):
+            return {"name": name, "value": value}
+        raw = {"log": {"entries": [{"startedDateTime": "2026-12-12T10:00:00.000Z", "time": 1,
+                                    "request": {"method": "GET", "url": "https://api.shop.example.test/v1/me",
+                                                "headers": [header("Referer", "https://shop.example.test/page?access_token=demo-referer-0001&view=2#frag"),
+                                                            header("Origin", "https://user:demo-userinfo-0002@shop.example.test"),
+                                                            header("Content-Type", "application/json; charset=utf-8")]},
+                                    "response": {"status": 302, "headers": [header("Location", "https://auth.shop.example.test:8443/cb?code=demo-code-0001&state=demo-state-0002"),
+                                                                            header("LoCaTiOn", "/cb?code=demo-code-0003"),
+                                                                            header("location", "/other#token=demo-fragment-0004"),
+                                                                            header("Link", '<https://api.shop.example.test/v1/me?page=2&key2=demo-link-0005>; rel="next", </v1/x?sig=demo-link-0006>; rel="prev"'),
+                                                                            header("Content-Location", "/v1/me/1?ticket=demo-ticket-0007"),
+                                                                            header("Refresh", "0; url=/next?session2=demo-refresh-0008")],
+                                                 "content": {}}}]}}
+        har = traffic_cmd.strip_har(raw)
+        text = json.dumps(har)
+        for secret in ("demo-referer-0001", "demo-userinfo-0002", "demo-code-0001", "demo-state-0002", "demo-code-0003", "demo-fragment-0004", "demo-link-0005", "demo-link-0006",
+                       "demo-ticket-0007", "demo-refresh-0008", "#frag"):
+            self.assertNotIn(secret, text, secret)
+        entry = har["log"]["entries"][0]
+        request = {h["name"]: h["value"] for h in entry["request"]["headers"]}
+        self.assertEqual(request["Referer"], "https://shop.example.test/page?access_token=&view=")           # the names of the query stay
+        self.assertEqual(request["Origin"], "https://shop.example.test")
+        self.assertEqual(request["Content-Type"], "application/json; charset=utf-8")
+        response = [(h["name"], h["value"]) for h in entry["response"]["headers"]]
+        self.assertEqual(response[:3], [("Location", "https://auth.shop.example.test:8443/cb?code=&state="), ("LoCaTiOn", "/cb?code="), ("location", "/other")])    # repeated, any case
+        self.assertEqual(response[3][1], '<https://api.shop.example.test/v1/me?page=&key2=>; rel="next", </v1/x?sig=>; rel="prev"')
+        self.assertEqual(response[4][1], "/v1/me/1?ticket=")
+        self.assertEqual(response[5][1], "0; url=/next?session2=")
+        shaped = traffic_cmd.strip_har({"log": {"entries": [{"request": {"method": "GET", "url": "https://api.shop.example.test/x", "headers": [header("X-Note", "Bearer demo-shape-0009")]},
+                                                           "response": {"status": 200}}]}})
+        self.assertNotIn("demo-shape-0009", json.dumps(shaped))                       # a value with no link is still masked by shape
+
     def test_what_is_not_an_http_request_is_dropped_and_the_shape_stays_a_har(self):
         har = self.stripped()
         entries = har["log"]["entries"]
@@ -737,21 +771,62 @@ class Local(Base):
         self.assertIsNone(qa_guard._gate(judge, proxy[proxy.index("--") + 1:], "app:" + APP, "observe")[0])
         self.assertEqual(qa_guard._gate(judge, reverse[reverse.index("--") + 1:], "app:" + APP, "mutate")[0]["reason"], "class-not-allowed")
 
-    def test_a_killed_capture_is_recovered_by_the_next_command(self):
+    def plant_killed_capture(self, port=40999):
         token = "a1b2c3d4e5f6"
         folder = self.tmp / ("deep-qa-traffic-%s-xyz" % token)
         folder.mkdir()
         (folder / "raw.har").write_text("RAW-LEFTOVER", encoding="utf-8")
         marker = self.run_dir / "mobile" / "traffic"
-        marker.mkdir(parents=True)
-        common.write_json_atomic(marker / "active.json", {"token": token, "port": 40999, "remote": False})
+        marker.mkdir(parents=True, exist_ok=True)
+        common.write_json_atomic(marker / "active.json", {"token": token, "port": port, "remote": False})
         self.plant_ca()
-        self.capture(30)
-        first = self.fake.adb_commands()[:2]
-        self.assertEqual(first, [["shell", "settings", "put", "global", "http_proxy", ":0"], ["reverse", "--remove", "tcp:40999"]])
+        return folder, marker / "active.json"
+
+    def test_a_killed_capture_is_recovered_by_the_next_command_and_its_ca_goes_with_it(self):
+        folder, marker = self.plant_killed_capture()
+        code, _out, err = self.main("ca-install", "--run", self.run_id)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.adb_commands()[:2], [["shell", "settings", "put", "global", "http_proxy", ":0"], ["reverse", "--remove", "tcp:40999"]])
         self.assertFalse(folder.exists())
+        self.assertFalse(marker.exists())
+        self.assertEqual(len([e for e in self.fake.timeline if e[0] == "run" and e[1][:2] == ["openssl", "req"]]), 1)       # the CA was removed, so a new one was made
+        self.assertIn("run's CA was removed", err)
         self.assertEqual(os.listdir(str(self.tmp)), [])
-        self.assertFalse((marker / "active.json").exists())
+
+    def test_a_capture_after_a_killed_one_needs_a_new_ca(self):
+        _folder, marker = self.plant_killed_capture()
+        code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4)
+        self.assertIn("ca-install", err)
+        self.assertFalse((self.run_dir / "mobile" / "traffic" / "ca").exists())
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.fake.spawns(), [])
+
+    def test_a_recovery_that_cannot_restore_the_device_keeps_the_marker_and_says_so(self):
+        for answers, said in (({"proxy-clear": (1, "", "settings: error")}, "the device's proxy is still set"), ({"reverse-remove": (1, "", "error")}, "the reverse of the proxy's port"),
+                              ({"proxy-clear": (125, "", "refused")}, "the device's proxy is still set")):
+            with self.subTest(said, answers=answers):
+                self.fake.reset()
+                folder, marker = self.plant_killed_capture()
+                self.fake.adb_answers = dict(DEFAULT_ADB, **answers)
+                code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+                self.assertIn(said, err)
+                self.assertIn("could not be undone", err)
+                self.assertEqual(self.fake.spawns(), [])                                           # nothing new starts over a device that is still half set
+                self.assertTrue(marker.exists())                                                  # the next command tries again
+                self.assertFalse(folder.exists())                                                  # what could be removed is removed
+                self.assertFalse((self.run_dir / "mobile" / "traffic" / "ca").exists())
+                self.assertEqual(code, 4)
+                marker.unlink()
+
+    def test_a_recovery_that_cannot_remove_a_folder_keeps_the_marker(self):
+        folder, marker = self.plant_killed_capture()
+        with mock.patch.object(traffic_cmd.shutil, "rmtree", lambda *a, **k: None):
+            code, _out, err = self.main("ca-install", "--run", self.run_id)
+        self.assertEqual(code, 4)
+        self.assertIn("a private folder is left on this machine", err)
+        self.assertTrue(marker.exists())
+        self.assertTrue(folder.exists())
 
 
 # ---------------------------------------------------------------- capture, on the host of a remote device
@@ -1006,7 +1081,7 @@ class Ca(Base):
         self.assertEqual(stat.S_IMODE((folder / "mitmproxy-ca.pem").stat().st_mode), 0o600)
         req = next(e[1] for e in self.fake.timeline if e[0] == "run" and e[1][:2] == ["openssl", "req"])
         self.assertIn("basicConstraints=critical,CA:TRUE", req)
-        self.assertEqual(req[req.index("-days") + 1], "7")
+        self.assertEqual(req[req.index("-days") + 1], "1")                        # the CA lives as long as the run's device, a day at most
         steps = self.fake.steps()
         self.assertEqual(steps[:6], ["root", "wait", "id", "push", "push", "install"])
         self.assertEqual(steps[6], "rm")                                              # the files of the install are removed from the device

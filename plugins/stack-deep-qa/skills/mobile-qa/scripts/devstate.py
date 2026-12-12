@@ -16,6 +16,7 @@ sys.dont_write_bytecode = True
 import json
 import os
 import re
+import shutil
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -180,6 +181,16 @@ def write_raw(root: Path, run_id: str, data: Mapping[str, Any]) -> None:
 
 def save(root: Path, run_id: str, device: Device) -> None:
     write_raw(root, run_id, device.to_json())
+
+
+CA_PARTS = ("mobile", "traffic", "ca")            # the folder of the run's capture CA (key and certificate): it lives as long as the run's device
+
+
+def forget_authority(root: Path, run_id: str) -> bool:
+    """Delete the capture CA of the run (`traffic_cmd.py ca-install` makes it): the key must not outlive the device that trusts it. True when nothing is left."""
+    folder = paths.run_dir(root, run_id).joinpath(*CA_PARTS)
+    shutil.rmtree(str(folder), ignore_errors=True)
+    return not os.path.lexists(str(folder))
 
 
 def remove(root: Path, run_id: str) -> None:

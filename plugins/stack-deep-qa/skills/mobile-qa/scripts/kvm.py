@@ -337,22 +337,9 @@ def host_from_lease(root: Path, run_id: str, lease_id: str, environ: Mapping[str
         raise Stop(4, "that lease is not prepared: run lease.py prepare first (it installs the pinned SDK on the machine)")
     if rec.get("kind") != lease.KIND_METAL:
         raise Stop(4, "an Android emulator runs on an Elastic Metal lease")
-    base = lease.ssh_argv(rec, environ, "true", root)
-    if base[-3] != "--" or base[0] != "ssh":
-        raise Stop(5, "lease.ssh_argv has a shape this module does not know")
-    words = base[1:-3]
-    options: List[str] = []                                                  # `-F`, the pinned options and the shared set come from `lease.ssh_argv`
-    index = 0
-    while index < len(words):
-        if words[index] == "-o" and words[index + 1].startswith(("ServerAliveInterval=", sshopts.CLEAR_FORWARDINGS.split("=")[0] + "=")):
-            index += 2                                                       # the keep-alive is the tunnel's own; the tunnel must not clear its forwards
-            continue
-        options.append(words[index])
-        index += 1
-    options += ["-o", "ServerAliveInterval=15"]
-    facts = {"user": base[base.index("-l") + 1], "key": base[base.index("-i") + 1],
-             "known_hosts": next(w.split("=", 1)[1] for w in base if w.startswith("UserKnownHostsFile="))}
-    return Host("lease", lease_id, options, base[-2], facts)
+    facts = lease.ssh_facts(rec, environ, root)
+    options = lease.ssh_options(facts, keepalive=15, clear_forwards=False)                  # the tunnel keeps the forwards it names; `Host.command` clears the rest
+    return Host("lease", lease_id, options, facts["address"], {"user": facts["user"], "key": facts["key"], "known_hosts": facts["known_hosts"]})
 
 
 def ssh_failure(what: str, code: int) -> Stop:

@@ -572,6 +572,26 @@ class SshOptions(Base):
             self.assertEqual(self.fake.timeline, [], change)
             self.assertNotIn(LEASED_HOST, err)
 
+    def test_a_lease_without_a_usable_key_address_or_login_is_a_stop_and_not_a_traceback(self):
+        key = make_project(self, {"id_demo": ""}) / "id_demo"
+        record = {"id": "lease-one", "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "server_id": "srv-1",
+                  "name": "deepqa-%s-abcd" % self.run_id, "ip": LEASED_HOST, "ssh_user": "ubuntu", "prepared_at": "2026-12-10T12:00:00Z"}
+        no_key = {k: v for k, v in self.environ.items() if k not in ("DEEP_QA_KVM_SSH", "DEEP_QA_SSH_KEY")}
+        with_key = {**no_key, "DEEP_QA_SSH_KEY": str(key)}
+        for what, change, environ, expect in (("no key", {}, no_key, 4), ("a key that starts with a dash", {}, {**no_key, "DEEP_QA_SSH_KEY": "-oProxyCommand=x"}, 4),
+                                              ("a login that is not one", {"ssh_user": "Bad User"}, with_key, 5), ("an address that is not one", {"ip": "not-an-address"}, with_key, 5)):
+            lease.save_record(self.root, {**record, **change})
+            self.fake.timeline.clear()
+            code, _out, err = self.main("up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", "lease-one", environ=environ)
+            self.assertEqual(code, expect, (what, err))
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(self.fake.timeline, [], what)
+        lease.save_record(self.root, record)                                          # a device that is up, whose key is gone when `down` runs
+        self.assertEqual(self.main("up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", "lease-one", environ=with_key)[0], 0)
+        code, _out, err = self.main("down", "--run", self.run_id, environ=no_key)
+        self.assertEqual(code, 4)
+        self.assertNotIn("Traceback", err)
+
     def test_a_lease_with_the_local_backend_is_a_usage_error(self):
         self.assertEqual(self.main("up", "--run", self.run_id, "--backend", "local-kvm", "--lease", "lease-one")[0], 2)
 
@@ -644,6 +664,17 @@ class Down(Base):
         code, out, err = self.main("down", "--run", self.run_id)
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.fake.kills, [])
+
+    def test_down_removes_the_capture_ca_with_its_key(self):
+        self.main("up", "--run", self.run_id, "--backend", "remote-kvm")
+        folder = self.root / ".deep-qa" / "runs" / self.run_id / "mobile" / "traffic" / "ca"
+        folder.mkdir(parents=True)
+        (folder / "mitmproxy-ca.pem").write_text("demo-key-material\n", encoding="utf-8")
+        self.assertEqual(devstate.CA_PARTS, ("mobile", "traffic", "ca"))
+        code, out, err = self.main("down", "--run", self.run_id)
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(folder.exists())
+        self.assertFalse(devstate.forget_authority(self.root, self.run_id) is False)         # nothing to remove is nothing left
 
     def test_down_of_a_leased_host_says_the_machine_still_runs(self):
         key = make_project(self, {"id_demo": ""}) / "id_demo"

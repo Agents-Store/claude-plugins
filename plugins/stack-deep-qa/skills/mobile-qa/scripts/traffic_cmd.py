@@ -224,12 +224,31 @@ def _url(value: object) -> Tuple[str, List[str]]:
     return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, query, "")), names
 
 
+_QUERY_IN_TEXT = re.compile(r"\?([^\s\"'<>#]*)")
+_FRAGMENT_IN_TEXT = re.compile(r"#[^\s\"'<>]*")
+_USERINFO_IN_TEXT = re.compile(r"(//)[^/\s\"'<>@]*@")
+
+
+def _links_cleaned(value: str) -> str:
+    """`value` with every query value, fragment and user-info that a link in it carries removed (the query's names stay): a `Location` of an OAuth redirect (`/cb?code=...`), a
+    `Referer` or `Origin`, a `Link`, a `Refresh`, whatever the header is called, may be relative, and several links may stand in one value."""
+    value = _FRAGMENT_IN_TEXT.sub("", _USERINFO_IN_TEXT.sub(r"\1", value))
+    return _QUERY_IN_TEXT.sub(lambda found: "?" + "&".join(name.partition("=")[0] + "=" for name in found.group(1).split("&") if name), value)
+
+
+def _header_value(value: str) -> str:
+    """A header value as it is kept: a value that held a link is cleaned of what the link carried and is not masked again (`mask_text` reads `host:8443/cb?code=` as a secret-named
+    field and cuts the value for nothing: nothing it could find is left); any other value is masked by shape."""
+    cleaned = _links_cleaned(value)
+    return cleaned if cleaned != value else mask_text(value)
+
+
 def _headers(items: object) -> List[Dict[str, str]]:
     kept: List[Dict[str, str]] = []
     for item in items[:MAX_HEADERS] if isinstance(items, list) else []:
         name = _text(item.get("name"), 100) if isinstance(item, dict) else ""
         if name:
-            kept.append({"name": name, "value": "" if CREDENTIAL_HEADER.search(name) else mask_text(_text(item.get("value"), MAX_VALUE))})
+            kept.append({"name": name, "value": "" if CREDENTIAL_HEADER.search(name) else _header_value(_text(item.get("value"), MAX_VALUE))})
     return kept
 
 
@@ -299,7 +318,7 @@ def store_har(root: Path, run_dir: Path, har: dict) -> Path:
 
 def make_ca(run_dir: Path, environ: Mapping[str, str]) -> Tuple[Path, str]:
     """`(the folder of the run's CA, the file name the system store gives it)`. The CA is made once per run (a later call reuses it, so a capture after a second `ca-install`
-    still signs with the certificate the device trusts): `openssl req` writes a certificate good for a week and its key, and the two are joined into the file mitmproxy
+    still signs with the certificate the device trusts; `device.py down` and `recover` delete it, so the key does not outlive the device): `openssl req` writes a certificate good for a day and its key, and the two are joined into the file mitmproxy
     loads as its own authority. The name is `<subject_hash_old>.0`. Problem when openssl cannot do it."""
     folder = run_dir.joinpath(*FOLDER, CA_FOLDER)
     os.makedirs(str(folder), mode=0o700, exist_ok=True)
@@ -308,7 +327,7 @@ def make_ca(run_dir: Path, environ: Mapping[str, str]) -> Tuple[Path, str]:
     cert = folder / CA_CERT
     if not (folder / CA_PEM).is_file() or not cert.is_file():
         key = folder / "key.pem"
-        argv = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "7", "-subj", "/CN=deep-qa proxy CA",
+        argv = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "1", "-subj", "/CN=deep-qa proxy CA",
                 "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-keyout", str(key), "-out", str(cert)]
         code, _out, _err = kvm.run(argv, env, OPENSSL_TIMEOUT_S)
         if code != 0 or not key.is_file() or not cert.is_file():
@@ -737,7 +756,9 @@ class Session:
 
 
 def recover(ctx: Ctx) -> None:
-    """Undo what a capture that was killed without cleaning up left: the device's proxy, the reverse, the private folders. A marker names them; nothing else is touched."""
+    """Undo what a capture that was killed without cleaning up left: the device's proxy, the reverse, the private folders, and the run's CA (a killed capture may have left its
+    key in a folder that could not be removed, so the next `ca-install` makes a new one). A marker names them; nothing else is touched. Every result is checked: unless the
+    device is restored and both folders are gone, the marker stays and stderr says what is left, so that the next command tries again."""
     marker = ctx.traffic_dir() / ACTIVE_FILE
     try:
         data = common.read_json(marker, None)
@@ -746,19 +767,26 @@ def recover(ctx: Ctx) -> None:
     if not isinstance(data, dict):
         return
     token, port = data.get("token"), data.get("port")
+    left: List[str] = []
     if isinstance(token, str) and TOKEN_RE.fullmatch(token):
         if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536:
-            for args in (["shell", "settings", "put", "global", "http_proxy", ":0"], ["reverse", "--remove", "tcp:%d" % port]):
+            for what, args in (("the device's proxy is still set", ["shell", "settings", "put", "global", "http_proxy", ":0"]),
+                               ("the reverse of the proxy's port is still there", ["reverse", "--remove", "tcp:%d" % port])):
                 try:
-                    ctx.adb(args, ADB_TIMEOUT_S)
+                    code = ctx.adb(args, ADB_TIMEOUT_S)[0]
                 except Stop:
-                    pass
+                    code = 1
+                if code != 0:
+                    left.append(what)
         site = Site(ctx.dev, ctx.root, ctx.run_id, ctx.lock, ctx.environ, token)
         found = sorted(Path(tempfile.gettempdir()).glob("deep-qa-traffic-%s-*" % token))
         site.local_dir = found[0] if found else None
-        if site.remove():
-            cmdkit.warn("a private folder of a capture that was killed is still there: remove the folders named deep-qa-traffic-%s and ~/.cache/deep-qa/traffic-%s" % (token, token))
-            return
+        left += ["a private folder is left on %s (deep-qa-traffic-%s)" % (side, token) for side in site.remove()]
+    if not devstate.forget_authority(ctx.root, ctx.run_id):
+        left.append("the CA of the run could not be removed")
+    if left:
+        raise Stop(4, "a capture that was killed left something that could not be undone: %s; fix it and run the command again" % "; ".join(left))
+    cmdkit.warn("a capture that was killed was cleaned up, and the run's CA was removed: run traffic_cmd.py ca-install again")
     try:
         os.unlink(str(marker))
     except OSError:

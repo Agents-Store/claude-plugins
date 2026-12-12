@@ -10,6 +10,7 @@ import doctor
 import kvm
 import lease
 import sshopts
+from cmdkit import Stop
 from test_doctor import make_runner, make_which, host
 
 SET = ("ControlMaster=no", "ControlPath=none", "ControlPersist=no", "ForwardAgent=no", "ForwardX11=no", "HashKnownHosts=yes", "PermitLocalCommand=no")
@@ -83,6 +84,22 @@ class Shared(unittest.TestCase):
         for call in (named.alias_command, lambda *a: named.alias_config()):
             with self.assertRaises(Exception):
                 call(CONFIG, "true")
+
+    def test_the_ssh_facts_of_a_lease_are_values_and_both_builders_use_them(self):
+        lease.save_record(self.root, self.rec)
+        facts = lease.ssh_facts(self.rec, self.environ, self.root)
+        self.assertEqual(sorted(facts), ["address", "key", "known_hosts", "user"])
+        self.assertEqual((facts["address"], facts["user"], facts["key"]), ("203.0.113.9", "ubuntu", str(self.root / KEY)))
+        self.assertEqual(lease.ssh_argv(self.rec, self.environ, "true", self.root), ["ssh"] + lease.ssh_options(facts) + ["--", "203.0.113.9", "true"])
+        host_ = kvm.host_from_lease(self.root, self.run_id, "lease-one", self.environ)
+        self.assertEqual((host_.target, host_.facts), ("203.0.113.9", {"user": "ubuntu", "key": facts["key"], "known_hosts": facts["known_hosts"]}))
+        self.assertEqual(host_.options, lease.ssh_options(facts, keepalive=15, clear_forwards=False))              # not cut out of an argv
+        self.assertNotIn(sshopts.CLEAR_FORWARDINGS, settings(host_.options))
+        for what, record, environ, code in (("no key", self.rec, {}, 4), ("a bad login", dict(self.rec, ssh_user="Bad User"), self.environ, 5), ("no login", dict(self.rec, ssh_user=None), self.environ, 5),
+                                            ("a bad address", dict(self.rec, ip="not-an-address"), self.environ, 5)):
+            with self.assertRaises(Stop) as raised:
+                lease.ssh_facts(record, environ, self.root)
+            self.assertEqual(raised.exception.code, code, what)
 
     def test_a_lease_never_reads_the_users_ssh_configuration_and_a_named_host_always_does(self):
         for name, (argv, _tunnel, reads_config) in self.builders().items():
