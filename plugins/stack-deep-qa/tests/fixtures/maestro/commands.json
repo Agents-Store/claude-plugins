@@ -1,0 +1,13 @@
+[
+  {"command": {"launchAppCommand": {"appId": "com.example.shop", "clearState": true}},
+   "metadata": {"status": "COMPLETED", "sequenceNumber": 0, "duration": 1840}},
+  {"command": {"tapOnElement": {"selector": {"textRegex": "Sign in"}}},
+   "metadata": {"status": "COMPLETED", "sequenceNumber": 1, "duration": 410}},
+  {"command": {"inputTextCommand": {"text": "${MAESTRO_PASSWORD}"}},
+   "metadata": {"status": "COMPLETED", "sequenceNumber": 2, "duration": 120}},
+  {"command": {"tapOnElement": {"selector": {"textRegex": "Pay"}}},
+   "metadata": {"status": "COMPLETED", "sequenceNumber": 3, "duration": 380}},
+  {"command": {"assertConditionCommand": {"condition": {"visible": {"textRegex": "Order placed"}}}},
+   "metadata": {"status": "FAILED", "sequenceNumber": 4, "duration": 5012,
+                "error": {"message": "Assertion is false: \"Order placed\" is visible"}}}
+]

@@ -25,6 +25,8 @@ import flows
 import forwarder
 import heal_check
 import lease
+import maestro_cmd
+import mobile_results
 import origins
 import provision
 import pw_project
@@ -75,6 +77,8 @@ PARSERS = {
     "dast_import.py": dast_import.build_parser,
     "device.py": device.build_parser,
     "build_app.py": build_app.build_parser,
+    "maestro_cmd.py": maestro_cmd.build_parser,
+    "mobile_results.py": mobile_results.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)

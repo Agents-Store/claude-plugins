@@ -1,0 +1,10 @@
+{
+  "flow": "checkout",
+  "app_id": "com.example.shop",
+  "status": "ERROR",
+  "files": {
+    "commands": "commands.json",
+    "screenshots": ["screenshots/step-004-assertConditionCommand-1.png"],
+    "logs": ["logs/maestro.log", "logs/device-logcat.txt"]
+  }
+}

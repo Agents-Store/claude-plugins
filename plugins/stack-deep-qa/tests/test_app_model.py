@@ -449,6 +449,49 @@ class Extract(unittest.TestCase):
                                              "--run", RUN]), 2)
 
 
+class SeveralDocuments(unittest.TestCase):
+    """`yaml_to_json(..., max_documents=N)`: a file that is a sequence of documents by design (a Maestro flow: a header, `---`, its commands)."""
+
+    def read(self, printed, **kw):
+        root = make_project(self, {".deep-qa/.gitignore": "*\n", "flow.yaml": "appId: x\n"})
+
+        def runner(argv, **kwargs):
+            return (0, "", "") if argv[:3] == ["docker", "image", "inspect"] else (0, printed, "")
+        with mock.patch.object(app_model, "RUNNER", runner):
+            return app_model.yaml_to_json(root / "flow.yaml", RUN, **kw)
+
+    def test_the_documents_of_a_file_are_a_list_up_to_the_limit(self):
+        header, commands = '{\n  "appId": "x"\n}\n', '[\n  "launchApp",\n  {"tapOn": "Go"}\n]\n'
+        self.assertEqual(self.read(header + commands, max_documents=2), [{"appId": "x"}, ["launchApp", {"tapOn": "Go"}]])
+        self.assertEqual(self.read(header, max_documents=2), [{"appId": "x"}])
+        self.assertEqual(self.read(header + commands + header, max_documents=3)[2], {"appId": "x"})
+        with self.assertRaises(app_model.Exit) as raised:
+            self.read(header + commands + header, max_documents=2)
+        self.assertEqual(raised.exception.code, 5)
+        self.assertIn("more than 2 documents", raised.exception.message)
+
+    def test_the_default_is_still_exactly_one_document(self):
+        self.assertEqual(self.read('{"openapi": "3.0.3"}\n'), {"openapi": "3.0.3"})
+        with self.assertRaises(app_model.Exit) as raised:
+            self.read('{"a": 1}\n{"b": 2}\n')
+        self.assertIn("one document", raised.exception.message)
+        with self.assertRaises(ValueError):
+            self.read("{}", max_documents=0)
+        with self.assertRaises(ValueError):
+            self.read("{}", max_documents=True)
+
+    def test_every_document_is_held_to_the_rules_of_the_single_one(self):
+        deep = "[" * (common.MAX_JSON_DEPTH + 2) + "]" * (common.MAX_JSON_DEPTH + 2)
+        cases = {"a repeated key": ('{"a": 1}\n{"b": 1, "b": 2}\n', "duplicate"), "too deep": ('{"a": 1}\n' + deep + "\n", "deep"),
+                 "not JSON": ('{"a": 1}\nservices:\n', "could not be read"), "nothing": ("", "could not be read"),
+                 "too large": ('{"a": 1}\n{"a": "' + "x" * (common.MAX_JSON_BYTES + 1) + '"}\n', "too large")}
+        for label, (printed, word) in cases.items():
+            with self.assertRaises(app_model.Exit, msg=label) as raised:
+                self.read(printed, max_documents=2)
+            self.assertEqual(raised.exception.code, 5, label)
+            self.assertIn(word, raised.exception.message, label)
+
+
 class OpenapiYaml(unittest.TestCase):
     def test_a_yaml_spec_is_converted_by_the_yq_image(self):
         root = make_project(self, {".deep-qa/.gitignore": "*\n", "spec.yaml": "openapi: 3.0.3\n"})

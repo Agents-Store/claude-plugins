@@ -176,13 +176,45 @@ def _no_duplicates(pairs: List[Tuple[str, Any]]) -> dict:
     return seen
 
 
+_WHITE_RE = re.compile(r"\s*")
+
+
+def _documents(out: str, limit: int, what: str) -> List[object]:
+    """Every JSON document of yq's output, at most `limit`: one per YAML document, written one after another. Each is checked for nesting
+    (`loads_bounded`) and repeated keys exactly as the single document is; ComposeReadError for more than `limit`, for none, or for text that is no JSON."""
+    decoder = json.JSONDecoder(object_pairs_hook=_no_duplicates)
+    found: List[object] = []
+    position = len(_WHITE_RE.match(out).group(0))                       # type: ignore[union-attr]
+    while position < len(out):
+        if len(found) == limit:
+            raise ComposeReadError("%s holds more than %d documents" % (what, limit))
+        try:
+            _value, end = decoder.raw_decode(out, position)
+            found.append(loads_bounded(out[position:end], object_pairs_hook=_no_duplicates))
+        except RecursionError:
+            raise ComposeReadError("%s could not be read: a document is nested too deeply" % what) from None
+        except json.JSONDecodeError:
+            raise ComposeReadError("%s could not be read: yq printed no JSON document" % what) from None
+        except ValueError as exc:
+            raise ComposeReadError("%s could not be read: %s" % (what, plain_text(str(exc), 120))) from None
+        position = end + len(_WHITE_RE.match(out, end).group(0))      # type: ignore[union-attr]
+    if not found:
+        raise ComposeReadError("%s could not be read: yq printed no JSON document" % what)
+    return found
+
+
 def read_yaml(path: Path, *, lock: dict, run_id: Optional[str], max_bytes: int, what: str = "compose file",
-              runner: Optional[Callable[..., Tuple[int, str, str]]] = None) -> object:
+              runner: Optional[Callable[..., Tuple[int, str, str]]] = None, max_documents: int = 1) -> object:
     """The one YAML document at `path` as parsed JSON, through the pinned yq container (see `yq_argv`).
 
     A file over `max_bytes` is refused before yq runs. ComposeReadError when yq fails (an alias bomb is killed at the memory
     cap, a slow file at `TIMEOUT`; the container of a timed-out call is removed), when it prints more than one document, more
-    than `common.MAX_JSON_BYTES`, JSON nested too deep or an object with a repeated key. `what` names the document in messages."""
+    than `common.MAX_JSON_BYTES`, JSON nested too deep or an object with a repeated key. `what` names the document in messages.
+
+    `max_documents` above 1 is for a file that is a sequence of documents by design (a Maestro flow is a header, `---`, then its
+    commands): the answer is then the list of its 1 to `max_documents` documents, and more than that is refused the same way."""
+    if isinstance(max_documents, bool) or not isinstance(max_documents, int) or max_documents < 1:
+        raise ValueError("max_documents is a whole number of at least 1")
     ask = runner if runner is not None else RUNNER
     try:
         size = os.stat(str(path)).st_size
@@ -202,6 +234,8 @@ def read_yaml(path: Path, *, lock: dict, run_id: Optional[str], max_bytes: int, 
         raise ComposeReadError("%s could not be read: %s" % (what, _brief(err)))
     if len(out.encode("utf-8", "replace")) > MAX_JSON_BYTES:
         raise ComposeReadError("%s is too large once its anchors are expanded (more than %d bytes)" % (what, MAX_JSON_BYTES))
+    if max_documents > 1:
+        return _documents(out, max_documents, what)
     try:
         return loads_bounded(out, object_pairs_hook=_no_duplicates)
     except json.JSONDecodeError as exc:

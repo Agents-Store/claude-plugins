@@ -719,6 +719,31 @@ class CandidateSource(unittest.TestCase):
         self.write("dast-zap.json", {k: v for k, v in dast.items() if k != "evidence"})
         self.assertNotEqual(self.add("DAST-0a1b2c3d").returncode, 0)
 
+    def test_mob_candidate_ids_are_stored_by_find_candidate(self):
+        mob = {"id": "MOB-0a1b2c3d", "title": "maestro-assertion: Assertion is false", "surface": "android", "kind": "bug", "severity": "high",
+               "oracle": "maestro-assertion", "route": "checkout", "signature": "assertConditionCommand: Assertion is false", "oracle_level": 2,
+               "flow": "checkout", "reproductions": {"passed": 1, "attempts": 1}, "evidence": ["evidence/android/0123456789abcdef.json"],
+               "steps": ["run flow checkout"], "env": {"device": "emulator-5554 api 35"}}
+        self.write("mobile-1.json", mob)
+        self.assertEqual(findings_module.find_candidate(self.run, "MOB-0a1b2c3d")["oracle"], "maestro-assertion")
+        for bad in ("MOB-0A1B2C3D", "MOB-0a1b2c3", "MOB-0a1b2c3d4", "MO-0a1b2c3d", "mob-0a1b2c3d", "MOB_0a1b2c3d"):
+            with self.assertRaises(ValueError, msg=bad):
+                findings_module.find_candidate(self.run, bad)
+        with self.assertRaises(ValueError) as raised:
+            findings_module.find_candidate(self.run, "XYZ-0a1b2c3d")
+        self.assertIn("MOB-", str(raised.exception))                                       # the error names the prefix
+        r = self.add("MOB-0a1b2c3d", "--reproductions", "2", "--attempts", "3", "--confidence", "medium", "--oracle-level", "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (stored,) = self.stored()
+        self.assertEqual((stored["surface"], stored["oracle"], stored["oracle_level"], stored["evidence"]),
+                         ("android", "maestro-assertion", 2, ["evidence/android/0123456789abcdef.json"]))
+        self.assertEqual(stored["reproductions"], {"passed": 2, "attempts": 3})
+        self.assertTrue(findings_module.is_confirmed(stored))
+        self.write("mobile-2.json", mob)
+        with self.assertRaises(ValueError) as raised:
+            findings_module.find_candidate(self.run, "MOB-0a1b2c3d")                # an id that two files carry is refused
+        self.assertIn("2 candidates", str(raised.exception))
+
     def test_the_oracle_that_reproduced_a_candidate_is_recorded_as_a_step(self):
         dast = {"id": "DAST-0a1b2c3d", "title": "XSS", "surface": "security", "kind": "security", "severity": "high",
                 "oracle": "zap-40012", "route": "GET /search", "signature": "zap|40012|GET|/search|q", "cwe": "CWE-79",

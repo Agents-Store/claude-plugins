@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 from helpers import *  # noqa: F401,F403  (puts the guard and deep-qa scripts on sys.path)
 import common
 import ledger
+import report as report_module
 import state
 from findings import add
 from report import HEADINGS, TOOL_VERSION, build, junit_xml
@@ -827,6 +828,46 @@ class Cli(unittest.TestCase):
         (run / "report.md").mkdir()                                                  # a directory where the file goes
         r = rp(root, "build", "--run", rid)
         self.assertEqual(r.returncode, 5)
+
+
+class MobileScanners(unittest.TestCase):
+    """Plan 4 task 9: the scanners of the android surface."""
+
+    def test_report_lists_maestro_under_dynamic_and_mobsfscan_under_static(self):
+        notes = [ran("maestro"), ran("monkey"), ran("traffic"), ran("mobsfscan"), ran("mobsf"), ran("jadx")]
+        root, rid, run = security_run(self, notes, surface="android")
+        text = render_run(root, rid, run)
+        static = section_of(text, "Static scanners", "Dynamic scanners")
+        dynamic = section_of(text, "Dynamic scanners", "Findings")
+        for name in ("mobsfscan", "mobsf", "jadx"):
+            self.assertIn("| %s |" % name, static)
+            self.assertNotIn("| %s |" % name, dynamic)
+        for name in ("maestro", "monkey", "traffic"):
+            self.assertIn("| %s | ran, exit 0 | 1 | 3 |" % name, dynamic)
+            self.assertNotIn("| %s |" % name, static)
+        self.assertEqual(report_module.DYNAMIC_SCANNERS[-3:], ("maestro", "monkey", "traffic"))
+
+    def test_a_driver_that_did_not_start_shows_its_hint_in_the_language_of_the_report(self):
+        note = failed("maestro", hint="driver-start", error="the Maestro driver did not start on the device (api 35)")
+        root, rid, run = security_run(self, [note], surface="android")
+        row = next(line for line in section_of(render_run(root, rid, run), "Dynamic scanners", "Findings").splitlines() if line.startswith("| maestro |"))
+        self.assertIn("failed, exit 1: the Maestro driver did not start", row)
+        self.assertIn("try an API 34 emulator: device.py up --api 34", row)
+        russian = next(line for line in render_run(root, rid, run, "ru").splitlines() if line.startswith("| maestro |"))
+        self.assertIn("попробуйте эмулятор API 34", russian)
+        self.assertIn("device.py up --api 34", russian)
+        for lang in ("en", "ru"):
+            self.assertIn("hint_driver_start", report_module.HEADINGS[lang])
+        other = failed("maestro", hint="something-else")                       # only the code the plugin writes is shown
+        root, rid, run = security_run(self, [other], surface="android")
+        row = next(line for line in section_of(render_run(root, rid, run), "Dynamic scanners", "Findings").splitlines() if line.startswith("| maestro |"))
+        self.assertNotIn("emulator", row)
+
+    def test_the_android_surface_is_not_a_check_when_its_only_scanner_failed(self):
+        root, rid, run = security_run(self, [failed("maestro", hint="driver-start")], surface="android")
+        row = row_of(render_run(root, rid, run), "android")
+        self.assertIn("failed", row)
+        self.assertIn("every scanner failed: maestro", row)
 
 
 class Version(unittest.TestCase):

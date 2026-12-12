@@ -1,0 +1,732 @@
+"""Plan 4 task 9: `maestro_cmd.py`, Maestro flows on the run's device.
+
+No test runs Maestro, adb, aapt2, docker or ssh: the Maestro step (`maestro_cmd.RUN`), the adb and aapt2 calls (`kvm.RUNNER`, `build_app.RUNNER`) and the pinned yq
+container (`app_model.RUNNER`) are fakes. The flow files of the tests carry no real YAML unless a test says so: the fake yq answers with the documents the test
+registers for a file name. The dry-run commands go through the real gate of the guard (plan 3 ruling J1), not through a fake judge. The demo app is
+`com.example.shop`; the role values below are demo values that must never reach an argv, a file of the run or the ledger.
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+from unittest import mock
+
+from helpers import *  # noqa: F401,F403  (puts the guard, the deep-qa and the mobile-qa scripts on sys.path)
+import app_model
+import build_app
+import common
+import devstate
+import kvm
+import maestro_cmd
+import mobile_results
+import provision
+import qa_guard
+import secrets_scrub
+import state
+from maestro_cmd import Refused
+from scope import draft_text
+
+APP = "com.example.shop"
+OTHER = "com.example.other"
+SERIAL = "emulator-5554"
+LOCK = provision.load_lock()
+USER_VALUE = "alice-demo-user-name"
+SECRET_VALUE = "Pw-demo-ZZ-4471-secret"
+ROLE_ENV = {"DEEP_QA_ALICE_USER": USER_VALUE, "DEEP_QA_ALICE_PASSWORD": SECRET_VALUE}
+APK_BYTES = b"PK\x03\x04 a debug apk of the demo shop"
+SCOPE = draft_text({"project": "acme-shop", "surfaces": [{"surface": "android", "path": "apps/mobile", "ids": {"android": APP}}]}).replace(
+    "roles: []", "roles:\n  - name: alice\n    username: ${DEEP_QA_ALICE_USER}\n    password: ${DEEP_QA_ALICE_PASSWORD}") + (
+    "  - id: shop-staging\n    kind: host\n    match: shop.example.test\n    env: staging\n    classes: [observe, mutate]\n")
+HEADER = {"appId": APP, "name": "login"}
+LOGIN = ["launchApp", {"tapOn": "Sign in"}, {"inputText": "${MAESTRO_USERNAME}"}, {"assertVisible": "Welcome"}]
+PLAIN = ["launchApp", {"tapOn": "Sign in"}, {"inputText": "someone@example.test"}, {"assertVisible": "Welcome"}]
+
+
+def flow_docs(name="login", commands=PLAIN, **header):
+    return [dict(HEADER, name=name, **header), list(commands)]
+
+
+class Fake:
+    """Every seam of `maestro_cmd.py`, recording what ran in one ordered `timeline`."""
+
+    def __init__(self, test: unittest.TestCase) -> None:
+        self.test = test
+        self.timeline = []
+        self.docs = {}                           # a flow file's name -> the YAML documents the fake yq prints for it
+        self.package = APP
+        self.install_exit = 0
+        self.logcat_text = ""
+        self.logcat_exit = 0
+        self.step_exit = 0
+        self.step_log = "maestro finished\n"
+        self.on_step = None                      # called with (maestro argv, out folder) while the fake Maestro "runs"
+        self.installed = []                      # what the fake adb read from the file it was told to install
+
+    # ---- kvm.RUNNER and build_app.RUNNER
+    def runner(self, argv, *, env=None, cwd=None, timeout=None, **kw):
+        argv = [str(w) for w in argv]
+        self.timeline.append(("run", argv, dict(env or {})))
+        if argv[0].endswith("aapt2"):
+            return 0, "package: name='%s' versionCode='1'\n" % self.package, ""
+        if "--" in argv and argv[argv.index("--") + 1:][:1] == ["adb"]:
+            command = argv[argv.index("--") + 1:]
+            if "install" in command:
+                path = command[-1]
+                self.installed.append((path, Path(path).read_bytes() if os.path.isfile(path) else None))
+                return self.install_exit, "Success\n" if not self.install_exit else "", "" if not self.install_exit else "Failure [INSTALL_FAILED]\n"
+            if "logcat" in command:
+                return self.logcat_exit, self.logcat_text, ""
+        return 0, "", ""
+
+    # ---- app_model.RUNNER (the pinned yq)
+    def yq(self, argv, **kw):
+        argv = [str(w) for w in argv]
+        self.timeline.append(("yq", argv))
+        if argv[:3] == ["docker", "image", "inspect"]:
+            return 0, "", ""
+        name = os.path.basename(mounted_source(argv))
+        if name not in self.docs:
+            return 1, "", "Error: no such file"
+        return 0, "".join(json.dumps(doc, indent=2) + "\n" for doc in self.docs[name]), ""
+
+    # ---- maestro_cmd.RUN
+    def step(self, argv, env, cwd, timeout, log):
+        argv = [str(w) for w in argv]
+        self.timeline.append(("step", argv, dict(env)))
+        command = argv[argv.index("--") + 1:]
+        out = Path(command[command.index("--output") + 1]).parent
+        with open(str(log), "w", encoding="utf-8") as handle:
+            handle.write(self.step_log)
+        if self.on_step is not None:
+            self.on_step(command, out)
+        return self.step_exit
+
+    def steps(self):
+        return [e for e in self.timeline if e[0] == "step"]
+
+    def installs(self):
+        return [e[1] for e in self.timeline if e[0] == "run" and "install" in e[1]]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/scope.yml": SCOPE, "flows/login.yaml": "# a flow\n", "flows/checkout.yaml": "# a flow\n"})
+        self.run_id = state.new_run(self.root, "standard")
+        self.run_dir = common.paths.run_dir(self.root, self.run_id)
+        self.tools_dir = make_project(self, {})
+        self.home = make_project(self, {})
+        self.environ = {"DEEP_QA_TOOLS_DIR": str(self.tools_dir), "PATH": os.environ.get("PATH", ""), "HOME": str(self.home), "TMPDIR": str(self.home),
+                        "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "ANDROID_ADB_SERVER_PORT": "5999", "ANDROID_SERIAL": "R5CT1234", "ADB_SERVER_SOCKET": "tcp:host:5037",
+                        "SCW_SECRET_KEY": "scw-demo-secret-value", "NPM_TOKEN": "npm-demo-token-value", "DEEP_QA_KVM_SSH": "user@203.0.113.7", **ROLE_ENV}
+        self.fake = Fake(self)
+        self.install_pinned()
+        self.maestro = self.tools_dir / "maestro/bin/maestro"
+        self.maestro.parent.mkdir(parents=True)
+        self.maestro.write_text("#!/bin/sh\n", encoding="utf-8")
+        self.plant_device()
+        self.write_flow("flows/login.yaml", flow_docs("login"))
+        self.write_flow("flows/checkout.yaml", flow_docs("checkout"))
+        patchers = [mock.patch.object(kvm, "RUNNER", self.fake.runner), mock.patch.object(build_app, "RUNNER", self.fake.runner),
+                    mock.patch.object(app_model, "RUNNER", self.fake.yq), mock.patch.object(maestro_cmd, "RUN", self.fake.step),
+                    mock.patch.object(provision, "bin_path", lambda name, bin_name, lock, environ: self.maestro),
+                    mock.patch.object(common, "subprocess", LedgerAppendInProcess()), mock.patch.dict(os.environ, self.environ, clear=True)]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    # ---- the toolchain and the device
+    def install_pinned(self):
+        sdk = provision.android_root("android-sdk", LOCK, self.environ)
+        (sdk / "build-tools/36.0.0").mkdir(parents=True)
+        (sdk / "build-tools/36.0.0/aapt2").write_text("#!/bin/sh\n", encoding="utf-8")
+        jdk = provision.java_home(LOCK, self.environ)
+        (jdk / "bin").mkdir(parents=True)
+        (jdk / "bin/java").write_text("#!/bin/sh\n", encoding="utf-8")
+        (jdk / "release").write_text('JAVA_VERSION="17.0.21"\n', encoding="utf-8")
+
+    def plant_device(self, **over):
+        found = dict(backend="local-kvm", serial=SERIAL, api=35, adb_server=5037, app=APP, ssh=None, lease=None, tunnels=[], emulator_pid=None, ports=[],
+                     snapshot=False, adb_started=False)
+        found.update(over)
+        devstate.save(self.root, self.run_id, devstate.Device(**found))
+
+    def write_flow(self, rel, docs):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_text("# a flow\n", encoding="utf-8")
+        self.fake.docs[path.name] = docs
+        return path
+
+    def build_apk(self, data=APK_BYTES, sha=None):
+        mobile = self.run_dir / "mobile"
+        mobile.mkdir(exist_ok=True)
+        (mobile / "app.apk").write_bytes(data)
+        common.write_json_atomic(mobile / "build.json", {"schema": "deep-qa/build@1", "apk": "mobile/app.apk", "sha256": sha or hashlib.sha256(data).hexdigest(),
+                                                         "package": APP})
+
+    # ---- running the command
+    def main(self, *args, environ=None):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            if environ is not None:
+                with mock.patch.dict(os.environ, environ, clear=True):
+                    code = maestro_cmd.main(["--root", str(self.root), *args])
+            else:
+                code = maestro_cmd.main(["--root", str(self.root), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def run_test(self, *extra, flow="flows/login.yaml", expect=0):
+        code, out, err = self.main("test", "--run", self.run_id, "--flow", flow, *extra)
+        self.assertEqual(code, expect, out + err)
+        return out, err
+
+    def everything_written(self):
+        text = []
+        for path in (self.root / ".deep-qa").rglob("*"):
+            if path.is_file():
+                text.append(path.read_bytes().decode("utf-8", "replace"))
+        return "\n".join(text)
+
+    def notes(self):
+        found = []
+        for line in (self.run_dir / "ledger.jsonl").read_text(encoding="utf-8").splitlines():
+            entry = json.loads(line)
+            if entry.get("event") == "note":
+                found.append(entry)
+        return found
+
+    def context(self, read=None, top=None):
+        scope = qa_guard.need_scope(self.root)
+        folder = top or (self.root / "flows")
+        return maestro_cmd.Context(APP, scope, read or (lambda path: self.fake.docs[path.name]), os.path.realpath(str(folder)))
+
+    def check(self, docs, read=None, stem="login"):
+        return maestro_cmd.check_documents(docs, self.context(read), stem=stem, folder=self.root / "flows")
+
+
+# ---------------------------------------------------------------- the command line of Maestro
+
+class Argv(Base):
+    def dry(self, *args):
+        code, out, err = self.main(*args, "--dry-run")
+        self.assertEqual(code, 0, out + err)
+        plan = json.loads(out)
+        self.assertEqual(plan["schema"], "deep-qa/maestro-dry-run@1")
+        return plan["commands"]
+
+    def test_maestro_argv_has_the_global_device_option_before_test(self):
+        commands = self.dry("test", "--run", self.run_id, "--flow", "flows/login.yaml")
+        guard = commands[0]
+        cut = guard.index("--")
+        self.assertEqual(guard[guard.index("--class") + 1], "mutate")
+        self.assertEqual(guard[guard.index("--target") + 1], "app:" + APP)
+        self.assertEqual(guard[guard.index("--surface") + 1], "android")
+        out = self.run_dir / "mobile/maestro/1"
+        self.assertEqual(guard[cut + 1:], [str(self.maestro), "--device", SERIAL, "test", "--format", "junit", "--output", str(out / "report.xml"),
+                                           "--test-output-dir", str(out / "artifacts"), "--debug-output", str(out / "debug"),
+                                           str(self.root / "flows/login.yaml")])
+        self.assertLess(guard.index("--device"), guard.index("test"))
+        self.assertFalse((self.run_dir / "mobile/maestro").exists())              # a dry run creates nothing
+        self.assertEqual([e for e in self.fake.timeline if e[0] in ("step",)], [])
+        tags = self.dry("test", "--run", self.run_id, "--flow", "flows/login.yaml", "--include-tags", "smoke,cart")[0]
+        self.assertEqual(tags[-3:-1], ["--include-tags", "smoke,cart"])
+        for word in ("-e", "--env", "--analyze", "--no-ansi"):
+            self.assertNotIn(word, tags)
+
+    def test_the_logcat_capture_is_a_guarded_observe_command(self):
+        commands = self.dry("test", "--run", self.run_id, "--flow", "flows/login.yaml")
+        logcat = commands[1]
+        self.assertEqual(logcat[logcat.index("--class") + 1], "observe")
+        self.assertEqual(logcat[logcat.index("--") + 1:][:5], ["adb", "-s", SERIAL, "logcat", "-d"])
+
+    def test_options_that_send_data_to_a_cloud_or_carry_a_value_do_not_exist(self):
+        for extra in (["--analyze"], ["-e", "PASSWORD=x"], ["--env", "A=b"], ["--device", "emulator-5556"]):
+            code, out, err = self.main("test", "--run", self.run_id, "--flow", "flows/login.yaml", "--dry-run", *extra)
+            self.assertEqual(code, 2, extra)
+
+    def test_a_folder_of_flows_is_run_as_the_folder_and_every_file_is_read(self):
+        commands = self.dry("test", "--run", self.run_id, "--flow", "flows")
+        self.assertEqual(commands[0][-1], str(self.root / "flows"))
+        self.assertEqual(sorted(os.path.basename(mounted_source(e[1])) for e in self.fake.timeline if e[0] == "yq" and is_yq_run(e[1])), ["checkout.yaml", "login.yaml"])
+
+    def test_a_folder_with_a_workspace_config_is_refused(self):
+        for name in ("config.yaml", "config.yml"):
+            (self.root / "flows" / name).write_text("flows: ['**']\n", encoding="utf-8")
+            code, out, err = self.main("test", "--run", self.run_id, "--flow", "flows", "--dry-run")
+            self.assertEqual(code, 4, err)
+            self.assertIn("config.yaml", err)
+            (self.root / "flows" / name).unlink()
+
+    def test_tags_flows_and_files_are_checked_before_anything_runs(self):
+        for extra in (["--include-tags", "a b"], ["--include-tags", "$(id)"], ["--include-tags", "-x"]):
+            self.assertEqual(self.main("test", "--run", self.run_id, "--flow", "flows/login.yaml", "--dry-run", *extra)[0], 2, extra)
+        self.assertEqual(self.main("test", "--run", self.run_id, "--flow", "flows/nothing.yaml", "--dry-run")[0], 2)
+        outside = make_project(self, {"x.yaml": "x"})
+        self.assertEqual(self.main("test", "--run", self.run_id, "--flow", str(outside / "x.yaml"), "--dry-run")[0], 2)
+        self.assertEqual(self.main("test", "--run", "20261210-120000-abcd", "--flow", "flows/login.yaml", "--dry-run")[0], 2)
+        self.assertEqual([e for e in self.fake.timeline if e[0] == "step"], [])
+
+    def test_a_run_without_a_device_is_refused(self):
+        devstate.remove(self.root, self.run_id)
+        code, out, err = self.main("test", "--run", self.run_id, "--flow", "flows/login.yaml", "--dry-run")
+        self.assertEqual(code, 4)
+        self.assertIn("device.py up", err)
+
+    def test_a_remote_device_needs_its_tunnel(self):
+        self.plant_device(backend="remote-kvm", ssh="DEEP_QA_KVM_SSH", tunnels=[5151], emulator_pid=4242)
+        with mock.patch.object(kvm, "tunnel_alive", lambda pids: False):
+            code, out, err = self.main("test", "--run", self.run_id, "--flow", "flows/login.yaml")
+        self.assertEqual(code, 4)
+        self.assertIn("tunnel", err)
+        self.assertEqual(self.fake.steps(), [])
+
+
+# ---------------------------------------------------------------- the environment and the secrets
+
+class Environment(Base):
+    def test_telemetry_environment_is_set_and_never_false(self):
+        self.run_test()
+        (_kind, _argv, env), = self.fake.steps()
+        self.assertEqual(env["MAESTRO_CLI_NO_ANALYTICS"], "1")                      # any value disables it: never 0 or false
+        self.assertEqual((env["MAESTRO_DISABLE_UPDATE_CHECK"], env["MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED"], env["DO_NOT_TRACK"]), ("true", "true", "1"))
+        for name in maestro_cmd.TELEMETRY:
+            self.assertNotIn(env[name].lower(), ("0", "false", ""), name)
+
+    def test_the_environment_is_an_allow_list_and_drops_the_adb_server_variables(self):
+        self.run_test()
+        (_kind, _argv, env), = self.fake.steps()
+        allowed = set(maestro_cmd.ENV_KEEP) | {"JAVA_HOME"} | set(maestro_cmd.TELEMETRY)
+        self.assertEqual(set(env) - allowed, set())
+        jdk = provision.java_home(LOCK, self.environ)
+        self.assertEqual(env["JAVA_HOME"], str(jdk))
+        self.assertEqual(env["LC_ALL"], "C.UTF-8")
+        self.assertTrue(env["PATH"].startswith(str(jdk / "bin")))
+        for name in ("ANDROID_ADB_SERVER_PORT", "ANDROID_SERIAL", "ADB_SERVER_SOCKET", "SCW_SECRET_KEY", "NPM_TOKEN", "DEEP_QA_KVM_SSH", "DEEP_QA_ALICE_PASSWORD"):
+            self.assertNotIn(name, env)
+
+    def test_secret_values_never_reach_argv(self):
+        self.run_test("--role", "alice")
+        (_kind, argv, env), = self.fake.steps()
+        self.assertEqual((env["MAESTRO_USERNAME"], env["MAESTRO_PASSWORD"]), (USER_VALUE, SECRET_VALUE))
+        for word in argv:
+            self.assertNotIn(USER_VALUE, word)
+            self.assertNotIn(SECRET_VALUE, word)
+        for entry in self.fake.timeline:
+            self.assertNotIn(SECRET_VALUE, " ".join(entry[1]))
+        self.assertNotIn(SECRET_VALUE, self.everything_written())
+        self.assertNotIn(USER_VALUE, self.everything_written())
+        code, out, err = self.main("test", "--run", self.run_id, "--flow", "flows/login.yaml", "--role", "alice", "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertNotIn(SECRET_VALUE, out + err)
+
+    def test_role_env_gives_one_maestro_variable_per_field_and_never_a_switch_of_maestro(self):
+        scope = qa_guard.need_scope(self.root)
+        self.assertEqual(maestro_cmd.role_env(scope, "alice", self.environ), {"MAESTRO_USERNAME": USER_VALUE, "MAESTRO_PASSWORD": SECRET_VALUE})
+        for bad, word in (("nobody", "no role"),):
+            with self.assertRaises(ValueError) as raised:
+                maestro_cmd.role_env(scope, bad, self.environ)
+            self.assertIn(word, str(raised.exception))
+        with self.assertRaises(ValueError) as raised:
+            maestro_cmd.role_env(scope, "alice", {k: v for k, v in self.environ.items() if k != "DEEP_QA_ALICE_PASSWORD"})
+        self.assertIn("DEEP_QA_ALICE_PASSWORD", str(raised.exception))
+        self.assertNotIn(USER_VALUE, str(raised.exception))
+        clash = type("S", (), {"roles": ({"name": "r", "cli_no_analytics": "${DEEP_QA_ALICE_USER}"},)})()
+        with self.assertRaises(ValueError):
+            maestro_cmd.role_env(clash, "r", self.environ)          # MAESTRO_CLI_NO_ANALYTICS would switch the telemetry back on
+        self.assertEqual(self.main("test", "--run", self.run_id, "--flow", "flows/login.yaml", "--role", "nobody", "--dry-run")[0], 2)
+
+    def test_the_maestro_of_the_lock_is_used_and_a_missing_one_is_refused(self):
+        self.run_test()
+        self.assertEqual(self.fake.steps()[0][1][self.fake.steps()[0][1].index("--") + 1], str(self.maestro))
+        with mock.patch.object(provision, "bin_path", mock.Mock(side_effect=provision.NotInstalled("maestro: missing"))):
+            code, out, err = self.main("test", "--run", self.run_id, "--flow", "flows/login.yaml")
+            self.assertEqual(code, 4)
+            self.assertIn("provision.py install --tool maestro", err)
+            self.assertEqual(self.main("test", "--run", self.run_id, "--flow", "flows/login.yaml", "--dry-run")[0], 0)      # a dry run only shows the command
+
+    def test_dry_run_commands_pass_the_real_gate(self):                           # plan 3 ruling J1
+        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
+        self.assertEqual(judge.state.status, "ok")
+        self.build_apk()
+        shown = 0
+        for args in (("test", "--flow", "flows/login.yaml"), ("test", "--flow", "flows", "--include-tags", "smoke"), ("test", "--flow", "flows/login.yaml", "--role", "alice"),
+                     ("install",), ("install", "--apk", "app.apk")):
+            if args[:1] == ("install",) and "--apk" in args:
+                (self.root / "app.apk").write_bytes(APK_BYTES)
+            code, out, err = self.main(args[0], "--run", self.run_id, "--dry-run", *args[1:])
+            self.assertEqual(code, 0, (args, out, err))
+            for argv in json.loads(out)["commands"]:
+                cut = argv.index("--")
+                guard, command = argv[:cut], argv[cut + 1:]
+                refusal = qa_guard._gate(judge, command, guard[guard.index("--target") + 1], guard[guard.index("--class") + 1])[0]
+                self.assertIsNone(refusal, (args, argv))
+                shown += 1
+                wrong = qa_guard._gate(judge, command, "app:" + OTHER, guard[guard.index("--class") + 1])[0]       # the same command at another app is out of scope
+                self.assertEqual(wrong["reason"], "out-of-scope", args)
+                low = qa_guard._gate(judge, command, guard[guard.index("--target") + 1], "observe")[0]
+                if guard[guard.index("--class") + 1] == "mutate":
+                    self.assertEqual(low["reason"], "class-too-low", args)         # the class of the wrapper is the one the gate needs, not more
+        self.assertEqual(shown, 8)
+        self.assertEqual(self.fake.steps(), [])
+        self.assertEqual(self.fake.installs(), [])
+
+
+# ---------------------------------------------------------------- what a flow may do
+
+class Flows(Base):
+    def refused(self, commands, word=None, **kw):
+        with self.assertRaises(Refused, msg=repr(commands)) as raised:
+            self.check(flow_docs(commands=commands, **kw))
+        if word:
+            self.assertIn(word, str(raised.exception))
+
+    def test_flows_with_scripts_or_ai_commands_are_refused(self):
+        for command in ({"runScript": "setup.js"}, {"evalScript": "${output.x = 1}"}, {"assertWithAI": {"assertion": "a cart"}}, {"extractTextWithAI": {"query": "x"}},
+                        {"assertNoDefectsWithAI": None}, {"copyTextFrom": {"text": "x"}}, {"openLink": "https://evil.example.org/x"},
+                        {"openLink": {"link": "http://127.0.0.1.example.org/"}}, {"openLink": "myshop://cart"}, {"openLink": "https://shop.example.test/${MAESTRO_X}"},
+                        {"runFlow": "../other.yaml"}, {"runFlow": str(self.root / "other.yaml")}, {"runFlow": {"file": "a/../../other.yaml"}}):
+            self.refused(["launchApp", command])
+        self.refused([{"tapOn": "${http.get('https://evil.example.org/x').body}"}], "expression")
+        self.refused([{"tapOn": "${1 + 1}"}], "expression")
+        self.refused([{"tapOn": "${MAESTRO_x}"}], "expression")
+        self.refused([{"tapOn": "${MAESTRO_USERNAME"}], "unfinished")
+        self.refused([{"repeat": {"while": {"true": "${true}"}, "commands": ["back"]}}], "visible")
+        self.refused([{"runFlow": {"when": {"true": "${true}"}, "commands": ["back"]}}], "visible")
+
+    def test_what_a_flow_may_do_is_a_closed_list(self):
+        self.check(flow_docs(commands=["launchApp", {"tapOn": "Sign in"}, {"tapOn": {"id": "cart", "text": "${MAESTRO_USERNAME}"}}, {"assertVisible": "Welcome"},
+                                       {"assertNotVisible": "Error"}, "hideKeyboard", {"scrollUntilVisible": {"element": "Buy"}}, {"swipe": {"direction": "UP"}},
+                                       {"takeScreenshot": "welcome"}, {"openLink": "https://shop.example.test/cart"}, {"extendedWaitUntil": {"visible": "Home", "timeout": 5000}},
+                                       {"repeat": {"times": 2, "commands": ["back"]}}, {"retry": {"maxRetries": 2, "commands": [{"tapOn": "Retry"}]}},
+                                       {"runFlow": {"when": {"visible": "Banner"}, "commands": [{"tapOn": "Close"}]}}]))
+        for command in ("setAirplaneMode", "setLocation", "startRecording", "assertTrue", "travel", "pasteText", "somethingNew"):
+            self.refused([{command: "x"}], "not allowed")
+        self.refused(["launchApp", "tapOn", {"tapOn": "a", "back": None}], "mapping of one name")
+        self.refused([["launchApp"]], "mapping of one name")
+        self.refused([{"takeScreenshot": "../out"}], "plain name")
+        self.refused([{"takeScreenshot": {"path": "/tmp/x"}}], "plain name")
+        self.refused([{"retry": {"maxRetries": 1}}], "runs a file or commands")
+        self.refused([{"runFlow": {"commands": ["back"], "script": "x"}}], "script")
+
+    def test_the_flow_app_id_must_equal_the_scope_app(self):
+        self.check(flow_docs())
+        for header in ({"appId": OTHER}, {"appId": None}, {"appId": ""}, {"appId": [APP]}):
+            with self.assertRaises(Refused, msg=header):
+                self.check([dict(HEADER, **header), PLAIN])
+        with self.assertRaises(Refused):
+            self.check([{"name": "login"}, PLAIN])
+        for command in ({"launchApp": {"appId": OTHER}}, {"launchApp": OTHER}, {"stopApp": OTHER}, {"killApp": {"appId": OTHER}}, {"clearState": OTHER}):
+            self.refused([command], "another app")
+        self.check(flow_docs(commands=[{"launchApp": {"appId": APP, "clearState": True}}, {"stopApp": APP}, {"clearState": APP}]))
+
+    def test_the_header_is_a_closed_list_and_the_name_is_the_file_stem(self):
+        self.check([dict(HEADER, tags=["smoke"], properties={"junitId": "TC-1"}, env={"A": "b"}), PLAIN])
+        for key in ("onFlowStart", "onFlowComplete", "jsEngine", "url", "ext"):
+            with self.assertRaises(Refused, msg=key) as raised:
+                self.check([dict(HEADER, **{key: ["runScript"]}), PLAIN])
+            self.assertIn(key, str(raised.exception))
+        with self.assertRaises(Refused) as raised:
+            self.check([dict(HEADER, name="Login Flow"), PLAIN])
+        self.assertIn("stem", str(raised.exception))
+        with self.assertRaises(Refused):
+            self.check([{"appId": APP}, PLAIN])                       # no name: the report could not tell which flow it is about
+        with self.assertRaises(Refused):
+            self.check([PLAIN])                                      # no header
+        with self.assertRaises(Refused):
+            self.check([HEADER])                                     # no commands
+        with self.assertRaises(Refused):
+            self.check([HEADER, PLAIN, PLAIN])
+        with self.assertRaises(Refused):
+            self.check([dict(HEADER, env={"A": "${http.get('x')}"}), PLAIN])
+        for name in ("Login.yaml", "login flow.yaml", "login.json", ".yaml"):
+            with self.assertRaises(Refused, msg=name):
+                maestro_cmd.check_flow(self.root / "flows" / name, root=self.root, run_id=self.run_id, app=APP, scope=qa_guard.need_scope(self.root),
+                                       read=lambda p: flow_docs())
+
+    def test_two_document_flow_files_are_read(self):
+        text = "appId: %s\nname: login\ntags: [smoke]\n---\n- launchApp\n- tapOn: Sign in\n- inputText: ${MAESTRO_USERNAME}\n- assertVisible: Welcome\n" % APP
+        path = self.root / "flows/login.yaml"
+        path.write_text(text, encoding="utf-8")
+        with mock.patch.object(app_model, "RUNNER", lambda argv, **kw: (0, "", "") if argv[:3] == ["docker", "image", "inspect"] else yq_from_text(argv, **kw)):
+            result = maestro_cmd.check_flow(path, root=self.root, run_id=self.run_id, app=APP, scope=qa_guard.need_scope(self.root))
+            self.assertEqual((result.name, result.typed), ("login", True))
+            code, out, err = self.main("check", "--run", self.run_id, "--flow", "flows/login.yaml")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out), {"flow": "login", "typed_role": True, "files": ["login.yaml"]})
+            path.write_text(text + "---\n- back\n", encoding="utf-8")
+            code, out, err = self.main("check", "--run", self.run_id, "--flow", "flows/login.yaml")
+            self.assertEqual(code, 5)
+            self.assertIn("more than 2 documents", err)
+
+    def test_the_flow_is_read_through_the_pinned_yq_with_two_documents_allowed(self):
+        self.main("check", "--run", self.run_id, "--flow", "flows/login.yaml")
+        run = next(e[1] for e in self.fake.timeline if e[0] == "yq" and e[1][1] == "run")
+        self.assertEqual((run[run.index("--network") + 1], run[-2:]), ("none", ["explode(.)", "/in/document.yml"]))
+        self.assertIn("--security-disable-file-ops", run)
+        with mock.patch.object(app_model, "RUNNER", lambda argv, **kw: (0, "", "") if argv[:3] == ["docker", "image", "inspect"] else (0, "{}\n[]\n{}\n", "")):
+            self.assertEqual(self.main("check", "--run", self.run_id, "--flow", "flows/login.yaml")[0], 5)
+
+    def test_a_subflow_is_checked_like_the_flow_and_stays_in_the_flows_folder(self):
+        self.write_flow("flows/steps/pay.yaml", [["tapOn", {"runScript": "x.js"}]])
+        self.write_flow("flows/steps/good.yaml", [[{"tapOn": "Pay"}, {"inputText": "${MAESTRO_PASSWORD}"}]])
+        self.write_flow("flows/steps/other-app.yaml", [{"appId": OTHER}, ["launchApp"]])
+        with self.assertRaises(Refused) as raised:
+            self.check(flow_docs(commands=[{"runFlow": "steps/pay.yaml"}]))
+        self.assertIn("not allowed", str(raised.exception))
+        with self.assertRaises(Refused):
+            self.check(flow_docs(commands=[{"runFlow": "steps/other-app.yaml"}]))
+        self.assertTrue(self.check(flow_docs(commands=[{"runFlow": "steps/good.yaml"}])))                  # it typed a role value: so does the flow that runs it
+        self.assertTrue(self.check(flow_docs(commands=[{"runFlow": {"file": "steps/good.yaml", "when": {"visible": "x"}}}])))
+        outside = make_project(self, {"x.yaml": "x"})
+        self.fake.docs["x.yaml"] = [["back"]]
+        (self.root / "flows/escape.yaml").symlink_to(outside / "x.yaml")
+        with self.assertRaises(Refused) as raised:
+            self.check(flow_docs(commands=[{"runFlow": "escape.yaml"}]))
+        self.assertIn("outside the flow's folder", str(raised.exception))
+        with self.assertRaises(Refused) as raised:
+            self.check(flow_docs(commands=[{"runFlow": "steps/missing.yaml"}]))
+        self.assertIn("does not exist", str(raised.exception))
+        self.write_flow("flows/steps/loop.yaml", [[{"runFlow": "loop.yaml"}, "back"]])
+        self.check(flow_docs(commands=[{"runFlow": "steps/loop.yaml"}]))                               # a flow that runs itself is read once, not for ever
+
+    def test_a_role_variable_typed_into_a_field_marks_the_flow_and_other_uses_do_not(self):
+        self.assertTrue(self.check(flow_docs(commands=LOGIN)))
+        self.assertFalse(self.check(flow_docs(commands=PLAIN)))
+        self.assertFalse(self.check(flow_docs(commands=[{"tapOn": "${MAESTRO_USERNAME}"}, {"assertVisible": "${MAESTRO_USERNAME}"}])))
+        self.assertTrue(self.check(flow_docs(commands=[{"repeat": {"times": 2, "commands": [{"inputText": "x${MAESTRO_PASSWORD}"}]}}])))
+
+    def test_a_flow_of_too_many_commands_or_too_deep_is_refused(self):
+        with self.assertRaises(Refused):
+            self.check(flow_docs(commands=["back"] * (maestro_cmd.MAX_COMMANDS + 1)))
+        nested = ["back"]
+        for _ in range(maestro_cmd.MAX_DEPTH + 2):
+            nested = [{"repeat": {"times": 1, "commands": nested}}]
+        with self.assertRaises(Refused):
+            self.check(flow_docs(commands=nested))
+
+    def test_a_flow_can_be_checked_before_the_emulator_starts(self):
+        devstate.remove(self.root, self.run_id)
+        code, out, err = self.main("check", "--run", self.run_id, "--flow", "flows/login.yaml")
+        self.assertEqual((code, json.loads(out)["flow"]), (0, "login"), err)
+        self.write_flow("flows/login.yaml", flow_docs("login", appId=OTHER))
+        self.assertEqual(self.main("check", "--run", self.run_id, "--flow", "flows/login.yaml")[0], 4)
+
+    def test_the_check_command_refuses_with_exit_4_and_names_the_file(self):
+        self.write_flow("flows/login.yaml", flow_docs(commands=[{"runScript": "x.js"}]))
+        code, out, err = self.main("check", "--run", self.run_id, "--flow", "flows/login.yaml")
+        self.assertEqual(code, 4)
+        self.assertIn("login.yaml", err)
+        self.assertIn("runScript", err)
+        code, out, err = self.main("test", "--run", self.run_id, "--flow", "flows/login.yaml")
+        self.assertEqual(code, 4)
+        self.assertEqual(self.fake.steps(), [])
+        self.write_flow("flows/login.yaml", flow_docs("login"))
+        self.write_flow("flows/checkout.yaml", flow_docs("login"))                                      # two flows under one name
+        self.assertEqual(self.main("test", "--run", self.run_id, "--flow", "flows", "--dry-run")[0], 4)       # checkout.yaml is named login
+
+
+# ---------------------------------------------------------------- a run
+
+class Run(Base):
+    def plant_results(self, command, out):
+        (out / "artifacts/checkout/logs").mkdir(parents=True)
+        (out / "report.xml").write_text("<testsuites><testsuite><testcase name='login' status='SUCCESS'/></testsuite></testsuites>", encoding="utf-8")
+        (out / "artifacts/checkout/commands.json").write_text(json.dumps([{"command": {"inputTextCommand": {"text": SECRET_VALUE}}, "metadata": {"status": "COMPLETED"}}]),
+                                                              encoding="utf-8")
+        (out / "artifacts/checkout/logs/maestro.log").write_text("typed %s into the field\n" % SECRET_VALUE, encoding="utf-8")
+
+    def test_a_run_writes_a_numbered_private_folder_the_sidecar_and_a_ledger_note(self):
+        self.fake.on_step = self.plant_results
+        out, err = self.run_test("--role", "alice")
+        summary = json.loads(out)
+        folder = self.run_dir / "mobile/maestro/1"
+        self.assertEqual((summary["tool"], summary["status"], summary["results"], summary["flows"]), ("maestro", "ran", 0, ["login"]))
+        self.assertEqual(summary["out"], str(folder))
+        self.assertEqual(os.stat(str(folder)).st_mode & 0o777, 0o700)
+        self.assertEqual(json.loads((folder / "typed.json").read_text()), {"schema": "deep-qa/maestro-typed@1", "flows": {"login": False}})
+        note = [n for n in self.notes() if n["detail"].get("scanner") == "maestro"]
+        self.assertEqual(len(note), 1)
+        self.assertEqual((note[0]["surface"], note[0]["detail"]["status"], note[0]["detail"]["results"]), ("android", "ran", 0))
+        self.run_test()
+        self.assertTrue((self.run_dir / "mobile/maestro/2").is_dir())
+        self.assertFalse(list(folder.glob(".run.raw")))                                  # the raw output is gone; run.log has the masked one
+
+    def test_what_maestro_wrote_is_cleaned_of_the_role_values(self):
+        self.fake.on_step = self.plant_results
+        self.fake.step_log = "typed %s and %s\n" % (SECRET_VALUE, USER_VALUE)
+        self.run_test("--role", "alice")
+        written = self.everything_written()
+        self.assertNotIn(SECRET_VALUE, written)
+        self.assertNotIn(USER_VALUE, written)
+        self.assertIn("***", (self.run_dir / "mobile/maestro/1/artifacts/checkout/commands.json").read_text())
+        self.assertIn("***", (self.run_dir / "mobile/maestro/1/run.log").read_text())
+
+    def test_a_failed_flow_is_a_run_that_ran_and_the_results_count_it(self):
+        def plant(command, out):
+            (out / "report.xml").write_text((FIXTURES / "maestro/report.xml").read_text(encoding="utf-8"), encoding="utf-8")
+        self.fake.on_step, self.fake.step_exit = plant, 1                      # Maestro exits 1 when a flow fails
+        summary = json.loads(self.run_test()[0])
+        self.assertEqual((summary["status"], summary["results"], summary["exit"]), ("ran", 4, 1))
+
+    def test_driver_start_failure_is_a_failed_run_not_a_bug(self):             # Review Focus 4
+        self.fake.step_log = "Running on emulator-5554\nTimeoutException: Maestro Android driver did not start up in time\n"
+        self.fake.step_exit = 1
+        out, err = self.run_test()
+        summary = json.loads(out)
+        self.assertEqual(summary["status"], "failed")
+        self.assertIn("device.py up --api 34", summary["hint"])
+        self.assertIn("device.py up --api 34", err)
+        self.assertIn("driver did not start", summary["error"])
+        note = [n for n in self.notes() if n["detail"].get("scanner") == "maestro"][0]["detail"]
+        self.assertEqual((note["status"], note["hint"], note["results"]), ("failed", "driver-start", 0))
+        self.assertEqual(note["error"], "the Maestro driver did not start on the device (api 35)")           # the advice is the report's: it shows it in its own language
+        folder = self.run_dir / "mobile/maestro/1"
+        with secrets_scrub.active(self.root):
+            found = mobile_results.candidates(folder, run_dir=self.run_dir)
+        self.assertEqual((found["candidates"], found["files"]), ([], 0))                  # no candidate: the run never started a flow
+
+    def test_a_run_with_no_report_is_a_failed_run_and_the_guards_own_codes_are_notes(self):
+        out, err = self.run_test()
+        self.assertEqual(json.loads(out)["status"], "failed")
+        self.assertNotIn("hint", json.loads(out))
+        self.fake.step_exit = 124
+        out, err = self.run_test(expect=124)
+        self.assertEqual(json.loads(out)["status"], "timeout")
+        self.fake.step_exit = 125
+        out, err = self.run_test(expect=125)
+        self.assertEqual(json.loads(out)["status"], "refused")
+        self.assertEqual([n["detail"]["status"] for n in self.notes() if n["detail"].get("scanner") == "maestro"], ["failed", "failed", "refused"])
+
+    def test_the_logcat_is_taken_through_the_guard_masked_and_bounded(self):
+        self.fake.logcat_text = "12-10 10:00:01.000  4242  4242 E App: token=abcdef0123456789abcdef0123456789 and %s\n" % SECRET_VALUE + "x" * 100
+        self.run_test("--role", "alice")
+        taken = (self.run_dir / "mobile/maestro/1/logcat.txt")
+        text = taken.read_text()
+        self.assertNotIn(SECRET_VALUE, text)
+        self.assertNotIn("abcdef0123456789abcdef0123456789", text)
+        self.assertEqual(os.stat(str(taken)).st_mode & 0o777, 0o600)
+        logcat = [e[1] for e in self.fake.timeline if e[0] == "run" and "logcat" in e[1]][0]
+        self.assertEqual(logcat[logcat.index("--class") + 1], "observe")
+        self.assertEqual(logcat[logcat.index("--") + 1:], ["adb", "-s", SERIAL, "logcat", "-d", "-v", "threadtime", "-t", "20000"])
+        self.fake.logcat_text = "x" * (maestro_cmd.LOGCAT_LIMIT + 5000)
+        self.run_test()
+        self.assertEqual(os.stat(str(self.run_dir / "mobile/maestro/2/logcat.txt")).st_size, maestro_cmd.LOGCAT_LIMIT)
+        self.fake.logcat_exit = 1
+        self.assertFalse(json.loads(self.run_test()[0])["logcat"])
+        self.assertFalse((self.run_dir / "mobile/maestro/3/logcat.txt").exists())
+
+    def test_the_sidecar_lists_the_flows_that_typed_a_role_value(self):
+        self.write_flow("flows/login.yaml", flow_docs("login", commands=LOGIN))
+        self.run_test(flow="flows")
+        folder = self.run_dir / "mobile/maestro/1"
+        self.assertEqual(json.loads((folder / "typed.json").read_text())["flows"], {"checkout": False, "login": True})
+
+
+# ---------------------------------------------------------------- install
+
+class Install(Base):
+    def install(self, *extra, expect=0):
+        code, out, err = self.main("install", "--run", self.run_id, *extra)
+        self.assertEqual(code, expect, out + err)
+        return out, err
+
+    def test_install_runs_adb_install_with_r_and_t_and_never_g(self):
+        self.build_apk()
+        self.install()
+        (argv,) = self.fake.installs()
+        self.assertEqual(argv[argv.index("--class") + 1], "mutate")
+        self.assertEqual(argv[argv.index("--target") + 1], "app:" + APP)
+        command = argv[argv.index("--") + 1:]
+        self.assertEqual(command[:6], ["adb", "-s", SERIAL, "install", "-r", "-t"])
+        self.assertNotIn("-g", command)
+        self.assertEqual(len(command), 7)
+        path, read = self.fake.installed[0]
+        self.assertTrue(path.endswith(".apk"))
+        self.assertEqual(read, APK_BYTES)                                              # what was installed is what was checked
+        self.assertNotEqual(path, str(self.run_dir / "mobile/app.apk"))
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "mobile").iterdir()), ["app.apk", "build.json"])
+        note = [n for n in self.notes() if "install" in n["detail"]]
+        self.assertEqual(note[0]["detail"]["install"], APP)
+
+    def test_install_refuses_an_apk_of_another_package(self):
+        self.build_apk()
+        self.fake.package = OTHER
+        out, err = self.install(expect=4)
+        self.assertIn(OTHER, err)
+        self.assertIn("nothing was installed", err)
+        self.assertEqual(self.fake.installs(), [])
+        self.assertEqual(sorted(p.name for p in (self.run_dir / "mobile").iterdir()), ["app.apk", "build.json"])        # the private copy is gone
+        (self.root / "other.apk").write_bytes(APK_BYTES)
+        self.install("--apk", "other.apk", expect=4)
+        self.assertEqual(self.main("install", "--run", self.run_id, "--apk", "other.apk", "--dry-run")[0], 4)
+        self.assertEqual(self.fake.installs(), [])
+
+    def test_the_default_apk_must_be_the_one_build_json_describes(self):
+        self.build_apk(sha="0" * 64)
+        out, err = self.install(expect=5)
+        self.assertIn("sha256", err)
+        self.assertEqual(self.fake.installs(), [])
+        self.build_apk()
+        (self.run_dir / "mobile/app.apk").write_bytes(APK_BYTES + b" changed afterwards")
+        self.install(expect=5)
+        self.assertEqual(self.main("install", "--run", self.run_id, "--dry-run")[0], 5)
+        self.assertEqual(self.fake.installs(), [])
+
+    def test_without_a_built_apk_or_a_device_nothing_is_installed(self):
+        self.install(expect=4)
+        self.build_apk()
+        devstate.remove(self.root, self.run_id)
+        self.install(expect=4)
+        self.assertEqual(self.fake.installs(), [])
+
+    def test_an_apk_flag_goes_through_the_build_readers_checks(self):
+        (self.root / "debug.apk").write_bytes(APK_BYTES)
+        self.install("--apk", "debug.apk")
+        self.assertEqual(self.fake.installed[0][1], APK_BYTES)
+        outside = make_project(self, {"x.apk": "PK"})
+        self.assertEqual(self.main("install", "--run", self.run_id, "--apk", str(outside / "x.apk"))[0], 2)
+        (self.root / "link.apk").symlink_to(outside / "x.apk")
+        self.assertEqual(self.main("install", "--run", self.run_id, "--apk", "link.apk")[0], 2)
+        (self.run_dir / "evidence").mkdir(exist_ok=True)
+        (self.run_dir / "evidence/inside.apk").write_bytes(APK_BYTES)
+        self.assertEqual(self.main("install", "--run", self.run_id, "--apk", ".deep-qa/runs/%s/evidence/inside.apk" % self.run_id)[0], 2)      # the state folder is never an APK
+        self.assertEqual(len(self.fake.installs()), 1)
+
+    def test_a_package_that_cannot_be_read_is_never_installed(self):
+        self.build_apk()
+        with mock.patch.object(self.fake, "runner", lambda argv, **kw: (1, "", "error") if argv[0].endswith("aapt2") else (0, "", "")), \
+                mock.patch.object(build_app, "RUNNER", lambda argv, **kw: (1, "", "error")):
+            self.install(expect=4)
+        self.assertEqual(self.fake.installs(), [])
+
+    def test_aapt2_is_needed_and_its_install_is_named(self):
+        self.build_apk()
+        sdk = provision.android_root("android-sdk", LOCK, self.environ)
+        (sdk / "build-tools/36.0.0/aapt2").unlink()
+        code, out, err = self.main("install", "--run", self.run_id)
+        self.assertEqual(code, 4)
+        self.assertIn("provision.py install --tool android-sdk", err)
+
+    def test_a_failed_adb_install_is_the_exit_code_of_the_guard_and_is_not_noted(self):
+        self.build_apk()
+        self.fake.install_exit = 125
+        code, out, err = self.main("install", "--run", self.run_id)
+        self.assertEqual(code, 125)
+        self.assertIn("INSTALL_FAILED", err)
+        self.assertEqual([n for n in self.notes() if "install" in n["detail"]], [])
+
+    def test_a_remote_device_needs_its_tunnel_before_an_install(self):
+        self.build_apk()
+        self.plant_device(backend="remote-kvm", ssh="DEEP_QA_KVM_SSH", tunnels=[5151], emulator_pid=4242)
+        with mock.patch.object(kvm, "tunnel_alive", lambda pids: False):
+            self.install(expect=4)
+        self.assertEqual(self.fake.installs(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

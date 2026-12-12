@@ -463,14 +463,15 @@ def _run_labels(run: Optional[str]) -> Dict[str, str]:
     return {provision.RUN_LABEL: run if run else provision.UNSCOPED_RUN}
 
 
-def yaml_to_json(spec: Path, run: Optional[str] = None) -> object:
+def yaml_to_json(spec: Path, run: Optional[str] = None, *, max_documents: int = 1) -> object:
     """A YAML document as parsed JSON, through the plugin's one hardened yq reader (`compose_read.read_yaml`): no network, the
-    file mounted read-only, anchors exploded, at most `MAX_SPEC_BYTES`, one document, the run label (`unscoped` without a run)."""
+    file mounted read-only, anchors exploded, at most `MAX_SPEC_BYTES`, one document, the run label (`unscoped` without a run).
+    `max_documents` above 1 (a Maestro flow has two: its header and its commands) answers with the list of the file's documents."""
     lock = provision.load_lock()
     _image_ready("yq", lock)
     try:
         return compose_read.read_yaml(spec, lock=lock, run_id=run, max_bytes=MAX_SPEC_BYTES, what="the YAML document",
-                                      runner=RUNNER)
+                                      runner=RUNNER, max_documents=max_documents)
     except compose_read.ComposeReadError as exc:
         raise Exit(5, str(exc))
 

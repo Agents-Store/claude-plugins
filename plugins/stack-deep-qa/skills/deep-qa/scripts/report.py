@@ -54,7 +54,8 @@ UNSAFE_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff
 _BREAKS_RE = re.compile(r"[\r\n\t]+")
 _MARKDOWN_RE = re.compile(r"([\\\[\]()!*_`#~|])")
 _STRIPPED_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
-DYNAMIC_SCANNERS = ("zap", "nuclei", "dalfox", "role-matrix")      # the scanners of the "Dynamic scanners" section; every other is static
+# the scanners of the "Dynamic scanners" section; every other is static (the mobile ones: `mobsfscan`, `mobsf` and `jadx` read the APK, and are static)
+DYNAMIC_SCANNERS = ("zap", "nuclei", "dalfox", "role-matrix", "maestro", "monkey", "traffic")
 COVERAGE_EXEMPT = ("role-matrix",)             # scanners whose notes never decide a surface: the other engines of that surface write none
 MAX_FAILED_NAMES = 5
 
@@ -81,7 +82,7 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "th_count": "Flows", "th_origin": "Origin", "th_method": "Method", "th_scanner": "Scanner",
         "th_results": "Results", "th_seconds": "Seconds", "flows_unreadable": "flows.json is unreadable",
         "scan_ran": "ran, exit", "scan_failed": "failed, exit", "scan_refused": "refused, exit", "scan_skipped": "skipped",
-        "scan_replay_of": "replay of",
+        "scan_replay_of": "replay of", "hint_driver_start": "try an API 34 emulator: device.py up --api 34",
         "r_scanners_failed": "every scanner failed:",
         "limit_replay": "limit: a candidate whose request is not a GET cannot be replayed from its evidence in this version, so it is never confirmed and stays unconfirmed",
         "limit_matrix": "role matrix: %d of %d operations have no cells (%d with several path parameters, %d with no owner recorded)",
@@ -115,7 +116,7 @@ HEADINGS: Dict[str, Dict[str, str]] = {
         "th_count": "Потоков", "th_origin": "Источник", "th_method": "Метод", "th_scanner": "Сканер",
         "th_results": "Результатов", "th_seconds": "Секунд", "flows_unreadable": "flows.json не читается",
         "scan_ran": "выполнен, код", "scan_failed": "сбой, код", "scan_refused": "отклонён, код", "scan_skipped": "пропущен",
-        "scan_replay_of": "повтор",
+        "scan_replay_of": "повтор", "hint_driver_start": "попробуйте эмулятор API 34: device.py up --api 34",
         "r_scanners_failed": "все сканеры завершились сбоем:",
         "limit_replay": "ограничение: кандидат, чей запрос не GET, в этой версии нельзя повторить по его доказательствам, поэтому он не подтверждается и остаётся неподтверждённым",
         "limit_matrix": "матрица ролей: у %d из %d операций нет ячеек (%d с несколькими параметрами пути, %d без записанного владельца)",
@@ -383,6 +384,8 @@ def _scanner_rows(entries: List[dict], text: Mapping[str, str], dynamic: bool) -
             outcome = "%s %s" % (text["scan_failed" if status == "failed" else "scan_refused"], detail.get("exit"))
             if isinstance(reason, str) and reason:
                 outcome += ": " + reason
+            if detail.get("hint") == "driver-start":        # the one hint a note carries: a code, so that every language shows it in its own words
+                outcome += " (%s)" % text["hint_driver_start"]
             rows.append((name, outcome, "-", str(detail.get("seconds", "-"))))
             continue
         outcome = "%s %s" % (text["scan_ran"], detail.get("exit"))

@@ -32,7 +32,7 @@ The orchestrator's message gives you:
 - `SKILLS`, the absolute path of the plugin's `skills` folder. You have no skill folder variable of your own.
 - What to verify: for the web surface a flow id `FLOW`, whose candidates are in `candidates/web-$FLOW.json` with ids such as
   `WEB-1a2b3c4d`; for the API surface candidate ids such as `API-1a2b3c4d`; for dynamic security candidate ids such as
-  `DAST-1a2b3c4d`.
+  `DAST-1a2b3c4d`; for the mobile surface candidate ids such as `MOB-1a2b3c4d`, which `mobile_results.py candidates` writes.
 - For an API replay that is a Hurl file, `BASE`: the origin the replay prints as `target` when it prints one (a staging host), else the origin
   of the run's sandbox service.
 
