@@ -229,3 +229,40 @@ _PACKAGE_RE = re.compile(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+")
 
 def valid_package(value: str) -> bool:
     return _PACKAGE_RE.fullmatch(value) is not None
+
+
+# ---------------------------------------------------------------- the loss-rate candidates of test_05c
+
+WINNER_LABEL = "memory 4096 MB and 6 cores"
+WINNER_FLAGS = ("--memory-mb", "4096", "--cores", "6")
+
+
+def parse_avd_size(config_text: str) -> Tuple[int, int]:
+    """`(hw.ramSize in MB, hw.cpu.ncore)` from an AVD's own `config.ini`, the size the AVD has before `device.py up` gives it more. A missing or unreadable value is an error: a guess would
+    make the baseline measure some other size than the AVD's own."""
+    found: Dict[str, str] = {}
+    for line in config_text.splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            found[key.strip()] = value.strip()
+    out = []
+    for key in ("hw.ramSize", "hw.cpu.ncore"):
+        match = re.fullmatch(r"(\d+)\s*(?:[Mm][Bb]?)?", found.get(key, ""))
+        if not match or int(match.group(1)) < 1:
+            raise ValueError("the AVD's config.ini has no usable %s (%r)" % (key, found.get(key)))
+        out.append(int(match.group(1)))
+    return out[0], out[1]
+
+
+def loss_candidates(own_memory_mb: int, own_cores: int) -> Tuple[Tuple[str, Tuple[str, ...], bool], ...]:
+    """The candidates of `test_05c`: `(label, flags for device.py up, adb reconnect offline after each loss)`.
+
+    Since `device.py up` gives every emulator 4096 MB and 6 cores by default (Task 14, round 3), an empty flag list no longer means "the AVD's own size". So each candidate that is not the larger AVD
+    carries the AVD's own RAM and cores explicitly (read from its `config.ini` by `parse_avd_size`), and a re-run measures what the recording of the third measurement measured, where `flags: []`
+    meant the AVD's own size because `device.py` passed no `-memory` and no `-cores` at all."""
+    own = ("--memory-mb", str(own_memory_mb), "--cores", str(own_cores))
+    return (("baseline", own, False),
+            ("adb reconnect offline after a loss", own, True),
+            ("gpu swangle_indirect", ("--gpu", "swangle_indirect") + own, False),
+            ("gpu guest", ("--gpu", "guest") + own, False),
+            (WINNER_LABEL, WINNER_FLAGS, False))

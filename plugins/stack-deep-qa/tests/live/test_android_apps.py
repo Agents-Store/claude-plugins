@@ -183,5 +183,63 @@ class Expo(unittest.TestCase):
         self.assertIn("--ignore-scripts", cmds[0])
 
 
+class LossCandidates(unittest.TestCase):
+    """`test_05c` must be able to reproduce its own recording. Since `device.py up` gives every emulator 4096 MB and 6 cores, an empty flag list no longer measures the AVD's own size."""
+
+    RECORDED = Path(__file__).resolve().parents[1] / "fixtures" / "maestro" / "live" / "loss-rates.json"
+
+    def test_the_avds_own_size_is_read_from_its_config(self):
+        text = "avd.ini.displayname=deepqa\nhw.cpu.ncore=2\nhw.ramSize=2048\nhw.lcd.width=320\n"
+        self.assertEqual(apps.parse_avd_size(text), (2048, 2))
+        self.assertEqual(apps.parse_avd_size("hw.ramSize = 1536M\nhw.cpu.ncore = 4\n"), (1536, 4))
+
+    def test_a_config_without_the_size_is_an_error_not_a_guess(self):
+        for text in ("", "hw.ramSize=2048\n", "hw.cpu.ncore=2\n", "hw.ramSize=lots\nhw.cpu.ncore=2\n", "hw.ramSize=0\nhw.cpu.ncore=2\n"):
+            with self.assertRaises(ValueError, msg=text):
+                apps.parse_avd_size(text)
+
+    def test_every_candidate_but_the_larger_avd_carries_the_avds_own_size_explicitly(self):
+        candidates = apps.loss_candidates(2048, 2)
+        own = ("--memory-mb", "2048", "--cores", "2")
+        for label, flags, _reconnect in candidates:
+            if label == apps.WINNER_LABEL:
+                self.assertEqual(flags, ("--memory-mb", "4096", "--cores", "6"))
+                continue
+            self.assertEqual(flags[-4:], own, "%s lost its explicit size flags: a default of device.py up would decide what it measures" % label)
+        self.assertEqual(candidates[0][1], own)                                                       # the baseline is the AVD's own size and nothing else
+        self.assertEqual([c[0] for c in candidates][-1], apps.WINNER_LABEL)
+        self.assertEqual([c[2] for c in candidates], [False, True, False, False, False])           # only the second one reconnects after a loss
+
+    def test_the_candidates_are_the_ones_the_recording_has_in_the_same_order(self):
+        recorded = json.loads(self.RECORDED.read_text(encoding="utf-8"))["candidates"]
+        candidates = apps.loss_candidates(2048, 2)
+        self.assertEqual([c[0] for c in candidates], list(recorded))
+        self.assertEqual([c[2] for c in candidates], [recorded[name]["reconnect_after_each_loss"] for name in recorded])
+        # the recording: `flags: []` is the AVD's own size (device.py passed no -memory and no -cores then); only the larger AVD named a size
+        for label, entry in recorded.items():
+            named = "--memory-mb" in entry["flags"]
+            self.assertEqual(named, label == apps.WINNER_LABEL, label)
+        self.assertEqual(recorded[apps.WINNER_LABEL]["flags"], list(candidates[-1][1]))
+        self.assertEqual([f for f in recorded["gpu swangle_indirect"]["flags"]], ["--gpu", "swangle_indirect"])      # the renderer part of the explicit flags is the recorded one
+        reference = (Path(__file__).resolve().parents[2] / "skills" / "mobile-qa" / "references" / "android-emulator.md").read_text(encoding="utf-8")
+        self.assertIn("What `flags: []` means in that recording", reference)                              # the provenance of the empty flag list is written down
+        self.assertIn("avd_own", reference)
+
+    def test_the_live_test_builds_its_candidates_from_the_helper_and_not_from_a_literal(self):
+        import importlib.util
+        import inspect
+        path = Path(__file__).resolve().parent / "test_live_android.py"
+        text = path.read_text(encoding="utf-8")
+        self.assertNotIn("CANDIDATES = (", text)                                                      # a literal would drop the explicit size again
+        self.assertIn("apps.loss_candidates(own_memory_mb, own_cores)", text)
+        self.assertIn("apps.parse_avd_size(", text)
+        spec = importlib.util.spec_from_file_location("deep_qa_live_android_for_loss_candidates", str(path))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        source = inspect.getsource(module.AndroidLive.test_05c_the_loss_rate_of_each_candidate_cure)
+        self.assertIn("avd_own_size()", source)
+        self.assertIn('"avd_own"', source)                                                          # the size it ran on is in the recording of the re-run
+
+
 if __name__ == "__main__":
     unittest.main()

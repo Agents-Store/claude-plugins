@@ -699,17 +699,26 @@ class AndroidLive(unittest.TestCase):
         # An investigation, not an acceptance test: its answer is the recording (the settle step did not hold when it was run, see android-emulator.md). What it asserts is that it ran.
         self.assertEqual(len(records), 9 if records[1].get("tag") == "adb reconnect offline" else 8, json.dumps(records, default=str)[:600])
 
-    CANDIDATES = (("baseline", (), False), ("adb reconnect offline after a loss", (), True), ("gpu swangle_indirect", ("--gpu", "swangle_indirect"), False),
-                  ("gpu guest", ("--gpu", "guest"), False), ("memory 4096 MB and 6 cores", ("--memory-mb", "4096", "--cores", "6"), False))
+    def avd_own_size(self) -> Tuple[int, int]:
+        """The RAM (MB) and the cores that the AVD has of its own, read from its `config.ini` on the leased machine after `device.py up` made it (a throwaway boot, stopped again). `device.py up`
+        passes `-memory` and `-cores` on the command line and never writes them into the file, so the file still holds what `avdmanager` gave."""
+        self.boot(settle=False)
+        text = self.lease_ssh("%s cat \"$ANDROID_AVD_HOME/%s.avd/config.ini\"" % (kvm.remote_env(provision.load_lock()), kvm.AVD_NAME), 60.0)
+        self.script(DEVICE, "down", "--run", self.run_id, ok=None)
+        return apps.parse_avd_size(text)
 
     def test_05c_the_loss_rate_of_each_candidate_cure(self):
         """Round 3. Each candidate gets a fresh boot and the health flow ten times in a row, no restart and no retry: the baseline, `adb reconnect offline` after each loss, another software renderer
         (`swangle_indirect`, `guest`) and a larger AVD (4096 MB, 6 cores). Recorded: the loss rate of each, and the rate of a loss after a loss and after a pass. A cure that lowers the rate becomes
-        the default of `device.py up`; the test asserts only that the runs were made (the answer is the recording)."""
+        the default of `device.py up`; the test asserts only that the runs were made (the answer is the recording).
+        The AVD's own size is read from its `config.ini` and handed to every other candidate as explicit flags: an empty list no longer means "the AVD's own size" now that `device.py up` has defaults.
+        (In the recording of the first measurement, `flags: []` meant exactly that, because `device.py` passed neither `-memory` nor `-cores` then.)"""
         facts = self.lease_ssh("nproc; free -m | head -n 2; uptime")
         self.record("android", "lease-capacity.txt", facts)
-        report: Dict[str, Any] = {"runs_each": LOSS_RUNS, "candidates": {}}
-        for label, flags, reconnect in self.CANDIDATES:
+        own_memory_mb, own_cores = self.avd_own_size()
+        candidates = apps.loss_candidates(own_memory_mb, own_cores)                                 # every candidate but the larger AVD says the AVD's own size out loud
+        report: Dict[str, Any] = {"runs_each": LOSS_RUNS, "avd_own": {"memory_mb": own_memory_mb, "cores": own_cores}, "candidates": {}}
+        for label, flags, reconnect in candidates:
             boot = self.boot(settle=False, flags=flags)
             outcomes: List[Dict[str, Any]] = []
             for number in range(1, LOSS_RUNS + 1):
@@ -728,7 +737,10 @@ class AndroidLive(unittest.TestCase):
                                            "passed_but_not_lost": [o["n"] for o in outcomes if not o["passed"] and not o["lost"]]}
         self.answers["loss_rates"] = {k: v["loss_rate"] for k, v in report["candidates"].items()}
         self.record("maestro", "loss-rates.json", json.dumps(report, indent=2, default=str))
-        self.assertEqual([c["runs"] for c in report["candidates"].values()], [LOSS_RUNS] * len(self.CANDIDATES))
+        self.assertEqual([c["runs"] for c in report["candidates"].values()], [LOSS_RUNS] * len(candidates))
+        for label, entry in report["candidates"].items():
+            if label != apps.WINNER_LABEL:
+                self.assertEqual(entry["flags"][-4:], ["--memory-mb", str(own_memory_mb), "--cores", str(own_cores)], label)             # the size it ran on is in its recording
 
     # ------------------------------------------------------------------ 06 Monkey
 
