@@ -8,7 +8,7 @@ allow-list (`build_env`); the plugin's own secrets never reach it.
 
 - `expo`: `npm ci --ignore-scripts`, the project's own `node_modules/.bin/expo prebuild --platform android --no-install` (never `npx`), then
   `./gradlew assembleDebug` in `android/`. `react-native`: `npm ci --ignore-scripts`, then Gradle. `flutter`: `flutter build apk --debug` with the
-  `flutter` on PATH. A native project: Gradle where its wrapper is.
+  `flutter` on PATH (`--suppress-analytics` and `FLUTTER_SUPPRESS_ANALYTICS=true`, for this run only). A native project: Gradle where its wrapper is.
 - Each tool of a local build is decided on its own: the user's `ANDROID_HOME` (else `ANDROID_SDK_ROOT`) when set, else the pinned SDK; the user's `JAVA_HOME` only when
   its `release` file says 17 (read, never run), else the pinned JDK; the user's node and npm on `PATH`, else the pinned Node. A lease build uses the pinned tools.
   `build.json` records `sdk`, `jdk` and `node` as `user` or `pinned`. The preflight reads `compileSdk` and the Gradle wrapper from `HEAD`, the commit that is built.
@@ -44,6 +44,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -82,10 +83,11 @@ SHORT_TIMEOUT_S = 60.0
 FETCH_TIMEOUT_S = 600.0
 APK_LIMIT = 1 << 30
 LOG_TAIL_BYTES = 3000
-TIMED_OUT = (124, 137)                                    # `timeout` and a step that needed the kill
 
 PASS_THROUGH = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME")
 GRADLE_PROPERTY = "android.builder.sdkDownload"
+FLUTTER_ENV = (("FLUTTER_SUPPRESS_ANALYTICS", "true"),)         # Flutter's telemetry is off for this run only (never the persistent --disable-analytics: that writes the user's settings)
+FLUTTER = ("flutter", "--suppress-analytics")
 ADDED_ENV = {"CI": "1", "EXPO_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1", "GRADLE_OPTS": "-Dorg.gradle.daemon=false",
              "ORG_GRADLE_PROJECT_" + GRADLE_PROPERTY: "false"}
 GRADLE_ARGS = ("assembleDebug", "--no-daemon", "-P%s=false" % GRADLE_PROPERTY)
@@ -208,6 +210,7 @@ STEP: Callable[[Sequence[str], Mapping[str, str], str, float, Path], int] = _ste
 PIPE: Callable[[Sequence[str], Sequence[str], Mapping[str, str], str, float], Tuple[int, str]] = _pipe
 FETCH: Callable[[Sequence[str], Path, Mapping[str, str], float], int] = _fetch
 FREE: Callable[[str], int] = _free_bytes
+CLOCK: Callable[[], float] = time.monotonic
 WHICH: Callable[..., Optional[str]] = shutil.which
 
 
@@ -493,13 +496,14 @@ class Step:
     argv: Tuple[str, ...]
     cwd: str                                       # relative to the copy of the project
     timeout: float
+    env: Tuple[Tuple[str, str], ...] = ()          # added to the environment of this step alone
 
 
 def plan(project: Project) -> List[Step]:
     gradle = ("./gradlew",) + GRADLE_ARGS
     npm = Step("npm ci", ("npm", "ci", "--ignore-scripts"), project.rel, TIMEOUTS["npm ci"])
     if project.framework == "flutter":
-        return [Step("flutter build apk", ("flutter", "build", "apk", "--debug"), project.rel, TIMEOUTS["flutter build apk"])]
+        return [Step("flutter build apk", FLUTTER + ("build", "apk", "--debug"), project.rel, TIMEOUTS["flutter build apk"], FLUTTER_ENV)]
     assert project.gradle_rel is not None
     build = Step("gradle assembleDebug", gradle, project.gradle_rel, TIMEOUTS["gradle assembleDebug"])
     if project.framework == "expo":
@@ -650,7 +654,7 @@ class Lease:
             raise Stop(124 if code == 124 else 4, "copying the project to the lease failed: %s" % self.mask(message))
 
     def step_script(self, step: Step) -> str:
-        words = " ".join(shlex.quote("%s=%s" % item) for item in ADDED_ENV.items())
+        words = " ".join(shlex.quote("%s=%s" % item) for item in list(ADDED_ENV.items()) + list(step.env))
         inner = ('env -i HOME="$HOME" PATH="$PATH" JAVA_HOME="$JAVA_HOME" ANDROID_HOME="$ANDROID_HOME" %s %s' % (words, " ".join(shlex.quote(a) for a in step.argv)))
         return ('D="$HOME"/%s; L="$HOME"/%s.log; cd "$D"/%s || exit 97; timeout -k 10 %d %s > "$L" 2>&1; c=$?; tail -c %d "$L"; exit $c'
                 % (self.rdir, self.rdir, shlex.quote(step.cwd), int(step.timeout), inner, LOG_TAIL_BYTES))
@@ -683,7 +687,7 @@ class Lease:
         return out if code == 0 else ""
 
     def flutter_version(self) -> Optional[str]:
-        code, out = self.run("flutter --version --machine 2>/dev/null", SHORT_TIMEOUT_S + 30)
+        code, out = self.run("%s %s --version --machine 2>/dev/null" % (" ".join("%s=%s" % item for item in FLUTTER_ENV), " ".join(FLUTTER)), SHORT_TIMEOUT_S + 30)
         return _flutter_version(out) if code == 0 else None
 
     def remove(self) -> None:
@@ -835,11 +839,15 @@ def scratch(environ: Mapping[str, str]) -> Iterator[Path]:
         shutil.rmtree(str(folder), ignore_errors=True)
 
 
-def step_failure(step: Step, code: int, tail: str, root: Path) -> Stop:
-    """The Stop of a failed step: its name, its exit code and the tail of its log (text from a lease is masked already, by `Lease.run`)."""
+def step_failure(step: Step, code: int, tail: str, root: Path, elapsed: float) -> Stop:
+    """The Stop of a failed step: its name, its exit code and the tail of its log (text from a lease is masked already, by `Lease.run`). The clock decides what a
+    death by signal was: a step that ran its whole time limit timed out (124, whatever its code, 137 after the kill included); a step that died before it
+    (137 or any other 128+n, an out-of-memory kill) was killed, exit 4."""
     shown = secrets_scrub.scrub(tail, root).rstrip()
-    if code in TIMED_OUT:
+    if elapsed >= step.timeout:
         head, exit_code = "step %s ran past its time limit of %d minutes (exit 124)" % (step.name, int(step.timeout // 60)), 124
+    elif 128 < code < 255:
+        head, exit_code = "step %s was killed (out of memory or stopped) (exit %d)" % (step.name, code), 4
     else:
         head, exit_code = "step %s failed (exit %d)" % (step.name, code), 4
     return Stop(exit_code, head + ("\n" + shown if shown else ""))
@@ -862,7 +870,7 @@ def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Opt
     log = work / "step.log"
     version: Optional[str] = None
     if project.framework == "flutter":
-        found = RUNNER(["flutter", "--version", "--machine"], env=dict(ctx.env), cwd=str(src), timeout=SHORT_TIMEOUT_S)
+        found = RUNNER(list(FLUTTER) + ["--version", "--machine"], env={**ctx.env, **dict(FLUTTER_ENV)}, cwd=str(src), timeout=SHORT_TIMEOUT_S)
         version = _flutter_version(found[1]) if found[0] == 0 else None
     for step in plan(project):
         cwd = src / step.cwd
@@ -872,9 +880,10 @@ def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Opt
             message = wrapper_warning(_read_text(cwd / WRAPPER_FILE))
             if message:
                 ctx.warn("gradle wrapper: " + message)
-        code = STEP(step.argv, ctx.env, str(cwd), step.timeout, log)
+        started = CLOCK()
+        code = STEP(step.argv, {**ctx.env, **dict(step.env)}, str(cwd), step.timeout, log)
         if code != 0:
-            raise step_failure(step, code, read_tail(log), ctx.root)
+            raise step_failure(step, code, read_tail(log), ctx.root, CLOCK() - started)
     folder, pattern = project.apk_place()
     found_apks = sorted(glob.glob(os.path.join(glob.escape(str(src / folder)), pattern)))
     chosen = Path(one_apk(found_apks))
@@ -892,9 +901,10 @@ def build_remotely(ctx: Context, project: Project, work: Path) -> Tuple[Path, Op
             message = wrapper_warning(machine.text(_join(step.cwd, WRAPPER_FILE)))
             if message:
                 ctx.warn("gradle wrapper: " + message)
+        started = CLOCK()
         code, tail = machine.run(machine.step_script(step), step.timeout + 120)
         if code != 0:
-            raise step_failure(step, code, clean_tail(tail), ctx.root)
+            raise step_failure(step, code, clean_tail(tail), ctx.root, CLOCK() - started)
     folder, pattern = project.apk_place()
     name = one_apk(machine.apk_names(folder, pattern))
     expected = machine.sha256(folder, name)
@@ -923,15 +933,35 @@ def stage(run_dir: Path, source: Path) -> Tuple[Path, str]:
         pass
     if not stat.S_ISDIR(os.lstat(str(folder)).st_mode):
         raise Stop(5, "runs/<run>/%s is not a plain folder" % FOLDER)
+    # The source is opened without following a link (a link put at its place after it was checked) and without blocking on a pipe, and what was opened is
+    # checked: a plain file, at most `APK_LIMIT` bytes.
+    try:
+        src_fd = os.open(str(source), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        raise Stop(4, "the APK cannot be opened as a plain file (a link, or gone)") from None
+    try:
+        info = os.fstat(src_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > APK_LIMIT:
+            raise Stop(4, "the APK is not a plain file of at most %d bytes" % APK_LIMIT)
+    except BaseException:
+        os.close(src_fd)
+        raise
     temp = folder / (".app-%s.tmp" % secrets.token_hex(6))
     digest = hashlib.sha256()
-    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        with os.fdopen(fd, "wb") as out, open(str(source), "rb") as handle:
+        fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except BaseException:
+        os.close(src_fd)
+        raise
+    try:
+        with os.fdopen(fd, "wb") as out, os.fdopen(src_fd, "rb") as handle:
+            src_fd = -1
             for block in iter(lambda: handle.read(1 << 20), b""):
                 digest.update(block)
                 out.write(block)
     except BaseException:
+        if src_fd >= 0:
+            os.close(src_fd)
         _discard(temp)
         raise
     return temp, digest.hexdigest()
@@ -976,6 +1006,8 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     package = resolve_app(root, args.run, args.app)
     lease_id = parse_where(args.where, args.apk)
     supplied = cmdkit.file_arg(root, args.apk, "--apk", APK_LIMIT) if args.apk is not None else None
+    if supplied is not None and _inside(root / paths.STATE_DIR, supplied):
+        raise Stop(2, "--apk is a file of the state folder (%s): that is never an APK" % paths.STATE_DIR)
     ctx = _context(root, args.run, package, environ, lease_id)
     if supplied is not None:
         need_aapt2(ctx.tc)

@@ -74,6 +74,10 @@ class Fake:
         self.free = 100 * GIB
         self.on_path = {"node": "/usr/bin/node", "npm": "/usr/bin/npm", "flutter": "flutter-bin"}
         self.codes = {}                                   # step name -> exit code
+        self.limit_reached = set()                        # step names that run for their whole time limit before they end
+        self.remote_elapsed = {}                          # a marker of the ssh script -> seconds it took
+        self.now = 1000.0
+        self.run_envs = []
         self.tails = {}                                   # step name -> log text
         self.apks = None                                  # files a Gradle or Flutter step leaves, relative to its cwd; None: the framework's own
         self.copy_listing = None
@@ -92,6 +96,7 @@ class Fake:
     def runner(self, argv, *, env=None, cwd=None, timeout=None, input=None):
         argv = [str(w) for w in argv]
         self.timeline.append(("run", argv))
+        self.run_envs.append((argv, dict(env or {})))
         if argv[0] == "git":
             return provision.run_command(argv, env={**(env or {}), **GIT_ENV}, cwd=cwd, timeout=timeout)
         if argv[0].endswith("aapt2"):
@@ -113,6 +118,8 @@ class Fake:
         name = self.name_of(argv)
         Path(log).write_text(self.tails.get(name, "log of %s\n" % name), encoding="utf-8")
         code = self.codes.get(name, 0)
+        if name in self.limit_reached:
+            self.now += timeout
         if code != 0:
             return code
         if name == "npm ci":
@@ -145,9 +152,11 @@ class Fake:
     @staticmethod
     def name_of(argv):
         words = " ".join(argv)
-        for needle, name in (("npm ci", "npm ci"), ("expo prebuild", "expo prebuild"), ("gradlew", "gradle"), ("flutter build", "flutter")):
+        for needle, name in (("npm ci", "npm ci"), ("expo prebuild", "expo prebuild"), ("gradlew", "gradle")):
             if needle in words:
                 return name
+        if argv[0] == "flutter" and "build" in argv:
+            return "flutter"
         return words
 
     # ---- build_app.PIPE, build_app.FETCH, build_app.FREE, build_app.WHICH
@@ -163,6 +172,9 @@ class Fake:
         Path(dest).write_bytes(self.fetched)
         return self.remote_codes.get("fetch", 0)
 
+    def clock(self):
+        return self.now
+
     def free_bytes(self, path):
         return self.free
 
@@ -176,6 +188,7 @@ class Fake:
         script = argv[-1]
         for marker, code in self.remote_codes.items():
             if marker in script and marker not in ("tar -x", "fetch"):
+                self.now += self.remote_elapsed.get(marker, 0)
                 return code, self.remote_out.get(marker, "log tail %s %s\n" % (LEASED_HOST, LEASE_USER)), "stderr names %s" % LEASED_HOST
         if "sdkmanager=" in script:
             return 0, "".join("%s=%s\n" % kv for kv in self.facts.items()), ""
@@ -219,7 +232,7 @@ class Base(unittest.TestCase):
         self.install_pinned()
         patchers = [mock.patch.object(build_app, "RUNNER", self.fake.runner), mock.patch.object(build_app, "STEP", self.fake.step),
                     mock.patch.object(build_app, "PIPE", self.fake.pipe), mock.patch.object(build_app, "FETCH", self.fake.fetch),
-                    mock.patch.object(build_app, "FREE", self.fake.free_bytes), mock.patch.object(build_app, "WHICH", self.fake.which),
+                    mock.patch.object(build_app, "FREE", self.fake.free_bytes), mock.patch.object(build_app, "CLOCK", self.fake.clock), mock.patch.object(build_app, "WHICH", self.fake.which),
                     mock.patch.object(kvm, "RUNNER", self.fake.ssh), mock.patch.object(common, "subprocess", LedgerAppendInProcess()),
                     mock.patch.dict(os.environ, self.environ, clear=True)]
         for patcher in patchers:
@@ -452,10 +465,33 @@ class TheCopy(Base):
 
     def test_a_step_past_its_timeout_exits_124(self):
         self.fake.codes["npm ci"] = 124
+        self.fake.limit_reached.add("npm ci")
         code, _out, err = self.main("build-android-debug", "--run", self.run_id)
         self.assertEqual(code, 124, err)
         self.assertIn("npm ci", err)
+        self.assertIn("time limit", err)
         self.assertEqual(os.listdir(str(self.tmp)), [])
+
+    def test_a_step_killed_before_its_limit_is_exit_4_and_not_a_timeout(self):          # a Gradle out-of-memory kill is 137 long before the limit
+        for code in (137, 143, 139):
+            self.fake.codes["gradle"] = code
+            result, _out, err = self.main("build-android-debug", "--run", self.run_id)
+            self.assertEqual(result, 4, (code, err))
+            self.assertIn("gradle assembleDebug", err)
+            self.assertIn("killed (out of memory or stopped)", err)
+            self.assertIn("exit %d" % code, err)
+            self.assertNotIn("time limit", err)
+        self.fake.codes["gradle"] = 124                                                 # a step that itself ends with 124 long before the limit is only a failed step
+        result, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(result, 4, err)
+        self.assertIn("failed (exit 124)", err)
+        self.assertNotIn("time limit", err)
+        self.fake.codes["gradle"] = 137                                                 # the same 137 after the whole limit is the kill that follows a timeout
+        self.fake.limit_reached.add("gradle")
+        result, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(result, 124, err)
+        self.assertIn("time limit", err)
+        self.nothing_written()
 
     def test_a_signal_while_a_step_runs_still_removes_the_copy(self):
         def killed(argv, env, cwd, timeout, log):
@@ -599,6 +635,11 @@ class Expo(Base):
 class ReactNative(Base):
     FRAMEWORK = "react-native"
 
+    def test_only_a_flutter_step_gets_the_flutter_switch(self):
+        self.build()
+        for env in self.fake.step_envs:
+            self.assertNotIn("FLUTTER_SUPPRESS_ANALYTICS", env)
+
     def test_react_native_runs_the_gradle_debug_build(self):
         self.build()
         steps = self.fake.steps()
@@ -614,11 +655,21 @@ class Flutter(Base):
 
     def test_flutter_uses_the_flutter_on_path_and_records_its_version(self):
         self.build()
-        self.assertEqual(self.fake.steps(), [["flutter", "build", "apk", "--debug"]])
+        self.assertEqual(self.fake.steps(), [["flutter", "--suppress-analytics", "build", "apk", "--debug"]])
         self.assertEqual(self.result()["flutter_version"], "3.50.2")
         env = self.fake.step_envs[0]
         self.assertEqual(env["GRADLE_OPTS"], "-Dorg.gradle.daemon=false")          # a Flutter build runs Gradle too
         self.assertEqual(env["ORG_GRADLE_PROJECT_android.builder.sdkDownload"], "false")
+
+    def test_flutter_telemetry_is_off_for_the_run_by_flag_and_variable_and_never_for_good(self):
+        self.build()
+        probe = next((argv, env) for argv, env in self.fake.run_envs if argv[0] == "flutter")
+        self.assertEqual(probe[0], ["flutter", "--suppress-analytics", "--version", "--machine"])     # the version probe too
+        self.assertEqual(probe[1]["FLUTTER_SUPPRESS_ANALYTICS"], "true")
+        self.assertEqual(self.fake.step_envs[0]["FLUTTER_SUPPRESS_ANALYTICS"], "true")
+        for argv in self.fake.steps() + self.fake.runs():
+            self.assertNotIn("--disable-analytics", argv)                                           # that one writes the user's own settings
+            self.assertNotIn("config", argv)
 
     def test_a_missing_flutter_is_a_clear_refusal(self):
         del self.fake.on_path["flutter"]
@@ -926,10 +977,29 @@ class Remote(Base):
 
     def test_a_remote_step_past_its_timeout_exits_124(self):
         self.fake.remote_codes["npm ci"] = 124
+        self.fake.remote_elapsed["npm ci"] = 1300
         code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
         self.assertEqual(code, 124, err)
         self.assertIn("npm ci", err)
         self.assertIn("rm -rf", self.fake.ssh_scripts()[-1])
+
+    def test_on_a_lease_the_clock_decides_between_a_kill_and_a_timeout(self):
+        self.fake.remote_codes["gradlew"] = 137                                          # an out-of-memory kill, long before the limit
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.assertIn("killed (out of memory or stopped)", err)
+        self.assertIn("gradle assembleDebug", err)
+        self.assertNotIn("time limit", err)
+        self.fake.remote_elapsed["gradlew"] = 3700                                       # `timeout -k` ended the step with a KILL after the limit
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 124, err)
+        self.assertIn("time limit", err)
+        self.fake.remote_codes["gradlew"] = 255                                          # ssh itself failed: neither
+        self.fake.remote_elapsed["gradlew"] = 1
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 4, err)
+        self.assertNotIn("killed", err)
+        self.assertNotIn("time limit", err)
 
     def test_a_failed_copy_to_the_lease_is_exit_4_and_the_folder_is_still_removed(self):
         self.fake.remote_codes["tar -x"] = 255
@@ -993,6 +1063,87 @@ class Remote(Base):
         for bad in ("../x", "20261210-101500-abcd; rm -rf ~", "x", ""):
             with self.assertRaises(ValueError):
                 build_app.remote_dir(bad)
+
+
+class RemoteFlutter(Base):
+    FRAMEWORK = "flutter"
+
+    def test_flutter_telemetry_is_off_on_a_lease_too(self):
+        self.plant_lease()
+        self.build("--where", "lease:lease-one")
+        scripts = self.fake.ssh_scripts()
+        build = next(script for script in scripts if "build apk" in script)
+        self.assertIn("FLUTTER_SUPPRESS_ANALYTICS=true", build)
+        self.assertIn("flutter --suppress-analytics build apk --debug", build)
+        probe = next(script for script in scripts if "--version" in script)
+        self.assertIn("FLUTTER_SUPPRESS_ANALYTICS=true", probe)
+        self.assertIn("flutter --suppress-analytics --version --machine", probe)
+        self.assertFalse([script for script in scripts if "--disable-analytics" in script])
+        self.assertEqual(self.result()["where"], "lease:lease-one")
+
+
+class ApkEdges(Base):
+    """What `--apk` may name, and what `stage` opens."""
+
+    def plant(self, rel="a.apk", data=APK_BYTES):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def refused(self, *args, code):
+        result, _out, err = self.main("build-android-debug", "--run", self.run_id, *args)
+        self.assertEqual(result, code, err)
+        self.nothing_written()
+        self.assertEqual([argv for argv in self.fake.runs() if argv[0].endswith("aapt2")], [])         # it was refused before anything read it
+        return err
+
+    def test_a_link_that_leaves_the_project_is_refused(self):
+        outside = make_project(self, {"real.apk": "x"})
+        (outside / "real.apk").write_bytes(APK_BYTES)
+        (self.root / "link.apk").symlink_to(outside / "real.apk")
+        self.refused("--apk", "link.apk", code=2)
+
+    def test_a_link_to_a_file_inside_the_project_is_the_file_it_names(self):
+        self.plant("real/app-debug.apk")
+        (self.root / "link.apk").symlink_to(self.root / "real/app-debug.apk")
+        self.build("--apk", "link.apk")
+        self.assertEqual((self.mobile() / "app.apk").read_bytes(), APK_BYTES)
+
+    def test_a_folder_is_refused(self):
+        (self.root / "folder.apk").mkdir()
+        self.refused("--apk", "folder.apk", code=2)
+
+    def test_a_file_of_the_state_folder_is_refused(self):
+        err = self.refused("--apk", ".deep-qa/scope.yml", code=2)
+        self.assertIn("state folder", err)
+        (self.root / "other.apk").symlink_to(self.root / ".deep-qa/scope.yml")                           # a link into it is the file it names
+        self.refused("--apk", "other.apk", code=2)
+
+    def test_a_file_over_the_size_limit_is_refused(self):
+        path = self.root / "huge.apk"
+        with open(str(path), "wb") as handle:
+            handle.truncate(build_app.APK_LIMIT + 1)                                                    # sparse: no disk is used
+        err = self.refused("--apk", "huge.apk", code=2)
+        self.assertIn("larger than", err)
+
+    def test_stage_opens_the_source_without_following_a_link_and_checks_what_it_opened(self):
+        folder = common.paths.run_dir(self.root, self.run_id)
+        real = self.plant()
+        (self.root / "link.apk").symlink_to(real)
+        (self.root / "dir.apk").mkdir()
+        os.mkfifo(str(self.root / "pipe.apk"))
+        for name in ("link.apk", "dir.apk", "pipe.apk", "missing.apk"):
+            with self.assertRaises(Stop, msg=name) as caught:
+                build_app.stage(folder, self.root / name)
+            self.assertEqual(caught.exception.code, 4, name)
+        with mock.patch.object(build_app, "APK_LIMIT", len(APK_BYTES) - 1):
+            with self.assertRaises(Stop) as caught:
+                build_app.stage(folder, real)
+        self.assertEqual(caught.exception.code, 4)
+        self.assertEqual([p.name for p in (folder / "mobile").iterdir()], [])                           # no half-copy was left
+        temp, sha = build_app.stage(folder, real)
+        self.assertEqual((temp.read_bytes(), sha), (APK_BYTES, hashlib.sha256(APK_BYTES).hexdigest()))
 
 
 # ---------------------------------------------------------------- the real step runner and the helpers

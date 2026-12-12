@@ -39,7 +39,7 @@ removed from it before any step, and the folder is removed afterwards, on a fail
 |---|---|
 | `expo` | `npm ci --ignore-scripts`, `node_modules/.bin/expo prebuild --platform android --no-install` (the project's own `expo`, never `npx`), `./gradlew assembleDebug` in `android/` |
 | `react-native` | `npm ci --ignore-scripts`, `./gradlew assembleDebug` in `android/` |
-| `flutter` | `flutter build apk --debug`, with the `flutter` on `PATH` (not pinned; its version is recorded) |
+| `flutter` | `flutter --suppress-analytics build apk --debug`, with the `flutter` on `PATH` (not pinned; its version is recorded) |
 | native Android | `./gradlew assembleDebug` where the project's `gradlew` is |
 
 Every Gradle run gets `--no-daemon` and `-Pandroid.builder.sdkDownload=false` (Flutter's through `GRADLE_OPTS` and
@@ -47,8 +47,13 @@ Every Gradle run gets `--no-daemon` and `-Pandroid.builder.sdkDownload=false` (F
 preflight only checks that `cmdline-tools/latest/bin/sdkmanager` exists. The APK is found by glob (`android/app/build/outputs/apk/debug/*.apk`,
 `build/app/outputs/flutter-apk/*debug.apk`, `<module>/build/outputs/apk/debug/*.apk`) and there must be exactly one.
 
+Flutter's telemetry is switched off for the run only: every Flutter call gets `--suppress-analytics` (the version probe too) and every Flutter step gets
+`FLUTTER_SUPPRESS_ANALYTICS=true`, locally and on a lease. The persistent `flutter --disable-analytics` is never used, because it writes the user's own settings.
+
 The time limits are this plugin's: `npm ci` 20 minutes, the prebuild 10, Gradle or Flutter 60. A step past its limit is stopped with its own process
-group and nothing else, and the command exits 124. The preflight wants 10 GiB free on the filesystem of the build folder (TOOLS names no figure).
+group and nothing else, and the command exits 124. The clock decides, not the exit code: a step that ran its whole limit timed out (on a lease, `timeout -k` may
+end it with 137 after the limit, which is still a timeout); a step that dies by a signal before its limit (137 from an out-of-memory kill, or any other 128+n) is
+exit 4, "killed (out of memory or stopped)", with the step's name. The preflight wants 10 GiB free on the filesystem of the build folder (TOOLS names no figure).
 
 ## The environment is an allow-list
 
@@ -97,8 +102,8 @@ that is built (`git show HEAD:<path>`), not from the working tree; `dirty` still
 | Exit | Case |
 |---|---|
 | 0 | built (or `--apk` accepted), or a preflight with no `FAIL` |
-| 2 | usage: a bad option, `--apk` with `--where`, an unknown lease, `--app` that disagrees with the device |
-| 4 | a failed preflight, an APK of another package, no or several APKs, a missing `flutter`, `node` or `aapt2`, a failed build step |
+| 2 | usage: a bad option, `--apk` with `--where`, an unknown lease, `--app` that disagrees with the device, an `--apk` that is not a plain file of the project (a folder, a link that leaves it, a file of `.deep-qa`, over 1 GiB) |
+| 4 | a failed preflight, an APK of another package, no or several APKs, a step killed before its limit, a missing `flutter`, `node` or `aapt2`, a failed build step |
 | 5 | bad state, or the checksum of the fetched APK does not match |
 | 124 | a step past its time limit |
 
