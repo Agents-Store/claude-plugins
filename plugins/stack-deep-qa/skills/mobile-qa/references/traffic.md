@@ -52,7 +52,7 @@ nothing. What was refused is counted (`deep-qa-blocked` lines of the proxy's log
 
 ## The CA
 
-`ca-install` makes the run's CA once (`openssl req`, a certificate good for a day, joined with its key into the `mitmproxy-ca.pem` that mitmproxy loads as its own authority;
+`ca-install` makes the run's CA once (`openssl req`, a certificate good for a day, made again by the next `ca-install` when it is expired or ends within an hour (a `capture` with an expired one is refused), joined with its key into the `mitmproxy-ca.pem` that mitmproxy loads as its own authority;
 `runs/<run>/mobile/traffic/ca/`, mode 0700; a capture copies the file into its own private folder, on the host too, and deletes that copy with the folder; `device.py down` deletes the CA, and so does the recovery of a killed capture, so the key does not outlive the device that trusts it) and puts it into the system trust store of the emulator. It needs `openssl`
 1.1.1 or newer on this machine.
 
@@ -74,13 +74,16 @@ It then verifies the install with one request through the proxy: `curl -x 127.0.
 moment the device's proxy was set) and undoes everything in a `finally`, in this order: `settings put global http_proxy :0`, `adb reverse --remove tcp:P`, the proxy stopped, the raw flows
 fetched, the private folder deleted. A signal unwinds the same way. A proxy that is still set on the device, or a folder that is left, is said on stderr and in the note
 (`proxy-still-set` is a failed run, `folder-left` a hint); a capture that was killed hard leaves a marker (`mobile/traffic/active.json`) and the next `capture` or `ca-install` undoes what it
-names first, and removes the run's CA (run `ca-install` again). Every result of that recovery is checked: if the device's proxy or reverse could not be cleared or a folder could not be removed, the marker stays,
-stderr says what is left and the command stops with exit 4 until it is fixed.
+names first (the device's proxy is cleared whatever the marker holds, also when its port or token is not valid; a reverse that `adb reverse --list` no longer shows counts as removed),
+and removes the run's CA (run `ca-install` again). `device.py down` does the same first, while the device is still up, on the host too. Every result of that recovery is checked: if the
+device's proxy could not be cleared, a reverse is still listed, a folder could not be removed or the CA could not be deleted, the marker stays, stderr says what is left and the command stops
+with exit 4 (`down` keeps the device record, so it can be run again). The way out by hand: clear the proxy on the device (`adb -s emulator-5554 shell settings put global http_proxy :0`), then delete
+`runs/<run>/mobile/traffic/active.json`, and the folders it names (`deep-qa-traffic-<token>` here, `~/.cache/deep-qa/traffic-<token>` on the host).
 
 The raw flows (`mitmdump --set hardump=...`) go to the private folder of the session and nowhere else: a 0700 folder of this machine's temporary folder, or `~/.cache/deep-qa/traffic-<token>`
 (0700) on the host. A host's file is fetched over the same ssh with a sha256 check (at most 32 MiB; a longer capture is a shorter window) into memory only, and the folder is deleted on both
 sides on every path. `strip_har` then keeps, per entry, the time, the method, the URL **without** user-info, query values and fragment (the query's names stay), the status, the protocol
-versions, the sizes, the media type and the headers (a link in a header value, such as `Location`, `Referer`, `Origin`, `Link` or `Refresh`, loses its query values, fragment and user-info the same way); it drops every body, every cookie, and the value of `Authorization`, `Cookie`, `Set-Cookie` and every header whose name says token,
+versions, the sizes, the media type and the headers (a link in a header value, such as `Location`, `Referer`, `Origin`, `Link` or `Refresh`, loses its query values, fragment, user-info and any long mixed-letter-and-digit path segment (a token); every value is then masked by shape, which may cut a cleaned URL more than it had to); it drops every body, every cookie, and the value of `Authorization`, `Cookie`, `Set-Cookie` and every header whose name says token,
 secret, key, password, session, signature and the like (the header stays, its value is empty). At most 5000 entries, 64 headers each, strings cut. `secrets_scrub.scrub_tree` then removes the
 run's role and target secret values from the result before `runs/<run>/api/device.har` (mode 0600) lands.
 

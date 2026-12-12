@@ -183,14 +183,31 @@ def save(root: Path, run_id: str, device: Device) -> None:
     write_raw(root, run_id, device.to_json())
 
 
+MARKER_PARTS = ("mobile", "traffic", "active.json")      # what a capture that was killed leaves (`traffic_cmd.py`): `down` undoes it first
 CA_PARTS = ("mobile", "traffic", "ca")            # the folder of the run's capture CA (key and certificate): it lives as long as the run's device
 
 
 def forget_authority(root: Path, run_id: str) -> bool:
-    """Delete the capture CA of the run (`traffic_cmd.py ca-install` makes it): the key must not outlive the device that trusts it. True when nothing is left."""
-    folder = paths.run_dir(root, run_id).joinpath(*CA_PARTS)
-    shutil.rmtree(str(folder), ignore_errors=True)
-    return not os.path.lexists(str(folder))
+    """Delete the capture CA of the run (`traffic_cmd.py ca-install` makes it): the key must not outlive the device that trusts it. No component under the run (`mobile`,
+    `traffic`, `ca`) is followed when it is a link: the link is removed as a link, and said so. True when nothing is left."""
+    here = paths.run_dir(root, run_id)
+    for part in CA_PARTS:
+        here = here / part
+        try:
+            mode = os.lstat(str(here)).st_mode
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if stat.S_ISLNK(mode):
+            cmdkit.warn("%s of the run is a link: the link was removed, not what it points at" % "/".join(CA_PARTS[:CA_PARTS.index(part) + 1]))
+            try:
+                os.unlink(str(here))
+            except OSError:
+                return False
+            return True
+    shutil.rmtree(str(here), ignore_errors=True)
+    return not os.path.lexists(str(here))
 
 
 def remove(root: Path, run_id: str) -> None:

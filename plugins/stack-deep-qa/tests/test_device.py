@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import stat
 from unittest import mock
@@ -272,6 +273,104 @@ class Base(unittest.TestCase):
 
 def paths_run(root, run_id):
     return common.paths.run_dir(root, run_id)
+
+
+# ---------------------------------------------------------------- what an earlier capture left, and the capture's CA
+
+class Stale(Base):
+    def guarded_adb(self):
+        """The words after `adb -s SERIAL` of every guarded adb command, in order."""
+        return [e[1][e[1].index("--") + 4:] for e in self.fake.timeline if e[0] == "run" and "qa_guard.py" in " ".join(e[1][:3]) and "--" in e[1]]
+
+    def test_up_clears_a_proxy_and_the_reverses_a_persisted_device_kept_before_it_makes_its_own(self):
+        for backend in ("remote-kvm", "local-kvm"):
+            with self.subTest(backend):
+                self.fake.timeline.clear()
+                with mock.patch.object(kvm, "KVM_DEVICE", os.devnull):
+                    self.up(backend=backend)
+                self.assertEqual(self.guarded_adb(), [["shell", "settings", "put", "global", "http_proxy", ":0"], ["reverse", "--remove-all"]])
+                cleared = max(i for i, e in enumerate(self.fake.timeline) if e[0] == "run" and e[1][0] != "ssh" and "qa_guard.py" in " ".join(e[1][:3]))
+                own = [i for i, e in enumerate(self.fake.timeline) if e[0] == "run" and e[1][:2] == ["adb", "-s"] and "reverse" in e[1]]
+                self.assertTrue(own)
+                self.assertLess(cleared, min(own))                                    # the run's own reverses come after the clearing
+                self.main("down", "--run", self.run_id)
+
+    def test_a_device_that_will_not_clear_a_stale_setting_is_not_used_and_its_emulator_is_stopped(self):
+        self.fake.guard_answer = (1, "", "")
+        code, _out, err = self.main("up", "--run", self.run_id, "--backend", "remote-kvm")
+        self.assertEqual(code, 4, err)
+        self.assertIn("earlier run", err)
+        self.assertIsNone(self.device())
+        self.assertTrue([e for e in self.fake.timeline if e[0] == "run" and e[1][0] == "ssh" and "emu kill" in e[1][-1]])       # the emulator on the host is stopped again
+
+    def kill_a_capture(self, token="a1b2c3d4e5f6", port=40999):
+        marker = paths_run(self.root, self.run_id).joinpath(*devstate.MARKER_PARTS)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        common.write_json_atomic(marker, {"token": token, "port": port, "remote": self.BACKEND == "remote-kvm"})
+        ca = paths_run(self.root, self.run_id).joinpath(*devstate.CA_PARTS)
+        ca.mkdir(parents=True, exist_ok=True)
+        (ca / "mitmproxy-ca.pem").write_text("demo-key-material\n", encoding="utf-8")
+        return marker, ca
+
+    def test_down_of_a_run_with_a_killed_capture_undoes_it_first_on_both_sides_and_removes_the_ca(self):
+        self.up()
+        marker, ca = self.kill_a_capture()
+        self.fake.timeline.clear()
+        code, out, err = self.main("down", "--run", self.run_id)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.guarded_adb()[0], ["shell", "settings", "put", "global", "http_proxy", ":0"])
+        removals = [e[1][-1] for e in self.fake.timeline if e[0] == "run" and e[1][0] == "ssh" and "rm -rf" in e[1][-1] and "traffic-a1b2c3d4e5f6" in e[1][-1]]
+        self.assertEqual(len(removals), 1)                                                # the host's private folder of the killed capture
+        first_stop = min(i for i, e in enumerate(self.fake.timeline) if e[0] == "run" and e[1][0] == "ssh" and "emu kill" in e[1][-1])
+        self.assertLess(self.fake.timeline.index(next(e for e in self.fake.timeline if e[0] == "run" and e[1][0] == "ssh" and "rm -rf" in e[1][-1])), first_stop)       # before the emulator stops
+        self.assertFalse(marker.exists())
+        self.assertFalse(ca.exists())
+        self.assertIsNone(self.device())
+
+    def test_down_that_cannot_undo_a_killed_capture_keeps_the_device_record_and_exits_4(self):
+        self.up()
+        marker, ca = self.kill_a_capture()
+        self.fake.guard_answer = (1, "", "")                                              # the device does not take `settings put`
+        code, _out, err = self.main("down", "--run", self.run_id)
+        self.assertEqual(code, 4)
+        self.assertIn("could not be undone", err)
+        self.assertIsNotNone(self.device())                                               # so that `down` can be run again
+        self.assertTrue(marker.exists())
+        self.assertFalse([e for e in self.fake.timeline if e[0] == "run" and e[1][0] == "ssh" and "emu kill" in e[1][-1]])
+        self.fake.guard_answer = (0, "", "")
+        self.assertEqual(self.main("down", "--run", self.run_id)[0], 0)
+        self.assertIsNone(self.device())
+
+    def test_a_ca_that_cannot_be_removed_keeps_the_device_record_and_exits_4(self):
+        self.up()
+        with mock.patch.object(devstate, "forget_authority", lambda root, run_id: False):
+            code, _out, err = self.main("down", "--run", self.run_id)
+        self.assertEqual(code, 4)
+        self.assertIn("CA could not be removed", err)
+        self.assertIsNotNone(self.device())
+        self.assertEqual(self.main("down", "--run", self.run_id)[0], 0)
+
+    def test_the_ca_is_never_followed_through_a_link_at_any_component(self):
+        run = paths_run(self.root, self.run_id)
+        elsewhere = make_project(self, {"ca/keep.pem": "KEEP", "traffic/ca/keep.pem": "KEEP", "mobile/traffic/ca/keep.pem": "KEEP"})
+        cases = (("ca", run / "mobile" / "traffic", "ca", elsewhere / "ca"), ("traffic", run / "mobile", "traffic", elsewhere / "traffic"), ("mobile", run, "mobile", elsewhere / "mobile"))
+        for what, parent, name, target in cases:
+            with self.subTest(what):
+                for leftover in (run / "mobile",):
+                    if leftover.is_symlink():
+                        leftover.unlink()
+                    else:
+                        shutil.rmtree(str(leftover), ignore_errors=True)
+                parent.mkdir(parents=True, exist_ok=True)
+                os.symlink(str(target), str(parent / name))
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertTrue(devstate.forget_authority(self.root, self.run_id))
+                self.assertFalse(os.path.lexists(str(parent / name)))                       # the link is gone
+                self.assertTrue(any(target.rglob("keep.pem")), what)                         # and what it pointed at is not touched
+                self.assertIn("is a link", err.getvalue())
+        shutil.rmtree(str(run / "mobile"), ignore_errors=True)
+        self.assertTrue(devstate.forget_authority(self.root, self.run_id))                   # nothing there: nothing left
 
 
 # ---------------------------------------------------------------- the serial and the guarded command

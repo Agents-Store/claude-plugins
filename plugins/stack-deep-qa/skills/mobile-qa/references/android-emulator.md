@@ -29,7 +29,8 @@ login: `ssh` says only whether the host came from `DEEP_QA_KVM_SSH` or a lease.
    emulator. There is one `-R` per published sandbox port. What this ssh process prints is discarded, and `ControlMaster`, `ControlPath` and
    `ControlPersist` are switched off on every ssh call, so the tracked process owns the forwards. Then `ss -ltn` on the host (polled for ten seconds at
    most while a port has not appeared) proves each `-R` port listens on the host's loopback address only.
-6. `adb -s emulator-5554 reverse tcp:P tcp:P` for each published sandbox port P (from `env.json`, nothing else). With `--save-snapshot`,
+6. Through the guard (class `mutate`): `adb -s emulator-5554 shell settings put global http_proxy :0` and `adb -s emulator-5554 reverse --remove-all`, so that a persisted AVD never keeps a proxy or a reverse of an earlier run;
+   a device that does not take them is exit 4 and the emulator is stopped again. Then `adb -s emulator-5554 reverse tcp:P tcp:P` for each published sandbox port P (from `env.json`, nothing else). With `--save-snapshot`,
    `adb -s emulator-5554 emu avd snapshot save clean`.
 
 ## How the device reaches the sandbox
@@ -65,7 +66,7 @@ written back with proper escaping. A dump that cannot be parsed or masked is rem
 
 ## Stopping
 
-`down` reads `/proc/<pid>/cmdline` first and acts only when it shows the emulator program started with `-avd deepqa` (on a host the same check runs there, in
+`down` first undoes what a traffic capture that was killed left (its marker `mobile/traffic/active.json`: the device's proxy, the reverse, the private folders here and on the host) and deletes the capture's CA ([traffic.md](traffic.md)); when that fails it exits 4 and keeps the device record, so it can be run again. Then it reads `/proc/<pid>/cmdline` first and acts only when it shows the emulator program started with `-avd deepqa` (on a host the same check runs there, in
 the script that stops it, and the program name is matched as well as the AVD): it asks the console to quit (`adb emu kill`) and then signals the
 process. A pid that is another process is left alone and its console is not asked to quit. When the host's answer to the start could not be read, the
 run goes on with no pid and `down` finds the process by the AVD name on the host, with the same check on each one it finds. `down` stops the tunnel only

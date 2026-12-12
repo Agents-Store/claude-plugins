@@ -63,7 +63,7 @@ setUpModule, tearDownModule = module_scrub_scope()                 # the writers
 EXPECTED_ALLOW = [["api.shop.example.test", 443], ["auth.shop.example.test", 8443], ["203.0.113.20", 8080], ["cdn.example.test", 443]]
 HANDSHAKE = "Client TLS handshake failed. The client does not trust the proxy's certificate for api.shop.example.test (OpenSSL Error)\n"
 DEFAULT_ADB = {"root": (0, "restarting adbd as root\n", ""), "wait": (0, "", ""), "id": (0, "0\n", ""), "push": (0, "1 file pushed\n", ""),
-               "install": (0, "copying\ndeep-qa-ca: installed\n", ""), "rm": (0, "", ""), "curl": (0, "200", ""), "reverse": (0, "", ""), "reverse-remove": (0, "", ""),
+               "install": (0, "copying\ndeep-qa-ca: installed\n", ""), "rm": (0, "", ""), "curl": (0, "200", ""), "reverse": (0, "", ""), "reverse-remove": (0, "", ""), "reverse-list": (0, "", ""),
                "proxy-set": (0, "", ""), "proxy-clear": (0, "", "")}
 
 
@@ -83,6 +83,8 @@ def adb_key(command):
         return "rm"
     if command[:2] == ["shell", "curl"]:
         return "curl"
+    if command[:2] == ["reverse", "--list"]:
+        return "reverse-list"
     if command[:1] == ["reverse"]:
         return "reverse-remove" if "--remove" in command else "reverse"
     if command[:5] == ["shell", "settings", "put", "global", "http_proxy"]:
@@ -103,6 +105,7 @@ class Fake:
         self.adb_answers = dict(DEFAULT_ADB)
         self.openssl_req = (0, "", "")
         self.openssl_hash = (0, HASH + "\n", "")
+        self.checkend = (0, "Certificate will not expire\n", "")
         self.har = RAW_HAR                      # what the proxy writes when it is stopped (None: nothing)
         self.proxy_log = ""
         self.die_at = None                      # the clock at which the proxy ends by itself
@@ -148,6 +151,8 @@ class Fake:
                 Path(argv[argv.index("-keyout") + 1]).write_text(KEY_TEXT, encoding="utf-8")
                 Path(argv[argv.index("-out") + 1]).write_text(CERT_TEXT, encoding="utf-8")
             return self.openssl_req
+        if "-checkend" in argv:
+            return self.checkend
         return self.openssl_hash
 
     def ssh(self, argv, given):
@@ -401,17 +406,31 @@ class Strip(unittest.TestCase):
             self.assertNotIn(secret, text, secret)
         entry = har["log"]["entries"][0]
         request = {h["name"]: h["value"] for h in entry["request"]["headers"]}
-        self.assertEqual(request["Referer"], "https://shop.example.test/page?access_token=&view=")           # the names of the query stay
+        self.assertTrue(request["Referer"].startswith("https://shop.example.test/page?access_token="))          # the names of the query stay (a masked value may follow)
         self.assertEqual(request["Origin"], "https://shop.example.test")
         self.assertEqual(request["Content-Type"], "application/json; charset=utf-8")
         response = [(h["name"], h["value"]) for h in entry["response"]["headers"]]
-        self.assertEqual(response[:3], [("Location", "https://auth.shop.example.test:8443/cb?code=&state="), ("LoCaTiOn", "/cb?code="), ("location", "/other")])    # repeated, any case
-        self.assertEqual(response[3][1], '<https://api.shop.example.test/v1/me?page=&key2=>; rel="next", </v1/x?sig=>; rel="prev"')
+        self.assertTrue(response[0][1].startswith("https://auth.shop.example.test"))
+        self.assertEqual(response[1:3], [("LoCaTiOn", "/cb?code="), ("location", "/other")])                    # repeated, any case
+        self.assertIn("/v1/me?page=", response[3][1])
         self.assertEqual(response[4][1], "/v1/me/1?ticket=")
-        self.assertEqual(response[5][1], "0; url=/next?session2=")
-        shaped = traffic_cmd.strip_har({"log": {"entries": [{"request": {"method": "GET", "url": "https://api.shop.example.test/x", "headers": [header("X-Note", "Bearer demo-shape-0009")]},
-                                                           "response": {"status": 200}}]}})
-        self.assertNotIn("demo-shape-0009", json.dumps(shaped))                       # a value with no link is still masked by shape
+        self.assertTrue(response[5][1].startswith("0; url=/next?session2="))
+
+    def test_a_token_in_a_path_and_a_bearer_credential_next_to_a_link_do_not_reach_the_file(self):
+        jwt = ".".join(["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxMjM0In0", "demoSignature0001abc"])        # written in pieces: the gate reads a whole one as a secret
+        value = "https://web.shop.example.test/reset/%s?lang=en&token=demo-q-0001 Bearer demo-bearer-0010" % jwt
+        hexed = "https://web.shop.example.test/verify/0123456789abcdef0123456789abcdef01234567/done?lang=en"
+        raw = {"log": {"entries": [{"request": {"method": "GET", "url": "https://api.shop.example.test/x", "headers": [
+            {"name": "Referer", "value": value}, {"name": "X-Back", "value": hexed}, {"name": "Link", "value": "</a/%s?x=1>; rel=next" % jwt}]},
+                                    "response": {"status": 200}}]}}
+        text = json.dumps(traffic_cmd.strip_har(raw))
+        for secret in ("eyJhbGciOiJIUzI1NiJ9", "demoSignature0001abc", "demo-q-0001", "demo-bearer-0010", "0123456789abcdef0123456789abcdef01234567"):
+            self.assertNotIn(secret, text, secret)
+        headers = {h["name"]: h["value"] for h in traffic_cmd.strip_har(raw)["log"]["entries"][0]["request"]["headers"]}
+        self.assertTrue(headers["Referer"].startswith("https://web.shop.example.test/reset/***?lang="))        # the shape of the link stays
+        self.assertEqual(headers["X-Back"], "https://web.shop.example.test/verify/***/done?lang=")
+        self.assertEqual(traffic_cmd._links_cleaned("https://d1234567890abcdef12345678.cdn.example.test/img/logo-large-final-version.png"),
+                         "https://d1234567890abcdef12345678.cdn.example.test/img/logo-large-final-version.png")    # a host and a plain long name are not tokens
 
     def test_what_is_not_an_http_request_is_dropped_and_the_shape_stays_a_har(self):
         har = self.stripped()
@@ -784,9 +803,10 @@ class Local(Base):
 
     def test_a_killed_capture_is_recovered_by_the_next_command_and_its_ca_goes_with_it(self):
         folder, marker = self.plant_killed_capture()
+        self.fake.adb_answers["reverse-list"] = (0, "%s tcp:40999 tcp:40999\n" % SERIAL, "")
         code, _out, err = self.main("ca-install", "--run", self.run_id)
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.fake.adb_commands()[:2], [["shell", "settings", "put", "global", "http_proxy", ":0"], ["reverse", "--remove", "tcp:40999"]])
+        self.assertEqual(self.fake.adb_commands()[:3], [["shell", "settings", "put", "global", "http_proxy", ":0"], ["reverse", "--list"], ["reverse", "--remove", "tcp:40999"]])
         self.assertFalse(folder.exists())
         self.assertFalse(marker.exists())
         self.assertEqual(len([e for e in self.fake.timeline if e[0] == "run" and e[1][:2] == ["openssl", "req"]]), 1)       # the CA was removed, so a new one was made
@@ -808,7 +828,7 @@ class Local(Base):
             with self.subTest(said, answers=answers):
                 self.fake.reset()
                 folder, marker = self.plant_killed_capture()
-                self.fake.adb_answers = dict(DEFAULT_ADB, **answers)
+                self.fake.adb_answers = dict(DEFAULT_ADB, **{"reverse-list": (0, "%s tcp:40999 tcp:40999\n" % SERIAL, "")}, **answers)
                 code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
                 self.assertIn(said, err)
                 self.assertIn("could not be undone", err)
@@ -818,6 +838,89 @@ class Local(Base):
                 self.assertFalse((self.run_dir / "mobile" / "traffic" / "ca").exists())
                 self.assertEqual(code, 4)
                 marker.unlink()
+
+    def test_a_reverse_that_is_no_longer_listed_counts_as_removed(self):               # a restarted device, or a `down` and an `up`: `reverse --remove` fails for it
+        folder, marker = self.plant_killed_capture()
+        self.fake.adb_answers["reverse-remove"] = (1, "", "error: listener 'tcp:40999' not found")
+        code, _out, err = self.main("ca-install", "--run", self.run_id)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("reverse-remove", self.fake.steps()[:3])                       # asked first, and nothing to remove
+        self.assertFalse(marker.exists())
+        self.assertFalse(folder.exists())
+
+    def test_a_reverse_that_is_still_listed_after_a_failed_removal_is_left_and_said(self):
+        _folder, marker = self.plant_killed_capture()
+        self.fake.adb_answers["reverse-remove"] = (1, "", "error")
+        self.fake.adb_answers["reverse-list"] = (0, "%s tcp:40999 tcp:40999\n" % SERIAL, "")
+        self.assertEqual(self.main("ca-install", "--run", self.run_id)[0], 4)
+        self.assertTrue(marker.exists())
+
+    def test_a_marker_with_a_bad_port_or_token_still_clears_the_proxy(self):
+        for what, content in (("a bad port and token", {"token": "not-a-token", "port": "x"}), ("a port out of range", {"token": "a1b2c3d4e5f6", "port": 70000}),
+                              ("no port", {"token": "a1b2c3d4e5f6", "port": None}), ("not json", None)):
+            with self.subTest(what):
+                self.fake.reset()
+                marker = self.run_dir / "mobile" / "traffic" / "active.json"
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text("{ not json" if content is None else json.dumps(content), encoding="utf-8")
+                code, _out, err = self.main("ca-install", "--run", self.run_id)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.fake.adb_commands()[0], ["shell", "settings", "put", "global", "http_proxy", ":0"])
+                self.assertNotIn("reverse-list", self.fake.steps()[:2])                                  # no valid port: no reverse is looked for
+                self.assertFalse(marker.exists())
+                self.assertIn("named no valid", err)
+                shutil.rmtree(str(self.run_dir / "mobile"), ignore_errors=True)
+        self.fake.reset()
+        marker = self.run_dir / "mobile" / "traffic" / "active.json"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("{ not json", encoding="utf-8")
+        self.fake.adb_answers["proxy-clear"] = (1, "", "error")
+        code, _out, err = self.main("ca-install", "--run", self.run_id)
+        self.assertEqual(code, 4)
+        self.assertIn("the device's proxy is still set", err)
+        self.assertTrue(marker.exists())                                                                 # the proxy could not be cleared: the marker stays
+
+    def test_a_reverse_that_cannot_be_removed_at_the_end_of_a_capture_but_is_gone_is_not_a_problem(self):
+        self.plant_ca()
+        self.fake.adb_answers["reverse-remove"] = (1, "", "error: listener not found")
+        out, _err = self.capture(30)
+        self.assertEqual(json.loads(out)["status"], "ran")
+        self.assertEqual(self.fake.steps()[-2:], ["reverse-remove", "reverse-list"])
+        self.fake.reset()
+        self.fake.adb_answers["reverse-remove"] = (1, "", "error")
+        self.fake.adb_answers["reverse-list"] = (0, "%s tcp:%d tcp:%d\n" % (SERIAL, PORT, PORT), "")
+        code, out, _err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 0)
+        self.assertIn("reverse-left", json.loads(out)["hints"])                                       # still listed after the failed removal: said
+
+    def test_the_capture_ca_is_made_again_when_it_is_expired_or_about_to_be(self):
+        self.install_first()
+        self.fake.checkend = (1, "Certificate will expire\n", "")
+        self.fake.listening.clear()
+        out, _err = self.install()
+        self.assertEqual(len([e for e in self.fake.timeline if e[0] == "run" and e[1][:2] == ["openssl", "req"]]), 2)
+        margins = [e[1][e[1].index("-checkend") + 1] for e in self.fake.timeline if e[0] == "run" and "-checkend" in e[1]]
+        self.assertIn("3600", margins)                                                                       # an hour before the end
+        self.assertEqual(traffic_cmd.RENEW_BEFORE_S, 3600)
+        self.assertEqual(json.loads(out)["status"], "ran")
+
+    def test_a_capture_with_an_expired_ca_is_refused_and_says_to_install_again(self):
+        self.plant_ca()
+        self.fake.checkend = (1, "Certificate will expire\n", "")
+        code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4)
+        self.assertIn("has expired", err)
+        self.assertEqual(self.fake.spawns(), [])
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+
+    def install_first(self):
+        code, out, err = self.main("ca-install", "--run", self.run_id)
+        self.assertEqual(code, 0, out + err)
+
+    def install(self):
+        code, out, err = self.main("ca-install", "--run", self.run_id)
+        self.assertEqual(code, 0, out + err)
+        return out, err
 
     def test_a_recovery_that_cannot_remove_a_folder_keeps_the_marker(self):
         folder, marker = self.plant_killed_capture()

@@ -80,6 +80,7 @@ CA_PEM, CA_CERT = "mitmproxy-ca.pem", "mitmproxy-ca-cert.pem"     # the names mi
 ACTIVE_FILE = "active.json"
 HAR_FILE = "device.har"
 RAW_HAR = "raw.har"
+RENEW_BEFORE_S = 3600                    # a CA that ends within this many seconds is made again
 ASSETS = _HERE.parent / "assets"
 ADDON = ASSETS / "mitm" / "allowlist.py"
 CA_SCRIPT = ASSETS / "android" / "install-system-ca.sh"
@@ -229,18 +230,28 @@ _FRAGMENT_IN_TEXT = re.compile(r"#[^\s\"'<>]*")
 _USERINFO_IN_TEXT = re.compile(r"(//)[^/\s\"'<>@]*@")
 
 
+_TOKEN_SEGMENT = re.compile(r"(?<=[^/\s])/([A-Za-z0-9._~-]{24,})(?=$|[/?#\s\"'<>;,])")
+
+
+def _token_segment(found: "re.Match[str]") -> str:
+    """A long path segment of a link that mixes letters and digits, or is a JWT, is a token (`/reset/<token>`): it is not kept."""
+    segment = found.group(1)
+    token = segment.startswith("eyJ") or (any(c.isdigit() for c in segment) and any(c.isalpha() for c in segment))
+    return "/***" if token else found.group(0)
+
+
 def _links_cleaned(value: str) -> str:
-    """`value` with every query value, fragment and user-info that a link in it carries removed (the query's names stay): a `Location` of an OAuth redirect (`/cb?code=...`), a
+    """`value` with every query value, fragment and user-info that a link in it carries removed (the query's names stay), and every path segment that is a token: a `Location` of an OAuth redirect (`/cb?code=...`), a
     `Referer` or `Origin`, a `Link`, a `Refresh`, whatever the header is called, may be relative, and several links may stand in one value."""
     value = _FRAGMENT_IN_TEXT.sub("", _USERINFO_IN_TEXT.sub(r"\1", value))
-    return _QUERY_IN_TEXT.sub(lambda found: "?" + "&".join(name.partition("=")[0] + "=" for name in found.group(1).split("&") if name), value)
+    value = _QUERY_IN_TEXT.sub(lambda found: "?" + "&".join(name.partition("=")[0] + "=" for name in found.group(1).split("&") if name), value)
+    return _TOKEN_SEGMENT.sub(_token_segment, value)
 
 
 def _header_value(value: str) -> str:
-    """A header value as it is kept: a value that held a link is cleaned of what the link carried and is not masked again (`mask_text` reads `host:8443/cb?code=` as a secret-named
-    field and cuts the value for nothing: nothing it could find is left); any other value is masked by shape."""
-    cleaned = _links_cleaned(value)
-    return cleaned if cleaned != value else mask_text(value)
+    """A header value as it is kept: cleaned of what a link in it carries, then masked by shape, always in that order and both: a token in a path, or a `Bearer` credential in the
+    same value, is not a query value. A cleaned URL may lose more than it had to (`mask_text` cuts `host:8443/cb?code=` as if it were a secret field): that is accepted."""
+    return mask_text(_links_cleaned(value))
 
 
 def _headers(items: object) -> List[Dict[str, str]]:
@@ -318,13 +329,16 @@ def store_har(root: Path, run_dir: Path, har: dict) -> Path:
 
 def make_ca(run_dir: Path, environ: Mapping[str, str]) -> Tuple[Path, str]:
     """`(the folder of the run's CA, the file name the system store gives it)`. The CA is made once per run (a later call reuses it, so a capture after a second `ca-install`
-    still signs with the certificate the device trusts; `device.py down` and `recover` delete it, so the key does not outlive the device): `openssl req` writes a certificate good for a day and its key, and the two are joined into the file mitmproxy
-    loads as its own authority. The name is `<subject_hash_old>.0`. Problem when openssl cannot do it."""
+    still signs with the certificate the device trusts; `device.py down` and `recover` delete it, so the key does not outlive the device; one that is expired or ends within an hour is made again): `openssl req` writes a
+    certificate good for a day and its key, and the two are joined into the file mitmproxy loads as its own authority. The name is `<subject_hash_old>.0`. Problem when openssl cannot do it."""
     folder = run_dir.joinpath(*FOLDER, CA_FOLDER)
     os.makedirs(str(folder), mode=0o700, exist_ok=True)
     os.chmod(str(folder), 0o700)
     env = kvm.ssh_env(environ)
     cert = folder / CA_CERT
+    if (folder / CA_PEM).is_file() and cert.is_file() and not authority_valid(cert, environ, RENEW_BEFORE_S):
+        for stale in (folder / CA_PEM, cert):                              # expired, or about to: a new one (and `ca-install` puts it on the device)
+            os.unlink(str(stale))
     if not (folder / CA_PEM).is_file() or not cert.is_file():
         key = folder / "key.pem"
         argv = ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "1", "-subj", "/CN=deep-qa proxy CA",
@@ -339,6 +353,12 @@ def make_ca(run_dir: Path, environ: Mapping[str, str]) -> Tuple[Path, str]:
     if code != 0 or HASH_RE.fullmatch(name) is None:
         raise Problem("openssl could not name the CA's certificate (exit %d)" % code)
     return folder, name + ".0"
+
+
+def authority_valid(cert: Path, environ: Mapping[str, str], margin: int) -> bool:
+    """Whether the CA's certificate is still good `margin` seconds from now (`openssl x509 -checkend`; exit 0 is yes). An answer that cannot be had counts as no."""
+    code, _out, _err = kvm.run(["openssl", "x509", "-checkend", "%d" % margin, "-noout", "-in", str(cert)], kvm.ssh_env(environ), OPENSSL_TIMEOUT_S)
+    return code == 0
 
 
 def _write_private(path: Path, data: bytes) -> None:
@@ -550,6 +570,22 @@ class Ctx:
         argv = adbtool.guarded(self.root, self.run_id, self.dev, args, timeout=timeout)
         return kvm.run(argv, kvm.local_env(self.lock, self.environ), timeout)
 
+    def reverse_present(self, port: int) -> Optional[bool]:
+        """Whether the device lists a reverse of `tcp:<port>` (`adb reverse --list`, which the guard reads as `mutate` like every `reverse`); None when it cannot say."""
+        code, out, _err = self.adb(["reverse", "--list"], ADB_TIMEOUT_S)
+        if code != 0:
+            return None
+        return any(len(words) >= 3 and words[1] == "tcp:%d" % port for words in (line.split() for line in out.splitlines()))
+
+    def remove_reverse(self, port: int, listed_first: bool = False) -> None:
+        """Take the reverse of `port` away. A listener that is already gone (a restarted device, a `down` and an `up`) counts as removed: `adb reverse --remove` fails for it.
+        Problem when it is still there, or cannot be told to be gone."""
+        if listed_first and self.reverse_present(port) is False:
+            return
+        code, _out, err = self.adb(["reverse", "--remove", "tcp:%d" % port], ADB_TIMEOUT_S)
+        if code != 0 and self.reverse_present(port) is not False:
+            raise Problem("removing the reverse failed (exit %d)%s" % (code, _guard_tail(code, err)))
+
     def dry(self, args: Sequence[str], timeout: float) -> List[str]:
         return adbtool.guarded(self.root, self.run_id, self.dev, args, timeout=timeout)
 
@@ -650,6 +686,8 @@ class Session:
         authority = c.traffic_dir() / CA_FOLDER / CA_PEM
         if not authority.is_file():
             raise Stop(4, "this run has no CA: run traffic_cmd.py ca-install first")
+        if not authority_valid(authority.with_name(CA_CERT), c.environ, 0):
+            raise Stop(4, "the run's CA has expired (it is good for a day): run traffic_cmd.py ca-install again")
         site = self.site
         mitmdump = site.mitmdump_path()
         site.preflight()
@@ -719,7 +757,7 @@ class Session:
                        lambda: self._step("clearing the device's proxy", ["shell", "settings", "put", "global", "http_proxy", ":0"]))
         if self.reversed:
             self._undo("the reverse of the proxy's port could not be removed", "reverse-left",
-                       lambda: self._step("removing the reverse", ["reverse", "--remove", "tcp:%d" % self.port]))
+                       lambda: self.ctx.remove_reverse(self.port))                                  # type: ignore[arg-type]
         if self.pid is not None:
             self._undo("the proxy could not be stopped", "proxy-still-running", self._stop_proxy)
         if fetch and self.site.made:
@@ -757,27 +795,35 @@ class Session:
 
 def recover(ctx: Ctx) -> None:
     """Undo what a capture that was killed without cleaning up left: the device's proxy, the reverse, the private folders, and the run's CA (a killed capture may have left its
-    key in a folder that could not be removed, so the next `ca-install` makes a new one). A marker names them; nothing else is touched. Every result is checked: unless the
-    device is restored and both folders are gone, the marker stays and stderr says what is left, so that the next command tries again."""
+    key in a folder that could not be removed, so the next `ca-install` makes a new one). A marker names them; nothing else is touched. The device's proxy is cleared whatever the
+    marker holds, also when its port or token is not valid (it names no reverse and no folder then, and says so). A reverse that is no longer listed counts as removed. Every result is
+    checked: unless the device is restored and nothing is left, the marker stays, and the command that called this stops (Stop 4) naming what is left: a new session would overwrite
+    the marker and lose what it names. By hand: clear the proxy on the device
+    (`settings put global http_proxy :0`) and delete `runs/<run>/mobile/traffic/active.json`."""
     marker = ctx.traffic_dir() / ACTIVE_FILE
+    if not os.path.lexists(str(marker)):
+        return
     try:
         data = common.read_json(marker, None)
     except ValueError:
         data = None
-    if not isinstance(data, dict):
-        return
+    data = data if isinstance(data, dict) else {}
     token, port = data.get("token"), data.get("port")
+    token = token if isinstance(token, str) and TOKEN_RE.fullmatch(token) else None
+    port = port if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 else None
     left: List[str] = []
-    if isinstance(token, str) and TOKEN_RE.fullmatch(token):
-        if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536:
-            for what, args in (("the device's proxy is still set", ["shell", "settings", "put", "global", "http_proxy", ":0"]),
-                               ("the reverse of the proxy's port is still there", ["reverse", "--remove", "tcp:%d" % port])):
-                try:
-                    code = ctx.adb(args, ADB_TIMEOUT_S)[0]
-                except Stop:
-                    code = 1
-                if code != 0:
-                    left.append(what)
+    try:
+        cleared = ctx.adb(["shell", "settings", "put", "global", "http_proxy", ":0"], ADB_TIMEOUT_S)[0] == 0
+    except Stop:
+        cleared = False
+    if not cleared:
+        left.append("the device's proxy is still set")
+    if port is not None:
+        try:
+            ctx.remove_reverse(port, listed_first=True)
+        except (Problem, Stop):
+            left.append("the reverse of the proxy's port is still there")
+    if token is not None:
         site = Site(ctx.dev, ctx.root, ctx.run_id, ctx.lock, ctx.environ, token)
         found = sorted(Path(tempfile.gettempdir()).glob("deep-qa-traffic-%s-*" % token))
         site.local_dir = found[0] if found else None
@@ -785,12 +831,26 @@ def recover(ctx: Ctx) -> None:
     if not devstate.forget_authority(ctx.root, ctx.run_id):
         left.append("the CA of the run could not be removed")
     if left:
-        raise Stop(4, "a capture that was killed left something that could not be undone: %s; fix it and run the command again" % "; ".join(left))
-    cmdkit.warn("a capture that was killed was cleaned up, and the run's CA was removed: run traffic_cmd.py ca-install again")
+        raise Stop(4, "a capture that was killed left something that could not be undone: %s; fix it and run the command again (by hand: clear the proxy on the device and delete "
+                      "mobile/traffic/active.json of the run)" % "; ".join(left))
+    unknown = "" if token is not None and port is not None else " (its marker named no valid %s)" % ("port or token" if token is None and port is None else "token" if token is None else "port")
+    cmdkit.warn("a capture that was killed was cleaned up%s, and the run's CA was removed: run traffic_cmd.py ca-install again" % unknown)
     try:
         os.unlink(str(marker))
     except OSError:
         pass
+
+
+def recover_run(root: Path, run_id: str, environ: Mapping[str, str]) -> None:
+    """`recover` for a command that has no scope to read (`device.py down`): the run's device, and what a killed capture left, if it left a marker."""
+    run_dir = cmdkit.need_run(root, run_id)
+    try:
+        dev = devstate.load(root, run_id)
+    except DeviceStateError as exc:
+        raise Stop(5, str(exc))
+    if dev is None:
+        return
+    recover(Ctx(root, run_id, run_dir, dev, cmdkit.lock_or_stop(), environ, None))
 
 
 # ---------------------------------------------------------------- capture

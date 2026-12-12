@@ -186,11 +186,12 @@ def _up_remote(args, root: Path, environ, lock: dict, app: str, ports: List[int]
         kvm.wait_booted(lambda: kvm.remote_booted(host, lock, environ), "the host")
         tunnel = kvm.start_tunnel(host, ports, environ)
         kvm.check_reverse_listeners(host, ports, lock, environ)
+        dev = Device("remote-kvm", kvm.SERIAL, args.api, kvm.ADB_PORT, app, host.source, host.lease_id, [tunnel], pid, None, ports, False, adb_started)
+        _clear_stale(root, args.run, dev, env)
         kvm.reverse_ports(ports, env)
         state = kvm.adb_state(env)
         if state != "device":
             raise Stop(4, "the device is not online through the tunnel (adb state %s)" % state)
-        dev = Device("remote-kvm", kvm.SERIAL, args.api, kvm.ADB_PORT, app, host.source, host.lease_id, [tunnel], pid, None, ports, False, adb_started)
         if args.save_snapshot:
             dev.snapshot = _save_snapshot(env, dev.serial)
         devstate.save(root, args.run, dev)
@@ -216,8 +217,9 @@ def _up_local(args, root: Path, environ, lock: dict, app: str, ports: List[int],
         adb_started = kvm.local_start_adb(env)
         pid = kvm.local_spawn_emulator(env, work / "emulator.log")
         kvm.wait_booted(lambda: kvm.local_booted(env), "this machine")
-        kvm.reverse_ports(ports, env)
         dev = Device("local-kvm", kvm.SERIAL, args.api, kvm.ADB_PORT, app, None, None, [], pid, None, ports, False, adb_started)
+        _clear_stale(root, args.run, dev, env)
+        kvm.reverse_ports(ports, env)
         if args.save_snapshot:
             dev.snapshot = _save_snapshot(env, dev.serial)
         devstate.save(root, args.run, dev)
@@ -227,6 +229,15 @@ def _up_local(args, root: Path, environ, lock: dict, app: str, ports: List[int],
         raise
     _note(root, args.run, "up", dev)
     return _report(dev)
+
+
+def _clear_stale(root: Path, run_id: str, dev: Device, env: Mapping[str, str]) -> None:
+    """Right after the boot, before the run's own reverses: no proxy and no reverse that a persisted AVD kept from an earlier run (guarded adb commands, class `mutate`). Stop 4 when
+    the device does not take them away: a capture would otherwise go through a proxy that is not its own."""
+    for args in (["shell", "settings", "put", "global", "http_proxy", ":0"], ["reverse", "--remove-all"]):
+        code, _out, _err = kvm.run(adbtool.guarded(root, run_id, dev, args, timeout=APP_TIMEOUT_S), env, APP_TIMEOUT_S)
+        if code != 0:
+            raise Stop(4, "the device kept a setting of an earlier run that could not be cleared (%s, exit %d)" % (" ".join(args[:3]), code))
 
 
 def _save_snapshot(env: Mapping[str, str], serial: str) -> bool:
@@ -251,6 +262,9 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     lock = cmdkit.lock_or_stop()
     problems: List[str] = []
     stopped = True
+    if os.path.lexists(str(paths.run_dir(root, args.run).joinpath(*devstate.MARKER_PARTS))):
+        import traffic_cmd                                                   # a capture that was killed: the device's proxy, the reverse, both sides' folders and the CA, while the device is up
+        traffic_cmd.recover_run(root, args.run, environ)                      # Stop 4 keeps the record, so that `down` can be run again
     if not devstate.forget_authority(root, args.run):                       # the CA of the traffic capture lives as long as the device that trusts it
         problems.append("the capture's CA could not be removed")
     if dev.backend == "remote-kvm":
