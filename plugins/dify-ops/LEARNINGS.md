@@ -1,5 +1,12 @@
 # LEARNINGS
 
+## 2026-12-11 — refresh: Align with Dify 1.21.0 (fail-closed agent token, `<h2>` release headings)
+
+**Problem:** The plugin was aligned with 1.20.0. Since then: the agent control plane fails closed, so an empty `DIFY_AGENT_API_TOKEN` makes `agent_backend` answer HTTP 503 (under Compose a blank value falls back to the development token, which a production install must replace); the plugin daemon moved to `0.6.17-local`; a new opt-in `worker_external_agents` service (profile `external-agents`) exists; the bundled nginx forwards two new `/.well-known/oauth-*` routes that a custom proxy must add; `NEXT_PUBLIC_ENABLE_AGENT_V2_IN_CHATFLOW` was removed; `flask export-app-messages` became `flask export-app-logs`; MySQL is pinned to `READ COMMITTED`; the release notes of 1.21.0 use HTML `<h2>` headings and a new "Breaking Changes" section, so the extraction in `update` printed nothing for them.
+**Fix:** `dify-docker-architecture` follows 1.21.x (daemon tag, the external-agents worker row, the token behaviour, the proxy routes); `env-sync` checks `DIFY_AGENT_API_TOKEN` and the removed Chatflow flag; `update-workflow` gained the 1.21.0 upgrade notes (including draining RAG pipeline queues before replacing workers); `update` checks the token and its release-note filter now matches `<h2>` headings and "Breaking Changes"; `status` warns on a missing token. `[upstream]` pinned to 1.21.0. Weaviate (`1.39.13`), Compose >= 2.35.0, `.env.example` and `dify-env-sync.sh` are unchanged since 1.20.0.
+**Source:** github.com/langgenius/dify release 1.21.0 and a diff of `docker/` between tags 1.20.0 and 1.21.0 (2026-12-11).
+**Severity:** Major
+
 ## 2026-11-24 — dify-docker-architecture, env-sync: Add the new 1.18.0 and 1.20.0 features
 
 **Problem:** The refresh to 1.20.0 left three features of the service unreferenced: the opt-in KnowledgeFS integration (1.18.0), the forwarded-header and trusted real-IP setup for installs behind a load balancer (1.18.0), and knowledge-file malware scanning (1.20.0).
