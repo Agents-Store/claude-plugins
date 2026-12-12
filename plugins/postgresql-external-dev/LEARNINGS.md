@@ -30,3 +30,11 @@
 **Root cause:** The text carried dated upstream facts (support windows, UI labels, current versions) with no later check.
 **Severity:** Minor
 **Sources:** mcp-toolbox release notes v1.14.0 to v1.18.0 and `internal/prebuiltconfigs/tools/postgres.yaml`; PostgREST release notes 16.4 to 16.6; NocoDB release notes 2026.10.0 to 2026.11.0 and docs pages Sync with Data Source, Connect to a Data Source, Project Trash; PostgreSQL versioning policy page and the CVE-2026-14669 security page.
+
+## 2026-12-12 — refresh: Toolbox 1.20.0, PostgREST 16.8
+
+**Problem:** The version notes stopped at Toolbox 1.18.0 and PostgREST 16.6. Two behaviour changes since then were missing: `list_autovacuum_configurations` returned no rows on PostgreSQL 18 and later until Toolbox 1.19.0, and PostgREST 16.8 changed what `in.("")` matches (the empty string instead of nothing). PostgREST 16.7 also removed the similar-table-name `hint` from the `PGRST205` error.
+**Fix:** Added the three notes to `postgres-mcp-tools` and `postgrest-api` and moved the alignment pins. The prebuilt `postgres` config of Toolbox 1.20.0 still lists the same 29 tools. The PostgREST curl recipes were not re-run.
+**Root cause:** Upstream releases after the last review.
+**Severity:** Minor
+**Sources:** mcp-toolbox release notes v1.19.0 and v1.20.0, pull request 4449, `internal/prebuiltconfigs/tools/postgres.yaml` at v1.20.0; PostgREST release notes v16.7 and v16.8, pull request 5451.
