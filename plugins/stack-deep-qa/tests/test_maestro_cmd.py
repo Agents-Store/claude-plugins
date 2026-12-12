@@ -568,7 +568,7 @@ class DeepLinks(Base):
 
     def test_a_scheme_no_filter_declares_is_refused(self):
         self.import_manifest()
-        for link in ("othershop://orders", "demoshop2://orders", "demo://orders", "demoshop-pay://x", "ftp://shop.example.test/x", "ws://shop.example.test"):
+        for link in ("othershop://orders", "demoshop2://orders", "demo://orders", "demoshop-pay://x", "ws://shop.example.test"):
             self.refused(link, "deep-link")
 
     def test_a_host_the_filter_does_not_name_is_refused(self):
@@ -609,6 +609,22 @@ class DeepLinks(Base):
         self.import_manifest(android_manifest().replace("com.example.shop", OTHER))
         self.refused("demoshop://orders", "import-android-manifest")
         self.assertEqual(app_model.deep_links(app_model.load(self.root), OTHER)[0][0], "demopay")
+
+    def test_http_https_and_ftp_are_judged_by_the_scope_only_whatever_a_filter_declares(self):
+        self.import_manifest(small_manifest('<activity android:name=".A" android:exported="true"><intent-filter><action android:name="android.intent.action.VIEW"/>'
+                                            '<data android:scheme="https"/><data android:scheme="http"/><data android:scheme="ftp"/></intent-filter></activity>'))
+        self.assertEqual(app_model.deep_links(app_model.load(self.root), APP), [("ftp", None), ("http", None), ("https", None)])        # host-less web filters are recorded
+        for link in ("https:evil.example.org", "HTTPS:evil.example.org", "https:shop.example.test", "https:/shop.example.test/cart", "http:evil.example.org", "Http:shop.example.test/x",
+                     "ftp:evil.example.org", "FTP:shop.example.test", "https:", "https:\\evil.example.org"):
+            self.refused(link, "//")
+        for link in ("https://evil.example.org/x", "HTTPS://evil.example.org/x", "http://evil.example.org", "ftp://evil.example.org/x", "Https://shop.example.org.evil.example.test/"):
+            self.refused(link, "scope")                                                       # the well-formed ones go to the scope, which does not know the host
+        self.refused("ftp://shop.example.test/x", "scope")                                     # even a scope host: the scope cannot judge an ftp link
+        for link in ("https://shop.example.test/cart", "HTTPS://shop.example.test/cart", "http://shop.example.test/"):
+            self.assertEqual(self.link(link).name, "login", link)                              # and a scope host is allowed as before
+        self.fake.docs["login.yaml"] = flow_docs(commands=[{"openLink": "https:evil.example.org"}])
+        with self.assertRaises(Refused):                                                       # `_deep_link` itself never takes a web scheme
+            maestro_cmd._deep_link("https:evil.example.org", self.context())
 
     def test_only_the_manifest_of_the_scope_apps_own_package_gives_deep_links(self):
         self.import_manifest()

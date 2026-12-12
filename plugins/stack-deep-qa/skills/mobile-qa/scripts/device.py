@@ -10,7 +10,8 @@ device reaches nothing else of this machine and never uses the emulator's host a
 What starts, forwards or stops the device is the run's infrastructure and is not wrapped; `shell`, `dump`, `screenshot` and `reset`
 touch the app and every one of their commands is `qa_guard.py run --target app:<package> --surface android --class <class> -- adb -s
 <serial> ...` (`adbtool.guarded`). `--dry-run` prints those commands and runs none. `shell` allows `observe` commands only. `dump --screen NAME` hands the hierarchy to `app_model.import_hierarchy`
-(a function call) and prints the counts instead of the dump: the page `android:/NAME` keeps resource ids, classes and flags, never a `text` or `content-desc`.
+(a function call) and prints the counts instead of the dump: the page `android:/NAME` keeps resource ids, classes and flags, never a `text` or `content-desc`, and the
+dump file is deleted after a successful import. A dump that is kept is masked by the scope's secret values before it gets its name.
 
 The host is never shown: not in a message, a file (the tunnel's ssh output goes nowhere, and the known-hosts file of the run holds hashed names) or
 the ledger. Exit codes: 0 ok, 2 usage, 4 refused or unavailable, 5 bad state, 124-127 as the guard reports them. A serial in `device.json` that is not
@@ -367,6 +368,15 @@ def _run_steps(root: Path, args: argparse.Namespace, dev: Device, steps: List[Li
     return 0
 
 
+def _mask_pulled(temp: Path, root: Path, what: str) -> None:
+    """Mask the role and target secret values of the scope in a file that was just pulled, in place (`secrets_scrub.scrub_file`, as the importers' raw
+    output is). A file that cannot be masked is removed, and then the dump is refused: it must never land holding a value."""
+    outcome, _why = secrets_scrub.scrub_file(temp, root)
+    if outcome in ("removed", "failed"):
+        _discard(temp)
+        raise Stop(4, "the %s held a secret value that could not be masked, so it was not kept" % what)
+
+
 def _import_screen(root: Path, text: str, screen: str) -> None:
     """Hand the dump's text to the app model (`app_model.import_hierarchy`, a function call, never a shell-out) and print what it counted: the importer keeps
     resource ids, classes and flags, never a `text` or `content-desc`, so the hierarchy itself is not printed."""
@@ -398,6 +408,7 @@ def cmd_dump(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         code = _run_steps(root, args, dev, steps, environ)
         if code != 0:
             return code
+        _mask_pulled(temp, root, "view hierarchy")                  # before it gets its name: the role values typed on the screen never land on disk
         if not _adopt(temp, local):
             raise Stop(4, "the pull left no file: the view hierarchy was not dumped")
     finally:
@@ -408,6 +419,7 @@ def cmd_dump(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         raise Stop(4, "the dump could not be read back (a link or a missing file at its place)")
     if args.screen is not None:
         _import_screen(root, text, args.screen)
+        _discard(local)                                              # the model has what it keeps; the dump itself is not left behind
         return 0
     sys.stdout.write(_scrub(text, root))
     return 0

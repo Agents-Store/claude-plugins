@@ -108,6 +108,7 @@ _VAR_REFERENCE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 _DRIVER_FAILURE = re.compile(r"driver\b.{0,60}\bdid not start|failed to start\b.{0,40}\bdriver|unable to launch\b.{0,40}\bdriver", re.I | re.S)
 _SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*):", re.ASCII)
 REFUSED_SCHEMES = frozenset(("intent", "market", "tel", "sms", "mailto", "file", "content", "javascript"))      # they leave the app or run code: no manifest makes them a deep link
+WEB_SCHEMES = ("http", "https", "ftp")        # judged by the scope's hosts and by nothing else, spelled with `://` in any case: never a deep link, whatever a manifest declares
 _FLOW_SUFFIXES = (".yaml", ".yml")
 _CONFIG_NAMES = ("config.yaml", "config.yml")
 
@@ -192,6 +193,8 @@ def _deep_link(link: str, ctx: Context) -> None:
     if found is None or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in link):
         raise Refused("openLink takes a link that starts with a scheme and a colon, with no space or control character in it")
     scheme = found.group(1).lower()
+    if scheme in WEB_SCHEMES:                       # `_open_link` sends a well-formed web link to the scope; this is what is left, and no filter takes it
+        raise Refused("openLink to a %s link needs %s://, and is then judged by the scope's hosts, never by a manifest's filter" % (scheme, scheme))
     if scheme in REFUSED_SCHEMES:
         raise Refused("openLink to a %s: link is never allowed: that scheme leaves the app or runs code, whatever the manifest declares" % scheme)
     try:
@@ -214,9 +217,12 @@ def _open_link(argument: object, ctx: Context) -> None:
         raise Refused("openLink takes a link")
     if "${" in link:
         raise Refused("openLink takes a link with no variable in it")
-    if not link.lower().startswith(("http://", "https://")):
+    web = _SCHEME.match(link)
+    if web is None or web.group(1).lower() not in WEB_SCHEMES:
         _deep_link(link, ctx)
         return
+    if not link[web.end():].startswith("//"):              # `https:host` has no authority: the scope cannot judge it, and nothing else may
+        raise Refused("openLink takes %s://host/..., with the two slashes: a link without them cannot be judged against the scope" % web.group(1).lower())
     try:
         found = match_targets(ctx.scope, link)
     except TargetError:

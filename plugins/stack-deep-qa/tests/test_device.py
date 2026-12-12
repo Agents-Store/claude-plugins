@@ -1209,6 +1209,11 @@ class LocalCleanup(Base):
         kvm.check_adb(LOCK, env)                                                          # the fake answers `adb version` with the pinned revision: PATH adb is accepted
 
 
+def app_model_nodes(root):
+    import app_model
+    return app_model.load(root)["nodes"]
+
+
 class Evidence(Base):
     def setUp(self):
         super().setUp()
@@ -1263,6 +1268,69 @@ class Evidence(Base):
         stored = (self.root / ".deep-qa/app-model.json").read_text()
         for value in ("alice-demo-user-name", "Pw-demo-ZZ-4471-secret", "Welcome back", "Sign in"):
             self.assertNotIn(value, stored + out + err)
+
+    # ---- a dump holds what was typed on the screen: masked by value before it lands, and not kept after an import
+
+    TYPED = ("alice-demo-user-name", "Pw-demo-ZZ-4471-secret")
+
+    def with_role(self):
+        scope = self.root / ".deep-qa/scope.yml"
+        scope.write_text(SCOPE.replace("roles: []", "roles:\n  - name: alice\n    username: ${DEEP_QA_ALICE_USER}\n    password: ${DEEP_QA_ALICE_PASSWORD}"))
+        patch = mock.patch.dict(os.environ, {"DEEP_QA_ALICE_USER": self.TYPED[0], "DEEP_QA_ALICE_PASSWORD": self.TYPED[1]})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.fake.pull_bytes = (FIXTURES / "android/uiautomator-dump.xml").read_bytes()
+        self.assertTrue(all(value.encode() in self.fake.pull_bytes for value in self.TYPED))
+        return paths_run(self.root, self.run_id) / "evidence/android"
+
+    def test_a_dump_is_masked_by_the_scope_values_before_it_gets_its_name(self):
+        folder = self.with_role()
+        at_adoption = []
+        real = device._adopt
+
+        def spy(temp, final):
+            at_adoption.append(Path(temp).read_bytes())
+            return real(temp, final)
+        with mock.patch.object(device, "_adopt", spy):
+            code, out, err = self.main("dump", "--run", self.run_id)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(at_adoption), 1)
+        for value in self.TYPED:
+            self.assertNotIn(value.encode(), at_adoption[0])                                  # masked on the temporary name already
+            self.assertNotIn(value, out + err)
+            self.assertNotIn(value.encode(), (folder / "ui-dump.xml").read_bytes())
+        self.assertIn("com.example.shop:id/username", (folder / "ui-dump.xml").read_text())      # only the values went, the structure stays
+        self.assertEqual(list(folder.glob(".*.tmp")), [])
+
+    def test_dump_with_a_screen_leaves_no_raw_file_after_a_successful_import(self):
+        folder = self.with_role()
+        code, out, err = self.main("dump", "--run", self.run_id, "--screen", "Login")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), {"added": 2, "updated": 0, "skipped": 0})
+        self.assertFalse((folder / "ui-dump.xml").exists())
+        self.assertEqual(list(folder.glob("*")) + list(folder.glob(".*")), [])
+        remote = self.guarded_steps()[0][-1]
+        self.assertIn(["adb", "-s", SERIAL, "shell", "rm", "-f", remote], [e[1] for e in self.fake.timeline if e[0] == "run"])
+        self.assertIn("android:/Login", app_model_nodes(self.root))
+
+    def test_a_failed_import_removes_the_device_file_and_leaves_only_a_masked_local_dump(self):
+        folder = self.with_role()
+        self.fake.pull_bytes = b'<!DOCTYPE hierarchy [<!ENTITY a "b">]><hierarchy><node text="Pw-demo-ZZ-4471-secret"/></hierarchy>'
+        code, out, err = self.main("dump", "--run", self.run_id, "--screen", "Login")
+        self.assertEqual(code, 5, err)
+        self.assertTrue([e for e in self.fake.timeline if e[0] == "run" and e[1][3:6] == ["shell", "rm", "-f"]])
+        kept = (folder / "ui-dump.xml").read_bytes()
+        self.assertNotIn(self.TYPED[1].encode(), kept)
+        self.assertIn(b"hierarchy", kept)
+
+    def test_a_dump_that_cannot_be_masked_is_not_kept(self):
+        folder = self.with_role()
+        with mock.patch.object(device.secrets_scrub, "scrub_file", return_value=("removed", "could not be rewritten")):
+            code, _out, err = self.main("dump", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("could not be masked", err)
+        self.assertFalse((folder / "ui-dump.xml").exists())
+        self.assertTrue([e for e in self.fake.timeline if e[0] == "run" and e[1][3:6] == ["shell", "rm", "-f"]])
 
     def test_dump_with_a_screen_judges_the_name_before_it_touches_the_device(self):
         for screen in ("", "../x", "a b", "1x", "Login#form"):

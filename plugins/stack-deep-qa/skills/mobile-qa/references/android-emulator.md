@@ -57,7 +57,9 @@ the guarded `adb pull` into a random temporary name in `runs/<run>/evidence/andr
 never written through) and read the dump back without following links; a pull that left nothing, or a read that fails, is exit 4 and remove the device file afterwards with a plain `adb shell rm -f` that is not guarded, because the file is the wrapper's own.
 
 `dump --screen NAME` hands what it read back to `app_model.import_hierarchy` (a function call) and prints the counts instead of the dump: the model keeps the
-resource ids, classes and flags of the screen and never a `text` or a `content-desc`. The dump itself stays in `evidence/android/ui-dump.xml`.
+resource ids, classes and flags of the screen and never a `text` or a `content-desc`, and deletes `evidence/android/ui-dump.xml` after a successful import (after a failed
+one it stays). A dump that is kept, with or without `--screen`, is masked by value with the scope's role and target secrets before it gets its name; one that cannot be
+masked is removed and the command exits 4.
 
 ## Stopping
 

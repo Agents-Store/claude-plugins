@@ -40,7 +40,8 @@ refuses everything outside this list.
   screenshots to a cloud), an `appId` of another app in `launchApp`, `stopApp`, `killApp` or `clearState`, an `openLink` that is neither an http(s) URL of a scope
   target nor a deep link of the app's own manifest (a custom scheme that a deep-link intent filter of the scope's app declares, and that filter's host where
   it names one, from the manifest `app_model.py import-android-manifest` put in the app model; with no manifest imported a custom scheme is refused, and
-  `intent:`, `market:`, `tel:`, `sms:`, `mailto:`, `file:`, `content:` and `javascript:` are always refused), a `takeScreenshot` that names a path, a `when` or `while` condition with a
+  `intent:`, `market:`, `tel:`, `sms:`, `mailto:`, `file:`, `content:` and `javascript:` are always refused, and so is any `http`, `https` or `ftp` link that is not
+  written `scheme://host` or that the scope does not cover, whatever a filter declares), a `takeScreenshot` that names a path, a `when` or `while` condition with a
   `true:` expression, and a folder with a `config.yaml`.
 - `runFlow` (or `file:` of `repeat` and `retry`) names a plain relative `.yaml` or `.yml` file inside the folder of the flow, links followed. That file is read and judged
   like the flow itself, and so are the files it runs, up to 50 files and 2000 commands.

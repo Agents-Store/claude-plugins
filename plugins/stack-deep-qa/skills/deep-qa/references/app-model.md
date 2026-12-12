@@ -102,8 +102,8 @@ filter names a host, that host). Without an imported manifest of the scope's app
 flags (`checkable`, `checked`, `clickable`, `enabled`, `focusable`, `focused`, `long-clickable`, `password`, `scrollable`, `selected`, those that are true).
 `text` and `content-desc` are dropped everywhere: they can hold what a user typed, a role's values among them. The page lists at most 300 elements that have a
 resource id; the form lists the editable fields (a class ending in `EditText`, or `AutoCompleteTextView`) with their id, class and `password`, and its risk
-holds `auth` when one is a password field. The same screen seen again replaces the page's elements. The raw dump that `device.py dump` pulls stays in
-`evidence/android/ui-dump.xml` as it always did: it is evidence, and it holds the screen's texts.
+holds `auth` when one is a password field. The same screen seen again replaces the page's elements. `device.py dump --screen` deletes the dump it pulled after a successful import; a dump that is kept
+(`evidence/android/ui-dump.xml`) holds the screen's texts with the scope's role and target secret values masked.
 
 **React Navigation** (the rule above) gives the screen names of a React Native app.
 
