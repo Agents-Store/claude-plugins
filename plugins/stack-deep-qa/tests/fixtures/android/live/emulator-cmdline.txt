@@ -1,2 +1,3 @@
+# excerpt of `pgrep -a` on the leased machine, paths shortened; the second line is the probe itself
 7752 /qemu-system-x86_64-headless -avd deepqa -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -accel on -port 5554
 8966 bash -c pgrep -a -u "$(id -un)" -f 'avd deepqa' | head -3

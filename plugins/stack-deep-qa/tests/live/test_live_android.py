@@ -35,6 +35,7 @@ import lease_harness as lh  # noqa: E402
 from helpers import APIQA, DEEPQA, FIXTURES, MOBQA  # noqa: E402
 
 import adbtool  # noqa: E402
+import build_app  # noqa: E402
 import devstate  # noqa: E402
 import kvm  # noqa: E402
 import lease  # noqa: E402
@@ -58,6 +59,7 @@ ROLE_MATRIX = APIQA / "role_matrix.py"
 SERIAL = kvm.SERIAL
 APP_A, APP_B = "app-a", "app-b"
 ROLE = "shopper"
+THIRD_PARTY = "https://example.org"          # the one https host the scope lets the proxy reach: the CA's trust is asked of it
 DEFAULT_API = devstate.APIS[0]
 UP_TIMEOUT_S = 1500.0
 TOOLS_NEEDED = ("android-sdk", "temurin-jdk", "maestro", "jadx", "mobsfscan", "mobsf", "yq", "python-slim", "debian-slim", "node", "mitmproxy2swagger")
@@ -105,6 +107,15 @@ name: balance
 """
 
 
+def excerpt(text: str, pattern: str, before: int = 2, after: int = 12) -> str:
+    """The lines around the first line that matches `pattern` (a recording is an excerpt of the device's log, never the whole of it)."""
+    lines = text.splitlines()
+    for number, line in enumerate(lines):
+        if re.search(pattern, line):
+            return "\n".join(lines[max(0, number - before):number + after + 1]) + "\n"
+    return ""
+
+
 def tail(text: str, n: int = 700) -> str:
     return (text or "").strip()[-n:]
 
@@ -121,29 +132,19 @@ class AndroidLive(unittest.TestCase):
         cls.pins = apps.targets()
         cls.A, cls.B = cls.pins["app_a"], cls.pins["app_b"]
         cls.answers = {}
-        cls.session = lh.leased(cls, apps=[(APP_A, cls.A["package"]), (APP_B, cls.B["package"])])
+        cls.session = lh.leased(cls, apps=[(APP_A, cls.A["package"]), (APP_B, cls.B["package"])], third_party=[THIRD_PARTY])
         live = cls.session
         cls.root = live.root
         cls.run_id = live.run_id
         cls.work = Path(tempfile.mkdtemp(prefix="deep-qa-android-dl-"))
         cls.addClassCleanup(shutil.rmtree, str(cls.work), True)
+        cls.addClassCleanup(cls.save_answers)                  # LIFO: first the answers are written, then the device and the sandbox stop, then the machine goes
         cls.addClassCleanup(cls.local_cleanup)                 # registered after the machine's cleanup, so it runs first: the device and the sandbox stop, then the machine goes
         cls.need_tools()
         live.environ.update(cls.accounts_env())
         cls.prepare_apps()
         cls.sandbox_up()
         if os.environ.get("DEEP_QA_LIVE_LOCAL_ONLY") == "1":          # development: the free half only, to try the pieces that need no machine
-            return
-        if live.attached:
-            cls.answers.update(live.extras.get("answers", {}))
-            if "ours" not in cls.answers:
-                cls.answers["ours"] = live.verify_ours()
-            if not live.record().get("prepared_at"):                          # ordered by an earlier run of this development session, never prepared
-                started = time.monotonic()
-                cls.answers["prepare"] = live.prepare()
-                cls.answers["prepare_s"] = round(time.monotonic() - started, 1)
-            live.extras["answers"] = cls.answers
-            lh.save_keep(live)
             return
         created = live.create(int(os.environ.get(lh.TTL_VAR) or lh.DEFAULT_TTL_MINUTES), os.environ.get(lh.ZONE_VAR))
         cls.answers["create"] = created
@@ -152,8 +153,6 @@ class AndroidLive(unittest.TestCase):
         cls.answers["prepare"] = live.prepare()
         cls.answers["prepare_s"] = round(time.monotonic() - started, 1)
         cls.answers["timings"] = live.timings.seconds()
-        live.extras["answers"] = cls.answers
-        lh.save_keep(live)
 
     @classmethod
     def need_tools(cls) -> None:
@@ -231,8 +230,6 @@ class AndroidLive(unittest.TestCase):
         """App B: the pinned template, the exact pinned expo, one lockfile (no code of the project runs: `--ignore-scripts`), one commit, in the project folder."""
         b = cls.B
         root = cls.root
-        if (root / ".git").is_dir() and (root / "package-lock.json").is_file():          # a development session attached to a project that already has its repository
-            return
         env = {"PATH": cls.tool_path(), "HOME": str(cls.work), "npm_config_cache": str(cls.work / "npm-cache"), "CI": "1", "NO_UPDATE_NOTIFIER": "1"}
         pack = cls.work / "pack"
         pack.mkdir()
@@ -272,7 +269,7 @@ class AndroidLive(unittest.TestCase):
         cls.wait_backend()
         live.environ.update(cls.register_accounts())
         text = lh.scope_text(budget=live_budget(live), apps=[(APP_A, cls.A["package"]), (APP_B, cls.B["package"])], backend_port=cls.backend_port,
-                             roles=["shopper", "neighbour"])
+                             roles=["shopper", "neighbour"], third_party=[THIRD_PARTY])
         text = text.replace("  - name: shopper\n", "  - name: shopper\n    token: ${DQ_LIVE_TOKEN_SHOPPER}\n", 1)
         text = text.replace("  - name: neighbour\n", "  - name: neighbour\n    token: ${DQ_LIVE_TOKEN_NEIGHBOUR}\n", 1)
         os.environ.update({k: v for k, v in live.environ.items() if k.startswith("DQ_LIVE_")})          # the guard parses the scope in this process too
@@ -320,11 +317,21 @@ class AndroidLive(unittest.TestCase):
         return tokens
 
     @classmethod
+    def save_answers(cls) -> None:
+        """What the run counted, as recordings: the tries of every flow (a restart is counted) and the answers dictionary of the class, both without a host or a login."""
+        live = cls.session
+        try:
+            tries = cls.answers.pop("flow_tries", {})
+            if tries:
+                lh.record_output(live, "maestro", "flow-tries.json", json.dumps({"retried_on": list(cls.INFRA_MARKS), "tries": tries}, indent=2, sort_keys=True))
+            lh.record_output(live, "android", "answers.json", json.dumps(cls.answers, indent=2, sort_keys=True, default=str))
+        except Exception as exc:                                                                    # a recording that cannot be made never hides the run's own result
+            sys.stderr.write("[answers] not recorded: %s\n" % type(exc).__name__)
+
+    @classmethod
     def local_cleanup(cls) -> None:
         """Stop the device and the sandbox of this run and remove what carries its label: only this run's objects."""
         live = cls.session
-        if os.environ.get("DEEP_QA_LIVE_LEAVE_UP") == "1":              # development only: the device and the sandbox stay up for a try by hand (stop them with device.py down and sandbox.py down)
-            return
         for argv in ((DEVICE, "down", "--run", live.run_id), (SANDBOX, "down", "--run", live.run_id)):
             try:
                 live.script(*argv, timeout=300.0)
@@ -368,8 +375,25 @@ class AndroidLive(unittest.TestCase):
     def lease_ssh(self, command: str, timeout: float = 300.0) -> str:
         code, out, err = self.session.ssh(command, timeout)
         if code != 0:
-            raise AssertionError("ssh command exited %d: %s" % (code, tail(err or out, 300)))
+            raise AssertionError("ssh command exited %d: %s" % (code, lh.rewrite_recorded(self.session, tail(err or out, 300))))
         return out
+
+    def launchable(self) -> str:
+        """The component that starts App A, read from the APK with the pinned aapt2 (`launchable-activity`): the launcher is `.SplashScreen`, `.MainActivity` is only its next screen."""
+        lock = provision.load_lock()
+        aapt2 = build_app.need_aapt2(build_app.toolchain(os.environ, lock))
+        code, out, err = provision.run_command([str(aapt2), "dump", "badging", str(self.apk)], timeout=60.0)
+        found = re.search(r"launchable-activity: name='([^']+)'", out)
+        self.assertTrue(code == 0 and found, "aapt2 gave no launchable activity")
+        return "%s/%s" % (self.A["package"], found.group(1))
+
+    def start_app(self) -> None:
+        """`am start -n <launchable>` through the guard, and its answer checked: `Starting: Intent` and no `Error`."""
+        code, out, err = self.guarded("shell", "am", "start", "-n", self.launchable())
+        self.assertEqual(code, 0, tail(err or out))
+        self.assertIn("Starting: Intent", out)
+        self.assertNotIn("Error", out + err)
+        time.sleep(6)
 
     def device_up(self) -> bool:
         return devstate.load(self.root, self.run_id) is not None
@@ -381,7 +405,7 @@ class AndroidLive(unittest.TestCase):
         self.script(DEVICE, "up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", str(self.session.lease_id), "--api", str(DEFAULT_API), "--app", APP_A,
                     timeout=UP_TIMEOUT_S)
 
-    INFRA_MARKS = ("device offline", "Device server died", "Unknown error", "not found")
+    INFRA_MARKS = ("device offline", "Device server died")                    # a locator that is not found or an unknown error is an ordinary failure
 
     def restart_device(self) -> None:
         """The emulator of this run, stopped and started again, with App A on it: the recovery from a device that Maestro found offline (the live run met it often, see the notes)."""
@@ -436,15 +460,15 @@ class AndroidLive(unittest.TestCase):
         self.assertEqual(ours["tags"], ["deep-qa", "run:%s" % self.run_id])            # the colon form is what Scaleway keeps
         self.assertTrue(ours["found_by_name"])
         self.assertTrue(rec["deadline_how"].startswith(("systemd-run:", "sleeper:")))
-        timings = self.answers.get("timings") or {}                                       # a development session that attached to a machine an earlier run ordered has none
-        if timings:
-            self.assertTrue(timings["armed_before_ready"], timings)                      # the timer existed before the machine was ready
-            self.assertTrue(timings["ours_checked_before_ready"], timings)              # and the machine was shown to be ours (tags, name, filter) before it was ready
+        timings = self.answers["timings"]
+        self.assertTrue(timings["order_to_ready_s"] is not None and timings["create_total_s"] is not None, timings)
+        self.assertTrue(timings["armed_before_ready"], timings)                          # the timer existed before the machine was ready
+        self.assertTrue(timings["ours_checked_before_ready"], timings)                  # and the machine was shown to be ours (tags, name, filter) before it was ready
         self.assertTrue(rec.get("licence_plan_shown"))
-        self.assertEqual((self.answers.get("prepare") or {}).get("kvm", "rw"), "rw")
+        self.assertEqual(self.answers["prepare"].get("kvm"), "rw")
         summary = {"offer": rec.get("offer"), "zone": rec.get("zone"), "price_per_hour": rec.get("price_per_hour"), "fee": rec.get("fee"), "tags": ours["tags"],
-                   "deadline_how": rec["deadline_how"].split(":")[0], "timings": timings, "prepare_s": self.answers.get("prepare_s"),
-                   "prepared_tools": (self.answers.get("prepare") or {}).get("tools")}
+                   "deadline_how": rec["deadline_how"].split(":")[0], "timings": timings, "prepare_s": self.answers["prepare_s"],
+                   "prepared_tools": self.answers["prepare"].get("tools")}
         self.record("android", "lease-timings.json", json.dumps(summary, indent=2, sort_keys=True))
 
     # ------------------------------------------------------------------ 02 the emulator
@@ -542,6 +566,30 @@ class AndroidLive(unittest.TestCase):
         self.script(MAESTRO, "check", "--run", self.run_id, "--flow", "flows/balance.yaml")
         self.run_flow("flows/balance.yaml", "balance", role=ROLE)                                      # a role variable typed the demo account's name and password
         self.assertEqual(devstate.APIS[0], self.answers["maestro_api"])                                  # the default API is the one that works
+        # the proof asked for in round 1: three runs one after another on one boot, no restart and no retry; the plugin stops Maestro's driver between them (maestro_cmd.stop_driver)
+        outcomes = self.consecutive_runs()
+        self.answers["consecutive_runs_driver_stopped"] = outcomes
+        evidence: Dict[str, Any] = {"flow": "health", "mitigation": "driver stopped through the guard before and after each run (plugin)", "device_restarts_between": 0,
+                                    "passed": outcomes}
+        if outcomes != [True, True, True]:                                  # the other candidate, measured so that the answer is not a guess: a restart of the device between runs
+            restart = self.consecutive_runs(restart_between=True)
+            self.answers["consecutive_runs_restart_between"] = restart
+            evidence["alternative"] = {"mitigation": "device restarted between runs", "passed": restart}
+        self.record("maestro", "consecutive-runs.json", json.dumps(evidence, indent=2))
+        self.assertEqual(outcomes, [True, True, True], "Maestro lost the device between runs although its driver is stopped between them: %s" % json.dumps(evidence))
+
+    def consecutive_runs(self, restart_between: bool = False) -> List[bool]:
+        outcomes: List[bool] = []
+        for number in range(3):
+            if restart_between and number:
+                self.restart_device()
+            self.script(MAESTRO, "test", "--run", self.run_id, "--flow", "flows/health.yaml", timeout=900.0, ok=None)
+            folder = self.latest_maestro_dir()
+            try:
+                outcomes.append("health" in mobile_results.passed_flows(folder / "report.xml"))
+            except (ValueError, OSError):
+                outcomes.append(False)
+        return outcomes
 
     def latest_maestro_dir(self) -> Path:
         base = paths.run_dir(self.root, self.run_id) / "mobile" / "maestro"
@@ -600,6 +648,10 @@ class AndroidLive(unittest.TestCase):
             code, out, err = self.script(TRAFFIC, "ca-install", "--run", self.run_id, timeout=900.0, ok=None)
             self.record("mitm", "ca-install.txt", out + err)
             self.assertEqual(code, 0, tail(err or out))
+            installed = lh.last_json(out)
+            self.answers["ca_verified"], self.answers["ca_unverified"] = installed.get("verified"), installed.get("unverified")
+            if installed.get("verified") is not True:                                                   # the image has no curl (toybox): then the docs say so, and nothing more is claimed
+                self.assertIn("no curl", str(installed.get("unverified")))
             code, out, err = self.script(TRAFFIC, "capture", "--run", self.run_id, "--seconds", "120", "--flow", "flows/balance.yaml", timeout=1500.0, ok=None)
             self.record("mitm", "capture.txt", out + err)
             self.answers["capture_tries"] = attempt
@@ -642,16 +694,19 @@ class AndroidLive(unittest.TestCase):
         kept.mkdir(parents=True, exist_ok=True)
         for name in ("health", "balance"):
             shutil.copy(str(self.root / "flows" / (name + ".yaml")), str(kept / (name + ".yaml")))
-        # the screen is read first: uiautomator cannot run while Maestro's driver holds the device's accessibility connection, and the driver stays after a run (see the notes)
-        self.guarded("shell", "am", "start", "-n", "%s/.MainActivity" % self.A["package"])
-        time.sleep(6)
+        # the screen is read first and the app is started the way its launcher does (read from aapt2): the driver of Maestro and uiautomator do not share the device's accessibility connection
+        self.start_app()
         code, out, err = self.script(DEVICE, "dump", "--run", self.run_id, "--screen", "main", ok=None)
         self.record("android", "dump-screen.txt", out + err)
         self.assertEqual(code, 0, tail(err or out))
-        for name in ("health", "balance"):                                                   # one invocation each: a folder of two flows lost the device between them (see the notes)
-            self.run_flow(".deep-qa/runs/%s/mobile/flows/%s.yaml" % (self.run_id, name), name, role=ROLE)
+        outcomes: Dict[str, bool] = {}
+        for name in ("health", "balance"):                                                   # one invocation each
+            folder = self.run_flow(".deep-qa/runs/%s/mobile/flows/%s.yaml" % (self.run_id, name), name, role=ROLE)
+            outcomes.update(mobile_results.flow_outcomes(folder / "report.xml"))
         for name in ("health", "balance"):
-            flow = {"id": name, "surface": "android", "role": ROLE, "risk": [], "class": "mutate", "title": "the demo app: %s" % name, "status": "passed",
+            status = "passed" if outcomes.get(name) is True else "failed"                    # the status is what the JUnit says
+            self.assertEqual(status, "passed", name)
+            flow = {"id": name, "surface": "android", "role": ROLE, "risk": [], "class": "mutate", "title": "the demo app: %s" % name, "status": status,
                     "steps": [{"node": "android:/main", "action": "view", "data": {}}], "spec": "mobile/flows/%s.yaml" % name}
             self.script(FLOWS, "add", "--run", self.run_id, "--flow", json.dumps(flow))
         code, out, err = self.script(CODIFY, "plan", "--run", self.run_id, ok=None)
@@ -672,39 +727,108 @@ class AndroidLive(unittest.TestCase):
         self.script(MAESTRO, "check", "--run", self.run_id, "--flow", "codified/health.yaml")
         self.run_flow("codified/health.yaml", "health")
 
-    # ------------------------------------------------------------------ 10 App B's build
+    # ------------------------------------------------------------------ 10 a crash, an ANR and a native crash, on purpose
 
-    def test_10_expo_build_path_and_apk_names(self):
-        """Settles TOOLS 10 item 9 as far as the pinned SDK allows: `expo prebuild` is clean by default in the copy of the repository, the build runs on the lease with
-        sdkDownload=false and no licences/ folder, and its failure (or its APK) is reported without the machine's address. Expo SDK 58 asks for pieces the lock does not
-        pin (platform 37, build-tools 37.0.0, an NDK, CMake): the recorded answer is the step that fails, and the APK names stay open (see building.md)."""
+    def logcat_text(self, lines: int = 4000) -> str:
+        return self.guarded("logcat", "-d", "-v", "threadtime", "-t", str(lines), timeout=120.0)[1]
+
+    def test_10_a_crash_an_anr_and_a_native_crash_on_purpose(self):
+        """Settles the Monkey and Maestro UNVERIFIED lines about crash text, with a crash made through the guard: `am crash` (a Java crash), `kill -SEGV` (a native crash) and a stopped
+        process that is sent input (an ANR). The last two need root on the emulator (`adb root`, the google_apis image), so the device is restarted afterwards."""
+        self.ensure_app()
+        package = self.A["package"]
+        self.start_app()
+        code, out, err = self.guarded("shell", "am", "crash", package)
+        self.assertEqual(code, 0, tail(err or out))
+        time.sleep(5)
+        java = self.logcat_text()
+        self.assertIn("FATAL EXCEPTION", java)
+        self.assertRegex(java, r"Process: %s, PID: \d+" % re.escape(package))
+        self.record("android", "logcat-java-crash.txt", excerpt(java, r"FATAL EXCEPTION", before=2, after=14))
+        self.start_app()
+        self.assertEqual(self.adb("root")[0], 0)
+        time.sleep(4)
+        self.adb("wait-for-device")
+        pid = self.guarded("shell", "pidof", package)[1].split()[0]
+        self.assertEqual(self.guarded("shell", "kill", "-SEGV", pid)[0], 0)
+        time.sleep(8)
+        native = self.logcat_text(6000)
+        self.assertIn("Fatal signal 11 (SIGSEGV)", native)
+        lines = native.splitlines()
+        signal_at = next(i for i, line in enumerate(lines) if "Fatal signal 11 (SIGSEGV)" in line and "pid %s" % pid in line)
+        owner_at = next((i for i, line in enumerate(lines) if i > signal_at and (">>> %s <<<" % package) in line), None)
+        self.answers["tombstone_owner_distance_lines"] = None if owner_at is None else owner_at - signal_at
+        self.record("android", "logcat-native-crash.txt", excerpt(native, r"Fatal signal 11 \(SIGSEGV\)", before=1, after=60))
+        self.assertIsNotNone(owner_at, "no `>>> package <<<` line after the Fatal signal line")
+        self.start_app()
+        pid = self.guarded("shell", "pidof", package)[1].split()[0]
+        self.guarded("shell", "kill", "-STOP", pid)                                              # a process that is stopped cannot answer input: the system reports an ANR after about five seconds
+        for _ in range(3):
+            self.guarded("shell", "input", "tap", "100", "100")
+            time.sleep(1)
+        time.sleep(12)
+        anr = self.logcat_text(8000)
+        self.guarded("shell", "kill", "-CONT", pid)
+        self.record("android", "logcat-anr.txt", excerpt(anr, r"ANR in %s" % re.escape(package), before=1, after=12))
+        self.assertRegex(anr, r"ANR in %s" % re.escape(package))
+        self.assertRegex(anr, r"Reason: ")
+        try:                                                                                    # what the plugin's own reader makes of the three recorded windows
+            found = mobile_results.monkey_candidates("", java + "\n" + native + "\n" + anr, app=package, run_dir=paths.run_dir(self.root, self.run_id),
+                                                     command=["adb", "-s", SERIAL, "shell", "monkey"])
+            self.answers["crash_candidates"] = sorted(c["oracle"] for c in found["candidates"])
+        except Exception as exc:
+            self.answers["crash_candidates"] = "reader raised %s" % type(exc).__name__
+        self.restart_device()                                                                    # adb root was used: the device goes back to its normal state
+
+    # ------------------------------------------------------------------ 11 App B's build
+
+    def test_11_expo_build_path_and_apk_names(self):
+        """Acceptance, not a recording of a failure: the Expo build of App B on the lease ends with an APK. The build asks for platform 37, build-tools 37.0.0, an NDK and CMake;
+        the lock pins them (`android-build`), the preflight names what is missing and `--install-sdk-parts` (the owner's ruling for rented servers: the test agrees to Google's SDK
+        terms, a plugin user agrees through the plugin's prompt) installs them first. Records the APK names that the build wrote."""
         self.script(DEVICE, "down", "--run", self.run_id, ok=None)                                 # the run's device is App A's: a build of App B is a run without one
         self.script(DETECT, "--write", ok=None)
         before = sorted(p.name for p in self.root.iterdir())
-        code, out, err = self.script(BUILD, "build-android-debug", "--run", self.run_id, "--app", APP_B, "--where", "lease:%s" % self.session.lease_id, timeout=4500.0, ok=None)
-        self.record("android", "build-output.txt", out + err)
+        where = "lease:%s" % self.session.lease_id
+        plan = self.script(BUILD, "build-android-debug", "--run", self.run_id, "--app", APP_B, "--where", where, timeout=900.0, ok=None)    # without the flag: names the parts, installs nothing
+        self.record("android", "build-preflight.txt", plan[1] + plan[2])
+        self.assertEqual(plan[0], 4, tail(plan[2] or plan[1]))
+        for part in ("platforms;android-37", "build-tools;37.0.0", "ndk;27.1.12297006", "cmake;3.22.1"):
+            self.assertIn(part, plan[1] + plan[2])
+        self.assertIn("--install-sdk-parts", plan[1] + plan[2])
+        started = time.monotonic()
+        code, out, err = self.script(BUILD, "build-android-debug", "--run", self.run_id, "--app", APP_B, "--where", where, "--install-sdk-parts", timeout=4500.0, ok=None)
+        self.answers["expo_build_s"] = round(time.monotonic() - started, 1)
+        text = out + err
+        self.record("android", "build-output.txt", text)
         self.assertEqual(sorted(p.name for p in self.root.iterdir()), before)                  # prebuild cleaned and regenerated android/ in the copy: the project has none
         self.assertFalse((self.root / "android").exists())
-        text = out + err
-        self.assertNotIn("licenses", text.split("warning:")[-1].lower().replace("no licenses/", ""))          # nothing asked for a licence before the step that failed
-        if code == 0:
-            build = json.loads((paths.run_dir(self.root, self.run_id) / "mobile" / "build.json").read_text(encoding="utf-8"))
-            self.record("android", "build.json", json.dumps(build, indent=2, sort_keys=True))
-            self.assertEqual((build["package"], build["framework"], build["sdk"]), (self.B["package"], "expo", "pinned"))
-            self.answers["expo_build"] = "built"
-        else:
-            self.assertEqual(code, 4, tail(text))
-            self.assertIn("gradle assembleDebug failed", text)                                    # npm ci and expo prebuild passed, the first step that needs the SDK failed
-            self.assertRegex(text, r"NDK not configured|Failed to find target|buildTools|build-tools|platform", )
-            self.answers["expo_build"] = "gradle-failed-for-a-missing-sdk-piece"
+        self.assertEqual(code, 0, tail(text, 1500))
+        build = json.loads((paths.run_dir(self.root, self.run_id) / "mobile" / "build.json").read_text(encoding="utf-8"))
+        self.record("android", "build.json", json.dumps(build, indent=2, sort_keys=True))
+        self.assertEqual((build["package"], build["framework"], build["sdk"]), (self.B["package"], "expo", "pinned"))
+        self.assertTrue((paths.run_dir(self.root, self.run_id) / "mobile" / "app.apk").is_file(), "the build wrote no mobile/app.apk")
+        self.answers["expo_build"] = {"status": "built", "apk_names_in_output": sorted(set(re.findall(r"[A-Za-z0-9_.-]+\.apk", text)))}
 
-    # ------------------------------------------------------------------ 11 nothing is left
+    # ------------------------------------------------------------------ 12 API 34
 
-    def test_11_nothing_is_left_after_the_session(self):
+    def test_12_api_34_boots_and_runs_one_maestro_flow(self):
+        """The fallback image: installed on the machine on demand (`provision.py install --tool android-image-34`), booted once, one Maestro flow."""
+        self.script(DEVICE, "down", "--run", self.run_id, ok=None)
+        out = self.lease_ssh("cd deep-qa-run/deep-qa/scripts && python3 -B provision.py install --tool android-image-34 --yes", 3000.0)
+        code, out, err = self.script(DEVICE, "up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", str(self.session.lease_id), "--api", "34", "--app", APP_A, timeout=UP_TIMEOUT_S)
+        self.record("android", "device-up-api34.json", out)
+        self.assertEqual(self.guarded("shell", "getprop", "ro.build.version.sdk")[1].strip(), "34")
+        self.script(MAESTRO, "install", "--run", self.run_id, "--apk", ".live/apk/dvba.apk")
+        folder = self.run_flow("flows/health.yaml", "health")
+        self.answers["api34_flow"] = "passed"
+        self.record("maestro", "report-api34.xml", (folder / "report.xml").read_text(encoding="utf-8"))
+
+    # ------------------------------------------------------------------ 13 nothing is left
+
+    def test_13_nothing_is_left_after_the_session(self):
         """Review Focus 1: the sweep by tag returns no machine of this run, the deadline unit is gone, and leases.json has `deleted_at`."""
         live = self.session
-        if live.keep:
-            self.skipTest("a development session keeps its machine (%s)" % lh.KEEP_VAR)
         self.script(DEVICE, "down", "--run", self.run_id, ok=None)
         state_word = live.delete()
         self.assertIn(state_word, ("deleted", "gone"))

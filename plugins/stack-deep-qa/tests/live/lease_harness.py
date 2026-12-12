@@ -13,8 +13,8 @@ This spends the owner's money, so every choice leans to "deleted too early" over
 - Values never reach a file or a message: the credentials are read from the environment and handed only to `lease.py` (the tools of the run get none of them), and the
   address, login and key of the machine are used and never shown (`LeaseSession.ssh` returns the remote text; recorded text goes through `record.rewrite`).
 
-Development only: `DEEP_QA_LIVE_KEEP=<an empty or existing session folder>` keeps the project and the machine between runs of the class, so a fix can be tried on the same
-machine without a second prepare. The class then does not delete the machine; `DEEP_QA_LIVE_FINISH=1` makes it delete. The machine's own deadline stays armed in both cases.
+A lease never outlives the process that ordered it: there is no switch that keeps a machine across runs of the class (a development session that did was removed: it broke the rule that a machine
+is deleted right after its tests). `DEEP_QA_LIVE_LOCAL_ONLY=1` runs the free half of the set-up and orders nothing.
 """
 from __future__ import annotations
 
@@ -51,8 +51,6 @@ LIVE_ENV = "DEEP_QA_LIVE"
 LEASE_ENV = "DEEP_QA_LIVE_LEASE"
 SCW_NAMES = ("SCW_ACCESS_KEY", "SCW_SECRET_KEY", "SCW_DEFAULT_PROJECT_ID")
 SSH_KEY_VAR = lease.SSH_KEY_VAR
-KEEP_VAR = "DEEP_QA_LIVE_KEEP"
-FINISH_VAR = "DEEP_QA_LIVE_FINISH"
 TTL_VAR = "DEEP_QA_LIVE_TTL_MINUTES"
 ZONE_VAR = "DEEP_QA_LIVE_ZONE"
 DEFAULT_TTL_MINUTES = 180            # the owner's ceiling for a lease: about three hours
@@ -150,7 +148,7 @@ def require_lease(test: Union[unittest.TestCase, type], environ: Optional[Mappin
 
 # ---------------------------------------------------------------- the scope of an Android run
 
-def scope_text(*, budget: float, apps: Sequence[Tuple[str, str]], backend_port: Optional[int] = None, roles: Sequence[str] = ()) -> str:
+def scope_text(*, budget: float, apps: Sequence[Tuple[str, str]], backend_port: Optional[int] = None, roles: Sequence[str] = (), third_party: Sequence[str] = ()) -> str:
     """The scope of the live Android run: the sandbox's loopback (a `host` target, which also covers the app's backends), one `app` target for each `(id, package)` of `apps`
     (the first one talks to the sandbox's backend on `backend_port`), the budget. `roles` are names whose values come from `DQ_LIVE_USER_<NAME>` and `DQ_LIVE_PASS_<NAME>`."""
     loopback = ".".join(("127", "0", "0", "1"))
@@ -163,6 +161,9 @@ def scope_text(*, budget: float, apps: Sequence[Tuple[str, str]], backend_port: 
                   "    classes: [observe, mutate, active-scan]", "    rate: {rps: 50, burst: 100}"]
         if number == 0 and backend_port is not None:
             lines.append("    backends: [http://%s:%d]" % (loopback, backend_port))
+    if third_party:
+        lines.append("third_party:")
+        lines += ["  - %s" % origin for origin in third_party]
     if roles:
         lines.append("roles:")
         for name in roles:
@@ -219,11 +220,7 @@ class LeaseSession:
         self.timings = Timings()
         self.created_at: Optional[float] = None
         self.deleted = False
-        self.keep = False                       # development: the class does not delete the machine
-        self.kept_folder: Optional[Path] = None
         self.log: List[str] = []
-        self.attached = False
-        self.extras: Dict[str, Any] = {}        # what a class wants to remember across the runs of a development session (timings, the offer): plain values
 
     # ---- plain commands
     def lease_cmd(self, *args: str, timeout: float = 600.0) -> CommandResult:
@@ -381,10 +378,7 @@ class LeaseSession:
         return state_word
 
     def cleanup(self) -> None:
-        """Registered before the order. Delete, then a sweep by tag that must find nothing of this run. A development session (`keep`) does neither."""
-        if self.keep:
-            self.note("development session kept: the machine is NOT deleted by this run; its own deadline stays armed")
-            return
+        """Registered before the order. Delete, then a sweep by tag that must find nothing of this run."""
         failure: Optional[str] = None
         try:
             self.delete()
@@ -436,7 +430,7 @@ def _build_project(root: Path, scope: str) -> str:
 
 def leased(owner: Union[unittest.TestCase, type], *, apps: Sequence[Tuple[str, str]], ttl_minutes: Optional[int] = None, environ: Optional[Mapping[str, str]] = None,
            runner: Optional[Runner] = None, client: Optional[Callable[[], Tuple[Any, str]]] = None, offers: Optional[Runner] = None,
-           budget: Optional[float] = None) -> LeaseSession:
+           budget: Optional[float] = None, third_party: Sequence[str] = ()) -> LeaseSession:
     """`require_lease`, the project and the run, and the cleanup registered BEFORE the order. The caller then runs `session.create(ttl)` and `session.prepare()`.
 
     `owner` is a test class (in `setUpClass`: `addClassCleanup`) or a test (`addCleanup`). Cleanups run last in, first out: the folder's removal is registered first so
@@ -444,44 +438,15 @@ def leased(owner: Union[unittest.TestCase, type], *, apps: Sequence[Tuple[str, s
     env = dict(os.environ if environ is None else environ)
     offer = require_lease(owner, env, offers)
     add = owner.addClassCleanup if isinstance(owner, type) else owner.addCleanup
-    keep_folder = env.get(KEEP_VAR)
-    reuse = False
-    if keep_folder:
-        folder = Path(keep_folder)
-        folder.mkdir(parents=True, exist_ok=True)
-        os.chmod(str(folder), 0o700)
-        root = folder / "project"
-        reuse = (root / paths.STATE_DIR / "scope.yml").is_file() and (folder / "session.json").is_file()
-        root.mkdir(exist_ok=True)
-    else:
-        root = Path(tempfile.mkdtemp(prefix="deep-qa-lease-"))
-        add(shutil.rmtree, str(root), True)                      # first registered, last run: the project outlives the delete
+    root = Path(tempfile.mkdtemp(prefix="deep-qa-lease-"))
+    add(shutil.rmtree, str(root), True)                          # first registered, last run: the project outlives the delete
     ttl = int(ttl_minutes or int(env.get(TTL_VAR) or DEFAULT_TTL_MINUTES))
     reserve = lease.reserve_eur(lease.Offer("x", str(offer.get("name")), str(offer.get("zone")), float(offer.get("eur_per_hour") or 1.0), float(offer.get("fee") or 0.0)), ttl)
     cap = budget if budget is not None else round(reserve + BUDGET_MARGIN_EUR, 2)
-    if reuse:
-        meta = json.loads((Path(keep_folder) / "session.json").read_text(encoding="utf-8"))
-        session = LeaseSession(root, str(meta["run_id"]), env, runner=runner, client=client)
-        session.lease_id = meta.get("lease_id")
-        session.extras = dict(meta.get("extras") or {})
-        session.attached = True
-    else:
-        run_id = _build_project(root, scope_text(budget=cap, apps=apps))
-        session = LeaseSession(root, run_id, env, runner=runner, client=client)
-    if keep_folder:
-        session.keep = env.get(FINISH_VAR) != "1"
-        session.kept_folder = Path(keep_folder)
+    run_id = _build_project(root, scope_text(budget=cap, apps=apps, third_party=third_party))
+    session = LeaseSession(root, run_id, env, runner=runner, client=client)
     add(session.cleanup)                                          # BEFORE the order: a failed set-up that already ordered a machine still deletes it
     return session
-
-
-def save_keep(session: LeaseSession) -> None:
-    """Development only: remember the run and the lease so that the next run of the class attaches instead of ordering."""
-    if session.kept_folder is None:
-        return
-    target = session.kept_folder / "session.json"
-    target.write_text(json.dumps({"run_id": session.run_id, "lease_id": session.lease_id, "extras": session.extras}), encoding="utf-8")
-    os.chmod(str(target), 0o600)
 
 
 # ---------------------------------------------------------------- recorded outputs

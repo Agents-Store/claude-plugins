@@ -291,26 +291,16 @@ class Deleting(unittest.TestCase):
         self.assertEqual(session.sweep_until_clear(60.0), [])
 
 
-class Keep(unittest.TestCase):
-    def test_a_development_session_keeps_the_machine_until_it_is_told_to_finish(self):
-        import tempfile
-        folder = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: __import__("shutil").rmtree(str(folder), True))
+class NoKeep(unittest.TestCase):
+    def test_no_switch_keeps_a_machine_across_runs(self):                                  # round 1: leaving a lease alive across debug runs broke the delete-after-the-tests rule
+        import re
+        text = Path(lh.__file__).read_text(encoding="utf-8")
+        for word in ("KEEP", "FINISH", "save_keep", "attached"):
+            self.assertIsNone(re.search(r"\b%s\b" % word, text), word)
         cli = FakeCli({})
-        session, owner = build(self, cli, env={lh.KEEP_VAR: str(folder / "keep")})
-        self.assertTrue(session.keep)
+        session, owner = build(self, cli, env={"DEEP_QA_LIVE_KEEP": "/tmp/nowhere"})                 # the old variable does nothing now
         cli.machines.append(machine(session.run_id))
-        lh.save_keep(session)
         owner.doClassCleanups()
-        self.assertEqual(len(cli.machines), 1)                              # still there
-        self.assertNotIn("delete", cli.verbs())
-        self.assertTrue((folder / "keep" / "project").is_dir())             # the project stays too
-        again, owner2 = build(self, cli, env={lh.KEEP_VAR: str(folder / "keep")})
-        self.assertTrue(again.attached)
-        self.assertEqual(again.run_id, session.run_id)
-        finishing, owner3 = build(self, cli, env={lh.KEEP_VAR: str(folder / "keep"), lh.FINISH_VAR: "1"})
-        self.assertFalse(finishing.keep)
-        finishing.cleanup()
         self.assertEqual(cli.machines, [])
 
 
