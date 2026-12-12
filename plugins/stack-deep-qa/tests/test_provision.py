@@ -1450,6 +1450,41 @@ class AndroidSdkInstall(unittest.TestCase):
         self.assertEqual(os.stat(root / "platforms/android-35/adb").st_mode & 0o777, 0o644)  # no exec_dirs there, and only bin/ is default
         self.assertEqual([p.name for p in (root).iterdir() if p.name.startswith(".download")], [])     # the working folder is gone
 
+    def test_only_the_emulator_gets_a_package_xml_for_avdmanager(self):                           # the live run: `"emulator" package must be installed!`, then `contains no system images`
+        import xml.etree.ElementTree as ET
+        recorded = (FIXTURES / "android/live/avdmanager-no-package-xml.txt").read_text()
+        self.assertIn('"emulator" package must be installed', recorded)
+        self.assertIn("contains no system images", recorded)
+        self.assertEqual(self.run_install("android-sdk", "--yes"), 0)
+        root = provision.android_root("android-sdk", self.lock, self.env)
+        packages = self.lock["tools"]["android-sdk"]["packages"]
+        self.assertEqual([name for name, spec in packages.items() if spec.get("package_xml")], ["emulator"])
+        local = ET.parse(str(root / "emulator/package.xml")).getroot().find("localPackage")
+        self.assertEqual(local.get("path"), "emulator")
+        self.assertEqual(tuple(local.find("revision/" + n).text for n in ("major", "minor", "micro")), tuple(packages["emulator"]["revision"].split(".")))
+        self.assertEqual(local.find("uses-license").get("ref"), self.lock["tools"]["android-sdk"]["licences"][0])
+        for name, spec in packages.items():                                                        # every other package is left to avdmanager's own loader (a generic file would hide a system image's details)
+            if name != "emulator":
+                self.assertFalse((root.joinpath(*spec["path"].split(";")) / "package.xml").exists(), name)
+
+    def test_a_package_xml_that_google_shipped_is_kept_as_it_came(self):
+        folder = make_project(self, {"source.properties": "Pkg.Revision=1.0\n", "package.xml": "<kept/>"})
+        spec = {"path": "demo", "revision": "1.0", "package_xml": True}
+        self.assertFalse(provision._write_package_xml(folder, spec, "android-sdk-license"))
+        self.assertEqual((folder / "package.xml").read_text(), "<kept/>")
+        bare = make_project(self, {"source.properties": "Pkg.Revision=1.0\nPkg.Desc=Android <Demo> & more\n"})
+        self.assertFalse(provision._write_package_xml(bare, {"path": "demo", "revision": "1.0"}, "android-sdk-license"))     # not asked for in the lock: nothing is written
+        self.assertFalse((bare / "package.xml").exists())
+        self.assertTrue(provision._write_package_xml(bare, spec, "android-sdk-license"))
+        import xml.etree.ElementTree as ET
+        self.assertEqual(ET.parse(str(bare / "package.xml")).getroot().find("localPackage/display-name").text, "Android <Demo> & more")
+
+    def test_a_package_xml_is_written_only_for_plain_values(self):
+        for path, revision, licence in (("a/../b", "1.0", "android-sdk-license"), ("a", "1.x", "android-sdk-license"), ("a", "1.0", "bad id"), ("A", "1.0", "android-sdk-license")):
+            with self.assertRaises(provision.IntegrityError, msg=(path, revision, licence)):
+                provision.sdk_package_xml(path, revision, "x", licence)
+        self.assertIn('path="system-images;android-35;google_apis;x86_64"', provision.sdk_package_xml("system-images;android-35;google_apis;x86_64", "9", "x", "android-sdk-license"))
+
     def test_each_checksum_and_the_revision_are_checked_on_their_own(self):
         spec = lambda: self.lock["tools"]["android-sdk"]["packages"]["emulator"]
         for label, change in (("sha256", lambda: spec().update(sha256="0" * 64)),

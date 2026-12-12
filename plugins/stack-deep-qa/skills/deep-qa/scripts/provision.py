@@ -305,6 +305,8 @@ def _check_android_entry(name: str, entry: dict, lock: dict) -> None:
             raise IntegrityError("tools.lock.json: %s: package %s is not downloaded from Google's repository" % (name, pkg))
         if "exec_dirs" in spec:
             _check_exec_dirs(name, spec["exec_dirs"])
+        if "package_xml" in spec and spec["package_xml"] is not True:
+            raise IntegrityError("tools.lock.json: %s: package %s: package_xml is true or absent" % (name, pkg))
     ids = entry.get("licences")
     if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and _LICENCE_ID_RE.fullmatch(i) for i in ids):
         raise IntegrityError("tools.lock.json: %s: licences is a list of licence ids" % name)
@@ -1522,6 +1524,44 @@ def _single_folder(stage: Path) -> Path:
     return children[0]
 
 
+_PACKAGE_XML = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><ns2:repository xmlns:ns2="http://schemas.android.com/repository/android/common/02" '
+                'xmlns:ns3="http://schemas.android.com/repository/android/common/01" xmlns:ns4="http://schemas.android.com/repository/android/generic/01" '
+                'xmlns:ns5="http://schemas.android.com/repository/android/generic/02"><license id="%(licence)s" type="text"/>'
+                '<localPackage path="%(path)s" obsolete="false"><type-details xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="ns5:genericDetailsType"/>'
+                '<revision><major>%(major)s</major><minor>%(minor)s</minor><micro>%(micro)s</micro></revision><display-name>%(name)s</display-name>'
+                '<uses-license ref="%(licence)s"/></localPackage></ns2:repository>')
+
+
+def sdk_package_xml(path: str, revision: str, display_name: str, licence: str) -> str:
+    """The `package.xml` that `sdkmanager` writes beside `source.properties`, for a package whose zip does not carry one (the emulator's and the command-line tools' do
+    not): `avdmanager` finds the packages of an SDK folder by it and refuses a system image whose `Pkg.Dependencies` names a package without one (`"emulator" package must be
+    installed!`, found by the live run). The revision is the lock's, split into major, minor and micro; the licence id is the one the entry names."""
+    parts = (revision.split(".") + ["0", "0", "0"])[:3]
+    if not all(re.fullmatch(r"[0-9]{1,6}", part) for part in parts) or not _SDK_PATH_RE.fullmatch(path) or not _LICENCE_ID_RE.fullmatch(licence):
+        raise IntegrityError("a package.xml is written only for a plain path, revision and licence id")
+    from xml.sax.saxutils import escape
+    return _PACKAGE_XML % {"path": path, "major": parts[0], "minor": parts[1], "micro": parts[2], "licence": licence, "name": escape(display_name)}
+
+
+def _write_package_xml(folder: Path, spec: dict, licence: str) -> bool:
+    """`folder/package.xml` for a package whose lock entry says `package_xml: true` (the emulator's) and whose zip did not give one; False for any other package, and when the zip
+    has one (Google's own is kept as it came). The packages of the other zips are found by avdmanager without one: its loader writes theirs from `source.properties` the first time
+    it runs, but cannot do it for the emulator's, and a package.xml of this plugin's generic kind would hide a system image's own details (the live run: `contains no system images`)."""
+    target = folder / "package.xml"
+    if spec.get("package_xml") is not True or target.exists() or target.is_symlink():
+        return False
+    description = "Android SDK package"
+    try:
+        for line in (folder / "source.properties").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("Pkg.Desc="):
+                description = line.split("=", 1)[1].strip()[:80] or description
+    except OSError:
+        pass
+    with open(str(target), "x", encoding="utf-8") as handle:
+        handle.write(sdk_package_xml(spec["path"], spec["revision"], description, licence))
+    return True
+
+
 def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[str, str], packages: Optional[Sequence[str]] = None) -> int:
     """Download, verify and unpack the pinned Google packages into the SDK layout. No `sdkmanager`, `avdmanager` or `android`
     is ever run: the pinned sdkmanager (cmdline-tools 24.0) is a shim that downloads an unpinned Android CLI and spools usage
@@ -1574,6 +1614,7 @@ def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[st
             final.parent.mkdir(parents=True, exist_ok=True)
             os.replace(str(top), str(final))
             placed.append(final)
+            _write_package_xml(final, spec, entry["licences"][0])
             shutil.rmtree(stage, ignore_errors=True)
         present = [p for p, s in entry["packages"].items() if _source_revision(sdk_package_dir(name, p, lock, environ)) == s["revision"]]
         _write_marker(directory, name, entry, licences=",".join(entry["licences"]), licence_sha256=entry["licence_sha256"],

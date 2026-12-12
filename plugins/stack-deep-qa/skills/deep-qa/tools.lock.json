@@ -522,6 +522,7 @@
           "url": "https://dl.google.com/android/repository/emulator-linux_x64-16970787.zip",
           "sha256": "a4405349d8a9c52136ab7861e5331dc40e85574bd91cb8889a298a2ff4c52e26",
           "sha1": "5f7314368fc6c05c937f6991bb4106214dc389e7",
+          "package_xml": true,
           "exec_dirs": [
             "emulator"
           ]
