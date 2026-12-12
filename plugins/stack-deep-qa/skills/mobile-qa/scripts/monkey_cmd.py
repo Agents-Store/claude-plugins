@@ -15,9 +15,10 @@ event sequence, not the same timing.
   native crash of the app's own process, all level 1. A crash of another process is ignored. The emulator going away (`adb` offline, or Monkey's `** System appears to have
   crashed` with nothing of the app's own before it) is a failed run with no candidate; so is an output with no event count. Everything Monkey and the log print is the
   app's text, so it is read bounded, masked and kept out of every field of a finding but as an identifier.
-- A run that did not end cleanly (exit not 0: the timeout, a crash, a refusal) stops the Monkey that may still run on the device: `adb shell pidof com.android.commands.monkey`
+- A run that did not end cleanly (exit not 0: the timeout, a crash, a refusal) or was cut short by an exception stops the Monkey that may still run on the device: `adb shell pidof com.android.commands.monkey`
   names its pid, `adb shell kill <that pid>` stops exactly it (never by a name pattern, never when several processes answer), and a second `pidof` checks that it is gone. Both go
-  through `adbtool.guarded` (the guard's table says `mutate` for them). A Monkey that cannot be stopped makes the note `failed` with the hint `monkey-still-running`.
+  through `adbtool.guarded` (the guard's table says `mutate` for them). "None runs" needs `pidof` to exit 0 or 1 with nothing on stderr and `get-state` to answer `device`. A Monkey
+  that cannot be stopped, or whose state cannot be told, makes the note `failed` with the hint `monkey-still-running`. A dump of the log that fails is a warning and the hint `logcat-missing`.
 - The candidates go to `candidates/mobile-monkey-<n>.json` (or `--out FILE`, inside the run's `candidates/` or `verify/`; a file already there is removed first, so that a run
   that stops early leaves none), the log and `monkey.json` (what ran) to
   `runs/<run>/mobile/monkey/<n>/`, and the ledger gets a note of scanner `monkey`.
@@ -220,29 +221,35 @@ def _remove(path: Path) -> None:
 
 # ---------------------------------------------------------------- the Monkey that is still running
 
-def _adb(root: Path, run_id: str, dev: Device, env: Mapping[str, str], words: Sequence[str]) -> Tuple[int, str]:
-    """One guarded adb command; `(exit code, stdout)`, or `(127, "")` when it could not be run at all."""
+def _adb(root: Path, run_id: str, dev: Device, env: Mapping[str, str], words: Sequence[str]) -> Tuple[int, str, str]:
+    """One guarded adb command; `(exit code, stdout, stderr)`, or `(127, "", "")` when it could not be run at all."""
     argv = adbtool.guarded(root, run_id, dev, words, timeout=STOP_TIMEOUT_S)
     try:
-        code, out, _err = kvm.run(argv, env, STOP_TIMEOUT_S)
+        return kvm.run(argv, env, STOP_TIMEOUT_S)
     except Stop:
-        return 127, ""
-    return code, out
+        return 127, "", ""
+
+
+def _device_answers(root: Path, run_id: str, dev: Device, env: Mapping[str, str]) -> bool:
+    """Whether the device still answers adb: `get-state` says `device` (class `observe`)."""
+    code, out, _err = _adb(root, run_id, dev, env, ["get-state"])
+    return code == 0 and out.strip() == "device"
 
 
 def _monkey_pids(root: Path, run_id: str, dev: Device, env: Mapping[str, str]) -> Optional[List[str]]:
-    """The process ids `pidof com.android.commands.monkey` names (none: an empty list), or None when the answer cannot be read as a list of process ids."""
-    code, out = _adb(root, run_id, dev, env, ["shell", "pidof", MONKEY_PROCESS])
+    """The process ids `pidof com.android.commands.monkey` names, an empty list when none runs, or None when that cannot be told. An empty answer means "none runs" only
+    when `pidof` exited 0 or 1 with nothing on stderr and the device still answers `get-state`: an adb client that failed also exits 1 with nothing on stdout."""
+    code, out, err = _adb(root, run_id, dev, env, ["shell", "pidof", MONKEY_PROCESS])
     words = out.split()
     if not words:
-        return [] if code in (0, 1) else None                   # `pidof` exits 1 when nothing has that name
+        return [] if code in (0, 1) and not err.strip() and _device_answers(root, run_id, dev, env) else None
     if code != 0 or not all(_PID.fullmatch(w) for w in words):
         return None
     return words
 
 
 def stop_monkey(root: Path, run_id: str, dev: Device, env: Mapping[str, str]) -> Optional[str]:
-    """Stop a Monkey that still runs on the device after its run ended badly. None when none runs (any more); else why it could not be stopped.
+    """Stop a Monkey that still runs on the device after its run ended badly. None when none runs (any more); else why it could not be stopped or checked.
 
     `pidof` names the pid, `kill` gets exactly that pid, and a second `pidof` checks. A name pattern (`pkill`, `killall`) is never used, and with several pids none is killed:
     which one is Monkey's cannot be told from here."""
@@ -258,7 +265,28 @@ def stop_monkey(root: Path, run_id: str, dev: Device, env: Mapping[str, str]) ->
     after = _monkey_pids(root, run_id, dev, env)
     if after == []:
         return None
+    if after is None:
+        return "whether Monkey (pid %s) stopped after kill could not be told (pidof gave no list of process ids): check the device by hand" % pids[0]
     return "Monkey (pid %s) did not stop after kill: stop it on the device by hand or restart the emulator" % pids[0]
+
+
+def _abort(root: Path, run_id: str, dev: Device, env: Mapping[str, str], exc: BaseException, seconds: float) -> None:
+    """The run was cut short by an exception (an interrupt, a signal turned into one, an OSError): stop the Monkey on the device as far as that can be done, and leave a failed
+    note. Nothing here may hide the exception that is being raised."""
+    try:
+        stuck = stop_monkey(root, run_id, dev, env)
+    except BaseException:
+        stuck = "the check for a Monkey on the device was itself cut short: stop it on the device by hand"
+    code = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else (130 if isinstance(exc, KeyboardInterrupt) else 1)
+    detail: Dict[str, Any] = {"scanner": TOOL, "status": "failed", "exit": code, "results": 0, "seconds": round(seconds, 1),
+                              "error": "the run was cut short (%s)" % type(exc).__name__ + ("; " + stuck if stuck else "")}
+    if stuck:
+        detail.update({"hint": "monkey-still-running", "monkey_stop": stuck})
+        cmdkit.warn(stuck)
+    try:
+        cmdkit.ledger_note(root, run_id, detail, surface=SURFACE)
+    except Exception:
+        cmdkit.warn("the ledger note of the cut-short run could not be written")
 
 
 # ---------------------------------------------------------------- run
@@ -286,10 +314,14 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     raw = out / ".run.raw"
     started = CLOCK()
     try:
-        code = RUN(guarded, env, str(root), timeout, raw)
-        text = build_app.read_tail(raw, OUTPUT_LIMIT)
-    finally:
-        _remove(raw)
+        try:
+            code = RUN(guarded, env, str(root), timeout, raw)
+            text = build_app.read_tail(raw, OUTPUT_LIMIT)
+        finally:
+            _remove(raw)
+    except BaseException as exc:
+        _abort(root, args.run, dev, env, exc, CLOCK() - started)
+        raise
     seconds = round(CLOCK() - started, 1)
     stuck = stop_monkey(root, args.run, dev, env) if code != 0 else None
     log = _dump_logcat(root, args.run, dev, env, stamp)
@@ -306,9 +338,16 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     extra: Dict[str, Any] = {"seed": args.seed, "count": args.count, "throttle": throttle, "logcat": log is not None, "candidates_file": str(target),
                              "candidates": [{"id": c["id"], "oracle": c["oracle"], "signature": c["signature"]} for c in found],
                              "already_listed": sum(1 for c in found if c["id"] in already), "other": len(result["other"])}
+    marks: Dict[str, object] = {}
+    if log is None:
+        warning = "the device log since the run began could not be taken: a crash that only the log shows (a native crash) may be missing"
+        cmdkit.warn(warning)
+        marks.update({"hint": "logcat-missing", "logcat_note": warning})
+        extra["hint"] = "logcat-missing"
     if stuck is not None:
         cmdkit.warn(stuck)
-        extra["monkey_stop"] = stuck
+        extra["monkey_stop"], extra["hint"] = stuck, "monkey-still-running"
+        marks.update({"hint": "monkey-still-running", "monkey_stop": stuck})
     if failure is not None and code not in scanrun.GUARD_CODES:          # the guard's own refusal and timeout are `finish`'s to report
         cmdkit.warn(FAILURES[failure])
         extra["failure"] = failure
@@ -317,7 +356,7 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
         count=lambda: len(found), reported=lambda folder, log_text: failure is None and stuck is None,
         missing_text=stuck or FAILURES.get(failure or "", "Monkey left no result"),
         timeout_note="monkey timed out (exit 124, the budget was %d seconds)" % int(timeout), summary_extra=extra,
-        note_fields={"hint": "monkey-still-running", "monkey_stop": stuck} if stuck else None)
+        note_fields=marks or None)
 
 
 # ---------------------------------------------------------------- replay

@@ -32,7 +32,8 @@ it the guard refuses with `class-not-allowed`, exit 125).
 
 The device log is never cleared: `logcat -c` changes the state of the device. Before the run, `run` reads the device clock through the guard at class `observe`: the time of the newest
 line of `adb logcat -d -v threadtime -t 20` (`date` is not an observe command). After the run it dumps only the lines since then, `adb logcat -d -v threadtime -T '<that time>'`,
-at class `observe`, cuts the dump to its last 4 MiB and masks it. A clock that cannot be read is exit 4 and Monkey does not run (the log could not be bounded).
+at class `observe`, cuts the dump to its last 4 MiB and masks it. A dump that fails is a warning on stderr, `logcat: false` and `hint: logcat-missing` in the summary and the note (the run is still
+`ran`, but a native crash, which only the log shows, may be missing). A clock that cannot be read is exit 4 and Monkey does not run (the log could not be bounded).
 
 ## Results
 
@@ -54,6 +55,7 @@ another file inside the run's `candidates/` or `verify/`). An id that another `c
 - **The signature** is the exception class plus the first frame inside the app's package, `java.lang.NullPointerException @ com.example.shop.cart.CartViewModel.total`; an ANR
   is `anr @ <component>: <kind of reason>`; a native crash is `SIGSEGV @ <library>!<symbol>`. No address, process id, line number or message is in it, so the same crash in two runs is one id
   (`MOB-` and 8 hex digits of the sha256 of `android|app|oracle|signature`). The screen is `app`.
+- **A flood of forged log lines is bounded.** At most the first 500 `Fatal signal` lines are read, one hit per signature, 50 hits at most (the same for `FATAL EXCEPTION` blocks).
 - **Evidence** is `evidence/android/<sig16>.json`: the oracle, the signature, a masked excerpt of at most 2 KB, the adb command that ran and `monkey` (the seed, the count and the
   throttle). The excerpt has no control or bidi character.
 - **Hostile text.** Monkey's output and the log carry exception messages that the app controls. Both are read bounded (the last 4 MiB of each), masked before anything is written,
@@ -83,10 +85,13 @@ leaves none); a missing file is a blocked replay, never a pass.
 
 ## A Monkey that is still running
 
-A run that ended with an exit code other than 0 (the timeout of the guard, a crash, a refusal) may leave Monkey running on the device, where it would go on injecting events into the next
+A run that ended with an exit code other than 0 (the timeout of the guard, a crash, a refusal), or that was cut short by an exception (an interrupt, a signal, an `OSError`), may leave Monkey running on the device, where it would go on injecting events into the next
 run. `run` then stops it: `adb shell pidof com.android.commands.monkey` names the pid, `adb shell kill <that pid>` stops exactly it, and a second `pidof` checks that it is gone. Both
-commands go through `adbtool.guarded`; the guard's table classes them `mutate` (not `observe`: `pidof` is not on its read-only list), and the scope's app target lists `mutate`. It never
-kills by a name pattern, and when `pidof` names several processes or an answer that is not a list of process ids, nothing is killed. A Monkey that is still there afterwards makes the
+commands go through `adbtool.guarded`; the guard's table classes them `mutate` (not `observe`: `pidof` is not on its read-only list), and the scope's app target lists `mutate`. An empty answer
+means "no Monkey" only when `pidof` exited 0 or 1 with nothing on stderr and `adb get-state` (class `observe`) still says `device`; an adb client that failed exits 1 with nothing on stdout
+too, so anything else is "could not be told", before the kill and after it. It never kills by a name pattern, and when `pidof` names several processes or an answer that is not a list of
+process ids, nothing is killed. A run cut short by an exception does the same, best effort, writes a `failed` note (`the run was cut short (KeyboardInterrupt)`) and raises the exception
+again. A Monkey that is still there afterwards, or whose state could not be told, makes the
 ledger note `failed`, with the hint code `monkey-still-running` and the reason in `monkey_stop`, and `run` says so on stderr: stop it on the device by hand or restart the emulator.
 
 ## Unverified

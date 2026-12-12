@@ -62,7 +62,7 @@ TYPED_SCHEMA = "deep-qa/maestro-typed@1"
 EVIDENCE_SCHEMA = "deep-qa/android-evidence@1"
 LIMITS = {"xml_bytes": 4 * 1024 ** 2, "xml_depth": 12, "xml_elements": 100000, "cases": 5000, "json_bytes": 8 * 1024 ** 2, "json_depth": 32,
           "commands": 20000, "text_bytes": 256 * 1024, "logcat_bytes": 4 * 1024 ** 2, "image_bytes": 5 * 1024 ** 2, "flow_dirs": 500,
-          "monkey_bytes": 4 * 1024 ** 2, "monkey_lines": 120}
+          "monkey_bytes": 4 * 1024 ** 2, "monkey_lines": 120, "log_hits": 50, "signal_lines": 500}
 MAX_CANDIDATES = 500
 MAX_OTHER = 100
 MAX_IMAGES = 2
@@ -796,8 +796,9 @@ def _logcat_java(entries: Sequence[Tuple[str, str, str, str]], app: str) -> List
     """The uncaught exceptions of the app's own processes in a logcat dump: a `FATAL EXCEPTION` block names its process (`Process: <name>, PID: <n>`), so the
     process need not have been started after the dump began."""
     found: List[Dict[str, str]] = []
+    seen: Set[str] = set()
     index = 0
-    while index < len(entries):
+    while index < len(entries) and len(found) < LIMITS["log_hits"]:
         pid, tag, message, raw = entries[index]
         index += 1
         if tag != "AndroidRuntime" or not message.startswith("FATAL EXCEPTION"):
@@ -813,26 +814,38 @@ def _logcat_java(entries: Sequence[Tuple[str, str, str, str]], app: str) -> List
         head = next((line for line in lines if not _FRAME.match(line)), "")
         exception = re.split(r"[:\s]", head.strip(), 1)[0]
         frames = [m.group(1) for line in lines for m in [_FRAME.match(line)] if m]
-        found.append({"signature": _java_signature(exception, frames, app), "text": "\n".join(raw for _line, raw in block)})
+        sig = _java_signature(exception, frames, app)
+        if sig not in seen:                                              # one hit per signature: a flood of the same crash is one candidate, and no text is built twice
+            seen.add(sig)
+            found.append({"signature": sig, "text": "\n".join(raw for _line, raw in block)})
     return found
 
 
 def _logcat_native(entries: Sequence[Tuple[str, str, str, str]], app: str) -> List[Dict[str, str]]:
     """The fatal signals of the app's own processes in a logcat dump: `Fatal signal N (SIGNAME) ... pid P (<process>)`, owned when the process is the app's, or
     when the tombstone that follows says `>>> <process> <<<`. The signature is the signal and the first frame in the app's own files (its library and symbol,
-    never the address)."""
+    never the address). One hit per signature, at most `LIMITS["log_hits"]` of them, and only the first `LIMITS["signal_lines"]` signal lines are read, so that an app
+    that logs them by the thousand costs a bounded time and memory."""
     found: List[Dict[str, str]] = []
-    for at, (_pid, _tag, message, raw) in enumerate(entries):
+    seen: Set[str] = set()
+    examined = 0
+    for at, (_pid, _tag, message, _raw) in enumerate(entries):
+        if len(found) >= LIMITS["log_hits"] or examined >= LIMITS["signal_lines"]:
+            break                                                        # an app can log as many of these lines as the dump holds: the first few hundred are read
         signal = _SIGNAL.search(message)
         if signal is None:
             continue
-        window = entries[at:at + 60]
+        examined += 1
+        window = entries[at + 1:at + 60]
         named = _SIGNAL_PROCESS.search(message)
-        owner = next((m.group(1) for _p, _t, text, _r in window[1:] for m in [_SIGNAL_OWNER.search(text)] if m), None)
-        if not ((named is not None and _own_process(named.group(1), app)) or (owner is not None and _own_process(owner, app))):
+        own = named is not None and _own_process(named.group(1), app)
+        if not own:
+            owner = next((m.group(1) for _p, _t, text, _r in window for m in [_SIGNAL_OWNER.search(text)] if m), None)
+            own = owner is not None and _own_process(owner, app)
+        if not own:
             continue
         frame = None
-        for _p, _t, text, _r in window[1:]:
+        for _p, _t, text, _r in window:
             parsed = _NATIVE_FRAME.search(text)
             if parsed is not None and ("/%s-" % app in parsed.group(1) or "/%s/" % app in parsed.group(1)):
                 frame = parsed
@@ -841,7 +854,11 @@ def _logcat_native(entries: Sequence[Tuple[str, str, str, str]], app: str) -> Li
         if frame is not None:
             library = re.sub(r"[^\w.+-]", "_", frame.group(1).rsplit("/", 1)[-1])
             sig = "%s @ %s%s" % (sig, library, "!" + frame.group(2) if frame.group(2) else "")
-        found.append({"signature": sig[:SIGNATURE_CHARS], "text": "\n".join(r for _p, _t, _m, r in window[:40])})
+        sig = sig[:SIGNATURE_CHARS]
+        if sig in seen:                                                  # the text of a hit is built once per signature, after the signature is known
+            continue
+        seen.add(sig)
+        found.append({"signature": sig, "text": "\n".join(r for _p, _t, _m, r in entries[at:at + 40])})
     return found
 
 

@@ -69,12 +69,19 @@ class Fake:
         self.step_text = fixture("monkey-clean.txt")
         self.step_exit = 0
         self.pidof = []                                  # the answers of `pidof` in order; the last one repeats; none at all means no Monkey runs
+        self.pidof_error = ""                            # what `pidof` (really: the adb client) printed on stderr
+        self.state = (0, "device\n")                     # the answer of `adb get-state`
+        self.step_raises = None                          # an exception the fake Monkey step raises
 
     def runner(self, argv, *, env=None, cwd=None, timeout=None, **kw):
         argv = [str(w) for w in argv]
         self.timeline.append(("run", argv, dict(env or {})))
         command = argv[argv.index("--") + 1:] if "--" in argv else argv
+        if "get-state" in command:
+            return self.state[0], self.state[1], ""
         if "pidof" in command:
+            if self.pidof_error:
+                return 1, "", self.pidof_error
             if not self.pidof:
                 return 1, "", ""
             return 0, (self.pidof.pop(0) if len(self.pidof) > 1 else self.pidof[0]), ""
@@ -87,6 +94,8 @@ class Fake:
     def step(self, argv, env, cwd, timeout, log):
         argv = [str(w) for w in argv]
         self.timeline.append(("step", argv, dict(env), timeout))
+        if self.step_raises is not None:
+            raise self.step_raises
         with open(str(log), "w", encoding="utf-8") as handle:
             handle.write(self.step_text)
         return self.step_exit
@@ -418,6 +427,26 @@ class Results(Base):
         self.assertEqual(len(result["candidates"]), 1)
         self.assertLessEqual(len(self.everything_written().encode("utf-8")), 200 * 1024)
 
+    def test_a_flood_of_forged_fatal_lines_costs_bounded_time_and_memory(self):
+        import time
+        own = "12-10 10:00:03.000 12345 12380 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 12380 (RenderThread), pid 12345 (%s)"
+        other = own % "zygote64"
+        frame = "12-10 10:00:03.100 12399 12399 F DEBUG   :       #00 pc 0000000000012345  " + INSTALL_DIR + "/~~x/com.example.shop-y/lib/arm64/lib%s.so (sym_%s+24)"
+        same = "\n".join([other] * 30000 + [own % APP, frame % ("a", "a")] * 30000)           # the dump keeps its last 4 MiB: the app's lines come last
+        started = time.process_time()
+        result = self.reader("Events injected: 3\n", same)
+        self.assertEqual([c["signature"] for c in result["candidates"]], ["SIGSEGV @ liba.so!sym_a"])
+        distinct = "\n".join(line for n in range(30000) for line in (own % APP, frame % (n, n)))
+        many = self.reader("Events injected: 3\n", distinct)
+        self.assertLessEqual(len(many["candidates"]), 50)
+        java = "\n".join(line for n in range(30000) for line in (
+            "12-10 10:00:03.500  4242  4242 E AndroidRuntime: FATAL EXCEPTION: main", "12-10 10:00:03.500  4242  4242 E AndroidRuntime: Process: %s, PID: 4242" % APP,
+            "12-10 10:00:03.500  4242  4242 E AndroidRuntime: java.lang.Boom%d: x" % n, "12-10 10:00:04.000  1  1 I Other: separator"))
+        flooded = self.reader("Events injected: 3\n", java)
+        self.assertLessEqual(len(flooded["candidates"]), 50)
+        self.assertLess(time.process_time() - started, 20)                                # a few seconds at most, whatever the app logs
+        self.assertLessEqual(len(self.everything_written().encode("utf-8")), 400 * 1024)
+
     def test_the_command_is_not_taken_from_the_output(self):
         result = self.reader(crash_text())
         self.assertEqual(result["candidates"][0]["env"]["seed"], 1234)
@@ -488,6 +517,32 @@ class Run(Base):
         self.assertNotIn("R5CT1234", json.dumps(step[2]))                                   # the caller's ANDROID_SERIAL never reaches adb
         self.assertNotIn("ANDROID_SERIAL", step[2])
 
+    def test_a_dump_that_failed_is_a_warning_and_a_hint_and_never_a_plain_ran(self):
+        self.fake.dump_exit = 1
+        code, out, err = self.main("run", "--run", self.run_id, "--seed", "1234", "--count", "500")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("device log", err)
+        summary = json.loads(out)
+        self.assertEqual((summary["status"], summary["logcat"], summary["hint"]), ("ran", False, "logcat-missing"))
+        note = [n["detail"] for n in self.notes() if n["detail"].get("scanner") == "monkey"][-1]
+        self.assertEqual((note["status"], note["hint"]), ("ran", "logcat-missing"))
+        self.assertFalse((self.run_dir / "mobile/monkey/1/logcat.txt").exists())
+        self.fake.dump_exit = 0
+        self.fake.timeline.clear()
+        self.run_monkey()
+        self.assertNotIn("hint", [n["detail"] for n in self.notes() if n["detail"].get("scanner") == "monkey"][-1])
+
+    def test_a_role_value_in_the_dump_never_reaches_the_log_file(self):
+        self.fake.dump_text = "12-10 10:00:01.000  4242  4242 D App: login password=%s token=%s\n" % (SECRET, TOKEN)
+        summary = self.run_monkey()
+        self.assertTrue(summary["logcat"])
+        written = (self.run_dir / "mobile/monkey/1/logcat.txt").read_text(encoding="utf-8")
+        self.assertIn("login", written)
+        self.assertNotIn(SECRET, written)
+        self.assertNotIn(TOKEN, written)
+        self.assertNotIn(SECRET, self.everything_written())
+        self.assertEqual(oct((self.run_dir / "mobile/monkey/1/logcat.txt").stat().st_mode & 0o777), "0o600")
+
     def test_a_guard_refusal_is_a_refusal_and_never_a_pass(self):
         self.fake.step_exit = 125
         summary = self.run_monkey(expect=125)
@@ -527,8 +582,8 @@ class Leftover(Base):
         self.run_monkey(expect=124)
         commands = [words for _cls, words in self.device_commands()]
         self.assertEqual(commands, [["adb", "-s", SERIAL, "shell", "pidof", "com.android.commands.monkey"], ["adb", "-s", SERIAL, "shell", "kill", "4321"],
-                                    ["adb", "-s", SERIAL, "shell", "pidof", "com.android.commands.monkey"]])
-        self.assertEqual([cls for cls, _words in self.device_commands()], ["mutate"] * 3)          # the guard's own table says mutate for both
+                                    ["adb", "-s", SERIAL, "shell", "pidof", "com.android.commands.monkey"], ["adb", "-s", SERIAL, "get-state"]])      # "gone" needs the device to answer too
+        self.assertEqual([cls for cls, _words in self.device_commands()], ["mutate"] * 3 + ["observe"])      # the guard's table says mutate for pidof and kill; get-state is observe
         note = self.note()
         self.assertEqual(note["status"], "failed")
         self.assertNotIn("hint", note)                                                    # it was stopped: no hint
@@ -565,6 +620,79 @@ class Leftover(Base):
         self.run_monkey(expect=124)
         self.assertFalse([w for _c, w in self.device_commands() if "kill" in w])         # two answers: none is Monkey's for sure, none is killed
 
+    def test_an_adb_error_inside_pidof_is_not_the_answer_that_no_monkey_runs(self):
+        for label, setup in (("stderr", lambda: setattr(self.fake, "pidof_error", "adb: error: closed")),
+                             ("device gone", lambda: setattr(self.fake, "state", (1, "error: device offline\n"))),
+                             ("device answers something else", lambda: setattr(self.fake, "state", (0, "bootloader\n")))):
+            self.fake.timeline.clear()
+            self.fake.pidof, self.fake.pidof_error, self.fake.state = [], "", (0, "device\n")
+            setup()
+            self.fake.step_exit = 124
+            self.run_monkey(expect=124)
+            note = self.note()
+            self.assertEqual((note["status"], note["hint"]), ("failed", "monkey-still-running"), label)
+            self.assertIn("could not be told", note["monkey_stop"], label)
+            self.assertFalse([w for _c, w in self.device_commands() if "kill" in w], label)
+        self.fake.pidof, self.fake.pidof_error, self.fake.state = [], "", (0, "device\n")        # a real "none": exit 1, nothing on stderr, the device answers
+        self.fake.timeline.clear()
+        self.run_monkey(expect=124)
+        self.assertNotIn("hint", self.note())
+        self.assertIn(["adb", "-s", SERIAL, "get-state"], [w for _c, w in self.device_commands()])
+
+    def test_the_check_after_the_kill_is_as_strict_as_the_one_before(self):
+        self.fake.step_exit = 124
+        self.fake.pidof = ["4321\n"]
+        calls = []
+        original = self.fake.runner
+
+        def runner(argv, **kw):
+            command = argv[argv.index("--") + 1:]
+            if "pidof" in command and any("kill" in c[argv.index("--") + 1:] for c in calls):
+                return 1, "", "adb: error: closed"                                  # after the kill the adb client fails
+            calls.append(argv)
+            return original(argv, **kw)
+        with mock.patch.object(kvm, "RUNNER", runner):
+            self.run_monkey(expect=124)
+        note = self.note()
+        self.assertEqual(note["hint"], "monkey-still-running")
+        self.assertIn("could not be told", note["monkey_stop"])
+
+    def test_an_interrupt_or_an_error_in_the_run_still_stops_monkey_and_leaves_a_failed_note(self):
+        for exc, expect in ((KeyboardInterrupt(), None), (SystemExit(143), None), (OSError("disk"), 5)):
+            self.fake.timeline.clear()
+            self.fake.step_raises = exc
+            self.fake.pidof = ["4321\n", ""]
+            if expect is None:
+                with self.assertRaises(type(exc)):
+                    self.main("run", "--run", self.run_id, "--seed", "1234", "--count", "500")
+            else:
+                self.assertEqual(self.main("run", "--run", self.run_id, "--seed", "1234", "--count", "500")[0], expect)
+            kills = [w for _c, w in self.device_commands() if "kill" in w]
+            self.assertEqual(kills, [["adb", "-s", SERIAL, "shell", "kill", "4321"]], repr(exc))
+            note = self.note()
+            self.assertEqual(note["status"], "failed", repr(exc))
+            self.assertIn(type(exc).__name__, note["error"])
+            self.assertNotIn("hint", note)
+        self.fake.timeline.clear()
+        self.fake.step_raises = KeyboardInterrupt()
+        self.fake.pidof = ["4321\n"]                                                    # it will not stop: the note says so
+        with self.assertRaises(KeyboardInterrupt):
+            self.main("run", "--run", self.run_id, "--seed", "1234", "--count", "500")
+        self.assertEqual(self.note()["hint"], "monkey-still-running")
+
+    def test_a_second_interrupt_while_stopping_monkey_does_not_hide_the_first(self):
+        self.fake.step_raises = KeyboardInterrupt()
+        original = self.fake.runner
+
+        def runner(argv, **kw):
+            if "pidof" in argv:
+                raise SystemExit(143)
+            return original(argv, **kw)
+        with mock.patch.object(kvm, "RUNNER", runner):
+            with self.assertRaises(KeyboardInterrupt):
+                self.main("run", "--run", self.run_id, "--seed", "1234", "--count", "500")
+        self.assertEqual(self.note()["hint"], "monkey-still-running")
+
     def test_a_clean_run_never_asks_the_device_for_processes(self):
         self.run_monkey()
         self.fake.step_text = fixture("monkey-crash.txt")
@@ -577,7 +705,7 @@ class Leftover(Base):
         self.fake.step_exit = 38                                                          # Monkey's own exit code after a crash
         summary = self.run_monkey()
         self.assertEqual((summary["status"], summary["results"]), ("ran", 1))
-        self.assertEqual([w[4:] for _c, w in self.device_commands()], [["pidof", "com.android.commands.monkey"]])
+        self.assertEqual([w[3:] for _c, w in self.device_commands()], [["shell", "pidof", "com.android.commands.monkey"], ["get-state"]])
 
 
 # ---------------------------------------------------------------- replay by seed
