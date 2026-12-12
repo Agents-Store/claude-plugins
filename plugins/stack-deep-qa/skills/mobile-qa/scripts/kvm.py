@@ -41,6 +41,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 from cmdkit import Stop  # noqa: E402
 from common import paths  # noqa: E402
+import sshopts  # noqa: E402
 from devstate import check_serial  # noqa: E402
 import lease  # noqa: E402
 import provision  # noqa: E402
@@ -241,11 +242,20 @@ class Host:
 
     def command(self, remote: str) -> List[str]:
         """A command-only call: whatever forward the user's ssh configuration holds is cleared, so only the tunnel opens ports."""
-        return ["ssh"] + self.options + ["-o", "ClearAllForwardings=yes", "--", self.target, remote]
+        return ["ssh"] + self.options + ["-o", sshopts.CLEAR_FORWARDINGS, "--", self.target, remote]
 
     def config(self) -> List[str]:
-        """`ssh -G`: the effective configuration for the host, printed, with nothing opened."""
-        return ["ssh", "-G"] + self.options + ["--", self.target]
+        """`ssh -G`: the effective configuration for the host, printed, with nothing opened. The shared options are on it except `PermitLocalCommand=no`:
+        pinned, it would hide a `PermitLocalCommand yes` of the user's configuration from the check that reads it."""
+        options: List[str] = []
+        index = 0
+        while index < len(self.options):
+            if self.options[index] == "-o" and self.options[index + 1] == "PermitLocalCommand=no":
+                index += 2
+                continue
+            options.append(self.options[index])
+            index += 1
+        return ["ssh", "-G"] + options + ["--", self.target]
 
     def tunnel(self, ports: Sequence[int]) -> List[str]:
         forwards: List[str] = ["-L", forward(ADB_PORT)]
@@ -259,15 +269,9 @@ def forward(port: int) -> str:
     return "%s:%d:%s:%d" % (LOOPBACK, port, LOOPBACK, port)
 
 
-# A multiplexing master (`ControlMaster`, `ControlPersist`) would fork the tunnel's forwards into a process this plugin does not track: command-line options
-# win over the user's configuration, so these three stay off for every call (and the tunnel's pid is the process that owns the forwards).
-CONTROL_OFF = ["-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "ControlPersist=no"]
-
-
 def _pinned(known_hosts: str, key: Optional[str]) -> List[str]:
     options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=%s" % known_hosts,
-               "-o", "IdentitiesOnly=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR",
-               "-o", "HashKnownHosts=yes"] + CONTROL_OFF
+               "-o", "IdentitiesOnly=yes", "-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR"] + sshopts.safe_options(forwards=True)    # shared set, once
     if key is not None:
         options += ["-i", key]
     return options
@@ -307,15 +311,15 @@ def host_from_lease(root: Path, run_id: str, lease_id: str, environ: Mapping[str
     if base[-3] != "--" or base[0] != "ssh":
         raise Stop(5, "lease.ssh_argv has a shape this module does not know")
     words = base[1:-3]
-    options: List[str] = ["-F", os.devnull]                                  # the user's own ssh config never adds a forward or a proxy to a rented machine
+    options: List[str] = []                                                  # `-F`, the pinned options and the shared set come from `lease.ssh_argv`
     index = 0
     while index < len(words):
-        if words[index] == "-o" and words[index + 1].startswith(("ServerAliveInterval=", "ForwardAgent=")):
-            index += 2                                                       # ssh takes the first value of an option: ours below must be the first
+        if words[index] == "-o" and words[index + 1].startswith(("ServerAliveInterval=", sshopts.CLEAR_FORWARDINGS.split("=")[0] + "=")):
+            index += 2                                                       # the keep-alive is the tunnel's own; the tunnel must not clear its forwards
             continue
         options.append(words[index])
         index += 1
-    options += ["-o", "ServerAliveInterval=15", "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "HashKnownHosts=yes"] + CONTROL_OFF
+    options += ["-o", "ServerAliveInterval=15"]
     return Host("lease", lease_id, options, base[-2])
 
 

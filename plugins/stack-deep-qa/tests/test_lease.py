@@ -703,7 +703,12 @@ class Prepare(Base):
         kvm = next(i for i, c in enumerate(ssh_calls) if "/dev/kvm" in c[-1])
         self.assertGreater(kvm, setup)                                                             # its own ssh process, started after the script ended
         self.assertNotIn("prepare-linux.sh", ssh_calls[kvm][-1])
-        self.assertTrue(all("ControlMaster" not in " ".join(c) for c in ssh_calls))                # no shared connection that would keep the old groups
+        for call in ssh_calls:                                                                      # no shared connection that would keep the old groups, and no master left behind
+            options = [call[i + 1] for i, word in enumerate(call) if word == "-o"]
+            for setting in ("ControlMaster=no", "ControlPath=none", "ControlPersist=no", "ForwardAgent=no", "ForwardX11=no", "HashKnownHosts=yes",
+                            "PermitLocalCommand=no", "ClearAllForwardings=yes"):
+                self.assertIn(setting, options, call)
+            self.assertEqual(call[call.index("-F") + 1], os.devnull, call)                          # the user's own ssh configuration is not read
 
     def test_the_login_in_every_ssh_call_is_the_os_user_not_a_literal(self):
         rec = self.record()
@@ -729,7 +734,7 @@ class Prepare(Base):
             self.assertIn("IdentitiesOnly=yes", joined)
             self.assertIn("IdentityAgent=none", joined)
             self.assertEqual(call[call.index("-i") + 1], self.environ["DEEP_QA_SSH_KEY"])
-            self.assertNotIn("/dev/null", joined)
+            self.assertNotIn("UserKnownHostsFile=/dev/null", joined)                                   # the known-hosts file is the lease's own (the only /dev/null is -F: no user configuration)
             self.assertNotIn("StrictHostKeyChecking=no", joined)
             self.assertEqual(call[-2], "203.0.113.20")
             self.assertEqual(call[-3], "--")

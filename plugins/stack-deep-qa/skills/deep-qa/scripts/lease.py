@@ -63,6 +63,7 @@ from locking import LockTimeout, locked  # noqa: E402
 from masking import plain_text  # noqa: E402
 import provision  # noqa: E402
 import scw_api  # noqa: E402
+import sshopts  # noqa: E402
 import secrets_scrub  # noqa: E402
 import state as state_mod  # noqa: E402
 
@@ -898,7 +899,8 @@ def _ssh_env(environ: Mapping[str, str]) -> Dict[str, str]:
 
 
 def ssh_argv(rec: Mapping[str, Any], environ: Mapping[str, str], command: str, root: Path) -> List[str]:
-    """`ssh` to the lease's machine with a private known-hosts file, `accept-new`, one key and no agent; the remote command is one string."""
+    """`ssh` to the lease's machine with a private known-hosts file, `accept-new`, one key and no agent, no user configuration (`-F`), and the shared options
+    of `sshopts` (no multiplexing master, no forward, hashed known hosts); the remote command is one string."""
     ip, user = rec.get("ip"), rec.get("ssh_user")
     try:
         ip = str(ipaddress.IPv4Address(ip))
@@ -906,9 +908,9 @@ def ssh_argv(rec: Mapping[str, Any], environ: Mapping[str, str], command: str, r
         raise Stop(5, "the lease has no valid address") from None
     if not isinstance(user, str) or _USER_RE.fullmatch(user) is None:
         raise Stop(5, "the lease has no valid login")
-    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
+    return ["ssh", "-F", os.devnull, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new",
             "-o", "UserKnownHostsFile=%s" % _hosts_path(root, str(rec["id"])), "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
-            "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR", "-i", ssh_key_path(environ), "-l", user, "--", ip, command]
+            "-o", "ServerAliveInterval=30", "-o", "LogLevel=ERROR"] + sshopts.safe_options() + ["-i", ssh_key_path(environ), "-l", user, "--", ip, command]
 
 
 def wait_ssh(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], give_up_at: float) -> None:

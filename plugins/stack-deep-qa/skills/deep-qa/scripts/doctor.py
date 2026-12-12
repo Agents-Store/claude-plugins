@@ -36,6 +36,7 @@ from scope import VAR_RE, ScopeError, parse_scope  # noqa: E402
 import lease  # noqa: E402
 import provision  # noqa: E402
 import sandbox  # noqa: E402
+import sshopts  # noqa: E402
 from sandbox import MIN_COMPOSE  # noqa: E402
 from state import init_state  # noqa: E402
 
@@ -344,6 +345,12 @@ def _maestro_check(rows: Optional[List[dict]]) -> Check:
     return _check("ok", "pinned Maestro and JDK installed")
 
 
+def probe_argv(value: str, command: str) -> List[str]:
+    """The ssh probe of a host the user named: their own ssh configuration still applies (the value may be an alias of it), under the shared options of
+    `sshopts`; the value follows `--`, so one that starts with a dash is not an option."""
+    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"] + sshopts.safe_options() + ["--", value, command]
+
+
 def _kvm_adb_script(lock: Optional[dict]) -> Optional[str]:
     """The host check of `remote-kvm`: `/dev/kvm` readable and writable, the pinned emulator under the login's home as `provision.py` lays it out."""
     if lock is None:
@@ -368,7 +375,7 @@ def _kvm_adb_check(environ: Mapping[str, str], runner: Runner, probe: bool, lock
     script = _kvm_adb_script(lock)
     if script is None:
         return _check("warn", "the tools lock could not be read, so the host was not checked")
-    code, _ = runner(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", value, script])
+    code, _ = runner(probe_argv(value, script))
     if code == 0:
         return _check("ok", "host ready: /dev/kvm readable and writable, the pinned emulator installed")
     if code == KVM_CODE:
@@ -483,7 +490,7 @@ def _ssh_check(name: str, environ: Mapping[str, str], runner: Runner, probe: boo
         return _check("missing", "%s not set" % name)
     if not probe:
         return _check("ok", "set, not probed (use --probe)")
-    code, _ = runner(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", value, "true"])
+    code, _ = runner(probe_argv(value, "true"))
     return _check("ok", "set, ssh answered") if code == 0 else _check("fail", "set, ssh exit %d" % code)
 
 

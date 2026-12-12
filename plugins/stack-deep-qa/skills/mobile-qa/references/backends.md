@@ -52,13 +52,15 @@ A host named in `DEEP_QA_KVM_SSH` needs:
   SDK terms first (Maestro runs on this machine, not on the host);
 - an ssh login by key, with no passphrase prompt (`BatchMode`), and loopback ports free for every sandbox port the run publishes.
 
-`ssh` runs with `BatchMode=yes`, `StrictHostKeyChecking=accept-new`, a private known-hosts file in the run's folder, `HashKnownHosts=yes`,
-`IdentitiesOnly=yes`, `ForwardAgent=no`, `ControlMaster=no`, `ControlPath=none`, `ControlPersist=no` and, when `DEEP_QA_SSH_KEY` is set, that key; the host follows `--`.
-The three `Control` options are on the command line, which wins over the user's configuration: a multiplexing master would fork the tunnel's forwards into a
-process that nothing tracks, and the teardown would stop a process that does not own them. The known-hosts file of a run holds
-hashed names only. Every ssh call that is not the tunnel also passes `ClearAllForwardings=yes`. A lease's ssh command ignores the user's ssh
-configuration (`-F`). `doctor.py --probe` checks `/dev/kvm` and the emulator on the host and reports the exit status only: the host is never shown in a
-message, a file or the ledger, and what the tunnel's ssh prints is not kept anywhere.
+Every ssh command line of the plugin, whoever builds it (`device.py`, `lease.py`, the `doctor.py` probes), carries one shared set (`sshopts.py`):
+`ControlMaster=no`, `ControlPath=none`, `ControlPersist=no`, `ForwardAgent=no`, `ForwardX11=no`, `HashKnownHosts=yes`, `PermitLocalCommand=no`, and
+`ClearAllForwardings=yes` on every call but the tunnel. On the command line these win over the user's ssh configuration, so a `Host *` stanza with
+`ControlMaster auto` cannot leave a master process behind that nothing tracks or stops (a master would also own the tunnel's forwards, and the teardown would stop a
+process that does not own them). Every connection to a rented machine also passes `-F /dev/null`: the user's configuration is not read. `device.py` adds
+`BatchMode=yes`, `StrictHostKeyChecking=accept-new`, a private known-hosts file in the run's folder that holds hashed names only, `IdentitiesOnly=yes` and, when
+`DEEP_QA_SSH_KEY` is set, that key; the host follows `--`. A host named in `DEEP_QA_KVM_SSH` keeps the user's configuration (the value may be an alias of
+it), under the same shared set. `doctor.py --probe` checks `/dev/kvm` and the emulator on the host and reports the exit status only: the host is never shown in
+a message, a file or the ledger, and what the tunnel's ssh prints is not kept anywhere.
 
 For a host named in `DEEP_QA_KVM_SSH` the user's own ssh configuration still applies, so `up` reads the effective configuration for it (`ssh -G`) before
 anything starts and stops with exit 4, naming the setting, when it holds a `LocalForward`, `RemoteForward` or `DynamicForward`, a `LocalCommand` or

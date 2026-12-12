@@ -10,6 +10,7 @@ import doctor
 import lease
 import provision
 import scw_api
+import sshopts
 from scw_fake import PROJECT, RUN, SECRET, FakeScaleway
 from doctor import Host, capabilities, render_text, run_checks, run_cmd
 
@@ -482,7 +483,9 @@ class Remote(Base):
         env = {"DEEP_QA_MAC_SSH": "-oProxyCommand=sentinel"}
         r = self.run_doctor(env, runner=make_runner(calls=calls), probe=True)["checks"]["mac_ssh"]
         self.assertEqual(r["status"], "ok")
-        self.assertIn(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "--", "-oProxyCommand=sentinel", "true"], calls)
+        self.assertIn(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5"] + sshopts.safe_options() + ["--", "-oProxyCommand=sentinel", "true"], calls)
+        probe = next(c for c in calls if c[0] == "ssh")
+        self.assertNotIn("-F", probe)                                                  # the user's own configuration still applies: the value may be an alias of it
 
     def test_probe_failure_reports_only_the_exit_status(self):
         r = self.run_doctor({"DEEP_QA_KVM_SSH": "host.example.test"}, runner=make_runner(ssh=(255, "ssh: host.example.test refused")),
