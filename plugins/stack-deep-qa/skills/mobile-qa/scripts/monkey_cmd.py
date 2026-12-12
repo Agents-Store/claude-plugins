@@ -15,13 +15,16 @@ event sequence, not the same timing.
   native crash of the app's own process, all level 1. A crash of another process is ignored. The emulator going away (`adb` offline, or Monkey's `** System appears to have
   crashed` with nothing of the app's own before it) is a failed run with no candidate; so is an output with no event count. Everything Monkey and the log print is the
   app's text, so it is read bounded, masked and kept out of every field of a finding but as an identifier.
+- A run that did not end cleanly (exit not 0: the timeout, a crash, a refusal) stops the Monkey that may still run on the device: `adb shell pidof com.android.commands.monkey`
+  names its pid, `adb shell kill <that pid>` stops exactly it (never by a name pattern, never when several processes answer), and a second `pidof` checks that it is gone. Both go
+  through `adbtool.guarded` (the guard's table says `mutate` for them). A Monkey that cannot be stopped makes the note `failed` with the hint `monkey-still-running`.
 - The candidates go to `candidates/mobile-monkey-<n>.json` (or `--out FILE`, inside the run's `candidates/` or `verify/`; a file already there is removed first, so that a run
   that stops early leaves none), the log and `monkey.json` (what ran) to
   `runs/<run>/mobile/monkey/<n>/`, and the ledger gets a note of scanner `monkey`.
 
-`replay --run R --candidate MOB-xxxxxxxx [--attempts 3]` prints, one JSON object a line, the command that resets the app (`device.py reset`, to the clean snapshot when the
-device has one) and then the `monkey_cmd.py run` command that repeats the candidate, each as `{"argv": [...]}` for the verifier's no-shell executor (api-qa documents the
-same pipe). The seed, the count and the throttle are read from the candidate's own evidence file and never from an argument; they are checked again against the scope's
+`replay --run R --candidate MOB-xxxxxxxx [--attempts 3]` prints one JSON document, `{"steps": [{"argv": [...]}, {"argv": [...]}], ...}`: the command that resets the app
+(`device.py reset`, to the clean snapshot when the device has one) and then the `monkey_cmd.py run` command that repeats the candidate, in the order to run them, for the verifier's
+no-shell executor. It has no top-level `argv`, so a reader that expects one (the api-qa pipe) fails instead of skipping the reset. The seed, the count and the throttle are read from the candidate's own evidence file and never from an argument; they are checked again against the scope's
 current rate. Replay runs neither command and writes nothing. The repeat writes its candidates to `verify/monkey-replay-<id>.json`, never to `candidates/`.
 The verifier runs the pair `--attempts` times (2 or 3) and counts: a candidate stands when at least 2 of 3 attempts show the same signature (`verdict`). A replay that does not
 crash is "not reproduced", never "fixed": the event sequence repeats and the timing does not.
@@ -41,7 +44,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _HERE = Path(__file__).resolve().parent
 for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
@@ -83,6 +86,10 @@ OUTPUT_LIMIT = 2 * 1024 ** 2
 LOGCAT_FILE = "logcat.txt"
 RUN_FILE = "monkey.json"
 VERIFY_FOLDER = "verify"
+MONKEY_PROCESS = "com.android.commands.monkey"
+STOP_TIMEOUT_S = 60.0
+STOP_WAIT_S = 2.0
+_PID = re.compile(r"[1-9][0-9]{0,9}", re.ASCII)
 _STAMP = re.compile(r"^(\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})\s", re.M)
 FAILURES = {"adb-offline": "the emulator was lost during the run: adb reported the device offline",
             "system-crash": "the emulator was lost during the run: Monkey reported that the system crashed, with no crash of the app's own before it",
@@ -92,6 +99,7 @@ FAILURES = {"adb-offline": "the emulator was lost during the run: adb reported t
 
 RUN: Callable[[Sequence[str], Mapping[str, str], str, float, Path], int] = build_app._step         # no stdin, a private log, its own process group
 CLOCK: Callable[[], float] = time.monotonic
+SLEEP: Callable[[float], None] = time.sleep
 
 
 # ---------------------------------------------------------------- the command and its bounds
@@ -210,6 +218,49 @@ def _remove(path: Path) -> None:
         pass
 
 
+# ---------------------------------------------------------------- the Monkey that is still running
+
+def _adb(root: Path, run_id: str, dev: Device, env: Mapping[str, str], words: Sequence[str]) -> Tuple[int, str]:
+    """One guarded adb command; `(exit code, stdout)`, or `(127, "")` when it could not be run at all."""
+    argv = adbtool.guarded(root, run_id, dev, words, timeout=STOP_TIMEOUT_S)
+    try:
+        code, out, _err = kvm.run(argv, env, STOP_TIMEOUT_S)
+    except Stop:
+        return 127, ""
+    return code, out
+
+
+def _monkey_pids(root: Path, run_id: str, dev: Device, env: Mapping[str, str]) -> Optional[List[str]]:
+    """The process ids `pidof com.android.commands.monkey` names (none: an empty list), or None when the answer cannot be read as a list of process ids."""
+    code, out = _adb(root, run_id, dev, env, ["shell", "pidof", MONKEY_PROCESS])
+    words = out.split()
+    if not words:
+        return [] if code in (0, 1) else None                   # `pidof` exits 1 when nothing has that name
+    if code != 0 or not all(_PID.fullmatch(w) for w in words):
+        return None
+    return words
+
+
+def stop_monkey(root: Path, run_id: str, dev: Device, env: Mapping[str, str]) -> Optional[str]:
+    """Stop a Monkey that still runs on the device after its run ended badly. None when none runs (any more); else why it could not be stopped.
+
+    `pidof` names the pid, `kill` gets exactly that pid, and a second `pidof` checks. A name pattern (`pkill`, `killall`) is never used, and with several pids none is killed:
+    which one is Monkey's cannot be told from here."""
+    pids = _monkey_pids(root, run_id, dev, env)
+    if pids is None:
+        return "whether Monkey still runs on the device could not be told (pidof gave no list of process ids)"
+    if not pids:
+        return None
+    if len(pids) > 1:
+        return "several processes answer to Monkey's name, so none was killed: stop it on the device by hand"
+    _adb(root, run_id, dev, env, ["shell", "kill", pids[0]])
+    SLEEP(STOP_WAIT_S)
+    after = _monkey_pids(root, run_id, dev, env)
+    if after == []:
+        return None
+    return "Monkey (pid %s) did not stop after kill: stop it on the device by hand or restart the emulator" % pids[0]
+
+
 # ---------------------------------------------------------------- run
 
 def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -240,6 +291,7 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     finally:
         _remove(raw)
     seconds = round(CLOCK() - started, 1)
+    stuck = stop_monkey(root, args.run, dev, env) if code != 0 else None
     log = _dump_logcat(root, args.run, dev, env, stamp)
     if log is not None:
         _write_private(out / LOGCAT_FILE, log)
@@ -254,13 +306,18 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     extra: Dict[str, Any] = {"seed": args.seed, "count": args.count, "throttle": throttle, "logcat": log is not None, "candidates_file": str(target),
                              "candidates": [{"id": c["id"], "oracle": c["oracle"], "signature": c["signature"]} for c in found],
                              "already_listed": sum(1 for c in found if c["id"] in already), "other": len(result["other"])}
+    if stuck is not None:
+        cmdkit.warn(stuck)
+        extra["monkey_stop"] = stuck
     if failure is not None and code not in scanrun.GUARD_CODES:          # the guard's own refusal and timeout are `finish`'s to report
         cmdkit.warn(FAILURES[failure])
         extra["failure"] = failure
     return scanrun.finish(
         root, args.run, tool=TOOL, label="Monkey", surface=SURFACE, folder=out, code=code, out=text, err="", seconds=seconds, ok_codes=tuple(range(0, 123)),
-        count=lambda: len(found), reported=lambda folder, log_text: failure is None, missing_text=FAILURES.get(failure or "", "Monkey left no result"),
-        timeout_note="monkey timed out (exit 124, the budget was %d seconds)" % int(timeout), summary_extra=extra)
+        count=lambda: len(found), reported=lambda folder, log_text: failure is None and stuck is None,
+        missing_text=stuck or FAILURES.get(failure or "", "Monkey left no result"),
+        timeout_note="monkey timed out (exit 124, the budget was %d seconds)" % int(timeout), summary_extra=extra,
+        note_fields={"hint": "monkey-still-running", "monkey_stop": stuck} if stuck else None)
 
 
 # ---------------------------------------------------------------- replay
@@ -281,10 +338,10 @@ def cmd_replay(args: argparse.Namespace, root: Path, environ: Mapping[str, str])
     reset = [sys.executable, "-B", str(_HERE / "device.py"), "--root", str(root), "reset", "--run", args.run] + (["--snapshot"] if dev.snapshot else [])
     again = [sys.executable, "-B", str(_HERE / "monkey_cmd.py"), "--root", str(root), "run", "--run", args.run, "--seed", str(found["seed"]), "--count", str(found["count"]),
              "--throttle", str(throttle), "--out", str(out)]
-    sys.stdout.write(json.dumps({"step": "reset", "argv": reset}) + "\n")
-    sys.stdout.write(json.dumps({"step": "run", "argv": again, "attempts": args.attempts, "needs": NEEDED, "signature": found["signature"],
-                                 "note": "run the pair %d times; the candidate stands when at least 2 of 3 attempts show its signature (monkey_cmd.verdict); an attempt that "
-                                         "does not crash is not reproduced, never fixed" % args.attempts}) + "\n")
+    sys.stdout.write(json.dumps({"steps": [{"step": "reset", "argv": reset}, {"step": "run", "argv": again}], "attempts": args.attempts, "needs": NEEDED,
+                                 "signature": found["signature"],
+                                 "note": "run the steps in order, stopping at the first that fails; run the pair %d times; the candidate stands when at least 2 of 3 attempts show "
+                                         "its signature (monkey_cmd.verdict); an attempt that does not crash is not reproduced, never fixed" % args.attempts}) + "\n")
     return 0
 
 

@@ -63,6 +63,6 @@ python3 skills/mobile-qa/scripts/monkey_cmd.py replay --run "$RUN" --candidate M
 
 - `run` is Monkey restricted to the app's package (`-p`), at class `active-scan` through the guard: at most 5000 events and a throttle of at least `max(200, ceil(1000 / rps))` ms of the
   scope's rate. A crash, a hang or a native crash of the app's own process becomes a level 1 `MOB-` candidate; a crash of another process is ignored, and a lost emulator is a failed run.
-- `replay` prints the reset of the app and then the same run, each as `{"argv": [...]}`, from the candidate's own evidence and never from an argument. Two of three replays with the same
+- `replay` prints one document, `{"steps": [...]}`: the reset of the app and then the same run, to be run in order, from the candidate's own evidence and never from an argument. Two of three replays with the same
   signature confirm a candidate (`monkey_cmd.verdict`); a replay that does not crash is "not reproduced", never "fixed". [references/monkey.md](references/monkey.md) has the rules, the pipe that
   runs the pair and what is still unverified.

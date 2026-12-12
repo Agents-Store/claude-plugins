@@ -68,11 +68,16 @@ class Fake:
         self.dump_exit = 0
         self.step_text = fixture("monkey-clean.txt")
         self.step_exit = 0
+        self.pidof = []                                  # the answers of `pidof` in order; the last one repeats; none at all means no Monkey runs
 
     def runner(self, argv, *, env=None, cwd=None, timeout=None, **kw):
         argv = [str(w) for w in argv]
         self.timeline.append(("run", argv, dict(env or {})))
         command = argv[argv.index("--") + 1:] if "--" in argv else argv
+        if "pidof" in command:
+            if not self.pidof:
+                return 1, "", ""
+            return 0, (self.pidof.pop(0) if len(self.pidof) > 1 else self.pidof[0]), ""
         if "logcat" in command:
             if "-T" in command:
                 return self.dump_exit, self.dump_text, ""
@@ -107,7 +112,7 @@ class Base(unittest.TestCase):
         self.fake = Fake()
         self.install_pinned()
         self.plant_device()
-        patchers = [mock.patch.object(kvm, "RUNNER", self.fake.runner), mock.patch.object(monkey_cmd, "RUN", self.fake.step),
+        patchers = [mock.patch.object(kvm, "RUNNER", self.fake.runner), mock.patch.object(monkey_cmd, "RUN", self.fake.step), mock.patch.object(monkey_cmd, "SLEEP", lambda seconds: None),
                     mock.patch.object(common, "subprocess", LedgerAppendInProcess()), mock.patch.dict(os.environ, self.environ, clear=True)]
         for patcher in patchers:
             patcher.start()
@@ -501,6 +506,80 @@ class Run(Base):
             self.assertEqual(code, 2, extra)
 
 
+# ---------------------------------------------------------------- a Monkey that is still running on the device
+
+class Leftover(Base):
+    def device_commands(self):
+        """The adb commands of the run that are not logcat, as `(class, words after --)`."""
+        found = []
+        for _kind, argv, _env in self.fake.calls():
+            cut = argv.index("--")
+            if "logcat" not in argv[cut:]:
+                found.append((argv[argv.index("--class") + 1], argv[cut + 1:]))
+        return found
+
+    def note(self):
+        return [n["detail"] for n in self.notes() if n["detail"].get("scanner") == "monkey"][-1]
+
+    def test_after_a_timeout_the_kill_targets_the_pid_pidof_reported(self):
+        self.fake.step_exit = 124
+        self.fake.pidof = ["4321\n", ""]
+        self.run_monkey(expect=124)
+        commands = [words for _cls, words in self.device_commands()]
+        self.assertEqual(commands, [["adb", "-s", SERIAL, "shell", "pidof", "com.android.commands.monkey"], ["adb", "-s", SERIAL, "shell", "kill", "4321"],
+                                    ["adb", "-s", SERIAL, "shell", "pidof", "com.android.commands.monkey"]])
+        self.assertEqual([cls for cls, _words in self.device_commands()], ["mutate"] * 3)          # the guard's own table says mutate for both
+        note = self.note()
+        self.assertEqual(note["status"], "failed")
+        self.assertNotIn("hint", note)                                                    # it was stopped: no hint
+        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
+        for cls, words in self.device_commands():
+            self.assertIsNone(qa_guard._gate(judge, words, "app:" + APP, cls)[0], words)
+
+    def test_a_monkey_that_will_not_stop_gives_a_failed_note_with_a_hint(self):
+        self.fake.step_exit = 124
+        self.fake.pidof = ["4321\n"]
+        self.run_monkey(expect=124)
+        note = self.note()
+        self.assertEqual((note["status"], note["hint"]), ("failed", "monkey-still-running"))
+        self.assertIn("4321", note["monkey_stop"])
+        self.assertEqual(sum(1 for _c, w in self.device_commands() if "kill" in w), 1)    # one kill, not a loop
+        self.fake.step_exit = 1                                                           # the same when the run ended on its own error code
+        summary = self.run_monkey()
+        self.assertEqual(summary["status"], "failed")
+        self.assertIn("4321", summary["monkey_stop"])
+        self.assertEqual(self.note()["hint"], "monkey-still-running")
+
+    def test_only_a_pid_that_pidof_named_is_killed_and_never_by_a_pattern(self):
+        for answer in ("4321 4322\n", "4321; reboot\n", "abc\n", "-9\n", "0\n", "4321\nextra line\n"):
+            self.fake.timeline.clear()
+            self.fake.step_exit = 124
+            self.fake.pidof = [answer]
+            self.run_monkey(expect=124)
+            words = [w for _c, w in self.device_commands()]
+            self.assertFalse([w for w in words if "kill" in w and w[-1] != "4321"], answer)
+            self.assertFalse([w for w in words if any(x in ("pkill", "killall") for x in w)], answer)
+            self.assertEqual(self.note()["hint"], "monkey-still-running", answer)
+        self.fake.timeline.clear()
+        self.fake.pidof = ["4321 4322\n"]
+        self.run_monkey(expect=124)
+        self.assertFalse([w for _c, w in self.device_commands() if "kill" in w])         # two answers: none is Monkey's for sure, none is killed
+
+    def test_a_clean_run_never_asks_the_device_for_processes(self):
+        self.run_monkey()
+        self.fake.step_text = fixture("monkey-crash.txt")
+        self.fake.step_exit = 0
+        self.run_monkey()
+        self.assertEqual(self.device_commands(), [])
+
+    def test_a_run_that_stopped_with_an_exit_code_and_left_no_monkey_is_not_a_failure_of_the_stop(self):
+        self.fake.step_text = fixture("monkey-crash.txt")
+        self.fake.step_exit = 38                                                          # Monkey's own exit code after a crash
+        summary = self.run_monkey()
+        self.assertEqual((summary["status"], summary["results"]), ("ran", 1))
+        self.assertEqual([w[4:] for _c, w in self.device_commands()], [["pidof", "com.android.commands.monkey"]])
+
+
 # ---------------------------------------------------------------- replay by seed
 
 class Replay(Base):
@@ -512,15 +591,24 @@ class Replay(Base):
         self.fake.timeline.clear()
         return item
 
-    def lines(self, *args, expect=0):
+    def document(self, *args):
         code, out, err = self.main("replay", "--run", self.run_id, *args)
-        self.assertEqual(code, expect, out + err)
-        return [json.loads(line) for line in out.splitlines()]
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(out.splitlines()), 1)                                       # one JSON document
+        return json.loads(out)
+
+    def lines(self, *args):
+        """The two steps, as the verifier runs them, with the facts about the pair on the second."""
+        document = self.document(*args)
+        self.assertNotIn("argv", document)                                                # a reader that expects a single argv must fail, not skip the reset
+        steps = document["steps"]
+        return [steps[0], dict(steps[1], **{k: v for k, v in document.items() if k != "steps"})]
 
     def test_replay_resets_the_app_and_reuses_seed_count_and_throttle(self):
         item = self.found()
         reset, run = self.lines("--candidate", item["id"])
         self.assertEqual((reset["step"], run["step"]), ("reset", "run"))                 # the reset comes first
+        self.assertEqual(set(self.document("--candidate", item["id"])), {"steps", "attempts", "needs", "signature", "note"})
         self.assertEqual(reset["argv"][1:3], ["-B", str(MOBQA / "device.py")])
         self.assertEqual(reset["argv"][3:], ["--root", str(self.root), "reset", "--run", self.run_id])
         words = run["argv"]

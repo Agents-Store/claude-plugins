@@ -62,23 +62,32 @@ another file inside the run's `candidates/` or `verify/`). An id that another `c
 
 ## Replay
 
-`replay` prints two lines, one JSON object each, in the order to run them: `{"step": "reset", "argv": [...]}` (`device.py reset`, to the `clean` snapshot when the device has one, else
-`pm clear`) and `{"step": "run", "argv": [...], ...}` (`monkey_cmd.py run` with the candidate's own seed, count and throttle, writing to `verify/monkey-replay-<id>.json`). Neither is run
-by `replay`, and the arguments cannot change them: the three numbers are read from the candidate's evidence file (a bounded read of a plain file, checked against the candidate's id and
-against the scope's current rate), never from an argument. A candidate that Monkey did not make, or whose evidence is missing or changed, is exit 2 and prints nothing.
+`replay` prints one JSON document, `{"steps": [{"step": "reset", "argv": [...]}, {"step": "run", "argv": [...]}], "attempts", "needs", "signature", "note"}`. `steps` are in the order to
+run them: `device.py reset` (to the `clean` snapshot when the device has one, else `pm clear`) and then `monkey_cmd.py run` with the candidate's own seed, count and throttle,
+writing to `verify/monkey-replay-<id>.json`. There is no top-level `argv`, so a reader that expects one fails instead of skipping the reset. `replay` runs neither step, and the
+arguments cannot change them: the three numbers are read from the candidate's evidence file (a bounded read of a plain file, checked against the candidate's id and against the
+scope's current rate), never from an argument. A candidate that Monkey did not make, or whose evidence is missing or changed, is exit 2 and prints nothing.
 
-The verifier runs the pair `--attempts` times (2 or 3; 3 by default) and counts itself. For every attempt it takes the signature of the candidate that carries the original's id in
+The verifier runs the steps `--attempts` times (2 or 3; 3 by default) and counts itself. For every attempt it takes the signature of the candidate that carries the original's id in
 `verify/monkey-replay-<id>.json` (None for an attempt with none), and the candidate stands when `monkey_cmd.verdict(signatures)` is true: at least 2 of 3 attempts show the same
 signature. No crash in the replays means "not reproduced" and the candidate stays at the confidence it has; the event sequence repeats, the timing does not, and a crash that needs a
-slow device or a lucky moment may not come back. The pair is executed without a shell, one line at a time, from the project root, stopping at the first line that fails:
+slow device or a lucky moment may not come back. The steps are executed without a shell, in order, from the project root, stopping at the first one that fails:
 
 ```bash
-python3 skills/mobile-qa/scripts/monkey_cmd.py replay --run "$RUN" --candidate "$ID" | python3 -c 'import json, subprocess, sys; [sys.exit(r) for r in (subprocess.run(json.loads(line)["argv"], cwd=sys.argv[1]).returncode for line in sys.stdin) if r]' "$ROOT"
+python3 skills/mobile-qa/scripts/monkey_cmd.py replay --run "$RUN" --candidate "$ID" | python3 -c 'import json, subprocess, sys; [sys.exit(r) for r in (subprocess.run(s["argv"], cwd=sys.argv[1]).returncode for s in json.load(sys.stdin)["steps"]) if r]' "$ROOT"
 ```
 
-The pipe hides the exit code of `replay` itself: a replay that refuses prints nothing and the executor then does nothing and exits 0. An attempt counts only when its
-`verify/monkey-replay-<id>.json` exists (`run` removes the file of the attempt before it, so a run that stopped early leaves none); a missing file is a blocked replay, never a pass.
-Run `replay` alone and read its message.
+The pipe hides the exit code of `replay` itself: a replay that refuses prints nothing and the executor then fails on the empty input. Read that failure as a refused replay, run
+`replay` alone and read its message. An attempt counts only when its `verify/monkey-replay-<id>.json` exists (`run` removes the file of the attempt before it, so a run that stopped early
+leaves none); a missing file is a blocked replay, never a pass.
+
+## A Monkey that is still running
+
+A run that ended with an exit code other than 0 (the timeout of the guard, a crash, a refusal) may leave Monkey running on the device, where it would go on injecting events into the next
+run. `run` then stops it: `adb shell pidof com.android.commands.monkey` names the pid, `adb shell kill <that pid>` stops exactly it, and a second `pidof` checks that it is gone. Both
+commands go through `adbtool.guarded`; the guard's table classes them `mutate` (not `observe`: `pidof` is not on its read-only list), and the scope's app target lists `mutate`. It never
+kills by a name pattern, and when `pidof` names several processes or an answer that is not a list of process ids, nothing is killed. A Monkey that is still there afterwards makes the
+ledger note `failed`, with the hint code `monkey-still-running` and the reason in `monkey_stop`, and `run` says so on stderr: stop it on the device by hand or restart the emulator.
 
 ## Unverified
 
