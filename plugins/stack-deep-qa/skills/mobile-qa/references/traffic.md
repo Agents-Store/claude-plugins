@@ -66,7 +66,7 @@ It then tries to verify the install with one request through the proxy: `curl -x
 `adb root`, a script that does not end with `deep-qa-ca: installed`, or a shell that is not root is a **failed note** with the hint to use the API 34 image, exit 4: `device.py up
 --api 34`. It is never left to show up later as an empty capture. A device with no `curl`, an app with no https backend, or a check request that the guard refuses is installed and reported
 `verified: false` with the hint `ca-unverified` (exit 0): **the trust of the CA is then not verified**, and the first capture of an https app is what shows whether it works. A `third_party`
-https origin is not a way round: the guard lets the device ask it at class `observe` only, and the check request is `mutate` (recorded in `fixtures/mitm/live/ca-install.txt`).
+https origin is not a way round: the guard lets the device ask it at class `observe` only, and the check request is `mutate` (recorded in `fixtures/mitm/live/ca-install-third-party-refused.txt`).
 
 ## Capture
 

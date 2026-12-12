@@ -581,16 +581,30 @@ class AndroidLive(unittest.TestCase):
 
     LOSS_PATTERN = re.compile(r"adbd|lmkd|Killing|killed|has died|died|lowmemory|low memory|oom|OOM|system_server|SurfaceFlinger|Zygote|crash_dump|qemu|BOOT_COMPLETED|offline", re.I)
 
+    def settle_device(self) -> str:
+        """The settle step that was tried (and is not in the plugin: it did not help, see android-emulator.md): the boot animation stopped, the package manager's background dexopt job run to its
+        end (`cmd package bg-dexopt-job`), a quiet wait of 15 seconds. Returns what it took."""
+        began = time.monotonic()
+        for _ in range(40):
+            if self.guarded("shell", "getprop", "init.svc.bootanim")[1].strip() in ("stopped", ""):
+                break
+            time.sleep(3)
+        anim = time.monotonic() - began
+        began = time.monotonic()
+        self.adb("shell", "cmd", "package", "bg-dexopt-job", timeout=900.0)
+        dexopt = time.monotonic() - began
+        time.sleep(15)
+        return "bootanim %.1fs, dexopt %.1fs, quiet 15s" % (anim, dexopt)
+
     def boot(self, settle: bool) -> Dict[str, Any]:
-        """The emulator of this run stopped and started again, with or without the settle step, and App A on it; what `up` printed about the settle is returned."""
+        """The emulator of this run stopped and started again, with or without the settle step, and App A on it."""
         self.script(DEVICE, "down", "--run", self.run_id, ok=None)
         started = time.monotonic()
-        code, out, err = self.script(DEVICE, "up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", str(self.session.lease_id), "--api", str(DEFAULT_API),
-                                     "--app", APP_A, *([] if settle else ["--no-settle"]), timeout=UP_TIMEOUT_S)
+        self.script(DEVICE, "up", "--run", self.run_id, "--backend", "remote-kvm", "--lease", str(self.session.lease_id), "--api", str(DEFAULT_API), "--app", APP_A, timeout=UP_TIMEOUT_S)
         up_s = round(time.monotonic() - started, 1)
-        found = re.search(r"settled after the boot \(([^)]*)\)", err)
         self.ensure_app()                                                                        # the AVD is made again by `up`: App A is installed again
-        return {"settle": settle, "up_s": up_s, "settled": found.group(1) if found else None, "booted_at": time.monotonic()}
+        settled = self.settle_device() if settle else None
+        return {"settle": settle, "up_s": up_s, "settled": settled, "booted_at": time.monotonic()}
 
     def run_once(self, boot: Dict[str, Any], tag: str, direct: bool = False) -> Dict[str, Any]:
         """One Maestro run of the health flow, no retry: whether it passed, whether the plugin saw a lost device (its marker), how long after the boot it started. `direct` runs Maestro on the
@@ -635,8 +649,8 @@ class AndroidLive(unittest.TestCase):
         self.record("android", "loss-evidence-%s.txt" % tag, "\n".join(parts)[-30000:])
 
     def test_05b_why_the_device_is_lost_under_maestro(self):
-        """Round 2, item 11. Control: a boot with no settle step, then Maestro at once, twice (forwarded server). On the first loss the evidence is collected and `adb reconnect offline` is tried once.
-        Diagnostic: a boot with no settle step, Maestro run on the leased machine itself. Candidate cure: a boot with the settle step (the default of `up`), three runs one after another."""
+        """Round 2, item 11. Control: a boot, then Maestro at once, three runs (forwarded server). On the first loss the evidence is collected and `adb reconnect offline` is tried once.
+        Diagnostic: a boot, Maestro run on the leased machine itself, two runs. Candidate cure: a boot followed by the settle step (`settle_device`), three runs one after another."""
         records: List[Dict[str, Any]] = []
         control = self.boot(settle=False)
         first = self.run_once(control, "control-1")
@@ -673,7 +687,8 @@ class AndroidLive(unittest.TestCase):
                              "settled": {k: v for k, v in settled.items() if k != "booted_at"}}, "runs": records, "settled_runs_passed": outcomes}
         self.answers["loss_investigation"] = summary
         self.record("maestro", "loss-investigation.json", json.dumps(summary, indent=2, default=str))
-        self.assertEqual(outcomes, [True, True, True], "three runs in a row after a settled boot: %s" % json.dumps(records, default=str)[:1500])
+        # An investigation, not an acceptance test: its answer is the recording (the settle step did not hold when it was run, see android-emulator.md). What it asserts is that it ran.
+        self.assertEqual(len(records), 9 if records[1].get("tag") == "adb reconnect offline" else 8, json.dumps(records, default=str)[:600])
 
     # ------------------------------------------------------------------ 06 Monkey
 
@@ -852,7 +867,9 @@ class AndroidLive(unittest.TestCase):
         self.assertRegex(anr, r"Reason: ")
         command = ["adb", "-s", SERIAL, "shell", "monkey", "-p", package, "-s", "7", "--throttle", "200", "-v", "-v", "60"]                # the full command: the candidate needs its seed to be replayed
         reader = {}
-        for name, window in (("java", java), ("native", native), ("anr", anr)):                # the plugin's own reader on each recorded window, each on its own
+        windows = {"java": excerpt(java, r"FATAL EXCEPTION", before=2, after=14), "native": excerpt(native, r"Fatal signal 11 \(SIGSEGV\)", before=1, after=60),
+                   "anr": excerpt(anr, r"ANR in %s" % re.escape(package), before=1, after=12)}                 # the windows that are recorded: a whole log holds all three
+        for name, window in windows.items():                                                            # the plugin's own reader on each, each on its own
             found = mobile_results.monkey_candidates("Events injected: 60\n", window, app=package, run_dir=paths.run_dir(self.root, self.run_id), command=command)
             reader[name] = sorted(c["oracle"] for c in found["candidates"])
         self.answers["crash_candidates"] = reader

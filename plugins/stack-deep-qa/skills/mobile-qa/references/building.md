@@ -122,11 +122,14 @@ with `--where lease:ID`.
   `package.xml` is written by `provision.py` with `api-level 37.0` (checked with `avdmanager` on a scratch SDK), and `build_app.py` reads `compileSdk`, `buildTools` and `ndkVersion` from the project's version
   catalogue before Gradle: it names the missing pinned parts and the command (live: `fixtures/android/live/build-preflight.txt`), and **`--install-sdk-parts`** (the human's agreement to Google's SDK terms; the
   live test gives it, the owner having ruled so for rented machines) installs them on the lease first. A part that no lock entry pins stops the build with its name.
-  **The acceptance build has not passed yet.** The second session's install of the parts stopped with `provision.py` exit 5: the NDK zip holds 35 relative symbolic links (all inside its own folder) and two
-  header files that differ in case alone (`xt_CONNMARK.h` and `xt_connmark.h`), and the extractor refused the links and compared names case-folded. The lock entry of the NDK now says `"links": "inside"` and the
-  extractor makes such links with the check of a tar link (resolved by the file system, refused when it leaves the folder), and names are compared exactly for these Linux-only packages; the four packages
-  were unpacked locally from the recorded zips with this code (all four installed, 35 links inside). **Not run on a lease since**: whether Gradle then finds every piece and builds an APK, and the APK
-  names, stay open until one more live run (`test_11` is the acceptance test and fails until the APK exists).
-- Open: the output names of Gradle and Flutter (no APK was built), AGP with no `licenses/` folder (not reached), the dotted `ORG_GRADLE_PROJECT_android.builder.sdkDownload` through Expo's wrapper,
+  **The acceptance build passed in the third session.** The second session's install of the parts had stopped with `provision.py` exit 5: the NDK zip holds 35 relative symbolic links (all inside its own folder) and
+  two header files that differ in case alone (`xt_CONNMARK.h` and `xt_connmark.h`), and the extractor refused the links and compared names case-folded. The lock entry of the NDK now says `"links": "inside"` and
+  `"exact_names": true`; the extractor makes such links with the check of a tar link (resolved by the file system when made, and every link resolved again once the last one is made), and compares names
+  exactly for the packages the lock flags (the others keep the case-fold guarantee). Then, on a prepared lease: the preflight named the four parts (`fixtures/android/live/build-preflight.txt`),
+  `--install-sdk-parts` installed them, and `npm ci`, `expo prebuild`, `./gradlew assembleDebug` built the Expo blank app in **390 seconds in all** (the lease has no `licenses/` folder: AGP did not ask for one). The result is
+  `build.json` (recorded, `fixtures/android/live/build.json`): package `com.example.expoblank`, `mobile/app.apk`, sha256, `sdk`, `jdk` and `node` `pinned`. The APK was found by the glob `*.apk` in
+  `android/app/build/outputs/apk/debug` (exactly one matched, so that is Gradle's folder for Expo 58); **Gradle's own file name was not recorded** (the plugin copies the APK to `mobile/app.apk`, the build folder is
+  removed). The build warned that `gradle-wrapper.properties` has no `distributionSha256Sum` (reported, never changed).
+- Open: the output name of Gradle's APK and the names of Flutter's (the Expo build's own file name was not recorded), the dotted `ORG_GRADLE_PROJECT_android.builder.sdkDownload` through Expo's wrapper,
   Flutter's analytics switch, `git archive` on a repository with `export-ignore`, and AGP's default build-tools version (the project asked for its own: 37.0.0).
 - The `aapt2` transcript is recorded now (`tests/fixtures/android/live/aapt2-badging.txt`, build-tools 36.0.0 on the demo APK) and `package_of` reads it.

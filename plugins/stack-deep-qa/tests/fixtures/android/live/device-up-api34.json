@@ -5,7 +5,7 @@
   "api": 34,
   "app": "com.app.damnvulnerablebank",
   "ports": [
-    35358
+    35362
   ],
   "snapshot": false
 }

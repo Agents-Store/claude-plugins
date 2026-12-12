@@ -1385,7 +1385,7 @@ class Ca(Base):
         self.assertEqual([c for c in self.fake.steps() if c in ("curl", "proxy-set")], [])
 
     def test_a_request_the_guard_refuses_leaves_the_ca_unverified_not_failed(self):           # Task 14, round 1: through an https third_party origin the guard says third-party-observe-only
-        recorded = (FIXTURES / "mitm/live/ca-install.txt").read_text(encoding="utf-8")
+        recorded = (FIXTURES / "mitm/live/ca-install-third-party-refused.txt").read_text(encoding="utf-8")
         self.assertIn("third-party-observe-only", recorded)
         refusal = '{"verdict": "deny", "reason": "argv-out-of-scope", "argument": "https://cdn.example.test/", "argument_index": 14, "argument_reason": "third-party-observe-only"}'
         self.fake.adb_answers["curl"] = (125, "", refusal)

@@ -77,7 +77,7 @@ harness follows its access log while a wrapper runs (`harness.ProxyLog`).
 is ours (`lease.ours()` with the colon tags and the list API's name filter), prepares it, and, from a cleanup registered **before** the order, deletes it and runs a sweep by tag that must
 find nothing of this run. Two demo apps, pinned in `android_targets.json`: App A is Damn Vulnerable Bank (MIT; its release APK by sha256, its backend built from the pinned source with a
 base image by digest and a database password made at run time, in the run's sandbox on this machine and reached from the device through `ssh -R` plus `adb reverse`), App B is the Expo
-blank template generated at test time from the pinned npm packages (the build path only). `test_live_deadline.py` is the proof that the deadline fires: one unprepared lease with the
+blank template generated at test time from the pinned npm packages (the build path only). `test_05b` is an investigation of the device that Maestro loses (a control, Maestro run on the leased machine itself, a settle step) whose answer is the recording `fixtures/maestro/live/loss-investigation.json` and `fixtures/android/live/loss-evidence-*.txt`, not a pass or a fail. `test_live_deadline.py` is the proof that the deadline fires: one unprepared lease with the
 shortest deadline `lease.py` allows, left alone until its own timer deletes it and the API answers 404.
 
 ```bash

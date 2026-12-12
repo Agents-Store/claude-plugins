@@ -1,0 +1,17 @@
+{
+  "apk": "mobile/app.apk",
+  "dirty": true,
+  "framework": "expo",
+  "jdk": "pinned",
+  "node": "pinned",
+  "package": "com.example.expoblank",
+  "schema": "deep-qa/build@1",
+  "sdk": "pinned",
+  "sha256": "e9d88f31b30581160cd52583b3c5500e911662c254b4c362cd1d3b044c26edb0",
+  "warnings": [
+    "licences: no licenses/android-sdk-license on the lease: the pinned install writes none on purpose and this tool never accepts one; if Gradle refuses the build for a licence, accept it yourself",
+    "gradle wrapper: gradle-wrapper.properties has no distributionSha256Sum: Gradle downloads a distribution that is not verified (reported, never changed)",
+    "SDK parts installed for this build: platforms;android-37, build-tools;37.0.0, ndk;27.1.12297006, cmake;3.22.1"
+  ],
+  "where": "lease:lease-50698d3c"
+}

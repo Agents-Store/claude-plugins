@@ -83,11 +83,11 @@ Sleeping for 200 milliseconds
 :Sending Key (ACTION_DOWN): 22    // KEYCODE_DPAD_RIGHT
 :Sending Key (ACTION_UP): 22    // KEYCODE_DPAD_RIGHT
 Sleeping for 200 milliseconds
+    // Allowing start of Intent { cmp=com.app.damnvulnerablebank/.MainActivity } in package com.app.damnvulnerablebank
+    // activityResuming(com.app.damnvulnerablebank)
 :Sending Touch (ACTION_DOWN): 0:(68.0,331.0)
 :Sending Touch (ACTION_UP): 0:(67.60449,321.87793)
 Sleeping for 200 milliseconds
-    // Allowing start of Intent { cmp=com.app.damnvulnerablebank/.MainActivity } in package com.app.damnvulnerablebank
-    // activityResuming(com.app.damnvulnerablebank)
 :Sending Touch (ACTION_DOWN): 0:(41.0,96.0)
 :Sending Touch (ACTION_UP): 0:(41.728516,97.109375)
 Sleeping for 200 milliseconds
@@ -118,7 +118,7 @@ Sleeping for 200 milliseconds
 Events injected: 60
 :Sending rotation degree=0, persist=false
 :Dropped: keys=0 pointers=0 trackballs=0 flips=1 rotations=0
-## Network stats: elapsed time=4807ms (0ms mobile, 0ms wifi, 4807ms not connected)
+## Network stats: elapsed time=4885ms (0ms mobile, 0ms wifi, 4885ms not connected)
 // Monkey finished
 
 --- stderr

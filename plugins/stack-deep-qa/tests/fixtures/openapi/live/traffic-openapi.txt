@@ -1,1 +1,1 @@
-{"tool": "traffic", "prefix": "http://shop.example.test:8080", "draft": {"tool": "mitmproxy2swagger", "out": "/work", "kept": 0, "ignored": 0}, "model": {"added": 0, "updated": 2, "skipped": 0}, "entries": 2}
+the capture holds no request to a backend of the app: there is nothing to draw an API from

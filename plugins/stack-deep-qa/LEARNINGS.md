@@ -498,3 +498,18 @@ looks 400 entries on and stops at the next `Fatal signal` line.
 **Root cause:** A fix made from documentation or from one session (a third-party origin as the CA check, a zip with no links, a report that names its cause, an 11-line window) is a guess until the next real run; the
 Expo acceptance build and the CA's trust are still not proven on a machine.
 **Severity:** Major
+
+## 2026-12-12 — plan 4, task 14, fix round 2: the third live session
+
+**Problem:** The third session (one lease, 14 tests, 75 minutes of tests) answered the re-review. Held: the NDK zip now unpacks and the Expo blank app builds on a lease (390 s, `com.example.expoblank`); test 02 (the
+refusal of `--save-snapshot`) and test 09 pass. Not held: (1) The settle step (boot animation, background dexopt, quiet wait) added to `device.py up` did not stop the loss of the device under Maestro (3 of 3 runs lost after
+it) and was removed again; the same loss happens with Maestro run on the leased machine itself, so the forwarded adb server is not the cause; at every loss the adb server logs `connection terminated: read failed` and the
+device's `adbd` `write failed`, and a new transport appears 300 ms later. The cause is unknown. (2) The CA's trust is still not verified. (3) `test_08` failed once more because the capture's flow lost the device.
+(4) My `test_10` fed whole logs to the reader and expected one oracle per window: a whole log holds all three.
+Found offline on the way: a tombstone line was not tied to the signal's pid (a foreign crash could borrow the app's `>>> package <<<` line: a forged native-crash candidate); a lost run's report text, which is the app's, could demote
+a real assertion finding, and `candidates()` did not know a run was lost (now: two exact line shapes of Maestro's own console and logs, a marker file, nothing built from a marked folder); the platform folder of the SDK parts check
+was never found (`android-37.0` on disk, `android-37` asked); a zip link made early could be redirected by a later one (every link is resolved again after the last); case-exact names were allowed for every Android zip (now
+only the NDK, by the lock); the doctor counted `android-build` as a missing tool.
+**Fix:** `mobile_results.py`, `maestro_cmd.py`, `build_app.py`, `provision.py`, `tools.lock.json`, `doctor.py`, `tests/live/`; recordings `fixtures/android/live/loss-evidence-*.txt`, `fixtures/maestro/live/loss-investigation.json`.
+**Root cause:** A cure guessed from one session (stop the driver, settle the boot) is a guess until it is measured: both were measured and neither held.
+**Severity:** Major

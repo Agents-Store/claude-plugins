@@ -544,11 +544,13 @@ class LiveWindows(Base):
         self.assertEqual([(c["oracle"], c["signature"]) for c in found["candidates"]], [("native-crash", "SIGSEGV")])
 
     def test_the_tombstone_of_another_crash_is_not_this_ones_and_the_search_is_linear(self):
+        import re
         window = (self.LIVE / "logcat-native-crash.txt").read_text(encoding="utf-8").splitlines()
         signal = next(line for line in window if "Fatal signal" in line)
-        other = signal.replace("pid 6635 (nvulnerablebank)", "pid 99 (surfaceflinger)").replace("tid 6635", "tid 99")
+        pid = re.search(r"\bpid (\d+) \(", signal).group(1)
+        other = re.sub(r"\bpid %s \(\w+\)" % pid, "pid 99 (surfaceflinger)", signal).replace("tid %s" % pid, "tid 99")
         owner = next(line for line in window if ">>>" in line)
-        self.assertIn("pid: 6635,", owner)
+        self.assertIn("pid: %s," % pid, owner)
         # a foreign process's signal, then the app-only tombstone line of another pid: the foreign crash must not borrow it (a forged native-crash candidate)
         self.assertEqual(self.read_text("\n".join([other, owner]) + "\n")["candidates"], [])
         # the app's own crash: its tombstone names its own pid
@@ -556,8 +558,8 @@ class LiveWindows(Base):
         # a foreign crash first, then the app's: one candidate, from the second
         self.assertEqual([c["oracle"] for c in self.read_text("\n".join([other, signal, owner]) + "\n")["candidates"]], ["native-crash"])
         # a tombstone line with no pid, or with another pid, is nobody's
-        self.assertEqual(self.read_text("\n".join([signal, owner.replace("pid: 6635,", "pid: 6636,")]) + "\n")["candidates"], [])
-        self.assertEqual(self.read_text("\n".join([signal, owner.replace("pid: 6635, ", "")]) + "\n")["candidates"], [])
+        self.assertEqual(self.read_text("\n".join([signal, owner.replace("pid: %s," % pid, "pid: 1,")]) + "\n")["candidates"], [])
+        self.assertEqual(self.read_text("\n".join([signal, owner.replace("pid: %s, " % pid, "")]) + "\n")["candidates"], [])
         flood = "\n".join([owner] + [other] * 20000) + "\n"
         self.assertEqual(self.read_text(flood)["candidates"], [])
 

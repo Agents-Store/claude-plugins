@@ -99,18 +99,27 @@ seconds (`device.py up` about 90 seconds end to end), the demo apps of `tests/li
 
 ### What the live run showed
 
-- **A leased Elastic Metal machine takes 13 to 17 minutes to be usable**: in the first session the API said `ready` in under a minute and the install of the operating system (`install.status`) ran until minute 16,
-  then ssh answered at once; in the second (recorded in `fixtures/android/live/lease-timings.json`) the watcher saw the install finish after 769 seconds and ssh answered 277 seconds later, and `prepare` took 216 seconds. `lease.py` waits for both, as designed. Tags with a colon (`run:<id>`) are kept as written; the timer of the deadline was active before the machine was ready.
+- **A leased Elastic Metal machine takes 13 to 20 minutes to be usable**: in the first session the API said `ready` in under a minute and the install of the operating system (`install.status`) ran until minute 16,
+  then ssh answered at once; in the second the watcher saw the install finish after 769 seconds and ssh answered 277 seconds later (`prepare` 216 s); in the third (recorded in `fixtures/android/live/lease-timings.json`) after 921 and 284 seconds (`prepare` 271 s). `lease.py` waits for both, as designed. Tags with a colon (`run:<id>`) are kept as written; the timer of the deadline was active before the machine was ready.
 - **The deadline fires**: a lease with `--ttl-minutes 30` that nothing touched was deleted by its own systemd timer, the API answered 404 36 seconds after the deadline
   (`tests/live/test_live_deadline.py`, recorded in `fixtures/android/live/deadline-proof.json`).
-- **Maestro was not steady over the tunnel, and the cause is not known.** In the first session the first run after a boot passed and the next failed at its first `launchApp` (with `clearState`) with
-  `Command failed (host:transport:emulator-5554): device offline` or `Device server died ... UNAVAILABLE` (seven failures in eight runs that followed another run on the same boot); a run after a device
-  restart passed again. In the second session, with Maestro's driver stopped through the guard before and after every run (`am force-stop dev.mobile.maestro` and `.test`, exit 0 each time), the **first two
-  runs after the first boot both failed** (the second one right after a driver stop), then a restart of the device gave a run that passed and the next ones (a flow, another flow and a copy of the first, API 34
-  included) passed without another restart. So stopping the driver is neither shown to be needed nor shown to be enough. What the device log says at each failure: `adbd: host-N: connection terminated: write failed`,
-  `offline`, and a new transport `host-N+1` a few hundred milliseconds later, i.e. the adb server of the leased machine dropped and remade its link to the emulator while Maestro was talking to it; the
-  `BOOT_COMPLETED` broadcast was still being delivered in the first failing run. Not known: what makes the server drop the link, and whether a wait after boot (or a larger profile) avoids it; the
-  recorded evidence is `fixtures/maestro/live/{report-device-offline.xml, commands-device-offline.json, report-unknown-error.xml, maestro-log-device-offline.txt}`. **The plugin reports it, it does not hide it**:
-  a run that exits non-zero and whose console, report or own logs (`debug/.maestro/tests/*/maestro.log`, which say `device offline` when the report says only `Unknown error`) name a lost device is a failed note
-  with the hint `device-lost` and no candidate; the live suite restarts the device and runs the flow again, at most three times, and counts the tries.
+- **Maestro loses the device now and then, and the cause is not known; the three obvious cures do not hold.** Sessions one and two: runs failed at the first `launchApp` (`device offline`, `Device server died`)
+  in the first runs after a boot, and the stop of Maestro's driver through the guard (`am force-stop` of `dev.mobile.maestro` and `.test`, exit 0 each time) did not prevent it. **Session three** (a dedicated test,
+  `test_05b`, with the evidence recorded in `fixtures/android/live/loss-evidence-*.txt` and `fixtures/maestro/live/loss-investigation.json`):
+  - *Control*, a fresh boot and Maestro at once: run 1 passed, runs 2 (43 s after the boot) and 3 (65 s) were lost. In `test_05b` 6 of the 8 runs were lost (control 2 of 3, directly on the machine 1 of 2, after the settle step 3 of 3); in the other
+    tests the retry loop saw 3 lost runs in 8 tries, and a restart of the device made the next run pass each time.
+  - *Directly on the leased machine* (Maestro run there against the adb server there, no ssh forward at all): run 1 passed, run 2 (41 s after the boot) was lost with the same `device offline` and
+    `DeviceServerDiedException`. **So the forwarded adb server is not the cause.**
+  - *The settle step* (boot animation stopped, `cmd package bg-dexopt-job` run to its end, 15 seconds of quiet; 175 s of dexopt after a fresh boot), then three runs one after another: **all three were lost**, the
+    first one included. It does not hold, and it is **not in `device.py`**. (It had passed three runs in a row on the first boot of the session, minutes after the boot, in tests 04 and 05, which is the pattern of
+    the other sessions: passes late, losses in the first minutes and in the runs that follow a run.)
+  - *`adb reconnect offline`* was not exercised: the first run after the control boot passed, and the loss that followed was not met by it (the test only tries it on the first loss). It is open.
+  - *What the logs say at every loss*: the adb server of the machine logs `emulator-5554: connection terminated: read failed` and the device's `adbd` logs `host-N: connection terminated: write failed`, `offline`,
+    then a new transport `host-N+1` about 300 ms later, and a few `timeout expired while flushing socket, closing` lines of the server one second after. No `adbd` restart (its pid is the same), no low-memory kill, no
+    crash of the system server in the device log; the machine had 180 GB free and a load average of 6 to 7 (the emulator renders with swiftshader); the emulator's own log has nothing after its start-up lines; the
+    machine's kernel log was empty for the login. So the link between the emulator and the adb server drops and is made again, and Maestro's call in that moment fails. What drops it is not known.
+  Not tried: another GPU mode for the emulator (`-gpu host` is not possible on a headless machine; `-gpu swangle_indirect` is), a bigger hardware profile, a second adb server port for Maestro, and a wait after
+  Maestro's *first* run rather than after the boot. **The plugin reports it, it does not hide it**: a run that exits non-zero and whose console or Maestro's own logs (`debug/.maestro/tests/*/maestro.log`: the report
+  may say only `Unknown error`) show one of the two exact shapes of a lost device is a failed note with the hint `device-lost`, a marker in its folder and no candidate; the live suite restarts the device
+  and runs the flow again, at most three times, and counts the tries (`fixtures/maestro/live/flow-tries.json`).
 - Open: whether a larger hardware profile helps (the plain AVD is 320x640, which puts the demo app's `Health Check` button below the fold), whether a wait after boot avoids the dropped link, and a hand `am force-stop` of the driver, which in the first session was followed by the emulator shutting down (not seen again when the plugin does it through the guard).

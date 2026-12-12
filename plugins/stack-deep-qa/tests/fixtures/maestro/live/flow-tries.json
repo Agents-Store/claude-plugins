@@ -5,9 +5,17 @@
   ],
   "tries": {
     "balance": [
+      "passed",
       "passed"
     ],
     "health": [
+      "infrastructure",
+      "passed",
+      "passed",
+      "infrastructure",
+      "passed",
+      "infrastructure",
+      "passed",
       "passed"
     ]
   }

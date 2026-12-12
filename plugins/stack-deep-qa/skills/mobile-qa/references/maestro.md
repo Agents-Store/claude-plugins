@@ -107,7 +107,7 @@ under `tests/fixtures/maestro/` stay as the shapes of a crash and an ANR, which 
   **Runs were not steady**: some lost the device at the flow's first `launchApp` (`Command failed (host:transport:emulator-5554): device offline`, or `Device server died ... UNAVAILABLE`), and
   the same flows passed in the next run; the report of such a run can say only `Unknown error` while Maestro's own log says `device offline`. The plugin therefore reads the run's logs too: a run that
   exits non-zero and names a lost device is a **failed note with the hint `device-lost` and no candidate** (`not found` and `Unknown error` alone are ordinary failures), and it stops Maestro's on-device driver
-  through the guard before and after each run. Whether that stop helps is **not shown** (the first two runs after a first boot failed with it in place); the cause is not known, see
+  through the guard before and after each run. Whether that stop helps is **not shown** (runs failed with it in place); the forwarded adb server was ruled out (the same loss with Maestro run on the leased machine) and so was a settle step after the boot; the cause is not known, see
   [android-emulator.md](android-emulator.md). The importer reads such a run as an error that is a locator or a wait, never a finding (`failing_step` says `launchAppCommand`, not an assertion); the plugin does
   not retry, the live suite does.
 - **`MAESTRO_<NAME>` variables reach a flow.** `--role shopper` gave the flow `${MAESTRO_USERNAME}` and `${MAESTRO_PASSWORD}` (the role's fields), and the login that typed them succeeded; the
