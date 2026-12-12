@@ -523,6 +523,47 @@ class Monkey(Base):
         self.assertIn("Long Msg: a", document["excerpt"])
 
 
+class LiveWindows(Base):
+    """What the reader makes of the device log of a crash made on purpose on the leased emulator (Task 14, round 1): `am crash`, `kill -SEGV` of the app's process and a stopped process that
+    is sent input. The recordings are the windows around each event, `tests/fixtures/android/live/logcat-*.txt`."""
+
+    DEMO = "com.app.damnvulnerablebank"
+    LIVE = FIXTURES / "android" / "live"
+    COMMAND = ["adb", "-s", SERIAL, "shell", "monkey", "-p", DEMO, "-s", "7", "--throttle", "200", "-v", "-v", "60"]
+
+    def read(self, name):
+        text = (self.LIVE / name).read_text(encoding="utf-8")
+        return mobile_results.monkey_candidates("Events injected: 60\n", text, app=self.DEMO, run_dir=self.run_dir, command=self.COMMAND)
+
+    def test_am_crash_is_a_java_crash_of_the_apps_own_process(self):
+        found = self.read("logcat-java-crash.txt")
+        self.assertEqual([(c["oracle"], c["signature"]) for c in found["candidates"]], [("crash", "android.app.RemoteServiceException$CrashedByAdbException")])
+
+    def test_kill_segv_is_a_native_crash_named_by_the_tombstones_own_line(self):         # the log's process name is cut to `nvulnerablebank`; the `>>> package <<<` line names it
+        found = self.read("logcat-native-crash.txt")
+        self.assertEqual([(c["oracle"], c["signature"]) for c in found["candidates"]], [("native-crash", "SIGSEGV")])
+
+    def test_the_tombstone_of_another_crash_is_not_this_ones_and_the_search_is_linear(self):
+        window = (self.LIVE / "logcat-native-crash.txt").read_text(encoding="utf-8").splitlines()
+        signal = next(line for line in window if "Fatal signal" in line)
+        other = signal.replace("pid 6635 (nvulnerablebank)", "pid 99 (surfaceflinger)").replace("tid 6635", "tid 99")
+        owner = next(line for line in window if ">>>" in line)
+        text = "\n".join([other, signal.replace("pid 6635", "pid 98"), owner]) + "\n"         # the first crash is another process's; the second one's tombstone names the app
+        found = mobile_results.monkey_candidates("Events injected: 60\n", text, app=self.DEMO, run_dir=self.run_dir, command=self.COMMAND)
+        self.assertEqual([c["oracle"] for c in found["candidates"]], ["native-crash"])         # one: the second signal line owns the tombstone, the first does not borrow it
+        flood = "\n".join([owner] + [other] * 20000) + "\n"
+        self.assertEqual(self.read_text(flood)["candidates"], [])
+
+    def read_text(self, text):
+        return mobile_results.monkey_candidates("Events injected: 60\n", text, app=self.DEMO, run_dir=self.run_dir, command=self.COMMAND)
+
+    def test_an_anr_in_the_device_log_is_not_a_monkey_oracle_and_says_so(self):          # `ANR in <package>` reaches no candidate: Monkey's own `// NOT RESPONDING:` block is the oracle
+        text = (self.LIVE / "logcat-anr.txt").read_text(encoding="utf-8")
+        self.assertIn("ANR in %s" % self.DEMO, text)
+        self.assertIn("Reason: Input dispatching timed out", text)
+        self.assertEqual(self.read("logcat-anr.txt")["candidates"], [])
+
+
 class Cli(Base):
     def main(self, *args):
         out, err = io.StringIO(), io.StringIO()

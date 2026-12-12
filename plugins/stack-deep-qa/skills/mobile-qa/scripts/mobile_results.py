@@ -88,6 +88,9 @@ _NUMBER = re.compile(r"(?<![A-Za-z_\d])\d+(?:\.\d+)?")
 _HEX = re.compile(r"\b(?:0x[0-9a-f]+|(?=[0-9a-f]*\d)[0-9a-f]{8,})\b", re.I)
 _FILE_NAME = re.compile(r"[^A-Za-z0-9._-]")
 _EXCEPTION = re.compile(r"[\w.$]+(?:Exception|Error)\b.*")
+# The lines between a `Fatal signal` line and the tombstone's `>>> package <<<` line: the live emulator put 42 of them there (one `crash_dump64: failed to get the guest state header` per thread of the
+# app, Task 14, round 1); the search stops at the next `Fatal signal` line.
+NATIVE_OWNER_WINDOW = 400
 _LOGCAT_LINE = re.compile(r"^\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+([VDIWEFS])\s+(.+?)\s*:\s?(.*)$")
 _CAMEL_TYPING = re.compile(r"^input(?:Text|Random\w*)(?:Command)?$")
 
@@ -868,13 +871,21 @@ def _logcat_native(entries: Sequence[Tuple[str, str, str, str]], app: str) -> Tu
             continue
         named = _SIGNAL_PROCESS.search(message)
         own = named is not None and _own_process(named.group(1), app)
+        owner_at = None
         if not own:
-            owner = next((m.group(1) for _p, _t, text, _r in entries[at + 1:at + 12] for m in [_SIGNAL_OWNER.search(text)] if m), None)
-            own = owner is not None and _own_process(owner, app)
+            for offset, (_p, _t, text, _r) in enumerate(entries[at + 1:at + 1 + NATIVE_OWNER_WINDOW], start=at + 1):
+                if "Fatal signal" in text:
+                    break                                       # the next crash begins: its tombstone is not this one's
+                found_owner = _SIGNAL_OWNER.search(text)
+                if found_owner is not None:
+                    own = _own_process(found_owner.group(1), app)
+                    owner_at = offset
+                    break
         if not own:
             continue
         frame = None
-        for _p, _t, text, _r in entries[at + 1:at + 40]:
+        begin = at + 1 if owner_at is None else owner_at
+        for _p, _t, text, _r in entries[begin:begin + 40]:
             parsed = _NATIVE_FRAME.search(text)
             if parsed is not None and ("/%s-" % app in parsed.group(1) or "/%s/" % app in parsed.group(1)):
                 frame = parsed
@@ -886,7 +897,8 @@ def _logcat_native(entries: Sequence[Tuple[str, str, str, str]], app: str) -> Tu
         sig = sig[:SIGNATURE_CHARS]
         fresh = sig not in seen
         if _keep(sig, seen, kept):
-            found.append({"signature": sig, "text": "\n".join(r for _p, _t, _m, r in entries[at:at + 40])})
+            last = (at + 40) if owner_at is None else (owner_at + 40)
+            found.append({"signature": sig, "text": "\n".join(r for _p, _t, _m, r in entries[at:last])})
         elif fresh:
             distinct += 1
     return found, distinct

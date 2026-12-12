@@ -1,0 +1,62 @@
+12-12 12:41:09.954   580   614 W IPCThreadState: Sending oneway calls to frozen process.
+12-12 12:41:10.467  6635  6635 F libc    : Fatal signal 11 (SIGSEGV), code 0 (SI_USER from pid 6716, uid 0) in tid 6635 (nvulnerablebank), pid 6635 (nvulnerablebank)
+12-12 12:41:10.523  6720  6720 E crash_dump64: failed to get the guest state header for thread 6635: Bad address
+12-12 12:41:10.525  6720  6720 E crash_dump64: failed to get the guest state header for thread 6637: Bad address
+12-12 12:41:10.526  6720  6720 E crash_dump64: failed to get the guest state header for thread 6638: Bad address
+12-12 12:41:10.526  6720  6720 E crash_dump64: failed to get the guest state header for thread 6639: Bad address
+12-12 12:41:10.526  6720  6720 E crash_dump64: failed to get the guest state header for thread 6640: Bad address
+12-12 12:41:10.527  6720  6720 E crash_dump64: failed to get the guest state header for thread 6641: Bad address
+12-12 12:41:10.527  6720  6720 E crash_dump64: failed to get the guest state header for thread 6642: Bad address
+12-12 12:41:10.527  6720  6720 E crash_dump64: failed to get the guest state header for thread 6643: Bad address
+12-12 12:41:10.527  6720  6720 E crash_dump64: failed to get the guest state header for thread 6644: Bad address
+12-12 12:41:10.528  6720  6720 E crash_dump64: failed to get the guest state header for thread 6645: Bad address
+12-12 12:41:10.528  6720  6720 E crash_dump64: failed to get the guest state header for thread 6646: Bad address
+12-12 12:41:10.528  6720  6720 E crash_dump64: failed to get the guest state header for thread 6648: Bad address
+12-12 12:41:10.529  6720  6720 E crash_dump64: failed to get the guest state header for thread 6649: Bad address
+12-12 12:41:10.529  6720  6720 E crash_dump64: failed to get the guest state header for thread 6651: Bad address
+12-12 12:41:10.529  6720  6720 E crash_dump64: failed to get the guest state header for thread 6652: Bad address
+12-12 12:41:10.529  6720  6720 E crash_dump64: failed to get the guest state header for thread 6659: Bad address
+12-12 12:41:10.530  6720  6720 E crash_dump64: failed to get the guest state header for thread 6660: Bad address
+12-12 12:41:10.530  6720  6720 E crash_dump64: failed to get the guest state header for thread 6662: Bad address
+12-12 12:41:10.530  6720  6720 E crash_dump64: failed to get the guest state header for thread 6663: Bad address
+12-12 12:41:10.530  6720  6720 E crash_dump64: failed to get the guest state header for thread 6669: Bad address
+12-12 12:41:10.531  6720  6720 E crash_dump64: failed to get the guest state header for thread 6670: Bad address
+12-12 12:41:10.531  6720  6720 E crash_dump64: failed to get the guest state header for thread 6699: Bad address
+12-12 12:41:10.531  6720  6720 E crash_dump64: failed to get the guest state header for thread 6702: Bad address
+12-12 12:41:10.552  6720  6720 I crash_dump64: obtaining output fd from tombstoned, type: kDebuggerdTombstoneProto
+12-12 12:41:10.556   235   235 I tombstoned: received crash request for pid 6635
+12-12 12:41:10.559  6720  6720 I crash_dump64: performing dump of process 6635 (target tid = 6635)
+12-12 12:41:10.926   384  6724 I resolv  : GetAddrInfoHandler::run: {101 983141 101 983141 1073 1}
+12-12 12:41:10.926   384  6725 I resolv  : res_nmkquery: (QUERY, IN, AAAA)
+12-12 12:41:10.926   384  6726 I resolv  : res_nmkquery: (QUERY, IN, A)
+12-12 12:41:10.927   384  6725 I resolv  : res_stats_usable_server: too many resolution errors, ignoring server
+12-12 12:41:10.929   384  6726 I resolv  : res_stats_usable_server: too many resolution errors, ignoring server
+12-12 12:41:11.071  6635  6640 W nvulnerablebank: Cleared Reference was only reachable from finalizer (only reported once)
+12-12 12:41:11.441     0     0 I logd    : logdr: UID=10209 GID=10209 PID=6720 n tail=500 logMask=8 pid=6635 start=0ns deadline=0ns
+12-12 12:41:11.445     0     0 I logd    : logdr: UID=10209 GID=10209 PID=6720 n tail=500 logMask=1 pid=6635 start=0ns deadline=0ns
+12-12 12:41:11.241  6720  6720 F DEBUG   : *** *** *** *** *** *** *** *** *** *** *** *** *** *** *** ***
+12-12 12:41:11.241  6720  6720 F DEBUG   : Build fingerprint: 'google/sdk_gphone64_x86_64/emu64xa:15/AE3A.240806.043/12960925:userdebug/dev-keys'
+12-12 12:41:11.241  6720  6720 F DEBUG   : Revision: '0'
+12-12 12:41:11.241  6720  6720 F DEBUG   : ABI: 'x86_64'
+12-12 12:41:11.241  6720  6720 F DEBUG   : Timestamp: 2026-12-12 12:41:10.575413276+0000
+12-12 12:41:11.241  6720  6720 F DEBUG   : Process uptime: 19s
+12-12 12:41:11.241  6720  6720 F DEBUG   : Cmdline: com.app.damnvulnerablebank
+12-12 12:41:11.241  6720  6720 F DEBUG   : pid: 6635, tid: 6635, name: nvulnerablebank  >>> com.app.damnvulnerablebank <<<
+12-12 12:41:11.241  6720  6720 F DEBUG   : uid: 10209
+12-12 12:41:11.242  6720  6720 F DEBUG   : signal 11 (SIGSEGV), code 0 (SI_USER from pid 6716, uid 0), fault addr --------
+12-12 12:41:11.242  6720  6720 F DEBUG   :     rax fffffffffffffffc  rbx 00000000ffffffff  rcx 00007ab090cfd75a  rdx 0000000000000010
+12-12 12:41:11.242  6720  6720 F DEBUG   :     r8  0000000000000000  r9  0000000000000008  r10 00000000ffffffff  r11 0000000000000246
+12-12 12:41:11.242  6720  6720 F DEBUG   :     r12 0000000000000000  r13 0000000000000000  r14 00007ffc67708f60  r15 00007aaea5217a90
+12-12 12:41:11.242  6720  6720 F DEBUG   :     rdi 000000000000004b  rsi 00007ffc67708f90
+12-12 12:41:11.242  6720  6720 F DEBUG   :     rbp 00007ffc67709080  rsp 00007ffc67708f08  rip 00007ab090cfd75a
+12-12 12:41:11.242  6720  6720 F DEBUG   : 23 total frames
+12-12 12:41:11.242  6720  6720 F DEBUG   : backtrace:
+12-12 12:41:11.242  6720  6720 F DEBUG   :       #00 pc 00000000000ce75a  /apex/com.android.runtime/lib64/bionic/libc.so (__epoll_pwait+10) (BuildId: eb58b4d427279994f00c0e1818477e4f)
+12-12 12:41:11.242  6720  6720 F DEBUG   :       #01 pc 00000000000130c4  /system/lib64/libutils.so (android::Looper::pollOnce(int, int*, int*, void**)+308) (BuildId: f128755c26519c61f5cd218576eff285)
+12-12 12:41:11.242  6720  6720 F DEBUG   :       #02 pc 00000000001825e3  /system/lib64/libandroid_runtime.so (android::android_os_MessageQueue_nativePollOnce(_JNIEnv*, _jobject*, long, int)+35) (BuildId: 74e467b22a4c3107eac51948743c9977)
+12-12 12:41:11.242  6720  6720 F DEBUG   :       #03 pc 00000000001f99e3  /system/framework/x86_64/boot-framework.oat (art_jni_trampoline+131) (BuildId: bc047a67a4076b80992fbdfabdfba12acbd1924a)
+12-12 12:41:11.242  6720  6720 F DEBUG   :       #04 pc 000000000053127b  /system/framework/x86_64/boot-framework.oat (android.os.MessageQueue.next+283) (BuildId: bc047a67a4076b80992fbdfabdfba12acbd1924a)
+12-12 12:41:11.242  6720  6720 F DEBUG   :       #05 pc 000000000052ea7c  /system/framework/x86_64/boot-framework.oat (android.os.Looper.loopOnce+140) (BuildId: bc047a67a4076b80992fbdfabdfba12acbd1924a)
+12-12 12:41:11.242  6720  6720 F DEBUG   :       #06 pc 000000000052e93b  /system/framework/x86_64/boot-framework.oat (android.os.Looper.loop+235) (BuildId: bc047a67a4076b80992fbdfabdfba12acbd1924a)
+12-12 12:41:11.242  6720  6720 F DEBUG   :       #07 pc 000000000030a33c  /system/framework/x86_64/boot-framework.oat (android.app.ActivityThread.main+1500) (BuildId: bc047a67a4076b80992fbdfabdfba12acbd1924a)
+12-12 12:41:11.242  6720  6720 F DEBUG   :       #08 pc 00000000002124b6  /apex/com.android.art/lib64/libart.so (art_quick_invoke_static_stub+806) (BuildId: 62338b1c62e3991543c9b8b8bae2b361)
