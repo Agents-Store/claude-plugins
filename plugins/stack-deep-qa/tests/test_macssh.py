@@ -958,11 +958,16 @@ class IosBuild(Base):
         self.assertIn("node_modules/.bin/expo", steps[1])                                                 # the project's own expo, never npx
         self.assertNotIn("npx", " ".join(steps))
         xcodebuild = steps[3]
-        for word in ("-workspace Shop.xcworkspace", "-scheme Shop", "-configuration Debug", "-sdk iphonesimulator", "-derivedDataPath %s" % build_app.IOS_DERIVED, "CODE_SIGNING_ALLOWED=NO"):
+        for word in ("-workspace Shop.xcworkspace", "-scheme Shop", "-configuration Release", "-sdk iphonesimulator", "-derivedDataPath %s" % build_app.IOS_DERIVED, "CODE_SIGNING_ALLOWED=NO"):
             self.assertIn(word, xcodebuild)
         self.assertNotIn("Pods.xcworkspace", xcodebuild)
         self.assertIn("deepqa-build-%s" % self.run_id, xcodebuild)
         self.assertEqual(xcodebuild.split("cd \"$D\"/")[1].split(" ")[0], "ios")                               # in the ios folder of the copy
+
+    def test_expo_and_react_native_build_release_so_the_bundle_is_embedded_and_native_builds_debug(self):      # live run, Task 16: a Debug build showed "No script URL provided"
+        self.assertEqual([build_app.ios_configuration(f) for f in ("expo", "react-native", "native", "flutter")], ["Release", "Release", "Debug", "Debug"])
+        self.assertEqual(build_app.ios_products("Release"), build_app.IOS_DERIVED + "/Build/Products/Release-iphonesimulator")
+        self.assertEqual(build_app.ios_products("Debug"), build_app.IOS_PRODUCTS)
 
     def test_react_native_flutter_and_native_projects_have_their_own_steps(self):
         expected = {"react-native": ["npm ci", "pod install", "xcodebuild"], "flutter": ["build ios --simulator"], "native": ["xcodebuild"], "native with a Podfile": ["pod install", "xcodebuild"]}
@@ -1137,13 +1142,26 @@ class ScriptsKeepTheirStdin(Base):
         (home / machine.rdir / "sub").mkdir(parents=True)
         step = build_app.Step("demo", ("sh", "-c", "cat > /dev/null; echo child-ran; exit 7"), "sub", 30)
         done = self.bash(machine.step_script(step), home)
-        self.assertEqual((done.returncode, done.stdout, done.stderr), (7, "child-ran\n", ""))
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (7, "child-ran\n--- the lines of the log that name an error\n", ""))
         self.assertIn("< /dev/null", machine.step_script(step))
         broken = self.bash(machine.step_script(step).replace(" < /dev/null", ""), home)                 # the control: without the redirect the lines after the child are gone
-        self.assertNotEqual((broken.returncode, broken.stdout), (7, "child-ran\n"))
+        self.assertNotEqual((broken.returncode, broken.stdout), (7, "child-ran\n--- the lines of the log that name an error\n"))
         ok = self.bash(machine.step_script(build_app.Step("demo", ("sh", "-c", "cat > /dev/null; echo fine"), "sub", 30)), home)
         self.assertEqual((ok.returncode, ok.stdout), (0, "fine\n"))
         self.assertEqual(self.bash(machine.step_script(build_app.Step("demo", ("true",), "missing", 30)), home).returncode, 97)
+
+    def test_a_failed_step_also_names_the_error_lines_of_its_log_and_a_good_one_does_not(self):               # live run, Task 16: the tail alone ended in notes
+        machine = self.machine()
+        home = make_project(self, {})
+        (home / machine.rdir / "sub").mkdir(parents=True)
+        noisy = "echo '    export CLANG_WARN_OBJC_ROOT_CLASS=YES_ERROR'; echo 'note: a run script will run: error: not'; i=0; while [ $i -lt 400 ]; do echo note-line-$i; i=$((i+1)); done; echo 'x.swift:3:1: error: cannot find boom in scope'; i=0; while [ $i -lt 400 ]; do echo trailing-note-$i; i=$((i+1)); done; exit 65"
+        done = self.bash(machine.step_script(build_app.Step("demo", ("sh", "-c", noisy), "sub", 30)), home)
+        self.assertEqual(done.returncode, 65)
+        self.assertIn("--- the lines of the log that name an error\nx.swift:3:1: error: cannot find boom in scope\n", done.stdout)
+        self.assertNotIn("export CLANG", done.stdout.split("name an error", 1)[1])                   # settings that happen to end in ERROR and notes are not error lines
+        self.assertNotIn("note: a run script", done.stdout.split("name an error", 1)[1])
+        ok = self.bash(machine.step_script(build_app.Step("demo", ("sh", "-c", "echo 'a: error: not a failure'"), "sub", 30)), home)
+        self.assertEqual((ok.returncode, "name an error" in ok.stdout), (0, False))
 
     def test_every_other_script_of_the_build_runs_to_its_end_with_commands_that_read_standard_input(self):
         machine = self.machine()

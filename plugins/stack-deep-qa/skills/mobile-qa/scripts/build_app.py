@@ -25,8 +25,8 @@ allow-list (`build_env`); the plugin's own secrets never reach it.
 - `build-ios-simulator --run R [--where mac|mac:LEASE_ID] [--scheme NAME]` builds on the Mac of the run's iOS device (`mac-ssh`), else on the one in `DEEP_QA_MAC_SSH` or a Mac lease; Xcode needs a Mac and
   nothing is built here. `git archive HEAD | ssh mac tar -x` puts the tracked files only into `deepqa-build-<run>` under the login's home (`.deep-qa` is removed from it first), the steps run
   there (`expo`: `npm ci --ignore-scripts`, the project's own `expo prebuild --platform ios --no-install`, `pod install`; `react-native`: `npm ci --ignore-scripts`, `pod install`; `flutter`:
-  `flutter --suppress-analytics build ios --simulator`; a native project: `pod install` when it has a Podfile), then `xcodebuild -workspace W -scheme S -configuration Debug -sdk iphonesimulator
-  -derivedDataPath D CODE_SIGNING_ALLOWED=NO`. The `.app` is found by glob under `Build/Products/Debug-iphonesimulator/` and must be exactly one; its `CFBundleIdentifier` (`plutil` on the Mac, then
+  `flutter --suppress-analytics build ios --simulator`; a native project: `pod install` when it has a Podfile), then `xcodebuild -workspace W -scheme S -configuration Debug|Release -sdk iphonesimulator
+  -derivedDataPath D CODE_SIGNING_ALLOWED=NO`. The `.app` is found by glob under `Build/Products/<configuration>-iphonesimulator/` and must be exactly one; its `CFBundleIdentifier` (`plutil` on the Mac, then
   `plistlib` on the fetched file) must be the scope's iOS app, or the command exits 4 and writes nothing. `runs/<run>/mobile/app.ipa` (the `.app` zipped as `Payload/<App>.app`, for MobSF; sha256
   compared with the Mac's own `shasum`) and `ios-build.json` are written only then; the `.app` itself stays on the Mac in `deepqa-ios-<run>` for `maestro_cmd.py install`.
 
@@ -95,6 +95,7 @@ SHORT_TIMEOUT_S = 60.0
 FETCH_TIMEOUT_S = 600.0
 APK_LIMIT = 1 << 30
 LOG_TAIL_BYTES = 3000
+LOG_ERROR_LINES = 20                     # a failed step also shows the lines of its log that name an error: the tail alone can end in notes (live run, Task 16)
 
 PASS_THROUGH = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME")
 GRADLE_PROPERTY = "android.builder.sdkDownload"
@@ -1138,7 +1139,8 @@ IOS_RESULT_FILE = "ios-build.json"
 IPA_FILE = "app.ipa"
 IOS_TIMEOUTS = {"npm ci": 1200.0, "expo prebuild": 600.0, "pod install": 1800.0, "xcodebuild": 3600.0, "flutter build ios": 3600.0}
 IOS_DERIVED = "deepqa-derived"                                   # `-derivedDataPath`, relative to the folder `xcodebuild` runs in
-IOS_PRODUCTS = IOS_DERIVED + "/Build/Products/Debug-iphonesimulator"
+IOS_PRODUCTS = IOS_DERIVED + "/Build/Products/Debug-iphonesimulator"       # the products folder of a Debug build; `ios_products` names the one of a configuration
+JS_FRAMEWORKS = ("expo", "react-native")                                      # their Debug build loads its JavaScript from a Metro server: a simulator on a Mac that has none shows a red "No script URL provided" screen (live run, Task 16)
 FLUTTER_PRODUCTS = "build/ios/iphonesimulator"
 IOS_ENV = {"CI": "1", "EXPO_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1", "COCOAPODS_DISABLE_STATS": "true", "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}
 MAC_PATH = ":".join("/" + "/".join(parts) for parts in (("opt", "homebrew", "bin"), ("opt", "homebrew", "sbin"), ("usr", "local", "bin"), ("usr", "bin"), ("bin",), ("usr", "sbin"), ("sbin",)))       # Homebrew's folders, then the system's
@@ -1211,11 +1213,20 @@ def ios_steps(project: Project, has_podfile: bool) -> List[Step]:
     return [pods] if has_podfile else []
 
 
+def ios_configuration(framework: str) -> str:
+    """`Release` for Expo and React Native (the JavaScript bundle is embedded in the app: nothing serves it to a simulator on a rented Mac), `Debug` for a native project."""
+    return "Release" if framework in JS_FRAMEWORKS else "Debug"
+
+
+def ios_products(configuration: str) -> str:
+    return "%s/Build/Products/%s-iphonesimulator" % (IOS_DERIVED, configuration)
+
+
 def xcodebuild_step(project: Project, entry: str, scheme: str) -> Step:
-    """`xcodebuild -workspace|-project ENTRY -scheme S -configuration Debug -sdk iphonesimulator -derivedDataPath D CODE_SIGNING_ALLOWED=NO`, in the folder of the Xcode project."""
+    """`xcodebuild -workspace|-project ENTRY -scheme S -configuration C -sdk iphonesimulator -derivedDataPath D CODE_SIGNING_ALLOWED=NO`, in the folder of the Xcode project (`C` from `ios_configuration`)."""
     flag = "-workspace" if entry.endswith(".xcworkspace") else "-project"
     folder = project.rel if project.framework == "native" else _join(project.rel, "ios")
-    argv = ("xcodebuild", flag, entry, "-scheme", scheme, "-configuration", "Debug", "-sdk", "iphonesimulator", "-derivedDataPath", IOS_DERIVED, "CODE_SIGNING_ALLOWED=NO")
+    argv = ("xcodebuild", flag, entry, "-scheme", scheme, "-configuration", ios_configuration(project.framework), "-sdk", "iphonesimulator", "-derivedDataPath", IOS_DERIVED, "CODE_SIGNING_ALLOWED=NO")
     return Step("xcodebuild", argv, folder, IOS_TIMEOUTS["xcodebuild"])
 
 
@@ -1308,7 +1319,9 @@ class MacMachine:
         swallow the lines that follow it, the tail and the exit code."""
         words = " ".join(shlex.quote("%s=%s" % item) for item in list(IOS_ENV.items()) + list(step.env))
         run = "/usr/bin/perl -e 'alarm shift; exec @ARGV or exit 127' %d env -i HOME=\"$HOME\" PATH=%s %s %s" % (int(step.timeout), self.path_value(), words, " ".join(shlex.quote(a) for a in step.argv))
-        return ('D="$HOME"/%s\nL="$HOME"/%s.log\ncd "$D"/%s || exit 97\n%s > "$L" 2>&1 < /dev/null\nrc=$?\ntail -c %d "$L"\nexit $rc\n' % (self.rdir, self.rdir, shlex.quote(step.cwd), run, LOG_TAIL_BYTES))
+        return ('D="$HOME"/%s\nL="$HOME"/%s.log\ncd "$D"/%s || exit 97\n%s > "$L" 2>&1 < /dev/null\nrc=$?\ntail -c %d "$L"\n'
+                'if [ "$rc" -ne 0 ]; then echo "--- the lines of the log that name an error"; grep -E "error:|Error:|fatal|failed|not found|No such file|cannot" "$L" < /dev/null | grep -vE "^[[:space:]]*export |^note:" | cut -c1-300 | head -n %d; fi\nexit $rc\n'
+                % (self.rdir, self.rdir, shlex.quote(step.cwd), run, LOG_TAIL_BYTES, LOG_ERROR_LINES))
 
     def listing(self, folder: str) -> List[str]:
         code, out = self.script('cd "$HOME"/%s/%s 2>/dev/null && ls -1\n' % (self.rdir, shlex.quote(folder)), SHORT_TIMEOUT_S + 30)
@@ -1425,7 +1438,7 @@ def build_on_mac(ctx: Context, machine: MacMachine, project: Project, scheme: Op
             raise Stop(2, "--scheme is a plain name")
         build = xcodebuild_step(project, entry, name)
         run_step(ctx, machine, build)
-        products = _join(build.cwd, IOS_PRODUCTS)
+        products = _join(build.cwd, ios_products(ios_configuration(project.framework)))
     app = one_app(machine.app_names(products))
     found = machine.bundle_id(products, app)
     if found != ctx.package:
