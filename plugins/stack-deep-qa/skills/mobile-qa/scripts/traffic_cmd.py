@@ -364,12 +364,13 @@ class Site:
         self.host: Optional[kvm.Host] = None
         if self.remote:
             self.host = kvm.host_from_lease(root, run_id, str(dev.lease), environ) if dev.ssh == "lease" else kvm.host_from_env(root, run_id, environ)
-            if cmdline.is_ip_literal(self.host.target):
+            if self.host.alias is None and cmdline.is_ip_literal(self.host.target):
                 raise Stop(4, "the host is named by a bare IP address: the guard reads an address on a command line as a target of its own and refuses it; name the host as "
-                              "login@address or by a name of your ssh configuration (DEEP_QA_KVM_SSH)")
+                              "login@address or by a name of your ssh configuration (DEEP_QA_KVM_SSH). A lease's machine needs no such name: the capture reaches it by an alias")
         self.local_dir: Optional[Path] = None
         self.remote_dir = "%s/.cache/deep-qa/traffic-%s" % (kvm.HOME_MARK, token)       # in the home-folder form `render` takes
         self.made = False
+        self.config_file = "ssh_config"                  # the lease's alias configuration, in the private folder here
 
     # ---- paths as the machine of the proxy writes them
     @property
@@ -383,6 +384,8 @@ class Site:
     def make(self) -> None:
         self.local_dir = Path(tempfile.mkdtemp(prefix="deep-qa-traffic-%s-" % self.token))
         self.made = True
+        if self.remote and self.host is not None and self.host.alias is not None:          # a lease: the guarded command line names an alias, never the address
+            _write_private(self.local_dir / self.config_file, self.host.alias_config().encode("utf-8"))
         if self.remote:
             script = "umask 077; mkdir -p \"$HOME\"/.cache/deep-qa && mkdir -m 700 %s && mkdir -m 700 %s" % (render(self.remote_dir), render(self.remote_dir + "/conf"))
             self._remote(script, 60.0, "making the private folder")
@@ -486,10 +489,13 @@ class Site:
 
     def proxy_command(self, words: Sequence[str], seconds: float) -> List[str]:
         """What the guard runs for the proxy: the words themselves here, one ssh call on the host. Whatever the guard's limit does, the proxy on the host also ends
-        by itself (`timeout`), and its process id is written to the folder for `stop_remote_proxy`."""
+        by itself (`timeout`), and its process id is written to the folder for `stop_remote_proxy`. A lease's machine is reached by the alias of a generated ssh
+        configuration in the private folder (`kvm.Host.alias_command`), so that no address is on a command line that the guard reads."""
         if not self.remote:
             return list(words)
         script = "export DO_NOT_TRACK=1; echo $$ > %s; exec timeout --signal=TERM %d %s" % (render(self.path("pid")), int(seconds + SETUP_S), " ".join(render(w) for w in words))
+        if self.host.alias is not None:                            # type: ignore[union-attr]
+            return self.host.alias_command(str(self.local_dir / self.config_file), script)        # type: ignore[operator]
         return self.host.command(script)                           # type: ignore[union-attr]
 
     def pick_port(self, avoid: Sequence[int]) -> int:

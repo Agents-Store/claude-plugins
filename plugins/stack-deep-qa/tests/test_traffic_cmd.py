@@ -29,6 +29,7 @@ import doctor
 import kvm
 import provision
 import qa_guard
+import sshopts
 import state
 import tools
 import traffic_cmd
@@ -109,6 +110,7 @@ class Fake:
         self.proxy_pid = None
         self.hardump = None
         self.seen = {}                          # what the proxy's files held when it started
+        self.seen_config = None
         self.remote_files = {}                  # the host's private folder: name -> text
         self.remote_folders = set()
         self.remote_codes = {}                  # a marker of a remote script -> its exit code
@@ -193,6 +195,10 @@ class Fake:
         self.proxy_pid = pid
         if tail[0] == "ssh":
             self.listening.add(int(re.search(r"--listen-port (\d+)", tail[-1]).group(1)))
+            if "-F" in tail:                                                          # a lease: the alias configuration the guarded command line names
+                config = Path(tail[tail.index("-F") + 1])
+                self.seen_config = {"text": config.read_text(encoding="utf-8"), "mode": stat.S_IMODE(config.stat().st_mode),
+                                    "folder_mode": stat.S_IMODE(config.parent.stat().st_mode), "path": str(config)}
         else:
             self.listening.add(int(tail[tail.index("--listen-port") + 1]))
             options = {w.split("=", 1)[0]: w.split("=", 1)[1] for w in tail if "=" in w and not w.startswith("-")}
@@ -890,6 +896,93 @@ class Remote(Base):
         self.assertEqual(self.ssh_calls(), [])
         judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
         self.assertIsNone(qa_guard._gate(judge, proxy[proxy.index("--") + 1:], "app:" + APP, "observe")[0])
+
+
+# ---------------------------------------------------------------- capture, on a leased machine
+
+LEASE_IP, LEASE_USER, LEASE_ID = "203.0.113.9", "ubuntu", "lease-one"
+
+
+class Leased(Base):
+    """The machine is a lease: its record holds an address and a login, and the guarded command line must hold neither."""
+    BACKEND = "remote-kvm"
+
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("DEEP_QA_KVM_SSH")
+        os.environ["DEEP_QA_SSH_KEY"] = str(self.home / "id_demo")
+        import lease
+        lease.save_record(self.root, {"id": LEASE_ID, "kind": lease.KIND_METAL, "zone": "fr-par-2", "run_id": self.run_id, "server_id": "srv-1",
+                                      "name": "deepqa-%s-abcd" % self.run_id, "ip": LEASE_IP, "ssh_user": LEASE_USER, "prepared_at": "2026-12-12T12:00:00Z"})
+        self.plant_device(ssh="lease", lease=LEASE_ID)
+        self.plant_ca()
+
+    def test_the_guarded_command_names_an_alias_and_no_address(self):
+        self.capture(30)
+        proxy = self.fake.spawns()[0][1]
+        command = proxy[proxy.index("--") + 1:]
+        self.assertEqual(command[0], "ssh")
+        self.assertEqual(command[1], "-F")
+        self.assertEqual(command[3:5], ["--", "deepqa-lease-%s" % LEASE_ID])
+        self.assertEqual(len(command), 6)                                              # ssh -F FILE -- ALIAS SCRIPT: no `-o`, no `-l`, no `-i`
+        everything = json.dumps(self.fake.guarded())
+        for private in (LEASE_IP, LEASE_USER, str(self.home / "id_demo")):
+            self.assertNotIn(private, everything)
+        self.assertIn("--listen-host %s " % LOOP, command[-1])
+        self.assertEqual(self.fake.steps(), ["reverse", "proxy-set", "proxy-clear", "reverse-remove"])
+
+    def test_the_alias_configuration_holds_the_machine_and_the_shared_options_and_is_removed_with_the_session(self):
+        self.capture(30)
+        seen = self.fake.seen_config
+        self.assertEqual((seen["mode"], seen["folder_mode"]), (0o600, 0o700))
+        lines = [line.strip() for line in seen["text"].splitlines()]
+        self.assertEqual(lines[0], "Host deepqa-lease-%s" % LEASE_ID)
+        for wanted in ("HostName " + LEASE_IP, "User " + LEASE_USER, "IdentityFile " + str(self.home / "id_demo"), "IdentitiesOnly yes", "StrictHostKeyChecking accept-new",
+                       "UserKnownHostsFile " + str(self.root / ".deep-qa" / "leases" / (LEASE_ID + ".known_hosts")), "BatchMode yes", "IdentityAgent none"):
+            self.assertIn(wanted, lines)
+        for setting in sshopts.SAFE_SETTINGS + (sshopts.CLEAR_FORWARDINGS,):
+            self.assertIn(setting.replace("=", " ", 1), lines)                          # every option of the shared set, forwards cleared (command-only calls)
+        self.assertEqual(os.listdir(str(self.tmp)), [])                                # the configuration went with the session's private folder
+        for path in (self.root / ".deep-qa").rglob("*"):
+            if path.is_file() and path.name != "leases.json":                          # the lease's own record holds its address; nothing the capture wrote does
+                self.assertNotIn(LEASE_IP, path.read_text(encoding="utf-8", errors="replace"), str(path))
+
+    def test_the_configuration_is_removed_when_the_capture_fails(self):
+        self.fake.die_at = self.fake.now + 5
+        self.assertEqual(self.main("capture", "--run", self.run_id, "--seconds", "30")[0], 4)
+        self.assertEqual(os.listdir(str(self.tmp)), [])
+
+    def test_a_capture_on_a_lease_passes_the_real_gate_and_the_guard_sees_no_address(self):          # plan 3 ruling J1
+        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
+        self.assertEqual(judge.state.status, "ok")
+        code, out, err = self.main("capture", "--run", self.run_id, "--seconds", "30", "--dry-run")
+        self.assertEqual(code, 0, err)
+        ran = json.loads(out)["commands"]
+        self.capture(30)
+        ran += self.fake.guarded()
+        checked = 0
+        for argv in ran:
+            cut = argv.index("--")
+            command = argv[cut + 1:]
+            cls = argv[argv.index("--class") + 1]
+            self.assertIsNone(qa_guard._gate(judge, command, "app:" + APP, cls)[0], argv)
+            self.assertEqual(qa_guard._gate(judge, command, "app:" + OTHER, cls)[0]["reason"], "out-of-scope", argv)
+            self.assertFalse([w for w in argv if LEASE_IP in w or LEASE_USER in w], argv)
+            checked += command[0] == "ssh"
+        self.assertEqual(checked, 2)                                                   # the dry run's proxy and the real one
+
+    def test_a_lease_whose_record_is_a_bare_ip_is_not_refused_as_one(self):
+        code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("bare IP", err)
+
+    def test_the_other_ssh_calls_keep_their_lease_command_line(self):                 # the files, the listeners and the stop are not guarded: kvm.Host.command, as before
+        self.capture(30)
+        calls = [e[1] for e in self.fake.timeline if e[0] == "run" and e[1][0] == "ssh"]
+        self.assertTrue(calls)
+        for argv in calls:
+            self.assertEqual(argv[argv.index("-F") + 1], os.devnull)
+            self.assertIn(LEASE_IP, argv)
 
 
 # ---------------------------------------------------------------- the CA

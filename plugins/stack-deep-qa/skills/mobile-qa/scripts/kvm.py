@@ -239,12 +239,40 @@ class Host:
     """How to reach the host: the ssh options, the login/key words and the target. Built from `DEEP_QA_KVM_SSH` or from a lease record; the
     target is only ever put in an argv, after `--`."""
 
-    def __init__(self, source: str, lease_id: Optional[str], options: List[str], target: str) -> None:
+    def __init__(self, source: str, lease_id: Optional[str], options: List[str], target: str, facts: Optional[Mapping[str, str]] = None) -> None:
         self.source, self.lease_id, self.options, self.target = source, lease_id, options, target
+        self.facts = dict(facts) if facts else None            # a lease's login, key and known-hosts file, for `alias_config`: never printed or written outside a private folder
 
     def command(self, remote: str) -> List[str]:
         """A command-only call: whatever forward the user's ssh configuration holds is cleared, so only the tunnel opens ports."""
         return ["ssh"] + self.options + ["-o", sshopts.CLEAR_FORWARDINGS, "--", self.target, remote]
+
+    @property
+    def alias(self) -> Optional[str]:
+        """The name a lease's machine has in the generated ssh configuration of `alias_config`; None for a host the user named."""
+        return None if self.lease_id is None or self.facts is None else "deepqa-lease-%s" % self.lease_id
+
+    def alias_config(self) -> str:
+        """The text of a run-private ssh configuration (mode 0600, in a private folder, removed with it) that names a lease's machine by `alias`, so that a command line
+        for the guard holds no address: `HostName`, `User`, `IdentityFile`, only that key (`IdentitiesOnly`), the lease's own known-hosts file with `accept-new`, and every option
+        of `sshopts.safe_options()` (`ClearAllForwardings` included: these are command-only calls). Stop 4 for a host that is not a lease, or a value that a configuration file cannot carry."""
+        if self.alias is None or self.facts is None:
+            raise Stop(4, "only a lease's machine gets an ssh alias")
+        lines = ["Host %s" % self.alias]
+        for key, value in (("HostName", self.target), ("User", self.facts["user"]), ("IdentityFile", self.facts["key"]), ("UserKnownHostsFile", self.facts["known_hosts"])):
+            if not value or any(ord(c) < 32 or ord(c) == 127 or c == '"' for c in value):
+                raise Stop(4, "the lease's %s cannot be written into an ssh configuration" % key)
+            lines.append("    %s %s" % (key, '"%s"' % value if " " in value else value))
+        lines += ["    IdentitiesOnly yes", "    IdentityAgent none", "    StrictHostKeyChecking accept-new", "    BatchMode yes", "    ConnectTimeout 15", "    ServerAliveInterval 30",
+                  "    LogLevel ERROR"]
+        lines += ["    " + words[1].replace("=", " ", 1) for words in zip(*[iter(sshopts.safe_options())] * 2)]
+        return "\n".join(lines) + "\n"
+
+    def alias_command(self, config: str, remote: str) -> List[str]:
+        """`ssh -F <config> -- <alias> <remote>`: a command-only call to a lease's machine whose command line holds neither its address nor its login."""
+        if self.alias is None:
+            raise Stop(4, "only a lease's machine gets an ssh alias")
+        return ["ssh", "-F", config, "--", self.alias, remote]
 
     def config(self) -> List[str]:
         """`ssh -G`: the effective configuration for the host, printed, with nothing opened. The shared options are on it except `PermitLocalCommand=no`:
@@ -322,7 +350,9 @@ def host_from_lease(root: Path, run_id: str, lease_id: str, environ: Mapping[str
         options.append(words[index])
         index += 1
     options += ["-o", "ServerAliveInterval=15"]
-    return Host("lease", lease_id, options, base[-2])
+    facts = {"user": base[base.index("-l") + 1], "key": base[base.index("-i") + 1],
+             "known_hosts": next(w.split("=", 1)[1] for w in base if w.startswith("UserKnownHostsFile="))}
+    return Host("lease", lease_id, options, base[-2], facts)
 
 
 def ssh_failure(what: str, code: int) -> Stop:

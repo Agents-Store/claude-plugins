@@ -24,8 +24,10 @@ The proxy is the pinned `mitmdump` (`provision.py install --tool mitmproxy`; it 
 - `local-kvm`: on this machine, from the pinned install.
 - `remote-kvm`: on the host, from the pinned install under the login's home folder (`lease.py prepare --surface android` installs it; a host named in `DEEP_QA_KVM_SSH` needs
   `provision.py install --tool mitmproxy` there, plus `timeout` and `sha256sum` from coreutils and `ss`). It is started with the ssh command line of `kvm.Host.command`, and
-  `capture` checks first that the installed `mitmdump`, `timeout` and `sha256sum` are there. A host named by a bare IP address is refused: the guard reads an address on a command line
-  as a target, so use `login@address` or a name of your ssh configuration.
+  `capture` checks first that the installed `mitmdump`, `timeout` and `sha256sum` are there. A host named in `DEEP_QA_KVM_SSH` by a bare IP address is refused: the guard reads an address on a command line
+  as a target, so use `login@address` or a name of your ssh configuration. A lease's machine is reached by an alias: the proxy's command line is `ssh -F <file> -- deepqa-lease-<id> <command>`, and
+  the file (mode 0600, in the session's private folder, removed with it) holds the address, login, key, known-hosts file and the shared ssh options (`kvm.Host.alias_config`), so no address is on a
+  command line that the guard reads. The session's other ssh calls (files, listeners, stop) are not guarded and keep the lease's usual command line.
 
 It listens on `127.0.0.1` of that machine and nowhere else (`--listen-host`; on a host `ss -ltn` proves it, as for the tunnel's ports). The device reaches it with
 `adb reverse tcp:P tcp:P` and the global proxy `127.0.0.1:P`; the emulator's host alias `10.0.2.2` is never used. The app's traffic leaves from the emulator's host, and never passes
