@@ -554,6 +554,17 @@ def pinned_parts(asks: Sequence[str], lock: dict) -> Tuple[Dict[str, Tuple[str, 
     return pinned, [ask for ask in asks if ask not in pinned]
 
 
+def parts_script(paths_: Sequence[str]) -> str:
+    """The shell text that echoes each sdkmanager path whose folder under `$ANDROID_HOME` holds a `source.properties`."""
+    return "for p in %s; do d=$(echo \"$p\" | tr ';' '/'); test -f \"$ANDROID_HOME/$d/source.properties\" && echo \"$p\"; done; true" % " ".join(shlex.quote(p) for p in paths_)
+
+
+def real_path(ask: str, pinned: Dict[str, Tuple[str, str]], lock: dict) -> str:
+    """The folder path the lock gives a pinned ask (`platforms;android-37` is `platforms;android-37.0` on disk): what `provision.py` makes and what AGP looks for."""
+    entry, name = pinned[ask]
+    return lock["tools"][entry]["packages"][name]["path"]
+
+
 def parts_message(missing: Sequence[str], command: str) -> str:
     return ("the build asks for SDK parts that are not installed here and that the lock pins (%s): install them with the human's agreement to the Android SDK terms, "
             "`%s`, or run this command again with --install-sdk-parts" % (", ".join(missing), command))
@@ -732,9 +743,8 @@ class Lease:
         return out if code == 0 else ""
 
     def parts_present(self, paths_: Sequence[str]) -> List[str]:
-        """The sdkmanager paths (of `paths_`) whose folder on the lease holds a `source.properties`."""
-        script = "for p in %s; do d=$(echo \"$p\" | tr ';' '/'); test -f \"$ANDROID_HOME/$d/source.properties\" && echo \"$p\"; done; true" % " ".join(shlex.quote(p) for p in paths_)
-        code, out = self.run(script, SHORT_TIMEOUT_S + 30)
+        """The sdkmanager paths (of `paths_`: the lock's own, `platforms;android-37.0`, not the ask) whose folder on the lease holds a `source.properties`."""
+        code, out = self.run(parts_script(paths_), SHORT_TIMEOUT_S + 30)
         if code != 0:
             raise kvm.ssh_failure("looking for the SDK parts", code)
         return [line.strip() for line in out.splitlines() if line.strip() in paths_]
@@ -928,11 +938,13 @@ def ensure_parts(ctx: Context, catalog: str) -> None:
     pinned, unpinned = pinned_parts(asks, ctx.lock)
     if unpinned:
         raise Stop(4, "the build asks for SDK parts the lock does not pin: %s (gradle may not download them: sdkDownload is off)" % ", ".join(unpinned))
+    real = {ask: real_path(ask, pinned, ctx.lock) for ask in pinned}
     if ctx.machine is not None:
-        have = set(ctx.machine.parts_present(list(pinned)))
+        found = set(ctx.machine.parts_present(list(real.values())))
+        have = {ask for ask in pinned if real[ask] in found}
     else:
         home = ctx.tc.android_home
-        have = {ask for ask in pinned if (home.joinpath(*ask.split(";")) / "source.properties").is_file() or (home.joinpath(*_plain_platform(ask).split(";")) / "source.properties").is_file()}
+        have = {ask for ask in pinned if (home.joinpath(*real[ask].split(";")) / "source.properties").is_file()}
     missing = [ask for ask in pinned if ask not in have]
     if not missing:
         return

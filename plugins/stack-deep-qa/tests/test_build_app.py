@@ -1140,9 +1140,28 @@ class RemoteParts(Base):
         self.assertTrue([s for s in self.fake.ssh_scripts() if "gradlew" in s])
 
     def test_parts_that_are_there_are_not_installed_again(self):
-        self.present.extend(["platforms;android-37", "build-tools;37.0.0", "ndk;27.1.12297006", "cmake;3.22.1"])
+        self.present.extend(["platforms;android-37.0", "build-tools;37.0.0", "ndk;27.1.12297006", "cmake;3.22.1"])         # the lock's own paths: the folder is android-37.0
         self.build_remote("--install-sdk-parts")
         self.assertEqual([c for c in self.calls if c[0] == "install"], [])
+        self.assertEqual([c for c in self.calls if c[0] == "present"][0][1], ["platforms;android-37.0", "build-tools;37.0.0", "ndk;27.1.12297006", "cmake;3.22.1"])
+
+    def test_the_folders_that_provision_makes_are_the_folders_the_check_finds(self):                  # not a mock of the ask: the real script, in a real SDK folder named by the installer
+        import subprocess
+        import tempfile
+        pinned, _unpinned = build_app.pinned_parts(build_app.sdk_asks(CATALOG), LOCK)
+        paths_ = [build_app.real_path(ask, pinned, LOCK) for ask in pinned]
+        self.assertIn("platforms;android-37.0", paths_)
+        with tempfile.TemporaryDirectory() as tmp:
+            for pkg in ("platform-37", "build-tools-37.0.0", "ndk-27.1.12297006", "cmake-3.22.1"):
+                folder = provision.sdk_package_dir("android-build", pkg, LOCK, {"DEEP_QA_TOOLS_DIR": tmp})
+                folder.mkdir(parents=True)
+                (folder / "source.properties").write_text("Pkg.Revision=1\n", encoding="utf-8")
+            self.assertTrue((Path(tmp) / "android-build").exists() or any(Path(tmp).rglob("android-37.0")), "the installer's own name for the platform folder")
+            root = next(p for p in Path(tmp).rglob("android-37.0")).parents[1]
+            out = subprocess.run(["bash", "-c", build_app.parts_script(paths_)], env={"ANDROID_HOME": str(root), "PATH": os.environ["PATH"]}, capture_output=True, text=True, timeout=30).stdout
+            self.assertEqual(sorted(out.split()), sorted(paths_))                                     # all four are found, platform 37 included
+            self.assertEqual(subprocess.run(["bash", "-c", build_app.parts_script(["platforms;android-37"])], env={"ANDROID_HOME": str(root), "PATH": os.environ["PATH"]},
+                                            capture_output=True, text=True, timeout=30).stdout.split(), [])       # the ask's own name is not a folder
 
     def test_a_part_the_lock_does_not_pin_stops_the_build_with_its_name(self):
         with mock.patch.object(build_app.Lease, "text", lambda machine, relative: 'compileSdk = "37"\nndkVersion = "99.1.1"\n' if relative.endswith("toml") else ""):
