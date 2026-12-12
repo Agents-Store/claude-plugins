@@ -1378,21 +1378,23 @@ class Ca(Base):
         self.assertEqual((note["hint"], note["verified"]), ("ca-unverified", False))
         self.assertEqual(self.fake.steps()[-2:], ["proxy-clear", "reverse-remove"])
         http_only = SCOPE.replace("      - https://api.shop.example.test\n      - https://auth.shop.example.test:8443\n      - https://old.legacy.example.test\n", "")
-        (self.root / ".deep-qa" / "scope.yml").write_text(http_only.replace("third_party:\n  - https://cdn.example.test", "third_party: []"), encoding="utf-8")
+        (self.root / ".deep-qa" / "scope.yml").write_text(http_only, encoding="utf-8")
         self.fake.timeline.clear()
         out, _err = self.install()
         self.assertIn("no https backend", json.loads(out)["unverified"])
         self.assertEqual([c for c in self.fake.steps() if c in ("curl", "proxy-set")], [])
 
-    def test_an_app_with_only_http_backends_is_verified_through_an_https_third_party_origin(self):          # Task 14, round 1: the CA's trust is asked of the one https host the scope allows
-        http_only = SCOPE.replace("      - https://api.shop.example.test\n      - https://auth.shop.example.test:8443\n      - https://old.legacy.example.test\n", "")
-        (self.root / ".deep-qa" / "scope.yml").write_text(http_only, encoding="utf-8")
-        self.fake.timeline.clear()
-        out, _err = self.install()
+    def test_a_request_the_guard_refuses_leaves_the_ca_unverified_not_failed(self):           # Task 14, round 1: through an https third_party origin the guard says third-party-observe-only
+        recorded = (FIXTURES / "mitm/live/ca-install.txt").read_text(encoding="utf-8")
+        self.assertIn("third-party-observe-only", recorded)
+        refusal = '{"verdict": "deny", "reason": "argv-out-of-scope", "argument": "https://cdn.example.test/", "argument_index": 14, "argument_reason": "third-party-observe-only"}'
+        self.fake.adb_answers["curl"] = (125, "", refusal)
+        out, err = self.install()
         summary = json.loads(out)
-        self.assertEqual((summary["verified"], summary["status"]), (True, "ran"))
-        curl = [e[1] for e in self.fake.timeline if e[0] == "run" and "curl" in e[1]]
-        self.assertTrue(curl and curl[0][-1] == "https://cdn.example.test/", curl)
+        self.assertEqual((summary["status"], summary["verified"]), ("ran", False))
+        self.assertIn("the guard refused the check request", summary["unverified"])
+        self.assertEqual(self.notes()[-1]["hint"], "ca-unverified")
+        self.assertEqual(self.fake.steps()[-2:], ["proxy-clear", "reverse-remove"])
 
     def test_an_image_that_gives_no_root_never_gets_a_push(self):
         self.fake.adb_answers["root"] = (1, "adbd cannot run as root in production builds\n", "")

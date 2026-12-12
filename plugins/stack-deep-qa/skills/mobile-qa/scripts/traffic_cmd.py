@@ -1082,14 +1082,12 @@ def _install_ca(ctx: Ctx, folder: Path, name: str) -> None:
 
 
 def _verify_ca(ctx: Ctx) -> Tuple[bool, Optional[str]]:
-    """`(verified, why not)`: one request through the proxy, from the device, to an https backend of the app (else to an https `third_party` origin of the scope). A TLS failure is a Problem; a device with no `curl`, or an app with
+    """`(verified, why not)`: one request through the proxy, from the device, to an https backend of the app. A TLS failure is a Problem; a device with no `curl`, or an app with
     no https backend, is `(False, why)` and not a failure."""
     device = ctx.dev
     secure = [text for parsed, text in backend_origins(ctx.scope, device.app) if parsed[0] in ("https", "wss")]
-    if not secure:                                       # an app with only an http backend: an https `third_party` origin of the scope is let through by the proxy too, and is asked instead
-        secure = [origin for origin in ctx.scope.third_party if origin.startswith("https://")]
-    if not secure:
-        return False, "the scope lists no https backend of the app and no https third_party origin to ask through the proxy"
+    if not secure:                                       # an https `third_party` origin is no way out: the guard answers a request to it from the device at class `observe` only (live run)
+        return False, "the app target lists no https backend to ask through the proxy"
     session = Session(ctx, VERIFY_S)
     try:
         session.start()
@@ -1101,6 +1099,8 @@ def _verify_ca(ctx: Ctx) -> Tuple[bool, Optional[str]]:
         raise Problem("the verification left something undone: %s" % "; ".join(session.problems))
     if code == 127:
         return False, "the device has no curl to ask through the proxy"
+    if code in common.GUARD_CODES and "deny" in err:         # the guard refused the request itself (a verdict, not a handshake): nothing was asked, so nothing is known about the CA
+        return False, "the guard refused the check request%s" % _guard_tail(code, err)
     if code != 0 or re.fullmatch(r"[1-5][0-9][0-9]", out.strip()) is None:
         raise Problem("a request through the proxy failed (curl exit %d)%s: %s" % (code, _guard_tail(code, err), HINT_API34))
     return True, None
