@@ -98,3 +98,11 @@ These are defects or gaps in the **vendored** files. They are not fixed here (th
 **Root cause:** A minor n8n release moved the API surface the plugin bundles as a snapshot.
 **Severity:** Minor — one documented route (`PUT /promotions/settings`) no longer exists in 3.5; everything else was missing, not wrong.
 **Sources:** n8n releases 3.5.0 to 3.5.4 and 3.4.5 (GitHub, 2026-12-01 to 2026-12-07), n8n sources at tags `n8n@3.4.4` and `n8n@3.5.4` (`packages/cli/src/public-api/v1`, `packages/cli/src/modules/mcp`), `@n8n/cli` 1.4.1 and 1.5.0 npm packages.
+
+## 2026-12-12 — refresh: n8n 3.5.6, n8n-mcp 2.107.0
+
+**Problem:** n8n 3.5 made Webhook 2.3 and Form Trigger 2.8 the default node versions, and n8n-mcp releases before 2.107.0 reject them; the troubleshoot advice for a version mismatch (autofix or edit `typeVersion`) would have changed a valid workflow. n8n's 2026-12-10 security advisories are fixed in 3.5.6 and 2.50.9 and the plugin named no patched release. The guide, the agent and the chatbot scenario said an LLM node's `@builderHint` names the model to use; the hint only describes how to choose one (already so on 2.50.9), and node defaults are not a recommendation.
+**Fix:** `setup`: n8n-mcp 2.107.0+ for 3.5 instances; patched n8n releases. `troubleshoot`: the `exceeds maximum supported version` error. `n8n-native-mcp`, `n8n-developer`, `examples` (chatbot scenario): take models from the live model list.
+**Root cause:** A patch release carried security fixes, the n8n-mcp node database follows one n8n line, and the earlier reviews did not re-read the model hint after it changed.
+**Severity:** Major — an unpatched instance allows code execution on the host; the version error leads to a wrong edit.
+**Sources:** n8n releases 3.5.5 and 3.5.6, the n8n GitHub security advisories GHSA-wmc2-39vm-5q69 and GHSA-crff-57pm-j5ph, `model-builder-hints.ts` at tags `n8n@2.50.9` to `n8n@3.5.6`, n8n-mcp CHANGELOG 2.107.0 and both node databases (2026-12-12).
