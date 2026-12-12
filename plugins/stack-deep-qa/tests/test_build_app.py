@@ -70,7 +70,6 @@ class Fake:
         self.test, self.framework, self.project = test, framework, project
         self.timeline = []
         self.package = APP
-        self.java = 'openjdk version "17.0.21" 2026-10-20\nOpenJDK Runtime Environment Temurin-17.0.21+1 (build 17.0.21+1)\n'
         self.flutter_json = json.dumps({"frameworkVersion": "3.50.2", "channel": "stable"})
         self.free = 100 * GIB
         self.on_path = {"node": "/usr/bin/node", "npm": "/usr/bin/npm", "flutter": "flutter-bin"}
@@ -97,8 +96,6 @@ class Fake:
             return provision.run_command(argv, env={**(env or {}), **GIT_ENV}, cwd=cwd, timeout=timeout)
         if argv[0].endswith("aapt2"):
             return (0, "package: name='%s' versionCode='1'\n" % self.package, "") if self.package == APP else (0, BADGING.replace(APP, self.package), "")
-        if argv[:2] == [argv[0], "-version"] and argv[0].endswith("java"):
-            return 0, "", self.java
         if argv[0].endswith("flutter") and "--version" in argv:
             return 0, self.flutter_json, ""
         return 0, "", ""
@@ -261,11 +258,17 @@ class Base(unittest.TestCase):
         node = provision.release_target("node", LOCK, self.environ) / "bin"
         node.mkdir(parents=True)
         (node / "node").write_text("#!/bin/sh\n", encoding="utf-8")
+        jdk = provision.java_home(LOCK, self.environ)
+        (jdk / "bin").mkdir(parents=True)
+        (jdk / "bin/java").write_text("#!/bin/sh\n", encoding="utf-8")
+        (jdk / "release").write_text('JAVA_VERSION="17.0.21"\n', encoding="utf-8")
 
     def install_user_sdk(self):
         home = make_project(self, {"sdk/cmdline-tools/latest/bin/sdkmanager": "x", "sdk/build-tools/35.0.0/aapt2": "x", "sdk/build-tools/9.0.0/aapt2": "x",
                                    "sdk/platforms/android-35/android.jar": "x", "sdk/licenses/android-sdk-license": "24333f8a63b6825ea9c5514f83c2829b004d1fee\n",
-                                   "jdk/bin/java": "x"})
+                                   "jdk/bin/java": "x", "jdk/release": 'JAVA_VERSION="17.0.2"\nIMPLEMENTOR="Example"\n',
+                                   "jdk21/bin/java": "x", "jdk21/release": 'JAVA_VERSION="21.0.4"\n', "jdk8/bin/java": "x", "jdk8/release": 'JAVA_VERSION="1.8.0_402"\n',
+                                   "nojdk/bin/java": "x"})
         return home / "sdk", home / "jdk"
 
     # ---- the command
@@ -497,7 +500,7 @@ class Expo(Base):
             self.assertEqual(env["ORG_GRADLE_PROJECT_android.builder.sdkDownload"], "false")
 
     def test_the_build_environment_is_an_allow_list(self):
-        self.environ_with = dict(self.environ, GRADLE_USER_HOME=str(self.user_home / "gradle"), ANDROID_SDK_ROOT="/nowhere", GITHUB_TOKEN="gh-demo-token",
+        self.environ_with = dict(self.environ, GRADLE_USER_HOME=str(self.user_home / "gradle"), ANDROID_SDK_ROOT=str(self.sdk()), GITHUB_TOKEN="gh-demo-token",
                                  DEEP_QA_TOOLS_DIR=str(self.tools_dir), EXPO_TOKEN="expo-demo-token", SSH_AUTH_SOCK="/tmp/agent")
         self.build(environ=self.environ_with)
         allowed = {"PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME", "CI", "EXPO_NO_TELEMETRY",
@@ -510,21 +513,62 @@ class Expo(Base):
         for secret in ("scw-demo-secret-value", "aws-demo-secret-value", "npm-demo-token-value", "gh-demo-token", "expo-demo-token", "/tmp/agent"):
             self.assertNotIn(secret, everything)
 
-    def test_the_pinned_toolchain_is_used_when_the_user_set_none(self):
+    def test_the_pinned_toolchain_is_used_when_the_user_has_none(self):
+        del self.fake.on_path["node"]                                              # no node of the user's on PATH either
         self.build()
         env = self.fake.step_envs[0]
         self.assertEqual(env["ANDROID_HOME"], str(self.sdk()))
         self.assertEqual(env["JAVA_HOME"], str(provision.java_home(LOCK, self.environ)))
-        self.assertEqual(self.result()["sdk"], "pinned")
+        result = self.result()
+        self.assertEqual((result["sdk"], result["jdk"], result["node"]), ("pinned", "pinned", "pinned"))
         self.assertTrue(env["PATH"].startswith(str(provision.java_home(LOCK, self.environ) / "bin")))
         self.assertIn(str(provision.release_target("node", LOCK, self.environ) / "bin"), env["PATH"])
+
+    def test_the_users_node_on_path_wins_and_the_pinned_one_is_not_put_on_path(self):
+        self.build()
+        self.assertEqual(self.result()["node"], "user")
+        self.assertNotIn(str(provision.release_target("node", LOCK, self.environ) / "bin"), self.fake.step_envs[0]["PATH"])
+
+    def test_each_tool_is_decided_on_its_own(self):
+        sdk, jdk = self.install_user_sdk()
+        sdk_only = dict(self.environ, ANDROID_HOME=str(sdk))
+        self.build(environ=sdk_only)
+        env = self.fake.step_envs[0]
+        self.assertEqual((env["ANDROID_HOME"], env["JAVA_HOME"]), (str(sdk), str(provision.java_home(LOCK, self.environ))))
+        self.assertEqual((self.result()["sdk"], self.result()["jdk"]), ("user", "pinned"))
+        java_only = dict(self.environ, JAVA_HOME=str(jdk))                         # JAVA_HOME alone is no reason to give up the pinned SDK
+        self.build(environ=java_only)
+        env = self.fake.step_envs[-1]
+        self.assertEqual((env["ANDROID_HOME"], env["JAVA_HOME"]), (str(self.sdk()), str(jdk)))
+        self.assertEqual((self.result()["sdk"], self.result()["jdk"]), ("pinned", "user"))
+        root_only = dict(self.environ, ANDROID_SDK_ROOT=str(sdk))                  # the older variable counts when ANDROID_HOME is not set
+        self.build(environ=root_only)
+        self.assertEqual(self.fake.step_envs[-1]["ANDROID_HOME"], str(sdk))
+        self.assertEqual(self.result()["sdk"], "user")
+
+    def test_a_users_jdk_that_is_not_17_is_not_used_and_not_a_failure(self):
+        sdk, jdk = self.install_user_sdk()
+        for name, why in (("jdk21", "JDK 21"), ("jdk8", "JDK 8"), ("nojdk", "release file can be read")):
+            environ = dict(self.environ, JAVA_HOME=str(jdk.parent / name))
+            code, out, err = self.main("preflight", "--run", self.run_id, environ=environ)
+            self.assertEqual(code, 0, (name, out, err))
+            line = next(l for l in out.splitlines() if "jdk:" in l)
+            self.assertTrue(line.startswith("ok"), line)
+            self.assertIn(why, line)                                               # the row says why the pinned JDK is used
+            self.assertIn("pinned", line)
+            self.assertNotIn(str(jdk.parent), out)
+            self.build(environ=environ)
+            self.assertEqual(self.fake.step_envs[-1]["JAVA_HOME"], str(provision.java_home(LOCK, self.environ)))
+            self.assertEqual(self.result()["jdk"], "pinned")
+        self.build(environ=dict(self.environ, JAVA_HOME=str(jdk)))                 # release says 17: the user's own is used
+        self.assertEqual((self.fake.step_envs[-1]["JAVA_HOME"], self.result()["jdk"]), (str(jdk), "user"))
 
     def test_the_users_own_toolchain_wins_on_a_local_build_and_no_path_is_recorded(self):
         sdk, jdk = self.install_user_sdk()
         self.build(environ=dict(self.environ, ANDROID_HOME=str(sdk), JAVA_HOME=str(jdk)))
         env = self.fake.step_envs[0]
         self.assertEqual((env["ANDROID_HOME"], env["JAVA_HOME"]), (str(sdk), str(jdk)))
-        self.assertEqual(self.result()["sdk"], "user")
+        self.assertEqual((self.result()["sdk"], self.result()["jdk"], self.result()["node"]), ("user", "user", "user"))
         aapt = [argv for argv in self.fake.runs() if argv[0].endswith("aapt2")][0]
         self.assertEqual(aapt[0], str(sdk / "build-tools/35.0.0/aapt2"))             # 35.0.0 is the highest numbered folder that holds an aapt2: 9.0.0 sorts below it
         text = (self.mobile() / "build.json").read_text(encoding="utf-8") + self.everything_written()
@@ -542,7 +586,7 @@ class Expo(Base):
     def test_build_json_holds_the_result_and_the_apk_is_a_copy_of_the_build_output(self):
         out, _err = self.build()
         result = self.result()
-        self.assertEqual(set(result), {"schema", "apk", "sha256", "package", "framework", "where", "dirty", "sdk", "warnings"})
+        self.assertEqual(set(result), {"schema", "apk", "sha256", "package", "framework", "where", "dirty", "sdk", "jdk", "node", "warnings"})
         self.assertEqual((result["apk"], result["package"], result["framework"], result["where"]), ("mobile/app.apk", APP, "expo", "local"))
         self.assertEqual(result["sha256"], hashlib.sha256(APK_BYTES).hexdigest())
         self.assertEqual((self.mobile() / "app.apk").read_bytes(), APK_BYTES)
@@ -704,16 +748,15 @@ class Preflight(Base):
 
     def test_preflight_names_each_missing_prerequisite(self):
         sdk = self.sdk()
-        cases = []
         (sdk / "cmdline-tools/latest/bin/sdkmanager").unlink()
-        cases.append(("android sdk", "sdkmanager"))
         self.assertIn("sdkmanager", self.check_fail("android sdk"))
         (sdk / "cmdline-tools/latest/bin/sdkmanager").write_text("x", encoding="utf-8")
-        self.fake.java = 'openjdk version "21.0.4" 2026-07-16\n'
-        self.assertIn("17", self.check_fail("jdk"))
-        self.fake.java = ""
-        self.assertIn("17", self.check_fail("jdk"))
-        self.fake.java = 'openjdk version "17.0.21" 2026-10-20\n'
+        jdk = provision.java_home(LOCK, self.environ)
+        (jdk / "bin/java").unlink()
+        (jdk / "release").unlink()
+        self.assertIn("temurin-jdk", self.check_fail("jdk"))                       # no pinned JDK and none of the user's
+        (jdk / "bin/java").write_text("x", encoding="utf-8")
+        (jdk / "release").write_text('JAVA_VERSION="17.0.21"\n', encoding="utf-8")
         (sdk / "platforms/android-35").rmdir()
         self.assertIn("35", self.check_fail("platform"))
         (sdk / "platforms/android-35").mkdir()
@@ -725,6 +768,7 @@ class Preflight(Base):
         self.fake.free = 10 * GIB
         self.assertEqual(self.rows(self.preflight())["free disk"], "ok")
         del self.fake.on_path["npm"]
+        self.assertEqual(self.rows(self.preflight())["node"], "ok")                   # the pinned Node steps in when the user's is not whole
         node = provision.release_target("node", LOCK, self.environ) / "bin/node"
         node.unlink()
         self.assertIn("node", self.check_fail("node"))
@@ -744,6 +788,21 @@ class Preflight(Base):
         self.put("app/build.gradle", GRADLE_BUILD.replace("compileSdk 35", "compileSdkVersion rootProject.ext.compileSdkVersion"))
         self.commit()
         self.assertEqual(self.rows(self.preflight())["platform"], "ok")             # not a number: any installed platform will do for the check
+
+    def test_the_preflight_reads_the_commit_that_is_built_not_the_working_tree(self):
+        self.write_surfaces("native-android")
+        for rel, text in FILES["native-android"].items():
+            self.put(rel, text)
+        self.commit()
+        self.put("app/build.gradle", GRADLE_BUILD.replace("compileSdk 35", "compileSdk = 36"))             # not committed
+        self.put("gradle/wrapper/gradle-wrapper.properties", WRAPPER + "distributionSha256Sum=" + "0" * 64 + "\n")
+        rows = self.rows(self.preflight())
+        self.assertEqual((rows["platform"], rows["gradle wrapper"]), ("ok", "WARN"))                       # HEAD says 35 and no checksum
+        self.commit()
+        rows = self.rows(self.preflight(expect=4))
+        self.assertEqual((rows["platform"], rows["gradle wrapper"]), ("FAIL", "ok"))
+        self.put("app/build.gradle", GRADLE_BUILD)
+        self.assertEqual(self.rows(self.preflight(expect=4))["platform"], "FAIL")                          # an uncommitted fix is not seen either
 
     def test_a_wrapper_without_a_distribution_checksum_is_a_warning(self):
         self.write_surfaces("react-native")
@@ -772,14 +831,17 @@ class Preflight(Base):
         self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [])      # no copy was made
         self.nothing_written()
 
-    def test_only_the_users_toolchain_is_looked_at_when_a_variable_is_set(self):
+    def test_the_users_sdk_is_the_one_that_is_looked_at_when_ANDROID_HOME_is_set(self):
         sdk, jdk = self.install_user_sdk()
         text = self.main("preflight", "--run", self.run_id, environ=dict(self.environ, ANDROID_HOME=str(sdk)))[1]
+        self.assertIn("user SDK", text)
         self.assertEqual(self.rows(text)["android sdk"], "ok", text)
-        code, out, err = self.main("preflight", "--run", self.run_id, environ=dict(self.environ, JAVA_HOME=str(jdk)))       # JAVA_HOME alone: no ANDROID_HOME
+        self.assertEqual(self.rows(text)["licences"], "ok", text)                    # the user's SDK has a licence file
+        (sdk / "cmdline-tools/latest/bin/sdkmanager").unlink()
+        code, out, err = self.main("preflight", "--run", self.run_id, environ=dict(self.environ, ANDROID_HOME=str(sdk)))
         self.assertEqual(code, 4, err)
-        self.assertIn("ANDROID_HOME", out + err)
-        self.assertNotIn(str(jdk), out + err)
+        self.assertNotIn("install --tool android-sdk --yes", out)                    # the pinned install is no cure for the user's own SDK
+        self.assertNotIn(str(sdk), out + err)
 
 
 # ---------------------------------------------------------------- a lease
@@ -908,6 +970,23 @@ class Remote(Base):
         code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:nothing")
         self.assertEqual(code, 2, err)
         self.assertEqual([e for e in self.fake.timeline if e[0] == "pipe"], [])
+
+    def test_the_hosts_tool_paths_are_linux_x86_64_whatever_this_machine_is(self):
+        def computed():
+            return kvm.remote_env(LOCK), build_app.Lease(self.root, self.run_id, "lease-one", self.environ, LOCK).prefix, provision.mobile_env(LOCK, {"HOME": "<home>"})["JAVA_HOME"]
+
+        def on(system, machine):
+            return mock.patch.multiple(provision.platform, system=lambda: system, machine=lambda: machine)
+        with on("Linux", "x86_64"):
+            linux = computed()
+        with on("Darwin", "arm64"):
+            mac = computed()
+        self.assertNotEqual(linux[2], mac[2])                                       # this machine's own JDK folder does follow its platform ...
+        self.assertEqual(mac[:2], linux[:2])                                        # ... the host's never does
+        self.assertNotIn("Contents/Home", mac[0])
+        self.assertIn("node-v24.24.0-linux-x64", mac[1])
+        with on("Linux", "aarch64"):
+            self.assertEqual(computed()[:2], linux[:2])
 
     def test_the_remote_folder_name_is_checked_against_the_run_id_pattern(self):
         self.assertEqual(build_app.remote_dir(self.run_id), "deepqa-build-" + self.run_id)

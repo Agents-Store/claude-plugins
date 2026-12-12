@@ -417,6 +417,29 @@ class ComposeUvAndTools(Base):
         self.assertEqual(self.run_all(environ={"JAVA_HOME": "<own-jdk>"})["mobile_toolchain"]["detail"].split(" set")[0], "JAVA_HOME")
         self.assertEqual(self.run_all(environ={"JAVA_HOME": ""})["mobile_toolchain"]["status"], "ok")
 
+    def test_the_aapt2_row_is_ok_with_the_pinned_build_tools_and_warns_with_the_install_otherwise(self):
+        tools = make_project(self, {})
+        install = "provision.py install --tool android-sdk --packages platform-tools,build-tools-36.0.0"
+        missing = self.run_all(environ={"DEEP_QA_TOOLS_DIR": str(tools)})["aapt2"]
+        self.assertEqual(missing["status"], "warn")
+        self.assertIn(install, missing["detail"])
+        sdk = provision.sdk_package_dir("android-sdk", "build-tools-36.0.0", LOCK, {"DEEP_QA_TOOLS_DIR": str(tools)})
+        sdk.mkdir(parents=True)
+        (sdk / "aapt2").write_text("x", encoding="utf-8")
+        found = self.run_all(environ={"DEEP_QA_TOOLS_DIR": str(tools)})["aapt2"]
+        self.assertEqual(found["status"], "ok")
+        self.assertNotIn(str(tools), found["detail"])
+
+    def test_the_aapt2_row_looks_in_the_users_sdk_when_one_is_set(self):
+        own = make_project(self, {"sdk/build-tools/35.0.0/aapt2": "x"})
+        empty = make_project(self, {"sdk/build-tools/.keep": "x"})
+        self.assertEqual(self.run_all(environ={"ANDROID_HOME": str(own / "sdk")})["aapt2"]["status"], "ok")
+        self.assertEqual(self.run_all(environ={"ANDROID_SDK_ROOT": str(own / "sdk")})["aapt2"]["status"], "ok")
+        bad = self.run_all(environ={"ANDROID_HOME": str(empty / "sdk")})["aapt2"]
+        self.assertEqual(bad["status"], "warn")
+        self.assertIn("build-tools-36.0.0", bad["detail"])
+        self.assertNotIn(str(empty), bad["detail"])
+
     def test_tools_use_the_doctor_runner_not_a_new_subprocess(self):
         calls = []
         self.run_doctor(runner=make_runner(calls=calls))

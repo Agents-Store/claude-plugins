@@ -7,7 +7,7 @@
 | `local-kvm` | this machine | KVM, the pinned SDK, Maestro and the pinned JDK, free ports 5554 and 5555 |
 | `remote-kvm` | a host reached over ssh | the pinned adb (the platform-tools alone) and Maestro, no adb server, a host (below) |
 
-Run `doctor.py` first: its rows `adb`, `android_sdk`, `maestro`, `kvm` and `kvm_adb` say what is missing, and the `android` capability lists
+Run `doctor.py` first: its rows `adb`, `android_sdk`, `aapt2`, `maestro`, `kvm` and `kvm_adb` say what is missing, and the `android` capability lists
 only the backends whose parts are all there.
 
 ## local-kvm

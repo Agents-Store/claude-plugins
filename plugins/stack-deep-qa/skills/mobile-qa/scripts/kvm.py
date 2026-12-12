@@ -64,6 +64,7 @@ MIN_MEM_GB, MIN_DISK_GB = 4.0, 10.0
 STEP_TIMEOUT_S = 900.0                   # avdmanager and the emulator's first start may be slow on a cold machine
 ADB_ENV = ("ANDROID_ADB_SERVER_PORT", "ANDROID_ADB_SERVER_ADDRESS", "ADB_SERVER_SOCKET", "ANDROID_SERIAL")
 HOME_MARK = "/__home__"                  # a home folder that the remote shell fills in
+REMOTE_PLATFORM = "linux-x86_64"         # every remote host is a KVM machine running an x86_64 system image: its tools are the linux x86_64 ones, whatever this machine is
 KVM_CODE, EMULATOR_CODE, IMAGE_CODE, AVDMANAGER_CODE = 11, 12, 13, 14
 SSH_TIMEOUT_S = 120.0
 _HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@:+-]{0,200}", re.ASCII)
@@ -164,9 +165,10 @@ def _render(value: str) -> str:
 
 def remote_env(lock: dict) -> str:
     """`export NAME=value; ...` for the pinned toolchain as it sits under the home folder of the login on the host (the same layout `provision.py`
-    gives any machine that has no `DEEP_QA_TOOLS_DIR`), with the pinned tools first on the host's `PATH`."""
+    gives any machine that has no `DEEP_QA_TOOLS_DIR`), for the host's platform (`REMOTE_PLATFORM`, never this machine's), with the pinned tools first
+    on the host's `PATH`."""
     try:
-        base = provision.mobile_env(lock, {"HOME": HOME_MARK})
+        base = provision.mobile_env(lock, {"HOME": HOME_MARK}, REMOTE_PLATFORM)
     except provision.NotInstalled as exc:
         raise Stop(4, "no pinned toolchain for this platform: %s" % exc)
     home = base["ANDROID_HOME"]

@@ -57,7 +57,7 @@ SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": 
             "cli": "cli-qa", "telegram": "telegram-qa", "security-static": "security-qa", "security-dynamic": "security-qa"}
 MAX_MISSING_TOOLS = 10
 CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "gateway_isolation", "zap", "nuclei",
-             "dalfox", "egress", "mobile_toolchain", "adb", "android_sdk", "maestro", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
+             "dalfox", "egress", "mobile_toolchain", "adb", "android_sdk", "aapt2", "maestro", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
              "leases_remote", "scrub")
 # the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
 DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
@@ -284,12 +284,12 @@ def _tools_check(environ: Mapping[str, str], rows: Optional[List[dict]], lock: O
 
 
 def _mobile_toolchain_check(environ: Mapping[str, str]) -> Check:
-    """Whether the user's own `ANDROID_HOME` or `JAVA_HOME` is set (names only, never a value): the plugin's builds on a `local`
-    target may prefer them, and their versions are not pinned."""
+    """Whether the user's own `ANDROID_HOME` or `JAVA_HOME` is set (names only, never a value): `build_app` on a `local` target decides per variable
+    (the SDK is the user's when set; the JDK only when it is 17), and the versions of the user's SDK are not pinned."""
     own = sorted(provision.user_toolchain(environ))
     if not own:
         return _check("ok", "no ANDROID_HOME or JAVA_HOME of your own: the pinned toolchain is used")
-    return _check("warn", "%s set: only build_app on a local target uses it, and its versions are not pinned" % " and ".join(own))
+    return _check("warn", "%s set: only build_app on a local target uses it (a JAVA_HOME only when it is JDK 17), and its versions are not pinned" % " and ".join(own))
 
 
 def _row(rows: Optional[List[dict]], name: str) -> Optional[dict]:
@@ -334,6 +334,33 @@ def _android_sdk_check(rows: Optional[List[dict]]) -> Check:
         return _check("missing", "the pinned Android SDK is not installed: provision.py install --tool android-sdk (shows the terms first)")
     fallback = "" if not _not_installed(rows, "android-image-34") else "; the API 34 fallback image is not installed (provision.py install --tool android-image-34)"
     return _check("ok", "pinned Android SDK installed (emulator, platform-tools, system image)" + fallback)
+
+
+BUILD_TOOLS_PACKAGE = "build-tools-36.0.0"
+AAPT2_INSTALL = "provision.py install --tool android-sdk --packages platform-tools,%s" % BUILD_TOOLS_PACKAGE
+
+
+def _aapt2_check(lock: Optional[dict], environ: Mapping[str, str]) -> Check:
+    """`aapt2` reads the package of an APK (`build_app.py`, also for `--apk` and for a build on a lease): the build-tools of the SDK in use, the user's
+    (`ANDROID_HOME` or `ANDROID_SDK_ROOT`) or the pinned `build-tools-36.0.0`."""
+    own = environ.get("ANDROID_HOME") or environ.get("ANDROID_SDK_ROOT")
+    if own:
+        try:
+            found = any((Path(own) / "build-tools" / name / "aapt2").is_file() for name in os.listdir(str(Path(own) / "build-tools")))
+        except OSError:
+            found = False
+        if found:
+            return _check("ok", "aapt2 in the build-tools of your own SDK")
+        return _check("warn", "no aapt2 in the build-tools of your own SDK: install them there, or unset ANDROID_HOME and ANDROID_SDK_ROOT and use the pinned one (%s)" % AAPT2_INSTALL)
+    if lock is None:
+        return _check("warn", "the tools lock could not be read")
+    try:
+        found = (provision.sdk_package_dir("android-sdk", BUILD_TOOLS_PACKAGE, lock, environ) / "aapt2").is_file()
+    except (ValueError, KeyError, OSError):
+        found = False
+    if found:
+        return _check("ok", "aapt2 in the pinned %s" % BUILD_TOOLS_PACKAGE)
+    return _check("warn", "aapt2 is not installed, so no APK's package can be read (build_app.py exits 4): %s" % AAPT2_INSTALL)
 
 
 def _maestro_check(rows: Optional[List[dict]]) -> Check:
@@ -709,6 +736,7 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "mobile_toolchain": _mobile_toolchain_check(environ),
         "adb": _adb_check(rows, lock, which, runner, environ),
         "android_sdk": _android_sdk_check(rows),
+        "aapt2": _aapt2_check(lock, environ),
         "maestro": _maestro_check(rows),
         "kvm": _kvm_check(host),
         "disk": _disk_check(host),

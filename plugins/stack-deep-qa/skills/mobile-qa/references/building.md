@@ -22,11 +22,11 @@ app. Anything else exits 4 and writes nothing.
 
 ```json
 {"schema": "deep-qa/build@1", "apk": "mobile/app.apk", "sha256": "...", "package": "com.example.shop", "framework": "expo",
- "where": "local", "dirty": false, "sdk": "pinned", "warnings": []}
+ "where": "local", "dirty": false, "sdk": "pinned", "jdk": "pinned", "node": "user", "warnings": []}
 ```
 
 `where` is `local`, `lease:<id>` or `supplied` (`--apk`). `dirty` is true when `git status --porcelain` lists anything but `.deep-qa`: the build is of
-`git archive HEAD`, so uncommitted changes are not in it. `sdk` is `user` or `pinned`, never a path. Flutter adds `flutter_version`. `warnings` holds
+`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. Flutter adds `flutter_version`. `warnings` holds
 the preflight's warnings and the Gradle wrapper warning. No host, address, login or path of a lease is ever written.
 
 ## The copy, and what runs in it
@@ -65,12 +65,18 @@ lease, builds there with the pinned SDK, fetches the APK, compares its sha256 wi
 folder. The lease's host, address and login never reach the output, `build.json` or the ledger. `aapt2` is needed on this machine too, because the
 fetched APK is read here.
 
-The toolchain of a local build is the user's own when `ANDROID_HOME` or `JAVA_HOME` is set (then both must be right: the preflight names a missing
-`ANDROID_HOME`), else the pinned SDK and JDK. A build on a lease always uses the pinned SDK on the lease.
+A local build decides each tool on its own, and a lease build always uses the pinned tools:
+
+- SDK: your `ANDROID_HOME` (else `ANDROID_SDK_ROOT`) when set, else the pinned SDK.
+- JDK: your `JAVA_HOME` when set and its `release` file says `JAVA_VERSION` 17 (the file is read, java is not run), else the pinned JDK 17. A JDK of
+  another version is not a failure and not used: the preflight row says why.
+- Node and npm: yours on `PATH` when both are there, else the pinned Node (its folder is put on `PATH` only then).
 
 ## aapt2 and the preflight
 
-`aapt2` comes with the build-tools. Without it both `--apk` and the build exit 4, because an APK whose package cannot be read is never accepted:
+`aapt2` comes with the build-tools of the SDK in use (yours, or the pinned `build-tools-36.0.0`). A build on a lease needs it on this machine too, because the
+fetched APK is read here. Without it both `--apk` and the build exit 4, because an APK whose package cannot be read is never accepted; `doctor.py` has an
+`aapt2` row that warns and names the same install:
 
 ```bash
 python3 -B skills/deep-qa/scripts/provision.py install --tool android-sdk --packages platform-tools,build-tools-36.0.0
@@ -78,7 +84,8 @@ python3 -B skills/deep-qa/scripts/provision.py install --tool android-sdk --pack
 
 `preflight` prints one row per check (`ok`, `WARN` or `FAIL`) and exits 4 when any is a `FAIL`; `build-android-debug` runs it first. The rows: the
 project (a git repository with a commit, a detected Android project), the SDK (`ANDROID_HOME` with `sdkmanager`), JDK 17, the platform for the
-project's `compileSdk`, `aapt2`, licences, `node` or `flutter`, free disk and the Gradle wrapper. Two rows only warn:
+project's `compileSdk`, `aapt2`, licences, `node` or `flutter`, free disk and the Gradle wrapper. `compileSdk` and the wrapper are read from the commit
+that is built (`git show HEAD:<path>`), not from the working tree; `dirty` still says when the tree differs. Two rows only warn:
 
 - licences: the pinned install writes no `licenses/` files on purpose, and this tool never accepts one. If Gradle refuses the build for a licence,
   accept it yourself.

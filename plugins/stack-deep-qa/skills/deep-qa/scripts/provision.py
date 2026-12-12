@@ -401,14 +401,14 @@ def _install_env(environ: Mapping[str, str], **extra: str) -> Dict[str, str]:
     return _env(environ, **caches, **extra)
 
 
-def _asset(name: str, entry: dict) -> dict:
-    """The asset of this host's platform; an `extract` archive is the same for every platform, so any host takes it. NotInstalled
+def _asset(name: str, entry: dict, platform_name: Optional[str] = None) -> dict:
+    """The asset of this host's platform (or of `platform_name`, a machine this one does not run on); an `extract` archive is the same for every platform, so any host takes it. NotInstalled
     when the entry pins no build for this host (`darwin-arm64` is pinned only for the tools a Mac needs)."""
     if entry.get("extract"):
         return entry["assets"][PLATFORM_KEYS[0]]
-    key = platform_key()
+    key = platform_name or platform_key()
     if key not in entry["assets"]:
-        raise NotInstalled("no release build is pinned for %s %s" % (platform.system(), platform.machine().lower()))
+        raise NotInstalled("no release build is pinned for %s" % (platform_name or "%s %s" % (platform.system(), platform.machine().lower())))
     return entry["assets"][key]
 
 
@@ -598,12 +598,13 @@ def bin_path(name: str, bin_name: str, lock: dict, environ: Mapping[str, str]) -
     return path
 
 
-def release_target(name: str, lock: dict, environ: Mapping[str, str]) -> Path:
-    """Where the install of a release tool puts its binary (the unpacked folder of an `extract` archive), installed or not."""
+def release_target(name: str, lock: dict, environ: Mapping[str, str], platform_name: Optional[str] = None) -> Path:
+    """Where the install of a release tool puts its binary (the unpacked folder of an `extract` archive), installed or not. `platform_name` is the
+    platform key of a machine this one does not run on (a lease), else this machine's."""
     entry = _entry(name, lock)
     if entry["source"] != "release":
         raise ValueError("%s is not a release binary" % name)
-    return install_dir(name, lock, environ) / _safe_relative(_asset(name, entry)["path"])
+    return install_dir(name, lock, environ) / _safe_relative(_asset(name, entry, platform_name)["path"])
 
 
 def release_path(name: str, lock: dict, environ: Mapping[str, str]) -> Path:
@@ -617,28 +618,28 @@ def release_path(name: str, lock: dict, environ: Mapping[str, str]) -> Path:
     return release_target(name, lock, environ)
 
 
-def java_home(lock: dict, environ: Mapping[str, str]) -> Path:
-    """Where the pinned JDK's home is (`bin/java` is two levels below it), installed or not: inside the tools folder."""
+def java_home(lock: dict, environ: Mapping[str, str], platform_name: Optional[str] = None) -> Path:
+    """Where the pinned JDK's home is (`bin/java` is two levels below it), installed or not: inside the tools folder. `platform_name` as in `release_target`."""
     entry = _entry("temurin-jdk", lock)
     relative = entry["bins"]["java"]
     if isinstance(relative, dict):
-        relative = relative.get(platform_key())
+        relative = relative.get(platform_name or platform_key())
         if relative is None:
             raise NotInstalled("temurin-jdk: no JDK is pinned for this platform")
-    return (release_target("temurin-jdk", lock, environ) / _safe_relative(relative)).parent.parent
+    return (release_target("temurin-jdk", lock, environ, platform_name) / _safe_relative(relative)).parent.parent
 
 
 ANDROID_STATE_FOLDER = ".android"        # inside the tools folder; a tool name never starts with a dot, so it cannot be an install
 
 
-def mobile_env(lock: dict, environ: Mapping[str, str]) -> Dict[str, str]:
+def mobile_env(lock: dict, environ: Mapping[str, str], platform_name: Optional[str] = None) -> Dict[str, str]:
     """The environment a mobile tool runs with: `ANDROID_HOME` (the pinned SDK), `JAVA_HOME` (the pinned JDK),
     `ANDROID_USER_HOME` and `ANDROID_AVD_HOME` (so the emulator and AVDs never touch the user's own `~/.android`), all inside the
     tools folder, plus every telemetry switch of `TELEMETRY_OFF`. The user's own `ANDROID_HOME` and `JAVA_HOME` are not used here:
     see `user_toolchain`. NotInstalled only on a platform with no pinned JDK."""
     state = tools_dir(environ) / ANDROID_STATE_FOLDER
     env = {"ANDROID_HOME": str(android_root("android-sdk", lock, environ)),
-           "JAVA_HOME": str(java_home(lock, environ)),
+           "JAVA_HOME": str(java_home(lock, environ, platform_name)),
            "ANDROID_USER_HOME": str(state),
            "ANDROID_AVD_HOME": str(state / "avd")}
     env.update(TELEMETRY_OFF)
@@ -646,8 +647,8 @@ def mobile_env(lock: dict, environ: Mapping[str, str]) -> Dict[str, str]:
 
 
 def user_toolchain(environ: Mapping[str, str]) -> Dict[str, str]:
-    """The user's own `ANDROID_HOME` and `JAVA_HOME`, when set. Their versions are not pinned, so only `build_app` on a `local`
-    target may prefer them over `mobile_env`, and the doctor warns that they are in use."""
+    """The user's own `ANDROID_HOME` and `JAVA_HOME`, when set. Their versions are not pinned: `build_app` on a `local`
+    target decides each tool on its own (the SDK is theirs when set, the JDK only when it is 17), and the doctor warns that they are in use."""
     return {key: environ[key] for key in ("ANDROID_HOME", "JAVA_HOME") if environ.get(key)}
 
 

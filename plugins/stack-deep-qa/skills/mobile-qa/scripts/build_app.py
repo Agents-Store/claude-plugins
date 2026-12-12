@@ -9,6 +9,9 @@ allow-list (`build_env`); the plugin's own secrets never reach it.
 - `expo`: `npm ci --ignore-scripts`, the project's own `node_modules/.bin/expo prebuild --platform android --no-install` (never `npx`), then
   `./gradlew assembleDebug` in `android/`. `react-native`: `npm ci --ignore-scripts`, then Gradle. `flutter`: `flutter build apk --debug` with the
   `flutter` on PATH. A native project: Gradle where its wrapper is.
+- Each tool of a local build is decided on its own: the user's `ANDROID_HOME` (else `ANDROID_SDK_ROOT`) when set, else the pinned SDK; the user's `JAVA_HOME` only when
+  its `release` file says 17 (read, never run), else the pinned JDK; the user's node and npm on `PATH`, else the pinned Node. A lease build uses the pinned tools.
+  `build.json` records `sdk`, `jdk` and `node` as `user` or `pinned`. The preflight reads `compileSdk` and the Gradle wrapper from `HEAD`, the commit that is built.
 - Nothing is installed, downloaded or accepted: `sdkmanager` and `android` are never run (the preflight only looks for `sdkmanager`), every
   Gradle run gets `android.builder.sdkDownload=false` and no daemon, licences are reported and never accepted.
 - The APK is found by glob and must be exactly one. Its package, read with `aapt2 dump badging` (`package_of`), must be the scope's app, or the
@@ -309,24 +312,55 @@ def read_tail(path: Path, limit: int = LOG_TAIL_BYTES) -> str:
 
 @dataclass
 class Toolchain:
-    kind: str                                      # "user" or "pinned"
-    env: Dict[str, str]                            # ANDROID_HOME and JAVA_HOME as they are set (a user's may lack one)
+    """The tools of a local build, each decided on its own (`toolchain`). `sdk`, `jdk` and `node` are `user`, `pinned` or (a Node, a JDK that this platform
+    does not pin) `none`."""
+    sdk: str
+    jdk: str
+    node: str
+    env: Dict[str, str]                            # ANDROID_HOME, and JAVA_HOME unless there is no JDK
+    node_dir: Optional[Path] = None                # the pinned Node's `bin`, when it is the one in use
+    jdk_note: str = ""                             # why the user's JAVA_HOME is not the JDK in use
 
     @property
-    def android_home(self) -> Optional[Path]:
-        return Path(self.env["ANDROID_HOME"]) if self.env.get("ANDROID_HOME") else None
+    def android_home(self) -> Path:
+        return Path(self.env["ANDROID_HOME"])
+
+
+def jdk_major(home: Path) -> Optional[int]:
+    """The major version a JDK's `release` file names (`JAVA_VERSION="17.0.21"`); the file is read, java is never run. None when there is no readable line."""
+    found = re.search(r'^JAVA_VERSION="?(\d+)(?:\.(\d+))?', _read_text(home / "release", 20_000), re.M)
+    if found is None:
+        return None
+    major, minor = int(found.group(1)), found.group(2)
+    return int(minor) if major == 1 and minor is not None else major
 
 
 def toolchain(environ: Mapping[str, str], lock: dict) -> Toolchain:
-    """The user's own `ANDROID_HOME` and `JAVA_HOME` when either is set (the one place a user's toolchain wins), else the pinned SDK and JDK."""
-    own = provision.user_toolchain(environ)
-    if own:
-        return Toolchain("user", own)
-    try:
-        base = provision.mobile_env(lock, environ)
-    except provision.NotInstalled as exc:
-        raise Stop(4, "no pinned toolchain for this platform: %s" % exc)
-    return Toolchain("pinned", {"ANDROID_HOME": base["ANDROID_HOME"], "JAVA_HOME": base["JAVA_HOME"]})
+    """Each tool of a local build on its own. The SDK: the user's `ANDROID_HOME` (else `ANDROID_SDK_ROOT`) when set, else the pinned one. The JDK: the user's
+    `JAVA_HOME` when set and its `release` file says 17, else the pinned JDK 17 (a user's JDK of another version is not a failure, only not used). Node and npm: the
+    user's on `PATH`, else the pinned Node."""
+    own_sdk = environ.get("ANDROID_HOME") or environ.get("ANDROID_SDK_ROOT")
+    env = {"ANDROID_HOME": own_sdk or str(provision.android_root("android-sdk", lock, environ))}
+    jdk, note = "pinned", ""
+    own_jdk = environ.get("JAVA_HOME")
+    if own_jdk:
+        major = jdk_major(Path(own_jdk))
+        if major == 17:
+            jdk, env["JAVA_HOME"] = "user", own_jdk
+        else:
+            note = "your JAVA_HOME is %s" % ("JDK %d" % major if major else "not a JDK whose release file can be read")
+    if jdk == "pinned":
+        try:
+            env["JAVA_HOME"] = str(provision.java_home(lock, environ))
+        except provision.NotInstalled:
+            jdk = "none"
+    path = environ.get("PATH", "")
+    if WHICH("node", path=path) and WHICH("npm", path=path):
+        node, node_dir = "user", None
+    else:
+        node_dir = pinned_node_dir(lock, environ)
+        node = "pinned" if node_dir is not None else "none"
+    return Toolchain("user" if own_sdk else "pinned", jdk, node, env, node_dir, note)
 
 
 def pinned_node_dir(lock: dict, environ: Mapping[str, str]) -> Optional[Path]:
@@ -338,12 +372,12 @@ def pinned_node_dir(lock: dict, environ: Mapping[str, str]) -> Optional[Path]:
     return folder if (folder / "node").is_file() else None
 
 
-def build_env(environ: Mapping[str, str], tc: Toolchain, node_dir: Optional[Path]) -> Dict[str, str]:
+def build_env(environ: Mapping[str, str], tc: Toolchain) -> Dict[str, str]:
     """The environment of every command of a local build: the allow-listed part of `environ` (those that are set), the toolchain, the added switches
-    and nothing else. No `SCW_*`, no `DEEP_QA_*`: the build runs the target's own scripts."""
+    and nothing else. No `SCW_*`, no `DEEP_QA_*`: the build runs the target's own scripts. The pinned Node's folder joins `PATH` only when it is the Node in use."""
     env = {name: environ[name] for name in PASS_THROUGH if environ.get(name)}
     env.update(tc.env)
-    front = ([str(Path(env["JAVA_HOME"]) / "bin")] if env.get("JAVA_HOME") else []) + ([str(node_dir)] if node_dir is not None else [])
+    front = ([str(Path(env["JAVA_HOME"]) / "bin")] if env.get("JAVA_HOME") else []) + ([str(tc.node_dir)] if tc.node_dir is not None else [])
     env["PATH"] = ":".join(front + [env.get("PATH") or os.defpath])
     env.update(ADDED_ENV)
     return env
@@ -371,7 +405,7 @@ def find_aapt2(android_home: Optional[Path]) -> Optional[Path]:
 def need_aapt2(tc: Toolchain) -> Path:
     found = find_aapt2(tc.android_home)
     if found is None:
-        where = "the build-tools of your SDK" if tc.kind == "user" else "the pinned build-tools"
+        where = "the build-tools of your SDK" if tc.sdk == "user" else "the pinned build-tools"
         raise Stop(4, "aapt2 is not in %s: it reads the package of an APK, and an APK whose package cannot be read is never accepted. "
                       "Install it with: %s" % (where, INSTALL_AAPT2))
     return found
@@ -410,8 +444,9 @@ class Project:
         return _join(self.rel, folder), pattern
 
 
-def find_project(root: Path, package: str) -> Project:
-    """The Android project of the scope's app, from `.deep-qa/cache/surfaces.json` (`detect.py --write`); Stop 4 when there is none or it cannot be built."""
+def find_project(root: Path, package: str, has_file: Callable[[str], bool]) -> Project:
+    """The Android project of the scope's app, from `.deep-qa/cache/surfaces.json` (`detect.py --write`); Stop 4 when there is none or it cannot be built.
+    `has_file(path)` says whether a file is in the commit that is built."""
     try:
         found = read_json(paths.cache_dir(root) / SURFACES_FILE, None)
     except ValueError:
@@ -435,17 +470,17 @@ def find_project(root: Path, package: str) -> Project:
     if framework == "flutter":
         gradle_rel = None
     elif framework == "native":
-        gradle_rel = _wrapper_above(root, rel)
+        gradle_rel = _wrapper_above(has_file, rel)
         if gradle_rel is None:
             raise Stop(4, "no gradlew was found in or above the app's folder: build the debug APK yourself and pass it with --apk")
     return Project(framework, rel, gradle_rel)
 
 
-def _wrapper_above(root: Path, rel: str) -> Optional[str]:
+def _wrapper_above(has_file: Callable[[str], bool], rel: str) -> Optional[str]:
     """The folder of `rel` or the nearest one above it (up to the project root) that holds a `gradlew`."""
     folder = rel
     while True:
-        if (root / folder / "gradlew").is_file():
+        if has_file(_join(folder, "gradlew")):
             return folder
         if folder == ".":
             return None
@@ -491,34 +526,22 @@ def render(rows: Sequence[Row]) -> str:
     return "".join(row.line() + "\n" for row in rows)
 
 
-def _first_text(root: Path, files: Sequence[str]) -> str:
-    for rel in files:
-        text = _read_text(root / rel)
-        if text:
-            return text
-    return ""
-
-
-def assemble(project: Optional[Project], project_error: str, facts: Mapping[str, Any], *, kind: str, remote: bool, sdk_number: Optional[int],
+def assemble(project: Optional[Project], project_error: str, facts: Mapping[str, Any], *, who: Mapping[str, str], remote: bool, sdk_number: Optional[int],
              aapt2_error: str, wrapper_text: Optional[str]) -> List[Row]:
-    """The preflight rows, from the facts of the machine that builds (`local_facts` or `remote_facts`)."""
+    """The preflight rows, from the facts of the machine that builds (`local_facts` or `Lease.facts`). `who` says whose each tool is (`sdk`, `jdk`, `node`: user or pinned)."""
     where = "on the lease" if remote else "here"
     rows: List[Row] = []
     rows.append(Row("project", "ok", "%s project" % project.framework) if project is not None else Row("project", "FAIL", project_error))
-    if not facts["have_home"]:
-        rows.append(Row("android sdk", "FAIL", "ANDROID_HOME is not set: a JAVA_HOME of yours made this build use your own toolchain, unset it to use the pinned one"))
-    elif not facts["sdkmanager"]:
-        rows.append(Row("android sdk", "FAIL", "the SDK %s has no cmdline-tools/latest/bin/sdkmanager (it is only looked for, never run)" % where))
+    if not facts["sdkmanager"]:
+        rows.append(Row("android sdk", "FAIL", "the SDK %s (%s) has no cmdline-tools/latest/bin/sdkmanager (it is only looked for, never run)%s"
+                        % (where, who["sdk"], "" if who["sdk"] == "user" else ": provision.py install --tool android-sdk")))
     else:
-        rows.append(Row("android sdk", "ok", "ANDROID_HOME holds cmdline-tools/latest/bin/sdkmanager"))
-    java = facts["java"]
-    pinned_hint = " (provision.py install --tool temurin-jdk --yes)" if kind == "pinned" else ""
-    if java is None:
-        rows.append(Row("jdk", "FAIL", "no JDK 17 %s: JAVA_HOME or PATH must give one%s" % (where, pinned_hint)))
-    elif java != 17:
-        rows.append(Row("jdk", "FAIL", "JDK 17 is needed %s, found %d" % (where, java)))
+        rows.append(Row("android sdk", "ok", "%s SDK: ANDROID_HOME holds cmdline-tools/latest/bin/sdkmanager" % who["sdk"]))
+    note = who.get("jdk_note", "")
+    if facts["java"] != 17:
+        rows.append(Row("jdk", "FAIL", "no JDK 17 %s%s: provision.py install --tool temurin-jdk --yes" % (where, " (%s)" % note if note else "")))
     else:
-        rows.append(Row("jdk", "ok", "JDK 17"))
+        rows.append(Row("jdk", "ok", "JDK 17, %s%s" % (who["jdk"], " (%s, so the pinned JDK 17 is used)" % note if note else "")))
     platforms = facts["platforms"]
     if sdk_number is not None:
         rows.append(Row("platform", "ok", "platform android-%d is installed" % sdk_number) if sdk_number in platforms
@@ -531,7 +554,7 @@ def assemble(project: Optional[Project], project_error: str, facts: Mapping[str,
                 Row("licences", "WARN", "no licenses/android-sdk-license %s: the pinned install writes none on purpose and this tool never accepts one; "
                                         "if Gradle refuses the build for a licence, accept it yourself" % where))
     if project is not None and project.framework in ("expo", "react-native"):
-        rows.append(Row("node", "ok", "node and npm") if facts["node"] else
+        rows.append(Row("node", "ok", "node and npm, %s" % who["node"]) if facts["node"] else
                     Row("node", "FAIL", "node and npm are not available %s (provision.py install --tool node --yes)" % where))
     if project is not None and project.framework == "flutter":
         rows.append(Row("flutter", "ok", "flutter is on PATH") if facts["flutter"] else
@@ -550,18 +573,19 @@ def assemble(project: Optional[Project], project_error: str, facts: Mapping[str,
 
 def local_facts(tc: Toolchain, env: Mapping[str, str], work_parent: str) -> Dict[str, Any]:
     home = tc.android_home
-    java = str(Path(env["JAVA_HOME"]) / "bin" / "java") if env.get("JAVA_HOME") else "java"
-    code, out, err = RUNNER([java, "-version"], env=dict(env), cwd=None, timeout=SHORT_TIMEOUT_S)
+    java: Optional[int] = None
+    if env.get("JAVA_HOME"):
+        java = jdk_major(Path(env["JAVA_HOME"]))
+        if java is None and tc.jdk == "pinned" and (Path(env["JAVA_HOME"]) / "bin" / "java").is_file():
+            java = 17                                                 # the pinned JDK is 17 by the lock, whatever its release file says
     try:
-        platforms = {int(m.group(1)) for m in (_PLATFORM_RE.fullmatch(n) for n in os.listdir(str(home / "platforms"))) if m} if home else set()
+        platforms = {int(m.group(1)) for m in (_PLATFORM_RE.fullmatch(n) for n in os.listdir(str(home / "platforms"))) if m}
     except OSError:
         platforms = set()
-    licence = home / "licenses" / "android-sdk-license" if home else None
-    path = env.get("PATH", "")
-    return {"have_home": home is not None, "sdkmanager": bool(home and (home / "cmdline-tools/latest/bin/sdkmanager").is_file()),
-            "java": java_major(out + "\n" + err) if code == 0 else None, "platforms": platforms,
-            "licences": bool(licence and licence.is_file() and licence.stat().st_size > 0), "free": FREE(work_parent),
-            "node": bool(WHICH("node", path=path) and WHICH("npm", path=path)), "flutter": WHICH("flutter", path=path) is not None}
+    licence = home / "licenses" / "android-sdk-license"
+    return {"sdkmanager": (home / "cmdline-tools/latest/bin/sdkmanager").is_file(), "java": java, "platforms": platforms,
+            "licences": licence.is_file() and licence.stat().st_size > 0, "free": FREE(work_parent), "node": tc.node != "none",
+            "flutter": WHICH("flutter", path=env.get("PATH", "")) is not None}
 
 
 # ---------------------------------------------------------------- the lease
@@ -582,7 +606,7 @@ class Lease:
         self.environ, self.lock, self.id = environ, lock, lease_id
         self.shipped = False                                              # set before the copy starts: from then on a folder may exist on the lease
         try:
-            node = provision.release_target("node", lock, {"HOME": kvm.HOME_MARK}) / "bin"
+            node = provision.release_target("node", lock, {"HOME": kvm.HOME_MARK}, kvm.REMOTE_PLATFORM) / "bin"
             self.prefix = "export PATH=%s:\"$PATH\"; " % _home_word(str(node))
         except (provision.NotInstalled, ValueError, KeyError):
             self.prefix = ""
@@ -613,7 +637,7 @@ class Lease:
             free_kb = int(found.get("free_kb", "0").strip())
         except ValueError:
             free_kb = 0
-        return {"have_home": True, "sdkmanager": found.get("sdkmanager", "0").strip() == "1", "java": java_major(found.get("java", "")),
+        return {"sdkmanager": found.get("sdkmanager", "0").strip() == "1", "java": java_major(found.get("java", "")),
                 "platforms": {int(n) for n in _PLATFORM_RE.findall(found.get("platforms", ""))}, "licences": found.get("licences", "0").strip() == "1",
                 "free": free_kb * 1024, "node": found.get("node", "0").strip() == "1", "flutter": found.get("flutter", "0").strip() == "1"}
 
@@ -728,7 +752,7 @@ def parse_where(value: Optional[str], apk: Optional[str] = None) -> Optional[str
 def _context(root: Path, run_id: str, package: str, environ: Mapping[str, str], lease_id: Optional[str]) -> Context:
     lock = cmdkit.lock_or_stop()
     tc = toolchain(environ, lock)
-    env = build_env(environ, tc, pinned_node_dir(lock, environ))
+    env = build_env(environ, tc)
     ctx = Context(root, run_id, package, environ, lock, tc, env, lease_id)
     if lease_id is not None:
         ctx.machine = Lease(root, run_id, lease_id, environ, lock)
@@ -752,6 +776,16 @@ def has_commit(ctx: Context) -> bool:
     return _git(ctx, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")[0] == 0
 
 
+def head_text(ctx: Context, rel: str) -> str:
+    """A file as the commit that is built has it (`git show HEAD:./<path>`, relative to the project folder); empty when it is not there."""
+    code, out = _git(ctx, "show", "HEAD:./" + rel)
+    return out[:200_000] if code == 0 else ""
+
+
+def head_has(ctx: Context, rel: str) -> bool:
+    return _git(ctx, "cat-file", "-e", "HEAD:./" + rel)[0] == 0
+
+
 def work_parent(environ: Mapping[str, str]) -> str:
     folder = environ.get("TMPDIR") or tempfile.gettempdir()
     return folder if os.path.isdir(folder) else tempfile.gettempdir()
@@ -761,25 +795,31 @@ def collect_rows(ctx: Context) -> Tuple[List[Row], Optional[Project], Optional[i
     """The preflight rows, the project and the compileSdk the rows were made for."""
     project: Optional[Project] = None
     error = ""
-    try:
-        project = find_project(ctx.root, ctx.package)
-    except Stop as exc:
-        error = exc.message
-    if project is not None and not has_commit(ctx):
-        project, error = None, "the project is not a git repository with a commit: commit it (the build is of `git archive HEAD`), or build the APK yourself and pass it with --apk"
-    sdk_number = compile_sdk(_first_text(ctx.root, project.sdk_files())) if project is not None else None
+    if not has_commit(ctx):
+        error = "the project is not a git repository with a commit: commit it (the build is of `git archive HEAD`), or build the APK yourself and pass it with --apk"
+    else:
+        try:
+            project = find_project(ctx.root, ctx.package, lambda rel: head_has(ctx, rel))
+        except Stop as exc:
+            error = exc.message
+    sdk_number: Optional[int] = None
     wrapper_text: Optional[str] = None
-    if project is not None and project.framework != "expo":
-        for folder in project.wrapper_dirs():
-            wrapper_text = _read_text(ctx.root / folder / WRAPPER_FILE) or None
+    if project is not None:                                              # the commit that is built is what is read, not the working tree
+        for rel in project.sdk_files():
+            sdk_number = compile_sdk(head_text(ctx, rel))
+            if sdk_number is not None:
+                break
+        if project.framework != "expo":
+            wrapper_text = head_text(ctx, _join(project.wrapper_dirs()[0], WRAPPER_FILE)) or None
     aapt2_error = ""
     try:
         need_aapt2(ctx.tc)
     except Stop as exc:
         aapt2_error = exc.message
     facts = ctx.machine.facts() if ctx.machine is not None else local_facts(ctx.tc, ctx.env, work_parent(ctx.environ))
-    rows = assemble(project, error, facts, kind="pinned" if ctx.machine is not None else ctx.tc.kind, remote=ctx.machine is not None, sdk_number=sdk_number,
-                    aapt2_error=aapt2_error, wrapper_text=wrapper_text)
+    who = {"sdk": "pinned", "jdk": "pinned", "node": "pinned"} if ctx.machine is not None else {"sdk": ctx.tc.sdk, "jdk": ctx.tc.jdk, "node": ctx.tc.node,
+                                                                                             "jdk_note": ctx.tc.jdk_note}
+    rows = assemble(project, error, facts, who=who, remote=ctx.machine is not None, sdk_number=sdk_number, aapt2_error=aapt2_error, wrapper_text=wrapper_text)
     return rows, project, sdk_number
 
 
@@ -905,7 +945,9 @@ def finish(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any]) -
         if found != ctx.package:
             raise Stop(4, "that APK is of package %s, not of the scope's app %s: nothing was written" % (found, ctx.package))
         result: Dict[str, Any] = {"schema": SCHEMA, "apk": "%s/%s" % (FOLDER, APK_FILE), "sha256": sha, "package": found, "framework": info["framework"],
-                                  "where": info["where"], "dirty": info["dirty"], "sdk": info["sdk"], "warnings": list(ctx.warnings)}
+                                  "where": info["where"], "dirty": info["dirty"], "sdk": info["sdk"], "jdk": info["jdk"], "warnings": list(ctx.warnings)}
+        if info.get("node"):
+            result["node"] = info["node"]
         if info.get("flutter_version"):
             result["flutter_version"] = info["flutter_version"]
         os.replace(str(temp), str(run_dir / FOLDER / APK_FILE))
@@ -937,7 +979,7 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     ctx = _context(root, args.run, package, environ, lease_id)
     if supplied is not None:
         need_aapt2(ctx.tc)
-        return finish(ctx, run_dir, supplied, {"framework": None, "where": "supplied", "dirty": None, "sdk": None})
+        return finish(ctx, run_dir, supplied, {"framework": None, "where": "supplied", "dirty": None, "sdk": None, "jdk": None})
     try:
         rows, project, _sdk = collect_rows(ctx)
         failed = [row for row in rows if row.status == "FAIL"]
@@ -954,8 +996,10 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
                 source, version = build_remotely(ctx, project, work)
             else:
                 source, version = build_locally(ctx, project, work)
-            return finish(ctx, run_dir, source, {"framework": project.framework, "where": ctx.where, "dirty": dirty,
-                                                 "sdk": "pinned" if ctx.machine is not None else ctx.tc.kind, "flutter_version": version})
+            local = ctx.machine is None
+            return finish(ctx, run_dir, source, {"framework": project.framework, "where": ctx.where, "dirty": dirty, "sdk": ctx.tc.sdk if local else "pinned",
+                                                 "jdk": ctx.tc.jdk if local else "pinned", "flutter_version": version,
+                                                 "node": (ctx.tc.node if local else "pinned") if project.framework in ("expo", "react-native") else None})
     finally:
         if ctx.machine is not None and ctx.machine.shipped:
             ctx.machine.remove()
