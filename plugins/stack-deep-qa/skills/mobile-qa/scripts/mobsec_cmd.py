@@ -80,7 +80,9 @@ TIMEOUTS = {UPLOAD: 900.0, SCAN: 2400.0, REPORT_JSON: 300.0, DELETE_SCAN: 120.0}
 JADX_TIMEOUT_S = 1800.0
 JADX_TREE_SIZE = "2g"                                            # the memory folder jadx writes its tree into
 JADX_HEAP = "-Xmx3g"                                             # with the tree and about a gigabyte for the JVM itself, the 6g of the lock entry
-JADX_TOO_BIG, JADX_NOT_COPIED = 97, 98                           # exit codes of `JADX_SCRIPT`; jadx's own are 0 and 1
+JADX_HOME = "/jadx-home"                                         # the lock's `home` for jadx: java takes `user.home` from the password file (`/root` for uid 0), not from `$HOME`, and jadx makes its config and cache folders there
+JADX_TOO_BIG, JADX_NOT_COPIED = 97, 98                           # exit codes of `JADX_SCRIPT`; jadx's own are 0, 1 (a process error) and 3 (finished with errors, tree written)
+JADX_WROTE_TREE = (0, 1, 3)                                      # exits after which the tree is read; with no file in it the note is failed whatever the code was
 JADX_OVER_TEXT = "decompiled tree over 2 GiB"
 # What the container runs: jadx into the memory folder, and only when it is done, a check that the folder did not fill up and a copy to the run's folder.
 # A folder that is full stops here with nothing copied (the tree is incomplete: no partial tree is kept); `cp -a` copies a link as a link, never what it points to.
@@ -275,7 +277,7 @@ def jadx_argv(run_id: str, lock: dict, environ: Mapping[str, str], staged: Path,
                                  network="none", mounts=mounts, entrypoint="sh", labels=labels(run_id, JADX), profile=JADX, tmpfs=["/out"],
                                  tmpfs_limits={"/out": JADX_TREE_SIZE})
     return static_scan._with_env(argv, provision.image_ref("debian-slim", lock),
-                                 {"JAVA_HOME": "/jdk", "PATH": "/jdk/bin:" + static_scan.SYSTEM_PATH, "JADX_OPTS": JADX_HEAP})
+                                 {"JAVA_HOME": "/jdk", "PATH": "/jdk/bin:" + static_scan.SYSTEM_PATH, "JADX_OPTS": "%s -Duser.home=%s" % (JADX_HEAP, JADX_HOME)})
 
 
 def _rows(text: str) -> List[Dict[str, Any]]:
@@ -464,7 +466,7 @@ def cmd_jadx(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         shutil.rmtree(str(out), ignore_errors=True)
         os.mkdir(str(out), 0o700)
         lines = []
-    failed = code not in (0, 1) or not lines                    # jadx exits 1 when it could not decompile every class, and still writes the rest
+    failed = code not in JADX_WROTE_TREE or not lines          # jadx 1.5.7 exits 3 when it finished with errors (13 classes of the demo APK) and still wrote the rest (Task 14, live)
     dest = run_dir.joinpath(*static_scan.EVIDENCE) / JADX
     static_scan.fresh_folder(dest)
     if not failed:

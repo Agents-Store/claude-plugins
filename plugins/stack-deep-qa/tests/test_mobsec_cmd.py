@@ -469,6 +469,27 @@ class Jadx(Base):
             return code, "", "ERROR - Method decompilation error"
         return hook
 
+    def test_the_recorded_jadx_failures_are_the_two_this_wrapper_now_answers(self):                    # built from the recorded output of the live run
+        recorded = (FIXTURES / "jadx/live/read-only-home.txt").read_text()
+        self.assertIn("Failed to init common directories", recorded)                                   # java's user.home came from the password file, not from $HOME
+        self.assertIn("Read-only file system", recorded)
+        env_value = "%s -Duser.home=%s" % (mobsec_cmd.JADX_HEAP, mobsec_cmd.JADX_HOME)
+        self.assertEqual(env_value, "-Xmx3g -Duser.home=/jadx-home")
+        finished = (FIXTURES / "jadx/live/finished-with-errors.txt").read_text()
+        self.assertIn("finished with errors", finished)
+        self.assertEqual(int(finished.strip().splitlines()[-1].split("=")[1]), 3)
+        self.assertIn(3, mobsec_cmd.JADX_WROTE_TREE)
+
+    def test_jadx_that_finished_with_errors_exits_3_and_its_tree_is_kept(self):                       # Task 14: the real jadx 1.5.7 exits 3 on "finished with errors, count: 13"
+        for code, status in ((3, "ran"), (1, "ran"), (2, "failed"), (4, "failed")):
+            self.engine(Docker(hook=self.decompile(links=False, code=code)))
+            done, out = self.call("jadx", "--run", RUN, "--apk", "app/demo.apk")
+            self.assertEqual(out["status"], status, code)
+            self.assertEqual(done, 0 if status == "ran" else 4, code)
+        self.engine(Docker(hook=self.decompile(files={}, links=False, code=3)))                       # no file at all: failed, whatever the code
+        done, out = self.call("jadx", "--run", RUN, "--apk", "app/demo.apk")
+        self.assertEqual((done, out["status"]), (4, "failed"))
+
     def test_jadx_output_is_scrubbed_and_never_read_by_path_outside_the_run(self):
         seen = []
         self.engine(Docker(hook=self.decompile(seen=seen)))
@@ -517,10 +538,11 @@ class Jadx(Base):
         self.assertEqual(tree, "/out:rw,noexec,nosuid,size=2g,uid=%d,gid=%d,mode=0700" % (os.getuid(), os.getgid()))       # a cap, private to the user, never executable
         self.assertFalse([w for w in argv if w.endswith(":/out:rw") or w.endswith(":/out:ro")])                          # not a mount of the host
         env = dict(w.split("=", 1) for i, w in enumerate(argv) if i and argv[i - 1] == "-e")
-        self.assertEqual(env["JADX_OPTS"], "-Xmx3g")
+        self.assertEqual(env["JADX_OPTS"], "-Xmx3g -Duser.home=/jadx-home")                          # Task 14: the live run showed java taking /root from the password file
+        self.assertEqual(LOCK["tools"]["jadx"]["home"], mobsec_cmd.JADX_HOME)                          # the folder java is told is the lock's memory home, the only writable place
         gib = 1024 ** 3
         memory = provision._memory_bytes(argv[argv.index("--memory") + 1])
-        heap = int(re.fullmatch(r"-Xmx([0-9]+)g", env["JADX_OPTS"]).group(1)) * gib
+        heap = int(re.fullmatch(r"-Xmx([0-9]+)g", env["JADX_OPTS"].split()[0]).group(1)) * gib
         tmpfs = provision._memory_bytes(mobsec_cmd.JADX_TREE_SIZE)
         self.assertEqual(tmpfs, 2 * gib)
         self.assertGreater(memory, heap + tmpfs)                                                      # the heap, the tree and room for the JVM itself

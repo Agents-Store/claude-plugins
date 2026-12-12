@@ -49,7 +49,7 @@ exit 97, a failed note `decompiled tree over 2 GiB`, and nothing of the partial 
 - every file is scrubbed by value (`secrets_scrub.scrub_tree`: the role and target secret values; a binary that holds one is removed);
 - the list of the decompiled files, masked and at most 20000 paths, is the evidence: `evidence/security/jadx/tree.txt`. The sources stay in
   `mobile/jadx/<n>/out` for `mobsfscan --src` and for the triager. They are the app's code, scrubbed by value only: treat them as sensitive and
-  never copy them into a report. jadx exits 1 when it could not decompile every class and still writes the rest; that is a `ran` note.
+  never copy them into a report. jadx exits 3 when it finished with errors (the demo APK has 13 classes it could not decompile) and still writes the rest; that is a `ran` note (a 1 with files in the tree is read the same way, a 1 without any file is a failed note).
 
 ## MobSF
 
