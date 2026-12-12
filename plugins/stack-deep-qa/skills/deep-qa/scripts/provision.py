@@ -322,6 +322,8 @@ def _check_android_entry(name: str, entry: dict, lock: dict) -> None:
             _check_package_xml(name, pkg, spec["package_xml"])
         if "flat" in spec and spec["flat"] is not True:
             raise IntegrityError("tools.lock.json: %s: package %s: flat is true or absent" % (name, pkg))
+        if "exact_names" in spec and spec["exact_names"] is not True:
+            raise IntegrityError("tools.lock.json: %s: package %s: exact_names is true or absent" % (name, pkg))
         if "links" in spec and spec["links"] != "inside":
             raise IntegrityError("tools.lock.json: %s: package %s: links is \"inside\" or absent" % (name, pkg))
     ids = entry.get("licences")
@@ -1182,7 +1184,8 @@ def safe_extract_zip(path: Path, dest: Path, max_members: int, max_bytes: int,
     nothing is setuid. With `links=True` (the package's lock entry says `"links": "inside"`: the Android NDK zip holds 35 relative links, all inside its own folder, found on the
     leased machine) a relative symbolic link is made after every file and folder, with the rules of a tar link (`_make_inside_link`: refused when absolute, repeated, or when the file
     system resolves it, after it is made, to a place outside `dest`); a link target is at most 1 KiB. Hard links, devices and FIFOs are refused always. `fold=False` compares
-    names exactly (an archive that is unpacked on Linux only: the Android NDK holds `xt_CONNMARK.h` and `xt_connmark.h`); the default compares them case-folded."""
+    names exactly (only for a package whose lock entry says `"exact_names": true`: the Android NDK holds `xt_CONNMARK.h` and `xt_connmark.h`); the default compares them case-folded.
+    After the last link is made every link is resolved again against the folder: one that now leads outside it fails the extraction."""
     dest = Path(dest)
     if dest.is_symlink():
         raise IntegrityError("the extraction folder is a link")
@@ -1230,6 +1233,9 @@ def safe_extract_zip(path: Path, dest: Path, max_members: int, max_bytes: int,
                 except UnicodeDecodeError:
                     raise IntegrityError("the archive holds a link that is not relative") from None
                 _make_inside_link(root, types.SimpleNamespace(linkname=linkname), parts)
+            for _info, parts in symlinks:                                 # a link is judged at its creation against what exists then; the last one can change where an earlier one leads
+                if os.path.commonpath([root, os.path.realpath(str(Path(root).joinpath(*parts)))]) != root:
+                    raise IntegrityError("an archive link points outside the extraction folder once all links are made")
         except (FileExistsError, NotADirectoryError, IsADirectoryError):
             raise IntegrityError("an archive member collides with another") from None
 
@@ -1647,7 +1653,7 @@ def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[st
                     raise IntegrityError("%s: %s %s does not match the pin (%s)" % (package, kind, found[:16], wanted[:16]))
             stage = work / ("stage-%s" % package)
             stage.mkdir()
-            safe_extract_zip(archive, stage, MAX_ARCHIVE_MEMBERS_CEILING, max_extract, tuple(spec.get("exec_dirs", DEFAULT_EXEC_DIRS)), links=spec.get("links") == "inside", fold=False)       # Linux only: names that differ in case alone are two files
+            safe_extract_zip(archive, stage, MAX_ARCHIVE_MEMBERS_CEILING, max_extract, tuple(spec.get("exec_dirs", DEFAULT_EXEC_DIRS)), links=spec.get("links") == "inside", fold=not spec.get("exact_names"))       # only a package the lock flags: the NDK has names that differ in case alone
             archive.unlink()
             top = stage if spec.get("flat") is True else _single_folder(stage)           # CMake's zip has no folder of its own
             revision = _source_revision(top)

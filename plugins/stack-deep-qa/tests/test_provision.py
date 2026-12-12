@@ -1276,6 +1276,9 @@ class ZipExtract(unittest.TestCase):
         with self.assertRaises(provision.IntegrityError):
             self.extract(chain, "chain", links=True)
         self.assertFalse((self.base / "chain" / "ndk" / "q").is_symlink())                  # a refused link is not left behind
+        late = self.linked({"ndk/q": "a/deep/../x", "ndk/a/deep": "../.."})                          # each is inside when it is made; together they are not
+        with self.assertRaises(provision.IntegrityError):
+            self.extract(late, "late", links=True)
         twice = self.linked({"ndk/lib/real.so": "other.so"})
         with self.assertRaises(provision.IntegrityError):
             self.extract(twice, "twice", links=True)                                         # a link over a file is a repeated member
@@ -1557,6 +1560,50 @@ class AndroidSdkInstall(unittest.TestCase):
         self.assertEqual(os.stat(root / "ndk/27.1.12297006/bin/tool").st_mode & 0o777, 0o755)
         self.assertEqual(os.stat(root / "build-tools/37.0.0/bin/tool").st_mode & 0o777, 0o755)
 
+    def serve_ndk(self, extra=None, links=None):
+        """The NDK package served as a zip with the shapes the live run found in the real one: relative links, and two names that differ in case alone."""
+        spec = self.lock["tools"]["android-build"]["packages"]["ndk-27.1.12297006"]
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("android-ndk-r27b/source.properties", "Pkg.Revision = %s\n" % spec["revision"])
+            z.writestr("android-ndk-r27b/bin/tool", b"x")
+            for name, body in (extra or {}).items():
+                z.writestr("android-ndk-r27b/" + name, body)
+            for name, target in (links or {}).items():
+                info = zipfile.ZipInfo("android-ndk-r27b/" + name)
+                info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                z.writestr(info, target)
+        data = buf.getvalue()
+        self.served[spec["url"]] = data
+        spec["sha256"], spec["sha1"] = hashlib.sha256(data).hexdigest(), hashlib.sha1(data).hexdigest()
+
+    def install_build_parts(self):
+        self.serve_build_parts()
+        self.assertEqual(self.run_install("android-sdk", "--yes"), 0)
+
+    def test_the_ndk_with_links_and_case_colliding_names_installs_and_nothing_else_may_collide(self):
+        self.install_build_parts()
+        self.serve_ndk(extra={"inc/xt_CONNMARK.h": b"a", "inc/xt_connmark.h": b"b"}, links={"lib/short.so": "real.so", "lib/real.so.1": "../bin/tool"})
+        self.assertEqual(self.run_install("android-build", "--yes", "--packages", "ndk-27.1.12297006"), 0)
+        root = provision.android_root("android-build", self.lock, self.env)
+        self.assertEqual(os.readlink(str(root / "ndk/27.1.12297006/lib/short.so")), "real.so")
+        flagged = [n for n, sp in self.lock["tools"]["android-build"]["packages"].items() if sp.get("exact_names")]
+        self.assertEqual(flagged, ["ndk-27.1.12297006"])                                              # the case-fold guarantee stays for every other package
+        spec = self.lock["tools"]["android-build"]["packages"]["build-tools-37.0.0"]
+        data = make_zip({"android-37.0/source.properties": ("Pkg.Revision=%s\n" % spec["revision"]).encode(), "android-37.0/A.txt": b"1", "android-37.0/a.txt": b"2"})
+        self.served[spec["url"]] = data
+        spec["sha256"], spec["sha1"] = hashlib.sha256(data).hexdigest(), hashlib.sha1(data).hexdigest()
+        self.assertEqual(self.run_install("android-build", "--yes", "--packages", "build-tools-37.0.0"), 5)
+
+    def test_a_link_that_leads_out_only_after_a_later_link_is_made_removes_the_install(self):        # `q -> a/deep/../x` is inside while `a/deep` does not exist; `a/deep -> ../..` then sends it out
+        self.install_build_parts()
+        self.serve_ndk(links={"q": "a/deep/../x", "a/deep": "../.."})
+        root = provision.android_root("android-build", self.lock, self.env)
+        self.assertEqual(self.run_install("android-build", "--yes", "--packages", "ndk-27.1.12297006"), 5)
+        self.assertFalse((root / "ndk" / "27.1.12297006").exists())                                   # the install is gone
+        self.assertEqual([p.name for p in root.iterdir() if p.name.startswith(".download")], [])
+        self.assertEqual(self.run_install("android-build", "--yes", "--packages", "ndk-27.1.12297006"), 5)
+
     def test_the_build_parts_are_never_part_of_a_lease_prepare_and_their_lock_is_checked(self):
         import lease
         self.assertNotIn("android-build", lease.prepare_tools(self.lock, "android"))
@@ -1568,6 +1615,11 @@ class AndroidSdkInstall(unittest.TestCase):
         bad["tools"]["android-build"]["packages"]["cmake-3.22.1"]["flat"] = "yes"
         with self.assertRaises(provision.IntegrityError):
             provision._check_android_entry("android-build", bad["tools"]["android-build"], bad)
+        for key, value in (("exact_names", "yes"), ("links", "anywhere")):
+            bad = copy.deepcopy(self.lock)
+            bad["tools"]["android-build"]["packages"]["cmake-3.22.1"][key] = value
+            with self.assertRaises(provision.IntegrityError, msg=key):
+                provision._check_android_entry("android-build", bad["tools"]["android-build"], bad)
 
     def test_each_checksum_and_the_revision_are_checked_on_their_own(self):
         spec = lambda: self.lock["tools"]["android-sdk"]["packages"]["emulator"]
