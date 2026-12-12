@@ -57,7 +57,7 @@ SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": 
             "cli": "cli-qa", "telegram": "telegram-qa", "security-static": "security-qa", "security-dynamic": "security-qa"}
 MAX_MISSING_TOOLS = 10
 CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "gateway_isolation", "zap", "nuclei",
-             "dalfox", "egress", "mobile_toolchain", "adb", "android_sdk", "aapt2", "maestro", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
+             "dalfox", "egress", "mobile_toolchain", "adb", "android_sdk", "android_build", "aapt2", "maestro", "kvm", "disk", "memory", "mac_ssh", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
              "leases_remote", "scrub")
 # the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
 DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
@@ -259,6 +259,7 @@ def _tools_check(environ: Mapping[str, str], rows: Optional[List[dict]], lock: O
         return _check("warn", "the tools lock could not be read")
     where = "DEEP_QA_TOOLS_DIR %s" % ("set" if _value(environ, "DEEP_QA_TOOLS_DIR") else "unset")   # never the value
     skipped: List[str] = []
+    rows = [row for row in rows if row.get("name") not in ON_DEMAND_TOOLS]          # installed when a build asks for them (own row below), never "missing"
     if surfaces is not None and lock is not None:
         needed = set(surfaces) | {"security"}
         kept = []
@@ -325,6 +326,19 @@ def _adb_check(rows: Optional[List[dict]], lock: Optional[dict], which: Callable
     if code == 0 and found and found.group(1) == pinned:
         return _check("ok", "adb %s on PATH, the pinned version" % pinned)
     return _check("warn", "adb on PATH is not the pinned platform-tools %s: %s" % (pinned, hint))
+
+
+ON_DEMAND_TOOLS = ("android-build",)
+
+
+def _android_build_check(rows: Optional[List[dict]]) -> Check:
+    """The SDK parts a React Native or Expo build asks for: on demand, so never a warning. `build_app.py` names the missing ones and, with the human's agreement
+    (`--install-sdk-parts`), installs them."""
+    if rows is None:
+        return _check("warn", "the tools lock could not be read")
+    if _not_installed(rows, "android-build"):
+        return _check("ok", "on demand: the SDK parts of an Expo or React Native build (platform 37, build-tools 37, NDK, CMake) are installed when a build asks for them (build_app.py --install-sdk-parts)")
+    return _check("ok", "on demand: the SDK parts of an Expo or React Native build are installed")
 
 
 def _android_sdk_check(rows: Optional[List[dict]]) -> Check:
@@ -736,6 +750,7 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "mobile_toolchain": _mobile_toolchain_check(environ),
         "adb": _adb_check(rows, lock, which, runner, environ),
         "android_sdk": _android_sdk_check(rows),
+        "android_build": _android_build_check(rows),
         "aapt2": _aapt2_check(lock, environ),
         "maestro": _maestro_check(rows),
         "kvm": _kvm_check(host),

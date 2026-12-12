@@ -365,6 +365,19 @@ class ComposeUvAndTools(Base):
         with mock.patch.object(doctor.provision, "load_lock", broken):
             self.assertEqual(self.run_all()["tools"]["status"], "warn")
 
+    def test_the_sdk_parts_of_a_build_are_an_on_demand_row_and_never_a_missing_tool(self):               # Task 14, round 2
+        every = [{"name": n, "version": "1", "installed": n != "android-build"} for n in LOCK["tools"]]
+        with mock.patch.object(doctor.provision, "status", lambda *a, **k: every):
+            checks = self.run_all()
+        self.assertEqual(checks["tools"]["status"], "ok")
+        self.assertNotIn("android-build", checks["tools"]["detail"])
+        self.assertEqual(checks["android_build"]["status"], "ok")
+        self.assertIn("on demand", checks["android_build"]["detail"])
+        self.assertIn("--install-sdk-parts", checks["android_build"]["detail"])
+        installed = [dict(row, installed=True) for row in every]
+        with mock.patch.object(doctor.provision, "status", lambda *a, **k: installed):
+            self.assertIn("installed", self.run_all()["android_build"]["detail"])
+
     def test_tools_row_counts_per_surface(self):                                      # a web-only project does not need the mobile tools
         mobile = [n for n, e in LOCK["tools"].items() if set(e["surfaces"]) <= {"android", "ios"}]
         self.assertGreaterEqual(len(mobile), 9)
@@ -378,8 +391,8 @@ class ComposeUvAndTools(Base):
         self.assertIn("android-sdk", everything["detail"])
         self.assertEqual(web["status"], "ok")
         self.assertIn("not needed here", web["detail"])
-        unused = [n for n, e in LOCK["tools"].items() if not set(e["surfaces"]) & {"web", "security"}]
-        self.assertTrue(set(mobile) <= set(unused))
+        unused = [n for n, e in LOCK["tools"].items() if not set(e["surfaces"]) & {"web", "security"} and n not in doctor.ON_DEMAND_TOOLS]
+        self.assertTrue(set(mobile) - set(doctor.ON_DEMAND_TOOLS) <= set(unused))
         self.assertIn("%d not needed here (" % len(unused), web["detail"])
         self.assertIn("android", web["detail"].split("not needed here")[1])
         self.assertIn("for web", web["detail"])
