@@ -371,7 +371,7 @@ class Environment(Base):
                 low = qa_guard._gate(judge, command, guard[guard.index("--target") + 1], "observe")[0]
                 if guard[guard.index("--class") + 1] == "mutate":
                     self.assertEqual(low["reason"], "class-too-low", args)         # the class of the wrapper is the one the gate needs, not more
-        self.assertEqual(shown, 8)
+        self.assertEqual(shown, 14)                                           # each `test` also shows the two commands that stop Maestro's driver (Task 14)
         self.assertEqual(self.fake.steps(), [])
         self.assertEqual(self.fake.installs(), [])
 
@@ -867,6 +867,54 @@ class Run(Base):
         with secrets_scrub.active(self.root):
             found = mobile_results.candidates(folder, run_dir=self.run_dir)
         self.assertEqual((found["candidates"], found["files"]), ([], 0))                  # no candidate: the run never started a flow
+
+    def test_a_device_that_went_away_is_a_failed_run_with_hint_device_lost_and_no_candidate(self):     # Task 14: the real report of a flow whose launchApp met `device offline`
+        def plant(command, out):
+            (out / "report.xml").write_text((FIXTURES / "maestro/live/report-device-offline.xml").read_text(encoding="utf-8"), encoding="utf-8")
+        self.fake.on_step, self.fake.step_exit = plant, 1
+        self.fake.step_log = "Waiting for flows to complete...\n[Failed] balance (2s)\nCaused by: java.io.IOException: Command failed (host:transport:emulator-5554): device offline\n"
+        out, err = self.run_test()
+        summary = json.loads(out)
+        self.assertEqual(summary["status"], "failed")
+        self.assertIn("device.py down", summary["hint"])
+        self.assertIn("lost during the run", summary["error"])
+        note = [n for n in self.notes() if n["detail"].get("scanner") == "maestro"][0]["detail"]
+        self.assertEqual((note["status"], note["hint"]), ("failed", "device-lost"))
+        folder = self.run_dir / "mobile/maestro/1"
+        with secrets_scrub.active(self.root):
+            found = mobile_results.candidates(folder, run_dir=self.run_dir)
+        self.assertEqual(found["candidates"], [])                                      # never a finding
+
+    def test_not_found_is_an_ordinary_failure_and_the_two_marks_are_exactly_these(self):
+        self.assertTrue(maestro_cmd.device_lost("Command failed (host:transport:emulator-5554): device offline"))
+        self.assertTrue(maestro_cmd.device_lost("DeviceServerDiedException: Device server died during 'viewHierarchy'"))
+        for text in ("Element not found: Text matching regex: Login", "device 'emulator-5554' not found", "Assertion is false: \"Api is Up\" is visible", ""):
+            self.assertFalse(maestro_cmd.device_lost(text), text)
+
+    def test_maestros_driver_is_stopped_through_the_guard_before_and_after_every_run(self):
+        self.run_test()
+        events = self.fake.timeline
+        stops = [i for i, e in enumerate(events) if e[0] == "run" and "force-stop" in e[1]]
+        step = next(i for i, e in enumerate(events) if e[0] == "step")
+        self.assertEqual(len(stops), 4)
+        self.assertEqual([i < step for i in stops], [True, True, False, False])
+        packages = [events[i][1][events[i][1].index("force-stop") + 1] for i in stops]
+        self.assertEqual(packages, ["dev.mobile.maestro", "dev.mobile.maestro.test"] * 2)
+        argv = events[stops[0]][1]
+        self.assertEqual(argv[argv.index("--class") + 1], "mutate")
+        self.assertEqual(argv[argv.index("--target") + 1], "app:" + APP)
+
+    def test_a_driver_that_cannot_be_stopped_is_a_warning_and_the_run_goes_on(self):
+        original = self.fake.runner
+
+        def refusing(argv, **kw):
+            if "force-stop" in [str(w) for w in argv]:
+                return 1, "", "error"
+            return original(argv, **kw)
+        with mock.patch.object(kvm, "RUNNER", refusing):
+            out, err = self.run_test()
+        self.assertIn("could not be stopped", err)
+        self.assertEqual(json.loads(out)["status"], "failed")                          # no report here: the usual failed run, not a crash of the wrapper
 
     def test_a_run_with_no_report_is_a_failed_run_and_the_guards_own_codes_are_notes(self):
         out, err = self.run_test()

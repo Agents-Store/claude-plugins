@@ -86,6 +86,9 @@ ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
 TELEMETRY = ("DO_NOT_TRACK", "MAESTRO_CLI_NO_ANALYTICS", "MAESTRO_DISABLE_UPDATE_CHECK", "MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED")
 RESERVED_ROLE_FIELDS = ("cli_", "disable_", "driver_")          # `MAESTRO_CLI_*`, `MAESTRO_DISABLE_*` and `MAESTRO_DRIVER_*` are Maestro's own switches
 DRIVER_HINT = "try an API 34 emulator: device.py up --api 34"
+LOST_HINT = "restart the device (device.py down, then up) and run the flow again: the failure is the infrastructure's, never a finding"
+DRIVER_PACKAGES = ("dev.mobile.maestro", "dev.mobile.maestro.test")     # Maestro's on-device driver and its instrumentation: still running after a run (live, Task 14)
+STOP_TIMEOUT_S = 60.0
 
 # The closed list of commands a flow may use (TOOLS 2.3 minus what runs code, reaches the cloud or leaves the app): Task 14 may widen it after a live check.
 COMMANDS = frozenset((
@@ -704,6 +707,30 @@ def _capture_logcat(root: Path, run_id: str, dev: Device, lock: dict, environ: M
     return True
 
 
+def _driver_stop_args(package: str) -> List[str]:
+    return ["shell", "am", "force-stop", package]
+
+
+def stop_driver(root: Path, run_id: str, dev: Device, lock: dict, environ: Mapping[str, str]) -> int:
+    """Stop Maestro's on-device driver (`am force-stop` of its two packages, through the guard): the number that could not be stopped. Maestro leaves the driver running after a run, and the
+    next run then often found the device offline. A failure here is a warning and nothing else."""
+    failed = 0
+    for package in DRIVER_PACKAGES:
+        try:
+            argv = adbtool.guarded(root, run_id, dev, _driver_stop_args(package), timeout=STOP_TIMEOUT_S)
+            code, _out, _err = kvm.run(argv, kvm.local_env(lock, environ), STOP_TIMEOUT_S)
+        except (Stop, OSError):
+            code = 1
+        failed += 1 if code != 0 else 0
+    if failed:
+        cmdkit.warn("Maestro's driver could not be stopped on the device (%d of %d commands failed)" % (failed, len(DRIVER_PACKAGES)))
+    return failed
+
+
+def device_lost(*texts: str) -> bool:
+    return any(mobile_results.DEVICE_LOST_RE.search(text or "") for text in texts)
+
+
 def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = cmdkit.need_run(root, args.run)
     dev = _need_device(root, args.run)
@@ -724,7 +751,8 @@ def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         _check_flows(root, args.run, files, scope, app)
         command = test_argv(maestro, dev, out, shown, tags)
         guarded = common.guarded(root, "app:" + dev.app, "mutate", args.run, SURFACE, TEST_TIMEOUT_S, command)
-        return _dry([guarded, adbtool.guarded(root, args.run, dev, LOGCAT_ARGS, timeout=LOGCAT_TIMEOUT_S)])
+        return _dry([guarded, adbtool.guarded(root, args.run, dev, LOGCAT_ARGS, timeout=LOGCAT_TIMEOUT_S)]
+                    + [adbtool.guarded(root, args.run, dev, _driver_stop_args(package), timeout=STOP_TIMEOUT_S) for package in DRIVER_PACKAGES])
     os.chmod(str(out), 0o700)
     os.mkdir(str(copy), 0o700)
     snapshot = Snapshot(args.run, src, copy)
@@ -739,6 +767,7 @@ def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     guarded = common.guarded(root, "app:" + dev.app, "mutate", args.run, SURFACE, TEST_TIMEOUT_S, command)
     write_json_atomic(out / mobile_results.TYPED_FILE, {"schema": mobile_results.TYPED_SCHEMA, "flows": typed})
     raw = out / ".run.raw"
+    stop_driver(root, args.run, dev, lock, environ)                       # a driver of an earlier run would answer in this run's place
     started = CLOCK()
     try:
         code = RUN(guarded, env, str(root), TEST_TIMEOUT_S, raw)
@@ -746,21 +775,30 @@ def cmd_test(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     finally:
         _remove(raw)
         mobile_results.purge_images(out)                                  # a picture of a flow that typed a role value is not kept on disk either
+        stop_driver(root, args.run, dev, lock, environ)
     seconds = round(CLOCK() - started, 1)
     taken = _capture_logcat(root, args.run, dev, lock, environ, out)
     report = out / mobile_results.REPORT_FILE
     driver = _DRIVER_FAILURE.search(text) is not None and not report.is_file()       # a driver that never came up: no flow ran, no report was written
+    try:
+        report_text = report.read_text(encoding="utf-8", errors="replace")[:1_000_000] if report.is_file() else ""
+    except OSError:
+        report_text = ""
+    lost = not driver and device_lost(text, report_text)                              # the adb connection went away under Maestro: a failed run, hint `device-lost`, no candidate
     fact = "the Maestro driver did not start on the device (api %d)" % dev.api
     hint = "%s: %s" % (fact, DRIVER_HINT)
     if driver:
         cmdkit.warn(hint)
+    if lost:
+        cmdkit.warn("the device was lost during the run: %s" % LOST_HINT)
     return scanrun.finish(
         root, args.run, tool=TOOL, label="Maestro", surface=SURFACE, folder=out, code=code, out=text, err="", seconds=seconds, ok_codes=(0, 1),
-        count=lambda: mobile_results.failed_count(report), reported=lambda folder, log: report.is_file(),
-        missing_text=fact if driver else "no %s: Maestro did not reach its report" % mobile_results.REPORT_FILE,
+        count=lambda: mobile_results.failed_count(report), reported=lambda folder, log: report.is_file() and not lost,
+        missing_text=(fact if driver else "the device was lost during the run (adb offline, or the driver's connection died)" if lost
+                      else "no %s: Maestro did not reach its report" % mobile_results.REPORT_FILE),
         timeout_note="maestro timed out (exit 124, the budget was %d minutes)" % int(TEST_TIMEOUT_S // 60),
-        summary_extra={"flows": [r.name for r in results], "logcat": taken, **({"hint": hint} if driver else {})},
-        note_fields={"hint": "driver-start"} if driver else None)
+        summary_extra={"flows": [r.name for r in results], "logcat": taken, **({"hint": hint} if driver else {"hint": LOST_HINT} if lost else {})},
+        note_fields={"hint": "driver-start"} if driver else {"hint": "device-lost"} if lost else None)
 
 
 # ---------------------------------------------------------------- command line

@@ -161,6 +161,10 @@ def _str(value: object) -> str:
 
 # ---------------------------------------------------------------- the JUnit file
 
+# What Maestro says when the adb connection to the device went away under it (live run, Task 14): the device is the infrastructure's, so such a failure is never a finding.
+DEVICE_LOST_RE = re.compile(r"device offline|Device server died", re.I)
+
+
 @dataclass
 class Case:
     name: str
@@ -519,6 +523,8 @@ class _Collector:
         step = failing_step(entries)
         message = (step.message if step is not None and step.message else case.message) or "failed"
         is_assertion = (step is not None and step.command.lower().startswith("assert")) or message.lstrip().startswith("Assertion is false")
+        if DEVICE_LOST_RE.search(message) or DEVICE_LOST_RE.search(case.message or ""):
+            is_assertion = False                                       # a flow that lost its device proved nothing about the app
         if not is_assertion:
             if len(self.other) < MAX_OTHER:
                 self.other.append({"flow": _clip(case.name, 100), "message": _clip(message), "step": None if step is None else step.index})
