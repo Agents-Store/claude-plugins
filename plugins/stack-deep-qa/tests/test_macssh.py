@@ -967,7 +967,7 @@ class IosBuild(Base):
     def test_expo_and_react_native_build_release_so_the_bundle_is_embedded_and_native_builds_debug(self):      # live run, Task 16: a Debug build showed "No script URL provided"
         self.assertEqual([build_app.ios_configuration(f) for f in ("expo", "react-native", "native", "flutter")], ["Release", "Release", "Debug", "Debug"])
         self.assertEqual(build_app.ios_products("Release"), build_app.IOS_DERIVED + "/Build/Products/Release-iphonesimulator")
-        self.assertEqual(build_app.ios_products("Debug"), build_app.IOS_PRODUCTS)
+        self.assertEqual(build_app.ios_products("Debug"), build_app.IOS_DERIVED + "/Build/Products/Debug-iphonesimulator")
 
     def test_react_native_flutter_and_native_projects_have_their_own_steps(self):
         expected = {"react-native": ["npm ci", "pod install", "xcodebuild"], "flutter": ["build ios --simulator"], "native": ["xcodebuild"], "native with a Podfile": ["pod install", "xcodebuild"]}

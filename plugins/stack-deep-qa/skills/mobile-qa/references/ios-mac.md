@@ -1,10 +1,8 @@
 # iOS simulator on a Mac (`mac-ssh`)
 
-`device.py up --backend mac-ssh` boots an iOS simulator on a Mac reached over ssh and gives it the sandbox's ports. Everything in this chapter is
-written against documented behaviour and the facts of one probe of a Mac (2026-12-12: macOS 26.3.1 arm64, Xcode 26.1.1 installed as
-`/Applications/Xcode_<version>.app` with `xcode-select -p` naming the default, runtimes iOS 26.0, 26.1 and 26.2, 25 iPhone simulators available, no password
-for `sudo`, Node, npm, CocoaPods, Homebrew and git present, Java, Maestro and Flutter absent). Nothing here has run against a Mac yet: the list of what a first live
-session must check is at the end, and the unit tests use the documented shapes in `tests/fixtures/ios/`.
+`device.py up --backend mac-ssh` boots an iOS simulator on a Mac reached over ssh and gives it the sandbox's ports. This chapter was written from documented behaviour and one probe of a Mac (2026-12-12: macOS 26.3.1
+arm64, Xcode 26.1.1, runtimes iOS 17.5 to 26.2, 25 iPhone simulators, no password for `sudo`), and then run live on a rented Namespace Mac the same day: the table in the last section says what that run
+settled and what it left open (a few items are still unchecked, and the Scaleway Mac mini path is pending). The unit tests use the documented shapes in `tests/fixtures/ios/` and the recordings of that run in `tests/fixtures/*/live/`.
 
 ## The Mac
 
@@ -157,6 +155,6 @@ Recordings (rewritten to demo values): `tests/fixtures/ios/live/`, `namespace/li
 | `perl`'s `alarm` kills only its child | not checked |
 | a Scaleway Mac mini | **pending**: no Apple silicon stock on 2026-12-12; tests ran on Namespace |
 
-What `nsc` printed, for the parsers: `create --output_json_to` and `--cidfile` name the instance and `ingress_domain`; `list -o json` names an instance by `cluster_id`, prints `labels` as an object and `ingress_domain` (`<cluster>.nscluster...`); `describe -o json` printed `null` for a
+What `nsc` printed, for the parsers: `create --output_json_to` and `--cidfile` name the instance and `ingress_domain`; `list -o json` names an instance by `cluster_id`, prints `labels` as an object and `ingress_domain` (`<cluster>.<the vendor's cluster domain>`); `describe -o json` printed `null` for a
 running ephemeral instance and for a destroyed one, and `Failed: <id>: does not exist.` for an id that never existed, so the **list** is what shows an instance and a destroy is confirmed by the list lacking it and `describe` finding nothing. `nsc create --ssh_key` takes the **path** of
 the public key file, and the label key `deepqa-run` is accepted. `nsc create` returned in about 30 s.

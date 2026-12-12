@@ -148,7 +148,7 @@ with their `stock` word (`no_stock`, `low_stock`, `high_stock`), the minimum lea
   slowly: thirty seconds apart, at most ten tries (repeated failed logins trigger `fail2ban` on the Mac);
 - never stores the sudo password: `prepare` reads it from the server object and sends it to `sudo -S` on standard input, as the first line that `assets/lease/prepare-macos.sh --sudo-stdin` reads.
 
-The live check of this kind is **pending**: skipped, with the reason "no Apple silicon stock on 2026-12-12; tests ran on Namespace" (2026-12-12). The unit tests cover it against fixtures recorded with read-only calls (`tests/fixtures/scaleway/`).
+The live check of this kind is **pending**: skipped, with the reason "no Apple silicon stock on 2026-12-12; tests ran on Namespace" (2026-12-12). The unit tests cover it against fixtures recorded with read-only calls (`tests/fixtures/scaleway/`: server types, OS list and the price catalogue). **`apple-server.json` is pending**: a server object cannot be recorded without a Mac, so it holds the shape documented in the Scaleway API quickstart (see the README of that folder) with placeholder values, until a Mac mini is first rented.
 
 ## A Namespace Mac (`--kind namespace-macos`)
 
@@ -169,7 +169,7 @@ present, and never a token.
 - The call is `nsc create --machine_type macos/arm64:<shape> --selectors macos.version=26.x,image.with=xcode-26 --duration <N>m --ephemeral --ssh_key <the path of the lease key's .pub> --label app=deep-qa --label deepqa-run=<run> --cidfile <private> --output_json_to <private> --wait_timeout 12m`.
   The record and the reservation are written before it runs. The two private files hold the instance id and its cluster; they are read once and removed.
 - **The deadline is the server's**: `--duration` ends the instance by itself, so there is no local timer. It is the backstop, never the plan: the instance is destroyed right after the tests.
-- An instance is the plugin's own only when **both** labels are on it, read back with `nsc describe` (and `nsc list --all --label ... -o json`). `delete` is `nsc destroy <id> --force`, and afterwards `nsc describe <id>` must find nothing;
+- An instance is the plugin's own only when **both** labels are on it, read from `nsc list --all --label app=deep-qa --label deepqa-run=<run> -o json` (an entry that prints no labels is not proven ours; `nsc describe` prints `null` for a running ephemeral instance, so it cannot be the proof). `delete` is `nsc destroy <id> --force`, and afterwards `nsc describe <id>` must find nothing;
   an instance with one label, or with another run's, is never touched. `sweep --kind namespace-macos --run R [--delete]` lists or destroys the instances that carry both labels of that run.
 - The record keeps the instance id, the cluster (the first label of the instance's `ingress_domain`) and the deadline; `status` never prints the cluster.
 - **Prepare** goes through the plain-SSH gateway `<instance id>@ssh.<cluster>.namespace.so`, which allows command channels only (no `-L`, no `-R`): it enables the Mac's own sshd (`sudo -n launchctl enable system/com.openssh.sshd` and `bootstrap system

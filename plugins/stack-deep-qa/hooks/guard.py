@@ -317,10 +317,73 @@ _KUBECTL_WORDS = frozenset(("exec", "run", "debug", "attach", "create", "rsh"))
 _URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _SSH_VALUE = frozenset(("-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L", "-l", "-m", "-O", "-o", "-p",
                         "-Q", "-R", "-S", "-W", "-w"))
-_NSC_VALUE = frozenset(("--endpoint", "--keychain", "--region", "--container_name", "--unique_tag"))      # `nsc` options that take the next word, global ones and those of `nsc ssh`
+_NSC_VALUE = frozenset(("--endpoint", "--keychain", "--region", "--container_name", "--unique_tag", "--log_level", "-o", "--output"))      # `nsc` options that take the next word, global ones and those of `nsc ssh`
+_NSC_FLAGS = frozenset(("-T", "-t", "-A", "-h", "--disable-pty", "--force-pty", "--ssh_agent", "--oneshot", "--log_actions", "--help"))   # options that take none
 _SSH_FORWARD_OPTIONS = frozenset(("-L", "-R", "-D", "-w", "-W"))          # a tunnel to or from this machine (`-W` forwards standard input and output)
 # `-o KEY=value` or `-o "KEY value"` of a setting that opens a tunnel or runs a local command (ssh_config keywords are case-insensitive)
 _SSH_FORWARD_SETTING_RE = re.compile(r"\s*(?:ProxyCommand|LocalCommand|PermitLocalCommand|RemoteForward|LocalForward|DynamicForward|Tunnel|TunnelDevice)(?![A-Za-z0-9_])", re.IGNORECASE)
+
+
+def _nsc_walk(words: List[str], i: int, stage: int, goal: str) -> Tuple[List[int], bool]:
+    """Walk the words of an `nsc` command from `i`. Options are read by the tables above; an option nobody listed may take the next word or not, so both readings are followed (at most 64 states).
+    `goal` `subcommand`: the indexes where the first positional word is `ssh`; `goal` `command`: the indexes where the command of `nsc ssh` may start, given that the stage 0 positional is the
+    instance id (`stage` 1: the id is already read). Returns `(indexes, an agent or one-shot option was seen)`."""
+    found: List[int] = []
+    carried = False
+    stack = [(i, stage)]
+    seen: set = set()
+    while stack and len(seen) < 64:
+        idx, st = stack.pop()
+        if (idx, st) in seen or idx >= len(words):
+            continue
+        seen.add((idx, st))
+        word = words[idx]
+        if word == "--":
+            if idx + 1 < len(words):
+                if goal == "subcommand" or st == 0:
+                    stack.append((idx + 1, st))
+                    if goal == "command" and st == 0:           # the id after `--`, then the command
+                        stack[-1] = (idx + 1, 0)
+                else:
+                    found.append(idx + 1)
+            continue
+        if word.startswith("-") and word != "-":
+            name = word.partition("=")[0]
+            if name in ("--ssh_agent", "--oneshot") or (not word.startswith("--") and "A" in word[1:] and word[1:].isalpha()):
+                carried = True
+            if "=" in word or name in _NSC_FLAGS or (not word.startswith("--") and word[1:].isalpha() and set(word[1:]) <= set("TtAh")):
+                stack.append((idx + 1, st))
+            elif name in _NSC_VALUE:
+                stack.append((idx + 2, st))
+            else:
+                stack.append((idx + 1, st))
+                stack.append((idx + 2, st))
+            continue
+        if goal == "subcommand":
+            if word == "ssh":
+                found.append(idx)
+            elif re.fullmatch(r"[a-z][a-z-]*", word) is None:       # a word that is no plain subcommand name (a quote, a substitution) may stand before it
+                stack.append((idx + 1, st))
+        elif st == 0:
+            stack.append((idx + 1, 1))
+        else:
+            found.append(idx)
+    return sorted(set(found)), carried
+
+
+def _nsc_ssh(words: List[str], i: int) -> Tuple[Optional[int], List[int], bool]:
+    """For `nsc ...` with its words from `i`: `(index of the ssh subcommand or None, where the remote command may start, whether the agent or a one-shot instance is asked for)`."""
+    subs, _carried = _nsc_walk(words, i, 0, "subcommand")
+    if not subs:
+        return None, [], False
+    starts: List[int] = []
+    carried = False
+    for sub in subs:
+        oneshot = any(w == "--oneshot" for w in words[sub + 1:])
+        here, flag = _nsc_walk(words, sub + 1, 1 if oneshot else 0, "command")
+        starts += here
+        carried = carried or flag or oneshot
+    return subs[0], sorted(set(starts)), carried
 
 
 def _ssh_forwards(options: List[Tuple[str, Optional[str], int, int]]) -> bool:
@@ -789,14 +852,14 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
                 p.forward = p.forward or _ssh_forwards(options)
                 if k < len(words):
                     p.strings.append(" ".join(words[k:]))
-        elif name == "nsc":                                     # `nsc [global options] ssh [options] INSTANCE COMMAND...`: a remote shell, read like `ssh HOST COMMAND...`
-            j, _options = _scan_options(words, i + 1, _NSC_VALUE)
-            if j < len(words) and words[j] == "ssh":
-                k, _options = _scan_options(words, j + 1, _NSC_VALUE)
-                carried = [w for w in words[j + 1:k] if w == "--ssh_agent" or w == "--oneshot" or (w.startswith("-") and not w.startswith("--") and "A" in w)]
-                p.forward = p.forward or bool(carried)           # the agent forwarded to the instance, or an instance that is created and paid for by the call: the human confirms it
-                start = k if "--oneshot" in carried else k + 1   # words[k] is the instance id (a one-shot call names none, so the command starts there)
-                if start < len(words):
+        elif name == "nsc":                                     # `nsc [global options] ssh [options] INSTANCE [--] COMMAND...`: a remote shell, read like `ssh HOST COMMAND...`
+            found, starts, carried = _nsc_ssh(words, i + 1)
+            if found is None and "ssh" in words[i + 1:]:
+                p.unreadable = " ".join(words[i:])              # the subcommand cannot be told: the human is asked
+                p.forward = True
+            elif found is not None:
+                p.forward = p.forward or carried                # the agent forwarded to the instance, or an instance that is created and paid for by the call: the human confirms it
+                for start in starts:
                     p.strings.append(" ".join(words[start:]))
         return p
     p.name, p.words = None, []

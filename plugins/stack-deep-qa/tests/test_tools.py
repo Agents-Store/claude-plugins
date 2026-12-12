@@ -732,10 +732,12 @@ class XcrunClasses(unittest.TestCase):                                          
                  ("nsc", "ssh", "--keychain", "k", "abc123def456", "maestro", "test", "f.yaml"): "mutate", ("nsc", "ssh", "abc123def456", "adb shell pm clear x"): "mutate",
                  ("nsc", "ssh", "-T", "abc123def456", "xcrun", "simctl", "list"): "observe", ("nsc", "ssh", "abc123def456", "uname", "-a"): None, ("nsc", "list", "-o", "json"): None,
                  ("nsc", "describe", "abc123def456"): None, ("nsc", "destroy", "abc123def456", "--force"): None,
-                 ("ssh", "host", "xcrun", "simctl", "install", self.U, "App.app"): "mutate"}
+                 ("ssh", "host", "xcrun", "simctl", "install", self.U, "App.app"): "mutate",
+                 ("nsc", "ssh", "abc123def456", "--", "xcrun", "simctl", "erase", "all"): "mutate", ("nsc", "--log_level", "debug", "ssh", "abc123def456", "xcrun", "simctl", "list"): "observe",
+                 ("nsc", "-o", "json", "ssh", "abc123def456", "maestro", "test", "f.yaml"): "mutate", ("nsc", "ssh", "--unlisted", "v", "abc123def456", "maestro", "test", "f.yaml"): "mutate"}
         for argv, want in cases.items():
             self.assertEqual(required_class(list(argv)), want, argv)
-            if argv[0] == "nsc" and argv[1] == "ssh":
+            if argv[:2] == ("nsc", "ssh") and argv[2] != "--unlisted":
                 twin = ["ssh", "host"] + [w for w in argv[3:]]
                 self.assertEqual(required_class(list(argv)), required_class(twin), argv)           # the same reading as for ssh, word for word
 

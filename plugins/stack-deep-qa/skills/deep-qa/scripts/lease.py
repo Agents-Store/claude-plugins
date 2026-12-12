@@ -2166,7 +2166,7 @@ def _ns_find(obj: object, keys: Sequence[str], depth: int = 0) -> object:
 
 def ns_labels(item: object) -> Dict[str, str]:
     """The labels of an instance as `{key: value}`, whatever shape the CLI printed them in: an object, a list of `{key|name, value}` objects, or `key=value` strings."""
-    raw = _ns_find(item, ("labels", "label"))
+    raw = item.get("labels") if isinstance(item, dict) else None        # the entry's own labels, never a nested object's
     found: Dict[str, str] = {}
     if isinstance(raw, dict):
         found = {str(k): str(v) for k, v in raw.items()}
@@ -2183,8 +2183,12 @@ def ns_labels(item: object) -> Dict[str, str]:
 
 
 def ns_item_id(item: object) -> Optional[str]:
-    for key in ("instance_id", "instanceId", "id", "cluster_id"):                 # `nsc list` names an instance by its `cluster_id` (live run, 2026-12-12)
-        value = _ns_find(item, (key,))
+    """The id of an instance entry: its top-level `cluster_id` (the key `nsc list` prints, live 2026-12-12), else its top-level `instance_id`; nothing nested is read, so another object's `id` can
+    never be taken for the instance's (a running instance would then be judged gone)."""
+    if not isinstance(item, dict):
+        return None
+    for key in ("cluster_id", "instance_id"):
+        value = item.get(key)
         if isinstance(value, str) and _NS_ID_RE.fullmatch(value) is not None:
             return value
     return None
@@ -2212,7 +2216,7 @@ def ns_has_labels(labels: Mapping[str, str], run_id: str) -> bool:
 
 
 def ns_cluster(obj: object) -> Optional[str]:
-    """The cluster of an instance: the first label of its `ingress_domain` (for example `iad3-a`)."""
+    """The cluster of an instance: the first label of its `ingress_domain` (for example `demo1-a`)."""
     domain = _ns_find(obj, ("ingress_domain", "ingressDomain"))
     if not isinstance(domain, str):
         return None
@@ -2259,8 +2263,7 @@ def ns_find(instance_id: str, run_id: str, environ: Mapping[str, str]) -> Tuple[
     for one the list does not hold, and "nothing" after a destroy."""
     for item in ns_list(environ, run_id):
         if ns_item_id(item) == instance_id:
-            labels = ns_labels(item)
-            return ("ours" if (not labels or ns_has_labels(labels, run_id)) else "foreign"), item
+            return ("ours" if ns_has_labels(ns_labels(item), run_id) else "foreign"), item          # an entry that prints no labels is not proven ours
     alive, item = ns_describe(instance_id, environ)
     return ("foreign", item) if alive else ("gone", None)
 
@@ -2283,13 +2286,33 @@ def ns_destroy_confirmed(instance_id: str, environ: Mapping[str, str]) -> None:
     raise Stop(4, "the instance was asked to go (nsc destroy exit %d) and still shows in nsc describe or nsc list" % code)
 
 
-def ns_destroy_run(environ: Mapping[str, str], run_id: str) -> List[str]:
-    """Destroy every instance that carries both labels of `run_id` and nothing else (a list that holds an instance with only one label is not touched). The ids destroyed."""
+def ns_owned_elsewhere(root: Path, run_id: str, lease_id: str) -> Optional[set]:
+    """The instance ids that another open Namespace lease record of this run owns, so that a cleanup for one lease never destroys a healthy sibling. None when a sibling has no id yet (its
+    create is still in flight): nothing of the run beyond this lease's own id may then be destroyed."""
+    owned: set = set()
+    try:
+        rows = load_records(root)
+    except Exception:
+        return None
+    for row in rows:
+        if row.get("kind") != KIND_NS or row.get("run_id") != run_id or row.get("deleted_at") or row.get("id") == lease_id:
+            continue
+        if not isinstance(row.get("server_id"), str):
+            return None
+        owned.add(row["server_id"])
+    return owned
+
+
+def ns_destroy_run(environ: Mapping[str, str], run_id: str, keep: Optional[set] = frozenset()) -> List[str]:
+    """Destroy every instance that carries both labels of `run_id`, as the list prints them, and nothing else: an instance whose list entry shows no labels, or other labels, is not touched
+    (fail closed), and neither is an id in `keep` (a sibling lease's). `keep=None` means a sibling's instance is not known yet: nothing is destroyed. The ids destroyed."""
     done: List[str] = []
+    if keep is None:
+        return done
     for item in ns_list(environ, run_id):
         ident = ns_item_id(item)
         labels = ns_labels(item)
-        if ident is None or (labels and not ns_has_labels(labels, run_id)):         # the list is filtered by both labels by the server; labels it prints must agree, and one that prints none is the filter's word
+        if ident is None or ident in keep or not ns_has_labels(labels, run_id):
             continue
         ns_destroy_confirmed(ident, environ)
         done.append(ident)
@@ -2364,16 +2387,24 @@ def _ns_plan_text(shape: str, minutes: int, budget: float, already: float) -> st
     ]) + "\n"
 
 
+_PUBKEY_RE = re.compile(r"(?:ssh|ecdsa|sk-ssh|sk-ecdsa)-[A-Za-z0-9@.-]+ [A-Za-z0-9+/=]+(?: [^\x00-\x1f\x7f]*)?", re.ASCII)
+
+
 def _ns_read_public_key(environ: Mapping[str, str]) -> str:
+    """The lease key's public half: exactly one line, `<type> <base64> [comment]` and nothing before the type. It is appended to the Mac's key file, so an options prefix
+    (`command="..."`, `from=...`), a second line or any control character is refused."""
     key = ssh_key_path(environ)
     try:
-        with open(key + ".pub", "r", encoding="utf-8") as handle:
-            line = handle.readline().strip()
-    except OSError:
+        with open(key + ".pub", "r", encoding="utf-8", errors="strict") as handle:
+            text = handle.read(8192)
+    except (OSError, UnicodeDecodeError):
         raise Stop(4, "cannot read %s.pub" % SSH_KEY_VAR) from None
-    if len(line.split()) < 2 or any(ord(c) < 32 or ord(c) == 127 for c in line):
-        raise Stop(4, "%s.pub is not a public key" % SSH_KEY_VAR)
-    return line
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if len(lines) != 1 or _PUBKEY_RE.fullmatch(lines[0].rstrip("\r")) is None:
+        raise Stop(4, "%s.pub is not one public key line (a key type, the key and a comment, nothing before the type)" % SSH_KEY_VAR)
+    return lines[0].rstrip("\r")
 
 
 def _ns_read_private(path: Path) -> str:
@@ -2437,16 +2468,29 @@ def cmd_create_ns(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     argv = ["create", "--machine_type", "macos/arm64:%s" % shape, "--selectors", NS_SELECTORS, "--duration", "%dm" % minutes, "--ephemeral", "--ssh_key", _ns_path(ssh_key_path(environ) + ".pub", "public key path"),
             "--label", "%s=%s" % NS_LABEL_APP, "--label", "%s=%s" % (NS_RUN_LABEL, record["run_id"]), "--cidfile", str(cid), "--output_json_to", str(meta),
             "--wait_timeout", NS_WAIT_TIMEOUT]
+    create_exc: Optional[BaseException] = None
+    cancelled = False
+    code, create_err, found_id, document = 1, "", "", None
     try:
-        try:
-            code, _out, create_err = ns_run(argv, environ, NS_CREATE_TIMEOUT_S)
-            found_id = _ns_read_private(cid).strip()
-            document = _ns_json(_ns_read_private(meta))
-        finally:
-            _unlink(cid)
-            _unlink(meta)                                                 # both name the instance and its cluster: they are read once and removed
-        sid = found_id if _NS_ID_RE.fullmatch(found_id) is not None else (ns_item_id(document) if document is not None else None)
-        record["server_id"], record["cluster"] = sid, ns_cluster(document) if document is not None else None
+        with signals_blocked() as held:                                   # SIGINT, SIGTERM and SIGHUP wait until the instance's id is read: nothing can kill this process between `nsc create` and the cleanup that knows the id
+            try:
+                if held.arrived():
+                    cancelled = True
+                else:
+                    code, _out, create_err = ns_run(argv, environ, NS_CREATE_TIMEOUT_S)
+            except BaseException as exc:                                  # an exception, a timeout kill: the instance may exist anyway, and its cidfile may name it
+                create_exc = exc
+            finally:
+                found_id = _ns_read_private(cid).strip()                  # read whatever happened, then removed: both files name the instance and its cluster
+                document = _ns_json(_ns_read_private(meta))
+                _unlink(cid)
+                _unlink(meta)
+            sid = found_id if _NS_ID_RE.fullmatch(found_id) is not None else (ns_item_id(document) if document is not None else None)
+            record["server_id"], record["cluster"] = sid, ns_cluster(document) if document is not None else None
+        if cancelled:
+            raise Stop(4, "stopped by a signal before nsc create was run: nothing was created")
+        if create_exc is not None:
+            raise create_exc
         if code != 0:
             said = plain_text(create_err.strip()[-300:], 300).replace(pub, "<public key>") if create_err.strip() else ""          # what the CLI said: no token is ever in it, and the public key is hidden
             raise Stop(4, "nsc create failed (exit %d)%s" % (code, ": " + said if said else ""))
@@ -2462,17 +2506,22 @@ def cmd_create_ns(args: argparse.Namespace, root: Path, environ: Mapping[str, st
             raise Stop(4, "the instance does not carry this run's two labels (app and %s): it is destroyed" % NS_RUN_LABEL)
     except BaseException as exc:
         gone: List[str] = []
+        failed_cleanup = False
         try:
-            gone = ns_destroy_run(environ, run_id)
-            if record.get("server_id") and record["server_id"] not in gone:           # created by this very call, and named by its own cidfile: destroyed whatever the labels say
+            if record.get("server_id"):                                   # the id this very call produced: destroyed whatever the labels say
                 ns_destroy_confirmed(record["server_id"], environ)
                 gone.append(record["server_id"])
+            gone += [i for i in ns_destroy_run(environ, run_id, keep=ns_owned_elsewhere(root, run_id, lease_id)) if i not in gone]
         except BaseException as inner:
+            failed_cleanup = True
             warn_line("THE INSTANCE MAY STILL BE RUNNING (lease %s): %s; its --duration of %d minutes ends it; check `nsc list --all --label app=deep-qa`"
                       % (lease_id, getattr(inner, "message", type(inner).__name__), minutes))
-        _close_ns(root, record, environ, "deleted" if gone else "gone")
+        if not failed_cleanup:                                            # a record whose instance could not be destroyed stays open: `delete` and `sweep` try again
+            _close_ns(root, record, environ, "deleted" if gone else "gone")
+        else:
+            _try_save(root, record)
         if isinstance(exc, Stop):
-            raise Stop(exc.code, "%s; %s" % (exc.message, "the instance was destroyed" if gone else "no instance of this run was found"))
+            raise Stop(exc.code, "%s; %s" % (exc.message, "the instance was destroyed" if gone else ("no instance of this run was found" if not failed_cleanup else "the instance could NOT be destroyed")))
         raise
     sys.stdout.write(json.dumps({"schema": "deep-qa/lease-created@1", "lease": lease_id, "kind": KIND_NS, "shape": shape, "deadline_at": record["deadline_at"],
                                  "estimated_eur": record["estimated_eur"], "next": "lease.py prepare --run %s --lease %s --surface ios" % (run_id, lease_id)}, indent=2) + "\n")
@@ -2511,7 +2560,7 @@ def delete_ns(root: Path, rec: dict, environ: Mapping[str, str]) -> str:
     ns_prerequisites(environ)
     sid = rec.get("server_id")
     if sid is None:
-        done = ns_destroy_run(environ, rec["run_id"])
+        done = ns_destroy_run(environ, rec["run_id"], keep=ns_owned_elsewhere(root, rec["run_id"], str(rec.get("id"))))
         state = "deleted" if done else "gone"
     else:
         found_state, _item = ns_find(sid, rec["run_id"], environ)
@@ -2529,7 +2578,7 @@ def delete_ns(root: Path, rec: dict, environ: Mapping[str, str]) -> str:
 def ns_sweep(root: Path, environ: Mapping[str, str], run_id: str, delete: bool) -> dict:
     """The instances that carry both labels of `run_id`; with `delete`, each is destroyed and confirmed gone. An instance with one label only is neither listed nor touched."""
     ns_prerequisites(environ)
-    found = [ns_item_id(i) for i in ns_list(environ, run_id) if (not ns_labels(i) or ns_has_labels(ns_labels(i), run_id)) and ns_item_id(i) is not None]
+    found = [ns_item_id(i) for i in ns_list(environ, run_id) if ns_has_labels(ns_labels(i), run_id) and ns_item_id(i) is not None]
     result: Dict[str, Any] = {"schema": SCHEMA_SWEEP, "kind": KIND_NS, "run_id": run_id, "instances": len(found), "deleted": 0}
     if delete:
         result["deleted"] = len(ns_destroy_run(environ, run_id))
@@ -2612,14 +2661,25 @@ def lease_argv(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], c
     return ssh_argv(rec, environ, command, root)
 
 
+def _hide(text: str, rec: Mapping[str, Any], extra: Sequence[str] = ()) -> str:
+    """`text` (what a remote command said on its error stream) with everything that names the machine replaced: the gateway form `<id>@ssh.<cluster>.namespace.so`, the gateway host, the instance
+    id, the cluster, the address and login of a Scaleway Mac, and `extra` (a sudo password). Longest first, so a part is never left behind by a shorter one."""
+    sid, cluster = rec.get("server_id"), rec.get("cluster")
+    names: List[str] = [str(v) for v in extra if v]
+    if isinstance(sid, str) and isinstance(cluster, str):
+        names += ["%s@%s" % (sid, ns_gateway_host(cluster)), ns_gateway_host(cluster)]
+    names += [str(v) for v in (sid, cluster, rec.get("ip"), rec.get("ssh_user")) if isinstance(v, str) and v]
+    for name in sorted(set(names), key=len, reverse=True):
+        text = text.replace(name, "<hidden>")
+    return text
+
+
 def _mac_remote(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, timeout: float, what: str, *, input: Optional[str] = None,
                 mask: Sequence[str] = ()) -> str:
     kwargs: Dict[str, Any] = {} if input is None else {"input": input}
     code, out, err = RUNNER(lease_argv(root, rec, environ, command), env=_ssh_env(environ), cwd=None, timeout=timeout, **kwargs)
     if code != 0:
-        tail = err.strip()[-200:]
-        for secret in mask:
-            tail = tail.replace(secret, "<hidden>")
+        tail = _hide(err.strip()[-200:], rec, mask)
         raise Stop(4, "%s failed (exit %d)%s" % (what, code, ": " + plain_text(tail, 200) if tail else ""))
     return out
 

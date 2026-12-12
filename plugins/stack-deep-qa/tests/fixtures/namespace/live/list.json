@@ -3,7 +3,7 @@
     "cluster_id": "xx0000000001",
     "created_at": "2026-12-12T21:39:40.000000000Z",
     "creator_id": "user_demo",
-    "ingress_domain": "iad3-a.cluster.example.test",
+    "ingress_domain": "demo1-a.cluster.example.test",
     "labels": {
       "app": "deep-qa",
       "deepqa-run": "20260101-000000-0000"

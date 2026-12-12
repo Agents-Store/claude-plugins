@@ -1139,7 +1139,6 @@ IOS_RESULT_FILE = "ios-build.json"
 IPA_FILE = "app.ipa"
 IOS_TIMEOUTS = {"npm ci": 1200.0, "expo prebuild": 600.0, "pod install": 1800.0, "xcodebuild": 3600.0, "flutter build ios": 3600.0}
 IOS_DERIVED = "deepqa-derived"                                   # `-derivedDataPath`, relative to the folder `xcodebuild` runs in
-IOS_PRODUCTS = IOS_DERIVED + "/Build/Products/Debug-iphonesimulator"       # the products folder of a Debug build; `ios_products` names the one of a configuration
 JS_FRAMEWORKS = ("expo", "react-native")                                      # their Debug build loads its JavaScript from a Metro server: a simulator on a Mac that has none shows a red "No script URL provided" screen (live run, Task 16)
 FLUTTER_PRODUCTS = "build/ios/iphonesimulator"
 IOS_ENV = {"CI": "1", "EXPO_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1", "COCOAPODS_DISABLE_STATS": "true", "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}

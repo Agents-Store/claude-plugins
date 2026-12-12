@@ -289,8 +289,8 @@ class FakeNsc:
     """The `nsc` command line as `lease.py` runs it, on demo data: one table of instances, every call recorded in `calls`. The shapes follow the documented ones (the fixtures of a
     live run replace them where the live output differs): a `create` writes the cidfile and the JSON file it was given, `list` and `describe` print JSON, `destroy` removes."""
 
-    CLUSTER = "iad3-a"
-    DOMAIN = "iad3-a.cluster.example.test"
+    CLUSTER = "demo1-a"
+    DOMAIN = "demo1-a.cluster.example.test"
 
     def __init__(self) -> None:
         self.calls: List[List[str]] = []
@@ -300,12 +300,15 @@ class FakeNsc:
         self.create_code = 0
         self.create_makes_instance = True
         self.drop_labels = False                  # the instance is created without the labels that were asked for
-        self.label_style = "list"                 # how `describe` and `list` print the labels: list (key/value objects), dict, or strings
+        self.label_style = "dict"                 # how `describe` and `list` print the labels: dict (the live shape), list (key/value objects), or strings
         self.destroy_stays = False
         self.describe_code = 0
         self.describe_text = ""
         self.list_code = 0
         self.show_labels = True                   # False: `describe` and `list` print no labels (only the server-side filter of `list` tells them)
+        self.on_create: Optional[Callable[[], None]] = None       # runs inside a successful `create`, after the instance was made (a test sends a signal from here)
+        self.cid_on_failure = False               # a failing `create` still wrote its cidfile (the instance was made)
+        self.create_raises: Optional[BaseException] = None        # the runner itself raises after the instance was made (a timeout kill, a signal)
         self.describe_null = True                 # live behaviour of 2026-12-12: `describe` prints `null` for a running ephemeral instance (the list is what shows it)
         self.create_json_has_domain = True        # False: the JSON file of `create` has no ingress_domain (`describe` has it)
 
@@ -318,7 +321,7 @@ class FakeNsc:
 
     def _view(self, ident: str) -> dict:
         data = self.instances[ident]
-        view = {"instance_id": ident, "ingress_domain": self.DOMAIN}
+        view: Dict[str, Any] = {"cluster_id": ident, "created_at": "2026-12-12T21:39:40.000000000Z", "ingress_domain": self.DOMAIN}     # the shape `nsc list -o json` printed live
         if self.show_labels:
             view["labels"] = self._labels(data["labels"])
         return view
@@ -380,13 +383,21 @@ class FakeNsc:
                 flags[word.lstrip("-")] = rest[index + 1]
                 index += 2
         self.last_create = flags
+        if self.create_raises is not None:
+            made = self.add({} if self.drop_labels else flags["label"])
+            Path(flags["cidfile"]).write_text(made + "\n", encoding="utf-8")
+            raise self.create_raises
         if self.create_code:
             if self.create_makes_instance:
-                self.add({} if self.drop_labels else flags["label"])
+                made = self.add({} if self.drop_labels else flags["label"])
+                if self.cid_on_failure:
+                    Path(flags["cidfile"]).write_text(made + "\n", encoding="utf-8")
             return self.create_code, "", "stderr of a failing create"
         ident = self.add({} if self.drop_labels else flags["label"])
         Path(flags["cidfile"]).write_text(ident + "\n", encoding="utf-8")
-        document = {"instance_id": ident, "labels": self._labels(self.instances[ident]["labels"])}
+        if self.on_create is not None:
+            self.on_create()
+        document = {"cluster_id": ident, "labels": self._labels(self.instances[ident]["labels"])}
         if self.create_json_has_domain:
             document["ingress_domain"] = self.DOMAIN
         Path(flags["output_json_to"]).write_text(json.dumps(document), encoding="utf-8")

@@ -227,7 +227,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 95)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 99)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -1783,7 +1783,9 @@ class MobileTools(unittest.TestCase):                                           
            "sudo emulator-headless -avd x", "docker run img emulator-headless",
            "xcrun simctl list devices available -j", "xcrun simctl install AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA App.app", "/usr/bin/xcrun simctl boot x", "env A=1 xcrun simctl list",
            "ssh host xcrun simctl erase all", "bash -c 'xcrun simctl list'", "coproc xcrun simctl list", "sudo -n xcrun simctl shutdown all",
-           "nsc ssh abc123def456 xcrun simctl install booted App.app", "nsc ssh abc123def456 'xcrun simctl list devices'", "nsc ssh --keychain k abc123def456 maestro test f.yaml",
+           "nsc ssh abc123def456 xcrun simctl install booted App.app", "nsc ssh abc123def456 'xcrun simctl list devices'",
+           "nsc ssh abc123def456 -- xcrun simctl erase all", "nsc --log_level debug ssh abc123def456 maestro test f.yaml", "nsc -o json ssh abc123def456 adb devices",
+           "nsc ssh --some_value_flag v abc123def456 emulator -avd x", "nsc ssh abc123def456 --novalue maestro test f.yaml", "nsc ssh --keychain k abc123def456 maestro test f.yaml",
            "nsc --region r ssh -T abc123def456 adb devices", "nsc ssh --container_name c abc123def456 emulator -avd x", "env A=1 nsc ssh abc123def456 xcrun simctl boot x")
     SILENT = ("echo adb", "echo emulator", "cat adb.log", "git commit -m 'fix the adb reverse step'", "which adb", "command -v adb", "type adb", "grep -n maestro README.md",
               "ls emulator", "ls platform-tools/adb", "pip install mitmproxy", "pip install mitmproxy==12.3.1", "npm install -g maestro", "man adb", "adbd", "adb2 devices",
@@ -1804,9 +1806,20 @@ class MobileTools(unittest.TestCase):                                           
         self.sub.mkdir()
         self.plain = make_project(self, {"README.md": "x\n"})
 
+    def test_a_scanner_behind_nsc_ssh_is_denied_like_one_behind_ssh(self):                  # plan 4, task 16 fix round 1
+        for command in ("nsc ssh abc123def456 -- nuclei -u http://x.example.test", "nsc --log_level debug ssh abc123def456 nuclei -u http://x.example.test",
+                        "nsc -o json ssh abc123def456 nuclei -u http://x.example.test", "nsc ssh --some_value_flag v abc123def456 nuclei -u http://x.example.test",
+                        "nsc ssh abc123def456 --unlisted nuclei -u http://x.example.test", "nsc --endpoint e --region r ssh -T abc123def456 sqlmap -u http://x.example.test",
+                        "env A=1 nsc ssh abc123def456 -- nuclei -u http://x.example.test"):
+            self.assertEqual(decision(command), "deny", command)
+            twin = command.replace("nsc ", "ssh host ", 1) if command.startswith("nsc ssh abc") else None
+            self.assertEqual(decide_bash(command, cwd=self.root) and permission(decide_bash(command, cwd=self.root)), "deny", command)
+            if twin:
+                self.assertEqual(decision(twin.replace("ssh host ssh ", "ssh ", 1)), "deny")
+
     def test_nsc_ssh_with_the_agent_or_a_one_shot_instance_asks_like_an_ssh_tunnel(self):       # plan 4, task 16
         for command in ("nsc ssh -A abc123def456 true", "nsc ssh --ssh_agent abc123def456 true", "nsc ssh --oneshot uname", "nsc ssh -tA abc123def456 true",
-                        "nsc --region r ssh --oneshot true"):
+                        "nsc --region r ssh --oneshot true", "nsc list ssh"):                  # the last: a subcommand that cannot be told is asked about
             out = decide_bash(command, cwd=self.root)
             self.assertEqual((permission(out), command), ("ask", command), command)
             self.assertEqual(reason(out), guard.TUNNEL_MESSAGE, command)
