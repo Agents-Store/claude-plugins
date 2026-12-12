@@ -832,13 +832,52 @@ class Mobsf(Base):
             for spelling in (key, encoded, encoded.rstrip("=")):
                 self.assertNotIn(spelling, everything, label)
             self.assertIn("***", everything, label)                                                  # hidden, not dropped
-            self.assertEqual(mobsec_cmd._HIDDEN, [], label)                                          # and not kept after the command
+            self.assertEqual(secrets_scrub.scrub(key), key, label)                                   # and not kept after the command
             if label == "logs after a failed scan":
                 (note,) = [n for n in self.notes() if n.get("scanner") == "mobsf"]
                 self.assertIn("MobSF said: booting", note["error"])
                 self.assertIn("MOBSF_API_KEY=***", note["error"])
                 self.assertIn("Authorization: ***", note["error"])
         self.assertEqual(mobsec_cmd.clean("no key here"), "no key here")                              # outside a MobSF run nothing is replaced
+
+    def test_a_key_that_straddles_the_edge_of_the_logs_tail_is_hidden_whole(self):                  # fix round 2
+        """The tail is cut from the masked text: cut first, the 30 digits left of a key at the edge would be no key to hide and stay."""
+        key = "0123456789abcdef" * 4
+        padding = 300 - 30                                                                          # the last 300 characters then start 34 digits into the key
+        logs = "A" * 50 + key + "B" * padding
+        self.assertIn(key[34:], logs[-300:])
+        self.assertNotIn(key, logs[-300:])
+        with mock.patch.object(mobsec_cmd.secrets, "token_hex", return_value=key):
+            code, out = self.run_mobsf(api=Api(fail_at=mobsec_cmd.SCAN), docker=Docker(logs=logs))
+        self.assertEqual((code, out["status"]), (4, "failed"))
+        everything = json.dumps(out) + self.stderr.getvalue() + "".join(self.everything().values())
+        for fragment in (key, key[34:], key[40:], key[-20:]):
+            self.assertNotIn(fragment, everything)
+        self.assertIn("A***B", out["error"])                                                        # the whole key is one `***`, and the tail is cut after it
+        # the same for the errors of the engine, cut from the front and from the back
+        for text in ("x" * 150 + key + "y" * 100, "x" * 100 + key + "y" * 150):
+            with mock.patch.object(mobsec_cmd.secrets, "token_hex", return_value=key):
+                code, out = self.run_mobsf(api=Api(), docker=Docker(fail=lambda argv, text=text: (1, "", text) if argv[:2] == ["docker", "run"] and argv[3:4] == ["-d"] and BOX in argv else None))
+            self.assertEqual(code, 4)
+            self.assertNotIn(key[:30], json.dumps(out) + self.stderr.getvalue())
+            self.assertNotIn(key[-30:], json.dumps(out) + self.stderr.getvalue())
+
+    def test_the_run_key_planted_in_a_mobsf_report_is_hidden_by_the_writer_of_the_evidence(self):     # fix round 2
+        key = "fedcba9876543210" * 4
+        report = json.loads(read("mobsf/report.json"))
+        report["code_analysis"]["findings"]["android_logging"]["metadata"]["description"] = "x" * 480 + key              # the key crosses the 500-character cut
+        report["code_analysis"]["findings"]["android_logging"]["files"]["com/example/%s.java" % key] = "7"
+        report["manifest_analysis"]["manifest_findings"][0]["name"] = "Bearer " + key
+        report["manifest_analysis"]["manifest_findings"][0]["description"] = "echoed: " + key[:32] + key[32:]
+        with mock.patch.object(mobsec_cmd.secrets, "token_hex", return_value=key):
+            code, out = self.run_mobsf(api=Api(report=json.dumps(report).encode()))
+        self.assertEqual((code, out["status"]), (0, "ran"), self.stderr.getvalue())
+        kept = self.run_dir / "evidence/security/mobsf/mobsf.json"
+        self.assertIn("***", kept.read_text())
+        for fragment in (key, key[:20], key[-20:]):
+            for name, body in self.everything().items():
+                self.assertNotIn(fragment, body, name)
+        self.assertEqual(secrets_scrub.scrub(key), key)                                              # outside the command the key is nothing special
 
     def test_an_interrupt_unwinds_the_cleanup_too(self):
         for error in (SystemExit(143), KeyboardInterrupt()):

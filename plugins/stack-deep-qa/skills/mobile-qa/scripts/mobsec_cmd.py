@@ -55,8 +55,7 @@ import build_app  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop  # noqa: E402
 from common import image_present, loads_bounded, paths  # noqa: E402
-import masking  # noqa: E402
-from masking import mask_text, plain_text  # noqa: E402
+from masking import plain_text  # noqa: E402
 import provision  # noqa: E402
 from provision import Mount  # noqa: E402
 import publish  # noqa: E402
@@ -106,22 +105,15 @@ CLOCK: Callable[[], float] = time.monotonic
 SLEEP: Callable[[float], None] = time.sleep
 
 
-# The key of the MobSF run that is going on: every text that comes back from its container (its logs, the engine's answer to `docker run`) or that is built from
-# one is passed through `clean` before it is printed, noted or written, so the key is `***` in every spelling `masking.value_forms` knows. Set for the length of
-# `cmd_mobsf` only.
-_HIDDEN: List[str] = []
+def clean(text: object, limit: int = 300, tail: bool = False) -> str:
+    """`text` masked as every tool's text is (`secrets_scrub.scrub`: the run's MobSF key is one of its values while `cmd_mobsf` runs, see `secrets_scrub.hide`), and
+    only then cut: its first `limit` characters, or its last with `tail`. The whole text is masked before the cut, so a key that straddles the edge is not left as a fragment."""
+    shown = secrets_scrub.scrub(str(text))
+    return shown[-limit:] if tail else shown[:limit]
 
 
-def clean(text: object, limit: int = 300) -> str:
-    """`text` with the run's MobSF key hidden by value first, then masked as every tool's text is (`secrets_scrub.scrub`), cut at `limit` characters."""
-    shown = str(text)
-    for key in _HIDDEN:
-        shown = masking.mask_values(shown, set(masking.value_forms(key)) | {key})
-    return secrets_scrub.scrub(shown)[:limit]
-
-
-def _warn(text: object) -> None:
-    cmdkit.warn(clean(text, 300))
+def _warn(text: object, limit: int = 300) -> None:
+    cmdkit.warn(clean(text, limit))
 
 
 class ApiError(Exception):
@@ -312,7 +304,7 @@ def _remove_network(root: Path, run_id: str) -> int:
         if code == 0:
             removed += 1
         else:
-            _warn("cannot remove the network %s: %s" % (name, err.strip()[:200]))
+            _warn("cannot remove the network %s: %s" % (name, err.strip()), 300)
     return removed
 
 
@@ -326,7 +318,7 @@ def cleanup(root: Path, run_id: str) -> None:
         try:
             step()
         except Exception as exc:                                      # a failed step must not hide the later ones
-            _warn("cleanup: %s" % str(exc)[:200])
+            _warn("cleanup: %s" % exc, 300)
 
 
 # ---------------------------------------------------------------- the inputs
@@ -480,7 +472,7 @@ def cmd_jadx(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         (dest / "tree.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
     note: Dict[str, Any] = {"scanner": JADX, "status": "failed" if failed else "ran", "exit": code, "results": 0 if failed else len(lines), "seconds": seconds}
     if failed:
-        tail = clean((err or text).strip()[-300:])
+        tail = clean((err or text).strip(), 300, tail=True)
         note["error"] = JADX_OVER_TEXT if code == JADX_TOO_BIG else "; ".join(([] if lines else ["no decompiled file"]) + ([tail] if tail else []))
     cmdkit.ledger_note(root, args.run, note, surface=SURFACE)
     result = dict(note, run=args.run, out="mobile/jadx/%s/out" % folder.name, left_out=left)
@@ -540,7 +532,7 @@ def _start_mobsf(root: Path, run_id: str, lock: dict, environ: Mapping[str, str]
     """The network, the container and its publisher, in that order; Failed (with what the engine said, masked) when one does not come up."""
     code, _out, err = RUNNER(network_argv(run_id), cwd=str(root), timeout=60.0)
     if code != 0:
-        raise Failed("cannot create the network %s: %s" % (network_name(run_id), clean(err.strip()[:200])))
+        raise Failed("cannot create the network %s: %s" % (network_name(run_id), clean(err.strip(), 200)))
     try:
         publish.check_networks(root, run_id, [network_name(run_id)], RUNNER)   # internal, this run's and gateway-isolated, whoever made it
     except publish.PublishError as exc:
@@ -548,7 +540,7 @@ def _start_mobsf(root: Path, run_id: str, lock: dict, environ: Mapping[str, str]
     with private_file(("%s=%s\n" % (KEY_ENV, key)).encode("ascii"), suffix=".env") as env_file:
         code, _out, err = RUNNER(mobsf_argv(run_id, lock, env_file), env=provision._env(environ), cwd=str(root), timeout=START_TIMEOUT_S)
     if code != 0:
-        raise Failed("MobSF did not start (exit %d): %s" % (code, clean(err.strip()[-200:])))
+        raise Failed("MobSF did not start (exit %d): %s" % (code, clean(err.strip(), 200, tail=True)))
     try:
         return publish.start(root, run_id, PURPOSE, [publish.Map(container_name(run_id), MOBSF_PORT)], [network_name(run_id)], lock=lock, runner=RUNNER)
     except publish.PublishError as exc:
@@ -558,7 +550,7 @@ def _start_mobsf(root: Path, run_id: str, lock: dict, environ: Mapping[str, str]
 def _logs(root: Path, run_id: str) -> str:
     """The last lines MobSF printed, masked: what a failed start looks like. Best effort."""
     code, out, err = RUNNER(["docker", "logs", "--tail", "20", container_name(run_id)], cwd=str(root), timeout=60.0)
-    return clean(((out or "") + (err or "")).strip()[-300:]) if code == 0 else ""
+    return clean(((out or "") + (err or "")).strip(), 300, tail=True) if code == 0 else ""
 
 
 def cmd_mobsf(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -572,12 +564,9 @@ def cmd_mobsf(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     staged, _sha = build_app.stage(run_dir, source)
     started = CLOCK()
     key = secrets.token_hex(32)                                   # of this run alone: never stored, never printed
-    _HIDDEN.append(key)
-    try:
+    with secrets_scrub.hide(key):                                 # every writer of this process masks it, `scrub_dir` and the notes included
         results, error = _scan_mobsf(root, args.run, lock, environ, key, kind, staged, run_dir.joinpath(*static_scan.EVIDENCE) / MOBSF)
         return _finish_mobsf(root, args.run, started, results, error)
-    finally:
-        _HIDDEN.remove(key)
 
 
 def _scan_mobsf(root: Path, run_id: str, lock: dict, environ: Mapping[str, str], key: str, kind: str, staged: Path, dest: Path) -> Tuple[int, str]:

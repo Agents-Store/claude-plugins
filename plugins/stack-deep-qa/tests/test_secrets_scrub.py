@@ -107,6 +107,35 @@ class Values(unittest.TestCase):
         text = json.dumps({"detail": "you sent " + odd})
         self.assertNotIn("word", masking.mask_values(text, values).replace("***", ""))
 
+    def test_hide_adds_one_value_to_every_writer_for_the_length_of_a_block(self):       # plan 4 task 12, fix round 2
+        key = "0123456789abcdef" * 4
+        root = project(self)
+        out = root / "raw"
+        out.mkdir()
+        (out / "a.txt").write_text("key=%s\n" % key)
+        with secrets_scrub.active(root):
+            with secrets_scrub.hide(key):
+                self.assertEqual(secrets_scrub.scrub("a %s b" % key), "a *** b")
+                self.assertEqual(secrets_scrub.scrub_values("a %s b" % key), "a *** b")
+                self.assertEqual(secrets_scrub.scrub_json({"k": [key], key: 1}), {"k": ["***"], "***": 1})
+                self.assertTrue(secrets_scrub.holds_value("a %s" % key))
+                self.assertEqual(secrets_scrub.scrub("a %s" % key, root), "a ***")                   # an explicit project, as `scrub_dir` asks
+                with secrets_scrub.active(None):                                                   # a nested block, as the importers open
+                    self.assertEqual(secrets_scrub.scrub(key), "***")
+                with secrets_scrub.hide(DEMO_PASS):                                                # nested hides both
+                    self.assertEqual(secrets_scrub.scrub("%s %s" % (key, DEMO_PASS)), "*** ***")
+                self.assertEqual(secrets_scrub.scrub(DEMO_PASS), "***")                           # the role's own value stays hidden by the scope
+                report = secrets_scrub.scrub_tree(out)
+                self.assertEqual(report.scrubbed, ["a.txt"])
+                self.assertNotIn(key, (out / "a.txt").read_text())
+            self.assertEqual(secrets_scrub.scrub("a %s b" % key), "a %s b" % key)                   # and nothing is left when the block ends
+            with self.assertRaises(RuntimeError):                                                   # on every exit
+                with secrets_scrub.hide(key):
+                    raise RuntimeError("x")
+            self.assertEqual(secrets_scrub.scrub(key), key)
+            with secrets_scrub.hide("short"):                                                       # under the minimum length it hides nothing
+                self.assertEqual(secrets_scrub.scrub("short"), "short")
+
     def test_a_variable_that_is_not_set_gives_no_value(self):
         self.assertEqual(masking.secret_values(self.scope(), {}), masking.value_forms(DEMO_OWNER))   # the ownership token is literal
         self.assertFalse(masking.secret_values(self.scope(), {"DQ_DEMO_PASSWORD": ""}) & forms_of(DEMO_PASS))

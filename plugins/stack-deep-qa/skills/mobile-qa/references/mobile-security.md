@@ -61,7 +61,8 @@ it joins and refuses one that is not this run's, internal and gateway-isolated, 
 
 - **The API key** is `secrets.token_hex(32)`, made for this one command. It goes into a mode-0600 file outside any `.deep-qa` folder that
   `docker run --env-file` reads (`MOBSF_API_KEY`); the file is deleted when the container has started. It is never on a command line, in the ledger,
-  in the evidence or in an output, and the REST header is the only other place it is.
+  in the evidence or in an output, and the REST header is the only other place it is. For the length of the command the key is one more value of the scrubber
+  (`secrets_scrub.hide`), so every writer masks it, and a text from the container is masked whole before it is cut.
 - **The calls** are `POST /api/v1/upload` (the staged file, named `app.apk` or `app.ipa`), `scan`, `report_json` and `delete_scan`, to the publisher's loopback
   port, in that order. `ALLOWED_PATHS` is checked on every call: the dynamic, Frida and Corellium endpoints are never called. A MobSF that is not answering yet is
   waited for (5 minutes, a refused or closed connection only); any answer ends the wait.

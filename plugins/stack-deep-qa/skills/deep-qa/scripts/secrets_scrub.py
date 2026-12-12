@@ -16,6 +16,8 @@ scope's roles and of a target's `ownership.token`, each in its URL-encoded, base
   CLIs report it as a usage error) instead of falling back to shape-only masking, so a new writer that forgot the block fails
   its first test instead of looking scrubbed. `active(None)` (a run folder that is not `<root>/.deep-qa/runs/<id>`) keeps the
   values of the enclosing block, and raises when there is none.
+- `hide(value)` adds one value (with its forms) to every function below for the length of a block, whatever the project: the key of a container that
+  one command started.
 - `root_of(run_dir)` is the project of a run folder.
 - `scrub_tree(folder, root)` rewrites the raw output of a tool in place: a text file that holds a value is rewritten atomically with
   `***`; a binary file that holds one, or a file too large to scrub, is removed and listed. Nothing a scrub could not clean stays
@@ -54,6 +56,7 @@ _VAR_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 
 _cache: Dict[str, Tuple[str, Tuple[str, ...], Tuple[Optional[str], ...], FrozenSet[str]]] = {}
 _stack: List[FrozenSet[str]] = []
+_extra: List[FrozenSet[str]] = []         # values `hide` added for the length of one command: a per-run key that no scope names
 _warned: set = set()                      # (project, reason) of the warnings already printed: one line per run, not one per call
 
 
@@ -159,6 +162,19 @@ def active(root: Optional[Path], environ: Optional[Mapping[str, str]] = None) ->
         _stack.pop()
 
 
+@contextlib.contextmanager
+def hide(value: str) -> Iterator[None]:
+    """For the length of the block, `value` (a credential of this one command that no scope names, such as the key of a container started for the run)
+    and each of its `masking.value_forms` are hidden by every function of this module, whichever project they are asked about: `scrub`, `scrub_values`, `scrub_json`,
+    `holds_value`, `scrub_file`, `scrub_tree` and so every writer that uses them. Removed on every exit; blocks may nest. A value under `MIN_SECRET_LEN` hides nothing."""
+    added = frozenset(masking.value_forms(value)) | ({value} if isinstance(value, str) and len(value) >= MIN_SECRET_LEN else frozenset())
+    _extra.append(added)
+    try:
+        yield
+    finally:
+        _extra.remove(added)
+
+
 def require_project() -> None:
     """NoProject unless a block is active: for a writer that would otherwise meet the error inside a `try` that counts it as a skip."""
     if not _stack:
@@ -167,10 +183,12 @@ def require_project() -> None:
 
 def _values(root: Optional[Path]) -> FrozenSet[str]:
     if root is not None:
-        return values_for(root)
-    if not _stack:
+        found = values_for(root)
+    elif not _stack:
         raise NoProject("scrubbing needs a project: pass root, or call inside secrets_scrub.active(root)")
-    return _stack[-1]
+    else:
+        found = _stack[-1]
+    return found.union(*_extra) if _extra else found
 
 
 # ---------------------------------------------------------------- text
