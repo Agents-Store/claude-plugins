@@ -66,6 +66,8 @@ import static_scan  # noqa: E402
 
 SURFACE = "security"
 MOBSFSCAN, MOBSF, JADX = "mobsfscan", "mobsf", "jadx"
+MOBSF_MIGRATIONS = "/home/mobsf/Mobile-Security-Framework-MobSF/mobsf/StaticAnalyzer/migrations"   # `entrypoint.sh` runs `makemigrations StaticAnalyzer`, which writes here
+MOBSF_JADX_DIR = "/mobsf-home/.MobSF/tools/jadx/jadx-1.5.6"      # where MobSF 4.7.1 (JADX_VERSION 1.5.6) expects its jadx; the pinned jadx 1.5.7 answers there
 PURPOSE = "mobsf"                                # the publisher `qa-<run>-pub-mobsf`
 MOBSF_PORT = 8000
 API = "/api/v1"
@@ -258,11 +260,14 @@ def network_argv(run_id: str) -> List[str]:
     return argv + [network_name(run_id)]
 
 
-def mobsf_argv(run_id: str, lock: dict, env_file: Path) -> List[str]:
+def mobsf_argv(run_id: str, lock: dict, env_file: Path, environ: Mapping[str, str]) -> List[str]:
     """`docker run` of the pinned MobSF image: detached, on `qa-<run>_mobsf` only, no published port, the key in `env_file`, `MOBSF_API_ONLY=1`, and a
-    memory folder for its home (the lock's `home`)."""
+    memory folder for its home (the lock's `home`). The image's entrypoint writes its Django migration for the static analyser into the application's own folder
+    (a memory folder of its own here, since the root is read-only) and, offline, cannot fetch the jadx it wants: the pinned jadx is mounted read-only where
+    MobSF 4.7.1 looks for its own (Task 14, live: without both the scan answers 500 `no such table`)."""
+    jadx = provision.release_path(JADX, lock, environ)
     argv = provision.docker_argv(MOBSF, [], lock=lock, network=network_name(run_id), name=container_name(run_id), detach=True,
-                                 labels=labels(run_id, MOBSF), env_file=env_file)
+                                 labels=labels(run_id, MOBSF), env_file=env_file, tmpfs=[MOBSF_MIGRATIONS], mounts=[Mount(jadx, MOBSF_JADX_DIR, "ro")])
     return static_scan._with_env(argv, provision.image_ref(MOBSF, lock), {"MOBSF_API_ONLY": "1"})
 
 
@@ -540,7 +545,7 @@ def _start_mobsf(root: Path, run_id: str, lock: dict, environ: Mapping[str, str]
     except publish.PublishError as exc:
         raise Failed(str(exc)) from None
     with private_file(("%s=%s\n" % (KEY_ENV, key)).encode("ascii"), suffix=".env") as env_file:
-        code, _out, err = RUNNER(mobsf_argv(run_id, lock, env_file), env=provision._env(environ), cwd=str(root), timeout=START_TIMEOUT_S)
+        code, _out, err = RUNNER(mobsf_argv(run_id, lock, env_file, environ), env=provision._env(environ), cwd=str(root), timeout=START_TIMEOUT_S)
     if code != 0:
         raise Failed("MobSF did not start (exit %d): %s" % (code, clean(err.strip(), 200, tail=True)))
     try:
@@ -560,7 +565,7 @@ def cmd_mobsf(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
     lock = cmdkit.lock_or_stop()
     kind = "apk" if args.apk is not None else "ipa"
     source = _input(root, args.apk if kind == "apk" else args.ipa, kind)
-    needs = _needs(root, lock, environ, (MOBSF,), ())
+    needs = _needs(root, lock, environ, (MOBSF,), (JADX,))
     if needs:
         raise Stop(4, "mobsf needs: %s (the human must agree)" % "; ".join(needs))
     staged, _sha = build_app.stage(run_dir, source)

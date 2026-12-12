@@ -779,6 +779,23 @@ class Mobsf(Base):
         self.assertEqual(self.call("mobsf", "--run", RUN, "--apk", "app/demo.apk")[0], 0)
         self.assertNotEqual(docker.env_files[0][2], text)
 
+    def test_mobsf_gets_a_memory_folder_for_its_migration_and_the_pinned_jadx_where_it_looks(self):      # Task 14, live: `no such table` without both
+        code, _out = self.run_mobsf()
+        self.assertEqual(code, 0)
+        box = self.docker.mobsf_run()
+        tmpfs = [box[i + 1].split(":")[0] for i, w in enumerate(box) if w == "--tmpfs"]
+        self.assertIn(mobsec_cmd.MOBSF_MIGRATIONS, tmpfs)                                          # the entrypoint's `makemigrations` writes there, and the root is read-only
+        self.assertNotIn("/home/mobsf/Mobile-Security-Framework-MobSF", tmpfs)                      # one folder of the application, never the whole of it
+        (mount,) = [w for w in box if w.endswith(":%s:ro" % mobsec_cmd.MOBSF_JADX_DIR)]
+        self.assertIn("/jadx/", mount.split(":")[0] + "/")                                          # the pinned jadx release, read-only
+        self.assertTrue(mobsec_cmd.MOBSF_JADX_DIR.startswith(LOCK["tools"]["mobsf"]["home"] + "/"))   # under the memory home, where MobSF looks for its tools
+        self.assertIn("--network", box)
+        self.assertEqual(box[box.index("--network") + 1], mobsec_cmd.network_name(RUN))              # still the internal network and no other
+        recorded = (FIXTURES / "mobsf/live/read-only-migrations.txt").read_text()                     # what the live run showed without them
+        self.assertIn("Read-only file system", recorded)
+        self.assertIn(mobsec_cmd.MOBSF_MIGRATIONS.split("/")[-2], recorded)                           # StaticAnalyzer
+        self.assertIn("no such table", recorded)
+
     def test_mobsf_dynamic_and_frida_endpoints_are_never_called(self):
         code, _out = self.run_mobsf()
         self.assertEqual(code, 0)
