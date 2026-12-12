@@ -25,6 +25,7 @@ import re
 import shutil
 import stat
 import tarfile
+import types
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ElementTree
@@ -32,7 +33,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -321,6 +322,8 @@ def _check_android_entry(name: str, entry: dict, lock: dict) -> None:
             _check_package_xml(name, pkg, spec["package_xml"])
         if "flat" in spec and spec["flat"] is not True:
             raise IntegrityError("tools.lock.json: %s: package %s: flat is true or absent" % (name, pkg))
+        if "links" in spec and spec["links"] != "inside":
+            raise IntegrityError("tools.lock.json: %s: package %s: links is \"inside\" or absent" % (name, pkg))
     ids = entry.get("licences")
     if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and _LICENCE_ID_RE.fullmatch(i) for i in ids):
         raise IntegrityError("tools.lock.json: %s: licences is a list of licence ids" % name)
@@ -1039,14 +1042,15 @@ class _Layout:
     """The paths an archive claims, compared case-folded (a Mac extracts the JDK and Node archives onto a case-insensitive file
     system): refuses a repeated file, a file and a folder of one name, and a member under a file."""
 
-    def __init__(self, strict_dirs: bool) -> None:
+    def __init__(self, strict_dirs: bool, fold: bool = True) -> None:
         self.files: set = set()
         self.dirs: set = set()
         self.explicit: set = set()
         self.strict_dirs = strict_dirs
+        self.fold = fold                       # False for an archive that is unpacked on Linux only (the Android NDK has headers that differ in case alone)
 
     def add(self, parts: Tuple[str, ...], is_dir: bool) -> None:
-        key = tuple(p.casefold() for p in parts)
+        key = tuple(p.casefold() if self.fold else p for p in parts)
         if any(key[:i] in self.files for i in range(1, len(key))):
             raise IntegrityError("an archive member sits under a file")
         if is_dir:
@@ -1149,7 +1153,7 @@ def _write_tar_members(archive: tarfile.TarFile, plan: list, symlinks: list, roo
         _make_inside_link(root, member, parts)
 
 
-def _make_inside_link(root: str, member: tarfile.TarInfo, parts: Tuple[str, ...]) -> None:
+def _make_inside_link(root: str, member: Any, parts: Tuple[str, ...]) -> None:
     """One relative symbolic link of an archive: refused when it is absolute, repeats a path, sits under a path that leaves
     `root`, or (resolved by the file system, after it is made) points outside `root`; a refused link is not left behind."""
     linkname = member.linkname
@@ -1170,12 +1174,15 @@ def _make_inside_link(root: str, member: tarfile.TarInfo, parts: Tuple[str, ...]
 
 
 def safe_extract_zip(path: Path, dest: Path, max_members: int, max_bytes: int,
-                     exec_dirs: Sequence[str] = DEFAULT_EXEC_DIRS) -> None:
+                     exec_dirs: Sequence[str] = DEFAULT_EXEC_DIRS, links: bool = False, fold: bool = True) -> None:
     """Unpack the zip file `path` under `dest`; IntegrityError on an absolute, `..` or backslash name, a symbolic link, a
     device, FIFO or any other entry that is not a plain file or folder, a duplicate, more than `max_members` members, sizes
     that declare more than `max_bytes`, or more bytes written than `max_bytes` (a size in the archive may lie). A file keeps the exec
     bit its archive gives it only when it sits under a folder named in `exec_dirs` (default `bin`); every other file is 0644,
-    nothing is setuid. Links are never accepted, whatever the lock says."""
+    nothing is setuid. With `links=True` (the package's lock entry says `"links": "inside"`: the Android NDK zip holds 35 relative links, all inside its own folder, found on the
+    leased machine) a relative symbolic link is made after every file and folder, with the rules of a tar link (`_make_inside_link`: refused when absolute, repeated, or when the file
+    system resolves it, after it is made, to a place outside `dest`); a link target is at most 1 KiB. Hard links, devices and FIFOs are refused always. `fold=False` compares
+    names exactly (an archive that is unpacked on Linux only: the Android NDK holds `xt_CONNMARK.h` and `xt_connmark.h`); the default compares them case-folded."""
     dest = Path(dest)
     if dest.is_symlink():
         raise IntegrityError("the extraction folder is a link")
@@ -1188,7 +1195,8 @@ def safe_extract_zip(path: Path, dest: Path, max_members: int, max_bytes: int,
         if len(infos) > max_members:
             raise IntegrityError("the archive has too many members")
         plan = []
-        layout = _Layout(strict_dirs=True)
+        symlinks = []
+        layout = _Layout(strict_dirs=True, fold=fold)
         declared = 0
         for info in infos:
             raw = info.filename
@@ -1196,6 +1204,10 @@ def safe_extract_zip(path: Path, dest: Path, max_members: int, max_bytes: int,
             if parts is None:
                 continue
             kind = stat.S_IFMT((info.external_attr >> 16) & 0xFFFF)
+            if kind == stat.S_IFLNK and links and not info.flag_bits & 0x1 and 0 < info.file_size <= 1024 and not raw.endswith("/"):
+                layout.add(parts, False)
+                symlinks.append((info, parts))
+                continue
             if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
                 raise IntegrityError("the archive holds a link, device or FIFO")
             if info.flag_bits & 0x1:
@@ -1210,6 +1222,14 @@ def safe_extract_zip(path: Path, dest: Path, max_members: int, max_bytes: int,
         root = os.path.realpath(dest)
         try:
             _write_zip_members(archive, plan, root, max_bytes, exec_dirs)
+            for info, parts in symlinks:
+                with archive.open(info) as source:
+                    target = source.read(1025)
+                try:
+                    linkname = target.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise IntegrityError("the archive holds a link that is not relative") from None
+                _make_inside_link(root, types.SimpleNamespace(linkname=linkname), parts)
         except (FileExistsError, NotADirectoryError, IsADirectoryError):
             raise IntegrityError("an archive member collides with another") from None
 
@@ -1627,7 +1647,7 @@ def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[st
                     raise IntegrityError("%s: %s %s does not match the pin (%s)" % (package, kind, found[:16], wanted[:16]))
             stage = work / ("stage-%s" % package)
             stage.mkdir()
-            safe_extract_zip(archive, stage, MAX_ARCHIVE_MEMBERS_CEILING, max_extract, tuple(spec.get("exec_dirs", DEFAULT_EXEC_DIRS)))
+            safe_extract_zip(archive, stage, MAX_ARCHIVE_MEMBERS_CEILING, max_extract, tuple(spec.get("exec_dirs", DEFAULT_EXEC_DIRS)), links=spec.get("links") == "inside", fold=False)       # Linux only: names that differ in case alone are two files
             archive.unlink()
             top = stage if spec.get("flat") is True else _single_folder(stage)           # CMake's zip has no folder of its own
             revision = _source_revision(top)

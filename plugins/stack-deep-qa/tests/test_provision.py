@@ -1249,6 +1249,44 @@ class ZipExtract(unittest.TestCase):
         provision.safe_extract_zip(archive, dest, max_members, max_bytes, **kw)
         return dest
 
+    def linked(self, links, extra=None):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("ndk/lib/real.so", b"so")
+            for name, body in (extra or {}).items():
+                z.writestr(name, body)
+            for name, target in links.items():
+                info = zipfile.ZipInfo(name)
+                info.external_attr = (stat.S_IFLNK | 0o777) << 16
+                z.writestr(info, target)
+        return buf.getvalue()
+
+    def test_links_are_made_only_when_the_lock_says_inside_and_only_when_they_stay_inside(self):      # Task 14, round 1: the Android NDK zip holds 35 relative links
+        data = self.linked({"ndk/lib/short.so": "real.so", "ndk/tools/up.so": "../lib/real.so"})
+        with self.assertRaises(provision.IntegrityError):
+            self.extract(data, "off")                                                       # the default never makes a link
+        dest = self.extract(data, "on", links=True)
+        self.assertEqual(os.readlink(str(dest / "ndk/lib/short.so")), "real.so")
+        self.assertEqual((dest / "ndk/tools/up.so").read_bytes(), b"so")
+        for label, bad in (("absolute", {"ndk/lib/a": "/etc/passwd"}), ("above the folder", {"ndk/lib/b": "../../../etc"}),
+                           ("empty", {"ndk/lib/c": ""}), ("not text", {"ndk/lib/d": b"\xff\xfe"})):
+            with self.assertRaises(provision.IntegrityError, msg=label):
+                self.extract(self.linked(bad), "bad-" + label.replace(" ", "-"), links=True)
+        chain = self.linked({"ndk/a/deep": "../../ndk/lib", "ndk/q": "a/deep/../../.."})              # `deep/..` is lexically inside; the file system resolves it above the folder
+        with self.assertRaises(provision.IntegrityError):
+            self.extract(chain, "chain", links=True)
+        self.assertFalse((self.base / "chain" / "ndk" / "q").is_symlink())                  # a refused link is not left behind
+        twice = self.linked({"ndk/lib/real.so": "other.so"})
+        with self.assertRaises(provision.IntegrityError):
+            self.extract(twice, "twice", links=True)                                         # a link over a file is a repeated member
+
+    def test_names_that_differ_in_case_alone_are_two_files_only_where_the_caller_says_linux(self):    # the NDK has xt_CONNMARK.h and xt_connmark.h
+        data = make_zip({"ndk/inc/xt_CONNMARK.h": b"a", "ndk/inc/xt_connmark.h": b"b"})
+        with self.assertRaises(provision.IntegrityError):
+            self.extract(data, "fold")
+        dest = self.extract(data, "exact", fold=False)
+        self.assertEqual(sorted(p.name for p in (dest / "ndk/inc").iterdir()), ["xt_CONNMARK.h", "xt_connmark.h"])
+
     def test_zip_extract_refuses_traversal_links_and_bombs(self):
         symlink = make_zip({"tool/ok.txt": b"ok"})
         buf = io.BytesIO()

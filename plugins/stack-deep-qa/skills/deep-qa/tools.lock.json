@@ -632,6 +632,8 @@
         "ndk-27.1.12297006": {
           "path": "ndk;27.1.12297006",
           "revision": "27.1.12297006",
+          "links": "inside",
+          "exec_dirs": ["bin", "linux-x86_64"],
           "url": "https://dl.google.com/android/repository/android-ndk-r27b-linux.zip",
           "sha256": "33e16af1a6bbabe12cad54b2117085c07eab7e4fa67cdd831805f0e94fd826c1",
           "sha1": "6fc476b2e57d7c01ac0c95817746b927035b9749",
