@@ -187,8 +187,6 @@ def _up_remote(args, root: Path, environ, lock: dict, app: str, ports: List[int]
         if code != 0:
             raise kvm.ssh_failure("starting the emulator", code)
         kvm.wait_booted(lambda: kvm.remote_booted(host, lock, environ), "the host")
-        if not args.no_settle:
-            _settle(lambda command, timeout: kvm.remote(host, lock, "adb -s %s shell %s" % (kvm.SERIAL, command), timeout, environ=environ))
         tunnel = kvm.start_tunnel(host, ports, environ)
         kvm.check_reverse_listeners(host, ports, lock, environ)
         dev = Device("remote-kvm", kvm.SERIAL, args.api, kvm.ADB_PORT, app, host.source, host.lease_id, [tunnel], pid, None, ports, False, adb_started)
@@ -210,14 +208,6 @@ def _up_remote(args, root: Path, environ, lock: dict, app: str, ports: List[int]
     return _report(dev)
 
 
-def _settle(shell) -> None:
-    """The wait after the boot (`kvm.settle`): what it took goes to stderr, what did not end in time is a warning, and nothing makes `up` fail."""
-    result = kvm.settle(shell)
-    cmdkit.warn("settled after the boot (%s)" % ", ".join("%s %ss" % item for item in result["seconds"].items()))
-    for note in result["notes"]:
-        cmdkit.warn("settle: " + note)
-
-
 def _up_local(args, root: Path, environ, lock: dict, app: str, ports: List[int], work: Path) -> int:
     env = _tools_env(root, args.run, environ)
     kvm.check_adb(lock, env)
@@ -230,8 +220,6 @@ def _up_local(args, root: Path, environ, lock: dict, app: str, ports: List[int],
         adb_started = kvm.local_start_adb(env)
         pid = kvm.local_spawn_emulator(env, work / "emulator.log")
         kvm.wait_booted(lambda: kvm.local_booted(env), "this machine")
-        if not args.no_settle:
-            _settle(lambda command, timeout: kvm.run(["adb", "-s", kvm.SERIAL, "shell"] + command.split(), env, timeout)[:2])
         dev = Device("local-kvm", kvm.SERIAL, args.api, kvm.ADB_PORT, app, None, None, [], pid, None, ports, False, adb_started)
         _clear_stale(root, args.run, dev, env)
         kvm.reverse_ports(ports, env)
@@ -575,7 +563,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lease", help="the lease whose machine runs the emulator (remote-kvm); without it the host is DEEP_QA_KVM_SSH")
     p.add_argument("--app", metavar="TARGET_ID", help="the scope's android app target, when it has more than one")
     p.add_argument("--save-snapshot", action="store_true", help="save the clean snapshot after the boot, for reset --snapshot")
-    p.add_argument("--no-settle", action="store_true", help="do not wait for the emulator to finish its own boot work (boot animation, background dexopt, a quiet wait) after sys.boot_completed")
     add("down", cmd_down, "stop the emulator and the tunnel of this run's device")
     add("status", cmd_status, "show the device record and whether its tunnel and adb answer")
     p = add("shell", cmd_shell, "run one observe command on the device (anything else exits 4)")
