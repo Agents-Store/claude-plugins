@@ -59,26 +59,34 @@ EMULATOR_FLAGS = ("-no-window", "-no-audio", "-no-boot-anim", "-gpu", "swiftshad
 GPU_MODES = ("swiftshader_indirect", "swangle_indirect", "guest")      # the software renderers of a headless machine (`-gpu host` needs a display and a GPU)
 MEMORY_MB_RANGE = (1536, 16384)
 CORES_RANGE = (1, 16)
+# The AVD's own RAM and cores lost the device under Maestro in 9 of 10 runs; 4096 MB and 6 cores lost it in none of 10 (third live session, fixtures/maestro/live/loss-rates.json), and another renderer
+# or `adb reconnect offline` changed nothing. So these are the defaults; a machine with fewer cores gets all it has.
+DEFAULT_MEMORY_MB = 4096
+DEFAULT_CORES = 6
 
 
-def emulator_flags(gpu: Optional[str] = None, memory_mb: Optional[int] = None, cores: Optional[int] = None) -> Tuple[str, ...]:
-    """The emulator's command line flags: the defaults, with the renderer, the RAM (`-memory`, MB) and the cores (`-cores`) of the AVD changed when asked. Stop 2 for a value out of its list or range."""
+def emulator_flags(gpu: Optional[str] = None, memory_mb: Optional[int] = None, cores: Optional[int] = None, available_cores: Optional[int] = None) -> Tuple[str, ...]:
+    """The emulator's command line flags: the defaults (`DEFAULT_MEMORY_MB`, `DEFAULT_CORES`, or the cores the machine has when it has fewer: `available_cores`), with the renderer, the RAM (`-memory`, MB)
+    and the cores (`-cores`) changed when asked. Stop 2 for a value out of its list or range."""
     flags = list(EMULATOR_FLAGS)
     if gpu is not None:
         if gpu not in GPU_MODES:
             raise Stop(2, "--gpu is one of %s" % ", ".join(GPU_MODES))
         flags[flags.index("-gpu") + 1] = gpu
-    for flag, value, (low, high) in (("-memory", memory_mb, MEMORY_MB_RANGE), ("-cores", cores, CORES_RANGE)):
-        if value is not None:
-            if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
-                raise Stop(2, "%s is a whole number from %d to %d" % (flag, low, high))
-            flags += [flag, str(value)]
+    fallback_cores = DEFAULT_CORES if not available_cores else max(CORES_RANGE[0], min(DEFAULT_CORES, available_cores))
+    for flag, value, default, (low, high) in (("-memory", memory_mb, DEFAULT_MEMORY_MB, MEMORY_MB_RANGE), ("-cores", cores, fallback_cores, CORES_RANGE)):
+        chosen = default if value is None else value
+        if not isinstance(chosen, int) or isinstance(chosen, bool) or not low <= chosen <= high:
+            raise Stop(2, "%s is a whole number from %d to %d" % (flag, low, high))
+        flags += [flag, str(chosen)]
     return tuple(flags)
+
+
 BOOT_TIMEOUT_S = 600.0
 BOOT_POLL_S = 3.0
 TUNNEL_WAIT_S = 30.0
 STOP_WAIT_S = 10.0
-MIN_MEM_GB, MIN_DISK_GB = 4.0, 10.0
+MIN_MEM_GB, MIN_DISK_GB = 6.0, 10.0                 # the emulator's 4 GB of RAM and the host's own needs
 STEP_TIMEOUT_S = 900.0                   # avdmanager and the emulator's first start may be slow on a cold machine
 ADB_ENV = ("ANDROID_ADB_SERVER_PORT", "ANDROID_ADB_SERVER_ADDRESS", "ADB_SERVER_SOCKET", "ANDROID_SERIAL")
 HOME_MARK = "/__home__"                  # a home folder that the remote shell fills in
@@ -457,7 +465,7 @@ def remote_create_avd(host: Host, api: int, lock: dict, environ: Mapping[str, st
         raise ssh_failure("avdmanager create avd", code)
 
 
-def remote_start_emulator(host: Host, run_id: str, lock: dict, environ: Mapping[str, str], flags: Sequence[str] = EMULATOR_FLAGS) -> Tuple[Optional[int], bool, int]:
+def remote_start_emulator(host: Host, run_id: str, lock: dict, environ: Mapping[str, str], flags: Optional[Sequence[str]] = None) -> Tuple[Optional[int], bool, int]:
     """Start the emulator on the host, detached: `(its process id there or None when the answer could not be read, whether this call started the host's adb
     server, the exit code of the ssh call)`. The three come back whatever the code is, so a caller that fails afterwards still knows what to stop: by process
     id, or by AVD name when the id is None. The server counts as started by this call only when `pgrep` there proved that none ran before it (no `pgrep`
@@ -468,7 +476,7 @@ def remote_start_emulator(host: Host, run_id: str, lock: dict, environ: Mapping[
     script = ("mkdir -p \"$HOME\"/.cache/deep-qa; if command -v pgrep >/dev/null 2>&1; then "
               "if pgrep -u \"$(id -u)\" -x adb >/dev/null 2>&1; then echo server=old; else echo server=new; fi; else echo server=unknown; fi; "
               "adb start-server >/dev/null 2>&1; nohup emulator -avd %s %s </dev/null >%s 2>&1 & echo pid=$!"
-              % (AVD_NAME, " ".join(shlex.quote(f) for f in flags), log))
+              % (AVD_NAME, " ".join(shlex.quote(f) for f in (emulator_flags() if flags is None else flags)), log))
     code, out = remote(host, lock, script, 120.0, environ=environ)
     pid = re.search(r"^pid=([0-9]{2,7})\s*$", out or "", re.M)
     server = re.search(r"^server=(old|new|unknown)\s*$", out or "", re.M)
@@ -513,8 +521,8 @@ def local_start_adb(env: Mapping[str, str]) -> bool:
     return "daemon not running" in text or "daemon started successfully" in text
 
 
-def local_spawn_emulator(env: Mapping[str, str], log: Path, flags: Sequence[str] = EMULATOR_FLAGS) -> int:
-    return SPAWN(["emulator", "-avd", AVD_NAME] + list(flags), env=dict(env), log=log)
+def local_spawn_emulator(env: Mapping[str, str], log: Path, flags: Optional[Sequence[str]] = None) -> int:
+    return SPAWN(["emulator", "-avd", AVD_NAME] + list(emulator_flags(available_cores=os.cpu_count()) if flags is None else flags), env=dict(env), log=log)
 
 
 def local_booted(env: Mapping[str, str], serial: str = SERIAL) -> bool:

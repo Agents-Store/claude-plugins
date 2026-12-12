@@ -128,7 +128,7 @@ with `--where lease:ID`.
   exactly for the packages the lock flags (the others keep the case-fold guarantee). Then, on a prepared lease: the preflight named the four parts (`fixtures/android/live/build-preflight.txt`),
   `--install-sdk-parts` installed them, and `npm ci`, `expo prebuild`, `./gradlew assembleDebug` built the Expo blank app in **390 seconds in all** (the lease has no `licenses/` folder: AGP did not ask for one). The result is
   `build.json` (recorded, `fixtures/android/live/build.json`): package `com.example.expoblank`, `mobile/app.apk`, sha256, `sdk`, `jdk` and `node` `pinned`. The APK was found by the glob `*.apk` in
-  `android/app/build/outputs/apk/debug` (exactly one matched, so that is Gradle's folder for Expo 58); **Gradle's own file name was not recorded** (the plugin copies the APK to `mobile/app.apk`, the build folder is
+  `android/app/build/outputs/apk/debug` (exactly one matched; that this is the folder Gradle writes for Expo 58 is inferred from that, the folder itself was not listed); **Gradle's own file name was not recorded** (the plugin copies the APK to `mobile/app.apk`, the build folder is
   removed). The build warned that `gradle-wrapper.properties` has no `distributionSha256Sum` (reported, never changed).
 - Open: the output name of Gradle's APK and the names of Flutter's (the Expo build's own file name was not recorded), the dotted `ORG_GRADLE_PROJECT_android.builder.sdkDownload` through Expo's wrapper,
   Flutter's analytics switch, `git archive` on a repository with `export-ignore`, and AGP's default build-tools version (the project asked for its own: 37.0.0).
