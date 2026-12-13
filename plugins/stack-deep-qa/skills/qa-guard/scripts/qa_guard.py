@@ -424,6 +424,33 @@ def _own_egress_proxy(run_id: Optional[str]) -> Tuple[str, ...]:
     return (base, base + "/")
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+
+
+def _scope_origins(scope: Scope) -> "frozenset[Tuple[str, int]]":
+    """The `(host, port)` of every origin the scope lists for a proxy to let through: the `backends` of its app targets and its `third_party` origins (what `traffic_cmd.allow_pairs` draws from)."""
+    from urllib.parse import urlsplit
+    found = set()
+    texts = [origin for t in scope.targets if t.kind == "app" for origin in t.backends] + list(scope.third_party)
+    for text in texts:
+        try:
+            parts = urlsplit(text)
+            host, port = parts.hostname, parts.port or _DEFAULT_PORTS.get(parts.scheme.lower())
+        except ValueError:
+            continue
+        if host and port:
+            found.add((host.lower(), port))
+    return frozenset(found)
+
+
+def _mitm_context(judge: Judge) -> Optional[tools.MitmContext]:
+    """Which project and run the gate judges for, with the origins of the scope: the capture proxy of the plugin reads as `observe` only inside its own run's session folder."""
+    scope = judge.state.scope
+    if judge.run_id is None or scope is None:
+        return None
+    return tools.MitmContext(str(judge.root), judge.run_id, _scope_origins(scope))
+
+
 def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Optional[Dict[str, Any]], Optional[Decision]]:
     """`(refusal, None)` when the command may not start, else `(None, the allowing decision)`."""
     if cls not in CLASSES:
@@ -435,7 +462,7 @@ def _gate(judge: Judge, cmd: Sequence[str], target: str, cls: str) -> Tuple[Opti
         return {"verdict": "deny", "reason": "shell-wrapper", "tool": tool}, None
     if tools.driver_code_word(cmd) is not None:       # Node-side code of the browser driver is outside the browser policy
         return {"verdict": "deny", "reason": "driver-code", "tool": tool}, None
-    needed = tools.required_class(cmd)
+    needed = tools.required_class(cmd, _mitm_context(judge))
     if needed is not None and not tools.class_covers(cls, needed):
         return {"verdict": "deny", "reason": "class-too-low", "tool": tool, "required_class": needed}, None
     decision = judge.decide(target, cls)

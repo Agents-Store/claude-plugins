@@ -214,7 +214,9 @@ class Fake:
             allow = Path(options["allowlist_file"])
             self.seen = {"allow": json.loads(allow.read_text(encoding="utf-8")), "allow_mode": stat.S_IMODE(allow.stat().st_mode), "allow_path": str(allow),
                          "addon": Path(tail[tail.index("-s") + 1]).read_bytes(), "ca": (Path(options["confdir"]) / "mitmproxy-ca.pem").read_text(encoding="utf-8"),
-                         "folder_mode": stat.S_IMODE(allow.parent.stat().st_mode), "folder": sorted(os.listdir(str(allow.parent)))}
+                         "folder_mode": stat.S_IMODE(allow.parent.stat().st_mode), "folder": sorted(os.listdir(str(allow.parent))),
+                         "class": tools.required_class(tail, tools.MitmContext(str(self.test.root), self.test.run_id, None))}      # as the gate reads it, the folder made and the proxy not started
+            self.seen["gate"] = qa_guard._gate(self.test.judge(), tail, "app:" + APP, "observe")[0]       # the real gate, the folder made and the proxy not started
         if log is not None:
             Path(log).write_text(self.proxy_log, encoding="utf-8")
         return pid
@@ -263,6 +265,15 @@ class Fake:
 
 class Base(unittest.TestCase):
     BACKEND = "local-kvm"
+
+    def judge(self):
+        """The real judge of this run, its scope confirmed (a run's judge asks for that first)."""
+        confirm_scope(self.root, self.run_id)
+        return qa_guard.Judge(self.root, qa_guard.load_state(self.root), self.run_id, None)
+
+    def ctx(self, allowed=None):
+        """Which project and run the gate judges for: what `qa_guard._gate` hands to `tools.required_class`."""
+        return tools.MitmContext(str(self.root), self.run_id, allowed)
 
     def sessions(self):
         """The session folders of this run: what a capture leaves behind when it does not clean up (they live in the run's `mobile/traffic`, no longer in the temporary folder)."""
@@ -563,7 +574,7 @@ class Local(Base):
         self.capture(30)
         proxy = self.fake.spawns()[0][1]
         tail = proxy[proxy.index("--") + 1:]
-        self.assertEqual(tools.required_class(tail), "observe", tail)
+        self.assertEqual(tools.required_class(tail, self.ctx()), "observe", tail)
         addon = tail[tail.index("-s") + 1]
         self.assertEqual(addon, os.path.realpath(str(PLUGIN / "skills/mobile-qa/assets/mitm/allowlist.py")))        # the plugin's file by its real path, not a copy in a temporary folder
         options = {w.split("=", 1)[0]: w.split("=", 1)[1] for w in tail if "=" in w and not w.startswith("-")}
@@ -573,16 +584,26 @@ class Local(Base):
         session = Path(sessions.pop())
         self.assertEqual((session.parent, re.fullmatch(r"session-[0-9a-f]{12}", session.name) is not None), (traffic, True))
         self.assertEqual((Path(options["confdir"]).name, Path(options["allowlist_file"]).name, Path(options["hardump"]).name), ("conf", "allow.json", "raw.har"))
-        self.assertEqual(self.fake.seen["folder"], ["allow.json", "conf", "proxy.log"])                          # no copy of the addon: the proxy loads the plugin's file
+        self.assertEqual(self.fake.seen["folder"], ["allow.json", "conf", "proxy.log"])
+        self.assertIsNone(self.fake.seen["gate"])                                                                    # the real gate lets it start at `observe`: scope, run and origins agree
+        self.assertEqual(self.fake.seen["class"], "observe")                                                       # with the folder really there: only the CA, the builder's allow file, an empty log                          # no copy of the addon: the proxy loads the plugin's file
         self.assertEqual(os.listdir(str(self.tmp)), [])                                                           # and nothing is made in the temporary folder
         for words in (tail[:tail.index("-s") + 1] + [str(self.tmp / "allowlist.py")] + tail[tail.index("-s") + 2:],                    # a copy elsewhere
                       [w.replace(str(session), str(self.tmp)) for w in tail]):                                                       # the files in the temporary folder
-            self.assertEqual(tools.required_class(words), "mutate", words)
-        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)                                  # the real gate: the plugin's form passes at `observe`, a copy of the addon does not
+            self.assertEqual(tools.required_class(words, self.ctx()), "mutate", words)
+        judge = self.judge()                                  # the real gate: the plugin's form passes at `observe`, a copy of the addon does not
         self.assertIsNone(qa_guard._gate(judge, tail, "app:" + APP, "observe")[0])
         copied = tail[:tail.index("-s") + 1] + [str(self.tmp / "allowlist.py")] + tail[tail.index("-s") + 2:]
         self.assertEqual(qa_guard._gate(judge, copied, "app:" + APP, "observe")[0]["reason"], "class-too-low")
         self.assertIsNone(qa_guard._gate(judge, copied, "app:" + APP, "mutate")[0])
+
+    def test_a_project_path_with_a_control_character_is_refused_before_anything_starts(self):          # the one character the guard cannot read as the own capture: a clear stop, never a late class-too-low
+        self.plant_ca()
+        with mock.patch.object(traffic_cmd.Site, "session_dir", lambda site: site.traffic / ("session-%s\n" % site.token)):
+            code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
+        self.assertEqual(code, 4)
+        self.assertIn("control character", err)
+        self.assertEqual((self.fake.spawns(), self.fake.steps()), ([], []))
 
     def test_the_dry_run_shows_the_same_pinned_form(self):
         self.plant_ca()
@@ -590,7 +611,7 @@ class Local(Base):
         self.assertEqual(code, 0, err)
         proxy = json.loads(out)["commands"][0]
         tail = proxy[proxy.index("--") + 1:]
-        self.assertEqual(tools.required_class(tail), "observe", tail)
+        self.assertEqual(tools.required_class(tail, self.ctx()), "observe", tail)
         self.assertIn(str(self.run_dir / "mobile" / "traffic" / "session-"), " ".join(tail))
         self.assertEqual(self.sessions(), [])
 
@@ -830,7 +851,7 @@ class Local(Base):
         self.assertEqual(self.sessions(), [])
 
     def test_capture_through_the_proxy_passes_the_real_gate(self):                      # plan 3 ruling J1
-        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
+        judge = self.judge()
         self.assertEqual(judge.state.status, "ok")
         self.plant_ca()
         code, out, err = self.main("capture", "--run", self.run_id, "--seconds", "30", "--dry-run")
@@ -852,7 +873,7 @@ class Local(Base):
                 self.assertEqual(low["reason"], "class-too-low", argv)                    # the class of the wrapper is the one the gate needs, not more
                 classes += 1
             else:
-                self.assertEqual((cls, tools.required_class(command)), ("observe", "observe"))
+                self.assertEqual((cls, tools.required_class(command, self.ctx())), ("observe", "observe"))
             shown += 1
         self.assertGreaterEqual(shown, 14)
         self.assertGreaterEqual(classes, 10)
@@ -860,7 +881,7 @@ class Local(Base):
     def test_a_scope_whose_app_target_lacks_mutate_is_refused_by_the_gate(self):
         judge_scope = SCOPE.replace("classes: [observe, mutate, active-scan]", "classes: [observe]")
         (self.root / ".deep-qa" / "scope.yml").write_text(judge_scope, encoding="utf-8")
-        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
+        judge = self.judge()
         code, out, _err = self.main("capture", "--run", self.run_id, "--seconds", "30", "--dry-run")
         proxy, reverse = json.loads(out)["commands"][:2]
         self.assertIsNone(qa_guard._gate(judge, proxy[proxy.index("--") + 1:], "app:" + APP, "observe")[0])
@@ -1224,7 +1245,7 @@ class Remote(Base):
         proxy = json.loads(out)["commands"][0]
         self.assertEqual(proxy[proxy.index("--") + 1], "ssh")
         self.assertEqual(self.ssh_calls(), [])
-        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
+        judge = self.judge()
         self.assertIsNone(qa_guard._gate(judge, proxy[proxy.index("--") + 1:], "app:" + APP, "observe")[0])
 
 
@@ -1283,7 +1304,7 @@ class Leased(Base):
         self.assertEqual(self.sessions(), [])
 
     def test_a_capture_on_a_lease_passes_the_real_gate_and_the_guard_sees_no_address(self):          # plan 3 ruling J1
-        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
+        judge = self.judge()
         self.assertEqual(judge.state.status, "ok")
         code, out, err = self.main("capture", "--run", self.run_id, "--seconds", "30", "--dry-run")
         self.assertEqual(code, 0, err)
@@ -1592,6 +1613,77 @@ class ManualWayOut(unittest.TestCase):
         self.assertEqual(order, sorted(order))
         self.assertIn("last", section[order[-1]:])
         self.assertIn('"session-%s"', Path(traffic_cmd.__file__).read_text(encoding="utf-8"))           # the doc's pattern is the code's folder name
+
+
+class SessionFolderIsNeverWalked(unittest.TestCase):
+    """The session folder of a capture (`runs/<run>/mobile/traffic/session-<token>/`) holds the CA key and the raw HAR, bodies and cookies included. No code that walks a run folder may reach it: every walker
+    of the plugin's scripts is listed here with the folder it walks, and a new one fails this test until someone reads it."""
+    # script -> what its walkers start from (never the run folder, never `mobile/` or `mobile/traffic/`)
+    WALKERS = {
+        "qa-guard/scripts/qa_guard.py": "the names of `runs/` (run ids)", "qa-guard/scripts/approvals.py": "the approvals folder", "deep-qa/scripts/state.py": "the names of `runs/` (run ids)",
+        "deep-qa/scripts/doctor.py": "the Android SDK's build-tools", "deep-qa/scripts/cmdkit.py": "the numbered folders of one tool below `<run>/<surface>/<tool>`",
+        "deep-qa/scripts/codify.py": "one flow folder", "deep-qa/scripts/provision.py": "its own staging folder", "deep-qa/scripts/secrets_scrub.py": "the folder a caller names (`scrub_tree`)",
+        "deep-qa/scripts/app_model.py": "a source tree to import", "qa-guard/scripts/tools.py": "the one session folder it judges (`_mitm_session_ok`: names and sizes, no file is opened but `allow.json`)", "security-qa/scripts/static_import.py": "`static/<tool>`", "security-qa/scripts/static_scan.py": "a source tree and `raw/`",
+        "web-qa/scripts/pw_results.py": "the folder of one flow", "web-qa/scripts/pw_project.py": "the web project's specs and results",
+        "mobile-qa/scripts/mobile_results.py": "`mobile/maestro`, `mobile/monkey`, the logcat and the artifacts folders", "mobile-qa/scripts/mobsec_cmd.py": "the output folder of one tool",
+        "mobile-qa/scripts/maestro_cmd.py": "its own copy of a flow folder", "mobile-qa/scripts/build_app.py": "the Android SDK",
+    }
+    SCRUBBED = {"api-qa/scripts/api_cmd.py", "deep-qa/scripts/scanrun.py", "mobile-qa/scripts/mobsec_cmd.py", "mobile-qa/scripts/traffic_cmd.py", "web-qa/scripts/pw_project.py"}
+    TRAFFIC_READERS = {"mobile-qa/scripts/traffic_cmd.py", "mobile-qa/scripts/devstate.py", "deep-qa/scripts/report.py", "qa-guard/scripts/tools.py"}
+
+    def scripts(self):
+        for path in sorted((PLUGIN / "skills").glob("*/scripts/*.py")):
+            yield path.relative_to(PLUGIN / "skills").as_posix(), path.read_text(encoding="utf-8")
+
+    def test_every_walker_of_the_plugin_is_audited_and_none_starts_at_a_run_or_the_traffic_folder(self):
+        walk = re.compile(r"os\.walk\(|\.rglob\(|\.iterdir\(|os\.listdir\(")
+        found = {name for name, text in self.scripts() if walk.search(text)}
+        self.assertEqual(found, set(self.WALKERS), "a new walker of folders: read where it starts, and list it")
+        for name, text in self.scripts():
+            for line in text.splitlines():
+                if walk.search(line) and not line.lstrip().startswith("#"):
+                    self.assertNotRegex(line, r"run_dir\s*[,)]|traffic_dir|FOLDER\b|\"traffic\"", (name, line))
+
+    def test_the_scrubbing_calls_name_a_folder_of_one_tool_and_the_scripts_that_read_traffic_are_known(self):
+        calling = {name for name, text in self.scripts() if "scrub_tree(" in text and "def scrub_tree" not in text}
+        self.assertEqual(calling, self.SCRUBBED)
+        mention = re.compile(r"\"traffic\"|mobile/traffic")
+        self.assertEqual({name for name, text in self.scripts() if mention.search(text)}, self.TRAFFIC_READERS)
+
+    def test_a_planted_session_folder_is_not_opened_by_the_readers_of_a_run(self):
+        """Behavioural: the readers that start at a run's `mobile/` or at the whole run read nothing below `traffic/session-*`."""
+        import subprocess
+        import sys
+        root = make_project(self, {".deep-qa/scope.yml": SCOPE})
+        run_id = state.new_run(root, "standard")
+        session = common.paths.run_dir(root, run_id) / "mobile" / "traffic" / "session-0123456789ab"
+        (session / "conf").mkdir(parents=True)
+        (session / "conf" / "mitmproxy-ca.pem").write_text("DEMO-CA-KEY\n", encoding="utf-8")
+        (session / "raw.har").write_text("DEMO-HAR-BODY\n", encoding="utf-8")
+        code = r"""
+import json, os, sys
+sys.path[:0] = json.loads(sys.argv[1])
+opened = []
+sys.addaudithook(lambda event, args: opened.append(str(args[0])) if event == "open" and "session-0123456789ab" in str(args[0]) else None)
+import report, mobile_results
+from pathlib import Path
+root = Path(sys.argv[2]); run_id = sys.argv[3]
+run_dir = root / ".deep-qa" / "runs" / run_id
+(run_dir / "mobile" / "maestro" / "1").mkdir(parents=True)
+codes = []
+for call in (lambda: report.main(["--root", str(root), "build", "--run", run_id]),
+             lambda: mobile_results.main(["--root", str(root), "candidates", "--run", run_id, "--dir", str(run_dir / "mobile" / "maestro" / "1")])):
+    try:
+        codes.append(call())
+    except BaseException as exc:
+        codes.append(type(exc).__name__)
+print(json.dumps(opened + [codes]))
+"""
+        done = subprocess.run([sys.executable, "-B", "-c", code, json.dumps([str(p) for p in sys.path if p]), str(root), run_id], capture_output=True, text=True, timeout=120)
+        *opened, codes = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(opened, [], done.stderr[-500:])
+        self.assertEqual(codes[0], 0, codes)                                                    # the report was really built over the run that holds the session folder
+        self.assertTrue((common.paths.run_dir(root, run_id) / "report.md").is_file())
 
 
 class Script(unittest.TestCase):

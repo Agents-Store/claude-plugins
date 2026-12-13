@@ -1154,20 +1154,56 @@ class MobileGate(unittest.TestCase):                                            
         return qa_guard._gate(judge, cmd, target, cls)[0]
 
     def test_real_gate_judges_a_mitmdump_listen_host_against_the_draft_loopback_target(self):    # ruling PF-C5: the loopback target is for `mitmdump --listen-host` only
-        judge = self.judge()
+        import state
+        from scope import draft_text
+        root = make_project(self, {".deep-qa/scope.yml": draft_text({"project": "acme-shop", "surfaces": [
+            {"surface": "android", "path": "apps/mobile", "ids": {"android": "com.example.shop"}}]})})
+        run_id = state.new_run(root, "standard")
+        confirm_scope(root, run_id)
+        judge = qa_guard.Judge(root, qa_guard.load_state(root), run_id, None)              # the run's judge: the own capture reads `observe` only inside this run's session folder
         ADDON = str(PLUGIN / "skills/mobile-qa/assets/mitm/allowlist.py")                # the plugin's own addon: any other file called `allowlist.py` is another addon (plan 5 task 1)
+        session = os.path.join(str(root), ".deep-qa", "runs", run_id, "mobile", "traffic", "session-0123456789ab")
+        os.makedirs(os.path.join(session, "conf"))
+        confdir = ["--set", "confdir=" + session + "/conf"]
         self.assertEqual(judge.state.status, "ok")
-        listen = ["mitmdump", "--listen-host", "127.0.0.1", "--listen-port", "8080", "-s", ADDON]
+        listen = ["mitmdump", "--listen-host", "127.0.0.1", "--listen-port", "8080", "-s", ADDON] + confdir
         self.assertIsNone(self.gate(judge, listen, "observe"))
         for host in ("10.0.2.2", "192.0.2.7", "0.0.0.0"):                        # no emulator-host target in the draft, and nothing else on the network
-            self.assertEqual(self.gate(judge, ["mitmdump", "--listen-host", host, "-s", ADDON], "observe")["reason"], "class-too-low", host)    # security review S1: not the own capture
-            refusal = self.gate(judge, ["mitmdump", "--listen-host", host, "-s", ADDON], "mutate")
+            self.assertEqual(self.gate(judge, ["mitmdump", "--listen-host", host, "-s", ADDON] + confdir, "observe")["reason"], "class-too-low", host)    # security review S1: not the own capture
+            refusal = self.gate(judge, ["mitmdump", "--listen-host", host, "-s", ADDON] + confdir, "mutate")
             self.assertEqual((refusal["reason"], refusal["argument"]), ("argv-out-of-scope", host), host)
-        self.assertEqual(self.gate(judge, ["mitmdump", "--listen-host=127.0.0.1", "--scripts=" + ADDON], "observe"), None)
+        self.assertEqual(self.gate(judge, ["mitmdump", "--listen-host=127.0.0.1", "--scripts=" + ADDON] + confdir, "observe"), None)
+        self.assertEqual(self.gate(judge, ["mitmdump", "--listen-host=127.0.0.1", "--scripts=" + ADDON, "--set", "confdir=/tmp/zz/.deep-qa/runs/%s/mobile/traffic/session-0123456789ab/conf" % run_id], "observe")["reason"], "class-too-low")
         refusal = self.gate(judge, listen, "exploit")
         self.assertEqual(refusal["reason"], "class-not-allowed")                  # the loopback target allows observe and mutate only
-        loopback = self.gate(judge, ["mitmdump", "--listen-host", "127.0.0.1", "-s", ADDON], "active-scan", target="127.0.0.1")
+        loopback = self.gate(judge, ["mitmdump", "--listen-host", "127.0.0.1", "-s", ADDON] + confdir, "active-scan", target="127.0.0.1")
         self.assertEqual(loopback["reason"], "class-not-allowed")
+    def test_real_gate_lets_the_own_capture_start_in_a_project_with_an_odd_path(self):         # plan 5 task 1 review: a space, a bracket, an ampersand or an apostrophe in the path
+        import tempfile
+        import state
+        import traffic_cmd
+        from pathlib import Path
+        from scope import draft_text
+        scope = draft_text({"project": "acme-shop", "surfaces": [{"surface": "android", "path": "apps/mobile", "ids": {"android": "com.example.shop"}}]})
+        base = Path(tempfile.mkdtemp(prefix="dq-gate-"))
+        self.addCleanup(__import__("shutil").rmtree, str(base), True)
+        for name in ("My App", "app(1)", "a&b", "it's", "x;y $z"):
+            root = base / name
+            (root / ".deep-qa").mkdir(parents=True)
+            (root / ".deep-qa" / "scope.yml").write_text(scope, encoding="utf-8")
+            run_id = state.new_run(root, "standard")
+            confirm_scope(root, run_id)
+            judge = qa_guard.Judge(root, qa_guard.load_state(root), run_id, None)
+            site = traffic_cmd.Site.__new__(traffic_cmd.Site)
+            site.remote, site.token, site.traffic = False, "0123456789ab", paths.run_dir(root, run_id) / "mobile" / "traffic"
+            site.local_dir = site.session_dir()
+            (site.session_dir() / "conf").mkdir(parents=True)
+            words = traffic_cmd.Site.proxy_words(site, "bin/mitmdump", 41234)
+            self.assertIsNone(self.gate(judge, words, "observe"), name)
+            self.assertIsNone(self.gate(judge, words, "mutate"), name)
+            site.token = "ffffffffffff"
+            site.local_dir = site.session_dir()                                              # a folder the builder never made, in the same run: still the run's own shape
+            self.assertIsNone(self.gate(judge, traffic_cmd.Site.proxy_words(site, "bin/mitmdump", 41234), "observe"), name)
 
     def test_real_gate_refuses_replay_another_addon_and_a_paid_create_at_observe(self):       # security review S1 and S2
         judge = self.judge()

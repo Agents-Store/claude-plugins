@@ -230,7 +230,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 115)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 118)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -1837,12 +1837,34 @@ class PaidMachines(unittest.TestCase):                                          
                         "bash <<'EOF'\necho hi\nnsc create\nEOF", "echo nsc create | env -i sh", "echo nsc create | tee x | sh", "echo nsc | cat | sh -c 'x'; echo nsc create | sh",
                         "echo scw instance server create | sh", "printf 'scw elastic-metal server create' | sh", "echo 'X=nsc; $X create' | sh", "echo '$(nsc create)' | sh", "echo 'X=nsc create' | sh",
                         "printf 'curl -X POST https://api.scaleway.com/x' | " + SH, "echo curl -d x https://api.scaleway.com/x | " + SH, "printf 'wget --post-data=a https://api.scaleway.com/x' | " + SH,
-                        "cat <<EOF\nnsc create\nEOF", "cat <<EOF\ncurl -X POST https://api.scaleway.com/x\nEOF", "echo nsc create | csh", "echo nsc create | python3", "echo nsc create | sudo -n sh"):
+                        "cat <<'EOF' | sh\nnsc create\nEOF", "cat <<EOF | bash\nscw instance server create\nEOF", "cat <<EOF | sh\ncurl -X POST https://api.scaleway.com/x\nEOF",
+                        "cat <<EOF > f.md\n`nsc create`\nEOF", "git commit -m \"$(cat <<EOF\nrun `nsc create`\nEOF\n)\"",           # an unquoted delimiter: the shell runs the substitution
+                        "echo nsc create | csh", "echo nsc create | python3", "echo nsc create | sudo -n sh"):
             self.assertTrue(self.asks_paid(command), command)
         for command in ("printf 'nsc list' | sh", "echo nsc | sh", "echo create | sh", "echo nsc create | cat", "echo nsc create | tee out.txt", "printf 'nsc create' > cmd.txt",
                         "echo hi | sh", "cat <<EOF\nthe nsc tool is paid\nEOF", "cat <<EOF\nRun nsc create to rent\nEOF", "printf 'curl https://api.scaleway.com/x' | " + SH,
-                        "printf 'curl -XGET https://api.scaleway.com/x' | " + SH, "echo 'curl -d x https://example.com' | " + SH, "cat <<EOF\ncurl -X POST https://example.com/x\nEOF"):
+                        "printf 'curl -XGET https://api.scaleway.com/x' | " + SH, "echo 'curl -d x https://example.com' | " + SH, "cat <<EOF\ncurl -X POST https://example.com/x\nEOF",
+                        "cat <<EOF | sh\nRun nsc create to rent\nEOF", "cat <<EOF\nnsc create\nEOF", "cat <<EOF\ncurl -X POST https://api.scaleway.com/x\nEOF"):             # a text for a file or for `cat` is not read as commands
             self.assertIsNone(self.decide(command), command)
+
+    TEXT_BODIES = ("git commit -m \"$(cat <<'EOF'\n- the paid reader reads `nsc create` text\nEOF\n)\"", "git commit -m \"$(cat <<'EOF'\nask before `nsc create` and `nsc run`\nEOF\n)\"",
+                   "git commit -m \"$(cat <<'EOF'\nnsc create is now asked about\nEOF\n)\"", "gh pr create --title t --body \"$(cat <<'EOF'\n## Summary\n- the hook asks before `nsc create` and `scw instance server create`\nEOF\n)\"",
+                   "cat <<EOF > notes.md\nWe don't run nsc create unless asked.\nEOF", "cat > f.md <<'EOF'\nnsc run is paid\nEOF")
+
+    def test_a_commit_body_or_a_note_that_names_nsc_create_is_text_and_stays_silent(self):         # the paid reader must not over-ask on ordinary prose
+        for command in self.TEXT_BODIES:
+            self.assertIsNone(self.decide(command), command)
+            self.assertIsNone(self.decide(command, os.getcwd()), command)
+
+    def test_the_same_bodies_fed_to_a_shell_ask(self):                                         # their shell-fed twins: the body is the shell's script
+        for command in self.TEXT_BODIES:
+            head, _, rest = command.partition("<<")
+            body = command.split("\n", 1)[1].rsplit("\nEOF", 1)[0]
+            line = [l for l in body.split("\n") if "nsc" in l][0].lstrip("- ")
+            twin = "cat <<'EOF' | sh\n" + (line if line.startswith(("nsc ", "scw ")) else "nsc create") + "\nEOF"
+            self.assertTrue(self.asks_paid(twin), twin)
+        for twin in ("bash <<'EOF'\nnsc create\nEOF", "sh <<EOF\nnsc run is paid\nEOF", "cat <<EOF | bash\nnsc run is paid\nEOF", "sh <<< 'nsc create'", "cat <<'EOF' | sh -s\nscw instance server create\nEOF"):
+            self.assertTrue(self.asks_paid(twin), twin)
 
     def test_scw_create_in_a_shell_body_asks_like_lease_create(self):            # the paid reader and the consent reader see the same bodies
         for paid, consent in (("nsc create", "python3 lease.py create --run R --yes"), ("scw elastic-metal server create zone=fr-par-2", "python3 lease.py create --run R --yes"),
@@ -2334,10 +2356,16 @@ class PaidReaderTime(unittest.TestCase):                                        
             "many paid commands": "nsc list; " * (size // 10),
             "many create commands": "nsc create; " * (size // 12),
             "pipe chain into a shell": "echo nsc | " * (size // 11 - 4) + "sh",
+            "a chain of shells": "echo nsc list | " + "sh | " * (size // 5 - 4) + "sh",
+            "a chain of heredoc owners": "cat <<EOF | " * 3 + "sh\nnsc list\nEOF" + "\nEOF" * 2,
             "many pipes into a shell": "echo nsc list | sh; " * (size // 19),
             "one long text into a shell": "printf '" + "nsc list; " * (size // 10 - 4) + "' | sh",
             "escapes into a shell": "printf '" + "ns\\x63 list " * (size // 11 - 4) + "' | sh",
             "heredoc of many paid lines": "cat <<EOF\n" + "nsc list\n" * (size // 9 - 4) + "EOF",
+            "fed heredoc of many paid lines": "cat <<EOF | sh\n" + "nsc list\n" * (size // 9 - 4) + "EOF",
+            "fed heredoc of many http lines": "cat <<EOF | sh\n" + "curl https://api.scaleway.com/x\n" * (size // 33 - 4) + "EOF",
+            "fed heredoc of prose lines": "cat <<EOF | sh\n" + "Run nsc create to rent a machine.\n" * (size // 35 - 4) + "EOF",
+            "commit body of prose": "git commit -m \"$(cat <<'EOF'\n" + "- the hook asks before `nsc create`\n" * (size // 36 - 4) + "EOF\n)\"",
             "heredoc of many http lines": "cat <<EOF\n" + "curl https://api.scaleway.com/x\n" * (size // 33 - 4) + "EOF",
             "heredoc of prose lines": "cat <<EOF\n" + "Run nsc create to rent a machine.\n" * (size // 35 - 4) + "EOF",
             "many http words": "curl " + "-X GET " * (size // 7 - 4) + "https://api.scaleway.com/x",

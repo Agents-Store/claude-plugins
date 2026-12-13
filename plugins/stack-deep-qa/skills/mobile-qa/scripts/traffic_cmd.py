@@ -772,6 +772,8 @@ class Session:
         site = self.site
         mitmdump = site.mitmdump_path()
         site.preflight()
+        if re.search(r"[\x00-\x1f\x7f]", str(site.session_dir())):
+            raise Stop(4, "the path of this project holds a control character (a line break, a tab): the guard cannot read the proxy's command line as the plugin's own capture; move the project to a path without one")
         private_folder(c.run_dir, FOLDER)
         self._mark()
         site.make()

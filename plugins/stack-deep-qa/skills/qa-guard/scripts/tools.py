@@ -23,9 +23,11 @@ as a shell, so the guard refuses it as a shell wrapper instead of waving it thro
 from __future__ import annotations
 
 import functools
+import json
 import os
 import re
 import shutil
+import stat
 import sys
 from typing import Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Tuple
 
@@ -815,7 +817,7 @@ def string_commands(word: str) -> List[List[str]]:
     return commands
 
 
-def _string_classes(word: str, remote: bool = False) -> set:
+def _string_classes(word: str, remote: bool = False, context: Optional[MitmContext] = None) -> set:
     """The classes of the tools a string argument names: a distinctive name anywhere, `adb` by its subcommand, and every command of the string (`string_commands`, wrappers
     looked through) that is a table tool, an ambiguous name and `emulator` included. Linear: each piece is read in one segment."""
     found: set = set()
@@ -828,7 +830,7 @@ def _string_classes(word: str, remote: bool = False) -> set:
         return found
     found.update(_tool_classes(pieces, "adb", adb_class))
     found.update(_tool_classes(pieces, "xcrun", xcrun_class))
-    found.update(_mitm_string_classes(word, remote))
+    found.update(_mitm_string_classes(word, remote, context))
     for segment in string_commands(word):
         names = command_names(segment)
         for name in names:                       # an ambiguous name inside a string is prose (`echo cats and dogs`), except `emulator`, whose flags decide the class
@@ -1075,11 +1077,16 @@ def emulator_class(words: Sequence[str]) -> str:
 # Two places are pinned, because an addon is Python that mitmdump runs and a folder named by an option is a place it reads from and writes to (plan 5 task 1, N1):
 #   - the addon is a file whose real path is `skills/mobile-qa/assets/mitm/allowlist.py` under this plugin's root, found by `_PLUGIN_ROOT` as `_is_plugin_script` finds an importer
 #     (an absolute word only: a relative name has no folder to be read from here); a file of the same name anywhere else is another addon;
-#   - `confdir`, `allowlist_file` and `hardump` name a file of one session folder of the run, `<...>/.deep-qa/runs/<run id>/mobile/traffic/session-<12 hex>/{conf,allow.json,raw.har}`
-#     (what `traffic_cmd.py` makes), all three in the same folder.
+#   - `confdir`, `allowlist_file` and `hardump` name `conf`, `allow.json` and `raw.har` of one session folder of the run, `<root>/.deep-qa/runs/<run id>/mobile/traffic/session-<12 hex>/`
+#     (what `traffic_cmd.py` makes), all in the same folder, and the form is read only when the caller says which project and which run it judges (`MitmContext`: the gate of
+#     `qa_guard.py run` has both; the hook has no run and reads the form as `mutate`). A shape of text is not enough, because an agent can make such a folder anywhere: the folder's real
+#     path must be exactly that of the context, it must be a real folder and not a link, `conf` must hold only mitmproxy's own CA files (a `config.yaml` there could name an addon of its own),
+#     `allow.json` must be a document of the builder's shape that lists nothing but origins of the scope, and `raw.har` must not exist yet. `confdir` is required: without it mitmproxy reads
+#     the user's own configuration folder.
 # The one form that differs is the capture on a host, which `traffic_cmd.py` starts with one `ssh` call: there the addon and the three files sit in the same folder of the host's
 # home, `$HOME/.cache/deep-qa/traffic-<12 hex>/{allowlist.py,conf,allow.json,raw.har}`, and the `$HOME` form is read only in a command of `ssh` (`remote`): a path of the host says
-# nothing about this machine's files, and on this machine `$` is a substitution.
+# nothing about this machine's files, and on this machine `$` is a substitution. Words of an argv that nothing splits again (the guard's `run -- COMMAND`) may hold any character
+# but a control character: a project folder called `My App` or `it's` is a path like another. Words cut out of a string (the hook's text, an `ssh` script) keep the strict reading.
 MITM_PROGRAMS = ("mitmproxy", "mitmdump", "mitmweb")
 MITM_LOOPBACK = "127.0.0.1"
 MITM_ADDON = "allowlist.py"
@@ -1095,6 +1102,19 @@ _MITM_RUN_ID_RE = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}", re.ASCII)        
 _MITM_SESSION_RE = re.compile(r"session-[0-9a-f]{12}", re.ASCII)
 _MITM_REMOTE_RE = re.compile(r"HOME/\.cache/deep-qa/traffic-([0-9a-f]{12})/(allowlist\.py|conf|allow\.json|raw\.har)", re.ASCII)
 _MITM_META = re.compile(r"[;|&<>$`()\n\r\\'\"]")
+_MITM_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MITM_CA_FILES = frozenset(("mitmproxy-ca.pem", "mitmproxy-ca-cert.pem", "mitmproxy-ca-cert.cer", "mitmproxy-ca-cert.p12", "mitmproxy-dhparam.pem"))     # what mitmproxy keeps in its configuration folder
+_MITM_SESSION_ENTRIES = frozenset(("conf", "allow.json", "proxy.log"))              # what `traffic_cmd.Site` makes in a session folder on this machine, before the proxy starts
+_MITM_ALLOW_SCHEMA = "deep-qa/proxy-allowlist@1"
+_MITM_ALLOW_MAX_BYTES = 256 * 1024
+_MITM_ALLOW_MAX_ENTRIES = 1000
+
+
+class MitmContext(NamedTuple):
+    """Which project and which run a command is judged for: the root of the project, the run id, and the origins `(host, port)` that the scope lists (`allowed`; None: not checked)."""
+    root: str
+    run_id: str
+    allowed: Optional[FrozenSet[Tuple[str, int]]] = None
 
 
 _MITM_MODULES = {"mitmproxy.tools.dump": "mitmdump", "mitmproxy.tools.web": "mitmweb", "mitmproxy.tools.console": "mitmproxy", "mitmproxy.tools.main": "mitmproxy", "mitmproxy.tools": "mitmproxy"}
@@ -1114,7 +1134,7 @@ _MITM_PIECES_RE = re.compile(r"[^\s;|&<>`()\\]+|[;|&<>`()\\\n]")      # as `_PIE
 _MITM_HOME_RE = re.compile(r"\$(?:HOME\b|\{HOME\})")                   # the one expansion the plugin's own remote capture holds; any other `$` is a substitution
 
 
-def _mitm_string_classes(word: str, remote: bool = False) -> set:
+def _mitm_string_classes(word: str, remote: bool = False, context: Optional["MitmContext"] = None) -> set:
     """The classes of the mitmproxy-family commands inside a string argument (`ssh host "export X=1; exec timeout 9 mitmdump ..."`): the string with its quote marks dropped is cut into pieces,
     and each program of the family (`mitm_program`) is read from the words after it up to the next `;`, `|`, `&` or line break. A command that has an `ssh` word before the program (or
     `remote`, when the string is an argument of an `ssh` command) is a command of a host. Linear."""
@@ -1134,14 +1154,17 @@ def _mitm_string_classes(word: str, remote: bool = False) -> set:
             if later in (";", "|", "&", "\n"):
                 break
             rest.append(later)
-        found.add(mitm_class(program, rest, remote or ssh))
+        found.add(mitm_class(program, rest, remote or ssh, context, split=True))
     return found
 
 
-def _mitm_session_file(value: str, name: str) -> Optional[str]:
+def _mitm_session_file(value: str, name: str, split: bool) -> Optional[str]:
     """The session folder (the path without its last component) when `value` is `<anything>/.deep-qa/runs/<run id>/mobile/traffic/session-<12 hex>/<name>`: absolute, no empty, `.` or `..`
-    component and no white space or `=`; None otherwise. The file `traffic_cmd.py` names for a capture on this machine is in such a folder of the run, and nowhere else."""
-    if not value.startswith("/") or len(value) > _MAX_PATH_WORD or "=" in value or any(char.isspace() for char in value):
+    component and no control character (and, for a word cut out of a string, `split`, no white space or `=`); None otherwise. The shape only: `_mitm_session_ok` says whether the folder is the
+    run's own."""
+    if not value.startswith("/") or len(value) > _MAX_PATH_WORD or _MITM_CONTROL_RE.search(value) is not None:
+        return None
+    if split and (re.search(r"\s", value) is not None or "=" in value):
         return None
     parts = value.split("/")[1:]
     if len(parts) < 7 or any(part in ("", ".", "..") for part in parts):
@@ -1150,6 +1173,72 @@ def _mitm_session_file(value: str, name: str) -> Optional[str]:
     if (state, runs, mobile, traffic, last) != (".deep-qa", "runs", "mobile", "traffic", name) or _MITM_RUN_ID_RE.fullmatch(run) is None or _MITM_SESSION_RE.fullmatch(session) is None:
         return None
     return value[:-len(name) - 1]
+
+
+def _mitm_regular(path: str) -> Optional[int]:
+    """The size of `path` when it is a regular file and no link, else None."""
+    info = os.lstat(path)
+    return info.st_size if stat.S_ISREG(info.st_mode) else None
+
+
+def _mitm_allow_ok(path: str, allowed: Optional[FrozenSet[Tuple[str, int]]]) -> bool:
+    """Whether `allow.json` is a document of the builder's shape (`traffic_cmd`: the schema and a list of `[host, port]` pairs, at most 1000) and, when the scope's origins are known, lists
+    nothing else than those: a file an agent wrote lists what the agent wants."""
+    size = _mitm_regular(path)
+    if size is None or size > _MITM_ALLOW_MAX_BYTES:
+        return False
+    with open(path, "rb") as handle:
+        try:
+            document = json.loads(handle.read(_MITM_ALLOW_MAX_BYTES + 1).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return False
+    if not isinstance(document, dict) or set(document) != {"schema", "allow"} or document["schema"] != _MITM_ALLOW_SCHEMA:
+        return False
+    pairs = document["allow"]
+    if not isinstance(pairs, list) or len(pairs) > _MITM_ALLOW_MAX_ENTRIES:
+        return False
+    for entry in pairs:
+        if not (isinstance(entry, list) and len(entry) == 2 and isinstance(entry[0], str) and isinstance(entry[1], int) and not isinstance(entry[1], bool)):
+            return False
+        if allowed is not None and (entry[0].strip().lower().strip("[]").rstrip("."), entry[1]) not in allowed:
+            return False
+    return True
+
+
+def _mitm_session_ok(folder: str, context: Optional[MitmContext]) -> bool:
+    """Whether `folder` is the session folder of this project and this run: its real path is `<root>/.deep-qa/runs/<run id>/mobile/traffic/session-<12 hex>` (so no link anywhere in it),
+    and, once it exists (a dry run shows the path before the folder is made), it is a real folder that holds only `conf`, `allow.json` and `proxy.log`; `conf` holds only mitmproxy's
+    own CA files, `allow.json` is the builder's document (`_mitm_allow_ok`), and there is no `raw.har` yet. False without a context."""
+    if context is None or _MITM_RUN_ID_RE.fullmatch(context.run_id) is None:
+        return False
+    name = os.path.basename(folder)
+    if _MITM_SESSION_RE.fullmatch(name) is None:
+        return False
+    try:
+        expected = os.path.join(os.path.realpath(context.root), ".deep-qa", "runs", context.run_id, "mobile", "traffic", name)
+        if os.path.realpath(folder) != expected:
+            return False
+        try:
+            info = os.lstat(folder)
+        except FileNotFoundError:
+            return True
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        names = sorted(os.listdir(folder))[:_MITM_ALLOW_MAX_ENTRIES + 1]
+        if not set(names) <= _MITM_SESSION_ENTRIES:
+            return False
+        if "conf" in names:
+            conf = os.path.join(folder, "conf")
+            if not stat.S_ISDIR(os.lstat(conf).st_mode):
+                return False
+            inside = os.listdir(conf)
+            if len(inside) > 32 or not set(inside) <= _MITM_CA_FILES or any(_mitm_regular(os.path.join(conf, entry)) is None for entry in inside):
+                return False
+        if "proxy.log" in names and _mitm_regular(os.path.join(folder, "proxy.log")) is None:
+            return False
+        return "allow.json" not in names or _mitm_allow_ok(os.path.join(folder, "allow.json"), context.allowed)
+    except OSError:
+        return False
 
 
 @functools.lru_cache(maxsize=256)
@@ -1172,32 +1261,34 @@ def _mitm_host_file(value: str, name: str) -> Optional[str]:
     return value[:-len(name) - 1]
 
 
-def mitm_class(name: str, words: Sequence[str], remote: bool = False) -> str:
+def mitm_class(name: str, words: Sequence[str], remote: bool = False, context: Optional[MitmContext] = None, split: bool = False) -> str:
     """The least class of a `mitmproxy`, `mitmdump` or `mitmweb` command (`name`), from the words after it: `observe` for the options that print and exit alone, and for the one
-    capture form of the plugin (`mitmdump` only): `--listen-host 127.0.0.1` (also `=`), `--listen-port N`, `--set KEY=VALUE` with a key of `_MITM_PLAIN_KEYS` and a value that fits it
-    or one of `confdir`, `allowlist_file` and `hardump` naming its file in one session folder of the run (`_mitm_session_file`), and `-s`/`--scripts` naming the plugin's own
-    `allowlist.py` by its real path (`_mitm_own_addon`; once), with the host and the addon both present. With `remote` (the command is run by `ssh`) the paths are the host's: the
-    four files of one `$HOME/.cache/deep-qa/traffic-<12 hex>` folder, and no path of this machine reads. Every other word is `mutate`: a replay flag, another addon, `--mode`,
-    another listen host, an unlisted option, a filter or any other word, a shell metacharacter, and any use of `mitmweb` or `mitmproxy` besides the printing options. Linear."""
+    capture form of the plugin (`mitmdump` only): `--listen-host 127.0.0.1` (also `=`), `--listen-port N`, `--set confdir=` (required), `allowlist_file=` and `hardump=` naming `conf`,
+    `allow.json` and `raw.har` of the run's own session folder (`_mitm_session_ok`: needs `context`), `--set` of `stream_large_bodies` and `flow_detail` with a value that fits, and
+    `-s`/`--scripts` (once) naming the plugin's own `allowlist.py` by its real path (`_mitm_own_addon`), with the host and the addon both present. With `remote` (the command is run by
+    `ssh`) the paths are the host's: the files of one `$HOME/.cache/deep-qa/traffic-<12 hex>` folder, and no path of this machine reads. `split` says that the words were cut out of a
+    string and may have been split again by a shell (the strict reading of characters); an argv word is read as it is. Every other word is `mutate`: a replay flag, another addon,
+    `--mode`, another listen host, an unlisted option, a filter or any other word, and any use of `mitmweb` or `mitmproxy` besides the printing options. Linear."""
     args = [str(word) for word in words]
     if args and all(word in _MITM_PRINT for word in args):
         return "observe"
     if name != "mitmdump" or not args:
         return "mutate"                                          # no argument starts a proxy on every interface; the interfaces of the other two edit and replay flows
-    host = addon = False
+    split = split or remote
+    host = addon = have_conf = False
     folders: set = set()                                         # the folder of every file that a path option or the host's addon names: one folder, or none
     i = 0
     while i < len(args):
         word = args[i]
         if remote:
             word = _MITM_HOME_RE.sub("HOME", word)
-        if _MITM_META.search(word):
+        if split and _MITM_META.search(word):
             return "mutate"
         option, equals, glued = word.partition("=") if word.startswith("--") else (word, "", "")
         value: Optional[str] = glued if equals else (args[i + 1] if i + 1 < len(args) else None)
         if value is not None and remote:
             value = _MITM_HOME_RE.sub("HOME", value)
-        if value is not None and _MITM_META.search(value):
+        if value is not None and split and _MITM_META.search(value):
             return "mutate"
         step = 1 if equals else 2
         if option == "--listen-host":
@@ -1214,10 +1305,11 @@ def mitm_class(name: str, words: Sequence[str], remote: bool = False) -> str:
             if not setting_equals:
                 return "mutate"
             if key in _MITM_FILE_KEYS:
-                folder = _mitm_host_file(setting, _MITM_FILE_KEYS[key]) if remote else _mitm_session_file(setting, _MITM_FILE_KEYS[key])
+                folder = _mitm_host_file(setting, _MITM_FILE_KEYS[key]) if remote else _mitm_session_file(setting, _MITM_FILE_KEYS[key], split)
                 if folder is None:
                     return "mutate"
                 folders.add(folder)
+                have_conf = have_conf or key == "confdir"
             else:
                 pattern = _MITM_PLAIN_KEYS.get(key)
                 if pattern is None or pattern.fullmatch(setting) is None:
@@ -1236,7 +1328,11 @@ def mitm_class(name: str, words: Sequence[str], remote: bool = False) -> str:
         else:
             return "mutate"
         i += step
-    return "observe" if host and addon and len(folders) <= 1 else "mutate"
+    if not (host and addon and have_conf and len(folders) <= 1):
+        return "mutate"
+    if not remote and not all(_mitm_session_ok(folder, context) for folder in folders):
+        return "mutate"
+    return "observe"
 
 
 # The CLIs that rent a paid machine. Only `lease.py` creates one; `nsc create`, `nsc run`, `nsc cluster create` and `scw ... server create` (a `create` or `run` word anywhere after the program, which
@@ -1305,7 +1401,7 @@ def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = 
     return [read(items[index + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, index in enumerate(at)]
 
 
-def required_class(argv: Sequence[str]) -> Optional[str]:
+def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -> Optional[str]:
     """The least action class that `argv` needs, or None when no known scanner is named on it.
 
     The strictest class over the names at command position (`command_names`) and every other word, or
@@ -1325,7 +1421,7 @@ def required_class(argv: Sequence[str]) -> Optional[str]:
         found.update(cls for cls in _tool_classes(words, program, paid_cli_class, data) if cls is not None)
     ssh = "ssh" in command_names(words)                                         # the capture on a host is one `ssh` command: only there are the host's paths (`$HOME/...`) read
     for program in MITM_PROGRAMS:                                              # replay, another addon, `--mode` and the interfaces are `mutate`; only the plugin's own capture reads
-        found.update(_tool_classes(words, program, lambda rest, program=program: mitm_class(program, rest, ssh), data))
+        found.update(_tool_classes(words, program, lambda rest, program=program: mitm_class(program, rest, ssh, context), data))
     for index, word in enumerate(words):
         if index in data:
             continue
@@ -1337,7 +1433,7 @@ def required_class(argv: Sequence[str]) -> Optional[str]:
             if cls is not None:
                 found.add(cls)
         else:
-            found.update(_string_classes(word, ssh))        # `true;'adb' shell pm clear x`, `ssh host "emulator -wipe-data"`: the tools a string names
+            found.update(_string_classes(word, ssh, context))        # `true;'adb' shell pm clear x`, `ssh host "emulator -wipe-data"`: the tools a string names
     if not found:
         return None
     if "load" in found and len(found) > 1:

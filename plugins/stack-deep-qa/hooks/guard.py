@@ -1339,16 +1339,16 @@ def _mentions_paid(text: str) -> bool:
 
 
 def _body_has_paid_line(body: str, budget: List[int]) -> bool:
-    """Whether a line of a heredoc text body (a text that no shell is known to run) is a command that rents a paid machine: each line that names a paid CLI or an HTTP client is read
-    as a command line, as `_body_has_consent_line` reads a consent command. Each line read is charged, so that many lines cost the budget and not the clock."""
+    """Whether a line of a heredoc body that a pipe feeds to a shell (`cat <<EOF | sh`) is a command whose program is a paid CLI with a paid verb, or an HTTP client that writes to a paid API: each
+    line that names one is read as a command line. A body that goes to a file, to `cat` or to a commit message is text and is never read here (its substitutions, when the delimiter is not quoted, are
+    read as commands by the tokenizer). Each line read is charged, so that many lines cost the budget and not the clock."""
     _charge(budget, len(body))
     if not _mentions_paid(body):
         return False
     for line in body.split("\n"):
         if _mentions_paid(line):
             _charge(budget, len(line) + 64)
-            scan = _scan(line, False)
-            if scan.paid_line or any(_paid_command(peel) for peel in scan.peels):
+            if any(_paid_command(peel) for peel in _scan(line, False).peels):
                 return True
     return False
 
@@ -1516,17 +1516,23 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                     queue.append(("words", child, depth + 1))
                 for string in peel.strings:
                     queue.append(("text", string, depth + 1))
+            fed_ids: set = set()                               # the segments whose heredoc body reaches a shell: a pipe feeds it, or the segment is itself the reader
             for words in found:                                # a here-string is a body that follows its `<<<`
                 for index in range(len(words) - 1):
                     if words[index] == "<<<" and isinstance(words[index + 1], str) and stdin_script(words):
                         bodies.append((words[index + 1], words))
+                        fed_ids.add(id(words))
             chain_scanner = chain_consent = chain_dev = False  # what the pipeline to the left of a `|` names (linear: one pass)
             chain_paid = _PaidText()
+            chain_ids: List[int] = []
             for words in found:                                # a stdin-reading shell or python at the end of a pipe
                 if not isinstance(words, _Piped):
                     chain_scanner = chain_consent = chain_dev = False
                     chain_paid = _PaidText()
+                    chain_ids = []
                 elif stdin_script(words):
+                    fed_ids.update(chain_ids)                  # only the segments added since the last reader: a long chain of readers stays linear
+                    chain_ids = []
                     result.scanner_line = result.scanner_line or chain_scanner
                     result.consent_line = result.consent_line or chain_consent
                     result.dev_line = result.dev_line or chain_dev
@@ -1535,6 +1541,7 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                 # parsed command are never what decides it; only this pipeline-to-shell check and the unreadable texts read them as text)
                 _charge(budget, len(words) + 1)
                 chain_paid.feed(words)
+                chain_ids.append(id(words))
                 for word in words:
                     chain_scanner = chain_scanner or _mentions_scanner(word)
                     chain_dev = chain_dev or _mentions_dev_tool(word)
@@ -1561,7 +1568,7 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                         result.scanner_line = True
                     if not result.consent_line and _body_has_consent_line(body, budget):
                         result.consent_line = True
-                    if not result.paid_line and _body_has_paid_line(body, budget):
+                    if not result.paid_line and id(owner) in fed_ids and _body_has_paid_line(body, budget):
                         result.paid_line = True
     except _Budget:
         result.unreadable.append(command)
