@@ -1206,7 +1206,7 @@ def _guarded_command(p: _Peel) -> Optional[List[str]]:
 def _consent_command(p: _Peel, depth: int = 0) -> bool:
     """Whether a segment is `python SCRIPT [--root DIR] SUBCOMMAND ...` with `--yes` as a word of its own.
 
-    SCRIPT is a key of `CONSENT` (or a module of that name: `python -m codify`) and SUBCOMMAND is its value (ruling T15-d2):
+    SCRIPT is a key of `CONSENT` (or a module of that name: `python -m codify`) and SUBCOMMAND is its value:
     the first word after the script once its `--root VALUE` or `--root=VALUE` is skipped. `--yes` counts as one whole argument
     after quote removal. The command a guarded run wraps (`qa_guard.py run ... -- COMMAND`) is read the same way: the guard
     runs the command, so the consent it carries is as real as when typed alone.
@@ -1389,7 +1389,7 @@ def _container_reads_stdin(peel: _Peel, budget: List[int], shells_only: bool) ->
 
 def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
     """Read `command`. With `net`, a text the tokenizer stops on (an unclosed quote, group or trailing backslash) is
-    also read line by line like a heredoc text body, comments ignored: a line that starts with a scanner asks (ruling T4-r6)."""
+    also read line by line like a heredoc text body, comments ignored: a line that starts with a scanner asks."""
     result = _Scan()
     budget = [8 * len(command) + 4096]
     queue: Deque[Tuple[str, object, int]] = deque([("text", command, 0)])

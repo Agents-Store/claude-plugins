@@ -1,7 +1,7 @@
 # The Android emulator of a run
 
-`device.py` (`scripts/device.py`) is the only thing that starts, reaches and stops the emulator. This page says what it runs and which
-facts wait for the first live run (Task 14 of plan 4); every line marked UNVERIFIED is documented behaviour that no run has proved yet,
+`device.py` (`scripts/device.py`) is the only thing that starts, reaches and stops the emulator. This page says what it runs, which
+facts the live run of 2026-12-12 settled (the section at the end) and which it did not; every line marked UNVERIFIED is documented behaviour that no run has proved yet,
 and the code carries a named fallback for it.
 
 ## One device, one serial
@@ -80,7 +80,7 @@ Maestro's own documentation lists Android API 29, 30, 31, 33 and 34 as supported
 also on API 34 in the second), so the default stays 35; but **it was not steady**, see "What the live run showed": the device went offline under Maestro in the first runs after a first boot, and the
 cause is not known. The API 34 image was not tried as a cure for it (it ran one flow, once).
 
-## What the first live run settled (Task 14, 2026-12-12)
+## What the first live run settled (2026-12-12)
 
 One Elastic Metal machine (`EM-B112X-SSD`, six cores or more, Ubuntu 24.04, `fr-par-2`), the pinned SDK installed by `provision.py` there, a cold boot of the API 35 image in about 50
 seconds (`device.py up` about 90 seconds end to end), the demo apps of `tests/live/android_targets.json`. The recordings are under `tests/fixtures/*/live/`.

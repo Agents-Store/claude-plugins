@@ -520,6 +520,10 @@ class Flows(Base):
         self.assertLessEqual(len(refused), 2, refused)                                        # the others are judged and marked
         self.assertFalse(self.check(flow_docs(commands=[{"tapOn": "Sign in"}, {"assertVisible": "Welcome"}, {"launchApp": {"appId": APP, "clearState": True}}])))
 
+    def test_the_device_lost_hint_says_to_install_the_app_again_after_down_and_up(self):             # final fix wave E
+        self.assertIn("maestro_cmd.py install", maestro_cmd.LOST_HINT)
+        self.assertIn("device.py down then up", maestro_cmd.LOST_HINT)
+
     def test_a_flow_of_too_many_commands_or_too_deep_is_refused(self):
         with self.assertRaises(Refused):
             self.check(flow_docs(commands=["back"] * (maestro_cmd.MAX_COMMANDS + 1)))

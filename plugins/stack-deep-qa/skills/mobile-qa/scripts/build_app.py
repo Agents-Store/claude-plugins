@@ -95,7 +95,7 @@ SHORT_TIMEOUT_S = 60.0
 FETCH_TIMEOUT_S = 600.0
 APK_LIMIT = 1 << 30
 LOG_TAIL_BYTES = 3000
-LOG_ERROR_LINES = 20                     # a failed step also shows the lines of its log that name an error: the tail alone can end in notes (live run, Task 16)
+LOG_ERROR_LINES = 20                     # a failed step also shows the lines of its log that name an error: the tail alone can end in notes (live run of 2026-12-12)
 
 PASS_THROUGH = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GRADLE_USER_HOME")
 GRADLE_PROPERTY = "android.builder.sdkDownload"
@@ -1159,7 +1159,7 @@ IOS_RESULT_FILE = "ios-build.json"
 IPA_FILE = "app.ipa"
 IOS_TIMEOUTS = {"npm ci": 1200.0, "expo prebuild": 600.0, "pod install": 1800.0, "xcodebuild": 3600.0, "flutter build ios": 3600.0}
 IOS_DERIVED = "deepqa-derived"                                   # `-derivedDataPath`, relative to the folder `xcodebuild` runs in
-JS_FRAMEWORKS = ("expo", "react-native")                                      # their Debug build loads its JavaScript from a Metro server: a simulator on a Mac that has none shows a red "No script URL provided" screen (live run, Task 16)
+JS_FRAMEWORKS = ("expo", "react-native")                                      # their Debug build loads its JavaScript from a Metro server: a simulator on a Mac that has none shows a red "No script URL provided" screen (live run of 2026-12-12)
 FLUTTER_PRODUCTS = "build/ios/iphonesimulator"
 IOS_ENV = {"CI": "1", "EXPO_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1", "COCOAPODS_DISABLE_STATS": "true", "LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}
 MAC_PATH = ":".join("/" + "/".join(parts) for parts in (("opt", "homebrew", "bin"), ("opt", "homebrew", "sbin"), ("usr", "local", "bin"), ("usr", "bin"), ("bin",), ("usr", "sbin"), ("sbin",)))       # Homebrew's folders, then the system's

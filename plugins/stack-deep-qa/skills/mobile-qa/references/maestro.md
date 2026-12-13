@@ -99,7 +99,7 @@ A flow that failed on anything else (an element that was not found, a timeout) i
 when the flow typed no role value. The importer reads only files that are plain and not links, with strict limits (4 MB of XML, 12 levels, 5000 cases, no `<!DOCTYPE` or `<!ENTITY`),
 and replaces invalid UTF-8. `mobile_results.passed_flows(report.xml)` lists the names of the flows that passed, which are their files' stems.
 
-## What the live run settled (Task 14, 2026-12-12) and what it left open
+## What the live run settled (2026-12-12) and what it left open
 
 Maestro 2.13.0 ran on the API 35 `google_apis` emulator of a leased machine, through the forwarded adb server (no adb server on this machine), against the demo app. Recordings:
 `tests/fixtures/maestro/live/` (`report.xml`, `commands.json`, `manifest.json`, the folder listing, a report and a commands file of a run that lost the device); the older hand-written files

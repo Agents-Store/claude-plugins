@@ -101,13 +101,15 @@ class ScannersLive(unittest.TestCase):
         done = live.script(SECQA / "static_scan.py", "run", "--run", live.run_id)
         self.assertEqual(done.returncode, 0, done.stderr)
         rows = {row["tool"]: row for row in json.loads(done.stdout)["scanners"]}
-        self.assertEqual(sorted(rows), sorted(static_scan.SCANNERS))
+        applicable = [name for name in static_scan.SCANNERS if static_scan.applies(name, live.root)[0]]     # mobsfscan reads a mobile project only: the web demo repo has none
+        self.assertNotIn("mobsfscan", applicable)
+        self.assertEqual(sorted(rows), sorted(applicable))
         for name, row in rows.items():
             self.assertEqual(row["status"], "ran", "%s: %s" % (name, row))
             self.assertIn(row["exit"], (0, 1), name)
             self.assertGreater(row["results"], 0, name)            # the demo repo has something for each of them
         evidence = live.runs_dir() / "evidence" / "security"
-        for name in static_scan.SCANNERS:
+        for name in applicable:
             self.assertTrue(any((evidence / name).iterdir()), name)
         for tool, name, source in (("sarif", "opengrep.sarif", "opengrep/opengrep.sarif"), ("sarif", "osv.sarif", "osv-scanner/osv.sarif"),
                                    ("sarif", "trivy.sarif", "trivy/trivy.sarif"), ("sarif", "zizmor.sarif", "zizmor/zizmor.sarif"),

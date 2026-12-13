@@ -144,7 +144,7 @@ Said plainly, because a run that skips them must say so in its report and not ca
 - **Expo and React Native simulator builds are Release.** A Debug build asks a Metro server that the Mac does not have and shows "No script URL provided".
 - A Scaleway Mac mini has not run live yet (no stock on 2026-12-12); the Namespace path has.
 
-## The first live session (plan 4 task 16), 2026-12-12
+## The first live session, 2026-12-12
 
 One Namespace Mac (`6x14`, macOS 26.3.1 arm64, Xcode 26.1.1, iOS runtimes 17.5 to 26.2 with 25 iPhone simulators), rented through `lease.py create --kind namespace-macos`, used for six minutes by the last run and destroyed right after
 (`nsc list --all --label app=deep-qa -o json` printed `null`). The demo app is the Expo blank template of SDK 54 (MIT; `tests/live/android_targets.json`, `app_b_ios`); its backend ran in the sandbox of the agent's machine and was reached through the nested `-R`.

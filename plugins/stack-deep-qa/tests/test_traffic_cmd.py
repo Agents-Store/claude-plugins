@@ -709,6 +709,20 @@ class Local(Base):
         self.assertEqual((summary["tls_handshake_failures"], summary["blocked"]), (1, ["tracker.example.test:443"]))
         self.assertNotIn("Abcdef0123456789Zz", out + _err + json.dumps(self.notes()))
 
+    def test_the_capture_and_the_ca_stop_with_android_only_on_an_ios_device_before_any_ca_work(self):             # final fix wave E
+        devstate.remove(self.root, self.run_id)
+        devstate.save(self.root, self.run_id, devstate.Device("mac-ssh", None, 18, None, "com.example.shop", "DEEP_QA_MAC_SSH", None, [], None, udid="AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"))
+        for command in (("ca-install",), ("ca-install", "--dry-run"), ("capture", "--seconds", "30"), ("capture", "--seconds", "30", "--dry-run")):
+            code, out, err = self.main(command[0], "--run", self.run_id, *command[1:])
+            self.assertEqual(code, 4, (command, err))
+            self.assertIn("Android only", err)
+        self.assertFalse((self.run_dir / "mobile" / "traffic").exists())                                         # no certificate authority was made
+        self.assertEqual(self.fake.timeline, [])
+
+    def test_the_places_that_down_undoes_are_the_places_a_capture_makes(self):                          # final fix wave E: two modules name the same files
+        self.assertEqual(devstate.MARKER_PARTS, tuple(traffic_cmd.FOLDER) + (traffic_cmd.ACTIVE_FILE,))
+        self.assertEqual(devstate.CA_PARTS, tuple(traffic_cmd.FOLDER) + (traffic_cmd.CA_FOLDER,))
+
     def test_blocked_origins_are_counted_and_named(self):
         self.fake.proxy_log = "deep-qa-blocked tracker.example.test:443\ndeep-qa-blocked 203.0.113.99:443\ndeep-qa-blocked tracker.example.test:443\nnoise\n"
         self.plant_ca()

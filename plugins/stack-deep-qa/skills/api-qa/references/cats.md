@@ -26,7 +26,7 @@ two proxy options below). See [schemathesis](schemathesis.md) for the route.
 | `-p/--paths` | comma-separated contract paths | `args/FilterArguments.java` |
 | `-o/--output`, `--reportFormat JUNIT` | the report folder `/out`; `JUNIT` writes `Test<N>.json` and `cats-summary-report.json`, and no JS assets (the XML is never parsed) | `args/ReportingArguments.java`; `report/TestCaseExporter.java` |
 | `-H Authorization=$$DQ_AUTH` | the token, expanded from the environment of the guard child (`DQ_AUTH=Bearer <token>`); CATS has no secrets file for headers | `dsl/CatsDSLParser.java` (`$$` prefix), `dsl/impl/EnvVariableParser.java`, `io/ServiceCaller.java` |
-| `--no-checkUpdate` | no release lookup; the `--no-` spelling is picocli's default negation of a negatable option, accepted by the binary (live run, plan 3 task 3) | `args/ReportingArguments.java` |
+| `--no-checkUpdate` | no release lookup; the `--no-` spelling is picocli's default negation of a negatable option, accepted by the binary (live run of plan 3) | `args/ReportingArguments.java` |
 
 ## Rulings
 

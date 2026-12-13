@@ -16,7 +16,7 @@ import { readFileSync } from 'node:fs';
 import { allowed } from './policy.ts';
 import type { Policy } from './policy.ts';
 
-// Task 13 copies this file into a project's own tests with REQUIRE_POLICY set to false.
+// `codify.py write` copies this file into a project's own tests with REQUIRE_POLICY set to false.
 export const REQUIRE_POLICY = true;
 
 const MAX_ENTRIES = 1000;

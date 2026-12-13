@@ -119,7 +119,7 @@ scanner in the report, not a pass.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/mobsec_cmd.py" --root "$ROOT" mobsfscan --run "$RUN"
-python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/mobsec_cmd.py" --root "$ROOT" mobsf --run "$RUN" --apk app/build/outputs/apk/debug/app-debug.apk
+python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/mobsec_cmd.py" --root "$ROOT" mobsf --run "$RUN" --apk .deep-qa/runs/$RUN/mobile/app.apk
 python3 "${CLAUDE_SKILL_DIR}/scripts/static_import.py" --root "$ROOT" candidates --run "$RUN"
 ```
 

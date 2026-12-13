@@ -114,7 +114,7 @@ def _image_tool(name: str) -> str:
 def _container_env(name: str, lock: Optional[dict] = None) -> Dict[str, str]:
     """Constants that go into the container: `HOME` is a writable folder (the root is read-only, and a user without
     a passwd entry gets `/`), and each tool's own switch that turns its update check or its network off. A tool whose lock entry has a `home`
-    gets that memory folder as `HOME` from `provision.docker_argv`, and is not given `/tmp` here: the second `-e HOME` would win (plan 4 task 12, A5)."""
+    gets that memory folder as `HOME` from `provision.docker_argv`, and is not given `/tmp` here: the second `-e HOME` would win ."""
     env: Dict[str, str] = {}
     if lock is None or "home" not in lock["tools"].get(name, {}):
         env["HOME"] = "/tmp"
@@ -748,7 +748,7 @@ def cmd_update_db(args: argparse.Namespace, root: Path, environ: Mapping[str, st
     unpack = base / "tmp"
     if args.tool == "trivy":
         # Trivy unpacks a downloaded archive next to its download, and the Java database is larger than the container's
-        # 512 MB memory folder: its temporary files go to a folder of the cache mount instead (live run, plan 3 task 3)
+        # 512 MB memory folder: its temporary files go to a folder of the cache mount instead (live run of plan 3)
         env["TMPDIR"] = "/cache/tmp"
         os.makedirs(str(unpack), mode=0o755, exist_ok=True)
         common = ["image", "--cache-dir", "/cache", "--no-progress", "--disable-telemetry", "--skip-version-check"]

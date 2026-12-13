@@ -78,7 +78,7 @@ and `where` records the file so a wrong guess is visible.
 
 `react-navigation` finds the `name="..."` string of a `<X.Screen>` element (`Stack.Screen`, `Tab.Screen`, a bare `Screen`) in `.tsx` files; each name
 that is a plain string literal beginning with a letter becomes the page `android:/<name>` (the screen's own name, not an activity class), source `static`. A name held in a variable or a template, a
-`.jsx` file (the rule's language is `tsx`) and the file-based routes of Expo Router are not found. Run with the pinned ast-grep 0.51.3 (Task 14, round 1; `fixtures/astgrep/live/react-navigation.jsonl`): the four literal names (`Stack.Screen`, `Tab.Screen`, a bare `Screen`, a screen with children) are found, and a variable, a template, another element and a `.jsx` file are not.
+`.jsx` file (the rule's language is `tsx`) and the file-based routes of Expo Router are not found. Run with the pinned ast-grep 0.51.3 (live run of 2026-12-12; `fixtures/astgrep/live/react-navigation.jsonl`): the four literal names (`Stack.Screen`, `Tab.Screen`, a bare `Screen`, a screen with children) are found, and a variable, a template, another element and a `.jsx` file are not.
 
 ## Android
 

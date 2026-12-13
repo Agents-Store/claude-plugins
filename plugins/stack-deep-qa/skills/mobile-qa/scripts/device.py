@@ -179,7 +179,7 @@ def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> 
         args.api = devstate.APIS[0]
     if args.save_snapshot and args.backend == "remote-kvm":
         raise Stop(2, "--save-snapshot is for local-kvm: on remote-kvm the emulator console is on the host, and adb emu through the forwarded server connects to this machine's port 5554 "
-                      "(live run, Task 14); reset on a remote device is pm clear")
+                      "(live run of 2026-12-12); reset on a remote device is pm clear")
     kvm.emulator_flags(args.gpu, args.memory_mb, args.cores)               # a value out of its list or range stops here, before anything starts
     app = devstate.android_app(root, args.app)
     lock = cmdkit.lock_or_stop()
@@ -295,7 +295,7 @@ def _clear_stale(root: Path, run_id: str, dev: Device, env: Mapping[str, str]) -
 
 
 def _save_snapshot(env: Mapping[str, str], serial: str) -> bool:
-    """Save the `clean` snapshot; a console that does not answer through the forwarded server is only a warning (UNVERIFIED: Task 14)."""
+    """Save the `clean` snapshot; a console that does not answer through the forwarded server is only a warning (UNVERIFIED)."""
     code, _out, _err = kvm.run(["adb", "-s", serial, "emu", "avd", "snapshot", "save", kvm.SNAPSHOT], env, SNAPSHOT_TIMEOUT_S)
     if code != 0:
         cmdkit.warn("the emulator console did not save the snapshot (exit %d): reset will use pm clear" % code)

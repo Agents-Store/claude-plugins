@@ -99,7 +99,7 @@ mobsfscan 1.2.0 (LGPL-3.0) is a hash-pinned virtual environment, never committed
 (`detect.py`) include `android` or `ios`; `mobsec_cmd.py mobsfscan --run R --src DIR` runs it on a folder of the project or of this run's jadx output. Its SARIF is
 scrubbed like the others (no snippet, masked messages); a rule's MASTG test id, when its tags name one, ends the signature of the candidate. MobSF and jadx are not
 static scanners of the project: they read an APK or an IPA. Both are in [mobile-security](../../mobile-qa/references/mobile-security.md), which also lists what
-plan 4 task 14 still has to verify live (Semgrep's native binary in `python-slim`, among them).
+what the live Android run of 2026-12-12 settled (Semgrep's native binary in `python-slim` works as written, among them).
 
 ## Dynamic scanners
 

@@ -84,7 +84,7 @@ APPLE_ZONES = ("fr-par-1", "fr-par-3")
 TAG = "deep-qa"
 NAME_PREFIX = "deepqa-"
 SURFACES = ("android", "ios")
-CONSENT_SUBCOMMAND = "create"           # `create --yes` is the human's consent to the price and the licence; the hook's table says the same (Task 6)
+CONSENT_SUBCOMMAND = "create"           # `create --yes` is the human's consent to the price and the licence; the hook's table says the same
 DEFAULT_TTL_MINUTES = 240
 TTL_RANGE = (30, 720)
 POLL_S = 30.0                           # between two looks at a machine that is being installed
@@ -380,8 +380,8 @@ def reserve_eur(offer: Offer, ttl_minutes: int, min_hours: int = 1) -> float:
 
 
 def tags_for(run_id: str, sep: str = ":") -> List[str]:
-    """The tags of a machine: the plugin's and the run's. Whether Scaleway accepts a colon is UNVERIFIED (the live check decides);
-    `sep="-"` is the fallback, and every reader accepts both."""
+    """The tags of a machine: the plugin's and the run's. Scaleway accepts and keeps a colon (live run of 2026-12-12); `sep="-"` is the fallback,
+    and every reader accepts both."""
     if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
         raise ValueError("invalid run id")
     return [TAG, "run%s%s" % (sep, run_id)]

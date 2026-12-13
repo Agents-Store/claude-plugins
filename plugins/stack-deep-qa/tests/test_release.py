@@ -333,12 +333,21 @@ class PlanFourRelease(unittest.TestCase):                                       
                        "Maestro lists Android API 29, 30, 31, 33 and 34 as supported"):
             self.assertIn(needle, text, needle)
 
+    def test_the_readme_does_not_over_claim_the_traffic_capture_or_the_proxy(self):                      # final fix wave B5
+        text = " ".join((PLUGIN / "README.md").read_text(encoding="utf-8").split())
+        for needle in ("**HTTPS capture and CA trust are unproven.**", "`cells: 0`", "**Traffic that ignores the global proxy is not confined by the allow-list.**",
+                       "QUIC or any UDP", "**Maestro can lose the device on a small emulator.**", "(4096 MB and 6 cores) come from one measurement",
+                       "**A screenshot taken by hand cannot be scrubbed.**", "has not yet been installed and launched on an emulator", "**Only `lease.py` rents machines;",
+                       "a traffic capture through mitmproxy of plain HTTP"):
+            self.assertIn(needle, text)
+
     def test_residual_risk_a_namespace_mac_gets_the_plugins_own_sshd_entry(self):
         text = self.residual()
         for needle in ("enables the rented Mac's own sshd", "appends the lease key to the key file of the rented Mac's login",
                        "The Namespace gateway allows command channels only and no port forwarding", "The simulator's `ssh -R` reaches the sandbox through that hop"):
             self.assertIn(needle, text, needle)
-        self.assertIn("Namespace bills per minute; make sure your use fits Apple's macOS licence", text)
+        self.assertIn("Namespace bills per minute, and the price table of the plugin is copied from Namespace's documentation of 2026-12-12; it can drift", text)
+        self.assertIn("Make sure your use fits Apple's macOS licence", text)
 
     def test_nsc_is_the_users_own_cli(self):
         requirements = README.split("## Requirements")[1].split("\n## ")[0]

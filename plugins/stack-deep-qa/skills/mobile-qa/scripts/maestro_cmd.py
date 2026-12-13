@@ -2,7 +2,7 @@
 commands act on the Mac: `install` puts the `.app` that `build_app.py build-ios-simulator` left there onto the simulator (`simctl install`, after its bundle id was read again on the Mac), and `test
 [--where mac]` runs the pinned darwin-arm64 Maestro ON THE MAC against the simulator's UDID (`maestro --device <udid> test ...`, a checked private copy of the flows shipped to a folder of the Mac,
 the role's values in a mode-0600 file there that is sourced and removed, never on a command line), then fetches the JUnit report and the artifacts back (`macssh.safe_untar`) and removes the folder.
-A custom-scheme `openLink` is refused on iOS (no Info.plist is imported into the app model), and the on-device driver of an iOS run is not stopped by name (UNVERIFIED: Task 16).
+A custom-scheme `openLink` is refused on iOS (no Info.plist is imported into the app model), and the on-device driver of an iOS run is not stopped by name (UNVERIFIED).
 
 Every command that touches the app goes through `qa_guard.py run --target app:<package> --surface android --class <class>`: the install and the
 logcat capture through `adbtool.guarded` (the class is the guard's own: `mutate` and `observe`), the Maestro run through the guard at class `mutate`
@@ -94,11 +94,11 @@ TELEMETRY = ("DO_NOT_TRACK", "MAESTRO_CLI_NO_ANALYTICS", "MAESTRO_DISABLE_UPDATE
 RESERVED_ROLE_FIELDS = ("cli_", "disable_", "driver_")          # `MAESTRO_CLI_*`, `MAESTRO_DISABLE_*` and `MAESTRO_DRIVER_*` are Maestro's own switches
 DRIVER_HINT = "try an API 34 emulator: device.py up --api 34"
 IOS_DRIVER_HINT = "check the Mac: the Xcode licence and first-launch tasks (xcodebuild -runFirstLaunch), Java 17, the pinned Maestro and a booted simulator (Maestro builds its iOS driver on first use)"
-LOST_HINT = "check the device (device.py status; device.py down then up if it does not answer) and run the flow once more through the guard; the plugin never re-runs it itself: the failure is the infrastructure's, never a finding"
-DRIVER_PACKAGES = ("dev.mobile.maestro", "dev.mobile.maestro.test")     # Maestro's on-device driver and its instrumentation: still running after a run (live, Task 14)
+LOST_HINT = "check the device (device.py status; device.py down then up if it does not answer, and then maestro_cmd.py install again: a restarted device may not hold the app) and run the flow once more through the guard; the plugin never re-runs it itself: the failure is the infrastructure's, never a finding"
+DRIVER_PACKAGES = ("dev.mobile.maestro", "dev.mobile.maestro.test")     # Maestro's on-device driver and its instrumentation: still running after a run (live run of 2026-12-12)
 STOP_TIMEOUT_S = 60.0
 
-# The closed list of commands a flow may use (TOOLS 2.3 minus what runs code, reaches the cloud or leaves the app): Task 14 may widen it after a live check.
+# The closed list of commands a flow may use (TOOLS 2.3 minus what runs code, reaches the cloud or leaves the app); a live check may widen it.
 COMMANDS = frozenset((
     "launchApp", "stopApp", "killApp", "clearState", "tapOn", "doubleTapOn", "longPressOn", "inputText", "inputRandomText", "inputRandomNumber",
     "inputRandomEmail", "inputRandomPersonName", "eraseText", "hideKeyboard", "pressKey", "back", "scroll", "scrollUntilVisible", "swipe", "assertVisible",
@@ -483,7 +483,7 @@ class Snapshot:
 def role_env(scope: Any, role: str, environ: Mapping[str, str]) -> Dict[str, str]:
     """The role's values as the `MAESTRO_<NAME>` variables a flow reads as `${MAESTRO_<NAME>}`: one per field of the role but its name (a role with
     `username` and `password` gives `MAESTRO_USERNAME` and `MAESTRO_PASSWORD`). The value comes from the variable the scope names; a value never goes into a
-    command line. ValueError (a usage error) names the role and the variable, never a value. Whether Maestro 2.13.0 exposes such variables is UNVERIFIED (Task 14);
+    command line. ValueError (a usage error) names the role and the variable, never a value. Whether Maestro 2.13.0 exposes such variables is UNVERIFIED;
     the fallback is a mode-0600 copy of the flow with the values written in, removed after the run."""
     found = next((r for r in getattr(scope, "roles", ()) if isinstance(r, dict) and r.get("name") == role), None)
     if found is None:

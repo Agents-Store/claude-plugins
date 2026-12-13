@@ -669,6 +669,8 @@ def _context(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         raise Stop(5, str(exc))
     if dev is None:
         raise Stop(4, "this run has no device: run device.py up first")
+    if dev.backend == "mac-ssh":                                              # before any certificate is made or any command is built: a simulator has no system store and no adb proxy
+        raise Stop(4, "the traffic capture is Android only: this run's device is an iOS simulator, and the task is skipped with the reason \"Android only\" (nothing was made)")
     return Ctx(root, args.run, run_dir, dev, cmdkit.lock_or_stop(), environ, cmdkit.need_scope(root))
 
 

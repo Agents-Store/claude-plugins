@@ -101,7 +101,7 @@ _HEX = re.compile(r"\b(?:0x[0-9a-f]+|(?=[0-9a-f]*\d)[0-9a-f]{8,})\b", re.I)
 _FILE_NAME = re.compile(r"[^A-Za-z0-9._-]")
 _EXCEPTION = re.compile(r"[\w.$]+(?:Exception|Error)\b.*")
 # The lines between a `Fatal signal` line and the tombstone's `>>> package <<<` line: the live emulator put 42 of them there (one `crash_dump64: failed to get the guest state header` per thread of the
-# app, Task 14, round 1); the search stops at the next `Fatal signal` line.
+# app, live run of 2026-12-12); the search stops at the next `Fatal signal` line.
 NATIVE_OWNER_WINDOW = 400
 _LOGCAT_LINE = re.compile(r"^\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+([VDIWEFS])\s+(.+?)\s*:\s?(.*)$")
 _CAMEL_TYPING = re.compile(r"^input(?:Text|Random\w*)(?:Command)?$")

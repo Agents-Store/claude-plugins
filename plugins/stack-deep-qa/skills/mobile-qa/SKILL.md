@@ -140,8 +140,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/monkey_cmd.py" replay --run "$RUN" --candid
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/mobsec_cmd.py" mobsfscan --run "$RUN"
-python3 "${CLAUDE_SKILL_DIR}/scripts/mobsec_cmd.py" jadx --run "$RUN" --apk app/build/outputs/apk/debug/app-debug.apk
-python3 "${CLAUDE_SKILL_DIR}/scripts/mobsec_cmd.py" mobsf --run "$RUN" --apk app/build/outputs/apk/debug/app-debug.apk
+python3 "${CLAUDE_SKILL_DIR}/scripts/mobsec_cmd.py" jadx --run "$RUN" --apk .deep-qa/runs/$RUN/mobile/app.apk
+python3 "${CLAUDE_SKILL_DIR}/scripts/mobsec_cmd.py" mobsf --run "$RUN" --apk .deep-qa/runs/$RUN/mobile/app.apk
 python3 "${CLAUDE_SKILL_DIR}/scripts/mobsec_cmd.py" mobsf --run "$RUN" --ipa ".deep-qa/runs/$RUN/mobile/app.ipa"
 python3 "${CLAUDE_SKILL_DIR}/../security-qa/scripts/static_import.py" candidates --run "$RUN"
 ```

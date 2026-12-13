@@ -6,7 +6,7 @@ in a container that `provision.docker_argv` builds: a read-only root, no capabil
 - `mobsfscan --run R [--src DIR]` is `static_scan.py`'s scanner of that name over `DIR` (default the project; a folder of the run's own jadx output is the
   other place it may read): the `python-slim` image on `--network none`, the hash-pinned virtual environment mounted read-only, its `bin` first on `PATH`
   (mobsfscan finds Semgrep by name, and the pinned one is the one in that folder). Its SARIF becomes evidence like any scanner's. Whether Semgrep's native
-  binary runs in that image is UNVERIFIED (plan 4 task 14); the fallback, a host virtual environment run under `unshare -n`, is built only if it does not.
+  binary runs in that image works as written (live run of 2026-12-12); the fallback, a host virtual environment run under `unshare -n`, was not needed.
 - `jadx --run R --apk FILE` decompiles an APK in `debian-slim` with the pinned JDK and jadx mounted read-only, `--network none`, and only the staged copy of
   the APK mounted (read-only). jadx writes its tree into a 2 GiB memory folder of the container (a full one is a failed note, `decompiled tree over 2 GiB`, with nothing
   kept) and, once it has finished, the script copies the tree to the one read-write mount, `mobile/jadx/<n>/out` of the run: every file is scrubbed by value,
@@ -18,12 +18,12 @@ in a container that `provision.docker_argv` builds: a read-only root, no capabil
   never called (`ALLOWED_PATHS`, checked on every call). What MobSF reports is read bounded (size, nesting, strict UTF-8), reduced to a closed list of
   sections and masked on its decoded text (`static_scan.reduce_mobsf`); the strings, URLs, e-mail addresses and secrets it found in the app are dropped.
   Whatever happens, the MobSF container, its publisher and its network are removed by their run label before the command ends, and nothing else is.
-  MobSF's own lookups during a scan are UNVERIFIED (plan 4 task 14): the internal network makes them fail instead of leaving.
+  MobSF's own lookups during a scan fail on the internal network instead of leaving (live run of 2026-12-12).
 
 `--apk` and `--ipa` go through `build_app.stage` (no link, a regular file, at most 1 GiB) after `cmdkit.file_arg` (inside the project); the extension must be
 `.apk` or `.ipa`. An `.ipa` must hold exactly one `Payload/<App>.app/Info.plist` (read with `plistlib`, nothing is unpacked), and when the scope has an iOS app target its bundle id must
 be one of theirs (exit 4 otherwise): `build_app.py build-ios-simulator` makes such a file by zipping the simulator `.app` as `Payload/<App>.app`. Whether MobSF's static analysis accepts a
-simulator build is UNVERIFIED (plan 4 task 16). Results become `SEC-` candidates with oracle `sast` (`static_import.py candidates`); the MASTG id of a rule goes into the signature when the
+simulator build was not scanned in a live run. Results become `SEC-` candidates with oracle `sast` (`static_import.py candidates`); the MASTG id of a rule goes into the signature when the
 tool gives one.
 
 Exit codes: 0 ran, 2 usage (a bad run, file or extension), 4 a tool or image is missing, or the tool failed (its note says why), 5 bad state or a file that
@@ -266,7 +266,7 @@ def mobsf_argv(run_id: str, lock: dict, env_file: Path, environ: Mapping[str, st
     """`docker run` of the pinned MobSF image: detached, on `qa-<run>_mobsf` only, no published port, the key in `env_file`, `MOBSF_API_ONLY=1`, and a
     memory folder for its home (the lock's `home`). The image's entrypoint writes its Django migration for the static analyser into the application's own folder
     (a memory folder of its own here, since the root is read-only) and, offline, cannot fetch the jadx it wants: the pinned jadx is mounted read-only where
-    MobSF 4.7.1 looks for its own (Task 14, live: without both the scan answers 500 `no such table`)."""
+    MobSF 4.7.1 looks for its own (live run of 2026-12-12: without both the scan answers 500 `no such table`)."""
     jadx = provision.release_path(JADX, lock, environ)
     argv = provision.docker_argv(MOBSF, [], lock=lock, network=network_name(run_id), name=container_name(run_id), detach=True,
                                  labels=labels(run_id, MOBSF), env_file=env_file, tmpfs=[MOBSF_MIGRATIONS], mounts=[Mount(jadx, MOBSF_JADX_DIR, "ro")])
@@ -485,7 +485,7 @@ def cmd_jadx(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         shutil.rmtree(str(out), ignore_errors=True)
         os.mkdir(str(out), 0o700)
         lines = []
-    failed = code not in JADX_WROTE_TREE or not lines          # jadx 1.5.7 exits 3 when it finished with errors (13 classes of the demo APK) and still wrote the rest (Task 14, live)
+    failed = code not in JADX_WROTE_TREE or not lines          # jadx 1.5.7 exits 3 when it finished with errors (13 classes of the demo APK) and still wrote the rest (live run of 2026-12-12)
     dest = run_dir.joinpath(*static_scan.EVIDENCE) / JADX
     static_scan.fresh_folder(dest)
     if not failed:

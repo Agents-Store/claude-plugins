@@ -199,5 +199,5 @@ no agent and no shared connection.
 Read-only `GET`s recorded the fixtures in `tests/fixtures/scaleway/`: an offer carries `price_per_hour` and `fee` as money objects (`units`, `nanos`), `cpus`, `memories` and `disks` as lists
 (a disk `type` is `SSD`, `NVMe`, `HDD` or `MMC`), `stock` and `enable`; the OS list names the system `Ubuntu` with the version `24.04 LTS (Noble Numbat)` and carries the login user; the project's SSH
 keys carry the public key. An Elastic Metal machine of the `EM-B112X-SSD` type installed Ubuntu 24.04 in about 17 minutes and answered SSH about 4 minutes after `ready`; `/dev/kvm` was there.
-Not checked until a paid run does it (Task 14): whether a tag with a colon (`run:<id>`) is accepted by the API (the fallback is `run-<id>`, and every reader accepts both), the server shape of a created
-machine (`server-ready.json` is written from the SDK), the error a Mac gives before `deletable_at`, and how long a deletion takes.
+Settled by the live Android run of 2026-12-12 on an Elastic Metal machine: a tag with a colon (`run:<id>`) is accepted and kept (the fallback `run-<id>` stays, and every reader accepts both). Still not checked, because no Apple silicon stock was
+available on that date: the server shape of a created Mac mini (`apple-server.json` is written from the SDK), and the error a Mac gives before `deletable_at`.

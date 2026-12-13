@@ -10,9 +10,9 @@ through `qa_guard.py run` (the static scanners of [security-qa](../../security-q
 ```bash
 RUN=<run id>
 python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsfscan --run "$RUN"
-python3 skills/mobile-qa/scripts/mobsec_cmd.py jadx --run "$RUN" --apk app/build/outputs/apk/debug/app-debug.apk
+python3 skills/mobile-qa/scripts/mobsec_cmd.py jadx --run "$RUN" --apk .deep-qa/runs/$RUN/mobile/app.apk
 python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsfscan --run "$RUN" --src .deep-qa/runs/$RUN/mobile/jadx/1/out
-python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsf --run "$RUN" --apk app/build/outputs/apk/debug/app-debug.apk
+python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsf --run "$RUN" --apk .deep-qa/runs/$RUN/mobile/app.apk
 python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsf --run "$RUN" --ipa build/Demo.ipa
 python3 skills/security-qa/scripts/static_import.py candidates --run "$RUN"
 ```
@@ -93,7 +93,7 @@ of decompiled files (jadx).
 - **Time and memory of MobSF** are the lock's (6 GB, 2 CPUs) and the runner's (the scan call waits 40 minutes); a scan that outlives them is a failed run, and its
   container is removed.
 
-## What the live run settled (Task 14, 2026-12-12)
+## What the live run settled (2026-12-12)
 
 The three tools ran on the pinned demo APK (Damn Vulnerable Bank, MIT) and on the generated Expo repository; the recordings are under `tests/fixtures/{mobsfscan,mobsf,jadx}/live/`.
 

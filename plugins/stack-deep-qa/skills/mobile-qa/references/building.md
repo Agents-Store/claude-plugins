@@ -117,7 +117,7 @@ that is built (`git show HEAD:<path>`), not from the working tree; `dirty` still
 | 5 | bad state, or the checksum of the fetched APK does not match |
 | 124 | a step past its time limit |
 
-## What the live run settled (Task 14, 2026-12-12) and what it left open
+## What the live run settled (2026-12-12) and what it left open
 
 The Expo blank template of the pins (`expo@58.1.2`, `expo-template-blank@58.0.39`, a lockfile made with `npm install --package-lock-only --ignore-scripts`, one commit) was built on a prepared lease
 with `--where lease:ID`.

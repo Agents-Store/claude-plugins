@@ -543,7 +543,7 @@ def local_create_avd(api: int, env: Mapping[str, str]) -> None:
 
 def local_start_adb(env: Mapping[str, str]) -> bool:
     """`adb start-server`: True when this call started the daemon (adb says "daemon not running" and "daemon started successfully" then, and prints nothing
-    when one already answered), so `down` stops only a server `up` started. Both streams are read: which one adb uses is not proven (Task 14)."""
+    when one already answered), so `down` stops only a server `up` started. Both streams are read: which one adb uses is not proven."""
     _code, out, err = run(["adb", "start-server"], env, 60.0)
     text = (out or "") + (err or "")
     return "daemon not running" in text or "daemon started successfully" in text

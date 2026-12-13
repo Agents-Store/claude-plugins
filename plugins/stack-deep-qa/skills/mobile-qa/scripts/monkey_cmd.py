@@ -10,7 +10,7 @@ event sequence, not the same timing.
   target, and is that value when `--throttle` is left out. A run longer than `MAX_RUN_S` is refused. The timeout is `count x throttle x 1.5 / 1000 + 60` seconds.
 - The device log is never cleared (`logcat -c` changes state). The device clock is read first, from the newest line of `adb logcat -d -t 20` (class `observe`: `date` is
   not an observe command), and after the run only the lines since then are dumped (`logcat -d -T '<that time>'`, class `observe`), cut to their last 4 MiB and masked.
-  Whether `-T` takes that time on API 35 and 34 is UNVERIFIED (Task 14). A clock that cannot be read is exit 4 and Monkey does not run.
+  Whether `-T` takes that time on API 35 and 34 is UNVERIFIED. A clock that cannot be read is exit 4 and Monkey does not run.
 - What Monkey printed and what the log shows become `MOB-` candidates (`mobile_results.monkey_candidates`): a crash (`// CRASH:`), a hang (`// NOT RESPONDING:`) or a
   native crash of the app's own process, all level 1. A crash of another process is ignored. The emulator going away (`adb` offline, or Monkey's `** System appears to have
   crashed` with nothing of the app's own before it) is a failed run with no candidate; so is an output with no event count. Everything Monkey and the log print is the
@@ -166,6 +166,8 @@ def _need_device(root: Path, run_id: str) -> Device:
         raise Stop(5, str(exc))
     if dev is None:
         raise Stop(4, "this run has no device: run device.py up first")
+    if dev.backend == "mac-ssh":
+        raise Stop(4, "Monkey is Android only: this run's device is an iOS simulator, and the task is skipped with the reason \"Android only\" (Maestro flows and the static checks work on iOS)")
     return dev
 
 

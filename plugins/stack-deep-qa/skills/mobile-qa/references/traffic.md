@@ -110,7 +110,7 @@ operations. The draft is `runs/<run>/api/openapi-from-har.yml`: read it, name th
 0 ok, 2 usage, 4 refused or unavailable (a failed capture, a CA that could not be installed, a missing tool, a dead tunnel), 5 bad state or a capture that does not match its checksum, 124 to
 127 as the guard reports them.
 
-## What the live run settled (Task 14, 2026-12-12) and what it left open
+## What the live run settled (2026-12-12) and what it left open
 
 Run on the leased machine, API 35 `google_apis`, against the demo backend of the run's sandbox (plain http); recordings under `tests/fixtures/{mitm,har,openapi}/live/`.
 

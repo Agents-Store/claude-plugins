@@ -240,7 +240,7 @@ def guarded_spec(document: object, target: str) -> Tuple[dict, str]:
 
     Nuclei sends each request to a server the spec names, so the servers of the original, of every path and of every operation are
     removed and replaced by the guarded target, never merged with it. Two more things in an ordinary spec stop Nuclei 3.11.1
-    before it sends anything, and both are removed here (fix round 1): a parameter whose schema has no default, example or enum
+    before it sends anything, and both are removed here: a parameter whose schema has no default, example or enum
     ends the run with "Found N missing parameters" and exit 1 (with `-sfv` the request is skipped in silence), so every parameter
     gets a placeholder value; and a `security` requirement, at the top or on an operation, needs a `-var` for its header (fatal
     without it, a silent skip of all requests with `-sfv`), so it is removed, and the private secrets file of `--role` is what

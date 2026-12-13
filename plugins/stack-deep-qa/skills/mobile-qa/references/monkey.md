@@ -100,7 +100,7 @@ again. There is a window between `pidof` and `kill` (two adb round trips, tens t
 kill hits that one. The emulator is disposable and the numbers are handed out in order, so a reuse inside the window is very unlikely; there is no stronger form, because the guard's table allows no kill by name and a pid cannot be pinned. A Monkey that is still there afterwards, or whose state could not be told, makes the
 ledger note `failed`, with the hint code `monkey-still-running` and the reason in `monkey_stop`, and `run` says so on stderr: stop it on the device by hand or restart the emulator.
 
-## What the live run settled (Task 14, 2026-12-12) and what it left open
+## What the live run settled (2026-12-12) and what it left open
 
 Monkey ran on the API 35 emulator of the leased machine against the demo app (`-p com.app.damnvulnerablebank -s 1234 --throttle 200 -v -v ... 60`); the recording is `tests/fixtures/monkey/live/run-output.txt`.
 

@@ -299,6 +299,18 @@ class Command(Base):
 
 # ---------------------------------------------------------------- what Monkey printed
 
+class IosDevice(Base):                                            # final fix wave E: Monkey stops up front on a simulator
+    def test_monkey_stops_with_android_only_on_an_ios_device_before_anything_runs(self):
+        devstate.remove(self.root, self.run_id)
+        devstate.save(self.root, self.run_id, devstate.Device("mac-ssh", None, 18, None, "com.example.shop", "DEEP_QA_MAC_SSH", None, [], None, udid="AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"))
+        for command in (("run", "--run", self.run_id, "--seed", "7", "--count", "100"), ("run", "--run", self.run_id, "--seed", "7", "--count", "100", "--dry-run"),
+                        ("replay", "--run", self.run_id, "--candidate", "MOB-0a1b2c3d")):
+            code, _out, err = self.main(*command)
+            self.assertEqual(code, 4, (command, err))
+            self.assertIn("Android only", err)
+        self.assertEqual(self.fake.timeline, [])                                                    # nothing was run on any device
+
+
 class Results(Base):
     def test_a_crash_of_another_process_is_not_a_candidate(self):                      # Review Focus 4
         for process in ("com.android.systemui", OTHER, APP + ".other", "system_server", APP + "x"):
