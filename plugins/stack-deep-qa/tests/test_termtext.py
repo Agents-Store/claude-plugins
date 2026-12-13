@@ -39,14 +39,58 @@ class Sequences(unittest.TestCase):
         whole = termtext.clean(b"a" + raw + b"b")
         self.assertEqual(whole.text, "a<C1 9D><OSC52 len=%d>b" % len(PAYLOAD))
         self.assertEqual(counts(whole), {"osc52_write": 1, "c1": 1})
-        utf8 = (b"a" + raw + b"b").replace(b"\x9d", b"\xc2\x9d")                                  # the same C1 control written as UTF-8
         data = b"a" + raw + b"b"
-        for form in (data, utf8):
+        utf8 = data.replace(b"\x9d", b"\xc2\x9d")                                                    # the same C1 control written as UTF-8
+        for form in (data, utf8):                                                                      # whole input, and the joined chunks (the API joins them before reading)
             for cut in range(len(form) + 1):
                 result = termtext.clean([form[:cut], form[cut:]])
                 self.assertEqual((result.text, counts(result)), (whole.text, counts(whole)), (form, cut))
-        for cut in range(len(data) + 1):                                                           # each byte fed on its own
-            self.assertEqual(termtext.clean([data[:cut], data[cut:cut + 1], data[cut + 1:]]).text, whole.text)
+
+    ACTIVE = frozenset(chr(c) for c in list(range(0x20)) + list(range(0x7f, 0xa0))) - frozenset("\n\t\r")
+
+    def test_each_chunk_cleaned_on_its_own_leaves_no_terminal_active_byte_at_any_split_point(self):   # the real per-chunk property (a caller that wants the counts joins first)
+        samples = (b"a\x9d52;c;" + PAYLOAD.encode("ascii") + b"\x07b", (b"a\x9d52;c;" + PAYLOAD.encode("ascii") + b"\x07b").replace(b"\x9d", b"\xc2\x9d"),
+                   b"a\x1b[31;1mred\x1b[?1049h\x1b[6nb", b"a\x1b]52;c;" + PAYLOAD.encode("ascii") + b"\x1b\\b", b"a\x9b6n\x9d0;t\x9cb")
+        for sample in samples:
+            for cut in range(len(sample) + 1):
+                for tokens in (True, False):
+                    pieces = [termtext.clean(chunk, tokens=tokens).text for chunk in (sample[:cut], sample[cut:])]
+                    for text in pieces:
+                        self.assertFalse(self.ACTIVE & set(text), (sample, cut, tokens, text))
+                        self.assertNotIn("\x1b", text)
+                    self.assertFalse(self.ACTIVE & set("".join(pieces)))
+            joined = termtext.clean(sample)
+            self.assertGreaterEqual(sum(joined.counts[k] for k in ("osc52_write", "c1", "alt_screen", "csi_query", "other_escape")), 1)     # joined first: the counts are right
+
+    def test_numbers_are_compared_as_numbers_so_leading_zeros_do_not_evade_the_counts(self):
+        cases = (
+            (ESC + "]052;c;" + PAYLOAD + BEL, {"osc52_write": 1}),
+            (ESC + "]0052;c;?" + BEL, {"osc52_query": 1}),
+            (ESC + "]08;;file:///x" + BEL + "t" + ESC + "]8;;" + BEL, {"osc8": 1, "osc8_foreign": 1}),
+            (ESC + "]00;t" + BEL, {"title_set": 1}),
+            (ESC + "]02;t" + ST, {"title_set": 1}),
+            (ESC + "]00000052;c;x" + BEL, {"osc52_write": 1}),                                       # up to 16 digits are read; it is the value that is capped
+            (ESC + "[06n", {"csi_query": 1}),
+            (ESC + "[0005n", {"csi_query": 1}),
+            (ESC + "[021t", {"title_query": 1}),
+            (ESC + "[?01049h", {"alt_screen": 1}),
+            (ESC + "[?0047;0001l", {"alt_screen": 1}),
+            (ESC + "[?0006n", {"csi_query": 1}),
+            (ESC + "[014t", {"csi_query": 1}),
+            ("\x9b06n", {"csi_query": 1, "c1": 1}),
+            ("\x9d052;c;" + PAYLOAD + BEL, {"osc52_write": 1, "c1": 1}),
+        )
+        for text, expected in cases:
+            self.assertEqual(counts(termtext.clean(text)), expected, text)
+            self.assertEqual(counts(termtext.clean(text, tokens=False)), expected, text)
+        self.assertEqual(termtext.clean(ESC + "]052;c;" + PAYLOAD + BEL).text, "<OSC52 len=%d>" % len(PAYLOAD))
+        self.assertEqual(termtext.clean(ESC + "]052;c;" + PAYLOAD + BEL).osc52_sha256, (hashlib.sha256(PAYLOAD.encode("ascii")).hexdigest()[:16],))
+
+    def test_a_number_beyond_four_digits_stays_other_escape(self):
+        for text in (ESC + "]10052;c;" + PAYLOAD + BEL, ESC + "[10006n", ESC + "[?10049h", ESC + "[" + "0" * 40 + "6n", ESC + "[?" + "9" * 5000 + "h"):
+            result = termtext.clean(text)
+            self.assertEqual(counts(result), {"other_escape": 1}, text[:20])
+        self.assertEqual(counts(termtext.clean(ESC + "[0m" + ESC + "[00;01;31m")), {})                  # styles are still not counted
 
     def test_osc52_write_and_query_are_counted_apart(self):                                        # a Pd of `?` is a query; the payload is hashed, not kept
         write = termtext.clean("x" + ESC + "]52;c;" + PAYLOAD + BEL + "y")
@@ -110,7 +154,7 @@ class Sequences(unittest.TestCase):
         self.assertEqual(termtext.clean(ESC + "[12;" + "\nafter").text, "<ESC>\nafter")              # a CSI with no final byte: the line break is text
         self.assertEqual(termtext.clean(ESC + ESC + "[31mx").text, "<ESC><ESC>x")
 
-    def test_unterminated_osc_is_consumed_to_the_cap_and_ends_cleanly(self):                     # 1 MiB of text after ESC ] never loops or leaks
+    def test_an_unterminated_sequence_loses_its_introducer_only_and_the_text_behind_it_stays(self):                     # 1 MiB of text after ESC ] never loops or leaks
         tail = "visible evidence " * 4
         for opener in (ESC + "]", "\x9d", ESC + "P", ESC + "]52;c;"):
             result = termtext.clean(opener + "a" * 200000 + tail)

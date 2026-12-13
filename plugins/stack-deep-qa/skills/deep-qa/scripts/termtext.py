@@ -9,8 +9,13 @@ item REPLACED by a visible token, plus a count of what was there, so a reader se
   is read as the C1 control of the same value (so a raw 0x9B is a CSI), any other bad byte becomes U+FFFD.
 - CSI (`ESC [` or C1 `0x9B`) with parameters, intermediates and a final byte; OSC (`ESC ]` or `0x9D`) to BEL or ST (`ESC \\` or `0x9C`); DCS, SOS, PM and APC to ST;
   two-character and `ESC <intermediates> <final>` sequences; every other C0 control but `\\n` and `\\t`; every raw C1 control. A sequence that is cut short by
-  a control character or by the end of the text ends there. Only a TERMINATED sequence takes its body with it; one that is not closed (end of text, `STRING_CAP`, another ESC, CAN or SUB) loses its
-  introducer only, and the text behind it stays (sanitized like any other): a stream that opens an OSC and never closes it cannot swallow the evidence behind it.
+  a control character or by the end of the text ends there. The rule for a sequence that is not closed:
+  only a TERMINATED sequence (OSC: BEL or ST; DCS, SOS, PM, APC: ST) takes its body with it. One that is not terminated (end of text, `STRING_CAP`, another ESC, CAN or SUB)
+  loses its INTRODUCER only: it is shown as a token that says `unterminated`, and the text behind it stays, sanitized like any other text. No terminal-active byte reaches the
+  output either way, and a stray C1 byte of CP1252 output or an introducer that never closes cannot swallow the evidence behind it. An unterminated OSC 52 is counted, but its
+  hash (`osc52_sha256`) covers only the payload inside the first 96 characters of its body (`UNTERMINATED_LOOK`); the rest of the payload stays visible as plain text.
+- Numbers are compared as numbers, as xterm-family terminals read them: `ESC ] 052 ; c ; ...` is OSC 52, `ESC [ 06 n` is `ESC [ 6 n`, `ESC [ ? 01049 h` is the alternate screen.
+  A parameter is read as a number when it is at most 16 digits long and its value has at most 4 digits (`MAX_PARAM`); anything longer matches nothing (`other_escape`).
 - Tokens: `<ESC>`, `<OSC52 len=N>`, `<OSC52 query>`, `<OSC8 host=H>`, `<OSC0 len=N>`, `<DCS len=N>`, `<C1 9B>`, `<BEL>`, `<C0 08>`, `\\r` (a CR that is not
   followed by LF), `<U+202E>` (a format, zero-width, bidi, tag or variation-selector character). With `tokens=False` nothing is put in their place (the
   text a reader sees, `visible`); the counts are the same.
@@ -41,6 +46,8 @@ COUNT_KEYS = ("osc52_write", "osc52_query", "osc8", "osc8_foreign", "title_set",
               "other_escape", "cr", "hidden_format")
 DEFAULT_LIMIT = 1_048_576
 STRING_CAP = 65536                     # an OSC or a DCS/SOS/PM/APC string that is not terminated within this many characters ends there
+UNTERMINATED_LOOK = 96                  # the part of the body of an unterminated sequence that is read
+MAX_PARAM = 9999                       # the largest value of a CSI parameter or an OSC number that is compared (4 digits)
 TOKEN_FIELD = 80                       # a host or a scheme shown inside a token
 LINK_TEXT_CHARS = 2048                 # the part of an OSC 8 link's text that is compared with its host
 URI_CHARS = 4096                       # the part of an OSC 8 URI that is read
@@ -79,6 +86,16 @@ _REPORT_T = frozenset(("11", "13", "14", "15", "16", "18", "19"))
 _QUERY_OSC = frozenset(("4", "5", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "104", "110", "111", "112"))
 _C1_INTRODUCERS = {"\x90": "DCS", "\x98": "SOS", "\x9e": "PM", "\x9f": "APC"}
 _ESC_STRINGS = {"P": "DCS", "X": "SOS", "^": "PM", "_": "APC"}
+
+
+def _norm(piece: str) -> str:
+    """One numeric parameter as xterm-family terminals read it: `052` is `52`. A run of digits is read as a number when it is at most 16 characters long and its value
+    has at most 4 digits (`MAX_PARAM`); anything else is returned as it is, and so matches nothing."""
+    if piece.isascii() and piece.isdigit() and len(piece) <= 16:
+        value = int(piece)
+        if value <= MAX_PARAM:
+            return str(value)
+    return piece
 
 
 def _c1_error(exc: UnicodeError) -> Tuple[str, int]:
@@ -213,14 +230,16 @@ class _Scan:
         end = inter_end + 1 if final else inter_end
         params, inter = text[pos:params_end][:64], text[params_end:inter_end][:8]
         counts = self.counts
-        numbers = params[1:] if params.startswith("?") else params
-        first = numbers.split(";", 1)[0]
-        if final in ("h", "l") and not inter and params.startswith("?") and _ALT_SCREEN & set(numbers.split(";")):
+        lead = params[:1] if params[:1] in ("?", ">", "=", "<") else ""
+        numbers = [_norm(piece) for piece in params[len(lead):].split(";")]            # `ESC [ 06 n` is `ESC [ 6 n` (numbers are compared as numbers)
+        first = numbers[0]
+        compared = lead + ";".join(numbers)
+        if final in ("h", "l") and not inter and lead == "?" and _ALT_SCREEN & set(numbers):
             counts["alt_screen"] += 1
         elif final == "t" and not inter and first in ("20", "21"):
             counts["title_query"] += 1
-        elif (final == "n" and not inter and (params in ("5", "6") or params.startswith("?"))) or \
-                (final == "c" and not inter and (not params or params[0] in "0>=")) or \
+        elif (final == "n" and not inter and (compared in ("5", "6") or lead == "?")) or \
+                (final == "c" and not inter and (not params or compared[0] in "0>=")) or \
                 (final == "t" and not inter and first in _REPORT_T) or (final == "p" and inter == "$"):
             counts["csi_query"] += 1
         elif not (final == "m" and not inter and (not params or _NUMBER_LIST.fullmatch(params))):          # colours and styles are not counted
@@ -255,10 +274,10 @@ class _Scan:
 
     def osc(self, pos: int, via_c1: Optional[str]) -> int:
         body_end, end, done = self.terminator(pos, _OSC_END)
-        body = self.text[pos:body_end if done else min(body_end, pos + 96)]
+        body = self.text[pos:body_end if done else min(body_end, pos + UNTERMINATED_LOOK)]
         size = body_end - pos
         fields = body.split(";", 2)
-        number = fields[0] if fields[0].isdigit() and len(fields[0]) <= 4 else ""
+        number = _norm(fields[0]) if fields[0].isdigit() and _norm(fields[0]).isdigit() else ""
         counts = self.counts
         note = "" if done else " unterminated"
         prefix = "<C1 9D>" if via_c1 else ""
@@ -270,7 +289,8 @@ class _Scan:
             else:
                 counts["osc52_write"] += 1
                 self.hashes.append(hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:16])
-                self.tok("%s<OSC52 len=%d%s>" % (prefix, size - 5 if size > 5 else len(payload), note))
+                head = len(fields[0]) + len(fields[1]) + 2 if len(fields) > 1 else size
+                self.tok("%s<OSC52 len=%d%s>" % (prefix, len(payload) if done else max(0, size - head), note))
         elif number == "8":
             if done:
                 self.hyperlink(fields, prefix, note)
@@ -321,7 +341,7 @@ class _Scan:
 
     def string(self, pos: int, name: str, via_c1: Optional[str]) -> int:
         body_end, end, done = self.terminator(pos, _STRING_END)
-        body = self.text[pos:body_end if done else min(body_end, pos + 96)]
+        body = self.text[pos:body_end if done else min(body_end, pos + UNTERMINATED_LOOK)]
         if name == "DCS" and "$q" in body[:16]:
             self.counts["csi_query"] += 1
         else:
@@ -348,6 +368,9 @@ def _joined(data: object) -> Union[bytes, str]:
 
 def clean(data: Union[bytes, str, Iterable[Union[bytes, str]]], *, limit: int = DEFAULT_LIMIT, tokens: bool = True) -> Cleaned:
     """`data` (bytes, text, or an iterable of chunks that are joined before reading: a sequence split across chunks is still one sequence) as safe text.
+
+    Chunks that are cleaned one by one are each safe (no terminal-active byte survives in any of them) but their counts are wrong, because a sequence cut in two is two
+    fragments: a caller that wants the counts joins its chunks first, or passes the iterable here.
 
     At most `limit` bytes (text: characters) are read; the rest is cut and `truncated` is set (with `tokens`, a `<TRUNCATED n>` token ends the text). Bytes are decoded
     as UTF-8; a raw 0x80-0x9F byte is the C1 control of that value. `tokens=False` leaves nothing in place of a removed item, and keeps `\\r`, `\\n` and `\\t`."""

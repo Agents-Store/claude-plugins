@@ -6,6 +6,7 @@ bytes would have missed. Nothing here starts a process or opens a socket (the im
 from __future__ import annotations
 
 import contextlib
+import html
 import io
 import json
 import os
@@ -151,6 +152,18 @@ class Masking(Base):
             self.assertIn("***", shown, form)
             self.assertIn("login", shown)
             self.assertEqual(importkit.mask_parsed(tree)["list"][1:], [3, None, True])
+
+    def test_a_hidden_character_that_only_the_decoding_makes_does_not_reach_the_output(self):         # PF-6: every string leaf is cleaned, also the decoded view that masked the secret
+        with secrets_scrub.hide("P&ss-w0rd-Zq81"):
+            raw = "x &#80;&#38;ss-w0rd-Zq81&#x202e;tail"
+            self.assertEqual(termtext.clean(html.unescape(raw)).counts["hidden_format"], 1)           # the decoded text holds one bidi override
+            shown = importkit.mask_parsed({"k": raw, "list": [raw + "&#x200b;&#xe0041;"]})
+            self.assertEqual(shown["k"], "x ***<U+202E>tail")
+            self.assertEqual(shown["list"][0], "x ***<U+202E>tail<U+200B><U+E0041>")
+            for text in (shown["k"], shown["list"][0]):
+                self.assertFalse([c for c in text if termtext.is_hidden(c)], text)                       # no Cf, tag, bidi, zero-width or variation selector character
+                self.assertNotIn("Zq81", text)
+            self.assertFalse([c for c in json.dumps(shown, ensure_ascii=False) if termtext.is_hidden(c)])
 
     def test_mask_parsed_masks_keys_and_keeps_two_masked_keys_apart(self):
         tree = {SECRET: 1, "x" + SECRET: 2}

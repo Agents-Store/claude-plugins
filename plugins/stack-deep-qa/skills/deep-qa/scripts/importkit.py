@@ -158,11 +158,12 @@ def _views(text: str):
 
 def _mask_string(text: str, scope: Optional[Path]) -> str:
     """One string of a parsed tree, cleaned and masked. The cleaned text (visible tokens for what was removed) is masked as it stands; when a secret value hides in
-    one of its other forms (see `_views`), the masked form of THAT view is shown instead (the tokens are lost, the secret is not shown)."""
+    one of its other forms (see `_views`), the masked form of THAT view is shown instead, cleaned again (the tokens of the first cleaning are lost, the secret is not shown)."""
     cleaned = termtext.clean(text).text
     for view in _views(text):
         if secrets_scrub.scrub_values(view, scope) != view:
-            return secrets_scrub.scrub(view, scope)
+            # the view was decoded AFTER it was cut, so it can hold a character that only the decoding made (`&#x202e;`, `&#27;`): it is cleaned again, then masked again
+            return secrets_scrub.scrub(termtext.clean(secrets_scrub.scrub(view, scope)).text, scope)
     return secrets_scrub.scrub(cleaned, scope)
 
 
