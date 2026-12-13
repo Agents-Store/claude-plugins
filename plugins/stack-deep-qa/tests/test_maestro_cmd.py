@@ -502,11 +502,23 @@ class Flows(Base):
         self.write_flow("flows/steps/loop.yaml", [[{"runFlow": "loop.yaml"}, "back"]])
         self.check(flow_docs(commands=[{"runFlow": "steps/loop.yaml"}]))                               # a flow that runs itself is read once, not for ever
 
-    def test_a_role_variable_typed_into_a_field_marks_the_flow_and_other_uses_do_not(self):
+    def test_a_role_variable_in_any_command_marks_the_flow_and_a_flow_without_one_is_not_marked(self):        # final fix wave C7: not only `inputText`
         self.assertTrue(self.check(flow_docs(commands=LOGIN)))
         self.assertFalse(self.check(flow_docs(commands=PLAIN)))
-        self.assertFalse(self.check(flow_docs(commands=[{"tapOn": "${MAESTRO_USERNAME}"}, {"assertVisible": "${MAESTRO_USERNAME}"}])))
         self.assertTrue(self.check(flow_docs(commands=[{"repeat": {"times": 2, "commands": [{"inputText": "x${MAESTRO_PASSWORD}"}]}}])))
+        refused = []
+        for command in ({"tapOn": "${MAESTRO_USERNAME}"}, {"assertVisible": "${MAESTRO_USERNAME}"}, {"assertNotVisible": {"text": "a ${MAESTRO_USERNAME} b"}},
+                        {"launchApp": {"appId": APP, "arguments": {"user": "${MAESTRO_USERNAME}"}}}, {"tapOn": {"id": "field", "text": "${MAESTRO_PASSWORD}"}},
+                        {"extendedWaitUntil": {"visible": "${MAESTRO_USERNAME}", "timeout": 1000}}, {"runFlow": {"commands": ["back"], "env": {"PASS": "${MAESTRO_PASSWORD}"}}},
+                        {"openLink": "https://example.test/?u=${MAESTRO_USERNAME}"}):
+            try:
+                marked = self.check(flow_docs(commands=[command]))
+            except Refused:
+                refused.append(command)                                                       # a command the check refuses for another reason keeps no run at all
+                continue
+            self.assertTrue(marked, command)
+        self.assertLessEqual(len(refused), 2, refused)                                        # the others are judged and marked
+        self.assertFalse(self.check(flow_docs(commands=[{"tapOn": "Sign in"}, {"assertVisible": "Welcome"}, {"launchApp": {"appId": APP, "clearState": True}}])))
 
     def test_a_flow_of_too_many_commands_or_too_deep_is_refused(self):
         with self.assertRaises(Refused):

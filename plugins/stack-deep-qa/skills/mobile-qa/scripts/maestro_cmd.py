@@ -19,7 +19,7 @@ any value disables it), and no flag of it that sends a screenshot to a cloud is 
   http(s) URL of a scope target, or a deep link: a custom scheme that a deep-link intent filter of the scope's app declares in the manifest that
   `app_model.py import-android-manifest` put in the app model (and, where the filter names a host, that host). Without an imported manifest a custom
   scheme is refused, and `intent:`, `market:`, `tel:`, `sms:`, `mailto:`, `file:`, `content:` and `javascript:` are always refused. A flow that puts a role
-  variable into `inputText` has typed a role value: its images are deleted after the run and never kept as evidence (`typed.json`, read by `mobile_results.py`).
+  variable into any command (`inputText`, a `launchApp` argument, a selector, an `env`) has typed a role value: its images are deleted after the run and never kept as evidence (`typed.json`, read by `mobile_results.py`).
 - `test` reads every flow file once (regular files only, no link) and runs Maestro on a checked private copy of them in `<out>/flows/` (`Snapshot`).
 - `test` runs `maestro --device S test --format junit --output <out>/report.xml --test-output-dir <out>/artifacts --debug-output <out>/debug FLOW` into
   `runs/<run>/mobile/maestro/<n>/`, then captures `adb logcat -d` (masked, bounded) and writes the ledger note of scanner `maestro`. A role's values reach Maestro
@@ -104,7 +104,6 @@ COMMANDS = frozenset((
     "inputRandomEmail", "inputRandomPersonName", "eraseText", "hideKeyboard", "pressKey", "back", "scroll", "scrollUntilVisible", "swipe", "assertVisible",
     "assertNotVisible", "takeScreenshot", "waitForAnimationToEnd", "extendedWaitUntil", "openLink", "runFlow", "repeat", "retry"))
 APP_COMMANDS = ("launchApp", "stopApp", "killApp", "clearState")           # their `appId` (or their one string) names the app they act on
-TYPING_COMMANDS = ("inputText",)
 HEADER_KEYS = frozenset(("appId", "name", "tags", "properties", "env"))
 NESTED_KEYS = {"runFlow": ("file", "commands", "when", "env", "label"), "repeat": ("times", "while", "commands", "file", "label"),
                "retry": ("maxRetries", "commands", "file", "label")}
@@ -323,8 +322,8 @@ def _check_commands(items: object, folder: Path, ctx: Context, depth: int) -> bo
                 raise Refused("takeScreenshot names a picture by a plain name, never a path")
         elif name in NESTED_KEYS:
             typed = _nested(name, argument, folder, ctx, depth) or typed
-        if name in TYPING_COMMANDS and any(_ANY_ROLE_REFERENCE.search(text) for text in _texts(argument)):
-            typed = True
+        if any(_ANY_ROLE_REFERENCE.search(text) for text in _texts(argument)):
+            typed = True                                              # any command whose text carries a role variable (`inputText`, a `launchApp` argument, a selector, an `env` of `runFlow`): its images are not kept
         if name in NESTED_KEYS:
             rest = {k: v for k, v in argument.items() if k != "commands"} if isinstance(argument, dict) else argument      # the nested commands were judged one by one
         elif isinstance(argument, dict) and "commands" in argument:

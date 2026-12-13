@@ -488,6 +488,12 @@ def remote_create_avd(host: Host, api: int, lock: dict, environ: Mapping[str, st
         raise ssh_failure("avdmanager create avd", code)
 
 
+# What the host says about its adb server before `up` starts one: `server=old` only on pgrep's answer "found" (exit 0), `server=new` only on its answer "none" (exit 1), and `server=unknown` for every other
+# exit (2 for a bad option, 3 for a fatal error, 127 for a missing command, a signal): an adb server that cannot be proven absent is never credited to this run, so `down` never kills it.
+SERVER_PROBE = ("if command -v pgrep >/dev/null 2>&1; then pgrep -u \"$(id -u)\" -x adb >/dev/null 2>&1; rc=$?; "
+                "if [ \"$rc\" -eq 0 ]; then echo server=old; elif [ \"$rc\" -eq 1 ]; then echo server=new; else echo server=unknown; fi; else echo server=unknown; fi")
+
+
 def remote_start_emulator(host: Host, run_id: str, lock: dict, environ: Mapping[str, str], flags: Optional[Sequence[str]] = None) -> Tuple[Optional[int], bool, int]:
     """Start the emulator on the host, detached: `(its process id there or None when the answer could not be read, whether this call started the host's adb
     server, the exit code of the ssh call)`. The three come back whatever the code is, so a caller that fails afterwards still knows what to stop: by process
@@ -496,8 +502,7 @@ def remote_start_emulator(host: Host, run_id: str, lock: dict, environ: Mapping[
     if _RUN_RE.fullmatch(run_id) is None:
         raise Stop(2, "invalid run id")
     log = '"$HOME"/.cache/deep-qa/emulator-%s.log' % run_id
-    script = ("mkdir -p \"$HOME\"/.cache/deep-qa; if command -v pgrep >/dev/null 2>&1; then "
-              "if pgrep -u \"$(id -u)\" -x adb >/dev/null 2>&1; then echo server=old; else echo server=new; fi; else echo server=unknown; fi; "
+    script = ("mkdir -p \"$HOME\"/.cache/deep-qa; " + SERVER_PROBE + "; "
               "adb start-server >/dev/null 2>&1; nohup emulator -avd %s %s </dev/null >%s 2>&1 & echo pid=$!"
               % (AVD_NAME, " ".join(shlex.quote(f) for f in (emulator_flags() if flags is None else flags)), log))
     code, out = remote(host, lock, script, 120.0, environ=environ)

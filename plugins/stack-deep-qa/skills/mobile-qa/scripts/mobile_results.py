@@ -39,6 +39,7 @@ import json
 import os
 import re
 import stat
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -85,6 +86,16 @@ PURGE_SUFFIXES = IMAGE_SUFFIXES + (".gif", ".webp", ".mp4", ".mov")        # pic
 MAX_DEPTH_DIRS = 4
 
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_INVISIBLE_KEEP = frozenset("\n\r\t")
+
+
+def visible(text: object) -> str:
+    """`text` as a reader sees it: the ANSI escape sequences are cut out, then every control or format character (zero-width, bidi, soft hyphen) but a line break and a tab. Masking runs on THIS text, never on the
+    raw one and never before the cut: a credential that an escape sequence or a zero-width character splits would otherwise pass the mask and re-form when they are stripped afterwards. Linear."""
+    plain = _ANSI.sub("", str(text))
+    return "".join(ch for ch in plain if ch in _INVISIBLE_KEEP or unicodedata.category(ch) not in ("Cc", "Cf"))
+
+
 _NUMBER = re.compile(r"(?<![A-Za-z_\d])\d+(?:\.\d+)?")
 _HEX = re.compile(r"\b(?:0x[0-9a-f]+|(?=[0-9a-f]*\d)[0-9a-f]{8,})\b", re.I)
 _FILE_NAME = re.compile(r"[^A-Za-z0-9._-]")
@@ -253,14 +264,14 @@ def failed_count(junit: Path) -> int:
 # ---------------------------------------------------------------- text, signatures and excerpts
 
 def _clip(text: object, limit: int = TEXT_CHARS) -> str:
-    shown = secrets_scrub.scrub_values(_ANSI.sub("", str(text)))
+    shown = secrets_scrub.scrub_values(visible(text))
     return secrets_scrub.scrub(re.sub(r"\s+", " ", shown).strip())[:limit]
 
 
 def signature(text: str) -> str:
     """A stable signature of a failure: the first non-empty line of `text`, without ANSI codes, with numbers and long hex ids written as N, white
     space collapsed, masked and cut to `SIGNATURE_CHARS`."""
-    for line in _ANSI.sub("", secrets_scrub.scrub_values(text)).split("\n"):
+    for line in secrets_scrub.scrub_values(visible(text)).split("\n"):
         if line.strip():
             line = _HEX.sub("N", re.sub(r"\s+", " ", line.strip()))
             return secrets_scrub.scrub(_NUMBER.sub("N", line))[:SIGNATURE_CHARS]
@@ -269,7 +280,7 @@ def signature(text: str) -> str:
 
 def _excerpt(text: str) -> str:
     """`text` masked, then cut to `EXCERPT_BYTES` bytes (masking first, so that a cut never leaves half of a secret)."""
-    masked = secrets_scrub.scrub(_ANSI.sub("", text.replace("\r\n", "\n")))
+    masked = secrets_scrub.scrub(visible(text.replace("\r\n", "\n")))
     return masked.encode("utf-8")[:EXCERPT_BYTES].decode("utf-8", "ignore")
 
 
@@ -932,9 +943,9 @@ def monkey_candidates(output: str, logcat: str, *, app: str, run_dir: Path, comm
     run_dir = Path(run_dir)
     with secrets_scrub.active(secrets_scrub.root_of(run_dir)):
         collector = _Collector(run_dir, run_dir / "mobile" / "monkey")
-        text = _ANSI.sub("", secrets_scrub.scrub(output[-LIMITS["monkey_bytes"]:]))
+        text = secrets_scrub.scrub(visible(output[-LIMITS["monkey_bytes"]:]))
         lines = text.replace("\r\n", "\n").split("\n")
-        log = secrets_scrub.scrub(logcat[-LIMITS["logcat_bytes"]:])
+        log = secrets_scrub.scrub(visible(logcat[-LIMITS["logcat_bytes"]:]))
         entries = _logcat_entries(log)
         own, others = _monkey_blocks(lines, app)
         native, native_left = _logcat_native(entries, app)

@@ -203,7 +203,7 @@ def _dump_logcat(root: Path, run_id: str, dev: Device, env: Mapping[str, str], s
         return None
     if code != 0:
         return None
-    return secrets_scrub.scrub(text).encode("utf-8", "replace")[-LOGCAT_LIMIT:].decode("utf-8", "ignore")
+    return secrets_scrub.scrub(mobile_results.visible(text)).encode("utf-8", "replace")[-LOGCAT_LIMIT:].decode("utf-8", "ignore")
 
 
 def _write_private(path: Path, text: str) -> None:

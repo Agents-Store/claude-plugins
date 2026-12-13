@@ -447,6 +447,17 @@ class TheCopy(Base):
         self.assertEqual(self.fake.copy_listing, ["app.json", "package-lock.json", "package.json"])      # gone before the first build step
         self.assertFalse(any(".deep-qa" in cwd for cwd in self.fake.step_cwds))
 
+    def test_a_state_folder_that_cannot_be_removed_from_the_copy_stops_the_build(self):                   # final fix wave C6: the removal is not fail-open
+        self.put(".deep-qa/notes/leak.txt", "a secret that a tracked state folder would carry")
+        git(self.root, "add", "-f", "--", ".deep-qa/notes/leak.txt")
+        git(self.root, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "tracked state")
+        with mock.patch.object(build_app, "_discard", lambda path: None):                                  # a removal that silently did nothing
+            code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("state folder could not be removed", err)
+        self.assertEqual(self.fake.steps(), [])                                                           # nothing was built
+        self.nothing_written()
+
     def test_git_runs_without_the_fsmonitor_hook(self):
         self.build()
         gits = [argv for argv in self.fake.runs() if argv[0] == "git"]
@@ -1009,6 +1020,13 @@ class Remote(Base):
         self.assertNotIn("bob", out + err)
         self.assertNotIn(LEASED_HOST, out + err)
         self.assertEqual(build_app.mask_lease("bob and bobby and %s" % LEASED_HOST, ["bob", LEASED_HOST]), "*** and bobby and ***")
+
+    def test_the_script_that_ships_the_project_to_the_lease_checks_that_the_state_folder_is_gone(self):          # final fix wave C6
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
+        self.assertEqual(code, 0, err)
+        pipes = [e for e in self.fake.timeline if e[0] == "pipe"]
+        script = pipes[0][2][-1]
+        self.assertIn('rm -rf -- "$HOME/deepqa-build-%s/.deep-qa" && test ! -e "$HOME/deepqa-build-%s/.deep-qa"' % (self.run_id, self.run_id), script)
 
     def test_a_remote_step_past_its_timeout_exits_124(self):
         self.fake.remote_codes["npm ci"] = 124

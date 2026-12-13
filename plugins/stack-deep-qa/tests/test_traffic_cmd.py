@@ -698,6 +698,17 @@ class Local(Base):
         self.assertEqual((summary["status"], summary["tls_handshake_failures"]), ("ran", 1))
         self.assertEqual(self.notes()[-1]["tls_handshake_failures"], 1)
 
+    def test_the_proxy_logs_no_line_per_flow_and_what_remains_of_its_log_is_masked(self):                     # final fix wave C10
+        self.plant_ca()
+        code, out, err = self.main("capture", "--run", self.run_id, "--seconds", "30", "--dry-run")
+        words = next(c for c in json.loads(out)["commands"] if "mitmdump" in " ".join(c))
+        self.assertIn("flow_detail=0", words)                                                                        # mitmdump's own per-flow line carries the full URL, query string included
+        self.fake.proxy_log = ("GET https://api.shop.example.test/cart?token=Abcdef0123456789Zz HTTP/2.0 200\n" + HANDSHAKE + "deep-qa-blocked tracker.example.test:443\n")
+        out, _err = self.capture(30)
+        summary = json.loads(out)
+        self.assertEqual((summary["tls_handshake_failures"], summary["blocked"]), (1, ["tracker.example.test:443"]))
+        self.assertNotIn("Abcdef0123456789Zz", out + _err + json.dumps(self.notes()))
+
     def test_blocked_origins_are_counted_and_named(self):
         self.fake.proxy_log = "deep-qa-blocked tracker.example.test:443\ndeep-qa-blocked 203.0.113.99:443\ndeep-qa-blocked tracker.example.test:443\nnoise\n"
         self.plant_ca()

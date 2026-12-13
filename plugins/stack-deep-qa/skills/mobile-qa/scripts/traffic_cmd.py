@@ -589,9 +589,10 @@ class Site:
             raise kvm.ssh_failure("checking the host for the proxy", code)
 
     def proxy_words(self, mitmdump: str, port: int) -> List[str]:
-        """The proxy's command line after the program: loopback only, this session's configuration folder, addon, allow list and HAR file."""
+        """The proxy's command line after the program: loopback only, this session's configuration folder, addon, allow list and HAR file, and no per-flow log lines (`flow_detail=0`)."""
         return [mitmdump, "--listen-host", LOOPBACK, "--listen-port", str(port), "--set", "confdir=%s/conf" % self.folder, "-s", self.path("allowlist.py"),
-                "--set", "allowlist_file=%s" % self.path("allow.json"), "--set", "hardump=%s" % self.path(RAW_HAR), "--set", "stream_large_bodies=256k"]
+                "--set", "allowlist_file=%s" % self.path("allow.json"), "--set", "hardump=%s" % self.path(RAW_HAR), "--set", "stream_large_bodies=256k",
+                "--set", "flow_detail=0"]                          # no line per flow: mitmdump prints the full URL of each request, query string included, and the proxy's log is only for its start and its handshake failures
 
     def proxy_command(self, words: Sequence[str], seconds: float) -> List[str]:
         """What the guard runs for the proxy: the words themselves here, one ssh call on the host. Whatever the guard's limit does, the proxy on the host also ends
@@ -836,7 +837,7 @@ class Session:
             except (Stop, OSError) as exc:
                 self.problems.append("the capture could not be fetched: %s" % plain_text(getattr(exc, "message", None) or type(exc).__name__, 120))
         if self.site.local_dir is not None:
-            self.log = _tail(self.site.local_dir / "proxy.log", LOG_LIMIT)
+            self.log = secrets_scrub.scrub(_tail(self.site.local_dir / "proxy.log", LOG_LIMIT))       # what remains of the log is masked before anything reads it
         left = self.site.remove() if self.site.made else []
         if left:
             self.problems.append("a private folder is left on %s: remove deep-qa-traffic-%s by hand" % (" and ".join(left), self.token))

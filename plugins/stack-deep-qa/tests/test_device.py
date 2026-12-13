@@ -1295,6 +1295,24 @@ class Cleanup(Base):
         stop = next(e[1][-1] for e in self.fake.timeline if e[0] == "run" and e[1][0] == "ssh" and "emu kill" in e[1][-1])
         self.assertNotIn("kill-server", stop)
 
+    def test_the_server_probe_credits_new_only_on_the_proven_answer_of_pgrep(self):                  # final fix wave C5: a pgrep that fails is not "no adb server"
+        import shutil
+        import subprocess
+        import tempfile
+        sh = shutil.which("sh")
+        if sh is None:
+            self.skipTest("no sh")
+        for code, expect in ((0, "server=old"), (1, "server=new"), (2, "server=unknown"), (3, "server=unknown"), (127, "server=unknown"), (139, "server=unknown")):
+            with tempfile.TemporaryDirectory() as folder:
+                fake = Path(folder) / "pgrep"
+                fake.write_text("#!/bin/sh\nexit %d\n" % code)
+                fake.chmod(0o755)
+                done = subprocess.run([sh, "-c", kvm.SERVER_PROBE], env={"PATH": folder + ":/usr/bin:/bin"}, capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.stdout.strip(), expect, (code, done.stderr))
+        with tempfile.TemporaryDirectory() as folder:                                              # no pgrep at all
+            done = subprocess.run([sh, "-c", "command() { return 1; }; " + kvm.SERVER_PROBE], env={"PATH": folder}, capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.stdout.strip(), "server=unknown")
+
     def test_a_start_that_fails_after_it_started_the_hosts_server_still_stops_that_server(self):
         self.fake.start_code = 255                                                       # the answer is complete, the ssh call still ends badly
         self.fake.server = "new"

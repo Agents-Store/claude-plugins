@@ -734,7 +734,7 @@ class Lease:
     def ship(self, root: Path) -> None:
         self.shipped = True
         d = "$HOME/" + self.rdir
-        script = ('rm -rf -- "%s" && mkdir -m 0700 -- "%s" && tar -x --no-same-owner -C "%s" && rm -rf -- "%s/.deep-qa"' % (d, d, d, d))
+        script = ('rm -rf -- "%s" && mkdir -m 0700 -- "%s" && tar -x --no-same-owner -C "%s" && rm -rf -- "%s/.deep-qa" && test ! -e "%s/.deep-qa"' % (d, d, d, d, d))
         code, message = PIPE(["git", "-c", "core.fsmonitor=false", "archive", "HEAD"], self.host.command(script), self.env(), str(root), COPY_TIMEOUT_S)
         if code != 0:
             raise Stop(124 if code == 124 else 4, "copying the project to the lease failed: %s" % self.mask(message))
@@ -1023,6 +1023,8 @@ def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Opt
     if code != 0:
         raise Stop(124 if code == 124 else 4, "copying the project failed: %s" % message)
     _discard(src / ".deep-qa")                                           # before any build step: the state folder never reaches the build
+    if os.path.lexists(str(src / ".deep-qa")):                           # `_discard` ignores errors; a folder that is still there is never built over
+        raise Stop(4, "the state folder could not be removed from the copy of the project: nothing was built")
     log = work / "step.log"
     version: Optional[str] = None
     if project.framework == "flutter":
@@ -1324,7 +1326,7 @@ class MacMachine:
 
     def ship(self, root: Path) -> None:
         self.shipped = True
-        line = "rm -rf -- %s && mkdir -m 0700 -- %s && tar -x --no-same-owner -f - -C %s && rm -rf -- %s/.deep-qa" % ((shlex.quote(self.rdir),) * 4)
+        line = "rm -rf -- %s && mkdir -m 0700 -- %s && tar -x --no-same-owner -f - -C %s && rm -rf -- %s/.deep-qa && test ! -e %s/.deep-qa" % ((shlex.quote(self.rdir),) * 5)
         remote = macssh.sh_command(["/bin/sh", "-c", line])
         code, message = PIPE(["git", "-c", "core.fsmonitor=false", "archive", "HEAD"], macssh.ssh_argv(self.host, self.config, remote), self.env(), str(root), COPY_TIMEOUT_S)
         if code != 0:

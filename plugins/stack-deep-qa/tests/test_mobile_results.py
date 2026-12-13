@@ -18,6 +18,7 @@ import common
 import devstate
 import findings
 import mobile_results
+import secrets_scrub
 import state
 from scope import draft_text
 from unittest import mock
@@ -269,6 +270,27 @@ class Reports(Base):
         self.assertNotIn("logcat-fatal", self.by_oracle(self.candidates()))                      # no device record, no package, no process to follow
 
 
+class SplitSecrets(Base):                                            # final fix wave C9 (Task 11): strip first, then mask
+    def test_visible_cuts_escape_sequences_and_invisible_characters_and_keeps_line_breaks(self):
+        self.assertEqual(mobile_results.visible("a\x1b[0mb\u200bc\u202ed\u00ade\ttab\nline\r\n"), "abcde\ttab\nline\r\n")
+        self.assertEqual(mobile_results.visible("plain"), "plain")
+        self.assertEqual(mobile_results.visible(None), "None")
+
+    def test_a_secret_that_an_escape_sequence_or_a_zero_width_character_splits_is_masked_in_every_text(self):
+        splits = (SECRET[:6] + "\x1b[0m" + SECRET[6:], SECRET[:8] + "\u200b" + SECRET[8:], SECRET[:3] + "\x1b[31m" + SECRET[3:12] + "\u2060" + SECRET[12:], SECRET[:5] + "\u202e" + SECRET[5:])
+        for split in splits:
+            self.assertNotIn(SECRET, split)                                                                 # the mask on the raw text would have missed it
+            long = "Assertion is false: " + split
+            self.write("artifacts/checkout/commands.json", json.dumps([{"command": {"assertConditionCommand": {}}, "metadata": {"status": "FAILED", "error": {"message": long}}}]))
+            (candidate,) = self.by_oracle(self.candidates())["maestro-assertion"]
+            shown = json.dumps(candidate) + json.dumps(self.evidence(candidate))
+            self.assertNotIn(SECRET, shown)
+            self.assertNotIn(SECRET, mobile_results.visible(shown))
+            with secrets_scrub.active(secrets_scrub.root_of(self.run_dir)):
+                for clipped in (mobile_results._clip(split), mobile_results.signature("password=" + split), mobile_results._excerpt(split)):
+                    self.assertNotIn(SECRET, mobile_results.visible(clipped), split)
+
+
 class Images(Base):
     def kept(self, out):
         return [e for c in out["candidates"] for e in c["evidence"] if e.endswith(".png")]
@@ -406,6 +428,20 @@ class Hostile(Base):
             self.assertEqual((out["skipped"] >= 1, [c for c in out["candidates"] if c["oracle"] == "maestro-assertion"]), (True, []), label)
             with self.assertRaises(ValueError, msg=label):
                 mobile_results.passed_flows(self.folder / "report.xml")
+
+    def test_a_declaration_inside_a_cdata_section_or_a_comment_is_text_and_the_failing_case_is_still_read(self):         # final fix wave C8
+        for hiding in ('<![CDATA[ <!DOCTYPE a [<!ENTITY b "c">]> ]]>', '<!-- <!DOCTYPE a> -->', '<?pi <!DOCTYPE a> ?>'):
+            self.write("report.xml", '<testsuites><testsuite><testcase name="login" status="ERROR"><failure message="Assertion is false">%s</failure></testcase></testsuite></testsuites>' % hiding)
+            self.assertEqual(mobile_results.flow_outcomes(self.folder / "report.xml"), {"login": False}, hiding)       # the report is read: a failing run cannot hide behind its own text
+            self.assertEqual(mobile_results.failed_count(self.folder / "report.xml"), 1, hiding)
+        self.write("report.xml", '<!-- a --><!DOCTYPE testsuites [<!ENTITY a "x">]><testsuites><testsuite><testcase name="login" status="ERROR"><failure>&a;</failure></testcase></testsuite></testsuites>')
+        with self.assertRaises(ValueError):                                                                         # a real declaration, even after a comment, is still refused
+            mobile_results.failed_count(self.folder / "report.xml")
+
+    def test_an_unreadable_report_is_a_failed_run_for_the_test_command_never_nothing(self):
+        self.write("report.xml", '<!DOCTYPE testsuites><testsuites/>')
+        with self.assertRaises(ValueError):                                                                         # `maestro_cmd.py test` counts with this: scanrun.finish turns it into status `failed`
+            mobile_results.failed_count(self.folder / "report.xml")
 
     def test_ten_thousand_cases_are_cut_at_the_limit_and_counted(self):
         body = "".join('<testcase name="f%d" status="SUCCESS"/>' % n for n in range(10000))
