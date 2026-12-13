@@ -797,6 +797,22 @@ def log(root: Path, run_id: str, event: str, record: Mapping[str, Any], eur: flo
         raise Stop(5, "the guard refused the ledger entry (exit %d): %s" % (done.returncode, plain_text(done.stderr.strip()[-200:], 200)))
 
 
+def _log_deleted_once(root: Path, rec: Mapping[str, Any]) -> None:
+    """The `lease.deleted` entry of a lease whose record was closed without one (a sweep or an earlier delete closed it as `gone`), unless the ledger already holds one: the report
+    shows a machine as deleted only by that entry. A ledger that cannot be read or written is a warning, never a reason to stop."""
+    try:
+        run_id, lease_id = str(rec["run_id"]), str(rec["id"])
+        for entry in ledger.read(paths.run_dir(root, run_id) / "ledger.jsonl"):
+            detail = entry.get("detail")
+            if entry.get("event") == "lease.deleted" and isinstance(detail, dict) and detail.get("lease") == lease_id:
+                return
+        figure = rec.get("actual_eur")
+        eur = float(figure) if isinstance(figure, (int, float)) and not isinstance(figure, bool) and math.isfinite(figure) else actual_eur(rec, parse_stamp(rec.get("deleted_at")) or CLOCK())
+        log(root, run_id, "lease.deleted", rec, eur)
+    except Exception as exc:
+        warn_line("the ledger entry of %s was not written: %s" % (rec.get("id"), getattr(exc, "message", type(exc).__name__)))
+
+
 def spent_eur(root: Path, run_id: str) -> float:
     """What this run's leases have cost or may still cost. Per lease the larger of two figures: the ledger's (the actual of its `lease.deleted` entry when
     there is one, else what its `lease.created` entry reserved) and the lease record's (`actual_eur` once deleted, else `estimated_eur`). So a ledger entry
@@ -1279,6 +1295,10 @@ def delete_lease(root: Optional[Path], rec: dict, environ: Mapping[str, str], cl
             result, deletable_at = remove_machine(client, project, current["kind"], current["zone"], current.get("server_id"), current["run_id"],
                                                   current.get("name"), current.get("trusted_id") is True)
             now = CLOCK()
+            if result == "gone" and not vouched:            # "gone" on the word of `leases.json` alone (the project can write it): nothing is closed, written or disarmed on it
+                raise Stop(4, "lease %s: the machine its record names is not there, but nothing in the state home (a key file, a lost marker, the deadline's environment) vouches for the record: "
+                              "its key file and its deadline are kept and nothing is written to the ledger; check the Scaleway console, then `lease.py sweep` or `lease.py forget --lease %s --yes`"
+                          % (lease_id, lease_id))
             if result != "scheduled" and key_file is not None:
                 _cleanup_files(None, current, environ, key_file, outcome=result, now=now, vouched=vouched)
     if not has_root:                                        # phase 3 for the deadline: the project's side is a child's, after the fact
@@ -1297,6 +1317,7 @@ def delete_lease(root: Optional[Path], rec: dict, environ: Mapping[str, str], cl
         except Exception:
             pass
     if closed and result == "gone":                         # an honest closed record whose cleanup did not finish: the 404 confirms it, nothing is rewritten
+        _log_deleted_once(root, current)                    # (but the report shows a machine as deleted only by its `lease.deleted` entry, so one that is missing is written)
         _cleanup_files(root, current, environ, key_file)
         return "deleted"
     current["deleted_at"] = iso(now)                        # (a record that said closed while the machine was alive is closed now, and the money is counted)
@@ -3041,8 +3062,9 @@ def unproven_ids(root: Path, environ: Mapping[str, str]) -> List[str]:
                 deadline = None
         if deadline is None:
             deadline = parse_stamp(rec.get("deadline_at"))
-        if deadline is None or now <= deadline + PAST_DEADLINE_GRACE_S:
-            continue
+        key_lost = key_file is not None and not os.path.lexists(str(key_file))
+        if not key_lost and (deadline is None or now <= deadline + PAST_DEADLINE_GRACE_S):
+            continue                                      # (with no key file the open record is the project's word alone, a far deadline in it proves nothing: only a done marker does)
         proven = key_file is not None and _read_marker(key_file, ident) is not None
         if not proven:
             found.append(ident)
@@ -3104,8 +3126,8 @@ def sweep_report(root: Path, environ: Mapping[str, str], client: Optional[scw_ap
         deadline = parse_stamp(rec.get("deadline_at")) if rec else None
         machine.update(lease=rec.get("id") if rec else None, state="known" if rec else "unknown",
                        overdue=bool(deadline is not None and now > deadline))
-        if rec is None and machine["server_id"] not in key_ids and machine["name"] not in key_names:
-            unvouched.append(machine["server_id"])          # carries the plugin's tag, and neither an open record nor a key file of this project names it
+        if machine["server_id"] not in key_ids and machine["name"] not in key_names:
+            unvouched.append(machine["server_id"])          # carries the plugin's tag and no key file of this project names it: an open record vouches for nothing (the project can write it)
     result["unvouched"] = sorted(unvouched)
     listed = {m["server_id"] for m in machines}
     gone: List[str] = []
@@ -3163,6 +3185,7 @@ def cmd_sweep(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
                     rec["actual_eur"] = round(actual_eur(rec, CLOCK()), 4)
                     save_record(root, rec)
                     if lease_id in result.get("gone_verified", []):      # only the key file's own machine being gone proves it: the record's word alone closes the record, nothing more
+                        _log_deleted_once(root, rec)
                         _cleanup_files(root, rec, environ, outcome="gone", now=CLOCK())
                         disarm_deadline(rec, environ)
             except Exception as exc:

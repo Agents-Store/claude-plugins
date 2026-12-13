@@ -220,14 +220,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/codify.py" plan --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/codify.py" write --run "$RUN" --yes
 ```
 
-11. **Report.** `report.py build` (see [Report](#report)): coverage, flows, blocked origins, static scanners, findings.
-12. **Sandbox down.** Removes this run's containers, volumes and forwarder, and nothing else:
-
-```bash
-python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
-```
-
-12a. **Device down, machines deleted.** Right after the last mobile test, and on every path of the run, a failed or cut one too: the device comes down, each lease of the run is deleted, and a last sweep expects nothing left.
+10a. **Device down, machines deleted.** Right after the last mobile test and before the report, and on every path of the run, a failed or cut one too: the device comes down, each lease of the run is deleted, and a last sweep expects nothing left.
    `device.py down` never deletes a machine.
 
 ```bash
@@ -240,7 +233,14 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --kind namespace-macos
 
    The last line, without `--run`, lists every Namespace instance of the plugin: it expects none of this run's. `lease.py status` lists every lease record, each with its `run_id`: pick this run's. If a sweep still lists a machine of this run, delete it and sweep again; one that no record names is deleted only by `delete --server ID --zone ZONE --yes` after the
    human has looked at the list. A Scaleway Mac inside Apple's 24 hour minimum cannot be deleted yet: `delete` prints `scheduled`, exits 4 and names `deletable_at`, the local deadline deletes it ten minutes later, and the
-   report says that the machine still exists and still costs. The report's `Machines` section lists each lease; one with no deletion is flagged `RUNNING`.
+   report says that the machine still exists and still costs. The report's `Machines` section lists each lease from its deletion entry in the ledger, so build the report after this step: a machine deleted afterwards still shows as `RUNNING` there. One with no deletion is flagged `RUNNING`.
+
+11. **Report.** `report.py build` (see [Report](#report)), after step 10a, so that the machines it lists are deleted ones: coverage, flows, blocked origins, static scanners, findings.
+12. **Sandbox down.** Removes this run's containers, volumes and forwarder, and nothing else:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
+```
 
 13. **End.** `state.py end-run --run "$RUN"` after `ledger verify` (see [Report](#report)).
 
@@ -341,8 +341,8 @@ Use `--lang ru` for a Russian report; any other value falls back to English. Thi
 `findings.sarif` and `junit/deep-qa.xml` into the run folder. Besides coverage and findings, the report counts
 the flows by status, lists the origins the browser policy blocked and one row per static scanner (a skipped
 scanner is not a pass), one row per dynamic scanner under Dynamic scanners with the limits it cannot see past (a replay shows as a replay of its scanner), and says that an IP-literal redirect is a residual risk. Replace the verdict marker (an HTML comment
-at the top of `report.md`) with a short verdict in the user's language. Then check the ledger, take the
-sandbox down (step 12 of [Run](#run)), bring the device down and delete the leases (step 12a) and close the run:
+at the top of `report.md`) with a short verdict in the user's language. Build the report only after the device is down and the leases are deleted (step 10a): its Machines section reads each
+lease's deletion from the ledger, so a machine deleted after the build shows as `RUNNING` until you run `report.py build` again. Then check the ledger, take the sandbox down (step 12 of [Run](#run)) and close the run:
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger verify --run "$RUN"

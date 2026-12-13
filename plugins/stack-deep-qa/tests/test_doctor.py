@@ -659,15 +659,28 @@ class Leases(Base):
         c = self.run_doctor({})["checks"]["leases"]
         self.assertIn(self.PAST, c["detail"])
 
+    def open_key_file(self, environ, deadline_at):
+        """The deadline's key file of `lease-open0001`, as `create` writes it, in the state home (the project's word is not the state home's)."""
+        record = {"id": "lease-open0001", "kind": "elastic-metal", "zone": "fr-par-2", "run_id": "20261210-120000-ab12", "name": "deepqa-20261210-120000-ab12-1a2b3c",
+                  "server_id": "server-1", "price_per_hour": 0.263, "fee": 0.0, "created_at": "2026-12-10T12:00:00Z", "deadline_at": deadline_at, "min_hours": 1}
+        lease.write_env_file(self.root, record, SECRET, "11111111-1111-4111-8111-111111111111", environ)
+
+    def test_an_open_record_with_no_key_file_is_unproven_whatever_its_deadline_says(self):          # final fix wave C2: the project writes leases.json
+        environ, _home = self.state_env()
+        self.open_record(lease.iso(lease.CLOCK() + 30 * 86400))
+        self.assertIn(self.PAST, self.run_doctor(environ)["checks"]["leases"]["detail"])
+
     def test_fifteen_minutes_of_grace_a_valid_marker_or_a_closed_record_do_not_warn(self):
         environ, _home = self.state_env()
         now = lease.CLOCK()
+        self.open_key_file(environ, lease.iso(now - 14 * 60))
         self.open_record(lease.iso(now - 14 * 60))
         self.assertNotIn("past its deadline", self.run_doctor(environ)["checks"]["leases"]["detail"])
+        self.open_key_file(environ, lease.iso(now - 16 * 60))
         self.open_record(lease.iso(now - 16 * 60))
         self.assertIn(self.PAST, self.run_doctor(environ)["checks"]["leases"]["detail"])
         folder = lease.secret_folder(self.root, environ)
-        folder.mkdir(parents=True)
+        folder.mkdir(parents=True, exist_ok=True)
         marker = folder / "lease-open0001.done"
         marker.write_text(json.dumps({"lease": "lease-open0001", "state": "deleted", "at": lease.iso(now), "server_id": "server-1"}))
         os.chmod(marker, 0o600)

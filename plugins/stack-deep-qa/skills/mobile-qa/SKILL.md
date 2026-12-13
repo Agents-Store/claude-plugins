@@ -8,7 +8,7 @@ description: "Mobile surface of a deep QA run: an Android emulator on a leased K
 The mobile surface of a deep QA run. It starts a device (an Android emulator, or an iOS simulator), builds and installs the app, runs Maestro flows and
 Monkey on it, reads the app without running it, and captures the traffic the app sends, and it turns what failed into `MOB-` candidates for the verifier. Every
 action on the app goes through the guard ([qa-guard](../qa-guard/SKILL.md)). The orchestrator is [deep-qa](../deep-qa/SKILL.md); its Run step 4a rents the machine
-that the device runs on ([leases](../deep-qa/references/leases.md)) and its step 12a deletes it.
+that the device runs on ([leases](../deep-qa/references/leases.md)) and its step 10a deletes it.
 
 ## What each platform can do
 
@@ -59,7 +59,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/device.py" down --run "$RUN"
 - `up` boots the emulator (API 35 `google_apis`, 4096 MB and 6 cores by default; `--api 34` is the fallback image), forwards the sandbox's published ports with one ssh tunnel and `adb reverse`, and
   writes `device.json`. The device sees the sandbox only on those loopback ports, never through the emulator's host alias. No local adb server may run with `remote-kvm`: stop it with `adb kill-server`, or use `local-kvm`.
 - `reset` clears the app's data (`pm clear` through the guard, or the `clean` snapshot of `up --save-snapshot`). `down` stops the emulator and the tunnel, undoes a traffic capture that was killed and removes
-  the run's CA; **it never deletes a leased machine**. `lease.py delete` does that, and Run step 12a calls it.
+  the run's CA; **it never deletes a leased machine**. `lease.py delete` does that, and Run step 10a calls it.
 - **An iOS simulator** is the same device on a Mac: `lease.py prepare --surface ios`, then `device.py up --backend mac-ssh --lease "$LEASE"`. It boots an existing iPhone of the newest iOS runtime and forwards the
   sandbox ports with `-R` through the Mac's own sshd. A Namespace gateway refuses port forwarding, so a Namespace Mac is reached through that sshd, and the run-private ssh configuration carries the hop. `screenshot`,
   `launch` and `reset` work on it (`reset` uninstalls the app: install it again); `shell` and `dump` are Android's and exit 2. [backends](references/backends.md) names what each backend needs,
@@ -162,7 +162,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/traffic_cmd.py" openapi --run "$RUN"
 
 ## Teardown
 
-`device.py down` first, then the leases (Run step 12a): `lease.py delete --lease "$LEASE"`, and `lease.py sweep` (for a Namespace Mac `sweep --kind namespace-macos --run "$RUN"`, and `sweep --kind namespace-macos` without `--run` to list the plugin's instances of every run; the plain sweep does not see a Namespace instance) must list nothing of this run. A machine is deleted right after its tests, and an independent
+`device.py down` first, then the leases (Run step 10a): `lease.py delete --lease "$LEASE"`, and `lease.py sweep` (for a Namespace Mac `sweep --kind namespace-macos --run "$RUN"`, and `sweep --kind namespace-macos` without `--run` to list the plugin's instances of every run; the plain sweep does not see a Namespace instance) must list nothing of this run. A machine is deleted right after its tests, and an independent
 deadline deletes it if nothing else does ([leases](../deep-qa/references/leases.md)).
 
 ## References

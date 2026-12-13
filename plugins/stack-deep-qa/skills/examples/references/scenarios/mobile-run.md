@@ -140,9 +140,9 @@ $ python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --candidate
 ...
 ```
 
-## 6. Step 12a: nothing is left running
+## 6. Step 10a: nothing is left running, then the report
 
-The device comes down, then the machine is deleted, and the sweep must list nothing of this run:
+After the last mobile test, and before the report is built, the device comes down, then the machine is deleted, and the sweep must list nothing of this run:
 
 ```console
 $ python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/device.py" down --run "$RUN"
@@ -153,6 +153,7 @@ $ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
 ...
 ```
 
-The report has a `Machines` section with the lease (kind, lifetime, EUR, state `deleted`); a machine with no deletion would show as `RUNNING`. For an iOS run the same steps use `--kind namespace-macos` (billed by the minute,
+Then `report.py build` writes the report: its `Machines` section lists the lease with its kind, its lifetime from creation to deletion, the EUR the deletion entry of the ledger recorded, and the state `deleted`. The section is built from the ledger's deletion
+entries, which is why the machine is deleted first: a machine with no deletion entry, or one deleted after the report was built, shows as `RUNNING` at the price it reserved until `report.py build` is run again. For an iOS run the same steps use `--kind namespace-macos` (billed by the minute,
 a server-side deadline) or `--kind apple-silicon` (Apple's 24 hour minimum), `prepare --surface ios`, `device.py up --backend mac-ssh`, `build_app.py build-ios-simulator` and `maestro_cmd.py test --where mac`; Monkey and the
 traffic capture are skipped there with the reason "Android only".

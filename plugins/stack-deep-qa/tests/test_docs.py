@@ -665,12 +665,13 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         numbered = [int(m.group(1)) for m in re.finditer(r"^(\d+)\. \*\*", run, re.M)]
         self.assertEqual(numbered, list(range(1, 14)))
         extra = [m.group(1) for m in re.finditer(r"^(\d+a)\. \*\*", run, re.M)]
-        self.assertEqual(extra, ["4a", "12a"])
+        self.assertEqual(extra, ["4a", "10a"])
         order = {m.group(1): m.start() for m in re.finditer(r"^(\d+a?)\. \*\*", run, re.M)}
         self.assertLess(order["4"], order["4a"])
         self.assertLess(order["4a"], order["5"])
-        self.assertLess(order["12"], order["12a"])
-        self.assertLess(order["12a"], order["13"])
+        self.assertLess(order["10"], order["10a"])                      # final fix wave B1: the machines are deleted before the report is built, or the report shows them RUNNING
+        self.assertLess(order["10a"], order["11"])
+        self.assertLess(order["11"], order["12"])
         step5 = skill.split("5. **Sandbox.**")[1].split("6. **Model and exploration.**")[0]          # 4a, 5 and 7 are read in order: step 5 says when to build and start the device
         for needle in ("now build the app (`build_app.py ...`) and run `device.py up` (4a)", "build_app.py\" build-android-debug", "build_app.py\" build-ios-simulator"):
             self.has(" ".join(step5.split()), needle)
@@ -692,7 +693,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
             self.assertNotIn(stale, run)
         self.assertNotIn("names the leases of the run", flat(self.DEEP / "SKILL.md"))
         self.has(flat(self.DEEP / "SKILL.md"), "`lease.py status` lists every lease record, each with its `run_id`")
-        end = flat(self.DEEP / "SKILL.md").split("12a. **Device down, machines deleted.**")[1].split("13. **End.**")[0]
+        end = flat(self.DEEP / "SKILL.md").split("10a. **Device down, machines deleted.**")[1].split("11. **Report.**")[0]
         for needle in ("device.py\" down", "lease.py\" delete --lease", "lease.py\" sweep", "--kind namespace-macos", "expects nothing left", "never deletes a machine",
                        "`deletable_at`", "`scheduled`", "`RUNNING`", "on every path of the run"):
             self.has(end, needle)
@@ -704,7 +705,8 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         self.has(text, "(`mcp`, `cli`, `telegram`)")
         self.has(text, "the mobile pair `android` and `ios`")
         self.has(text, "An `android` or `ios` task that cannot get a device is skipped")
-        self.has(text, "(step 12 of [Run](#run)), bring the device down and delete the leases (step 12a)")
+        self.has(text, "Build the report only after the device is down and the leases are deleted (step 10a)")
+        self.has(text, "take the sandbox down (step 12 of [Run](#run))")
 
     def test_the_mobile_skill_states_what_the_live_runs_settled(self):
         text = flat(self.MOBILE / "SKILL.md")
@@ -751,7 +753,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
             self.has(api, needle)
         guard = flat(PLUGIN / "skills/qa-guard/SKILL.md")
         for needle in ("## Mobile apps", "`app:<package>`", "`--surface android`", "`xcrun simctl`", "`nsc ssh <instance> <command>`", "before `lease.py create --yes`",
-                       "only the PreToolUse hook (`hooks/guard.py`) reads it", "the guard's `run` and its tool table (`tools.py`) have no `nsc` code"):
+                       "only the PreToolUse hook (`hooks/guard.py`) reads it", "the guard's `run` reads no `nsc ssh` command", "Only `lease.py create --yes` rents a machine"):
             self.has(guard, needle)
         self.assertNotIn("the guard reads the words after the instance id", guard)
         mobile = flat(self.MOBILE / "SKILL.md")                                           # jadx feeds mobsfscan; it is not a source of candidates

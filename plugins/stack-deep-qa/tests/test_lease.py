@@ -3599,7 +3599,8 @@ class VouchedFacts(Base):
         self.assertTrue(self.lost().exists(), "the lost marker was erased on the project's word")
         self.assertFalse(self.done().exists(), "a done marker was written on the project's word")
         self.assertEqual(self.fake.deleted, [])
-        self.assertIn("leases.json", err)
+        self.assertEqual(code, 4)
+        self.assertIn("vouches", err)
 
     def test_an_open_forged_server_id_cannot_either(self):
         self.lost_without_facts()
@@ -3741,6 +3742,74 @@ class VouchedFacts(Base):
         self.env_file().unlink()                                                                     # nothing names it now
         code, out, err = self.lease("sweep")
         self.assertEqual((code, json.loads(out)["unvouched"]), (4, ["server-fake-1"]))
+
+
+    # ---- final fix wave C1 and C2: a record alone vouches for nothing
+
+    def test_an_unvouched_gone_exits_4_and_keeps_the_key_file_the_deadline_and_the_ledger(self):         # C1
+        self.systemd = False
+        self.create()
+        os.chmod(str(self.env_file()), 0o644)                              # the key file is refused (mode): the facts come from leases.json, which the project can write
+        self.fake.deleted.append("server-fake-1")                          # and the machine the record names is not there
+        before = len(self.ledger_entries("lease.deleted"))
+        with mock.patch.object(lease, "disarm_deadline") as disarm:
+            code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertEqual(code, 4, err)
+        self.assertNotIn("gone", out)
+        self.assertIn("vouches", err)
+        self.assertTrue(self.env_file().exists(), "the key file was removed on the record's word")
+        disarm.assert_not_called()
+        self.assertEqual(len(self.ledger_entries("lease.deleted")), before)
+        self.assertIsNone(self.record().get("deleted_at"))
+        self.assertFalse(self.done().exists())
+
+    def test_a_gone_the_key_file_vouches_for_still_closes_the_lease(self):                              # C1, the honest path stays
+        self.systemd = False
+        self.create()
+        self.fake.deleted.append("server-fake-1")
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertEqual((code, json.loads(out)["state"]), (0, "gone"), err)
+        self.assertFalse(self.env_file().exists())
+        self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
+
+    def test_a_lease_that_a_sweep_closes_as_gone_has_its_deletion_in_the_ledger(self):                 # B1: the report shows a machine as deleted only by that entry
+        self.systemd = False
+        self.create()
+        self.fake.deleted.append("server-fake-1")                          # the machine is gone; the key file still vouches for it
+        self.assertEqual(self.ledger_entries("lease.deleted"), [])
+        code, out, err = self.lease("sweep", "--delete")
+        self.assertEqual(self.record()["state"], "gone", err)
+        entry, = self.ledger_entries("lease.deleted")
+        self.assertEqual(entry["detail"]["lease"], self.LEASE)
+        self.lease("sweep", "--delete")                                    # again: nothing is written twice
+        self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
+
+    def test_a_delete_that_finds_an_honest_closed_record_gone_writes_the_missing_entry_once(self):    # B1
+        self.systemd = False
+        self.create()
+        self.fake.deleted.append("server-fake-1")
+        self.forge(deleted_at="2026-12-10T12:01:00Z", state="gone")        # closed in the record, key file still there, no ledger entry
+        code, out, err = self.lease("delete", "--lease", self.LEASE)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
+        self.lease("delete", "--lease", self.LEASE)
+        self.assertEqual(len(self.ledger_entries("lease.deleted")), 1)
+
+    def test_an_open_record_without_a_key_file_vouches_for_no_machine(self):                            # C2
+        self.create()
+        self.env_file().unlink()                                           # the key file is lost; the record still names the machine and is open
+        code, out, err = self.lease("sweep")
+        self.assertEqual((code, json.loads(out)["unvouched"]), (4, ["server-fake-1"]), err)
+
+    def test_a_forged_open_record_with_a_far_deadline_does_not_silence_the_unproven_net(self):          # C2
+        self.create()
+        self.env_file().unlink()
+        self.forge(deadline_at=lease.iso(lease.CLOCK() + 30 * 86400))
+        code, out, err = self.lease("sweep")
+        self.assertEqual(json.loads(out)["unproven"], [self.LEASE], err)
+        self.assertIn("is past its deadline with no proof", err)
+        self.put_marker()                                                  # only a valid done marker proves a delete
+        self.assertEqual(json.loads(self.lease("sweep")[1])["unproven"], [])
 
 
 # ---------------------------------------------------------------- Apple silicon (plan 4, Task 16)
