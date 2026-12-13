@@ -5,3 +5,4 @@
 # persistence hidden-chars prompt-injection, or * for a whole vendored file.
 # Adding a line must be the only change in its pull request (the scrub workflow enforces it), so an exception
 # is reviewed on its own and never rides along with a feature.
+plugins/stack-deep-qa/skills/deep-qa/scripts/lease.py:persistence#AUTHORIZED_FILE = ".ssh/authorized_keys"*:stack-deep-qa appends the lease's own public key to a disposable rented Mac (the Namespace gateway allows no port forwarding, so the Mac's own sshd carries the tunnel); never the user's machine
