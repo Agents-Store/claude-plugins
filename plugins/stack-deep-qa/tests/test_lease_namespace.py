@@ -147,6 +147,18 @@ class Create(NsBase):
         shown = self.lease("status")[1]
         self.assertNotIn("demo1-a", shown)                                                            # the cluster is host data: status never prints it
 
+    def test_the_ledger_entries_of_a_namespace_lease_say_ios(self):                               # a lease is not an Android fact: its entries carry the record's own surface
+        self.order()
+        self.assertEqual([e["surface"] for e in self.ledger_entries("lease.created")], ["ios"])
+        self.assertEqual(self.lease("delete", "--lease", "lease-1a2b3c4d")[0], 0)
+        self.assertEqual([e["surface"] for e in self.ledger_entries("lease.deleted")], ["ios"])
+
+    def test_a_record_that_names_no_surface_is_ledgered_as_android(self):
+        for event in ("lease.created", "lease.deleted"):
+            lease.log(self.root, self.run_id, event, {"id": "lease-0000aaaa", "kind": "elastic-metal"}, 0.0)
+            lease.log(self.root, self.run_id, event, {"id": "lease-0000bbbb", "kind": "apple-silicon", "surface": "ios"}, 0.0)
+        self.assertEqual([e["surface"] for e in self.ledger_entries() if e["event"].startswith("lease.")], ["android", "ios", "android", "ios"])
+
     def test_the_record_and_the_reservation_are_written_before_nsc_create_runs(self):
         seen = {}
         real = self.nsc.__call__

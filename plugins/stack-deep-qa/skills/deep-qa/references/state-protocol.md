@@ -162,7 +162,7 @@ there. Field lists of the guard's events: [guard-contract](../../qa-guard/refere
 | `budget.stop` | the agent | `surface`, `detail` |
 | `finding.added` | `findings.py add` | `surface`, `detail` (id, kind, severity) |
 | `test.generated` | the agent | `surface`, `detail.path` |
-| `lease.created`, `lease.deleted` | `lease.py` | `surface` (`android` today, whatever the lease's kind: the entry is not an Android fact), `eur` (reserved at creation; the actual cost at deletion), `detail` (`lease`, `kind`, `zone`, `offer`, `server_id`, `deadline_at`, times); the report's `Machines` section and the run budget read them |
+| `lease.created`, `lease.deleted` | `lease.py` | `surface` (the lease record's own: `android` for Elastic Metal, `ios` for a Mac; an entry already written in a hash-chained ledger stays as it was, so a run of an earlier build shows `android` for an iOS lease), `eur` (reserved at creation; the actual cost at deletion), `detail` (`lease`, `kind`, `zone`, `offer`, `server_id`, `deadline_at`, times); the report's `Machines` section and the run budget read them |
 | `note` | the agent | `detail` |
 
 `surface`, `model`, `tokens`, `count` (non-negative integers), `usd` and `eur` (not negative) and `detail`

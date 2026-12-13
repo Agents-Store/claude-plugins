@@ -546,5 +546,5 @@ ios, the verifier replays `MOB-` candidates (a Maestro run after `pm clear`, or 
 leases and `remote-kvm` wait for plan 6 now say plan 4 and keep plan 6 for the remote Docker engine and the scan server.
 **Root cause:** the tests of the earlier tasks pinned the plan-6 wording on purpose, so the docs could not move before the code did; the Expo SDK 58 build failure on Xcode 26.1.1 was recorded as a cause ("needs a newer Xcode") when it was one observation of one day, and
 `ios-mac.md` now says so.
-**Disclosure:** `lease.created` and `lease.deleted` still write the surface `android` for every kind of lease (`lease.py` passes it as a constant), so an iOS lease's ledger entry says `android`; the docs say so and the code is unchanged (this task adds no behaviour).
+**Disclosure:** `lease.created` and `lease.deleted` wrote the surface `android` for every kind of lease until the 0.4.0 release prep, which fixed it (`lease.py` now passes the record's own surface, so an iOS lease is ledgered as `ios`); entries already in a hash-chained ledger stay as they were written.
 **Severity:** Major
