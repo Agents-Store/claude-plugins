@@ -97,6 +97,8 @@ TOO_COMPLEX_MESSAGE = ("stack-deep-qa: this command was too complex to read in t
 DEADLINE_SECONDS = 5.0                       # the hook's own wall-clock limit for one decision (Claude Code's timeout is 10 s and counts a timed-out hook as no decision)
 MAX_COMMAND_CHARS = 1 << 18                  # 256 KiB: a longer command text asks at once, unread (the hook's own timeout is 10 s)
 
+PAID_MESSAGE = ("stack-deep-qa: this command rents a paid machine or calls a cloud provider's API with a write; only lease.py creates machines, "
+                "and the human confirms anything else.")
 # script basename -> the subcommand whose `--yes` is the human's consent (the four commands the skills document)
 CONSENT: Dict[str, str] = {"provision.py": "install", "static_scan.py": "update-db", "codify.py": "write", "lease.py": "create"}
 _DRIVER_PROGRAM = "playwright-cli"
@@ -1224,6 +1226,66 @@ def _consent_command(p: _Peel, depth: int = 0) -> bool:
     return k < len(args) and args[k] == CONSENT[name] and "--yes" in args[k + 1:]
 
 
+# A paid machine is created by `lease.py create --yes` alone. Every other way to rent one asks: the `nsc` and `scw` CLIs with a `create` or `run` word, and an HTTP client that writes to the
+# API of Scaleway or Namespace (a read, a plain GET, stays silent).
+_PAID_CLI = frozenset(("nsc", "scw"))
+_PAID_VERBS = frozenset(("create", "run"))
+_PAID_HTTP = frozenset(("curl", "wget", "http", "https", "xh", "xhs", "httpie", "wget2", "aria2c"))
+_PAID_HOST_RE = re.compile(r"(?:^|[/@.])(?:scaleway\.com|namespace\.so|namespacelabs\.(?:com|net|cloud|dev))(?:[:/?#\s\"']|$)", re.IGNORECASE)
+_HTTP_METHOD_WORDS = frozenset(("post", "put", "patch", "delete"))
+_HTTP_BODY_OPTIONS = ("-d", "--data", "--data-raw", "--data-binary", "--data-ascii", "--data-urlencode", "--json", "-F", "--form", "--form-string", "-T", "--upload-file",
+                      "--post-data", "--post-file", "--body-data", "--body-file", "--method")
+_HTTP_METHOD_OPTIONS = ("-X", "--request", "--method")
+
+
+def _http_writes(words: List[str]) -> bool:
+    """Whether the words of an HTTP client command send a body or name a method other than GET and HEAD (`-X POST`, `-XPOST`, `--request=DELETE`, `--method=POST`, `-d`, `--data*`, `--json`, `-F`,
+    `--post-data`, a bare `POST` word of httpie). A shell variable or a glued short option is read as typed; a method nobody can read is a write."""
+    for i, word in enumerate(words):
+        lowered = word.lower()
+        if lowered in _HTTP_METHOD_WORDS:
+            return True
+        for option in _HTTP_METHOD_OPTIONS:
+            if word == option or (option.startswith("--") and word.startswith(option + "=")) or (not option.startswith("--") and word.startswith(option) and word != option):
+                value = words[i + 1] if word == option and i + 1 < len(words) else word[len(option):].lstrip("=")
+                if value.upper() not in ("GET", "HEAD", "OPTIONS"):
+                    return True
+        if len(word) > 2 and word[0] == "-" and word[1] != "-" and word[1:].isalpha():          # a cluster of short options: `-sSd`, `-sXPOST`, `-sXDELETE`
+            if any(letter in "dFT" for letter in word[1:]):
+                return True
+            if "X" in word[1:]:
+                tail = word[word.index("X") + 1:] or (words[i + 1] if i + 1 < len(words) else "")
+                if tail.upper() not in ("GET", "HEAD", "OPTIONS"):
+                    return True
+        for option in _HTTP_BODY_OPTIONS:
+            if word == option or (option.startswith("--") and word.startswith(option + "=")) or (not option.startswith("--") and len(option) == 2 and word.startswith(option)):
+                return True
+    return False
+
+
+def _paid_command(p: _Peel, depth: int = 0) -> bool:
+    """Whether a segment rents a paid machine or writes to a provider's API by hand: `nsc` or `scw` with a `create` or `run` word anywhere after it (`nsc create`, `nsc run`, `nsc cluster create`,
+    `scw apple-silicon server create`, `scw elastic-metal server create`; a word of the device side after `ssh` counts too, which only asks more), or `curl`, `wget`, `http`, `https`, `xh` that names
+    `api.scaleway.com` (or a Namespace host) and sends a body or a method other than GET. The command a guarded run wraps is read the same way."""
+    wrapped = _guarded_command(p)
+    if wrapped is not None:
+        if depth >= _MAX_UNWRAP:
+            return True
+        try:
+            return _paid_command(_peel(wrapped, [4 * len(wrapped) + 4096]), depth + 1)
+        except _Budget:
+            return True
+    if p.name is None:
+        return False
+    name = _base(p.name)
+    words = p.words[1:] if p.words else []
+    if name in _PAID_CLI:
+        return any(word in _PAID_VERBS for word in words)
+    if name in _PAID_HTTP:
+        return any(_PAID_HOST_RE.search(word) for word in words) and _http_writes(words)
+    return False
+
+
 def _body_has_consent_line(body: str, budget: List[int]) -> bool:
     """Whether a line of a heredoc text body is a consent command (the scanner rule's reading of a body that is not run)."""
     _charge(budget, len(body))
@@ -2123,6 +2185,8 @@ def _decide_scanned(event: Dict[str, object], scan: _Scan) -> Optional[Dict[str,
         return _output("ask", UNREADABLE_MESSAGE)
     if scan.consent_line or any(_consent_command(peel) for peel in scan.peels):
         return _output("ask", CONSENT_MESSAGE)
+    if any(_paid_command(peel) for peel in scan.peels):
+        return _output("ask", PAID_MESSAGE)                       # money: in every project, under test or not
     if any(_runs_driver(peel) and not _guard_run(peel) for peel in scan.peels) and _project_under_test(event):
         return _output("ask", DRIVER_MESSAGE)
     device = scan.dev_line or any(_runs_dev_tool(peel) and not _guard_run(peel) for peel in scan.peels)

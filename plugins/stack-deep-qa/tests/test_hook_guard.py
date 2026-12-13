@@ -1765,6 +1765,51 @@ class BashDifferential(unittest.TestCase):
         self.assertGreater(ran, len(self.CORPUS) // 2)                # the stubs do run: the check is not vacuous
 
 
+class PaidMachines(unittest.TestCase):                                            # security review S2
+    """A paid machine is created by `lease.py create --yes` alone. Every other way to rent one asks, in every project: the `nsc` and `scw` CLIs with a `create` or `run` word, and an HTTP client
+    that writes to the API of Scaleway or Namespace. Reads (`nsc list`, `nsc describe`, `nsc destroy`, a plain GET) stay silent."""
+    ASK = ("nsc create --machine_type 4x7", "nsc create", "nsc run", "nsc run --image x -- echo hi", "nsc cluster create", "nsc --region eu create --machine_type 4x7", "env A=1 nsc create",
+           "sudo -n nsc create", "timeout 60 nsc create", "/usr/local/bin/nsc create", "NSC=1 nsc cluster create", "bash -c 'nsc create'", "sh -c \"echo a; nsc run\"", "ssh host nsc create",
+           "xargs nsc create", "scw apple-silicon server create type=M2-M", "scw elastic-metal server create type=EM-A210R-HDD zone=fr-par-2", "scw -p dev apple-silicon server create",
+           "scw instance server create type=DEV1-S", "env A=1 scw elastic-metal server create", "bash -c 'scw elastic-metal server create'",
+           "curl -X POST https://api.scaleway.com/baremetal/v1/zones/fr-par-2/servers", "curl -XPOST https://api.scaleway.com/x", "curl --request POST https://api.scaleway.com/x",
+           "curl --request=POST https://api.scaleway.com/x", "curl -sS -d '{}' https://api.scaleway.com/x", "curl -sSd '{}' https://api.scaleway.com/x", "curl -sXPOST https://api.scaleway.com/x",
+           "curl --data-binary @b.json https://api.scaleway.com/x", "curl --json '{}' https://api.scaleway.com/x", "curl -X DELETE https://api.scaleway.com/x", "curl -F a=b https://api.scaleway.com/x",
+           "curl -X POST https://api.scaleway.com/x -H 'X-Auth-Token: $T'", "http POST api.scaleway.com/baremetal/v1/servers", "https POST api.scaleway.com/x a=b", "xh post api.scaleway.com/x",
+           "wget --post-data=a https://api.scaleway.com/x", "wget --method=POST https://api.scaleway.com/x", "curl -X POST https://example.namespace.so/x", "curl -d x https://api.namespacelabs.com/x",
+           "ssh host \"curl -X POST https://api.scaleway.com/x\"", "bash -c 'curl -X POST https://api.scaleway.com/x'",
+           "python3 qa_guard.py run --target app:x --class mutate --run R -- nsc create", "bash <<EOF\nnsc create\nEOF")
+    SILENT = ("nsc list --all --label app=deep-qa -o json", "nsc describe abc123def456 -o json", "nsc destroy abc123def456 --force", "nsc ssh abc123def456 uname -a", "nsc version", "nsc login",
+              "scw elastic-metal server list", "scw elastic-metal server get abc", "scw elastic-metal server delete abc", "scw apple-silicon server list",
+              "curl https://api.scaleway.com/baremetal/v1/zones/fr-par-2/servers", "curl -sS -H 'X-Auth-Token: x' https://api.scaleway.com/x", "curl -X GET https://api.scaleway.com/x",
+              "curl -I https://api.scaleway.com/x", "http api.scaleway.com/x", "http GET api.scaleway.com/x", "wget -qO- https://api.scaleway.com/x",
+              "curl -X POST https://example.com/x", "curl -d a=b https://example.com", "http POST example.com/x", "echo nsc create", "cat nsc.log", "git commit -m 'nsc create is paid'",
+              "grep -n 'scw elastic-metal server create' README.md", "python3 lease.py list", "python3 lease.py sweep", "ls scw")
+
+    def decide(self, command: str, cwd: str = "/tmp"):
+        out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd})
+        return None if out is None else out["hookSpecificOutput"]["permissionDecision"]
+
+    def test_every_way_to_rent_a_machine_by_hand_asks_in_any_folder(self):
+        with tempfile.TemporaryDirectory() as plain, tempfile.TemporaryDirectory() as under_test:
+            os.mkdir(os.path.join(under_test, ".deep-qa"))
+            for command in self.ASK:
+                for cwd in (plain, under_test):
+                    self.assertEqual(self.decide(command, cwd), "ask", (command, cwd))
+                    out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd})
+                    self.assertEqual(out["hookSpecificOutput"]["permissionDecisionReason"], guard.PAID_MESSAGE, command)
+
+    def test_a_read_and_a_destroy_stay_silent(self):
+        with tempfile.TemporaryDirectory() as plain:
+            for command in self.SILENT:
+                self.assertIsNone(self.decide(command, plain), command)
+
+    def test_lease_create_with_yes_still_asks_as_the_consent_command(self):
+        out = guard.decide({"tool_name": "Bash", "tool_input": {"command": "python3 skills/deep-qa/scripts/lease.py --root . create --kind scaleway-em --yes"}, "cwd": "/tmp"})
+        self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "ask")
+        self.assertIn("--yes", out["hookSpecificOutput"]["permissionDecisionReason"])
+
+
 class MobileTools(unittest.TestCase):                                             # plan 4, task 6
     """`adb`, `emulator`, `maestro` and the mitmproxy family are in the guard's table, but the hook judges them like a browser driver: it asks
     when the working directory is a project under test (it holds `.deep-qa`) and says nothing elsewhere. It never denies them: the hook runs in
@@ -1779,7 +1824,9 @@ class MobileTools(unittest.TestCase):                                           
            "ssh host adb shell pm clear x", "ssh -p 2222 host adb devices", "ssh host 'cd x; maestro test f.yaml'", "kubectl exec p -- adb devices",
            "bash <<EOF\nadb devices\nEOF", "echo adb devices | sh", "FOO=bar adb devices", ">/dev/null adb devices", "2>&1 mitmdump", "stdbuf -oL adb logcat",
            "unbuffer adb logcat", "proxychains4 adb devices", "doas adb root", "exec adb devices", "nohup emulator -avd x &", "command adb devices", "time adb devices",
-           "python3 -m mitmproxy.tools.main", "python3 -m mitmproxy", "emulator-headless -avd x", "qemu-system-x86_64 -m 1", "/sdk/emulator/emulator64-arm -avd x",
+           "python3 -m mitmproxy.tools.main", "python3 -m mitmproxy", "mitmdump -C flows.mitm", "mitmdump --server-replay flows.mitm --listen-host 127.0.0.1",
+           "mitmdump -s /tmp/evil.py", "mitmdump --mode reverse:http://x", "mitmweb --mode regular --web-host 0.0.0.0", "python3 -m mitmproxy.tools.web",   # security review S1: every form of the family asks
+ "emulator-headless -avd x", "qemu-system-x86_64 -m 1", "/sdk/emulator/emulator64-arm -avd x",
            "sudo emulator-headless -avd x", "docker run img emulator-headless",
            "xcrun simctl list devices available -j", "xcrun simctl install AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA App.app", "/usr/bin/xcrun simctl boot x", "env A=1 xcrun simctl list",
            "ssh host xcrun simctl erase all", "bash -c 'xcrun simctl list'", "coproc xcrun simctl list", "sudo -n xcrun simctl shutdown all",
@@ -1791,7 +1838,7 @@ class MobileTools(unittest.TestCase):                                           
               "ls emulator", "ls platform-tools/adb", "pip install mitmproxy", "pip install mitmproxy==12.3.1", "npm install -g maestro", "man adb", "adbd", "adb2 devices",
               "mymaestro test", "maestro-cli test", "mitm-dump", "cat mitmproxy.log", "echo 'the emulator is slow'", "echo $(echo hi)", "ssh host true", "true",
               "echo xcrun", "cat xcrun.log", "which xcrun", "ls xcrunner", "xcrun2 simctl list", "git commit -m 'xcrun simctl is the simulator'", "nsc list --all --label app=deep-qa -o json", "nsc describe abc123def456 -o json", "nsc destroy abc123def456 --force", "nsc ssh abc123def456 true",
-              "nsc ssh abc123def456 uname -a", "nsc create --machine_type 4x7", "python3 report.py build", "python3 device.py status", "docker ps", "docker run --rm img echo adb", "python3 -c 'print(1)'", "sleep 1; echo maestro")
+              "nsc ssh abc123def456 uname -a", "python3 report.py build", "python3 device.py status", "docker ps", "docker run --rm img echo adb", "python3 -c 'print(1)'", "sleep 1; echo maestro")
     GUARDED = ("python3 qa_guard.py run --target app:com.example.shop --class observe --run R -- adb -s emulator-5554 devices",
                "python3 qa_guard.py run --target app:com.example.shop --class mutate --run R --surface android -- maestro test flow.yaml",
                "python3 qa_guard.py run --target app:com.example.shop --class observe --run R --surface ios -- xcrun simctl list devices available -j",

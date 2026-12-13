@@ -1159,13 +1159,22 @@ class MobileGate(unittest.TestCase):                                            
         listen = ["mitmdump", "--listen-host", "127.0.0.1", "--listen-port", "8080", "-s", "allowlist.py"]
         self.assertIsNone(self.gate(judge, listen, "observe"))
         for host in ("10.0.2.2", "192.0.2.7", "0.0.0.0"):                        # no emulator-host target in the draft, and nothing else on the network
-            refusal = self.gate(judge, ["mitmdump", "--listen-host", host], "observe")
+            self.assertEqual(self.gate(judge, ["mitmdump", "--listen-host", host, "-s", "allowlist.py"], "observe")["reason"], "class-too-low", host)    # security review S1: not the own capture
+            refusal = self.gate(judge, ["mitmdump", "--listen-host", host, "-s", "allowlist.py"], "mutate")
             self.assertEqual((refusal["reason"], refusal["argument"]), ("argv-out-of-scope", host), host)
-        self.assertEqual(self.gate(judge, ["mitmdump", "--listen-host=127.0.0.1"], "observe"), None)
+        self.assertEqual(self.gate(judge, ["mitmdump", "--listen-host=127.0.0.1", "--scripts=allowlist.py"], "observe"), None)
         refusal = self.gate(judge, listen, "exploit")
         self.assertEqual(refusal["reason"], "class-not-allowed")                  # the loopback target allows observe and mutate only
-        loopback = self.gate(judge, ["mitmdump", "--listen-host", "127.0.0.1"], "active-scan", target="127.0.0.1")
+        loopback = self.gate(judge, ["mitmdump", "--listen-host", "127.0.0.1", "-s", "allowlist.py"], "active-scan", target="127.0.0.1")
         self.assertEqual(loopback["reason"], "class-not-allowed")
+
+    def test_real_gate_refuses_replay_another_addon_and_a_paid_create_at_observe(self):       # security review S1 and S2
+        judge = self.judge()
+        own = ["--listen-host", "127.0.0.1", "-s", "allowlist.py"]
+        for command in (["mitmdump", "-C", "flows.mitm"] + own, ["mitmdump", "--server-replay", "flows.mitm"] + own, ["mitmdump", "--listen-host", "127.0.0.1", "-s", "evil.py"],
+                        ["mitmdump", "--mode", "regular"] + own, ["mitmweb"], ["nsc", "create", "--machine_type", "4x7"], ["scw", "elastic-metal", "server", "create"]):
+            refusal = self.gate(judge, command, "observe")
+            self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"), command)
 
     def test_an_adb_server_named_on_the_command_line_is_judged_as_a_target(self):       # fix round 1: `-L tcp:HOST:PORT` and the inline server variables
         judge = self.judge()

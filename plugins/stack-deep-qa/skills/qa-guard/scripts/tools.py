@@ -827,6 +827,7 @@ def _string_classes(word: str) -> set:
         return found
     found.update(_tool_classes(pieces, "adb", adb_class))
     found.update(_tool_classes(pieces, "xcrun", xcrun_class))
+    found.update(_mitm_string_classes(word))
     for segment in string_commands(word):
         names = command_names(segment)
         for name in names:                       # an ambiguous name inside a string is prose (`echo cats and dogs`), except `emulator`, whose flags decide the class
@@ -835,6 +836,9 @@ def _string_classes(word: str) -> set:
                 found.add(cls)
         if any(is_emulator_program(_base(name)) for name in names):
             found.update(_tool_classes(segment, "emulator", emulator_class))
+        for program in PAID_CLIS:                    # `nsc` and `scw` are ordinary words too: they count where a command of the string starts
+            if any(_base(name) == program for name in names):
+                found.update(cls for cls in _tool_classes(segment, program, paid_cli_class) if cls is not None)
     return found
 
 
@@ -1062,6 +1066,116 @@ def emulator_class(words: Sequence[str]) -> str:
     return "observe" if all(word in _EMULATOR_READ or word.startswith("-help-") for word in words) else "mutate"
 
 
+# The mitmproxy family. The plugin's own capture is one closed form of `mitmdump`: it listens on loopback only, loads only the plugin's `allowlist.py` as an addon, and sets
+# only the keys below. That form is `observe`. Replay (`-C`, `-S`, `--client-replay`, `--server-replay`, `--replay-*`), any other addon, `--mode`, a listen host that is not
+# loopback, every unlisted option and word, `mitmweb` and `mitmproxy` (their user interface replays and edits flows) are `mutate`. Only the options that print and exit
+# (`--version`, `--help`) are `observe` for the other two programs.
+MITM_PROGRAMS = ("mitmproxy", "mitmdump", "mitmweb")
+MITM_LOOPBACK = "127.0.0.1"
+MITM_ADDON = "allowlist.py"
+_MITM_PRINT = frozenset(("--version", "--help", "-h"))
+_MITM_PORT_RE = re.compile(r"[0-9]{1,5}")
+_MITM_SET_KEYS: Dict[str, "re.Pattern[str]"] = {
+    "confdir": re.compile(r"(?:[^\s=]*/)?conf"),                  # the plugin's own configuration folder: its last component is `conf`
+    "allowlist_file": re.compile(r"(?:[^\s=]*/)?allow\.json"),
+    "hardump": re.compile(r"[^\s=]+"),
+    "stream_large_bodies": re.compile(r"[0-9]{1,6}[kmKM]?"),
+    "flow_detail": re.compile(r"[0-3]"),
+}
+_MITM_META = re.compile(r"[;|&<>$`()\n\r\\'\"]")
+
+
+_MITM_MODULES = {"mitmproxy.tools.dump": "mitmdump", "mitmproxy.tools.web": "mitmweb", "mitmproxy.tools.console": "mitmproxy", "mitmproxy.tools.main": "mitmproxy", "mitmproxy.tools": "mitmproxy"}
+
+
+def mitm_program(base: str) -> Optional[str]:
+    """The program of the mitmproxy family that a word (a basename) runs: the three names, and the modules that `python -m` runs for them (`mitmproxy.tools.web` is `mitmweb`; a module nobody
+    listed that starts with `mitmproxy.tools.`, and `python -m mitmproxy`, read as `mitmproxy`, the strictest). None for any other word."""
+    if base in MITM_PROGRAMS:
+        return base
+    if base in _MITM_MODULES:
+        return _MITM_MODULES[base]
+    return "mitmproxy" if base.startswith("mitmproxy.tools.") else None
+
+
+_MITM_PIECES_RE = re.compile(r"[^\s;|&<>`()\\]+|[;|&<>`()\\\n]")      # as `_PIECES_RE`, but a `$` stays in its word: the remote form is `confdir="$HOME"/...`
+_MITM_HOME_RE = re.compile(r"\$(?:HOME\b|\{HOME\})")                   # the one expansion the plugin's own remote capture holds; any other `$` is a substitution
+
+
+def _mitm_string_classes(word: str) -> set:
+    """The classes of the mitmproxy-family commands inside a string argument (`ssh host "export X=1; exec timeout 9 mitmdump ..."`): the string with its quote marks dropped is cut into pieces,
+    and each program of the family (`mitm_program`) is read from the words after it up to the next `;`, `|`, `&` or line break. Linear."""
+    found: set = set()
+    tokens = _MITM_PIECES_RE.findall(_STRING_QUOTES.sub("", word))
+    for index, token in enumerate(tokens):
+        program = mitm_program(_base(token))
+        if program is None:
+            continue
+        rest: List[str] = []
+        for later in tokens[index + 1:]:
+            if later in (";", "|", "&", "\n"):
+                break
+            rest.append(later)
+        found.add(mitm_class(program, rest))
+    return found
+
+
+def _mitm_set_ok(setting: str) -> bool:
+    key, equals, value = setting.partition("=")
+    pattern = _MITM_SET_KEYS.get(key)
+    return bool(equals) and pattern is not None and pattern.fullmatch(value) is not None and ".." not in value.split("/")
+
+
+def mitm_class(name: str, words: Sequence[str]) -> str:
+    """The least class of a `mitmproxy`, `mitmdump` or `mitmweb` command (`name`), from the words after it: `observe` for the options that print and exit alone, and for the one
+    capture form of the plugin (`mitmdump` only): `--listen-host 127.0.0.1` (also `=`), `--listen-port N`, `--set KEY=VALUE` with a key of `_MITM_SET_KEYS` and a value that fits it,
+    and `-s`/`--scripts` naming a file called `allowlist.py`, with the host and the addon both present. Every other word is `mutate`: a replay flag, another addon, `--mode`,
+    another listen host, an unlisted option, a filter or any other word, a shell metacharacter, and any use of `mitmweb` or `mitmproxy` besides the printing options. Linear."""
+    args = [str(word) for word in words]
+    if args and all(word in _MITM_PRINT for word in args):
+        return "observe"
+    if name != "mitmdump" or not args:
+        return "mutate"                                          # no argument starts a proxy on every interface; the interfaces of the other two edit and replay flows
+    host = addon = False
+    i = 0
+    while i < len(args):
+        word = _MITM_HOME_RE.sub("HOME", args[i])
+        if _MITM_META.search(word):
+            return "mutate"
+        option, equals, glued = word.partition("=") if word.startswith("--") else (word, "", "")
+        value: Optional[str] = glued if equals else (args[i + 1] if i + 1 < len(args) else None)
+        step = 1 if equals else 2
+        if option == "--listen-host":
+            if value != MITM_LOOPBACK:
+                return "mutate"
+            host = True
+        elif option == "--listen-port":
+            if value is None or _MITM_PORT_RE.fullmatch(value) is None:
+                return "mutate"
+        elif option == "--set":
+            if value is None or not _mitm_set_ok(value):
+                return "mutate"
+        elif option in ("-s", "--scripts"):
+            if value is None or value.rsplit("/", 1)[-1] != MITM_ADDON:
+                return "mutate"
+            addon = True
+        else:
+            return "mutate"
+        i += step
+    return "observe" if host and addon else "mutate"
+
+
+# The CLIs that rent a paid machine. Only `lease.py` creates one; `nsc create`, `nsc run`, `nsc cluster create` and `scw ... server create` (a `create` or `run` word anywhere after the program, which
+# only reads higher) are at least `mutate` wherever they run, and every other form of the two CLIs names no class. They are not in `TOOL_MIN_CLASS`: the hook's name sets equal that table.
+PAID_CLIS = ("nsc", "scw")
+_PAID_VERBS = frozenset(("create", "run"))
+
+
+def paid_cli_class(words: Sequence[str]) -> Optional[str]:
+    """`mutate` when a `create` or `run` word stands after `nsc` or `scw`, else None."""
+    return "mutate" if any(str(word) in _PAID_VERBS for word in words) else None
+
+
 # `xcrun simctl` (the iOS simulator's command line, on a Mac): a closed list of read-only forms, everything else is `mutate`. A simulator is named by its UDID only: `booted` and `all` are other
 # simulators' names and are never a read.
 _UDID_RE = re.compile(r"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}")
@@ -1107,7 +1221,12 @@ def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = 
     """The class `read` gives for every occurrence of `name` among `items` (a whole word, by basename; for `emulator` any program `is_emulator_program` knows), from the
     words after it. The first one reads to the end, so that a word anywhere after it counts; each later one reads up to the next occurrence, so that the words are read
     twice at most. Linear."""
-    match = is_emulator_program if name == "emulator" else (lambda base: base == name)
+    if name == "emulator":
+        match = is_emulator_program
+    elif name in MITM_PROGRAMS:
+        match = lambda base: mitm_program(base) == name                       # noqa: E731  (`python -m mitmproxy.tools.web` is `mitmweb`)
+    else:
+        match = lambda base: base == name                                      # noqa: E731
     at = [index for index, word in enumerate(items) if index not in skip and match(_base(word))]
     return [read(items[index + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, index in enumerate(at)]
 
@@ -1128,6 +1247,10 @@ def required_class(argv: Sequence[str]) -> Optional[str]:
     found.update(_tool_classes(words, "adb", adb_class, data))                # `adb` is read by its subcommand, whatever stands before it; the strictest class still wins
     found.update(_tool_classes(words, "xcrun", xcrun_class, data))            # `xcrun simctl install` changes the simulator; `xcrun simctl list` reads
     found.update(_tool_classes(words, "emulator", emulator_class, data))      # `emulator -wipe-data` changes the device
+    for program in PAID_CLIS:                                                  # only `lease.py` rents a machine: `nsc create`, `nsc run`, `scw ... server create` are `mutate` at least
+        found.update(cls for cls in _tool_classes(words, program, paid_cli_class, data) if cls is not None)
+    for program in MITM_PROGRAMS:                                              # replay, another addon, `--mode` and the interfaces are `mutate`; only the plugin's own capture reads
+        found.update(_tool_classes(words, program, lambda rest, program=program: mitm_class(program, rest), data))
     for index, word in enumerate(words):
         if index in data:
             continue

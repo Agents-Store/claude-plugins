@@ -221,6 +221,8 @@ class Tools(unittest.TestCase):
                          ["observe", "active-scan", "exploit", "load", None])
         self.assertEqual(required_class(["docker", "run", "ghcr.io/zaproxy/zaproxy:stable"]), "active-scan")
         for tool, cls in BRIEF_TABLE.items():
+            if tool in tools.MITM_PROGRAMS:
+                cls = "mutate"                       # the table's `observe` is the floor of the family; a bare name starts a proxy or an interface and is read by its arguments (`mitm_class`)
             self.assertEqual(required_class(["env", "A=1", tool]), cls, tool)
         self.assertIsNone(required_class([]))
 
@@ -859,9 +861,9 @@ class AdbClasses(unittest.TestCase):                                            
                  ("ssh", "host", "emulator -avd x"): "mutate", ("ssh", "host", "x;sudo emulator -wipe-data"): "mutate", ("ssh", "host", "emulator -list-avds"): "observe",
                  ("ssh", "host", "x\nemulator -avd y"): "mutate", ("ssh", "host", "echo the emulator is slow"): None, ("ssh", "host", "echo \"emulator -avd x\""): None,
                  ("ssh", "host", "true;'adb' shell pm clear x"): "mutate", ("ssh", "host", 'true;"adb" shell monkey -p x 1'): "active-scan", ("ssh", "host", "nu'clei' -u x"): "active-scan",
-                 ("ssh", "host", "x;\"emulator\" -wipe-data"): "mutate", ("ssh", "host", "a|'m'itmdump"): "observe", ("ssh", "host", "$(\"adb\" shell pm clear x)"): "mutate",
+                 ("ssh", "host", "x;\"emulator\" -wipe-data"): "mutate", ("ssh", "host", "a|'m'itmdump"): "mutate", ("ssh", "host", "$(\"adb\" shell pm clear x)"): "mutate",
                  ("adb",): "observe", ("maestro", "test", "flow.yaml"): "mutate", ("emulator", "-list-avds", "-no-window"): "mutate",
-                 ("mitmdump", "--listen-host", "192.0.2.1"): "observe", ("mitmproxy",): "observe", ("mitmweb",): "observe"}
+                 ("mitmdump", "--listen-host", "192.0.2.1"): "mutate", ("mitmproxy",): "mutate", ("mitmweb",): "mutate"}
         for argv, cls in cases.items():
             self.assertEqual(required_class(list(argv)), cls, argv)
         self.assertEqual(required_class(["nuclei", "-u", "x", "adb", "devices"]), "active-scan")        # the strictest still wins
@@ -881,8 +883,59 @@ class AdbClasses(unittest.TestCase):                                            
         self.assertIsNone(required_class(["git", "commit", "-m", "start the emulator"]))
         self.assertEqual(required_class(["bash", "-c", "adb shell pm clear x"]), "mutate")
         for name in ("mitmproxy", "mitmdump", "mitmweb"):
-            self.assertEqual(required_class([name]), "observe")
-            self.assertEqual(required_class(["uvx", name]), "observe")
+            self.assertEqual(required_class([name, "--version"]), "observe")             # the options that print and exit read; any other use is read by its arguments (`mitm_class`)
+            self.assertEqual(required_class(["uvx", name, "--version"]), "observe")
+            self.assertEqual(required_class([name]), "mutate")                             # no argument: a proxy on every interface, or an interface that replays and edits
+            self.assertEqual(required_class(["uvx", name]), "mutate")
+
+    OWN_CAPTURE = ["mitmdump", "--listen-host", "127.0.0.1", "--listen-port", "41234", "--set", "confdir=/run/x/conf", "-s", "/run/x/allowlist.py",
+                   "--set", "allowlist_file=/run/x/allow.json", "--set", "hardump=/run/x/raw.har", "--set", "stream_large_bodies=256k", "--set", "flow_detail=0"]
+
+    def test_the_mitmproxy_family_is_read_by_its_arguments_and_only_the_own_capture_is_observe(self):       # security review S1
+        self.assertEqual(required_class(self.OWN_CAPTURE), "observe")
+        self.assertEqual(required_class(["mitmdump", "--listen-host=127.0.0.1", "--scripts=/a/allowlist.py"]), "observe")
+        self.assertEqual(required_class(["sudo", "-n", "timeout", "9", "mitmdump", "-s", "allowlist.py", "--listen-host", "127.0.0.1"]), "observe")
+        for extra in (["-C", "flows.mitm"], ["--client-replay", "flows.mitm"], ["-S", "flows.mitm"], ["--server-replay", "flows.mitm"], ["--client-replay=flows.mitm"],
+                      ["--server-replay-kill-extra"], ["--replay-kill-extra"], ["-s", "other.py"], ["--scripts", "/tmp/evil.py"], ["-s", "/a/allowlist.py.evil"],
+                      ["--mode", "reverse:http://x"], ["--mode=upstream:http://x"], ["--listen-host", "0.0.0.0"], ["--listen-host=::"], ["--listen-host", "localhost"],
+                      ["--set", "mode=regular"], ["--set", "client_replay=x"], ["--set", "scripts=/tmp/x.py"], ["--set", "confdir=/etc"], ["--set", "confdir=/run/x/conf/../.."],
+                      ["--set", "allowlist_file=/etc/passwd"], ["--set", "stream_large_bodies=big"], ["--set=server_replay=x"], ["--set"], ["-s"], ["--listen-port", "x"], ["-q"],
+                      ["--anticache"], ["~u example"], ["-r", "x.mitm"], ["-w", "x.mitm"], ["--save-stream-file", "x"], ["--set", "x=1;y"]):
+            self.assertEqual(required_class(self.OWN_CAPTURE + extra), "mutate", extra)
+        self.assertEqual(required_class(["mitmdump", "--listen-host", "127.0.0.1"]), "mutate")                 # no addon: not the plugin's capture
+        self.assertEqual(required_class(["mitmdump", "-s", "allowlist.py"]), "mutate")                         # no loopback host: every interface
+        for name in ("mitmweb", "mitmproxy"):                                                                    # the interface replays flows: only the printing options read
+            self.assertEqual(required_class([name] + self.OWN_CAPTURE[1:]), "mutate", name)
+            self.assertEqual(required_class([name, "--web-port", "8081"]), "mutate")
+            self.assertEqual(required_class([name, "--help"]), "observe")
+        for argv in (["docker", "run", "--rm", "mitmproxy/mitmproxy", "mitmdump", "-C", "x"], ["docker", "run", "mitmproxy/mitmproxy", "mitmweb", "--web-host", "0.0.0.0"],
+                     ["python3", "-m", "mitmproxy.tools.web"], ["uvx", "--from", "mitmproxy", "mitmdump", "-S", "x"], ["env", "A=b", "mitmdump", "--mode", "x"]):
+            self.assertNotEqual(required_class(argv), "observe", argv)
+        for script in ("exec timeout 5 mitmdump -C f --listen-host 127.0.0.1 -s allowlist.py", "x; mitmdump -s other.py --listen-host 127.0.0.1", "mitmweb",
+                       "mitmdump --listen-host 127.0.0.1 -s /a/allowlist.py && mitmdump --mode regular"):
+            self.assertEqual(required_class(["ssh", "host", script]), "mutate", script)
+        self.assertEqual(required_class(["ssh", "host", "export DO_NOT_TRACK=1; exec timeout --signal=TERM 99 " + " ".join(self.OWN_CAPTURE)]), "observe")
+        self.assertEqual(tools.mitm_class("mitmdump", []), "mutate")
+        self.assertEqual(tools.mitm_class("mitmweb", ["--version"]), "observe")
+
+    def test_the_cli_that_rents_a_machine_is_mutate_at_least(self):                 # security review S2: only lease.py creates paid machines
+        for argv in (["nsc", "create", "--machine_type", "4x7"], ["nsc", "run", "--image", "x"], ["nsc", "cluster", "create"], ["scw", "elastic-metal", "server", "create", "zone=fr-par-2"],
+                     ["scw", "apple-silicon", "server", "create"], ["env", "A=1", "nsc", "create"], ["sudo", "-n", "scw", "instance", "server", "create"],
+                     ["ssh", "host", "nsc create --machine_type 4x7"], ["ssh", "host", "x; scw elastic-metal server create"], ["bash", "-c", "nsc cluster create"],
+                     ["docker", "run", "--rm", "img", "nsc", "create"], ["nsc", "--region", "eu", "create"]):
+            self.assertEqual(required_class(argv), "mutate", argv)
+        for argv in (["nsc", "list", "--all"], ["nsc", "describe", "abc"], ["nsc", "destroy", "abc", "--force"], ["nsc", "ssh", "abc", "uname", "-a"], ["scw", "elastic-metal", "server", "list"],
+                     ["scw", "apple-silicon", "server", "delete", "abc"], ["echo", "the nsc create step costs money"], ["ls", "scw"], ["git", "commit", "-m", "the nsc create step costs money"]):
+            self.assertIsNone(required_class(argv), argv)
+        self.assertEqual(required_class(["nuclei", "-u", "x", ";", "nsc", "create"]), "active-scan")         # the strictest still wins
+        self.assertNotIn("nsc", TOOL_MIN_CLASS)                                                           # the hook's name sets equal the table; the two CLIs are read by their words
+
+    def test_the_plugins_own_proxy_command_is_observe_for_the_table(self):                  # the capture the plugin builds must read as the form the table allows
+        import traffic_cmd
+        site = traffic_cmd.Site.__new__(traffic_cmd.Site)
+        site.remote, site.local_dir = False, Path("/run/x/traffic")
+        words = traffic_cmd.Site.proxy_words(site, "/opt/mitmdump", 41234)
+        self.assertEqual(required_class(words), "observe", words)
 
     def test_every_lock_entry_class_equals_the_guard_table(self):               # ruling PF-C10: the full cross-check
         import json
