@@ -457,13 +457,14 @@ class Results(Base):
         import time
         other = NATIVE_OWN % "zygote64"
         started = time.process_time()
-        same = "\n".join([other] * 30000 + forged_native(["a"] * 30000))
+        lines = 30000 if SLOW else 3000                                                    # S5: the default run floods with a tenth of the lines (the cap of 50 and the count of 1,000 are still passed); DEEP_QA_SLOW=1 keeps 30,000
+        same = "\n".join([other] * lines + forged_native(["a"] * lines))
         result = self.reader("Events injected: 3\n", same)
         self.assertEqual(([c["signature"] for c in result["candidates"]], result["truncated"]), (["SIGSEGV @ liba.so!sym_a"], 0))
-        many = self.reader("Events injected: 3\n", "\n".join(forged_native(range(30000))))
+        many = self.reader("Events injected: 3\n", "\n".join(forged_native(range(lines))))
         self.assertEqual(len(many["candidates"]), 50)                                     # the cap on the text that is built is really reached
         self.assertGreater(many["truncated"], 1000)                                       # and what it left out is counted
-        flooded = self.reader("Events injected: 3\n", "\n".join(forged_java(range(30000))))
+        flooded = self.reader("Events injected: 3\n", "\n".join(forged_java(range(lines))))
         self.assertEqual(len(flooded["candidates"]), 50)
         self.assertGreater(flooded["truncated"], 1000)
         self.assertLess(time.process_time() - started, 25)                                # seconds at most, whatever the app logs

@@ -20,7 +20,11 @@ STATE_PY = DEEPQA / "state.py"
 FIXED_CLOCK = lambda: 1_790_000_000.0  # noqa: E731
 
 
-def sp(root, *args, **kw):
+def sp(root, *args, **kw):                                                         # S5: the script's own `main` in this process; `sp_process` starts the real one
+    return run_main(state, "--root", str(root), *args, cwd=root, **kw)
+
+
+def sp_process(root, *args, **kw):
     return run_py(STATE_PY, "--root", str(root), *args, cwd=root, **kw)
 
 
@@ -166,12 +170,12 @@ class Plan(unittest.TestCase):
     def test_cli_round_trip_and_exit_codes(self):
         root, run = self.run_dir()
         rid = run.name
-        r = sp(root, "plan", "add", "--run", rid, "--surface", "api", "--title", "Order endpoints")
+        r = sp_process(root, "plan", "add", "--run", rid, "--surface", "api", "--title", "Order endpoints")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "t01"))
-        r = sp(root, "plan", "set", "--run", rid, "--task", "t01", "--status", "done")
+        r = sp_process(root, "plan", "set", "--run", rid, "--task", "t01", "--status", "done")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["status"], "done")
-        r = sp(root, "plan", "show", "--run", rid)
+        r = sp_process(root, "plan", "show", "--run", rid)
         self.assertEqual(json.loads(r.stdout)["tasks"][0]["status"], "done")
         for args in (("plan", "add", "--run", rid, "--surface", "desktop", "--title", "x"),
                      ("plan", "add", "--run", rid, "--surface", "api", "--title", " "),
@@ -179,7 +183,7 @@ class Plan(unittest.TestCase):
                      ("plan", "set", "--run", rid, "--task", "t42", "--status", "done"),
                      ("plan", "set", "--run", rid, "--task", "../x", "--status", "done")):
             with self.subTest(args=args):
-                self.assertEqual(sp(root, *args).returncode, 2)
+                self.assertEqual(sp_process(root, *args).returncode, 2)
 
     def test_concurrent_plan_updates_do_not_lose_tasks(self):                       # Review Focus 3
         root, run = self.run_dir()

@@ -5,11 +5,13 @@ import json
 
 from helpers import *  # noqa: F401,F403
 from state import new_run
+import app_model, codify, detect, doctor, findings, flows, report
 
 RUN = "20261204-101500-abcd"
 SCRIPTS = {"doctor": DEEPQA / "doctor.py", "detect": DEEPQA / "detect.py", "findings": DEEPQA / "findings.py",
            "report": DEEPQA / "report.py", "flows": DEEPQA / "flows.py", "codify": DEEPQA / "codify.py",
            "app_model": DEEPQA / "app_model.py"}
+MODULES = {"doctor": doctor, "detect": detect, "findings": findings, "report": report, "flows": flows, "codify": codify, "app_model": app_model}   # S5: the scripts' own `main`, in this process; the two calls that keep `run_py` are the process boundary
 
 
 class StateDirGuards(unittest.TestCase):
@@ -39,7 +41,7 @@ class StateDirGuards(unittest.TestCase):
             root, elsewhere = self.linked_project(name)
             before = self.snapshot(elsewhere)
             for script, args in commands.items():
-                r = run_py(SCRIPTS[script], "--root", str(root), *args, cwd=root)
+                r = run_main(MODULES[script], "--root", str(root), *args, cwd=root)
                 self.assertEqual(r.returncode, 5, (name, script, r.stderr, r.stdout))
                 self.assertIn("symlink", r.stderr, (name, script))
             self.assertEqual(self.snapshot(elsewhere), before, name)
@@ -54,7 +56,7 @@ class StateDirGuards(unittest.TestCase):
     def test_the_doctor_reports_a_redirected_state_folder_and_will_not_save_into_it(self):
         root, elsewhere = self.linked_project(".deep-qa")
         before = self.snapshot(elsewhere)
-        r = run_py(SCRIPTS["doctor"], "--root", str(root), cwd=root)
+        r = run_main(MODULES["doctor"], "--root", str(root), cwd=root)
         self.assertEqual(r.returncode, 0, r.stderr)
         checks = json.loads(r.stdout)["checks"]
         self.assertEqual(checks["state"]["status"], "fail")
@@ -69,7 +71,7 @@ class StateDirGuards(unittest.TestCase):
         root, elsewhere = self.linked_project(".deep-qa")
         before = self.snapshot(elsewhere)
         for flag in ("--write", "--draft"):
-            r = run_py(SCRIPTS["detect"], "--root", str(root), flag, cwd=root)
+            r = run_main(MODULES["detect"], "--root", str(root), flag, cwd=root)
             self.assertEqual(r.returncode, 5, (flag, r.stderr))
             self.assertIn("symlink", r.stderr)
         self.assertEqual(self.snapshot(elsewhere), before)
@@ -79,9 +81,9 @@ class StateDirGuards(unittest.TestCase):
         rid = new_run(root, "quick")
         for script, args in (("findings", ("list", "--run", rid)), ("flows", ("list", "--run", rid)),
                              ("codify", ("plan", "--run", rid))):
-            r = run_py(SCRIPTS[script], "--root", str(root), *args, cwd=root)
+            r = run_main(MODULES[script], "--root", str(root), *args, cwd=root)
             self.assertEqual(r.returncode, 0, (script, r.stderr))
-        self.assertEqual(run_py(SCRIPTS["doctor"], "--root", str(root), cwd=root).returncode, 0)
+        self.assertEqual(run_main(MODULES["doctor"], "--root", str(root), cwd=root).returncode, 0)
 
 
 if __name__ == "__main__":

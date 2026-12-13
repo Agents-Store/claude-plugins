@@ -179,8 +179,8 @@ class Tools(unittest.TestCase):
         tool_of(argv)
         required_class(argv)
 
-    def test_a_hostile_argv_is_read_in_linear_time_at_small_sizes(self):       # the default run: 32 KiB against 64 KiB; the full size is below
-        assert_linear(self, self.hostile_argvs, self.read_argv, small=1 << 15, bound=5.0, floor=0.01)
+    def test_a_hostile_argv_is_read_in_linear_time_at_small_sizes(self):       # the default run: 16 KiB against 32 KiB; the full size is below
+        assert_linear(self, self.hostile_argvs, self.read_argv, small=LINEAR_SMALL, bound=5.0, floor=LINEAR_FLOOR)
 
     @slow_only
     def test_a_hostile_argv_is_read_in_linear_time(self):                      # DEEP_QA_SLOW=1: one million characters
@@ -736,8 +736,8 @@ print(json.dumps({"ran": ran, "failed": failed, "violations": violations}))
         tool_of(argv)
         required_class(argv)
 
-    def test_a_hostile_find_is_read_in_linear_time_at_small_sizes(self):       # the default run: 32 KiB against 64 KiB; the full size is below
-        assert_linear(self, self.hostile_finds, self.read_argv, small=1 << 15, bound=5.0, floor=0.01)
+    def test_a_hostile_find_is_read_in_linear_time_at_small_sizes(self):       # the default run: 16 KiB against 32 KiB; the full size is below
+        assert_linear(self, self.hostile_finds, self.read_argv, small=LINEAR_SMALL, bound=5.0, floor=LINEAR_FLOOR)
 
     @slow_only
     def test_a_hostile_find_is_read_in_linear_time(self):                      # DEEP_QA_SLOW=1: one million characters
@@ -1355,10 +1355,10 @@ class AdbClasses(unittest.TestCase):                                            
                          ["-" + "z" * size], ["-" + "d" * size + "H", "x"], ["--" + "o" * size, "x"], ["-d"] * (size // 3), ["-dH", "x"] * (size // 7), ["-dzH"] * (size // 5) + ["devices"],
                          ["--one=" + "x" * size, "shell"], ["-L", "tcp:[" + "a" * size], ["-L", "tcp:[a" + "]" * size + ":1"], ["-L", "tcp:[x]:1"] * (size // 10), ["--", "shell"] * (size // 9), ["logcat", "monkey"] * (size // 15), ["-s", "a.b"] * (size // 6) + ["logcat"]])
 
-    def test_adb_class_is_linear_at_small_sizes(self):                          # the default run: 32 KiB against 64 KiB; the full size is below
+    def test_adb_class_is_linear_at_small_sizes(self):                          # the default run: 16 KiB against 32 KiB; the full size is below
         import cmdline
         assert_linear(self, self.hostile_adb_words, lambda words: (tools.adb_class(words), required_class(["adb"] + words), cmdline.argv_targets(["adb"] + words),
-                                                                cmdline.argv_targets(["ssh", "h", "adb " + " ".join(words)])), small=1 << 15, bound=5.0, floor=0.01)
+                                                                cmdline.argv_targets(["ssh", "h", "adb " + " ".join(words)])), small=LINEAR_SMALL, bound=5.0, floor=LINEAR_FLOOR)
 
     @slow_only
     def test_adb_class_is_linear(self):                                         # DEEP_QA_SLOW=1: one million characters
@@ -1687,8 +1687,8 @@ class Plan5Classes(unittest.TestCase):
     def per_reader(self, size):                                                # every (shape, reader) pair is a case of its own, so that the bound of one reader is not shared by twelve
         return {"%s | reader %d" % (name, index): (words, index) for name, words in self.hostile_plan5(size).items() for index in range(len(self.readers(words)))}
 
-    def test_the_new_readers_are_linear_at_256_kib(self):                      # CARRY5 B12, in process: the default run proves the shape by a ratio at 16 and 32 KiB; DEEP_QA_SLOW=1 reads 256 KiB
-        assert_linear(self, self.per_reader, lambda case: self.readers(case[0])[case[1]](), small=1 << 14, bound=5.0, floor=0.01)
+    def test_the_new_readers_are_linear_at_256_kib(self):                      # CARRY5 B12, in process: the default run proves the shape by a ratio at 8 and 16 KiB; DEEP_QA_SLOW=1 reads 256 KiB
+        assert_linear(self, self.per_reader, lambda case: self.readers(case[0])[case[1]](), small=1 << 13, bound=5.0, floor=0.005)
 
     @slow_only
     def test_the_new_readers_read_256_kib_inside_the_bound(self):             # DEEP_QA_SLOW=1: the size the hook reads at most

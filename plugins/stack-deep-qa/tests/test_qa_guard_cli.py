@@ -66,7 +66,10 @@ class GuardCase(unittest.TestCase):
         if self.confirmed and qa_guard.load_state(self.root).status == "ok":
             confirm_scope(self.root, RUN)
 
-    def guard(self, *args, env=None):
+    def guard(self, *args, env=None):                                              # S5: the guard's own `main` in this process (the same code, the same exit codes and streams)
+        return run_main(qa_guard, "--root", str(self.root), *args, cwd=self.root, env=env)
+
+    def guard_process(self, *args, env=None):                                      # the real script, for a test whose subject is the process (its exit codes, its time limit, its process group)
         return run_py(GUARD_PY, "--root", str(self.root), *args, cwd=self.root, env=env)
 
     def events(self):
@@ -275,8 +278,8 @@ class Check(GuardCase):
 
 
 class Run(GuardCase):
-    def test_run_executes_only_when_allowed_and_logs_both_ends(self):
-        r = self.guard("run", "--target", "http://localhost/", *OBSERVE,
+    def test_run_executes_only_when_allowed_and_logs_both_ends(self):                   # S5: through the real script, the process boundary of the guard
+        r = self.guard_process("run", "--target", "http://localhost/", *OBSERVE,
                        "--", sys.executable, "-c", "import os; print(os.environ['DO_NOT_TRACK'])")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "1"))
         self.assertEqual(self.events(), ["action.start", "action.end"])
@@ -284,7 +287,7 @@ class Run(GuardCase):
         self.assertEqual((start["class"], start["target_id"], start["surface"]), ("observe", "local", "web"))
         self.assertEqual((end["exit_code"], end["start_seq"]), (0, start["seq"]))
         marker = self.root / "ran"
-        r = self.guard("run", "--target", "https://other.example.test/", *OBSERVE,
+        r = self.guard_process("run", "--target", "https://other.example.test/", *OBSERVE,
                        "--", sys.executable, "-c", f"open({str(marker)!r}, 'w')")
         self.assertEqual(r.returncode, 125)
         self.assertFalse(marker.exists())
@@ -527,10 +530,21 @@ class Run(GuardCase):
             self.assertNotIn(secret, text)
         self.assertGreaterEqual(text.count("action.start"), 2)
 
-    def test_argv_targets_and_redaction_are_linear_on_hostile_arguments(self):    # M1, R82
+    @staticmethod
+    def hostile_argument_shapes(size):
+        return ["=" * size, "a" * size, "http://" * (size // 7), "=//" * (size // 3), "a,b " * (size // 4),
+                " " * size, "-u=" * (size // 3), "[::1]:1=" * (size // 8), "/" * size, "x=http://localhost/ " * (size // 20)]
+
+    def test_argv_targets_and_redaction_are_linear_on_hostile_arguments_at_small_sizes(self):   # M1, R82; S5, the default run: the ratio of 16 KiB to 32 KiB
+        def run(shape):
+            qa_guard._argv_targets(["tool", shape])
+            qa_guard.redact_argv(["curl", "-U", shape, "--secret=" + shape[:1000], shape])
+        assert_linear(self, lambda size: numbered(self.hostile_argument_shapes(size)), lambda case: run(case), small=LINEAR_SMALL, bound=20.0, floor=LINEAR_FLOOR)
+
+    @slow_only
+    def test_argv_targets_and_redaction_are_linear_on_hostile_arguments(self):    # M1, R82; DEEP_QA_SLOW=1: one MiB
         size = 1 << 20
-        shapes = ["=" * size, "a" * size, "http://" * (size // 7), "=//" * (size // 3), "a,b " * (size // 4),
-                  " " * size, "-u=" * (size // 3), "[::1]:1=" * (size // 8), "/" * size, "x=http://localhost/ " * (size // 20)]
+        shapes = self.hostile_argument_shapes(size)
         for shape in shapes:
             start = time.process_time()
             qa_guard._argv_targets(["tool", shape])

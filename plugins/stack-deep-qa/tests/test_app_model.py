@@ -33,8 +33,8 @@ class Model(unittest.TestCase):
     def setUp(self):
         self.root = make_project(self, {".deep-qa/.gitignore": "*\n"})
 
-    def cli(self, *args):
-        return run_py(APP, "--root", str(self.root), *args, cwd=self.root)
+    def cli(self, *args):                                                          # S5: the script's own `main` in this process; the tests that call `run_py(APP, ...)` below start the real one
+        return run_main(app_model, "--root", str(self.root), *args, cwd=self.root)
 
     def nodes(self):
         return app_model.load(self.root)["nodes"]
@@ -250,8 +250,8 @@ class Har(unittest.TestCase):
         self.root = make_project(self, {".deep-qa/scope.yml": SCOPE, ".deep-qa/.gitignore": "*\n"})
         (self.root / ".deep-qa/runs" / RUN).mkdir(parents=True)
 
-    def cli(self, *args):
-        return run_py(APP, "--root", str(self.root), *args, cwd=self.root)
+    def cli(self, *args):                                                          # S5: the script's own `main` in this process; the tests that call `run_py(APP, ...)` below start the real one
+        return run_main(app_model, "--root", str(self.root), *args, cwd=self.root)
 
     def test_only_in_scope_dynamic_entries_are_kept(self):
         r = self.cli("import-har", str(FIX / "har/session.har"), "--run", RUN)
@@ -596,8 +596,8 @@ class Android(unittest.TestCase):
         self.manifest.parent.mkdir()
         self.manifest.write_text(android_manifest(), encoding="utf-8")
 
-    def cli(self, *args):
-        return run_py(APP, "--root", str(self.root), *args, cwd=self.root)
+    def cli(self, *args):                                                          # S5: the script's own `main` in this process; the tests that call `run_py(APP, ...)` below start the real one
+        return run_main(app_model, "--root", str(self.root), *args, cwd=self.root)
 
     def model(self):
         return app_model.load(self.root)

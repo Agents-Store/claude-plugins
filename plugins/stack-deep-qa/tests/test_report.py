@@ -98,7 +98,11 @@ def flow(flow_id, status):
             "steps": [], "status": status, "result": None, "spec": None}
 
 
-def rp(root, *args):
+def rp(root, *args):                                                               # S5: the script's own `main` in this process; `rp_process` starts the real one
+    return run_main(report_module, "--root", str(root), *args, cwd=root)
+
+
+def rp_process(root, *args):
     return run_py(REPORT_PY, "--root", str(root), *args, cwd=root)
 
 
@@ -752,6 +756,15 @@ class Junit(unittest.TestCase):
 
 
 class Cli(unittest.TestCase):
+    def test_the_script_runs_as_a_process_with_its_streams_and_exit_codes(self):       # S5: the process boundary of `report.py`, kept
+        root, rid, run = make_run(self)
+        done = rp_process(root, "build", "--run", rid)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(sorted(json.loads(done.stdout)), ["junit", "report", "sarif"])
+        self.assertTrue((run / "report.md").is_file())
+        self.assertEqual(rp_process(root, "build", "--run", "../x").returncode, 2)
+        self.assertEqual(rp_process(root, "--no-such-option").returncode, 2)
+
     def test_cli_build_writes_three_files(self):
         root, rid, run = make_run(self)
         r = rp(root, "build", "--run", rid)

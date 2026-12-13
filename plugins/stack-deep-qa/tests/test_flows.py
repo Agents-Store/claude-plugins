@@ -24,8 +24,22 @@ class Flows(unittest.TestCase):
             "web:/checkout": {"kind": "page", "surface": "web", "path": "/checkout", "source": "static",
                               "roles": [], "risk": ["payment"], "seen": None, "where": None}}})
 
-    def cli(self, *args):
+    def cli(self, *args):                                                          # S5: the script's own `main` in this process; `process` below starts the real one
+        return run_main(flows, "--root", str(self.root), *args, cwd=self.root)
+
+    def process(self, *args):
         return run_py(FLOWS, "--root", str(self.root), *args, cwd=self.root)
+
+    def test_the_script_runs_as_a_process_with_its_streams_and_exit_codes(self):   # S5: the process boundary of `flows.py`, kept
+        self.assertEqual(self.process("add", "--run", RUN, "--flow", json.dumps(flow(1, []))).returncode, 0)
+        shown = self.process("show", "--run", RUN, "--flow", "f1")
+        self.assertEqual((shown.returncode, json.loads(shown.stdout)["id"]), (0, "f1"))
+        self.assertEqual(self.process("add", "--run", RUN, "--flow", json.dumps(flow(2, [], node="web:/nope"))).returncode, 2)
+        (self.root / ".deep-qa/runs" / RUN / "flows.json").write_text("{not json")
+        damaged = self.process("list", "--run", RUN)
+        self.assertEqual(damaged.returncode, 5)
+        self.assertNotIn("Traceback", damaged.stderr)
+        self.assertEqual(self.process("--no-such-option").returncode, 2)
 
     def add(self, f):
         return self.cli("add", "--run", RUN, "--flow", json.dumps(f))

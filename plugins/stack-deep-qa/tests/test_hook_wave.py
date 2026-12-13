@@ -69,13 +69,13 @@ def hostile_shapes(tail: str, limit: int = LIMIT):
 
 
 class HookTime(unittest.TestCase):                                             # A1: final I1 / ledger L399, L401
-    def test_hostile_shapes_are_decided_in_time_at_small_sizes(self):          # the default run: the reader's own time, in this process, at 32 KiB against 64 KiB
+    def test_hostile_shapes_are_decided_in_time_at_small_sizes(self):          # the default run: the reader's own time, in this process, at 16 KiB against 32 KiB (S5: the floor goes down with the size, see helpers.floor_sees_a_quadratic_reader)
         for tail in ("", SCANNER_TAIL):
             def run(command, tail=tail):
                 out = guard.decide(hook_event(command))
                 if tail:                                                       # a scanner behind the padding is denied, or asked about; never waved through
                     self.assertIn(out["hookSpecificOutput"]["permissionDecision"], ("deny", "ask"), tail)
-            assert_linear(self, lambda size: hostile_shapes(tail, size), run, small=1 << 15, bound=SECONDS_ALLOWED, floor=0.05)
+            assert_linear(self, lambda size: hostile_shapes(tail, size), run, small=LINEAR_SMALL, bound=SECONDS_ALLOWED, floor=LINEAR_FLOOR)
 
     def test_hostile_shapes_get_a_decision_from_the_real_hook_in_time_at_a_small_size(self):   # the default run: one process per shape, for the decision and its timeout
         for tail in ("", SCANNER_TAIL):
@@ -451,13 +451,13 @@ class NestedFind(unittest.TestCase):                                           #
         execdir = ("find . -execdir bash -c " * (limit // 24))[:limit - len(tail)] + tail
         return {"find -ok nested": ok, "find -exec nested": nested, "find -exec sh -c": shell, "find -execdir bash -c": execdir}
 
-    def test_the_nested_find_shapes_are_decided_in_time_at_small_sizes(self):    # the default run: the reader's own time, in this process, at 32 KiB against 64 KiB (a quadratic reader of 5 s at 256 KiB takes 0.078 s and 0.31 s: over 2.6 x 0.078 = 0.20 s, so it fails)
+    def test_the_nested_find_shapes_are_decided_in_time_at_small_sizes(self):    # the default run: the reader's own time, in this process, at 16 KiB against 32 KiB (a quadratic reader of 5 s at 256 KiB takes 0.02 s and 0.078 s: over 2.6 x 0.02 s = 0.052 s, so it fails; the floor 0.02 is the most that still sees it)
         for tail in ("", SCANNER_TAIL):
             def run(command, tail=tail):
                 out = guard.decide(hook_event(command))
                 if tail:
                     self.assertIn(out["hookSpecificOutput"]["permissionDecision"], ("deny", "ask"), tail)
-            assert_linear(self, lambda size: self.shapes(tail, size), run, small=1 << 15, bound=self.SLOW_SECONDS, floor=0.05)
+            assert_linear(self, lambda size: self.shapes(tail, size), run, small=LINEAR_SMALL, bound=self.SLOW_SECONDS, floor=LINEAR_FLOOR)
 
     def test_the_nested_find_shapes_get_a_decision_from_the_real_hook_in_time_at_a_small_size(self):   # the default run: one process per shape
         for tail in ("", SCANNER_TAIL):
@@ -1030,11 +1030,11 @@ class CarryOverFixRound2(unittest.TestCase):
         shapes["pkexec heredoc"] = ("pkexec sh <<EOF\n" + "nuclei x\n" * (25000 * limit // 262135))[:limit]
         return shapes
 
-    def test_the_timing_shapes_of_the_review_are_decided_in_time_at_small_sizes(self):   # the default run: the reader's own time, in this process, at 32 KiB against 64 KiB
+    def test_the_timing_shapes_of_the_review_are_decided_in_time_at_small_sizes(self):   # the default run: the reader's own time, in this process, at 16 KiB against 32 KiB
         def run(command):
             for cwd in (None, self.proj):
                 guard.decide(hook_event(command, cwd))
-        assert_linear(self, self.timing_shapes, run, small=1 << 15, bound=2 * SECONDS_ALLOWED, floor=0.05)
+        assert_linear(self, self.timing_shapes, run, small=LINEAR_SMALL, bound=2 * SECONDS_ALLOWED, floor=LINEAR_FLOOR)
 
     def test_the_timing_shapes_get_a_decision_from_the_real_hook_in_time_at_a_small_size(self):   # the default run: one process per shape and working directory
         for name, command in self.timing_shapes(1 << 15).items():

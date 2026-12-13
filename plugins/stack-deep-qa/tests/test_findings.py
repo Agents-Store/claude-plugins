@@ -37,7 +37,11 @@ def problems(raw):
     return []
 
 
-def fp(root, *args, **kw):
+def fp(root, *args, **kw):                                                         # S5: the script's own `main` in this process; `fp_process` starts the real one
+    return run_main(findings_module, "--root", str(root), *args, cwd=root, **kw)
+
+
+def fp_process(root, *args, **kw):
     return run_py(FINDINGS_PY, "--root", str(root), *args, cwd=root, **kw)
 
 
@@ -316,30 +320,42 @@ QUOTED_FORMS = (                                              # (input, expected
     ('password: "%s' % PLANTED, 'password: "***'),
 )
 MIB = 1 << 20
-HOSTILE_RUNS = {                                              # about 1 MiB each: the runs a quadratic pattern chokes on
-    "name characters, no stem": "a" * MIB,
-    "dots and dashes": "a-" * (MIB // 2),
-    "semicolons": ";" * MIB,
-    "ampersands": "&" * MIB,
-    "question marks": "?" * MIB,
-    "scheme starts": "a://" * (MIB // 4),
-    "repeated token=": "token=" * (MIB // 6),
-    "repeated password:": "password:" * (MIB // 9),
-    "base64-like blob": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo+/" * (MIB // 38),
-    "one long line": "word " * (MIB // 5),
-    "many short lines": "x: y\n" * (MIB // 5),
-}
-SMALL_HOSTILE_RUNS = {                                        # a quadratic pattern needs minutes even at this size
-    "scheme run": "a" * (1 << 17) + "://",
-    "stems back to back": "token" * (1 << 15),
-    "repeated quoted pairs": "token: '" * (1 << 14),
-    "repeated flags": "--user " * (1 << 14),
-    "short flag then spaces": "-b" + " " * (1 << 17),
-    "bearer then spaces": "Bearer" + " " * (1 << 17),
-    "unclosed quotes": 'password: "' + "x " * (1 << 16),
-    "attached quotes": "-b'" * (1 << 15),
-    "wrapped headers": "-H 'Cookie: " * (1 << 14),
-}
+
+
+def hostile_runs(size):
+    """The runs a quadratic pattern chokes on, about `size` characters each (`MIB` is the full size: DEEP_QA_SLOW's absolute bound; the default run takes the ratio of two small sizes)."""
+    return {
+        "name characters, no stem": "a" * size,
+        "dots and dashes": "a-" * (size // 2),
+        "semicolons": ";" * size,
+        "ampersands": "&" * size,
+        "question marks": "?" * size,
+        "scheme starts": "a://" * (size // 4),
+        "repeated token=": "token=" * (size // 6),
+        "repeated password:": "password:" * (size // 9),
+        "base64-like blob": "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo+/" * (size // 38),
+        "one long line": "word " * (size // 5),
+        "many short lines": "x: y\n" * (size // 5),
+    }
+
+
+def small_hostile_runs(size):
+    """The runs that need minutes of a quadratic pattern even at an eighth of `MIB` (their sizes are fractions of `size`)."""
+    return {
+        "scheme run": "a" * (size // 8) + "://",
+        "stems back to back": "token" * (size // 32),
+        "repeated quoted pairs": "token: '" * (size // 64),
+        "repeated flags": "--user " * (size // 64),
+        "short flag then spaces": "-b" + " " * (size // 8),
+        "bearer then spaces": "Bearer" + " " * (size // 8),
+        "unclosed quotes": 'password: "' + "x " * (size // 16),
+        "attached quotes": "-b'" * (size // 32),
+        "wrapped headers": "-H 'Cookie: " * (size // 64),
+    }
+
+
+HOSTILE_RUNS = hostile_runs(MIB)                              # about 1 MiB each: the runs a quadratic pattern chokes on
+SMALL_HOSTILE_RUNS = small_hostile_runs(MIB)                  # a quadratic pattern needs minutes even at this size
 
 
 WRAPPED_FORMS = (                                              # (input, expected after masking)
@@ -479,7 +495,11 @@ class AuthorizationWithAnySeparator(unittest.TestCase):                         
 
 
 class Linear(unittest.TestCase):                                                     # R72
-    def test_every_masking_pattern_is_linear_on_hostile_runs(self):
+    def test_every_masking_pattern_is_linear_on_hostile_runs_at_small_sizes(self):     # S5, the default run: the ratio of 16 KiB to 32 KiB (a pattern that needs a minute at 1 MiB takes 0.06 s and 0.25 s, over 2.6 x 0.06 s)
+        assert_linear(self, lambda size: {**hostile_runs(size), **small_hostile_runs(size)}, mask_text, small=LINEAR_SMALL, bound=30.0, floor=LINEAR_FLOOR)
+
+    @slow_only
+    def test_every_masking_pattern_is_linear_on_hostile_runs(self):                  # DEEP_QA_SLOW=1: 1 MiB
         started = time.process_time()                     # CPU time, so a busy machine cannot fail it
         slowest = ("", 0.0)
         for name, text in list(HOSTILE_RUNS.items()) + list(SMALL_HOSTILE_RUNS.items()):
@@ -490,7 +510,16 @@ class Linear(unittest.TestCase):                                                
         total = time.process_time() - started
         self.assertLess(total, 30.0, "slowest run: %s %.2fs" % slowest)
 
-    def test_normalize_is_linear_on_a_hostile_route_and_title(self):
+    def test_normalize_is_linear_on_a_hostile_route_and_title_at_small_sizes(self):  # S5, the default run: the ratio of 16 KiB to 32 KiB
+        def run(text):
+            try:
+                normalize({**BUG, "route": text})
+            except FindingError:
+                pass
+        assert_linear(self, lambda size: {"a": "a" * size, "a://": "a://" * (size // 4), "a then ://x": "a" * size + "://x"}, run, small=LINEAR_SMALL, bound=30.0, floor=LINEAR_FLOOR)
+
+    @slow_only
+    def test_normalize_is_linear_on_a_hostile_route_and_title(self):                # DEEP_QA_SLOW=1: 1 MiB
         started = time.process_time()
         for text in ("a" * MIB, "a://" * (MIB // 4), "a" * MIB + "://x"):
             try:
@@ -583,6 +612,16 @@ class Cli(unittest.TestCase):
         self.root = make_project(self, {})
         self.rid = new_run(self.root, "quick")
         self.run = self.root / ".deep-qa" / "runs" / self.rid
+
+    def test_the_script_runs_as_a_process_with_its_streams_and_exit_codes(self):       # S5: the process boundary of `findings.py`, kept
+        r = fp_process(self.root, "add", "--run", self.rid, "--json", json.dumps(BUG))
+        self.assertEqual((r.returncode, json.loads(r.stdout)["created"]), (0, True), r.stderr)
+        with open(str(self.run / "findings.jsonl"), "a") as f:
+            f.write("{broken\n")
+        v = fp_process(self.root, "validate", "--run", self.rid)
+        self.assertEqual(v.returncode, 5)
+        self.assertNotIn("Traceback", v.stderr)
+        self.assertEqual(fp_process(self.root, "validate", "--run", "../x").returncode, 2)
 
     def test_cli_add_and_validate(self):
         r = fp(self.root, "add", "--run", self.rid, "--json", json.dumps(BUG))

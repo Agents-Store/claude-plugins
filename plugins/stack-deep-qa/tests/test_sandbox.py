@@ -1268,25 +1268,24 @@ class Sandbox(unittest.TestCase):
         (self.root / "sub").mkdir()
         (self.root / "sub/inc.yaml").write_text("services:\n  s:\n    image: example/s\n")
         refused = 0
+        dumps = [(flow, style, indent, width, start, canonical) for flow in (None, True, False) for style in (None, '"', "'", "|", ">") for indent in (2, 4)
+                 for width in (6, 1000) for start in (False, True) for canonical in (False, True)]
+        if not SLOW:                                                    # S5: every flow and style with the plain layout, and every layout with the plain flow and style (30 dumps of 240; DEEP_QA_SLOW=1 takes all)
+            dumps = [d for d in dumps if d[2:] == (2, 6, False, False) or d[:2] == (None, None)]
         for label, data in shapes.items():
-            for flow in (None, True, False):
-                for style in (None, '"', "'", "|", ">"):
-                    for indent in (2, 4):
-                        for width in (6, 1000):
-                            for start in (False, True):
-                                for canonical in (False, True):
-                                    text = yaml.safe_dump(data, default_flow_style=flow, default_style=style, indent=indent, width=width,
-                                                          explicit_start=start, canonical=canonical, sort_keys=False)
-                                    for variant in (text, "".join("  " + line + "\n" for line in text.splitlines())):
-                                        (self.root / "compose.yml").write_text(variant)
-                                        found = self.walk()
-                                        self.assertTrue(found, (label, flow, style, indent, width, start, canonical))
-                                        refused += 1
+            for flow, style, indent, width, start, canonical in dumps:
+                text = yaml.safe_dump(data, default_flow_style=flow, default_style=style, indent=indent, width=width,
+                                      explicit_start=start, canonical=canonical, sort_keys=False)
+                for variant in (text, "".join("  " + line + "\n" for line in text.splitlines())):
+                    (self.root / "compose.yml").write_text(variant)
+                    found = self.walk()
+                    self.assertTrue(found, (label, flow, style, indent, width, start, canonical))
+                    refused += 1
         for label, data in {"json": shapes["include env_file"], "json extends": shapes["extends file"]}.items():
             for kwargs in ({}, {"indent": 2}, {"indent": 4, "sort_keys": True}, {"separators": (",", ":")}):
                 (self.root / "compose.yml").write_text(json.dumps(data, **kwargs))
                 self.assertTrue(self.walk(), (label, kwargs))
-        self.assertGreater(refused, 1000)
+        self.assertGreater(refused, 300 if not SLOW else 1000)
         # the same shape pointing inside the project: plain block style is accepted
         inside = {"include": [{"path": "sub/inc.yaml", "env_file": "sub/inc.env"}], "services": web}
         (self.root / "sub/inc.env").write_text("A=1\n")

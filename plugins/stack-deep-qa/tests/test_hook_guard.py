@@ -949,9 +949,9 @@ class FixRound1(unittest.TestCase):                                             
             "docker repeated": "docker run -v a:/b img; " * (size // 24) + "'x",
         }
 
-    def test_the_text_scan_relaxations_are_linear_on_hostile_input_at_small_sizes(self):         # C1, the default run: 32 KiB against 64 KiB; the full size is below
+    def test_the_text_scan_relaxations_are_linear_on_hostile_input_at_small_sizes(self):         # C1, the default run: 16 KiB against 32 KiB; the full size is below
         assert_linear(self, self.relaxation_cases, lambda command: guard.decide({"tool_name": "Bash", "tool_input": {"command": command}}),
-                      small=1 << 15, bound=CPU_LIMIT)
+                      small=LINEAR_SMALL, bound=CPU_LIMIT, floor=LINEAR_FLOOR)
 
     @slow_only
     def test_the_text_scan_relaxations_are_linear_on_hostile_input(self):          # C1, DEEP_QA_SLOW=1: 128 KiB
@@ -1090,11 +1090,11 @@ class FixRound2(unittest.TestCase):                                             
                 "question marks": "rm -rf .deep-qa/cache/" + "?" * (size // 2), "stars": "rm -rf .deep-qa/" + "*[" * (size // 4),
                 "many bracket words": "rm .deep-qa/[[[ " * (size // 16)}
 
-    def test_bracket_runs_in_a_guarded_path_are_read_in_linear_time_at_small_sizes(self):        # (b) N1, the default run: 32 KiB against 64 KiB; the full size is below
+    def test_bracket_runs_in_a_guarded_path_are_read_in_linear_time_at_small_sizes(self):        # (b) N1, the default run: 16 KiB against 32 KiB; the full size is below
         def run(command):
             guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
             guard.decide({"tool_name": "Write", "tool_input": {"file_path": command.split(" ")[-1] if " " in command else command}})
-        assert_linear(self, self.bracket_cases, run, small=1 << 15, bound=CPU_LIMIT)
+        assert_linear(self, self.bracket_cases, run, small=LINEAR_SMALL, bound=CPU_LIMIT, floor=LINEAR_FLOOR)
 
     @slow_only
     def test_bracket_runs_in_a_guarded_path_are_read_in_linear_time(self):           # (b) N1, DEEP_QA_SLOW=1: 128 KiB, at the size of the linear-time tests
@@ -1236,12 +1236,12 @@ class FixRound4(unittest.TestCase):                                             
         return {"slashes": "/tmp/" + "a/" * (110000 * limit // cls.LIMIT), "dot dot": "../" * (70000 * limit // cls.LIMIT),
                 "dot": "./" * (110000 * limit // cls.LIMIT), "one word": "/tmp/" + "a" * (220000 * limit // cls.LIMIT) + "/"}
 
-    def test_a_long_path_word_before_an_importer_is_decided_inside_the_timeout_at_small_sizes(self):    # C1, the default run: the reader's own time, in this process, at 32 KiB against 64 KiB
+    def test_a_long_path_word_before_an_importer_is_decided_inside_the_timeout_at_small_sizes(self):    # C1, the default run: the reader's own time, in this process, at 16 KiB against 32 KiB
         for tail, want in self.TAILS:
             def run(command, want=want):
                 self.assertEqual(decision(command), want, command[:40])
             assert_linear(self, lambda limit: {name: "python3 " + pad + "dast_import.py --tool x" + tail for name, pad in self.path_pads(limit).items()},
-                          run, small=1 << 15, bound=self.SUBPROCESS_SECONDS, floor=0.05)
+                          run, small=LINEAR_SMALL, bound=self.SUBPROCESS_SECONDS, floor=LINEAR_FLOOR)
 
     def test_a_long_path_word_before_an_importer_gets_a_decision_from_the_real_hook_at_a_small_size(self):    # C1, the default run: one process per shape, for the decision and its timeout
         for tail, want in self.TAILS:
@@ -1310,8 +1310,8 @@ class FixRound4(unittest.TestCase):                                             
             "path pad": "python3 /tmp/" + "a/" * (n // 2 - 40) + "dast_import.py x | sh"}
         return {name: command[:n] for name, command in shapes.items()}
 
-    def test_the_largest_commands_are_decided_inside_the_timeout_at_small_sizes(self):    # ruling 2, Important 4, the default run: the reader's own time, in this process, at 32 KiB against 64 KiB
-        assert_linear(self, self.largest_shapes, decision, small=1 << 15, bound=self.SUBPROCESS_SECONDS, floor=0.05)
+    def test_the_largest_commands_are_decided_inside_the_timeout_at_small_sizes(self):    # ruling 2, Important 4, the default run: the reader's own time, in this process, at 16 KiB against 32 KiB
+        assert_linear(self, self.largest_shapes, decision, small=LINEAR_SMALL, bound=self.SUBPROCESS_SECONDS, floor=LINEAR_FLOOR)
 
     def test_the_largest_commands_get_a_decision_from_the_real_hook_at_a_small_size(self):   # the default run: one process per shape
         for name, command in self.largest_shapes(1 << 15).items():
@@ -2043,7 +2043,7 @@ class MobileTools(unittest.TestCase):                                           
         root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
         plain = make_project(self, {"README.md": "x\n"})
         scanner, device = "nuclei -u http://x.example.test", "xcrun simctl erase all"
-        for count in (1, 28, 29, 40, 500, 5000):
+        for count in ((1, 28, 29, 40, 500, 5000) if SLOW else (1, 28, 29, 40, 500, 2000)):    # S5: 5,000 pairs is DEEP_QA_SLOW's; the budget edge (28, 29) and 2,000 stay
             pairs = "--zz v " * count
             for command in ("nsc ssh %sabc123def456 %s" % (pairs, scanner), "nsc %sssh abc123def456 %s" % (pairs, scanner), "nsc ssh %sabc123def456 -- %s" % (pairs, scanner),
                             "env A=1 nsc ssh %sabc123def456 timeout 5 env A=1 %s" % (pairs, scanner)):
@@ -2094,7 +2094,7 @@ class MobileTools(unittest.TestCase):                                           
     def test_decoy_program_names_before_the_real_command_do_not_hide_it(self):                   # the real start is among the last candidates: flags stand before the command
         root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
         for decoy in ("env", "sudo", "timeout", "xcrun", "bash", "A=1"):
-            for count in (3, 20, 200, 3000):
+            for count in ((3, 20, 200, 3000) if SLOW else (3, 20, 200, 1000)):                  # S5: the caps are 8 plain and 64 complex starts; 1,000 pairs is far past both, and 3,000 (30 KB) is DEEP_QA_SLOW's
                 pairs = ("--zz %s " % decoy) * count
                 for form in ("nsc ssh {p}abc123def456 -- env A=1 xcrun simctl erase all", "nsc ssh {p}abc123def456 env A=1 xcrun simctl erase all", "nsc {p}ssh abc123def456 'env A=1 xcrun simctl erase all'",
                              "env A=1 nsc --log_level debug ssh {p}host -- env A=1 xcrun simctl erase all", "nsc ssh {p}host -- timeout 5 sudo -n xcrun simctl erase all"):
@@ -2113,7 +2113,23 @@ class MobileTools(unittest.TestCase):                                           
         self.assertIn(permission(decide_bash("nsc ssh %shost 'nuclei -u http://x.example.test'" % pairs, cwd=root)), ("ask", "deny"))
         self.assertIsNone(decide_bash("nsc ssh %shost 'echo hi'" % pairs))                          # outside a project, a command that names nothing is not asked about
 
-    def test_nsc_ssh_decides_inside_the_hook_deadline_at_the_size_limit(self):                      # fix round 3: 36,000 pairs is about 252 KB
+    def test_nsc_ssh_decides_in_linear_time_and_in_bounded_memory_at_small_sizes(self):              # S5, the default run: the ratio at 32 and 64 KiB, the decision at both, and the memory of 6,000 pairs; the size limit is below
+        def decide(command):
+            self.assertEqual(permission(decide_bash(command)), "deny")
+        assert_linear(self, lambda size: {"nsc ssh pairs": "nsc ssh " + "--zz v " * (size // 7) + "abc123def456 nuclei -u http://x.example.test"}, decide,
+                      small=1 << 15, bound=2.5, floor=0.05)                                  # one shape, the heaviest reader of the file: 32 KiB against 64 KiB, so that a quadratic of 5 s at 256 KiB still fails (S5 mutation proof)
+        import tracemalloc
+        small = "nsc ssh " + "--zz v " * 6000 + "abc123def456 nuclei -u http://x.example.test"
+        tracemalloc.start()
+        try:
+            decide_bash(small)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 40 << 20, peak)                                                      # 6,000 pairs (42 KB): the old reader held about 120 MB
+
+    @slow_only
+    def test_nsc_ssh_decides_inside_the_hook_deadline_at_the_size_limit(self):                      # fix round 3: 36,000 pairs is about 252 KB; DEEP_QA_SLOW=1
         command = "nsc ssh " + "--zz v " * 36000 + "abc123def456 nuclei -u http://x.example.test"
         self.assertLess(len(command), guard.MAX_COMMAND_CHARS)
         started = time.monotonic()
@@ -2626,7 +2642,7 @@ class TextRunners(unittest.TestCase):                                           
             self.assertIsNone(decide_bash("%s -c 'echo hi'" % shell), shell)
             self.assertIsNone(decide_bash("echo hi | %s" % shell), shell)
 
-    def test_the_new_hook_decisions_are_linear_at_256_kib(self):                      # CARRY5 B12, in process: the ratio at 32 and 64 KiB; the 256 KiB clock is DEEP_QA_SLOW's
+    def test_the_new_hook_decisions_are_linear_at_256_kib(self):                      # CARRY5 B12, in process: the ratio at 16 and 32 KiB; the 256 KiB clock is DEEP_QA_SLOW's
         def shapes(size):
             return {
                 "many backtick command words": "`echo a`; " * (size // 10),
@@ -2642,11 +2658,10 @@ class TextRunners(unittest.TestCase):                                           
                 "one long node path": "node " + "/a" * (size // 2 - 20) + "/node_modules/.bin/inspector --cli",
                 "many pipes into a shell naming dev tools": "echo 'tmux send-keys x' | sh; " * (size // 28),
             }
-        for size in (1 << 15, 1 << 16):
-            for command in shapes(size).values():
-                out = decide_bash(command, cwd=self.__class__.project)
-                self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:60])
-        assert_linear(self, shapes, lambda command: decide_bash(command, cwd=self.__class__.project), small=1 << 15, bound=4.0, floor=0.05)
+        def run(command):                                                                  # S5: the decision is checked inside the timed run, at both sizes, instead of in a pass of its own
+            out = decide_bash(command, cwd=self.__class__.project)
+            self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:60])
+        assert_linear(self, shapes, run, small=LINEAR_SMALL, bound=4.0, floor=LINEAR_FLOOR)
         self.__class__.shapes = staticmethod(shapes)
 
     @slow_only
@@ -2713,12 +2728,11 @@ class PaidReaderTime(unittest.TestCase):                                        
             "long mitm path": "mitmdump --listen-host 127.0.0.1 -s " + "/a" * (size // 2 - 40) + "/allowlist.py",
         }
 
-    def test_the_new_decisions_are_linear_at_256_kib(self):                         # the default run: 32 KiB against 64 KiB, in this process, the ratio only (a bound is DEEP_QA_SLOW's)
-        for size in (1 << 15, 1 << 16):
-            for command in self.shapes(size).values():
-                out = decide_bash(command)
-                self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:60])
-        assert_linear(self, self.shapes, decide_bash, small=1 << 15, bound=4.0, floor=0.05)
+    def test_the_new_decisions_are_linear_at_256_kib(self):                         # the default run: 16 KiB against 32 KiB, in this process, the ratio only (a bound is DEEP_QA_SLOW's)
+        def run(command):                                                                  # S5: the decision is checked inside the timed run, at both sizes, instead of in a pass of its own
+            out = decide_bash(command)
+            self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:60])
+        assert_linear(self, self.shapes, run, small=LINEAR_SMALL, bound=4.0, floor=LINEAR_FLOOR)
 
     @slow_only
     def test_the_new_decisions_stay_inside_the_hook_clock_at_256_kib(self):          # DEEP_QA_SLOW=1: the size the hook reads at most
@@ -2789,14 +2803,14 @@ class MobileHookTime(unittest.TestCase):                                        
             "lease braces and many components": "cat /deep-qa/" + "{a,b}" * 6 + "/" + "/x" * (size // 2 - 40),
         }
 
-    def test_the_new_shapes_stay_inside_the_hook_clock_at_small_sizes(self):          # the default run: 32 KiB against 64 KiB; a quadratic reader of 5 s at 256 KiB takes 0.078 s and 0.31 s, over 2.6 x 0.078 = 0.20 s, so it fails; the full size is below
+    def test_the_new_shapes_stay_inside_the_hook_clock_at_small_sizes(self):          # the default run: 16 KiB against 32 KiB; a quadratic reader of 5 s at 256 KiB takes 0.02 s and 0.078 s, over 2.6 x 0.02 = 0.052 s, so it fails; the full size is below
         root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
 
         def run(command):
             for cwd in (None, root):
                 out = decide_bash(command, cwd=cwd)
                 self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:60])
-        assert_linear(self, self.new_shapes, run, small=1 << 15, bound=4.0, floor=0.05)
+        assert_linear(self, self.new_shapes, run, small=LINEAR_SMALL, bound=4.0, floor=LINEAR_FLOOR)
 
     @staticmethod
     def limit_shapes(size):

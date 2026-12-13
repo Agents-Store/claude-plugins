@@ -576,11 +576,13 @@ class Monkey(Base):
         for bad in ([], ["adb", "shell", "ls"], ["monkey"], ["monkey", "-s", "x", "--throttle", "1", "5"], ["monkey", "-s", "1", "5"], ["monkey", "--throttle", "5", "-s"]):
             self.assertIsNone(mobile_results.monkey_params(bad), bad)
 
-    def test_the_input_is_bounded_and_the_last_report_is_the_one_found(self):
-        filler = "// \tat com.example.shop.Filler.fill(Filler.kt:1)\n" * 120000                  # about 6 MB: more than the reader keeps
-        found = self.read(self.CRASH.replace("(pid 1)", "(pid 2)").replace("IllegalStateException", "OldException") + filler + self.CRASH)
-        self.assertEqual([c["signature"] for c in found["candidates"]], ["java.lang.IllegalStateException @ com.example.shop.Cart.total"])
-        self.assertEqual(self.read("x" * (20 * 1024 * 1024), "y" * (20 * 1024 * 1024))["failure"], "incomplete")
+    def test_the_input_is_bounded_and_the_last_report_is_the_one_found(self):         # S5: the default run lowers the reader's two caps (4 MiB) to a sixty-fourth and the inputs with them; DEEP_QA_SLOW=1 keeps the real caps
+        scale = 1 if SLOW else 64
+        with mock.patch.dict(mobile_results.LIMITS, {"monkey_bytes": 4 * 1024 ** 2 // scale, "logcat_bytes": 4 * 1024 ** 2 // scale}):
+            filler = "// \tat com.example.shop.Filler.fill(Filler.kt:1)\n" * (120000 // scale)           # about 6 MB (a sixty-fourth of it by default): more than the reader keeps
+            found = self.read(self.CRASH.replace("(pid 1)", "(pid 2)").replace("IllegalStateException", "OldException") + filler + self.CRASH)
+            self.assertEqual([c["signature"] for c in found["candidates"]], ["java.lang.IllegalStateException @ com.example.shop.Cart.total"])
+            self.assertEqual(self.read("x" * (20 * 1024 * 1024 // scale), "y" * (20 * 1024 * 1024 // scale))["failure"], "incomplete")
 
     def test_a_fatal_signal_needs_the_apps_own_process_and_the_log_names_no_other(self):
         line = "12-10 10:00:03.000 12345 12380 F libc    : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 12380 (RenderThread), pid 12345 (%s)"

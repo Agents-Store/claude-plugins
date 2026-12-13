@@ -59,6 +59,50 @@ def run_py(script: Path, *args: str, cwd: Path, env: Optional[Dict[str, str]] = 
     )
 
 
+def run_main(module, *args: str, cwd: Path, env: Optional[Dict[str, str]] = None, stdin: Optional[str] = None) -> "subprocess.CompletedProcess[str]":
+    """`python3 module.py <args>` run by the script's own `main(argv)` in this process: the same code and the same exit code and streams, with the working directory, the environment and
+    standard input a child would have (all put back afterwards), minus the interpreter start (0.1 to 0.5 s on a busy machine). Descriptors 1 and 2 are captured too, so a command
+    that the script starts and that writes to the inherited streams is read as it is from the real script. For a test that reads the output of many invocations and whose subject is
+    the script's logic, not the process; every script keeps at least one test that starts it with `run_py`. A script that raises instead of returning a code raises here too:
+    a traceback in the child would be exit 1 with a text, and no test of ours asks for that."""
+    held_cwd, held_env, held_stdin, held_out, held_err = os.getcwd(), dict(os.environ), sys.stdin, sys.stdout, sys.stderr
+    saved = (os.dup(1), os.dup(2))
+    out_file, err_file = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+    try:
+        os.chdir(str(cwd))
+        if env:
+            os.environ.update(env)
+        if stdin is not None:
+            sys.stdin = io.StringIO(stdin)
+        held_out.flush()
+        held_err.flush()
+        os.dup2(out_file.fileno(), 1)
+        os.dup2(err_file.fileno(), 2)
+        sys.stdout = io.TextIOWrapper(io.FileIO(1, "w", closefd=False), encoding="utf-8", errors="replace", write_through=True)
+        sys.stderr = io.TextIOWrapper(io.FileIO(2, "w", closefd=False), encoding="utf-8", errors="replace", write_through=True)
+        try:
+            code = module.main([str(a) for a in args])
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
+        sys.stdout.flush()
+        sys.stderr.flush()
+    finally:
+        sys.stdout, sys.stderr, sys.stdin = held_out, held_err, held_stdin
+        os.dup2(saved[0], 1)
+        os.dup2(saved[1], 2)
+        os.close(saved[0])
+        os.close(saved[1])
+        os.chdir(held_cwd)
+        os.environ.clear()
+        os.environ.update(held_env)
+    out_file.seek(0)
+    err_file.seek(0)
+    done = subprocess.CompletedProcess([module.__name__ + ".py", *args], code, out_file.read().decode("utf-8", "replace"), err_file.read().decode("utf-8", "replace"))
+    out_file.close()
+    err_file.close()
+    return done
+
+
 def confirm_scope(root: Path, run_id: str) -> None:
     """Write the human's scope confirmation for `run_id` in-process, bound to the hash `scope show` reports."""
     import confirmations
@@ -131,6 +175,20 @@ def best_time(run, clock=time.process_time, tries: int = 1) -> float:
 def numbered(items) -> dict:
     """`{"1: <start of the item>": item}`: names for the cases of a timing test that lists its shapes without names."""
     return {"%d: %s" % (n, repr(item)[:40]): item for n, item in enumerate(items, 1)}
+
+
+HOOK_LIMIT_BYTES = 1 << 18      # what the hook reads at most (256 KiB), and the budget a reader gets for it: HOOK_BUDGET_S
+HOOK_BUDGET_S = 5.0
+LINEAR_SMALL = 1 << 14          # the default run's smaller size (16 KiB; the larger is 32 KiB) and the floor that goes with it: see `floor_sees_a_quadratic_reader`
+LINEAR_FLOOR = 0.02
+
+
+def floor_sees_a_quadratic_reader(small: int, floor: float, ratio: float = 2.6) -> bool:
+    """True when `assert_linear(.., small, .., floor)` fails a reader that takes `HOOK_BUDGET_S` seconds at `HOOK_LIMIT_BYTES` and grows with the square of the size:
+    it takes `q` at `small` and `4 q` at `2 * small`, which fails when `4 q > ratio * max(q, floor)`. A floor above `4 q / ratio` would hide it, which is why the
+    default run's size cannot be lowered without lowering the floor with it."""
+    q = HOOK_BUDGET_S * (small / HOOK_LIMIT_BYTES) ** 2
+    return 4 * q > ratio * max(q, floor)
 
 
 ABSOLUTE_SLACK = 10.0          # the default run's absolute bound is this many times the full-size one, and never below `ABSOLUTE_CAP_S`
