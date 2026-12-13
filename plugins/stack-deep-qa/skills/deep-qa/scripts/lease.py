@@ -22,7 +22,7 @@ early" over "left running":
   ten minutes. `stock --kind apple-silicon` is read only and creates nothing.
 - `create --kind namespace-macos --shape 6x14 --minutes N` rents a macOS instance through the `nsc` CLI (no HTTP client of our own). The deadline is
   the server's own `--duration`; the instance carries two labels (`app=deep-qa`, `deepqa-run=<run>`) and only an instance with both is ever
-  destroyed.
+  destroyed. `sweep --kind namespace-macos` without `--run` only lists every instance labelled `app=deep-qa` (a count and a count per run, never an id or a cluster); `--delete` needs `--run`.
 
 Exit codes: 0 ok, 2 usage, 3 ask (consent missing), 4 refused or unavailable, 5 bad state or integrity.
 Secrets: the key and the project id come from the environment only; no value is printed, written to `leases.json`, the
@@ -2588,6 +2588,37 @@ def ns_sweep(root: Path, environ: Mapping[str, str], run_id: str, delete: bool) 
     return result
 
 
+def ns_instances(environ: Mapping[str, str]) -> List[Optional[str]]:
+    """Every instance that carries `app=deep-qa`, whatever the run: one entry per instance, the value of its `deepqa-run` label, or None when it has none or the CLI prints no labels. The list is
+    filtered by the CLI on the app label; an entry that prints labels which disagree is left out, an entry that prints none stays (a report must not read "nothing" for an instance it cannot
+    judge). Nothing here deletes, and no id or cluster is returned. Stop 4 when `nsc list` fails."""
+    found: List[Optional[str]] = []
+    for item in ns_list(environ, None):
+        if ns_item_id(item) is None:
+            continue
+        labels = ns_labels(item)
+        if labels and labels.get(NS_LABEL_APP[0]) != NS_LABEL_APP[1]:
+            continue
+        run = labels.get(NS_RUN_LABEL)
+        found.append(run if run is not None and paths.RUN_ID_RE.fullmatch(run) is not None else None)
+    return found
+
+
+def ns_list_all(environ: Mapping[str, str]) -> dict:
+    """`sweep --kind namespace-macos` without `--run`: how many instances of this plugin exist at Namespace, and how many for each run label. Read only: an instance is deleted only by a sweep
+    of its own run (`--run`, with `--delete`). No instance id and no cluster is printed."""
+    ns_prerequisites(environ)
+    runs: Dict[str, int] = {}
+    unlabelled = 0
+    found = ns_instances(environ)
+    for run in found:
+        if run is None:
+            unlabelled += 1
+        else:
+            runs[run] = runs.get(run, 0) + 1
+    return {"schema": SCHEMA_SWEEP, "kind": KIND_NS, "run_id": None, "instances": len(found), "deleted": 0, "runs": dict(sorted(runs.items())), "without_run_label": unlabelled}
+
+
 # ---------------------------------------------------------------- prepare
 
 def _remote(root: Path, rec: Mapping[str, Any], environ: Mapping[str, str], command: str, timeout: float, what: str) -> None:
@@ -3101,7 +3132,10 @@ def sweep_report(root: Path, environ: Mapping[str, str], client: Optional[scw_ap
 def cmd_sweep(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     if args.kind == KIND_NS:
         if not args.run:
-            raise Stop(2, "sweeping Namespace instances needs --run: only an instance with both labels of that run is touched")
+            if args.delete:
+                raise Stop(2, "deleting Namespace instances needs --run: only an instance with both labels of that run is touched")
+            sys.stdout.write(json.dumps(ns_list_all(environ), indent=2) + "\n")                 # without --run it only lists
+            return 0
         cmdkit.need_run(root, args.run)
         sys.stdout.write(json.dumps(ns_sweep(root, environ, args.run, args.delete), indent=2) + "\n")
         return 0
@@ -3283,8 +3317,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes", action="store_true", help="the human checked the console")
     p = add("sweep", cmd_sweep, "list this plugin's machines at Scaleway; --delete removes the overdue ones that a record names")
     p.add_argument("--delete", action="store_true")
-    p.add_argument("--kind", choices=(KIND_METAL, KIND_NS), default=KIND_METAL, help="namespace-macos sweeps the instances of --run that carry both labels")
-    p.add_argument("--run", help="with --kind namespace-macos: the run whose instances are swept")
+    p.add_argument("--kind", choices=(KIND_METAL, KIND_NS), default=KIND_METAL, help="namespace-macos: with --run, the instances of that run that carry both labels (--delete destroys them); without --run, lists every instance labelled app=deep-qa and deletes nothing")
+    p.add_argument("--run", help="with --kind namespace-macos: the run whose instances are swept (needed for --delete)")
     p = add("stock", cmd_stock, "read only: the Mac mini types, their stock and the price of Apple's minimum; orders nothing")
     p.add_argument("--kind", choices=(KIND_APPLE,), default=KIND_APPLE)
     p.add_argument("--zone", help="one of %s" % ", ".join(APPLE_ZONES))

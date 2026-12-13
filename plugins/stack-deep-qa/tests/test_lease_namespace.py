@@ -430,9 +430,54 @@ class Sweep(NsBase):
         self.assertNotIn(mine, self.nsc.instances)
         self.assertIsNotNone(self.record()["deleted_at"])
 
-    def test_sweep_needs_a_run_and_never_lists_everything(self):
-        self.assertEqual(self.lease("sweep", "--kind", "namespace-macos")[0], 2)
+    def test_deleting_needs_a_run_and_a_run_must_exist(self):
+        code, out, err = self.lease("sweep", "--kind", "namespace-macos", "--delete")
+        self.assertEqual(code, 2, out)
+        self.assertIn("needs --run", err)
+        self.assertEqual(self.nsc_calls(), [])                                                        # refused before anything is asked of Namespace
         self.assertEqual(self.lease("sweep", "--kind", "namespace-macos", "--run", "not-a-run")[0], 2)
+
+    def test_sweep_without_a_run_lists_every_instance_of_the_app_and_deletes_nothing(self):
+        self.order()
+        other_run = "20260101-000000-aaaa"
+        self.nsc.add({"app": "deep-qa", "deepqa-run": other_run})
+        self.nsc.add({"app": "deep-qa", "deepqa-run": other_run})
+        self.nsc.add({"app": "deep-qa"})                                                              # the app label alone: still ours to report
+        foreign = self.nsc.add({"team": "somebody-else"})
+        self.nsc.calls.clear()
+        code, out, err = self.lease("sweep", "--kind", "namespace-macos")
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual((result["instances"], result["deleted"], result["run_id"]), (4, 0, None))
+        self.assertEqual(result["runs"], {other_run: 2, self.run_id: 1})
+        self.assertEqual(result["without_run_label"], 1)
+        self.assertEqual(self.nsc_calls("destroy"), [])
+        self.assertIn(foreign, self.nsc.instances)
+        call, = self.nsc_calls("list")
+        self.assertEqual(call[2:], ["--all", "--label", "app=deep-qa", "-o", "json"])                  # the app label, no run label
+        for ident in self.nsc.instances:
+            self.assertNotIn(ident, out)                                                              # no instance id
+        self.assertNotIn("demo1-a", out)                                                              # no cluster
+        self.assertIsNone(self.record()["deleted_at"])
+
+    def test_the_listing_across_runs_needs_nsc_and_never_reads_an_empty_list_for_a_failed_one(self):
+        self.nsc.list_code = 1
+        self.assertEqual(self.lease("sweep", "--kind", "namespace-macos")[0], 4)
+        with mock.patch.object(lease, "WHICH", lambda name, path=None: None):
+            code, _out, err = self.lease("sweep", "--kind", "namespace-macos")
+        self.assertEqual(code, 4)
+        self.assertIn("nsc", err)
+
+    def test_the_listing_keeps_an_entry_that_prints_no_labels_and_drops_one_with_other_labels(self):
+        self.nsc.add({"app": "deep-qa", "deepqa-run": "20260101-000000-aaaa"})
+        self.nsc.show_labels = False
+        self.assertEqual(json.loads(self.lease("sweep", "--kind", "namespace-macos")[1])["instances"], 1)      # not proven ours for a delete, but reported
+        self.nsc.show_labels = True
+        self.assertEqual(lease.ns_instances({"PATH": "", "NSC_TOKEN_FILE": self.token_path}), ["20260101-000000-aaaa"])
+        self.nsc.instances.clear()
+        self.nsc.add({"app": "deep-qa", "deepqa-run": "20260101-000000-aaaa"})
+        self.nsc.instances[next(iter(self.nsc.instances))]["labels"] = {"app": "deep-qa", "deepqa-run": "not a run id; rm -rf"}
+        self.assertEqual(lease.ns_instances({"PATH": "", "NSC_TOKEN_FILE": self.token_path}), [None])        # a hostile label value is never shown
 
     def test_the_list_call_names_both_labels(self):
         self.lease("sweep", "--kind", "namespace-macos", "--run", self.run_id)

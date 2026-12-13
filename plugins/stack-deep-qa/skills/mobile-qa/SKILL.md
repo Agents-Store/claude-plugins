@@ -162,7 +162,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/traffic_cmd.py" openapi --run "$RUN"
 
 ## Teardown
 
-`device.py down` first, then the leases (Run step 12a): `lease.py delete --lease "$LEASE"`, and `lease.py sweep` (for a Namespace Mac `sweep --kind namespace-macos --run "$RUN"`, which the plain sweep does not see) must list nothing of this run. A machine is deleted right after its tests, and an independent
+`device.py down` first, then the leases (Run step 12a): `lease.py delete --lease "$LEASE"`, and `lease.py sweep` (for a Namespace Mac `sweep --kind namespace-macos --run "$RUN"`, and `sweep --kind namespace-macos` without `--run` to list the plugin's instances of every run; the plain sweep does not see a Namespace instance) must list nothing of this run. A machine is deleted right after its tests, and an independent
 deadline deletes it if nothing else does ([leases](../deep-qa/references/leases.md)).
 
 ## References

@@ -23,6 +23,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" forget --lease "$LEASE" --yes
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --kind namespace-macos --run "$RUN" --shape 6x14 --minutes 90
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --kind namespace-macos --run "$RUN" --shape 6x14 --minutes 90 --yes
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" prepare --run "$RUN" --lease "$LEASE" --surface ios
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --kind namespace-macos
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --kind namespace-macos --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" stock --kind apple-silicon
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --kind apple-silicon --run "$RUN" --type M2-M --yes
@@ -170,7 +171,7 @@ present, and never a token.
   The record and the reservation are written before it runs. The two private files hold the instance id and its cluster; they are read once and removed.
 - **The deadline is the server's**: `--duration` ends the instance by itself, so there is no local timer. It is the backstop, never the plan: the instance is destroyed right after the tests.
 - An instance is the plugin's own only when **both** labels are on it, read from `nsc list --all --label app=deep-qa --label deepqa-run=<run> -o json` (an entry that prints no labels is not proven ours; `nsc describe` prints `null` for a running ephemeral instance, so it cannot be the proof). `delete` is `nsc destroy <id> --force`, and afterwards `nsc describe <id>` must find nothing;
-  an instance with one label, or with another run's, is never touched. `sweep --kind namespace-macos --run R [--delete]` lists or destroys the instances that carry both labels of that run.
+  an instance with one label, or with another run's, is never touched. `sweep --kind namespace-macos --run R [--delete]` lists or destroys the instances that carry both labels of that run. `sweep --kind namespace-macos` without `--run` lists every instance labelled `app=deep-qa` (`nsc list --all --label app=deep-qa -o json`): a count, and a count per run label, never an id or a cluster; it never deletes, and `--delete` without `--run` is refused (exit 2). The doctor's `leases_remote` row reads the same list, with `--probe`.
 - The record keeps the instance id, the cluster (the first label of the instance's `ingress_domain`) and the deadline; `status` never prints the cluster.
 - **Prepare** goes through the plain-SSH gateway `<instance id>@ssh.<cluster>.namespace.so`, which allows command channels only (no `-L`, no `-R`): it enables the Mac's own sshd (`sudo -n launchctl enable system/com.openssh.sshd` and `bootstrap system
   /System/Library/LaunchDaemons/ssh.plist`, an already loaded service is no failure), appends the lease's public key to the login's key file (folder 700, file 600), checks `nc -z 127.0.0.1 22`, and then runs `prepare-macos.sh --sudo-n`

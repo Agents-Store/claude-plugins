@@ -685,9 +685,11 @@ class MobileDocs(unittest.TestCase):                                     # plan 
                        "only after their yes", "`prepare`", "deletes the machine when it fails", "one device at a time"):
             self.has(run, needle)
         self.assertLess(run.index("sweep"), run.index("create"))                    # a forgotten machine is found before anything new is rented
-        for needle in ("It does **not** see a Namespace instance", "`sweep --kind namespace-macos` needs `--run`", "no `lease.py` command lists them across runs",
-                       "`nsc list --all --label app=deep-qa -o json`", "`status` prints every lease record with its `run_id` and `kind`"):
+        for needle in ("It does **not** see a Namespace instance", "`sweep --kind namespace-macos` without `--run` lists every instance labelled", "`app=deep-qa`", "deletes nothing",
+                       "`--delete` destroys them and needs `--run`", "`status` prints every lease record with its `run_id` and `kind`"):
             self.has(run, needle)
+        for stale in ("no `lease.py` command lists them across runs", "`sweep --kind namespace-macos` needs `--run`"):
+            self.assertNotIn(stale, run)
         self.assertNotIn("names the leases of the run", flat(self.DEEP / "SKILL.md"))
         self.has(flat(self.DEEP / "SKILL.md"), "`lease.py status` lists every lease record, each with its `run_id`")
         end = flat(self.DEEP / "SKILL.md").split("12a. **Device down, machines deleted.**")[1].split("13. **End.**")[0]

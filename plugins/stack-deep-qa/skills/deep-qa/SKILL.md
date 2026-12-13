@@ -105,13 +105,14 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" install --tool web-node --yes
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --kind namespace-macos
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" status
 ```
 
-   `sweep` lists the Elastic Metal machines and Mac minis of this plugin at Scaleway, whatever the run. It does **not** see a Namespace instance: `sweep --kind namespace-macos` needs `--run` of a run whose folder exists and
-   lists only that run's instances, and no `lease.py` command lists them across runs. `status` prints every lease record with its `run_id` and `kind` (whether it is closed is in the record), so a Namespace lease
-   an earlier run left open shows there; and `nsc list --all --label app=deep-qa -o json`, the read that `lease.py` itself makes, lists every instance the plugin labelled, whatever the run (it prints nothing for none). Run both
-   before a Mac is rented, and sweep an earlier run's instances with `sweep --kind namespace-macos --run "$OLD_RUN"`. A machine that is listed and that this run did not make is shown to the human; it is never deleted without their yes. Then pick the kind the surface needs:
+   `sweep` lists the Elastic Metal machines and Mac minis of this plugin at Scaleway, whatever the run. It does **not** see a Namespace instance: `sweep --kind namespace-macos` without `--run` lists every instance labelled
+   `app=deep-qa` (a count and a count per run label, never an id or a cluster) and deletes nothing, and with `--run` of a run whose folder exists it lists that run's instances; `--delete` destroys them and needs `--run`.
+   `status` prints every lease record with its `run_id` and `kind` (whether it is closed is in the record), so a Namespace lease an earlier run left open shows there. Run all three
+   before a Mac is rented, and sweep an earlier run's instances with `sweep --kind namespace-macos --run "$OLD_RUN" --delete` (after the human's yes). A machine that is listed and that this run did not make is shown to the human; it is never deleted without their yes. Then pick the kind the surface needs:
 
    | Kind | For | Billed | Deadline that deletes it | Needs |
    |---|---|---|---|---|
@@ -234,9 +235,10 @@ python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/device.py" down --run "$RUN"
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" delete --lease "$LEASE"
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --kind namespace-macos --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --kind namespace-macos
 ```
 
-   `lease.py status` lists every lease record, each with its `run_id`: pick this run's. If a sweep still lists a machine of this run, delete it and sweep again; one that no record names is deleted only by `delete --server ID --zone ZONE --yes` after the
+   The last line, without `--run`, lists every Namespace instance of the plugin: it expects none of this run's. `lease.py status` lists every lease record, each with its `run_id`: pick this run's. If a sweep still lists a machine of this run, delete it and sweep again; one that no record names is deleted only by `delete --server ID --zone ZONE --yes` after the
    human has looked at the list. A Scaleway Mac inside Apple's 24 hour minimum cannot be deleted yet: `delete` prints `scheduled`, exits 4 and names `deletable_at`, the local deadline deletes it ten minutes later, and the
    report says that the machine still exists and still costs. The report's `Machines` section lists each lease; one with no deletion is flagged `RUNNING`.
 
