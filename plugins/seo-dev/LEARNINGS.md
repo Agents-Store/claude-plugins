@@ -11,6 +11,13 @@ Accumulated fixes and discoveries for the `seo-dev` plugin. Append entries chron
 **Severity:** Critical / Major / Minor
 ```
 
+## 2026-12-13 — refresh: canonical, redirect, robots.txt and tooling advice corrected (1.2.0)
+
+**Problem:** Paginated pages were told to canonicalize to page 1; `next.config` redirects were labelled 301 / 302 although Next.js sends 308 / 307; `robots.ts` in `setup` used `NODE_ENV`, which is `production` on staging builds, so staging stayed crawlable; the Lighthouse CI workflow audited localhost URLs with no server running; bundle analysis used an env switch that Next.js does not read; `preload` was said to exclude `fetchPriority`; Cache Components was described without its new recommended status; example dates were about to expire. No minimum patched `next` version was named.
+**Fix:** Self-referencing canonical per page; 308 / 307 and Google's permanent / temporary signals; `VERCEL_ENV` or `SITE_ENV` in both `robots.ts` recipes (a self-hosted production deploy must now set `SITE_ENV=production`), with ClaudeBot and Google-Extended added to the `setup` one; `lighthouserc.json` with `startServerCommand` and action v13; `next analyze` / `next build --analyze`; `preload` may be combined with `fetchPriority="high"`; Cache Components note; the Search Console generative AI control; later example dates; upgrade advice for `next` below 16.4.5 / 15.5.29.
+**Source:** nextjs.org docs (image, redirects, CLI, cacheComponents) and the 16.4 post; github.com/vercel/next.js security advisories; developers.google.com (pagination, redirects, AI optimization guide, Google-Extended, Article); github.com/treosh/lighthouse-ci-action — all read 2026-12-13.
+**Severity:** Major
+
 ## 2026-10-03 — examples: CMS HTML reached dangerouslySetInnerHTML unsanitized
 
 **Problem:** The blog post recipe rendered `post.content` with `dangerouslySetInnerHTML` as it came out of the CMS. HTML written by editors is untrusted input: one compromised editor account, or a pasted snippet, is stored XSS on every visitor of a page the SEO work is meant to bring traffic to.
