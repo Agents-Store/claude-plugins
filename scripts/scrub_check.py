@@ -144,6 +144,10 @@ ALLOWED_HOST_SUFFIXES = (
     # ad platforms and generative-media vendors (stack-ads): API, MCP and docs hosts
     ".facebook.com", ".meta.com", ".tiktok.com", ".youtube.com", ".linkedin.com", ".licdn.com",
     ".fal.ai", ".fal.run", ".fal.media", ".google.dev", ".elevenlabs.io",
+    # mobile tooling pinned by stack-deep-qa: Node's own download host and Google's Android SDK terms and documentation
+    ".nodejs.org", ".android.com",
+    # Scaleway's own API host: lease.py rents and deletes Elastic Metal machines through it
+    ".scaleway.com",
     # placeholder domains conventional in documentation
     "company.com", "mycompany.com", "yourcompany.com", "your-domain.com",
     "yourdomain.com", "mydomain.com", "myapp.com", "mysite.com", "acme.com",
@@ -566,6 +570,9 @@ def check_ipv4(line, ctx):
             continue
         if ALLOWED_IPV4.match(ip):
             continue
+        tail = line[m.end():m.end() + 3]
+        if tail.startswith("+") or tail.lower() == "%2b":
+            continue        # a version with a build suffix (Temurin 17.0.21.1+2), not an address
         yield ip, "public IPv4 outside RFC 5737 documentation ranges"
 
 
