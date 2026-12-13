@@ -307,7 +307,7 @@ def _project_networks(root: Path, run_id: str, config: Mapping[str, Any]) -> Lis
     asks for (an empty or short list would otherwise let the check pass on what it did not see): a check that finds nothing must not pass."""
     project = project_name(run_id)
     code, out, err = _run(root, ["docker", "ps", "-a", "--filter", "label=%s%s" % (_COMPOSE_LABEL, project), "--format",
-                                 "{{.ID}}\t{{.Label \"com.docker.compose.service\"}}"], 60.0)
+                                 "{{.ID}}\t{{.Label \"com.docker.compose.service\"}}\t{{.Label \"%s\"}}" % ONEOFF_LABEL], 60.0)
     if code != 0:
         raise Exit(4, "cannot list the containers of %s to check their networks: %s" % (project, _brief(err)))
     scan = _scan_network(run_id)
@@ -316,10 +316,12 @@ def _project_networks(root: Path, run_id: str, config: Mapping[str, Any]) -> Lis
     for line in (out or "").splitlines():
         if not line.strip():
             continue
-        ident, _tab, service = line.strip().partition("\t")
+        ident, _tab, rest = line.strip().partition("\t")
+        service, _tab, oneoff = rest.partition("\t")
         if _CONTAINER_ID_RE.fullmatch(ident) is None:
             raise Exit(4, "cannot list the containers of %s to check their networks: unexpected output" % project)
-        seen[service] = seen.get(service, 0) + 1
+        if oneoff.strip().lower() != "true":          # a one-off container (`compose run`) is checked below like any other, but it is not one of the service's own
+            seen[service] = seen.get(service, 0) + 1
         code, described, err = _run(root, ["docker", "inspect", ident], 60.0)
         try:
             joined = json.loads(described)[0]["NetworkSettings"]["Networks"] if code == 0 else None
@@ -342,7 +344,7 @@ def _check_project_networks(root: Path, run_id: str, config: Mapping[str, Any]) 
     are on (the scan network itself is `_check_scan_network`). The names, the scan network first; the publisher joins exactly these."""
     names = _project_networks(root, run_id, config)
     for name in names[1:]:
-        code, out, err = _run(root, ["docker", "network", "inspect", name], 60.0)
+        code, out, err = _run(root, ["docker", "network", "inspect", "--", name], 60.0)
         if code != 0 or not network_isolated(out):
             raise Exit(4, "refused: the network %s is not internal, did not keep the gateway-isolation options or has a gateway address%s"
                        % (plain_text(name, 80), "" if code == 0 else " (it could not be inspected: %s)" % _brief(err)))
@@ -1087,11 +1089,12 @@ def _remove_forwarder(root: Path, run_id: str) -> None:
 
 
 _COMPOSE_LABEL = "com.docker.compose.project="
+ONEOFF_LABEL = "com.docker.compose.oneoff"          # `True` on a container that `docker compose run` made: it never counts toward a service's containers
 _CONTAINER_ID_RE = re.compile(r"[0-9a-f]{12,64}", re.ASCII)
 
 
 _TOOL_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,40}", re.ASCII)
-TOOL_LABEL = "deep-qa" + ".tool"         # joined here: a dotted literal looks like a host name to the publication gate
+TOOL_LABEL = provision.TOOL_LABEL        # `deep-qa.tool`: the tool that started a labelled container (a wrapper stops its own by it)
 
 
 def _tool_filter(tool: Optional[str]) -> List[str]:
@@ -1271,7 +1274,7 @@ def _explicit_network_problems(root: Path, run_id: str, config: Mapping[str, Any
         if called.startswith("-"):
             problems.append("network %s has a name that starts with a dash" % plain_text(key, 40))
             continue
-        code, out, _err = _run(root, ["docker", "network", "inspect", called], 60.0)
+        code, out, _err = _run(root, ["docker", "network", "inspect", "--", called], 60.0)
         if code != 0:
             continue                                                  # it does not exist (or cannot be asked about: `up` will say)
         try:

@@ -435,13 +435,15 @@ class ProxyLog:
         return [line for line in self.lines if all(n in line for n in needles)]
 
 
-def labelled_objects(run_id: str) -> Dict[str, List[str]]:
-    """The containers, networks and volumes (names) that carry the label of run `run_id`."""
+def labelled_objects(run_id: str, ask=None) -> Dict[str, List[str]]:
+    """The containers, networks and volumes (names) that carry the label of run `run_id`. `ask(*docker_args)` is the seam a unit test replaces
+    (default `docker`): the target runner's clean-up is checked against this reader without an engine (plan 5, task 4)."""
     found: Dict[str, List[str]] = {}
+    run = ask if ask is not None else docker
     for kind, args in (("containers", ["ps", "-a", "--format", "{{.Names}}"]),
                        ("networks", ["network", "ls", "--format", "{{.Name}}"]),
                        ("volumes", ["volume", "ls", "--format", "{{.Name}}"])):
-        _code, out, _err = docker(*args, "--filter", "label=%s=%s" % (provision.RUN_LABEL, run_id))
+        _code, out, _err = run(*args, "--filter", "label=%s=%s" % (provision.RUN_LABEL, run_id))
         found[kind] = [line for line in out.split() if line]
     return found
 

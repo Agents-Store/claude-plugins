@@ -65,6 +65,21 @@ FORWARDER_TOOL = "python-slim"        # the run's loopback forwarder: the only i
 SCAN_NET_TOOLS = frozenset({"schemathesis", "debian-slim", "hurl", "zap", "nuclei", "dalfox"})
 RUN_LABEL = "deep-qa" + ".run"       # joined here: a dotted literal looks like a host name to the publication gate
 UNSCOPED_RUN = "unscoped"            # the label value of a container that no run owns (a database update, a spec reader)
+TOOL_LABEL = "deep-qa" + ".tool"     # joined here for the same reason; `sandbox.TOOL_LABEL` is this value
+# The Node tools of the MCP surface (plan 5): each is an npm folder from the lock that runs under the pinned `node` inside a `debian-slim` container
+# named `qa-<run>-node-<tool>`. They are the only containers that may share the namespace of a run's MCP target (`container:qa-<run>-mcp`).
+NODE_TOOLS = frozenset({"inspector", "conformance", "mcp-proxy"})
+NODE_IMAGE = "debian-slim"            # the plain image a Node tool runs in; Node itself and the npm folder are mounted read-only
+NODE_RUNTIME = "node"                 # the lock entry of the pinned Node
+NODE_HOME = "/qa/home"                # the private memory folder that is a Node tool's HOME and working folder
+OPT_DIR = "/" "opt"                   # where the pinned node and the npm folders are mounted (a literal path with a segment reads as a deployment path to the gate)
+NODE_CPUS, NODE_MEMORY = "2", "2g"
+NODE_TELEMETRY_OFF = {                # what the npm client and the update notifier would otherwise do on a start (the tools themselves document no switch)
+    "NO_UPDATE_NOTIFIER": "1",
+    "NPM_CONFIG_UPDATE_NOTIFIER": "false",
+    "NPM_CONFIG_FUND": "false",
+    "NPM_CONFIG_AUDIT": "false",
+}
 MAX_CPUS = "4"                        # owner limits, 2026-12-08: no tool container above 4 cores or 8 GB
 MAX_MEMORY_BYTES = 8 * 1024 ** 3
 DEFAULT_MEMORY = "4g"
@@ -98,6 +113,8 @@ _VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*", re.ASCII)
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}", re.ASCII)
 _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _ENV_NAME_RE = re.compile(r"[A-Z_][A-Z0-9_]*", re.ASCII)
+_ENV_VALUE_RE = re.compile(r"[A-Za-z0-9._/:@%+,=-]{0,256}", re.ASCII)      # a fixed value: printable, no quote, space, `$`, backtick, `;`, `&`, `|`, `<`, `>`, `\\` or bracket
+_SECRET_NAME_PARTS = frozenset(("TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "APIKEY", "CREDENTIAL", "CREDENTIALS", "PRIVATE"))
 _CONTAINER_PATH_RE = re.compile(r"/[A-Za-z0-9._/-]*", re.ASCII)
 _LABEL_KEY_RE = re.compile(r"[a-z][a-z0-9._-]*", re.ASCII)
 _LABEL_VALUE_RE = re.compile(r"[A-Za-z0-9._-]+", re.ASCII)
@@ -106,6 +123,8 @@ _RUN_PART = paths.RUN_ID_RE.pattern.strip("^$")
 _FWD_NAME_RE = re.compile(r"qa-(%s)-fwd" % _RUN_PART, re.ASCII)
 _SCAN_NET_RE = re.compile(r"qa-(%s)_qa_scan" % _RUN_PART, re.ASCII)
 _SHARED_NET_RE = re.compile(r"container:qa-(%s)-fwd" % _RUN_PART, re.ASCII)
+_MCP_NET_RE = re.compile(r"container:qa-(%s)-mcp" % _RUN_PART, re.ASCII)         # the namespace of the run's MCP target: a Node tool joins it, by its name
+_NODE_NAME_RE = re.compile(r"qa-(%s)-node-(%s)" % (_RUN_PART, "|".join(sorted(NODE_TOOLS))), re.ASCII)
 _EGRESS_NET_RE = re.compile(r"qa-(%s)_egress_in" % _RUN_PART, re.ASCII)       # the internal side: scanners join it
 _EGRESS_OUT_RE = re.compile(r"qa-(%s)_egress_out" % _RUN_PART, re.ASCII)      # the outbound side: the proxy alone joins it
 _EGRESS_NAME_RE = re.compile(r"qa-(%s)-egress" % _RUN_PART, re.ASCII)
@@ -760,7 +779,9 @@ def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
     (`python-slim`) alone, and then only as a publisher under its own name `qa-<run>-pub` or `qa-<run>-pub-<purpose>`: the one run
     container with a route out, which only relays mapped service ports to the host's loopback. A scanner never joins it. The seventh route is
     the run's internal `qa-<run>_mobsf` for MobSF (`mobsf`) alone, and then only under its own name `qa-<run>-mobsf`: the network has no route
-    out, and the publisher of purpose `mobsf` is the one container that reaches into it."""
+    out, and the publisher of purpose `mobsf` is the one container that reaches into it. The eighth is the namespace of the run's MCP target
+    (`container:qa-<run>-mcp`), for a Node tool (`debian-slim` under the name `qa-<run>-node-<tool>` of the same run) alone: the image does not
+    decide, because the CATS scanner runs in the same image and may never join it."""
     if network == "none":
         return
     if network == "bridge" and tool in BRIDGE_OK:
@@ -774,6 +795,11 @@ def _check_network(tool: str, network: str, name: Optional[str] = None) -> None:
         shared = _SHARED_NET_RE.fullmatch(network)
         if shared and tool in SCAN_NET_TOOLS:
             return
+        joined = _MCP_NET_RE.fullmatch(network)
+        if joined and tool == NODE_IMAGE:       # keyed on the container's name, not on the image: a CATS scanner runs in the same image and may not join
+            named = _NODE_NAME_RE.fullmatch(name) if isinstance(name, str) else None
+            if named and named.group(1) == joined.group(1):
+                return
         if _EGRESS_NET_RE.fullmatch(network) and tool in SCAN_NET_TOOLS:
             return
         outbound = _EGRESS_OUT_RE.fullmatch(network)
@@ -833,13 +859,36 @@ def _check_mount(mount: Mount) -> str:
     return "%s:%s:%s" % (src, mount.dst, mount.mode)
 
 
+def _fixed_env_args(env: Optional[Mapping[str, str]], names: Sequence[str] = ()) -> List[str]:
+    """`-e NAME=VALUE` for each non-secret fixed value of `env` (plan 5, PF-8): an upper-case name that is not `HOME` or `DO_NOT_TRACK` (the runner
+    sets those), has no secret-like part (`TOKEN`, `SECRET`, `PASSWORD`, `KEY` and the like: a secret goes by name in `env_names`, never as a value in
+    an argument list) and is not also passed by name; a value of at most 256 plain characters (letters, digits and `._/:@%+,=-`). ValueError otherwise."""
+    found: List[str] = []
+    if env is None:
+        return found
+    if not isinstance(env, Mapping):
+        raise ValueError("env is a mapping of names to fixed values")
+    for key, value in env.items():
+        if not isinstance(key, str) or _ENV_NAME_RE.fullmatch(key) is None or key in _PROTECTED_ENV:
+            raise ValueError("a fixed environment variable has an upper-case name and is not DO_NOT_TRACK or HOME: %r" % (key,))
+        if _SECRET_NAME_PARTS & set(key.split("_")):
+            raise ValueError("%s looks like a secret: a secret is passed by name (env_names), never as a value" % key)
+        if key in names:
+            raise ValueError("%s is passed both by name and with a value" % key)
+        if not isinstance(value, str) or _ENV_VALUE_RE.fullmatch(value) is None:
+            raise ValueError("the value of %s is at most 256 letters, digits and ._/:@%%+,=-" % key)
+        found += ["-e", "%s=%s" % (key, value)]
+    return found
+
+
 def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "none", mounts: Sequence[Mount] = (),
                 env_names: Sequence[str] = (), workdir: Optional[str] = None, entrypoint: Optional[str] = None,
                 labels: Optional[Mapping[str, str]] = None, name: Optional[str] = None,
                 detach: bool = False, memory: Optional[str] = None, cpus: Optional[str] = None,
                 user: Optional[str] = None, tmpfs: Sequence[str] = (), exec_tmpfs: Sequence[str] = (),
                 env_file: Optional[Path] = None, publish: Sequence[Publish] = (), profile: Optional[str] = None,
-                tmpfs_limits: Optional[Mapping[str, str]] = None) -> List[str]:
+                tmpfs_limits: Optional[Mapping[str, str]] = None, env: Optional[Mapping[str, str]] = None,
+                home: Optional[str] = None) -> List[str]:
     """The `docker run` command for a pinned image: no network of its own, read-only root, no capabilities,
     capped CPU and memory (swap included), nothing the caller did not name. `tool` is the lock entry; `name` is
     the container name and must be the run's forwarder (`qa-<run>-fwd`), for `squid` the run's proxy
@@ -854,6 +903,10 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     by the container user (`_tmpfs_options`). Every memory folder is `noexec`; the ones named in `exec_tmpfs` (each must be one
     of the folders above, never `/tmp`) may execute files, still without `suid`: a tool that unpacks a helper binary at run
     time (ZAP's browser driver) needs it, and no other folder gets it.
+    `env` (plan 5, PF-8) is a mapping of non-secret fixed values, each `-e NAME=VALUE` (`_fixed_env_args`: an upper-case name that is not `HOME`,
+    `DO_NOT_TRACK`, secret-like or also in `env_names`, and a plain value). `home` is the container's HOME as a memory folder owned by the user, for an image
+    whose lock entry has no `home` (a Node tool in `debian-slim`); it wins over the entry's. A container named `qa-<run>-node-<tool>` is a Node tool
+    (`node_argv`) and may join `container:qa-<run>-mcp`.
     Environment variables are passed by name only. A credential that a tool reads only from its environment (ZAP's
     authentication header) goes in `env_file`: a private file of `NAME=value` lines that `docker run --env-file`
     reads (`_check_env_file`); the value is never on the command line.
@@ -871,9 +924,10 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
         raise ValueError("a publisher runs the forwarder's image on the run's own publish network")
     if name is not None and not (_FWD_NAME_RE.fullmatch(name) or publisher
                                  or (tool == EGRESS_TOOL and _EGRESS_NAME_RE.fullmatch(name))
-                                 or (tool == MOBSF_TOOL and _MOBSF_NAME_RE.fullmatch(name))):
+                                 or (tool == MOBSF_TOOL and _MOBSF_NAME_RE.fullmatch(name))
+                                 or (tool == NODE_IMAGE and _NODE_NAME_RE.fullmatch(name))):
         raise ValueError("a container name is qa-<run id>-fwd, qa-<run id>-pub[-<purpose>], qa-<run id>-egress for the egress proxy, "
-                         "or qa-<run id>-mobsf for MobSF")
+                         "qa-<run id>-mobsf for MobSF or qa-<run id>-node-<tool> for a Node tool")
     publish_args: List[str] = []
     if publish:
         if not publisher:
@@ -892,7 +946,8 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
     cpus_text = _check_cpus(cpus if cpus is not None else entry.get("cpus", MAX_CPUS))
     user_text = _check_user(user if user is not None else entry.get("user", "%d:%d" % (os.getuid(), os.getgid())))
     folders = ["/tmp"]        # the image's own /tmp is world-writable (1777) in every image the lock pins: no owner needed
-    for path in list(entry.get("tmpfs") or []) + list(tmpfs) + ([entry["home"]] if "home" in entry else []):
+    home_path = _check_home(home) if home is not None else (_check_home(entry["home"]) if "home" in entry else None)
+    for path in list(entry.get("tmpfs") or []) + list(tmpfs) + ([home_path] if home_path is not None else []):
         path = _check_tmpfs_path(path)
         if path not in folders:
             folders.append(path)
@@ -920,8 +975,9 @@ def docker_argv(tool: str, args: Sequence[str], *, lock: dict, network: str = "n
             raise ValueError("an environment variable is passed by name only, and not DO_NOT_TRACK or HOME: %r"
                              % (env_name,))
         env_args += ["-e", env_name]
-    if "home" in entry:
-        env_args += ["-e", "HOME=%s" % _check_home(entry["home"])]
+    if home_path is not None:
+        env_args += ["-e", "HOME=%s" % home_path]
+    env_args += _fixed_env_args(env, env_names)
     label_args: List[str] = []
     for key, value in (labels or {}).items():
         if not _LABEL_KEY_RE.fullmatch(str(key)) or not _LABEL_VALUE_RE.fullmatch(str(value)):
@@ -969,16 +1025,101 @@ def _check_connect(network: object, container: object) -> None:
     raise ValueError("only a publisher of the run joins or leaves a network of the run's own project: %r %r" % (network, container))
 
 
-def connect_argv(network: str, container: str) -> List[str]:
-    """`docker network connect NETWORK CONTAINER` for a publisher and a network of its own run (the run's internal networks, after it started)."""
+_ALIAS_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", re.ASCII)
+
+
+def connect_argv(network: str, container: str, *, alias: Optional[str] = None) -> List[str]:
+    """`docker network connect [--alias=ALIAS] NETWORK CONTAINER` for a publisher and a network of its own run (the run's internal networks, after it started).
+    `alias` (plan 5, PF-15: the relay's `tgrelay`) is the name the container answers to on that network: letters, digits and `_.-`, not starting with a
+    dash; it is written in the `--alias=` form, so it cannot be read as an option. The network and the container stay the last two words."""
     _check_connect(network, container)
-    return ["docker", "network", "connect", network, container]
+    if alias is None:
+        return ["docker", "network", "connect", network, container]
+    if not isinstance(alias, str) or _ALIAS_RE.fullmatch(alias) is None:
+        raise ValueError("a network alias is letters, digits and ._- and does not start with a dash: %r" % (alias,))
+    return ["docker", "network", "connect", "--alias=%s" % alias, network, container]
 
 
 def disconnect_argv(network: str, container: str) -> List[str]:
     """`docker network disconnect NETWORK CONTAINER`, under the same rule as `connect_argv`: a reset frees the networks `compose down` removes."""
     _check_connect(network, container)
     return ["docker", "network", "disconnect", network, container]
+
+
+# ---------------------------------------------------------------- the Node tools of the MCP surface
+
+_NODE_SCRIPT_RE = re.compile(r"node_modules/(\.bin/[A-Za-z0-9][A-Za-z0-9._-]*|(@[a-z0-9~-][a-z0-9._~-]*/)?[a-z0-9~-][a-z0-9._~-]*/[A-Za-z0-9._/-]+)", re.ASCII)
+
+
+def node_name(run_id: str, tool: str) -> str:
+    """The container name of a Node tool: `qa-<run>-node-<tool>`; ValueError unless `run_id` is a generated run id and `tool` is one of `NODE_TOOLS`."""
+    if not isinstance(run_id, str) or paths.RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("invalid run id")
+    if tool not in NODE_TOOLS:
+        raise ValueError("%r is not a Node tool (%s)" % (tool, ", ".join(sorted(NODE_TOOLS))))
+    return "qa-%s-node-%s" % (run_id, tool)
+
+
+def node_script(tool: str, lock: dict) -> str:
+    """The script of a Node tool inside its folder, from the lock's `bins` (the bin of the tool's own name): `node_modules/.bin/<bin>` or
+    `node_modules/<package>/...`. Those are the only two forms the guard reads behind a container image as the tool, so any other path is a
+    ValueError, whatever the lock says: a tool laid out another way would run at the floor class, without its mode reader."""
+    if tool not in NODE_TOOLS:
+        raise ValueError("%r is not a Node tool (%s)" % (tool, ", ".join(sorted(NODE_TOOLS))))
+    entry = _entry(tool, lock)
+    bins = entry.get("bins") if entry["source"] == "npm" else None
+    relative = bins.get(tool) if isinstance(bins, dict) else None
+    if not isinstance(relative, str) or _NODE_SCRIPT_RE.fullmatch(relative) is None or ".." in relative.split("/"):
+        raise ValueError("%s: the lock's bins must name node_modules/.bin/%s or a file in node_modules/<package>/" % (tool, tool))
+    return relative
+
+
+def node_mounts(lock: dict, environ: Mapping[str, str], tools: Sequence[str]) -> List[Mount]:
+    """The read-only mounts of the pinned `node` (`/opt/<name>` with the name `node`) and of each Node tool's npm folder (`/opt/<tool>`), `node` first, each tool once. They are
+    bind mounts, so what they hold may execute. NotInstalled when Node or a tool is not installed at its pin (or this machine is not Linux: a container runs
+    Linux binaries); ValueError for a name that is not in `NODE_TOOLS` or a lock whose `bins` the guard could not read (`node_script`)."""
+    if isinstance(tools, str):
+        raise ValueError("tools is a list of tool names")
+    wanted = list(dict.fromkeys(tools))
+    for tool in wanted:
+        node_script(tool, lock)
+    key = platform_key()
+    if not key.startswith("linux-"):
+        raise NotInstalled("a Node tool runs in a Linux container, and the pinned Node of this machine is for %s" % key)
+    found = [Mount(release_path(NODE_RUNTIME, lock, environ), OPT_DIR + "/" + NODE_RUNTIME, "ro")]
+    for tool in wanted:
+        bin_path(tool, tool, lock, environ)           # installed at the pin, and the script is there
+        found.append(Mount(install_dir(tool, lock, environ), OPT_DIR + "/" + tool, "ro"))
+    return found
+
+
+def node_argv(tool: str, args: Sequence[str], *, lock: dict, environ: Mapping[str, str], network: str, name: str,
+              env_names: Sequence[str] = (), env: Optional[Mapping[str, str]] = None, mounts: Sequence[Mount] = (),
+              workdir: Optional[str] = None) -> List[str]:
+    """The `docker run` command of a Node tool: the `debian-slim` image, `node_mounts` of that tool, a private memory folder as HOME and working
+    folder, and the command `<node> /opt/<tool>/<script> ARGS`, where the script is the one `node_script` reads (`node_modules/.bin/<bin>`),
+    so the guard reads the command as the tool. `name` is `qa-<run>-node-<tool>` (`node_name`) and the container carries that run's label. `network`
+    is `none`, the forwarder's namespace or `container:qa-<run>-mcp` of the same run (`_check_network` keys the last on the name). `env` and
+    `env_names` as in `docker_argv`; the npm client's own switches (`NODE_TELEMETRY_OFF`) are always set and cannot be overridden. `mounts` are extra
+    folders (a results folder), never under `/opt/<name>`, `/tmp` or the home folder. 2 CPUs and 2 GB."""
+    named = _NODE_NAME_RE.fullmatch(name) if isinstance(name, str) else None
+    if named is None or named.group(2) != tool:
+        raise ValueError("a Node tool container is named qa-<run id>-node-%s, not %r" % (tool, name))
+    script = node_script(tool, lock)
+    run_mounts = node_mounts(lock, environ, [tool])
+    for mount in mounts:
+        dst = mount.dst if isinstance(mount, Mount) else ""
+        if any(dst == base or dst.startswith(base + "/") for base in (OPT_DIR, "/tmp", NODE_HOME)) or any(dst == m.dst for m in run_mounts):
+            raise ValueError("an extra mount of a Node tool is not under %s, /tmp or %s: %r" % (OPT_DIR, NODE_HOME, dst))
+    fixed = dict(env or {})
+    for key in NODE_TELEMETRY_OFF:
+        if key in fixed:
+            raise ValueError("%s is set by the runner" % key)
+    fixed.update(NODE_TELEMETRY_OFF)
+    return docker_argv(NODE_IMAGE, ["%s/%s/bin/%s" % (OPT_DIR, NODE_RUNTIME, NODE_RUNTIME), "%s/%s/%s" % (OPT_DIR, tool, script)] + [str(a) for a in args],
+                       lock=lock, network=network, mounts=run_mounts + list(mounts), env_names=env_names, env=fixed,
+                       workdir=workdir if workdir is not None else NODE_HOME, labels={RUN_LABEL: named.group(1), TOOL_LABEL: "node-" + tool},
+                       name=name, memory=NODE_MEMORY, cpus=NODE_CPUS, home=NODE_HOME)
 
 
 # ---------------------------------------------------------------- patchable seams
