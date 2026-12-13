@@ -6,7 +6,7 @@ every detail is a parsed version or a fixed phrase. Without `--save` nothing is 
 `--save` stores `.deep-qa/cache/doctor.json`. `--probe` also opens an ssh connection to `DEEP_QA_MAC_SSH` and
 `DEEP_QA_KVM_SSH` and reports only ssh's exit status. The one network read without `--probe` is the `leases_remote` row: when the Scaleway
 keys and project are set it lists this plugin's machines at Scaleway (GET only, through `lease.py`'s sweep), because a forgotten rented
-machine costs money. Exit codes: 0 ok, 2 bad argument, 5 state could not be written.
+machine costs money. With `--probe` the same row also counts the Namespace instances labelled `app=deep-qa` (`nsc list`, through `lease.py`'s helpers; a count and the kind, never an id). Exit codes: 0 ok, 2 bad argument, 5 state could not be written.
 """
 from __future__ import annotations
 
@@ -720,18 +720,18 @@ def _leases_check(root: Path, environ: Mapping[str, str]) -> Check:
     return _check(status, detail)
 
 
-def _leases_remote_check(root: Path, environ: Mapping[str, str]) -> Check:
+def _scaleway_remote(root: Path, environ: Mapping[str, str]) -> Tuple[str, str]:
     """Search Scaleway for this plugin's machines that are still there (read only): a forgotten machine is billed per started hour.
-    Runs whenever the secret key and the project id are set; the row names server ids only (checked against a plain pattern), never a name or an address."""
+    Runs whenever the secret key and the project id are set; the part names server ids only (checked against a plain pattern), never a name or an address."""
     if not (_value(environ, "SCW_SECRET_KEY") and _value(environ, ENV_SCW_PROJECT)):
-        return _check("missing", "SCW_SECRET_KEY and %s not set: forgotten machines are not searched" % ENV_SCW_PROJECT)
+        return "missing", "SCW_SECRET_KEY and %s not set: forgotten machines are not searched at Scaleway" % ENV_SCW_PROJECT
     try:
         paths.check_state_dir(root)
         report = lease.sweep_report(root, environ)
     except (paths.StateDirError, lease.Stop):
-        return _check("warn", "leases.json or the state folder cannot be read, so the search for forgotten machines was not run")
+        return "warn", "leases.json or the state folder cannot be read, so the search for forgotten machines was not run"
     if report.get("skipped"):
-        return _check("warn", "the Scaleway keys cannot be used, so forgotten machines were not searched")
+        return "warn", "the Scaleway keys cannot be used, so forgotten machines were not searched"
     machines = [m for m in report["machines"] if m.get("status") != "deleting"]
     problems = len(report["errors"])
     if machines:
@@ -739,10 +739,36 @@ def _leases_remote_check(root: Path, environ: Mapping[str, str]) -> Check:
         more = " and %d more" % (len(machines) - MAX_LEASE_IDS) if len(machines) > MAX_LEASE_IDS else ""
         unknown = sum(1 for m in machines if m["state"] == "unknown")
         extra = "; %d no lease record names" % unknown if unknown else ""
-        return _check("warn", "%d machine(s) of this plugin at Scaleway: %s%s%s; delete them with lease.py" % (len(machines), shown, more, extra))
+        return "warn", "%d machine(s) of this plugin at Scaleway: %s%s%s; delete them with lease.py" % (len(machines), shown, more, extra)
     if problems:
-        return _check("warn", "the search for forgotten machines failed in %d place(s)" % problems)
-    return _check("ok", "no machine of this plugin at Scaleway")
+        return "warn", "the search for forgotten machines failed in %d place(s)" % problems
+    return "ok", "no machine of this plugin at Scaleway"
+
+
+def _namespace_remote(environ: Mapping[str, str], probe: bool) -> Tuple[str, str]:
+    """The Namespace instances that carry the plugin's label `app=deep-qa`, whatever the run: with `--probe` only, through the helpers `lease.py` itself uses (`nsc list`, read only).
+    The part gives a count and the kind, never an instance id, a cluster or a token. When `nsc` or the token file is absent, or the list cannot be read, it says so: it never says "none"."""
+    if not probe:
+        return "ok", "Namespace not checked (use --probe)"
+    try:
+        lease.ns_prerequisites(environ)
+    except lease.Stop:
+        return "missing", "could not check Namespace: nsc or its token file is not available"
+    try:
+        found = lease.ns_instances(environ)
+    except Exception:                                                  # a failed or unreadable list: the answer is "unknown", never "none"
+        return "warn", "could not check Namespace: nsc list failed"
+    if found:
+        return "warn", "%d Namespace instance(s) (%s) of this plugin labelled app=deep-qa; sweep them with lease.py sweep --kind namespace-macos" % (len(found), lease.KIND_NS)
+    return "ok", "no Namespace instance of this plugin labelled app=deep-qa"
+
+
+def _leases_remote_check(root: Path, environ: Mapping[str, str], probe: bool = False) -> Check:
+    """Forgotten rented machines, read only: Scaleway whenever its keys are set, Namespace with `--probe`. A part that could not run is said so and is never read as "nothing"."""
+    parts = (_scaleway_remote(root, environ), _namespace_remote(environ, probe))
+    statuses = [status for status, _detail in parts]
+    status = "warn" if "warn" in statuses else "missing" if "missing" in statuses else "ok"
+    return _check(status, "; ".join(detail for _status, detail in parts))
 
 
 def _scrub_name(value: object) -> str:
@@ -824,7 +850,7 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "state": _state_check(root),
         "guard": guard_check,
         "leases": _leases_check(root, environ),
-        "leases_remote": _leases_remote_check(root, environ),
+        "leases_remote": _leases_remote_check(root, environ, probe),
         "scrub": _scrub_check(root, environ),
     }
     return {"schema": SCHEMA, "checks": checks, "capabilities": capabilities(checks, environ, Path(skills_dir)),

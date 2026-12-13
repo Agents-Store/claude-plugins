@@ -218,7 +218,7 @@ None are required. Set them in the environment the agent runs in, next to the pr
 | `SCW_ACCESS_KEY`, `SCW_SECRET_KEY` | a separate Scaleway project, used only for rented machines (`lease.py`); the doctor checks that both are set |
 | `SCW_DEFAULT_PROJECT_ID` | the same project's id; `lease.py` and the doctor's `leases_remote` row read it, and with the secret key set the doctor lists this plugin's machines at Scaleway on every run (read only) |
 
-`doctor.py --probe` is the only switch that opens ssh to `DEEP_QA_MAC_SSH` and `DEEP_QA_KVM_SSH`; without it nothing connects to those hosts. The one network read without it is the `leases_remote` row, a read-only search of the Scaleway project for forgotten rented machines, made only when `SCW_SECRET_KEY` and `SCW_DEFAULT_PROJECT_ID` are set. Other `DEEP_QA_*` names in a project's `scope.yml` (test account references, a bot name, an app id) are that project's own variables. The catalogue of the repository's variables is `.env.example`.
+`doctor.py --probe` is the only switch that opens ssh to `DEEP_QA_MAC_SSH` and `DEEP_QA_KVM_SSH`; without it nothing connects to those hosts. The one network read without it is the `leases_remote` row, a read-only search of the Scaleway project for forgotten rented machines, made only when `SCW_SECRET_KEY` and `SCW_DEFAULT_PROJECT_ID` are set; with `--probe` the same row also counts the Namespace instances labelled `app=deep-qa` (`nsc list`, read only, a count and never an id). Other `DEEP_QA_*` names in a project's `scope.yml` (test account references, a bot name, an app id) are that project's own variables. The catalogue of the repository's variables is `.env.example`.
 
 ## Requirements
 

@@ -11,7 +11,7 @@ import lease
 import provision
 import scw_api
 import sshopts
-from scw_fake import PROJECT, RUN, SECRET, FakeScaleway
+from scw_fake import PROJECT, RUN, SECRET, FakeNsc, FakeScaleway
 from doctor import Host, capabilities, render_text, run_checks, run_cmd
 
 DOCTOR_PY = DEEPQA / "doctor.py"
@@ -87,6 +87,13 @@ class Base(unittest.TestCase):
         patcher = mock.patch.object(lease, "OPENER", no_network)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+        def no_nsc(*_args, **_kwargs):
+            raise AssertionError("a doctor test ran a command through lease.RUNNER: patch it with a FakeNsc")
+        for name, fake in (("WHICH", lambda name, path=None: None), ("RUNNER", no_nsc)):               # no real `nsc`, whatever this machine has
+            patcher = mock.patch.object(lease, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         real_status = provision.status
 
         def with_mobile_tools(lock, environ, runner, *args, **kwargs):          # the pinned SDK, Maestro and JDK count as installed: the backends are about the rest
@@ -812,6 +819,83 @@ class LeasesRemote(Base):
         (self.root / ".deep-qa").mkdir()
         (self.root / ".deep-qa/leases.json").write_text("{not json")
         self.assertEqual(self.status("leases_remote", self.ENV), "warn")
+
+    def nsc(self, token=True):
+        """A fake `nsc` on PATH, and (or not) a readable token file: the Namespace half of the row."""
+        fake = FakeNsc()
+        for name, value in (("WHICH", lambda name, path=None: "/usr/bin/" + name), ("RUNNER", fake)):
+            patcher = mock.patch.object(lease, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        environ = dict(self.ENV)
+        if token:
+            file = self.root / "nsc-token.json"
+            file.write_text("{}")
+            environ["NSC_TOKEN_FILE"] = str(file)
+        return fake, environ
+
+    def test_namespace_instances_of_the_plugin_are_counted_with_probe_by_kind_and_never_by_id(self):
+        self.fake()
+        nsc, environ = self.nsc()
+        first = nsc.add({"app": "deep-qa", "deepqa-run": RUN})
+        second = nsc.add({"app": "deep-qa", "deepqa-run": "20260101-000000-aaaa"})
+        nsc.add({"team": "somebody-else"})
+        result = self.run_doctor(environ, probe=True)
+        row = result["checks"]["leases_remote"]
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("2 Namespace instance(s) (namespace-macos)", row["detail"])
+        self.assertIn("no machine of this plugin at Scaleway", row["detail"])
+        self.assertEqual([c[1] for c in nsc.calls], ["list"])                                          # read only
+        self.assertEqual(nsc.calls[0][2:], ["--all", "--label", "app=deep-qa", "-o", "json"])
+        for text in (json.dumps(result), render_text(result)):
+            for hidden in (first, second, nsc.CLUSTER, nsc.DOMAIN, environ["NSC_TOKEN_FILE"], RUN):
+                self.assertNotIn(hidden, text)
+
+    def test_no_namespace_instance_is_ok_and_without_probe_nothing_is_asked_of_namespace(self):
+        self.fake()
+        nsc, environ = self.nsc()
+        row = self.run_doctor(environ, probe=True)["checks"]["leases_remote"]
+        self.assertEqual(row["status"], "ok")
+        self.assertIn("no Namespace instance", row["detail"])
+        nsc.calls.clear()
+        nsc.add({"app": "deep-qa", "deepqa-run": RUN})
+        row = self.run_doctor(environ)["checks"]["leases_remote"]                                         # no probe
+        self.assertEqual(nsc.calls, [])
+        self.assertEqual(row["status"], "ok")                                                          # the Scaleway half decides
+        self.assertIn("Namespace not checked (use --probe)", row["detail"])
+        self.assertNotIn("no Namespace instance", row["detail"])                                       # never "nothing" for what was not looked at
+
+    def test_without_nsc_or_a_token_file_the_row_says_it_could_not_check_and_never_says_none(self):
+        self.fake()
+        row = self.run_doctor(self.ENV, probe=True)["checks"]["leases_remote"]                         # nsc is not on PATH
+        self.assertEqual(row["status"], "missing")
+        self.assertIn("could not check Namespace", row["detail"])
+        self.assertNotIn("no Namespace instance", row["detail"])
+        nsc, environ = self.nsc(token=False)
+        environ["NSC_TOKEN_FILE"] = "/no/such/token-file"
+        row = self.run_doctor(environ, probe=True)["checks"]["leases_remote"]                          # a token file that is not there
+        self.assertEqual(row["status"], "missing")
+        self.assertIn("could not check Namespace", row["detail"])
+        self.assertEqual(nsc.calls, [])
+        self.assertNotIn("/no/such", json.dumps(self.run_doctor(environ, probe=True)))
+
+    def test_a_failing_nsc_list_is_could_not_check_not_none(self):
+        self.fake()
+        nsc, environ = self.nsc()
+        nsc.list_code = 1
+        row = self.run_doctor(environ, probe=True)["checks"]["leases_remote"]
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("could not check Namespace", row["detail"])
+        self.assertNotIn("no Namespace instance", row["detail"])
+
+    def test_a_namespace_instance_is_reported_without_the_scaleway_keys_too(self):
+        nsc, environ = self.nsc()
+        environ = {k: v for k, v in environ.items() if not k.startswith("SCW_")}
+        nsc.add({"app": "deep-qa"})
+        row = self.run_doctor(environ, probe=True)["checks"]["leases_remote"]
+        self.assertEqual(row["status"], "warn")
+        self.assertIn("1 Namespace instance(s)", row["detail"])
+        self.assertIn("not searched at Scaleway", row["detail"])
 
     def test_the_ssh_key_row_reports_presence_only(self):
         self.assertEqual(self.status("lease_ssh_key", {}), "missing")

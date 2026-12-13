@@ -128,7 +128,7 @@ The timer is transient: **a reboot of the machine that runs the agent drops it.*
 
 - `sweep` lists this plugin's machines that exist at Scaleway: Elastic Metal by the `deep-qa` tag with a run tag, Apple silicon (which has no tags) by a `deepqa-<run id>-` name. Each is `known`
   (a live record names it) or `unknown`, and `overdue` when it is past its deadline. It only reads. Run it at the start of a run (Run step 1) and before a device step (4a): the doctor row
-  `leases_remote` does the same whenever the Scaleway keys are set, without `--probe`.
+  `leases_remote` does the same whenever the Scaleway keys are set, without `--probe`; with `--probe` it also counts the Namespace instances labelled `app=deep-qa` (`nsc list` through the helpers of `lease.py`: a count and the kind, never an id, a cluster or a token), and when `nsc` or its token file is missing, or the list fails, it says it could not check Namespace and never says there is nothing.
 - `sweep --delete` deletes the overdue machines that a record names. A machine that no record names is deleted only by `delete --server ID --zone ZONE --yes`, after a human has looked at the list.
 - `delete` and `sweep` touch only machines that carry the plugin's tag and a run id (or the name prefix) and belong to the configured project (an answer with no project id is refused too);
   any other server is refused whatever its id. A machine whose id equals the lease record's `server_id` and whose name equals the record's name exactly is also accepted, even if its tags are gone.
