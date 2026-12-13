@@ -56,6 +56,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 from common import confine_out, loads_bounded, paths, write_json_atomic  # noqa: E402
 from app_model import norm_path  # noqa: E402
 import findings  # noqa: E402
+import importkit  # noqa: E402
 import secrets_scrub  # noqa: E402
 
 TOOLS = ("zap", "nuclei", "dalfox")
@@ -138,14 +139,10 @@ def _field(node: Dict[str, Any], *names: str) -> Any:
 
 def _clip(text: object, limit: int = TEXT_CHARS) -> str:
     """One masked line of at most `limit` characters."""
-    if text is None:
-        return ""
-    shown = secrets_scrub.scrub_values(str(text))
-    return secrets_scrub.scrub(_SPACE.sub(" ", shown).strip())[:limit]
+    return importkit.clip(text, limit)
 
 
-def _sha16(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+_sha16 = importkit.sha16
 
 
 def _part(text: str) -> str:

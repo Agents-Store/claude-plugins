@@ -54,7 +54,6 @@ sys.dont_write_bytecode = True
 import argparse
 import base64
 import binascii
-import hashlib
 import json
 import os
 import re
@@ -74,6 +73,7 @@ from api_cmd import Refused, check_hurl  # noqa: E402
 from app_model import norm_path  # noqa: E402
 from common import confine_out, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
+import importkit  # noqa: E402
 from masking import mask_text_keep_refs  # noqa: E402
 import secrets_scrub  # noqa: E402
 
@@ -130,7 +130,6 @@ TITLE_CHARS = 160
 EVIDENCE_TEXT = 2000
 ID_RE = re.compile(r"API-[0-9a-f]{8}", re.ASCII)
 
-_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _LABEL = re.compile(r"\s*([A-Za-z]+)\s+(/\S*)\s*")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
 _ROLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", re.ASCII)
@@ -171,12 +170,10 @@ def _status(value: object) -> Optional[int]:
 
 def _clip(text: object, limit: int = TEXT_CHARS) -> str:
     """One masked line of at most `limit` characters."""
-    shown = secrets_scrub.scrub_values(_ANSI.sub("", str(text)))
-    return secrets_scrub.scrub(re.sub(r"\s+", " ", shown).strip())[:limit]
+    return importkit.clip(text, limit)
 
 
-def _sha16(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+_sha16 = importkit.sha16
 
 
 def _has_control(text: str) -> bool:

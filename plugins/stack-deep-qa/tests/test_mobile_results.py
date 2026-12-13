@@ -19,6 +19,7 @@ import devstate
 import findings
 import mobile_results
 import secrets_scrub
+import termtext
 import state
 from scope import draft_text
 from unittest import mock
@@ -289,6 +290,39 @@ class SplitSecrets(Base):                                            # final fix
             with secrets_scrub.active(secrets_scrub.root_of(self.run_dir)):
                 for clipped in (mobile_results._clip(split), mobile_results.signature("password=" + split), mobile_results._excerpt(split)):
                     self.assertNotIn(SECRET, mobile_results.visible(clipped), split)
+
+
+class OneStripper(Base):                                           # plan 5 task 2 (PF-7): `visible` is `termtext`'s, equivalent to the plan 4 function on plan 4's own inputs
+    @staticmethod
+    def plan4_visible(text):
+        """The function plan 4 shipped, written out: CSI sequences cut by a regex, then every Cc and Cf character but a line break and a tab."""
+        import re
+        import unicodedata
+        plain = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", str(text))
+        return "".join(ch for ch in plain if ch in "\n\r\t" or unicodedata.category(ch) not in ("Cc", "Cf"))
+
+    def test_visible_is_the_one_stripper(self):
+        self.assertIs(mobile_results.visible, termtext.visible)
+        self.assertEqual(mobile_results.visible("a\x1b[0mb"), termtext.clean("a\x1b[0mb", tokens=False).text)
+
+    def test_visible_equals_the_plan_4_function_on_the_plan_4_fixtures_and_three_hostile_inputs(self):
+        texts = [LOGCAT, SECRET, TOKEN]
+        for folder in ("maestro", "monkey"):
+            for path in sorted((FIXTURES / folder).rglob("*")):
+                if path.is_file() and path.suffix in (".xml", ".json", ".txt", ".log", ".yaml", ".yml", ""):
+                    texts.append(path.read_bytes().decode("utf-8", "replace"))
+        self.assertGreater(len(texts), 8)
+        hostile = ("a\x1b[0mb\u200bc\u202ed\u00ade\ttab\nline\r\n", SECRET[:6] + "\x1b[31;1m" + SECRET[6:12] + "\u2060" + SECRET[12:], "x\x1b[?25l\x85y\x9fz\x00\x08\u200f\r\n")
+        for text in texts + list(hostile):
+            self.assertEqual(mobile_results.visible(text), self.plan4_visible(text), text[:60])
+
+    def test_the_intended_differences_are_pinned(self):                                                  # what the shared stripper does beyond plan 4's: whole sequences, not just their ESC
+        self.assertEqual(self.plan4_visible("x\x1b]0;title\x07y"), "x]0;titley")
+        self.assertEqual(mobile_results.visible("x\x1b]0;title\x07y"), "xy")
+        self.assertEqual(mobile_results.visible("a\ufe0fb"), "ab")                                         # a variation selector is cut too
+
+    def test_the_monkey_text_filter_cuts_the_same_sequences(self):
+        self.assertEqual(mobile_results._visible("a\x1b]0;t\x07b\u202ec\td  e\nf"), "abc d e\nf")
 
 
 class Images(Base):

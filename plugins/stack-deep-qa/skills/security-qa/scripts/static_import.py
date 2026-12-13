@@ -27,7 +27,6 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -42,6 +41,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 from common import confine_out, loads_bounded, paths, read_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
+import importkit  # noqa: E402
 import secrets_scrub  # noqa: E402
 
 ORACLE_OF = {"opengrep": "sast", "osv-scanner": "sca", "trivy": "sca", "zizmor": "iac", "betterleaks": "secrets",
@@ -147,7 +147,7 @@ def _int(value: object) -> Optional[int]:
 
 
 def _clip(text: str, limit: int) -> str:
-    return _SPACE.sub(" ", secrets_scrub.scrub(text)).strip()[:limit]
+    return importkit.clip(text, limit, values=False)
 
 
 def _part(text: str) -> str:
@@ -155,8 +155,7 @@ def _part(text: str) -> str:
     return _SPACE.sub(" ", text.replace("|", "_")).strip()[:200] or "-"
 
 
-def _sha16(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+_sha16 = importkit.sha16
 
 
 def relative_path(uri: str) -> str:

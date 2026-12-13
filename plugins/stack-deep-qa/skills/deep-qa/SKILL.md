@@ -204,7 +204,7 @@ python3 "${CLAUDE_SKILL_DIR}/../api-qa/scripts/role_matrix.py" run --run "$RUN" 
    `--target` of a staging host that the guard allows (an ownership proof, `active-scan` in the scope), and with none the
    dynamic task is a skipped task with the reason `no running target`. Say so in the report; a scan that did not run is not a pass.
 9. **Verification.** Every candidate is replayed from its evidence, up to three times, and stored with the numbers
-   that really reproduced. A candidate of any surface has an id (`API-`, `SEC-`, `DAST-`, `WEB-` or `MOB-`):
+   that really reproduced. A candidate of any surface has an id (`API-`, `SEC-`, `DAST-`, `WEB-`, `MOB-`, `MCP-`, `CLI-` or `TG-`):
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --candidate "$ID" --reproductions 2 --attempts 3 --confidence medium --oracle-level 1
@@ -319,7 +319,7 @@ Record every finding with `findings.py add` (format: [findings-format](reference
 python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" add --run "$RUN" --file "$FINDING"
 ```
 
-A finding made from a candidate (`API-`, `SEC-`, `DAST-`, `WEB-` or `MOB-` id) is stored with `--candidate` instead (step 9 of [Run](#run)).
+A finding made from a candidate (`API-`, `SEC-`, `DAST-`, `WEB-`, `MOB-`, `MCP-`, `CLI-` or `TG-` id) is stored with `--candidate` instead (step 9 of [Run](#run)).
 
 - A bug counts only after it reproduces from a clean state at least 2 times out of 3. Record the real
   numbers in `reproductions`. A finding below that stays unconfirmed and out of the counts.

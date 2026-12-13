@@ -34,12 +34,10 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
-import hashlib
 import json
 import os
 import re
 import stat
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -49,10 +47,12 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import confine_out, loads_bounded, paths, write_json_atomic  # noqa: E402
+from common import confine_out, paths, write_json_atomic  # noqa: E402
 import devstate  # noqa: E402
 import findings  # noqa: E402
+import importkit  # noqa: E402
 import secrets_scrub  # noqa: E402
+import termtext  # noqa: E402
 import xmlsafe  # noqa: E402
 
 SURFACE = "android"
@@ -85,19 +85,9 @@ IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg")
 PURGE_SUFFIXES = IMAGE_SUFFIXES + (".gif", ".webp", ".mp4", ".mov")        # pictures and recordings: none can be scrubbed by text
 MAX_DEPTH_DIRS = 4
 
-_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
-_INVISIBLE_KEEP = frozenset("\n\r\t")
+visible = termtext.visible          # one stripper (plan 5, PF-7): the escape sequences, controls and format characters are cut, `\n`, `\r` and `\t` stay; masking runs on THIS text, never on the raw one
 
 
-def visible(text: object) -> str:
-    """`text` as a reader sees it: the ANSI escape sequences are cut out, then every control or format character (zero-width, bidi, soft hyphen) but a line break and a tab. Masking runs on THIS text, never on the
-    raw one and never before the cut: a credential that an escape sequence or a zero-width character splits would otherwise pass the mask and re-form when they are stripped afterwards. Linear."""
-    plain = _ANSI.sub("", str(text))
-    return "".join(ch for ch in plain if ch in _INVISIBLE_KEEP or unicodedata.category(ch) not in ("Cc", "Cf"))
-
-
-_NUMBER = re.compile(r"(?<![A-Za-z_\d])\d+(?:\.\d+)?")
-_HEX = re.compile(r"\b(?:0x[0-9a-f]+|(?=[0-9a-f]*\d)[0-9a-f]{8,})\b", re.I)
 _FILE_NAME = re.compile(r"[^A-Za-z0-9._-]")
 _EXCEPTION = re.compile(r"[\w.$]+(?:Exception|Error)\b.*")
 # The lines between a `Fatal signal` line and the tombstone's `>>> package <<<` line: the live emulator put 42 of them there (one `crash_dump64: failed to get the guest state header` per thread of the
@@ -107,48 +97,12 @@ _LOGCAT_LINE = re.compile(r"^\d\d-\d\d \d\d:\d\d:\d\d\.\d+\s+(\d+)\s+\d+\s+([VDI
 _CAMEL_TYPING = re.compile(r"^input(?:Text|Random\w*)(?:Command)?$")
 
 
-class _Skip(Exception):
-    """A file that is not read."""
-
-
-# ---------------------------------------------------------------- reading files that a tool wrote
-
-def _chain_plain(base: Optional[Path], path: Path) -> None:
-    """`_Skip` when a folder between `base` and `path` is a link: a flow's folder that leads out of the run is never read from."""
-    if base is None:
-        return
-    try:
-        parts = path.relative_to(base).parts[:-1]
-    except ValueError:
-        raise _Skip("outside the folder") from None
-    here = base
-    for part in parts:
-        here = here / part
-        try:
-            if stat.S_ISLNK(os.lstat(str(here)).st_mode):
-                raise _Skip("a link on the way")
-        except OSError:
-            raise _Skip("cannot be read") from None
+_Skip = importkit.Skip
+_chain_plain = importkit._chain_plain
 
 
 def _read_plain(path: Path, limit: int, *, truncate: bool = False, base: Optional[Path] = None) -> bytes:
-    """The bytes of a regular file that is not a link (and below `base` with no link on the way): at most `limit` of them (`_Skip` for a bigger file, unless
-    `truncate` is set: then its first `limit`)."""
-    _chain_plain(base, path)
-    try:
-        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    except OSError:
-        raise _Skip("cannot be opened as a plain file") from None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or (info.st_size > limit and not truncate):
-            raise _Skip("not a plain file within the limit")
-        with os.fdopen(fd, "rb") as handle:
-            fd = -1
-            return handle.read(limit)
-    finally:
-        if fd >= 0:
-            os.close(fd)
+    return importkit.read_plain(path, limit, base=base, truncate=truncate)
 
 
 def _text(path: Path, limit: int, base: Optional[Path] = None) -> str:
@@ -156,10 +110,7 @@ def _text(path: Path, limit: int, base: Optional[Path] = None) -> str:
 
 
 def _json(path: Path, base: Optional[Path] = None) -> object:
-    try:
-        return loads_bounded(_read_plain(path, LIMITS["json_bytes"], base=base).decode("utf-8", "replace"), LIMITS["json_depth"])
-    except (ValueError, RecursionError):
-        raise _Skip("not JSON within the limits") from None
+    return importkit.read_json(path, base=base)
 
 
 def _dict(value: object) -> Dict[str, Any]:
@@ -264,28 +215,16 @@ def failed_count(junit: Path) -> int:
 # ---------------------------------------------------------------- text, signatures and excerpts
 
 def _clip(text: object, limit: int = TEXT_CHARS) -> str:
-    shown = secrets_scrub.scrub_values(visible(text))
-    return secrets_scrub.scrub(re.sub(r"\s+", " ", shown).strip())[:limit]
+    return importkit.clip(text, limit)
 
 
-def signature(text: str) -> str:
-    """A stable signature of a failure: the first non-empty line of `text`, without ANSI codes, with numbers and long hex ids written as N, white
-    space collapsed, masked and cut to `SIGNATURE_CHARS`."""
-    for line in secrets_scrub.scrub_values(visible(text)).split("\n"):
-        if line.strip():
-            line = _HEX.sub("N", re.sub(r"\s+", " ", line.strip()))
-            return secrets_scrub.scrub(_NUMBER.sub("N", line))[:SIGNATURE_CHARS]
-    return "empty"
+signature = importkit.signature
 
 
 def _excerpt(text: str) -> str:
     """`text` masked, then cut to `EXCERPT_BYTES` bytes (masking first, so that a cut never leaves half of a secret)."""
     masked = secrets_scrub.scrub(visible(text.replace("\r\n", "\n")))
     return masked.encode("utf-8")[:EXCERPT_BYTES].decode("utf-8", "ignore")
-
-
-def _sha16(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 # ---------------------------------------------------------------- one flow's artifacts
@@ -445,8 +384,7 @@ class _Collector:
     # ---- one candidate
     def add(self, oracle: str, flow: str, screen: str, sig: str, *, title: str, expected: str, actual: str, step: Optional[Step], excerpt: str,
             images: Sequence[Path], monkey: Optional[Dict[str, Any]] = None) -> None:
-        identity = "%s|%s|%s|%s" % (self.surface, screen, oracle, sig)
-        key = _sha16(identity)
+        key = importkit.sha16(self.surface, screen, oracle, sig)
         cid = "MOB-" + key[:8]
         if cid in self.built:
             return
@@ -544,7 +482,7 @@ class _Collector:
             if len(self.other) < MAX_OTHER:
                 self.other.append({"flow": _clip(case.name, 100), "message": _clip(message), "step": None if step is None else step.index})
             return
-        first = next((line for line in _ANSI.sub("", message).split("\n") if line.strip()), "")
+        first = next((line for line in visible(message).split("\n") if line.strip()), "")
         sig = signature("%s: %s" % (step.command, first) if step is not None and step.command else first)
         images = _screenshots(flow_dir, step, self.folder) if flow_dir is not None and self.images_allowed(case.name, entries) else []
         self.add("maestro-assertion", case.name, case.name, sig, title="maestro-assertion: %s" % sig, expected="the flow's assertion holds",
@@ -562,7 +500,7 @@ class _Collector:
                 if not text.strip():
                     continue
                 self.files += 1
-                lines = [ln for ln in _ANSI.sub("", text).split("\n") if ln.strip()]
+                lines = [ln for ln in visible(text).split("\n") if ln.strip()]
                 if oracle == "crash":
                     found = next((m.group(0) for ln in lines for m in [_EXCEPTION.search(ln)] if m), lines[0])
                 else:
@@ -711,13 +649,12 @@ _SIGNAL_OWNER = re.compile(r"\bpid: (\d+),.*>>> (\S+) <<<")             # a tomb
 _SIGNAL_PID = re.compile(r"\bpid (\d+) \(")
 _NATIVE_FRAME = re.compile(r"#\d+\s+pc\s+[0-9a-fA-F]+\s+(\S+)(?:\s+\(([\w$.<>:~@-]+?)(?:\+\d+)?\))?")
 _EVIDENCE_FILE = re.compile(r"evidence/android/[0-9a-f]{16}\.json")
-_INVISIBLE = re.compile(r"[^\S\n]|[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]")
 
 
 def _visible(text: str) -> str:
-    """`text` with every control, format and separator character but the line break replaced by a space or dropped: text an app wrote never carries a bidi
-    override or an escape into a file that a reader opens."""
-    return re.sub(r"[ ]{2,}", " ", _INVISIBLE.sub(" ", text.replace("\t", " ")))
+    """`text` with every escape sequence, control and format character cut (`termtext.visible`) and every white space but the line break written as one space: text an app wrote never
+    carries a bidi override or an escape into a file that a reader opens."""
+    return re.sub(r"[ ]{2,}", " ", re.sub(r"[^\S\n]", " ", termtext.visible(text)))
 
 
 def _own_process(name: str, app: str) -> bool:
@@ -1002,7 +939,7 @@ def listed_elsewhere(run_dir: Path, out: Path) -> Set[str]:
         if other.name == out.name:
             continue
         try:
-            document = _dict(loads_bounded(_read_plain(other, LIMITS["json_bytes"]).decode("utf-8", "replace"), LIMITS["json_depth"]))
+            document = _dict(importkit.read_json(other))
         except (_Skip, ValueError):
             continue
         ids |= {c.get("id") for c in _list(document.get("candidates")) if isinstance(c, dict) and isinstance(c.get("id"), str)}
@@ -1025,12 +962,8 @@ def cmd_candidates(args: argparse.Namespace) -> int:
     result["candidates"] = kept
     out.parent.mkdir(parents=True, exist_ok=True)
     write_json_atomic(out, result)
-    sys.stdout.write(json.dumps({"out": str(out), "candidates": len(kept), "already_listed": dropped, "other": len(result["other"]),
-                                 "skipped": result["skipped"], "files": result["files"], "over_limit": result["over_limit"]}) + "\n")
-    if result["files"] == 0:
-        sys.stderr.write("no result of the run could be read: run maestro_cmd.py test first; a run that left no report is not a pass\n")
-        return 5
-    return 0
+    return importkit.finish({"out": str(out), "candidates": len(kept), "already_listed": dropped, "other": len(result["other"]),
+                             "skipped": result["skipped"], "files": result["files"], "over_limit": result["over_limit"]}, hint="run maestro_cmd.py test first")
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -40,6 +40,7 @@ import ledger  # noqa: E402
 import secrets_scrub  # noqa: E402
 import sarif  # noqa: E402
 import state  # noqa: E402
+import termtext  # noqa: E402
 from findings import Exit, SEVERITIES, emit, is_confirmed, resolve_run  # noqa: E402
 
 TOOL_VERSION = "0.4.0"
@@ -49,13 +50,18 @@ MAX_CANDIDATE_FILES = 200
 MAX_CANDIDATE_BYTES = 32 * 1024 * 1024  # as api-qa reads candidates
 MAX_CANDIDATE_DEPTH = 64
 VERDICT_MARKER = "<!-- verdict: written by the agent in the user's language -->"
-# C0 and C1 controls, U+2028, U+2029, lone surrogates and the noncharacters U+FFFE and U+FFFF (XML cannot carry them)
-UNSAFE_RE = re.compile("[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff\ufffe\uffff]+")
+# the noncharacters U+FFFE and U+FFFF (XML cannot carry them); escape sequences, controls and format characters go through `termtext.visible`
+_NONCHARS_RE = re.compile("[\ufffe\uffff]+")
 _BREAKS_RE = re.compile(r"[\r\n\t]+")
 _MARKDOWN_RE = re.compile(r"([\\\[\]()!*_`#~|])")
 _STRIPPED_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Zl", "Zp"))
 # the scanners of the "Dynamic scanners" section; every other is static (the mobile ones: `mobsfscan`, `mobsf` and `jadx` read the APK, and are static)
-DYNAMIC_SCANNERS = ("zap", "nuclei", "dalfox", "role-matrix", "maestro", "monkey", "traffic")
+# Plan 5 (the scanner note names are fixed, ruling PF-34): dynamic `inspector conformance mcp-probe cli-run tui-test bats fuzz tg-seams tg-http tg-miniapp telethon tg-relay`;
+# static (not listed here) `mcp-lint cli-discover tg-rules`.
+# (the plan 4 mobile scanners stay last: the plan 4 test pins the tail)
+DYNAMIC_SCANNERS = ("zap", "nuclei", "dalfox", "role-matrix",
+                    "inspector", "conformance", "mcp-probe", "cli-run", "tui-test", "bats", "fuzz", "tg-seams", "tg-http", "tg-miniapp", "telethon", "tg-relay",
+                    "maestro", "monkey", "traffic")
 COVERAGE_EXEMPT = ("role-matrix",)             # scanners whose notes never decide a surface: the other engines of that surface write none
 MAX_FAILED_NAMES = 5
 
@@ -133,7 +139,7 @@ HEADINGS: Dict[str, Dict[str, str]] = {
 
 def _flat(value: object, limit: int = MAX_CELL) -> str:
     """One line of at most `limit` characters, without any character of the categories Cc, Cf, Cs, Zl, Zp."""
-    text = UNSAFE_RE.sub("", _BREAKS_RE.sub(" ", value if isinstance(value, str) else ""))
+    text = _NONCHARS_RE.sub("", termtext.visible(_BREAKS_RE.sub(" ", value if isinstance(value, str) else "")))
     if not text.isascii():
         text = "".join(c for c in text if unicodedata.category(c) not in _STRIPPED_CATEGORIES)
     text = text.strip()

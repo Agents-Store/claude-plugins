@@ -41,13 +41,19 @@ KINDS = ("bug", "security", "observation")
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 CONFIDENCES = ("high", "medium", "low")
 STATUSES = ("new", "known", "muted")
-STATIC_ORACLES = {"sast", "sca", "secrets", "iac"}
+# Oracles that need no execution evidence: the static scanners, and (plan 5) the lint of an MCP server's descriptions and baseline (`rug-pull`: its evidence is
+# the baseline diff file), the CLI flag and permission reads, and the Telegram rule reads of a project's own code.
+STATIC_ORACLES = {"sast", "sca", "secrets", "iac", "description-lint", "flag-drift", "excessive-permissions", "rug-pull", "tg-rule-webhook-secret",
+                  "tg-rule-initdata", "tg-rule-auth-date", "tg-rule-parse-mode", "tg-rule-callback-owner", "tg-rule-callback-length", "tg-rule-token"}
+# Oracles of plan 5 that are dynamic (a probe or a run produced them: they need evidence like any dynamic oracle); listed so that the names are one place.
+DYNAMIC_ORACLES = ("tg-seam-failure", "initdata-in-url", "miniapp-foreign-origin-links")
+DYNAMIC_ORACLE_PREFIXES = ("stars-",)
 REQUIRED_TEXT = ("title", "surface", "kind", "severity", "confidence", "oracle", "route", "signature")
 OPTIONAL_TEXT = ("expected", "actual", "rule_id")
 FIELDS = frozenset(REQUIRED_TEXT + OPTIONAL_TEXT + (
     "oracle_level", "reproductions", "flow", "steps", "evidence", "env", "cwe", "location", "status"))
 COMPUTED = ("schema", "fingerprint", "id", "dedup_key")
-ENV_KEYS = ("commit", "browser", "device", "seed")
+ENV_KEYS = ("commit", "browser", "device", "seed", "spec_revision", "protocol_era")
 LOCATION_KEYS = ("uri", "method", "parameter", "file", "line")
 URI_SCHEMES = ("http", "https", "ws", "wss")
 MAX_TITLE = 200
@@ -55,7 +61,8 @@ MAX_INPUT_BYTES = 1024 * 1024
 GUARD_TIMEOUT_S = 60
 CANDIDATES_BYTES = 32 * 1024 * 1024
 CANDIDATES_DEPTH = 64
-CANDIDATE_ID_RE = re.compile(r"(?:API|SEC|WEB|DAST|MOB)-[0-9a-f]{8}", re.ASCII)
+CANDIDATE_PREFIXES = ("API", "SEC", "WEB", "DAST", "MOB", "MCP", "CLI", "TG")
+CANDIDATE_ID_RE = re.compile(r"(?:%s)-[0-9a-f]{8}" % "|".join(CANDIDATE_PREFIXES), re.ASCII)
 
 CWE_RE = re.compile(r"CWE-[1-9][0-9]{0,5}")
 EVIDENCE_RE = re.compile(r"evidence/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
@@ -439,7 +446,7 @@ def find_candidate(run_dir: Path, wanted: str) -> dict:
     [...]}`; a link is not read). ValueError when the id is malformed, no candidate or more than one has it, or a
     candidate file cannot be read as bounded UTF-8 JSON."""
     if not isinstance(wanted, str) or CANDIDATE_ID_RE.fullmatch(wanted) is None:
-        raise ValueError("a candidate id is API-, SEC-, DAST-, WEB- or MOB- and 8 lowercase hex digits")
+        raise ValueError("a candidate id is API-, SEC-, DAST-, WEB-, MOB-, MCP-, CLI- or TG- and 8 lowercase hex digits")
     folder = Path(run_dir) / "candidates"
     names: List[str] = []
     try:
@@ -582,7 +589,7 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--json", help="the finding as one JSON object")
     source.add_argument("--file", help="a file holding the finding as one JSON object")
     source.add_argument("--candidate", metavar="ID",
-                        help="an API-, SEC-, DAST-, WEB- or MOB- candidate of the run's candidates/*.json, stored as a finding")
+                        help="an API-, SEC-, DAST-, WEB-, MOB-, MCP-, CLI- or TG- candidate of the run's candidates/*.json, stored as a finding")
     p.add_argument("--reproductions", type=int, metavar="N", help="with --candidate: replays that reproduced it")
     p.add_argument("--attempts", type=int, metavar="M", help="with --candidate: replays that ran")
     p.add_argument("--confidence", metavar="LEVEL", help="with --candidate: %s" % ", ".join(CONFIDENCES))

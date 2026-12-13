@@ -652,6 +652,34 @@ class Cli(unittest.TestCase):
         self.assertEqual(sorted(str(p) for p in self.root.rglob("*")), before)
 
 
+class PlanFiveRegistry(unittest.TestCase):                                        # plan 5 task 2: the ids, env keys and oracle names of MCP, CLI and Telegram
+
+    def test_spec_revision_and_protocol_era_are_env_keys(self):                                 # PF-13
+        ok = normalize({**BUG, "env": {"spec_revision": "2025-06-18", "protocol_era": "2025", "seed": 3}})
+        self.assertEqual(ok["env"], {"spec_revision": "2025-06-18", "protocol_era": "2025", "seed": 3})
+        self.assertEqual(findings_module.ENV_KEYS, ("commit", "browser", "device", "seed", "spec_revision", "protocol_era"))
+        self.assertTrue(problems({**BUG, "env": {"spec_rev": "x"}}))
+        self.assertTrue(problems({**BUG, "env": {"spec_revision": 2.5}}))
+
+    def test_the_static_oracles_are_exactly_the_listed_names(self):                            # PF-14: rug-pull and excessive-permissions need no execution evidence
+        self.assertEqual(STATIC_ORACLES, {"sast", "sca", "secrets", "iac", "description-lint", "flag-drift", "excessive-permissions", "rug-pull",
+                                          "tg-rule-webhook-secret", "tg-rule-initdata", "tg-rule-auth-date", "tg-rule-parse-mode", "tg-rule-callback-owner",
+                                          "tg-rule-callback-length", "tg-rule-token"})
+        for oracle in ("rug-pull", "excessive-permissions", "tg-rule-token", "flag-drift"):
+            found = normalize({**SEC, "oracle": oracle, "evidence": [], "reproductions": {"passed": 1, "attempts": 1}})
+            self.assertTrue(is_confirmed(found), oracle)                                             # one reading is enough for a static oracle
+
+    def test_the_dynamic_oracle_names_need_evidence_and_two_of_three(self):                    # PF-20
+        for oracle in ("tg-seam-failure", "stars-refund", "stars-invoice-payload", "initdata-in-url", "miniapp-foreign-origin-links"):
+            self.assertNotIn(oracle, STATIC_ORACLES)
+            with self.assertRaisesRegex(FindingError, "no exploit, no report"):
+                normalize({**SEC, "oracle": oracle, "evidence": []})
+            found = normalize({**SEC, "oracle": oracle, "reproductions": {"passed": 1, "attempts": 3}})
+            self.assertFalse(is_confirmed(found), oracle)
+        self.assertEqual(findings_module.DYNAMIC_ORACLES, ("tg-seam-failure", "initdata-in-url", "miniapp-foreign-origin-links"))
+        self.assertEqual(findings_module.DYNAMIC_ORACLE_PREFIXES, ("stars-",))
+
+
 CANDIDATE = {"id": "API-1a2b3c4d", "title": "Order list answers 500", "surface": "api", "kind": "bug", "severity": "high",
              "oracle": "http-5xx", "route": "GET /orders", "signature": "not_a_server_error",
              "actual": "status 500, body said password: hunter2-example", "seed": 4, "role": "alice",
@@ -695,6 +723,19 @@ class CandidateSource(unittest.TestCase):
 
     def stored(self):
         return json.loads(fp(self.root, "list", "--run", self.rid).stdout)
+
+    def test_mcp_cli_and_telegram_candidates_are_stored_with_their_env(self):                  # plan 5 task 2
+        samples = (("MCP-0a1b2c3d", "mcp", "description-lint", {"spec_revision": "2025-06-18", "protocol_era": "2025"}),
+                   ("CLI-1b2c3d4e", "cli", "flag-drift", {"commit": "abc1234"}),
+                   ("TG-2c3d4e5f", "telegram", "tg-seam-failure", {"seed": 5}))
+        for cid, surface, oracle, env in samples:
+            candidate = {"id": cid, "title": "t " + oracle, "surface": surface, "kind": "bug", "severity": "low", "oracle": oracle, "route": "r", "signature": "s " + oracle,
+                         "oracle_level": 1, "reproductions": {"passed": 1, "attempts": 1}, "evidence": ["evidence/%s/0123456789abcdef.json" % surface], "env": env}
+            self.write(surface + "-one.json", candidate)
+            r = self.add(cid)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted((f["surface"], f["env"]) for f in self.stored()), sorted((s[1], s[3]) for s in samples))
+        self.assertEqual(self.add("XYZ-0a1b2c3d").returncode, 2)
 
     def test_dast_candidate_ids_are_stored_by_find_candidate(self):
         dast = {"id": "DAST-0a1b2c3d", "title": "Content Security Policy (CSP) Header Not Set", "surface": "security",

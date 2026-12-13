@@ -12,7 +12,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/findings.py" list --run "$RUN" --status new
 ```
 
 `add` takes the object as a file (`--file`; `--json` exists for a small object you wrote yourself), at most 1 MiB, or a
-candidate of the run by id (`--candidate`, an `API-`, `SEC-`, `DAST-`, `WEB-` or `MOB-` id: the candidate's fields, your numbers). Text that came
+candidate of the run by id (`--candidate`, an `API-`, `SEC-`, `DAST-`, `WEB-`, `MOB-`, `MCP-`, `CLI-` or `TG-` id: the candidate's fields, your numbers). Text that came
 from a page, a tool or a target never goes on a command line, so write the object with a file tool and pass the file, or pass the
 id. `add` prints
 `{"id": ..., "created": true}`; a finding with the same fingerprint is stored once and answers
@@ -47,7 +47,7 @@ Optional:
 | `flow` | the flow id: letters, digits, `.`, `_`, `-` |
 | `steps` | a list of strings, the way to reproduce |
 | `evidence` | a list of paths of the form `evidence/<name>` relative to the run folder, letters, digits, `.`, `_`, `-` and `/` only, no `..` |
-| `env` | `commit`, `browser`, `device`, `seed`; text or an integer each, no other key |
+| `env` | `commit`, `browser`, `device`, `seed`, `spec_revision` (the MCP spec revision), `protocol_era` (the MCP protocol era); text or an integer each, no other key |
 | `cwe` | `CWE-79` and the like |
 | `location` | `uri` (absolute http, https, ws or wss URL without user info), `method`, `parameter`, `file` (relative path with `/`, no `..`), `line` (integer from 1) |
 | `status` | `new` (the default), `known` or `muted` |
@@ -73,7 +73,7 @@ Never write these; they are computed, and a value that does not match is refused
    stable baseline, a metamorphic or differential check. Level 3 is model judgement of text or layout and
    may only report an `observation`; it never becomes a bug.
 2. **No exploit, no report.** A `security` finding from a dynamic oracle needs at least one `evidence`
-   path. Static oracles (`sast`, `sca`, `secrets`, `iac`) do not.
+   path. Static oracles (`sast`, `sca`, `secrets`, `iac`, and from the MCP, CLI and Telegram surfaces `description-lint`, `flag-drift`, `excessive-permissions`, `rug-pull` and the `tg-rule-*` reads) do not. The dynamic names of the Telegram surface are `tg-seam-failure`, `stars-*`, `initdata-in-url` and `miniapp-foreign-origin-links`.
 3. **Confirmation.** A finding is confirmed when it is a `bug` or `security`, not `muted`, and reproduced
    from a clean state at least twice (`passed >= 2`); a static oracle needs once. Everything else stays in
    the report as unconfirmed or as an observation. Only confirmed findings count.

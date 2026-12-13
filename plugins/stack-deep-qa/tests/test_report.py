@@ -870,6 +870,39 @@ class MobileScanners(unittest.TestCase):
         self.assertIn("every scanner failed: maestro", row)
 
 
+class McpCliTelegramScanners(unittest.TestCase):
+    """Plan 5 task 2 (PF-34): the scanner note names of MCP, CLI and Telegram."""
+
+    DYNAMIC = ("inspector", "conformance", "mcp-probe", "cli-run", "tui-test", "bats", "fuzz", "tg-seams", "tg-http", "tg-miniapp", "telethon", "tg-relay")
+    STATIC = ("mcp-lint", "cli-discover", "tg-rules")
+
+    def test_report_lists_inspector_under_dynamic_and_mcp_lint_under_static_in_both_languages(self):
+        notes = [ran(name) for name in self.DYNAMIC + self.STATIC]
+        root, rid, run = security_run(self, notes, surface="mcp")
+        for lang, static_heading, dynamic_heading, findings_heading in (("en", "Static scanners", "Dynamic scanners", "Findings"),
+                                                                        ("ru", report_module.HEADINGS["ru"]["scanners"], report_module.HEADINGS["ru"]["dynamic_scanners"],
+                                                                         report_module.HEADINGS["ru"]["findings"])):
+            text = render_run(root, rid, run, lang)
+            static = section_of(text, static_heading, dynamic_heading)
+            dynamic = section_of(text, dynamic_heading, findings_heading)
+            for name in self.DYNAMIC:
+                self.assertIn("| %s | " % name, dynamic, (lang, name))
+                self.assertNotIn("| %s |" % name, static, (lang, name))
+            for name in self.STATIC:
+                self.assertIn("| %s | " % name, static, (lang, name))
+                self.assertNotIn("| %s |" % name, dynamic, (lang, name))
+
+    def test_the_scanner_names_are_the_fixed_ones_and_the_mobile_tail_is_unchanged(self):
+        self.assertEqual(set(self.DYNAMIC) - set(report_module.DYNAMIC_SCANNERS), set())
+        self.assertEqual(set(self.STATIC) & set(report_module.DYNAMIC_SCANNERS), set())
+        self.assertEqual(report_module.DYNAMIC_SCANNERS[-3:], ("maestro", "monkey", "traffic"))
+        self.assertEqual(len(set(report_module.DYNAMIC_SCANNERS)), len(report_module.DYNAMIC_SCANNERS))
+
+    def test_a_failed_inspector_run_is_no_check_of_the_mcp_surface(self):
+        root, rid, run = security_run(self, [failed("inspector")], surface="mcp")
+        self.assertIn("every scanner failed: inspector", row_of(render_run(root, rid, run), "mcp"))
+
+
 class Version(unittest.TestCase):
     def test_tool_version_matches_the_manifest(self):
         self.assertEqual(TOOL_VERSION, json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text())["version"])

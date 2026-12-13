@@ -33,7 +33,6 @@ sys.dont_write_bytecode = True
 import argparse
 import base64
 import binascii
-import hashlib
 import json
 import os
 import re
@@ -48,7 +47,9 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
 
 from common import confine_out, loads_bounded, paths, read_bounded_json, write_json_atomic  # noqa: E402
 import findings  # noqa: E402
+import importkit  # noqa: E402
 import secrets_scrub  # noqa: E402
+import termtext  # noqa: E402
 
 LIMITS = {"bytes": 33554432, "depth": 64, "tests": 5000, "attachments": 200, "copy_bytes": 104857600}
 BODY_BYTES = 1048576
@@ -66,7 +67,6 @@ AXE_SEVERITY = {"critical": "high", "serious": "medium", "moderate": "low", "min
 SEVERITY_RANK = {name: n for n, name in enumerate(findings.SEVERITIES)}
 FAILED = ("failed", "timedOut", "interrupted")
 
-_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _URL = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s\"'<>`)\]]+", re.I)
 _UUID = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
 _TIME = re.compile(r"\b\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?\b")
@@ -124,7 +124,7 @@ def signature(oracle: str, text: str) -> str:
     """A stable signature of a failure: the first line of `text`, plus its `Expected:` and `Received:` lines for an
     assertion, with ANSI codes stripped, URLs cut to their path (`{id}` for id segments), and times, numbers, hex ids
     and UUIDs written as N (quoted values stay). Cut to 200 characters and masked."""
-    lines = [secrets_scrub.scrub(line.strip()) for line in secrets_scrub.scrub_values(_ANSI.sub("", text)).split("\n")]
+    lines = [secrets_scrub.scrub(line.strip()) for line in secrets_scrub.scrub_values(termtext.visible(text)).split("\n")]
     lines = [line for line in lines if line]
     if not lines:
         return "empty"
@@ -136,8 +136,7 @@ def signature(oracle: str, text: str) -> str:
 
 
 def _clip(text: object, limit: int = TEXT_CHARS) -> str:
-    shown = secrets_scrub.scrub_values(_ANSI.sub("", str(text)))
-    return secrets_scrub.scrub(re.sub(r"\s+", " ", shown).strip())[:limit]
+    return importkit.clip(text, limit)
 
 
 # ---------------------------------------------------------------- small readers of untrusted JSON
@@ -432,7 +431,7 @@ class _Collector:
 
     def failure(self, error: Dict[str, Any], result: Dict[str, Any], spec: Dict[str, Any], title: str,
                 files: List[Path], here: Set) -> None:
-        message = _ANSI.sub("", _str(error.get("message")))
+        message = termtext.visible(_str(error.get("message")))
         kind, reason = _classify(message)
         first = _clip(next((ln for ln in message.split("\n") if ln.strip()), ""))
         if kind == "assertion":
@@ -460,7 +459,7 @@ class _Collector:
     # ------------------------------------------------------------ output
 
     def evidence(self, key: Tuple[str, str, str], entry: _Seen) -> List[str]:
-        folder = hashlib.sha256("|".join(key).encode("utf-8")).hexdigest()[:16]
+        folder = importkit.sha16(*key)
         base = self.run_dir / "evidence" / "web" / self.flow / folder
         out: List[str] = []
         taken: Set[str] = set()
@@ -500,7 +499,7 @@ class _Collector:
                 raw["evidence"] = files
             try:
                 item = findings.normalize(raw)
-                item["id"] = "WEB-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:8]
+                item["id"] = "WEB-" + importkit.sha16(identity)[:8]
                 built.append(item)
             except findings.FindingError as exc:
                 self.other[("invalid", "|".join(key))] = {"test": raw["route"], "message": _clip("candidate refused: %s" % exc),
