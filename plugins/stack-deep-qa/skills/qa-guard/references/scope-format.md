@@ -107,7 +107,7 @@ A target has these keys, and no others:
 | `ownership` | optional `{method, token}`; method `well-known` or `dns`, token at least 8 characters |
 | `platform` | `app` targets only, optional: `android` or `ios` |
 | `backends` | `app` targets only, optional: the origins the app talks to (`scheme://host[:port]`, nothing else, kept without a trailing slash; `${VAR}` allowed). Each must be covered by a `host` target of the scope (any scheme and port of that host) or share the scheme, host and port of a `url` target, else the app target is dropped and the scope is invalid |
-| `run` | `mcp` and `cli` targets only, optional: the argument list that starts the server or the program, 1 to 32 strings of at most 256 characters, no control or format characters. It is data, never a shell line: the first word is the program and cannot be a shell (`bash`, `sh`, `zsh`, `env bash` and the like), no word is `-c`, and `${VAR}` is not expanded. Quote a number or a yes/no word (`"8080"`). Needs `service` or `binary` |
+| `run` | `mcp` and `cli` targets only, optional: the argument list that starts the server or the program, 1 to 32 strings of at most 256 characters, no control or format characters. It is data, never a shell line: the first word is the program and cannot be a shell (`bash`, `sh`, `zsh`, `env bash` and the like), no command string goes to a shell or an interpreter (see below), and `${VAR}` is not expanded. Quote a number or a yes/no word (`"8080"`). Needs `service` or `binary` |
 | `service` | `mcp` and `cli` targets only: the Compose service whose image holds the program (`[a-z0-9_-]+`, at most 63 characters). With `run`, exactly one of `service` and `binary` |
 | `binary` | `mcp` and `cli` targets only: a path inside the project, relative, no `..`, no absolute path, no link on the way (a leading `./` is dropped). With `run`, exactly one of `service` and `binary`. It need not exist yet when the scope is read, so a build can make it |
 | `transport` | `mcp` targets only: `stdio` (the default, the server speaks on its standard streams) or `http` |
@@ -135,7 +135,7 @@ dot segments, encoded separators, a `;` or an encoded percent sign (`%25`), or a
   `observe` and `mutate`): the host loopback a capture proxy listens on (`mitmdump --listen-host`), judged like any
   IP literal on a command line; it is not an emulator address and no `10.0.2.2` target is written.
 
-An `mcp` or `cli` target names its program: `match` is a name of 1 to 64 letters, digits, dots, hyphens and underscores (`mcp:shop-mcp`,
+An `mcp` or `cli` target names its program: `match` is a name of 1 to 64 letters, digits, dots, hyphens and underscores that starts with a letter, a digit or an underscore (`mcp:shop-mcp`,
 `cli:shopctl`), never a path. The name is all the guard judges; the launch keys below tell the plugin how to start the program.
 
 When several targets match, the strictest verdict wins (deny over ask over allow).
@@ -150,6 +150,18 @@ the program is the `service` image or the `binary` (mounted read-only into a pla
 - http: `transport: http`, the `service` that already serves the endpoint, its `port` and `path`; `run` is optional (it starts the server
   inside that service) and `binary` does not apply, because the plugin reaches the service by its Compose name.
 - A target with none of these keys is still valid, and the guard still judges it by name; nothing can then start it.
+
+No command string reaches a shell or an interpreter. For a shell, `python` (any version), `node`, `nodejs`, `ruby`, `perl`, `php`, `bun`, `deno`, `tsx`,
+`ts-node`, `lua`, `awk`, `gawk`, `tclsh`, `Rscript` and `osascript` (read through `env`, `sudo`, `nice` and the other wrappers the guard knows), `run` is
+refused when an option before the script or module word is `-c`, `-e`, `-E`, `-p`, `-r`, `--eval`, `--print` or `--command`, alone, glued
+(`-cSTRING`, `--eval=STRING`) or in a cluster (`-ic`, `-pe`), or when the first word after the program is `eval` (`deno eval`). `python -m pty` and a
+bare `busybox` are refused too, and so is `env -S`. For python only `-c` counts (`-E` and `-I` are ordinary flags). Every other program may take
+`-c`: `["server", "-c", "cfg.yml"]` is fine, and so is an option after the script (`["node", "server.js", "-e", "x"]`).
+
+Known gaps, which this check does not close: an interpreter's option that takes a value, other than python's `-W` and `-X`, hides the script word
+(`node --title x -e 1`); the program text of `awk 'BEGIN{...}'` is a positional word; a launcher that starts a shell by its own arguments (`tmux new sh`,
+`yarn sh`, `make -f`, `git -c core.sshCommand=...`) is not read. The boundary behind the check is the target container (no network, read-only project,
+dropped capabilities) and the human's confirmation of the scope, not this list.
 
 A `run` word is one argument. `run: [acme, --name, "a b"]` passes `a b` as one word. A word with `: ` or one that starts with a
 punctuation character needs quotes, and so does a number.

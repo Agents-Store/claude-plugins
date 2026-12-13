@@ -291,7 +291,7 @@ def is_number(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
-_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]{0,63}")
 
 
 def validate_match(kind: str, match: str) -> Optional[str]:
@@ -323,8 +323,8 @@ def validate_match(kind: str, match: str) -> Optional[str]:
             if not match.startswith("@") or len(match) < 2:
                 return "a bot name starts with @"
         elif kind in ("mcp", "cli"):
-            if _NAME_RE.fullmatch(match) is None or match in (".", ".."):
-                return "a name of 1 to 64 letters, digits, dots, hyphens and underscores, never a path"
+            if _NAME_RE.fullmatch(match) is None:
+                return "a name of 1 to 64 letters, digits, dots, hyphens and underscores that starts with a letter, digit or underscore, never a path"
     except (TargetError, ValueError) as exc:
         return str(exc) or "invalid"
     return None
@@ -397,11 +397,73 @@ def _is_text(value: Any) -> bool:
     return isinstance(value, str) and not any(unicodedata.category(ch).startswith("C") for ch in value)
 
 
-def _shell_first_word(run: Tuple[str, ...]) -> bool:
-    """True when the program of `run` is a shell: its own first word, or the program a wrapper such as `env` or `sudo` runs."""
-    first = run[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
-    first = first[:-4] if first.endswith(".exe") else first
-    return first in tools.SHELLS or tools.tool_of(list(run)) in tools.SHELLS
+# Programs that take their code as a string on the command line, besides the shells: the interpreters the guard knows and two more.
+_CODE_STRING_PROGRAMS = frozenset(tools.SHELLS) | frozenset(tools._INTERPRETERS) | {"rscript", "osascript"}
+_CODE_LONG_FLAGS = ("--command", "--eval", "--print")
+_CLUSTER_STOPS = {"python": "WXm", "other": "MmIiWXxdDCF"}      # a letter that takes the rest of the word as its value ends a cluster
+
+
+def _is_python(name: str) -> bool:
+    return tools._PYTHON_RE.fullmatch(name) is not None
+
+
+def _program_at(run: Tuple[str, ...]) -> Optional[int]:
+    """The index of the word that is the interpreter or shell `run` really starts (after `env`, `sudo` and the other wrappers the guard reads), else None."""
+    for k, word in enumerate(run):
+        name = tools._base(word)
+        if (name in _CODE_STRING_PROGRAMS or _is_python(name)) and tools._resolve(list(run[:k + 1]))[0] == name:
+            return k
+    return None
+
+
+def _code_flag(word: str, python: bool) -> bool:
+    """Whether `word` is an option that hands the interpreter a code string: `-c`, `-e`, `-E`, `-p`, `-r`, `--eval`, `--command`, their glued
+    (`-cSTRING`, `--eval=STRING`) and clustered (`-ic`, `-pe`) forms. `tools._command_option` reads the `c` of a cluster."""
+    if word.startswith("--"):
+        return any(word == flag or word.startswith(flag + "=") for flag in (_CODE_LONG_FLAGS[:1] if python else _CODE_LONG_FLAGS))
+    if len(word) < 2 or word[0] != "-":
+        return False
+    cluster = ""
+    for ch in word[1:]:
+        if not ch.isalpha() or ch in _CLUSTER_STOPS["python" if python else "other"]:
+            break
+        cluster += ch
+    if tools._command_option("-" + cluster) is not None:
+        return True
+    return not python and any(ch in "eEpr" for ch in cluster)
+
+
+def _runs_a_code_string(run: Tuple[str, ...]) -> Optional[str]:
+    """Why `run` hands a command string to a shell or an interpreter, else None. Words after the script or module word belong to the program."""
+    if tools.tool_of(list(run)) in tools.SHELLS or tools._base(run[0]) in tools.SHELLS:
+        return "run is an argument list, not a shell line: its program cannot be a shell"
+    if tools._resolve(list(run))[2]:
+        return "run cannot rewrite its own words (`env -S`): it is an argument list"
+    tool = tools.tool_of(list(run))
+    if tool == "busybox":
+        return "busybox needs an applet, and a shell applet is not allowed"
+    k = _program_at(run)
+    if k is None:
+        return None
+    python = _is_python(tools._base(run[k]))
+    if python and tool == "pty" and tools._resolve(list(run))[1] is None:
+        return "python -m pty starts a shell"
+    args = run[k + 1:]
+    skip = False
+    for word in args:
+        if skip:
+            skip = False
+            continue
+        if word == "--" or word == "-" or not word.startswith("-"):
+            if not python and word == "eval":
+                return "an interpreter's `eval` takes a code string"
+            return None
+        if python and (word == "-m" or (word.startswith("-m") and not word.startswith("--"))):
+            return None
+        if _code_flag(word, python):
+            return "run cannot hand a command string to a shell or an interpreter (the option %s)" % word.split("=", 1)[0][:12]
+        skip = python and word in tools._PYTHON_VALUE
+    return None
 
 
 def _parse_run(value: Any, problems: List[str]) -> Tuple[str, ...]:
@@ -429,11 +491,9 @@ def _parse_run(value: Any, problems: List[str]) -> Tuple[str, ...]:
     if run[0] == "" or run[0].startswith("-"):
         problems.append("the first word of run is the program: it cannot be empty or start with `-`")
         return ()
-    if _shell_first_word(run):
-        problems.append("run is an argument list, not a shell line: its program cannot be a shell")
-        return ()
-    if "-c" in run:
-        problems.append("run cannot carry a `-c` word: a command string is not an argument list")
+    reason = _runs_a_code_string(run)
+    if reason is not None:
+        problems.append(reason)
         return ()
     return run
 

@@ -38,8 +38,9 @@ python-telegram-bot), compose file. It never follows a symlink and skips depende
 An MCP server or a CLI also gets a name in `ids` (`ids.mcp` from the package's own name: the npm name without its scope, the PyPI
 project name or the last element of the Go module; `ids.cli` from the first script or `bin` entry), which the draft uses as the
 `mcp:<name>` or `cli:<name>` target. The CLI frameworks it names are `cobra`, `urfave-cli` (v3), `clap`, `click`, `typer`,
-`argcomplete`, `commander`, `yargs`, and `argparse` (a Python file outside `tests/`, `docs/` and `examples/` that imports it, attributed to
-its project); the TUI frameworks are `ink`, `bubbletea`, `ratatui` and `textual`. `detect.CLI_DISCOVERY` maps each framework to how the
+`argcomplete`, `commander`, `yargs`, and `argparse` (a Python file that imports it, attributed to its project, only when the project declares a console entry point or the folder of the import holds
+a `__main__.py`, `cli.py` or `main.py` at a package or project root; files under `tests/`, `docs/`, `scripts/`, `tools/`, `migrations/`, `bench*/` and the like, and
+`setup.py`, `conftest.py`, `noxfile.py` and `manage.py`, never count); the TUI frameworks are `ink`, `bubbletea`, `ratatui` and `textual`. `detect.CLI_DISCOVERY` maps each framework to how the
 CLI is explored: Cobra, argcomplete, urfave v3 and clap are asked for their own completions (`cobra-complete`, `argcomplete`,
 `urfave-completion`, `clap-registration`), click, typer, argparse, commander and yargs are read from `--help` only (`help-only`), a TUI is
 driven (`tui`). When one project names several, the strongest mode wins; the framework name is what the CLI discovery is told.

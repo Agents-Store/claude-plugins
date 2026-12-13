@@ -35,7 +35,11 @@ MAX_FILES = 5000
 MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 SNIFF_BYTES = 2048
 MAX_IMPORT_HITS = 200                      # Python files with an `import argparse` that are remembered
-NOT_PRODUCT_DIRS = {"tests", "test", "testing", "docs", "doc", "examples", "example"}   # an `import argparse` here is not the product's CLI
+# An `import argparse` under one of these folders (or in one of these files) is a helper, not the product's CLI. `bench*` is a prefix.
+NOT_PRODUCT_DIRS = {"tests", "test", "testing", "docs", "doc", "examples", "example", "scripts", "script", "tools", "migrations", "third_party",
+                    "site-packages", ".tox", ".nox"}
+NOT_PRODUCT_FILES = {"setup.py", "conftest.py", "noxfile.py", "manage.py"}
+MARKER_FILES = {"__main__.py", "cli.py", "main.py"}     # a file that makes a package or a project a program
 IMPORT_BYTES = 16384                       # how far into a Python file the `import argparse` line is looked for
 MAX_ID = 64                                # the longest name a scope target of kind mcp or cli accepts
 MAX_EVIDENCE = 20
@@ -274,9 +278,11 @@ def _python_name(pyproject: Optional[str], setup_cfg: Optional[str]) -> Optional
 
 def _script_name(pyproject: Optional[str], other: Sequence[str]) -> Optional[str]:
     if pyproject:
-        keys = _toml_keys(_toml_sections(pyproject).get("project.scripts", []))
-        if keys:
-            return _valid_id(keys[0])
+        sections = _toml_sections(pyproject)
+        for header in ("project.scripts", "tool.poetry.scripts"):
+            keys = _toml_keys(sections.get(header, []))
+            if keys:
+                return _valid_id(keys[0])
     for text in other:
         start = text.find("console_scripts")
         for _ in range(5):
@@ -296,7 +302,9 @@ class _Collector:
         self.compose: List[str] = []
         self.android_ids: List[Tuple[str, str]] = []
         self.ios_ids: List[Tuple[str, str]] = []
-        self.argparse: List[Tuple[str, str]] = []      # (folder, file) of every Python file that imports argparse
+        self.argparse: List[Tuple[str, str]] = []      # (folder, file) of every Python file that imports argparse, outside the folders and files that are helpers
+        self.markers: List[Tuple[str, str]] = []       # (folder, name) of every `__main__.py`, `cli.py` and `main.py` outside those folders
+        self.pkg_dirs: Set[str] = set()                # folders with an `__init__.py`
         self.py_roots: Set[str] = set()                # folders with a Python manifest: where a project's own CLI is attributed
 
     def add(self, surface: str, framework: str, rel: str, file: str, signal: str,
@@ -339,11 +347,24 @@ class _Collector:
                 best = root
         return best
 
+    def _is_program_dir(self, rel: str, name: str) -> bool:
+        """Whether `name` in folder `rel` makes it a program: a `__main__.py` of a package or of the project, a `cli.py` or `main.py` at a package root or the project root."""
+        rel = rel or "."
+        project = self._project_of(rel) == rel
+        top_package = rel in self.pkg_dirs and ("/".join(rel.split("/")[:-1]) or ".") not in self.pkg_dirs
+        return project or top_package or (name == "__main__.py" and rel in self.pkg_dirs)
+
     def _fold_argparse(self, entries: Dict[Tuple[str, str, str], Dict[str, Any]]) -> None:
-        """One `cli`/`argparse` entry per Python project, with the files that import it as evidence and the name of the project's other CLI entry."""
+        """One `cli`/`argparse` entry per Python project whose `import argparse` is corroborated: the project declares a console entry point
+        (`python-scripts`), or the folder of the import holds a program marker (`__main__.py`, `cli.py` or `main.py` at a package or project root).
+        An import with neither is no CLI: it makes no surface. The files that import are the evidence; the project's other CLI entry names it."""
+        declared = {path for (surface, framework, path) in entries if surface == "cli" and framework == "python-scripts"}
+        marked = {rel or "." for rel, name in self.markers if self._is_program_dir(rel, name)}
         for rel, file in self.argparse:
-            e = entries.setdefault(("cli", "argparse", self._project_of(rel or ".")), {"evidence": set(), "ids": {}})
-            e["evidence"].add((file, "py:import-argparse"))
+            project = self._project_of(rel or ".")
+            if project in declared or (rel or ".") in marked:
+                e = entries.setdefault(("cli", "argparse", project), {"evidence": set(), "ids": {}})
+                e["evidence"].add((file, "py:import-argparse"))
         for (surface, framework, path), e in entries.items():
             if framework == "argparse" and "cli" not in e["ids"]:
                 for (other_surface, _, other_path), other in sorted(entries.items()):
@@ -467,10 +488,11 @@ def _python(c: _Collector, rel: str, texts: Dict[str, Optional[str]]) -> None:
     others = [texts[n] or "" for n in ("setup.cfg", "setup.py") if texts.get(n)]
     script = _script_name(texts.get("pyproject.toml"), others)
     scripts_file = None
-    if script or any("console_scripts" in t for t in others) or "[project.scripts]" in (texts.get("pyproject.toml") or ""):
+    scripts_headers = ("[project.scripts]", "[tool.poetry.scripts]")
+    if script or any("console_scripts" in t for t in others) or any(h in (texts.get("pyproject.toml") or "") for h in scripts_headers):
         for n in ("pyproject.toml", "setup.cfg", "setup.py"):
             t = texts.get(n)
-            if t and ("[project.scripts]" in t or "console_scripts" in t):
+            if t and (any(h in t for h in scripts_headers) or "console_scripts" in t):
                 scripts_file = n
                 break
     if scripts_file:
@@ -633,9 +655,14 @@ def _analyze_dir(c: _Collector, rel: str, base: str, names: Dict[str, "os.DirEnt
     if any(texts.get(n) for n in texts if n.startswith("requirements") or n in PY_WORD_FILES):
         c.py_roots.add(rel or ".")
         _python(c, rel, {n: t for n, t in texts.items() if n.startswith("requirements") or n in PY_WORD_FILES})
-    if len(c.argparse) < MAX_IMPORT_HITS and not NOT_PRODUCT_DIRS.intersection(rel.split("/")):
+    if "__init__.py" in names:
+        c.pkg_dirs.add(rel or ".")
+    parts = rel.split("/")
+    if not NOT_PRODUCT_DIRS.intersection(parts) and not any(part.startswith("bench") for part in parts):
         for name in sorted(names):
-            if name.endswith(".py") and len(c.argparse) < MAX_IMPORT_HITS:
+            if name in MARKER_FILES and len(c.markers) < MAX_IMPORT_HITS:
+                c.markers.append((rel, name))
+            if (name.endswith(".py") and name not in NOT_PRODUCT_FILES and len(c.argparse) < MAX_IMPORT_HITS):
                 head = _read_head(os.path.join(base, name), IMPORT_BYTES)
                 if head and "argparse" in head and any(_ARGPARSE_RE.match(line) for line in _lines(head)):
                     c.argparse.append((rel, _join(rel, name)))

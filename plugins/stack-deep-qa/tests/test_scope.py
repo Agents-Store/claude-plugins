@@ -503,7 +503,7 @@ class LaunchSpec(unittest.TestCase):                                            
 
     def test_run_must_be_plain_strings_with_no_shell_as_the_first_word(self):
         for run in (["sh", "-c", "x"], ["bash"], ["/bin/bash", "script"], ["/usr/bin/ENV", "bash"], ["env", "-i", "zsh"], ["sudo", "sh"],
-                    ["C:\\tools\\cmd.exe"], ["acme", "-c", "x"], ["python3", "-c", "print(1)"], ["acme", "a", "-c"],
+                    ["C:\\tools\\cmd.exe"],
                     ["a" * 257], ["x"] * 33, [], "acme --stdio", ["acme", 8080], ["acme", True], ["acme", None], ["acme", ["b"]],
                     ["acme", "a\x00b"], ["acme", "a\nb"], ["acme", "a\rb"], ["acme", "a\x1bb"], ["acme", "a\u202eb"], ["acme", "a\u200bb"],
                     [""], ["-x"], ["--stdio"], ["acme", "CHANGE-ME"], ["acme-CHANGE-ME-x"]):
@@ -515,11 +515,29 @@ class LaunchSpec(unittest.TestCase):                                            
                 self.refused(run=[shell], service="s")
                 self.refused(run=["/usr/bin/" + shell, "x"], service="s")
         self.assertIn("a shell", self.refused(run=["bash"], service="s"))
-        self.assertIn("-c", self.refused(run=["acme", "-c", "x"], service="s"))
+        for run in (["python3", "-c", "print(1)"], ["python3", "-cprint(1)"], ["python", "-ic", "1"], ["python3", "-Ic", "1"], ["python3", "-W", "ignore", "-c", "1"],
+                    ["python3", "-m", "pty"], ["python3", "-mpty"], ["busybox"], ["busybox", "sh"],
+                    ["node", "-e", "1"], ["node", "--eval=1"], ["node", "--eval", "1"], ["node", "-pe", "1"], ["node", "-p", "1"], ["node", "-c", "x.js"],
+                    ["nodejs", "-e", "1"], ["bun", "-e", "1"], ["perl", "-e", "1"], ["perl", "-E", "1"], ["perl", "-le", "1"], ["ruby", "-e", "1"],
+                    ["php", "-r", "1"], ["lua", "-e", "1"], ["deno", "eval", "1"], ["Rscript", "-e", "1"], ["osascript", "-e", "1"], ["awk", "-e", "1"],
+                    ["node", "--command=1"], ["env", "node", "-e", "1"], ["sudo", "python3", "-c", "x"], ["env", "-i", "FOO=1", "perl", "-e", "1"],
+                    ["nice", "-n", "5", "ruby", "-e", "1"], ["env", "-S", "node -e 1"], ["/usr/bin/PERL", "-e", "1"]):
+            with self.subTest(code_string=run):
+                self.assertTrue(self.refused(run=run, service="s"))
+        self.assertIn("command string", self.refused(run=["node", "-e", "1"], service="s"))
+        self.assertIn("pty", self.refused(run=["python3", "-m", "pty"], service="s"))
+        for run in (["server", "-c", "cfg.yml"], ["acme", "-c", "x"], ["acme", "a", "-c"], ["acme", "-e", "x", "-r", "y", "-p", "1"], ["acme", "--eval", "x"], ["acme", "--command=x"],
+                    ["python3", "server.py", "-c", "cfg"], ["python3", "-m", "acme", "-c", "cfg"], ["python3", "-E", "server.py"], ["python3", "-W", "ignore", "server.py"],
+                    ["python3", "-m", "acme.server"], ["node", "server.js", "-e", "x"], ["node", "--max-old-space-size=4096", "server.js"], ["node", "dist/eval.js"],
+                    ["perl", "-Mcarp", "x.pl"], ["perl", "x.pl", "-e", "1"], ["ruby", "serve.rb", "-r", "x"], ["deno", "run", "x.ts"], ["php", "-S", "x"],
+                    ["env", "server", "-c", "a"], ["sudo", "-u", "qa", "server", "-c", "a"], ["python3", "-I", "x.py"], ["awk", "-f", "prog.awk"],
+                    ["server", "--lang", "node", "-e", "x"], ["acme", "--interpreter", "python3", "-c", "x"], ["acme", "bash", "-c", "x"]):   # an interpreter's name as an argument is no interpreter
+            with self.subTest(allowed=run):
+                self.assertEqual(self.target(run=run, service="s").run, tuple(run))
         boundary = self.target(run=["a" * 256] + ["x"] * 31, service="s")        # 32 words of 256 characters are the limits, and they pass
         self.assertEqual((len(boundary.run), len(boundary.run[0])), (32, 256))
-        for run in (["acme", "--name", "a b"], ["acme", "--port", "8080"], ["acme", "--flag="], ["acme", ""], ["./bin/acme"], ["node", "-e"],
-                    ["acme", "-C", "dir"], ["acme", "--command", "x"], ["shellcheck", "x.sh"], ["bashful"], ["python3", "-m", "acme"]):
+        for run in (["acme", "--name", "a b"], ["acme", "--port", "8080"], ["acme", "--flag="], ["acme", ""], ["./bin/acme"],
+                    ["acme", "-C", "dir"], ["shellcheck", "x.sh"], ["bashful"], ["python3", "-m", "acme"]):
             with self.subTest(ok=run):
                 self.assertEqual(self.target(run=run, service="s").run, tuple(run))
         self.assertEqual(self.target(run=["acme", "${NOT_EXPANDED}"], service="s").run, ("acme", "${NOT_EXPANDED}"))   # run is data: no ${VAR} expansion
@@ -609,9 +627,10 @@ class LaunchSpec(unittest.TestCase):                                            
 
     def test_validate_match_names_for_mcp_and_cli(self):
         for kind in ("mcp", "cli"):
-            for ok in ("acme", "acme-mcp", "A.b_c-1", "a" * 64, "9", ".hidden", "_x"):
+            for ok in ("acme", "acme-mcp", "A.b_c-1", "a" * 64, "9", "_x", "a.", "a-"):
                 self.assertIsNone(validate_match(kind, ok), (kind, ok))
-            for bad in ("", "a/b", "../x", "/abs", ".", "..", "a b", "a" * 65, "a\\b", "a:b", "@scope/pkg", "a\x00", "a\n", "naïve", "a;b", "a$b", "-"[:0] + "a*"):
+            for bad in ("", "a/b", "../x", "/abs", ".", "..", "a b", "a" * 65, "a\\b", "a:b", "@scope/pkg", "a\x00", "a\n", "naïve", "a;b", "a$b", "a*",
+                        "-x", "--x", "-", ".hidden", ".x"):               # a name goes into argv, labels and paths: it never starts with `-` or `.`
                 self.assertIsNotNone(validate_match(kind, bad), (kind, bad))
         text = scope_yaml.dumps({"version": 1, "targets": [{"id": "t", "kind": "cli", "match": "a/b", "env": "local", "classes": ["observe"]}]})
         s = parse_scope(text, {})

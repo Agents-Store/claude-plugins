@@ -496,36 +496,87 @@ class Plan5Surfaces(unittest.TestCase):                                         
         r = detect(make_project(self, {"setup.cfg": "[metadata]\nname = shop-mcp\n[options]\ninstall_requires =\n    fastmcp\n"}))
         self.assertEqual(entry(r, "mcp", "mcp-python")["ids"], {"mcp": "shop-mcp"})
 
+    def argparse_paths(self, files):
+        r = detect(make_project(self, files))
+        return sorted((s["path"], [e["file"] for e in s["evidence"]]) for s in r["surfaces"] if s["framework"] == "argparse")
+
     def test_argcomplete_and_argparse_are_found_and_attributed_to_their_project(self):       # ruling PF-30
-        r = detect(make_project(self, {
+        files = {
             "pyproject.toml": '[project]\nname = "acme"\ndependencies = ["argcomplete"]\n[project.scripts]\nacme-cli = "acme.main:run"\n',
             "src/acme/main.py": '"""The CLI."""\nimport os\nimport argparse\n',
             "src/acme/other.py": "from argparse import ArgumentParser\n",
             "src/acme/third.py": "import sys, argparse\n",                                    # a list of imports is not read
             "src/acme/plain.py": "import os\n# import argparse\nx = 'import argparse'\n",
-            "src/acme/lookalike.py": "import argparse_ext\nimport argparsex\n",
+            "src/acme/lookalike.py": "import argparse_ext\nimport argparse2\n",
             "tests/test_main.py": "import argparse\n",
             "docs/conf.py": "import argparse\n",
+            "scripts/run.py": "import argparse\n",
             "api/pyproject.toml": '[project]\nname = "api"\ndependencies = ["fastapi"]\n',
-            "api/tool.py": "import argparse as ap\n",
-            "scripts/run.py": "import argparse\n"}))
-        argp = [s for s in r["surfaces"] if s["framework"] == "argparse"]
-        self.assertEqual(sorted((s["path"], [e["file"] for e in s["evidence"]]) for s in argp),
-                         [(".", ["scripts/run.py", "src/acme/main.py", "src/acme/other.py"]), ("api", ["api/tool.py"])])
-        self.assertTrue(all(e["signal"] == "py:import-argparse" for s in argp for e in s["evidence"]))
+            "api/tool.py": "import argparse as ap\n"}
+        r = detect(make_project(self, files))
+        self.assertEqual(self.argparse_paths(files), [(".", ["src/acme/main.py", "src/acme/other.py"])])      # `api` declares nothing: no surface
+        self.assertTrue(all(e["signal"] == "py:import-argparse" for s in r["surfaces"] if s["framework"] == "argparse" for e in s["evidence"]))
         self.assertEqual(entry(r, "cli", "argparse", ".")["ids"], {"cli": "acme-cli"})         # the project's own script names it
-        self.assertEqual(entry(r, "cli", "argparse", "api")["ids"], {})
         self.assertEqual(entry(r, "cli", "argcomplete", ".")["evidence"], [{"file": "pyproject.toml", "signal": "py:argcomplete"}])
         self.assertEqual(entry(r, "cli", "argcomplete", ".")["ids"], {"cli": "acme-cli"})
         self.assertNotIn("cli", {s["surface"] for s in detect(make_project(self, {"x.py": "print(1)\n", "a/b.py": "import os\n"}))["surfaces"]})
-        lone = detect(make_project(self, {"tool.py": "import argparse\n"}))
-        self.assertEqual([(s["surface"], s["framework"], s["path"]) for s in lone["surfaces"]], [("cli", "argparse", ".")])
+
+    def test_an_argparse_import_without_a_declared_program_makes_no_surface(self):
+        """The shape of a Flask project: helper scripts import argparse, nothing declares a CLI."""
+        flask = {"requirements.txt": "flask\n", "app/__init__.py": "", "app/views.py": "import argparse\n", "app/main_helpers.py": "import argparse\n",
+                 "scripts/seed.py": "import argparse\n", "script/s.py": "import argparse\n", "tools/gen.py": "import argparse\n",
+                 "migrations/m.py": "import argparse\n", "setup.py": "import argparse\n", "manage.py": "import argparse\n",
+                 "conftest.py": "import argparse\n", "noxfile.py": "import argparse\n", "bench/b.py": "import argparse\n",
+                 "benchmarks/b.py": "import argparse\n", "third_party/x.py": "import argparse\n", "docs/conf.py": "import argparse\n",
+                 "main.py": "import os\n", "utils/gen.py": "import argparse\n"}      # main.py is at the root, the import is in another folder
+        self.assertEqual(triples(detect(make_project(self, flask))), {("api", "flask", ".")})
+        self.assertEqual(self.argparse_paths({"tool.py": "import argparse\n"}), [])
+        self.assertEqual(detect(make_project(self, {"tool.py": "import argparse\n"}))["surfaces"], [])
+
+    def test_each_corroboration_gives_an_argparse_surface(self):
+        imports = "import argparse\n"
+        cases = {
+            "project.scripts": {"pyproject.toml": '[project]\nname = "a"\n[project.scripts]\na = "a.m:main"\n', "a/x.py": imports},
+            "poetry scripts": {"pyproject.toml": '[tool.poetry]\nname = "a"\n[tool.poetry.scripts]\na = "a.m:main"\n', "a/x.py": imports},
+            "setup.cfg console_scripts": {"setup.cfg": "[options.entry_points]\nconsole_scripts =\n    a = a.m:main\n", "a/x.py": imports},
+            "package __main__.py": {"a/__init__.py": "", "a/__main__.py": "from .x import main\n", "a/x.py": imports},
+            "package cli.py": {"a/__init__.py": "", "a/cli.py": imports},
+            "package main.py under src": {"src/a/__init__.py": "", "src/a/main.py": imports},
+            "root main.py": {"main.py": imports},
+            "root cli.py": {"cli.py": imports},
+            "root __main__.py": {"__main__.py": imports},
+        }
+        for name, files in cases.items():
+            with self.subTest(name):
+                got = self.argparse_paths(files)
+                self.assertEqual(len(got), 1, got)
+                self.assertEqual(got[0][0], ".")
+        poetry = detect(make_project(self, cases["poetry scripts"]))
+        self.assertEqual(entry(poetry, "cli", "python-scripts")["ids"], {"cli": "a"})            # the poetry script names the CLI
+        for name, files in {
+            "no __init__ in the package folder": {"a/main.py": imports},
+            "a nested package": {"a/__init__.py": "", "a/sub/__init__.py": "", "a/sub/main.py": imports},
+            "marker in another folder": {"a/__init__.py": "", "a/main.py": "import os\n", "a/sub/x.py": imports},
+            "a marker without the import": {"main.py": "import os\n", "other.py": "import sys\n"},
+            "a marker name that is not one": {"a/__init__.py": "", "a/mainx.py": imports, "a/app.py": imports}}.items():
+            with self.subTest(name):
+                self.assertEqual(self.argparse_paths(files), [], name)
+
+    def test_an_excluded_folder_or_file_gives_no_argparse_surface_even_when_the_project_declares_a_program(self):
+        declared = {"pyproject.toml": '[project]\nname = "a"\n[project.scripts]\na = "a.m:main"\n'}
+        for path in ("scripts/run.py", "script/run.py", "tools/gen.py", "bench/b.py", "benchmarks/b.py", "bench_x/b.py", "migrations/m.py", "third_party/x.py",
+                     "site-packages/x.py", ".tox/x.py", ".nox/x.py", "a/tests/t.py", "tests/t.py", "docs/conf.py", "examples/e.py", "setup.py", "conftest.py",
+                     "noxfile.py", "manage.py", "a/manage.py", "a/scripts/x.py"):
+            with self.subTest(path):
+                self.assertEqual(self.argparse_paths({**declared, path: "import argparse\n"}), [], path)
+        self.assertEqual(self.argparse_paths({**declared, "a/real.py": "import argparse\n"}), [(".", ["a/real.py"])])       # the same project, a product folder: found
+        self.assertEqual(self.argparse_paths({"scripts/main.py": "import argparse\n", "main.py": "import os\n"}), [])         # a marker inside an excluded folder marks nothing
 
     def test_an_import_after_the_first_16_kib_is_not_looked_for(self):
         late = "x = 1\n" * 4000 + "import argparse\n"
         self.assertGreater(len(late), detect_mod.IMPORT_BYTES)
-        self.assertEqual(detect(make_project(self, {"tool.py": late}))["surfaces"], [])
-        self.assertEqual(len(detect(make_project(self, {"tool.py": "# " + "x" * 8000 + "\nimport argparse\n"}))["surfaces"]), 1)
+        self.assertEqual(detect(make_project(self, {"main.py": late}))["surfaces"], [])
+        self.assertEqual(len(detect(make_project(self, {"main.py": "# " + "x" * 8000 + "\nimport argparse\n"}))["surfaces"]), 1)
 
     def test_every_cli_framework_detect_can_name_has_a_discovery_mode(self):                  # ruling PF-30: click and typer are help-only
         frameworks = {framework for table in (detect_mod.NPM_SIGNALS, detect_mod.PY_SIGNALS, detect_mod.GO_SIGNALS, detect_mod.CARGO_SIGNALS)

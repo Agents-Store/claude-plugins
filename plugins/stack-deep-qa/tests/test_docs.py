@@ -840,7 +840,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         for key in ("run", "service", "binary", "transport", "port", "path"):
             self.assertRegex(text, r"\| `%s` \| `(?:mcp|cli|mcp` and `cli)` " % key, key)
         for needle in ("`CHANGE-ME` is the draft's placeholder", "a drafted scope stays unconfirmed until the human replaces every one", "never a shell line",
-                       "no word is `-c`", "no link on the way", "The guard reads the scope with the project root", "default `/mcp`", "## Starting an MCP server or a CLI"):
+                       "no command string goes to a shell or an interpreter", "Known gaps, which this check does not close", "`tmux new sh`", "starts with a letter, a digit or an underscore", "no link on the way", "The guard reads the scope with the project root", "default `/mcp`", "## Starting an MCP server or a CLI"):
             self.has(text, needle)
         pipeline = flat(PLUGIN / "skills/deep-qa/references/pipeline.md")
         for needle in ("`ids.mcp`", "`detect.CLI_DISCOVERY`", "click, typer, argparse, commander and yargs are read from `--help` only"):
