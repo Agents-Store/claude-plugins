@@ -48,7 +48,10 @@ from `sandbox.py ports`). One run keeps its API files in `.deep-qa/runs/<run>/ap
 ## Order of work
 
 1. **Spec.** Use the app's own OpenAPI file, or the path where the app serves it (`--spec-path`). Without one, build a
-   draft from a HAR the web exploration recorded: see [no-spec](references/no-spec.md).
+   draft from a HAR the web exploration recorded: see [no-spec](references/no-spec.md). A mobile app's own API is the same: on Android
+   `traffic_cmd.py capture` records what the app sends through a proxy that lets only the scope's `backends` through, and `traffic_cmd.py openapi` draws the draft
+   from it and puts its operations into the app model, so the role matrix and the other tools take it as a spec ([mobile-qa](../mobile-qa/SKILL.md)). Say in the
+   report that the spec was derived from traffic. There is no capture on iOS yet.
 2. **Sandbox and tools.** The sandbox is up (or, for a staging host, the scope covers it and the guard has its ownership proof),
    the scope covers the URL, the roles have tokens. Install each tool after the human agreed:
 

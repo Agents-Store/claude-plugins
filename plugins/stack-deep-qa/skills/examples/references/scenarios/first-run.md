@@ -115,8 +115,8 @@ Checks
 
 Capabilities
   web              ok           [-] node: node 24; the Compose sandbox needs docker and compose, exploring a running target does not (skill installed)
-  android          unavailable  [-] no emulator backend: local needs KVM, Java 17+; or set DEEP_QA_KVM_SSH or the Scaleway keys (skill not installed)
-  ios              limited      [static] iOS: static analysis only (skill not installed)
+  android          unavailable  [-] no emulator backend: local needs KVM, Java 17+; or set DEEP_QA_KVM_SSH or the Scaleway keys (skill installed)
+  ios              limited      [static] iOS: static analysis only (skill installed)
   api              unavailable  [-] docker: an engine is needed, Schemathesis, CATS and Hurl run in containers (skill installed)
   mcp              ok           [-] node: node 24 (skill not installed)
   cli              limited      [-] no Docker (skill not installed)
@@ -125,10 +125,10 @@ Capabilities
   security-dynamic unavailable  [-] docker: an engine is needed, every dynamic scanner runs in a container (skill installed)
 ```
 
-The web, API and static security skills are part of this version; the mobile, bot, MCP and CLI skills are not.
+The web, API, security and mobile skills are part of this version; the bot, MCP and CLI skills are not.
 The agent tells the human: "The API tools and the code scanners run in containers, and the sandbox for the project's
 Compose app needs Docker too, which is not installed here; the web surface can still explore an app that is already running. Android cannot run (no KVM and no
-Java), iOS could only be analysed statically, and the bot has no skill in this version. The pinned tools
+Java, and no Scaleway keys to rent a machine), iOS could only be analysed statically and has no Mac, and the bot has no skill in this version. The pinned tools
 (`web-node`, `playwright-chromium` and the rest) are not installed either; I will download them only after your
 yes, and I will not install an Android SDK or emulator images at all without it."
 
@@ -163,8 +163,8 @@ $ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger append --
 }
 ```
 
-Nothing can run on this machine, so each task is set to skipped with its own reason. The web and security
-surfaces have skills but lack Docker; the other three have no skill in this version:
+Nothing can run on this machine, so each task is set to skipped with its own reason. The web, security, android and ios
+surfaces have skills but lack Docker, a device or a machine to rent; the bot has no skill in this version:
 
 ```console
 $ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task t01 --status skipped --reason "no Docker engine: the sandbox needs one"
@@ -176,11 +176,11 @@ $ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task t0
   "reason": "no Docker engine: the sandbox needs one",
   "updated_at": "2026-12-03T12:00:30Z"
 }
-$ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task t02 --status skipped --reason "no surface skill in this version"
+$ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task t02 --status skipped --reason "no device: no KVM, no host and no Scaleway keys"
 $ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task t05 --status skipped --reason "docker: engine needed for the scanners"
 ```
 
-Tasks `t03` and `t04` are set like `t02`. The run never reaches the scope confirmation, the sandbox or the
+Task `t03` is set like `t02` (`no device: no Mac and no machine to rent`) and `t04`, the bot, with the reason `no surface skill in this version`. The run never reaches the scope confirmation, the sandbox or the
 agents: those steps start once the doctor has no blocker for a surface. For the whole sequence on a machine
 that has Docker, see [web-and-api-run](web-and-api-run.md).
 
@@ -209,8 +209,8 @@ Confirmed: none. Observations: 0. Checked: none. Not done: web, android, ios, te
 | Surface | Detected | Capability | Status | Reason |
 |---|---|---|---|---|
 | web | yes | ok | skipped | no Docker engine: the sandbox needs one |
-| android | yes | unavailable | skipped | no surface skill in this version |
-| ios | yes | limited | skipped | no surface skill in this version |
+| android | yes | unavailable | skipped | no device: no KVM, no host and no Scaleway keys |
+| ios | yes | limited | skipped | no device: no Mac and no machine to rent |
 | api | no | ok | not run | not detected |
 | mcp | no | ok | not run | not detected |
 | cli | no | limited | not run | not detected |

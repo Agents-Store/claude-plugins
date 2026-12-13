@@ -109,6 +109,20 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/static_import.py" --root "$ROOT" candidates
 python3 "${CLAUDE_SKILL_DIR}/scripts/static_import.py" --root "$ROOT" add --run "$RUN" --decisions decisions.json
 ```
 
+## Mobile apps (static)
+
+An Android or iOS app has a static half too, and it needs no device, no target and no scope: `mobsec_cmd.py` of [mobile-qa](../mobile-qa/SKILL.md) runs mobsfscan over the source, jadx over an APK
+(its sources become a folder mobsfscan reads again) and an offline MobSF over an APK or an `.ipa`, each in a container with `--network none` or, for MobSF, on an internal network with no route out. Each tool leaves
+scrubbed evidence under `evidence/security/<tool>/`; the same `static_import.py candidates` turns it into `SEC-` candidates with oracle `sast`, and the [triager](../../agents/triager.md) rules on them with the
+steps above. What a mobile tool reports is the app's own text: a secret it found is named by rule and file, never by value, and MobSF's strings and URLs are dropped from the evidence. A signature that ends in `MASTG-TEST-nnnn` names the OWASP test of the rule. A mobile scan that did not run is a skipped
+scanner in the report, not a pass.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/mobsec_cmd.py" --root "$ROOT" mobsfscan --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/mobsec_cmd.py" --root "$ROOT" mobsf --run "$RUN" --apk app/build/outputs/apk/debug/app-debug.apk
+python3 "${CLAUDE_SKILL_DIR}/scripts/static_import.py" --root "$ROOT" candidates --run "$RUN"
+```
+
 ## Dynamic security
 
 Run it after the static half, only when a target is running and the scope lists it. The doctor's `security-dynamic` capability
@@ -197,6 +211,8 @@ walk, and only the roles that were given. Say that in the report.
 | Syft | the SBOM (evidence only, no candidates) | | a lockfile |
 | zizmor | GitHub Actions workflow weaknesses | `iac` | workflow files |
 | Betterleaks, TruffleHog | secrets in files (TruffleHog without verification) | `secrets` | nothing |
+| mobsfscan | Android and iOS source (Swift, Objective-C, Kotlin, Java, manifests, plists), with the OWASP MASTG id of a rule | `sast` | an Android or iOS surface |
+| MobSF (offline), jadx | an APK or an `.ipa` read without running it | `sast` | the built app file (`--apk`, `--ipa`) |
 
 Flags, licences and what is unverified: [scanners](references/scanners.md).
 

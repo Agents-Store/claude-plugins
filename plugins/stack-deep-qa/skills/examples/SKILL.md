@@ -5,7 +5,7 @@ description: "Worked examples of deep QA runs with stack-deep-qa, from detection
 
 # examples
 
-Three scenarios for the `deep-qa` skill and its guard, with demo data only (`Acme Corp`, `*.example.test`,
+Four scenarios for the `deep-qa` skill and its guard, with demo data only (`Acme Corp`, `*.example.test`,
 run ids such as `20261203-120000-abcd`). Outputs are abbreviated and paths are relative to the project.
 
 - [First run](references/scenarios/first-run.md): Acme Corp's shop (a Next.js site, an Expo app and a grammY
@@ -20,6 +20,10 @@ run ids such as `20261203-120000-abcd`). Outputs are abbreviated and paths are r
 - [Web and API run](references/scenarios/web-and-api-run.md): the same shop run end to end in its local sandbox:
   doctor, the scope the human confirms, the sandbox, the web and API explorers, static security, verification of
   a finding, the regression tests the human agrees to, and the report's flows, blocked origins and scanner tables.
+
+- [Mobile run](references/scenarios/mobile-run.md): the shop's Expo app on an Android emulator that the plugin rents and deletes: the app target and the
+  budget in the scope, the lease that asks for a price first, the build, the device, a Maestro flow whose failed assertion becomes a candidate, a lost device and its one re-run, the verifier's own
+  count, and the machine deleted at the end.
 
 To run the real thing, use [deep-qa](../deep-qa/SKILL.md); to look up a guard command, use
 [qa-guard](../qa-guard/SKILL.md).

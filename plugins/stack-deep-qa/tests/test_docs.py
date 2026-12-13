@@ -116,7 +116,8 @@ class Frontmatter(unittest.TestCase):
 
     FILES = sorted(PLUGIN.glob("skills/*/SKILL.md"))
 
-    def test_every_skill_is_known(self):
+    def test_every_skill_is_known_and_there_are_seven(self):
+        self.assertEqual(len(self.FILES), 7)
         self.assertEqual({p.parent.name for p in self.FILES}, {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa", "security-qa", "mobile-qa"})
         self.assertEqual({p.name for p in PLUGIN.glob("skills/*") if p.is_dir()},
                          {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa", "security-qa", "mobile-qa"})
@@ -432,7 +433,9 @@ class DynamicSecurityDocs(unittest.TestCase):                            # plan 
         self.assertNotIn("plan 3", env)
         pipeline = (self.DEEP / "references/pipeline.md").read_text(encoding="utf-8")
         environment_row = next(r for r in pipeline.splitlines() if r.startswith("| 3. Environment"))
-        self.assertIn("plan 6 adds remote Docker hosts and leased machines", environment_row)
+        self.assertIn("plan 4 adds rented machines (`lease.py`) for the Android emulator and the iOS simulator", environment_row)
+        self.assertIn("plan 6 adds remote Docker hosts", environment_row)
+        self.assertNotIn("leased machines", environment_row)
         for row in (r for r in pipeline.splitlines() if r.startswith("| 6. Execution") or r.startswith("| 7. Verification")):
             self.assertIn("plan 3", row)                                         # dynamic security is delivered by plan 3
         self.assertIn("ZAP", pipeline)
@@ -582,6 +585,178 @@ class DynamicSecurityDocs(unittest.TestCase):                            # plan 
         for needle in ("256 KiB", "decoded", "no exemption for the importers", "five importers", "exact path"):
             self.has(text, needle)
         self.assertNotIn("fixed in", text)
+
+
+MOBILE_SCRIPTS = {"device.py": device, "build_app.py": build_app, "maestro_cmd.py": maestro_cmd, "mobile_results.py": mobile_results,
+                  "monkey_cmd.py": monkey_cmd, "mobsec_cmd.py": mobsec_cmd, "traffic_cmd.py": traffic_cmd, "lease.py": lease}
+RE_CLAUSE = re.compile(r"[;|]|\.\s")
+RE_LEASE_WORD = re.compile(r"\blease|\brented machine|\bremote-kvm", re.I)
+
+
+def public_option_strings(parser) -> Iterator[str]:
+    """`option_strings` without the options of a sub-command whose help is suppressed (`lease.py bookkeep` and `deadline-sleeper` are the timer's own)."""
+    import argparse
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            hidden = {choice.dest for choice in action._choices_actions if choice.help is argparse.SUPPRESS}
+            for name, sub in action.choices.items():
+                if name not in hidden:
+                    yield from public_option_strings(sub)
+        for option in action.option_strings:
+            if option.startswith("--") and option != "--help":
+                yield option
+
+
+class MobileDocs(unittest.TestCase):                                     # plan 4, task 17
+    MOBILE = PLUGIN / "skills/mobile-qa"
+    DEEP = PLUGIN / "skills/deep-qa"
+
+    def has(self, text, needle):
+        if needle not in text:
+            self.fail("missing: %s" % needle)
+
+    def test_every_mobile_command_in_the_docs_parses(self):
+        """Each script of plan 4 has a documented command that its own parser accepts, and every option its parser defines is named somewhere."""
+        seen = {}
+        for where, number, line in documented_commands():
+            name, _rest = parse_arguments(line)
+            seen.setdefault(name, []).append((where, number, line))
+        for name, module in MOBILE_SCRIPTS.items():
+            self.assertTrue(seen.get(name), "%s has no documented command" % name)
+            for where, number, line in seen[name]:
+                self.assertTrue(parses(line), "%s:%d %s" % (where, number, line))
+        for name in ("device.py", "build_app.py", "maestro_cmd.py", "mobile_results.py", "monkey_cmd.py", "mobsec_cmd.py", "traffic_cmd.py"):
+            self.assertIn("skills/mobile-qa/SKILL.md", {where for where, _n, _l in seen[name]}, name)
+        self.assertIn("skills/deep-qa/SKILL.md", {where for where, _n, _l in seen["lease.py"]})
+        docs = " ".join(flat(path) for path in markdown_files())
+        missing = sorted({"%s %s" % (name, option) for name, module in MOBILE_SCRIPTS.items()
+                          for option in public_option_strings(module.build_parser()) if option not in docs})
+        self.assertEqual(missing, [], "options no document names")
+
+    def test_no_doc_says_leases_or_remote_kvm_wait_for_plan_6(self):
+        """Rented machines and `remote-kvm` are plan 4. The remote Docker engine and the separate scan server are still plan 6."""
+        offences = []
+        for path in markdown_files() + [PLUGIN / "README.md"]:
+            for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+                for clause in RE_CLAUSE.split(line):
+                    if "plan 6" in clause and RE_LEASE_WORD.search(clause):
+                        offences.append("%s:%d %s" % (path.relative_to(PLUGIN), number, clause.strip()[:100]))
+        self.assertEqual(offences, [])
+        self.has(flat(self.DEEP / "references/environment.md"), "`remote Docker engine: needs plan 6`")
+        self.has(flat(PLUGIN / "README.md"), "the remote Docker host and the separate scan server are plan 6")
+        self.has(flat(PLUGIN / "README.md"), "rented machines for the mobile devices are plan 4")
+        self.has(flat(self.DEEP / "references/environment.md"), "A rented machine (`lease.py`, plan 4) is not a remote engine")
+
+    def test_run_steps_are_not_renumbered(self):
+        skill = (self.DEEP / "SKILL.md").read_text(encoding="utf-8")
+        run = skill.split("## Run")[1].split("## Plan and budget")[0]
+        numbered = [int(m.group(1)) for m in re.finditer(r"^(\d+)\. \*\*", run, re.M)]
+        self.assertEqual(numbered, list(range(1, 14)))
+        extra = [m.group(1) for m in re.finditer(r"^(\d+a)\. \*\*", run, re.M)]
+        self.assertEqual(extra, ["4a", "12a"])
+        order = {m.group(1): m.start() for m in re.finditer(r"^(\d+a?)\. \*\*", run, re.M)}
+        self.assertLess(order["4"], order["4a"])
+        self.assertLess(order["4a"], order["5"])
+        self.assertLess(order["12"], order["12a"])
+        self.assertLess(order["12a"], order["13"])
+
+    def test_the_run_steps_rent_check_and_delete_every_kind_of_machine(self):          # PF-C23 and the lease steps
+        run = flat(self.DEEP / "SKILL.md").split("4a. **Machine and device.**")[1].split("5. **Sandbox.**")[0]
+        for needle in ("lease.py\" sweep", "this only reads", "`elastic-metal`", "`namespace-macos`", "`apple-silicon`", "`--duration`", "`NSC_TOKEN_FILE`",
+                       "`nsc login`", "`deletable_at`", "Apple's 24 hour minimum", "prints the price and exits 3", "the owner's budget applies", "`lease_budget_eur`",
+                       "only after their yes", "`prepare`", "deletes the machine when it fails", "one device at a time"):
+            self.has(run, needle)
+        self.assertLess(run.index("sweep"), run.index("create"))                    # a forgotten machine is found before anything new is rented
+        end = flat(self.DEEP / "SKILL.md").split("12a. **Device down, machines deleted.**")[1].split("13. **End.**")[0]
+        for needle in ("device.py\" down", "lease.py\" delete --lease", "lease.py\" sweep", "--kind namespace-macos", "expects nothing left", "never deletes a machine",
+                       "`deletable_at`", "`scheduled`", "`RUNNING`", "on every path of the run"):
+            self.has(end, needle)
+        self.has(flat(self.DEEP / "SKILL.md"), "`leases_remote`")
+
+    def test_the_surfaces_section_no_longer_skips_android_and_ios_for_lack_of_a_skill(self):
+        text = flat(self.DEEP / "SKILL.md")
+        self.assertNotIn("(`android`, `ios`, `mcp`, `cli`, `telegram`)", text)
+        self.has(text, "(`mcp`, `cli`, `telegram`)")
+        self.has(text, "the mobile pair `android` and `ios`")
+        self.has(text, "An `android` or `ios` task that cannot get a device is skipped")
+        self.has(text, "(step 12 of [Run](#run)), bring the device down and delete the leases (step 12a)")
+
+    def test_the_mobile_skill_states_what_the_live_runs_settled(self):
+        text = flat(self.MOBILE / "SKILL.md")
+        for needle in ("**An Expo or React Native simulator build is Release**", "No script URL provided", "Maestro over bare ssh with no GUI session works",
+                       "A Namespace gateway refuses port forwarding", "through the Mac's own sshd", "a custom-scheme `openLink` is not allowed on iOS",
+                       "Monkey | yes | **no**, Android only", "Traffic capture and the API draft | yes | **no**, Android only",
+                       "`android:/ui.Login`", "android:/<class relative to the package>"):
+            self.has(text, needle)
+        ios = flat(self.MOBILE / "references/ios-mac.md")
+        for needle in ("**the gateway refuses port forwarding**", "## Current limits", "**Monkey is Android only.**", "**The traffic capture is Android only.**",
+                       "**A custom-scheme deep link is refused in an iOS flow.**", "**observed on 2026-12-12, not a rule:**", "SDK 58", "SDK 54"):
+            self.has(ios, needle)
+        self.assertNotIn("the iOS run uses SDK 54", ios)
+
+    def test_a_device_lost_run_is_run_once_more_and_a_second_loss_is_infrastructure(self):
+        text = flat(self.MOBILE / "SKILL.md")
+        for needle in ("`device-lost`", "does not run the flow again", "run the flow **once more** through the guard",
+                       "A second loss of the same flow in a row is an infrastructure problem", "never as a finding about the app"):
+            self.has(text, needle)
+        self.has(flat(self.MOBILE / "references/maestro.md"), "a second loss of the same flow in a row")
+        self.assertNotIn("Task 17 carries", flat(self.MOBILE / "references/maestro.md"))
+        for agent in ("explorer", "verifier"):
+            self.has(flat(AGENTS / (agent + ".md")), "device-lost")
+
+    def test_activity_nodes_are_spelled_relative_to_the_package_everywhere(self):
+        for path in markdown_files() + [PLUGIN / "skills/examples/references/scenarios/mobile-run.md"]:
+            for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+                for node in re.findall(r"android:/([A-Za-z0-9_.$#]+)", line):
+                    self.assertFalse(node.startswith("com.") or node.startswith("."), "%s:%d %s" % (path.relative_to(PLUGIN), number, line.strip()[:100]))
+        self.has(flat(self.DEEP / "references/app-model.md"), "`android:/<class relative to the package>`")
+        scenario = flat(PLUGIN / "skills/examples/references/scenarios/mobile-run.md")
+        for needle in ("`android:/ui.Login`", "the class of an activity, written relative to the package", "lease.py\" sweep", "`device-lost`", "the verifier counts that itself"):
+            self.has(scenario, needle)
+
+    def test_the_other_surfaces_name_what_the_mobile_one_gives_them(self):
+        security = (PLUGIN / "skills/security-qa/SKILL.md").read_text(encoding="utf-8")
+        self.has(security, "## Mobile apps (static)")
+        for needle in ("mobsec_cmd.py", "`SEC-` candidates with oracle `sast`", "MASTG-TEST-nnnn", "--network none", "MobSF"):
+            self.has(flat(PLUGIN / "skills/security-qa/SKILL.md"), needle)
+        api = flat(PLUGIN / "skills/api-qa/SKILL.md")
+        for needle in ("traffic_cmd.py capture", "traffic_cmd.py openapi", "the role matrix and the other tools take it as a spec", "derived from traffic", "no capture on iOS yet"):
+            self.has(api, needle)
+        guard = flat(PLUGIN / "skills/qa-guard/SKILL.md")
+        for needle in ("## Mobile apps", "`app:<package>`", "`--surface android`", "`xcrun simctl`", "`nsc ssh <instance> <command>`", "before `lease.py create --yes`"):
+            self.has(guard, needle)
+
+    def test_the_examples_skill_lists_the_mobile_scenario(self):
+        skill = flat(PLUGIN / "skills/examples/SKILL.md")
+        self.has(skill, "Four scenarios")
+        self.has(skill, "references/scenarios/mobile-run.md")
+        self.assertTrue((PLUGIN / "skills/examples/references/scenarios/mobile-run.md").is_file())
+        first = flat(PLUGIN / "skills/examples/references/scenarios/first-run.md")
+        self.assertNotIn("the mobile, bot, MCP and CLI skills are not", first)
+        self.has(first, "no device: no KVM, no host and no Scaleway keys")
+
+    def test_mobile_evals_have_enough_triggers_and_two_russian_true_cases(self):
+        triggers = json.loads((self.MOBILE / "evals/triggers.json").read_text(encoding="utf-8"))
+        true = [q for q in triggers if q["should_trigger"]]
+        false = [q for q in triggers if not q["should_trigger"]]
+        self.assertGreaterEqual(len(true), 8)
+        self.assertGreaterEqual(len(false), 8)
+        cyrillic = re.compile("[А-Яа-яЁё]")
+        self.assertGreaterEqual(sum(1 for q in true if cyrillic.search(q["query"])), 2)
+        covered = " ".join(q["query"].lower() for q in true)
+        for word in ("android", "ios", "emulator", "monkey", "traffic", "mobsf"):
+            self.assertIn(word, covered, word)
+        quality = json.loads((self.MOBILE / "evals/evals.json").read_text(encoding="utf-8"))
+        self.assertEqual(quality["skill_name"], "mobile-qa")
+        ids = [e["id"] for e in quality["evals"]]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertGreaterEqual(len(ids), 6)
+        for needed in ("second-device-loss-is-infrastructure", "ios-has-no-monkey-and-no-traffic-capture", "expo-simulator-build-is-release",
+                       "a-lease-needs-the-price-and-a-yes"):
+            self.assertIn(needed, ids)
+        for case in quality["evals"]:
+            self.assertGreaterEqual(len(case["expectations"]), 2, case["id"])
+            self.assertFalse(cyrillic.search(json.dumps(case, ensure_ascii=False)), case["id"])          # Russian only as a quoted trigger phrase
 
 
 if __name__ == "__main__":

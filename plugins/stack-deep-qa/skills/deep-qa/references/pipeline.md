@@ -12,7 +12,7 @@ read the code or run locally without network (steps 1 and the static part of 4) 
 |---|---|---|---|
 | 1. Detect surfaces | manifests, dependency files, compose files | `cache/surfaces.json` | plan 1 (`detect.py`) |
 | 2. Scope | `cache/surfaces.json` | `scope.draft.yml`, then `scope.yml` by the human | plan 1 (draft, guard) |
-| 3. Environment | `scope.yml` | nothing in the project; an ephemeral test environment | plan 2 (local compose project or the URL the human gives); plan 3 adds the scanner networks and the egress proxy for a staging host; plan 6 adds remote Docker hosts and leased machines |
+| 3. Environment | `scope.yml` | nothing in the project; an ephemeral test environment | plan 2 (local compose project or the URL the human gives); plan 3 adds the scanner networks and the egress proxy for a staging host; plan 4 adds rented machines (`lease.py`) for the Android emulator and the iOS simulator; plan 6 adds remote Docker hosts |
 | 4. App model | code, schemas, the live interface | `app-model.json` | plan 2 (schema); later plans add surfaces |
 | 5. Flows | `app-model.json`, `scope.yml` roles | flows in the plan and in the model | plan 2 for web and API; plan 4 mobile; plan 5 MCP, CLI, Telegram |
 | 6. Execution | flows, `scope.yml` | `evidence/`, ledger entries, `junit/` | the surface skills, same plans as step 5; plan 3 adds the dynamic scanners (ZAP, Nuclei) and the role matrix |

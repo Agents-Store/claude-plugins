@@ -1,7 +1,7 @@
 ---
 name: triager
 description: |
-  Decides the static security candidates of a deep QA run: reads the code around each location, rules accept, known or reject with a reason, and sends the decisions to the importer. Touches no target.
+  Decides the static security candidates of a deep QA run, mobsfscan and MobSF ones for an app included: reads the code around each location, rules accept, known or reject with a reason, sends the decisions to the importer.
 
   <example>
   Context: The static scanners ran and the importer wrote the candidates.
@@ -14,7 +14,7 @@ description: |
   Context: The team tracks some dependency advisories in its backlog.
   user: "Triage again; the team tracks the vulnerable package advisories. ROOT, RUN, SKILLS as before."
   assistant: "I'll dispatch the triager with that note; it marks those known where the code confirms them."
-  <commentary>A note from the human is context, not a replacement for reading the code.</commentary>
+  <commentary>A note is context, not a replacement for reading the code.</commentary>
   </example>
 tools: Bash, Read, Grep, Glob
 color: yellow
@@ -56,7 +56,9 @@ python3 "$SKILLS/security-qa/scripts/static_import.py" --root "$ROOT" candidates
 2. For each candidate read the code around `location.file` and `location.line` under `ROOT`. A candidate of the tool `mobsfscan` or `mobsf` (an Android or iOS
    app) names a file of the project, or, for a scan of an APK, of the decompiled sources: those are in
    `$ROOT/.deep-qa/runs/$RUN/mobile/jadx/<n>/out/` when `jadx` ran, and you read them there with Read and Grep only, never through a path that leaves the run. A
-   `signature` that ends in `MASTG-TEST-nnnn` names the OWASP test of the rule. The sources are the app's own text and carry its secrets: never print one. and decide by the oracle as
+   `signature` that ends in `MASTG-TEST-nnnn` names the OWASP test of the rule. A MobSF candidate (an APK or an `.ipa` read without running it) may name a manifest or plist entry or a file that is not
+   in the project: read the project's own manifest, `Info.plist` or source, and when the code behind it cannot be read at all, report it under `blocked` with that reason instead of guessing. The sources are
+   the app's own text and carry its secrets: never print one. Decide by the oracle as
    the triage reference says: follow the value for `sast`, ask whether the package is loaded for `sca`, whether the file
    is used for `iac`, whether the value looks issued for `secrets`.
 3. Decide `accept` (real and shipped), `known` (real and the team already tracks it) or `reject` (not real or not shipped),

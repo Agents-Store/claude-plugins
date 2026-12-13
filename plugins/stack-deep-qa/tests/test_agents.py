@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import pathlib
 import re
 
 from helpers import *  # noqa: F401,F403
@@ -219,6 +220,63 @@ class Agents(unittest.TestCase):
         self.assertNotIn("DAST-", text)
         self.assertNotIn("dast_cmd.py", text)
         self.assertNotIn("zap_cmd.py", text)
+
+
+    def test_the_explorer_takes_a_device_surface_and_never_rents_or_builds(self):                 # plan 4, task 17
+        text = " ".join(body_of("explorer").split())
+        for needle in ("`android` or `ios`", "`DEVICE`", "`BACKEND`", "`APP_ID`", "`APK`", "`mobile-qa` skill", "you rent nothing, build nothing",
+                       "never run `lease.py` or `device.py up` or `down`", "`MOB-` candidate", "never healed", "Android only", "`device-lost`",
+                       "`android:/<class relative to the package>`", "never call `adb`, `xcrun`, `ssh` or `maestro` by hand"):
+            self.assertIn(needle, text, needle)
+        for script in ("device.py", "maestro_cmd.py", "monkey_cmd.py", "traffic_cmd.py", "mobsec_cmd.py", "mobile_results.py"):
+            self.assertIn(script, text, script)
+        for forbidden in ("lease.py\" create", "build_app.py\" build", "--yes"):
+            for line in re.findall(r"^python3 .*$", body_of("explorer"), re.M):
+                self.assertNotIn(forbidden, line, line)
+        rules = text.split("## Rules")[1].split("## Return")[0]
+        for script in ("device.py", "maestro_cmd.py", "monkey_cmd.py", "traffic_cmd.py"):
+            self.assertIn("`%s`" % script, rules, script)
+
+    def test_the_verifier_repeats_the_replay_count_trust_boundary_for_mobile(self):               # plan 4, task 17 (carry-over E)
+        text = " ".join(body_of("verifier").split())
+        for needle in ("`MOB-`", "`monkey_cmd.py replay`", "There is no top-level `argv`", "Run the steps in order through the guard", "stop at the first step that fails",
+                       "never through a shell", "`device.py reset`", "`pm clear`", "`maestro_cmd.py test`", "`mobile_results.py candidates`",
+                       "**Two reproductions is your own count.**", "is never a count", "never \"fixed\"", "`device-lost`", "`driver-start`",
+                       "candidates/mobile-monkey-<n>.json", "a missing file is a blocked attempt, never a pass"):
+            self.assertIn(needle, text, needle)
+        skill = " ".join((PLUGIN / "skills/mobile-qa/SKILL.md").read_text(encoding="utf-8").split())
+        for needle in ("**\"Two reproductions\" is the verifier's own count.**", "is never a count"):
+            self.assertIn(needle, skill, needle)
+
+    def test_the_monkey_replay_executor_runs_the_steps_in_order_and_stops_at_the_first_failure(self):
+        """The one-liner of the verifier, run on a document of two steps: both run in order, and a failing first step stops the second."""
+        import subprocess
+        import sys
+        import tempfile
+        line = next(ln for ln in body_of("verifier").splitlines() if "monkey_cmd.py" in ln and ln.startswith("python3"))
+        program = re.search(r"python3 -c '(.*?)' \"\$ROOT\"", line).group(1)
+        self.assertNotIn("shell=True", program)
+        with tempfile.TemporaryDirectory() as folder:
+            def document(first_code):
+                write = "import sys; open(sys.argv[1], 'a').write(sys.argv[2])"
+                return json.dumps({"steps": [{"step": "reset", "argv": [sys.executable, "-c", write + "; sys.exit(%d)" % first_code, "log", "one;"]},
+                                             {"step": "run", "argv": [sys.executable, "-c", write, "log", "two;"]}]})
+            for first_code, expected, code in ((0, "one;two;", 0), (3, "one;", 3)):
+                log = pathlib.Path(folder, "log")
+                if log.exists():
+                    log.unlink()
+                done = subprocess.run([sys.executable, "-c", program, folder], input=document(first_code), cwd=folder, capture_output=True, text=True)
+                self.assertEqual(done.returncode, code, done.stderr)
+                self.assertEqual(log.read_text(encoding="utf-8"), expected)
+
+    def test_the_triager_takes_mobsfscan_and_mobsf_candidates(self):
+        text = " ".join(body_of("triager").split())
+        meta, _body = frontmatter(AGENTS / "triager.md")
+        self.assertIn("mobsfscan and MobSF", meta["description"])
+        for needle in ("`mobsfscan` or `mobsf`", "MASTG-TEST-nnnn", "mobile/jadx/<n>/out", "`blocked`", "never print one"):
+            self.assertIn(needle, text, needle)
+        for script in ("api_cmd.py", "monkey_cmd.py", "device.py", "maestro_cmd.py"):
+            self.assertNotIn(script, text, script)
 
 
 if __name__ == "__main__":

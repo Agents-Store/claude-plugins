@@ -7,7 +7,7 @@ description: "Deep QA and security testing of a whole application, as a careful 
 
 Runs one deep QA pass over a project: finds its surfaces, drafts a scope for the human, checks what
 this machine can test, plans the run, drives the web, API and security surfaces (static and dynamic) in a local sandbox
-or against a staging host, verifies what they find, records findings and writes the report. The human writes the scope; the guard
+or against a staging host and the mobile surfaces (an Android emulator or an iOS simulator on a rented machine), verifies what they find, records findings and writes the report. The human writes the scope; the guard
 ([qa-guard](../qa-guard/SKILL.md)) enforces it for every action above `observe`. The steps in order are in
 [Run](#run).
 
@@ -68,7 +68,8 @@ SKILLS="$(cd "${CLAUDE_SKILL_DIR}/.." && pwd)"
 ```
 
 1. **Doctor.** What this machine can test and which pinned tools are missing. Say what cannot run and why; every
-   surface that cannot run becomes a skipped task with its reason.
+   surface that cannot run becomes a skipped task with its reason. When the Scaleway keys are set, its row `leases_remote` also lists machines that an
+   earlier run left behind: say so before anything new is rented (step 4a).
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/doctor.py" --save --format text
@@ -76,7 +77,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" status
 ```
 
 2. **Run.** `new-run` prints the run id and the absolute run folder; then one plan task per surface in scope
-   (`web`, `api`, `security`; the other surfaces are skipped, see [Surfaces](#surfaces)).
+   (`web`, `api`, `security`, and `android` or `ios` for an app target; `mcp`, `cli` and `telegram` are skipped, see [Surfaces](#surfaces)).
    Modes and budgets: [modes](references/modes.md).
 
 ```bash
@@ -99,6 +100,44 @@ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" scope confirm --ru
 python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" install --tool web-node --yes
 ```
 
+4a. **Machine and device.** Only when the plan has an `android` or `ios` task. A device never runs on this machine: `lease.py` rents a machine, prepares it and deletes it
+   ([leases](references/leases.md)), and every machine is deleted right after its tests. Before renting anything, list what is already there (this only reads):
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" status
+```
+
+   A machine the sweep lists that this run did not make is shown to the human; it is never deleted without their yes. Then pick the kind the surface needs:
+
+   | Kind | For | Billed | Deadline that deletes it | Needs |
+   |---|---|---|---|---|
+   | `elastic-metal` | Android (KVM), the default | per started hour, EUR | a local timer, `--ttl-minutes` (30 to 720, default 240) | the Scaleway keys and `DEEP_QA_SSH_KEY` |
+   | `namespace-macos` | iOS | per minute, USD, by shape | the server's own `--duration` (`--minutes` 10 to 180) | `nsc` on `PATH`, and `nsc login` or a token file in `NSC_TOKEN_FILE` |
+   | `apple-silicon` | iOS, a Scaleway Mac mini | Apple's 24 hour minimum, paid whatever is done | a local timer at `deletable_at` plus ten minutes | the Scaleway keys and `DEEP_QA_SSH_KEY`; check `lease.py stock` first |
+
+   **Each `create` without `--yes` prints the price and exits 3, and the owner's budget applies**: `lease_budget_eur` of `scope.yml` is the sum the run's leases may cost, and the draft's `0` refuses every one. Show the human the price
+   (an Android machine also shows the SDK terms), the lifetime and the budget, and pass `--yes` only after their yes. A Namespace price is by the minute at the overage price, and a Mac mini's minimum is paid even when
+   it is deleted at once. A Mac for iOS also needs the human to confirm that their use fits Apple's macOS licence.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --kind namespace-macos --run "$RUN" --shape 6x14 --minutes 90
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" create --kind namespace-macos --run "$RUN" --shape 6x14 --minutes 90 --yes
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" stock --kind apple-silicon
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" prepare --run "$RUN" --lease "$LEASE" --surface ios
+```
+
+   `prepare` copies the plugin to the machine and installs the surface's tools there (`--surface android` or `ios`); it deletes the machine when it fails. The device starts after the sandbox is up (step 5), because it forwards
+   the sandbox's published ports, and a run has one device at a time: finish one platform and `device.py down` before the other starts.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/device.py" up --run "$RUN" --backend remote-kvm --lease "$LEASE"
+python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/device.py" up --run "$RUN" --backend mac-ssh --lease "$LEASE"
+```
+
+   No machine, no key, no budget or no stock is a skipped task with that reason (`no device: ...`), never a silent gap.
+
 5. **Sandbox.** The project's own Compose app on loopback ports, then the seed commands it needs. `ports` prints
    the forwarded address of each service: the base URL of the web surface and `BASE` of the API replays come from it.
 
@@ -119,7 +158,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" seed --run "$RUN" --service web
    Say so in the plan and skip the tasks that need the sandbox, with that reason.
 
 6. **Model and exploration.** Fill the app model from the source, then let the explorers map the surfaces and write
-   flows ([app-model](references/app-model.md)).
+   flows ([app-model](references/app-model.md)). For an Android app the model also takes the manifest (`import-android-manifest`, the merged one of a build when there is one) and each screen's view hierarchy; its
+   screens are pages named `android:/<class relative to the package>`, so `com.example.shop.ui.Login` is `android:/ui.Login`.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/app_model.py" extract --src . --run "$RUN"
@@ -129,6 +169,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/flows.py" list --run "$RUN" --json
 7. **Surfaces.** [web-qa](../web-qa/SKILL.md) and [api-qa](../api-qa/SKILL.md) drive the sandbox through the guard and
    leave candidates; [security-qa](../security-qa/SKILL.md) scans the code and leaves static candidates. Set each
    task `running`, then `done`; check the budget before each batch (see [Plan and budget](#plan-and-budget)).
+   [mobile-qa](../mobile-qa/SKILL.md) is the same for a device: the orchestrator builds the app and starts the device (4a), and the mobile explorer installs it, runs Maestro flows and, on Android, Monkey through the guard
+   and leaves `MOB-` candidates; `mobsec_cmd.py` reads the app without running it (mobsfscan, jadx, MobSF) and leaves evidence for `static_import.py candidates`, which makes the `SEC-` ones for the triager; and on Android
+   `traffic_cmd.py` captures the app's API into the api surface, so run it before the api explorer when the app has no OpenAPI file. Monkey, the traffic capture and a custom-scheme deep link are Android only
+   today: an iOS task for them is skipped with that reason.
 8. **Dynamic security.** After the surfaces and before verification, when a target is running: the run's sandbox, or a staging
    host that the scope lists. ZAP and Nuclei scan one origin per run through the guard at class `active-scan`, in a container that
    reaches only that origin (the sandbox through the forwarder, a staging host through the egress proxy), and leave `DAST-`
@@ -169,14 +213,29 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/codify.py" write --run "$RUN" --yes
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
 ```
 
+12a. **Device down, machines deleted.** Right after the last mobile test, and on every path of the run, a failed or cut one too: the device comes down, each lease of the run is deleted, and a last sweep expects nothing left.
+   `device.py down` never deletes a machine.
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/device.py" down --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" delete --lease "$LEASE"
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
+python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --kind namespace-macos --run "$RUN"
+```
+
+   `lease.py status` names the leases of the run. If a sweep still lists a machine of this run, delete it and sweep again; one that no record names is deleted only by `delete --server ID --zone ZONE --yes` after the
+   human has looked at the list. A Scaleway Mac inside Apple's 24 hour minimum cannot be deleted yet: `delete` prints `scheduled`, exits 4 and names `deletable_at`, the local deadline deletes it ten minutes later, and the
+   report says that the machine still exists and still costs. The report's `Machines` section lists each lease; one with no deletion is flagged `RUNNING`.
+
 13. **End.** `state.py end-run --run "$RUN"` after `ledger verify` (see [Report](#report)).
 
 **In Claude Code**, steps 6 to 9 use the plugin's agents. Dispatch one `explorer` for web and one for api in parallel, and when
 step 8 applies one for security after the web and api explorers have finished: a second start of the egress proxy would replace the
 first, so the wrapper refuses it (exit 4, a lock on the run), and everything that goes through the run's egress proxy (`api_cmd.py`, `zap_cmd.py`, `nuclei_cmd.py`, `dast_cmd.py`, and the role matrix, which sends its cells through `api_cmd.py`'s Hurl run) runs one at a time per run, and a ZAP full scan changes the state that web flows reset between attempts. The web explorer and verifier do not use the proxy. Each explorer gets `ROOT` (the project root), `RUN`, `SKILLS`, its `SURFACE` and that surface's facts (the base URL;
 for api the service, its container port, the spec and the roles; for security the target `BASE`, the spec or the URL list and the
-roles). When the explorers are done, dispatch one `verifier`
-for the web flows, one for the API candidate ids and one for the `DAST-` candidate ids, the last two one after the other (their replays use the proxy); each gets `ROOT`, `RUN`, `SKILLS`, the flow or the candidate ids
+roles; for `android` or `ios` the device backend `DEVICE`, the origins the app talks to `BACKEND`, the app's id `APP_ID` and the built file `APK`). A mobile explorer starts only when
+the device is up, and one at a time: a run has one device. When the explorers are done, dispatch one `verifier`
+for the web flows, one for the API candidate ids, one for the `DAST-` candidate ids and one for the `MOB-` ids of the platform whose device is still up, the API and `DAST-` ones one after the other (their replays use the proxy); each gets `ROOT`, `RUN`, `SKILLS`, the flow or the candidate ids
 and `BASE`, the base URL its Hurl replays target (the forwarded API address from `sandbox.py ports`, or the scope's
 target outside the sandbox). The verifier is told which candidates to check, never what the explorer concluded.
 Dispatch the `triager` with `ROOT`, `RUN` and `SKILLS` once `static_scan.py` and `static_import.py candidates` have run.
@@ -186,7 +245,7 @@ The agents never pass `--yes`; you do, after the human's yes.
 the evidence only: re-read the candidate, its evidence, the flow and the spec, repeat the replay, and ignore your own
 earlier notes about it.
 
-**Before every `--yes`** (`provision.py install`, `static_scan.py update-db`, `codify.py write`) the human has agreed
+**Before every `--yes`** (`provision.py install`, `static_scan.py update-db`, `codify.py write`, `lease.py create`) the human has agreed
 in this conversation. In Claude Code the guard hook asks again; an agent without hooks must ask in the chat first, and
 passing `--yes` without a yes from the human is a breach.
 
@@ -225,10 +284,11 @@ python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger append --ru
 
 The pipeline of a surface ([pipeline](references/pipeline.md): app model, flows, execution, verification,
 codification, top-up) belongs to the surface skills. Set a task to `running` when its surface starts and
-to `done` when it ends. This version has surface skills for `web`, `api` and `security` (static and dynamic).
+to `done` when it ends. This version has surface skills for `web`, `api`, `security` (static and dynamic) and the mobile pair `android` and `ios` ([mobile-qa](../mobile-qa/SKILL.md)).
 A detected surface whose skill is not installed (the doctor reports `skill_installed`), or that this version does
-not cover (`android`, `ios`, `mcp`, `cli`, `telegram`), gets its task set to `skipped` with the reason
-`no surface skill in this version`. A done task whose scanners all failed is shown as `failed` in the report, not checked.
+not cover (`mcp`, `cli`, `telegram`), gets its task set to `skipped` with the reason
+`no surface skill in this version`. An `android` or `ios` task that cannot get a device is skipped with the reason from step 4a (no machine, key, budget, stock or sandbox), and a part of it that a platform cannot do
+(Monkey and the traffic capture on iOS) is skipped with that reason too. A done task whose scanners all failed is shown as `failed` in the report, not checked.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan set --run "$RUN" --task "$TASK" --status skipped --reason "no surface skill in this version"
@@ -267,7 +327,7 @@ Use `--lang ru` for a Russian report; any other value falls back to English. Thi
 the flows by status, lists the origins the browser policy blocked and one row per static scanner (a skipped
 scanner is not a pass), one row per dynamic scanner under Dynamic scanners with the limits it cannot see past (a replay shows as a replay of its scanner), and says that an IP-literal redirect is a residual risk. Replace the verdict marker (an HTML comment
 at the top of `report.md`) with a short verdict in the user's language. Then check the ledger, take the
-sandbox down (step 12 of [Run](#run)) and close the run:
+sandbox down (step 12 of [Run](#run)), bring the device down and delete the leases (step 12a) and close the run:
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/../qa-guard/scripts/qa_guard.py" ledger verify --run "$RUN"
@@ -303,4 +363,5 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/state.py" plan show --run "$RUN"
 ```
 
 `resume` prints the latest unfinished run id (exit 1 when there is none). Continue from its plan: leave
-`done` tasks alone, pick up the rest, and keep using the same run id.
+`done` tasks alone, pick up the rest, and keep using the same run id. A run that rented a machine checks `lease.py status` and `device.py status` first: it reuses the lease and the device it has (a second `device.py up`
+exits 4), and a machine past its deadline is deleted by `lease.py sweep --delete` before anything else.

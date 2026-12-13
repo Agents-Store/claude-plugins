@@ -27,8 +27,8 @@ python3 skills/deep-qa/scripts/lease.py delete --lease "$LEASE"
 ```
 
 `prepare` runs `assets/lease/prepare-macos.sh`: the Xcode licence and first launch (`sudo -n` on a Namespace Mac; a Scaleway Mac's password goes to `sudo -S` on standard input only), and `xcodebuild -downloadPlatform iOS` **unless an iOS
-runtime is present** (it says so when it skips), then the pinned darwin-arm64 JDK and Maestro. A Namespace Mac is reached through its gateway: a `ProxyCommand` hop that `kvm.Host` carries in the run-private ssh configuration (`HostKeyAlias`,
-`ProxyCommand`; the instance id, the cluster and every path are validated), and the simulator's `-R` tunnel goes through the Mac's own sshd behind it. Namespace bills per minute; make sure your use fits Apple's macOS licence.
+runtime is present** (it says so when it skips), then the pinned darwin-arm64 JDK and Maestro. A Namespace Mac is reached through its gateway, and **the gateway refuses port forwarding** (`-L` and `-R`; it allows command channels only). So a Namespace lease connects through the Mac's own sshd, which `prepare` enables behind the gateway:
+the alias in the run-private ssh configuration carries the hop (`HostKeyAlias`, a `ProxyCommand` through the gateway; `kvm.Host` writes it, and the instance id, the cluster and every path are validated), and the simulator's `-R` tunnel goes through that inner sshd. Namespace bills per minute; make sure your use fits Apple's macOS licence.
 
 The login shell of a Mac is zsh, where an unquoted `$VAR` is not split into words. So nothing relies on word splitting:
 
@@ -133,6 +133,17 @@ python3 skills/mobile-qa/scripts/mobsec_cmd.py mobsf --run "$RUN" --ipa .deep-qa
   unpacked) and, when the scope names an iOS app, be that app (exit 4 otherwise). MobSF's static analysis of an `.ipa` runs on Linux in the offline container; whether it accepts a simulator build is
   UNVERIFIED.
 
+## Current limits
+
+Said plainly, because a run that skips them must say so in its report and not call them passed:
+
+- **Monkey is Android only.** There is no `monkey_cmd.py` for a simulator, and an iOS task for it is skipped with the reason "Android only".
+- **The traffic capture is Android only.** `traffic_cmd.py` puts a CA into an emulator's system store and sets its proxy through adb; there is nothing like it for a simulator yet, so the API of an iOS app joins the
+  api surface only through a spec, never through a capture.
+- **A custom-scheme deep link is refused in an iOS flow.** The app model has no iOS manifest (no Info.plist is imported), so no scheme can be judged against it.
+- **Expo and React Native simulator builds are Release.** A Debug build asks a Metro server that the Mac does not have and shows "No script URL provided".
+- A Scaleway Mac mini has not run live yet (no stock on 2026-12-12); the Namespace path has.
+
 ## The first live session (plan 4 task 16), 2026-12-12
 
 One Namespace Mac (`6x14`, macOS 26.3.1 arm64, Xcode 26.1.1, iOS runtimes 17.5 to 26.2 with 25 iPhone simulators), rented through `lease.py create --kind namespace-macos`, used for six minutes by the last run and destroyed right after
@@ -148,7 +159,7 @@ Recordings (rewritten to demo values): `tests/fixtures/ios/live/`, `namespace/li
 | `simctl install` and `io screenshot` with a path relative to the ssh command's folder | work |
 | the build over `git archive | tar -x --no-same-owner`, `-sdk iphonesimulator` with no `-destination`, the scheme named like the workspace, `expo prebuild --no-install` then `pod install` | work: 118 to 127 s |
 | a **Debug** build of an Expo or React Native app | shows a red "No script URL provided" screen (it asks a Metro server that a rented Mac does not have): `build-ios-simulator` now builds **Release** for them. A native project stays Debug |
-| the newest Expo (SDK 58) on Xcode 26.1.1 | does not compile (`sending 'slot' risks causing data races` in expo-modules-core): the iOS run uses SDK 54 |
+| an Expo app of SDK 58 on Xcode 26.1.1 | **observed on 2026-12-12, not a rule:** it did not compile (`sending 'slot' risks causing data races` in expo-modules-core), while an SDK 54 app built and ran on the same Mac. Another Xcode or a later SDK patch may build it, so the iOS run used the SDK 54 demo app and no claim is made about either version |
 | MobSF on the simulator build's `.ipa` | accepted: the static analysis ran offline in 47 s (exit 0, one result) |
 | `simctl create` | stays unused: the Mac has 25 iPhones, and the closed list of subcommands has no `create` |
 | the iOS driver left on the simulator after a run | not checked (the simulator is shut down by `down`, and the Mac goes with the lease) |

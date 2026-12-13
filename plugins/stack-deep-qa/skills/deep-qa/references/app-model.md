@@ -77,12 +77,13 @@ GET, PATCH and DELETE on `/api/<slug>/{id}`. `directus-endpoint` finds `router.<
 and `where` records the file so a wrong guess is visible.
 
 `react-navigation` finds the `name="..."` string of a `<X.Screen>` element (`Stack.Screen`, `Tab.Screen`, a bare `Screen`) in `.tsx` files; each name
-that is a plain string literal beginning with a letter becomes the page `android:/<name>`, source `static`. A name held in a variable or a template, a
+that is a plain string literal beginning with a letter becomes the page `android:/<name>` (the screen's own name, not an activity class), source `static`. A name held in a variable or a template, a
 `.jsx` file (the rule's language is `tsx`) and the file-based routes of Expo Router are not found. Run with the pinned ast-grep 0.51.3 (Task 14, round 1; `fixtures/astgrep/live/react-navigation.jsonl`): the four literal names (`Stack.Screen`, `Tab.Screen`, a bare `Screen`, a screen with children) are found, and a variable, a template, another element and a `.jsx` file are not.
 
 ## Android
 
-An Android screen is a `page` node `android:/<name>`, and a screen with an editable field also has the form `android:/<name>#form`. Three sources fill them.
+An Android screen is a `page` node `android:/<class relative to the package>`, the way the manifest importer writes it (`com.example.shop.ui.Login` is `android:/ui.Login`), and a screen with an editable field also has the form
+`android:/ui.Login#form`. Write a flow step's node, and the name of a dumped screen, the same way. Three sources fill them.
 
 **The manifest** (`import-android-manifest`) reads whatever manifest the caller gives: the project's source `AndroidManifest.xml`, or a merged one from a
 build. The source manifest lacks the entries that libraries contribute (an activity or a deep-link filter of a library is missing from it), so a merged

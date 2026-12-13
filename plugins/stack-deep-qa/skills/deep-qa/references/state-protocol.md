@@ -25,7 +25,9 @@ file next to a state file is the lock, not data.
     ├── plan.json            tasks, statuses, token budget
     ├── ledger.jsonl         append-only, hash-chained; written through the guard
     ├── findings.jsonl       one finding per line, written by `findings.py add`
-    ├── evidence/            traces, screenshots, response bodies; referenced by findings
+    ├── evidence/            traces, screenshots, response bodies; referenced by findings (`android/` and `ios/` for a device)
+    ├── device.json          the run's one device (mobile-qa): backend, serial or simulator id, app; no host, address or login
+    ├── mobile/              the built app, Maestro and Monkey output, the traffic capture of the device (mobile-qa)
     ├── report.md            written by `report.py build`
     ├── findings.sarif       confirmed security findings, SARIF 2.1.0
     └── junit/deep-qa.xml    one test suite per surface
@@ -160,7 +162,7 @@ there. Field lists of the guard's events: [guard-contract](../../qa-guard/refere
 | `budget.stop` | the agent | `surface`, `detail` |
 | `finding.added` | `findings.py add` | `surface`, `detail` (id, kind, severity) |
 | `test.generated` | the agent | `surface`, `detail.path` |
-| `lease.created`, `lease.deleted` | `lease.py` | `surface` (`android`), `eur` (reserved at creation; the actual cost at deletion), `detail` (`lease`, `kind`, `zone`, `offer`, `server_id`, `deadline_at`, times); the report's `Machines` section and the run budget read them |
+| `lease.created`, `lease.deleted` | `lease.py` | `surface` (`android` today, whatever the lease's kind: the entry is not an Android fact), `eur` (reserved at creation; the actual cost at deletion), `detail` (`lease`, `kind`, `zone`, `offer`, `server_id`, `deadline_at`, times); the report's `Machines` section and the run budget read them |
 | `note` | the agent | `detail` |
 
 `surface`, `model`, `tokens`, `count` (non-negative integers), `usd` and `eur` (not negative) and `detail`

@@ -27,7 +27,7 @@ What works now:
 
 **Where it ran live.** Every pinned tool has run against a real target: the plan-2 tools in plan 3's first task, then ZAP, Nuclei, dalfox, the role matrix, the egress proxy and the scanner networks, end to end. All of it ran on a Docker host with tool containers capped at 4 CPUs and 8 GB, against demo apps (OWASP Juice Shop, Mailpit and small fake servers) started inside the run's own sandbox. Nothing ran against a real staging or production target, and no pilot project has used the plugin yet; that is plan 6. The live tests are in `tests/live/` and skip unless `DEEP_QA_LIVE=1`.
 
-Decisions of the owner that shape this version: there is no sqlmap, so a SQL injection is confirmed by running ZAP or Nuclei again on the one URL with the one rule; Strix waits for the pilots; rented machines, the remote Docker host and the separate scan server are plan 6.
+Decisions of the owner that shape this version: there is no sqlmap, so a SQL injection is confirmed by running ZAP or Nuclei again on the one URL with the one rule; Strix waits for the pilots; rented machines for the mobile devices are plan 4 (`lease.py`); the remote Docker host and the separate scan server are plan 6.
 
 What arrives with which plan:
 

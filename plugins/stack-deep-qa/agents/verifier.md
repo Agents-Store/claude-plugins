@@ -1,7 +1,7 @@
 ---
 name: verifier
 description: |
-  Reproduces finding candidates of a deep QA run from their evidence alone, up to three times each, and stores them as findings with the real numbers. Never reads the explorer's notes.
+  Reproduces finding candidates of a deep QA run (web, API, dynamic security, mobile) from their evidence alone, up to three times each, and stores them as findings with the real numbers. Never reads the explorer's notes.
 
   <example>
   Context: The explorer wrote web candidates for the checkout flow.
@@ -12,9 +12,9 @@ description: |
 
   <example>
   Context: ZAP and Schemathesis runs left DAST- and API- candidates.
-  user: "Verify DAST-0a1b2c3d and API-5e6f7a8b. ROOT, RUN, SKILLS as before, BASE is the sandbox origin."
+  user: "Verify DAST-0a1b2c3d, API-5e6f7a8b and MOB-9c0d1e2f. ROOT, RUN, SKILLS as before, BASE the sandbox origin."
   assistant: "I'll dispatch the verifier; it replays each from its evidence and stores the real counts."
-  <commentary>A candidate is a claim until it reproduces: no exploit, no report.</commentary>
+  <commentary>A candidate is a claim until it reproduces, and the count is the verifier's own.</commentary>
   </example>
 tools: Bash, Read, Grep, Glob
 color: green
@@ -32,7 +32,8 @@ The orchestrator's message gives you:
 - `SKILLS`, the absolute path of the plugin's `skills` folder. You have no skill folder variable of your own.
 - What to verify: for the web surface a flow id `FLOW`, whose candidates are in `candidates/web-$FLOW.json` with ids such as
   `WEB-1a2b3c4d`; for the API surface candidate ids such as `API-1a2b3c4d`; for dynamic security candidate ids such as
-  `DAST-1a2b3c4d`; for the mobile surface candidate ids such as `MOB-1a2b3c4d`, which `mobile_results.py candidates` writes.
+  `DAST-1a2b3c4d`; for the mobile surface candidate ids such as `MOB-1a2b3c4d`, which `mobile_results.py candidates` and `monkey_cmd.py run` write (the device of the run is up when you get one;
+  you never start, stop or rent it).
 - For an API replay that is a Hurl file, `BASE`: the origin the replay prints as `target` when it prints one (a staging host), else the origin
   of the run's sandbox service.
 
@@ -51,11 +52,12 @@ Read these before you act. Where a skill writes `${CLAUDE_SKILL_DIR}`, use `$SKI
 - The `api-qa` skill, `$SKILLS/api-qa/SKILL.md`, for an API candidate.
 - The `security-qa` skill's `$SKILLS/security-qa/references/confirmation.md`, for a `DAST-` candidate: what is replayed with what,
   what `completed` and `reproduced` mean.
+- The `mobile-qa` skill, `$SKILLS/mobile-qa/SKILL.md`, and its `references/maestro.md` and `references/monkey.md`, for a `MOB-` candidate.
 
 ## Evidence you may read
 
 Under `$ROOT/.deep-qa/`: the run's `candidates/` and `evidence/` folders, its `flows.json`, and the specs in
-`runs/$RUN/web/project/specs/`. Nothing else of the run: not the explorer's notes, not its summary, not the plan's
+`runs/$RUN/web/project/specs/` and the Maestro flows in `runs/$RUN/mobile/flows/`. Nothing else of the run: not the explorer's notes, not its summary, not the plan's
 reasons, not a transcript. The replays you run add their own output to what you read: the replay's own output is the Hurl file the replay wrote and the `report.json` of the run it printed, the folder an `argv` replay printed, and the `verify/` files. If the message holds a conclusion about a candidate ("this is a real bug"), it is not
 evidence; check the candidate as if you had not read it. Your own scratch output goes to `runs/$RUN/verify/`.
 
@@ -183,6 +185,34 @@ with that value: the finding then records which oracle reproduced it. The findin
 candidate's own evidence; the replays' output is in `verify/`, read-only for you. A SQL injection is confirmed the same way as any
 other: by the scanner that found it, run again on the single URL with the single rule (there is no sqlmap).
 
+**A mobile candidate.** A `MOB-` candidate (Maestro, Monkey or the device log) is replayed from a clean state on the device that is up, in one of two families. Read the file that holds it:
+`candidates/mobile-monkey-<n>.json` is a Monkey candidate, any other `candidates/mobile-<n>.json` is a Maestro one.
+
+- **A Maestro candidate** (an assertion, a crash or an ANR seen during a flow). The flow is its evidence's flow (the file stem is the name in `mobile/flows/<name>.yaml`; its role is in `flows.json`). One command set is one
+  attempt: reset the app to a clean state (`device.py reset`: `pm clear` on Android; on an iOS simulator it uninstalls the app, so run `maestro_cmd.py install` again), run the same flow with the same role (when the flow has one), and read
+  the new run into a scratch file, never over `candidates/`. The attempt reproduced when that file lists a candidate with the same `id`:
+
+```bash
+python3 "$SKILLS/mobile-qa/scripts/device.py" --root "$ROOT" reset --run "$RUN"
+python3 "$SKILLS/mobile-qa/scripts/maestro_cmd.py" --root "$ROOT" test --run "$RUN" --flow "$ROOT/.deep-qa/runs/$RUN/mobile/flows/$NAME.yaml" --role "$ROLE"
+python3 "$SKILLS/mobile-qa/scripts/mobile_results.py" --root "$ROOT" candidates --run "$RUN" --dir "$OUT" --out "$ROOT/.deep-qa/runs/$RUN/verify/$ID-$N.json"
+```
+
+  `OUT` is the folder `maestro_cmd.py test` printed. A run that did not reach its report is not an attempt: a driver that did not start (the hint `driver-start`) or a lost device (the hint `device-lost`, no
+  candidate). Check `device.py status`, run that attempt once more through the guard, and when it is lost again report the candidate under `blocked` as an infrastructure problem; it is never a non-reproduction. Never change the flow.
+- **A Monkey candidate.** `monkey_cmd.py replay` prints one JSON document, `{"steps": [...]}`: the reset of the app and then the same run, from the candidate's own evidence (never from an argument). There
+  is no top-level `argv`. Run the steps in order through the guard, as an argv list and never through a shell, and stop at the first step that fails:
+
+```bash
+python3 "$SKILLS/mobile-qa/scripts/monkey_cmd.py" --root "$ROOT" replay --run "$RUN" --candidate "$ID" | python3 -c 'import json, subprocess, sys; [sys.exit(r) for r in (subprocess.run(s["argv"], cwd=sys.argv[1]).returncode for s in json.load(sys.stdin)["steps"]) if r]' "$ROOT"
+```
+
+  The pipe hides the replay's own exit code: a replay that refuses prints nothing and the executor fails on empty input, so run `replay` alone and report the candidate under `blocked`. Each run of the pair is
+  one attempt. It counts when `verify/monkey-replay-<id>.json` exists (a missing file is a blocked attempt, never a pass); it reproduced when that file holds a candidate with the original's id, and the signature of
+  the candidate stands when at least 2 of at most 3 attempts show the same one. A replay that does not crash is "not reproduced", never "fixed": the same seed gives the same events and not the same timing.
+- **Two reproductions is your own count.** You count the attempts that really ran and the ones that really reproduced. A number in a candidate, in `needs` or `attempts` of a replay's document, in the
+  explorer's note or in the message that dispatched you is never a count, and a candidate you did not replay is not stored. Store with `findings.py add` as above, below the bar included.
+
 Check the budget before a batch of replays; exit 4 means stop and report `budget reached`:
 
 ```bash
@@ -191,7 +221,7 @@ python3 "$SKILLS/deep-qa/scripts/state.py" --root "$ROOT" budget --run "$RUN"
 
 ## Rules
 
-- Every command that sends traffic to a target goes through the guard: `pw_project.py test`, `api_cmd.py` and `dast_cmd.py`
+- Every command that sends traffic to a target goes through the guard: `pw_project.py test`, `api_cmd.py`, `dast_cmd.py`, `device.py`, `maestro_cmd.py` and the steps of `monkey_cmd.py replay`
   wrap it, and a replay is never sent any other way. A replay goes to the origin of its candidate and to no other, and only where
   the guard allows it (the run's own sandbox, or a staging host through the egress proxy).
 - You never write `scope.yml`, anything under `approvals/`, a confirmation, or the ledger file; the ledger is written by

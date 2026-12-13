@@ -107,6 +107,18 @@ Then run the proof. A proof is cached for a day and is bound to that target, mat
 python3 "${CLAUDE_SKILL_DIR}/scripts/qa_guard.py" ownership verify --target-id "$TARGET_ID" --run "$RUN"
 ```
 
+## Mobile apps
+
+An app on a device is a target like a URL: `app:<package>` for Android or `app:<bundle id>` for iOS, run with `--surface android` or `--surface ios`, and the scope's `app` target lists the classes the run may use
+(`observe` and `mutate`, and `active-scan` for Monkey). The device's host is never in the scope. The scripts of [mobile-qa](../mobile-qa/SKILL.md) wrap their own commands in `run`; if you run one by hand, the class
+is the guard's reading of it:
+
+- `adb` by its subcommand (a closed list of read-only forms is `observe`, `monkey` anywhere in the command is `active-scan`, everything else is `mutate`), and a host that an `adb` command names is judged like a URL.
+- `xcrun simctl` by its subcommand and by the UDID it names (`list`, `bootstatus`, a screenshot are `observe`; `install`, `launch`, `terminate`, `uninstall` and anything unlisted are `mutate`); `maestro` is `mutate`.
+- `nsc ssh <instance> <command>` is a remote shell like `ssh`: the guard reads the words after the instance id as it reads them after an ssh host, and every other `nsc` subcommand is not a scanner.
+- Starting the emulator or the simulator, the ssh tunnel and the machine's lifecycle are the run's infrastructure and are not wrapped; they are logged to the ledger, and the lease of a rented machine
+  is the human's decision: the hook asks before `lease.py create --yes`.
+
 ## What the guard cannot see
 
 `run` reads the URLs on the command line (`http://`, `https://`, `ws://` or `wss://` anywhere in an

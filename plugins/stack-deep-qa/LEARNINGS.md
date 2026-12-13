@@ -535,3 +535,16 @@ what a retry means now (a run the plugin marked device-lost); the settle wait is
 **Root cause:** the documented shapes of `nsc` were guessed; the Debug configuration was chosen for Android's sake; the Expo SDK of the Android demo (58) needs a newer Xcode than the Namespace image's 26.1.1, so the iOS run uses SDK 54.
 **Severity:** Major
 **Pending:** the Scaleway Apple silicon live check (no stock on 2026-12-12; tests ran on Namespace).
+
+## 2026-12-13 — mobile-qa, deep-qa, agents: the instructions for the mobile surface (plan 4, task 17)
+
+**Problem:** The code of plan 4 ran live, but no instruction told an agent to use it: `mobile-qa` was a stub that said the full text arrives later, the Run steps had no place for a machine or a device, the Surfaces section still skipped
+`android` and `ios` for "no surface skill", and the three agents knew only web, API and security.
+**Fix:** `mobile-qa/SKILL.md` is the whole instruction (platforms and their limits, the device, the app, flows, Monkey, static security, traffic, verification, teardown). `deep-qa/SKILL.md` gained step 4a (a sweep that only lists, then the
+price and the owner's budget for each of the three kinds, then `create`, `prepare` and the device after the sandbox) and step 12a (the device down, each lease deleted, a sweep that expects nothing left); the explorer takes `SURFACE` android or
+ios, the verifier replays `MOB-` candidates (a Maestro run after `pm clear`, or the steps of `monkey_cmd.py replay` in order, stopping at the first failure) and counts them itself, the triager reads mobsfscan and MobSF candidates. The pins that said
+leases and `remote-kvm` wait for plan 6 now say plan 4 and keep plan 6 for the remote Docker engine and the scan server.
+**Root cause:** the tests of the earlier tasks pinned the plan-6 wording on purpose, so the docs could not move before the code did; the Expo SDK 58 build failure on Xcode 26.1.1 was recorded as a cause ("needs a newer Xcode") when it was one observation of one day, and
+`ios-mac.md` now says so.
+**Disclosure:** `lease.created` and `lease.deleted` still write the surface `android` for every kind of lease (`lease.py` passes it as a constant), so an iOS lease's ledger entry says `android`; the docs say so and the code is unchanged (this task adds no behaviour).
+**Severity:** Major

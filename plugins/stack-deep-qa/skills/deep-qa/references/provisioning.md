@@ -86,6 +86,8 @@ an image only; mobsfscan (LGPL-3.0) is a hash-pinned package of a virtual enviro
   A tar.gz accepts relative symbolic links only when the entry says `"links": "inside"` (the JDK and Node archives hold some): they
   are made after every file, and one that points outside the folder, resolved on the disk, refuses the archive. A zip without a
   folder of its own unpacks into the folder the asset's `into` names. `darwin-arm64` assets exist only for tools that serve `ios`.
+- A rented machine is provisioned by `lease.py prepare --surface android|ios` ([leases](leases.md)), which runs `provision.py install --tool NAME --yes` there for each tool of the surface that is not a container: on a Linux machine the
+  pinned JDK, the Android SDK and mitmproxy (the human's `--yes` to `lease.py create` was the consent to the SDK terms, and `prepare` refuses a plan whose licence hash differs from the lock's), on a Mac the `darwin-arm64` JDK and Maestro.
 - Android SDK (`android-sdk`, `android-image-34`): the plan, without `--yes`, lists the licence ids, `licence_sha256`, the
   address of the terms (`https://developer.android.com/studio/terms`), where the hashed licence text is (the licence element of Google's repository XML) and one `package:` line each (path, revision, sha256, sha1) and exits 3; `lease.py create` prints it beside
   the price. With `--yes` the installer first fetches Google's repository XML and compares the sha256 of the licence text with
