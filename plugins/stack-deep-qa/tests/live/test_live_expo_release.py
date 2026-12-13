@@ -8,7 +8,9 @@ find nothing before anything is ordered).
 
 Run it (from the plugin folder, with the Scaleway names and `DEEP_QA_SSH_KEY` in the environment, and the tools installed as for `test_live_android.py`):
 
-    DEEP_QA_LIVE=1 DEEP_QA_LIVE_LEASE=1 DEEP_QA_LIVE_TTL_MINUTES=60 python3 -B -m unittest tests.live.test_live_expo_release -v
+    DEEP_QA_LIVE=1 DEEP_QA_LIVE_LEASE=1 DEEP_QA_LIVE_TTL_MINUTES=60 python3 -B -m unittest discover -s tests/live -p 'test_live_expo_release.py' -v
+
+(`discover` on purpose: a foreign `tests` package in site-packages can shadow `python3 -m unittest tests.live.<module>`.)
 
 It skips by itself without them, and in the default suite.
 """
@@ -95,7 +97,12 @@ class ExpoReleaseLive(unittest.TestCase):
         for name in ("android-sdk", "temurin-jdk", "maestro", "node", "yq"):
             entry = lock["tools"][name]
             try:
-                ok, detail = (True, "") if entry["source"] == "android-sdk" else provision._file_state(name, entry, lock, os.environ)
+                if entry["source"] == "android-sdk":
+                    ok, detail = True, ""
+                elif entry["source"] == "docker":                  # yq runs as a pinned image: it is present when the image is, never by a marker file
+                    ok, detail = provision._docker_state(name, entry, provision.RUNNER)
+                else:
+                    ok, detail = provision._file_state(name, entry, lock, os.environ)
             except Exception as exc:
                 ok, detail = False, type(exc).__name__
             if not ok:
@@ -192,11 +199,11 @@ class ExpoReleaseLive(unittest.TestCase):
         self.answers["install"] = lh.rewrite_recorded(self.session, tail(out + err, 400))
         flows = self.root / "flows"
         flows.mkdir(exist_ok=True)
-        (flows / "expo.yaml").write_text(EXPO_FLOW.format(package=self.B["package"]), encoding="utf-8")
-        self.script(MAESTRO, "check", "--run", self.run_id, "--flow", "flows/expo.yaml")
+        (flows / "expo-release.yaml").write_text(EXPO_FLOW.format(package=self.B["package"]), encoding="utf-8")
+        self.script(MAESTRO, "check", "--run", self.run_id, "--flow", "flows/expo-release.yaml")
         passed = False
         for attempt in (1, 2, 3):                                                  # a lost device is the infrastructure's (the live Android run met it); the app's own failure ends it
-            code, out, err = self.script(MAESTRO, "test", "--run", self.run_id, "--flow", "flows/expo.yaml", timeout=900.0, ok=None)
+            code, out, err = self.script(MAESTRO, "test", "--run", self.run_id, "--flow", "flows/expo-release.yaml", timeout=900.0, ok=None)
             folder = self.latest_maestro_dir()
             import mobile_results
             try:
