@@ -107,6 +107,7 @@ _DRIVER_FILE_RE = re.compile(r"playwright-cli\.[cm]?[jt]s", re.IGNORECASE)    # 
 # Modules that never execute what they read from standard input (`json.tool` only parses JSON); any other `python -m MODULE` may.
 STDIN_SAFE_MODULES: FrozenSet[str] = frozenset(("json.tool",))
 _SCRIPT_RUNNERS = frozenset(("node", "nodejs", "bun", "deno", "tsx", "ts-node"))
+_INTERPRETER_RE = re.compile(r"python[0-9.]*|perl|ruby|php|lua|pwsh|powershell")
 
 # One backslash escape as `$'...'`, `printf`, `printf %b` and `echo -e` read it: `\xH`/`\xHH`, `\uH`..`\uHHHH`, `\UH`..`\UHHHHHHHH`, an octal number, or any other
 # single character. The octal forms differ: `printf` and `$'...'` take `\nnn` (1 to 3 digits); `echo -e` takes `\0` and up to 3 more digits; `printf %b` (and
@@ -930,6 +931,8 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
         return p
     p.name, p.words = None, []
     p.unreadable = " ".join(words[i:])                          # a wrapper chain longer than the cap
+    if any(_base(word) in _SHELLS or _base(word) in _SCRIPT_RUNNERS or _INTERPRETER_RE.fullmatch(_base(word)) for word in words[i:]):
+        p.suspect = True                                        # ... and a shell or an interpreter in it reads standard input, a here-string or a pipe that nobody read: ask, never silent
     return p
 
 

@@ -1765,6 +1765,29 @@ class BashDifferential(unittest.TestCase):
         self.assertGreater(ran, len(self.CORPUS) // 2)                # the stubs do run: the check is not vacuous
 
 
+class PastTheUnwrapCap(unittest.TestCase):                                       # final fix wave C3 (Task 2 ledger): past the 32-launcher cap nothing is silent
+    """A wrapper chain longer than the cap cannot be read to its program. What it feeds a shell on standard input (a here-string, a pipe, a heredoc) is unread too, so every such form asks."""
+
+    def decide(self, command: str):
+        out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": "/tmp"})
+        return None if out is None else out["hookSpecificOutput"]["permissionDecision"]
+
+    def test_every_form_past_the_cap_asks_and_none_is_silent(self):
+        for n in (32, 33, 40, 80):
+            chain = "timeout 5 " * n
+            for command in (chain + "sh <<< 'nuclei -u x'", "echo 'nuclei -u x' | " + chain + "sh", "echo hi | " + chain + "sh", chain + "bash <<EOF\nnuclei -u x\nEOF",
+                            chain + "sh -c 'echo hi'", "sudo -n " * n + "bash <<< 'hi'", "env A=1 " * n + "sh <<< 'hi'", chain + "python3 - <<< 'print(1)'"):
+                self.assertEqual(self.decide(command), "ask", (n, command[-40:]))
+
+    def test_a_chain_inside_the_cap_is_read_as_before(self):
+        self.assertEqual(self.decide("timeout 5 " * 5 + "sh <<< 'nuclei -u x'"), "deny")
+        self.assertIsNone(self.decide("echo hi | " + "timeout 5 " * 5 + "sh"))
+        self.assertIsNone(self.decide("timeout 5 " * 5 + "echo hi"))
+
+    def test_a_long_chain_that_runs_no_shell_and_no_interpreter_stays_silent(self):              # as before: only what can read standard input as code asks
+        self.assertIsNone(self.decide("timeout 5 " * 40 + "echo hi"))
+
+
 class PaidMachines(unittest.TestCase):                                            # security review S2
     """A paid machine is created by `lease.py create --yes` alone. Every other way to rent one asks, in every project: the `nsc` and `scw` CLIs with a `create` or `run` word, and an HTTP client
     that writes to the API of Scaleway or Namespace. Reads (`nsc list`, `nsc describe`, `nsc destroy`, a plain GET) stay silent."""
