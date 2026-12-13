@@ -1246,14 +1246,45 @@ def _teardown(root: Path, run_id: str) -> None:
 
 
 def _note(root: Path, run_id: str, detail: Mapping[str, Any]) -> None:
-    """The ledger note of a sandbox step, through `common.note` like every other note; a note the guard could not write is a warning."""
+    """The ledger note of a sandbox step, through `common.note` like every other note, on no surface (the sandbox serves every surface, and a note on `security` would count as one of its scans); a note
+    the guard could not write is a warning."""
     try:
-        common.note(root, run_id, dict(detail), surface="security")
+        common.note(root, run_id, dict(detail), surface=None)
     except common.LedgerNoteError:
         _warn("the ledger note could not be written")
 
 
 # ---------------------------------------------------------------- up, reset, down
+
+def _explicit_network_problems(root: Path, run_id: str, config: Mapping[str, Any]) -> List[str]:
+    """Before `up`: why a network that the project names explicitly (a `name:` other than the one Compose derives, `<project>_<key>`, from the project's own name or the run's) may not be created: it exists already and is not this run's. Compose would
+    adopt such a network (an idle network of another stack, a leftover of an earlier run) and `down` would remove it, and the sandbox never changes an object that a run did not create. A network that
+    does not exist is fine (Compose makes it, with this run's labels); one that carries this run's label or Compose project label is this run's own (a retry after a failed `up`). Names only, no label values."""
+    project = project_name(run_id)
+    problems: List[str] = []
+    for key, network in (config.get("networks") or {}).items():
+        network = network if isinstance(network, dict) else {}
+        called = str(network.get("name") or "")
+        derived = {"%s_%s" % (project, key), "%s_%s" % (config.get("name"), key)}         # `config` was read without the run's project name: its own `name` derives the network names
+        if not called or called in derived or _set(network.get("external")):
+            continue                                                  # a derived name (or an external one, refused elsewhere)
+        if called.startswith("-"):
+            problems.append("network %s has a name that starts with a dash" % plain_text(key, 40))
+            continue
+        code, out, _err = _run(root, ["docker", "network", "inspect", called], 60.0)
+        if code != 0:
+            continue                                                  # it does not exist (or cannot be asked about: `up` will say)
+        try:
+            described = json.loads(out)[0]
+        except (ValueError, LookupError, TypeError):
+            described = None
+        labels = described.get("Labels") if isinstance(described, dict) else None
+        labels = labels if isinstance(labels, dict) else {}
+        if labels.get(publish.LABEL) != run_id and labels.get(publish.COMPOSE_PROJECT_LABEL) != project:
+            problems.append("the network %s that the project names explicitly exists already and is not this run's: the sandbox does not adopt or remove a network it did not create "
+                            "(rename the network in the Compose file, or remove the explicit name)" % plain_text(called, 80))
+    return problems
+
 
 def _bring_up(root: Path, run_id: str, files: Sequence[str],
               pinned: Optional[Mapping[str, Mapping[str, int]]] = None) -> Tuple[Dict[str, Dict[str, int]], Optional[str]]:
@@ -1265,6 +1296,9 @@ def _bring_up(root: Path, run_id: str, files: Sequence[str],
         raise Exit(4, "refused: " + "; ".join(problems))
     config = _read_config(root, files)
     problems = _refusals(config, root)
+    if problems:
+        raise Exit(4, "refused: " + "; ".join(problems))
+    problems = _explicit_network_problems(root, run_id, config)    # an explicit network name that already exists and is not this run's is never adopted (nor removed by `down`)
     if problems:
         raise Exit(4, "refused: " + "; ".join(problems))
     problems = _ignore_problems(config, root, run_id)             # probe builds: BuildKit says whether the state folder would be in an image

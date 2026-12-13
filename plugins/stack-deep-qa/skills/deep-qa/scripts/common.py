@@ -55,17 +55,18 @@ class LedgerNoteError(Exception):
         self.message = message
 
 
-def note(root: Path, run_id: str, detail: Mapping[str, object], *, surface: str) -> None:
-    """Write one ledger `note` entry for `run_id`, through the guard, on `surface` (one of `paths.SURFACES`).
+def note(root: Path, run_id: str, detail: Mapping[str, object], *, surface: Optional[str]) -> None:
+    """Write one ledger `note` entry for `run_id`, through the guard, on `surface` (one of `paths.SURFACES`), or on none: `surface=None` is a note of the run's infrastructure (the sandbox's up, reset
+    and down), which belongs to no surface and must not be counted as one.
 
     This is the one public way a scanner wrapper records what happened (`{"scanner", "status", "exit", "results", "seconds"}`
     and `error`): the report reads these notes by their `surface` and `scanner`. The detail travels as one JSON argument, never
     through a shell. ValueError for a surface that is not one of the plugin's; `LedgerNoteError` (code 5) when the guard cannot
     be run, times out or refuses the entry."""
-    if not isinstance(surface, str) or surface not in paths.SURFACES:
+    if surface is not None and (not isinstance(surface, str) or surface not in paths.SURFACES):
         raise ValueError("a ledger note names one of the surfaces: %s" % ", ".join(paths.SURFACES))
     argv = guard_argv("--root", str(root), "ledger", "append", "--run", run_id, "--event", "note",
-                      "--surface", surface, "--detail", json.dumps(dict(detail)))
+                      *(("--surface", surface) if surface is not None else ()), "--detail", json.dumps(dict(detail)))
     try:
         done = subprocess.run(argv, capture_output=True, text=True, timeout=NOTE_GUARD_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:

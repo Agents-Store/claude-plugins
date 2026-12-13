@@ -65,7 +65,7 @@ class FakeDocker:
     """Answers the docker commands sandbox.py sends; records every argv."""
     def __init__(self, config=CONFIG_OK, version="2.29.1", host_port=49153, ls="[]", running=True,
                  compose_ps="", mail_out="", image_ok=True, fail=(), raw=None, probe_keeps=True, probe_gateway="", scan_inspect=None,
-                 explicit_networks=None, foreign_networks=(), listed=None, probe=None):
+                 explicit_networks=None, foreign_networks=(), listed=None, probe=None, idle_networks=()):
         self.raw, self.envs, self.probe_keeps, self.probe_gateway = raw, [], probe_keeps, probe_gateway
         self.scan_inspect = scan_inspect                                  # the recorded `docker network inspect` of the run's scan network
         self.calls, self.config, self.version, self.port, self.ls, self.running = [], config, version, host_port, ls, running
@@ -77,6 +77,7 @@ class FakeDocker:
         self.pubs, self.nets = {}, {}                 # the publisher containers (name -> record) and the networks `docker network create` made
         self.explicit_networks = dict(explicit_networks or {})     # `{network key: explicit name}`: what the project's `name:` gives a network
         self.foreign_networks = set(foreign_networks)               # network names that carry another run's labels (Compose adopted them)
+        self.idle_networks = set(idle_networks)                     # network names of another Compose stack that exist already, before `up` (they carry its project label only)
         self.listed = listed                                        # `docker ps` shows only these `(id, service)` pairs when given (a short list)
 
     def service_containers(self):
@@ -110,6 +111,8 @@ class FakeDocker:
         """What `docker network inspect NAME` answers for a network of the run's project: internal, the isolation options, no gateway, and
         the labels Compose and the override put on it (another run's labels for a name in `foreign_networks`)."""
         owner = RUN2 if name in self.foreign_networks else self.project()[3:]
+        if name in self.idle_networks:
+            return {"Name": name, "Internal": False, "Options": {}, "Labels": {"com.docker.compose.project": "othershop"}}
         return {"Name": name, "Internal": True, "Options": dict(provision.GATEWAY_ISOLATION),
                 "IPAM": {"Driver": "default", "Config": [{"Subnet": "198.51.100.0/24"}]},
                 "Labels": {"com.docker.compose.project": "qa-" + owner, "deep-qa.run": owner}}
@@ -181,6 +184,11 @@ class FakeDocker:
             return 0, "127.0.0.1:%d" % self.port, ""
         if "compose ls" in words:
             return 0, self.ls, ""
+        if argv[:3] == ["docker", "network", "inspect"] and argv[-1] in self.explicit_networks.values() and not any(
+                c[:2] == ["docker", "compose"] and "up" in c for c in self.calls[:-1]):
+            if argv[-1] in self.foreign_networks or argv[-1] in self.idle_networks:          # before `up` an explicit name exists only when another stack (or run) made it
+                return 0, json.dumps([self.network_record(argv[-1])]), ""
+            return 1, "", "Error response from daemon: network %s not found" % argv[-1]
         if argv[:3] == ["docker", "network", "inspect"] and argv[-1].endswith("_qa_scan") and self.scan_inspect is not None:
             record = dict(self.scan_inspect)                                  # a recorded answer, as recorded (an empty one stays empty)
             if record:
@@ -459,12 +467,31 @@ class Sandbox(unittest.TestCase):
         rc, _out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
         self.assertEqual(rc, 4)
         self.assertIn("shared-net", err)
-        self.assertIn("neither this run's label nor this run's Compose project label", err)
+        self.assertIn("exists already and is not this run's", err)                  # final fix wave C4: refused before `up`, so `down` never reaches it
+        self.assertFalse([c for c in fake.calls if c[:2] == ["docker", "compose"] and "up" in c])
         self.assertEqual([c for c in fake.calls if c[:3] in (["docker", "network", "connect"], ["docker", "network", "create"])
                           and "probe" not in c[-1]], [])                          # nothing joined, no publish network made
         self.assertFalse([c for c in fake.calls if c[:2] == ["docker", "run"] and sandbox.publisher_name(RUN) in c])
-        self.assertTrue(any("down -v --remove-orphans" in " ".join(c) for c in fake.calls))
+        self.assertFalse(any("down -v --remove-orphans" in " ".join(c) for c in fake.calls))      # refused before `up`: there is nothing to take down
         self.assertFalse((self.root / ".deep-qa/runs" / RUN / "env.json").exists())
+
+    def test_an_explicit_network_name_equal_to_an_idle_network_of_another_stack_is_refused_before_up_and_never_removed(self):    # final fix wave C4
+        fake = FakeDocker(config=json.dumps(self.named_network_config()), explicit_networks={"shared": "shared-net"}, idle_networks={"shared-net"})
+        rc, _out, err = self.run_cmd(fake, "up", "--run", RUN, "--compose", "compose.yml")
+        self.assertEqual(rc, 4)
+        self.assertIn("refused", err)
+        self.assertIn("shared-net", err)
+        self.assertIn("did not create", err)
+        self.assertFalse([c for c in fake.calls if c[:2] == ["docker", "compose"] and ("up" in c or "down" in c)])       # no `up`, and so no `down -v` of a stack that adopted it
+        self.assertFalse([c for c in fake.calls if c[:3] == ["docker", "network", "rm"] and c[-1] == "shared-net"])
+        self.assertFalse((self.root / ".deep-qa/runs" / RUN / "env.json").exists())
+
+    def test_an_explicit_name_of_a_network_that_does_not_exist_yet_is_allowed(self):
+        fake = FakeDocker(config=json.dumps(self.named_network_config()), explicit_networks={"shared": "shared-net"})
+        self.assertEqual(self.up(fake), 0)
+        asked = [c for c in fake.calls if c[:3] == ["docker", "network", "inspect"] and c[-1] == "shared-net"]
+        self.assertTrue(asked and asked[0] is fake.calls[fake.calls.index(asked[0])])                               # it was asked about before `up`
+        self.assertLess(fake.calls.index(asked[0]), next(i for i, c in enumerate(fake.calls) if c[:2] == ["docker", "compose"] and "up" in c))
 
     def test_a_failed_compose_up_reports_its_cause_not_its_progress(self):
         err = ("Network qa-x_qa_scan Creating\nNetwork shared-net Removed\n"
@@ -1827,7 +1854,7 @@ class Sandbox(unittest.TestCase):
             self.up(FakeDocker())
         self.assertEqual(len(seen), 1)
         root, run_id, detail, surface = seen[0]
-        self.assertEqual((root, run_id, surface), (self.root, RUN, "security"))
+        self.assertEqual((root, run_id, surface), (self.root, RUN, None))                  # a note of the infrastructure belongs to no surface (final fix wave C12)
         self.assertEqual((detail["sandbox"], detail["project"]), ("up", sandbox.project_name(RUN)))
 
     def test_main_is_parsable_for_every_command(self):

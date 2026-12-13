@@ -35,8 +35,14 @@ class Note(unittest.TestCase):
         found = {e["detail"]["scanner"]: e["surface"] for e in self.notes()}
         self.assertEqual(found, {"zap": "security", "role-matrix": "api"})
 
+    def test_a_note_of_the_infrastructure_names_no_surface_and_is_counted_by_none(self):                 # final fix wave C12
+        common.note(self.root, self.run_id, {"sandbox": "up", "project": "qa-x", "services": 1}, surface=None)
+        (entry,) = self.notes()
+        self.assertNotIn("surface", entry)
+        self.assertEqual(entry["detail"]["sandbox"], "up")
+
     def test_an_unknown_surface_is_a_value_error_and_writes_nothing(self):
-        for bad in ("", "nonsense", None, "Security"):
+        for bad in ("", "nonsense", "Security", 7):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 common.note(self.root, self.run_id, {"scanner": "zap"}, surface=bad)
         self.assertEqual(self.notes(), [])
@@ -162,8 +168,7 @@ class OneCopy(unittest.TestCase):
         self.assertEqual(len(seen), 3)
         for root, run_id, got, surface in seen:
             self.assertEqual((root, run_id, got), (self.root, "run-a", detail))
-            self.assertIn(surface, common.paths.SURFACES)
-        self.assertEqual({surface for *_rest, surface in seen}, {"security"})
+        self.assertEqual([surface for *_rest, surface in seen], ["security", "security", None])                # the sandbox's note is the run's infrastructure: no surface (final fix wave C12)
 
     def test_a_note_the_sandbox_cannot_write_is_a_warning_and_the_others_are_a_stop(self):
         def refused(root, run_id, detail, *, surface):
