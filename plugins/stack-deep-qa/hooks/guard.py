@@ -1338,10 +1338,34 @@ def _mentions_paid(text: str) -> bool:
     return any(_base(word) in _PAID_CLI or _base(word) in _PAID_HTTP for variant in _text_variants(text) for word in _NAMES_SPLIT_RE.split(variant) if word)
 
 
+# The programs whose heredoc body is text, not a script: `cat` and `tee` write it to a file or to the output, `git commit -F -` and `gh ... --body-file -` take it as a message. A body whose owner is
+# anything else (`ssh host <<EOF`, `sh - <<EOF`, an interpreter, a program the hook does not know) is read as commands, and so is every body when the command also holds something that can run text
+# (`_may_run_text`): the text may reach it through a pipe, a substitution, a process substitution or a file that the same command runs. A body that is written to a file by itself and run by a later
+# command (`cat > x.sh <<'EOF'` now, `sh x.sh` in another call) is read only as far as the hook can see: a known gap, not a promise.
+_LITERAL_OWNERS = frozenset(("cat", "tee", "git", "gh"))
+_TEXT_RUNNERS = frozenset(("eval", "source", ".", "ssh", "xargs", "docker", "podman", "kubectl", "oc", "lxc", "lxc-attach", "ctr", "nerdctl", "crictl", "machinectl", "systemd-nspawn", "chroot",
+                           "su", "sg", "script", "watch", "at", "batch", "parallel", "find", "awk", "gawk", "mawk", "make", "expect", "tclsh", "pkexec", "nsenter", "unshare", "bwrap", "setpriv"))
+
+
+def _may_run_text(p: _Peel, nested: bool = False) -> bool:
+    """Whether a segment is, or may be, a program that runs text it is given: a shell, an interpreter, `eval`, `source`, `ssh`, a container or a launcher of commands, a word that is an expansion
+    (`$x`, a substitution), a command the reader could not unpack, or one that carries a command string or a container command of its own. Fail closed: what is not on the list of literal owners
+    and may run text is read. In a text that is itself a substitution (`nested`), the lone `$` that opens it is no command."""
+    if nested and p.words == ["$"]:
+        return False
+    if p.unreadable is not None or p.strings or p.children:
+        return True
+    name = p.name
+    if name is None:
+        return bool(p.words) and ("$" in p.words[0] or "`" in p.words[0])
+    return (name in _SHELLS or name in _TEXT_RUNNERS or name in _SCRIPT_RUNNERS or _INTERPRETER_RE.fullmatch(name) is not None or _PYTHON_RE.fullmatch(name) is not None
+            or "$" in name or "`" in name or name.startswith("("))
+
+
 def _body_has_paid_line(body: str, budget: List[int]) -> bool:
-    """Whether a line of a heredoc body that a pipe feeds to a shell (`cat <<EOF | sh`) is a command whose program is a paid CLI with a paid verb, or an HTTP client that writes to a paid API: each
-    line that names one is read as a command line. A body that goes to a file, to `cat` or to a commit message is text and is never read here (its substitutions, when the delimiter is not quoted, are
-    read as commands by the tokenizer). Each line read is charged, so that many lines cost the budget and not the clock."""
+    """Whether a line of a heredoc body that may be run as a script (see `_LITERAL_OWNERS`) is a command whose program is a paid CLI with a paid verb, or an HTTP client that writes to a paid API: each
+    line that names one is read as a command line. A body that only a literal owner holds and nothing in the command runs is text and is never read here (its substitutions, when the delimiter is
+    not quoted, are read as commands by the tokenizer). Each line read is charged, so that many lines cost the budget and not the clock."""
     _charge(budget, len(body))
     if not _mentions_paid(body):
         return False
@@ -1457,6 +1481,8 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
     result = _Scan()
     budget = [8 * len(command) + 4096]
     queue: Deque[Tuple[str, object, int]] = deque([("text", command, 0)])
+    runs_text = False                                      # something in the command (any depth) may run text it is given: then every heredoc body is read
+    candidates: List[Tuple[str, Optional[str]]] = []      # the heredoc bodies that no shell is known to run, with the program that owns each: read for paid commands once the whole command is known
     try:
         while queue:
             _check_deadline()
@@ -1508,6 +1534,7 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                 _charge(budget, len(words) + 1)
                 peel = _peel(words, budget)
                 peeled[id(words)] = peel
+                runs_text = runs_text or _may_run_text(peel, depth > 0 and kind == "text")
                 result.segments.append(words)
                 result.peels.append(peel)
                 if peel.unreadable is not None:
@@ -1516,23 +1543,17 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                     queue.append(("words", child, depth + 1))
                 for string in peel.strings:
                     queue.append(("text", string, depth + 1))
-            fed_ids: set = set()                               # the segments whose heredoc body reaches a shell: a pipe feeds it, or the segment is itself the reader
             for words in found:                                # a here-string is a body that follows its `<<<`
                 for index in range(len(words) - 1):
                     if words[index] == "<<<" and isinstance(words[index + 1], str) and stdin_script(words):
                         bodies.append((words[index + 1], words))
-                        fed_ids.add(id(words))
             chain_scanner = chain_consent = chain_dev = False  # what the pipeline to the left of a `|` names (linear: one pass)
             chain_paid = _PaidText()
-            chain_ids: List[int] = []
             for words in found:                                # a stdin-reading shell or python at the end of a pipe
                 if not isinstance(words, _Piped):
                     chain_scanner = chain_consent = chain_dev = False
                     chain_paid = _PaidText()
-                    chain_ids = []
                 elif stdin_script(words):
-                    fed_ids.update(chain_ids)                  # only the segments added since the last reader: a long chain of readers stays linear
-                    chain_ids = []
                     result.scanner_line = result.scanner_line or chain_scanner
                     result.consent_line = result.consent_line or chain_consent
                     result.dev_line = result.dev_line or chain_dev
@@ -1541,7 +1562,6 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                 # parsed command are never what decides it; only this pipeline-to-shell check and the unreadable texts read them as text)
                 _charge(budget, len(words) + 1)
                 chain_paid.feed(words)
-                chain_ids.append(id(words))
                 for word in words:
                     chain_scanner = chain_scanner or _mentions_scanner(word)
                     chain_dev = chain_dev or _mentions_dev_tool(word)
@@ -1568,8 +1588,13 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                         result.scanner_line = True
                     if not result.consent_line and _body_has_consent_line(body, budget):
                         result.consent_line = True
-                    if not result.paid_line and id(owner) in fed_ids and _body_has_paid_line(body, budget):
-                        result.paid_line = True
+                    peel = peeled.get(id(owner))
+                    candidates.append((body, peel.name if peel is not None else None))
+        if candidates and not result.paid_line:
+            for body, owner in candidates:
+                if (runs_text or _base(owner or "") not in _LITERAL_OWNERS) and _body_has_paid_line(body, budget):
+                    result.paid_line = True
+                    break
     except _Budget:
         result.unreadable.append(command)
         result.scanner_line = result.scanner_line or _mentions_scanner(command)      # a blown budget never lowers a class: a scanner or a developer tool the text names is still asked about

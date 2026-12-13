@@ -1618,15 +1618,55 @@ class ManualWayOut(unittest.TestCase):
 class SessionFolderIsNeverWalked(unittest.TestCase):
     """The session folder of a capture (`runs/<run>/mobile/traffic/session-<token>/`) holds the CA key and the raw HAR, bodies and cookies included. No code that walks a run folder may reach it: every walker
     of the plugin's scripts is listed here with the folder it walks, and a new one fails this test until someone reads it."""
-    # script -> what its walkers start from (never the run folder, never `mobile/` or `mobile/traffic/`)
+    # (script, the line of the walker as written, white space folded) -> (how many times, where it starts). Never the run folder, `mobile/` or `mobile/traffic/`.
     WALKERS = {
-        "qa-guard/scripts/qa_guard.py": "the names of `runs/` (run ids)", "qa-guard/scripts/approvals.py": "the approvals folder", "deep-qa/scripts/state.py": "the names of `runs/` (run ids)",
-        "deep-qa/scripts/doctor.py": "the Android SDK's build-tools", "deep-qa/scripts/cmdkit.py": "the numbered folders of one tool below `<run>/<surface>/<tool>`",
-        "deep-qa/scripts/codify.py": "one flow folder", "deep-qa/scripts/provision.py": "its own staging folder", "deep-qa/scripts/secrets_scrub.py": "the folder a caller names (`scrub_tree`)",
-        "deep-qa/scripts/app_model.py": "a source tree to import", "qa-guard/scripts/tools.py": "the one session folder it judges (`_mitm_session_ok`: names and sizes, no file is opened but `allow.json`)", "security-qa/scripts/static_import.py": "`static/<tool>`", "security-qa/scripts/static_scan.py": "a source tree and `raw/`",
-        "web-qa/scripts/pw_results.py": "the folder of one flow", "web-qa/scripts/pw_project.py": "the web project's specs and results",
-        "mobile-qa/scripts/mobile_results.py": "`mobile/maestro`, `mobile/monkey`, the logcat and the artifacts folders", "mobile-qa/scripts/mobsec_cmd.py": "the output folder of one tool",
-        "mobile-qa/scripts/maestro_cmd.py": "its own copy of a flow folder", "mobile-qa/scripts/build_app.py": "the Android SDK",
+        ('api-qa/scripts/api_results.py', 'with os.scandir(str(folder)) as entries:'): (1, 'one tool folder `api/<tool>/<n>`'),
+        ('deep-qa/scripts/app_model.py', 'for folder, dirs, files in os.walk(str(base), followlinks=False):'): (1, "a source tree to import / the plugin's own rule folder"),
+        ('deep-qa/scripts/app_model.py', 'for rule in sorted(RULES_DIR.glob("*.yml")):'): (1, "a source tree to import / the plugin's own rule folder"),
+        ('deep-qa/scripts/cmdkit.py', 'taken = [int(p.name) for p in base.iterdir() if p.name.isdigit()] if base.is_dir() else []'): (1, 'the numbered folders of one tool below `<run>/<surface>/<tool>`'),
+        ('deep-qa/scripts/codify.py', 'return sorted(os.listdir(str(folder)))'): (1, 'one flow folder'),
+        ('deep-qa/scripts/detect.py', 'with os.scandir(base) as it:'): (1, "the project's source tree"),
+        ('deep-qa/scripts/doctor.py', 'found = any((Path(own) / "build-tools" / name / "aapt2").is_file() for name in os.listdir(str(Path(own) / "build-tools")))'): (1, 'the Android SDK folders / the lease key folder of the state home'),
+        ('deep-qa/scripts/doctor.py', 'for entry in os.scandir(str(folder)):'): (1, 'the Android SDK folders / the lease key folder of the state home'),
+        ('deep-qa/scripts/doctor.py', 'for entry in os.scandir(str(folder.parent)):'): (1, 'the Android SDK folders / the lease key folder of the state home'),
+        ('deep-qa/scripts/doctor.py', 'with os.scandir(entry.path) as inner:'): (1, 'the Android SDK folders / the lease key folder of the state home'),
+        ('deep-qa/scripts/findings.py', 'with os.scandir(str(folder)) as entries:'): (1, '`<run>/candidates`'),
+        ('deep-qa/scripts/lease.py', 'entries = list(os.scandir(str(folder)))'): (1, 'the lease key folder of the state home'),
+        ('deep-qa/scripts/lease.py', 'entries = [e.name for e in os.scandir(str(secret_folder(root, environ))) if e.name.endswith(".env") and paths.ID_RE.fullmatch(e.name[:-4])]'): (1, 'the lease key folder of the state home'),
+        ('deep-qa/scripts/lease.py', 'return sorted(e.name[:-5] for e in os.scandir(str(secret_folder(root, environ)))'): (1, 'the lease key folder of the state home'),
+        ('deep-qa/scripts/provision.py', 'if not directory.is_dir() or not any(directory.glob("chromium*")):'): (1, 'the browser install folder / its own staging folder'),
+        ('deep-qa/scripts/provision.py', 'if not any(directory.glob("%s*" % entry["browser"])):'): (1, 'the browser install folder / its own staging folder'),
+        ('deep-qa/scripts/provision.py', 'children = list(stage.iterdir())'): (1, 'the browser install folder / its own staging folder'),
+        ('deep-qa/scripts/report.py', 'for path in sorted(folder.glob("web-*.json"))[:MAX_CANDIDATE_FILES]:'): (1, '`<run>/candidates`'),
+        ('deep-qa/scripts/secrets_scrub.py', 'for here, dirs, files in os.walk(str(base), followlinks=False):'): (1, "the folder a caller names to `scrub_tree` (a tool's own output folder)"),
+        ('deep-qa/scripts/state.py', 'ids = sorted((p.name for p in runs.iterdir() if p.is_dir() and paths.RUN_ID_RE.fullmatch(p.name)), reverse=True)'): (1, 'the names of `runs/` (run ids)'),
+        ('mobile-qa/scripts/build_app.py', 'names = os.listdir(str(android_home / "build-tools"))'): (1, "the Android SDK / the app's source folders"),
+        ('mobile-qa/scripts/build_app.py', 'platforms = {int(m.group(1)) for m in (_PLATFORM_RE.fullmatch(n) for n in os.listdir(str(home / "platforms"))) if m}'): (1, "the Android SDK / the app's source folders"),
+        ('mobile-qa/scripts/build_app.py', 'found_apks = sorted(glob.glob(os.path.join(glob.escape(str(src / folder)), pattern)))'): (1, "the Android SDK / the app's source folders"),
+        ('mobile-qa/scripts/maestro_cmd.py', 'for here, dirs, files in os.walk(str(self.dst), followlinks=False):'): (1, 'its own copy of a flow folder / the output folder of one Maestro run'),
+        ('mobile-qa/scripts/maestro_cmd.py', 'names = sorted(n for n in os.listdir(str(target)) if n.lower().endswith(_FLOW_SUFFIXES))'): (1, 'its own copy of a flow folder / the output folder of one Maestro run'),
+        ('mobile-qa/scripts/maestro_cmd.py', 'for path in sorted(out.glob(pattern))[:LOG_FILES]:'): (1, 'its own copy of a flow folder / the output folder of one Maestro run'),
+        ('mobile-qa/scripts/maestro_cmd.py', 'names = sorted(os.listdir(str(side)))'): (1, 'its own copy of a flow folder / the output folder of one Maestro run'),
+        ('mobile-qa/scripts/mobile_results.py', 'names = sorted(os.listdir(str(here)))'): (1, '`mobile/maestro/<n>`, `mobile/monkey`, `evidence/<surface>` and `candidates`'),
+        ('mobile-qa/scripts/mobile_results.py', 'names = ["screenshots/" + n for n in sorted(os.listdir(str(flow_dir / "screenshots")))]'): (1, '`mobile/maestro/<n>`, `mobile/monkey`, `evidence/<surface>` and `candidates`'),
+        ('mobile-qa/scripts/mobile_results.py', 'for here, _dirs, files in os.walk(str(folder), followlinks=False):'): (1, '`mobile/maestro/<n>`, `mobile/monkey`, `evidence/<surface>` and `candidates`'),
+        ('mobile-qa/scripts/mobile_results.py', 'for here, _dirs, files in os.walk(str(base), followlinks=False):'): (1, '`mobile/maestro/<n>`, `mobile/monkey`, `evidence/<surface>` and `candidates`'),
+        ('mobile-qa/scripts/mobile_results.py', 'for other in sorted((run_dir / "candidates").glob("mobile-*.json")):'): (1, '`mobile/maestro/<n>`, `mobile/monkey`, `evidence/<surface>` and `candidates`'),
+        ('mobile-qa/scripts/mobsec_cmd.py', 'for here, dirs, files in os.walk(str(base), followlinks=False):'): (2, 'the output folder of one tool (`mobile/jadx/<n>/out`)'),
+        ('qa-guard/scripts/approvals.py', 'names = sorted(os.listdir(str(approvals_dir)))'): (1, 'the approvals folder'),
+        ('qa-guard/scripts/qa_guard.py', 'names = sorted(os.listdir(str(paths.runs_dir(root))))'): (1, 'the names of `runs/` (run ids)'),
+        ('qa-guard/scripts/tools.py', 'names = sorted(os.listdir(folder))[:_MITM_ALLOW_MAX_ENTRIES + 1]'): (1, 'the one session folder it judges (`_mitm_session_ok`: names, and the one `allow.json` it reads)'),
+        ('qa-guard/scripts/tools.py', 'inside = os.listdir(conf)'): (1, 'the one session folder it judges (`_mitm_session_ok`: names, and the one `allow.json` it reads)'),
+        ('security-qa/scripts/static_import.py', 'folders = sorted(base.iterdir()) if base.is_dir() else []'): (1, '`static/<tool>`'),
+        ('security-qa/scripts/static_import.py', 'names = sorted(folder.iterdir()) if folder.is_dir() and not folder.is_symlink() else []'): (1, '`static/<tool>`'),
+        ('security-qa/scripts/static_scan.py', 'return sorted(RULES_DIR.glob("*.json"))'): (1, "the project's source tree, the plugin's rule folder and `static/raw`"),
+        ('security-qa/scripts/static_scan.py', 'for path in sorted(raw_dir.iterdir()):'): (1, "the project's source tree, the plugin's rule folder and `static/raw`"),
+        ('security-qa/scripts/static_scan.py', 'for folder, dirs, files in os.walk(str(root)):'): (1, "the project's source tree, the plugin's rule folder and `static/raw`"),
+        ('security-qa/scripts/static_scan.py', 'return folder.is_dir() and any(p.suffix in (".yml", ".yaml") for p in folder.iterdir())'): (1, "the project's source tree, the plugin's rule folder and `static/raw`"),
+        ('security-qa/scripts/static_scan.py', 'return base.is_dir() and any(p.is_file() for p in base.rglob("*"))'): (1, "the project's source tree, the plugin's rule folder and `static/raw`"),
+        ('web-qa/scripts/origins.py', 'found = sorted(p for p in directory.glob(CHROMIUM_GLOB) if p.is_file())'): (1, 'the browser install folder'),
+        ('web-qa/scripts/pw_project.py', 'for path in sorted((project / "specs").rglob("*")):'): (1, "the web project's `specs`"),
+        ('web-qa/scripts/pw_results.py', 'for here, dirs, files in os.walk(str(folder), followlinks=False):'): (1, 'the folder of one flow'),
     }
     SCRUBBED = {"api-qa/scripts/api_cmd.py", "deep-qa/scripts/scanrun.py", "mobile-qa/scripts/mobsec_cmd.py", "mobile-qa/scripts/traffic_cmd.py", "web-qa/scripts/pw_project.py"}
     TRAFFIC_READERS = {"mobile-qa/scripts/traffic_cmd.py", "mobile-qa/scripts/devstate.py", "deep-qa/scripts/report.py", "qa-guard/scripts/tools.py"}
@@ -1635,14 +1675,25 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
         for path in sorted((PLUGIN / "skills").glob("*/scripts/*.py")):
             yield path.relative_to(PLUGIN / "skills").as_posix(), path.read_text(encoding="utf-8")
 
+    WALK = re.compile(r"os\.walk\(|os\.scandir\(|\.rglob\(|\.glob\(|\.iterdir\(|os\.listdir\(|copytree\(|make_archive\(")
+
     def test_every_walker_of_the_plugin_is_audited_and_none_starts_at_a_run_or_the_traffic_folder(self):
-        walk = re.compile(r"os\.walk\(|\.rglob\(|\.iterdir\(|os\.listdir\(")
-        found = {name for name, text in self.scripts() if walk.search(text)}
-        self.assertEqual(found, set(self.WALKERS), "a new walker of folders: read where it starts, and list it")
+        found = {}
         for name, text in self.scripts():
             for line in text.splitlines():
-                if walk.search(line) and not line.lstrip().startswith("#"):
-                    self.assertNotRegex(line, r"run_dir\s*[,)]|traffic_dir|FOLDER\b|\"traffic\"", (name, line))
+                if self.WALK.search(line) and not line.lstrip().startswith("#"):
+                    key = (name, " ".join(line.split()))
+                    found[key] = found.get(key, 0) + 1
+                    self.assertNotRegex(line, r"run_dir\s*[,)]|traffic_dir|FOLDER\b|\"traffic\"", key)
+        self.assertEqual(found, {key: count for key, (count, _start) in self.WALKERS.items()}, "a new or changed walker of folders: read where it starts, and list it with its start")
+        self.assertTrue(all(start for _count, start in self.WALKERS.values()))
+
+    def test_the_inventory_sees_every_spelling_and_a_second_walker_in_a_listed_file(self):         # the check can fail
+        samples = ["for a, b, c in os.walk(x):", "with os.scandir(x) as it:", "list(p.rglob('*'))", "p.glob('**/*')", "p.iterdir()", "os.listdir(x)", "shutil.copytree(a, b)", "shutil.make_archive(a, 'zip', b)"]
+        self.assertTrue(all(self.WALK.search(sample) for sample in samples), samples)
+        listed = {key for key in self.WALKERS if key[0] == "deep-qa/scripts/state.py"}
+        self.assertEqual(len(listed), 1)
+        self.assertNotIn(("deep-qa/scripts/state.py", "for p in os.walk(run_dir):"), self.WALKERS)
 
     def test_the_scrubbing_calls_name_a_folder_of_one_tool_and_the_scripts_that_read_traffic_are_known(self):
         calling = {name for name, text in self.scripts() if "scrub_tree(" in text and "def scrub_tree" not in text}

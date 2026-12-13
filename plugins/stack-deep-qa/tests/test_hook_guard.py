@@ -230,7 +230,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 118)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 119)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -1866,6 +1866,28 @@ class PaidMachines(unittest.TestCase):                                          
         for twin in ("bash <<'EOF'\nnsc create\nEOF", "sh <<EOF\nnsc run is paid\nEOF", "cat <<EOF | bash\nnsc run is paid\nEOF", "sh <<< 'nsc create'", "cat <<'EOF' | sh -s\nscw instance server create\nEOF"):
             self.assertTrue(self.asks_paid(twin), twin)
 
+    RUN_FORMS = (                                                                      # every way a heredoc body reaches something that runs it (review of fix round 1)
+        "ssh -T host <<'EOF'\n{}\nEOF", "ssh host 'sh -s' <<'EOF'\n{}\nEOF", "cat <<'EOF' | ssh host sh\n{}\nEOF", "cat <<'EOF' | ssh host\n{}\nEOF",
+        "eval \"$(cat <<'EOF'\n{}\nEOF\n)\"", "sh -c \"$(cat <<'EOF'\n{}\nEOF\n)\"", "bash -c \"$(cat <<'EOF'\n{}\nEOF\n)\"", "bash <(cat <<'EOF'\n{}\nEOF\n)",
+        "source <(cat <<'EOF'\n{}\nEOF\n)", ". <(cat <<'EOF'\n{}\nEOF\n)", "sh - <<'EOF'\n{}\nEOF", "bash - <<'EOF'\n{}\nEOF", "sh <<'EOF'\n{}\nEOF", "bash -s <<'EOF'\n{}\nEOF",
+        "x=$(cat <<'EOF'\n{}\nEOF\n); $x", "x=$(cat <<'EOF'\n{}\nEOF\n); eval \"$x\"", "cat <<'EOF' | xargs sh -c\n{}\nEOF", "cat <<'EOF' | docker exec -i c sh\n{}\nEOF",
+        "cat <<'EOF' | kubectl exec -i p -- sh\n{}\nEOF", "cat <<'EOF' | sh\n{}\nEOF", "cat <<'EOF' | tee x | bash\n{}\nEOF", "cat > x.sh <<'EOF'\n{}\nEOF\nsh x.sh",
+        "cat > x.sh <<'EOF'\n{}\nEOF\n. ./x.sh", "python3 <<'EOF'\n{}\nEOF", "mystery-tool <<'EOF'\n{}\nEOF", "echo `cat <<'EOF'\n{}\nEOF\n` | sh",
+        "git commit -m \"$(cat <<'EOF'\n{}\nEOF\n)\" && sh run.sh")
+
+    def test_every_form_that_runs_a_heredoc_body_asks_when_it_names_nsc_create(self):          # fail closed: only the literal owners stay out
+        for form in self.RUN_FORMS:
+            for text in ("nsc create --machine_type 4x7", "scw instance server create type=DEV1-S"):
+                command = form.replace("{}", text)
+                self.assertTrue(self.asks_paid(command), command)
+
+    def test_a_body_that_only_a_literal_owner_holds_stays_silent_and_the_known_gap_is_this(self):
+        for command in self.TEXT_BODIES + ("cat > x.sh <<'EOF'\nnsc create\nEOF", "tee x.sh <<'EOF'\nnsc create\nEOF", "git commit -F - <<'EOF'\nnsc create is paid\nEOF",
+                                            "gh pr create --body-file - <<'EOF'\n`nsc create`\nEOF", "git add . && git commit -m \"$(cat <<'EOF'\nnsc create is paid\nEOF\n)\" && git push"):
+            self.assertIsNone(self.decide(command), command)
+        # a script written now and run by a later call is read only as far as the hook sees: this is the known gap, here the first call of two
+        self.assertIsNone(self.decide("cat > x.sh <<'EOF'\nnsc create\nEOF"))
+
     def test_scw_create_in_a_shell_body_asks_like_lease_create(self):            # the paid reader and the consent reader see the same bodies
         for paid, consent in (("nsc create", "python3 lease.py create --run R --yes"), ("scw elastic-metal server create zone=fr-par-2", "python3 lease.py create --run R --yes"),
                               ("scw apple-silicon server create type=M2-M", "python3 lease.py create --run R --yes"), ("nsc run --image x", "python3 lease.py forget --lease L --yes")):
@@ -2366,6 +2388,10 @@ class PaidReaderTime(unittest.TestCase):                                        
             "fed heredoc of many http lines": "cat <<EOF | sh\n" + "curl https://api.scaleway.com/x\n" * (size // 33 - 4) + "EOF",
             "fed heredoc of prose lines": "cat <<EOF | sh\n" + "Run nsc create to rent a machine.\n" * (size // 35 - 4) + "EOF",
             "commit body of prose": "git commit -m \"$(cat <<'EOF'\n" + "- the hook asks before `nsc create`\n" * (size // 36 - 4) + "EOF\n)\"",
+            "many heredocs and a shell": "cat <<EOF > f\nnsc list\nEOF\n" * (size // 28 - 4) + "sh x",
+            "many heredocs of a mystery tool": "mystery <<EOF\nnsc list\nEOF\n" * (size // 28 - 4),
+            "many substitution heredocs and eval": "x=$(cat <<'EOF'\nnsc list\nEOF\n)\n" * (size // 30 - 4) + "eval \"$x\"",
+            "a long body and ssh": "ssh h true; cat <<EOF\n" + "nsc list; echo hi\n" * (size // 19 - 4) + "EOF",
             "heredoc of many http lines": "cat <<EOF\n" + "curl https://api.scaleway.com/x\n" * (size // 33 - 4) + "EOF",
             "heredoc of prose lines": "cat <<EOF\n" + "Run nsc create to rent a machine.\n" * (size // 35 - 4) + "EOF",
             "many http words": "curl " + "-X GET " * (size // 7 - 4) + "https://api.scaleway.com/x",
