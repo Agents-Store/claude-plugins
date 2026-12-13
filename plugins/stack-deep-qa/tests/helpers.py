@@ -133,13 +133,18 @@ def numbered(items) -> dict:
     return {"%d: %s" % (n, repr(item)[:40]): item for n, item in enumerate(items, 1)}
 
 
+ABSOLUTE_SLACK = 10.0          # the default run's absolute bound is this many times the full-size one, and never below `ABSOLUTE_CAP_S`
+ABSOLUTE_CAP_S = 20.0
+
+
 def assert_linear(test: unittest.TestCase, cases, run, small: int, bound: float, ratio: float = 2.6, floor: float = 0.04,
                   clock=time.process_time) -> None:
     """The default run's proof of linear time: `cases(size)` is `{name: payload}`, `run(payload)` does the work. Each case is timed at
-    `small` and at `2 * small`; both stay under `bound` and the larger takes at most `ratio` times the smaller (2 for a linear pass,
+    `small` and at `2 * small`; both stay under `bound` (with `DEEP_QA_SLOW=1`; the default run keeps a generous cap of at least `ABSOLUTE_CAP_S` seconds, so a loaded machine cannot fail it) and the larger takes at most `ratio` times the smaller (2 for a linear pass,
     4 for a quadratic one; a smaller time than `floor` counts as `floor`, so a timer's noise cannot fail a case that is fast)."""
     first, second = cases(small), cases(2 * small)
     test.assertEqual(list(first), list(second))
+    bound = bound if SLOW else max(bound * ABSOLUTE_SLACK, ABSOLUTE_CAP_S)           # the default run proves the shape (the ratio) and keeps only a generous cap: an absolute bound flakes on a loaded machine (final fix wave B7)
     for name in first:
         for tries in (1, 3):                                                   # one timing first; a case that looks slow is timed again, best of three
             one = best_time(lambda: run(first[name]), clock, tries)
