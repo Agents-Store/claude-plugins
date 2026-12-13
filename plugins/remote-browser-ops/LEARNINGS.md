@@ -32,3 +32,10 @@
 **Fix:** The image has been Selkies-based since 2026 (the Kasm branch was deprecated in July). The plain-HTTP screen is still on port 3000, basic auth still comes from `CUSTOM_USER` and `PASSWORD`, and `CHROME_CLI` still takes Chromium flags, so the tunnel target and the debugging flag did not change. Added the image's hardening switches (`DISABLE_SUDO`, `DISABLE_TERMINALS`, `DISABLE_OPEN_TOOLS`, `SELKIES_ENABLE_SHARING=false`).
 **Root cause:** `latest` moves under a script; the image is now pinned to a version tag and the pin is checked against the vendor's page when it is bumped.
 **Severity:** Minor
+
+## 2026-12-13 — refresh: playwright-core 1.66.0, smoke-run step repaired
+
+**Problem:** The driver pinned `playwright-core` 1.65.2 while 1.66.0 was current, and the smoke-run step in `bumping-pins.md` had the tunnel note inserted into the middle of its `rbrowser start` command.
+**Fix:** Pinned 1.66.0 and regenerated the lock file; a `--no-tunnel` run against the pinned browser image connected and ran the drive commands. From 1.66 an aria snapshot marks required controls with `[required]`; the marker is not part of the accessible name. The smoke-run command is whole again and the tunnel note follows the step.
+**Source:** https://github.com/microsoft/playwright/releases/tag/v1.66.0 (2026-12-10).
+**Severity:** Minor
