@@ -640,3 +640,9 @@ leases and `remote-kvm` wait for plan 6 now say plan 4 and keep plan 6 for the r
 **Differential:** against 15967a64, importer shapes exempt (PF-2). Results are in the task report.
 **Root cause:** The readers matched a program by its name only; a tool that is ordinary work (a terminal multiplexer, a test runner) needs the words after it, and a tokenizer that drops a command word hides it from every reader behind it.
 **Severity:** Major
+
+### 2026-12-13 — plan 5 task 6, fix round 1: three corrections of the review
+
+- **Hook weaker than base.** The first version appended the `HOLE` of a bare backtick pair to the keyword's segment (`{ `date` nuclei -u x; }`), so the scanner became an argument of `HOLE` and a denial turned into silence (26 of 6,000 generated commands; `k6`, `cats`, `adb`, `lease.py create --yes`). The pair is now a segment of its own and the words after it stay on the keyword's segment. The first generator never put a word after the pair inside a leading keyword: it only wrapped an atom in a pair. The generator now takes every reserved word that can lead a command times a backtick or `$(...)` pair times the scanner, developer-tool, Node-tool and paid words, and it finds all of those cases in the first version (1,258 weaker in 32,000 decisions) and none in this one.
+- **`inspector_class` was not mode-aware.** The launcher reads its mode flag only from a prefix and defaults to the web interface; `--cli` must be the first word. Value flags read as the CLI reads them (`--cursor`, `--log-level`, `--event-name`, variadic pair flags).
+- **The container branch of `_script_tool` was dead code** (`tool_of` reports the image for a container command). It is real now, and the guard and the hook agree on the `node_modules` forms.

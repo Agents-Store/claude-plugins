@@ -491,6 +491,12 @@ class HookGuard(unittest.TestCase):
         self.assertEqual(guard.segments("echo 'a;b' \"c|d\" e\\;f"), [["echo", "a;b", "c|d", "e;f"]])
         self.assertEqual(guard.segments("`echo a`"), [["echo", "a"], ["\x00"]])      # plan 5, task 6: a bare backtick pair is a command word, as the `$` of `$(echo a)` is
         self.assertEqual(guard.segments("$(echo a)"), [["$"], ["echo", "a"]])
+        # fix round 1: after a leading keyword the pair is a segment of its own and the words after it stay on the keyword's segment, as they did
+        self.assertEqual(guard.segments("{ `date` nuclei -u x; }"), [["\x00"], ["{", "nuclei", "-u", "x"], ["date"], ["}"]])
+        self.assertEqual(guard.segments("! `echo hi` k6 run x"), [["\x00"], ["!", "k6", "run", "x"], ["echo", "hi"]])
+        self.assertEqual(guard.segments("time `date` k6 run x"), [["\x00"], ["time", "k6", "run", "x"], ["date"]])
+        self.assertEqual(guard.segments("if `date` k6 run x; then true; fi"), [["\x00"], ["if", "k6", "run", "x"], ["date"], ["then", "true"], ["fi"]])
+        self.assertEqual(guard.segments("{ $(date) nuclei -u x; }"), [["{", "$", "nuclei", "-u", "x"], ["date"], ["}"]])      # its `$(...)` twin: unchanged
         self.assertEqual(guard.segments("x > y"), [["x", ">", "y"]])
         self.assertEqual(guard.segments("bash -c 'echo a; echo b'"),
                          [["bash", "-c", "echo a; echo b"], ["echo", "a"], ["echo", "b"]])
@@ -2382,6 +2388,11 @@ class MobileTools(unittest.TestCase):                                           
                 self.parses(args)
 
 
+def required_class_of(command: str):
+    """What the guard's table says about `command` (the words as the shell would split them)."""
+    return tools.required_class(shlex.split(command))
+
+
 class Plan5Tools(unittest.TestCase):                                              # plan 5, task 6: the MCP, command-line and terminal tools
     """`conformance` is a scanner (`active-scan`, the hook denies it outside the guard); the Inspector, `mcp-proxy`, `tui-test`, `tmux` and `bats` are developer tools (the hook asks only in
     a project under test); the ordinary words among the names (`inspector`, `conformance`, `tmux`, `bats`) in prose and in paths are silent."""
@@ -2431,6 +2442,28 @@ class Plan5Tools(unittest.TestCase):                                            
         for command in self.CONFORMANCE:
             self.assertEqual(permission(decide_bash(command, cwd=self.root)), "deny", command)
 
+    def test_node_tool_scripts_after_a_container_image_read_as_on_the_host(self):             # fix round 1: the guard (tools.py) and the hook agree on the `node_modules` forms
+        engines = ("docker run --rm img", "docker exec c", "podman run --rm --network none img", "podman exec -i c", "nerdctl run --rm img", "docker compose run --rm svc",
+                   "docker run --rm --entrypoint node img", "docker run --rm --entrypoint=node img")
+        for engine in engines:
+            node = "" if "entrypoint" in engine else "node "
+            for script in ("tools/node_modules/.bin/inspector", "tools/node_modules/.bin/mcp-inspector", "tools/node_modules/mcp-proxy/dist/bin/mcp-proxy.mjs", "tools/node_modules/.bin/bats",
+                           "tools/node_modules/@modelcontextprotocol/inspector/clients/launcher/build/index.js"):
+                command = "%s %s%s --cli --method tools/call" % (engine, node, script)
+                out = decide_bash(command, cwd=self.root)
+                self.assertEqual((permission(out), command), ("ask", command), command)
+                self.assertEqual(reason(out), guard.DEVICE_MESSAGE, command)
+                self.assertIsNone(decide_bash(command, cwd=self.plain), command)
+                self.assertIsNone(decide_bash(command), command)
+                self.assertEqual(required_class_of(command), "mutate" if "--cli" in command else None, command)
+            for script in ("tools/node_modules/.bin/conformance", "tools/node_modules/@modelcontextprotocol/conformance/dist/index.js"):
+                command = "%s %s%s server --url http://demo.example.test/mcp" % (engine, node, script)
+                for cwd in (None, self.root, self.plain):
+                    self.assertEqual(permission(decide_bash(command, cwd=cwd)), "deny", (command, cwd))
+                self.assertEqual(required_class_of(command), "active-scan", command)
+        for command in ("docker run --rm img node build/index.js --method tools/list", "docker run --rm img node conformance-notes.js", "docker exec c node scripts/inspector-notes.js"):
+            self.assertIsNone(decide_bash(command, cwd=self.root), command)
+
     def test_the_dev_tools_through_the_guard_are_silent(self):
         for command in ("python3 qa_guard.py run --target mcp:demo --class observe --run R --surface mcp -- npx --yes @modelcontextprotocol/inspector@2.19.0 --cli --method tools/list",
                         "python3 qa_guard.py run --target cli:demo --class mutate --run R --surface cli -- tmux send-keys -t qa ls Enter",
@@ -2465,6 +2498,52 @@ class Plan5Tools(unittest.TestCase):                                            
         for name in tools.PLAN5_NAMES:
             self.assertIn(name, tools.TOOL_MIN_CLASS)
             self.assertTrue(name in guard.ATTACK_TOOLS or name in guard.DEV_TOOLS, name)
+
+
+class LeadingKeywordThenSubstitution(unittest.TestCase):                           # plan 5 task 6, fix round 1
+    """A reserved word that can lead a command, then a backtick pair or `$(...)`, then a scanner, developer-tool or paid word. The words after the pair belong to the keyword's segment as before: a
+    scanner that follows is denied, a developer tool asks, a paid command asks, exactly as the same command without the pair. The first version of this task turned some of them into silence."""
+    FORMS = ("{ %s; }", "! %s", "if %s; then true; fi", "if true; then %s; fi", "if false; then true; else %s; fi", "if false; then true; elif %s; then true; fi", "while %s; do break; done",
+             "until %s; do break; done", "while true; do %s; done", "for i in 1; do %s; done", "time %s", "coproc %s", "{ %s ; } 2>&1", "x; ! %s", "true && { %s; }", "true | time %s")
+    COMMAND_START = ("( %s )", "%s", "x; %s", "x && %s", "x | %s")           # no keyword before the pair: the words after it are its arguments (as they were), so only the paid reader is told
+    TAILS = ("k6 run x", "cats -c x.json", "nuclei -u http://x.example.test/", "sqlmap -u http://x.example.test/", "hydra -l a x.example.test ssh", "adb shell id", "adb devices", "emulator -avd x",
+             "maestro test f.yaml", "mitmdump --listen-host 127.0.0.1", "conformance server --url http://demo.example.test/mcp", "inspector --cli --method tools/call", "mcp-proxy --port 1", "tmux send-keys x",
+             "tui-test tape run x", "bats t.bats", "python3 lease.py create --run R --yes", "python3 provision.py install --yes", "nsc create", "scw instance server create type=X",
+             "curl -X POST https://api.scaleway.com/x", "python3 qa_guard.py scope confirm", "echo hi", "true")
+
+    def test_the_words_after_the_pair_keep_the_decision_they_had_without_it(self):
+        project = os.getcwd()
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            os.makedirs(os.path.join(folder, ".deep-qa"))
+            checked = 0
+            for form in self.FORMS:
+                for tail in self.TAILS:
+                    plain = form % tail
+                    for pair in ("`date` ", "`echo hi` "):
+                        text = form % (pair + tail)
+                        for cwd in (None, folder):
+                            want = permission(decide_bash(plain, cwd=cwd))
+                            got = permission(decide_bash(text, cwd=cwd))
+                            self.assertGreaterEqual({None: 0, "ask": 1, "deny": 2}[got], {None: 0, "ask": 1, "deny": 2}[want], (text, cwd, want, got))
+                            checked += 1
+            self.assertGreater(checked, 1500)
+        os.chdir(project)
+
+    def test_the_four_shapes_of_the_review_are_decided_as_before(self):
+        for command, expect in (("! `echo hi` k6 run x", "deny"), ("{ `date` nuclei -u http://x.example.test/; }", "deny"), ("time `date` k6 run x", "deny"), ("if `date` k6 run x; then true; fi", "deny"),
+                                ("! `echo hi` cats -c x", "deny"), ("{ `date` python3 lease.py create --run R --yes; }", "ask")):
+            self.assertEqual(permission(decide_bash(command)), expect, command)
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            os.makedirs(os.path.join(folder, ".deep-qa"))
+            self.assertEqual(permission(decide_bash("{ `date` adb shell id; }", cwd=folder)), "ask")
+            self.assertEqual(permission(decide_bash("{ `date` nuclei -u http://x.example.test/; }", cwd=folder)), "deny")
+
+    def test_the_pair_itself_is_still_a_command_word_for_the_paid_reader(self):
+        for form in self.FORMS + self.COMMAND_START:
+            command = form % "`cat <<'EOF'\nnsc create\nEOF\n`"
+            self.assertEqual(permission(decide_bash(command)), "ask", command)
 
 
 class TextRunners(unittest.TestCase):                                              # plan 5, task 6: carried from the task 1 final review
@@ -2527,7 +2606,7 @@ class TextRunners(unittest.TestCase):                                           
         self.assertIsInstance(segments[-1], hook_tokens.Piped)                              # the pipe still feeds the command word
         self.assertEqual(hook_tokens.split("echo `cat x`", budget)[0], [["echo"], ["cat", "x"]])      # an argument position: nothing new (a wrapper's command word, `env A=1 `cmd``, is a known gap)
         self.assertEqual(hook_tokens.split("$(cat x)", budget)[0], [["$"], ["cat", "x"]])
-        self.assertEqual(hook_tokens.split("{ `cat x`; }", budget)[0], [["{", hook_tokens.HOLE], ["cat", "x"], ["}"]])
+        self.assertEqual(hook_tokens.split("{ `cat x`; }", budget)[0], [[hook_tokens.HOLE], ["{"], ["cat", "x"], ["}"]])      # after a keyword: a segment of its own, the keyword's segment is what it was
         self.assertEqual(hook_tokens.split("`cat x` y", budget)[0], [["cat", "x"], [hook_tokens.HOLE, "y"]])
 
     def test_a_bare_backtick_pair_joins_no_pipeline_chain_and_cuts_none(self):             # found by the differential: the pair's own segment must not hide what its text feeds a shell

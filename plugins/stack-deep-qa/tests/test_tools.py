@@ -1437,19 +1437,50 @@ class Plan5Classes(unittest.TestCase):
         self.assertEqual(tools.inspector_class(inspector_words(method="prompts/get", prompt="p")), "observe")
         self.assertEqual(tools.inspector_class(inspector_words(method="tools/list", strict=True)), "observe")
         self.assertEqual(tools.inspector_class(["--cli", "--list-stored-auth"]), "observe")
-        self.assertEqual(tools.inspector_class(["--help"]), "observe")
+        for words in (["--cli", "--help"], ["--cli", "-h"], ["--cli", "--version"], ["--cli", "-V"]):
+            self.assertEqual(tools.inspector_class(words), "observe", words)               # `-V` reads as `--version`
         self.assertEqual(tools.inspector_class(inspector_words(method="tools/call", tool="echo", args_json='{"k":"v"}')), "mutate")
         self.assertEqual(tools.inspector_class(["--cli", "node", "build/index.js", "--method", "tools/call", "--tool-name", "x", "--tool-arg", "k=v"]), "mutate")
         for flag in ("--load", "--load-requests", "--load-concurrency=4", "--load-duration", "--loadtest"):
             self.assertEqual(tools.inspector_class(inspector_words(method="tools/call", tool="echo") + [flag, "3"]), "active-scan", flag)
             self.assertEqual(tools.inspector_class(inspector_words(method="tools/list") + [flag]), "active-scan", flag)
-        for value_flag in ("--uri", "--prompt-name", "--tool-name", "--tool-arg", "--prompt-args", "--tool-args-json", "--header", "--connect-timeout"):
+        for value_flag in ("--uri", "--prompt-name", "--tool-name", "--tool-args-json", "--connect-timeout", "--cursor", "--event-name", "--log-level", "--protocol-era", "--format"):
             self.assertEqual(tools.inspector_class(["--cli", "--method", "tools/list", value_flag, "x"]), "observe", value_flag)      # a known value flag is not an unknown flag (PF-23)
             self.assertEqual(tools.inspector_class(["--cli", "--method", "tools/list", value_flag]), "mutate", value_flag)            # a value flag with no value reads nothing
+        self.assertEqual(tools.inspector_class(inspector_words(method="tools/list") + ["--cursor", "eyJwYWdlIjoyfQ=="]), "observe")   # a paginated tools/list stays `observe`
         self.assertEqual(tools.inspector_class(["--cli", "--method=tools/list"]), "observe")
         self.assertEqual(tools.inspector_class(["--cli", "--method=tools/call"]), "mutate")
         self.assertEqual(tools.inspector_class(["--cli", "--header", "Authorization: Bearer abc", "--method", "tools/list", "--server-url", "http://demo.example.test/mcp"]), "observe")
-        self.assertEqual(tools.inspector_class([]), "mutate")                       # no method at all starts the web interface
+        self.assertEqual(tools.inspector_class([]), "mutate")                       # no word at all starts the web interface
+        self.assertEqual(tools.inspector_class(["--cli"]), "mutate")                # the CLI with no method does nothing that reads
+
+    def test_the_inspector_is_read_as_the_cli_only_when_cli_is_the_first_word(self):          # the launcher reads `--web`, `--cli`, `--tui` from a contiguous prefix; the default is the web interface
+        for words in (["--method", "tools/list", "node", "server.js"], ["node", "server.js", "--cli", "--method", "tools/list"], ["--list-stored-auth"], ["--version"], ["-V"], ["--help"], [],
+                      ["--web", "--cli", "--method", "tools/list"], ["--tui", "--method", "tools/list"], ["--method", "tools/list", "--cli"], ["--transport", "http", "--cli", "--method", "tools/list"],
+                      ["node", "server.js"], ["--server-url", "http://demo.example.test/mcp", "--method", "initialize"]):
+            self.assertEqual(tools.inspector_class(words), "mutate", words)
+            for runner in (["inspector"], ["mcp-inspector"], ["npx", "--yes", INSPECTOR_PACKAGE], ["node", "tools/node_modules/.bin/inspector"]):
+                self.assertEqual(required_class(runner + words), "mutate", runner + words)
+        self.assertEqual(required_class(["inspector", "--cli", "--method", "tools/list"]), "observe")
+        self.assertEqual(required_class(["npx", "--yes", INSPECTOR_PACKAGE, "--cli", "--method", "tools/list"]), "observe")
+
+    def test_the_variadic_pair_flags_of_the_inspector_cli(self):                     # `--tool-arg`, `--prompt-args`, `--event-arg`, `--metadata`, `--tool-metadata`, `--header` take every word up to the next dash word
+        lst = ["--cli", "--method", "tools/list"]
+        for flag, pair in (("--metadata", "a=1"), ("--tool-metadata", "a=1"), ("--event-arg", "a=1"), ("--tool-arg", "a=1"), ("--prompt-args", "a=1"), ("--header", "X-Id: 7")):
+            self.assertEqual(tools.inspector_class(lst + [flag, pair]), "observe", flag)
+            self.assertEqual(tools.inspector_class(lst + [flag, pair, pair]), "observe", flag)                 # several pairs in a row
+            self.assertEqual(tools.inspector_class(lst + [flag, pair, "--format", "json"]), "observe", flag)
+            self.assertEqual(tools.inspector_class(lst + [flag + "=" + pair]), "observe", flag)
+            self.assertEqual(tools.inspector_class(lst + [flag]), "mutate", flag)                              # no value
+            self.assertEqual(tools.inspector_class(lst + [flag, pair, "node", "server.js"]), "mutate", flag)   # the run would eat a stdio target's command words: ambiguous
+            self.assertEqual(tools.inspector_class(lst + [flag, "node"]), "mutate", flag)
+        self.assertEqual(tools.inspector_class(["--cli", "--method", "tools/call", "--tool-name", "x", "--tool-arg", "k=v", "--format", "json"]), "mutate")      # the method decides
+        self.assertEqual(tools.inspector_class(lst + ["--header", "Authorization:", "Bearer", "abc"]), "mutate")        # split into words: not three headers
+
+    def test_inspector_flags_that_write_or_print_a_token_are_mutate(self):
+        for flag in (["--output", "out.json"], ["--catalog", "c.json"], ["--relogin"], ["--print-handoff"], ["--verify"], ["--app-info"], ["--advertise-apps"], ["--client-secret", "x"],
+                     ["--rename", "n"], ["--config", "c.json"], ["--server", "n"], ["--cwd", "x"], ["-e", "A=1"], ["--wait-for-auth", "5"], ["--use-stored-auth"], ["--dpop"]):
+            self.assertEqual(tools.inspector_class(["--cli", "--method", "tools/list"] + flag), "mutate", flag)
 
     def test_unknown_inspector_method_and_flag_are_mutate(self):                # Review Focus: a misspelt flag is forwarded to the server and still exits 0
         for words in (inspector_words(method="tools/delete"), inspector_words(method="sampling/createMessage"), inspector_words(method="logging/setLevel"), inspector_words(method=""),
@@ -1554,6 +1585,36 @@ class Plan5Classes(unittest.TestCase):
         self.assertEqual(required_class(["docker", "run", "--rm", "--entrypoint", "node-root/bin/node", "img", "tools/node_modules/.bin/inspector", "--cli", "--method", "tools/call"]), "mutate")
         self.assertIsNone(required_class(["docker", "run", "--rm", "-v", "tools/inspector:tools/inspector:ro", "debian-slim", "ls", "tools/inspector/"]))
 
+    def test_node_tool_scripts_after_a_container_image_are_read_like_the_host_forms(self):    # fix round 1: the container branch of `_script_tool` is real
+        call = inspector_words(method="tools/call", tool="echo")
+        lst = inspector_words(method="tools/list")
+        pkg = "tools/node_modules/@modelcontextprotocol/inspector/clients/launcher/build/index.js"
+        for engine in (["docker", "run", "--rm"], ["podman", "run", "--rm", "--network", "none"], ["docker", "exec"], ["podman", "exec", "-i"], ["nerdctl", "run", "--rm"],
+                       ["docker", "container", "run", "--rm"], ["docker", "compose", "run", "--rm"], ["docker", "run", "--rm", "-v", "tools:tools:ro", "-w", "tools"]):
+            for node in ("node", "nodejs", "node-root/bin/node"):
+                for script in ("tools/node_modules/.bin/inspector", "tools/node_modules/.bin/mcp-inspector", pkg, "inspector.js", "tools/inspector.mjs"):
+                    base = engine + ["img", node, script]
+                    self.assertEqual(required_class(base + ["--cli"] + call[1:]), "mutate", base)                  # an Inspector `tools/call` behind an image: never below `mutate`
+                    self.assertEqual(required_class(base + lst), "observe", base)                                   # `--cli` first, a list method: `observe`
+                    self.assertEqual(required_class(base + ["--method", "tools/list"]), "mutate", base)             # no `--cli` first: the web interface
+                    self.assertEqual(required_class(engine + ["img", node, "--no-warnings", script] + lst), "observe", base)
+                    self.assertEqual(tools._script_tool(base)[0], "inspector" if "mcp-inspector" not in script else "mcp-inspector", base)
+                    self.assertIn("inspector" if "mcp-inspector" not in script else "mcp-inspector", tools.command_names(base + lst), base)
+                self.assertEqual(required_class(engine + ["img", node, "tools/node_modules/.bin/conformance", "server", "--url", "http://demo.example.test/mcp"]), "active-scan", engine)
+                self.assertEqual(required_class(engine + ["img", node, "tools/node_modules/@modelcontextprotocol/conformance/dist/index.js", "server"]), "active-scan", engine)
+                self.assertEqual(required_class(engine + ["img", node, "tools/node_modules/mcp-proxy/dist/bin/mcp-proxy.mjs", "--port", "1"]), "mutate", engine)
+                self.assertEqual(required_class(engine + ["img", node, "tools/node_modules/.bin/bats", "t.bats"]), "mutate", engine)
+        for entry in (["--entrypoint", "node"], ["--entrypoint=node"], ["--entrypoint", "/usr/bin/node"]):
+            self.assertEqual(required_class(["docker", "run", "--rm"] + entry + ["img", "inspector.js"] + ["--cli"] + call[1:]), "mutate", entry)
+            self.assertEqual(required_class(["docker", "run", "--rm"] + entry + ["img", "tools/node_modules/.bin/inspector"] + lst), "observe", entry)
+            self.assertEqual(required_class(["docker", "run", "--rm"] + entry + ["img", "conformance.js", "server"]), "active-scan", entry)
+        self.assertIsNone(required_class(["docker", "run", "--rm", "img", "node", "-e", "inspector.js", "x"]))        # `-e CODE` is no script (the whole word `inspector.js` is only a word)
+        self.assertIsNone(tools._script_tool(["docker", "run", "--rm", "img", "node", "-e", "inspector.js"]))
+        self.assertIsNone(tools._script_tool(["docker", "run", "--rm", "img", "node", "build/index.js", "--method", "tools/list"]))      # the project's own server is no table tool
+        self.assertIsNone(required_class(["docker", "run", "--rm", "img", "node", "build/index.js", "--method", "tools/list"]))
+        # a script outside `node_modules` under a name that is not a row's cannot be told from the project's own file: it is not read (the honest limit of the forms above)
+        self.assertIsNone(required_class(["docker", "run", "--rm", "img", "node", "opt-tool/dist/index.js", "server"]))
+
     def test_wrapper_documented_examples_name_no_distinctive_table_name_as_an_argument(self):   # mcp-proxy, tui-test never appear as a wrapper argument value
         """A wrapper starts processes and is no importer, so a distinctive table name among its arguments (`--tool mcp-proxy`) raises its class by itself. The wrappers' documentation
         keeps the names out of argument values: the scan below reads every documented wrapper command line of the plugin."""
@@ -1608,18 +1669,26 @@ class Plan5Classes(unittest.TestCase):
         return numbered([["--cli", "--method", "tools/list"] * (size // 22), ["--cli"] + ["--load"] * (size // 8), ["--cli", "--header", "x" * size],
                          ["--method", "tools/list;" * (size // 12)], ["--tool-arg", "a=b"] * (size // 14) + ["--method", "tools/call"], ["-" + "x" * size],
                          ["--cli", "--" + "m" * size, "tools/list"], ["capture-pane", "-p"] * (size // 14), ["-L", "x"] * (size // 6) + ["send-keys"], ["send-keys", "a;" * (size // 2)],
-                         ["get", "viewport"] * (size // 12), ["--session", "x"] * (size // 10) + ["tape"], ["--unlisted"] * (size // 11) + ["tape"], ["get", "$(" * (size // 2)]])
+                         ["get", "viewport"] * (size // 12), ["--session", "x"] * (size // 10) + ["tape"], ["--unlisted"] * (size // 11) + ["tape"], ["get", "$(" * (size // 2)],
+                         ["--cli", "--method", "tools/list", "--tool-arg"] + ["a=1"] * (size // 5), ["--cli", "--method", "tools/list", "--header"] + ["X: 1"] * (size // 5),
+                         ["--cli", "--method", "tools/list"] + ["--metadata", "a=1"] * (size // 14), ["--cli", "--tool-arg"] + ["a"] * (size // 2), ["--method", "tools/list"] * (size // 22),
+                         ["node", "tools/inspector.js"] * (size // 22), ["--cursor", "x" * size, "--cli"]])
 
     def readers(self, words):
         return (lambda: tools.inspector_class(words), lambda: tools.tmux_class(words), lambda: tools.tui_test_class(words), lambda: required_class(["inspector"] + words),
+                lambda: required_class(["docker", "run", "--rm", "img", "node", "tools/node_modules/.bin/inspector"] + words), lambda: required_class(["docker", "exec", "c", "node", "inspector.js"] + words),
+                lambda: required_class(["docker", "run", "--entrypoint", "node", "img", "inspector.js"] + words), lambda: tools.command_names(["docker", "run", "img", "node", "inspector.js"] + words),
                 lambda: required_class(["tmux"] + words), lambda: required_class(["tui-test"] + words), lambda: required_class(["node", "x/node_modules/.bin/inspector"] + words),
                 lambda: required_class(["bash", "-c", "inspector " + " ".join(words)]))
 
     def read_plan5(self, words):
         return tuple(read() for read in self.readers(words))
 
-    def test_the_new_readers_are_linear_at_256_kib(self):                      # CARRY5 B12, in process: the default run proves the shape by a ratio at 32 and 64 KiB; DEEP_QA_SLOW=1 reads 256 KiB
-        assert_linear(self, self.hostile_plan5, self.read_plan5, small=1 << 15, bound=5.0, floor=0.01)
+    def per_reader(self, size):                                                # every (shape, reader) pair is a case of its own, so that the bound of one reader is not shared by twelve
+        return {"%s | reader %d" % (name, index): (words, index) for name, words in self.hostile_plan5(size).items() for index in range(len(self.readers(words)))}
+
+    def test_the_new_readers_are_linear_at_256_kib(self):                      # CARRY5 B12, in process: the default run proves the shape by a ratio at 16 and 32 KiB; DEEP_QA_SLOW=1 reads 256 KiB
+        assert_linear(self, self.per_reader, lambda case: self.readers(case[0])[case[1]](), small=1 << 14, bound=5.0, floor=0.01)
 
     @slow_only
     def test_the_new_readers_read_256_kib_inside_the_bound(self):             # DEEP_QA_SLOW=1: the size the hook reads at most

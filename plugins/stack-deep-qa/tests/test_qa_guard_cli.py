@@ -1464,6 +1464,19 @@ class Plan5Gate(unittest.TestCase):                                             
         self.assertEqual(self.gate(judge, ["bats", "tests/cli.bats"], "observe", target=cli)["required_class"], "mutate")
         self.assertIsNone(self.gate(judge, ["bats", "tests/cli.bats"], "mutate", target=cli))
 
+    def test_real_gate_judges_a_node_tool_behind_a_container_image(self):                # fix round 1
+        judge = self.judge()
+        from test_tools import inspector_words
+        base = ["docker", "run", "--rm", "--read-only", "--network", "none", "debian-slim", "node", "tools/node_modules/.bin/inspector"]
+        call = inspector_words(method="tools/call", tool="echo")
+        refusal = self.gate(judge, base + call, "observe")
+        self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"))
+        self.assertIsNone(self.gate(judge, base + call, "mutate"))
+        self.assertIsNone(self.gate(judge, base + inspector_words(method="tools/list"), "observe"))
+        self.assertEqual(self.gate(judge, base + ["--method", "tools/list"], "observe")["required_class"], "mutate")             # no `--cli` first: the web interface
+        scan = self.gate(judge, ["docker", "run", "--rm", "debian-slim", "node", "tools/node_modules/.bin/conformance", "server", "--url", "http://demo.example.test/mcp"], "mutate")
+        self.assertEqual((scan["reason"], scan["required_class"]), ("class-too-low", "active-scan"))
+
     def test_a_shell_word_is_still_refused_with_the_new_shells(self):
         judge = self.judge()
         for shell in ("mksh", "tcsh", "ash", "yash", "rbash"):

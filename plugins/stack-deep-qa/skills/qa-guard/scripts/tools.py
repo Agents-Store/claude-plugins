@@ -770,7 +770,7 @@ def command_names(argv: Sequence[str]) -> List[str]:
     tool = tool_of(words)
     if tool is not None:
         names.append(tool)
-    script = _script_tool(words) if tool in ("node", "nodejs") else None      # `node .../node_modules/.bin/inspector ...`: the script is the tool
+    script = _script_tool(words)                      # `node .../node_modules/.bin/inspector ...`, also as the command of a container: the script is the tool
     if script is not None and script[0] not in names:
         names.append(script[0])
     if any(_base(word) == "find" for word in words):
@@ -884,7 +884,7 @@ def _plan5_command_classes(pieces: Sequence[str]) -> List[str]:
             continue
         if segment:
             names = command_names(segment)
-            script = _script_tool(segment) if any(_base(name) in ("node", "nodejs") for name in names) or tool_of(segment) in ("node", "nodejs") else None
+            script = _script_tool(segment)
             for name, reader in (("inspector", inspector_class), ("mcp-inspector", inspector_class), ("tmux", tmux_class)):
                 if name in names or (script is not None and script[0] == name):
                     extra = frozenset((script[1],)) if script is not None and script[0] == name else frozenset()
@@ -1105,16 +1105,20 @@ def adb_class(words: Sequence[str]) -> str:
 # --- plan 5: the Inspector, tmux and tui-test --------------------------------------------------------------------------------------------------------------
 # Three readers in the manner of `adb_class`: the table row is the floor, the words after the program decide, and anything a reader has no row for is `mutate`.
 #
-# `inspector_class` reads the words after `inspector` (or `mcp-inspector`, the same launcher). The flags the plugin's own command builder sets (`--cli`, `--transport`, `--server-url`,
-# `--protocol-era`, `--format`, `--connect-timeout`, `--header`) and the documented value flags of the methods (`--method`, `--tool-name`, `--tool-arg`, `--tool-args-json`, `--uri`,
-# `--prompt-name`, `--prompt-args`) are known and are skipped with their values; so are `--strict` (a schema lint of `tools/list`, which runs on this machine) and `--stored-auth-only`
-# (never starts an interactive login). A value flag that is known is not an unknown flag (PF-23). Everything else is read as the Inspector would run it: the CLI forwards an option it
-# does not know to a stdio server, so a misspelt flag is `mutate`.
+# `inspector_class` reads the words after `inspector` (or `mcp-inspector`, the same launcher). The launcher reads its mode flag (`--web`, `--cli`, `--tui`) from a contiguous prefix of its arguments only, and
+# the default mode is the web interface (a local server and a browser): `parse-launcher-argv.js` of `@modelcontextprotocol/inspector@2.19.0`, read as text, never run. So a command is read as the
+# CLI only when `--cli` is the FIRST word after the program; every other form (`--method tools/list node server.js`, `node server.js --cli --method tools/list`, `--list-stored-auth`, no word at all) starts the
+# web interface and is `mutate`. The CLI itself (`clients/cli`, commander with `allowUnknownOption`, a variadic `[target...]`) then reads its flags: the ones the plugin's builder sets (`--transport`, `--server-url`,
+# `--protocol-era`, `--format`, `--connect-timeout`, `--header`) and the documented value flags of the methods (`--method`, `--tool-name`, `--prompt-name`, `--tool-args-json`, `--uri`, `--cursor`, `--event-name`,
+# `--log-level`, and the variadic pair flags `--tool-arg`, `--prompt-args`, `--event-arg`, `--metadata`, `--tool-metadata`, `--header`) are known (PF-23). A variadic flag takes every following word up to the
+# next dash word, so a stdio target's command words right after one would be eaten as its values: a run that is not made of `key=value` pairs (`Name: value` for `--header`) is ambiguous and reads `mutate`.
+# Everything else is read as the Inspector would run it: an unknown flag is forwarded to a stdio server (`mutate`), and so is a flag that writes (`--output`, `--catalog`, `--relogin`) or prints a token (`--print-handoff`).
 _INSPECTOR_VALUE = frozenset((
-    "--transport", "--server-url", "--protocol-era", "--format", "--connect-timeout", "--header",
-    "--method", "--tool-name", "--tool-arg", "--tool-args-json", "--uri", "--prompt-name", "--prompt-args"))
-_INSPECTOR_FLAGS = frozenset(("--cli", "--strict", "--stored-auth-only", "--list-stored-auth"))
-_INSPECTOR_PRINT = frozenset(("--help", "-h", "--version"))
+    "--transport", "--server-url", "--protocol-era", "--format", "--connect-timeout",
+    "--method", "--tool-name", "--prompt-name", "--tool-args-json", "--uri", "--cursor", "--event-name", "--log-level"))
+_INSPECTOR_VARIADIC = {"--tool-arg": "=", "--prompt-args": "=", "--event-arg": "=", "--metadata": "=", "--tool-metadata": "=", "--header": ":"}
+_INSPECTOR_FLAGS = frozenset(("--strict", "--stored-auth-only", "--list-stored-auth", "--quiet", "-q"))
+_INSPECTOR_PRINT = frozenset(("--help", "-h", "--version", "-V"))
 _INSPECTOR_READ_METHODS = frozenset((
     "initialize", "tools/list", "resources/list", "resources/templates/list", "prompts/list", "resources/read", "prompts/get"))
 _PLAN5_META = re.compile(r"[;|&<>$`()\n\r]")          # a second command, a substitution, a redirect, a line break: the string is not one plain command
@@ -1123,24 +1127,33 @@ _PLAN5_META = re.compile(r"[;|&<>$`()\n\r]")          # a second command, a subs
 def inspector_class(words: Sequence[str]) -> str:
     """The least class of an Inspector command, from the words after the program.
 
-    `observe`: every `--method` is one of `initialize`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`, `resources/read`, `prompts/get`, or the command is
-    `--list-stored-auth` (or `--help`, `-h`, `--version`) and nothing else that acts. `active-scan`: any `--load*` word (the load test). `mutate`: `tools/call`, every other method, no
-    method at all (the launcher starts its web interface), any flag that is not listed, a value flag with no value, and any word that holds `; | & < > $` a backtick, a parenthesis or a line break.
-    A stdio target's command words are positional and are not judged here. Linear."""
+    `mutate` unless `--cli` is the first word (the launcher's default is the web interface). With it: `observe` when every `--method` is one of `initialize`, `tools/list`, `resources/list`,
+    `resources/templates/list`, `prompts/list`, `resources/read`, `prompts/get`, or the command is `--list-stored-auth`, `--help`, `-h`, `--version` or `-V` and nothing else that acts; `active-scan` when any
+    `--load*` word appears; `mutate` for `tools/call`, every other method, no method, any flag that is not listed, a value flag with no value, a variadic flag whose run is not made of pairs, and any word with
+    `; | & < > $` a backtick, a parenthesis or a line break. A stdio target's command words are positional and are not judged here. Linear."""
     args = [str(word) for word in words]
     if any(word.startswith("--load") for word in args):
         return "active-scan"
-    if any(_PLAN5_META.search(word) for word in args):
+    if not args or args[0] != "--cli" or any(_PLAN5_META.search(word) for word in args):
         return "mutate"
     methods: List[str] = []
     reads = False                                      # `--list-stored-auth`, or a print flag: a command with no method that still only reads
-    i = 0
+    i = 1
     while i < len(args):
         word = args[i]
         i += 1
         if word == "--" or not word.startswith("-") or word == "-":
             continue                                   # the end of the Inspector's options, or a positional word (a URL, a stdio target's command)
         name, equals, value = word.partition("=")
+        if word.startswith("--") and name in _INSPECTOR_VARIADIC:
+            marker = _INSPECTOR_VARIADIC[name]
+            run = [value] if equals else []
+            while i < len(args) and not args[i].startswith("-"):
+                run.append(args[i])
+                i += 1
+            if not run or any(marker not in item[1:] if marker == "=" else marker not in item for item in run):
+                return "mutate"                        # no value, or a word that is no pair: the run may have eaten a target's command
+            continue
         if word.startswith("--") and name in _INSPECTOR_VALUE:
             if not equals:
                 if i >= len(args):
@@ -1153,8 +1166,10 @@ def inspector_class(words: Sequence[str]) -> str:
         if word in _INSPECTOR_PRINT:
             reads = True
             continue
-        if word.startswith("--") and not equals and name in _INSPECTOR_FLAGS:
+        if word in _INSPECTOR_FLAGS or (word.startswith("--") and not equals and name in _INSPECTOR_FLAGS):
             reads = reads or name == "--list-stored-auth"
+            continue
+        if word == "--cli":
             continue
         return "mutate"                                # a flag nobody listed
     if methods:
@@ -1259,21 +1274,39 @@ def _script_name(word: str) -> Optional[str]:
     return None
 
 
+_ENGINES = frozenset(("docker", "podman", "nerdctl", "docker-compose", "podman-compose"))
+
+
 def _script_tool(words: Sequence[str]) -> Optional[Tuple[str, int]]:
-    """`(table name, index of the script word)` when `words` runs `node` or `nodejs` on a script that is a tool of the plan 5 rows (see above), else None. Linear."""
+    """`(table name, index of the script word)` when `words` runs `node` or `nodejs` on a script that is a tool of the plan 5 rows (see above), else None. Two places: the program itself
+    (`node SCRIPT`, behind wrappers), and the command of a container (`docker|podman|nerdctl run|exec|create ... IMAGE node SCRIPT`, `compose run`, `--entrypoint node IMAGE SCRIPT`), where `tool_of` reports the
+    image: the first `node` word after the engine whose next non-option word is such a script. Linear."""
     items = [str(word) for word in words]
     program, at, rewritten = _resolve(items)
-    if program not in ("node", "nodejs") or rewritten:
+    if rewritten:
         return None
-    if at is None:                                     # `node` is the command of a container (`docker run ... IMAGE node-root/bin/node SCRIPT`): the first word named `node` is the program
-        at = next((index for index, word in enumerate(items) if _base(word) in ("node", "nodejs")), None)
-        if at is None:
-            return None
-    j, options = _scan_options(items, at + 1, _NODE_VALUE | _NODE_EVAL)           # `-e CODE`, `-p CODE`, `-c FILE` take the next word: it is no script
-    if any(o[0] in _NODE_EVAL for o in options) or j >= len(items):
-        return None
-    name = _script_name(items[j])
-    return (name, j) if name is not None else None
+    candidates: List[int] = []
+    if program in ("node", "nodejs") and at is not None:
+        candidates.append(at)
+    else:
+        engine = next((index for index, word in enumerate(items) if _base(word) in _ENGINES), None)
+        if engine is not None:
+            candidates.extend(index for index in range(engine + 1, len(items)) if _base(items[index]) in ("node", "nodejs"))
+    for at in candidates[:8]:                          # a few `node` words at most: each is read once
+        j, options = _scan_options(items, at + 1, _NODE_VALUE | _NODE_EVAL)           # `-e CODE`, `-p CODE`, `-c FILE` take the next word: it is no script
+        if any(o[0] in _NODE_EVAL for o in options) or j >= len(items):
+            continue
+        name = _script_name(items[j])
+        if name is not None:
+            return name, j
+    entry = next((index for index, word in enumerate(items) if _base(word.partition("=")[2] if word.startswith("--entrypoint=") else
+                                                                      (items[index + 1] if word == "--entrypoint" and index + 1 < len(items) else "")) in ("node", "nodejs")), None)
+    if entry is not None and program not in ("node", "nodejs"):           # `--entrypoint node IMAGE SCRIPT`, `--entrypoint=node IMAGE SCRIPT`: the script is the first word after the image
+        for index in range(entry + 1, len(items)):
+            name = _script_name(items[index]) if not items[index].startswith("-") else None
+            if name is not None:
+                return name, index
+    return None
 
 
 def _plan5_word(word: str) -> Optional[str]:
@@ -1659,7 +1692,7 @@ def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -
     found.update(_tool_classes(words, "adb", adb_class, data))                # `adb` is read by its subcommand, whatever stands before it; the strictest class still wins
     found.update(_tool_classes(words, "xcrun", xcrun_class, data))            # `xcrun simctl install` changes the simulator; `xcrun simctl list` reads
     found.update(_tool_classes(words, "emulator", emulator_class, data))      # `emulator -wipe-data` changes the device
-    script = _script_tool(words) if tool_of(words) in ("node", "nodejs") else None
+    script = _script_tool(words)
     for name, reader in (("inspector", inspector_class), ("mcp-inspector", inspector_class), ("tmux", tmux_class), ("tui-test", tui_test_class)):
         extra = frozenset((script[1],)) if script is not None and script[0] == name else frozenset()      # plan 5: the Inspector, tmux and tui-test are read by their words
         found.update(_tool_classes(words, name, reader, data, extra))

@@ -25,6 +25,7 @@ _UNQUOTED_RE = re.compile(r"[^ \t\r\f\v\n;&|()<>`'\"\\]+")
 _SUBST_RE = re.compile(r"\$\(|`")
 _ANSI_QUOTE_RE = re.compile(r"['\\]")
 _SUBSHELL_LEADERS = KEYWORDS | {"time"}                  # a `(` right after these opens a subshell, not an argument
+_COMMAND_LEADERS = _SUBSHELL_LEADERS | {"coproc"}        # a backtick pair right after these (alone) is the command word
 
 
 class Syntax(Exception):
@@ -237,8 +238,9 @@ def split(text: str, budget: List[int], comments: bool = True
                         else:
                             ticks += 1
                             if current:
-                                if all(word in _SUBSHELL_LEADERS for word in current):
-                                    current.append(HOLE)                    # `{ `cmd`; }`, `if `cmd`; then`, `! `cmd``, `time `cmd``: after a leading keyword the pair is the command word, as the `$` of `$(` is
+                                if all(word in _COMMAND_LEADERS for word in current):
+                                    segments.append([HOLE])                 # `{ `cmd`; }`, `if `cmd`; then`, `! `cmd``, `time `cmd``: after a leading keyword the pair is the command word, as the `$` of `$(` is. It is a
+                                    #                                         segment of its own: the words after the pair stay on the keyword's segment, so `{ `date` nuclei -u x; }` reads as it always did
                                 if not placed:
                                     segments.append(current)
                                 stack.append(("`", current, True, True))

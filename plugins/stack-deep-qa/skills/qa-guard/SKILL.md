@@ -124,8 +124,8 @@ is the guard's reading of it:
 An MCP server is the target `mcp:<name>` (run with `--surface mcp`), a command-line program `cli:<name>` (`--surface cli`) and a Telegram bot `bot:@<name>` (`--surface telegram`). Their tools have rows in
 the guard's table, and the readers raise a row's floor from the words after the program (the rules are in [guard-contract](references/guard-contract.md)):
 
-- The MCP Inspector (`inspector`, `mcp-inspector`): `observe` for `initialize`, the list methods, `resources/read` and `prompts/get`; `mutate` for `tools/call`, every other method and every flag
-  nobody listed; `active-scan` with a `--load*` flag.
+- The MCP Inspector (`inspector`, `mcp-inspector`) is read as its CLI only when `--cli` is the first word (the launcher's default is the web interface, which is `mutate`): `observe` for `initialize`, the list
+  methods, `resources/read` and `prompts/get`; `mutate` for `tools/call`, every other method and every flag nobody listed; `active-scan` with a `--load*` flag.
 - The conformance suite (`conformance`) is `active-scan`, and the hook denies it outside the guard; `mcp-proxy` and `bats` are `mutate`.
 - `tmux` is `observe` for the commands that print (`capture-pane`, `list-sessions`, `display-message`) and `mutate` for `send-keys`, `new-session` and `pipe-pane`; `tui-test` is `observe` for
   `get`, `agent-context` and `--version`, `mutate` for what drives a program, and `exploit` for `tape`, which no wrapper uses.
