@@ -363,9 +363,38 @@ def cmd_budget(args: argparse.Namespace) -> int:
     return 0
 
 
+def open_leases(root: Path, run_id: str) -> Dict[str, list]:
+    """The rented machines of the run that `leases.json` still holds open: `{"open": [ids], "scheduled": [ids]}`. `scheduled` is a Scaleway Mac mini inside Apple's 24 hour minimum, whose deletion is
+    already asked for and happens later by its own deadline; `open` is anything else without a `deleted_at`. A missing file holds nothing; one that cannot be read is ValueError (exit 5): a run is not
+    ended on a list nobody could read. Plain ids only (a lease id has a fixed shape)."""
+    path = paths.state_dir(root) / "leases.json"
+    try:
+        records = read_json(path, [])
+    except ValueError:
+        raise ValueError("leases.json is not valid JSON, so the run's machines cannot be checked") from None
+    if not isinstance(records, list):
+        raise ValueError("leases.json is malformed, so the run's machines cannot be checked")
+    found: Dict[str, list] = {"open": [], "scheduled": []}
+    for record in records:
+        if not isinstance(record, dict) or record.get("run_id") != run_id or record.get("deleted_at"):
+            continue
+        ident = record.get("id")
+        ident = ident if isinstance(ident, str) and paths.ID_RE.fullmatch(ident) else "(unnamed)"
+        found["scheduled" if record.get("deletion_scheduled_at") else "open"].append(ident)
+    return found
+
+
 def cmd_end_run(args: argparse.Namespace) -> int:
     _run(args)
-    end_run(_root(args), args.run)
+    root = _root(args)
+    leases = open_leases(root, args.run)
+    if leases["open"]:
+        raise Exit(4, "the run still holds %d rented machine(s) that are not deleted (%s): delete them with `lease.py delete --lease ID` and check with `lease.py sweep`, then end the run; "
+                      "a machine is billed until it is deleted" % (len(leases["open"]), ", ".join(leases["open"][:5])))
+    if leases["scheduled"]:
+        sys.stderr.write("state: warning: %s is a rented Mac whose deletion is scheduled (Apple's 24 hour minimum): it still exists and still costs until its own deadline deletes it\n"
+                         % ", ".join(leases["scheduled"][:5]))
+    end_run(root, args.run)
     return 0
 
 

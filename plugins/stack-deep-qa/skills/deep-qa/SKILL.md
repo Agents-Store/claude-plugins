@@ -242,7 +242,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --kind namespace-macos
 python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" down --run "$RUN"
 ```
 
-13. **End.** `state.py end-run --run "$RUN"` after `ledger verify` (see [Report](#report)).
+13. **End.** `state.py end-run --run "$RUN"` after `ledger verify` (see [Report](#report)). `end-run` refuses (exit 4, naming `lease.py delete` and `sweep`) while the run holds a rented machine that is not deleted; a Mac whose deletion is scheduled (Apple's 24 hour minimum) is a warning, not a refusal.
 
 **In Claude Code**, steps 6 to 9 use the plugin's agents. Dispatch one `explorer` for web and one for api in parallel, and when
 step 8 applies one for security after the web and api explorers have finished: a second start of the egress proxy would replace the

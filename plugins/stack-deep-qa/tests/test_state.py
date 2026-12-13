@@ -282,6 +282,44 @@ class Resume(unittest.TestCase):
         self.assertEqual(sp(root, "resume").returncode, 1)
 
 
+class EndRunWithMachines(unittest.TestCase):                                      # final fix wave B6
+    def project(self, *records):
+        root = make_project(self, {})
+        rid = new_run(root, "quick")
+        (root / ".deep-qa/leases.json").write_text(json.dumps([dict(r, run_id=r.get("run_id", rid)) for r in records]))
+        return root, rid
+
+    def test_end_run_refuses_while_a_rented_machine_of_the_run_is_open(self):
+        root, rid = self.project({"id": "lease-1a2b3c4d", "deleted_at": None})
+        done = sp(root, "end-run", "--run", rid)
+        self.assertEqual(done.returncode, 4, done.stderr)
+        self.assertIn("lease-1a2b3c4d", done.stderr)
+        self.assertIn("lease.py delete --lease", done.stderr)
+        self.assertIn("lease.py sweep", done.stderr)
+        self.assertNotIn("ended_at", load_plan(root / ".deep-qa/runs" / rid))                   # the run stays open
+        self.assertEqual([e["event"] for e in ledger.read(root / ".deep-qa/runs" / rid / "ledger.jsonl")], ["run.start"])
+
+    def test_a_deleted_lease_another_runs_lease_and_no_file_do_not_stop_it(self):
+        root, rid = self.project({"id": "lease-aaaa0001", "deleted_at": "2026-12-10T12:00:00Z"}, {"id": "lease-bbbb0002", "deleted_at": None, "run_id": "20260101-000000-abcd"})
+        self.assertEqual(sp(root, "end-run", "--run", rid).returncode, 0)
+        other = make_project(self, {})
+        rid2 = new_run(other, "quick")
+        self.assertEqual(sp(other, "end-run", "--run", rid2).returncode, 0)
+
+    def test_a_mac_whose_deletion_is_scheduled_ends_the_run_with_a_warning(self):                # Apple's 24 hour minimum: a legitimate end of a run
+        root, rid = self.project({"id": "lease-cccc0003", "deleted_at": None, "deletion_scheduled_at": "2026-12-10T12:00:00Z"})
+        done = sp(root, "end-run", "--run", rid)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("warning", done.stderr)
+        self.assertIn("lease-cccc0003", done.stderr)
+
+    def test_an_unreadable_lease_list_is_exit_5_and_the_run_stays_open(self):
+        root, rid = self.project()
+        (root / ".deep-qa/leases.json").write_text("{not json")
+        self.assertEqual(sp(root, "end-run", "--run", rid).returncode, 5)
+        self.assertNotIn("ended_at", load_plan(root / ".deep-qa/runs" / rid))
+
+
 class EndRun(unittest.TestCase):
     def test_end_run_sets_ended_at_and_logs_run_end_once(self):                      # R27
         root = make_project(self, {})
