@@ -1697,3 +1697,65 @@ class Plan5Classes(unittest.TestCase):
                 start = time.process_time()
                 read()
                 self.assertLess(time.process_time() - start, 5.0, words[:2])
+
+
+# --- plan 5, task S5b: the readers share what they ask of every word ----------------------------------------------------------------------------------------------
+class SharedReads(unittest.TestCase):
+    """`required_class` reads one argv with a dozen readers. Each used to find the basename of every word again (twelve to twenty-five times a word at the head of plan 5 task 6, five at the base of
+    plan 5), which put two full-size timing proofs over their bound. They now share one `tools._Index`. The default run proves it by counting, which no loaded machine can disturb; the full-size
+    proofs stay behind `DEEP_QA_SLOW=1`."""
+
+    @staticmethod
+    def shapes(size):
+        return {"one word each": ["adb"] + ["-p"] * size, "wrappers": ["nohup"] * size + ["nuclei"], "distinct words": ["x%d" % n for n in range(size)],
+                "commands of a string": ["adb", "shell", "id;" * size], "pieces of a string": ["env", "-S", "a " * size], "backslashes": ["env", "-S", '"' + "\\" * size],
+                "distinct pieces": ["bash", "-c", ";".join("x%d y%d" % (n, n) for n in range(size // 2))]}
+
+    @staticmethod
+    def tokens(argv):
+        return len(argv) + sum(len(tools._pieces(word)) for word in argv if len(word) > 1)
+
+    def test_each_word_and_piece_has_its_basename_found_a_bounded_number_of_times(self):
+        size = 1500
+        for name, argv in self.shapes(size).items():
+            calls = [0]
+            real = tools._base
+
+            def counted(word):
+                calls[0] += 1
+                return real(word)
+            tools._base = counted
+            try:
+                required_class(argv)
+            finally:
+                tools._base = real
+            self.assertLessEqual(calls[0], 6 * self.tokens(argv), name)
+
+    def test_the_shared_reads_are_the_plain_reads(self):
+        words = ["env", "A=1", "node", "tools/node_modules/.bin/inspector", "--cli", "--method", "tools/list", ";", "adb", "-s", "x", "shell", "pm", "clear", "x", "emulator-headless", "-avd", "x",
+                 "mitmweb", "http://h/node_modules/inspector/x.js", "nsc", "create", "tui-test", "tape", "tmux", "-V", "docker", "run", "--entrypoint", "node", "img", "conformance.js", "x@1.2.3"]
+        table = tools._Index(words)
+        self.assertEqual(table.bases, [tools._base(word) for word in words])
+        self.assertEqual(table.plan5(), [tools._plan5_word(word) for word in words])
+        for name, read in (("adb", tools.adb_class), ("xcrun", tools.xcrun_class), ("emulator", tools.emulator_class), ("inspector", tools.inspector_class), ("mcp-inspector", tools.inspector_class),
+                           ("tmux", tools.tmux_class), ("tui-test", tools.tui_test_class), ("nsc", tools.paid_cli_class), ("mitmweb", lambda rest: tools.mitm_class("mitmweb", rest, False, None))):
+            for skip, extra in ((frozenset(), frozenset()), (frozenset((1, 8)), frozenset()), (frozenset(), frozenset((3, 9999)))):
+                self.assertEqual(tools._tool_classes(words, name, read, skip, extra, table), tools._tool_classes(words, name, read, skip, extra), (name, skip, extra))
+        self.assertEqual(tools.command_names(words, table.bases), tools.command_names(words))
+        self.assertEqual(tools._script_tool(words, table.bases), tools._script_tool(words))
+        for word in words:
+            for at_command in (False, True):
+                self.assertEqual(tools._named_class(word, at_command, tools._base(word), tools._plan5_word(word)), tools._named_class(word, at_command), (word, at_command))
+
+    def test_a_url_names_no_plan_5_tool_by_its_path(self):                      # the order of the checks of `_plan5_word` changed: a URL still names nothing
+        for word in ("http://h/inspector", "https://h/node_modules/inspector/x.js", "ws://h/mcp-proxy@1.2", "HTTP://h/tmux"):
+            self.assertIsNone(tools._plan5_word(word), word)
+        self.assertEqual(tools._plan5_word("./node_modules/.bin/inspector"), "inspector")
+        self.assertEqual(tools._plan5_word("a/node_modules/@scope/mcp-proxy/x.js"), "mcp-proxy")
+        self.assertEqual(tools._plan5_word("@modelcontextprotocol/inspector@2.19.0"), "inspector")
+
+    def test_a_string_is_decided_as_its_commands_one_by_one(self):             # a command that stands twice is read once: the result is the one of every command read alone
+        for text, expected in (("id;" * 40 + "adb shell pm clear x", "mutate"), ("id;" * 40 + "nuclei -u x", "active-scan"), ("echo cats;" * 10, None), ("id;" * 40 + "emulator -wipe-data", "mutate"),
+                               ("x;" * 30 + "inspector --cli --method tools/call;" * 3, "mutate"), ("x;" * 30 + "nsc create;" * 3, "mutate")):
+            self.assertEqual(required_class(["bash", "-c", text]), expected, text)
+            self.assertEqual(required_class(["ssh", "h", text]), expected, text)

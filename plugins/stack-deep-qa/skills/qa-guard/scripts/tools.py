@@ -29,7 +29,7 @@ import re
 import shutil
 import stat
 import sys
-from typing import Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Tuple
 
 CLASS_RANK = {"observe": 0, "mutate": 1, "active-scan": 2, "exploit": 3}
 
@@ -233,7 +233,11 @@ _DOCKER_GLOBAL_VALUE = frozenset((
 
 def _base(word: str) -> str:
     """Lower-case basename of a program word, without a `.exe` suffix."""
-    name = word.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if "\\" in word:
+        word = word.replace("\\", "/")
+    if "/" in word:
+        word = word.rsplit("/", 1)[-1]
+    name = word.lower()
     return name[:-4] if name.endswith(".exe") else name
 
 
@@ -633,22 +637,26 @@ _MIXED = "mixed"          # a load tool next to a scan tool: no declared class c
 _DIGEST = "@sha256:"
 
 
-def _named_class(word: str, at_command: bool = False) -> Optional[str]:
+_UNSET: Any = object()          # "not given": the caller has not looked at the word yet (`None` is a value of `_plan5_word`)
+
+
+def _named_class(word: str, at_command: bool = False, base: Optional[str] = None, plan5: Any = _UNSET) -> Optional[str]:
     """The class of the scanner a word names (by basename), or None; a URL names no scanner.
 
     A name in `AMBIGUOUS_NAMES` counts only when `at_command` says the word stands where a command starts.
     An image reference gives its tool: the `@sha256:` digest and then the `:tag` are cut off.
+    `base` and `plan5` are what `_base(word)` and `_plan5_word(word)` return, when the caller has them already (`_Index`).
     """
     if _URL_PREFIX_RE.match(word):
         return None
-    name = _base(word)
+    name = word_base = _base(word) if base is None else base
     if _DIGEST in name:
         name = name.split(_DIGEST, 1)[0]                 # `schemathesis@sha256:...`
     key = name
     if key not in TOOL_MIN_CLASS and ":" in key:
         key = key.split(":", 1)[0]                       # an image tag: `zaproxy/zap-stable:2.15`
     if key not in TOOL_MIN_CLASS:
-        key = ZAP_IMAGE_ALIASES.get(key, "") or ("emulator" if is_emulator_program(key) else "") or (_plan5_word(word) or "")
+        key = ZAP_IMAGE_ALIASES.get(key, "") or ("emulator" if is_emulator_program(key) else "") or ((_plan5_word(word, word_base) if plan5 is _UNSET else plan5) or "")
     if key not in TOOL_MIN_CLASS or (key in AMBIGUOUS_NAMES and not at_command):
         return None
     return TOOL_MIN_CLASS[key]
@@ -735,18 +743,20 @@ def _importer_at(words: List[str]) -> Optional[int]:
     return at
 
 
-def _data_words(words: List[str]) -> FrozenSet[int]:
+def _data_words(words: List[str], bases: Optional[Sequence[str]] = None) -> FrozenSet[int]:
     """The indexes of the words of `words` that are data and name no tool (see the module docstring).
 
     The arguments of a read-only importer, when the command is an importer call of the closed model (`_importer_at`) and has no `find`. The
     values of a container's path options after `docker|podman [container] run|create`, and nothing else: `-v` and `-w` mean other things for
-    other programs."""
+    other programs. `bases` are the basenames of `words`, when the caller has them."""
     data = set()
+    if bases is None:
+        bases = [_base(word) for word in words]
     at = _importer_at(words)
-    if at is not None and not any(_base(word) == "find" for word in words):
+    if at is not None and "find" not in bases:
         data.update(range(at + 1, len(words)))
-    for index, word in enumerate(words):
-        if _base(word) in ("docker", "podman"):
+    for index, base in enumerate(bases):
+        if base in ("docker", "podman"):
             j = _skip_options(words, index + 1, _DOCKER_GLOBAL_VALUE)
             if j < len(words) and words[j] == "container":
                 j += 1
@@ -758,22 +768,24 @@ def _data_words(words: List[str]) -> FrozenSet[int]:
     return frozenset(data)
 
 
-def command_names(argv: Sequence[str]) -> List[str]:
+def command_names(argv: Sequence[str], bases: Optional[Sequence[str]] = None, script: Any = _UNSET, tool: Any = _UNSET) -> List[str]:
     """The basenames at command positions of `argv`, without repeats.
 
     The tool `tool_of` finds (which already looks through wrappers, `xargs` options and a container command
     after `docker|podman run ... IMAGE`) and the command after every `-exec`, `-execdir`, `-ok` and `-okdir`
-    of a `find` (up to the unwrap cap). Empty when `argv` has no command word.
+    of a `find` (up to the unwrap cap). Empty when `argv` has no command word. `bases` are the basenames of `argv`, `script` is `_script_tool(argv)` and `tool` is `tool_of(argv)`, when the caller has them.
     """
     words = [str(w) for w in argv]
     names: List[str] = []
-    tool = tool_of(words)
+    if tool is _UNSET:
+        tool = tool_of(words)
     if tool is not None:
         names.append(tool)
-    script = _script_tool(words)                      # `node .../node_modules/.bin/inspector ...`, also as the command of a container: the script is the tool
+    if script is _UNSET:
+        script = _script_tool(words, bases)           # `node .../node_modules/.bin/inspector ...`, also as the command of a container: the script is the tool
     if script is not None and script[0] not in names:
         names.append(script[0])
-    if any(_base(word) == "find" for word in words):
+    if "find" in (bases if bases is not None else (_base(word) for word in words)):
         k = _first_exec(words, 0)
         seen = 0
         while 0 <= k < len(words) - 1 and seen < _MAX_UNWRAP:
@@ -841,55 +853,103 @@ def string_commands(word: str) -> List[List[str]]:
     return commands
 
 
-def _string_classes(word: str, remote: bool = False, context: Optional[MitmContext] = None) -> set:
+def _command_ranges(pieces: Sequence[str]) -> List[Tuple[int, int]]:
+    """`(start, stop)` of every command of a list of pieces: the runs of pieces between two `_COMMAND_BOUNDARY` pieces (`string_commands` cuts the same way, and keeps the pieces). Linear."""
+    ranges: List[Tuple[int, int]] = []
+    start = -1
+    for index, piece in enumerate(pieces):
+        if piece in _COMMAND_BOUNDARY:
+            if start >= 0:
+                ranges.append((start, index))
+                start = -1
+        elif start < 0:
+            start = index
+    if start >= 0:
+        ranges.append((start, len(pieces)))
+    return ranges
+
+
+def _command_reads(pieces: Sequence[str], index: _Index) -> List[Tuple[int, int, List[str], Optional[Tuple[str, int]]]]:
+    """`(start, stop, names, script)` for every command of `pieces` (`_command_ranges`): `command_names` and `_script_tool` of the command, with the words resolved once. A command
+    that stands twice is read once (the same words give the same names). Linear."""
+    reads = []
+    seen: Dict[Tuple[str, ...], Tuple[List[str], Optional[Tuple[str, int]]]] = {}
+    for start, stop in _command_ranges(pieces):
+        key = tuple(pieces[start:stop])
+        got = seen.get(key)
+        if got is None:
+            segment = list(key)
+            bases = index.bases[start:stop]
+            resolved = _resolve(segment)
+            script = _script_tool(segment, bases, resolved)
+            got = seen[key] = (command_names(segment, bases, script, resolved[0]), script)
+        reads.append((start, stop, got[0], got[1]))
+    return reads
+
+
+def _string_classes(word: str, remote: bool = False, context: Optional[MitmContext] = None, base: Optional[str] = None, plan5: Any = _UNSET) -> set:
     """The classes of the tools a string argument names: a distinctive name anywhere, `adb` by its subcommand, and every command of the string (`string_commands`, wrappers
-    looked through) that is a table tool, an ambiguous name and `emulator` included. Linear: each piece is read in one segment."""
+    looked through) that is a table tool, an ambiguous name and `emulator` included. Linear: each piece is read in one segment. `base` and `plan5` are what `_base(word)` and
+    `_plan5_word(word)` return, when the caller has them: the one piece of a string that is no more than one word is the word."""
     found: set = set()
     pieces = _pieces(word)
-    for piece in pieces:
-        cls = _named_class(piece)
-        if cls is not None:
-            found.add(cls)
     if len(pieces) < 2 and word == (pieces[0] if pieces else ""):
-        return found
-    found.update(_tool_classes(pieces, "adb", adb_class))
-    found.update(_tool_classes(pieces, "xcrun", xcrun_class))
-    found.update(_tool_classes(pieces, "mcp-inspector", inspector_class))             # the distinctive names count anywhere, like `adb`
-    found.update(_tool_classes(pieces, "tui-test", tui_test_class))
-    found.update(_plan5_command_classes(pieces))
-    found.update(_mitm_string_classes(word, remote, context))
-    for segment in string_commands(word):
-        names = command_names(segment)
-        for name in names:                       # an ambiguous name inside a string is prose (`echo cats and dogs`), except `emulator`, whose flags decide the class, and the plan 5 names at a command start
-            cls = _named_class(name, is_emulator_program(_base(name)) or _base(name) in _PLAN5_AMBIGUOUS)
+        for piece in pieces:
+            cls = _named_class(piece, False, base, plan5)
             if cls is not None:
                 found.add(cls)
-        if any(is_emulator_program(_base(name)) for name in names):
-            found.update(_tool_classes(segment, "emulator", emulator_class))
-        for program in PAID_CLIS:                    # `nsc` and `scw` are ordinary words too: they count where a command of the string starts
-            if any(_base(name) == program for name in names):
-                found.update(cls for cls in _tool_classes(segment, program, paid_cli_class) if cls is not None)
+        return found
+    index = _Index(pieces)                              # the basename and the plan 5 name of every piece, found once for all the readers below
+    plan5s = index.plan5()
+    named: Dict[str, Optional[str]] = {}                # a piece that stands twice is read once
+    for at, piece in enumerate(pieces):
+        cls = named.get(piece, _UNSET)
+        if cls is _UNSET:
+            cls = named[piece] = _named_class(piece, False, index.bases[at], plan5s[at])
+        if cls is not None:
+            found.add(cls)
+    found.update(_tool_classes(pieces, "adb", adb_class, index=index))
+    found.update(_tool_classes(pieces, "xcrun", xcrun_class, index=index))
+    found.update(_tool_classes(pieces, "mcp-inspector", inspector_class, index=index))             # the distinctive names count anywhere, like `adb`
+    found.update(_tool_classes(pieces, "tui-test", tui_test_class, index=index))
+    reads = _command_reads(pieces, index)
+    found.update(_plan5_command_classes(pieces, index, reads))
+    found.update(_mitm_string_classes(word, remote, context))
+    by_names: Dict[int, Tuple[set, bool, List[str]]] = {}               # what the names of a command say, found once per list of names (a command that stands twice has one)
+    for start, stop, names, _script in reads:
+        got = by_names.get(id(names))
+        if got is None:
+            classes: set = set()
+            emulator = False
+            name_bases = [_base(name) for name in names]
+            for name, name_base in zip(names, name_bases):        # an ambiguous name inside a string is prose (`echo cats and dogs`), except `emulator`, whose flags decide the class, and the plan 5 names at a command start
+                is_emulator = is_emulator_program(name_base)
+                cls = _named_class(name, is_emulator or name_base in _PLAN5_AMBIGUOUS)
+                if cls is not None:
+                    classes.add(cls)
+                emulator = emulator or is_emulator
+            got = by_names[id(names)] = (classes, emulator, [program for program in PAID_CLIS if program in name_bases])       # `nsc` and `scw` are ordinary words too: they count where a command of the string starts
+        found.update(got[0])
+        if got[1]:
+            found.update(_tool_classes(pieces[start:stop], "emulator", emulator_class, index=index.slice(start, stop)))
+        for program in got[2]:
+            found.update(cls for cls in _tool_classes(pieces[start:stop], program, paid_cli_class, index=index.slice(start, stop)) if cls is not None)
     return found
 
 
-def _plan5_command_classes(pieces: Sequence[str]) -> List[str]:
+def _plan5_command_classes(pieces: Sequence[str], index: Optional[_Index] = None, reads: Optional[list] = None) -> List[str]:
     """The classes of the commands of a string that start with `inspector` or `tmux` (the ordinary words among the plan 5 names: they count at a command start only, as `echo the inspector said` is
     prose). Each command is read with the piece that ends it, so that a second command after a metacharacter (`inspector ... --method tools/list && id`) is never read lower than `mutate`,
     as `adb_class` reads a string cut at one. Linear: every piece is read in one segment."""
     found: List[str] = []
-    segment: List[str] = []
-    for piece in list(pieces) + [None]:                                # type: ignore[list-item]
-        if piece is not None and piece not in _COMMAND_BOUNDARY:
-            segment.append(piece)
-            continue
-        if segment:
-            names = command_names(segment)
-            script = _script_tool(segment)
-            for name, reader in (("inspector", inspector_class), ("mcp-inspector", inspector_class), ("tmux", tmux_class)):
-                if name in names or (script is not None and script[0] == name):
-                    extra = frozenset((script[1],)) if script is not None and script[0] == name else frozenset()
-                    found.extend(_tool_classes(segment + ([piece] if piece is not None else []), name, reader, extra=extra))
-        segment = []
+    if index is None:
+        index = _Index(pieces)
+    for start, stop, names, script in (_command_reads(pieces, index) if reads is None else reads):
+        for name, reader in (("inspector", inspector_class), ("mcp-inspector", inspector_class), ("tmux", tmux_class)):
+            if name in names or (script is not None and script[0] == name):
+                extra = frozenset((script[1],)) if script is not None and script[0] == name else frozenset()
+                part = index.slice(start, min(stop + 1, len(pieces)))          # the command and the piece that ends it
+                found.extend(_tool_classes(part.items, name, reader, extra=extra, index=part))
     return found
 
 
@@ -1268,6 +1328,8 @@ def _script_name(word: str) -> Optional[str]:
     name = _SCRIPT_SUFFIX_RE.sub("", _base(word))
     if name in PLAN5_NAMES:
         return name
+    if "node_modules" not in word:
+        return None
     packages = _NODE_MODULES_RE.findall(word.replace("\\", "/"))
     if packages and packages[-1].lower() in PLAN5_NAMES:
         return packages[-1].lower()
@@ -1277,21 +1339,23 @@ def _script_name(word: str) -> Optional[str]:
 _ENGINES = frozenset(("docker", "podman", "nerdctl", "docker-compose", "podman-compose"))
 
 
-def _script_tool(words: Sequence[str]) -> Optional[Tuple[str, int]]:
+def _script_tool(words: Sequence[str], bases: Optional[Sequence[str]] = None, resolved: Any = _UNSET) -> Optional[Tuple[str, int]]:
     """`(table name, index of the script word)` when `words` runs `node` or `nodejs` on a script that is a tool of the plan 5 rows (see above), else None. Two places: the program itself
     (`node SCRIPT`, behind wrappers), and the command of a container (`docker|podman|nerdctl run|exec|create ... IMAGE node SCRIPT`, `compose run`, `--entrypoint node IMAGE SCRIPT`), where `tool_of` reports the
-    image: the first `node` word after the engine whose next non-option word is such a script. Linear."""
+    image: the first `node` word after the engine whose next non-option word is such a script. `bases` are the basenames of `words` and `resolved` is `_resolve(words)`, when the caller has them (`_Index`). Linear."""
     items = [str(word) for word in words]
-    program, at, rewritten = _resolve(items)
+    if bases is None:
+        bases = [_base(word) for word in items]
+    program, at, rewritten = _resolve(items) if resolved is _UNSET else resolved
     if rewritten:
         return None
     candidates: List[int] = []
     if program in ("node", "nodejs") and at is not None:
         candidates.append(at)
     else:
-        engine = next((index for index, word in enumerate(items) if _base(word) in _ENGINES), None)
+        engine = next((index for index, base in enumerate(bases) if base in _ENGINES), None)
         if engine is not None:
-            candidates.extend(index for index in range(engine + 1, len(items)) if _base(items[index]) in ("node", "nodejs"))
+            candidates.extend(index for index in range(engine + 1, len(items)) if bases[index] in ("node", "nodejs"))
     for at in candidates[:8]:                          # a few `node` words at most: each is read once
         j, options = _scan_options(items, at + 1, _NODE_VALUE | _NODE_EVAL)           # `-e CODE`, `-p CODE`, `-c FILE` take the next word: it is no script
         if any(o[0] in _NODE_EVAL for o in options) or j >= len(items):
@@ -1299,8 +1363,8 @@ def _script_tool(words: Sequence[str]) -> Optional[Tuple[str, int]]:
         name = _script_name(items[j])
         if name is not None:
             return name, j
-    entry = next((index for index, word in enumerate(items) if _base(word.partition("=")[2] if word.startswith("--entrypoint=") else
-                                                                      (items[index + 1] if word == "--entrypoint" and index + 1 < len(items) else "")) in ("node", "nodejs")), None)
+    entry = next((index for index, word in enumerate(items) if word.startswith("--entrypoint") and _base(
+        word.partition("=")[2] if word.startswith("--entrypoint=") else (items[index + 1] if word == "--entrypoint" and index + 1 < len(items) else "")) in ("node", "nodejs")), None)
     if entry is not None and program not in ("node", "nodejs"):           # `--entrypoint node IMAGE SCRIPT`, `--entrypoint=node IMAGE SCRIPT`: the script is the first word after the image
         for index in range(entry + 1, len(items)):
             name = _script_name(items[index]) if not items[index].startswith("-") else None
@@ -1309,20 +1373,67 @@ def _script_tool(words: Sequence[str]) -> Optional[Tuple[str, int]]:
     return None
 
 
-def _plan5_word(word: str) -> Optional[str]:
+def _plan5_word(word: str, base: Optional[str] = None) -> Optional[str]:
     """The table name of a plan 5 tool that one word names: its basename (`inspector`, `./.bin/mcp-proxy`), a package spec (`@modelcontextprotocol/inspector@2.19.0`, `mcp-proxy@6.11.8`), or a
     file inside the package of one (`.../node_modules/@modelcontextprotocol/conformance/dist/index.js`). A script that only has the name of a tool (`src/inspector.js`) is the project's own file."""
-    if len(word) > _MAX_PATH_WORD or _URL_PREFIX_RE.match(word):
+    if len(word) > _MAX_PATH_WORD:
         return None
-    name = _base(word)
-    if "@" in name[1:]:
-        name = name[:name.index("@", 1)]
+    name = _base(word) if base is None else base
+    at = name.find("@", 1)
+    if at > 0:
+        name = name[:at]
     if name in PLAN5_NAMES:
-        return name
+        return None if _URL_PREFIX_RE.match(word) else name
+    if "node_modules" not in word or _URL_PREFIX_RE.match(word):       # `_NODE_MODULES_RE` needs the folder's name spelled out: the common word has none; a URL names no tool
+        return None
     packages = _NODE_MODULES_RE.findall(word.replace("\\", "/"))
     if packages and packages[-1].lower() in PLAN5_NAMES:
         return packages[-1].lower()
     return None
+
+
+class _Index:
+    """What the readers of one word list ask of every word, found once: the basename (`bases`), the table name of a plan 5 tool the word names (`plan5()`), and for each name the indexes
+    of the words that have it (`by_base()`, `by_plan5()`). `required_class` reads the same words with a dozen readers; each used to scan them all. `bases` and `plan5` may be given when
+    the list is a slice of one that has them. Building each is one pass; a lookup is a dictionary access."""
+    __slots__ = ("items", "bases", "_plan5", "_by_base", "_by_plan5")
+
+    def __init__(self, items: Sequence[str], bases: Optional[List[str]] = None, plan5: Optional[List[Optional[str]]] = None):
+        self.items = items
+        self.bases: List[str] = [_base(word) for word in items] if bases is None else bases
+        self._plan5 = plan5
+        self._by_base: Optional[Dict[str, List[int]]] = None
+        self._by_plan5: Optional[Dict[str, List[int]]] = None
+
+    def plan5(self) -> List[Optional[str]]:
+        if self._plan5 is None:
+            self._plan5 = [_plan5_word(word, base) for word, base in zip(self.items, self.bases)]
+        return self._plan5
+
+    def by_base(self) -> Dict[str, List[int]]:
+        if self._by_base is None:
+            table: Dict[str, List[int]] = {}
+            for index, base in enumerate(self.bases):
+                if base in table:
+                    table[base].append(index)
+                else:
+                    table[base] = [index]
+            self._by_base = table
+        return self._by_base
+
+    def by_plan5(self) -> Dict[str, List[int]]:
+        if self._by_plan5 is None:
+            table: Dict[str, List[int]] = {}
+            for index, name in enumerate(self.plan5()):
+                if name is not None:
+                    table.setdefault(name, []).append(index)
+            self._by_plan5 = table
+        return self._by_plan5
+
+    def slice(self, start: int, stop: int) -> "_Index":
+        """The index of `items[start:stop]`, from what this one has already."""
+        part = _Index(self.items[start:stop], self.bases[start:stop], None if self._plan5 is None else self._plan5[start:stop])
+        return part
 
 
 _EMULATOR_PROGRAM_RE = re.compile(r"emulator(?:64)?(?:-[A-Za-z][A-Za-z0-9_.-]*)?|qemu-system-[A-Za-z0-9_.-]+")
@@ -1332,7 +1443,7 @@ def is_emulator_program(name: str) -> bool:
     """Whether the basename of a program is the Android emulator: `emulator`, a binary named `emulator`, `emulator64` or with a dash and a name after
     it (`emulator-headless`, `emulator64-arm`), or one that starts with `qemu-system-` (the virtual machine the emulator runs). `emulator-5554`, the serial of a running device,
     and `emulators.txt` are not."""
-    return _EMULATOR_PROGRAM_RE.fullmatch(name) is not None
+    return name.startswith(("emulator", "qemu-system-")) and _EMULATOR_PROGRAM_RE.fullmatch(name) is not None
 
 
 def emulator_class(words: Sequence[str]) -> str:
@@ -1411,15 +1522,19 @@ def _mitm_string_classes(word: str, remote: bool = False, context: Optional["Mit
     and each program of the family (`mitm_program`) is read from the words after it up to the next `;`, `|`, `&` or line break. A command that has an `ssh` word before the program (or
     `remote`, when the string is an argument of an `ssh` command) is a command of a host. Linear."""
     found: set = set()
-    tokens = _MITM_PIECES_RE.findall(_STRING_QUOTES.sub("", word))
+    text = _STRING_QUOTES.sub("", word)                          # `m'itmdump` is `mitmdump`
+    if "mitm" not in text.lower():                               # every name of the family has it, in any case: no program is named, and `ssh` only matters before one
+        return found
+    tokens = _MITM_PIECES_RE.findall(text)
     ssh = False                                                  # whether an `ssh` word stands before this point of the command that the token belongs to
     for index, token in enumerate(tokens):
         if token in (";", "|", "&", "\n"):
             ssh = False
             continue
-        program = mitm_program(_base(token))
+        base = _base(token)
+        program = mitm_program(base)
         if program is None:
-            ssh = ssh or _base(token) == "ssh"
+            ssh = ssh or base == "ssh"
             continue
         rest: List[str] = []
         for later in tokens[index + 1:]:
@@ -1659,21 +1774,25 @@ def xcrun_class(words: Sequence[str]) -> str:
     return _simctl_class(args[1:])
 
 
-def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = frozenset(), extra: FrozenSet[int] = frozenset()) -> List[str]:
+def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = frozenset(), extra: FrozenSet[int] = frozenset(), index: Optional[_Index] = None) -> List[str]:
     """The class `read` gives for every occurrence of `name` among `items` (a whole word, by basename; for `emulator` any program `is_emulator_program` knows; for a tool of the plan 5
     rows also a package spec such as `@scope/inspector@2.19.0`, and the indexes in `extra`, the script words `_script_tool` found), from the words after it. The first one reads to the
-    end, so that a word anywhere after it counts; each later one reads up to the next occurrence, so that the words are read twice at most. Linear."""
-    if name == "emulator":
-        match = is_emulator_program
-    elif name in MITM_PROGRAMS:
-        match = lambda base: mitm_program(base) == name                       # noqa: E731  (`python -m mitmproxy.tools.web` is `mitmweb`)
-    else:
-        match = lambda base: base == name                                      # noqa: E731
+    end, so that a word anywhere after it counts; each later one reads up to the next occurrence, so that the words are read twice at most. `index` is the `_Index` of `items`, when
+    the caller reads them with several readers: the occurrences are then looked up, not searched for. Linear."""
+    if index is None:
+        index = _Index(items)
     if name in PLAN5_NAMES:
-        at = [index for index, word in enumerate(items) if index not in skip and (_plan5_word(word) == name or index in extra)]
+        found_at = index.by_plan5().get(name, ())
+        if extra:
+            found_at = sorted(set(found_at).union(i for i in extra if 0 <= i < len(items)))
+    elif name == "emulator" or name in MITM_PROGRAMS:
+        table = index.by_base()                                                 # `python -m mitmproxy.tools.web` is `mitmweb`; `emulator-headless` is the emulator
+        match = is_emulator_program if name == "emulator" else (lambda base: mitm_program(base) == name)        # noqa: E731
+        found_at = sorted(i for base in table if match(base) for i in table[base])
     else:
-        at = [index for index, word in enumerate(items) if index not in skip and match(_base(word))]
-    return [read(items[index + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, index in enumerate(at)]
+        found_at = index.by_base().get(name, ())
+    at = [i for i in found_at if i not in skip] if skip else list(found_at)
+    return [read(items[i + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, i in enumerate(at)]
 
 
 def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -> Optional[str]:
@@ -1687,32 +1806,36 @@ def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -
     tool gives "mixed", which no declared class covers. Linear.
     """
     words = [str(w) for w in argv]
-    found = {cls for cls in (_named_class(name, True) for name in command_names(words)) if cls is not None}
-    data = _data_words(words)
-    found.update(_tool_classes(words, "adb", adb_class, data))                # `adb` is read by its subcommand, whatever stands before it; the strictest class still wins
-    found.update(_tool_classes(words, "xcrun", xcrun_class, data))            # `xcrun simctl install` changes the simulator; `xcrun simctl list` reads
-    found.update(_tool_classes(words, "emulator", emulator_class, data))      # `emulator -wipe-data` changes the device
-    script = _script_tool(words)
+    table = _Index(words)                          # the basename and the plan 5 name of every word, found once for all the readers below
+    resolved = _resolve(words)
+    script = _script_tool(words, table.bases, resolved)      # `node .../node_modules/.bin/inspector ...`, also as the command of a container: the script is the tool
+    names = command_names(words, table.bases, script, resolved[0])
+    found = {cls for cls in (_named_class(name, True) for name in names) if cls is not None}
+    data = _data_words(words, table.bases)
+    found.update(_tool_classes(words, "adb", adb_class, data, index=table))                # `adb` is read by its subcommand, whatever stands before it; the strictest class still wins
+    found.update(_tool_classes(words, "xcrun", xcrun_class, data, index=table))            # `xcrun simctl install` changes the simulator; `xcrun simctl list` reads
+    found.update(_tool_classes(words, "emulator", emulator_class, data, index=table))      # `emulator -wipe-data` changes the device
     for name, reader in (("inspector", inspector_class), ("mcp-inspector", inspector_class), ("tmux", tmux_class), ("tui-test", tui_test_class)):
         extra = frozenset((script[1],)) if script is not None and script[0] == name else frozenset()      # plan 5: the Inspector, tmux and tui-test are read by their words
-        found.update(_tool_classes(words, name, reader, data, extra))
+        found.update(_tool_classes(words, name, reader, data, extra, table))
     for program in PAID_CLIS:                                                  # only `lease.py` rents a machine: `nsc create`, `nsc run`, `scw ... server create` are `mutate` at least
-        found.update(cls for cls in _tool_classes(words, program, paid_cli_class, data) if cls is not None)
-    ssh = "ssh" in command_names(words)                                         # the capture on a host is one `ssh` command: only there are the host's paths (`$HOME/...`) read
+        found.update(cls for cls in _tool_classes(words, program, paid_cli_class, data, index=table) if cls is not None)
+    ssh = "ssh" in names                                                        # the capture on a host is one `ssh` command: only there are the host's paths (`$HOME/...`) read
     for program in MITM_PROGRAMS:                                              # replay, another addon, `--mode` and the interfaces are `mutate`; only the plugin's own capture reads
-        found.update(_tool_classes(words, program, lambda rest, program=program: mitm_class(program, rest, ssh, context), data))
+        found.update(_tool_classes(words, program, lambda rest, program=program: mitm_class(program, rest, ssh, context), data, index=table))
+    bases, plan5 = table.bases, table.plan5()
     for index, word in enumerate(words):
         if index in data:
             continue
-        cls = _named_class(word, True)             # a whole argv word counts by any name: no launcher list is complete
+        cls = _named_class(word, True, bases[index], plan5[index])             # a whole argv word counts by any name: no launcher list is complete
         if cls is not None:
             found.add(cls)
         if word.isalnum():
-            cls = _named_class(word)
+            cls = _named_class(word, False, bases[index], plan5[index])
             if cls is not None:
                 found.add(cls)
         else:
-            found.update(_string_classes(word, ssh, context))        # `true;'adb' shell pm clear x`, `ssh host "emulator -wipe-data"`: the tools a string names
+            found.update(_string_classes(word, ssh, context, bases[index], plan5[index]))        # `true;'adb' shell pm clear x`, `ssh host "emulator -wipe-data"`: the tools a string names
     if not found:
         return None
     if "load" in found and len(found) > 1:
