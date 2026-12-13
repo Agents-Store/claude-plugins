@@ -642,6 +642,18 @@ class MobileDocs(unittest.TestCase):                                     # plan 
                     if "plan 6" in clause and RE_LEASE_WORD.search(clause):
                         offences.append("%s:%d %s" % (path.relative_to(PLUGIN), number, clause.strip()[:100]))
         self.assertEqual(offences, [])
+        readme_rows = {}                                                  # the plan table of the README: a row is named by the number in its first cell
+        for line in (PLUGIN / "README.md").read_text(encoding="utf-8").split("\n"):
+            cell = re.match(r"^\|\s*(\d+)\s*\|(.*)$", line)
+            if cell:
+                readme_rows[int(cell.group(1))] = cell.group(2)
+        self.assertEqual(sorted(readme_rows), [3, 4, 5, 6])
+        self.assertIsNone(RE_LEASE_WORD.search(readme_rows[6]), readme_rows[6])
+        for needle in ("remote Docker host", "scan server", "Strix"):
+            self.has(readme_rows[6], needle)
+        for needle in ("`local-kvm`", "`remote-kvm`", "`mac-ssh`", "Namespace", "Scaleway Mac mini", "Cloud device farms are not part of it"):
+            self.has(readme_rows[4], needle)
+        self.assertNotIn("cloud device backends", readme_rows[4])
         self.has(flat(self.DEEP / "references/environment.md"), "`remote Docker engine: needs plan 6`")
         self.has(flat(PLUGIN / "README.md"), "the remote Docker host and the separate scan server are plan 6")
         self.has(flat(PLUGIN / "README.md"), "rented machines for the mobile devices are plan 4")
@@ -659,6 +671,12 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         self.assertLess(order["4a"], order["5"])
         self.assertLess(order["12"], order["12a"])
         self.assertLess(order["12a"], order["13"])
+        step5 = skill.split("5. **Sandbox.**")[1].split("6. **Model and exploration.**")[0]          # 4a, 5 and 7 are read in order: step 5 says when to build and start the device
+        for needle in ("now build the app (`build_app.py ...`) and run `device.py up` (4a)", "build_app.py\" build-android-debug", "build_app.py\" build-ios-simulator"):
+            self.has(" ".join(step5.split()), needle)
+        step7 = " ".join(skill.split("7. **Surfaces.**")[1].split("8. **Dynamic security.**")[0].split())
+        self.has(step7, "builds the app and starts the device (the last lines of step 5)")
+        self.assertNotIn("starts the device (4a)", step7)
 
     def test_the_run_steps_rent_check_and_delete_every_kind_of_machine(self):          # PF-C23 and the lease steps
         run = flat(self.DEEP / "SKILL.md").split("4a. **Machine and device.**")[1].split("5. **Sandbox.**")[0]
@@ -667,6 +685,11 @@ class MobileDocs(unittest.TestCase):                                     # plan 
                        "only after their yes", "`prepare`", "deletes the machine when it fails", "one device at a time"):
             self.has(run, needle)
         self.assertLess(run.index("sweep"), run.index("create"))                    # a forgotten machine is found before anything new is rented
+        for needle in ("It does **not** see a Namespace instance", "`sweep --kind namespace-macos` needs `--run`", "no `lease.py` command lists them across runs",
+                       "`nsc list --all --label app=deep-qa -o json`", "`status` prints every lease record with its `run_id` and `kind`"):
+            self.has(run, needle)
+        self.assertNotIn("names the leases of the run", flat(self.DEEP / "SKILL.md"))
+        self.has(flat(self.DEEP / "SKILL.md"), "`lease.py status` lists every lease record, each with its `run_id`")
         end = flat(self.DEEP / "SKILL.md").split("12a. **Device down, machines deleted.**")[1].split("13. **End.**")[0]
         for needle in ("device.py\" down", "lease.py\" delete --lease", "lease.py\" sweep", "--kind namespace-macos", "expects nothing left", "never deletes a machine",
                        "`deletable_at`", "`scheduled`", "`RUNNING`", "on every path of the run"):
@@ -700,6 +723,8 @@ class MobileDocs(unittest.TestCase):                                     # plan 
                        "A second loss of the same flow in a row is an infrastructure problem", "never as a finding about the app"):
             self.has(text, needle)
         self.has(flat(self.MOBILE / "references/maestro.md"), "a second loss of the same flow in a row")
+        self.has(text, "the orchestrator runs `down` and then `up`")
+        self.has(flat(self.MOBILE / "references/maestro.md"), "the orchestrator, not an explorer or a verifier, runs `device.py down`")
         self.assertNotIn("Task 17 carries", flat(self.MOBILE / "references/maestro.md"))
         for agent in ("explorer", "verifier"):
             self.has(flat(AGENTS / (agent + ".md")), "device-lost")
@@ -723,8 +748,15 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         for needle in ("traffic_cmd.py capture", "traffic_cmd.py openapi", "the role matrix and the other tools take it as a spec", "derived from traffic", "no capture on iOS yet"):
             self.has(api, needle)
         guard = flat(PLUGIN / "skills/qa-guard/SKILL.md")
-        for needle in ("## Mobile apps", "`app:<package>`", "`--surface android`", "`xcrun simctl`", "`nsc ssh <instance> <command>`", "before `lease.py create --yes`"):
+        for needle in ("## Mobile apps", "`app:<package>`", "`--surface android`", "`xcrun simctl`", "`nsc ssh <instance> <command>`", "before `lease.py create --yes`",
+                       "only the PreToolUse hook (`hooks/guard.py`) reads it", "the guard's `run` and its tool table (`tools.py`) have no `nsc` code"):
             self.has(guard, needle)
+        self.assertNotIn("the guard reads the words after the instance id", guard)
+        mobile = flat(self.MOBILE / "SKILL.md")                                           # jadx feeds mobsfscan; it is not a source of candidates
+        self.has(mobile, "mobsfscan and MobSF (static); jadx only leaves decompiled sources and a file list, which mobsfscan reads again")
+        self.assertNotIn("mobsfscan, MobSF and jadx (static)", mobile)
+        self.has(flat(PLUGIN / "skills/security-qa/SKILL.md"), "| jadx | decompiles an APK; no candidates of its own")
+        self.assertNotIn("| MobSF (offline), jadx |", flat(PLUGIN / "skills/security-qa/SKILL.md"))
 
     def test_the_examples_skill_lists_the_mobile_scenario(self):
         skill = flat(PLUGIN / "skills/examples/SKILL.md")
@@ -734,6 +766,30 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         first = flat(PLUGIN / "skills/examples/references/scenarios/first-run.md")
         self.assertNotIn("the mobile, bot, MCP and CLI skills are not", first)
         self.has(first, "no device: no KVM, no host and no Scaleway keys")
+
+    def test_every_scope_block_of_the_example_scenarios_is_a_valid_scope(self):
+        """A scenario that says "the scope is saved" shows a scope the real parser accepts: no dropped target, no error. A block that is only an excerpt gets `version: 1`."""
+        import scope
+        seen = []
+        for path in sorted((PLUGIN / "skills/examples/references/scenarios").glob("*.md")):
+            for match in re.finditer(r"^```yaml\n(.*?)^```", path.read_text(encoding="utf-8"), re.S | re.M):
+                block = match.group(1)
+                if not re.search(r"^targets:", block, re.M):
+                    continue
+                if not re.search(r"^version:", block, re.M):
+                    block = "version: 1\n" + block
+                environ = {name: ("@acmeshopbot" if "BOT" in name else "com.example.shop") for name in re.findall(r"\$\{(\w+)\}", block)}
+                parsed = scope.parse_scope(block, environ)
+                self.assertEqual(parsed.errors, (), "%s: %s" % (path.name, parsed.errors))
+                declared = len(re.findall(r"^  - id:", block, re.M))
+                self.assertEqual(len(parsed.targets), declared, path.name)
+                seen.append(path.name)
+        self.assertIn("mobile-run.md", seen)
+        self.assertIn("first-run.md", seen)
+        self.assertIn("production-approval.md", seen)
+        text = (PLUGIN / "skills/examples/references/scenarios/mobile-run.md").read_text(encoding="utf-8")
+        self.assertIn("    match: com.example.shop\n", text)
+        self.assertNotIn("match: app:", text)
 
     def test_mobile_evals_have_enough_triggers_and_two_russian_true_cases(self):
         triggers = json.loads((self.MOBILE / "evals/triggers.json").read_text(encoding="utf-8"))

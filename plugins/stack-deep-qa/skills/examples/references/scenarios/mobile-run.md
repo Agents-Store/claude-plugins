@@ -9,17 +9,21 @@ never by a host or an address. The run `20261211-090000-abcd` is already created
 The human's `scope.yml` holds an `app` target with the classes the run uses (Monkey needs `active-scan`), the origins the app talks to, a role, and the money the run may spend:
 
 ```yaml
+version: 1
+project: acme-shop
 lease_budget_eur: 3
 targets:
   - id: shop-android
     kind: app
-    match: app:com.example.shop
-    platform: android
+    match: com.example.shop
+    env: local
     classes: [observe, mutate, active-scan]
+    platform: android
     backends: [https://api.shop.example.test]
   - id: shop-api
     kind: host
     match: api.shop.example.test
+    env: local
     classes: [observe, mutate]
 roles:
   - name: shopper

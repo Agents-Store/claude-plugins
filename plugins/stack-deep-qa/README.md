@@ -34,9 +34,9 @@ What arrives with which plan:
 | Plan | Arrives |
 |---|---|
 | 3 | Done in this version: dynamic security (ZAP, Nuclei, dalfox) with network limits for the scanners, API runs against staging through the egress proxy, and the role matrix |
-| 4 | Android and iOS together: emulator, remote and cloud device backends, and an iOS path through a Mac |
+| 4 | Android and iOS together: an Android emulator on this machine (`local-kvm`) or on a leased Elastic Metal machine (`remote-kvm`), and an iOS simulator on a Mac over ssh (`mac-ssh`) with a Namespace macOS or a Scaleway Mac mini lease. Cloud device farms are not part of it |
 | 5 | MCP servers, CLIs and Telegram bots; the LLM-surface tools; a private add-on |
-| 6 | Pilots, calibrated limits, the separate scan server with a remote Docker host and rented machines with a spend limit, the decision on Strix, the publication gate, conversion and release to the catalogue; the check that `deny` and `ask` hold on the converted agents |
+| 6 | Pilots, calibrated limits, the separate scan server with a remote Docker host, the decision on Strix, the publication gate, conversion and release to the catalogue; the check that `deny` and `ask` hold on the converted agents |
 
 Until then a surface whose skill is not installed is recorded as a skipped task with its reason, and the report shows it as an explained row, never as a silent gap. The open points of each tool are listed in `skills/security-qa/references/scanners.md`, `skills/api-qa/references/` and `skills/deep-qa/references/provisioning.md`.
 

@@ -108,7 +108,10 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" status
 ```
 
-   A machine the sweep lists that this run did not make is shown to the human; it is never deleted without their yes. Then pick the kind the surface needs:
+   `sweep` lists the Elastic Metal machines and Mac minis of this plugin at Scaleway, whatever the run. It does **not** see a Namespace instance: `sweep --kind namespace-macos` needs `--run` of a run whose folder exists and
+   lists only that run's instances, and no `lease.py` command lists them across runs. `status` prints every lease record with its `run_id` and `kind` (whether it is closed is in the record), so a Namespace lease
+   an earlier run left open shows there; and `nsc list --all --label app=deep-qa -o json`, the read that `lease.py` itself makes, lists every instance the plugin labelled, whatever the run (it prints nothing for none). Run both
+   before a Mac is rented, and sweep an earlier run's instances with `sweep --kind namespace-macos --run "$OLD_RUN"`. A machine that is listed and that this run did not make is shown to the human; it is never deleted without their yes. Then pick the kind the surface needs:
 
    | Kind | For | Billed | Deadline that deletes it | Needs |
    |---|---|---|---|---|
@@ -157,6 +160,16 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/sandbox.py" seed --run "$RUN" --service web
    against a host the guard allows (through the egress proxy), and the static scanners.
    Say so in the plan and skip the tasks that need the sandbox, with that reason.
 
+   For an `android` or `ios` task the sandbox is up now (or the app talks to a staging backend): now build the app (`build_app.py ...`) and run `device.py up` (4a). The commands are in
+   [mobile-qa](../mobile-qa/SKILL.md), and the explorer of step 7 gets the device already up:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/build_app.py" build-android-debug --run "$RUN"
+python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/build_app.py" build-ios-simulator --run "$RUN"
+```
+
+   Then run `device.py up` with the backend and the lease of 4a (the two commands at the end of 4a).
+
 6. **Model and exploration.** Fill the app model from the source, then let the explorers map the surfaces and write
    flows ([app-model](references/app-model.md)). For an Android app the model also takes the manifest (`import-android-manifest`, the merged one of a build when there is one) and each screen's view hierarchy; its
    screens are pages named `android:/<class relative to the package>`, so `com.example.shop.ui.Login` is `android:/ui.Login`.
@@ -169,7 +182,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/flows.py" list --run "$RUN" --json
 7. **Surfaces.** [web-qa](../web-qa/SKILL.md) and [api-qa](../api-qa/SKILL.md) drive the sandbox through the guard and
    leave candidates; [security-qa](../security-qa/SKILL.md) scans the code and leaves static candidates. Set each
    task `running`, then `done`; check the budget before each batch (see [Plan and budget](#plan-and-budget)).
-   [mobile-qa](../mobile-qa/SKILL.md) is the same for a device: the orchestrator builds the app and starts the device (4a), and the mobile explorer installs it, runs Maestro flows and, on Android, Monkey through the guard
+   [mobile-qa](../mobile-qa/SKILL.md) is the same for a device: the orchestrator builds the app and starts the device (the last lines of step 5), and the mobile explorer installs it, runs Maestro flows and, on Android, Monkey through the guard
    and leaves `MOB-` candidates; `mobsec_cmd.py` reads the app without running it (mobsfscan, jadx, MobSF) and leaves evidence for `static_import.py candidates`, which makes the `SEC-` ones for the triager; and on Android
    `traffic_cmd.py` captures the app's API into the api surface, so run it before the api explorer when the app has no OpenAPI file. Monkey, the traffic capture and a custom-scheme deep link are Android only
    today: an iOS task for them is skipped with that reason.
@@ -223,7 +236,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep
 python3 "${CLAUDE_SKILL_DIR}/scripts/lease.py" sweep --kind namespace-macos --run "$RUN"
 ```
 
-   `lease.py status` names the leases of the run. If a sweep still lists a machine of this run, delete it and sweep again; one that no record names is deleted only by `delete --server ID --zone ZONE --yes` after the
+   `lease.py status` lists every lease record, each with its `run_id`: pick this run's. If a sweep still lists a machine of this run, delete it and sweep again; one that no record names is deleted only by `delete --server ID --zone ZONE --yes` after the
    human has looked at the list. A Scaleway Mac inside Apple's 24 hour minimum cannot be deleted yet: `delete` prints `scheduled`, exits 4 and names `deletable_at`, the local deadline deletes it ten minutes later, and the
    report says that the machine still exists and still costs. The report's `Machines` section lists each lease; one with no deletion is flagged `RUNNING`.
 

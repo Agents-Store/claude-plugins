@@ -102,7 +102,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/mobile_results.py" candidates --run "$RUN" 
   a custom scheme only when a deep-link filter of the app's own manifest, imported with `app_model.py import-android-manifest`, declares it.
 - A flow that failed on an element that was not found or a timeout is a locator or a wait, listed under `other`, never a candidate.
 - **A device-lost run.** When the connection to the device goes away under Maestro, the run is a failed note with the hint `device-lost` and no candidate, and the plugin does not run the flow again: that would be a second
-  mutate action nobody asked for. Check the device (`device.py status`; `down` and `up` when it does not answer), then run the flow **once more** through the guard. A second loss of the same flow in a row is an
+  mutate action nobody asked for. Check the device (`device.py status`; when it does not answer, the orchestrator runs `down` and then `up`: an explorer or a verifier never starts or stops the device and reports the flow as blocked), then run the flow **once more** through the guard. A second loss of the same flow in a row is an
   infrastructure problem: report it as such (the task is `failed` with that reason), never as a finding about the app.
 
 ## Monkey
@@ -152,7 +152,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/traffic_cmd.py" openapi --run "$RUN"
 |---|---|---|
 | `MOB-` | `maestro-assertion` (level 2) | a failed assertion of a Maestro run |
 | `MOB-` | `crash`, `anr`, `logcat-fatal`, `native-crash` (level 1) | Maestro's reports, Monkey's output and the device log, for the app's own process |
-| `SEC-` | `sast` | mobsfscan, MobSF and jadx (static) |
+| `SEC-` | `sast` | mobsfscan and MobSF (static); jadx only leaves decompiled sources and a file list, which mobsfscan reads again |
 
 - An explorer leaves candidates and never stores a finding. The verifier replays each `MOB-` candidate from its evidence alone, from a clean state: a Maestro flow is run again after `device.py reset` (`pm clear`) with the same
   `maestro_cmd.py test`, and a Monkey candidate by `monkey_cmd.py replay` ([monkey](references/monkey.md): the steps run in order, stopped at the first failure; at least 2 of 3 attempts must show the same signature).
@@ -162,7 +162,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/traffic_cmd.py" openapi --run "$RUN"
 
 ## Teardown
 
-`device.py down` first, then the leases (Run step 12a): `lease.py delete --lease "$LEASE"`, and `lease.py sweep` must list nothing of this run. A machine is deleted right after its tests, and an independent
+`device.py down` first, then the leases (Run step 12a): `lease.py delete --lease "$LEASE"`, and `lease.py sweep` (for a Namespace Mac `sweep --kind namespace-macos --run "$RUN"`, which the plain sweep does not see) must list nothing of this run. A machine is deleted right after its tests, and an independent
 deadline deletes it if nothing else does ([leases](../deep-qa/references/leases.md)).
 
 ## References

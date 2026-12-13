@@ -129,7 +129,7 @@ class PlanThreeRelease(unittest.TestCase):                                      
         for needle in ("ZAP", "Nuclei", "dalfox", "role matrix", "egress proxy"):
             self.assertIn(needle, flat, needle)
 
-    def test_the_plan_table_moves_rented_machines_and_the_remote_engine_to_plan_6(self):
+    def test_the_plan_table_gives_rented_machines_to_plan_4_and_the_remote_engine_to_plan_6(self):
         rows = {r.split("|")[1].strip(): r for r in README.split("What arrives with which plan:")[1].split("\n\n")[1].splitlines()
                 if r.startswith("| ") and r.split("|")[1].strip().isdigit()}
         self.assertEqual(sorted(rows), ["3", "4", "5", "6"])
@@ -139,9 +139,13 @@ class PlanThreeRelease(unittest.TestCase):                                      
         self.assertNotIn("first live run", three)
         for needle in ("dynamic security", "done", "zap", "nuclei", "role matrix"):
             self.assertIn(needle, three, needle)
+        four = rows["4"]
+        for needle in ("`local-kvm`", "`remote-kvm`", "`mac-ssh`", "Namespace", "Scaleway Mac mini"):
+            self.assertIn(needle, four, needle)
         six = rows["6"].lower()
-        for needle in ("rented machines", "remote docker", "scan server", "strix"):
+        for needle in ("remote docker", "scan server", "strix"):
             self.assertIn(needle, six, needle)
+        self.assertNotIn("rented", six)                                              # rented machines are plan 4 (`lease.py`)
 
     def test_the_owners_decisions_are_in_the_readme(self):
         self.assertIn("no sqlmap", FLAT_README.lower())
