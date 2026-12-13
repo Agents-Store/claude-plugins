@@ -1,5 +1,6 @@
 from helpers import *  # noqa: F401,F403  (paths on sys.path)
 import unittest
+import scope_yaml
 from scope_yaml import loads, dumps, YamlSubsetError
 
 class Loads(unittest.TestCase):
@@ -51,6 +52,35 @@ class Dumps(unittest.TestCase):
         for data in ({}, []):
             with self.subTest(data=data):
                 self.assertEqual(loads(dumps(data)), data)
+
+class LaunchKeys(unittest.TestCase):                                              # plan 5, task 3: `run` is a flow list of words that need quoting
+    def test_the_strict_yaml_dumper_round_trips_the_new_keys(self):
+        doc = {"version": 1, "targets": [
+            {"id": "m", "kind": "mcp", "match": "acme", "env": "local", "classes": ["observe"], "transport": "http", "service": "acme-api",
+             "port": 8080, "path": "/v1/mcp", "run": ["acme", "serve", "--port", "8080", "-c", "yes", "true", "null", "[x]", "{y: 1}", "a, b", "a: b",
+                                                      "# not a comment", "it's", 'say "hi"', "@scope/pkg", "-", "--", "~", "", " padded ", "tab\there"]},
+            {"id": "c", "kind": "cli", "match": "acme", "env": "local", "classes": ["observe"], "binary": "dist/acme", "run": ["CHANGE-ME"]}]}
+        text = scope_yaml.dumps(doc)
+        self.assertEqual(loads(text), doc)
+        self.assertIn("run: [CHANGE-ME]", text)
+        self.assertIn('"8080"', text)                                              # a numeric word stays a string
+        self.assertIn('"yes"', text)
+
+    def test_random_run_words_round_trip(self):
+        import random
+        rng = random.Random(20261213)
+        pool = list("ab1 -_.:,#[]{}'\"\\/@!&*|>%`~?=\t") + ["\u00e9", "\u202e", "\u2028", "\n", "\x00"]
+        for n in range(3000):
+            words = ["".join(rng.choice(pool) for _ in range(rng.randint(0, 8))) for _ in range(rng.randint(1, 5))]
+            doc = {"targets": [{"run": words, "service": words[0]}]}
+            self.assertEqual(loads(dumps(doc)), doc, words)
+
+    def test_a_word_that_would_change_type_is_not_read_back_as_one(self):
+        for word in ("8080", "1.5", "true", "false", "null", "~", "yes", "on"):
+            back = loads(dumps({"run": [word]}))["run"][0]
+            self.assertEqual((type(back), back), (str, word))
+        self.assertEqual(loads("run: [acme, --port, 8080]\n"), {"run": ["acme", "--port", 8080]})     # written by hand, a bare number is a number: the scope refuses it
+
 
 class TopLevelFlow(unittest.TestCase):
     def test_a_top_level_flow_collection_must_be_the_whole_document(self):

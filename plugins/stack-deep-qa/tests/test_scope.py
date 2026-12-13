@@ -5,7 +5,11 @@ import unittest
 
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
 import paths
-from scope import ScopeError, decide, draft_text, is_third_party, match_targets, parse_scope, public_view
+import qa_guard
+import scope_yaml
+import targets
+import tools
+from scope import ScopeError, decide, draft_text, is_third_party, match_targets, parse_scope, public_view, validate_match
 
 SCOPE = """version: 1
 project: acme-shop
@@ -333,11 +337,16 @@ class Draft(unittest.TestCase):
             {"surface": "ios", "path": "."}, {"surface": "android", "path": "."}, {"surface": "cli", "path": "."},
             {"surface": "api", "path": "."}]})
         s = parse_scope(text, {"DEEP_QA_APP_ID": "com.example.shop", "DEEP_QA_CLI_NAME": "acme"})
-        self.assertEqual(s.errors, ())
+        self.assertEqual([e for e in s.errors if "CHANGE-ME" not in e], [])        # the CLI's launch spec is still a placeholder: its target waits for the human
+        self.assertEqual(len([e for e in s.errors if "CHANGE-ME" in e]), 2)
         self.assertEqual(s.project, "acme-shop")
         by = {t.id: t for t in s.targets}
         self.assertEqual(len(by), len(s.targets))
-        self.assertEqual({t.kind for t in s.targets}, {"host", "app", "cli"})
+        self.assertEqual({t.kind for t in s.targets}, {"host", "app"})
+        edited = parse_scope(text.replace("run: [CHANGE-ME]", "run: [acme]").replace("service: CHANGE-ME", "service: acme"),
+                             {"DEEP_QA_APP_ID": "com.example.shop", "DEEP_QA_CLI_NAME": "acme"})
+        self.assertEqual(edited.errors, ())
+        self.assertEqual({t.kind for t in edited.targets}, {"host", "app", "cli"})
         self.assertEqual(sum(1 for t in s.targets if t.kind == "app"), 2)
         self.assertTrue(all(t.env == "local" for t in s.targets))
         self.assertEqual(draft_text({"surfaces": []}).count("project: my-project"), 1)
@@ -439,6 +448,213 @@ class AppTargets(unittest.TestCase):                                            
         self.assertEqual(both.errors, ())
         self.assertEqual(len({t.id for t in both.targets}), len(both.targets))
 
+
+class LaunchSpec(unittest.TestCase):                                              # plan 5, task 3: how an mcp server or a CLI is started
+    def doc(self, kind="mcp", **fields):
+        target = {"id": "t", "kind": kind, "match": "acme", "env": "local", "classes": ["observe", "mutate"]}
+        target.update(fields)
+        return scope_yaml.dumps({"version": 1, "targets": [target]})
+
+    def parsed(self, kind="mcp", root=None, **fields):
+        return parse_scope(self.doc(kind, **fields), {}, root)
+
+    def target(self, kind="mcp", root=None, **fields):
+        s = self.parsed(kind, root, **fields)
+        self.assertEqual(s.errors, (), fields)
+        self.assertEqual(len(s.targets), 1, fields)
+        return s.targets[0]
+
+    def refused(self, kind="mcp", root=None, **fields):
+        s = self.parsed(kind, root, **fields)
+        self.assertTrue(s.errors, fields)
+        self.assertEqual(s.targets, (), fields)                                # the target is dropped, so the whole scope is invalid
+        return " ".join(s.errors)
+
+    def test_mcp_and_cli_targets_accept_run_transport_and_service_or_binary(self):
+        a = self.target(run=["acme-server", "--stdio"], service="acme-mcp")
+        self.assertEqual((a.run, a.transport, a.service, a.binary, a.port, a.path), (("acme-server", "--stdio"), "stdio", "acme-mcp", None, None, None))
+        b = self.target(run=["node", "dist/server.js"], transport="stdio", binary="bin/acme")
+        self.assertEqual((b.transport, b.service, b.binary), ("stdio", None, "bin/acme"))
+        c = self.target("cli", run=["acme", "--help"], binary="dist/acme")
+        self.assertEqual((c.run, c.binary, c.service, c.transport), (("acme", "--help"), "dist/acme", None, None))
+        d = self.target("cli", run=["acme"], service="tool")
+        self.assertEqual((d.service, d.binary), ("tool", None))
+        none = self.target()                                                   # a target with no launch keys is still valid, as before
+        self.assertEqual((none.run, none.service, none.binary, none.transport), ((), None, None, "stdio"))
+        self.assertEqual(self.target("cli").transport, None)
+        self.assertEqual(self.target(binary="./bin/acme", run=["acme"]).binary, "bin/acme")      # a leading `./` is dropped
+        view = public_view(self.parsed(run=["acme", "--stdio"], service="acme-mcp"))["targets"][0]
+        self.assertEqual((view["run"], view["service"], view["transport"], view["binary"]), (["acme", "--stdio"], "acme-mcp", "stdio", None))
+        host = public_view(parse_scope(SCOPE, {}))["targets"][0]
+        self.assertNotIn("run", host)
+        verdict = decide(self.parsed(run=["acme"], service="s"), "mcp:acme", "observe", ownership_ok=lambda t: True, approval_ok=lambda t, c: True)
+        self.assertEqual((verdict.verdict, verdict.target_id), ("allow", "t"))   # the guard still judges the target by its name only
+
+    def test_launch_keys_belong_to_mcp_and_cli_targets_only(self):
+        for kind, match in (("host", "localhost"), ("url", "https://staging.example.test/api"), ("cidr", "192.0.2.0/24"),
+                            ("app", "com.example.shop"), ("bot", "@acme_bot")):
+            for key, value in (("run", ["x"]), ("service", "s"), ("binary", "bin/x"), ("transport", "stdio"), ("port", 80), ("path", "/mcp")):
+                with self.subTest(kind=kind, key=key):
+                    text = scope_yaml.dumps({"version": 1, "targets": [{"id": "t", "kind": kind, "match": match, "env": "local",
+                                                                       "classes": ["observe"], key: value}]})
+                    s = parse_scope(text, {})
+                    self.assertEqual(s.targets, ())
+                    self.assertIn("%s belongs to an mcp or cli target only" % key, " ".join(s.errors))
+
+    def test_run_must_be_plain_strings_with_no_shell_as_the_first_word(self):
+        for run in (["sh", "-c", "x"], ["bash"], ["/bin/bash", "script"], ["/usr/bin/ENV", "bash"], ["env", "-i", "zsh"], ["sudo", "sh"],
+                    ["C:\\tools\\cmd.exe"], ["acme", "-c", "x"], ["python3", "-c", "print(1)"], ["acme", "a", "-c"],
+                    ["a" * 257], ["x"] * 33, [], "acme --stdio", ["acme", 8080], ["acme", True], ["acme", None], ["acme", ["b"]],
+                    ["acme", "a\x00b"], ["acme", "a\nb"], ["acme", "a\rb"], ["acme", "a\x1bb"], ["acme", "a\u202eb"], ["acme", "a\u200bb"],
+                    [""], ["-x"], ["--stdio"], ["acme", "CHANGE-ME"], ["acme-CHANGE-ME-x"]):
+            with self.subTest(run=run):
+                self.refused(run=run, service="s")
+                self.refused("cli", run=run, binary="bin/x")
+        for shell in sorted(tools.SHELLS):                                      # every shell tools knows, including the ones added later
+            with self.subTest(shell=shell):
+                self.refused(run=[shell], service="s")
+                self.refused(run=["/usr/bin/" + shell, "x"], service="s")
+        self.assertIn("a shell", self.refused(run=["bash"], service="s"))
+        self.assertIn("-c", self.refused(run=["acme", "-c", "x"], service="s"))
+        boundary = self.target(run=["a" * 256] + ["x"] * 31, service="s")        # 32 words of 256 characters are the limits, and they pass
+        self.assertEqual((len(boundary.run), len(boundary.run[0])), (32, 256))
+        for run in (["acme", "--name", "a b"], ["acme", "--port", "8080"], ["acme", "--flag="], ["acme", ""], ["./bin/acme"], ["node", "-e"],
+                    ["acme", "-C", "dir"], ["acme", "--command", "x"], ["shellcheck", "x.sh"], ["bashful"], ["python3", "-m", "acme"]):
+            with self.subTest(ok=run):
+                self.assertEqual(self.target(run=run, service="s").run, tuple(run))
+        self.assertEqual(self.target(run=["acme", "${NOT_EXPANDED}"], service="s").run, ("acme", "${NOT_EXPANDED}"))   # run is data: no ${VAR} expansion
+
+    def test_exactly_one_of_service_or_binary_when_run_is_present(self):
+        self.assertIn("run needs a service or a binary", self.refused(run=["acme"]))
+        self.assertIn("exclusive", self.refused(run=["acme"], service="s", binary="bin/acme"))
+        self.assertIn("without run", self.refused(service="s"))                   # stdio, no run
+        self.assertIn("without run", self.refused(binary="bin/x"))
+        self.assertIn("without run", self.refused("cli", service="s"))
+        for bad in ("Upper", "has space", "a/b", "", "-x", "a" * 64, "svc.name", 7, None, ["s"]):
+            with self.subTest(service=bad):
+                self.refused(run=["acme"], service=bad)
+        self.assertEqual(self.target(run=["acme"], service="a_b-c9").service, "a_b-c9")
+        self.assertEqual(self.target(run=["acme"], service="a" * 63).service, "a" * 63)
+
+    def test_binary_must_stay_inside_the_project(self):
+        for bad in ("../x", "/bin/x", "a/../b", "a/./b", "a//b", "a/", "a\\b", "..", ".", "", "~/x", "a b", "a:b", "a,b", "-x/y", "a/*", "a\x00b", "x" * 257,
+                    "$HOME/x", "\u202ex", 7, ["a"]):
+            with self.subTest(binary=bad):
+                self.refused(run=["acme"], binary=bad)
+        self.assertIn("not an absolute path", self.refused(run=["acme"], binary="/bin/x"))
+        self.assertIn("`..`", self.refused(run=["acme"], binary="../x"))
+        self.assertEqual(self.target(run=["acme"], binary=".venv/bin/acme-mcp").binary, ".venv/bin/acme-mcp")
+        self.assertEqual(self.target(run=["acme"], binary="x" * 256).binary, "x" * 256)
+        root = make_project(self, {"bin/real": "#!/bin/true\n", "bin/sub/tool": "x", "plain": "x"})
+        (root / "bin/link").symlink_to("real")                                   # a link to a file inside the project
+        (root / "linkdir").symlink_to("bin")                                     # a link to a folder: a link in the middle of the path
+        (root / "outside").symlink_to("/usr/bin/true")
+        self.assertEqual(self.target(root=root, run=["acme"], binary="bin/real").binary, "bin/real")
+        self.assertEqual(self.target(root=root, run=["acme"], binary="bin/not-built-yet").binary, "bin/not-built-yet")   # a build may still make it
+        for link in ("bin/link", "linkdir/real", "linkdir/sub/tool", "outside"):
+            with self.subTest(link=link):
+                self.assertIn("link", self.refused(root=root, run=["acme"], binary=link))
+        self.assertIn("not a regular file", self.refused(root=root, run=["acme"], binary="bin"))
+        self.assertIn("not a folder", self.refused(root=root, run=["acme"], binary="plain/x"))
+        self.assertEqual(self.target(run=["acme"], binary="bin/link").binary, "bin/link")   # without a root only the text is judged: the runner checks again
+        self.assertIsNone(targets.binary_problem(root, "bin/real", must_exist=True))
+        self.assertEqual(targets.binary_problem(root, "bin/gone", must_exist=True), "the binary does not exist")
+        self.assertIn("link", targets.binary_problem(root, "bin/link", must_exist=True))
+
+    def test_the_guard_reads_the_scope_with_the_project_root_so_a_linked_binary_makes_it_invalid(self):
+        root = make_project(self, {"bin/real": "x"})
+        (root / "bin/link").symlink_to("real")
+        (root / ".deep-qa").mkdir()
+        text = self.doc(run=["acme"], binary="bin/real")
+        (root / ".deep-qa/scope.yml").write_text(text, encoding="utf-8")
+        self.assertEqual(qa_guard.load_state(root).status, "ok")
+        (root / ".deep-qa/scope.yml").write_text(text.replace("bin/real", "bin/link"), encoding="utf-8")
+        state = qa_guard.load_state(root)
+        self.assertEqual(state.status, "invalid")
+        self.assertIn("link", " ".join(state.errors))
+
+    def test_transport_is_for_mcp_only_and_the_sentinel_is_refused(self):
+        self.assertIn("mcp target only", self.refused("cli", run=["acme"], service="s", transport="stdio"))
+        for bad in ("sse", "HTTP", "", None, 1, ["http"]):
+            with self.subTest(transport=bad):
+                self.refused(run=["acme"], service="s", transport=bad)
+        for key, value in (("port", 8080), ("path", "/mcp")):
+            self.assertIn("transport http only", self.refused(run=["acme"], service="s", **{key: value}))
+        for fields in ({"run": ["CHANGE-ME"], "service": "s"}, {"run": ["acme", "CHANGE-ME"], "binary": "bin/x"}, {"run": ["acme"], "service": "CHANGE-ME"},
+                       {"run": ["acme"], "binary": "CHANGE-ME"}, {"run": ["CHANGE-ME"], "service": "CHANGE-ME"}, {"transport": "http", "service": "CHANGE-ME", "port": 80}):
+            for kind in ("mcp", "cli"):
+                if kind == "cli" and "transport" in fields:
+                    continue
+                with self.subTest(kind=kind, fields=fields):
+                    self.assertIn("CHANGE-ME", self.refused(kind, **fields))
+        self.assertEqual(self.target(run=["change-me"], service="change-me").run, ("change-me",))    # only the exact placeholder is refused
+
+    def test_an_http_mcp_target_names_a_service_a_port_and_a_path_and_needs_no_run(self):      # PF-11
+        t = self.target(transport="http", service="acme-api", port=8080)
+        self.assertEqual((t.transport, t.service, t.run, t.binary, t.port, t.path), ("http", "acme-api", (), None, 8080, "/mcp"))
+        t = self.target(transport="http", service="acme-api", port=3000, path="/v1/mcp")
+        self.assertEqual((t.port, t.path), (3000, "/v1/mcp"))
+        t = self.target(transport="http", service="acme-api", port=1, path="/", run=["acme", "serve"])
+        self.assertEqual((t.run, t.port, t.path), (("acme", "serve"), 1, "/"))      # run may start the server inside the service
+        self.assertIn("service", self.refused(transport="http", port=80))
+        self.assertIn("port", self.refused(transport="http", service="s"))
+        self.assertIn("binary", self.refused(transport="http", service="s", port=80, binary="bin/x", run=["x"]))
+        for port in (0, 65536, -1, "80", 80.5, True, None, [80]):
+            with self.subTest(port=port):
+                self.refused(transport="http", service="s", port=port)
+        for path in ("mcp", "", "/a b", "/a/../b", "/a//b", "/a?x=1", "/a#f", "/%2e%2e", "/a;b", "/" + "a" * 128, 7, None):
+            with self.subTest(path=path):
+                self.refused(transport="http", service="s", port=80, path=path)
+        self.assertIn("mcp", public_view(self.parsed(transport="http", service="s", port=80))["targets"][0]["path"])
+
+    def test_validate_match_names_for_mcp_and_cli(self):
+        for kind in ("mcp", "cli"):
+            for ok in ("acme", "acme-mcp", "A.b_c-1", "a" * 64, "9", ".hidden", "_x"):
+                self.assertIsNone(validate_match(kind, ok), (kind, ok))
+            for bad in ("", "a/b", "../x", "/abs", ".", "..", "a b", "a" * 65, "a\\b", "a:b", "@scope/pkg", "a\x00", "a\n", "naïve", "a;b", "a$b", "-"[:0] + "a*"):
+                self.assertIsNotNone(validate_match(kind, bad), (kind, bad))
+        text = scope_yaml.dumps({"version": 1, "targets": [{"id": "t", "kind": "cli", "match": "a/b", "env": "local", "classes": ["observe"]}]})
+        s = parse_scope(text, {})
+        self.assertEqual(s.targets, ())
+        self.assertIn("malformed match", s.errors[0])
+        self.assertEqual(targets.validate_match, validate_match)                   # it lives in targets (ruling PF-34)
+
+    def test_draft_writes_an_mcp_target_with_placeholders_when_a_server_is_found(self):
+        text = draft_text({"project": "acme-shop", "surfaces": [
+            {"surface": "mcp", "framework": "mcp-ts", "path": ".", "ids": {"mcp": "acme-mcp"}},
+            {"surface": "cli", "framework": "node-bin", "path": ".", "ids": {"cli": "acme"}}]})
+        self.assertIn("    kind: mcp\n    match: acme-mcp\n    env: local\n    classes: [observe, mutate, active-scan]\n    run: [CHANGE-ME]\n    service: CHANGE-ME\n", text)
+        self.assertIn("    kind: cli\n    match: acme\n    env: local\n    classes: [observe, mutate]\n    run: [CHANGE-ME]\n    service: CHANGE-ME\n", text)
+        s = parse_scope(text, {})
+        self.assertEqual({t.kind for t in s.targets}, {"host"})                   # both launch targets are unconfirmed: dropped, and the scope is invalid
+        self.assertEqual(sum("CHANGE-ME" in e for e in s.errors), 4)               # run and service of each
+        self.assertTrue(all(t.env == "local" and "exploit" not in t.classes for t in s.targets))
+        edited = text.replace("run: [CHANGE-ME]", "run: [acme-server, --stdio]").replace("service: CHANGE-ME", "service: acme")
+        done = parse_scope(edited, {})
+        self.assertEqual(done.errors, ())
+        by = {t.kind: t for t in done.targets}
+        self.assertEqual((by["mcp"].match, by["mcp"].run, by["mcp"].service), ("acme-mcp", ("acme-server", "--stdio"), "acme"))
+        self.assertEqual((by["cli"].match, by["cli"].service), ("acme", "acme"))
+        for entry, placeholder in (({"surface": "mcp", "path": "."}, "${DEEP_QA_MCP_NAME}"), ({"surface": "cli", "path": "."}, "${DEEP_QA_CLI_NAME}")):
+            self.assertIn("match: " + placeholder + "\n", draft_text({"surfaces": [entry]}))
+        long = draft_text({"surfaces": [{"surface": "mcp", "path": ".", "ids": {"mcp": "a" * 65}}, {"surface": "cli", "path": ".", "ids": {"cli": "a/b"}}]})
+        self.assertIn("match: ${DEEP_QA_MCP_NAME}", long)                          # a detected name the scope would refuse is not written
+        self.assertIn("match: ${DEEP_QA_CLI_NAME}", long)
+        twice = draft_text({"surfaces": [{"surface": "cli", "path": ".", "ids": {"cli": "acme"}, "framework": "click"},
+                                         {"surface": "cli", "path": ".", "ids": {"cli": "acme"}, "framework": "python-scripts"},
+                                         {"surface": "cli", "path": "other", "ids": {"cli": "acme"}}]})
+        self.assertEqual(twice.count("kind: cli"), 1)                              # one target per name, however many entries found it
+        self.assertIn("CHANGE-ME", text.split("targets:")[0])                      # the header says what to do with the placeholder
+
+    def test_draft_for_a_bot_is_unchanged(self):
+        text = draft_text({"project": "acme-shop", "surfaces": [{"surface": "telegram", "framework": "grammy", "path": "bot"}]})
+        self.assertIn("  - id: telegram-bot\n    kind: bot\n    match: ${DEEP_QA_BOT_USERNAME}\n    env: local\n    classes: [observe, mutate]\n", text)
+        self.assertEqual(text.split("targets:\n")[1], "  - id: telegram-bot\n    kind: bot\n    match: ${DEEP_QA_BOT_USERNAME}\n    env: local\n    classes: [observe, mutate]\n")
+        self.assertNotIn("run:", text.split("targets:")[1])
+        self.assertNotIn("service:", text.split("targets:")[1])
+        s = parse_scope(text, {"DEEP_QA_BOT_USERNAME": "@acme_bot"})
+        self.assertEqual((s.errors, [(t.kind, t.match, t.run) for t in s.targets]), ((), [("bot", "@acme_bot", ())]))
+        self.assertTrue(any("DEEP_QA_BOT_USERNAME is not set" in e for e in parse_scope(text, {}).errors))
 
 class Paths(unittest.TestCase):
     def test_locations_and_run_ids(self):

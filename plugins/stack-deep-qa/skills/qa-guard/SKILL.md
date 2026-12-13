@@ -130,6 +130,9 @@ the guard's table, and the readers raise a row's floor from the words after the 
 - `tmux` is `observe` for the commands that print (`capture-pane`, `list-sessions`, `display-message`) and `mutate` for `send-keys`, `new-session` and `pipe-pane`; `tui-test` is `observe` for
   `get`, `agent-context` and `--version`, `mutate` for what drives a program, and `exploit` for `tape`, which no wrapper uses.
 
+How the program starts is part of the scope target, not of the guard's judgement: an `mcp` or `cli` target may carry `run` (an argument list, never a shell line) and `service` or `binary`
+([scope-format](references/scope-format.md#starting-an-mcp-server-or-a-cli)).
+
 ## What the guard cannot see
 
 `run` reads the URLs on the command line (`http://`, `https://`, `ws://` or `wss://` anywhere in an

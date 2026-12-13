@@ -397,6 +397,34 @@ class HostileLines(unittest.TestCase):
                 self.assertFalse([s for s in result["surfaces"] if s["ids"]], name)
         self.assertLess(time.monotonic() - total, 30)
 
+    def python_cases(self, n):
+        """The plan 5 shapes: a Python file's import line and the name lines of the manifests (task 3)."""
+        return {
+            "python file spaces then import": ("app.py", " " * n + "import argparse"),
+            "python file many imports": ("app.py", "import argparse\n" * (n // 16)),
+            "python file import without end": ("app.py", "from argparse" + " " * n + "import"),
+            "pyproject name": ("pyproject.toml", '[project]\nname = "' + "a" * n),
+            "setup.cfg name": ("setup.cfg", "[metadata]\nname =" + " " * n + "x"),
+            "go.mod module": ("go.mod", "module " + "a" * n),
+            "package.json name": ("package.json", '{"name": "' + "a" * n + '"}'),
+        }
+
+    def check_python_cases(self, n, bound):
+        for name, (rel, body) in self.python_cases(n).items():
+            with self.subTest(name):
+                root = make_project(self, {rel: body})
+                t0 = time.monotonic()
+                result = detect(root)
+                self.assertLess(time.monotonic() - t0, bound, name)
+                self.assertFalse([s for s in result["surfaces"] if s["ids"]], name)
+
+    def test_a_long_python_or_name_line_is_skipped_quickly(self):          # the small twin of the full-size proof below
+        self.check_python_cases(256 * 1024, 5)
+
+    @slow_only
+    def test_a_full_size_python_or_name_line_is_skipped_quickly(self):
+        self.check_python_cases(self.N, 5)
+
     def test_a_long_junk_line_does_not_hide_the_real_entries(self):
         junk = "x" * 10000 + "\n"
         r = detect(make_project(self, {
@@ -407,6 +435,120 @@ class HostileLines(unittest.TestCase):
         self.assertEqual(entry(r, "cli", "python-scripts")["ids"], {"cli": "acme-cli"})
         self.assertEqual(entry(r, "android", "native-android")["ids"], {"android": "com.example.junk"})
         self.assertIn(("cli", "clap", "."), triples(r))
+
+
+class Plan5Surfaces(unittest.TestCase):                                           # plan 5, task 3: MCP servers, CLIs and TUIs, Telegram Mini Apps
+    def ecosystem_cases(self):
+        """Every entry of the four ecosystem tables as a one-dependency project: (folder, files, surface, framework)."""
+        cases = []
+        for table, make in ((detect_mod.NPM_SIGNALS, lambda name: {"package.json": json.dumps({"dependencies": {name: "1.0.0"}})}),
+                            (detect_mod.PY_SIGNALS, lambda name: {"requirements.txt": name + "==1.0\n"}),
+                            (detect_mod.GO_SIGNALS, lambda name: {"go.mod": "module example.com/app\n\nrequire %s v1.0.0\n" % name}),
+                            (detect_mod.CARGO_SIGNALS, lambda name: {"Cargo.toml": '[package]\nname = "x"\n\n[dependencies]\n%s = "1"\n' % name})):
+            for name, wanted in table.items():
+                folder = "case-%d" % len(cases)
+                cases.append((folder, {folder + "/" + rel: text for rel, text in make(name).items()}, name, wanted))
+        return cases
+
+    def test_detect_gives_ids_mcp_and_the_new_frameworks(self):
+        cases = self.ecosystem_cases()
+        root = make_project(self, {rel: text for _, files, _, _ in cases for rel, text in files.items()})
+        got = triples(detect(root))
+        for folder, _, name, wanted in cases:
+            for surface, framework in wanted:
+                self.assertIn((surface, framework, folder), got, "%s should give %s/%s" % (name, surface, framework))
+        new = {"fastmcp": ("mcp", "mcp-ts"), "mcp-framework": ("mcp", "mcp-ts"), "commander": ("cli", "commander"), "yargs": ("cli", "yargs"),
+               "ink": ("cli", "ink"), "@tma.js/bridge": ("telegram", "mini-app"), "@telegram-apps/sdk-react": ("telegram", "mini-app")}
+        for name, row in new.items():
+            self.assertIn(row, detect_mod.NPM_SIGNALS[name], name)
+        for name, row in {"argcomplete": ("cli", "argcomplete"), "textual": ("cli", "textual")}.items():
+            self.assertIn(row, detect_mod.PY_SIGNALS[name], name)
+        self.assertIn(("cli", "urfave-cli"), detect_mod.GO_SIGNALS["github.com/urfave/cli/v3"])
+        self.assertIn(("cli", "bubbletea"), detect_mod.GO_SIGNALS["github.com/charmbracelet/bubbletea"])
+        self.assertIn(("cli", "ratatui"), detect_mod.CARGO_SIGNALS["ratatui"])
+        self.assertNotIn("github.com/urfave/cli/v2", detect_mod.GO_SIGNALS)       # only v3 has a completion probe (ruling PF-30)
+
+    def test_the_server_name_comes_from_the_package_the_project_declares(self):
+        r = detect(make_project(self, {
+            "ts/package.json": json.dumps({"name": "@acme/shop-mcp", "dependencies": {"@modelcontextprotocol/sdk": "1", "commander": "12"}, "bin": {"shop": "dist/cli.js"}}),
+            "py/pyproject.toml": '[project]\nname = "acme.shop_mcp"\ndependencies = ["mcp>=1.2", "argcomplete"]\n',
+            "cfg/setup.cfg": "[metadata]\nname = shop-mcp\n",
+            "cfg/requirements.txt": "fastmcp\n",
+            "poetry/pyproject.toml": '[tool.poetry]\nname = "poetry-mcp"\n[tool.poetry.dependencies]\nmcp = "1"\n',
+            "go/go.mod": "module github.com/acme/shop-server/v2\n\ngo 1.22\n\nrequire github.com/mark3labs/mcp-go v0.8.0\n",
+            "go2/go.mod": 'module "example.com/plain"\nrequire github.com/modelcontextprotocol/go-sdk v1.0.0\n',
+            "anon/package.json": json.dumps({"dependencies": {"fastmcp": "1"}}),
+            "long/package.json": json.dumps({"name": "x" * 65, "dependencies": {"fastmcp": "1"}}),
+            "rust/Cargo.toml": '[package]\nname = "shop"\n[dependencies]\nrmcp = "1"\n'}))
+        self.assertEqual(entry(r, "mcp", "mcp-ts", "ts")["ids"], {"mcp": "shop-mcp"})       # the unscoped part of an npm name
+        self.assertEqual(entry(r, "cli", "node-bin", "ts")["ids"], {"cli": "shop"})
+        self.assertEqual(entry(r, "cli", "commander", "ts")["ids"], {"cli": "shop"})
+        self.assertEqual(entry(r, "mcp", "mcp-python", "py")["ids"], {"mcp": "acme.shop_mcp"})
+        self.assertEqual(entry(r, "mcp", "mcp-python", "cfg")["ids"], {"mcp": "shop-mcp"})   # `[metadata] name` of setup.cfg, beside a requirements.txt that names the SDK
+        self.assertEqual(entry(r, "mcp", "mcp-python", "poetry")["ids"], {"mcp": "poetry-mcp"})
+        self.assertEqual(entry(r, "mcp", "mcp-go", "go")["ids"], {"mcp": "shop-server"})     # the last element, without the major-version suffix
+        self.assertEqual(entry(r, "mcp", "mcp-go", "go2")["ids"], {"mcp": "plain"})
+        self.assertEqual(entry(r, "mcp", "mcp-ts", "anon")["ids"], {})
+        self.assertEqual(entry(r, "mcp", "mcp-ts", "long")["ids"], {})                       # a name a scope target would refuse is not offered
+        self.assertEqual(entry(r, "mcp", "mcp-rust", "rust")["ids"], {})
+
+    def test_setup_cfg_alone_names_the_project_it_declares(self):
+        r = detect(make_project(self, {"setup.cfg": "[metadata]\nname = shop-mcp\n[options]\ninstall_requires =\n    fastmcp\n"}))
+        self.assertEqual(entry(r, "mcp", "mcp-python")["ids"], {"mcp": "shop-mcp"})
+
+    def test_argcomplete_and_argparse_are_found_and_attributed_to_their_project(self):       # ruling PF-30
+        r = detect(make_project(self, {
+            "pyproject.toml": '[project]\nname = "acme"\ndependencies = ["argcomplete"]\n[project.scripts]\nacme-cli = "acme.main:run"\n',
+            "src/acme/main.py": '"""The CLI."""\nimport os\nimport argparse\n',
+            "src/acme/other.py": "from argparse import ArgumentParser\n",
+            "src/acme/third.py": "import sys, argparse\n",                                    # a list of imports is not read
+            "src/acme/plain.py": "import os\n# import argparse\nx = 'import argparse'\n",
+            "src/acme/lookalike.py": "import argparse_ext\nimport argparsex\n",
+            "tests/test_main.py": "import argparse\n",
+            "docs/conf.py": "import argparse\n",
+            "api/pyproject.toml": '[project]\nname = "api"\ndependencies = ["fastapi"]\n',
+            "api/tool.py": "import argparse as ap\n",
+            "scripts/run.py": "import argparse\n"}))
+        argp = [s for s in r["surfaces"] if s["framework"] == "argparse"]
+        self.assertEqual(sorted((s["path"], [e["file"] for e in s["evidence"]]) for s in argp),
+                         [(".", ["scripts/run.py", "src/acme/main.py", "src/acme/other.py"]), ("api", ["api/tool.py"])])
+        self.assertTrue(all(e["signal"] == "py:import-argparse" for s in argp for e in s["evidence"]))
+        self.assertEqual(entry(r, "cli", "argparse", ".")["ids"], {"cli": "acme-cli"})         # the project's own script names it
+        self.assertEqual(entry(r, "cli", "argparse", "api")["ids"], {})
+        self.assertEqual(entry(r, "cli", "argcomplete", ".")["evidence"], [{"file": "pyproject.toml", "signal": "py:argcomplete"}])
+        self.assertEqual(entry(r, "cli", "argcomplete", ".")["ids"], {"cli": "acme-cli"})
+        self.assertNotIn("cli", {s["surface"] for s in detect(make_project(self, {"x.py": "print(1)\n", "a/b.py": "import os\n"}))["surfaces"]})
+        lone = detect(make_project(self, {"tool.py": "import argparse\n"}))
+        self.assertEqual([(s["surface"], s["framework"], s["path"]) for s in lone["surfaces"]], [("cli", "argparse", ".")])
+
+    def test_an_import_after_the_first_16_kib_is_not_looked_for(self):
+        late = "x = 1\n" * 4000 + "import argparse\n"
+        self.assertGreater(len(late), detect_mod.IMPORT_BYTES)
+        self.assertEqual(detect(make_project(self, {"tool.py": late}))["surfaces"], [])
+        self.assertEqual(len(detect(make_project(self, {"tool.py": "# " + "x" * 8000 + "\nimport argparse\n"}))["surfaces"]), 1)
+
+    def test_every_cli_framework_detect_can_name_has_a_discovery_mode(self):                  # ruling PF-30: click and typer are help-only
+        frameworks = {framework for table in (detect_mod.NPM_SIGNALS, detect_mod.PY_SIGNALS, detect_mod.GO_SIGNALS, detect_mod.CARGO_SIGNALS)
+                      for rows in table.values() for surface, framework in rows if surface == "cli"}
+        frameworks |= {"argparse", "python-scripts", "node-bin"}                                # the cli entries detect.py makes in code
+        self.assertEqual(frameworks - set(detect_mod.CLI_DISCOVERY), set())
+        self.assertEqual(set(detect_mod.CLI_DISCOVERY) - frameworks, set())                     # no mode for a framework nobody can name
+        self.assertEqual({detect_mod.CLI_DISCOVERY[n] for n in ("click", "typer")}, {"help-only"})
+        self.assertEqual({n: detect_mod.CLI_DISCOVERY[n] for n in ("cobra", "argcomplete", "urfave-cli", "clap")},
+                         {"cobra": "cobra-complete", "argcomplete": "argcomplete", "urfave-cli": "urfave-completion", "clap": "clap-registration"})
+        self.assertEqual({detect_mod.CLI_DISCOVERY[n] for n in ("ink", "bubbletea", "ratatui", "textual")}, {"tui"})
+        self.assertLessEqual(set(detect_mod.CLI_DISCOVERY.values()), {"cobra-complete", "argcomplete", "urfave-completion", "clap-registration", "help-only", "tui"})
+
+    def test_the_draft_of_a_detected_server_and_cli_names_them_and_waits_for_the_human(self):
+        root = make_project(self, {"package.json": json.dumps({"name": "@acme/shop-mcp", "dependencies": {"fastmcp": "1"}, "bin": {"shop": "dist/cli.js"}})})
+        r = run_py(DETECT_PY, "--root", str(root), "--draft", cwd=root)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        draft = (root / ".deep-qa/scope.draft.yml").read_text()
+        self.assertIn("    kind: mcp\n    match: shop-mcp\n", draft)
+        self.assertIn("    kind: cli\n    match: shop\n", draft)
+        self.assertEqual(draft.count("run: [CHANGE-ME]"), 2)
+        self.assertEqual(draft.count("service: CHANGE-ME"), 2)
+        self.assertFalse((root / ".deep-qa/scope.yml").exists())
 
 
 class Cli(unittest.TestCase):

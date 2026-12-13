@@ -16,8 +16,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 import paths
 import scope_yaml
 import targets as _targets
-from targets import (APP_PLATFORMS, CLASSES, DEFAULT_RATE, ENVS, KINDS, LEVELS, MAX_BURST, MAX_RPS, Ownership, Parsed, Rate,  # noqa: F401
-                     Target, TargetError)
+from targets import (APP_PLATFORMS, CLASSES, DEFAULT_RATE, ENVS, KINDS, LAUNCH_KEYS, LEVELS, MAX_BURST, MAX_RPS, SENTINEL, Ownership,  # noqa: F401
+                     Parsed, Rate, Target, TargetError)
 # the moved public helpers, under their old import path as well
 from targets import (check_path, effective_port, is_ip, is_local_match, is_number, norm_host, parse_bare, parse_ownership,  # noqa: F401
                      parse_rate, parse_target, parse_url, reject_chars, same_origin, scope_parse, target_matches, validate_match)
@@ -44,7 +44,7 @@ _parse_ownership = _targets.parse_ownership
 VAR_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")      # `${NAME}` in a role field or a target match
 _VAR_RE = VAR_RE                                          # the old private spelling
 _VAR_ONLY_RE = re.compile(r"^\$\{[A-Z_][A-Z0-9_]*\}$")
-_TARGET_KEYS = frozenset(("id", "kind", "match", "env", "classes", "rate", "ownership", "platform", "backends"))
+_TARGET_KEYS = frozenset(("id", "kind", "match", "env", "classes", "rate", "ownership", "platform", "backends") + LAUNCH_KEYS)
 _APP_ONLY_KEYS = ("platform", "backends")
 _TOP_KEYS = frozenset(("version", "project", "capability_level", "lease_budget_eur", "targets",
                        "third_party", "roles"))
@@ -171,8 +171,8 @@ def _resolve_vars(text: str, environ: Mapping[str, str], problems: List[str]) ->
     return _VAR_RE.sub(sub, text)
 
 
-def _parse_target_entry(raw: Any, environ: Mapping[str, str]) -> Tuple[Optional[Target], List[str]]:
-    """(target, []) when valid, else (None, problems)."""
+def _parse_target_entry(raw: Any, environ: Mapping[str, str], root: Optional[Path] = None) -> Tuple[Optional[Target], List[str]]:
+    """(target, []) when valid, else (None, problems). With the project `root`, a `binary` that sits behind a link is refused too."""
     if not isinstance(raw, dict):
         return None, ["not a mapping"]
     problems: List[str] = []
@@ -216,12 +216,18 @@ def _parse_target_entry(raw: Any, environ: Mapping[str, str]) -> Tuple[Optional[
     rate = _parse_rate(raw.get("rate"), problems)
     ownership = _parse_ownership(raw.get("ownership"), problems)
     platform, backends = _parse_app_fields(raw, kind, environ, problems)
+    launch = _targets.parse_launch(raw, kind, problems)
+    binary = launch.get("binary")
+    if root is not None and binary and not problems:
+        issue = _targets.binary_problem(root, binary)
+        if issue is not None:
+            problems.append(issue)
     if problems:
         return None, problems
     assert isinstance(tid, str) and isinstance(kind, str) and isinstance(env, str)
     if kind == "host" and resolved.startswith("*."):
         resolved = "*." + _norm_host(resolved[2:])[0]          # matched against normalised hosts
-    return Target(tid, kind, resolved, env, tuple(classes), rate, ownership, platform, backends), []
+    return Target(tid, kind, resolved, env, tuple(classes), rate, ownership, platform, backends, **launch), []
 
 
 def _parse_backend(entry: Any, environ: Mapping[str, str], problems: List[str], label: str) -> Optional[str]:
@@ -333,9 +339,9 @@ def _parse_roles(raw: Any) -> Tuple[dict, ...]:
     return tuple(roles)
 
 
-def parse_scope(text: str, environ: Mapping[str, str]) -> Scope:
+def parse_scope(text: str, environ: Mapping[str, str], root: Optional[Path] = None) -> Scope:
     """Parse and validate scope text. ScopeError for structural faults; bad targets are
-    dropped and listed in `errors`."""
+    dropped and listed in `errors`. With the project `root`, a `binary` behind a link is dropped too."""
     try:
         data = scope_yaml.loads(text)
     except scope_yaml.YamlSubsetError as exc:
@@ -370,7 +376,7 @@ def parse_scope(text: str, environ: Mapping[str, str]) -> Scope:
     errors: List[str] = []
     targets: List[Target] = []
     for i, entry in enumerate(raw_targets):
-        target, problems = _parse_target_entry(entry, environ)
+        target, problems = _parse_target_entry(entry, environ, root)
         if target is not None:
             targets.append(target)
             continue
@@ -391,7 +397,7 @@ def parse_scope(text: str, environ: Mapping[str, str]) -> Scope:
                  hashlib.sha256(text.encode("utf-8")).hexdigest(), tuple(errors))
 
 
-def load_scope(path: Path, environ: Mapping[str, str]) -> Optional[Scope]:
+def load_scope(path: Path, environ: Mapping[str, str], root: Optional[Path] = None) -> Optional[Scope]:
     """The scope at `path`, or None when the file does not exist."""
     try:
         raw = Path(path).read_bytes()
@@ -403,7 +409,7 @@ def load_scope(path: Path, environ: Mapping[str, str]) -> Optional[Scope]:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise ScopeError("the scope file is not valid UTF-8")
-    return parse_scope(text, environ)
+    return parse_scope(text, environ, root)
 
 
 # ---------------------------------------------------------------- views and drafts
@@ -417,6 +423,8 @@ def public_view(scope: Scope) -> dict:
             "rate": {"rps": t.rate.rps, "burst": t.rate.burst},
             "ownership": None if t.ownership is None else {"method": t.ownership.method, "token": t.ownership.token},
             **({"platform": t.platform, "backends": list(t.backends)} if t.kind == "app" else {}),
+            **({"run": list(t.run), "transport": t.transport, "service": t.service, "binary": t.binary, "port": t.port, "path": t.path}
+               if t.kind in _targets.LAUNCH_KINDS else {}),
         })
     return {"version": scope.version, "project": scope.project, "capability_level": scope.capability_level,
             "lease_budget_eur": scope.lease_budget_eur, "targets": targets,
@@ -437,6 +445,10 @@ _DRAFT_HEADER = """# Draft scope - generated from the detected surfaces. A human
 # env: local, staging or production
 # capability_level: L0 (default), L1 or L2
 #
+# An mcp or cli target says how its program starts: `run` is the argument list (never a shell line) and `service`
+# (a Compose service) or `binary` (a path inside the project) says where the program is. Replace every CHANGE-ME:
+# a scope that still holds one is unconfirmed, and nothing runs against it.
+#
 # Credentials are references only, resolved from the environment at run time:
 # roles:
 #   - name: admin
@@ -454,6 +466,12 @@ def _plain_id(value: Any) -> Optional[str]:
 _PLAIN_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
+def _launch_name(kind: str, value: Any) -> Optional[str]:
+    """A detected name of an mcp server or a CLI, when it is one the scope would accept as a match."""
+    text = _plain_id(value)
+    return text if text is not None and _targets.validate_match(kind, text) is None else None
+
+
 def draft_text(surfaces: dict) -> str:
     """A conservative scope draft for the detected surfaces: level L0, local targets only,
     never `exploit`, never `production`."""
@@ -462,6 +480,7 @@ def draft_text(surfaces: dict) -> str:
     project = surfaces.get("project")
     targets: List[Dict[str, Any]] = []
     used: set = set()
+    launched: set = set()
 
     def add(base: str, kind: str, match: str, classes: List[str], **extra: Any) -> None:
         tid, n = base, 1
@@ -485,9 +504,16 @@ def draft_text(surfaces: dict) -> str:
                 ["observe", "mutate", "active-scan"] if surface == "android" else ["observe", "mutate"], platform=surface, backends=[])
         elif surface == "telegram":
             add("telegram-bot", "bot", "${DEEP_QA_BOT_USERNAME}", ["observe", "mutate"])
-        elif surface == "cli":
-            add("cli", "cli", _plain_id(ids.get("cli")) or _plain_id(e.get("bin")) or "${DEEP_QA_CLI_NAME}",
-                ["observe", "mutate"])
+        elif surface in ("mcp", "cli"):
+            # the program is started by data the human supplies: the placeholders keep the scope unconfirmed until they edit them
+            key = "mcp" if surface == "mcp" else "cli"
+            name = _launch_name(surface, ids.get(key)) or (_launch_name(surface, e.get("bin")) if surface == "cli" else None)
+            name = name or "${DEEP_QA_%s_NAME}" % key.upper()
+            if (surface, name) in launched:
+                continue
+            launched.add((surface, name))
+            add(surface, surface, name, ["observe", "mutate", "active-scan"] if surface == "mcp" else ["observe", "mutate"],
+                run=[_targets.SENTINEL], service=_targets.SENTINEL)
     name = project if isinstance(project, str) and project else "my-project"
     if _PLAIN_NAME_RE.fullmatch(name) is None:
         name = scope_yaml.ForcedQuotes(name)                 # anything but a plain name is written in quotes

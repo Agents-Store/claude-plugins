@@ -166,7 +166,7 @@ class ScopeState(NamedTuple):
 def load_state(root: Path) -> ScopeState:
     """The scope of the project: any error in the file, even one dropped target, makes it invalid."""
     try:
-        found = load_scope(paths.scope_file(root), os.environ)
+        found = load_scope(paths.scope_file(root), os.environ, root)
     except (ScopeError, RecursionError) as exc:
         return ScopeState(None, "invalid", [str(exc) or type(exc).__name__])
     if found is None:

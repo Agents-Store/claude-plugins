@@ -8,11 +8,16 @@ from __future__ import annotations
 
 import ipaddress
 import math
+import os
 import re
+import stat
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, List, NamedTuple, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Tuple
 from urllib.parse import urlsplit
+
+import tools
 
 CLASSES = ("observe", "mutate", "active-scan", "exploit", "load")
 ENVS = ("local", "staging", "production")
@@ -53,6 +58,12 @@ class Target:
     ownership: Optional[Ownership]
     platform: Optional[str] = None            # an app target only: `android` or `ios`
     backends: Tuple[str, ...] = ()            # an app target only: the origins the app talks to, each covered by a `url` or `host` target
+    run: Tuple[str, ...] = ()                 # an mcp or cli target only: the argv that starts the server or the program, data and never a shell line
+    transport: Optional[str] = None           # an mcp target only: `stdio` (the default) or `http`
+    service: Optional[str] = None             # an mcp or cli target only: the Compose service that holds the program (the server to reach, with `transport: http`)
+    binary: Optional[str] = None              # an mcp or cli target only: a relative path inside the project, mounted read-only
+    port: Optional[int] = None                # an http mcp target only: the port the service listens on inside the sandbox
+    path: Optional[str] = None                # an http mcp target only: the URL path of the endpoint (default `/mcp`)
 
 
 APP_PLATFORMS = ("android", "ios")
@@ -280,6 +291,9 @@ def is_number(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
+_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
 def validate_match(kind: str, match: str) -> Optional[str]:
     """None when `match` suits `kind`, else the problem."""
     if match == "":
@@ -308,6 +322,9 @@ def validate_match(kind: str, match: str) -> Optional[str]:
         elif kind == "bot":
             if not match.startswith("@") or len(match) < 2:
                 return "a bot name starts with @"
+        elif kind in ("mcp", "cli"):
+            if _NAME_RE.fullmatch(match) is None or match in (".", ".."):
+                return "a name of 1 to 64 letters, digits, dots, hyphens and underscores, never a path"
     except (TargetError, ValueError) as exc:
         return str(exc) or "invalid"
     return None
@@ -358,3 +375,194 @@ def parse_ownership(raw: Any, problems: List[str]) -> Optional[Ownership]:
         problems.append("ownership.token must be a string of at least 8 characters")
         return None
     return Ownership(method, token)
+
+
+# ---------------------------------------------------------------- how an mcp or cli target is started
+
+LAUNCH_KEYS = ("run", "transport", "service", "binary", "port", "path")
+LAUNCH_KINDS = ("mcp", "cli")
+TRANSPORTS = ("stdio", "http")
+SENTINEL = "CHANGE-ME"                       # the draft's placeholder: a scope that still holds it is unconfirmed
+MAX_RUN_WORDS = 32
+MAX_RUN_WORD = 256
+MAX_BINARY = 256
+DEFAULT_HTTP_PATH = "/mcp"
+_SERVICE_RE = re.compile(r"[a-z0-9_][a-z0-9_-]{0,62}")
+_BINARY_SEGMENT_RE = re.compile(r"[A-Za-z0-9._+@=-]+")
+_HTTP_PATH_RE = re.compile(r"/[A-Za-z0-9._~/-]{0,127}")
+
+
+def _is_text(value: Any) -> bool:
+    """A string with no control, format, surrogate or unassigned character: terminal text cannot hide in it."""
+    return isinstance(value, str) and not any(unicodedata.category(ch).startswith("C") for ch in value)
+
+
+def _shell_first_word(run: Tuple[str, ...]) -> bool:
+    """True when the program of `run` is a shell: its own first word, or the program a wrapper such as `env` or `sudo` runs."""
+    first = run[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    first = first[:-4] if first.endswith(".exe") else first
+    return first in tools.SHELLS or tools.tool_of(list(run)) in tools.SHELLS
+
+
+def _parse_run(value: Any, problems: List[str]) -> Tuple[str, ...]:
+    """`run` as a tuple of words, or () with the problems noted. A word is one argv element, never a command line."""
+    if not isinstance(value, list) or not value:
+        problems.append("run must be a non-empty list of strings")
+        return ()
+    if len(value) > MAX_RUN_WORDS:
+        problems.append("run has at most %d words" % MAX_RUN_WORDS)
+        return ()
+    for n, word in enumerate(value):
+        if not isinstance(word, str):
+            problems.append("run[%d] must be a string (quote a number or a yes/no word)" % n)
+            return ()
+        if len(word) > MAX_RUN_WORD:
+            problems.append("run[%d] is longer than %d characters" % (n, MAX_RUN_WORD))
+            return ()
+        if not _is_text(word):
+            problems.append("run[%d] holds a control or format character" % n)
+            return ()
+    run = tuple(value)
+    if any(SENTINEL in word for word in run):
+        problems.append("run still holds %s: replace it with the real command" % SENTINEL)
+        return ()
+    if run[0] == "" or run[0].startswith("-"):
+        problems.append("the first word of run is the program: it cannot be empty or start with `-`")
+        return ()
+    if _shell_first_word(run):
+        problems.append("run is an argument list, not a shell line: its program cannot be a shell")
+        return ()
+    if "-c" in run:
+        problems.append("run cannot carry a `-c` word: a command string is not an argument list")
+        return ()
+    return run
+
+
+def _parse_service(value: Any, problems: List[str]) -> Optional[str]:
+    if isinstance(value, str) and SENTINEL in value:
+        problems.append("service still holds %s: replace it with the Compose service name" % SENTINEL)
+        return None
+    if not isinstance(value, str) or _SERVICE_RE.fullmatch(value) is None:
+        problems.append("service must be a Compose service name: lower-case letters, digits, `_` and `-`, at most 63 characters")
+        return None
+    return value
+
+
+def _parse_binary(value: Any, problems: List[str]) -> Optional[str]:
+    """A relative path inside the project, kept without a leading `./`."""
+    if isinstance(value, str) and SENTINEL in value:
+        problems.append("binary still holds %s: replace it with the path of the program" % SENTINEL)
+        return None
+    if not isinstance(value, str) or not value or len(value) > MAX_BINARY or not _is_text(value):
+        problems.append("binary must be a relative path of at most %d characters" % MAX_BINARY)
+        return None
+    text = value[2:] if value.startswith("./") else value
+    segments = text.split("/")
+    if text.startswith("/") or "\\" in text:
+        problems.append("binary must be a relative path inside the project, not an absolute path")
+        return None
+    if any(seg in ("", ".", "..") for seg in segments):
+        problems.append("binary cannot hold `..`, `.` or empty parts: it stays inside the project")
+        return None
+    if segments[0].startswith("-") or any(_BINARY_SEGMENT_RE.fullmatch(seg) is None for seg in segments):
+        problems.append("binary may hold letters, digits and `._+@=-` between slashes only")
+        return None
+    return text
+
+
+def _parse_port(value: Any, problems: List[str]) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 65535:
+        problems.append("port must be an integer from 1 to 65535")
+        return None
+    return value
+
+
+def _parse_http_path(value: Any, problems: List[str]) -> Optional[str]:
+    if not isinstance(value, str) or _HTTP_PATH_RE.fullmatch(value) is None or "//" in value:
+        problems.append("path must start with `/` and hold letters, digits and `._~/-` only")
+        return None
+    try:
+        check_path(value)
+    except TargetError:
+        problems.append("path cannot hold dot segments")
+        return None
+    return value
+
+
+def parse_launch(raw: Mapping[str, Any], kind: Any, problems: List[str]) -> Dict[str, Any]:
+    """The launch keys of one target entry as `Target` fields; problems are appended, never raised.
+
+    Only an `mcp` or a `cli` target may carry them. With `run`, exactly one of `service` (the program lives in a Compose
+    service) or `binary` (a path inside the project) says where it is. An `mcp` target with `transport: http` names the
+    `service` to reach, its `port` and its `path`; `run` is then optional. `CHANGE-ME`, the draft's placeholder, is refused
+    everywhere: a scope that still holds it is unconfirmed."""
+    fields: Dict[str, Any] = {}
+    if kind not in LAUNCH_KINDS:
+        for key in LAUNCH_KEYS:
+            if key in raw:
+                problems.append("%s belongs to an mcp or cli target only" % key)
+        return fields
+    has_run = "run" in raw
+    run = _parse_run(raw["run"], problems) if has_run else ()
+    transport: Optional[str] = None
+    if "transport" in raw:
+        if kind != "mcp":
+            problems.append("transport belongs to an mcp target only")
+        elif not isinstance(raw["transport"], str) or raw["transport"] not in TRANSPORTS:
+            problems.append("transport must be stdio or http")
+        else:
+            transport = raw["transport"]
+    elif kind == "mcp":
+        transport = "stdio"
+    http = transport == "http"
+    service = _parse_service(raw["service"], problems) if "service" in raw else None
+    binary = _parse_binary(raw["binary"], problems) if "binary" in raw else None
+    port: Optional[int] = None
+    path: Optional[str] = None
+    for key in ("port", "path"):
+        if key in raw and not http:
+            problems.append("%s belongs to an mcp target with transport http only" % key)
+    if http:
+        if "service" not in raw:
+            problems.append("transport http needs the service to reach")
+        if "binary" in raw:
+            problems.append("transport http reaches a service: binary does not apply")
+        if "port" not in raw:
+            problems.append("transport http needs the port of the service")
+        else:
+            port = _parse_port(raw["port"], problems)
+        path = _parse_http_path(raw["path"], problems) if "path" in raw else DEFAULT_HTTP_PATH
+    elif has_run:
+        if "service" in raw and "binary" in raw:
+            problems.append("service and binary are exclusive: name where the program is with one of them")
+        elif "service" not in raw and "binary" not in raw:
+            problems.append("run needs a service or a binary that holds the program")
+    elif "service" in raw or "binary" in raw:
+        problems.append("service and binary say where run is: without run they mean nothing")
+    fields.update(run=run, transport=transport, service=service, binary=binary, port=port, path=path)
+    return fields
+
+
+def binary_problem(root: Path, binary: str, *, must_exist: bool = False) -> Optional[str]:
+    """None when `binary` (a relative path from `parse_launch`) stays inside `root` with no link on the way, else the problem.
+
+    Every part of the path is read without following links, so a link anywhere in it is refused, not resolved. A part that does not exist yet
+    ends the walk (a build may still make it) unless `must_exist`. The scope check and the runner both call this; neither trusts the other."""
+    here = Path(root)
+    parts = binary.split("/")
+    for n, part in enumerate(parts):
+        here = here / part
+        try:
+            info = os.lstat(here)
+        except FileNotFoundError:
+            return "the binary does not exist" if must_exist else None
+        except OSError as exc:
+            return "the binary cannot be read (%s)" % exc.strerror
+        if stat.S_ISLNK(info.st_mode):
+            return "a link is on the way to the binary: use the real path"
+        last = n == len(parts) - 1
+        if last and not stat.S_ISREG(info.st_mode):
+            return "the binary is not a regular file"
+        if not last and not stat.S_ISDIR(info.st_mode):
+            return "a part of the path to the binary is not a folder"
+    return None

@@ -35,6 +35,15 @@ OpenAPI, GraphQL or gRPC, MCP SDK, CLI parser, Telegram framework (grammY, aiogr
 python-telegram-bot), compose file. It never follows a symlink and skips dependency and build folders.
 `--write` saves the result as `.deep-qa/cache/surfaces.json`; `--draft` implies it.
 
+An MCP server or a CLI also gets a name in `ids` (`ids.mcp` from the package's own name: the npm name without its scope, the PyPI
+project name or the last element of the Go module; `ids.cli` from the first script or `bin` entry), which the draft uses as the
+`mcp:<name>` or `cli:<name>` target. The CLI frameworks it names are `cobra`, `urfave-cli` (v3), `clap`, `click`, `typer`,
+`argcomplete`, `commander`, `yargs`, and `argparse` (a Python file outside `tests/`, `docs/` and `examples/` that imports it, attributed to
+its project); the TUI frameworks are `ink`, `bubbletea`, `ratatui` and `textual`. `detect.CLI_DISCOVERY` maps each framework to how the
+CLI is explored: Cobra, argcomplete, urfave v3 and clap are asked for their own completions (`cobra-complete`, `argcomplete`,
+`urfave-completion`, `clap-registration`), click, typer, argparse, commander and yargs are read from `--help` only (`help-only`), a TUI is
+driven (`tui`). When one project names several, the strongest mode wins; the framework name is what the CLI discovery is told.
+
 ## 2. Scope
 
 The plugin drafts `scope.yml` from the surfaces found; the human edits it and saves it. Nothing above

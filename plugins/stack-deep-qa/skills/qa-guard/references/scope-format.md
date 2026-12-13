@@ -48,6 +48,29 @@ targets:
     classes: [observe, mutate, active-scan]
     platform: android
     backends: [https://shop.example.test]
+  - id: shop-mcp
+    kind: mcp
+    match: shop-mcp
+    env: local
+    classes: [observe, mutate, active-scan]
+    run: [node, dist/server.js]
+    service: mcp
+  - id: shop-mcp-http
+    kind: mcp
+    match: shop-mcp-http
+    env: local
+    classes: [observe, mutate, active-scan]
+    transport: http
+    service: shop-api
+    port: 8080
+    path: /mcp
+  - id: shopctl
+    kind: cli
+    match: shopctl
+    env: local
+    classes: [observe, mutate]
+    run: [shopctl]
+    binary: dist/shopctl
 third_party:
   - https://cdn.example.test
 roles:
@@ -84,6 +107,12 @@ A target has these keys, and no others:
 | `ownership` | optional `{method, token}`; method `well-known` or `dns`, token at least 8 characters |
 | `platform` | `app` targets only, optional: `android` or `ios` |
 | `backends` | `app` targets only, optional: the origins the app talks to (`scheme://host[:port]`, nothing else, kept without a trailing slash; `${VAR}` allowed). Each must be covered by a `host` target of the scope (any scheme and port of that host) or share the scheme, host and port of a `url` target, else the app target is dropped and the scope is invalid |
+| `run` | `mcp` and `cli` targets only, optional: the argument list that starts the server or the program, 1 to 32 strings of at most 256 characters, no control or format characters. It is data, never a shell line: the first word is the program and cannot be a shell (`bash`, `sh`, `zsh`, `env bash` and the like), no word is `-c`, and `${VAR}` is not expanded. Quote a number or a yes/no word (`"8080"`). Needs `service` or `binary` |
+| `service` | `mcp` and `cli` targets only: the Compose service whose image holds the program (`[a-z0-9_-]+`, at most 63 characters). With `run`, exactly one of `service` and `binary` |
+| `binary` | `mcp` and `cli` targets only: a path inside the project, relative, no `..`, no absolute path, no link on the way (a leading `./` is dropped). With `run`, exactly one of `service` and `binary`. It need not exist yet when the scope is read, so a build can make it |
+| `transport` | `mcp` targets only: `stdio` (the default, the server speaks on its standard streams) or `http` |
+| `port` | `mcp` targets with `transport: http` only, required: the port the service listens on inside the sandbox, 1 to 65535 |
+| `path` | `mcp` targets with `transport: http` only: the URL path of the endpoint, default `/mcp` |
 
 ## Kinds and matching
 
@@ -106,7 +135,27 @@ dot segments, encoded separators, a `;` or an encoded percent sign (`%25`), or a
   `observe` and `mutate`): the host loopback a capture proxy listens on (`mitmdump --listen-host`), judged like any
   IP literal on a command line; it is not an emulator address and no `10.0.2.2` target is written.
 
+An `mcp` or `cli` target names its program: `match` is a name of 1 to 64 letters, digits, dots, hyphens and underscores (`mcp:shop-mcp`,
+`cli:shopctl`), never a path. The name is all the guard judges; the launch keys below tell the plugin how to start the program.
+
 When several targets match, the strictest verdict wins (deny over ask over allow).
+
+## Starting an MCP server or a CLI
+
+The target runner starts a stdio server or a CLI from `run` and runs it only in a hardened container: no network, a read-only project,
+limits on processes, CPUs and memory. `run` is passed as an argument list, so nothing in it is interpreted by a shell, and the file that holds
+the program is the `service` image or the `binary` (mounted read-only into a plain image).
+
+- stdio: `run` plus `service` or `binary`, as in `shop-mcp` and `shopctl` above.
+- http: `transport: http`, the `service` that already serves the endpoint, its `port` and `path`; `run` is optional (it starts the server
+  inside that service) and `binary` does not apply, because the plugin reaches the service by its Compose name.
+- A target with none of these keys is still valid, and the guard still judges it by name; nothing can then start it.
+
+A `run` word is one argument. `run: [acme, --name, "a b"]` passes `a b` as one word. A word with `: ` or one that starts with a
+punctuation character needs quotes, and so does a number.
+
+`CHANGE-ME` is the draft's placeholder. A target whose `run`, `service` or `binary` still holds it is dropped and `scope validate` names it,
+so a drafted scope stays unconfirmed until the human replaces every one.
 
 ## Decision rules, in order
 
@@ -139,4 +188,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/qa_guard.py" --root "$PROJECT" scope show
 ```
 
 A draft lists local targets only, at level `L0`, never `exploit` and never `production`. The human
-adds staging and production targets, ownership tokens and role references.
+adds staging and production targets, ownership tokens and role references. When detection finds an MCP server or a CLI, the draft
+writes an `mcp:<name>` or `cli:<name>` target (the name from the project's own manifest, else `${DEEP_QA_MCP_NAME}` or
+`${DEEP_QA_CLI_NAME}`) with `run: [CHANGE-ME]` and `service: CHANGE-ME`; the human edits both, or deletes the target. The guard reads
+the scope with the project root, so a `binary` behind a link makes the target invalid.

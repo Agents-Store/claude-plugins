@@ -803,6 +803,49 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         self.assertIn("    match: com.example.shop\n", text)
         self.assertNotIn("match: app:", text)
 
+    def test_every_doc_scope_block_with_run_keys_parses(self):                  # plan 5, task 3
+        """A scope block in any plugin document that carries a launch key (`run`, `service`, `binary`, `transport`, `port`, `path` under a target) is read by the
+        real parser: no unknown key, no dropped target. A block that still holds the draft's `CHANGE-ME` may fail on that placeholder alone."""
+        import scope
+        launch = re.compile(r"^    (?:run|service|binary|transport|port|path):", re.M)
+        seen = []
+        for path in sorted(PLUGIN.rglob("*.md")):
+            if "fixtures" in path.parts:
+                continue
+            for match in re.finditer(r"^```yaml\n(.*?)^```", path.read_text(encoding="utf-8"), re.S | re.M):
+                block = match.group(1)
+                if not re.search(r"^targets:", block, re.M) or not launch.search(block):
+                    continue
+                if not re.search(r"^version:", block, re.M):
+                    block = "version: 1\n" + block
+                environ = {name: ("@acmeshopbot" if "BOT" in name else "com.example.shop") for name in re.findall(r"\$\{(\w+)\}", block)}
+                parsed = scope.parse_scope(block, environ)
+                if "CHANGE-ME" in block:
+                    self.assertTrue(parsed.errors and all("CHANGE-ME" in e for e in parsed.errors), "%s: %s" % (path.name, parsed.errors))
+                else:
+                    self.assertEqual(parsed.errors, (), "%s: %s" % (path.name, parsed.errors))
+                    self.assertEqual(len(parsed.targets), len(re.findall(r"^  - id:", block, re.M)), path.name)
+                seen.append((path.name, tuple(sorted({t.kind for t in parsed.targets if t.kind in ("mcp", "cli")}))))
+        self.assertIn(("scope-format.md", ("cli", "mcp")), seen)
+        shown = scope.parse_scope((PLUGIN / "skills/qa-guard/references/scope-format.md").read_text(encoding="utf-8").split("```yaml\n", 1)[1].split("```", 1)[0],
+                                  {"DEEP_QA_ADMIN_USER": "x", "DEEP_QA_ADMIN_PASSWORD": "y"})
+        self.assertEqual(shown.errors, ())
+        by = {t.id: t for t in shown.targets}
+        self.assertEqual((by["shop-mcp"].run, by["shop-mcp"].service, by["shop-mcp"].transport), (("node", "dist/server.js"), "mcp", "stdio"))
+        self.assertEqual((by["shop-mcp-http"].transport, by["shop-mcp-http"].port, by["shop-mcp-http"].path, by["shop-mcp-http"].run), ("http", 8080, "/mcp", ()))
+        self.assertEqual((by["shopctl"].run, by["shopctl"].binary, by["shopctl"].service), (("shopctl",), "dist/shopctl", None))
+
+    def test_the_scope_reference_documents_every_launch_key_and_the_placeholder(self):
+        text = flat(PLUGIN / "skills/qa-guard/references/scope-format.md")
+        for key in ("run", "service", "binary", "transport", "port", "path"):
+            self.assertRegex(text, r"\| `%s` \| `(?:mcp|cli|mcp` and `cli)` " % key, key)
+        for needle in ("`CHANGE-ME` is the draft's placeholder", "a drafted scope stays unconfirmed until the human replaces every one", "never a shell line",
+                       "no word is `-c`", "no link on the way", "The guard reads the scope with the project root", "default `/mcp`", "## Starting an MCP server or a CLI"):
+            self.has(text, needle)
+        pipeline = flat(PLUGIN / "skills/deep-qa/references/pipeline.md")
+        for needle in ("`ids.mcp`", "`detect.CLI_DISCOVERY`", "click, typer, argparse, commander and yargs are read from `--help` only"):
+            self.has(pipeline, needle)
+
     def test_mobile_evals_have_enough_triggers_and_two_russian_true_cases(self):
         triggers = json.loads((self.MOBILE / "evals/triggers.json").read_text(encoding="utf-8"))
         true = [q for q in triggers if q["should_trigger"]]
