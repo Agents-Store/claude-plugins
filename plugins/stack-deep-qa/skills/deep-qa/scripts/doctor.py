@@ -753,10 +753,10 @@ def _namespace_remote(environ: Mapping[str, str], probe: bool) -> Tuple[str, str
     try:
         lease.ns_prerequisites(environ)
     except lease.Stop:
-        return "missing", "could not check Namespace: nsc or its token file is not available"
+        return "ok", "could not check Namespace: nsc or its token file is not available (only a Namespace lease needs them; Scaleway was checked above)"
     try:
         found = lease.ns_instances(environ)
-    except Exception:                                                  # a failed or unreadable list: the answer is "unknown", never "none"
+    except (lease.Stop, OSError):                                      # a failed or unreadable list: the answer is "unknown", never "none"
         return "warn", "could not check Namespace: nsc list failed"
     if found:
         return "warn", "%d Namespace instance(s) (%s) of this plugin labelled app=deep-qa; sweep them with lease.py sweep --kind namespace-macos" % (len(found), lease.KIND_NS)

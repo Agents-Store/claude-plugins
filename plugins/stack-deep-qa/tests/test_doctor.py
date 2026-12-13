@@ -881,16 +881,25 @@ class LeasesRemote(Base):
     def test_without_nsc_or_a_token_file_the_row_says_it_could_not_check_and_never_says_none(self):
         self.fake()
         row = self.run_doctor(self.ENV, probe=True)["checks"]["leases_remote"]                         # nsc is not on PATH
-        self.assertEqual(row["status"], "missing")
+        self.assertEqual(row["status"], "ok")                                                          # a Scaleway-only user needs no nsc (final fix wave C11)
         self.assertIn("could not check Namespace", row["detail"])
         self.assertNotIn("no Namespace instance", row["detail"])
         nsc, environ = self.nsc(token=False)
         environ["NSC_TOKEN_FILE"] = "/no/such/token-file"
         row = self.run_doctor(environ, probe=True)["checks"]["leases_remote"]                          # a token file that is not there
-        self.assertEqual(row["status"], "missing")
+        self.assertEqual(row["status"], "ok")
         self.assertIn("could not check Namespace", row["detail"])
         self.assertEqual(nsc.calls, [])
         self.assertNotIn("/no/such", json.dumps(self.run_doctor(environ, probe=True)))
+
+    def test_an_unexpected_error_of_the_list_is_not_swallowed_by_the_row(self):                     # C11: only the plugin's own Stop and an OSError are "could not check"
+        self.fake()
+        nsc, environ = self.nsc()
+        with mock.patch.object(doctor.lease, "ns_instances", side_effect=KeyError("bug")):
+            with self.assertRaises(KeyError):
+                self.run_doctor(environ, probe=True)
+        with mock.patch.object(doctor.lease, "ns_instances", side_effect=OSError("no nsc")):
+            self.assertIn("could not check Namespace", self.run_doctor(environ, probe=True)["checks"]["leases_remote"]["detail"])
 
     def test_a_failing_nsc_list_is_could_not_check_not_none(self):
         self.fake()

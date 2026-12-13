@@ -81,6 +81,24 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/build_app.py" build-ios-simulator --run "$R
   build shows a red "No script URL provided" screen, because it asks a Metro server that a rented Mac does not have. A native iOS project stays Debug.
 - The Android SDK is downloaded on the machine that uses it, after the human has read the terms; `--yes` on `lease.py create` and `provision.py install` is that consent, never yours to give.
 
+### Pointing the app at the sandbox
+
+The device reaches the run's sandbox at one address only: **`http://127.0.0.1:<port>`**, where `<port>` is the published port that `sandbox.py ports` prints for the backend service. `device.py up` makes the
+same port number appear on the device's own loopback (`adb reverse tcp:P tcp:P` on Android; an `ssh -R 127.0.0.1:P:127.0.0.1:P` on an iOS simulator, which shares the Mac's loopback). Nothing else
+reaches it: **`10.0.2.2` (the emulator's alias of its host) is refused**, because it would reach every loopback service of the machine, and a name of the project's compose network does not resolve on the device.
+So:
+
+1. **Give the app that address**, in a way that is in the commit that is built (`git archive HEAD`: a file you edited and did not commit is not in the build). An environment file or a build-time variable the project
+   already reads (for an Expo app, `EXPO_PUBLIC_API_URL` in a committed `.env`), or a field the app has for the server address that a Maestro flow types. The port is only known after `sandbox.py up`, and it changes
+   from one run to the next, so a build that bakes it in is rebuilt for each run; an app that takes its address from a setting or a flow is not.
+2. **Allow cleartext HTTP to loopback in that build.** The sandbox speaks plain HTTP. Android 9 and later refuse cleartext by default, so the build needs `android:usesCleartextTraffic="true"`, or a network security
+   config that permits cleartext for `127.0.0.1` (an Expo app: the `usesCleartextTraffic` property of the `expo-build-properties` plugin). An iOS app talks to an IP address without an App Transport Security
+   exception. A release build for production keeps the setting off: this is for the build of the run.
+3. **Name the same origin in the scope**: the app target's `backends: [http://127.0.0.1:<port>]` and a `host` target `127.0.0.1` (the human writes it, the port is read from `sandbox.py ports`). The traffic
+   capture's allow-list and the guard's checks read these.
+
+What the app sends to any other host leaves through the machine's own network and is not confined by any of this (see the residual risks in the README).
+
 ## The flows
 
 The explorer writes one Maestro file per flow, `mobile/flows/<name>.yaml` in the run folder (the name is lower-case letters, digits, `.`, `_` and `-`; the JUnit report calls the flow by it), and records the flow with

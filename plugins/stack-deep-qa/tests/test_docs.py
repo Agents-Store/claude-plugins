@@ -656,7 +656,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         self.assertNotIn("cloud device backends", readme_rows[4])
         self.has(flat(self.DEEP / "references/environment.md"), "`remote Docker engine: needs plan 6`")
         self.has(flat(PLUGIN / "README.md"), "the remote Docker host and the separate scan server are plan 6")
-        self.has(flat(PLUGIN / "README.md"), "rented machines for the mobile devices are plan 4")
+        self.has(flat(PLUGIN / "README.md"), "rented machines for the mobile devices came with plan 4, in this version")
         self.has(flat(self.DEEP / "references/environment.md"), "A rented machine (`lease.py`, plan 4) is not a remote engine")
 
     def test_run_steps_are_not_renumbered(self):
@@ -693,9 +693,10 @@ class MobileDocs(unittest.TestCase):                                     # plan 
             self.assertNotIn(stale, run)
         self.assertNotIn("names the leases of the run", flat(self.DEEP / "SKILL.md"))
         self.has(flat(self.DEEP / "SKILL.md"), "`lease.py status` lists every lease record, each with its `run_id`")
+        self.has(run, "who destroys it with their own `nsc`")                                   # final fix wave C11: an instance whose run folder is gone
         end = flat(self.DEEP / "SKILL.md").split("10a. **Device down, machines deleted.**")[1].split("11. **Report.**")[0]
         for needle in ("device.py\" down", "lease.py\" delete --lease", "lease.py\" sweep", "--kind namespace-macos", "expects nothing left", "never deletes a machine",
-                       "`deletable_at`", "`scheduled`", "`RUNNING`", "on every path of the run"):
+                       "`deletable_at`", "`scheduled`", "`RUNNING`", "on every path of the run", "who destroys it with their own `nsc destroy ID --force`"):
             self.has(end, needle)
         self.has(flat(self.DEEP / "SKILL.md"), "`leases_remote`")
 
@@ -740,8 +741,15 @@ class MobileDocs(unittest.TestCase):                                     # plan 
                     self.assertFalse(node.startswith("com.") or node.startswith("."), "%s:%d %s" % (path.relative_to(PLUGIN), number, line.strip()[:100]))
         self.has(flat(self.DEEP / "references/app-model.md"), "`android:/<class relative to the package>`")
         scenario = flat(PLUGIN / "skills/examples/references/scenarios/mobile-run.md")
-        for needle in ("`android:/ui.Login`", "the class of an activity, written relative to the package", "lease.py\" sweep", "`device-lost`", "the verifier counts that itself"):
+        for needle in ("`android:/ui.Login`", "the class of an activity, written relative to the package", "lease.py\" sweep", "`device-lost`", "the verifier counts that itself",
+                       "http://127.0.0.1:41873", "`10.0.2.2` is refused", "Pointing the app at the sandbox"):
             self.has(scenario, needle)
+
+    def test_the_mobile_skill_says_how_the_app_reaches_the_sandbox(self):                # final fix wave B4
+        text = flat(self.MOBILE / "SKILL.md")
+        for needle in ("### Pointing the app at the sandbox", "`http://127.0.0.1:<port>`", "**`10.0.2.2` (the emulator's alias of its host) is refused**", "`adb reverse tcp:P tcp:P`",
+                       "Allow cleartext HTTP to loopback", "`usesCleartextTraffic`", "backends: [http://127.0.0.1:<port>]"):
+            self.has(text, needle)
 
     def test_the_other_surfaces_name_what_the_mobile_one_gives_them(self):
         security = (PLUGIN / "skills/security-qa/SKILL.md").read_text(encoding="utf-8")
