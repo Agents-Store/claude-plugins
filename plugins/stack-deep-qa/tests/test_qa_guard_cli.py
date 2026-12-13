@@ -1411,5 +1411,65 @@ class MobileGate(unittest.TestCase):                                            
         self.assertEqual(self.gate(judge, serial + ["devices"], "observe", target="app:com.example.other")["reason"], "out-of-scope")
 
 
+class Plan5Gate(unittest.TestCase):                                               # plan 5, task 6: the real gate, no fake judge
+    def judge(self, classes=("observe", "mutate", "active-scan")):
+        import scope_yaml
+        from scope import _DRAFT_HEADER
+        doc = {"version": 1, "project": "acme-shop", "capability_level": "L0", "lease_budget_eur": 0, "third_party": [], "roles": [],
+               "targets": [{"id": "mcp-demo", "kind": "mcp", "match": "demo-server", "env": "local", "classes": list(classes)},
+                           {"id": "mcp-http", "kind": "host", "match": "demo.example.test", "env": "local", "classes": list(classes)},
+                           {"id": "cli-demo", "kind": "cli", "match": "demo-cli", "env": "local", "classes": ["observe", "mutate"]}]}
+        root = make_project(self, {".deep-qa/scope.yml": _DRAFT_HEADER + "\n" + scope_yaml.dumps(doc)})
+        return qa_guard.Judge(root, qa_guard.load_state(root), None, None)
+
+    def gate(self, judge, cmd, cls, target="mcp:demo-server"):
+        return qa_guard._gate(judge, cmd, target, cls)[0]
+
+    def inspector(self, method, **kw):
+        from test_tools import inspector_words, INSPECTOR_PACKAGE
+        return ["npx", "--yes", INSPECTOR_PACKAGE] + inspector_words(method=method, **kw)
+
+    def test_real_gate_judges_an_inspector_command_against_an_mcp_target(self):          # no fake judge
+        judge = self.judge()
+        for method in ("initialize", "tools/list", "resources/list", "resources/templates/list", "prompts/list"):
+            self.assertIsNone(self.gate(judge, self.inspector(method), "observe"), method)           # the Inspector's list methods are `observe`
+        call = self.inspector("tools/call", tool="echo", args_json='{"k":"v"}')
+        refusal = self.gate(judge, call, "observe")
+        self.assertEqual((refusal["reason"], refusal["required_class"], refusal["tool"]), ("class-too-low", "mutate", "inspector"))
+        self.assertIsNone(self.gate(judge, call, "mutate"))
+        self.assertIsNone(self.gate(judge, call, "active-scan"))
+        self.assertEqual(self.gate(judge, self.inspector("tools/call", tool="echo") + ["--load-requests", "50"], "mutate")["required_class"], "active-scan")
+        self.assertIsNone(self.gate(judge, self.inspector("tools/call", tool="echo") + ["--load-requests", "50"], "active-scan"))
+        self.assertEqual(self.gate(judge, self.inspector("tools/list") + ["--tool-agr", "x"], "observe")["required_class"], "mutate")          # a misspelt flag is forwarded to the server
+        self.assertEqual(self.gate(judge, self.inspector("sampling/createMessage"), "observe")["reason"], "class-too-low")
+        self.assertEqual(self.gate(judge, self.inspector("tools/list"), "observe", target="mcp:other-server")["reason"], "out-of-scope")
+        self.assertEqual(self.gate(judge, self.inspector("tools/list", url="http://other.example.test/mcp"), "observe")["reason"], "argv-out-of-scope")      # the server URL is a target of its own
+
+    def test_real_gate_judges_conformance_mcp_proxy_tmux_tui_test_and_bats(self):
+        judge = self.judge()
+        server = ["server", "--url", "http://demo.example.test/mcp", "--requirements", "2026-07-28"]
+        scan = self.gate(judge, ["npx", "--yes", "@modelcontextprotocol/conformance@0.2.0-alpha.12"] + server, "mutate", target="mcp:demo-server")
+        self.assertEqual((scan["reason"], scan["required_class"]), ("class-too-low", "active-scan"))
+        self.assertIsNone(self.gate(judge, ["npx", "--yes", "@modelcontextprotocol/conformance@0.2.0-alpha.12"] + server, "active-scan", target="mcp:demo-server"))
+        self.assertEqual(self.gate(judge, ["node", "tools/node_modules/.bin/conformance"] + server, "mutate")["required_class"], "active-scan")
+        self.assertEqual(self.gate(judge, ["npx", "mcp-proxy@6.11.8", "--port", "7000", "--", "node", "s.js"], "observe")["required_class"], "mutate")
+        cli = "cli:demo-cli"
+        self.assertEqual(self.gate(judge, ["tmux", "send-keys", "-t", "qa", "ls", "Enter"], "observe", target=cli)["required_class"], "mutate")
+        self.assertIsNone(self.gate(judge, ["tmux", "send-keys", "-t", "qa", "ls", "Enter"], "mutate", target=cli))
+        self.assertIsNone(self.gate(judge, ["tmux", "capture-pane", "-p", "-t", "qa"], "observe", target=cli))
+        self.assertEqual(self.gate(judge, ["tui-test", "tape", "run", "demo.tape"], "mutate", target=cli)["required_class"], "exploit")      # no wrapper's class reaches `exploit`
+        self.assertEqual(self.gate(judge, ["tui-test", "tape", "run", "demo.tape"], "exploit", target=cli)["reason"], "class-not-allowed")
+        self.assertIsNone(self.gate(judge, ["tui-test", "--session", "qa", "get", "viewport", "--json"], "observe", target=cli))
+        self.assertEqual(self.gate(judge, ["tui-test", "--session", "qa", "run", "./demo-cli"], "observe", target=cli)["required_class"], "mutate")
+        self.assertEqual(self.gate(judge, ["bats", "tests/cli.bats"], "observe", target=cli)["required_class"], "mutate")
+        self.assertIsNone(self.gate(judge, ["bats", "tests/cli.bats"], "mutate", target=cli))
+
+    def test_a_shell_word_is_still_refused_with_the_new_shells(self):
+        judge = self.judge()
+        for shell in ("mksh", "tcsh", "ash", "yash", "rbash"):
+            refusal = self.gate(judge, [shell, "-c", "inspector --cli --method tools/call"], "mutate")
+            self.assertEqual((refusal["reason"], refusal["tool"]), ("shell-wrapper", shell))
+
+
 if __name__ == "__main__":
     unittest.main()

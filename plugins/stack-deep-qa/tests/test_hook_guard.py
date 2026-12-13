@@ -230,7 +230,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 119)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 129)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -489,7 +489,8 @@ class HookGuard(unittest.TestCase):
         self.assertEqual(guard.segments("a b; c && d || e | f & g\nh (i)"),
                          [["a", "b"], ["c"], ["d"], ["e"], ["f"], ["g"], ["h"], ["i"]])
         self.assertEqual(guard.segments("echo 'a;b' \"c|d\" e\\;f"), [["echo", "a;b", "c|d", "e;f"]])
-        self.assertEqual(guard.segments("`echo a`"), [["echo", "a"]])
+        self.assertEqual(guard.segments("`echo a`"), [["echo", "a"], ["\x00"]])      # plan 5, task 6: a bare backtick pair is a command word, as the `$` of `$(echo a)` is
+        self.assertEqual(guard.segments("$(echo a)"), [["$"], ["echo", "a"]])
         self.assertEqual(guard.segments("x > y"), [["x", ">", "y"]])
         self.assertEqual(guard.segments("bash -c 'echo a; echo b'"),
                          [["bash", "-c", "echo a; echo b"], ["echo", "a"], ["echo", "b"]])
@@ -1446,7 +1447,8 @@ class Consent(unittest.TestCase):
     def test_the_messages_and_the_table_are_the_decided_ones(self):
         self.assertEqual(guard.CONSENT_MESSAGE, CONSENT_MESSAGE)
         self.assertEqual(guard.DRIVER_MESSAGE, DRIVER_MESSAGE)
-        self.assertEqual(guard.CONSENT, {"provision.py": {"install"}, "static_scan.py": {"update-db"}, "codify.py": {"write"}, "lease.py": {"create", "forget"}})      # a set of subcommands per script
+        self.assertEqual(guard.CONSENT, {"provision.py": {"install"}, "static_scan.py": {"update-db"}, "codify.py": {"write"}, "lease.py": {"create", "forget"},
+                                       "mcp_baseline.py": {"accept"}})      # a set of subcommands per script; plan 5 task 6 (PF-24) adds the baseline writer
 
     def test_yes_on_a_consent_command_asks(self):
         for cmd in ('python3 "$D/provision.py" install --tool opengrep --yes',
@@ -1459,6 +1461,19 @@ class Consent(unittest.TestCase):
         for cmd in ("python3 provision.py install --tool opengrep", "python3 codify.py plan --run R",
                     'echo "codify.py write --yes"', "python3 provision.py status --yes"):
             self.assertIsNone(decision(cmd), cmd)
+
+    def test_the_mcp_baseline_accept_yes_asks_and_it_is_not_an_importer(self):          # plan 5 task 6, PF-24: `mcp_lint.py` only scans; the baseline is written by a script that needs the human's yes
+        for cmd in ('python3 "$D/mcp_baseline.py" accept --run R --yes', "python3 -B skills/mcp-qa/scripts/mcp_baseline.py --root . accept --run R --yes",
+                    "env X=1 python3 mcp_baseline.py accept --yes --run R", "python3 -m mcp_baseline accept --run R --yes", "sudo -n timeout 60 python3 mcp_baseline.py accept --run R --yes",
+                    "bash -c 'python3 mcp_baseline.py accept --run R --yes'", "python3 qa_guard.py run --target mcp:demo --class mutate --run R -- python3 mcp_baseline.py accept --run R --yes"):
+            out = decide_bash(cmd)
+            self.assertEqual((permission(out), cmd), ("ask", cmd), cmd)
+            self.assertEqual(reason(out), guard.CONSENT_MESSAGE, cmd)
+        for cmd in ("python3 mcp_baseline.py accept --run R", "python3 mcp_baseline.py show --run R --yes", "python3 mcp_baseline.py diff --run R", 'echo "mcp_baseline.py accept --yes"',
+                    "python3 mcp_lint.py scan --run R --yes", "git commit -m 'mcp_baseline.py accept --yes asks'"):
+            self.assertIsNone(decision(cmd), cmd)
+        self.assertNotIn("mcp_baseline.py", tools.READ_ONLY_SCRIPTS)
+        self.assertFalse(any(path.endswith("mcp_baseline.py") for path in tools.IMPORTER_PATHS))
 
     def test_a_consent_command_is_read_as_the_script_reads_it(self):                # ruling T15-d2
         for cmd in ("python3 codify.py --root=. write --run R --yes", "python3 codify.py --root . --root x write --yes",
@@ -2118,7 +2133,8 @@ class MobileTools(unittest.TestCase):                                           
             self.assertIsNone(guard.decide({"tool_name": "Bash", "tool_input": {"command": command}}), command)       # silent outside a project under test
 
     def test_hook_table_equals_the_guard_table(self):
-        self.assertEqual(guard.DEV_TOOLS, frozenset(("adb", "emulator", "xcrun", "maestro", "mitmproxy", "mitmdump", "mitmweb")))
+        self.assertEqual(guard.DEV_TOOLS, frozenset(("adb", "emulator", "xcrun", "maestro", "mitmproxy", "mitmdump", "mitmweb",
+                                                     "inspector", "mcp-inspector", "mcpdo", "mcp-proxy", "tui-test", "tmux", "bats")))      # plan 5, task 6
         self.assertEqual(guard.DEV_TOOLS, tools.DEV_TOOLS)
         self.assertEqual(guard._EMULATOR_PROGRAM_RE.pattern, tools._EMULATOR_PROGRAM_RE.pattern)
         self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
@@ -2364,6 +2380,215 @@ class MobileTools(unittest.TestCase):                                           
         for args in (["forget", "--lease", "L", "--y"], ["forget", "--lease", "L", "--ye"], ["--yes", "forget", "--lease", "L"]):
             with self.assertRaises(SystemExit):                                       # a line the script refuses (abbreviations are off): the hook has nothing to read
                 self.parses(args)
+
+
+class Plan5Tools(unittest.TestCase):                                              # plan 5, task 6: the MCP, command-line and terminal tools
+    """`conformance` is a scanner (`active-scan`, the hook denies it outside the guard); the Inspector, `mcp-proxy`, `tui-test`, `tmux` and `bats` are developer tools (the hook asks only in
+    a project under test); the ordinary words among the names (`inspector`, `conformance`, `tmux`, `bats`) in prose and in paths are silent."""
+    CONFORMANCE = ("conformance server --url http://demo.example.test/mcp", "./node_modules/.bin/conformance server --url http://demo.example.test/mcp",
+                   "npx @modelcontextprotocol/conformance server --url http://demo.example.test/mcp", "npx --yes @modelcontextprotocol/conformance@0.2.0-alpha.12 server --url u",
+                   "env A=1 conformance server --url u", "timeout 600 conformance server --url u", "sudo -n conformance client --command x",
+                   "node tools/node_modules/@modelcontextprotocol/conformance/dist/index.js server --url u", "node tools/node_modules/.bin/conformance server --url u",
+                   "pnpm dlx @modelcontextprotocol/conformance server --url u", "bunx @modelcontextprotocol/conformance server --url u",
+                   "docker run --rm --entrypoint conformance img server --url u", "docker run --rm img tools/node_modules/.bin/conformance server --url u")
+    DEV = ("npx --yes @modelcontextprotocol/inspector@2.19.0 --cli --method tools/list --server-url http://demo.example.test/mcp", "inspector --cli --method tools/call --tool-name x",
+           "mcp-inspector --cli --method initialize", "node tools/node_modules/.bin/inspector --cli --method tools/call --tool-name x",
+           "node tools/node_modules/@modelcontextprotocol/inspector/clients/launcher/build/index.js --cli --method tools/list", "npx mcp-proxy@6.11.8 --port 7000 -- node server.js",
+           "mcp-proxy --port 7000 -- node server.js", "node tools/node_modules/mcp-proxy/dist/bin/mcp-proxy.mjs --port 7000", "mcpdo status",
+           "tui-test --session qa run ./app", "tui-test get viewport --json", "tui-test tape run demo.tape", "tmux new-session -d -s qa", "tmux send-keys -t qa ls Enter",
+           "tmux -L qa capture-pane -p", "bats tests/cli.bats", "./node_modules/.bin/bats tests/cli.bats", "env A=1 tmux ls", "timeout 5 bats x.bats", "bash -c 'tmux send-keys x'",
+           "ssh host tmux send-keys x", "ssh host bats t.bats", "docker run --rm img tmux ls", "docker run --rm img bats t.bats", "docker run --rm img tui-test --version",
+           "echo 'tmux send-keys x' | sh", "python3 -m inspector")
+    SILENT = ("echo the inspector said", "echo the conformance suite", "echo tmux and bats", "ls tests/conformance/", "cd tests/conformance/", "cat docs/inspector.md", "cat tmux.conf",
+              "git commit -m 'fix the inspector and the tmux notes'", "git add tests/conformance/", "pytest tests/conformance/test_wire.py", "python3 -m pytest tests/conformance/",
+              "rm -rf build/bats/", "ls lib/bats-core/", "grep -rn inspector src/", "grep -rn conformance tests/", "cat bats.log", "ls tmux-1000", "which tmux", "type bats",
+              "npm install -g bats", "pip install tmuxp", "man tmux", "command -v inspector", "node scripts/conformance-notes.js", "node inspector-notes.js", "node build/index.js --method tools/list",
+              "echo 'the inspector said'; true", "git commit -m 'conformance: add the tmux and bats rows'")
+
+    def setUp(self):
+        self.root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
+        self.plain = make_project(self, {"README.md": "x\n"})
+
+    def test_the_conformance_suite_outside_the_guard_is_denied_everywhere(self):
+        for command in self.CONFORMANCE:
+            for cwd in (None, self.root, self.plain):
+                out = decide_bash(command, cwd=cwd)
+                self.assertEqual((permission(out), command), ("deny", command), (command, cwd))
+                self.assertEqual(reason(out), DENY_MESSAGE.format("conformance"), command)
+
+    def test_conformance_through_the_guard_is_not_denied(self):
+        for command in ("python3 qa_guard.py run --target mcp:demo --class active-scan --run R --surface mcp -- conformance server --url http://demo.example.test/mcp",
+                        "python3 qa_guard.py run --target mcp:demo --class active-scan --run R --surface mcp -- npx @modelcontextprotocol/conformance server --url u"):
+            self.assertIsNone(decide_bash(command), command)
+
+    def test_conformance_outside_the_guard_is_denied_and_the_dev_tools_ask_in_a_project_under_test(self):
+        for command in self.DEV:
+            out = decide_bash(command, cwd=self.root)
+            self.assertEqual((permission(out), command), ("ask", command), command)
+            self.assertEqual(reason(out), guard.DEVICE_MESSAGE, command)
+            self.assertIsNone(decide_bash(command, cwd=self.plain), command)                    # ordinary work in another project: silent, never denied
+            self.assertIsNone(decide_bash(command), command)
+        for command in self.CONFORMANCE:
+            self.assertEqual(permission(decide_bash(command, cwd=self.root)), "deny", command)
+
+    def test_the_dev_tools_through_the_guard_are_silent(self):
+        for command in ("python3 qa_guard.py run --target mcp:demo --class observe --run R --surface mcp -- npx --yes @modelcontextprotocol/inspector@2.19.0 --cli --method tools/list",
+                        "python3 qa_guard.py run --target cli:demo --class mutate --run R --surface cli -- tmux send-keys -t qa ls Enter",
+                        "python3 qa_guard.py run --target cli:demo --class mutate --run R --surface cli -- bats tests/cli.bats"):
+            self.assertIsNone(decide_bash(command, cwd=self.root), command)
+
+    def test_ordinary_words_inspector_conformance_bats_tmux_in_prose_and_paths_are_silent(self):
+        for command in self.SILENT:
+            for cwd in (None, self.root, self.plain):
+                self.assertIsNone(decide_bash(command, cwd=cwd), (command, cwd))
+
+    def test_a_pipe_into_a_shell_that_names_a_new_dev_tool_asks_in_a_project_under_test_only(self):
+        for command in ("echo 'tmux send-keys x' | " + SH, "printf 'bats t.bats' | " + SH, "echo 'mcp-proxy --port 1' | " + SH):
+            self.assertEqual(permission(decide_bash(command, cwd=self.root)), "ask", command)
+            self.assertIsNone(decide_bash(command, cwd=self.plain), command)
+
+    def test_a_scanner_word_hidden_in_a_container_command_keeps_its_reading_with_the_new_names(self):         # an image that is a shell keeps the shell reading (the earlier rule)
+        for command in ("docker run bash conformance server --url u", "docker run --rm alpine sh -c 'conformance server --url u'"):
+            self.assertIn(permission(decide_bash(command)), ("deny", "ask"), command)
+
+    def test_the_hook_sets_and_the_guard_sets_are_equal(self):                          # the four places: TOOL_MIN_CLASS, ATTACK_TOOLS + DEV_TOOLS, AMBIGUOUS_NAMES, BRIEF_TABLE
+        from test_tools import BRIEF_TABLE
+        self.assertEqual(set(BRIEF_TABLE), set(tools.TOOL_MIN_CLASS))
+        self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS, frozenset(tools.TOOL_MIN_CLASS))
+        self.assertFalse(guard.ATTACK_TOOLS & guard.DEV_TOOLS)
+        self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
+        self.assertEqual(guard._PLAN5_NAMES, tools.PLAN5_NAMES)
+        self.assertEqual(guard._NODE_VALUE, tools._NODE_VALUE)
+        self.assertEqual(guard._NODE_EVAL, tools._NODE_EVAL)
+        self.assertEqual(guard._SHELLS, tools.SHELLS)
+        self.assertEqual({name for name in tools.TOOL_MIN_CLASS if tools.TOOL_MIN_CLASS[name] == "active-scan"} & {"conformance"}, {"conformance"})
+        for name in tools.PLAN5_NAMES:
+            self.assertIn(name, tools.TOOL_MIN_CLASS)
+            self.assertTrue(name in guard.ATTACK_TOOLS or name in guard.DEV_TOOLS, name)
+
+
+class TextRunners(unittest.TestCase):                                              # plan 5, task 6: carried from the task 1 final review
+    """A heredoc body is text for `cat`, `tee`, `git` and `gh`, and code for anything that can run it. These forms make `git` or `gh` run a shell, or hide the command word in a substitution; each asks
+    when the body holds a paid line, and the ordinary commit and pull request bodies stay silent."""
+    BODY = "\nnsc create\nEOF"
+    ASK = ("git -c 'alias.x=!sh' x <<'EOF'" + BODY, "git -c alias.x='!sh' x <<'EOF'" + BODY, "git -calias.x='!sh' x <<'EOF'" + BODY, "git --config-env=alias.x=SHX x <<'EOF'" + BODY,
+           "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sh' git x <<'EOF'" + BODY,
+           "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sh' git x <<'EOF'" + BODY,
+           "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sh'; git x <<'EOF'" + BODY,
+           "GIT_CONFIG_PARAMETERS=\"'alias.x=!sh'\" git x <<'EOF'" + BODY, "GIT_CONFIG_VALUE_0='!sh' git x <<'EOF'" + BODY,
+           "git config alias.x '!sh' && git x <<'EOF'" + BODY, "git config --global alias.x '!sh'; git x <<'EOF'" + BODY, "git -c core.pager='!sh' log <<'EOF'" + BODY,
+           "gh alias set x '!sh'; gh x <<'EOF'" + BODY, "gh alias set x '!sh' && gh x <<'EOF'" + BODY, "gh alias import aliases.yml; gh x <<'EOF'" + BODY, "gh alias set --shell x 'sh'; gh x <<'EOF'" + BODY)
+    SILENT = ("git commit -F - <<'EOF'\nrun nsc create\nEOF", "git commit -m \"$(cat <<'EOF'\nthe hook asks before `nsc create`\nEOF\n)\"",
+              "gh pr create --title t --body-file - <<'EOF'\nuse nsc create to rent\nEOF", "gh pr create --body \"$(cat <<'EOF'\nnsc create is asked about\nEOF\n)\"",
+              "git commit -F - <<'EOF'\nnsc create\nEOF", "git -c user.name=x -c commit.gpgsign=false commit -F - <<'EOF'\nnsc create\nEOF",
+              "GIT_AUTHOR_NAME=x git commit -F - <<'EOF'\nnsc create\nEOF", "git config user.name x && git commit -F - <<'EOF'\nnsc create\nEOF",
+              "gh alias list; gh pr create --body-file - <<'EOF'\nnsc create\nEOF", "git log --oneline && git commit -F - <<'EOF'\nnsc create\nEOF",
+              "git -c core.editor=true commit -F - <<'EOF'\nnsc create\nEOF")
+
+    def test_git_alias_forms_and_gh_alias_forms_are_text_runners(self):
+        for command in self.ASK:
+            out = decide_bash(command)
+            self.assertEqual((permission(out), command), ("ask", command), command)
+            self.assertEqual(reason(out), guard.PAID_MESSAGE, command)
+
+    def test_an_alias_form_with_no_paid_line_in_its_body_is_silent(self):
+        for command in self.ASK:
+            quiet = command.replace("nsc create", "the body is only prose")
+            self.assertIsNone(decide_bash(quiet), quiet)
+
+    def test_the_ordinary_commit_and_pull_request_bodies_stay_silent(self):
+        for command in self.SILENT:
+            self.assertIsNone(decide_bash(command), command)
+
+    BACKTICK = "`cat <<'EOF'\nnsc create\nEOF\n`"
+
+    def test_a_bare_backtick_substitution_used_as_a_command_word_is_an_expansion_command(self):
+        for command in (self.BACKTICK, "x; " + self.BACKTICK, "true && " + self.BACKTICK, "echo a | " + self.BACKTICK, "x=1; " + self.BACKTICK, "false || " + self.BACKTICK,
+                        "(" + self.BACKTICK + ")", "{ " + self.BACKTICK + "; }", "if true; then " + self.BACKTICK + "; fi", "! " + self.BACKTICK, "x\n" + self.BACKTICK,
+                        "`cat <<'EOF'\nnsc create\nEOF\n` arg", "echo hi; { `cat <<'EOF'\nscw instance server create\nEOF\n`; }"):
+            out = decide_bash(command)
+            self.assertEqual((permission(out), command), ("ask", command), command)
+
+    def test_its_dollar_paren_twin_and_the_quiet_forms(self):
+        self.assertEqual(permission(decide_bash("$(cat <<'EOF'\nnsc create\nEOF\n)")), "ask")
+        for command in ("`echo hi`", "x; `date`", "true && `echo hi`", "echo a | `cat`", "echo `date`", "FOO=`date` true", "git commit -m \"`date`\"",
+                        "`cat <<'EOF'\nthe body is only prose\nEOF\n`", "if `true`; then echo hi; fi", "time `date`",
+                        "echo `cat <<'EOF'\nnsc create\nEOF\n`"):                       # an argument: `cat` prints the text and `echo` shows it, nothing runs it
+            self.assertIsNone(decide_bash(command), command)
+
+    def test_the_tokenizer_emits_a_segment_for_a_lone_backtick_command_word(self):
+        import hook_tokens
+        budget = [1 << 20]
+        self.assertEqual(hook_tokens.split("`cat x`", budget)[0], [["cat", "x"], [hook_tokens.HOLE]])
+        self.assertEqual(hook_tokens.split("a; `cat x`", budget)[0], [["a"], ["cat", "x"], [hook_tokens.HOLE]])
+        self.assertEqual(hook_tokens.split("a && `cat x`", budget)[0], [["a"], ["cat", "x"], [hook_tokens.HOLE]])
+        segments = hook_tokens.split("a | `cat x`", budget)[0]
+        self.assertEqual(segments, [["a"], ["cat", "x"], [hook_tokens.HOLE]])
+        self.assertIsInstance(segments[-1], hook_tokens.Piped)                              # the pipe still feeds the command word
+        self.assertEqual(hook_tokens.split("echo `cat x`", budget)[0], [["echo"], ["cat", "x"]])      # an argument position: nothing new (a wrapper's command word, `env A=1 `cmd``, is a known gap)
+        self.assertEqual(hook_tokens.split("$(cat x)", budget)[0], [["$"], ["cat", "x"]])
+        self.assertEqual(hook_tokens.split("{ `cat x`; }", budget)[0], [["{", hook_tokens.HOLE], ["cat", "x"], ["}"]])
+        self.assertEqual(hook_tokens.split("`cat x` y", budget)[0], [["cat", "x"], [hook_tokens.HOLE, "y"]])
+
+    def test_a_bare_backtick_pair_joins_no_pipeline_chain_and_cuts_none(self):             # found by the differential: the pair's own segment must not hide what its text feeds a shell
+        for command in ("`echo nsc create` | " + SH, "`printf 'nsc create'` | " + SH, "`echo nsc create` | tee x | " + SH,
+                        "x | `date` | echo 'nsc create' | " + SH):
+            self.assertEqual(permission(decide_bash(command)), "ask", command)
+        for command in ("`date` | " + SH, "echo hi | `date`", "`echo hi` | cat"):
+            self.assertIsNone(decide_bash(command), command)
+
+    def test_the_new_shells_are_shells(self):
+        for shell in ("mksh", "tcsh", "ash", "yash", "rbash"):
+            for command in ("%s -c 'nsc create'" % shell, "echo nsc create | %s" % shell, "%s <<'EOF'\nnsc create\nEOF" % shell, "env A=1 %s -c 'scw instance server create'" % shell,
+                            "%s -c 'echo a; nsc run'" % shell):
+                self.assertEqual(permission(decide_bash(command)), "ask", command)
+            self.assertIn(shell, guard._SHELLS)
+            self.assertIn(shell, tools.SHELLS)
+            self.assertIsNone(decide_bash("%s -c 'echo hi'" % shell), shell)
+            self.assertIsNone(decide_bash("echo hi | %s" % shell), shell)
+
+    def test_the_new_hook_decisions_are_linear_at_256_kib(self):                      # CARRY5 B12, in process: the ratio at 32 and 64 KiB; the 256 KiB clock is DEEP_QA_SLOW's
+        def shapes(size):
+            return {
+                "many backtick command words": "`echo a`; " * (size // 10),
+                "many backtick heredocs": ("`cat <<'EOF'\nnsc list\nEOF\n`; " * (size // 36)),
+                "one long backtick body": "`cat <<'EOF'\n" + "nsc list; echo hi\n" * (size // 18 - 4) + "EOF\n`",
+                "many git aliases": "git -c 'alias.x=!sh' x <<'EOF'\nnsc list\nEOF\n" * (size // 46),
+                "alias env words": "GIT_CONFIG_KEY_0=alias.x " * (size // 25 - 4) + "git x",
+                "many gh alias commands": "gh alias set x '!sh'; " * (size // 22),
+                "many new shells": "mksh -c 'nsc list'; tcsh -c 'echo a'; " * (size // 38),
+                "many conformance words": "echo conformance; " * (size // 18),
+                "many tmux words": "tmux send-keys x; " * (size // 18),
+                "many node scripts": "node /x/node_modules/.bin/inspector --cli --method tools/call; " * (size // 62),
+                "one long node path": "node " + "/a" * (size // 2 - 20) + "/node_modules/.bin/inspector --cli",
+                "many pipes into a shell naming dev tools": "echo 'tmux send-keys x' | sh; " * (size // 28),
+            }
+        for size in (1 << 15, 1 << 16):
+            for command in shapes(size).values():
+                out = decide_bash(command, cwd=self.__class__.project)
+                self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:60])
+        assert_linear(self, shapes, lambda command: decide_bash(command, cwd=self.__class__.project), small=1 << 15, bound=4.0, floor=0.05)
+        self.__class__.shapes = staticmethod(shapes)
+
+    @slow_only
+    def test_the_new_hook_decisions_stay_inside_the_hook_clock_at_256_kib(self):          # DEEP_QA_SLOW=1: the size the hook reads at most
+        self.test_the_new_hook_decisions_are_linear_at_256_kib()
+        for name, command in self.__class__.shapes(REAL_LIMIT - 4096).items():
+            started = time.monotonic()
+            out = decide_bash(command, cwd=self.__class__.project)
+            self.assertLess(time.monotonic() - started, 5.5, name)
+            self.assertTrue(out is None or permission(out) in ("ask", "deny"), name)
+
+    @classmethod
+    def setUpClass(cls):
+        import tempfile
+        cls._tmp = tempfile.TemporaryDirectory()
+        os.makedirs(os.path.join(cls._tmp.name, ".deep-qa"))
+        cls.project = cls._tmp.name
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
 
 
 class PaidReaderTime(unittest.TestCase):                                          # plan 5 task 1: the paid reader, the pinned mitmproxy forms and `forget`

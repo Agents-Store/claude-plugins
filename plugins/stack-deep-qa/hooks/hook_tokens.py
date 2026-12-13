@@ -160,7 +160,7 @@ def split(text: str, budget: List[int], comments: bool = True
 
     def end_segment() -> None:
         nonlocal current, placed, seg_start
-        if current and not placed and current != [HOLE]:
+        if current and not placed:                            # a lone HOLE too: a bare backtick pair is a command word, as `$(...)` is (its `$` is a segment)
             segments.append(current)
         current, placed = [], False
         seg_start = pos
@@ -237,11 +237,13 @@ def split(text: str, budget: List[int], comments: bool = True
                         else:
                             ticks += 1
                             if current:
+                                if all(word in _SUBSHELL_LEADERS for word in current):
+                                    current.append(HOLE)                    # `{ `cmd`; }`, `if `cmd`; then`, `! `cmd``, `time `cmd``: after a leading keyword the pair is the command word, as the `$` of `$(` is
                                 if not placed:
                                     segments.append(current)
                                 stack.append(("`", current, True, True))
                             else:
-                                stack.append(("`", [HOLE], False, True))
+                                stack.append(("`", Piped([HOLE]) if isinstance(current, Piped) else [HOLE], False, True))     # a pipe still feeds the command word
                             current, placed = [], False
                         boundary = False                                    # a backtick pair is a word part: `#` after it is literal
                     elif symbol in ";&|\n":

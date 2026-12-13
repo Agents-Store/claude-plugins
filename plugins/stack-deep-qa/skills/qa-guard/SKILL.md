@@ -119,6 +119,17 @@ is the guard's reading of it:
 - Starting the emulator or the simulator, the ssh tunnel and the machine's lifecycle are the run's infrastructure and are not wrapped; they are logged to the ledger, and the lease of a rented machine
   is the human's decision: the hook asks before `lease.py create --yes`.
 
+## MCP servers, command-line programs and terminals
+
+An MCP server is the target `mcp:<name>` (run with `--surface mcp`), a command-line program `cli:<name>` (`--surface cli`) and a Telegram bot `bot:@<name>` (`--surface telegram`). Their tools have rows in
+the guard's table, and the readers raise a row's floor from the words after the program (the rules are in [guard-contract](references/guard-contract.md)):
+
+- The MCP Inspector (`inspector`, `mcp-inspector`): `observe` for `initialize`, the list methods, `resources/read` and `prompts/get`; `mutate` for `tools/call`, every other method and every flag
+  nobody listed; `active-scan` with a `--load*` flag.
+- The conformance suite (`conformance`) is `active-scan`, and the hook denies it outside the guard; `mcp-proxy` and `bats` are `mutate`.
+- `tmux` is `observe` for the commands that print (`capture-pane`, `list-sessions`, `display-message`) and `mutate` for `send-keys`, `new-session` and `pipe-pane`; `tui-test` is `observe` for
+  `get`, `agent-context` and `--version`, `mutate` for what drives a program, and `exploit` for `tape`, which no wrapper uses.
+
 ## What the guard cannot see
 
 `run` reads the URLs on the command line (`http://`, `https://`, `ws://` or `wss://` anywhere in an
@@ -139,7 +150,8 @@ scanner, and it does not read a scanner that is started from a file: `docker sta
 `kubectl create job --image=...`, `docker compose up|start|restart|create SERVICE` (a service named like a scanner) and scanner text fed to a container's shell (`docker run -i alpine sh <<< 'nuclei ...'`) are read as containers are.
 That list is what has been
 found, not a proof that nothing else is missing. Through `run` the guard's class check still applies to all of those.
-The hook judges the mobile developer tools (`adb`, `emulator`, `maestro`, `mitmproxy`, `mitmdump`, `mitmweb`) like a browser driver: it asks
+The hook judges the mobile developer tools (`adb`, `emulator`, `maestro`, `mitmproxy`, `mitmdump`, `mitmweb`) and the MCP and terminal tools (`inspector`, `mcp-inspector`, `mcpdo`, `mcp-proxy`,
+`tui-test`, `tmux`, `bats`) like a browser driver: it asks
 when the working directory holds a `.deep-qa` folder and says nothing elsewhere, and it never denies them, because it runs in every session of
 everyone who installs the plugin. In a project under test it also asks before an `ssh` command with `-L`, `-R`, `-D` or `-w`, or with `-o` of
 `ProxyCommand`, `LocalCommand`, `PermitLocalCommand`, `RemoteForward`, `LocalForward`, `DynamicForward`, `Tunnel` or `TunnelDevice` (also `-W`); a command wrapped in a
@@ -150,8 +162,8 @@ state-home variable (a recursive read of the parent). `stack-deep-qa` is not `de
 project's own `.deep-qa` is not that folder: reading it asks nothing, and a write into it keeps its own ask. The reading is capped (a word whose brace variants times path components pass 8192, or a command that passes 100000 in all, asks with "too complex to read"). A path built from several variables or in code stays unseen, and before `lease.py create --yes`, the human's consent to the price of a rented machine.
 The hook also asks before text that a shell reads from a pipe or a here-string and that shows a scanner word, as typed and as
 decoded the way `echo -e`, `printf` and `$'...'` decode it, and it asks, unread, before a command text longer than 256 KiB. Shorter texts are read under the hook's own 5 s clock, in a project under test and outside one (outside, a word that cannot be judged within its bounds is skipped, not asked about): a command it cannot finish reading in time asks with "too complex to read", because a hook that Claude Code times out counts as no decision. It has
-no exemption for the importers. The guard's class rule ignores a scanner name only in the arguments of the plugin's five importers
-(`static_import.py`, `dast_import.py`, `api_results.py`, `pw_results.py` and `heal_check.py`), which it finds by their exact path
+no exemption for the importers. The guard's class rule ignores a scanner name only in the arguments of the plugin's ten importers
+(`static_import.py`, `dast_import.py`, `api_results.py`, `pw_results.py`, `heal_check.py`, `mobile_results.py`, `mcp_results.py`, `mcp_lint.py`, `cli_results.py` and `tg_results.py`), which it finds by their exact path
 under the plugin root and only in the plain forms `python3 [-B] <importer> ...` or the importer run directly (a wrapper, an `env`
 or `NAME=value` prefix, or a python flag that takes a value such as `-W` and `-X` is judged like any other command): a script of the same name anywhere else is judged like any other command, and `--tool nuclei` after
 `dast_import.py` is a label and not a scanner. The README's residual risks list what the hook and the class rule still miss.

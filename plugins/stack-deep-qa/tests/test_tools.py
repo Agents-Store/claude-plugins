@@ -22,6 +22,9 @@ BRIEF_TABLE = {
     # plan 4, task 6: the developer tools of the mobile half
     "adb": "observe", "emulator": "observe", "xcrun": "observe", "maestro": "mutate",
     **{t: "observe" for t in ("mitmproxy", "mitmdump", "mitmweb")},
+    # plan 5, task 6 (rulings PF-22 and PF-23): the names are the `bin` maps of the pinned packages; `tmux` and `tui-test` are `observe` like `adb`, their readers raise the class
+    "inspector": "observe", "mcp-inspector": "observe", "mcpdo": "mutate", "conformance": "active-scan", "mcp-proxy": "mutate",
+    "tui-test": "observe", "tmux": "observe", "bats": "mutate",
 }
 
 
@@ -136,7 +139,7 @@ class Tools(unittest.TestCase):
         self.assertEqual(TOOL_MIN_CLASS, BRIEF_TABLE)
         self.assertEqual(CLASS_RANK, {"observe": 0, "mutate": 1, "active-scan": 2, "exploit": 3})
         self.assertEqual(SHELLS, frozenset(("bash", "sh", "zsh", "dash", "ksh", "csh", "fish", "pwsh",
-                                            "powershell", "cmd")))
+                                            "powershell", "cmd", "mksh", "tcsh", "ash", "yash", "rbash")))
         for alias in ("zaproxy", "zap-stable", "zap-weekly", "zap-bare"):
             self.assertNotIn(alias, TOOL_MIN_CLASS)
             self.assertEqual(tools.ZAP_IMAGE_ALIASES[alias], "zap.sh")
@@ -221,8 +224,8 @@ class Tools(unittest.TestCase):
                          ["observe", "active-scan", "exploit", "load", None])
         self.assertEqual(required_class(["docker", "run", "ghcr.io/zaproxy/zaproxy:stable"]), "active-scan")
         for tool, cls in BRIEF_TABLE.items():
-            if tool in tools.MITM_PROGRAMS:
-                cls = "mutate"                       # the table's `observe` is the floor of the family; a bare name starts a proxy or an interface and is read by its arguments (`mitm_class`)
+            if tool in tools.MITM_PROGRAMS or tool in ("inspector", "mcp-inspector", "tmux", "tui-test"):
+                cls = "mutate"                       # the table's `observe` is the floor of the family; a bare name starts a proxy, an interface, a web page or a session and is read by its arguments (`mitm_class`, plan 5 `inspector_class`, `tmux_class`, `tui_test_class`)
             self.assertEqual(required_class(["env", "A=1", tool]), cls, tool)
         self.assertIsNone(required_class([]))
 
@@ -332,7 +335,8 @@ class Names(unittest.TestCase):                                                 
 
     def test_a_script_of_the_same_name_elsewhere_is_not_an_importer(self):          # task 14 review item 4
         with tempfile.TemporaryDirectory() as folder:
-            for name in ("dast_import.py", "static_import.py", "api_results.py", "pw_results.py", "heal_check.py"):
+            for name in ("dast_import.py", "static_import.py", "api_results.py", "pw_results.py", "heal_check.py", "mobile_results.py", "mcp_results.py", "mcp_lint.py",
+                         "cli_results.py", "tg_results.py"):
                 other = os.path.join(folder, name)
                 open(other, "w").close()
                 for argv in (["python3", other, "nuclei", "-u", "http://x.example.test/"], ["python3", other, "--tool", "nuclei"],
@@ -353,12 +357,21 @@ class Names(unittest.TestCase):                                                 
         real = str(SECQA / "dast_import.py")
         self.assertEqual(required_class(["python3", "/tmp/dast_import.py", real, "--tool", "nuclei"]), "active-scan")
 
-    def test_only_the_five_importers_at_their_exact_paths_are_trusted(self):        # fix round 4, Important 3b
+    # the importers of plan 5 whose script a later task writes (ruling PF-2: every importer is listed at once, and a listed path with no file is inert)
+    PENDING_IMPORTERS = frozenset(("skills/mcp-qa/scripts/mcp_results.py", "skills/mcp-qa/scripts/mcp_lint.py", "skills/cli-qa/scripts/cli_results.py",
+                                   "skills/telegram-qa/scripts/tg_results.py"))
+
+    def test_only_the_importers_at_their_exact_paths_are_trusted(self):             # fix round 4, Important 3b; plan 5 (PF-2): ten paths
         import unittest.mock
         self.assertEqual(tools.IMPORTER_PATHS, frozenset((
             "skills/security-qa/scripts/dast_import.py", "skills/security-qa/scripts/static_import.py", "skills/api-qa/scripts/api_results.py",
-            "skills/web-qa/scripts/pw_results.py", "skills/web-qa/scripts/heal_check.py")))
-        for path in sorted(tools.IMPORTER_PATHS):                                   # every listed path is a file of this plugin
+            "skills/web-qa/scripts/pw_results.py", "skills/web-qa/scripts/heal_check.py", "skills/mobile-qa/scripts/mobile_results.py",
+            "skills/mcp-qa/scripts/mcp_results.py", "skills/mcp-qa/scripts/mcp_lint.py", "skills/cli-qa/scripts/cli_results.py", "skills/telegram-qa/scripts/tg_results.py")))
+        self.assertLessEqual(self.PENDING_IMPORTERS, tools.IMPORTER_PATHS)
+        for path in sorted(tools.IMPORTER_PATHS):                                   # every listed path is a file of this plugin, or a plan 5 script that is not written yet
+            if path in self.PENDING_IMPORTERS and not (PLUGIN / path).exists():
+                self.assertFalse(tools._is_plugin_script(str(PLUGIN / path)), path)  # no file, nothing is relaxed
+                continue
             self.assertTrue((PLUGIN / path).is_file(), path)
             self.assertTrue(tools._is_plugin_script(str(PLUGIN / path)), path)
         with tempfile.TemporaryDirectory() as root:
@@ -538,9 +551,12 @@ class Names(unittest.TestCase):                                                 
                          ["http://evil.example.test/"])
 
     # The test module that runs each listed importer on real inputs. A new importer joins `tools.IMPORTER_PATHS` and this table in the same commit.
+    # A script that is not written yet (plan 5: Tasks 7, 8, 11 and 17 write the four last) is listed with the suite the task will write; the check below runs a suite once its script exists.
     IMPORTER_TESTS = {"skills/security-qa/scripts/dast_import.py": "test_dast_import", "skills/security-qa/scripts/static_import.py": "test_static_import",
                       "skills/api-qa/scripts/api_results.py": "test_api_results", "skills/web-qa/scripts/pw_results.py": "test_pw_results",
-                      "skills/web-qa/scripts/heal_check.py": "test_heal_check"}
+                      "skills/web-qa/scripts/heal_check.py": "test_heal_check", "skills/mobile-qa/scripts/mobile_results.py": "test_mobile_results",
+                      "skills/mcp-qa/scripts/mcp_results.py": "test_mcp_results", "skills/mcp-qa/scripts/mcp_lint.py": "test_mcp_lint",
+                      "skills/cli-qa/scripts/cli_results.py": "test_cli_results", "skills/telegram-qa/scripts/tg_results.py": "test_tg_results"}
     TRAP = r"""
 import json, os, sys, unittest
 listed = set(os.path.realpath(p) for p in json.loads(sys.argv[1]))
@@ -572,9 +588,15 @@ print(json.dumps({"ran": ran, "failed": failed, "violations": violations}))
         import sys
         self.assertEqual(set(self.IMPORTER_TESTS), set(tools.IMPORTER_PATHS))                  # every listed importer has the suite that runs it
         self.assertEqual(sorted(os.path.basename(path) for path in tools.IMPORTER_PATHS), sorted(n for n in tools.READ_ONLY_SCRIPTS if n.endswith(".py")))
-        listed = [str(PLUGIN / path) for path in sorted(tools.IMPORTER_PATHS)]
+        written = sorted(path for path in tools.IMPORTER_PATHS if (PLUGIN / path).is_file())          # a script that exists is run under the trap, with its suite, which must exist too
+        self.assertGreaterEqual(len(written), 6)
+        for path in written:
+            self.assertTrue((Path(__file__).resolve().parent / (self.IMPORTER_TESTS[path] + ".py")).is_file(), path)
+        for path in sorted(set(tools.IMPORTER_PATHS) - set(written)):
+            self.assertIn(path, self.PENDING_IMPORTERS, path)                                          # only the plan 5 scripts a later task writes may be missing
+        listed = [str(PLUGIN / path) for path in written]
         # the suites of the importers run in a child process under an audit hook that records every spawn, exec, fork and socket event whose call stack passes through a listed script
-        done = subprocess.run([sys.executable, "-B", "-c", self.TRAP, json.dumps(listed), json.dumps([self.IMPORTER_TESTS[path] for path in sorted(self.IMPORTER_TESTS)])],
+        done = subprocess.run([sys.executable, "-B", "-c", self.TRAP, json.dumps(listed), json.dumps([self.IMPORTER_TESTS[path] for path in written])],
                               cwd=str(Path(__file__).resolve().parent), capture_output=True, text=True, timeout=300, env=dict(os.environ, DEEP_QA_SLOW=""))
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         report = json.loads(done.stdout.strip().splitlines()[-1])
@@ -699,7 +721,7 @@ print(json.dumps({"ran": ran, "failed": failed, "violations": violations}))
                          ["st", "cats"])
         self.assertEqual(command_names([]), [])
         self.assertEqual(tools.AMBIGUOUS_NAMES, frozenset(
-            ("st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator")))
+            ("st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator", "inspector", "conformance", "tmux", "bats")))
 
     def test_ambiguous_names_are_all_in_the_table(self):
         self.assertTrue(tools.AMBIGUOUS_NAMES <= set(TOOL_MIN_CLASS))
@@ -1351,3 +1373,258 @@ class AdbClasses(unittest.TestCase):                                            
             start = time.process_time()
             cmdline.argv_targets(["adb"] + words)
             self.assertLess(time.process_time() - start, 5.0, words[:2])
+
+
+# --- plan 5, task 6: the Inspector, conformance, mcp-proxy, tui-test, tmux and bats -------------------------------------------------------------------------
+def inspector_words(url="http://demo.example.test/mcp", method="initialize", *, era="auto", tool=None, args_json=None, strict=False, uri=None, prompt=None):
+    """The words after the program of the plugin's Inspector command, in the shape plan 5 task 7's builder `mcp_cmd.inspector_argv` writes (the plan: `--cli --transport http --server-url URL
+    --method M --protocol-era E --format json --connect-timeout 15000`, then the method's own flags). Task 7 replaces this stand-in by the real builder in its own test (PF-23)."""
+    words = ["--cli", "--transport", "http", "--server-url", url, "--method", method, "--protocol-era", era, "--format", "json", "--connect-timeout", "15000"]
+    if tool is not None:
+        words += ["--tool-name", tool]
+    if args_json is not None:
+        words += ["--tool-args-json", args_json]
+    if uri is not None:
+        words += ["--uri", uri]
+    if prompt is not None:
+        words += ["--prompt-name", prompt, "--prompt-args", "k=v"]
+    if strict:
+        words.append("--strict")
+    return words
+
+
+INSPECTOR_PACKAGE = "@modelcontextprotocol/inspector@2.19.0"
+CONFORMANCE_PACKAGE = "@modelcontextprotocol/conformance@0.2.0-alpha.12"
+
+
+class Plan5Classes(unittest.TestCase):
+    OBSERVE_METHODS = ("initialize", "tools/list", "resources/list", "resources/templates/list", "prompts/list", "resources/read", "prompts/get")
+
+    def test_the_four_tables_are_equal_with_the_new_rows(self):                # TOOL_MIN_CLASS, the hook's two sets, AMBIGUOUS_NAMES and the brief's table
+        import guard
+        for name, cls in (("inspector", "observe"), ("mcp-inspector", "observe"), ("conformance", "active-scan"), ("mcp-proxy", "mutate"), ("tui-test", "observe"),
+                          ("tmux", "observe"), ("bats", "mutate")):
+            self.assertEqual(TOOL_MIN_CLASS[name], cls, name)
+            self.assertEqual(BRIEF_TABLE[name], cls, name)
+        self.assertEqual(TOOL_MIN_CLASS, BRIEF_TABLE)
+        self.assertEqual(guard.ATTACK_TOOLS | guard.DEV_TOOLS, frozenset(TOOL_MIN_CLASS))
+        self.assertFalse(guard.ATTACK_TOOLS & guard.DEV_TOOLS)
+        self.assertIn("conformance", guard.ATTACK_TOOLS)
+        self.assertEqual(guard.DEV_TOOLS - guard.ATTACK_TOOLS, tools.DEV_TOOLS)
+        self.assertTrue({"inspector", "mcp-inspector", "mcpdo", "mcp-proxy", "tui-test", "tmux", "bats"} <= guard.DEV_TOOLS)
+        self.assertEqual(guard.AMBIGUOUS_NAMES, tools.AMBIGUOUS_NAMES)
+        self.assertTrue({"inspector", "conformance", "tmux", "bats"} <= tools.AMBIGUOUS_NAMES)
+        self.assertFalse({"mcp-proxy", "tui-test", "mcp-inspector", "mcpdo"} & tools.AMBIGUOUS_NAMES)         # the distinctive names count anywhere
+        self.assertEqual(guard.PLAN5_NAMES if hasattr(guard, "PLAN5_NAMES") else guard._PLAN5_NAMES, tools.PLAN5_NAMES)
+        self.assertEqual(guard._SHELLS, tools.SHELLS)
+        for shell in ("mksh", "tcsh", "ash", "yash", "rbash"):
+            self.assertIn(shell, tools.SHELLS)
+            self.assertEqual(tool_of([shell, "-c", "x"]), "sh" if False else shell)
+
+    def test_the_rows_are_named_by_the_bin_maps_of_the_pinned_packages(self):  # PF-23: read once with `npm view PKG bin` (metadata only), pinned here so a rename in a later pin fails a test
+        bins = {"@modelcontextprotocol/inspector@2.19.0": ("inspector", "mcp-inspector", "mcpdo"), "@modelcontextprotocol/conformance@0.2.0-alpha.12": ("conformance",),
+                "mcp-proxy@6.11.8": ("mcp-proxy",), "bats@1.13.0": ("bats",)}
+        for package, names in bins.items():
+            for name in names:
+                self.assertIn(name, TOOL_MIN_CLASS, (package, name))
+        self.assertNotIn("@microsoft/tui-test", TOOL_MIN_CLASS)                      # the npm package has no `bin`: the command is the release archive's `tui-test`
+        self.assertEqual(TOOL_MIN_CLASS["mcpdo"], "mutate")                         # the experimental daemon CLI has no reader
+
+    def test_inspector_class_table(self):
+        for method in self.OBSERVE_METHODS:
+            self.assertEqual(tools.inspector_class(inspector_words(method=method)), "observe", method)
+        self.assertEqual(tools.inspector_class(inspector_words(method="resources/read", uri="demo://a")), "observe")
+        self.assertEqual(tools.inspector_class(inspector_words(method="prompts/get", prompt="p")), "observe")
+        self.assertEqual(tools.inspector_class(inspector_words(method="tools/list", strict=True)), "observe")
+        self.assertEqual(tools.inspector_class(["--cli", "--list-stored-auth"]), "observe")
+        self.assertEqual(tools.inspector_class(["--help"]), "observe")
+        self.assertEqual(tools.inspector_class(inspector_words(method="tools/call", tool="echo", args_json='{"k":"v"}')), "mutate")
+        self.assertEqual(tools.inspector_class(["--cli", "node", "build/index.js", "--method", "tools/call", "--tool-name", "x", "--tool-arg", "k=v"]), "mutate")
+        for flag in ("--load", "--load-requests", "--load-concurrency=4", "--load-duration", "--loadtest"):
+            self.assertEqual(tools.inspector_class(inspector_words(method="tools/call", tool="echo") + [flag, "3"]), "active-scan", flag)
+            self.assertEqual(tools.inspector_class(inspector_words(method="tools/list") + [flag]), "active-scan", flag)
+        for value_flag in ("--uri", "--prompt-name", "--tool-name", "--tool-arg", "--prompt-args", "--tool-args-json", "--header", "--connect-timeout"):
+            self.assertEqual(tools.inspector_class(["--cli", "--method", "tools/list", value_flag, "x"]), "observe", value_flag)      # a known value flag is not an unknown flag (PF-23)
+            self.assertEqual(tools.inspector_class(["--cli", "--method", "tools/list", value_flag]), "mutate", value_flag)            # a value flag with no value reads nothing
+        self.assertEqual(tools.inspector_class(["--cli", "--method=tools/list"]), "observe")
+        self.assertEqual(tools.inspector_class(["--cli", "--method=tools/call"]), "mutate")
+        self.assertEqual(tools.inspector_class(["--cli", "--header", "Authorization: Bearer abc", "--method", "tools/list", "--server-url", "http://demo.example.test/mcp"]), "observe")
+        self.assertEqual(tools.inspector_class([]), "mutate")                       # no method at all starts the web interface
+
+    def test_unknown_inspector_method_and_flag_are_mutate(self):                # Review Focus: a misspelt flag is forwarded to the server and still exits 0
+        for words in (inspector_words(method="tools/delete"), inspector_words(method="sampling/createMessage"), inspector_words(method="logging/setLevel"), inspector_words(method=""),
+                      inspector_words(method="TOOLS/LIST"), inspector_words(method="tools/list") + ["--tool-agr", "x"], inspector_words(method="tools/list") + ["--web"],
+                      inspector_words(method="tools/list") + ["--tui"], inspector_words(method="tools/list") + ["--relogin"], inspector_words(method="tools/list") + ["-x"],
+                      inspector_words(method="tools/list") + ["--dpop"], inspector_words(method="tools/list") + ["--use-stored-auth"],
+                      ["--cli", "--method", "tools/list", "--method", "tools/call"], ["--cli", "--method", "tools/call", "--method", "tools/list"],
+                      ["--cli", "--method", "initialize", "--wait-for-auth", "900"], ["--cli", "--client-secret", "x", "--method", "initialize"]):
+            self.assertEqual(tools.inspector_class(words), "mutate", words)
+
+    def test_chained_inspector_command_is_not_observe(self):
+        for text in ("tools/list; id", "tools/list|sh", "tools/list&x", "tools/list>f", "tools/list<f", "$(id)", "`id`", "(x)", "tools/list\nid", "tools/list\rid"):
+            self.assertEqual(tools.inspector_class(["--cli", "--method", text]), "mutate", text)
+            self.assertEqual(tools.inspector_class(["--cli", "--method", "tools/list", "--header", text]), "mutate", text)
+            self.assertEqual(tools.inspector_class(["--cli", "--server-url", text, "--method", "tools/list"]), "mutate", text)
+        words = ["npx", INSPECTOR_PACKAGE] + inspector_words(method="tools/list")
+        self.assertEqual(required_class(words), "observe")
+        self.assertEqual(required_class(["bash", "-c", " ".join(words) + "; " + " ".join(["npx", INSPECTOR_PACKAGE] + inspector_words(method="tools/call", tool="x"))]), "mutate")
+        self.assertEqual(required_class(["ssh", "host", " ".join(words) + " ; " + " ".join(["npx", INSPECTOR_PACKAGE] + inspector_words(method="tools/call", tool="x"))]), "mutate")
+        self.assertEqual(required_class(["ssh", "host", " ".join(["npx", INSPECTOR_PACKAGE] + inspector_words(method="tools/list")) + " && id"]), "mutate")
+
+    def test_node_running_an_inspector_script_is_read_at_command_position(self):    # node tools/node_modules/.bin/inspector --cli ... tools/call
+        call = inspector_words(method="tools/call", tool="echo")
+        lst = inspector_words(method="tools/list")
+        launcher = "tools/node_modules/@modelcontextprotocol/inspector/clients/launcher/build/index.js"
+        for script in ("tools/node_modules/.bin/inspector", "tools/node_modules/.bin/mcp-inspector", launcher, "./node_modules/.bin/inspector", "inspector.js", "tools/inspector.mjs"):
+            self.assertEqual(required_class(["node", script] + call), "mutate", script)
+            self.assertEqual(required_class(["node", script] + lst), "observe", script)
+            self.assertEqual(required_class(["nodejs", script] + call), "mutate", script)
+            self.assertEqual(required_class(["env", "A=1", "node", "--no-warnings", script] + call), "mutate", script)
+            self.assertEqual(required_class(["node", "--require", "/x/pre.js", script] + call), "mutate", script)
+            self.assertEqual(required_class(["timeout", "60", "node", script] + call), "mutate", script)
+            self.assertEqual(tools.command_names(["node", script] + call)[-1], "inspector" if "mcp-inspector" not in script else "mcp-inspector", script)
+        self.assertEqual(required_class(["node", "tools/node_modules/.bin/conformance", "server", "--url", "http://demo.example.test/mcp"]), "active-scan")
+        self.assertEqual(required_class(["node", "tools/node_modules/mcp-proxy/dist/bin/mcp-proxy.mjs", "--port", "1"]), "mutate")
+        self.assertEqual(required_class(["node", "tools/node_modules/.bin/bats", "t.bats"]), "mutate")
+        self.assertIsNone(tools._script_tool(["node", "-e", "inspector", "x"]))                  # `-e CODE` runs code: the next word is not a script
+        self.assertIsNone(required_class(["node", "build/index.js", "--method", "tools/list"]))   # the project's own server is no table tool
+        self.assertIsNone(required_class(["node", "inspector-notes.js"]))
+
+    def test_npx_inspector_and_npx_conformance_are_read(self):
+        for runner in (["npx"], ["npx", "--yes"], ["npx", "-y"], ["bunx"], ["pnpm", "dlx"], ["env", "CI=1", "npx", "--yes"]):
+            self.assertEqual(required_class(runner + [INSPECTOR_PACKAGE] + inspector_words(method="tools/list")), "observe", runner)
+            self.assertEqual(required_class(runner + [INSPECTOR_PACKAGE] + inspector_words(method="tools/call", tool="x")), "mutate", runner)
+            self.assertEqual(required_class(runner + [INSPECTOR_PACKAGE] + inspector_words(method="tools/list") + ["--load-requests", "5"]), "active-scan", runner)
+            self.assertEqual(required_class(runner + [CONFORMANCE_PACKAGE, "server", "--url", "http://demo.example.test/mcp", "--requirements", "2026-07-28"]), "active-scan", runner)
+            self.assertEqual(required_class(runner + ["mcp-proxy@6.11.8", "--host", "127.0.0.1", "--port", "7000", "--", "node", "server.js"]), "mutate", runner)
+            self.assertEqual(required_class(runner + ["@modelcontextprotocol/inspector", "--cli", "--method", "initialize", "x"]), "observe", runner)
+        self.assertEqual(tool_of(["npx", "--yes", INSPECTOR_PACKAGE, "--cli"]), "inspector")
+        self.assertEqual(tool_of(["npx", CONFORMANCE_PACKAGE, "server"]), "conformance")
+        self.assertEqual(tool_of(["python3", "-m", "inspector"]), "inspector")
+
+    def test_ordinary_words_inspector_conformance_bats_tmux_in_prose_and_paths_are_silent(self):   # tests/conformance/, "the inspector said"
+        for argv in (["echo", "the inspector said"], ["echo", "echo conformance and bats and tmux"], ["ls", "tests/conformance/"], ["cat", "docs/inspector.md"],
+                     ["grep", "-rn", "the conformance suite", "tests/"], ["cd", "tests/conformance/"], ["git", "commit", "-m", "fix the inspector and the tmux notes"], ["git", "add", "tests/conformance/"],
+                     ["python3", "-m", "pytest", "tests/conformance/"], ["pytest", "tests/conformance/test_wire.py"], ["rm", "-rf", "build/bats/"], ["ls", "lib/bats-core/"],
+                     ["ssh", "host", "echo the inspector said"], ["bash", "-c", "echo conformance and bats and tmux"],
+                     ["cat", "tmux.conf"], ["ls", "tmux-1000"], ["node", "scripts/conformance-notes.js"], ["printf", "%s", "the tmux notes"]):
+            self.assertIsNone(required_class(argv), argv)
+        for argv in (["inspector", "--cli", "--method", "tools/list"], ["conformance", "server", "--url", "u"], ["tmux", "ls"], ["bats", "t.bats"]):
+            self.assertIsNotNone(required_class(argv), argv)                                  # the same words at a command position count
+        self.assertEqual(required_class(["echo", "mcp-proxy"]), "mutate")                     # a distinctive name counts anywhere, as `nuclei` does
+        self.assertEqual(required_class(["echo", "tui-test"]), "mutate")
+        self.assertEqual(required_class(["echo", "conformance"]), "active-scan")              # an ordinary word as a whole argv word reads like `cats` does: no launcher list is complete
+        self.assertEqual(required_class(["echo", "inspector"]), "mutate")
+        self.assertEqual(required_class(["printf", "%s", "tmux ls"]), "observe")              # a string that starts a command with the name is read by its words
+
+    def test_tmux_class_table_and_tui_test_tape_is_exploit(self):
+        for words in (["capture-pane", "-p", "-t", "qa"], ["list-sessions"], ["ls"] if False else ["list-windows", "-t", "qa"], ["list-panes", "-a"], ["display-message", "-p", "#{pane_pid}"],
+                      ["has-session", "-t", "qa"], ["show-options", "-g"], ["-V"], ["-L", "qa-sock", "capture-pane", "-p"], ["-S", "run/tmux.sock", "list-sessions"], ["-u", "-2", "has-session", "-t", "q"]):
+            self.assertEqual(tools.tmux_class(words), "observe", words)
+        for words in (["send-keys", "-t", "qa", "ls", "Enter"], ["new-session", "-d", "-s", "qa"], ["pipe-pane", "-t", "qa", "cat >> /tmp/x"], ["source-file", "x.conf"], ["kill-server"],
+                      ["run-shell", "id"], ["capture-pane", ";", "send-keys", "x"], ["capture-pane;send-keys"], ["-f", "evil.conf", "list-sessions"], ["-c", "id"], ["-C"], ["-L"],
+                      [], ["frobnicate"], ["-x", "capture-pane"], ["-V", "send-keys"], ["capture-pane", "$(id)"], ["list-sessions\nsend-keys"], ["set-option", "-g", "x", "y"]):
+            self.assertEqual(tools.tmux_class(words), "mutate", words)
+        self.assertEqual(required_class(["tmux", "capture-pane", "-p"]), "observe")
+        self.assertEqual(required_class(["tmux", "send-keys", "x"]), "mutate")
+        self.assertEqual(required_class(["env", "TMUX=", "tmux", "-L", "qa", "send-keys", "x"]), "mutate")
+        self.assertEqual(required_class(["ssh", "host", "tmux send-keys x Enter"]), "mutate")
+        self.assertEqual(required_class(["bash", "-c", "tmux list-sessions; tmux send-keys x"]), "mutate")
+        for words in (["--version"], ["-V"], ["agent-context"], ["get", "viewport", "--json"], ["--session", "qa", "get", "clipboard"], ["--json", "get", "title"], ["--session", "a", "--timeout", "500", "agent-context"]):
+            self.assertEqual(tools.tui_test_class(words), "observe", words)
+        for words in (["--session", "qa", "run", "./app"], ["type", "hello"], ["press", "Enter"], ["click", "text", "x"], ["expect", "text", "x"], ["wait", "exit"], ["close"],
+                      ["screenshot", "-o", "out.svg"], [], ["--unlisted", "get", "viewport"], ["get", "viewport", ";", "run"], ["run", "$(id)"]):
+            self.assertEqual(tools.tui_test_class(words), "mutate", words)
+        for words in (["tape", "run", "demo.tape"], ["tape", "check", "demo.tape"], ["--session", "qa", "tape", "run", "x"], ["--json", "tape", "run", "x"], ["--unlisted", "x", "tape", "run", "x"]):
+            self.assertEqual(tools.tui_test_class(words), "exploit", words)
+            self.assertEqual(required_class(["tui-test"] + words), "exploit", words)             # so no wrapper ever uses it: the plan's classes stop at active-scan
+            self.assertFalse(class_covers("active-scan", required_class(["env", "A=1", "tui-test"] + words)), words)
+        self.assertEqual(required_class(["tui-test", "--session", "qa", "get", "viewport", "--json"]), "observe")
+
+    def test_a_scanner_behind_docker_run_with_the_node_mounts_is_still_read(self):    # docker run ... debian-slim node-root/bin/node tool-root/.bin/inspector
+        base = ["docker", "run", "--rm", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--network", "none", "-v", "node-root:node-root:ro",
+                "-v", "tool-root:tool-root:ro", "debian-slim"]
+        self.assertEqual(required_class(base + ["node-root/bin/node", "tool-root/node_modules/.bin/inspector"] + inspector_words(method="tools/call", tool="x")), "mutate")
+        self.assertEqual(required_class(base + ["node-root/bin/node", "tool-root/node_modules/.bin/inspector"] + inspector_words(method="tools/list")), "observe")
+        self.assertEqual(required_class(base + ["node-root/bin/node", "tool-root/node_modules/.bin/conformance", "server", "--url", "http://demo.example.test/mcp"]), "active-scan")
+        self.assertEqual(required_class(base + ["node-root/bin/node", "tool-root/node_modules/mcp-proxy/dist/bin/mcp-proxy.mjs", "--port", "1"]), "mutate")
+        self.assertEqual(required_class(base + ["tmux", "send-keys", "x"]), "mutate")
+        self.assertEqual(required_class(base + ["tui-test", "tape", "run", "x"]), "exploit")
+        self.assertEqual(required_class(["docker", "run", "--rm", "--entrypoint", "inspector", "img", "--cli", "--method", "tools/call"]), "mutate")
+        self.assertEqual(required_class(["docker", "run", "--rm", "--entrypoint", "node-root/bin/node", "img", "tools/node_modules/.bin/inspector", "--cli", "--method", "tools/call"]), "mutate")
+        self.assertIsNone(required_class(["docker", "run", "--rm", "-v", "tools/inspector:tools/inspector:ro", "debian-slim", "ls", "tools/inspector/"]))
+
+    def test_wrapper_documented_examples_name_no_distinctive_table_name_as_an_argument(self):   # mcp-proxy, tui-test never appear as a wrapper argument value
+        """A wrapper starts processes and is no importer, so a distinctive table name among its arguments (`--tool mcp-proxy`) raises its class by itself. The wrappers' documentation
+        keeps the names out of argument values: the scan below reads every documented wrapper command line of the plugin."""
+        import re
+        distinctive = {"mcp-proxy", "tui-test", "mcp-inspector", "mcpdo", "conformance", "inspector", "tmux", "bats"}
+        wrappers = ("mcp_cmd", "mcp_probe", "cli_discover", "cli_cmd", "tui_cmd", "cli_fuzz", "tg_relay", "tg_gen", "tg_cmd", "tg_http", "tg_rules", "tg_miniapp", "tg_user", "tg_accounts", "mcp_baseline", "tg_purge")
+        line_re = re.compile(r'^\s*(?:\$ )?python3(?: -B)? "?[^ "]*/(?:%s)\.py"?(.*)$' % "|".join(wrappers))
+        files = [path for pattern in ("skills/*/SKILL.md", "skills/*/references/**/*.md", "agents/*.md", "README.md") for path in PLUGIN.glob(pattern)]
+        found = 0
+        for path in sorted(set(files)):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                match = line_re.match(line)
+                if not match:
+                    continue
+                found += 1
+                try:
+                    words = shlex.split(match.group(1))
+                except ValueError:
+                    continue
+                for word in words:
+                    self.assertNotIn(tools._base(word).split("@")[0], distinctive, (str(path), line))
+        # the scan can fail: a planted line is found, and the class it would get is read from the real reader
+        planted = 'python3 "${CLAUDE_SKILL_DIR}/scripts/mcp_cmd.py" up --run "$RUN" --tool mcp-proxy'
+        self.assertIsNotNone(line_re.match(planted))
+        self.assertEqual(required_class(["python3", "mcp_cmd.py", "up", "--tool", "mcp-proxy"]), "mutate")
+        self.assertIn("mcp-proxy", {tools._base(w) for w in shlex.split(line_re.match(planted).group(1))} & distinctive)
+        self.assertGreaterEqual(found, 0)
+
+    def test_the_importer_names_of_plan_5_are_read_only_scripts_only_at_their_exact_paths(self):    # PF-2: `mcp_baseline.py` and the wrappers are not importers
+        for name in ("mobile_results", "mcp_results", "mcp_lint", "cli_results", "tg_results"):
+            self.assertIn(name + ".py", tools.READ_ONLY_SCRIPTS)
+            self.assertIn(name, tools.READ_ONLY_SCRIPTS)
+        for name in ("mcp_baseline", "mcp_cmd", "mcp_probe", "cli_cmd", "cli_discover", "tui_cmd", "cli_fuzz", "tg_relay", "tg_cmd", "tg_http", "tg_user", "tg_accounts", "tg_purge", "maestro_cmd", "traffic_cmd"):
+            self.assertNotIn(name + ".py", tools.READ_ONLY_SCRIPTS)
+            self.assertFalse(any(path.endswith("/" + name + ".py") for path in tools.IMPORTER_PATHS), name)
+        written = [path for path in sorted(tools.IMPORTER_PATHS) if (PLUGIN / path).is_file()]
+        self.assertIn("skills/mobile-qa/scripts/mobile_results.py", written)
+        mobile = str(PLUGIN / "skills/mobile-qa/scripts/mobile_results.py")
+        self.assertIsNone(required_class(["python3", mobile, "candidates", "--run", "R", "--dir", ".deep-qa/runs/R/mobile/maestro/1", "--tool", "nuclei"]))
+        self.assertEqual(required_class(["env", "A=1", "python3", mobile, "--tool", "nuclei"]), "active-scan")
+        with tempfile.TemporaryDirectory() as root:                                           # a listed path whose file stands in another tree is no importer
+            for rel in sorted(self.PENDING_PATHS):
+                path = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                open(path, "w").close()
+                self.assertEqual(required_class(["python3", path, "--tool", "nuclei"]), "active-scan", rel)
+
+    PENDING_PATHS = ("skills/mcp-qa/scripts/mcp_results.py", "skills/mcp-qa/scripts/mcp_lint.py", "skills/cli-qa/scripts/cli_results.py", "skills/telegram-qa/scripts/tg_results.py")
+
+    @staticmethod
+    def hostile_plan5(size):
+        return numbered([["--cli", "--method", "tools/list"] * (size // 22), ["--cli"] + ["--load"] * (size // 8), ["--cli", "--header", "x" * size],
+                         ["--method", "tools/list;" * (size // 12)], ["--tool-arg", "a=b"] * (size // 14) + ["--method", "tools/call"], ["-" + "x" * size],
+                         ["--cli", "--" + "m" * size, "tools/list"], ["capture-pane", "-p"] * (size // 14), ["-L", "x"] * (size // 6) + ["send-keys"], ["send-keys", "a;" * (size // 2)],
+                         ["get", "viewport"] * (size // 12), ["--session", "x"] * (size // 10) + ["tape"], ["--unlisted"] * (size // 11) + ["tape"], ["get", "$(" * (size // 2)]])
+
+    def readers(self, words):
+        return (lambda: tools.inspector_class(words), lambda: tools.tmux_class(words), lambda: tools.tui_test_class(words), lambda: required_class(["inspector"] + words),
+                lambda: required_class(["tmux"] + words), lambda: required_class(["tui-test"] + words), lambda: required_class(["node", "x/node_modules/.bin/inspector"] + words),
+                lambda: required_class(["bash", "-c", "inspector " + " ".join(words)]))
+
+    def read_plan5(self, words):
+        return tuple(read() for read in self.readers(words))
+
+    def test_the_new_readers_are_linear_at_256_kib(self):                      # CARRY5 B12, in process: the default run proves the shape by a ratio at 32 and 64 KiB; DEEP_QA_SLOW=1 reads 256 KiB
+        assert_linear(self, self.hostile_plan5, self.read_plan5, small=1 << 15, bound=5.0, floor=0.01)
+
+    @slow_only
+    def test_the_new_readers_read_256_kib_inside_the_bound(self):             # DEEP_QA_SLOW=1: the size the hook reads at most
+        for words in self.hostile_plan5((1 << 18) - 4096).values():
+            for read in self.readers(words):                                                    # each reader on its own: the hook's clock is 5 s per decision
+                start = time.process_time()
+                read()
+                self.assertLess(time.process_time() - start, 5.0, words[:2])

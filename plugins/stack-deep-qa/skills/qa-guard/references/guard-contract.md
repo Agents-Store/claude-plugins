@@ -89,6 +89,23 @@ writes an `action.refused` entry, when:
   `mutate`; `python -m mitmproxy.tools.web` and the other modules are read as the program they start. A tool name is also read inside a string argument, with its quote marks dropped and glued to a shell metacharacter
   (`true;'adb' shell monkey`): the string is cut at white space and at `; | & < > $`, a backtick, `( )`, a backslash and a line break, and every command of it is read (a
   distinctive scanner name anywhere, `adb` by its subcommand, `emulator` at a command position by its options; an ordinary word such as `cats` inside a string stays prose);
+- the MCP, command-line and terminal tools of plan 5 have rows named by the `bin` maps of their pinned packages (`npm view PACKAGE bin`, metadata only): `inspector` and `mcp-inspector`
+  (`@modelcontextprotocol/inspector@2.19.0`, which also ships `mcpdo`, an experimental daemon CLI with no reader: `mutate`), `conformance`
+  (`@modelcontextprotocol/conformance@0.2.0-alpha.12`: `active-scan`), `mcp-proxy` (`mcp-proxy@6.11.8`: `mutate`, it starts a listener), `bats` (`mutate`), `tmux` and `tui-test` (the release
+  archive's command: the npm package has no `bin`). `inspector`, `tmux` and `tui-test` are `observe` in the table, as `adb` is, and their readers raise the class from the words after the program.
+  `tools.inspector_class`: `observe` for `--method` of `initialize`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`, `resources/read` or `prompts/get` and for
+  `--list-stored-auth`; `active-scan` when a `--load*` word stands anywhere; `mutate` for `tools/call`, any other method, no method (the launcher starts its web interface), any flag nobody listed
+  (the Inspector forwards an unknown flag to a stdio server and exits 0), a value flag with no value, and any word with `; | & < > $`, a backtick, a parenthesis or a line break. The flags the plugin's
+  builder sets (`--cli`, `--transport`, `--server-url`, `--protocol-era`, `--format`, `--connect-timeout`, `--header`) and the documented value flags of the methods (`--method`, `--tool-name`,
+  `--tool-arg`, `--tool-args-json`, `--uri`, `--prompt-name`, `--prompt-args`) are known and are skipped with their values; a stdio target's own command words are positional and are not judged.
+  `tools.tmux_class`: `observe` for `capture-pane`, `list-sessions`, `list-windows`, `list-panes`, `display-message`, `has-session`, `show-options`, their documented aliases and `-V`; `mutate`
+  for everything else (`send-keys`, `new-session`, `pipe-pane`, `source-file`), for `-f`, `-c` and `-C`, and for a command joined by `;`. `tools.tui_test_class`: `observe` for `--version`,
+  `agent-context` and `get ...`; `exploit` for `tape` (a tape runs shell commands that are not sandboxed, so no wrapper uses it and no declared class below `exploit` covers it); `mutate` otherwise.
+  A `node` or `nodejs` program whose first non-option word is a script named like a row (`.../node_modules/.bin/inspector`, `inspector.js`) or lying inside the package of one is that tool at command
+  position (`tools._script_tool`, also behind a container image); a script of the project that only has the name of a tool in another path is not. A package spec (`@scope/inspector@2.19.0`)
+  names the tool anywhere. `inspector`, `conformance`, `tmux` and `bats` are also ordinary words (`AMBIGUOUS_NAMES`): they count at a command position and as a whole argv word, and a
+  longer string or a path with a trailing slash (`tests/conformance/`) is prose. A wrapper of the plugin never names `mcp-proxy` or `tui-test` as an argument value, because a distinctive name
+  counts anywhere;
 - the decision is not allow (its own reason, `verdict` ask or deny);
 - the command line names a host that an `adb` command reaches, also inside a string argument (`ssh h "adb -H HOST devices"`; every command of the string is read) (`-H HOST` and
   `-HHOST`, `-L tcp:HOST:PORT` and `-Ltcp:HOST:PORT`, a `-s` serial that holds a dot or a colon, the word after `connect`, `disconnect` and `pair`, an inline
@@ -121,6 +138,23 @@ before it starts (exit 5).
 Residual risk: bare host names, network ranges, target lists inside files named by an argument, and a URL
 that a tool assembles from separate arguments (host and path apart) are not seen. The argv check is a
 net, not a sandbox.
+
+## What the hook reads beyond the guard
+
+The PreToolUse hook reads command text only; it is a second layer, not a sandbox. Three decisions of plan 5 are written down here.
+
+- **Text runners.** A heredoc body is text for `cat`, `tee`, `git` and `gh`, and code for anything that can run it. `git -c 'alias.x=!sh' x <<'EOF'`, `git config alias.x '!sh'`, the
+  `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n` environment form with an `alias.` key or a `!` value, `GIT_CONFIG_PARAMETERS`, `gh alias set x '!sh'` and `gh alias import`
+  make `git` or `gh` run a shell, so they count as text runners for the whole command, like `ssh` and `eval`: a paid line in a body asks. An alias set by an earlier call is not seen.
+- **A bare backtick pair as the command word.** `` `cat <<'EOF' ... EOF` ``, bare, after `;`, after `&&` or at the end of a pipe, runs what the substitution prints. The tokenizer gives it a word
+  of its own, as it gives the `$` of `$(...)`, so the paid reader asks for it as it does for its `$(...)` twin; the same holds right after a leading keyword (`{`, `if`, `then`, `!`, `time`).
+  A pair that stands behind a launcher (`env A=1 `cmd``) is still read as an argument: giving it a word would turn a scanner that follows it (`env `date` nuclei`) from a denial into an ask, and a
+  hook that decides less than it did is not an acceptable price. That form stays a known gap; its `$(...)` twin asks.
+- **`eval` and `source` stay at parity with `lease.py create --yes`.** `eval 'nsc create'` and `source <(...)` are not read as commands today, and neither is `eval 'python3 lease.py create --yes'`
+  or the same through a process substitution: the hook reads the text the call is made of, and a string handed to `eval` or a file named by `source` is not a command line of that call. The two
+  stay at that parity on purpose. It is a known gap, decided and not chased: closing it needs a shell, and every later change to this reader keeps the paid line and the consent line equal.
+- **Shells.** The hook and `tools.SHELLS` know `bash`, `sh`, `zsh`, `dash`, `ksh`, `csh`, `fish`, `pwsh`, `powershell`, `cmd`, `mksh`, `tcsh`, `ash`, `yash` and `rbash`; the guard's `run` command refuses
+  each of them as a shell wrapper.
 
 ## Reason codes
 

@@ -4,14 +4,14 @@
 `docker run`, ...) to the program that really runs and returns its lower-case basename. Shells
 are not unwrapped: a command line handed to `bash -c` is the shell's business and the guard
 treats the shell itself as the tool (see `SHELLS`). `TOOL_MIN_CLASS` is the table of attack
-tools and of the mobile developer tools (`adb`, `emulator`, `xcrun`, `maestro`, the mitmproxy family); `adb_class` reads an `adb` command by its
-subcommand, `xcrun_class` an `xcrun simctl` command by its subcommand, and `required_class` is the strictest class of any table tool named on the command line, and None
+tools and of the developer tools (the mobile `adb`, `emulator`, `xcrun`, `maestro`, the mitmproxy family; the plan 5 `inspector`, `mcp-inspector`, `mcpdo`, `conformance`, `mcp-proxy`, `tui-test`, `tmux`, `bats`); `adb_class`
+reads an `adb` command by its subcommand, `xcrun_class` an `xcrun simctl` command by its subcommand, `inspector_class`, `tmux_class` and `tui_test_class` the words after theirs, and `required_class` is the strictest class of any table tool named on the command line, and None
 when none is named. A short name that is also an ordinary word (`AMBIGUOUS_NAMES`) counts where a command
 starts (`command_names`) and as a whole argv word anywhere (a launcher this module does not know hides the command);
 only inside a longer string is it prose.
 
 Two kinds of word are data and not a tool: every argument of the plugin's own read-only importers (`READ_ONLY_SCRIPTS`: they
-read files and send nothing, and `--tool nuclei` is only a label; only the file of this plugin counts, found by its real path and matched against the five exact paths under
+read files and send nothing, and `--tool nuclei` is only a label; only the file of this plugin counts, found by its real path and matched against the ten exact paths under
 the plugin root (`IMPORTER_PATHS`), never a script of the same name elsewhere, not even under `skills/`; and only in a closed form: the importer run directly, or
 `python[3] [plain flags] IMPORTER ...` with no wrapper, no `NAME=value` prefix, no flag that takes a value and no `--option`), and the value of a container's path option (`docker run -v
 DIR:/zap/wrk`, `-w`, `--mount`: ZAP's working folder is named like a load tool).
@@ -48,19 +48,34 @@ TOOL_MIN_CLASS: Dict[str, str] = {
     "xcrun": "observe",
     "maestro": "mutate",
     **{name: "observe" for name in ("mitmproxy", "mitmdump", "mitmweb")},
+    # plan 5: the MCP, command-line and terminal tools. The names are the `bin` maps of the pinned packages (`npm view`: `inspector`, `mcp-inspector` and `mcpdo` of
+    # `@modelcontextprotocol/inspector@2.19.0`, `conformance` of `@modelcontextprotocol/conformance@0.2.0-alpha.12`, `mcp-proxy` of `mcp-proxy@6.11.8`, `bats` of bats-core;
+    # `@microsoft/tui-test@0.1.1` has no `bin`: its command is the release archive's `tui-test`). The class is the floor; the readers below raise it
+    # (`inspector_class`, `tmux_class`, `tui_test_class`). `mcpdo` starts a local daemon and has no reader: it is `mutate`.
+    "inspector": "observe",
+    "mcp-inspector": "observe",
+    "mcpdo": "mutate",
+    "conformance": "active-scan",
+    "mcp-proxy": "mutate",
+    "tui-test": "observe",
+    "tmux": "observe",
+    "bats": "mutate",
 }
 
 # The mobile developer tools of the table: the guard reads `adb` by its subcommand, and the hook asks about them only in a project under test.
-DEV_TOOLS: FrozenSet[str] = frozenset(("adb", "emulator", "xcrun", "maestro", "mitmproxy", "mitmdump", "mitmweb"))
+DEV_TOOLS: FrozenSet[str] = frozenset(("adb", "emulator", "xcrun", "maestro", "mitmproxy", "mitmdump", "mitmweb",
+                                       "inspector", "mcp-inspector", "mcpdo", "mcp-proxy", "tui-test", "tmux", "bats"))
 
 # Names that are also ordinary words (`st`, `cats`, `zap`): they raise the class only at a command position.
 AMBIGUOUS_NAMES: FrozenSet[str] = frozenset((
-    "st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator"))
+    "st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator",
+    "inspector", "conformance", "tmux", "bats"))
 
 # ZAP image names that run `zap.sh` when the container command names no tool.
 ZAP_IMAGE_ALIASES: Dict[str, str] = {name: "zap.sh" for name in ("zaproxy", "zap-stable", "zap-weekly", "zap-bare")}
 
-SHELLS: FrozenSet[str] = frozenset(("bash", "sh", "zsh", "dash", "ksh", "csh", "fish", "pwsh", "powershell", "cmd"))
+SHELLS: FrozenSet[str] = frozenset(("bash", "sh", "zsh", "dash", "ksh", "csh", "fish", "pwsh", "powershell", "cmd",
+                                    "mksh", "tcsh", "ash", "yash", "rbash"))
 
 _ENV_ASSIGN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 _PYTHON_RE = re.compile(r"(python[0-9.]*|pythonw|py)")
@@ -606,8 +621,12 @@ def _resolve(words: List[str]) -> Tuple[Optional[str], Optional[int], bool]:
 
 # The plugin's own scripts that read result files and send nothing. Their arguments name tools (`--tool nuclei`, `--dir .../nuclei`) as
 # labels and folders, never as programs to run. Every name here must stay a script that opens no socket and starts no process.
+# Plan 5 (PF-2) lists every importer of the plan at once: `mobile_results` (plan 4) and the four that Tasks 7, 8, 11 and 17 write (`mcp_results`, `mcp_lint`, `cli_results`, `tg_results`).
+# A path whose file does not exist yet is inert (`_is_plugin_script` needs the file), so listing it early relaxes nothing; the task that writes the script adds a test that it is listed.
+# `mcp_baseline.py` (accepts a rug-pull baseline) and the wrappers are not importers: they write, or start processes.
 READ_ONLY_SCRIPTS: FrozenSet[str] = frozenset(
-    name + suffix for name in ("dast_import", "static_import", "api_results", "pw_results", "heal_check") for suffix in (".py", ""))
+    name + suffix for name in ("dast_import", "static_import", "api_results", "pw_results", "heal_check",
+                               "mobile_results", "mcp_results", "mcp_lint", "cli_results", "tg_results") for suffix in (".py", ""))
 _CONTAINER_PATH_OPTIONS = frozenset(("-v", "--volume", "--mount", "-w", "--workdir", "--tmpfs", "--env-file", "--device", "--cidfile"))
 _URL_PREFIX_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 _MIXED = "mixed"          # a load tool next to a scan tool: no declared class covers it
@@ -629,22 +648,24 @@ def _named_class(word: str, at_command: bool = False) -> Optional[str]:
     if key not in TOOL_MIN_CLASS and ":" in key:
         key = key.split(":", 1)[0]                       # an image tag: `zaproxy/zap-stable:2.15`
     if key not in TOOL_MIN_CLASS:
-        key = ZAP_IMAGE_ALIASES.get(key, "") or ("emulator" if is_emulator_program(key) else "")
+        key = ZAP_IMAGE_ALIASES.get(key, "") or ("emulator" if is_emulator_program(key) else "") or (_plan5_word(word) or "")
     if key not in TOOL_MIN_CLASS or (key in AMBIGUOUS_NAMES and not at_command):
         return None
     return TOOL_MIN_CLASS[key]
 
 
 _PLUGIN_ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, os.pardir, os.pardir))
-# The five importers by their exact path under the plugin root: a file of the same name anywhere else under `skills/` is just a script.
+# The importers by their exact path under the plugin root: a file of the same name anywhere else under `skills/` is just a script.
 IMPORTER_PATHS: FrozenSet[str] = frozenset((
     "skills/security-qa/scripts/dast_import.py", "skills/security-qa/scripts/static_import.py", "skills/api-qa/scripts/api_results.py",
-    "skills/web-qa/scripts/pw_results.py", "skills/web-qa/scripts/heal_check.py"))
+    "skills/web-qa/scripts/pw_results.py", "skills/web-qa/scripts/heal_check.py",
+    "skills/mobile-qa/scripts/mobile_results.py", "skills/mcp-qa/scripts/mcp_results.py", "skills/mcp-qa/scripts/mcp_lint.py",
+    "skills/cli-qa/scripts/cli_results.py", "skills/telegram-qa/scripts/tg_results.py"))
 _MAX_PATH_WORD = 4096          # `realpath` takes quadratic time on a long word: a longer one is never looked at
 
 
 def _is_plugin_script(word: str) -> bool:
-    """Whether `word` names one of this plugin's five read-only importers: a file whose real path (links followed, a relative name read from the
+    """Whether `word` names one of this plugin's ten read-only importers: a file whose real path (links followed, a relative name read from the
     folder the command runs in) is one of `IMPORTER_PATHS` under the plugin root. A word longer than `_MAX_PATH_WORD` characters is no importer."""
     if len(word) > _MAX_PATH_WORD:
         return False
@@ -749,6 +770,9 @@ def command_names(argv: Sequence[str]) -> List[str]:
     tool = tool_of(words)
     if tool is not None:
         names.append(tool)
+    script = _script_tool(words) if tool in ("node", "nodejs") else None      # `node .../node_modules/.bin/inspector ...`: the script is the tool
+    if script is not None and script[0] not in names:
+        names.append(script[0])
     if any(_base(word) == "find" for word in words):
         k = _first_exec(words, 0)
         seen = 0
@@ -830,11 +854,14 @@ def _string_classes(word: str, remote: bool = False, context: Optional[MitmConte
         return found
     found.update(_tool_classes(pieces, "adb", adb_class))
     found.update(_tool_classes(pieces, "xcrun", xcrun_class))
+    found.update(_tool_classes(pieces, "mcp-inspector", inspector_class))             # the distinctive names count anywhere, like `adb`
+    found.update(_tool_classes(pieces, "tui-test", tui_test_class))
+    found.update(_plan5_command_classes(pieces))
     found.update(_mitm_string_classes(word, remote, context))
     for segment in string_commands(word):
         names = command_names(segment)
-        for name in names:                       # an ambiguous name inside a string is prose (`echo cats and dogs`), except `emulator`, whose flags decide the class
-            cls = _named_class(name, is_emulator_program(_base(name)))
+        for name in names:                       # an ambiguous name inside a string is prose (`echo cats and dogs`), except `emulator`, whose flags decide the class, and the plan 5 names at a command start
+            cls = _named_class(name, is_emulator_program(_base(name)) or _base(name) in _PLAN5_AMBIGUOUS)
             if cls is not None:
                 found.add(cls)
         if any(is_emulator_program(_base(name)) for name in names):
@@ -842,6 +869,27 @@ def _string_classes(word: str, remote: bool = False, context: Optional[MitmConte
         for program in PAID_CLIS:                    # `nsc` and `scw` are ordinary words too: they count where a command of the string starts
             if any(_base(name) == program for name in names):
                 found.update(cls for cls in _tool_classes(segment, program, paid_cli_class) if cls is not None)
+    return found
+
+
+def _plan5_command_classes(pieces: Sequence[str]) -> List[str]:
+    """The classes of the commands of a string that start with `inspector` or `tmux` (the ordinary words among the plan 5 names: they count at a command start only, as `echo the inspector said` is
+    prose). Each command is read with the piece that ends it, so that a second command after a metacharacter (`inspector ... --method tools/list && id`) is never read lower than `mutate`,
+    as `adb_class` reads a string cut at one. Linear: every piece is read in one segment."""
+    found: List[str] = []
+    segment: List[str] = []
+    for piece in list(pieces) + [None]:                                # type: ignore[list-item]
+        if piece is not None and piece not in _COMMAND_BOUNDARY:
+            segment.append(piece)
+            continue
+        if segment:
+            names = command_names(segment)
+            script = _script_tool(segment) if any(_base(name) in ("node", "nodejs") for name in names) or tool_of(segment) in ("node", "nodejs") else None
+            for name, reader in (("inspector", inspector_class), ("mcp-inspector", inspector_class), ("tmux", tmux_class)):
+                if name in names or (script is not None and script[0] == name):
+                    extra = frozenset((script[1],)) if script is not None and script[0] == name else frozenset()
+                    found.extend(_tool_classes(segment + ([piece] if piece is not None else []), name, reader, extra=extra))
+        segment = []
     return found
 
 
@@ -1051,6 +1099,197 @@ def adb_class(words: Sequence[str]) -> str:
     if head in _ADB_SHELL_NOARG:
         return "observe" if len(parts) == 2 and parts[1] in _ADB_SHELL_NOARG[head] else "mutate"
     return "mutate"
+
+
+
+# --- plan 5: the Inspector, tmux and tui-test --------------------------------------------------------------------------------------------------------------
+# Three readers in the manner of `adb_class`: the table row is the floor, the words after the program decide, and anything a reader has no row for is `mutate`.
+#
+# `inspector_class` reads the words after `inspector` (or `mcp-inspector`, the same launcher). The flags the plugin's own command builder sets (`--cli`, `--transport`, `--server-url`,
+# `--protocol-era`, `--format`, `--connect-timeout`, `--header`) and the documented value flags of the methods (`--method`, `--tool-name`, `--tool-arg`, `--tool-args-json`, `--uri`,
+# `--prompt-name`, `--prompt-args`) are known and are skipped with their values; so are `--strict` (a schema lint of `tools/list`, which runs on this machine) and `--stored-auth-only`
+# (never starts an interactive login). A value flag that is known is not an unknown flag (PF-23). Everything else is read as the Inspector would run it: the CLI forwards an option it
+# does not know to a stdio server, so a misspelt flag is `mutate`.
+_INSPECTOR_VALUE = frozenset((
+    "--transport", "--server-url", "--protocol-era", "--format", "--connect-timeout", "--header",
+    "--method", "--tool-name", "--tool-arg", "--tool-args-json", "--uri", "--prompt-name", "--prompt-args"))
+_INSPECTOR_FLAGS = frozenset(("--cli", "--strict", "--stored-auth-only", "--list-stored-auth"))
+_INSPECTOR_PRINT = frozenset(("--help", "-h", "--version"))
+_INSPECTOR_READ_METHODS = frozenset((
+    "initialize", "tools/list", "resources/list", "resources/templates/list", "prompts/list", "resources/read", "prompts/get"))
+_PLAN5_META = re.compile(r"[;|&<>$`()\n\r]")          # a second command, a substitution, a redirect, a line break: the string is not one plain command
+
+
+def inspector_class(words: Sequence[str]) -> str:
+    """The least class of an Inspector command, from the words after the program.
+
+    `observe`: every `--method` is one of `initialize`, `tools/list`, `resources/list`, `resources/templates/list`, `prompts/list`, `resources/read`, `prompts/get`, or the command is
+    `--list-stored-auth` (or `--help`, `-h`, `--version`) and nothing else that acts. `active-scan`: any `--load*` word (the load test). `mutate`: `tools/call`, every other method, no
+    method at all (the launcher starts its web interface), any flag that is not listed, a value flag with no value, and any word that holds `; | & < > $` a backtick, a parenthesis or a line break.
+    A stdio target's command words are positional and are not judged here. Linear."""
+    args = [str(word) for word in words]
+    if any(word.startswith("--load") for word in args):
+        return "active-scan"
+    if any(_PLAN5_META.search(word) for word in args):
+        return "mutate"
+    methods: List[str] = []
+    reads = False                                      # `--list-stored-auth`, or a print flag: a command with no method that still only reads
+    i = 0
+    while i < len(args):
+        word = args[i]
+        i += 1
+        if word == "--" or not word.startswith("-") or word == "-":
+            continue                                   # the end of the Inspector's options, or a positional word (a URL, a stdio target's command)
+        name, equals, value = word.partition("=")
+        if word.startswith("--") and name in _INSPECTOR_VALUE:
+            if not equals:
+                if i >= len(args):
+                    return "mutate"
+                value = args[i]
+                i += 1
+            if name == "--method":
+                methods.append(value)
+            continue
+        if word in _INSPECTOR_PRINT:
+            reads = True
+            continue
+        if word.startswith("--") and not equals and name in _INSPECTOR_FLAGS:
+            reads = reads or name == "--list-stored-auth"
+            continue
+        return "mutate"                                # a flag nobody listed
+    if methods:
+        return "observe" if all(method in _INSPECTOR_READ_METHODS for method in methods) else "mutate"
+    return "observe" if reads else "mutate"
+
+
+# `tmux`: observe only for the commands that print. Global options: `-L NAME` and `-S PATH` (the socket) and the flags `-2` and `-u` are skipped; `-f` (a configuration file, which runs
+# commands), `-c` (a shell command), `-C` (control mode), `-v` (a log file in the working folder), a glued value and every flag nobody listed are `mutate`.
+_TMUX_OBSERVE = frozenset(("capture-pane", "list-sessions", "list-windows", "list-panes", "display-message", "has-session", "show-options",
+                           "capturep", "ls", "lsw", "lsp", "display", "has", "show"))                    # and the aliases tmux itself documents for them
+_TMUX_VALUE = frozenset(("-L", "-S"))
+_TMUX_FLAGS = frozenset(("-2", "-u"))
+
+
+def tmux_class(words: Sequence[str]) -> str:
+    """The least class of a `tmux` command, from the words after `tmux`: `observe` for `capture-pane`, `list-sessions`, `list-windows`, `list-panes`, `display-message`, `has-session`,
+    `show-options`, their documented aliases (`capturep`, `ls`, `lsw`, `lsp`, `display`, `has`, `show`) and `-V`; `mutate` for everything else (`send-keys`, `new-session`, `pipe-pane`, `source-file`, a command nobody listed, no command at all, which starts a session), and
+    for a word with a shell metacharacter or a bare `;` (tmux joins commands with it). Linear."""
+    args = [str(word) for word in words]
+    if any(_PLAN5_META.search(word) for word in args) or any(word.endswith(";") for word in args):
+        return "mutate"
+    i = 0
+    version = False
+    while i < len(args):
+        word = args[i]
+        if word in _TMUX_VALUE:
+            if i + 1 >= len(args):
+                return "mutate"
+            i += 2
+        elif word in _TMUX_FLAGS:
+            i += 1
+        elif word == "-V":
+            version = True
+            i += 1
+        else:
+            break
+    if i >= len(args):
+        return "observe" if version else "mutate"
+    return "observe" if args[i] in _TMUX_OBSERVE and not version else "mutate"
+
+
+# `tui-test` (the release archive's command; the npm package has no `bin`): observe for `--version`, `-V`, `agent-context` and `get ...`; `tape` runs shell commands that are not
+# sandboxed, so it reads `exploit` and no wrapper ever uses it; everything else (`run`, `type`, `press`, `click`, `expect`, `wait`, `close`, `screenshot`, ...) is `mutate`.
+_TUI_VALUE = frozenset(("--session", "--timeout"))
+_TUI_FLAGS = frozenset(("--json",))
+
+
+def tui_test_class(words: Sequence[str]) -> str:
+    """The least class of a `tui-test` command, from the words after the program. `exploit` for the `tape` command (and for the word `tape` anywhere when a flag nobody listed stands
+    before the command, so the command cannot be found); `observe` for `--version`, `-V`, `agent-context` and `get ...`; `mutate` otherwise, and for any word with a shell metacharacter. Linear."""
+    args = [str(word) for word in words]
+    i = 0
+    unknown = False
+    version = False
+    while i < len(args):
+        word = args[i]
+        if word in _TUI_VALUE:
+            i += 2
+        elif word in _TUI_FLAGS:
+            i += 1
+        elif word in ("--version", "-V"):
+            version = True
+            i += 1
+        elif word.startswith("-") and word != "-" and word != "--":
+            unknown = True
+            i += 1
+        else:
+            break
+    command = args[i] if i < len(args) else None
+    if command == "tape" or (unknown and "tape" in args):
+        return "exploit"
+    if any(_PLAN5_META.search(word) for word in args) or unknown:
+        return "mutate"
+    if command is None:
+        return "observe" if version else "mutate"
+    return "observe" if command in ("agent-context", "get") else "mutate"
+
+
+# `_script_tool`: the program is often run as a script. `node tools/node_modules/.bin/inspector ...`, `node .../node_modules/@modelcontextprotocol/inspector/clients/launcher/build/index.js`
+# and `node mcp-proxy.mjs` name a table tool by the script, not by the program, so a reader that looks at the program word alone calls them `node` and reads nothing. A `node` or `nodejs`
+# program whose first non-option word is a script whose basename (without `.js`, `.mjs`, `.cjs`) is a table name, or that lies inside the package of one (`node_modules/<name>/`,
+# `node_modules/@scope/<name>/`), is that tool. `npx PACKAGE` and `python3 -m MODULE` are read by `tool_of` already (`_package_tool`, `_python_at`).
+PLAN5_NAMES: FrozenSet[str] = frozenset(("inspector", "mcp-inspector", "mcpdo", "conformance", "mcp-proxy", "tui-test", "tmux", "bats"))
+_PLAN5_AMBIGUOUS: FrozenSet[str] = frozenset(("inspector", "conformance", "tmux", "bats"))      # the ordinary words among them: a string names one only at the start of a command
+_NODE_VALUE = frozenset(("-r", "--require", "--import", "--loader", "--experimental-loader", "--input-type", "-C", "--conditions", "--env-file", "--title"))
+_NODE_EVAL = frozenset(("-e", "--eval", "-p", "--print", "-c", "--check"))
+_SCRIPT_SUFFIX_RE = re.compile(r"\.(?:m|c)?js$", re.IGNORECASE)
+_NODE_MODULES_RE = re.compile(r"(?:^|/)node_modules/(?:@[^/]+/)?([^/]+)/")
+
+
+def _script_name(word: str) -> Optional[str]:
+    """The table name a script word of `node` stands for (see `_script_tool`), or None."""
+    if len(word) > _MAX_PATH_WORD:
+        return None
+    name = _SCRIPT_SUFFIX_RE.sub("", _base(word))
+    if name in PLAN5_NAMES:
+        return name
+    packages = _NODE_MODULES_RE.findall(word.replace("\\", "/"))
+    if packages and packages[-1].lower() in PLAN5_NAMES:
+        return packages[-1].lower()
+    return None
+
+
+def _script_tool(words: Sequence[str]) -> Optional[Tuple[str, int]]:
+    """`(table name, index of the script word)` when `words` runs `node` or `nodejs` on a script that is a tool of the plan 5 rows (see above), else None. Linear."""
+    items = [str(word) for word in words]
+    program, at, rewritten = _resolve(items)
+    if program not in ("node", "nodejs") or rewritten:
+        return None
+    if at is None:                                     # `node` is the command of a container (`docker run ... IMAGE node-root/bin/node SCRIPT`): the first word named `node` is the program
+        at = next((index for index, word in enumerate(items) if _base(word) in ("node", "nodejs")), None)
+        if at is None:
+            return None
+    j, options = _scan_options(items, at + 1, _NODE_VALUE | _NODE_EVAL)           # `-e CODE`, `-p CODE`, `-c FILE` take the next word: it is no script
+    if any(o[0] in _NODE_EVAL for o in options) or j >= len(items):
+        return None
+    name = _script_name(items[j])
+    return (name, j) if name is not None else None
+
+
+def _plan5_word(word: str) -> Optional[str]:
+    """The table name of a plan 5 tool that one word names: its basename (`inspector`, `./.bin/mcp-proxy`), a package spec (`@modelcontextprotocol/inspector@2.19.0`, `mcp-proxy@6.11.8`), or a
+    file inside the package of one (`.../node_modules/@modelcontextprotocol/conformance/dist/index.js`). A script that only has the name of a tool (`src/inspector.js`) is the project's own file."""
+    if len(word) > _MAX_PATH_WORD or _URL_PREFIX_RE.match(word):
+        return None
+    name = _base(word)
+    if "@" in name[1:]:
+        name = name[:name.index("@", 1)]
+    if name in PLAN5_NAMES:
+        return name
+    packages = _NODE_MODULES_RE.findall(word.replace("\\", "/"))
+    if packages and packages[-1].lower() in PLAN5_NAMES:
+        return packages[-1].lower()
+    return None
 
 
 _EMULATOR_PROGRAM_RE = re.compile(r"emulator(?:64)?(?:-[A-Za-z][A-Za-z0-9_.-]*)?|qemu-system-[A-Za-z0-9_.-]+")
@@ -1387,17 +1626,20 @@ def xcrun_class(words: Sequence[str]) -> str:
     return _simctl_class(args[1:])
 
 
-def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = frozenset()) -> List[str]:
-    """The class `read` gives for every occurrence of `name` among `items` (a whole word, by basename; for `emulator` any program `is_emulator_program` knows), from the
-    words after it. The first one reads to the end, so that a word anywhere after it counts; each later one reads up to the next occurrence, so that the words are read
-    twice at most. Linear."""
+def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = frozenset(), extra: FrozenSet[int] = frozenset()) -> List[str]:
+    """The class `read` gives for every occurrence of `name` among `items` (a whole word, by basename; for `emulator` any program `is_emulator_program` knows; for a tool of the plan 5
+    rows also a package spec such as `@scope/inspector@2.19.0`, and the indexes in `extra`, the script words `_script_tool` found), from the words after it. The first one reads to the
+    end, so that a word anywhere after it counts; each later one reads up to the next occurrence, so that the words are read twice at most. Linear."""
     if name == "emulator":
         match = is_emulator_program
     elif name in MITM_PROGRAMS:
         match = lambda base: mitm_program(base) == name                       # noqa: E731  (`python -m mitmproxy.tools.web` is `mitmweb`)
     else:
         match = lambda base: base == name                                      # noqa: E731
-    at = [index for index, word in enumerate(items) if index not in skip and match(_base(word))]
+    if name in PLAN5_NAMES:
+        at = [index for index, word in enumerate(items) if index not in skip and (_plan5_word(word) == name or index in extra)]
+    else:
+        at = [index for index, word in enumerate(items) if index not in skip and match(_base(word))]
     return [read(items[index + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, index in enumerate(at)]
 
 
@@ -1417,6 +1659,10 @@ def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -
     found.update(_tool_classes(words, "adb", adb_class, data))                # `adb` is read by its subcommand, whatever stands before it; the strictest class still wins
     found.update(_tool_classes(words, "xcrun", xcrun_class, data))            # `xcrun simctl install` changes the simulator; `xcrun simctl list` reads
     found.update(_tool_classes(words, "emulator", emulator_class, data))      # `emulator -wipe-data` changes the device
+    script = _script_tool(words) if tool_of(words) in ("node", "nodejs") else None
+    for name, reader in (("inspector", inspector_class), ("mcp-inspector", inspector_class), ("tmux", tmux_class), ("tui-test", tui_test_class)):
+        extra = frozenset((script[1],)) if script is not None and script[0] == name else frozenset()      # plan 5: the Inspector, tmux and tui-test are read by their words
+        found.update(_tool_classes(words, name, reader, data, extra))
     for program in PAID_CLIS:                                                  # only `lease.py` rents a machine: `nsc create`, `nsc run`, `scw ... server create` are `mutate` at least
         found.update(cls for cls in _tool_classes(words, program, paid_cli_class, data) if cls is not None)
     ssh = "ssh" in command_names(words)                                         # the capture on a host is one `ssh` command: only there are the host's paths (`$HOME/...`) read

@@ -69,13 +69,16 @@ ATTACK_TOOLS: FrozenSet[str] = frozenset((
     "zap-baseline.py", "zap.sh", "zap", "zap-full-scan.py", "zap-api-scan.py", "nuclei", "schemathesis", "st",
     "cats", "nikto", "wapiti", "ffuf", "gobuster", "feroxbuster", "nmap", "masscan", "garak",
     "sqlmap", "dalfox", "sstimap", "sstimap.py", "commix", "commix.py", "ssrfmap", "ssrfmap.py", "strix",
-    "shannon", "k6", "hydra", "msfconsole", "wfuzz", "dirb", "slowhttptest", "siege", "vegeta", "locust", "wrk"))
+    "shannon", "k6", "hydra", "msfconsole", "wfuzz", "dirb", "slowhttptest", "siege", "vegeta", "locust", "wrk",
+    "conformance"))
 # The developer tools of the mobile half. With `ATTACK_TOOLS` they must equal `set(tools.TOOL_MIN_CLASS)` (a test holds them to that). They are
 # ordinary work in other projects, so the hook never denies them: it asks about one only where a browser driver is asked about, in a project under test.
-DEV_TOOLS: FrozenSet[str] = frozenset(("adb", "emulator", "xcrun", "maestro", "mitmproxy", "mitmdump", "mitmweb"))
+DEV_TOOLS: FrozenSet[str] = frozenset(("adb", "emulator", "xcrun", "maestro", "mitmproxy", "mitmdump", "mitmweb",
+                                       "inspector", "mcp-inspector", "mcpdo", "mcp-proxy", "tui-test", "tmux", "bats"))
 # Must equal `tools.AMBIGUOUS_NAMES`: scanner names that are also ordinary words; text that only mentions one asks nothing.
 AMBIGUOUS_NAMES: FrozenSet[str] = frozenset((
-    "st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator"))
+    "st", "cats", "zap", "k6", "siege", "locust", "hydra", "shannon", "strix", "wrk", "vegeta", "emulator",
+    "inspector", "conformance", "tmux", "bats"))
 ZAP_IMAGES: FrozenSet[str] = frozenset(("zaproxy", "zap-stable", "zap-weekly", "zap-bare"))
 READ_ONLY: FrozenSet[str] = frozenset(("cat", "head", "tail", "less", "more", "grep", "rg", "wc", "stat", "ls",
                                        "diff", "file", "sha256sum"))
@@ -88,7 +91,8 @@ UNREADABLE_MESSAGE = ("stack-deep-qa: could not read this command; confirm it do
 CONSENT_MESSAGE = ("stack-deep-qa: --yes is the human's consent to install, download or write into the project; "
                    "the human confirms it.")
 DRIVER_MESSAGE = "stack-deep-qa: drive the browser through qa_guard.py run, so scope, rate limit and ledger apply."
-DEVICE_MESSAGE = "stack-deep-qa: run adb, xcrun simctl, maestro, the emulator or mitmproxy on the app through qa_guard.py run, so scope, rate limit and ledger apply."
+DEVICE_MESSAGE = ("stack-deep-qa: run adb, xcrun simctl, maestro, the emulator, mitmproxy, the MCP Inspector, mcp-proxy, tui-test, tmux or bats on the app through qa_guard.py run, "
+                  "so scope, rate limit and ledger apply.")
 TUNNEL_MESSAGE = "stack-deep-qa: this ssh command opens a tunnel or runs a local command; only the human confirms it."
 LEASE_KEY_MESSAGE = "stack-deep-qa: this command names the folder of the lease key files; only lease.py handles them, and the human confirms anything else."
 TOO_LONG_MESSAGE = "stack-deep-qa: this command is too long to read; confirm it does not run a scanner around the guard."
@@ -100,9 +104,9 @@ MAX_COMMAND_CHARS = 1 << 18                  # 256 KiB: a longer command text as
 PAID_MESSAGE = ("stack-deep-qa: this command rents a paid machine or calls a cloud provider's API with a write; only lease.py creates machines, "
                 "and the human confirms anything else.")
 # script basename -> the subcommands whose `--yes` is the human's consent (the four commands the skills document, and `lease.py forget`: it marks a lease closed without a delete,
-# so it edits the record of money)
+# so it edits the record of money; and `mcp_baseline.py accept` of plan 5: it writes the tool-listing baseline that later runs compare against, so it is not an importer)
 CONSENT: Dict[str, FrozenSet[str]] = {"provision.py": frozenset(("install",)), "static_scan.py": frozenset(("update-db",)), "codify.py": frozenset(("write",)),
-                                      "lease.py": frozenset(("create", "forget"))}
+                                      "lease.py": frozenset(("create", "forget")), "mcp_baseline.py": frozenset(("accept",))}
 _DRIVER_PROGRAM = "playwright-cli"
 _DRIVER_PACKAGE_RE = re.compile(r"@playwright/cli(@[^/]*)?", re.IGNORECASE)
 _DRIVER_FILE_RE = re.compile(r"playwright-cli\.[cm]?[jt]s", re.IGNORECASE)    # the package's entry file, run as `node .../playwright-cli.js`
@@ -156,7 +160,7 @@ def _text_variants(text: str) -> Tuple[str, ...]:
 
 _MAX_UNWRAP = 32
 _STATE_DIR = ".deep-qa"
-_SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "csh", "fish", "pwsh", "powershell", "cmd"))
+_SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "csh", "fish", "pwsh", "powershell", "cmd", "mksh", "tcsh", "ash", "yash", "rbash"))
 _SHELL_VALUE = frozenset(("-o", "+o", "-O", "+O", "--rcfile", "--init-file"))
 
 # wrapper -> (options that take a value, number of positional words to skip before the command);
@@ -692,7 +696,7 @@ def _drop_redirects(words: List[str]) -> List[str]:
 class _Peel:
     """What one segment really runs, after the wrappers."""
     __slots__ = ("name", "words", "image", "children", "strings", "unreadable", "guard_args", "script_args", "consent_name", "module", "suspect", "opaque",
-                 "forward", "dev_name")
+                 "forward", "dev_name", "script_tool")
 
     def __init__(self) -> None:
         self.name: Optional[str] = None            # lower-case basename of the program that runs
@@ -709,6 +713,7 @@ class _Peel:
         self.opaque: Optional[List[str]] = None    # the words the previous reading took for the arguments of the program (a launcher read since b6fd46c8): path words stay judged
         self.forward = False                       # an `ssh` command with a tunnel option or a local-command setting
         self.dev_name = False                      # `coproc adb ...`: the word read as the coprocess's NAME is a developer tool, and bash runs it as the program
+        self.script_tool: Optional[str] = None     # `node .../node_modules/.bin/inspector ...`: the plan 5 tool that the script `node` runs stands for (`_node_script_tool`)
 
 
 def _uv_run_command(words: List[str], i: int) -> Optional[int]:
@@ -736,6 +741,31 @@ def _poetry_run_command(words: List[str], i: int) -> Optional[int]:
     """Index of the command word of `poetry [options] run COMMAND ...`, or None."""
     j = _scan_options(words, i + 1, _POETRY_VALUE)[0]
     return j + 1 if j + 1 < len(words) and words[j] == "run" else None
+
+
+# `node SCRIPT` where the script is a tool of the plan 5 rows (`tools._script_tool`: the same names, the same options of `node`, the same package path). A script that is only named like a
+# scanner (`node conformance.js`) is the project's own file and is not denied; the scanner `conformance` counts when the script lies inside its package or is its `.bin` link.
+_PLAN5_NAMES: FrozenSet[str] = frozenset(("inspector", "mcp-inspector", "mcpdo", "conformance", "mcp-proxy", "tui-test", "tmux", "bats"))
+_NODE_VALUE = frozenset(("-r", "--require", "--import", "--loader", "--experimental-loader", "--input-type", "-C", "--conditions", "--env-file", "--title"))
+_NODE_EVAL = frozenset(("-e", "--eval", "-p", "--print", "-c", "--check"))
+_SCRIPT_SUFFIX_RE = re.compile(r"\.(?:m|c)?js$", re.IGNORECASE)
+_NODE_MODULES_RE = re.compile(r"(?:^|/)node_modules/(?:@[^/]+/)?([^/]+)/")
+_NODE_BIN_RE = re.compile(r"(?:^|/)node_modules/\.bin/")
+
+
+def _node_script_tool(words: List[str], i: int) -> Optional[str]:
+    """The plan 5 tool that `node [options] SCRIPT` runs (`words[i]` is `node`), or None. Linear."""
+    j, options = _scan_options(words, i + 1, _NODE_VALUE | _NODE_EVAL)
+    if any(o[0] in _NODE_EVAL for o in options) or j >= len(words) or len(words[j]) > _MAX_PATH_WORD:
+        return None
+    word = words[j].replace("\\", "/")
+    packages = _NODE_MODULES_RE.findall(word)
+    if packages and packages[-1].lower() in _PLAN5_NAMES:
+        return packages[-1].lower()
+    name = _SCRIPT_SUFFIX_RE.sub("", _base(word))
+    if name in _PLAN5_NAMES and (name not in ATTACK_TOOLS or _NODE_BIN_RE.search(word) is not None):
+        return name
+    return None
 
 
 def _peel(words: List[str], budget: List[int]) -> _Peel:
@@ -837,6 +867,8 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
             continue
         p.words = words[i:]
         p.name = name
+        if name in ("node", "nodejs"):
+            p.script_tool = _node_script_tool(words, i)
         if name in CONSENT:                                     # a consent script run as a program (`uv run provision.py ...`)
             p.script_args = words[i + 1:]
         elif name == "qa_guard.py":                             # the guard run as a program: `./qa_guard.py run ... -- COMMAND`
@@ -1362,6 +1394,33 @@ def _may_run_text(p: _Peel, nested: bool = False) -> bool:
             or "$" in name or "`" in name or name.startswith("("))
 
 
+# `git` and `gh` own a literal body (a commit or PR message) until something makes one of them run text: an alias that starts with `!` is a shell command (`git -c 'alias.x=!sh' x <<EOF`,
+# `git config alias.x '!sh'`, the same through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_n` and `GIT_CONFIG_VALUE_n`, `GIT_CONFIG_PARAMETERS`, or `gh alias set x '!sh'` and then `gh x <<EOF`).
+# Such a command counts as a text runner for the whole call, as `ssh` and `eval` do (`_may_run_text`). An alias set by an earlier call is not seen: a known gap, not chased.
+_GIT_CONFIG_ENV_RE = re.compile(r"GIT_CONFIG_(KEY_[0-9]+|VALUE_[0-9]+|PARAMETERS)=(.*)", re.DOTALL)
+
+
+def _alias_runs_text(words: List[str], p: _Peel) -> bool:
+    """Whether a segment sets or uses a `git` or `gh` alias that can run a shell command: a `GIT_CONFIG_*` assignment word anywhere in it (`env`, `export` and a prefix included) whose key
+    starts `alias.` or whose value starts with `!`; a `git` command with a word that starts `alias.`, `-calias.` or `--config-env=alias.`, or one with `=!` in it (`-c core.pager=!sh`); a `gh alias set`
+    or `gh alias import`. Linear."""
+    for word in words:
+        match = _GIT_CONFIG_ENV_RE.fullmatch(word) if "GIT_CONFIG_" in word else None
+        if match is not None:
+            kind, value = match.group(1), match.group(2).lower()
+            if (kind.startswith("KEY_") and value.startswith("alias.")) or (kind.startswith("VALUE_") and value.startswith("!")) or (kind == "PARAMETERS" and ("alias." in value or "!" in value)):
+                return True
+    if p.name == "git":
+        for word in p.words[1:]:
+            low = word.lower()
+            if low.startswith(("alias.", "-calias.", "--config-env=alias.")) or "=!" in low:
+                return True
+    if p.name == "gh":
+        rest = p.words[1:4]
+        return "alias" in rest and any(word in ("set", "import") for word in rest)
+    return False
+
+
 def _body_has_paid_line(body: str, budget: List[int]) -> bool:
     """Whether a line of a heredoc body that may be run as a script (see `_LITERAL_OWNERS`) is a command whose program is a paid CLI with a paid verb, or an HTTP client that writes to a paid API: each
     line that names one is read as a command line. A body that only a literal owner holds and nothing in the command runs is text and is never read here (its substitutions, when the delimiter is
@@ -1534,7 +1593,7 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                 _charge(budget, len(words) + 1)
                 peel = _peel(words, budget)
                 peeled[id(words)] = peel
-                runs_text = runs_text or _may_run_text(peel, depth > 0 and kind == "text")
+                runs_text = runs_text or _may_run_text(peel, depth > 0 and kind == "text") or _alias_runs_text(words, peel)
                 result.segments.append(words)
                 result.peels.append(peel)
                 if peel.unreadable is not None:
@@ -1550,6 +1609,8 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
             chain_scanner = chain_consent = chain_dev = False  # what the pipeline to the left of a `|` names (linear: one pass)
             chain_paid = _PaidText()
             for words in found:                                # a stdin-reading shell or python at the end of a pipe
+                if words == [_HOLE]:                           # the command word a bare backtick pair stands for (plan 5): it joins no chain and cuts none, as before it had a segment
+                    continue
                 if not isinstance(words, _Piped):
                     chain_scanner = chain_consent = chain_dev = False
                     chain_paid = _PaidText()
@@ -1627,6 +1688,8 @@ def _direct_attack(scan: _Scan) -> Optional[str]:
             return peel.name
         if peel.image is not None and (peel.image in ATTACK_TOOLS or peel.image in ZAP_IMAGES):
             return peel.image
+        if peel.script_tool in ATTACK_TOOLS:
+            return peel.script_tool
     return None
 
 
@@ -2222,7 +2285,7 @@ _EMULATOR_PROGRAM_RE = re.compile(r"emulator(?:64)?(?:-[A-Za-z][A-Za-z0-9_.-]*)?
 def _runs_dev_tool(p: _Peel) -> bool:
     """Whether a segment runs `adb`, `xcrun`, `emulator` (or another emulator binary: `emulator-headless`, `qemu-system-...`), `maestro`, `mitmproxy`, `mitmdump` or `mitmweb` (by its
     program, or the image of a container)."""
-    return (p.name in DEV_TOOLS or p.image in DEV_TOOLS or p.dev_name
+    return (p.name in DEV_TOOLS or p.image in DEV_TOOLS or p.dev_name or p.script_tool in DEV_TOOLS
             or (p.name is not None and _EMULATOR_PROGRAM_RE.fullmatch(p.name) is not None))
 
 

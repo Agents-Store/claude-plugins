@@ -582,7 +582,7 @@ class DynamicSecurityDocs(unittest.TestCase):                            # plan 
 
     def test_the_guard_skill_describes_the_hook_and_the_class_rule_as_they_are_now(self):
         text = flat(PLUGIN / "skills/qa-guard/SKILL.md")
-        for needle in ("256 KiB", "decoded", "no exemption for the importers", "five importers", "exact path"):
+        for needle in ("256 KiB", "decoded", "no exemption for the importers", "ten importers", "exact path"):
             self.has(text, needle)
         self.assertNotIn("fixed in", text)
 
