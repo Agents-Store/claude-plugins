@@ -4,7 +4,7 @@ A stdio MCP server, a CLI, a completion probe and a fuzz harness are the project
 no capability, no new privilege, limits on processes, CPUs (at most 4) and memory (at most 8 GB), the run's label, a private memory folder as `HOME`,
 `--network none` by default and the project mounted read-only. Nothing goes through a shell: `run` is an argument list, and a `command` that replaces it
 is held to the same rule as `run` (no command string handed to a shell or an interpreter). The program is the image of the Compose service that the
-sandbox started (`service_image`) or a `binary` of the project that is mounted read-only into the plain `debian-slim`.
+sandbox started (`service_image`) or a `binary` of the project that is copied into the run's own folder and mounted read-only into the plain `debian-slim`.
 
 `argv` builds the command and runs nothing. `start` runs it detached for a bridge (`qa-<run>-mcp`: `mcp-proxy` inside the target's namespace, which the
 Node tools of `provision.node_argv` then join by name). `cleanup` removes a run's target and Node tool containers by label, never by prune.
@@ -18,6 +18,7 @@ sys.dont_write_bytecode = True
 
 import os
 import re
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Mapping, Optional, Sequence
@@ -51,6 +52,9 @@ DEFAULT_MEMORY = provision.DEFAULT_MEMORY
 MAX_COMMAND_WORDS = 96                # a `command` may carry the whole `run` behind a bridge's own words, so it is longer than `run` may be
 MAX_WORD = 1024
 START_TIMEOUT = 120.0
+BIN_STORE = "targets"                 # runs/<run>/targets/<name>/: the run-owned copy of a binary target (0700), outside the project
+MAX_BINARY_BYTES = 512 * 1024 ** 2
+COPY_CHUNK = 1024 * 1024
 
 _ROLE_RE = re.compile(r"[a-z][a-z0-9-]{0,30}", re.ASCII)
 _RESERVED_ROLES = frozenset(("fwd", "egress", "mobsf", "tgrelay"))      # containers that other modules name and find by name
@@ -254,29 +258,107 @@ def _check_entrypoint(value: object) -> str:
 
 
 def _scratch_mount(root: Path, run_id: str, scratch: Path) -> Mount:
-    """`runs/<run>/<surface>[/...]` of this project, read-write at `/scratch`: a real folder (no link on the way) that exists, below the run's folder
-    and one of its surfaces, so the target never sees the run's other files (`env.json`, the reports, the ledger)."""
-    base = os.path.abspath(str(paths.run_dir(root, run_id)))
-    given = os.path.abspath(os.fspath(scratch))
-    if os.path.realpath(given) != given or os.path.realpath(base) != base:
-        raise ValueError("a scratch folder is a real folder: no link on the way")
-    relative = os.path.relpath(given, base).split(os.sep)
-    if relative[0] == os.pardir or relative[0] not in paths.SURFACES:
-        raise ValueError("a scratch folder is runs/<run>/<surface>/... of this run (a surface: %s)" % ", ".join(paths.SURFACES))
-    if not os.path.isdir(given):
-        raise ValueError("the scratch folder does not exist: make it first")
-    return Mount(Path(given), SCRATCH_DIR, "rw")
+    """`runs/<run>/<surface>[/...]` of this project, read-write at `/scratch`: a real folder (no `..`, no link on the way) that exists, below the run's folder
+    and one of its surfaces (`provision.run_folder`), so the target never sees the run's other files (`env.json`, the reports, the ledger)."""
+    return Mount(Path(provision.run_folder(root, run_id, scratch, allow_surface=True)), SCRATCH_DIR, "rw")
 
 
-def _tool_mounts(mounts: Sequence[Mount]) -> List[Mount]:
+def _tool_mounts(mounts: Sequence[Mount], lock: dict) -> List[Mount]:
+    """Read-only `/opt/<name>` mounts of what the provisioner installed at the pin and nothing else (`provision.check_tool_mount`)."""
     found: List[Mount] = []
     for mount in mounts:
         if not isinstance(mount, Mount) or mount.mode != "ro" or _TOOL_MOUNT_RE.fullmatch(mount.dst) is None:
             raise ValueError("a tool mount is a read-only Mount at /opt/<name>")
+        provision.check_tool_mount(mount, lock)
         if any(mount.dst == other.dst for other in found):
             raise ValueError("two tool mounts at %s" % mount.dst)
         found.append(mount)
     return found
+
+
+def _private_dir(path: Path) -> None:
+    """A folder of the run that only the caller may enter (0700): made if missing; one that is a link, not a folder or someone else's is ValueError."""
+    try:
+        info = os.lstat(os.fspath(path))
+    except FileNotFoundError:
+        os.mkdir(os.fspath(path), 0o700)
+        info = os.lstat(os.fspath(path))
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise ValueError("%s is not a folder of this user" % plain_text(path.name, 64))
+    os.chmod(os.fspath(path), 0o700)
+
+
+def _open_inside(root: Path, binary: str) -> int:
+    """A read-only descriptor of the project file `binary`, opened one part at a time with O_NOFOLLOW from a descriptor of the folder before it, so a link
+    swapped in after the scope check, anywhere on the way, is refused when it is opened and not followed. The file must be a regular one."""
+    parts = binary.split("/")
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        fd = os.open(os.fspath(root), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        raise ValueError("the project cannot be opened (%s)" % exc.strerror) from None
+    try:
+        for part in parts[:-1]:
+            nxt = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        final = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=fd)
+    except OSError as exc:
+        raise ValueError("the binary cannot be opened: a link on the way, or it is gone (%s)" % exc.strerror) from None
+    finally:
+        os.close(fd)
+    if not stat.S_ISREG(os.fstat(final).st_mode):
+        os.close(final)
+        raise ValueError("the binary is not a regular file")
+    return final
+
+
+def binary_copy_path(root: Path, run_id: str, launch: "Launch") -> Path:
+    """Where the run-owned copy of a binary target lives: `runs/<run>/targets/<name>/<file name>`, never inside the project."""
+    return paths.run_dir(Path(root), run_id) / BIN_STORE / launch.name / (launch.binary or "").rsplit("/", 1)[-1]
+
+
+def copy_binary(root: Path, run_id: str, launch: "Launch") -> Path:
+    """Copy the `binary` of a launch into the run's own 0700 folder (`binary_copy_path`) and return the copy, which is what a container mounts: the project path
+    is followed at mount time by Docker, the copy is not. The source is opened with O_NOFOLLOW (`_open_inside`), `fstat` says it is a regular file of at most
+    `MAX_BINARY_BYTES`, and its bytes are streamed to a private temporary file that replaces the copy atomically (a container that has the old copy mounted
+    keeps it). The copy is 0755 when the source has an executable bit, else 0644: the container user is not the caller, and the 0700 folder keeps others out."""
+    dest = binary_copy_path(root, run_id, launch)
+    run = paths.run_dir(Path(root), run_id)
+    if not os.path.isdir(os.fspath(run)) or os.path.islink(os.fspath(run)):
+        raise ValueError("the run has no folder")
+    folder = dest.parent
+    _private_dir(folder.parent)
+    _private_dir(folder)
+    source = _open_inside(Path(root), launch.binary or "")
+    try:
+        info = os.fstat(source)
+        if info.st_size > MAX_BINARY_BYTES:
+            raise ValueError("the binary is larger than %d MiB" % (MAX_BINARY_BYTES >> 20))
+        tmp = folder / (".copy-" + os.urandom(6).hex())
+        out = os.open(os.fspath(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            copied = 0
+            while True:
+                block = os.read(source, COPY_CHUNK)
+                if not block:
+                    break
+                copied += len(block)
+                if copied > MAX_BINARY_BYTES:
+                    raise ValueError("the binary is larger than %d MiB" % (MAX_BINARY_BYTES >> 20))
+                view = memoryview(block)
+                while view:
+                    view = view[os.write(out, view):]
+            os.fchmod(out, 0o755 if info.st_mode & 0o111 else 0o644)
+        except BaseException:
+            os.close(out)
+            os.unlink(os.fspath(tmp))
+            raise
+        os.close(out)
+        os.replace(os.fspath(tmp), os.fspath(dest))
+    finally:
+        os.close(source)
+    return dest
 
 
 def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, lock: dict, name: str, network: str = "none",
@@ -289,9 +371,10 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
     - the container: `--rm --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 512`, `--cpus` (default 2, at most 4) and `--memory`
       (default 4g, at most 8g; swap equal), the run's label, a memory folder for `/tmp` and one owned by the user for `HOME`, the project read-only at
       `/project` with an empty folder over the guard's state folder (`.deep-qa`) inside it, `-i` only when `interactive`, `-t` only when `pty`, `-d` when `detach`.
+      The container never runs as uid or gid 0 (`provision.unprivileged_user`: an explicit numeric `uid:gid` or the caller's ids, else `FALLBACK_USER`).
       Nothing else is ever added: no host or other network, privilege, device, volume source outside the folders named below, docker socket or capability.
     - `name` is `qa-<run>-<role>` of this run (`name()`), `network` `none` or `container:qa-<run>-fwd` or `-mcp` of this run. `args` follow the command.
-    - the program: with a `service`, its image (`image`, the id `service_image` read: required); with a `binary`, the pinned `debian-slim`, the file mounted
+    - the program: with a `service`, its image (`image`, the id `service_image` read: required); with a `binary`, the pinned `debian-slim`, the run's copy of the file (`copy_binary`, opened with O_NOFOLLOW; never the project path) mounted
       read-only at `/qa/bin/<its name>` (first on PATH) and the working folder `/project`. `command` replaces `launch.run` (PF-9); `entrypoint` defaults to
       the first word of the command, so an image's own ENTRYPOINT never wraps it, and with an explicit one every word of the command is an argument.
       Every command is held to the rule of `run`: no command string handed to a shell or an interpreter. The words pass through unchanged, empty ones too.
@@ -309,7 +392,7 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
     memory_text = memory if memory is not None else DEFAULT_MEMORY
     provision._memory_bytes(memory_text)
     cpus_text = provision._check_cpus(cpus if cpus is not None else DEFAULT_CPUS)
-    user_text = provision._check_user(user if user is not None else "%d:%d" % (os.getuid(), os.getgid()))
+    user_text = provision.unprivileged_user(user)
     if workdir is not None and (not isinstance(workdir, str) or provision._CONTAINER_PATH_RE.fullmatch(workdir) is None or workdir == "/"):
         raise ValueError("a workdir is an absolute container path")
     try:
@@ -329,6 +412,7 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
         explicit, full = _check_entrypoint(full[0]), full[1:]
     mounts: List[Mount] = [Mount(root.resolve(), PROJECT_DIR, "ro")]
     fixed = dict(env or {})
+    copying = False
     if launch.binary is not None:
         if image is not None:
             raise ValueError("a binary target runs in the pinned debian-slim: no image is given")
@@ -338,7 +422,8 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
         file_name = launch.binary.rsplit("/", 1)[-1]
         if _BIN_NAME_RE.fullmatch(file_name) is None:
             raise ValueError("the file name of the binary is letters, digits and ._- only")
-        mounts.append(Mount(root.resolve() / launch.binary, "%s/%s" % (BIN_DIR, file_name), "ro"))
+        mounts.append(Mount(binary_copy_path(root, run_id, launch), "%s/%s" % (BIN_DIR, file_name), "ro"))      # the run's own copy, never the project path
+        copying = True
         if "PATH" in fixed:
             raise ValueError("PATH is set by the runner for a binary target")
         fixed["PATH"] = "%s:%s" % (BIN_DIR, SEARCH_PATH)
@@ -348,10 +433,10 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
         if not isinstance(image, str) or _IMAGE_ID_RE.fullmatch(image) is None:
             raise ValueError("a service target needs the image id that service_image read (sha256:<64 hex>)")
         ref = image
-    if scratch is not None:
-        mounts.append(_scratch_mount(root, run_id, Path(scratch)))
-    run_tools = _tool_mounts(tool_mounts)
-    mounts += run_tools
+    scratch_mount = _scratch_mount(root, run_id, Path(scratch)) if scratch is not None else None
+    if scratch_mount is not None:
+        mounts.append(scratch_mount)
+    mounts += _tool_mounts(tool_mounts, lock)
     if len({m.dst for m in mounts}) != len(mounts):
         raise ValueError("two mounts at one path")
     mount_args: List[str] = []
@@ -384,7 +469,13 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
         out.append("-i")
     if pty:
         out.append("-t")
-    return out + ["--entrypoint=%s" % explicit, ref] + full
+    command_line = out + ["--entrypoint=%s" % explicit, ref] + full
+    # side effects, only once the whole command is accepted: the run's copy of the binary, and the scratch folder handed to the container user
+    if copying:
+        copy_binary(root, run_id, launch)
+    if scratch_mount is not None:
+        provision.hand_over(str(scratch_mount.src), user_text)
+    return command_line
 
 
 # ---------------------------------------------------------------- start and clean up

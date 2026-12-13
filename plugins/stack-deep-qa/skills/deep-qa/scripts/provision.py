@@ -74,6 +74,9 @@ NODE_RUNTIME = "node"                 # the lock entry of the pinned Node
 NODE_HOME = "/qa/home"                # the private memory folder that is a Node tool's HOME and working folder
 OPT_DIR = "/" "opt"                   # where the pinned node and the npm folders are mounted (a literal path with a segment reads as a deployment path to the gate)
 NODE_CPUS, NODE_MEMORY = "2", "2g"
+FALLBACK_UID = 65534                  # the one fixed non-root id a target or Node tool container runs as when the caller is root (the conventional `nobody`)
+FALLBACK_USER = "%d:%d" % (FALLBACK_UID, FALLBACK_UID)
+MAX_ID = 4294967294
 NODE_TELEMETRY_OFF = {                # what the npm client and the update notifier would otherwise do on a start (the tools themselves document no switch)
     "NO_UPDATE_NOTIFIER": "1",
     "NPM_CONFIG_UPDATE_NOTIFIER": "false",
@@ -113,6 +116,7 @@ _VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*", re.ASCII)
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}", re.ASCII)
 _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _ENV_NAME_RE = re.compile(r"[A-Z_][A-Z0-9_]*", re.ASCII)
+_UNPRIVILEGED_USER_RE = re.compile(r"([1-9][0-9]{0,9}):([1-9][0-9]{0,9})", re.ASCII)
 _ENV_VALUE_RE = re.compile(r"[A-Za-z0-9._/:@%+,=-]{0,256}", re.ASCII)      # a fixed value: printable, no quote, space, `$`, backtick, `;`, `&`, `|`, `<`, `>`, `\\` or bracket
 _SECRET_NAME_PARTS = frozenset(("TOKEN", "SECRET", "PASSWORD", "PASSWD", "KEY", "APIKEY", "CREDENTIAL", "CREDENTIALS", "PRIVATE"))
 _CONTAINER_PATH_RE = re.compile(r"/[A-Za-z0-9._/-]*", re.ASCII)
@@ -723,6 +727,24 @@ def _check_user(value: object) -> str:
     return value  # type: ignore[return-value]
 
 
+def default_user() -> str:
+    """`uid:gid` of the caller when neither is 0, else `FALLBACK_USER`: a target or Node tool container never runs as root, even when the session does."""
+    uid, gid = os.getuid(), os.getgid()
+    return "%d:%d" % (uid, gid) if uid != 0 and gid != 0 else FALLBACK_USER
+
+
+def unprivileged_user(value: Optional[str] = None) -> str:
+    """The container user of a target or a Node tool: `default_user()` for None, else an explicit numeric `uid:gid` with both parts above 0 and at most
+    `MAX_ID`. `0`, `0:0`, `root`, `x:0`, a bare uid (Docker would take the group from the image, which may be 0) and a name (it cannot be told from root
+    without the image) are ValueError."""
+    if value is None:
+        return default_user()
+    found = _UNPRIVILEGED_USER_RE.fullmatch(value) if isinstance(value, str) else None
+    if found is None or int(found.group(1)) > MAX_ID or int(found.group(2)) > MAX_ID:
+        raise ValueError("a target container runs as an explicit numeric uid:gid, neither of them 0: %r" % (value,))
+    return value
+
+
 def _tmpfs_options(user: str, executable: bool = False, size: Optional[str] = None) -> str:
     """The options of a tmpfs that the container user must write. On Docker 29 a tmpfs mounted over an image folder keeps
     that folder's owner and mode (root, 0755 for many folders), so the folder is made the user's: `uid` and `gid` of a numeric
@@ -854,8 +876,9 @@ def _check_mount(mount: Mount) -> str:
         for system in _SYSTEM_PATHS:
             if candidate == system or candidate.startswith(system + "/"):
                 raise ValueError("%s is a system folder and is never mounted" % system)
-    if not _CONTAINER_PATH_RE.fullmatch(mount.dst) or ":" in mount.dst:
-        raise ValueError("a mount target is an absolute container path")
+    if (not isinstance(mount.dst, str) or not _CONTAINER_PATH_RE.fullmatch(mount.dst) or ":" in mount.dst or mount.dst == "/"
+            or "//" in mount.dst or os.path.normpath(mount.dst) != mount.dst):
+        raise ValueError("a mount target is a normal absolute container path other than /")
     return "%s:%s:%s" % (src, mount.dst, mount.mode)
 
 
@@ -1093,33 +1116,101 @@ def node_mounts(lock: dict, environ: Mapping[str, str], tools: Sequence[str]) ->
     return found
 
 
+def check_tool_mount(mount: Mount, lock: dict) -> None:
+    """ValueError unless `mount` is what `node_mounts` produces for the pinned `node` or a Node tool: read-only at `/opt/<name>`, its source a real path (no
+    link on the way) laid out as the provisioner lays it out, `<tools>/<name>/<pinned version>` for an npm folder or its unpacked folder `<asset path>` for Node,
+    with the install marker (`.installed.json`: this name, this version) beside it. `/etc`, a home folder, a socket, a folder of another tool and a copy
+    of a tool made elsewhere are all refused: only what the provisioner installed at the pin is mounted into a target's container."""
+    name = mount.dst.rsplit("/", 1)[-1] if isinstance(mount.dst, str) else ""
+    if not isinstance(mount, Mount) or mount.mode != "ro" or mount.dst != OPT_DIR + "/" + name or (name != NODE_RUNTIME and name not in NODE_TOOLS):
+        raise ValueError("a tool mount is a read-only mount of the pinned node or of a Node tool at /opt/<name>")
+    entry = _entry(name, lock)
+    source = os.path.abspath(os.fspath(mount.src))
+    if os.path.realpath(source) != source:
+        raise ValueError("a tool mount's source is a real path: no link on the way")
+    here = Path(source)
+    candidates = [here]
+    if name == NODE_RUNTIME:
+        candidates = [here.parent]
+        try:
+            if here.name != _safe_relative(_asset(name, entry)["path"]):
+                raise ValueError("the pinned node's folder is %s" % _asset(name, entry)["path"])
+        except (NotInstalled, IntegrityError, KeyError):
+            raise ValueError("no pinned node for this machine") from None
+    for folder in candidates:
+        marker = _read_marker(folder)
+        if (marker is not None and marker.get("name") == name and marker.get("version") == entry["version"]
+                and folder.name == entry["version"] and folder.parent.name == name and folder.is_dir()):
+            return
+    raise ValueError("a tool mount's source is not an install of the pinned %s (no install marker at its place)" % name)
+
+
+def run_folder(root: Path, run_id: str, folder: Path, *, allow_surface: bool) -> str:
+    """The absolute path of `folder` when it is a real folder (no `..` and no link on the way) that exists below `runs/<run>/<surface>/` of this project:
+    the surface folder itself too with `allow_surface`, else only a folder inside it. ValueError otherwise: a target sees nothing else of the run."""
+    base = os.path.abspath(str(paths.run_dir(root, run_id)))
+    raw = os.fspath(folder)
+    if ".." in raw.split(os.sep):
+        raise ValueError("a run folder has no `..` in it")
+    given = os.path.abspath(raw)
+    if os.path.realpath(given) != given or os.path.realpath(base) != base:
+        raise ValueError("a run folder is a real folder: no link on the way")
+    relative = os.path.relpath(given, base).split(os.sep)
+    if relative[0] == os.pardir or relative[0] not in paths.SURFACES or (len(relative) == 1 and not allow_surface):
+        raise ValueError("a run folder is %s of this run (a surface: %s)" % ("runs/<run>/<surface>/..." if allow_surface else "inside runs/<run>/<surface>/",
+                                                                              ", ".join(paths.SURFACES)))
+    if not os.path.isdir(given):
+        raise ValueError("the folder does not exist: make it first")
+    return given
+
+
+def hand_over(folder: str, user: str) -> None:
+    """Make `folder` (one folder, not its content) belong to the container user `uid:gid` when the caller is root: a container that never runs as root
+    could not write a folder that root made. A caller that is not root made the folder and is the default user already; nothing is changed then."""
+    if os.geteuid() == 0:
+        uid, gid = (int(part) for part in user.split(":"))
+        os.chown(folder, uid, gid)
+
+
 def node_argv(tool: str, args: Sequence[str], *, lock: dict, environ: Mapping[str, str], network: str, name: str,
               env_names: Sequence[str] = (), env: Optional[Mapping[str, str]] = None, mounts: Sequence[Mount] = (),
-              workdir: Optional[str] = None) -> List[str]:
+              workdir: Optional[str] = None, root: Optional[Path] = None, user: Optional[str] = None) -> List[str]:
     """The `docker run` command of a Node tool: the `debian-slim` image, `node_mounts` of that tool, a private memory folder as HOME and working
     folder, and the command `<node> /opt/<tool>/<script> ARGS`, where the script is the one `node_script` reads (`node_modules/.bin/<bin>`),
     so the guard reads the command as the tool. `name` is `qa-<run>-node-<tool>` (`node_name`) and the container carries that run's label. `network`
     is `none`, the forwarder's namespace or `container:qa-<run>-mcp` of the same run (`_check_network` keys the last on the name). `env` and
     `env_names` as in `docker_argv`; the npm client's own switches (`NODE_TELEMETRY_OFF`) are always set and cannot be overridden. `mounts` are extra
-    folders (a results folder), never under `/opt/<name>`, `/tmp` or the home folder. 2 CPUs and 2 GB."""
+    folders (a results folder), each a folder inside `runs/<run>/<surface>/` of the project `root` (`run_folder`: no `..`, no link, not the surface folder
+    itself), never at `/`, under `/opt/<name>`, `/tmp` or the home folder; `root` is required with them. The container never runs as uid or gid 0
+    (`unprivileged_user`: the caller's own ids, or `FALLBACK_USER` when the caller is root). 2 CPUs and 2 GB."""
     named = _NODE_NAME_RE.fullmatch(name) if isinstance(name, str) else None
     if named is None or named.group(2) != tool:
         raise ValueError("a Node tool container is named qa-<run id>-node-%s, not %r" % (tool, name))
     script = node_script(tool, lock)
     run_mounts = node_mounts(lock, environ, [tool])
+    user_text = unprivileged_user(user)
+    extra: List[Mount] = []
     for mount in mounts:
         dst = mount.dst if isinstance(mount, Mount) else ""
-        if any(dst == base or dst.startswith(base + "/") for base in (OPT_DIR, "/tmp", NODE_HOME)) or any(dst == m.dst for m in run_mounts):
-            raise ValueError("an extra mount of a Node tool is not under %s, /tmp or %s: %r" % (OPT_DIR, NODE_HOME, dst))
+        if dst == "/" or any(dst == base or dst.startswith(base + "/") for base in (OPT_DIR, "/tmp", NODE_HOME)) or any(dst == m.dst for m in run_mounts + extra):
+            raise ValueError("an extra mount of a Node tool is not at /, under %s, /tmp or %s: %r" % (OPT_DIR, NODE_HOME, dst))
+        if root is None or mount.mode not in ("ro", "rw"):
+            raise ValueError("an extra mount needs the project root and a mode of ro or rw")
+        folder = run_folder(Path(root), named.group(1), mount.src, allow_surface=False)
+        extra.append(Mount(Path(folder), dst, mount.mode))
     fixed = dict(env or {})
     for key in NODE_TELEMETRY_OFF:
         if key in fixed:
             raise ValueError("%s is set by the runner" % key)
     fixed.update(NODE_TELEMETRY_OFF)
-    return docker_argv(NODE_IMAGE, ["%s/%s/bin/%s" % (OPT_DIR, NODE_RUNTIME, NODE_RUNTIME), "%s/%s/%s" % (OPT_DIR, tool, script)] + [str(a) for a in args],
-                       lock=lock, network=network, mounts=run_mounts + list(mounts), env_names=env_names, env=fixed,
+    command = docker_argv(NODE_IMAGE, ["%s/%s/bin/%s" % (OPT_DIR, NODE_RUNTIME, NODE_RUNTIME), "%s/%s/%s" % (OPT_DIR, tool, script)] + [str(a) for a in args],
+                       lock=lock, network=network, mounts=run_mounts + extra, env_names=env_names, env=fixed, user=user_text,
                        workdir=workdir if workdir is not None else NODE_HOME, labels={RUN_LABEL: named.group(1), TOOL_LABEL: "node-" + tool},
                        name=name, memory=NODE_MEMORY, cpus=NODE_CPUS, home=NODE_HOME)
+    for mount in extra:             # only once the whole command is accepted
+        if mount.mode == "rw":
+            hand_over(str(mount.src), user_text)
+    return command
 
 
 # ---------------------------------------------------------------- patchable seams

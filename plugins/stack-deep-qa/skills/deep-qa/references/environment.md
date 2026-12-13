@@ -280,16 +280,16 @@ An MCP server or a CLI under test is the project's own code, so it runs only thr
 `docker run` with `--rm --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 512`, at most 4 CPUs and 8 GB (default 2 and 4 GB),
 the run's label (`deep-qa.run`, `deep-qa.tool=target`), a memory folder for `/tmp` and one owned by the user for `HOME`, `--network none` by default
 (`container:qa-<run>-fwd` and `container:qa-<run>-mcp` of its own run are the only others), the project read-only at `/project` with an empty
-folder over `.deep-qa` inside it, `-i` only for a stdio session and `-t` only for a terminal. Nothing goes through a shell. The program is the image
+folder over `.deep-qa` inside it, never uid or gid 0 (an explicit numeric `uid:gid`, else the caller's ids, else the fixed id 65534:65534; the `HOME` folder and a read-write `scratch` belong to that id, the scratch handed over only when the caller is root), `-i` only for a stdio session and `-t` only for a terminal. Nothing goes through a shell. The program is the image
 of the Compose service that `sandbox.py up` started (`service_image` reads the id of its run-labelled container) or, for a `binary`, a file of the
-project mounted read-only at `/qa/bin/<name>` into the pinned `debian-slim` (`launch_of` checks the file itself: a link on the way or a missing file
+project: it is copied (opened with `O_NOFOLLOW`, regular files only) into the run's own 0700 folder `runs/<run>/targets/<name>/` and that copy is mounted read-only at `/qa/bin/<name>` into the pinned `debian-slim`, so a swap of the project file after the check changes nothing (`launch_of` checks the file itself: a link on the way or a missing file
 is refused at launch). `command` replaces `run`, `entrypoint` defaults to its first word, `scratch` (`runs/<run>/<surface>/...`) is the one
 read-write folder, `env` holds non-secret fixed values and `env_names` the names of secrets. A `command` is held to the rule of `run`: no
 command string handed to a shell or an interpreter.
 
 `start` runs a target detached as `qa-<run>-mcp` (`name(run, role)` builds such names). It is the bridge: `node` and `mcp-proxy` mounted
-read-only (`provision.node_mounts`) wrap a stdio server, and the Node tools of `provision.node_argv` (Inspector, conformance, `mcp-proxy`; a
-`debian-slim` container named `qa-<run>-node-<tool>`, with the pinned node and `/opt/<tool>/node_modules/...` mounted read-only) join its namespace by name. No
+read-only (`provision.node_mounts`; a tool mount is accepted only when it is an install of the provisioner at the pin, marker included) wrap a stdio server, and the Node tools of `provision.node_argv` (Inspector, conformance, `mcp-proxy`; a
+`debian-slim` container named `qa-<run>-node-<tool>`, with the pinned node and `/opt/<tool>/node_modules/...` mounted read-only; extra mounts are folders inside `runs/<run>/<surface>/`) join its namespace by name. No
 other container may: the check keys on the name, because the CATS scanner runs in the same image. `down` removes target and Node tool containers
 with the other tool containers, by label, one id at a time; `target_run.cleanup` does the same for those two kinds alone.
 

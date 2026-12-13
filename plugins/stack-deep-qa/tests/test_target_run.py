@@ -3,10 +3,14 @@
 No test starts Docker: the `RUNNER` seam and small fakes answer, and the commands are read as argument lists."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
 import re
+import shutil
+import socket
+import stat
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -83,6 +87,10 @@ class Fixtures(unittest.TestCase):
         self.lock = fixture_lock()
         self.binary = target_run.Launch(name="shopctl", run=("shopctl", "--json", ""), binary="dist/shopctl")
         self.service = target_run.Launch(name="shop-mcp", run=("node", "server.js"), transport="stdio", service="shop")
+        self.chowned = []                                                                 # the seam: no test changes the owner of a real folder
+        patch = mock.patch.object(provision.os, "chown", lambda path, uid, gid: self.chowned.append((str(path), uid, gid)))
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def bin_argv(self, **kw):
         kw.setdefault("name", target_run.name(RUN, "cli"))
@@ -109,7 +117,8 @@ class Hardening(Fixtures):
         self.assertLessEqual(provision._memory_bytes(flag(argv, "--memory")), 8 * 1024 ** 3)
         self.assertIn("deep-qa.run=" + RUN, argv)
         self.assertIn("deep-qa.tool=target", argv)
-        self.assertEqual(flag(argv, "--user"), "%d:%d" % (os.getuid(), os.getgid()))
+        self.assertEqual(flag(argv, "--user"), provision.default_user())
+        self.assertNotIn(flag(argv, "--user").split(":")[0], ("0", "root"))
         self.assertIn("DO_NOT_TRACK=1", argv)
         for banned in FORBIDDEN_FLAGS:
             self.assertFalse([a for a in argv if a == banned or a.startswith(banned + "=")], banned)
@@ -135,7 +144,7 @@ class Hardening(Fixtures):
         tmpfs = {a.split(":", 1)[0]: a.split(":", 1)[1] for i, a in enumerate(argv) if i and argv[i - 1] == "--tmpfs"}
         self.assertEqual(sorted(tmpfs), ["/project/.deep-qa", "/qa/home", "/tmp"])
         self.assertIn("noexec", tmpfs["/tmp"])
-        self.assertIn("uid=%d,gid=%d" % (os.getuid(), os.getgid()), tmpfs["/qa/home"])       # owned by the container user
+        self.assertIn("uid=%s,gid=%s" % tuple(provision.default_user().split(":")), tmpfs["/qa/home"])       # owned by the container user
         self.assertIn("noexec", tmpfs["/qa/home"])
         self.assertIn("HOME=/qa/home", argv)
         self.assertEqual(tmpfs["/project/.deep-qa"], "ro,noexec,nosuid,size=1m")            # the guard's state is never visible to the target
@@ -162,7 +171,8 @@ class Hardening(Fixtures):
         argv = self.bin_argv()
         self.assertEqual(argv[image_index(argv)], provision.image_ref("debian-slim", self.lock))
         mounts = [argv[i + 1] for i, a in enumerate(argv) if a == "-v"]
-        self.assertEqual(mounts, ["%s:/project:ro" % self.root.resolve(), "%s:/qa/bin/shopctl:ro" % (self.root.resolve() / "dist/shopctl")])
+        copy = target_run.binary_copy_path(self.root, RUN, self.binary)
+        self.assertEqual(mounts, ["%s:/project:ro" % self.root.resolve(), "%s:/qa/bin/shopctl:ro" % copy])         # the run's copy, never the project path
         self.assertEqual(flag(argv, "--workdir"), "/project")
         self.assertIn("PATH=/qa/bin:/usr" "/local/sbin:/usr/local/bin:/usr" "/sbin:/usr/bin:/sbin:/bin", argv)
         self.assertIn("--entrypoint=shopctl", argv)
@@ -510,11 +520,12 @@ class Bridge(Fixtures):
         self.assertIn("NODE_ENV_X=1", provision.node_argv("inspector", [], lock=self.lock, environ=self.tools_env, network="none", name=name,
                                                           env={"NODE_ENV_X": "1"}, env_names=["MCP_TOKEN_NAME"]))
         for kw in (dict(env={"NO_UPDATE_NOTIFIER": "0"}), dict(env={"HOME": "/x"}), dict(env={"MY_TOKEN": "x"}), dict(mounts=[Mount(Path("/tmp"), "/" "opt/x", "ro")]),
-                   dict(mounts=[Mount(Path("/tmp"), "/qa/home/x", "rw")]), dict(env_names=["HOME"])):
+                   dict(mounts=[Mount(Path("/tmp"), "/qa/home/x", "rw")], root=self.root), dict(env_names=["HOME"])):
             with self.assertRaises(ValueError, msg=kw):
                 provision.node_argv("inspector", [], lock=self.lock, environ=self.tools_env, network="none", name=name, **kw)
+        (self.root / ".deep-qa/runs" / RUN / "mcp" / "out").mkdir()
         with_results = provision.node_argv("conformance", [], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, "conformance"),
-                                           mounts=[Mount(self.root / ".deep-qa/runs" / RUN / "mcp", "/results", "rw")])
+                                           root=self.root, mounts=[Mount(self.root / ".deep-qa/runs" / RUN / "mcp" / "out", "/results", "rw")])
         self.assertTrue(any(a.endswith(":/results:rw") for a in with_results))
 
     def test_node_containers_are_named_for_their_tool_and_run(self):                   # PF-25
@@ -651,6 +662,278 @@ class LaunchOf(Fixtures):
         self.assertEqual((cli.run, cli.binary), (("shopctl", "", "--x"), "dist/shopctl"))
         argv = target_run.argv(cli, root=self.root, run_id=RUN, lock=self.lock, name=target_run.name(RUN, "cli"))
         self.assertEqual(argv[image_index(argv):][1:], ["", "--x"])
+
+
+class FixRound1(Fixtures):
+    """Review of task 4: never uid 0, tool mounts only from the provisioner, and a run-owned copy of a binary target."""
+
+    def setUp(self):
+        super().setUp()
+        self.tools_env = install_fake_tools(self, self.lock)
+
+    def faked(self, uid, gid, euid=None):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(os, "getuid", return_value=uid))
+        stack.enter_context(mock.patch.object(os, "getgid", return_value=gid))
+        stack.enter_context(mock.patch.object(os, "geteuid", return_value=uid if euid is None else euid))
+        return stack
+
+    # -- 1. never uid 0 --------------------------------------------------------------------------------------------------------------------
+    def test_an_explicit_root_user_is_refused_in_every_form(self):
+        for user in ("0", "0:0", "root", "root:root", "1000:0", "0:1000", "00:1", "1:00", "1000", "1000:", ":1000", "nobody", "nobody:nogroup", "1000:1000:1",
+                     "-1:5", "+5:5", " 1:1", "1:1 ", "4294967295:1", "99999999999:1", "1:1\n", "", 5, ["1:1"]):
+            with self.assertRaises(ValueError, msg=repr(user)):
+                self.svc_argv(user=user)
+            with self.assertRaises(ValueError, msg=repr(user)):
+                provision.node_argv("inspector", [], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, "inspector"), user=user)
+            with self.assertRaises(ValueError, msg=repr(user)):
+                provision.unprivileged_user(user)
+        argv = self.svc_argv(user="1000:2000")
+        self.assertEqual(flag(argv, "--user"), "1000:2000")
+        self.assertTrue([a for a in argv if a.startswith("/qa/home:") and "uid=1000,gid=2000" in a])
+
+    def test_the_default_user_is_the_callers_ids_or_one_fixed_non_root_id(self):
+        with self.faked(0, 0):
+            self.assertEqual(provision.default_user(), provision.FALLBACK_USER)
+            argv = self.svc_argv()
+            self.assertEqual(flag(argv, "--user"), "65534:65534")
+            home = [argv[i + 1] for i, a in enumerate(argv) if a == "--tmpfs" and argv[i + 1].startswith("/qa/home:")][0]
+            self.assertIn("uid=65534,gid=65534", home)
+            self.assertEqual(flag(self.bin_argv(), "--user"), "65534:65534")
+            node = provision.node_argv("inspector", [], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, "inspector"))
+            self.assertEqual(flag(node, "--user"), "65534:65534")
+            self.assertTrue([a for a in node if a.startswith("/qa/home:") and "uid=65534,gid=65534" in a])
+        with self.faked(1234, 5678):
+            self.assertEqual(provision.default_user(), "1234:5678")
+            argv = self.svc_argv()
+            self.assertEqual(flag(argv, "--user"), "1234:5678")
+            self.assertTrue([a for a in argv if a.startswith("/qa/home:") and "uid=1234,gid=5678" in a])
+            node = provision.node_argv("inspector", [], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, "inspector"))
+            self.assertEqual(flag(node, "--user"), "1234:5678")
+        for uid, gid in ((1234, 0), (0, 5678)):                                            # a non-root user in the root group is still a root group
+            with self.faked(uid, gid):
+                self.assertEqual(flag(self.svc_argv(), "--user"), provision.FALLBACK_USER)
+        self.assertEqual(provision.FALLBACK_USER, "%d:%d" % (provision.FALLBACK_UID, provision.FALLBACK_UID))
+        self.assertGreater(provision.FALLBACK_UID, 0)
+
+    def test_the_scratch_folder_is_handed_to_the_container_user_only_when_the_caller_is_root(self):
+        mine = self.root / ".deep-qa/runs" / RUN / "mcp"
+        with self.faked(0, 0):
+            argv = self.svc_argv(scratch=mine)
+            self.assertEqual(self.chowned, [(str(mine), 65534, 65534)])                  # that one folder, to the fixed id
+            self.assertEqual(flag(argv, "--user"), "65534:65534")
+            self.chowned.clear()
+            self.svc_argv(scratch=mine, user="1000:2000")
+            self.assertEqual(self.chowned, [(str(mine), 1000, 2000)])
+            self.chowned.clear()
+            with self.assertRaises(ValueError):                                          # nothing is changed when the command is refused
+                self.svc_argv(scratch=mine, env={"X": "a b"})
+            with self.assertRaises(ValueError):
+                self.svc_argv(scratch=self.root / ".deep-qa")
+            self.assertEqual(self.chowned, [])
+            self.svc_argv()                                                              # no scratch, nothing to hand over
+            self.assertEqual(self.chowned, [])
+        with self.faked(1234, 5678):
+            self.svc_argv(scratch=mine)
+            self.assertEqual(self.chowned, [])                                           # the caller made it and is the user
+
+    # -- 2. mount sources ---------------------------------------------------------------------------------------------------------------------
+    def test_a_tool_mount_must_be_an_install_of_the_provisioner(self):
+        good = provision.node_mounts(self.lock, self.tools_env, ["inspector"])
+        command = ["/" "opt/node/bin/node", "x.js"]
+        self.svc_argv(tool_mounts=good, command=command)                                 # what node_mounts made is accepted
+        sock_dir = make_project(self, {})
+        sock = sock_dir / "s.sock"
+        server = socket.socket(socket.AF_UNIX)
+        self.addCleanup(server.close)
+        server.bind(str(sock))
+        stray = make_project(self, {"x.js": "1"})
+        copied = make_project(self, {})
+        shutil.copytree(str(good[1].src), str(copied / "inspector"))                     # a copy of a real install, placed elsewhere, marker and all
+        other_tool = provision.node_mounts(self.lock, self.tools_env, ["conformance"])[1].src
+        for src in ("/etc", "/root", "/va" "r/lib/docker", "/proc", "/", str(sock), str(stray), str(copied / "inspector"), str(other_tool), str(good[1].src) + "/node_modules",
+                    str(good[1].src.parent), str(good[0].src.parent / "x"), "/tmp"):
+            for dst in ("/" "opt/node", "/" "opt/inspector"):
+                with self.assertRaises(ValueError, msg=(src, dst)):
+                    self.svc_argv(tool_mounts=[Mount(Path(src), dst, "ro")], command=command)
+        with self.assertRaises(ValueError):                                              # an install laid out for another name
+            self.svc_argv(tool_mounts=[Mount(good[1].src, "/" "opt/node", "ro")], command=command)
+        with self.assertRaises(ValueError):
+            self.svc_argv(tool_mounts=[Mount(good[0].src, "/" "opt/inspector", "ro")], command=command)
+        for dst in ("/", "/" "opt", "/" "opt/evil", "/" "opt/bats"):
+            with self.assertRaises(ValueError, msg=dst):
+                self.svc_argv(tool_mounts=[Mount(good[1].src, dst, "ro")], command=command)
+        shaped = make_project(self, {})
+        (shaped / "inspector").mkdir()
+        os.symlink(str(good[1].src), str(shaped / "inspector" / "1.0.0"))                # laid out like an install, but a link to one
+        with self.assertRaises(ValueError):
+            self.svc_argv(tool_mounts=[Mount(shaped / "inspector" / "1.0.0", "/" "opt/inspector", "ro")], command=command)
+        wrong_parent = make_project(self, {})
+        shutil.copytree(str(good[1].src), str(wrong_parent / "elsewhere" / "1.0.0"))     # a real copy, marker and version folder included, under another name
+        with self.assertRaises(ValueError):
+            self.svc_argv(tool_mounts=[Mount(wrong_parent / "elsewhere" / "1.0.0", "/" "opt/inspector", "ro")], command=command)
+        marker = Path(good[1].src) / provision.MARKER
+        marker.write_text(json.dumps({"name": "inspector", "version": "0.0.1"}))          # an install of another version
+        with self.assertRaises(ValueError):
+            self.svc_argv(tool_mounts=[good[1]], command=command)
+        marker.unlink()
+        with self.assertRaises(ValueError):                                              # no marker
+            self.svc_argv(tool_mounts=[good[1]], command=command)
+
+    def test_extra_mounts_of_a_node_tool_are_subfolders_of_a_surface_folder_of_this_run(self):
+        def argv(mount, **kw):
+            return provision.node_argv("conformance", [], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, "conformance"),
+                                       root=self.root, mounts=[mount], **kw)
+        surface = self.root / ".deep-qa/runs" / RUN / "mcp"
+        (surface / "out").mkdir()
+        (surface / "out" / "deep").mkdir()
+        ok = argv(Mount(surface / "out", "/results", "rw"))
+        self.assertTrue(any(a == "%s:/results:rw" % (surface / "out") for a in ok))
+        self.assertTrue(any(a == "%s:/results/deep:ro" % (surface / "out" / "deep") for a in argv(Mount(surface / "out" / "deep", "/results/deep", "ro"))))
+        os.symlink(str(surface / "out"), str(surface / "alias"))
+        other = self.root / ".deep-qa/runs" / RUN2 / "mcp" / "out"
+        other.mkdir(parents=True)
+        (self.root / ".deep-qa/runs" / RUN / "reports").mkdir()
+        (self.root / ".deep-qa/runs" / RUN / "reports" / "sub").mkdir()
+        for src in (surface, self.root / ".deep-qa/runs" / RUN, self.root / ".deep-qa", self.root, Path("/etc"), Path("/root"), Path("/va" "r/lib/docker"),
+                    Path("/var/run/docker.sock"), surface / "alias", surface / "missing", surface / "out" / ".." / "out", surface / ".." / "mcp" / "out",
+                    other, self.root / ".deep-qa/runs" / RUN / "reports" / "sub", Path("relative/out"), surface / "a:b"):
+            with self.assertRaises(ValueError, msg=str(src)):
+                argv(Mount(src, "/results", "rw"))
+        for dst in ("/", "/" "opt/x", "/tmp", "/tmp/x", "/qa/home", "/qa/home/x", "/results/", "/results/../x", "results", ":/x", "/a:b"):
+            with self.assertRaises(ValueError, msg=dst):
+                argv(Mount(surface / "out", dst, "rw"))
+        with self.assertRaises(ValueError):                                              # without the root nothing can be checked
+            provision.node_argv("conformance", [], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, "conformance"),
+                                mounts=[Mount(surface / "out", "/results", "rw")])
+        with self.assertRaises(ValueError):
+            argv(Mount(surface / "out", "/results", "rwx"))
+        with self.assertRaises(ValueError):                                              # two extra mounts at one path
+            provision.node_argv("conformance", [], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, "conformance"),
+                                root=self.root, mounts=[Mount(surface / "out", "/results", "rw"), Mount(surface / "out" / "deep", "/results", "rw")])
+
+    def test_a_writable_extra_mount_is_handed_to_the_container_user_when_the_caller_is_root(self):
+        surface = self.root / ".deep-qa/runs" / RUN / "mcp"
+        (surface / "out").mkdir()
+        with self.faked(0, 0):
+            provision.node_argv("conformance", [], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, "conformance"),
+                                root=self.root, mounts=[Mount(surface / "out", "/results", "rw")])
+            self.assertEqual(self.chowned, [(str(surface / "out"), 65534, 65534)])
+            self.chowned.clear()
+            provision.node_argv("conformance", [], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, "conformance"),
+                                root=self.root, mounts=[Mount(surface / "out", "/results", "ro")])
+            self.assertEqual(self.chowned, [])
+
+    def test_the_mount_check_never_takes_a_root_or_unnormal_destination(self):
+        for dst in ("/", "//", "/a/", "/a/../b", "/a//b", "/./a", "a", ""):
+            with self.assertRaises(ValueError, msg=dst):
+                provision._check_mount(Mount(Path("/tmp"), dst, "ro"))
+        self.assertEqual(provision._check_mount(Mount(Path("/tmp"), "/a/b", "ro")), "/tmp:/a/b:ro")
+
+    # -- 3. the binary swap window -------------------------------------------------------------------------------------------------------
+    def mounted(self, argv):
+        return [a for a in (argv[i + 1] for i, x in enumerate(argv) if x == "-v") if a.endswith(":/qa/bin/shopctl:ro")][0].split(":")[0]
+
+    def test_the_binary_is_mounted_as_a_run_owned_copy_never_from_the_project(self):
+        argv = self.bin_argv()
+        source = Path(self.mounted(argv))
+        self.assertEqual(source, target_run.binary_copy_path(self.root, RUN, self.binary))
+        self.assertEqual(source, self.root / ".deep-qa/runs" / RUN / "targets" / "shopctl" / "shopctl")
+        self.assertNotEqual(source, self.root.resolve() / "dist/shopctl")
+        self.assertTrue(source.is_file() and not source.is_symlink())
+        self.assertEqual(source.read_text(), (self.root / "dist/shopctl").read_text())
+        self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o755)                     # the executable bit is kept
+        for folder in (source.parent, source.parent.parent):
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+        self.assertEqual([p.name for p in source.parent.iterdir()], ["shopctl"])         # no temporary file is left
+        os.chmod(str(source.parent.parent), 0o755)                                       # a folder of the run that is open to others is closed again
+        self.bin_argv()
+        self.assertEqual(stat.S_IMODE(source.parent.parent.stat().st_mode), 0o700)
+        (self.root / "dist/data.bin").write_text("x")
+        os.chmod(self.root / "dist/data.bin", 0o600)
+        plain = target_run.Launch(name="plainbin", run=("plainbin",), binary="dist/data.bin")
+        copy = Path(self.mounted_of(target_run.argv(plain, root=self.root, run_id=RUN, lock=self.lock, name=target_run.name(RUN, "cli"))))
+        self.assertEqual(stat.S_IMODE(copy.stat().st_mode), 0o644)
+
+    def mounted_of(self, argv):
+        return [a for a in (argv[i + 1] for i, x in enumerate(argv) if x == "-v") if ":/qa/bin/" in a][0].split(":")[0]
+
+    def test_swapping_the_project_file_after_the_copy_changes_nothing_that_is_mounted(self):
+        argv = self.bin_argv()
+        source = Path(self.mounted(argv))
+        held = open(str(source), "rb")                                                   # what a running container has mounted
+        self.addCleanup(held.close)
+        original = held.read()
+        held.seek(0)
+        (self.root / "dist/shopctl").write_text("#!/bin/sh\necho swapped\n")
+        os.unlink(str(self.root / "dist/shopctl"))
+        os.symlink("/etc/passwd", str(self.root / "dist/shopctl"))                      # and then a link, as the swap would do
+        self.assertEqual(source.read_bytes(), original)                                  # the copy, and the mount's source, are as they were
+        self.assertEqual(held.read(), original)
+        held.seek(0)
+        self.assertEqual(self.mounted(argv), str(source))
+        # a later command is refused (the link) and leaves the copy alone
+        with self.assertRaises(ValueError):
+            self.bin_argv()
+        self.assertEqual(source.read_bytes(), original)
+        # a later command for a changed regular file replaces the copy atomically: the old one stays readable to whoever has it open
+        os.unlink(str(self.root / "dist/shopctl"))
+        (self.root / "dist/shopctl").write_text("#!/bin/sh\necho new\n")
+        os.chmod(self.root / "dist/shopctl", 0o755)
+        self.bin_argv()
+        self.assertEqual(source.read_text(), "#!/bin/sh\necho new\n")
+        self.assertEqual(held.read(), original)                                          # the old inode is still what the running container has
+
+    def test_a_link_is_refused_when_the_file_is_opened_even_if_the_scope_check_passed(self):
+        (self.root / "other").write_text("x")
+        os.chmod(self.root / "other", 0o755)
+        real = targets.binary_problem
+
+        def swap_after_the_check(root, binary, must_exist=False):
+            answer = real(root, binary, must_exist=must_exist)                           # the check sees a regular file ...
+            os.unlink(str(self.root / "dist/shopctl"))
+            os.symlink(str(self.root / "other"), str(self.root / "dist/shopctl"))        # ... and the swap comes after it
+            return answer
+        with mock.patch.object(targets, "binary_problem", swap_after_the_check):
+            with self.assertRaises(ValueError) as caught:
+                self.bin_argv()
+        self.assertIn("link", str(caught.exception))
+        self.assertFalse((self.root / ".deep-qa/runs" / RUN / "targets" / "shopctl" / "shopctl").exists())       # nothing was copied
+        # a link anywhere on the way is refused at open too
+        os.unlink(str(self.root / "dist/shopctl"))
+        (self.root / "real").mkdir()
+        (self.root / "real/shopctl").write_text("x")
+        os.symlink(str(self.root / "real"), str(self.root / "via"))
+        with self.assertRaises(ValueError):
+            target_run._open_inside(self.root, "via/shopctl")
+        with self.assertRaises(ValueError):
+            target_run._open_inside(self.root, "dist/nothing")
+        os.mkfifo(str(self.root / "fifo"))
+        with self.assertRaises(ValueError):                                              # not a regular file (and opening it does not block)
+            target_run._open_inside(self.root, "fifo")
+        descriptor = target_run._open_inside(self.root, "real/shopctl")
+        os.close(descriptor)
+
+    def test_a_binary_that_is_too_large_or_a_run_without_a_folder_is_refused_and_leaves_no_copy(self):
+        with mock.patch.object(target_run, "MAX_BINARY_BYTES", 4):
+            with self.assertRaises(ValueError):
+                self.bin_argv()
+        self.assertEqual(list((self.root / ".deep-qa/runs" / RUN / "targets" / "shopctl").iterdir()), [])
+        other = "20261204-101502-cafe"
+        with self.assertRaises(ValueError):
+            target_run.argv(self.binary, root=self.root, run_id=other, lock=self.lock, name=target_run.name(other, "cli"))
+        # a refused command copies nothing
+        shutil.rmtree(str(self.root / ".deep-qa/runs" / RUN / "targets"))
+        with self.assertRaises(ValueError):
+            self.bin_argv(env={"X": "a b"})
+        self.assertFalse((self.root / ".deep-qa/runs" / RUN / "targets").exists())
+        # a folder of the copy that is a link is refused
+        outside = make_project(self, {})
+        os.symlink(str(outside), str(self.root / ".deep-qa/runs" / RUN / "targets"))
+        with self.assertRaises(ValueError):
+            self.bin_argv()
+        self.assertEqual(list(outside.iterdir()), [])
 
 
 class Cleanup(Fixtures):
