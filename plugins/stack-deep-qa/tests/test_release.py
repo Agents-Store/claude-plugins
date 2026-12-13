@@ -21,7 +21,7 @@ class Release(unittest.TestCase):
         plugin = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text())["version"]
         market = [p for p in json.loads((REPO / ".claude-plugin/marketplace.json").read_text())["plugins"]
                   if p["name"] == "stack-deep-qa"][0]["version"]
-        self.assertEqual({plugin, market, report.TOOL_VERSION}, {"0.3.0"})
+        self.assertEqual({plugin, market, report.TOOL_VERSION}, {"0.4.0"})
 
     def test_readme_names_the_ip_literal_redirect(self):                        # Review Focus 1
         text = (PLUGIN / "README.md").read_text(encoding="utf-8")
@@ -117,10 +117,11 @@ class PlanThreeRelease(unittest.TestCase):                                      
         provisioning = " ".join((PLUGIN / "skills/deep-qa/references/provisioning.md").read_text(encoding="utf-8").split())
         self.assertRegex(provisioning, r"TruffleHog, Opengrep and Squid\) run only as downloaded processes or images")
 
-    def test_the_status_says_what_plan_3_built_and_where_it_ran(self):
-        status = README.split("## Status")[1].split("## The three surfaces")[0]
+    def test_the_status_says_what_plan_4_built_and_where_it_ran(self):
+        status = README.split("## Status")[1].split("## The surfaces")[0]
         flat = " ".join(status.split())
-        self.assertIn("Pre-release 0.3.0, plan 3 of 6", flat)
+        self.assertIn("Pre-release 0.4.0, plan 4 of 6", flat)
+        self.assertNotIn("Pre-release 0.3.0", flat)
         self.assertNotIn("0.2.0", flat)
         self.assertNotIn("none has run against a live target yet", flat)
         self.assertNotIn("first job of plan 3", flat)
@@ -128,11 +129,17 @@ class PlanThreeRelease(unittest.TestCase):                                      
         self.assertIn("demo apps", flat)
         for needle in ("ZAP", "Nuclei", "dalfox", "role matrix", "egress proxy"):
             self.assertIn(needle, flat, needle)
+        for needle in ("`mobile-qa`", "`local-kvm`", "`remote-kvm`", "`mac-ssh`", "Namespace macOS", "Scaleway Elastic Metal", "each machine was deleted right after its tests",
+                       "`local-kvm` was not run live", "Scaleway Mac mini lease is covered at unit level only", "Four surface skills"):
+            self.assertIn(needle, flat, needle)
 
     def test_the_plan_table_gives_rented_machines_to_plan_4_and_the_remote_engine_to_plan_6(self):
         rows = {r.split("|")[1].strip(): r for r in README.split("What arrives with which plan:")[1].split("\n\n")[1].splitlines()
                 if r.startswith("| ") and r.split("|")[1].strip().isdigit()}
         self.assertEqual(sorted(rows), ["3", "4", "5", "6"])
+        self.assertTrue(rows["4"].split("|")[2].strip().startswith("Done in this version"))            # plan 4 is delivered
+        for number in ("5", "6"):
+            self.assertNotIn("Done", rows[number], number)                                                 # plans 5 and 6 are still to come
         three = rows["3"].lower()
         self.assertNotIn("rented", three)
         self.assertNotIn("remote docker", three)
@@ -290,3 +297,100 @@ class PlanThreeRelease(unittest.TestCase):                                      
             for name in ("package.json", "package-lock.json", "requirements.txt", "Dockerfile", "app.py"):
                 self.assertTrue((Path(tmp) / name).is_file(), name)
             self.assertEqual(sorted(p.name for p in Path(tmp).rglob("*.fixture")), [])
+
+
+class PlanFourRelease(unittest.TestCase):                                       # Task 18 of plan 4
+    def residual(self):
+        return " ".join(README.split("### Residual risks")[1].split("\n## ")[0].split())
+
+    def test_every_pinned_tool_of_plan_4_has_a_readme_row_with_its_licence_and_a_source_or_a_checklist_line(self):
+        checklist = LEARNINGS.split("manual checklist (tools the refresh does not watch)")[1].split("\n## ")[0].lower()
+        lock = provision.load_lock()["tools"]
+        mobile = ("android-sdk", "android-image-34", "android-build", "temurin-jdk", "node", "maestro", "jadx", "mobsfscan", "mobsf", "mitmproxy")
+        for name in mobile:
+            entry = lock[name]
+            self.assertRegex(README, r"(?m)^\|\s*`%s`\s*\|.*%s" % (re.escape(name), re.escape(entry["license"])), name)
+            if entry["upstream"] is None:
+                self.assertIn("`%s`" % name, checklist, name)                                              # Google's repository XML is not an upstream kind
+            else:
+                up = entry["upstream"]
+                self.assertIn('id = "%s"' % up["id"], TOML, name)
+        for name, source in (("mobsf", "MobSF/Mobile-Security-Framework-MobSF"), ("maestro", "mobile-dev-inc/maestro"), ("jadx", "skylot/jadx"), ("mitmproxy", "mitmproxy"),
+                             ("mobsfscan", "mobsfscan"), ("node", "nodejs/node"), ("temurin-jdk", "adoptium/temurin17-binaries")):
+            self.assertEqual(lock[name]["upstream"]["id"], source, name)
+
+    def test_the_licence_sentences_of_the_mobile_tools(self):
+        self.assertRegex(FLAT_README, r"The Android SDK is not distributed with the plugin")
+        self.assertRegex(README, r"(?m)^\|\s*`android-sdk`.*downloaded from Google's repository on the machine that uses it")
+        self.assertRegex(README, r"(?m)^\|\s*`mobsf`.*GPL-3\.0.*runs only as the pinned container, offline")
+
+    def test_residual_risks_of_the_rented_machines_and_the_mobile_build(self):
+        text = self.residual()
+        for needle in ("The deletion deadline of a Scaleway machine is a timer on this machine", "a reboot of this machine drops it", "the sweep",
+                       "A Namespace instance's deadline is server-side (`--duration` of `nsc create`)", "`ssh -R` exposes the sandbox's ports to the rented host",
+                       "`local-kvm` has no network confinement beyond the allow-list proxy", "runs the project's own `npm ci --ignore-scripts`, Expo prebuild and Gradle scripts",
+                       "The apt packages of a lease are not pinned", "MobSF and mitmproxy telemetry is unverified", "MobSF is GPL-3.0",
+                       "Maestro lists Android API 29, 30, 31, 33 and 34 as supported"):
+            self.assertIn(needle, text, needle)
+
+    def test_residual_risk_a_namespace_mac_gets_the_plugins_own_sshd_entry(self):
+        text = self.residual()
+        for needle in ("enables the rented Mac's own sshd", "appends the lease key to the key file of the rented Mac's login",
+                       "The Namespace gateway allows command channels only and no port forwarding", "The simulator's `ssh -R` reaches the sandbox through that hop"):
+            self.assertIn(needle, text, needle)
+        self.assertIn("Namespace bills per minute; make sure your use fits Apple's macOS licence", text)
+
+    def test_nsc_is_the_users_own_cli(self):
+        requirements = README.split("## Requirements")[1].split("\n## ")[0]
+        flat = " ".join(requirements.split())
+        for needle in ("`nsc`, the Namespace CLI", "the user's own CLI", "does not pin, install or update it"):
+            self.assertIn(needle, flat, needle)
+        self.assertRegex(README, r"(?m)^\| `NSC_TOKEN_FILE` \|")
+        self.assertNotIn("nsc", provision.load_lock()["tools"])                                             # not pinned, so not in the lock
+
+    def test_the_converted_agents_table_names_this_version(self):
+        self.assertIn("(version 0.4.0, no errors)", FLAT_README)
+        self.assertNotIn("(version 0.3.0", FLAT_README)
+
+    PROCESS_PINS = ["subagent-driven", "at most EUR 20", "right after its tests", "Macs for the iOS tests come from Namespace", "Deferred, with the cost if wrong",
+                    "`qa-<run>-pub`, is the only run container", "package id of an app lives", "No new `pip` source kind", "mitmproxy capture runs where the emulator runs",
+                    "are not renumbered", "licence plan", "match Scaleway Apple servers", "named 0600 path", "class cleanup before the create call",
+                    "`monkey_cmd.verdict(signatures)`", "`passed_flows` returns", "hand-written from the SDK shapes", "adds its own `[[upstream.source]]` blocks"]
+
+    def test_learnings_carry_the_plan_4_process_rulings_one_line_each(self):
+        section = LEARNINGS.split("## 2026-12-13 — plan 4: the process rulings")[1].split("\n## ")[0]
+        lines = [line for line in section.splitlines() if line.startswith("- ")]
+        self.assertEqual(len(lines), len(self.PROCESS_PINS))
+        for number, line in enumerate(lines, 1):
+            self.assertTrue(line.endswith("(Q%d)." % number), line[-20:])                                     # numbered in order
+            self.assertLessEqual(len(line), 700, line[:60])
+        for pin in self.PROCESS_PINS:
+            self.assertEqual(len([line for line in lines if pin in line]), 1, pin)
+
+    TASK_PINS = ["replaced the plan's global deny", "allow-list of read-only forms", "whatever its path", "one shared option set from `sshopts.py`",
+                 "lives outside the project, in the state home", "A machine is deleted on every failure path", "The pinned SDK is unzipped, never driven",
+                 "commits that touch only `scripts/scrub_check.py`", "never with the persistent `--disable-analytics`", "Maestro never runs the user's flow folder in place",
+                 "masked on its parsed form", "prints `{\"steps\": [...]}`", "jadx writes into a 2 GiB tmpfs", "reach the host through an alias",
+                 "CA material lives only as long as the run's device", "never re-runs a flow by itself", "--install-sdk-parts", "is the lease kind `namespace-macos`",
+                 "`xcrun simctl bootstatus UDID -b` is `mutate`", "\"denied, or asked about, never waved through\"", "carry the surface of the lease record",
+                 "`lease.py sweep --kind namespace-macos` without `--run` lists every instance"]
+
+    def test_learnings_carry_one_line_per_plan_4_task_ruling_that_changed_behaviour(self):
+        section = LEARNINGS.split("## 2026-12-13 — plan 4: task rulings that changed behaviour")[1].split("\n## ")[0]
+        lines = [line for line in section.splitlines() if line.startswith("- ")]
+        self.assertEqual(len(lines), len(self.TASK_PINS))                                                     # one line each, none extra
+        for pin in self.TASK_PINS:
+            self.assertEqual(len([line for line in lines if pin in line]), 1, pin)
+        for line in lines:
+            self.assertEqual(len([pin for pin in self.TASK_PINS if pin in line]), 1, line[:70])
+            self.assertLessEqual(len(line), 700, line[:70])
+
+    def test_the_plan_4_marketplace_and_manifest_descriptions_list_only_what_exists(self):
+        market = next(p for p in json.loads((REPO / ".claude-plugin/marketplace.json").read_text())["plugins"] if p["name"] == "stack-deep-qa")
+        manifest = json.loads((PLUGIN / ".claude-plugin/plugin.json").read_text())
+        self.assertEqual(market["description"], manifest["description"])
+        for text in (market["description"], manifest["description"]):
+            for needle in ("web", "Android", "API", "security", "iOS", "simulator when a Mac is available, static otherwise"):
+                self.assertIn(needle, text, needle)
+            self.assertIn("MCP servers, CLIs and Telegram bots wait for plan 5", text)
+            self.assertNotIn("any application: web, Android, iOS, APIs, MCP servers", text)                    # the old list named what did not exist yet

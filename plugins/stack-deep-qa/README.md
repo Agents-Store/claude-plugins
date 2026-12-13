@@ -1,12 +1,12 @@
 # stack-deep-qa
 
-Deep autonomous QA and security testing of any application: web, Android, iOS, APIs, MCP servers, CLIs and Telegram bots. Derives user flows from the code and the live interface, runs them as a user would, tests security inside a human-written scope, and leaves plain regression tests behind. Open-source engines; every action above observing is checked, rate-limited and logged by a stdlib guard.
+Deep autonomous QA and security testing of an application: web, Android, APIs and security today, and iOS (simulator when a Mac is available, static otherwise). MCP servers, CLIs and Telegram bots wait for plan 5. Derives user flows from the code and the live interface, runs them as a user would, tests security inside a human-written scope, and leaves plain regression tests behind. Open-source engines; every action above observing is checked, rate-limited and logged by a stdlib guard.
 
 The plugin works the way a careful user and a penetration tester would work together. It reads the project to find its surfaces, drafts a scope that a human reviews and signs, checks what the current machine can test, plans a run per surface, records every finding with its evidence, and writes a report in English or Russian. Everything that touches a target above plain observing goes through one guard script that enforces the scope, a rate limit and an append-only ledger. The plugin is a Stack plugin: it carries the method and the guard, and it needs no MCP server and no account of its own.
 
 ## Status
 
-Pre-release 0.3.0, plan 3 of 6 (dynamic security with network limits for the scanners, API runs against staging, the role matrix). Not in the catalogue, and not to be merged before plan 6.
+Pre-release 0.4.0, plan 4 of 6 (the mobile surface: Android and iOS, on this machine or on a rented one; rented machines with a deletion deadline; mobile static security and traffic capture). Not in the catalogue, and not to be merged before plan 6.
 
 What works now:
 
@@ -16,16 +16,17 @@ What works now:
 - Run state: modes, plan, per-surface budgets, resume (`state.py`).
 - Findings, the report, SARIF and JUnit (`findings.py`, `report.py`).
 - The sandbox: the project's own Docker Compose app, run per run on loopback ports only, with a real YAML read of its Compose files (`sandbox.py`, `compose_read.py`).
-- Three surface skills: `web-qa` (browser), `api-qa` (HTTP APIs) and `security-qa` (static and dynamic security).
+- Four surface skills: `web-qa` (browser), `api-qa` (HTTP APIs), `security-qa` (static and dynamic security) and `mobile-qa` (Android and iOS).
 - Dynamic security: ZAP through its Automation Framework and Nuclei `-dast` on pinned offline templates, `DAST-` candidates that become findings only after two reproductions (the finding tool run again on the one URL, dalfox for a reflected XSS), and the role matrix that replays every role against every other role's objects.
 - Network limits for scanners: no scanner container gets `bridge`; a sandbox target is reached through the run's loopback forwarder, a staging target only through a per-run Squid allow-list proxy.
 - Secrets hidden by value as well as by name in every text a tool leaves behind (`secrets_scrub.py`); a value under six characters is not scrubbed (see the residual risks).
 - Three agents for Claude Code: `explorer`, `verifier` and `triager`.
 - Regression tests left on a local branch (`codify.py`); nothing is pushed.
+- The mobile surface (`mobile-qa`, plan 4): an Android emulator on this machine (`local-kvm`) or on a leased Elastic Metal machine (`remote-kvm`), and an iOS simulator on a Mac over ssh (`mac-ssh`); the build of the app (`build_app.py`), Maestro flows, Monkey runs, static checks (jadx, mobsfscan, MobSF) and a traffic capture through mitmproxy that becomes an OpenAPI draft. iOS is a simulator when a Mac is available (a Namespace macOS instance or a Scaleway Mac mini lease, or a Mac you name in `DEEP_QA_MAC_SSH`) and static checks otherwise.
 - Rented machines for the Android emulator and the iOS simulator (`lease.py`, plan 4; a Scaleway Elastic Metal machine, a Scaleway Mac mini or a Namespace macOS instance): a price and the SDK terms shown before any spend, a budget in `scope.yml`, a deletion deadline armed before anything waits, a sweep for forgotten machines and a cost record in the ledger and the report. The deadline's key file is kept outside the project, in `${XDG_STATE_HOME:-~/.local/state}/deep-qa/leases/`, so a bind mount or a `COPY . .` cannot hand the key to the app under test. See `skills/deep-qa/references/leases.md`.
 - A `PreToolUse` hook that is the guard's second layer (Claude Code): it denies a scanner started outside the guard, and asks before `--yes`, before a bare browser driver, and in a project under test before `adb`, `maestro`, the emulator, `mitmproxy` and an `ssh` tunnel.
 
-**Where it ran live.** Every pinned tool has run against a real target: the plan-2 tools in plan 3's first task, then ZAP, Nuclei, dalfox, the role matrix, the egress proxy and the scanner networks, end to end. All of it ran on a Docker host with tool containers capped at 4 CPUs and 8 GB, against demo apps (OWASP Juice Shop, Mailpit and small fake servers) started inside the run's own sandbox. Nothing ran against a real staging or production target, and no pilot project has used the plugin yet; that is plan 6. The live tests are in `tests/live/` and skip unless `DEEP_QA_LIVE=1`.
+**Where it ran live.** Every pinned tool has run against a real target: the plan-2 tools in plan 3's first task, then ZAP, Nuclei, dalfox, the role matrix, the egress proxy and the scanner networks, end to end. All of it ran on a Docker host with tool containers capped at 4 CPUs and 8 GB, against demo apps (OWASP Juice Shop, Mailpit and small fake servers) started inside the run's own sandbox. Plan 4 ran live on rented machines: the Android emulator (API 35, with the API 34 image as the Maestro fallback) on a Scaleway Elastic Metal machine, and the iOS simulator on a Namespace macOS instance, against demo apps; each machine was deleted right after its tests. `local-kvm` was not run live (it shares the code of `remote-kvm`, and is covered by unit tests), and the Scaleway Mac mini lease is covered at unit level only. Nothing ran against a real staging or production target, and no pilot project has used the plugin yet; that is plan 6. The live tests are in `tests/live/` and skip unless `DEEP_QA_LIVE=1`.
 
 Decisions of the owner that shape this version: there is no sqlmap, so a SQL injection is confirmed by running ZAP or Nuclei again on the one URL with the one rule; Strix waits for the pilots; rented machines for the mobile devices are plan 4 (`lease.py`); the remote Docker host and the separate scan server are plan 6.
 
@@ -33,14 +34,14 @@ What arrives with which plan:
 
 | Plan | Arrives |
 |---|---|
-| 3 | Done in this version: dynamic security (ZAP, Nuclei, dalfox) with network limits for the scanners, API runs against staging through the egress proxy, and the role matrix |
-| 4 | Android and iOS together: an Android emulator on this machine (`local-kvm`) or on a leased Elastic Metal machine (`remote-kvm`), and an iOS simulator on a Mac over ssh (`mac-ssh`) with a Namespace macOS or a Scaleway Mac mini lease. Cloud device farms are not part of it |
+| 3 | Done in 0.3.0: dynamic security (ZAP, Nuclei, dalfox) with network limits for the scanners, API runs against staging through the egress proxy, and the role matrix |
+| 4 | Done in this version, Android and iOS together: an Android emulator on this machine (`local-kvm`) or on a leased Elastic Metal machine (`remote-kvm`), and an iOS simulator on a Mac over ssh (`mac-ssh`) with a Namespace macOS or a Scaleway Mac mini lease. Cloud device farms are not part of it |
 | 5 | MCP servers, CLIs and Telegram bots; the LLM-surface tools; a private add-on |
 | 6 | Pilots, calibrated limits, the separate scan server with a remote Docker host, the decision on Strix, the publication gate, conversion and release to the catalogue; the check that `deny` and `ask` hold on the converted agents |
 
 Until then a surface whose skill is not installed is recorded as a skipped task with its reason, and the report shows it as an explained row, never as a silent gap. The open points of each tool are listed in `skills/security-qa/references/scanners.md`, `skills/api-qa/references/` and `skills/deep-qa/references/provisioning.md`.
 
-## The three surfaces
+## The surfaces
 
 Each surface skill runs only through the guard, and each leaves finding candidates that a verifier replays before they become findings.
 
@@ -50,6 +51,7 @@ Each surface skill runs only through the guard, and each leaves finding candidat
 | API | `api-qa` | an OpenAPI spec (found, or drafted from a HAR with `mitmproxy2swagger`); Schemathesis and CATS against the sandbox or a staging host; Hurl flows for replays and role checks | the sandbox, or a host the guard allows (an ownership proof for an active scan), reached only through the run's egress proxy |
 | Security (static) | `security-qa` | twelve Opengrep rules of our own, OSV-Scanner, Syft, Trivy, zizmor, Betterleaks and TruffleHog, then triage | the project's files, offline, in containers with no network, a read-only root and the source mounted read-only; no scope needed |
 | Security (dynamic) | `security-qa`, with the role matrix of `api-qa` | ZAP through its Automation Framework and Nuclei `-dast` on pinned offline templates scan one origin per run; a `DAST-` candidate is replayed on its single URL, with dalfox for a reflected XSS, and is a finding only after two reproductions; the role matrix replays every role against every other role's objects | the run's own sandbox, or a staging host the guard allows (an ownership proof and `active-scan` in the scope), reached only through the run's egress proxy; the scanner's network has no other route; a scan changes what the target stores, so use a sandbox or a staging copy |
+| Mobile | `mobile-qa` | a device (an Android emulator, or an iOS simulator on a Mac), the app built, or given as an APK, Maestro flows (`mutate`) and Monkey runs, `jadx`, `mobsfscan` and MobSF on the package, and a mitmproxy capture of the app's traffic that only the scope's origins pass | an emulator on this machine (`local-kvm`), on a rented Elastic Metal machine (`remote-kvm`), or a simulator on a Mac over ssh (`mac-ssh`: a Namespace macOS instance, a Scaleway Mac mini or your own Mac); the sandbox's ports reach the device through `adb reverse` or an `ssh -R` and nothing else |
 
 ## How a run goes
 
@@ -58,7 +60,7 @@ The `deep-qa` skill has ten sections:
 1. **Paths** - where the scripts live, where state lives (`.deep-qa/` of the project under test), and how to reach the guard as a sibling skill.
 2. **Start** - `state.py init`, then `detect.py --draft`; the human reviews the draft and saves it as `scope.yml`.
 3. **Capabilities** - `doctor.py` reports what this machine can test and which pinned tools are missing; nothing heavy is installed without the human's yes.
-4. **Run** - thirteen ordered steps: doctor, `new-run` and one plan task per surface, scope confirmation, provisioning, the sandbox, the app model and exploration, the surfaces, dynamic security, verification, codification, the report, sandbox down, end of run. In Claude Code the explorer, verifier and triager agents do steps 6 to 9; elsewhere the same steps run in order in one session.
+4. **Run** - thirteen ordered steps (with `4a` and `12a` for a rented machine and a device): doctor, `new-run` and one plan task per surface, scope confirmation, provisioning, the sandbox, the app model and exploration, the surfaces, dynamic security, verification, codification, the report, sandbox down, end of run. In Claude Code the explorer, verifier and triager agents do steps 6 to 9; elsewhere the same steps run in order in one session.
 5. **Plan and budget** - the model of every stage and the action count in the ledger, and a budget check before each batch.
 6. **Surfaces** - the pipeline of a surface (model of the app, flows, execution, verification, codification, top-up) belongs to the surface skills; a missing skill means a skipped task.
 7. **Findings** - a bug counts after it reproduces from a clean state at least 2 times out of 3; model judgement of text or layout is only an observation; security findings need evidence.
@@ -202,6 +204,16 @@ Read these before trusting a run.
 - **One check was not proven live.** That a Schemathesis BOLA failure is attributed to the peer role that was served: no BOLA failure appeared on Juice Shop, and its spec has no links. The role matrix is the engine that replays the roles, and it ran live.
 - **The services under test have no route out; the publisher has one (and the staging egress proxy).** `sandbox.py up` makes every network of the project internal with an isolated gateway and checks each after `up`, so an app service cannot fetch from outside (a scanner's SSRF payload finds no route and no host-gateway address), and a service that needs an outside host gets none: mock it. On this engine a container on an internal network gets no port mapping, so a publisher container (`qa-<run>-pub`, the pinned `python-slim` image, started by `publish.py`) sits on the run's plain `qa-<run>_publish` bridge; the publishers (`qa-<run>-pub`, and `qa-<run>-pub-<purpose>` for a later user such as MobSF) are the only containers the sandbox itself creates on a non-internal network (the egress proxy of a staging session, `qa-<run>-egress`, is the other container of a run with a route out, on `qa-<run>_egress_out`, and only while a staging scan runs); it relays the mapped service ports to the host's loopback (Docker picks the host ports) and routes nothing else. The forwarder that scanners share a network namespace with stays internal. What this does not cover: the repository's own code still runs as a container on this machine (a service can still read what its mounts and capabilities give it, and a sandbox escape is not what a network stops), and a project that defines a network named `publish` or like the scan network is refused. A repository you do not trust belongs on another machine.
 - **The egress proxy serves one scanner at a time.** The wrappers enforce it: a staging session holds an exclusive lock on `runs/<run>/egress.lock`, and a second session in the run exits 4 and names the other tool. (A call of `egress.start` outside the wrappers still replaces the run's proxy.) Squid also answers its own `PURGE` method with 403, so CATS loses that one request on a staging route.
+- **A lease's deadline is only as good as its clock.** The deletion deadline of a Scaleway machine is a timer on this machine (a systemd timer, or a detached sleeper where there is no systemd); a reboot of this machine drops it, and the sweep (`lease.py sweep`, and the doctor's `leases_remote` row) and the Scaleway console are the net. A Namespace instance's deadline is server-side (`--duration` of `nsc create`), so it needs no timer here, but it is the backstop and not the plan: the instance is destroyed right after the tests. A Scaleway Mac mini has Apple's 24-hour minimum, is billed for it even when deleted at once, and can be deleted only after `deletable_at`.
+- **A Namespace Mac gets the plugin's own sshd entry.** The Namespace gateway allows command channels only and no port forwarding, so the plugin enables the rented Mac's own sshd and appends the lease key to the key file of the rented Mac's login (`authorized_keys`) (`lease.py prepare`, over the gateway). The simulator's `ssh -R` reaches the sandbox through that hop and not through the gateway. The key is the lease's own, the Mac is deleted with the lease, and nothing of this touches a machine that is not the lease.
+- **`ssh -R` exposes the sandbox's ports to the rented host.** The tunnel publishes each sandbox port on the loopback of the rented machine (`remote-kvm`, `mac-ssh`), so a process on that machine, including the app under test and the build, reaches the sandbox's services on those ports; the plugin checks that every forwarded port listens on loopback only, and nothing else of this machine is exposed.
+- **`local-kvm` has no network confinement beyond the allow-list proxy.** The emulator runs on this machine and shares its network. Outside a traffic capture the app reaches whatever this machine's network reaches, and during a capture the proxy lets only the scope's origins through. Use a leased machine for an app you do not trust, and keep the emulator off a machine that holds other work.
+- **The build runs the target's own scripts.** `build_app.py` runs the project's own `npm ci --ignore-scripts`, Expo prebuild and Gradle scripts, with the network open: a local build runs the repository's code as the user. Build a repository you do not trust on a lease (`--where lease:ID`), which also removes the build folder afterwards.
+- **The apt packages of a lease are not pinned.** `lease.py prepare` installs a small list of Ubuntu packages with `apt-get` on the rented Linux machine, from the distribution's own repositories at the version of that day; the pinned tools are checksummed, these packages are not. The machine is deleted after the run.
+- **MobSF and mitmproxy telemetry is unverified.** Neither tool documents a switch for it. They run with `DO_NOT_TRACK=1`, MobSF in an internal container with no route out, and mitmproxy as the pinned `mitmdump` that listens on loopback; no telemetry from mitmproxy was seen, and whether MobSF sends any was not checked.
+- **MobSF is GPL-3.0.** It runs only as the pinned container, offline, never linked, imported or copied into the tree (see the licence table).
+- **Maestro lists Android API 29, 30, 31, 33 and 34 as supported.** The default image is Android 35, on which Maestro 2.13.0 ran a health-check flow and a login flow in the live runs; `--api 34` selects the supported fallback image. A flow that passes on 35 is not a claim that Maestro supports it.
+- Namespace bills per minute; make sure your use fits Apple's macOS licence. The plugin shows the price before the order and cannot judge the licence for your use.
 - **Static scans are only as good as their rules.** Our twelve Opengrep rules matched their samples on a real binary, but they are twelve rules, and every scanner flag was run live only against a small demo project. Treat a clean static scan as "nothing found by these rules", not as "no vulnerability".
 
 ## Environment variables
@@ -210,8 +222,9 @@ None are required. Set them in the environment the agent runs in, next to the pr
 
 | Variable | Used for |
 |---|---|
-| `DEEP_QA_MAC_SSH` | SSH destination of a Mac, for iOS testing (plan 4) |
-| `DEEP_QA_KVM_SSH` | SSH destination of a Linux host with KVM, for Android emulators (plan 4) |
+| `DEEP_QA_MAC_SSH` | SSH destination of a Mac you own, for iOS testing (`mac-ssh`); a leased Mac needs no value |
+| `DEEP_QA_KVM_SSH` | SSH destination of a Linux host with KVM you own, for Android emulators (`remote-kvm`); a leased machine needs no value |
+| `NSC_TOKEN_FILE` | optional: a readable token file for `nsc`, the Namespace CLI that `lease.py` runs for a Namespace Mac; without it `nsc`'s own login is used. The plugin passes the path only and never reads or prints the token |
 | `DEEP_QA_SSH_KEY` | the private key whose `.pub` is registered in the Scaleway project; `lease.py` finds the project's key by its public half and uses the private key for every ssh to a rented machine; the doctor reports it as set or unset |
 | `DEEP_QA_TOOLS_DIR` | where `provision.py` installs the pinned tools (default `$XDG_CACHE_HOME/deep-qa/tools`, else `~/.cache/deep-qa/tools`) |
 | `DOCKER_HOST` | a remote Docker engine; the doctor runs `docker version`, which contacts that engine, and the sandbox refuses a non-local engine until plan 6 |
@@ -227,7 +240,8 @@ Python 3.9 or later; the scripts use the standard library only. The pinned tools
 - Docker with Compose 2.24.4 or newer for the sandbox, the static scanners, Schemathesis, Hurl and CATS (CATS runs as a release binary inside a `debian-slim` container);
 - Node 22.12 or newer (24 recommended) for the browser tools;
 - `uv` for `mitmproxy2swagger`;
-- Git, for the local branch of regression tests.
+- Git, for the local branch of regression tests;
+- `nsc`, the Namespace CLI, only for a Namespace Mac lease: it is the user's own CLI, logged in by the user. The plugin does not pin, install or update it, and `lease.py` runs it only for the instances that carry the plugin's two labels.
 
 Release-binary tools (Opengrep and CATS) install on Linux hosts only (x86_64 and aarch64): `provision.py install` on another host
 exits 4 and says so, and an image-based tool needs only Docker. On macOS with Docker Desktop the Docker-based tools run, but those two
@@ -243,7 +257,7 @@ The doctor reports these, plus Java, KVM, disk, memory and the remote hosts, as 
 
 ## Where each part runs
 
-The plugin is written once for Claude Code and converted for eleven targets by `cross-cli-converter`. On every target the converter writes each skill to its own `skills/<name>/` folder, so `qa-guard` and `deep-qa` stay siblings and `deep-qa` reaches the guard at `../qa-guard/scripts/qa_guard.py`. A conversion run on 2026-12-10 into a scratch folder showed the table below (version 0.3.0, no errors); `qa_guard.py --help` started from every converted tree.
+The plugin is written once for Claude Code and converted for eleven targets by `cross-cli-converter`. On every target the converter writes each skill to its own `skills/<name>/` folder, so `qa-guard` and `deep-qa` stay siblings and `deep-qa` reaches the guard at `../qa-guard/scripts/qa_guard.py`. A conversion run on 2026-12-13 into a scratch folder showed the table below (version 0.4.0, no errors); `qa_guard.py --help` started from every converted tree, and the `mobile-qa` skill with its scripts and references arrived in all eleven (byte for byte, except that Codex and OpenCode write each `SKILL.md` front matter with other quotes and no final newline).
 
 | Part | Claude Code | Cursor | Codex | Gemini CLI | Antigravity | OpenCode | Agent Plugins | OpenClaw | Kimi | Devin | Pi | Hermes |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|

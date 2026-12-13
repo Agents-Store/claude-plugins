@@ -419,7 +419,7 @@ class DynamicSecurityDocs(unittest.TestCase):                            # plan 
         self.assertNotIn("until plan 3", readme)
         self.assertNotIn("arriving in plan 3", readme)
         self.assertNotIn("(plan 3); the doctor", readme)
-        surface_table = readme.split("## The three surfaces")[1].split("## How a run goes")[0]
+        surface_table = readme.split("## The surfaces")[1].split("## How a run goes")[0]
         row = next((r for r in surface_table.splitlines() if r.startswith("| Security (dynamic) |")), "")
         for needle in ("`security-qa`", "ZAP", "Nuclei", "dalfox", "role matrix", "egress proxy", "sandbox"):
             self.has(row, needle)

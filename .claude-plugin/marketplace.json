@@ -1189,8 +1189,8 @@
     {
       "name": "stack-deep-qa",
       "source": "./plugins/stack-deep-qa",
-      "description": "Deep autonomous QA and security testing of any application: web, Android, iOS, APIs, MCP servers, CLIs and Telegram bots. Derives user flows from the code and the live interface, runs them as a user would, tests security inside a human-written scope, and leaves plain regression tests behind. Open-source engines; every action above observing is checked, rate-limited and logged by a stdlib guard.",
-      "version": "0.3.0",
+      "description": "Deep autonomous QA and security testing of an application: web, Android, APIs and security today, and iOS (simulator when a Mac is available, static otherwise). MCP servers, CLIs and Telegram bots wait for plan 5. Derives user flows from the code and the live interface, runs them as a user would, tests security inside a human-written scope, and leaves plain regression tests behind. Open-source engines; every action above observing is checked, rate-limited and logged by a stdlib guard.",
+      "version": "0.4.0",
       "author": {
         "name": "AGENTS.STORE"
       },
