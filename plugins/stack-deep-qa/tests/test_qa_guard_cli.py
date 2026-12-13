@@ -1155,17 +1155,18 @@ class MobileGate(unittest.TestCase):                                            
 
     def test_real_gate_judges_a_mitmdump_listen_host_against_the_draft_loopback_target(self):    # ruling PF-C5: the loopback target is for `mitmdump --listen-host` only
         judge = self.judge()
+        ADDON = str(PLUGIN / "skills/mobile-qa/assets/mitm/allowlist.py")                # the plugin's own addon: any other file called `allowlist.py` is another addon (plan 5 task 1)
         self.assertEqual(judge.state.status, "ok")
-        listen = ["mitmdump", "--listen-host", "127.0.0.1", "--listen-port", "8080", "-s", "allowlist.py"]
+        listen = ["mitmdump", "--listen-host", "127.0.0.1", "--listen-port", "8080", "-s", ADDON]
         self.assertIsNone(self.gate(judge, listen, "observe"))
         for host in ("10.0.2.2", "192.0.2.7", "0.0.0.0"):                        # no emulator-host target in the draft, and nothing else on the network
-            self.assertEqual(self.gate(judge, ["mitmdump", "--listen-host", host, "-s", "allowlist.py"], "observe")["reason"], "class-too-low", host)    # security review S1: not the own capture
-            refusal = self.gate(judge, ["mitmdump", "--listen-host", host, "-s", "allowlist.py"], "mutate")
+            self.assertEqual(self.gate(judge, ["mitmdump", "--listen-host", host, "-s", ADDON], "observe")["reason"], "class-too-low", host)    # security review S1: not the own capture
+            refusal = self.gate(judge, ["mitmdump", "--listen-host", host, "-s", ADDON], "mutate")
             self.assertEqual((refusal["reason"], refusal["argument"]), ("argv-out-of-scope", host), host)
-        self.assertEqual(self.gate(judge, ["mitmdump", "--listen-host=127.0.0.1", "--scripts=allowlist.py"], "observe"), None)
+        self.assertEqual(self.gate(judge, ["mitmdump", "--listen-host=127.0.0.1", "--scripts=" + ADDON], "observe"), None)
         refusal = self.gate(judge, listen, "exploit")
         self.assertEqual(refusal["reason"], "class-not-allowed")                  # the loopback target allows observe and mutate only
-        loopback = self.gate(judge, ["mitmdump", "--listen-host", "127.0.0.1", "-s", "allowlist.py"], "active-scan", target="127.0.0.1")
+        loopback = self.gate(judge, ["mitmdump", "--listen-host", "127.0.0.1", "-s", ADDON], "active-scan", target="127.0.0.1")
         self.assertEqual(loopback["reason"], "class-not-allowed")
 
     def test_real_gate_refuses_replay_another_addon_and_a_paid_create_at_observe(self):       # security review S1 and S2

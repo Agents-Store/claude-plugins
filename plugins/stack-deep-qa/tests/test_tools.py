@@ -135,7 +135,7 @@ class Tools(unittest.TestCase):
     def test_the_table_is_exactly_the_decided_rows(self):
         self.assertEqual(TOOL_MIN_CLASS, BRIEF_TABLE)
         self.assertEqual(CLASS_RANK, {"observe": 0, "mutate": 1, "active-scan": 2, "exploit": 3})
-        self.assertEqual(SHELLS, frozenset(("bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh",
+        self.assertEqual(SHELLS, frozenset(("bash", "sh", "zsh", "dash", "ksh", "csh", "fish", "pwsh",
                                             "powershell", "cmd")))
         for alias in ("zaproxy", "zap-stable", "zap-weekly", "zap-bare"):
             self.assertNotIn(alias, TOOL_MIN_CLASS)
@@ -537,16 +537,66 @@ class Names(unittest.TestCase):                                                 
         self.assertEqual([t for _i, t in cmdline.argv_targets(["python3", dast, "--url", "http://evil.example.test/"])],
                          ["http://evil.example.test/"])
 
-    def test_every_importer_on_the_list_really_sends_nothing(self):                # the relaxation holds only while this does
-        found = {}
-        for path in PLUGIN.glob("skills/*/scripts/*.py"):
-            found[path.name] = path
-        for name in sorted(n for n in tools.READ_ONLY_SCRIPTS if n.endswith(".py")):
-            self.assertIn(name, found, name)
-            source = found[name].read_text(encoding="utf-8")
-            for forbidden in ("import subprocess", "from subprocess", "import socket", "urlopen", "http.client", "import requests",
-                              "os.system", "os.exec", "os.spawn", "os.popen", "import ssl", "asyncio.create_subprocess"):
-                self.assertNotIn(forbidden, source, (name, forbidden))
+    # The test module that runs each listed importer on real inputs. A new importer joins `tools.IMPORTER_PATHS` and this table in the same commit.
+    IMPORTER_TESTS = {"skills/security-qa/scripts/dast_import.py": "test_dast_import", "skills/security-qa/scripts/static_import.py": "test_static_import",
+                      "skills/api-qa/scripts/api_results.py": "test_api_results", "skills/web-qa/scripts/pw_results.py": "test_pw_results",
+                      "skills/web-qa/scripts/heal_check.py": "test_heal_check"}
+    TRAP = r"""
+import json, os, sys, unittest
+listed = set(os.path.realpath(p) for p in json.loads(sys.argv[1]))
+EVENTS = ("subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork", "os.forkpty", "os.popen", "socket.connect", "socket.getaddrinfo",
+          "socket.gethostbyname", "socket.gethostbyaddr", "socket.bind", "socket.sendto", "socket.sendmsg", "ssl.wrap_socket", "ctypes.dlopen")
+violations = []
+def trap(event, args):
+    if event not in EVENTS:
+        return
+    frame = sys._getframe(1)
+    while frame is not None:
+        if os.path.realpath(frame.f_code.co_filename) in listed:
+            violations.append([event, os.path.basename(frame.f_code.co_filename), frame.f_lineno])
+            return
+        frame = frame.f_back
+sys.addaudithook(trap)
+ran = 0
+failed = []
+for name in json.loads(sys.argv[2]):
+    result = unittest.TextTestRunner(stream=open(os.devnull, "w"), verbosity=0).run(unittest.defaultTestLoader.loadTestsFromName(name))
+    ran += result.testsRun
+    failed += [str(case) for case, _text in result.failures + result.errors]
+print(json.dumps({"ran": ran, "failed": failed, "violations": violations}))
+"""
+
+    def test_no_listed_importer_spawns_a_process_or_opens_a_socket_when_it_runs(self):       # the relaxation holds only while this does; a behavioural test (ruling PF-33), not a scan of the text
+        import json
+        import subprocess
+        import sys
+        self.assertEqual(set(self.IMPORTER_TESTS), set(tools.IMPORTER_PATHS))                  # every listed importer has the suite that runs it
+        self.assertEqual(sorted(os.path.basename(path) for path in tools.IMPORTER_PATHS), sorted(n for n in tools.READ_ONLY_SCRIPTS if n.endswith(".py")))
+        listed = [str(PLUGIN / path) for path in sorted(tools.IMPORTER_PATHS)]
+        # the suites of the importers run in a child process under an audit hook that records every spawn, exec, fork and socket event whose call stack passes through a listed script
+        done = subprocess.run([sys.executable, "-B", "-c", self.TRAP, json.dumps(listed), json.dumps([self.IMPORTER_TESTS[path] for path in sorted(self.IMPORTER_TESTS)])],
+                              cwd=str(Path(__file__).resolve().parent), capture_output=True, text=True, timeout=300, env=dict(os.environ, DEEP_QA_SLOW=""))
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        report = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(report["failed"], [])
+        self.assertGreater(report["ran"], 200)                                                  # the importers really ran on their fixtures
+        self.assertEqual(report["violations"], [])
+
+    def test_the_trap_sees_a_listed_script_that_spawns(self):                                  # the check above can fail: a script that starts a process is caught
+        import json
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as folder:
+            script = os.path.join(folder, "spawner.py")
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write("import subprocess\ndef go():\n    return subprocess.run(['true'])\n")
+            suite = os.path.join(folder, "test_spawner_probe.py")
+            with open(suite, "w", encoding="utf-8") as handle:
+                handle.write("import sys, unittest\nsys.path.insert(0, %r)\nimport spawner\nclass T(unittest.TestCase):\n    def test_it(self):\n        spawner.go()\n" % folder)
+            done = subprocess.run([sys.executable, "-B", "-c", self.TRAP, json.dumps([script]), json.dumps(["test_spawner_probe"])], cwd=folder, capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+            report = json.loads(done.stdout.strip().splitlines()[-1])
+            self.assertEqual([v[:2] for v in report["violations"]], [["subprocess.Popen", "spawner.py"]])
 
     def test_a_mount_path_is_not_a_tool(self):                                      # plan 3: `/zap/wrk` is ZAP's working folder
         base = ["docker", "run", "--rm", "--network", "container:qa-R-fwd"]
@@ -888,22 +938,30 @@ class AdbClasses(unittest.TestCase):                                            
             self.assertEqual(required_class([name]), "mutate")                             # no argument: a proxy on every interface, or an interface that replays and edits
             self.assertEqual(required_class(["uvx", name]), "mutate")
 
-    OWN_CAPTURE = ["mitmdump", "--listen-host", "127.0.0.1", "--listen-port", "41234", "--set", "confdir=x/conf", "-s", "x/allowlist.py",
-                   "--set", "allowlist_file=x/allow.json", "--set", "hardump=x/raw.har", "--set", "stream_large_bodies=256k", "--set", "flow_detail=0"]
+    RUN_FOLDER = "/p/.deep-qa/runs/20261213-101010-abcd/mobile/traffic/session-0123456789ab"        # the folder `traffic_cmd.Site` makes for one capture
+    ADDON = str(PLUGIN / "skills/mobile-qa/assets/mitm/allowlist.py")                                  # the plugin's own addon, by its path
+    HOST_FOLDER = "$HOME/.cache/deep-qa/traffic-0123456789ab"
+    OWN_CAPTURE = ["mitmdump", "--listen-host", "127.0.0.1", "--listen-port", "41234", "--set", "confdir=%s/conf" % RUN_FOLDER, "-s", ADDON,
+                   "--set", "allowlist_file=%s/allow.json" % RUN_FOLDER, "--set", "hardump=%s/raw.har" % RUN_FOLDER, "--set", "stream_large_bodies=256k", "--set", "flow_detail=0"]
+    HOST_CAPTURE = ["mitmdump", "--listen-host", "127.0.0.1", "--listen-port", "41234", "--set", "confdir=%s/conf" % HOST_FOLDER, "-s", "%s/allowlist.py" % HOST_FOLDER,
+                    "--set", "allowlist_file=%s/allow.json" % HOST_FOLDER, "--set", "hardump=%s/raw.har" % HOST_FOLDER, "--set", "stream_large_bodies=256k", "--set", "flow_detail=0"]
+
+    def setUp(self):
+        tools._mitm_own_addon.cache_clear()
 
     def test_the_mitmproxy_family_is_read_by_its_arguments_and_only_the_own_capture_is_observe(self):       # security review S1
         self.assertEqual(required_class(self.OWN_CAPTURE), "observe")
-        self.assertEqual(required_class(["mitmdump", "--listen-host=127.0.0.1", "--scripts=/a/allowlist.py"]), "observe")
-        self.assertEqual(required_class(["sudo", "-n", "timeout", "9", "mitmdump", "-s", "allowlist.py", "--listen-host", "127.0.0.1"]), "observe")
+        self.assertEqual(required_class(["mitmdump", "--listen-host=127.0.0.1", "--scripts=" + self.ADDON]), "observe")
+        self.assertEqual(required_class(["sudo", "-n", "timeout", "9", "mitmdump", "-s", self.ADDON, "--listen-host", "127.0.0.1"]), "observe")
         for extra in (["-C", "flows.mitm"], ["--client-replay", "flows.mitm"], ["-S", "flows.mitm"], ["--server-replay", "flows.mitm"], ["--client-replay=flows.mitm"],
-                      ["--server-replay-kill-extra"], ["--replay-kill-extra"], ["-s", "other.py"], ["--scripts", "/tmp/evil.py"], ["-s", "/a/allowlist.py.evil"],
+                      ["--server-replay-kill-extra"], ["--replay-kill-extra"], ["-s", "other.py"], ["--scripts", "/tmp/evil.py"], ["-s", "/a/allowlist.py.evil"], ["-s", self.ADDON],
                       ["--mode", "reverse:http://x"], ["--mode=upstream:http://x"], ["--listen-host", "0.0.0.0"], ["--listen-host=::"], ["--listen-host", "localhost"],
                       ["--set", "mode=regular"], ["--set", "client_replay=x"], ["--set", "scripts=/tmp/x.py"], ["--set", "confdir=/etc"], ["--set", "confdir=x/conf/../.."],
                       ["--set", "allowlist_file=/etc/passwd"], ["--set", "stream_large_bodies=big"], ["--set=server_replay=x"], ["--set"], ["-s"], ["--listen-port", "x"], ["-q"],
                       ["--anticache"], ["~u example"], ["-r", "x.mitm"], ["-w", "x.mitm"], ["--save-stream-file", "x"], ["--set", "x=1;y"]):
             self.assertEqual(required_class(self.OWN_CAPTURE + extra), "mutate", extra)
         self.assertEqual(required_class(["mitmdump", "--listen-host", "127.0.0.1"]), "mutate")                 # no addon: not the plugin's capture
-        self.assertEqual(required_class(["mitmdump", "-s", "allowlist.py"]), "mutate")                         # no loopback host: every interface
+        self.assertEqual(required_class(["mitmdump", "-s", self.ADDON]), "mutate")                            # no loopback host: every interface
         for name in ("mitmweb", "mitmproxy"):                                                                    # the interface replays flows: only the printing options read
             self.assertEqual(required_class([name] + self.OWN_CAPTURE[1:]), "mutate", name)
             self.assertEqual(required_class([name, "--web-port", "8081"]), "mutate")
@@ -911,12 +969,103 @@ class AdbClasses(unittest.TestCase):                                            
         for argv in (["docker", "run", "--rm", "mitmproxy/mitmproxy", "mitmdump", "-C", "x"], ["docker", "run", "mitmproxy/mitmproxy", "mitmweb", "--web-host", "0.0.0.0"],
                      ["python3", "-m", "mitmproxy.tools.web"], ["uvx", "--from", "mitmproxy", "mitmdump", "-S", "x"], ["env", "A=b", "mitmdump", "--mode", "x"]):
             self.assertNotEqual(required_class(argv), "observe", argv)
-        for script in ("exec timeout 5 mitmdump -C f --listen-host 127.0.0.1 -s allowlist.py", "x; mitmdump -s other.py --listen-host 127.0.0.1", "mitmweb",
+        for script in ("exec timeout 5 mitmdump -C f --listen-host 127.0.0.1 -s %s" % self.ADDON, "x; mitmdump -s other.py --listen-host 127.0.0.1", "mitmweb",
                        "mitmdump --listen-host 127.0.0.1 -s /a/allowlist.py && mitmdump --mode regular"):
             self.assertEqual(required_class(["ssh", "host", script]), "mutate", script)
-        self.assertEqual(required_class(["ssh", "host", "export DO_NOT_TRACK=1; exec timeout --signal=TERM 99 " + " ".join(self.OWN_CAPTURE)]), "observe")
+        self.assertEqual(required_class(["ssh", "host", "export DO_NOT_TRACK=1; exec timeout --signal=TERM 99 " + " ".join(self.HOST_CAPTURE)]), "observe")
         self.assertEqual(tools.mitm_class("mitmdump", []), "mutate")
         self.assertEqual(tools.mitm_class("mitmweb", ["--version"]), "observe")
+
+    def test_mitm_addon_must_be_the_plugins_own_allowlist_file(self):                       # N1: any other allowlist.py -> mutate
+        with tempfile.TemporaryDirectory() as folder:
+            copy = os.path.join(folder, "allowlist.py")
+            with open(self.ADDON, "rb") as source, open(copy, "wb") as target:
+                target.write(source.read())                                                # the same bytes, another file
+            link = os.path.join(folder, "link.py")
+            os.symlink(self.ADDON, link)
+            other_link = os.path.join(folder, "allowlist-link.py")
+            os.symlink(copy, other_link)
+            elsewhere = os.path.join(folder, "mitm")
+            os.mkdir(elsewhere)
+            folder_link = os.path.join(folder, "assets")
+            os.symlink(str(PLUGIN / "skills/mobile-qa/assets"), folder_link)
+            base = ["mitmdump", "--listen-host", "127.0.0.1"]
+            for addon, expected in ((self.ADDON, "observe"), (link, "observe"), (os.path.join(folder_link, "mitm", "allowlist.py"), "observe"),     # the plugin's own file, also found through a link
+                                    (str(PLUGIN / "skills/mobile-qa/assets/mitm/../mitm/allowlist.py"), "observe"),
+                                    (copy, "mutate"), (other_link, "mutate"), (os.path.join(elsewhere, "allowlist.py"), "mutate"),
+                                    (str(PLUGIN / "skills/mobile-qa/assets/mitm/allowlist.py.evil"), "mutate"), (str(PLUGIN / "skills/mobile-qa/scripts/traffic_cmd.py"), "mutate"),
+                                    ("allowlist.py", "mutate"), ("skills/mobile-qa/assets/mitm/allowlist.py", "mutate"), ("./allowlist.py", "mutate"), ("", "mutate"),
+                                    ("x" * 5000 + self.ADDON, "mutate")):
+                for argv in (base + ["-s", addon], base + ["--scripts", addon], base + ["--scripts=" + addon]):
+                    self.assertEqual(required_class(argv), expected, argv)
+                self.assertNotEqual(required_class(["ssh", "host", " ".join(base + ["-s", addon])]), "observe", addon)       # on a host a path of this machine says nothing
+        self.assertEqual(required_class(self.OWN_CAPTURE[:-8] + ["-s", self.ADDON]), "mutate")                  # a second addon, even the plugin's own, is another addon
+
+    def test_mitm_hardump_and_confdir_must_lie_in_the_runs_traffic_folder(self):
+        run = self.RUN_FOLDER
+        own = {"confdir": run + "/conf", "allowlist_file": run + "/allow.json", "hardump": run + "/raw.har"}
+        base = ["mitmdump", "--listen-host", "127.0.0.1", "-s", self.ADDON]
+
+        def read(**changes):
+            return required_class(base + sum((["--set", "%s=%s" % (key, value)] for key, value in dict(own, **changes).items()), []))
+        self.assertEqual(read(), "observe")
+        folder = "/x/y/.deep-qa/runs/20261213-101010-abcd/mobile/traffic/session-0123456789ab"
+        self.assertEqual(read(confdir=folder + "/conf", allowlist_file=folder + "/allow.json", hardump=folder + "/raw.har"), "observe")           # any project root
+        for key, value in (("hardump", "/p/cron.d/x"), ("hardump", "/tmp/raw.har"), ("hardump", "raw.har"), ("hardump", run + "/other.har"), ("hardump", run + "/../raw.har"),
+                           ("hardump", run + "/sub/raw.har"), ("hardump", "/p/.deep-qa/runs/20261213-101010-abcd/mobile/traffic/raw.har"),          # no session folder
+                           ("hardump", "/p/.deep-qa/runs/20261213-101010-abcd/mobile/traffic/session-1/raw.har"), ("hardump", "/p/.deep-qa/runs/x/mobile/traffic/session-0123456789ab/raw.har"),
+                           ("hardump", "/p/.deep-qa/runs/20261213-101010-abcd/mobile/session-0123456789ab/raw.har"), ("hardump", "/p/deep-qa/runs/20261213-101010-abcd/mobile/traffic/session-0123456789ab/raw.har"),
+                           ("hardump", "/p/.deep-qa/runs/20261213-101010-abcd/mobile/traffic/session-0123456789ab/../session-0123456789ab/raw.har"),
+                           ("hardump", "/p/.deep-qa/runs/20261213-101010-abcd/mobile/traffic//session-0123456789ab/raw.har"), ("hardump", "/p q/.deep-qa/runs/20261213-101010-abcd/mobile/traffic/session-0123456789ab/raw.har"),
+                           ("hardump", "/p=q/.deep-qa/runs/20261213-101010-abcd/mobile/traffic/session-0123456789ab/raw.har"), ("hardump", "$HOME/.cache/deep-qa/traffic-0123456789ab/raw.har"),
+                           ("confdir", "/p"), ("confdir", "/p/conf"), ("confdir", "x/conf"), ("confdir", "conf"), ("confdir", run), ("confdir", run + "/conf/sub"), ("confdir", run + "/../conf"),
+                           ("confdir", "/p/.deep-qa/runs/20261213-101010-abcd/mobile/traffic/session-0123456789ab/conf/"),
+                           ("allowlist_file", "/etc/passwd"), ("allowlist_file", "/tmp/allow.json"), ("allowlist_file", "allow.json"), ("allowlist_file", run + "/x/allow.json"),
+                           ("hardump", ""), ("confdir", ""), ("hardump", "/" + "a/" * 3000 + run[1:] + "/raw.har")):
+            self.assertEqual(read(**{key: value}), "mutate", (key, value))
+        for key, other in (("hardump", "/p/.deep-qa/runs/20261213-101010-abcd/mobile/traffic/session-aaaaaaaaaaaa/raw.har"),
+                           ("confdir", "/p/.deep-qa/runs/20261213-101010-abcd/mobile/traffic/session-aaaaaaaaaaaa/conf"),
+                           ("allowlist_file", "/p/.deep-qa/runs/20261213-101010-abcd/mobile/traffic/session-aaaaaaaaaaaa/allow.json")):
+            self.assertEqual(read(**{key: other}), "mutate", key)                                                  # the files of two sessions in one command
+        self.assertEqual(required_class(base + ["--set", "hardump=" + own["hardump"], "--set", "hardump=" + own["hardump"]]), "observe")             # the same file twice is the same folder
+        self.assertEqual(required_class(base + ["--set=hardump=" + own["hardump"], "--set", "confdir=" + own["confdir"]]), "observe")
+        # the form that differs is the host's, and it is read only in a command of `ssh`
+        host = "$HOME/.cache/deep-qa/traffic-0123456789ab"
+        for key, value in (("hardump", host.replace("0123456789ab", "ABCDEF012345") + "/raw.har"), ("hardump", "$HOME/.cache/deep-qa/traffic-0123456789/raw.har"),
+                           ("hardump", "$HOME/.cache/deep-qa/traffic-0123456789ab/x/raw.har"), ("hardump", "$HOME/../etc/raw.har"), ("hardump", "/p/.cache/deep-qa/traffic-0123456789ab/raw.har"),
+                           ("hardump", "${HOME}x/.cache/deep-qa/traffic-0123456789ab/raw.har"), 
+                           ("hardump", "$HOMEX/.cache/deep-qa/traffic-0123456789ab/raw.har"), ("confdir", host + "/raw.har"), ("hardump", "$(id)/raw.har"), ("allowlist_file", host + "/allowlist.py")):
+            argv = self.HOST_CAPTURE[:-6] + ["--set", "%s=%s" % (key, value)]
+            self.assertNotEqual(required_class(["ssh", "host", " ".join(argv)]), "observe", (key, value))
+        self.assertEqual(required_class(["ssh", "host", " ".join(self.HOST_CAPTURE)]), "observe")
+        self.assertEqual(required_class(["ssh", "host", " ".join(self.HOST_CAPTURE).replace("$HOME", "${HOME}")]), "observe")
+        self.assertEqual(required_class(["ssh", "-o", "BatchMode=yes", "--", "host", 'x; exec timeout 9 ' + " ".join(self.HOST_CAPTURE).replace("$HOME", '"$HOME"')]), "observe")    # as `render` writes it
+        two_hosts = self.HOST_CAPTURE[:-6] + ["--set", "hardump=" + host.replace("0123456789ab", "aaaaaaaaaaaa") + "/raw.har"]
+        self.assertNotEqual(required_class(["ssh", "host", " ".join(two_hosts)]), "observe")                   # the files of two sessions
+        for argv in (self.HOST_CAPTURE, ["env"] + self.HOST_CAPTURE, ["bash", "-c", " ".join(self.HOST_CAPTURE)], ["sh", "-c", "ssh h true; " + " ".join(self.HOST_CAPTURE)],
+                     ["echo", "ssh", " ".join(self.HOST_CAPTURE)], ["docker", "run", "x", "sh", "-c", " ".join(self.HOST_CAPTURE)]):
+            self.assertNotEqual(required_class(argv), "observe", argv)                                          # `$HOME` is the host's only after `ssh`: here it is a substitution of this machine
+        self.assertEqual(required_class(["ssh", "host", "ssh h2 " + " ".join(self.HOST_CAPTURE)]), "observe")            # a chain of hosts is still the host's
+        self.assertNotEqual(required_class(["ssh", "host", " ".join(self.OWN_CAPTURE)]), "observe")                # this machine's paths mean nothing on the host
+
+    def test_the_command_traffic_cmd_builds_still_reads_observe(self):                       # the real argv from its builder, not a literal
+        import traffic_cmd
+        run = Path(self.RUN_FOLDER).parents[2]
+        site = traffic_cmd.Site.__new__(traffic_cmd.Site)
+        site.remote, site.token, site.traffic = False, "0123456789ab", run / "mobile" / "traffic"
+        site.local_dir = site.session_dir()
+        words = traffic_cmd.Site.proxy_words(site, "bin/mitmdump", 41234)
+        self.assertEqual(required_class(words), "observe", words)
+        self.assertEqual(os.path.realpath(words[words.index("-s") + 1]), os.path.realpath(self.ADDON))              # the plugin's own file, not a copy
+        named = [word.split("=", 1)[1] for word in words if word.startswith(("confdir=", "hardump=", "allowlist_file="))]
+        self.assertEqual(len(named), 3)
+        self.assertTrue(all(path.startswith(str(site.session_dir()) + "/") for path in named), named)               # the three files are in the session folder of the run
+        host = traffic_cmd.Site.__new__(traffic_cmd.Site)
+        host.remote, host.token, host.remote_dir = True, "0123456789ab", "%s/.cache/deep-qa/traffic-%s" % (traffic_cmd.kvm.HOME_MARK, "0123456789ab")
+        host_words = traffic_cmd.Site.proxy_words(host, "/__home__/.cache/deep-qa/tools/mitmproxy/12.3.1/.venv/bin/mitmdump", 41234)
+        script = "export DO_NOT_TRACK=1; echo $$ > %s; exec timeout --signal=TERM 90 %s" % (traffic_cmd.render(host.path("pid")), " ".join(traffic_cmd.render(w) for w in host_words))
+        self.assertEqual(required_class(["ssh", "-o", "BatchMode=yes", "--", "host", script]), "observe", script)
+        self.assertNotEqual(required_class(["bash", "-c", script]), "observe")                                     # not through ssh: `$HOME` is this machine's
 
     def test_the_cli_that_rents_a_machine_is_mutate_at_least(self):                 # security review S2: only lease.py creates paid machines
         for argv in (["nsc", "create", "--machine_type", "4x7"], ["nsc", "run", "--image", "x"], ["nsc", "cluster", "create"], ["scw", "elastic-metal", "server", "create", "zone=fr-par-2"],
@@ -929,13 +1078,6 @@ class AdbClasses(unittest.TestCase):                                            
             self.assertIsNone(required_class(argv), argv)
         self.assertEqual(required_class(["nuclei", "-u", "x", ";", "nsc", "create"]), "active-scan")         # the strictest still wins
         self.assertNotIn("nsc", TOOL_MIN_CLASS)                                                           # the hook's name sets equal the table; the two CLIs are read by their words
-
-    def test_the_plugins_own_proxy_command_is_observe_for_the_table(self):                  # the capture the plugin builds must read as the form the table allows
-        import traffic_cmd
-        site = traffic_cmd.Site.__new__(traffic_cmd.Site)
-        site.remote, site.local_dir = False, Path("x/traffic")
-        words = traffic_cmd.Site.proxy_words(site, "bin/mitmdump", 41234)
-        self.assertEqual(required_class(words), "observe", words)
 
     def test_every_lock_entry_class_equals_the_guard_table(self):               # ruling PF-C10: the full cross-check
         import json

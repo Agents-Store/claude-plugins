@@ -1,0 +1,18 @@
+{
+  "event": "PreToolUse",
+  "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+  "stdin": {
+    "hook_event_name": "PreToolUse",
+    "tool_name": "Bash",
+    "tool_input": {
+      "command": "python3 lease.py --root . forget --lease L --yes"
+    }
+  },
+  "expect": {
+    "exit": 0,
+    "json": {
+      "hookSpecificOutput.permissionDecision": "ask",
+      "hookSpecificOutput.permissionDecisionReason": "stack-deep-qa: --yes is the human's consent to install, download or write into the project; the human confirms it."
+    }
+  }
+}

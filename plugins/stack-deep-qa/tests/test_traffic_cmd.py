@@ -214,7 +214,7 @@ class Fake:
             allow = Path(options["allowlist_file"])
             self.seen = {"allow": json.loads(allow.read_text(encoding="utf-8")), "allow_mode": stat.S_IMODE(allow.stat().st_mode), "allow_path": str(allow),
                          "addon": Path(tail[tail.index("-s") + 1]).read_bytes(), "ca": (Path(options["confdir"]) / "mitmproxy-ca.pem").read_text(encoding="utf-8"),
-                         "folder_mode": stat.S_IMODE(allow.parent.stat().st_mode)}
+                         "folder_mode": stat.S_IMODE(allow.parent.stat().st_mode), "folder": sorted(os.listdir(str(allow.parent)))}
         if log is not None:
             Path(log).write_text(self.proxy_log, encoding="utf-8")
         return pid
@@ -263,6 +263,11 @@ class Fake:
 
 class Base(unittest.TestCase):
     BACKEND = "local-kvm"
+
+    def sessions(self):
+        """The session folders of this run: what a capture leaves behind when it does not clean up (they live in the run's `mobile/traffic`, no longer in the temporary folder)."""
+        traffic = self.run_dir / "mobile" / "traffic"
+        return sorted(name for name in os.listdir(str(traffic)) if name.startswith("session-")) if traffic.is_dir() else []
 
     def setUp(self):
         self.root = make_project(self, {".deep-qa/scope.yml": SCOPE})
@@ -553,6 +558,42 @@ class Local(Base):
         self.assertNotIn("0.0.0.0", everything)
         self.assertEqual([e for e in self.fake.timeline if e[0] == "run" and e[1][0] == "ssh"], [])      # no ssh on a local run
 
+    def test_the_proxy_runs_the_plugins_own_addon_with_every_file_in_the_runs_session_folder(self):       # N1, ruling PF-1: the guard pins both
+        self.plant_ca()
+        self.capture(30)
+        proxy = self.fake.spawns()[0][1]
+        tail = proxy[proxy.index("--") + 1:]
+        self.assertEqual(tools.required_class(tail), "observe", tail)
+        addon = tail[tail.index("-s") + 1]
+        self.assertEqual(addon, os.path.realpath(str(PLUGIN / "skills/mobile-qa/assets/mitm/allowlist.py")))        # the plugin's file by its real path, not a copy in a temporary folder
+        options = {w.split("=", 1)[0]: w.split("=", 1)[1] for w in tail if "=" in w and not w.startswith("-")}
+        traffic = self.run_dir / "mobile" / "traffic"
+        sessions = {str(Path(options[key]).parent) for key in ("confdir", "allowlist_file", "hardump")}
+        self.assertEqual(len(sessions), 1)
+        session = Path(sessions.pop())
+        self.assertEqual((session.parent, re.fullmatch(r"session-[0-9a-f]{12}", session.name) is not None), (traffic, True))
+        self.assertEqual((Path(options["confdir"]).name, Path(options["allowlist_file"]).name, Path(options["hardump"]).name), ("conf", "allow.json", "raw.har"))
+        self.assertEqual(self.fake.seen["folder"], ["allow.json", "conf", "proxy.log"])                          # no copy of the addon: the proxy loads the plugin's file
+        self.assertEqual(os.listdir(str(self.tmp)), [])                                                           # and nothing is made in the temporary folder
+        for words in (tail[:tail.index("-s") + 1] + [str(self.tmp / "allowlist.py")] + tail[tail.index("-s") + 2:],                    # a copy elsewhere
+                      [w.replace(str(session), str(self.tmp)) for w in tail]):                                                       # the files in the temporary folder
+            self.assertEqual(tools.required_class(words), "mutate", words)
+        judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)                                  # the real gate: the plugin's form passes at `observe`, a copy of the addon does not
+        self.assertIsNone(qa_guard._gate(judge, tail, "app:" + APP, "observe")[0])
+        copied = tail[:tail.index("-s") + 1] + [str(self.tmp / "allowlist.py")] + tail[tail.index("-s") + 2:]
+        self.assertEqual(qa_guard._gate(judge, copied, "app:" + APP, "observe")[0]["reason"], "class-too-low")
+        self.assertIsNone(qa_guard._gate(judge, copied, "app:" + APP, "mutate")[0])
+
+    def test_the_dry_run_shows_the_same_pinned_form(self):
+        self.plant_ca()
+        code, out, err = self.main("capture", "--run", self.run_id, "--seconds", "30", "--dry-run")
+        self.assertEqual(code, 0, err)
+        proxy = json.loads(out)["commands"][0]
+        tail = proxy[proxy.index("--") + 1:]
+        self.assertEqual(tools.required_class(tail), "observe", tail)
+        self.assertIn(str(self.run_dir / "mobile" / "traffic" / "session-"), " ".join(tail))
+        self.assertEqual(self.sessions(), [])
+
     def test_the_proxy_environment_is_an_allow_list(self):
         self.plant_ca()
         self.capture(30)
@@ -578,7 +619,7 @@ class Local(Base):
     def test_raw_flows_are_removed_after_conversion_and_on_failure(self):
         self.plant_ca()
         self.capture(30)
-        self.assertEqual(os.listdir(str(self.tmp)), [])                              # the private folder, with the raw flows, is gone
+        self.assertEqual(self.sessions(), [])                              # the private folder, with the raw flows, is gone
         self.assertNotIn("demo-body-secret-0002", self.everything_written())
         self.assertFalse(list((self.root / ".deep-qa").rglob("raw.har")))
         for how in ("the proxy ends early", "the capture is not a HAR file", "the flow raises", "no file"):
@@ -599,7 +640,7 @@ class Local(Base):
                         self.main(*args)
                 else:
                     self.assertEqual(self.main(*args)[0], 4)
-                self.assertEqual(os.listdir(str(self.tmp)), [], how)
+                self.assertEqual(self.sessions(), [], how)
                 self.assertFalse(list((self.root / ".deep-qa").rglob("raw.har")), how)
                 self.assertNotIn("demo-body-secret-0002", self.everything_written(), how)
                 self.assertNotIn("demo-bearer-0001", self.everything_written(), how)
@@ -629,7 +670,7 @@ class Local(Base):
                 else:
                     self.assertEqual(self.main(*args)[0], 4)
                 self.assertEqual(self.fake.steps(), ["reverse", "proxy-set", "proxy-clear", "reverse-remove"], how)
-                self.assertEqual(os.listdir(str(self.tmp)), [], how)
+                self.assertEqual(self.sessions(), [], how)
 
     def test_a_proxy_that_cannot_be_cleared_is_a_failed_capture_that_says_so(self):
         self.plant_ca()
@@ -764,7 +805,7 @@ class Local(Base):
         self.assertEqual(code, 4)
         self.assertIn("did not start listening", err)
         self.assertEqual(self.fake.steps(), [])                                      # the device was never touched
-        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertEqual(self.sessions(), [])
         self.assertIn("kill", [e[0] for e in self.fake.timeline])                    # and the proxy that was started is stopped
         self.assertEqual(self.notes()[-1]["hint"], "proxy-not-listening")
 
@@ -786,7 +827,7 @@ class Local(Base):
             self.assertTrue(all(argv[2].endswith("qa_guard.py") and "--" in argv for argv in document["commands"]))
         self.assertEqual(self.fake.spawns(), [])
         self.assertEqual(self.fake.timeline, [])
-        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertEqual(self.sessions(), [])
 
     def test_capture_through_the_proxy_passes_the_real_gate(self):                      # plan 3 ruling J1
         judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
@@ -827,11 +868,11 @@ class Local(Base):
 
     def plant_killed_capture(self, port=40999):
         token = "a1b2c3d4e5f6"
-        folder = self.tmp / ("deep-qa-traffic-%s-xyz" % token)
-        folder.mkdir()
-        (folder / "raw.har").write_text("RAW-LEFTOVER", encoding="utf-8")
         marker = self.run_dir / "mobile" / "traffic"
         marker.mkdir(parents=True, exist_ok=True)
+        folder = marker / ("session-%s" % token)
+        folder.mkdir()
+        (folder / "raw.har").write_text("RAW-LEFTOVER", encoding="utf-8")
         common.write_json_atomic(marker / "active.json", {"token": token, "port": port, "remote": False})
         self.plant_ca()
         return folder, marker / "active.json"
@@ -905,7 +946,7 @@ class Local(Base):
         self.assertFalse(marker.exists())
         self.assertEqual(len([e for e in self.fake.timeline if e[0] == "run" and e[1][:2] == ["openssl", "req"]]), 1)       # the CA was removed, so a new one was made
         self.assertIn("run's CA was removed", err)
-        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertEqual(self.sessions(), [])
 
     def test_a_capture_after_a_killed_one_needs_a_new_ca(self):
         _folder, marker = self.plant_killed_capture()
@@ -1010,7 +1051,7 @@ class Local(Base):
         self.assertEqual(code, 4)
         self.assertIn("has expired", err)
         self.assertEqual(self.fake.spawns(), [])
-        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertEqual(self.sessions(), [])
 
     def install_first(self):
         code, out, err = self.main("ca-install", "--run", self.run_id)
@@ -1065,6 +1106,18 @@ class Remote(Base):
         self.assertEqual(self.fake.steps(), ["reverse", "proxy-set", "proxy-clear", "reverse-remove"])
         self.assertNotIn("10.0.2.2", json.dumps(self.fake.timeline, default=str))
 
+    def test_the_command_on_the_host_reads_observe_in_its_one_exact_shape(self):                  # N1, ruling PF-1: the host's folder, only after `ssh`
+        self.capture(30)
+        proxy = self.fake.spawns()[0][1]
+        command = proxy[proxy.index("--") + 1:]
+        self.assertEqual(command[0], "ssh")
+        self.assertEqual(tools.required_class(command), "observe", command)
+        script = command[-1]
+        self.assertRegex(script, r'-s "\$HOME"/\.cache/deep-qa/traffic-[0-9a-f]{12}/allowlist\.py ')
+        self.assertEqual(tools.required_class(command[:-1] + [script.replace("allowlist.py", "evil.py")]), "mutate")            # a host's addon of another name
+        self.assertEqual(tools.required_class(command[:-1] + [script.replace("--set hardump=", "--set hardump=/tmp")]), "mutate")  # a file outside the session's folder
+        self.assertNotEqual(tools.required_class(["bash", "-c", script]), "observe")                                               # not by ssh: `$HOME` is this machine's
+
     def test_the_files_reach_the_host_by_stdin_and_never_by_a_command_line(self):
         self.capture(30)
         files = self.fake.remote_files
@@ -1084,7 +1137,7 @@ class Remote(Base):
         self.assertEqual(self.fake.remote_stopped, 1)
         self.assertEqual(len(self.fake.remote_removed), 1)
         self.assertEqual(self.fake.remote_folders, set())
-        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertEqual(self.sessions(), [])
         fetch = next(e for e in self.ssh_calls() if "sha256sum" in e[1][-1] and "cat \"$f\"" in e[1][-1])
         self.assertIn("-le %d" % traffic_cmd.RAW_LIMIT, fetch[1][-1])                # bounded on the host before anything is read
         self.assertLess(self.fake.timeline.index(fetch), max(i for i, e in enumerate(self.fake.timeline) if e[0] == "run" and e[1][0] == "ssh" and "rm -rf" in e[1][-1]))
@@ -1097,7 +1150,7 @@ class Remote(Base):
         self.assertIn("sha256", err)
         self.assertFalse((self.run_dir / "api" / "device.har").exists())
         self.assertEqual(len(self.fake.remote_removed), 1)
-        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertEqual(self.sessions(), [])
 
     def test_the_host_folder_is_removed_when_the_capture_fails_too(self):
         self.fake.die_at = self.fake.now + 5
@@ -1219,7 +1272,7 @@ class Leased(Base):
             self.assertIn(wanted, lines)
         for setting in sshopts.SAFE_SETTINGS + (sshopts.CLEAR_FORWARDINGS,):
             self.assertIn(setting.replace("=", " ", 1), lines)                          # every option of the shared set, forwards cleared (command-only calls)
-        self.assertEqual(os.listdir(str(self.tmp)), [])                                # the configuration went with the session's private folder
+        self.assertEqual(self.sessions(), [])                                # the configuration went with the session's private folder
         for path in (self.root / ".deep-qa").rglob("*"):
             if path.is_file() and path.name != "leases.json":                          # the lease's own record holds its address; nothing the capture wrote does
                 self.assertNotIn(LEASE_IP, path.read_text(encoding="utf-8", errors="replace"), str(path))
@@ -1227,7 +1280,7 @@ class Leased(Base):
     def test_the_configuration_is_removed_when_the_capture_fails(self):
         self.fake.die_at = self.fake.now + 5
         self.assertEqual(self.main("capture", "--run", self.run_id, "--seconds", "30")[0], 4)
-        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertEqual(self.sessions(), [])
 
     def test_a_capture_on_a_lease_passes_the_real_gate_and_the_guard_sees_no_address(self):          # plan 3 ruling J1
         judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), None, None)
@@ -1247,6 +1300,13 @@ class Leased(Base):
             self.assertFalse([w for w in argv if LEASE_IP in w or LEASE_USER in w], argv)
             checked += command[0] == "ssh"
         self.assertEqual(checked, 2)                                                   # the dry run's proxy and the real one
+
+    def test_the_command_on_a_lease_reads_observe_in_its_one_exact_shape(self):
+        self.capture(30)
+        proxy = self.fake.spawns()[0][1]
+        command = proxy[proxy.index("--") + 1:]
+        self.assertEqual(command[0], "ssh")
+        self.assertEqual(tools.required_class(command), "observe", command)
 
     def test_a_lease_whose_record_is_a_bare_ip_is_not_refused_as_one(self):
         code, _out, err = self.main("capture", "--run", self.run_id, "--seconds", "30")
@@ -1302,7 +1362,7 @@ class Ca(Base):
         self.assertEqual(steps[7:], ["reverse", "proxy-set", "curl", "proxy-clear", "reverse-remove"])
         note = self.notes()[-1]
         self.assertEqual((note["status"], note["results"], note["ca"], note["verified"]), ("ran", 1, HASH + ".0", True))
-        self.assertEqual(os.listdir(str(self.tmp)), [])
+        self.assertEqual(self.sessions(), [])
 
     def test_a_link_at_a_file_of_the_ca_folder_is_refused_and_nothing_is_written_through_it(self):
         folder = self.run_dir / "mobile" / "traffic" / "ca"
@@ -1390,7 +1450,7 @@ class Ca(Base):
                     self.assertIn("rm", self.fake.steps())                           # the pushed files are removed on the failure path too
                 if "curl" in answers:
                     self.assertEqual(self.fake.steps()[-2:], ["proxy-clear", "reverse-remove"])
-                self.assertEqual(os.listdir(str(self.tmp)), [])
+                self.assertEqual(self.sessions(), [])
                 self.assertEqual(json.loads(out)["status"], "failed")
 
     def test_a_device_without_curl_or_an_app_without_an_https_backend_is_installed_but_unverified(self):
@@ -1524,14 +1584,14 @@ class ManualWayOut(unittest.TestCase):
         text = (PLUGIN / "skills/mobile-qa/references/traffic.md").read_text(encoding="utf-8")
         start = text.index("The way out by hand")
         section = text[start:text.index("\n", start)]
-        self.assertIn("deep-qa-traffic-<token>-*", section)                                        # `mkdtemp(prefix="deep-qa-traffic-<token>-")` adds a random part
+        self.assertIn("runs/<run>/mobile/traffic/session-<token>", section)                          # the session folder `Site.session_dir` makes
         self.assertIn("reverse --remove tcp:<port>", section)
         self.assertIn("runs/<run>/mobile/traffic/ca", section)
         self.assertIn("~/.cache/deep-qa/traffic-<token>", section)
         order = [section.index(word) for word in ("(1) read", "http_proxy :0", "reverse --remove", "(3) Delete the private folders", "(4) Delete the CA folder", "(5) Delete the marker")]
         self.assertEqual(order, sorted(order))
         self.assertIn("last", section[order[-1]:])
-        self.assertIn("deep-qa-traffic-%s-", Path(traffic_cmd.__file__).read_text(encoding="utf-8"))   # the doc's pattern is the code's prefix
+        self.assertIn('"session-%s"', Path(traffic_cmd.__file__).read_text(encoding="utf-8"))           # the doc's pattern is the code's folder name
 
 
 class Script(unittest.TestCase):

@@ -460,12 +460,15 @@ def render(path: str) -> str:
 
 
 class Site:
-    """The machine of the emulator and the private folder (mode 0700) that a session keeps its files in: the CA, the addon, the allow list and the raw flows. On `local-kvm` it is a
-    folder of this machine's temporary folder; on `remote-kvm` it is `~/.cache/deep-qa/traffic-<token>` on the host, reached with the ssh command lines of `kvm.Host`, and a second
-    private folder here holds the proxy's log. The token is in the name of both, so a leftover can be found again."""
+    """The machine of the emulator and the private folder (mode 0700) that a session keeps its files in: the CA, the allow list and the raw flows (and, on a host, the addon). On
+    `local-kvm` it is `runs/<run>/mobile/traffic/session-<token>` of this run, and the proxy loads the plugin's own `assets/mitm/allowlist.py` by its real path (the guard reads the
+    capture as `observe` only in that form: `tools.mitm_class`); on `remote-kvm` it is `~/.cache/deep-qa/traffic-<token>` on the host, reached with the ssh command lines of
+    `kvm.Host`, with a copy of the addon in it, and the same `session-<token>` folder of the run here holds the proxy's log and the lease's ssh configuration. The token is in the
+    name of both, so a leftover can be found again."""
 
-    def __init__(self, dev: Device, root: Path, run_id: str, lock: dict, environ: Mapping[str, str], token: str) -> None:
+    def __init__(self, dev: Device, root: Path, run_id: str, lock: dict, environ: Mapping[str, str], token: str, traffic: Optional[Path] = None) -> None:
         self.dev, self.lock, self.environ, self.token = dev, lock, environ, token
+        self.traffic = traffic if traffic is not None else cmdkit.need_run(root, run_id).joinpath(*FOLDER)
         self.remote = dev.backend == "remote-kvm"
         self.host: Optional[kvm.Host] = None
         if self.remote:
@@ -487,9 +490,14 @@ class Site:
         return "%s/%s" % (self.folder, name)
 
     # ---- the folder
+    def session_dir(self) -> Path:
+        """This session's folder of the run (the folder is made by `make`; a dry run only shows the path)."""
+        return self.traffic / ("session-%s" % self.token)
+
     def make(self) -> None:
-        self.local_dir = Path(tempfile.mkdtemp(prefix="deep-qa-traffic-%s-" % self.token))
+        self.local_dir = self.session_dir()
         self.made = True
+        os.mkdir(str(self.local_dir), 0o700)                          # the run's `mobile/traffic` folder is a real private folder here (`private_folder`); an existing one is an error
         if self.remote and self.host is not None and self.host.alias is not None:          # a lease: the guarded command line names an alias, never the address
             _write_private(self.local_dir / self.config_file, self.host.alias_config().encode("utf-8"))
         if self.remote:
@@ -589,8 +597,10 @@ class Site:
             raise kvm.ssh_failure("checking the host for the proxy", code)
 
     def proxy_words(self, mitmdump: str, port: int) -> List[str]:
-        """The proxy's command line after the program: loopback only, this session's configuration folder, addon, allow list and HAR file, and no per-flow log lines (`flow_detail=0`)."""
-        return [mitmdump, "--listen-host", LOOPBACK, "--listen-port", str(port), "--set", "confdir=%s/conf" % self.folder, "-s", self.path("allowlist.py"),
+        """The proxy's command line after the program: loopback only, this session's configuration folder, addon, allow list and HAR file, and no per-flow log lines (`flow_detail=0`).
+        The addon is the plugin's own file by its real path on this machine, and the session's copy on a host: the only two forms the guard reads as `observe` (`tools.mitm_class`)."""
+        addon = self.path("allowlist.py") if self.remote else os.path.realpath(str(ADDON))
+        return [mitmdump, "--listen-host", LOOPBACK, "--listen-port", str(port), "--set", "confdir=%s/conf" % self.folder, "-s", addon,
                 "--set", "allowlist_file=%s" % self.path("allow.json"), "--set", "hardump=%s" % self.path(RAW_HAR), "--set", "stream_large_bodies=256k",
                 "--set", "flow_detail=0"]                          # no line per flow: mitmdump prints the full URL of each request, query string included, and the proxy's log is only for its start and its handshake failures
 
@@ -717,7 +727,7 @@ class Session:
     def __init__(self, ctx: Ctx, window: float) -> None:
         self.ctx, self.window = ctx, window
         self.token = secrets.token_hex(6)
-        self.site = Site(ctx.dev, ctx.root, ctx.run_id, ctx.lock, ctx.environ, self.token)
+        self.site = Site(ctx.dev, ctx.root, ctx.run_id, ctx.lock, ctx.environ, self.token, ctx.traffic_dir())
         self.port: Optional[int] = None
         self.pid: Optional[int] = None
         self.reversed = self.proxied = False
@@ -765,7 +775,8 @@ class Session:
         private_folder(c.run_dir, FOLDER)
         self._mark()
         site.make()
-        site.put("allowlist.py", ADDON.read_bytes())
+        if site.remote:
+            site.put("allowlist.py", ADDON.read_bytes())               # a host has no copy of the plugin: it runs the session's copy; this machine runs the plugin's own file
         site.put("allow.json", json.dumps({"schema": ALLOW_SCHEMA, "allow": [[host, port] for host, port in pairs]}).encode("utf-8"))
         site.put("conf/" + CA_PEM, _read_regular(authority, 1 << 20))
         self.port = site.pick_port(device.ports)
@@ -842,7 +853,7 @@ class Session:
             self.log = secrets_scrub.scrub(_tail(self.site.local_dir / "proxy.log", LOG_LIMIT))       # what remains of the log is masked before anything reads it
         left = self.site.remove() if self.site.made else []
         if left:
-            self.problems.append("a private folder is left on %s: remove deep-qa-traffic-%s by hand" % (" and ".join(left), self.token))
+            self.problems.append("a private folder is left on %s: remove session-%s by hand" % (" and ".join(left), self.token))
             self.hints.append("folder-left")
         else:
             self._unmark()
@@ -895,10 +906,9 @@ def recover(ctx: Ctx) -> None:
         except (Problem, Stop):
             left.append("the reverse of the proxy's port is still there")
     if token is not None:
-        site = Site(ctx.dev, ctx.root, ctx.run_id, ctx.lock, ctx.environ, token)
-        found = sorted(Path(tempfile.gettempdir()).glob("deep-qa-traffic-%s-*" % token))
-        site.local_dir = found[0] if found else None
-        left += ["a private folder is left on %s (deep-qa-traffic-%s)" % (side, token) for side in site.remove()]
+        site = Site(ctx.dev, ctx.root, ctx.run_id, ctx.lock, ctx.environ, token, ctx.traffic_dir())
+        site.local_dir = site.session_dir() if os.path.lexists(str(site.session_dir())) else None
+        left += ["a private folder is left on %s (session-%s)" % (side, token) for side in site.remove()]
     if not devstate.forget_authority(ctx.root, ctx.run_id):
         left.append("the CA of the run could not be removed")
     if left:
@@ -932,7 +942,7 @@ def capture_commands(ctx: Ctx, window: float) -> List[List[str]]:
     session = Session(ctx, window)
     site, device = session.site, ctx.dev
     session.port = site.pick_port(device.ports) if not site.remote else PORT_LOW + secrets.randbelow(PORT_HIGH - PORT_LOW)
-    site.local_dir = Path(tempfile.gettempdir()) / ("deep-qa-traffic-%s-dry" % session.token)
+    site.local_dir = site.session_dir()
     proxy = site.proxy_command(site.proxy_words(site.mitmdump_path(installed=False), session.port), window)
     port = "tcp:%d" % session.port
     return [common.guarded(ctx.root, "app:" + device.app, PROXY_CLASS, ctx.run_id, SURFACE, window + SETUP_S + common.GUARD_SLACK, proxy),

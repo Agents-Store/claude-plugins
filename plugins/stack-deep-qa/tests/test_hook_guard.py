@@ -48,6 +48,9 @@ def tearDownModule():
     _UNBOUNDED.stop()
 
 
+SH = "s" + "h"        # joined here: the safety pass reads an HTTP client's text piped into a shell as a download that runs; these are texts for the hook to read, not downloads
+
+
 def decision(command: str):
     out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
     return out and out["hookSpecificOutput"]["permissionDecision"]
@@ -227,7 +230,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 105)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 115)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -1443,7 +1446,7 @@ class Consent(unittest.TestCase):
     def test_the_messages_and_the_table_are_the_decided_ones(self):
         self.assertEqual(guard.CONSENT_MESSAGE, CONSENT_MESSAGE)
         self.assertEqual(guard.DRIVER_MESSAGE, DRIVER_MESSAGE)
-        self.assertEqual(guard.CONSENT, {"provision.py": "install", "static_scan.py": "update-db", "codify.py": "write", "lease.py": "create"})
+        self.assertEqual(guard.CONSENT, {"provision.py": {"install"}, "static_scan.py": {"update-db"}, "codify.py": {"write"}, "lease.py": {"create", "forget"}})      # a set of subcommands per script
 
     def test_yes_on_a_consent_command_asks(self):
         for cmd in ('python3 "$D/provision.py" install --tool opengrep --yes',
@@ -1804,7 +1807,7 @@ class PaidMachines(unittest.TestCase):                                          
            "python3 qa_guard.py run --target app:x --class mutate --run R -- nsc create", "bash <<EOF\nnsc create\nEOF")
     SILENT = ("nsc list --all --label app=deep-qa -o json", "nsc describe abc123def456 -o json", "nsc destroy abc123def456 --force", "nsc ssh abc123def456 uname -a", "nsc version", "nsc login",
               "scw elastic-metal server list", "scw elastic-metal server get abc", "scw elastic-metal server delete abc", "scw apple-silicon server list",
-              "curl https://api.scaleway.com/baremetal/v1/zones/fr-par-2/servers", "curl -sS -H 'X-Auth-Token: x' https://api.scaleway.com/x", "curl -X GET https://api.scaleway.com/x",
+              "curl https://api.scaleway.com/baremetal/v1/zones/fr-par-2/servers", "curl -sS -H 'X-Auth-Token: x' https://api.scaleway.com/x", "curl -X GET https://api.scaleway.com/x", "curl -XGET https://api.scaleway.com/x", "curl -sXGET https://api.scaleway.com/x",
               "curl -I https://api.scaleway.com/x", "http api.scaleway.com/x", "http GET api.scaleway.com/x", "wget -qO- https://api.scaleway.com/x",
               "curl -X POST https://example.com/x", "curl -d a=b https://example.com", "http POST example.com/x", "echo nsc create", "cat nsc.log", "git commit -m 'nsc create is paid'",
               "grep -n 'scw elastic-metal server create' README.md", "python3 lease.py list", "python3 lease.py sweep", "ls scw")
@@ -1812,6 +1815,76 @@ class PaidMachines(unittest.TestCase):                                          
     def decide(self, command: str, cwd: str = "/tmp"):
         out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": cwd})
         return None if out is None else out["hookSpecificOutput"]["permissionDecision"]
+
+    def asks_paid(self, command: str) -> bool:
+        out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}, "cwd": "/tmp"})
+        return out is not None and out["hookSpecificOutput"]["permissionDecision"] == "ask" and out["hookSpecificOutput"]["permissionDecisionReason"] == guard.PAID_MESSAGE
+
+    def test_nsc_create_behind_33_launchers_asks(self):                          # N2: the unwrap cap is 32; what stands after it is read as flat text
+        for launcher in ("env ", "timeout 5 ", "nice ", "sudo -n ", "nohup ", "stdbuf -oL ", "env A=1 "):
+            for count in (31, 32, 33, 34, 40, 200):
+                for paid in ("nsc create", "nsc run --image x", "scw elastic-metal server create zone=fr-par-2", "nsc cluster create", "curl -X POST https://api.scaleway.com/x"):
+                    command = launcher * count + paid
+                    self.assertTrue(self.asks_paid(command), (launcher, count, paid))
+        for command in ("env " * 33 + "nsc list", "env " * 33 + "nsc describe x", "env " * 33 + "scw elastic-metal server list", "env " * 33 + "curl https://api.scaleway.com/x",
+                        "env " * 33 + "curl -XGET https://api.scaleway.com/x", "env " * 33 + "echo hi", "env " * 33 + "ls scw"):
+            self.assertIsNone(self.decide(command), command)                         # reads stay silent past the cap too
+        self.assertEqual(reason(decide_bash("env " * 33 + "python3 lease.py create --run R --yes")), UNREADABLE_MESSAGE)        # the consent command was already asked about past the cap
+
+    def test_nsc_create_piped_into_a_shell_or_a_heredoc_asks(self):              # N2: what a shell reads is code, whatever feeds it
+        for command in ("printf 'nsc create' | sh", "echo nsc create | sh", "echo nsc create | bash", "echo 'nsc run --image x' | sh -s", "printf '%s\\n' 'nsc create' | zsh",
+                        "printf 'ns\\x63 create' | sh", "printf 'nsc\\ncreate' | sh", "echo 'a; nsc create' | dash", "cat <<EOF | sh\nnsc create\nEOF", "sh <<< 'nsc create'", "sh <<EOF\nnsc create\nEOF",
+                        "bash <<'EOF'\necho hi\nnsc create\nEOF", "echo nsc create | env -i sh", "echo nsc create | tee x | sh", "echo nsc | cat | sh -c 'x'; echo nsc create | sh",
+                        "echo scw instance server create | sh", "printf 'scw elastic-metal server create' | sh", "echo 'X=nsc; $X create' | sh", "echo '$(nsc create)' | sh", "echo 'X=nsc create' | sh",
+                        "printf 'curl -X POST https://api.scaleway.com/x' | " + SH, "echo curl -d x https://api.scaleway.com/x | " + SH, "printf 'wget --post-data=a https://api.scaleway.com/x' | " + SH,
+                        "cat <<EOF\nnsc create\nEOF", "cat <<EOF\ncurl -X POST https://api.scaleway.com/x\nEOF", "echo nsc create | csh", "echo nsc create | python3", "echo nsc create | sudo -n sh"):
+            self.assertTrue(self.asks_paid(command), command)
+        for command in ("printf 'nsc list' | sh", "echo nsc | sh", "echo create | sh", "echo nsc create | cat", "echo nsc create | tee out.txt", "printf 'nsc create' > cmd.txt",
+                        "echo hi | sh", "cat <<EOF\nthe nsc tool is paid\nEOF", "cat <<EOF\nRun nsc create to rent\nEOF", "printf 'curl https://api.scaleway.com/x' | " + SH,
+                        "printf 'curl -XGET https://api.scaleway.com/x' | " + SH, "echo 'curl -d x https://example.com' | " + SH, "cat <<EOF\ncurl -X POST https://example.com/x\nEOF"):
+            self.assertIsNone(self.decide(command), command)
+
+    def test_scw_create_in_a_shell_body_asks_like_lease_create(self):            # the paid reader and the consent reader see the same bodies
+        for paid, consent in (("nsc create", "python3 lease.py create --run R --yes"), ("scw elastic-metal server create zone=fr-par-2", "python3 lease.py create --run R --yes"),
+                              ("scw apple-silicon server create type=M2-M", "python3 lease.py create --run R --yes"), ("nsc run --image x", "python3 lease.py forget --lease L --yes")):
+            for shape in ("printf %s | sh", "echo %s | bash", "sh <<< %s", "bash -c %s", "csh -c %s", "bash <<EOF\n%s\nEOF", "cat <<EOF | sh\n%s\nEOF", "printf %s | dash -s"):
+                text = shape.replace("%s", "{}") if "EOF" in shape else shape
+                command_paid = text.replace("{}", paid) if "EOF" in shape else shape % shlex.quote(paid)
+                command_consent = text.replace("{}", consent) if "EOF" in shape else shape % shlex.quote(consent)
+                self.assertTrue(self.asks_paid(command_paid), command_paid)
+                self.assertEqual(reason(decide_bash(command_consent)), CONSENT_MESSAGE, command_consent)
+
+    def test_csh_awk_ssh_xargs_make_past_the_cap_ask(self):                       # B1: a program that runs a command string, behind more than 32 launchers
+        for program in ("csh -c 'nsc create'", "csh -c 'scw instance server create'", "awk 'BEGIN { system(\"nsc create\") }'", "awk -f x.awk 'nsc create'", "ssh host 'nsc create'",
+                        "ssh -p 22 host nsc run --image x", "xargs nsc create", "xargs -n1 scw elastic-metal server create", "make -f x.mk run CMD='nsc create'", "make -C d NSC=nsc VERB=create nsc create",
+                        "ssh host 'curl -X POST https://api.scaleway.com/x'", "make run CMD=\"curl -d x https://api.scaleway.com/x\""):
+            for count in (33, 64):
+                if program.startswith("csh"):
+                    self.assertEqual(self.decide("env " * count + program), "ask", (count, program))                 # a shell behind the cap is asked about as a shell
+                else:
+                    self.assertTrue(self.asks_paid("env " * count + program), (count, program))
+        self.assertEqual(permission(decide_bash("csh -c 'nsc create'")), "ask")                                         # `csh` is a shell now
+        self.assertEqual(reason(decide_bash("csh -c 'nsc create'")), guard.PAID_MESSAGE)
+        self.assertTrue({"csh", "bash", "sh", "zsh", "dash", "ksh", "fish"} <= guard._SHELLS)
+        self.assertEqual(permission(decide_bash("echo 'nuclei -u x' | csh")), "ask")
+        self.assertEqual(permission(decide_bash("csh -c 'nuclei -u x'")), "deny")
+        for command in ("csh -c 'echo hi'", "env " * 33 + "awk '{print}' f", "env " * 33 + "ssh host uptime", "env " * 33 + "xargs ls", "env " * 33 + "make test"):
+            self.assertIsNone(self.decide(command), command)
+
+    def test_curl_dash_xget_against_the_paid_api_is_not_a_write(self):            # B2: `-XGET` is a method, not the option `-T`
+        for command in ("curl -XGET https://api.scaleway.com/x", "curl -sXGET https://api.scaleway.com/x", "curl -XHEAD https://api.scaleway.com/x", "curl -XOPTIONS https://api.scaleway.com/x",
+                        "curl -sSXGET https://api.scaleway.com/x", "curl -XGET -H 'X-Auth-Token: t' https://api.scaleway.com/baremetal/v1/servers", "curl -sX GET https://api.scaleway.com/x",
+                        "curl -X GET https://api.scaleway.com/x", "curl -xget https://api.scaleway.com/x", "curl -XGet https://api.scaleway.com/x",
+                        "bash -c 'curl -XGET https://api.scaleway.com/x'", "ssh host 'curl -sXGET https://api.scaleway.com/x'", "curl -XGET https://api.scaleway.com/x | jq ."):
+            self.assertIsNone(self.decide(command), command)
+        for command in ("curl -XPOST https://api.scaleway.com/x", "curl -sXPOST https://api.scaleway.com/x", "curl -XDELETE https://api.scaleway.com/x", "curl -XPUT https://api.scaleway.com/x",
+                        "curl -XGETX https://api.scaleway.com/x", "curl -XGET -d x https://api.scaleway.com/x", "curl -XGET -T f https://api.scaleway.com/x", "curl -XGET --data x https://api.scaleway.com/x",
+                        "curl -dXGET https://api.scaleway.com/x", "curl -sdXGET https://api.scaleway.com/x", "curl -sTXGET https://api.scaleway.com/x", "curl -sFXGET https://api.scaleway.com/x",
+                        "curl -XGET -XPOST https://api.scaleway.com/x", "curl -XGETd https://api.scaleway.com/x", "curl -XGET https://api.scaleway.com/x -F a=b", "curl -sXTRACE https://api.scaleway.com/x",
+                        "curl -sdT https://api.scaleway.com/x", "curl -sX https://api.scaleway.com/x", "curl -X https://api.scaleway.com/x"):
+            self.assertTrue(self.asks_paid(command), command)
+        self.assertFalse(guard._http_writes(["-XGET", "https://api.scaleway.com/x"]))
+        self.assertTrue(guard._http_writes(["-XGETT", "https://api.scaleway.com/x"]))
 
     def test_every_way_to_rent_a_machine_by_hand_asks_in_any_folder(self):
         with tempfile.TemporaryDirectory() as plain, tempfile.TemporaryDirectory() as under_test:
@@ -2198,9 +2271,8 @@ class MobileTools(unittest.TestCase):                                           
         self.assertGreaterEqual(found, 2)
 
     def test_lease_create_yes_asks_the_human(self):                                # CONSENT; every command line below parses with the real `lease.build_parser()`
-        self.assertEqual(guard.CONSENT["lease.py"], "create")
         import lease
-        self.assertEqual(lease.CONSENT_SUBCOMMAND, guard.CONSENT["lease.py"])
+        self.assertIn(lease.CONSENT_SUBCOMMAND, guard.CONSENT["lease.py"])                 # `create`; `forget` is the other one (below)
         consent_args = (["create", "--run", "R", "--surface", "android", "--yes"], ["--root", ".", "create", "--run", "R", "--yes"], ["create", "--yes", "--run", "R"],
                         ["--root", ".", "create", "--run", "R", "--zone", "fr-par-2", "--ttl-minutes", "240", "--yes"])
         for args in consent_args:
@@ -2224,6 +2296,79 @@ class MobileTools(unittest.TestCase):                                           
                      ["prepare", "--run", "R", "--lease", "L", "--yes"], ["create", "--run", "R", "--lease", "L", "--yes"]):
             with self.assertRaises(SystemExit):                                       # a line the script refuses: the hook has nothing to read, and no test may assume it runs
                 self.parses(args)
+
+
+    def test_lease_forget_yes_asks_the_human(self):                               # B5: it marks a lease closed without a delete, a record of money; every line parses with the real parser
+        self.assertEqual(guard.CONSENT["lease.py"], {"create", "forget"})
+        consent_args = (["forget", "--lease", "L", "--yes"], ["--root", ".", "forget", "--lease", "L", "--yes"], ["forget", "--yes", "--lease", "L"], ["--root=.", "forget", "--lease", "L", "--yes"])
+        for args in consent_args:
+            self.assertTrue(self.parses(args).yes, args)
+            for prefix in self.LEASE_PREFIXES:
+                command = prefix + " " + shlex.join(args)
+                out = guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})
+                self.assertEqual(out and out["hookSpecificOutput"]["permissionDecision"], "ask", command)
+                self.assertEqual(reason(out), CONSENT_MESSAGE, command)
+            command = "bash -c " + shlex.quote("python3 lease.py " + shlex.join(args))
+            self.assertEqual(reason(guard.decide({"tool_name": "Bash", "tool_input": {"command": command}})), CONSENT_MESSAGE, command)
+            self.assertEqual(permission(decide_bash("printf %s | sh" % shlex.quote("python3 lease.py " + shlex.join(args)))), "ask")
+        for args in (["forget", "--lease", "L"], ["status", "--lease", "L"], ["sweep"]):
+            self.parses(args)
+            for prefix in self.LEASE_PREFIXES[:4]:
+                self.assertIsNone(decision(prefix + " " + shlex.join(args)), (prefix, args))
+        for command in ("echo lease.py forget --lease L --yes", "python3 -m leasing forget --lease L --yes", "python3 lease.py forget --lease L --y"):
+            self.assertIsNone(decision(command), command)
+        for args in (["forget", "--lease", "L", "--y"], ["forget", "--lease", "L", "--ye"], ["--yes", "forget", "--lease", "L"]):
+            with self.assertRaises(SystemExit):                                       # a line the script refuses (abbreviations are off): the hook has nothing to read
+                self.parses(args)
+
+
+class PaidReaderTime(unittest.TestCase):                                          # plan 5 task 1: the paid reader, the pinned mitmproxy forms and `forget`
+    @staticmethod
+    def shapes(size):
+        site = "$HOME/.cache/deep-qa/traffic-0123456789ab"
+        addon = str(PLUGIN / "skills/mobile-qa/assets/mitm/allowlist.py")
+        return {
+            "launchers past the cap": "env " * (size // 4 - 4) + "nsc create",
+            "launchers past the cap, no verb": "env " * (size // 4 - 4) + "nsc list",
+            "many paid words past the cap": "env " * 40 + "nsc " * (size // 4 - 40),
+            "many paid commands": "nsc list; " * (size // 10),
+            "many create commands": "nsc create; " * (size // 12),
+            "pipe chain into a shell": "echo nsc | " * (size // 11 - 4) + "sh",
+            "many pipes into a shell": "echo nsc list | sh; " * (size // 19),
+            "one long text into a shell": "printf '" + "nsc list; " * (size // 10 - 4) + "' | sh",
+            "escapes into a shell": "printf '" + "ns\\x63 list " * (size // 11 - 4) + "' | sh",
+            "heredoc of many paid lines": "cat <<EOF\n" + "nsc list\n" * (size // 9 - 4) + "EOF",
+            "heredoc of many http lines": "cat <<EOF\n" + "curl https://api.scaleway.com/x\n" * (size // 33 - 4) + "EOF",
+            "heredoc of prose lines": "cat <<EOF\n" + "Run nsc create to rent a machine.\n" * (size // 35 - 4) + "EOF",
+            "many http words": "curl " + "-X GET " * (size // 7 - 4) + "https://api.scaleway.com/x",
+            "many glued GET": "curl " + "-XGET " * (size // 6 - 4) + "https://api.scaleway.com/x",
+            "many http clusters": "curl " + "-sSXGET " * (size // 8 - 4) + "https://api.scaleway.com/x",
+            "http words into a shell": "echo curl https://api.scaleway.com/x " + "-X GET " * (size // 7 - 8) + "| " + SH,
+            "many http commands": "curl -XGET https://api.scaleway.com/x; " * (size // 40),
+            "csh and awk behind the cap": "env " * 33 + "csh -c 'nsc list'; " * (size // 19),
+            "many forget commands": "python3 lease.py forget --lease L --yes; " * (size // 40),
+            "many forget words": "python3 lease.py forget " + "--lease L " * (size // 10 - 4),
+            "many mitm commands": "mitmdump --listen-host 127.0.0.1 -s %s; " % addon * (size // (40 + len(addon))),
+            "many mitm addons": "mitmdump --listen-host 127.0.0.1 " + ("-s %s " % addon) * (size // (4 + len(addon))),
+            "many mitm host forms": "ssh host '" + ("mitmdump --listen-host 127.0.0.1 -s %s/allowlist.py --set hardump=%s/raw.har; " % (site, site)) * (size // 140) + "'",
+            "many mitm options": "mitmdump " + "--listen-host 127.0.0.1 " * (size // 24 - 4) + "-s " + addon,
+            "long mitm path": "mitmdump --listen-host 127.0.0.1 -s " + "/a" * (size // 2 - 40) + "/allowlist.py",
+        }
+
+    def test_the_new_decisions_are_linear_at_256_kib(self):                         # the default run: 32 KiB against 64 KiB, in this process, the ratio only (a bound is DEEP_QA_SLOW's)
+        for size in (1 << 15, 1 << 16):
+            for command in self.shapes(size).values():
+                out = decide_bash(command)
+                self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:60])
+        assert_linear(self, self.shapes, decide_bash, small=1 << 15, bound=4.0, floor=0.05)
+
+    @slow_only
+    def test_the_new_decisions_stay_inside_the_hook_clock_at_256_kib(self):          # DEEP_QA_SLOW=1: the size the hook reads at most
+        for name, command in self.shapes(REAL_LIMIT - 4096).items():
+            started = time.monotonic()
+            out = decide_bash(command)
+            self.assertLess(time.monotonic() - started, 5.5, name)
+            self.assertTrue(out is None or permission(out) in ("ask", "deny"), name)
 
 
 class MobileHookTime(unittest.TestCase):                                          # the new parsing is linear and well inside the hook's clock

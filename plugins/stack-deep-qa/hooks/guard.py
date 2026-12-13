@@ -99,8 +99,10 @@ MAX_COMMAND_CHARS = 1 << 18                  # 256 KiB: a longer command text as
 
 PAID_MESSAGE = ("stack-deep-qa: this command rents a paid machine or calls a cloud provider's API with a write; only lease.py creates machines, "
                 "and the human confirms anything else.")
-# script basename -> the subcommand whose `--yes` is the human's consent (the four commands the skills document)
-CONSENT: Dict[str, str] = {"provision.py": "install", "static_scan.py": "update-db", "codify.py": "write", "lease.py": "create"}
+# script basename -> the subcommands whose `--yes` is the human's consent (the four commands the skills document, and `lease.py forget`: it marks a lease closed without a delete,
+# so it edits the record of money)
+CONSENT: Dict[str, FrozenSet[str]] = {"provision.py": frozenset(("install",)), "static_scan.py": frozenset(("update-db",)), "codify.py": frozenset(("write",)),
+                                      "lease.py": frozenset(("create", "forget"))}
 _DRIVER_PROGRAM = "playwright-cli"
 _DRIVER_PACKAGE_RE = re.compile(r"@playwright/cli(@[^/]*)?", re.IGNORECASE)
 _DRIVER_FILE_RE = re.compile(r"playwright-cli\.[cm]?[jt]s", re.IGNORECASE)    # the package's entry file, run as `node .../playwright-cli.js`
@@ -154,7 +156,7 @@ def _text_variants(text: str) -> Tuple[str, ...]:
 
 _MAX_UNWRAP = 32
 _STATE_DIR = ".deep-qa"
-_SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "fish", "pwsh", "powershell", "cmd"))
+_SHELLS = frozenset(("bash", "sh", "zsh", "dash", "ksh", "csh", "fish", "pwsh", "powershell", "cmd"))
 _SHELL_VALUE = frozenset(("-o", "+o", "-O", "+O", "--rcfile", "--init-file"))
 
 # wrapper -> (options that take a value, number of positional words to skip before the command);
@@ -1175,6 +1177,7 @@ class _Scan:
         self.unreadable: List[str] = []
         self.scanner_line = False            # text that is not run (a heredoc body, what the reader could not finish) names a scanner
         self.consent_line = False            # a heredoc text body has a line that is a consent command
+        self.paid_line = False               # text that is run by a shell the hook could not read (a pipe into a shell, a body, the rest past the unwrap cap) rents a paid machine
         self.dev_line = False                # a pipeline feeds a shell text that names a developer tool (`echo 'adb shell ...' | sh`)
 
 
@@ -1226,7 +1229,7 @@ def _consent_command(p: _Peel, depth: int = 0) -> bool:
     k = 0
     while k < len(args) and (args[k] == "--root" or args[k].startswith("--root=")):
         k += 2 if args[k] == "--root" else 1
-    return k < len(args) and args[k] == CONSENT[name] and "--yes" in args[k + 1:]
+    return k < len(args) and args[k] in CONSENT[name] and "--yes" in args[k + 1:]
 
 
 # A paid machine is created by `lease.py create --yes` alone. Every other way to rent one asks: the `nsc` and `scw` CLIs with a `create` or `run` word, and an HTTP client that writes to the
@@ -1253,11 +1256,12 @@ def _http_writes(words: List[str]) -> bool:
                 value = words[i + 1] if word == option and i + 1 < len(words) else word[len(option):].lstrip("=")
                 if value.upper() not in ("GET", "HEAD", "OPTIONS"):
                     return True
-        if len(word) > 2 and word[0] == "-" and word[1] != "-" and word[1:].isalpha():          # a cluster of short options: `-sSd`, `-sXPOST`, `-sXDELETE`
-            if any(letter in "dFT" for letter in word[1:]):
+        if len(word) > 2 and word[0] == "-" and word[1] != "-" and word[1:].isalpha():          # a cluster of short options: `-sSd`, `-sXPOST`, `-sXDELETE`, `-XGET`
+            cut = word.find("X")                                          # `X` takes the rest of the word (or the next word) as the method: its letters are not options (`-XGET` is no `-T`)
+            if any(letter in "dFT" for letter in (word[1:] if cut < 0 else word[1:cut])):
                 return True
-            if "X" in word[1:]:
-                tail = word[word.index("X") + 1:] or (words[i + 1] if i + 1 < len(words) else "")
+            if cut >= 0:
+                tail = word[cut + 1:] or (words[i + 1] if i + 1 < len(words) else "")
                 if tail.upper() not in ("GET", "HEAD", "OPTIONS"):
                     return True
         for option in _HTTP_BODY_OPTIONS:
@@ -1278,6 +1282,8 @@ def _paid_command(p: _Peel, depth: int = 0) -> bool:
             return _paid_command(_peel(wrapped, [4 * len(wrapped) + 4096]), depth + 1)
         except _Budget:
             return True
+    if p.unreadable is not None and _paid_text(p.unreadable):
+        return True                                           # the rest of a chain past the unwrap cap, or a string the hook could not unpack: read as flat text
     if p.name is None:
         return False
     name = _base(p.name)
@@ -1286,6 +1292,64 @@ def _paid_command(p: _Peel, depth: int = 0) -> bool:
         return any(word in _PAID_VERBS for word in words)
     if name in _PAID_HTTP:
         return any(_PAID_HOST_RE.search(word) for word in words) and _http_writes(words)
+    return False
+
+
+_PAID_SPLIT_RE = re.compile(r"[\s;&|()<>`'\"\\]+")        # `/`, `:`, `?`, `=` and `$` stay in a word: a URL is one word
+
+
+class _PaidText:
+    """A flat reading of text that a shell may run and the hook could not parse as commands (the rest of a chain past the unwrap cap, what a pipe feeds a shell, a text the tokenizer stopped
+    on): `nsc` or `scw` followed anywhere by a `create` or `run` word, or an HTTP client next to a paid provider's host and a word that writes (`_http_writes`). The text is read as typed and
+    as `echo -e`, `printf` and `printf %b` decode it. Feed it the words of a command or a whole text; the flags only grow, so one object can read a whole pipeline. Linear."""
+
+    def __init__(self) -> None:
+        self.cli = self.http = self.host = self.hit = False
+
+    def feed(self, words: List[str]) -> bool:
+        tokens: List[str] = []                       # whole words, URLs and `-X POST` pairs intact
+        for word in words:
+            for view in _text_variants(word):
+                tokens.extend(token for token in _PAID_SPLIT_RE.split(view) if token)
+                for name in _NAMES_SPLIT_RE.split(view):          # `X=nsc create`, `$(nsc create)`: a program name is a word of its own
+                    if not name:
+                        continue
+                    if _base(name) in _PAID_CLI:
+                        self.cli = True
+                    elif self.cli and name in _PAID_VERBS:
+                        self.hit = True
+                    if _base(name) in _PAID_HTTP:
+                        self.http = True
+        for token in tokens:
+            if _PAID_HOST_RE.search(token) is not None:
+                self.host = True
+        if self.http and self.host and not self.hit and _http_writes(tokens):
+            self.hit = True
+        return self.hit
+
+
+def _paid_text(text: str) -> bool:
+    """Whether `text`, read flat (`_PaidText`), rents a paid machine or writes to a provider's API."""
+    return _PaidText().feed([text])
+
+
+def _mentions_paid(text: str) -> bool:
+    """Whether a paid CLI or an HTTP client (`_PAID_CLI`, `_PAID_HTTP`) stands anywhere in `text`, read as `_mentions_scanner` reads a scanner."""
+    return any(_base(word) in _PAID_CLI or _base(word) in _PAID_HTTP for variant in _text_variants(text) for word in _NAMES_SPLIT_RE.split(variant) if word)
+
+
+def _body_has_paid_line(body: str, budget: List[int]) -> bool:
+    """Whether a line of a heredoc text body (a text that no shell is known to run) is a command that rents a paid machine: each line that names a paid CLI or an HTTP client is read
+    as a command line, as `_body_has_consent_line` reads a consent command. Each line read is charged, so that many lines cost the budget and not the clock."""
+    _charge(budget, len(body))
+    if not _mentions_paid(body):
+        return False
+    for line in body.split("\n"):
+        if _mentions_paid(line):
+            _charge(budget, len(line) + 64)
+            scan = _scan(line, False)
+            if scan.paid_line or any(_paid_command(peel) for peel in scan.peels):
+                return True
     return False
 
 
@@ -1398,12 +1462,17 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
             _check_deadline()
             kind, payload, depth = queue.popleft()
             if depth > _MAX_UNWRAP:
-                result.unreadable.append(payload if isinstance(payload, str) else " ".join(payload))  # type: ignore[arg-type]
+                deep = payload if isinstance(payload, str) else " ".join(payload)
+                result.unreadable.append(deep)  # type: ignore[arg-type]
+                result.paid_line = result.paid_line or _paid_text(deep)  # type: ignore[arg-type]
                 continue
             if kind == "text":
                 found, extras, bodies, unclosed, rest = _split(payload, budget, not blind)   # type: ignore[arg-type]
                 if rest is not None or (unclosed and net):    # bash refuses such a text: what it would run is unknown
                     result.unreadable.append(payload)         # type: ignore[arg-type]
+                    if net and not result.paid_line:
+                        _charge(budget, len(payload))             # type: ignore[arg-type]
+                        result.paid_line = _paid_text(payload if rest is None else rest)   # type: ignore[arg-type]
                     if net and not result.scanner_line:
                         # the segments read before the stop keep their decision (below); the text left unread asks on
                         # any scanner name in it, and every line of the whole text that starts with one asks
@@ -1452,16 +1521,20 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                     if words[index] == "<<<" and isinstance(words[index + 1], str) and stdin_script(words):
                         bodies.append((words[index + 1], words))
             chain_scanner = chain_consent = chain_dev = False  # what the pipeline to the left of a `|` names (linear: one pass)
+            chain_paid = _PaidText()
             for words in found:                                # a stdin-reading shell or python at the end of a pipe
                 if not isinstance(words, _Piped):
                     chain_scanner = chain_consent = chain_dev = False
+                    chain_paid = _PaidText()
                 elif stdin_script(words):
                     result.scanner_line = result.scanner_line or chain_scanner
                     result.consent_line = result.consent_line or chain_consent
                     result.dev_line = result.dev_line or chain_dev
+                    result.paid_line = result.paid_line or chain_paid.hit
                 # every word counts, the plugin's own importers included: nothing that a pipe feeds to a shell is data (the words of a
                 # parsed command are never what decides it; only this pipeline-to-shell check and the unreadable texts read them as text)
                 _charge(budget, len(words) + 1)
+                chain_paid.feed(words)
                 for word in words:
                     chain_scanner = chain_scanner or _mentions_scanner(word)
                     chain_dev = chain_dev or _mentions_dev_tool(word)
@@ -1488,10 +1561,13 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                         result.scanner_line = True
                     if not result.consent_line and _body_has_consent_line(body, budget):
                         result.consent_line = True
+                    if not result.paid_line and _body_has_paid_line(body, budget):
+                        result.paid_line = True
     except _Budget:
         result.unreadable.append(command)
         result.scanner_line = result.scanner_line or _mentions_scanner(command)      # a blown budget never lowers a class: a scanner or a developer tool the text names is still asked about
         result.dev_line = result.dev_line or _mentions_dev_tool(command)
+        result.paid_line = result.paid_line or _paid_text(command)
     return result
 
 
@@ -2188,7 +2264,7 @@ def _decide_scanned(event: Dict[str, object], scan: _Scan) -> Optional[Dict[str,
         return _output("ask", UNREADABLE_MESSAGE)
     if scan.consent_line or any(_consent_command(peel) for peel in scan.peels):
         return _output("ask", CONSENT_MESSAGE)
-    if any(_paid_command(peel) for peel in scan.peels):
+    if scan.paid_line or any(_paid_command(peel) for peel in scan.peels):
         return _output("ask", PAID_MESSAGE)                       # money: in every project, under test or not
     if any(_runs_driver(peel) and not _guard_run(peel) for peel in scan.peels) and _project_under_test(event):
         return _output("ask", DRIVER_MESSAGE)

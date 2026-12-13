@@ -260,7 +260,7 @@ The agents never pass `--yes`; you do, after the human's yes.
 the evidence only: re-read the candidate, its evidence, the flow and the spec, repeat the replay, and ignore your own
 earlier notes about it.
 
-**Before every `--yes`** (`provision.py install`, `static_scan.py update-db`, `codify.py write`, `lease.py create`) the human has agreed
+**Before every `--yes`** (`provision.py install`, `static_scan.py update-db`, `codify.py write`, `lease.py create`, `lease.py forget`) the human has agreed
 in this conversation. In Claude Code the guard hook asks again; an agent without hooks must ask in the chat first, and
 passing `--yes` without a yes from the human is a breach.
 
