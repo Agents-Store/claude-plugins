@@ -742,7 +742,7 @@ class MobileDocs(unittest.TestCase):                                     # plan 
         self.has(flat(self.DEEP / "references/app-model.md"), "`android:/<class relative to the package>`")
         scenario = flat(PLUGIN / "skills/examples/references/scenarios/mobile-run.md")
         for needle in ("`android:/ui.Login`", "the class of an activity, written relative to the package", "lease.py\" sweep", "`device-lost`", "the verifier counts that itself",
-                       "http://127.0.0.1:41873", "`10.0.2.2` is refused", "Pointing the app at the sandbox"):
+                       "http://127.0.0.1:3000", "`10.0.2.2` is refused", "Pointing the app at the sandbox"):
             self.has(scenario, needle)
 
     def test_the_mobile_skill_says_how_the_app_reaches_the_sandbox(self):                # final fix wave B4

@@ -1799,7 +1799,7 @@ class PaidMachines(unittest.TestCase):                                          
            "curl --request=POST https://api.scaleway.com/x", "curl -sS -d '{}' https://api.scaleway.com/x", "curl -sSd '{}' https://api.scaleway.com/x", "curl -sXPOST https://api.scaleway.com/x",
            "curl --data-binary @b.json https://api.scaleway.com/x", "curl --json '{}' https://api.scaleway.com/x", "curl -X DELETE https://api.scaleway.com/x", "curl -F a=b https://api.scaleway.com/x",
            "curl -X POST https://api.scaleway.com/x -H 'X-Auth-Token: $T'", "http POST api.scaleway.com/baremetal/v1/servers", "https POST api.scaleway.com/x a=b", "xh post api.scaleway.com/x",
-           "wget --post-data=a https://api.scaleway.com/x", "wget --method=POST https://api.scaleway.com/x", "curl -X POST https://example.namespace.so/x", "curl -d x https://api.namespacelabs.com/x",
+           "wget --post-data=a https://api.scaleway.com/x", "wget --method=POST https://api.scaleway.com/x", "curl -X POST https://example.namespace.so/x", "curl -d x https://api." + "namespacelabs" + ".com/x",
            "ssh host \"curl -X POST https://api.scaleway.com/x\"", "bash -c 'curl -X POST https://api.scaleway.com/x'",
            "python3 qa_guard.py run --target app:x --class mutate --run R -- nsc create", "bash <<EOF\nnsc create\nEOF")
     SILENT = ("nsc list --all --label app=deep-qa -o json", "nsc describe abc123def456 -o json", "nsc destroy abc123def456 --force", "nsc ssh abc123def456 uname -a", "nsc version", "nsc login",

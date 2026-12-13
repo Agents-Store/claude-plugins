@@ -663,7 +663,7 @@ class Leases(Base):
         """The deadline's key file of `lease-open0001`, as `create` writes it, in the state home (the project's word is not the state home's)."""
         record = {"id": "lease-open0001", "kind": "elastic-metal", "zone": "fr-par-2", "run_id": "20261210-120000-ab12", "name": "deepqa-20261210-120000-ab12-1a2b3c",
                   "server_id": "server-1", "price_per_hour": 0.263, "fee": 0.0, "created_at": "2026-12-10T12:00:00Z", "deadline_at": deadline_at, "min_hours": 1}
-        lease.write_env_file(self.root, record, SECRET, "11111111-1111-4111-8111-111111111111", environ)
+        lease.write_env_file(self.root, record, SECRET, PROJECT, environ)
 
     def test_an_open_record_with_no_key_file_is_unproven_whatever_its_deadline_says(self):          # final fix wave C2: the project writes leases.json
         environ, _home = self.state_env()

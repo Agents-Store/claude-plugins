@@ -1012,9 +1012,9 @@ class CarryOverFixRound2(unittest.TestCase):
             if depth <= 30:
                 self.assertEqual(verdict(chain + "-y/sh -c 'k6 run x'"), "deny", depth)
             else:
-                self.assertIsNone(verdict(chain + "-y/sh -c 'k6 run x'"), depth)                  # past the cap an ordinary word asks nothing, as at b6fd46c8
+                self.assertEqual(verdict(chain + "-y/sh -c 'k6 run x'"), "ask", depth)            # past the cap a shell in the chain asks, whatever it is given (final fix wave C3; silent at b6fd46c8)
             self.assertIn(verdict(chain + "-x/nuclei -u " + u), allowed, depth)
-            self.assertEqual(permission(event_for("Bash", self.proj, command=chain + "-y/bash -c 'tee mylink'")), None if depth > 30 else "ask", depth)
+            self.assertEqual(permission(event_for("Bash", self.proj, command=chain + "-y/bash -c 'tee mylink'")), "ask", depth)             # a shell behind the chain asks inside the cap (a link target) and past it (unread)
 
     TIMING_UNITS = ("sudo timeout 5 -x/ ", "env timeout 5 -x/ ", "nice timeout 5 -x/ ", "sudo taskset 1 -k/ ", "timeout 5 -x/timeout 5 -y/ ", "perf record -x/perf ",
                     "ctr run i c -x/ctr ", "coproc N ", "timeout 5 -- ", "lxc exec c1 -x/lxc ")

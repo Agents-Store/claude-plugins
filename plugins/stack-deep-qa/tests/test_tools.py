@@ -888,8 +888,8 @@ class AdbClasses(unittest.TestCase):                                            
             self.assertEqual(required_class([name]), "mutate")                             # no argument: a proxy on every interface, or an interface that replays and edits
             self.assertEqual(required_class(["uvx", name]), "mutate")
 
-    OWN_CAPTURE = ["mitmdump", "--listen-host", "127.0.0.1", "--listen-port", "41234", "--set", "confdir=/run/x/conf", "-s", "/run/x/allowlist.py",
-                   "--set", "allowlist_file=/run/x/allow.json", "--set", "hardump=/run/x/raw.har", "--set", "stream_large_bodies=256k", "--set", "flow_detail=0"]
+    OWN_CAPTURE = ["mitmdump", "--listen-host", "127.0.0.1", "--listen-port", "41234", "--set", "confdir=x/conf", "-s", "x/allowlist.py",
+                   "--set", "allowlist_file=x/allow.json", "--set", "hardump=x/raw.har", "--set", "stream_large_bodies=256k", "--set", "flow_detail=0"]
 
     def test_the_mitmproxy_family_is_read_by_its_arguments_and_only_the_own_capture_is_observe(self):       # security review S1
         self.assertEqual(required_class(self.OWN_CAPTURE), "observe")
@@ -898,7 +898,7 @@ class AdbClasses(unittest.TestCase):                                            
         for extra in (["-C", "flows.mitm"], ["--client-replay", "flows.mitm"], ["-S", "flows.mitm"], ["--server-replay", "flows.mitm"], ["--client-replay=flows.mitm"],
                       ["--server-replay-kill-extra"], ["--replay-kill-extra"], ["-s", "other.py"], ["--scripts", "/tmp/evil.py"], ["-s", "/a/allowlist.py.evil"],
                       ["--mode", "reverse:http://x"], ["--mode=upstream:http://x"], ["--listen-host", "0.0.0.0"], ["--listen-host=::"], ["--listen-host", "localhost"],
-                      ["--set", "mode=regular"], ["--set", "client_replay=x"], ["--set", "scripts=/tmp/x.py"], ["--set", "confdir=/etc"], ["--set", "confdir=/run/x/conf/../.."],
+                      ["--set", "mode=regular"], ["--set", "client_replay=x"], ["--set", "scripts=/tmp/x.py"], ["--set", "confdir=/etc"], ["--set", "confdir=x/conf/../.."],
                       ["--set", "allowlist_file=/etc/passwd"], ["--set", "stream_large_bodies=big"], ["--set=server_replay=x"], ["--set"], ["-s"], ["--listen-port", "x"], ["-q"],
                       ["--anticache"], ["~u example"], ["-r", "x.mitm"], ["-w", "x.mitm"], ["--save-stream-file", "x"], ["--set", "x=1;y"]):
             self.assertEqual(required_class(self.OWN_CAPTURE + extra), "mutate", extra)
@@ -933,8 +933,8 @@ class AdbClasses(unittest.TestCase):                                            
     def test_the_plugins_own_proxy_command_is_observe_for_the_table(self):                  # the capture the plugin builds must read as the form the table allows
         import traffic_cmd
         site = traffic_cmd.Site.__new__(traffic_cmd.Site)
-        site.remote, site.local_dir = False, Path("/run/x/traffic")
-        words = traffic_cmd.Site.proxy_words(site, "/opt/mitmdump", 41234)
+        site.remote, site.local_dir = False, Path("x/traffic")
+        words = traffic_cmd.Site.proxy_words(site, "bin/mitmdump", 41234)
         self.assertEqual(required_class(words), "observe", words)
 
     def test_every_lock_entry_class_equals_the_guard_table(self):               # ruling PF-C10: the full cross-check

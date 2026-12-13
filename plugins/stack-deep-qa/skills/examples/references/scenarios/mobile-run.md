@@ -1,6 +1,6 @@
 # A mobile run of Acme Corp's Expo app
 
-Acme Corp's repository also holds an Expo app, `com.example.shop`, that talks to its backend, which the sandbox runs (the app reaches it at `http://127.0.0.1:41873`, the published port of the `api` service, through `adb reverse`; `10.0.2.2` is refused). The human asks for a deep QA pass of the Android app. The laptop has no KVM, so the
+Acme Corp's repository also holds an Expo app, `com.example.shop`, that talks to its backend, which the sandbox runs (the app reaches it at `http://127.0.0.1:3000`, the published port of the `api` service that `sandbox.py ports` prints, through `adb reverse`; `10.0.2.2` is refused). The human asks for a deep QA pass of the Android app. The laptop has no KVM, so the
 emulator runs on a machine the plugin rents and deletes. The agent works from the project root. Demo data only; outputs are abbreviated, `...` marks what is left out, and a machine is described by its lease id,
 never by a host or an address. The run `20261211-090000-abcd` is already created, the scope is saved and confirmed, and the sandbox is up. This scenario adds one confirmation to the scope's: the price of the machine. Paths are relative to the project.
 
@@ -19,7 +19,7 @@ targets:
     env: local
     classes: [observe, mutate, active-scan]
     platform: android
-    backends: [http://127.0.0.1:41873]
+    backends: [http://127.0.0.1:3000]
   - id: shop-api
     kind: host
     match: 127.0.0.1
@@ -34,7 +34,7 @@ roles:
 A budget of `0` would refuse the next step: the draft scope carries `0` until the human writes a number.
 
 The backend is the sandbox's `api` service: `sandbox.py ports` printed its published port, and the app is pointed at it as the mobile-qa skill's "Pointing the app at the sandbox" says: the project's committed
-`.env` sets `EXPO_PUBLIC_API_URL=http://127.0.0.1:41873`, and the app's build allows cleartext HTTP to loopback (`usesCleartextTraffic` in `expo-build-properties`). The device sees that port on its own loopback through
+`.env` sets `EXPO_PUBLIC_API_URL=http://127.0.0.1:3000` (the number `sandbox.py ports` printed, committed before the build), and the app's build allows cleartext HTTP to loopback (`usesCleartextTraffic` in `expo-build-properties`). The device sees that port on its own loopback through
 `adb reverse`; the emulator's host alias `10.0.2.2` would be refused.
 
 ## 2. Step 4a: look first, then ask, then rent
@@ -80,7 +80,7 @@ $ python3 "${CLAUDE_SKILL_DIR}/../mobile-qa/scripts/maestro_cmd.py" install --ru
 
 ## 4. The explorer writes a flow
 
-The mobile explorer takes `SURFACE: android`, `DEVICE: remote-kvm`, `BACKEND: http://127.0.0.1:41873`, `APP_ID: com.example.shop` and the APK. It dumps the login screen into the
+The mobile explorer takes `SURFACE: android`, `DEVICE: remote-kvm`, `BACKEND: http://127.0.0.1:3000`, `APP_ID: com.example.shop` and the APK. It dumps the login screen into the
 app model (`device.py dump --screen ui.Login`) and lists the screens from the manifest as `android:/ui.Login`, `android:/ui.Cart` and `android:/ui.Checkout`: the class of an activity, written relative to the package.
 It writes a flow for the `shopper` role, `.deep-qa/runs/20261211-090000-abcd/mobile/flows/checkout.yaml`, and records it with `flows.py add` (its steps name those nodes):
 

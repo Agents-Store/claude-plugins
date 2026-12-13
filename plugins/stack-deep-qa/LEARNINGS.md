@@ -562,7 +562,7 @@ leases and `remote-kvm` wait for plan 6 now say plan 4 and keep plan 6 for the r
 - The package id of an app lives in the app target's `match`; `kind: app` targets gain `platform` and `backends` (origins the app talks to, each covered by a `url` or `host` target), and the device host is never written into `scope.yml` (Q7).
 - No new `pip` source kind: `pypi` gained a `python3 -m venv` plus `pip --require-hashes` fallback for a host without `uv` (a leased machine); the new kinds are `zip` and `android-sdk`. The Flutter SDK is not provisioned: `build_app.py` uses the `flutter` on `PATH` and records its version (Q8).
 - The mitmproxy capture runs where the emulator runs; the device proxy is `127.0.0.1:P` after `adb reverse`, never a `10.0.2.2` target, and the allow-list addon of the device's origins is the control (Q9).
-- The run steps of `deep-qa/SKILL.md` are not renumbered: the lease and device steps are `4a` and `12a`, so every citation of plan 3 stays valid (Q10).
+- The run steps of `deep-qa/SKILL.md` are not renumbered: the lease and device steps are `4a` and `10a` (it was `12a` until the final fix of plan 4 moved it before the report, so that the report shows the machines as deleted), so every citation of plan 3 stays valid (Q10).
 - `create` prints the licence plan (`provision.py install --tool android-sdk` without `--yes`, with `licence_sha256`) beside the price, and `prepare` refuses without it, so the SDK terms are never accepted unseen (Q11).
 - `sweep` and `delete` also match Scaleway Apple servers by the `deepqa-<run>-` name prefix, because a Mac has no tags, and refuse every other server; the doctor's `leases_remote` row lists machines read only whenever the Scaleway keys are set, without `--probe` (Q12).
 - The deadline's environment file lives at a named 0600 path in the state home and is removed in the delete path; `DEEP_QA_SSH_KEY` is in the README table, `.env.example` and the doctor (Q13).
@@ -602,3 +602,15 @@ leases and `remote-kvm` wait for plan 6 now say plan 4 and keep plan 6 for the r
 - `lease.py sweep --kind namespace-macos` without `--run` lists every instance labelled `app=deep-qa` (a count and a count per run label, never an id or a cluster) and deletes nothing, and `--delete` still needs `--run`; the doctor's `leases_remote` row counts the same instances with `--probe` and says it could not check Namespace when `nsc` or its token file is absent.
 **Root cause:** The plan could not see what a live machine, a real engine or a hostile command line would do; each line is the shape a review or a live session forced.
 **Severity:** Major
+
+## 2026-12-13 — plan 4 final fix wave: what the two whole-branch reviews forced
+
+**Problem:** A code review ("with fixes") and a security review (two MEDIUM) over the whole branch of plan 4.
+**Fix:**
+- The mitmproxy family is read by its arguments, as `adb` is: only the plugin's own capture (loopback host, `allowlist.py`, a closed list of `--set` keys) is `observe`; replay, other addons, `--mode`, `mitmweb` and `mitmproxy` are `mutate`. The hook asks before `nsc create|run`, `scw ... create` and a write to the Scaleway or Namespace API, in every project.
+- The run deletes its machines (step 10a) before it builds the report, because the report reads a deletion from the ledger; a lease closed as gone writes its `lease.deleted` entry once. A record in `leases.json` vouches for nothing: no key file, no voucher (`sweep` `unvouched`, `unproven`), and a `gone` on the record's word alone exits 4.
+- Expo and React Native Android builds are `assembleRelease` (the debug keystore signs it; an unsigned APK is refused with the way out); the live proof is written (`tests/live/test_live_expo_release.py`) and has not run, because the installer of the pinned local tools was refused in that session. `state.py end-run` refuses while a lease is open; the default suite asserts only the ratio of its timing tests.
+- Smaller: codify reads the Android app from the scope, a role variable in any Maestro command marks the flow typed, a declaration inside CDATA is text, ANSI and zero-width characters are stripped before masking, mitmdump logs no line per flow, the sandbox refuses an explicit network name that is not its own, the hook asks past 32 launchers in front of a shell, the sandbox's notes carry no surface.
+**Root cause:** Each is a shape that only a read of the whole branch (or a hostile one) shows: a table that read a program by name and not by arguments, an order of two steps, a record trusted because it was there.
+**Severity:** Major
+
