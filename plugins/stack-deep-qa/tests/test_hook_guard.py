@@ -227,7 +227,7 @@ class HookGuard(unittest.TestCase):
             self.assertEqual(decision(command), "ask", command)
 
     def test_the_fixture_count_is_pinned(self):
-        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 103)
+        self.assertEqual(len(list(FIXTURES.glob("*.json"))), 105)
 
     def test_every_fixture_decision_also_holds_in_process(self):
         for path in sorted(FIXTURES.glob("*.json")):
@@ -1831,6 +1831,97 @@ class MobileTools(unittest.TestCase):                                           
         self.assertEqual(decision("nsc ssh " + "--zz " * 3000 + "abc123def456 " + scanner), "deny")
         self.assertLess(time.monotonic() - started, 5)                                           # linear: each (word, stage) is visited once
 
+    def test_flag_and_value_pairs_before_the_id_never_lower_the_class(self):                  # fix round 3: one candidate start per pair must not blow the work budget
+        root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
+        plain = make_project(self, {"README.md": "x\n"})
+        scanner, device = "nuclei -u http://x.example.test", "xcrun simctl erase all"
+        for count in (1, 28, 29, 40, 500, 5000):
+            pairs = "--zz v " * count
+            for command in ("nsc ssh %sabc123def456 %s" % (pairs, scanner), "nsc %sssh abc123def456 %s" % (pairs, scanner), "nsc ssh %sabc123def456 -- %s" % (pairs, scanner),
+                            "env A=1 nsc ssh %sabc123def456 timeout 5 env A=1 %s" % (pairs, scanner)):
+                for cwd in (root, plain, None):
+                    self.assertEqual(permission(decide_bash(command, cwd=cwd)), "deny", (command[:40], count, cwd and str(cwd)[-6:]))
+            for command in ("nsc ssh %sabc123def456 %s" % (pairs, device), "env A=1 nsc ssh %sabc123def456 %s" % (pairs, device), "nsc %sssh abc123def456 %s" % (pairs, device)):
+                self.assertEqual(permission(decide_bash(command, cwd=root)), "ask", (command[:40], count))
+                self.assertIsNone(decide_bash(command, cwd=plain), (command[:40], count))
+            self.assertEqual(permission(decide_bash("ssh host %s" % device, cwd=root)), "ask")             # the twin
+
+    def test_a_blown_work_budget_never_lowers_a_class(self):
+        root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
+        scan = guard._scan("xcrun simctl erase all; true")
+        self.assertFalse(scan.dev_line)
+        import unittest.mock
+        with unittest.mock.patch.object(guard, "_peel", side_effect=guard._Budget()):
+            scan = guard._scan("xcrun simctl erase all")
+            self.assertTrue(scan.dev_line)                                                         # the text names a developer tool: asked about in a project
+            self.assertEqual(permission(decide_bash("xcrun simctl erase all", cwd=root)), "ask")
+            scan = guard._scan("true && nuclei -u http://x.example.test")
+            self.assertTrue(scan.scanner_line)
+            self.assertFalse(guard._scan("echo hello").scanner_line or guard._scan("echo hello").dev_line)
+
+    def test_the_candidate_strings_of_nsc_ssh_are_bounded(self):
+        words = ["nsc", "ssh"] + ["--zz", "v"] * 5000 + ["abc123def456", "nuclei", "-u", "x"]
+        found, starts, _carried = guard._nsc_ssh(words, 1)
+        self.assertEqual(found, 1)
+        self.assertGreater(len(starts), 5000)                                                      # every pair is a candidate...
+        strings, overflow = guard._nsc_strings(words, starts)
+        self.assertFalse(overflow)
+        self.assertLess(len(strings), 40)                                                          # ...and the strings that are read are few
+        self.assertEqual(strings[0], " ".join(words[starts[0]:]))                                  # the earliest in full
+        self.assertTrue(all(len(t.split()) <= guard._NSC_HEAD for t in strings[1:]))
+        self.assertTrue(any(t.startswith("nuclei") for t in strings))                              # the start at the scanner's own word is kept
+
+    def test_a_command_string_after_decoy_values_is_still_read(self):                          # fix round 3: the real start is a quoted string, the decoys are shell-syntax words
+        root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
+        for decoy in ("$X", "v", "A=1", "env"):
+            for count in (1, 26, 42, 300):
+                pairs = ("--zz %s " % decoy) * count
+                for tail in ("'nuclei -u http://x.example.test'", "'timeout 5 env A=1 nuclei -u http://x.example.test'", "nuclei -u http://x.example.test"):
+                    command = "nsc --log_level debug ssh %shost -- %s" % (pairs, tail)
+                    self.assertEqual(permission(decide_bash(command, cwd=root)), "deny", (decoy, count, tail[:20]))
+                    self.assertEqual(permission(decide_bash(command)), "deny", (decoy, count, tail[:20]))
+                device = "nsc ssh %shost -- 'xcrun simctl erase all'" % pairs
+                self.assertEqual(permission(decide_bash(device, cwd=root)), "ask", (decoy, count))
+
+    def test_decoy_program_names_before_the_real_command_do_not_hide_it(self):                   # the real start is among the last candidates: flags stand before the command
+        root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
+        for decoy in ("env", "sudo", "timeout", "xcrun", "bash", "A=1"):
+            for count in (3, 20, 200, 3000):
+                pairs = ("--zz %s " % decoy) * count
+                for form in ("nsc ssh {p}abc123def456 -- env A=1 xcrun simctl erase all", "nsc ssh {p}abc123def456 env A=1 xcrun simctl erase all", "nsc {p}ssh abc123def456 'env A=1 xcrun simctl erase all'",
+                             "env A=1 nsc --log_level debug ssh {p}host -- env A=1 xcrun simctl erase all", "nsc ssh {p}host -- timeout 5 sudo -n xcrun simctl erase all"):
+                    command = form.format(p=pairs)
+                    self.assertEqual(permission(decide_bash(command, cwd=root)), "ask", (decoy, count, form[:30]))
+                    scanner = command.replace("xcrun simctl erase all", "nuclei -u http://x.example.test")
+                    self.assertEqual(permission(decide_bash(scanner, cwd=root)), "deny", (decoy, count, form[:30]))
+
+    def test_more_distinct_shell_syntax_decoys_than_the_cap_ask_and_never_pass(self):
+        root = make_project(self, {".deep-qa/scope.yml": "project: demo\n"})
+        pairs = "".join("--zz 'a b%d' " % n for n in range(guard._NSC_COMPLEX + 20))
+        words = ["nsc", "ssh"] + shlex.split(pairs) + ["host", "xcrun simctl erase all"]
+        _found, starts, _carried = guard._nsc_ssh(words, 1)
+        self.assertTrue(guard._nsc_strings(words, starts)[1])
+        self.assertEqual(permission(decide_bash("nsc ssh %shost 'xcrun simctl erase all'" % pairs, cwd=root)), "ask")
+        self.assertIn(permission(decide_bash("nsc ssh %shost 'nuclei -u http://x.example.test'" % pairs, cwd=root)), ("ask", "deny"))
+        self.assertIsNone(decide_bash("nsc ssh %shost 'echo hi'" % pairs))                          # outside a project, a command that names nothing is not asked about
+
+    def test_nsc_ssh_decides_inside_the_hook_deadline_at_the_size_limit(self):                      # fix round 3: 36,000 pairs is about 252 KB
+        command = "nsc ssh " + "--zz v " * 36000 + "abc123def456 nuclei -u http://x.example.test"
+        self.assertLess(len(command), guard.MAX_COMMAND_CHARS)
+        started = time.monotonic()
+        out = decide_bash(command)
+        self.assertLess(time.monotonic() - started, 2.5)
+        self.assertEqual(permission(out), "deny")
+        import tracemalloc
+        small = "nsc ssh " + "--zz v " * 6000 + "abc123def456 nuclei -u http://x.example.test"
+        tracemalloc.start()
+        try:
+            decide_bash(small)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 40 << 20, peak)                                                      # 6,000 pairs (42 KB): the old reader held about 120 MB
+
     def test_nsc_ssh_with_the_agent_or_a_one_shot_instance_asks_like_an_ssh_tunnel(self):       # plan 4, task 16
         for command in ("nsc ssh -A abc123def456 true", "nsc ssh --ssh_agent abc123def456 true", "nsc ssh --oneshot uname", "nsc ssh -tA abc123def456 true",
                         "nsc --region r ssh --oneshot true", "nsc list ssh"):                  # the last: a subcommand that cannot be told is asked about
@@ -2108,6 +2199,11 @@ class MobileHookTime(unittest.TestCase):                                        
             "adb many unknown words before -H": "adb " + "-p x " * (size // 5) + "-H evil.example.test devices",
             "adb many server words": "adb " + "server nodaemon " * (size // 16) + "-H h",
             "adb many adb words": "adb " * (size // 4),
+            "nsc ssh flag-value pairs before the id": "nsc ssh " + "--zz v " * (size // 7 - 8) + "abc123def456 nuclei -u http://x.example.test",
+            "nsc ssh flag-value pairs, a device tool": "nsc ssh " + "--zz v " * (size // 7 - 8) + "abc123def456 xcrun simctl erase all",
+            "nsc flag-value pairs before ssh": "nsc " + "--zz v " * (size // 7 - 8) + "ssh abc123def456 nuclei -u http://x.example.test",
+            "nsc ssh pairs of program names": "nsc ssh " + "--zz env " * (size // 9 - 8) + "abc123def456 nuclei -u http://x.example.test",
+            "nsc ssh many ssh words": "nsc " + "ssh " * (size // 4),
             "adb -H inside strings": "ssh h \"" + "adb -H h devices;" * (size // 17) + "\"",
             "emulator-headless many": "emulator-headless -avd x " * (size // 25),
             "lease wide brace": "cat /s/deep-qa/{" + "a," * (size // 2 - 40) + "leases}",

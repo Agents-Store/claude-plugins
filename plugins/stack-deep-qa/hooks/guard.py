@@ -324,27 +324,20 @@ _SSH_FORWARD_OPTIONS = frozenset(("-L", "-R", "-D", "-w", "-W"))          # a tu
 _SSH_FORWARD_SETTING_RE = re.compile(r"\s*(?:ProxyCommand|LocalCommand|PermitLocalCommand|RemoteForward|LocalForward|DynamicForward|Tunnel|TunnelDevice)(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
-class _NscSpent(Exception):
-    """The walk over an `nsc` command ran past the bound that its word count allows (it cannot, by construction): the command is then unreadable."""
-
-
 def _nsc_walk(words: List[str], i: int, stage: int, goal: str) -> Tuple[List[int], bool]:
     """Walk the words of an `nsc` command from `i`. Options are read by the tables above; an option nobody listed may take the next word or not, so both readings are followed (at most 64 states).
     `goal` `subcommand`: the indexes where the first positional word is `ssh`; `goal` `command`: the indexes where the command of `nsc ssh` may start, given that the stage 0 positional is the
     instance id (`stage` 1: the id is already read). Returns `(indexes, an agent or one-shot option was seen)`. A state is `(word index, stage)`, each visited once, so the work is at most twice the number
-    of words; the bound is by word count, never by a fixed number of states. `_NscSpent` when even that bound is passed."""
+    of words plus two: linear, with no cap that a long run of options could spend."""
     found: List[int] = []
     carried = False
     stack = [(i, stage)]
     seen: set = set()
-    bound = 2 * (len(words) + 2)
     while stack:
         idx, st = stack.pop()
         if (idx, st) in seen or idx >= len(words):
             continue
         seen.add((idx, st))
-        if len(seen) > bound:
-            raise _NscSpent()
         word = words[idx]
         if word == "--":
             if idx + 1 < len(words):
@@ -379,19 +372,79 @@ def _nsc_walk(words: List[str], i: int, stage: int, goal: str) -> Tuple[List[int
     return sorted(set(found)), carried
 
 
+_NSC_MAX_SUBS = 8                                          # readings of the `ssh` subcommand that are followed; past them the text after the first `ssh` is read as the command
+_NSC_PLAIN = 8                                             # candidate starts kept for words that name no known program (one string each)
+_NSC_HEAD = 64                                             # words read from every candidate start but the earliest
+_NSC_TAIL = 6                                              # the last candidate starts, always read
+
+
 def _nsc_ssh(words: List[str], i: int) -> Tuple[Optional[int], List[int], bool]:
-    """For `nsc ...` with its words from `i`: `(index of the ssh subcommand or None, where the remote command may start, whether the agent or a one-shot instance is asked for)`."""
+    """For `nsc ...` with its words from `i`: `(index of the ssh subcommand or None, every index where the remote command may start, whether the agent or a one-shot instance is asked for)`.
+    A flag nobody listed may take the next word as its value or not, so a run of flag-and-value pairs gives one candidate start per pair: `_nsc_strings` keeps their number bounded."""
     subs, _carried = _nsc_walk(words, i, 0, "subcommand")
     if not subs:
         return None, [], False
-    starts: List[int] = []
+    starts: set = set()
     carried = False
-    for sub in subs:
+    for sub in subs[:_NSC_MAX_SUBS]:
         oneshot = any(w == "--oneshot" for w in words[sub + 1:])
         here, flag = _nsc_walk(words, sub + 1, 1 if oneshot else 0, "command")
-        starts += here
+        starts.update(here)
         carried = carried or flag or oneshot
-    return subs[0], sorted(set(starts)), carried
+    if len(subs) > _NSC_MAX_SUBS:
+        starts.add(subs[0] + 1)
+    return subs[0], sorted(starts), carried
+
+
+_NSC_COMPLEX = 64                                          # distinct words with shell syntax or an assignment kept as candidate starts; more is read as unreadable
+_COMPLEX_WORD_RE = re.compile(r"[\s;|&$`()<>\\'\"{}*?!#~]")
+
+
+def _nsc_key(word: str) -> Tuple[str, bool]:
+    """What kind of word may start a command, as `(key, complex)`: a known program, a developer tool or a consent script by its name (also when it is the first token of a word that
+    holds a whole command string); an assignment or a word with shell syntax by its exact text (`complex`); any other plain word by nothing (`""`): it names no program the hook acts on."""
+    first = word.split(None, 1)[0] if word.strip() else word
+    base = _base(first)
+    if base in _PROGRAM_NAMES or base in DEV_TOOLS or base in CONSENT or base.endswith((".py", ".sh")):
+        return base, False
+    if _is_assign(word) or _COMPLEX_WORD_RE.search(word) is not None:
+        return "~" + word, True
+    return "", False
+
+
+def _nsc_strings(words: List[str], starts: List[int]) -> Tuple[List[str], bool]:
+    """`(the command strings of an `nsc ssh`, whether there were more candidates than are read)`, bounded however many starts there are. The earliest start gives its whole text (a tool named
+    anywhere after it is seen there); every other start gives its first `_NSC_HEAD` words, and only the first start of each known program name, of each distinct word with shell syntax or an
+    assignment (at most `_NSC_COMPLEX`) and the first `_NSC_PLAIN` plain ones are kept. A command that runs a scanner or a developer tool starts at a word of that tool's own name (or at a wrapper
+    before it, or at a string that holds it), so the first start of that kind is read and decides alone: the work is linear in the length of the command, never a string per pair. When the distinct
+    words with shell syntax pass `_NSC_COMPLEX` the second answer is True and the caller asks."""
+    if not starts:
+        return [], False
+    texts = [" ".join(words[starts[0]:])]
+    tail = set(starts[-_NSC_TAIL:])                            # flags stand before the command, so the real start is among the last candidates: they are always read, whatever stands before them
+    seen: Dict[str, int] = {}
+    complex_kept = 0
+    overflow = False
+    for start in starts[1:]:
+        if start in tail:
+            texts.append(" ".join(words[start:start + _NSC_HEAD]))
+            continue
+        key, odd = _nsc_key(words[start])
+        if odd:
+            if key in seen:
+                continue
+            if complex_kept >= _NSC_COMPLEX:
+                overflow = True
+                continue
+            complex_kept += 1
+            seen[key] = 1
+        else:
+            count = seen.get(key, 0)
+            if count >= (_NSC_PLAIN if key == "" else 1):
+                continue
+            seen[key] = count + 1
+        texts.append(" ".join(words[start:start + _NSC_HEAD]))
+    return texts, overflow
 
 
 def _ssh_forwards(options: List[Tuple[str, Optional[str], int, int]]) -> bool:
@@ -861,17 +914,17 @@ def _peel(words: List[str], budget: List[int]) -> _Peel:
                 if k < len(words):
                     p.strings.append(" ".join(words[k:]))
         elif name == "nsc":                                     # `nsc [global options] ssh [options] INSTANCE [--] COMMAND...`: a remote shell, read like `ssh HOST COMMAND...`
-            try:
-                found, starts, carried = _nsc_ssh(words, i + 1)
-            except _NscSpent:
-                found, starts, carried = None, [], False
+            found, starts, carried = _nsc_ssh(words, i + 1)
             if found is None and "ssh" in words[i + 1:]:
                 p.unreadable = " ".join(words[i:])              # the subcommand cannot be told: the human is asked
                 p.forward = True
             elif found is not None:
                 p.forward = p.forward or carried                # the agent forwarded to the instance, or an instance that is created and paid for by the call: the human confirms it
-                for start in starts:
-                    p.strings.append(" ".join(words[start:]))
+                texts, overflow = _nsc_strings(words, starts)
+                p.strings.extend(texts)
+                if overflow:                                    # more candidates than are read: the whole text is unreadable (a scanner named in it asks), and the human is asked in a project
+                    p.unreadable = " ".join(words[i:])
+                    p.forward = True
         return p
     p.name, p.words = None, []
     p.unreadable = " ".join(words[i:])                          # a wrapper chain longer than the cap
@@ -1372,6 +1425,8 @@ def _scan(command: str, net: bool = True, blind: bool = False) -> _Scan:
                         result.consent_line = True
     except _Budget:
         result.unreadable.append(command)
+        result.scanner_line = result.scanner_line or _mentions_scanner(command)      # a blown budget never lowers a class: a scanner or a developer tool the text names is still asked about
+        result.dev_line = result.dev_line or _mentions_dev_tool(command)
     return result
 
 

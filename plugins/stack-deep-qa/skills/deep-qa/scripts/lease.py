@@ -2669,8 +2669,8 @@ def _hide(text: str, rec: Mapping[str, Any], extra: Sequence[str] = ()) -> str:
     if isinstance(sid, str) and isinstance(cluster, str):
         names += ["%s@%s" % (sid, ns_gateway_host(cluster)), ns_gateway_host(cluster)]
     names += [str(v) for v in (sid, cluster, rec.get("ip"), rec.get("ssh_user")) if isinstance(v, str) and v]
-    for name in sorted(set(names), key=len, reverse=True):
-        text = text.replace(name, "<hidden>")
+    for name in sorted(set(names), key=len, reverse=True):                      # case-insensitive: a host name is the same name in any case
+        text = re.sub(re.escape(name), "<hidden>", text, flags=re.IGNORECASE)
     return text
 
 

@@ -587,6 +587,9 @@ class Prepare(NsBase):
         out = lease._hide(text, rec, ["hunter2"])
         for gone in ("xx0000000001", "demo1-a", "203.0.113.9", "hunter2", "namespace.so"):
             self.assertNotIn(gone, out)
+        upper = lease._hide("host SSH.DEMO1-A.NAMESPACE.SO id XX0000000001 cluster Demo1-A", rec)        # an upper-case name is the same name
+        for gone in ("XX0000000001", "DEMO1-A", "Demo1-A", "NAMESPACE.SO"):
+            self.assertNotIn(gone, upper)
 
     def test_prepare_refuses_the_android_surface_and_another_runs_lease(self):
         self.order()
