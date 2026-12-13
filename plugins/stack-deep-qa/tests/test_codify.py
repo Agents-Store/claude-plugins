@@ -685,6 +685,14 @@ class Maestro(unittest.TestCase):
             codify.plan(self.root, RUN)
         self.assertEqual(raised.exception.code, 4)
 
+    def test_a_mixed_scope_codifies_the_android_flows_while_the_device_of_the_run_is_an_ios_simulator(self):      # final fix wave B2
+        import devstate
+        simulator = devstate.Device("mac-ssh", None, 18, None, APP, "DEEP_QA_MAC_SSH", None, [], None, udid="AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA")
+        devstate.save(self.root, RUN, simulator)                                    # the run ended on the iOS platform: `build_app.resolve_app` refuses an Android app then
+        plan = codify.plan(self.root, RUN)                                          # (it raised Exit 4 before the fix)
+        self.assertIn(".maestro/deep-qa/login.yaml", [f["dst"] for f in plan["files"]])
+        self.assertEqual([r["flow"] for r in plan["refused"]], ["legacy"])
+
     def test_web_and_hurl_flows_need_no_scope_and_no_mobile_flow_is_touched(self):
         self.flows.clear()
         self.write_flows()

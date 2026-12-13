@@ -1,4 +1,4 @@
-"""A debug APK of the app under test, built after a preflight: `build_app.py preflight` and `build_app.py build-android-debug`; and a simulator build of its iOS app on a Mac:
+"""An APK of the app under test (debug, and release for Expo and React Native), built after a preflight: `build_app.py preflight` and `build_app.py build-android-debug`; and a simulator build of its iOS app on a Mac:
 `build_app.py build-ios-simulator`.
 
 The build never touches the owner's tree. `git archive HEAD` is extracted into a fresh mode-0700 folder outside the project (`.deep-qa` is
@@ -8,7 +8,7 @@ you do not trust is built on a lease (`--where lease:ID`), a rented machine that
 allow-list (`build_env`); the plugin's own secrets never reach it.
 
 - `expo`: `npm ci --ignore-scripts`, the project's own `node_modules/.bin/expo prebuild --platform android --no-install` (never `npx`), then
-  `./gradlew assembleDebug` in `android/`. `react-native`: `npm ci --ignore-scripts`, then Gradle. `flutter`: `flutter build apk --debug` with the
+  `./gradlew assembleRelease` in `android/` (Expo and React Native are built as `release`, signed with the project's debug keystore: a Debug build asks Metro for its JavaScript, which nothing serves to the emulator). `react-native`: `npm ci --ignore-scripts`, then the same Gradle task. `flutter`: `flutter build apk --debug` with the
   `flutter` on PATH (`--suppress-analytics` and `FLUTTER_SUPPRESS_ANALYTICS=true`, for this run only). A native project: Gradle where its wrapper is.
 - Each tool of a local build is decided on its own: the user's `ANDROID_HOME` (else `ANDROID_SDK_ROOT`) when set, else the pinned SDK; the user's `JAVA_HOME` only when
   its `release` file says 17 (read, never run), else the pinned JDK; the user's node and npm on `PATH`, else the pinned Node. A lease build uses the pinned tools.
@@ -89,7 +89,7 @@ SURFACES_FILE = "surfaces.json"
 # copy, node_modules and the outputs are what fills it).
 MIN_FREE_BYTES = 10 * 1024 ** 3
 # Step time limits: TOOLS 6 names none, so these are this plugin's: 20 minutes for `npm ci`, 10 for the prebuild, 60 for Gradle or Flutter.
-TIMEOUTS = {"npm ci": 1200.0, "expo prebuild": 600.0, "gradle assembleDebug": 3600.0, "flutter build apk": 3600.0}
+TIMEOUTS = {"npm ci": 1200.0, "expo prebuild": 600.0, "gradle assembleDebug": 3600.0, "gradle assembleRelease": 3600.0, "flutter build apk": 3600.0}
 COPY_TIMEOUT_S = 600.0
 SHORT_TIMEOUT_S = 60.0
 FETCH_TIMEOUT_S = 600.0
@@ -104,6 +104,11 @@ FLUTTER = ("flutter", "--suppress-analytics")
 ADDED_ENV = {"CI": "1", "EXPO_NO_TELEMETRY": "1", "DO_NOT_TRACK": "1", "GRADLE_OPTS": "-Dorg.gradle.daemon=false",
              "ORG_GRADLE_PROJECT_" + GRADLE_PROPERTY: "false"}
 GRADLE_ARGS = ("assembleDebug", "--no-daemon", "-P%s=false" % GRADLE_PROPERTY)
+# Expo and React Native: a Debug build loads its JavaScript from a Metro server, which nothing serves to an emulator on a rented machine (the same red "No script URL provided" screen that an iOS Debug
+# build showed), so these two are built as `release`: the bundle is embedded. The default templates of both sign `release` with the project's debug keystore (`signingConfig signingConfigs.debug`);
+# a project that gives `release` a keystore of its own leaves an unsigned APK, which `signed_apk` refuses by name. Flutter (its debug build is self-contained) and native projects stay `debug`.
+GRADLE_RELEASE_ARGS = ("assembleRelease",) + GRADLE_ARGS[1:]
+GRADLE_STEPS = ("gradle assembleDebug", "gradle assembleRelease")
 BUILD_TOOLS_PACKAGE = "build-tools-36.0.0"
 INSTALL_AAPT2 = "provision.py install --tool android-sdk --packages platform-tools,%s" % BUILD_TOOLS_PACKAGE
 FRAMEWORKS = {"expo": "expo", "react-native": "react-native", "flutter": "flutter", "native-android": "native", "native": "native"}
@@ -111,7 +116,7 @@ IOS_FRAMEWORKS = {"expo": "expo", "react-native": "react-native", "flutter": "fl
 WRAPPER_FILE = "gradle/wrapper/gradle-wrapper.properties"
 # Where a framework's debug APK lands, relative to the project folder, and the glob that finds it. The output file name is UNVERIFIED per project
 # (TOOLS 6.1-6.2): the glob, with exactly one match, is the contract.
-APK_PLACE = {"expo": ("android/app/build/outputs/apk/debug", "*.apk"), "react-native": ("android/app/build/outputs/apk/debug", "*.apk"),
+APK_PLACE = {"expo": ("android/app/build/outputs/apk/release", "*.apk"), "react-native": ("android/app/build/outputs/apk/release", "*.apk"),
              "flutter": ("build/app/outputs/flutter-apk", "*debug.apk"), "native": ("build/outputs/apk/debug", "*.apk")}
 
 _BADGING_RE = re.compile(r"^package: name='([^']*)'", re.M)
@@ -520,13 +525,20 @@ class Step:
     env: Tuple[Tuple[str, str], ...] = ()          # added to the environment of this step alone
 
 
+def android_variant(framework: str) -> str:
+    """`release` for Expo and React Native (see `GRADLE_RELEASE_ARGS`), `debug` for Flutter and a native project."""
+    return "release" if framework in ("expo", "react-native") else "debug"
+
+
 def plan(project: Project) -> List[Step]:
-    gradle = ("./gradlew",) + GRADLE_ARGS
+    release = android_variant(project.framework) == "release"
+    gradle = ("./gradlew",) + (GRADLE_RELEASE_ARGS if release else GRADLE_ARGS)
     npm = Step("npm ci", ("npm", "ci", "--ignore-scripts"), project.rel, TIMEOUTS["npm ci"])
     if project.framework == "flutter":
         return [Step("flutter build apk", FLUTTER + ("build", "apk", "--debug"), project.rel, TIMEOUTS["flutter build apk"], FLUTTER_ENV)]
     assert project.gradle_rel is not None
-    build = Step("gradle assembleDebug", gradle, project.gradle_rel, TIMEOUTS["gradle assembleDebug"])
+    name = "gradle assembleRelease" if release else "gradle assembleDebug"
+    build = Step(name, gradle, project.gradle_rel, TIMEOUTS[name])
     if project.framework == "expo":
         prebuild = Step("expo prebuild", ("node_modules/.bin/expo", "prebuild", "--platform", "android", "--no-install"), project.rel, TIMEOUTS["expo prebuild"])
         return [npm, prebuild, build]
@@ -958,9 +970,13 @@ def step_failure(step: Step, code: int, tail: str, root: Path, elapsed: float) -
     return Stop(exit_code, head + ("\n" + shown if shown else ""))
 
 
-def one_apk(names: Sequence[str]) -> str:
+def one_apk(names: Sequence[str], variant: str = "debug") -> str:
+    """The one APK a build left. A `release` APK that Gradle did not sign (`app-release-unsigned.apk`, the project's release build type names a keystore this machine does not have) cannot be installed: Stop 4."""
     if len(names) != 1:
-        raise Stop(4, "the build left %s: exactly one debug APK is expected" % ("no APK" if not names else "%d APKs" % len(names)))
+        raise Stop(4, "the build left %s: exactly one %s APK is expected" % ("no APK" if not names else "%d APKs" % len(names), variant))
+    if variant == "release" and "unsigned" in names[0].lower():
+        raise Stop(4, "the release build left an unsigned APK (%s): this project's release build type uses a signing configuration of its own, which a build here does not have. Build the APK "
+                      "yourself (a release or debug variant, signed) and pass it with --apk" % plain_text(names[0], 80))
     return names[0]
 
 
@@ -1016,7 +1032,7 @@ def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Opt
         cwd = src / step.cwd
         if not cwd.is_dir() or not _inside(src, cwd):
             raise Stop(4, "step %s: its folder is not in the copy of the project" % step.name)
-        if step.name == "gradle assembleDebug":
+        if step.name in GRADLE_STEPS:
             message = wrapper_warning(_read_text(cwd / WRAPPER_FILE))
             if message:
                 ctx.warn("gradle wrapper: " + message)
@@ -1027,7 +1043,7 @@ def build_locally(ctx: Context, project: Project, work: Path) -> Tuple[Path, Opt
             raise step_failure(step, code, read_tail(log), ctx.root, CLOCK() - started)
     folder, pattern = project.apk_place()
     found_apks = sorted(glob.glob(os.path.join(glob.escape(str(src / folder)), pattern)))
-    chosen = Path(one_apk(found_apks))
+    chosen = Path(one_apk(found_apks, android_variant(project.framework)))
     if chosen.is_symlink() or not chosen.is_file() or not _inside(src, chosen):
         raise Stop(4, "the build's APK is not a plain file inside the copy of the project")
     return chosen, version
@@ -1038,7 +1054,7 @@ def build_remotely(ctx: Context, project: Project, work: Path) -> Tuple[Path, Op
     assert machine is not None
     machine.ship(ctx.root)
     for step in plan(project):
-        if step.name == "gradle assembleDebug":
+        if step.name in GRADLE_STEPS:
             message = wrapper_warning(machine.text(_join(step.cwd, WRAPPER_FILE)))
             if message:
                 ctx.warn("gradle wrapper: " + message)
@@ -1048,7 +1064,7 @@ def build_remotely(ctx: Context, project: Project, work: Path) -> Tuple[Path, Op
         if code != 0:
             raise step_failure(step, code, clean_tail(tail), ctx.root, CLOCK() - started)
     folder, pattern = project.apk_place()
-    name = one_apk(machine.apk_names(folder, pattern))
+    name = one_apk(machine.apk_names(folder, pattern), android_variant(project.framework))
     expected = machine.sha256(folder, name)
     dest = work / "fetched.apk"
     machine.fetch(folder, name, dest)
@@ -1122,6 +1138,8 @@ def finish(ctx: Context, run_dir: Path, source: Path, info: Mapping[str, Any]) -
             result["node"] = info["node"]
         if info.get("flutter_version"):
             result["flutter_version"] = info["flutter_version"]
+        if info.get("variant"):
+            result["variant"] = info["variant"]                      # `release` for Expo and React Native (the JavaScript is embedded), `debug` otherwise; an APK given with --apk has none
         os.replace(str(temp), str(run_dir / FOLDER / APK_FILE))
         write_json_atomic(run_dir / FOLDER / RESULT_FILE, result)
     finally:
@@ -1559,7 +1577,8 @@ def cmd_build(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) 
             local = ctx.machine is None
             return finish(ctx, run_dir, source, {"framework": project.framework, "where": ctx.where, "dirty": dirty, "sdk": ctx.tc.sdk if local else "pinned",
                                                  "jdk": ctx.tc.jdk if local else "pinned", "flutter_version": version,
-                                                 "node": (ctx.tc.node if local else "pinned") if project.framework in ("expo", "react-native") else None})
+                                                 "node": (ctx.tc.node if local else "pinned") if project.framework in ("expo", "react-native") else None,
+                                                 "variant": android_variant(project.framework)})
     finally:
         if ctx.machine is not None and ctx.machine.shipped:
             ctx.machine.remove()

@@ -233,7 +233,7 @@ def _mobile_app(root: Path, run_id: str, surface: str) -> Tuple[str, object]:
     try:
         scope = cmdkit.need_scope(root)
         if surface == "android":
-            return build_app.resolve_app(root, run_id, None), scope
+            return build_app.devstate.android_app(root, None), scope          # from the scope alone: the run's device may be an iOS simulator (a mixed scope), which `resolve_app` refuses
     except cmdkit.Stop as exc:
         raise Exit(5 if exc.code == 5 else 4, "a Maestro flow is read again before it is copied, and that needs the scope's %s app: %s" % (surface, exc.message))
     apps = [t for t in scope.targets if t.kind == "app" and t.platform == surface]

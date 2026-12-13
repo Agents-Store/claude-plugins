@@ -53,9 +53,9 @@ FILES = {
     "native-android": {"gradlew": "#!/bin/sh\n", "gradle/wrapper/gradle-wrapper.properties": WRAPPER, "app/build.gradle": GRADLE_BUILD, "settings.gradle": "include ':app'\n"},
 }
 PATHS = {"expo": ".", "react-native": ".", "flutter": ".", "native-android": "app"}
-APK_AT = {"expo": "android/app/build/outputs/apk/debug", "react-native": "android/app/build/outputs/apk/debug",
+APK_AT = {"expo": "android/app/build/outputs/apk/release", "react-native": "android/app/build/outputs/apk/release",
           "flutter": "build/app/outputs/flutter-apk", "native-android": "app/build/outputs/apk/debug"}
-APK_NAME = {"expo": "app-debug.apk", "react-native": "app-debug.apk", "flutter": "app-debug.apk", "native-android": "app-debug.apk"}
+APK_NAME = {"expo": "app-release.apk", "react-native": "app-release.apk", "flutter": "app-debug.apk", "native-android": "app-debug.apk"}
 
 
 def git(root: Path, *args: str) -> str:
@@ -147,7 +147,7 @@ class Fake:
             return [("build/app/outputs/flutter-apk/app-debug.apk", APK_BYTES)]
         if self.framework == "native-android":
             return [("app/build/outputs/apk/debug/app-debug.apk", APK_BYTES)]
-        return [("app/build/outputs/apk/debug/app-debug.apk", APK_BYTES)]                 # cwd is <project>/android
+        return [("app/build/outputs/apk/release/app-release.apk", APK_BYTES)]               # Expo and React Native build `release`; cwd is <project>/android
 
     @staticmethod
     def name_of(argv):
@@ -194,7 +194,7 @@ class Fake:
             return 0, "".join("%s=%s\n" % kv for kv in self.facts.items()), ""
         if "sha256sum" in script:
             return 0, "%s  app-debug.apk %s\n" % (self.remote_sha, LEASE_USER), ""
-        if "outputs/apk/debug" in script or "flutter-apk" in script:
+        if "outputs/apk/debug" in script or "outputs/apk/release" in script or "flutter-apk" in script:
             return 0, "".join(name + "\n" for name in self.remote_apks), ""
         return 0, "log tail\n", ""
 
@@ -489,7 +489,7 @@ class TheCopy(Base):
             self.fake.codes["gradle"] = code
             result, _out, err = self.main("build-android-debug", "--run", self.run_id)
             self.assertEqual(result, 4, (code, err))
-            self.assertIn("gradle assembleDebug", err)
+            self.assertIn("gradle assembleRelease", err)                                  # an Expo build is a release build
             self.assertIn("killed (out of memory or stopped)", err)
             self.assertIn("exit %d" % code, err)
             self.assertNotIn("time limit", err)
@@ -528,12 +528,13 @@ class TheCopy(Base):
 # ---------------------------------------------------------------- the frameworks
 
 class Expo(Base):
-    def test_expo_build_argv_and_environment(self):                              # npm ci --ignore-scripts, the project's own expo, ./gradlew assembleDebug
+    def test_expo_build_argv_and_environment(self):                              # npm ci --ignore-scripts, the project's own expo, ./gradlew assembleRelease (final fix wave B3)
         self.build()
         steps = self.fake.steps()
         self.assertEqual(steps[0], ["npm", "ci", "--ignore-scripts"])
         self.assertEqual(steps[1], ["node_modules/.bin/expo", "prebuild", "--platform", "android", "--no-install"])
-        self.assertEqual(steps[2][:2], ["./gradlew", "assembleDebug"])
+        self.assertEqual(steps[2][:2], ["./gradlew", "assembleRelease"])
+        self.assertNotIn("assembleDebug", steps[2])
         self.assertIn("--no-daemon", steps[2])
         self.assertIn("-Pandroid.builder.sdkDownload=false", steps[2])
         self.assertEqual(len(steps), 3)
@@ -634,7 +635,8 @@ class Expo(Base):
     def test_build_json_holds_the_result_and_the_apk_is_a_copy_of_the_build_output(self):
         out, _err = self.build()
         result = self.result()
-        self.assertEqual(set(result), {"schema", "apk", "sha256", "package", "framework", "where", "dirty", "sdk", "jdk", "node", "warnings"})
+        self.assertEqual(set(result), {"schema", "apk", "sha256", "package", "framework", "where", "dirty", "sdk", "jdk", "node", "warnings", "variant"})
+        self.assertEqual(result["variant"], "release")
         self.assertEqual((result["apk"], result["package"], result["framework"], result["where"]), ("mobile/app.apk", APP, "expo", "local"))
         self.assertEqual(result["sha256"], hashlib.sha256(APK_BYTES).hexdigest())
         self.assertEqual((self.mobile() / "app.apk").read_bytes(), APK_BYTES)
@@ -652,11 +654,12 @@ class ReactNative(Base):
         for env in self.fake.step_envs:
             self.assertNotIn("FLUTTER_SUPPRESS_ANALYTICS", env)
 
-    def test_react_native_runs_the_gradle_debug_build(self):
+    def test_react_native_runs_the_gradle_release_build(self):                   # final fix wave B3: a Debug build asks Metro for its bundle
         self.build()
         steps = self.fake.steps()
         self.assertEqual(steps[0], ["npm", "ci", "--ignore-scripts"])
-        self.assertEqual(steps[1][:2], ["./gradlew", "assembleDebug"])
+        self.assertEqual(steps[1][:2], ["./gradlew", "assembleRelease"])
+        self.assertEqual(self.result()["variant"], "release")
         self.assertEqual(len(steps), 2)
         self.assertEqual(Path(self.fake.step_cwds[1]).name, "android")
         self.assertEqual(self.result()["framework"], "react-native")
@@ -713,17 +716,37 @@ class FindingTheApk(Base):
         code, _out, err = self.main("build-android-debug", "--run", self.run_id)
         self.assertEqual(code, 4, err)
         self.assertIn("no apk", err.lower())
-        self.fake.apks = [("app/build/outputs/apk/debug/app-debug.apk", APK_BYTES), ("app/build/outputs/apk/debug/app-other-debug.apk", APK_BYTES)]
+        self.fake.apks = [("app/build/outputs/apk/release/app-release.apk", APK_BYTES), ("app/build/outputs/apk/release/app-other-release.apk", APK_BYTES)]
         code, _out, err = self.main("build-android-debug", "--run", self.run_id)
         self.assertEqual(code, 4, err)
         self.assertIn("2 apk", err.lower())
         self.nothing_written()
-        self.fake.apks = [("app/build/outputs/apk/debug/whatever-name.apk", APK_BYTES)]                 # the name is not the contract
+        self.fake.apks = [("app/build/outputs/apk/release/whatever-name.apk", APK_BYTES)]                 # the name is not the contract
         self.build()
         self.assertEqual(self.result()["package"], APP)
 
+    def test_a_release_apk_that_gradle_did_not_sign_is_refused_with_the_way_out(self):          # final fix wave B3: the project's release build type has a keystore of its own
+        self.fake.apks = [("app/build/outputs/apk/release/app-release-unsigned.apk", APK_BYTES)]
+        code, _out, err = self.main("build-android-debug", "--run", self.run_id)
+        self.assertEqual(code, 4, err)
+        self.assertIn("unsigned", err)
+        self.assertIn("--apk", err)
+        self.nothing_written()
+
+    def test_only_expo_and_react_native_are_release_builds(self):
+        self.assertEqual({f: build_app.android_variant(f) for f in ("expo", "react-native", "flutter", "native")},
+                         {"expo": "release", "react-native": "release", "flutter": "debug", "native": "debug"})
+        for framework, rel in (("expo", "."), ("react-native", "."), ("flutter", "."), ("native", ".")):
+            project = build_app.Project(framework, rel, None if framework == "flutter" else ("." if framework == "native" else "android"))
+            folder = project.apk_place()[0]
+            self.assertIn("/apk/release" if framework in ("expo", "react-native") else ("/apk/debug" if framework == "native" else "flutter-apk"), folder)
+            words = [w for step in build_app.plan(project) for w in step.argv]
+            self.assertEqual("assembleRelease" in words, framework in ("expo", "react-native"), framework)
+            self.assertEqual("assembleDebug" in words, framework == "native", framework)
+            self.assertEqual("--debug" in words, framework == "flutter", framework)
+
     def test_an_apk_that_is_a_link_is_refused(self):
-        self.fake.apks = [("app/build/outputs/apk/debug/app-debug.apk", "->" + str(self.user_home / "id_demo"))]
+        self.fake.apks = [("app/build/outputs/apk/release/app-release.apk", "->" + str(self.user_home / "id_demo"))]
         (self.user_home / "id_demo").write_text("a private key", encoding="utf-8")
         code, _out, err = self.main("build-android-debug", "--run", self.run_id)
         self.assertEqual(code, 4, err)
@@ -932,7 +955,7 @@ class Remote(Base):
         self.assertEqual(self.fake.steps(), [])                                       # nothing is built here
         scripts = self.fake.ssh_scripts()
         self.assertTrue(all('export PATH="$HOME"/.cache/deep-qa/tools/node/' in script for script in scripts))     # the pinned node is on the lease's PATH
-        order = [next(i for i, s in enumerate(scripts) if needle in s) for needle in ("npm ci --ignore-scripts", "expo prebuild", "gradlew assembleDebug", "sha256sum")]
+        order = [next(i for i, s in enumerate(scripts) if needle in s) for needle in ("npm ci --ignore-scripts", "expo prebuild", "gradlew assembleRelease", "sha256sum")]
         self.assertEqual(order, sorted(order))
         for script in scripts:
             if "gradlew" in script:
@@ -1000,7 +1023,7 @@ class Remote(Base):
         code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")
         self.assertEqual(code, 4, err)
         self.assertIn("killed (out of memory or stopped)", err)
-        self.assertIn("gradle assembleDebug", err)
+        self.assertIn("gradle assembleRelease", err)
         self.assertNotIn("time limit", err)
         self.fake.remote_elapsed["gradlew"] = 3700                                       # `timeout -k` ended the step with a KILL after the limit
         code, _out, err = self.main("build-android-debug", "--run", self.run_id, "--where", "lease:lease-one")

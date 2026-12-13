@@ -1,8 +1,8 @@
-# Building the debug APK
+# Building the APK (debug, and release for Expo and React Native)
 
 (The iOS simulator build, `build_app.py build-ios-simulator`, runs on a Mac and is described in [ios-mac.md](ios-mac.md).)
 
-`build_app.py` (`scripts/build_app.py`) turns the project into the debug APK that the device runs. It does nothing else: it never installs the
+`build_app.py` (`scripts/build_app.py`) turns the project into the APK that the device runs (a debug build, except for Expo and React Native: see the table). It does nothing else: it never installs the
 APK on a device (the Maestro wrapper does that, and it reads the package again with the same `package_of`), and it never installs, downloads or
 accepts anything for the toolchain.
 
@@ -24,11 +24,11 @@ app. Anything else exits 4 and writes nothing.
 
 ```json
 {"schema": "deep-qa/build@1", "apk": "mobile/app.apk", "sha256": "...", "package": "com.example.shop", "framework": "expo",
- "where": "local", "dirty": false, "sdk": "pinned", "jdk": "pinned", "node": "user", "warnings": []}
+ "where": "local", "dirty": false, "sdk": "pinned", "jdk": "pinned", "node": "user", "variant": "release", "warnings": []}
 ```
 
 `where` is `local`, `lease:<id>` or `supplied` (`--apk`). `dirty` is true when `git status --porcelain` lists anything but `.deep-qa`: the build is of
-`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. Flutter adds `flutter_version`. `warnings` holds
+`git archive HEAD`, so uncommitted changes are not in it. `sdk`, `jdk` and `node` (only when a Node step ran) are each `user` or `pinned`, never a path. `variant` is `release` for Expo and React Native and `debug` for the others (an APK given with `--apk` has none). Flutter adds `flutter_version`. `warnings` holds
 the preflight's warnings and the Gradle wrapper warning. No host, address, login or path of a lease is ever written.
 
 ## The copy, and what runs in it
@@ -39,14 +39,22 @@ removed from it before any step, and the folder is removed afterwards, on a fail
 
 | Framework (from `detect.py --write`) | Steps, in the copy |
 |---|---|
-| `expo` | `npm ci --ignore-scripts`, `node_modules/.bin/expo prebuild --platform android --no-install` (the project's own `expo`, never `npx`), `./gradlew assembleDebug` in `android/` |
-| `react-native` | `npm ci --ignore-scripts`, `./gradlew assembleDebug` in `android/` |
+| `expo` | `npm ci --ignore-scripts`, `node_modules/.bin/expo prebuild --platform android --no-install` (the project's own `expo`, never `npx`), `./gradlew assembleRelease` in `android/` |
+| `react-native` | `npm ci --ignore-scripts`, `./gradlew assembleRelease` in `android/` |
 | `flutter` | `flutter --suppress-analytics build apk --debug`, with the `flutter` on `PATH` (not pinned; its version is recorded) |
 | native Android | `./gradlew assembleDebug` where the project's `gradlew` is |
 
+**Expo and React Native are built as `release`.** A Debug build of these two asks a Metro server for its JavaScript, and nothing serves one to an emulator on a rented machine: it shows the red "No script URL provided"
+screen that an iOS Debug build showed on the Mac. The release variant embeds the bundle. It is signed with the project's debug keystore, because the default templates of both frameworks give `release` the debug
+signing configuration (`signingConfig signingConfigs.debug`). **The limit:** a project whose `release` build type names a keystore of its own leaves `app-release-unsigned.apk`; the build stops with exit 4 and
+says so, and the APK is then built by the user (signed, release or debug) and passed in with `--apk`. Flutter's debug build is self-contained and a native project has no Metro, so both stay debug.
+**Not yet proven live:** the unit tests pin the Gradle task, the output folder and the unsigned refusal, but no built Expo or React Native APK has been installed and launched on an emulator yet. The live class
+`tests/live/test_live_expo_release.py` does it on one short lease (build on the lease, install, launch, one Maestro flow that asserts the first screen and that no red error screen is up); it was written in the
+final fix wave of plan 4 and has not run (the pinned local tools it needs were not installed in that session: the installer was refused).
+
 Every Gradle run gets `--no-daemon` and `-Pandroid.builder.sdkDownload=false` (Flutter's through `GRADLE_OPTS` and
 `ORG_GRADLE_PROJECT_android.builder.sdkDownload=false`), so Gradle cannot fetch SDK packages. `sdkmanager` and `android` are never run; the
-preflight only checks that `cmdline-tools/latest/bin/sdkmanager` exists. The APK is found by glob (`android/app/build/outputs/apk/debug/*.apk`,
+preflight only checks that `cmdline-tools/latest/bin/sdkmanager` exists. The APK is found by glob (`android/app/build/outputs/apk/release/*.apk` for Expo and React Native,
 `build/app/outputs/flutter-apk/*debug.apk`, `<module>/build/outputs/apk/debug/*.apk`) and there must be exactly one.
 
 Flutter's telemetry is switched off for the run only: every Flutter call gets `--suppress-analytics` (the version probe too) and every Flutter step gets

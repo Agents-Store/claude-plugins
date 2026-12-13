@@ -15,7 +15,7 @@ that the device runs on ([leases](../deep-qa/references/leases.md)) and its step
 | | Android | iOS |
 |---|---|---|
 | Device | an emulator on a leased Elastic Metal machine (`remote-kvm`), or on this machine when it has KVM (`local-kvm`) | an existing iPhone simulator on a Mac (`mac-ssh`): a Namespace macOS instance or a Scaleway Mac mini |
-| Build | `build_app.py build-android-debug`, debug APK | `build_app.py build-ios-simulator` on the Mac, Release |
+| Build | `build_app.py build-android-debug`: a debug APK, a release APK (signed with the debug keystore) for Expo and React Native | `build_app.py build-ios-simulator` on the Mac, Release |
 | Maestro flows | yes, run here against the device | yes, run on the Mac (`--where mac`), over bare ssh with no GUI session |
 | Monkey | yes | **no**, Android only |
 | Traffic capture and the API draft | yes | **no**, Android only |
@@ -75,7 +75,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/build_app.py" build-ios-simulator --run "$R
 ```
 
 - `build-android-debug` builds `git archive HEAD` in a temporary copy (Expo, React Native, Flutter or a native Gradle project), checks that the package of the APK is the scope's app, and writes `mobile/app.apk` and
-  `build.json`. It installs nothing and accepts no licence. A local build runs the project's own code as the user: a repository you do not trust is built on a lease (`--where lease:ID`), and a debug build that needs a
+  `build.json`. It installs nothing and accepts no licence. Expo and React Native are built as `release` (their Debug build asks a Metro server for its JavaScript; a project whose release build type has its own keystore must pass an APK with `--apk`; not yet proven live, see [building](references/building.md)). A local build runs the project's own code as the user: a repository you do not trust is built on a lease (`--where lease:ID`), and a debug build that needs a
   secret is built by the user and passed in with `--apk`. [building](references/building.md) has the steps, the environment the build sees and the exit codes.
 - `build-ios-simulator` builds on the Mac, nowhere else, and writes `mobile/app.ipa` (the simulator `.app` zipped, for MobSF) and `ios-build.json`. **An Expo or React Native simulator build is Release**: a Debug
   build shows a red "No script URL provided" screen, because it asks a Metro server that a rented Mac does not have. A native iOS project stays Debug.
