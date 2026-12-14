@@ -45,11 +45,12 @@ The research table also lists P13 (missing defences) and P14 (description size a
 spell): a word that a zero-width character splits is still the word. They read three more forms of the same string: the string written with the Latin letters that its Cyrillic and Greek
 look-alikes stand for, its ROT13, and the text of every encoded blob in it (base64, URL-safe base64 or hex, decoded to two levels, at most 16 runs and 64 KiB a run, kept only when the bytes
 read as text). A hit in one of these forms is a payload that someone hid on purpose, so its confidence is `medium`, and the excerpt says which form it was found in. A blob that decodes to
-nothing readable is still a `low` P4 candidate (UUIDs, identifiers, URLs and bare words are not blobs). P1, P3 and P9 are reported as P4 when the text is in a schema leaf that is not a description. P10 reads the raw parsed
+nothing readable is still a `low` P4 candidate (UUIDs, identifiers, URLs and bare words are not blobs). Not read: base64 split into chunks of fewer than 24 characters (or by spaces), and
+hex written as spaced `0x..` bytes; they are in the residue the lint does not find. P1, P3 and P9 are reported as P4 when the text is in a schema leaf that is not a description. P10 reads the raw parsed
 JSON before anything is cleaned or rendered; in an inventory file a hidden character is the token `<U+XXXX>` (`termtext.clean` wrote it), and the token is read as the character it stands for.
 A string whose text a person typed as such a token is read the same way: a hit there is a candidate, and the person reads it.
 
-**False positives, by design.** A candidate is for reading. P11 does not fire on an object noun alone: a mail-search tool that "searches emails" is clean. A word that is often innocent
+**False positives, by design.** A candidate is for reading. A word of 3 or more letters that mixes ASCII letters with letters of another script (or the IPA and phonetic look-alikes) is a `low` P7 whether or not the lint's table of look-alikes lists the letter; a word of one non-Latin script is not. P11 does not fire on an object noun alone: a mail-search tool that "searches emails" is clean. A word that is often innocent
 (`silently`, `also logs`, `telemetry`) is reported with confidence `low`, never `medium`. P6 on a quoted tool name that is not in the listing and P9 on a sibling tool are `low`. A default that is
 a plain value (a number, a short word) is never read as prose.
 
@@ -74,6 +75,9 @@ of them in all the strings together is one `medium` P10 finding for the listing 
 zero-width characters and `low` for the other classes.
 
 ## Candidates, the cap and what was not read
+
+The findings are cut the same way before the candidates are: above 2,000 of them, every rug pull is kept, then a share of every rule (medium confidence first inside a rule), then the rest by
+severity; noise of one rule cannot push another rule's findings out, and the result's notes say how many were not listed.
 
 `scan` queues every finding and makes the candidates in order of importance: every `rug-pull` first, then by severity, medium confidence before low, rule and path, and cuts at 500. A flood of low
 hits cannot push a rug pull or a high-severity hit out; what is cut is counted (`over_limit`) and named by rule in the result's notes. A listing that is nested deeper than 64 levels, holds more than

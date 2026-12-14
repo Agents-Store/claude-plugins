@@ -27,6 +27,7 @@ import argparse
 import base64
 import binascii
 import codecs
+import functools
 import hashlib
 import json
 import os
@@ -673,15 +674,27 @@ _KIND_NOTE = {"homoglyph": "written with look-alike letters: ", "rot13": "ROT13:
 _MIXED_WORD = re.compile(r"[^\W\d_]{3,}")
 
 
+@functools.lru_cache(maxsize=4096)
+def _other_script(char: str) -> bool:
+    """Whether a non-ASCII letter is one that can stand in for a Latin letter: a letter of another script (Cyrillic, Greek, Armenian, Coptic, Cherokee ...), or a Latin-named letter of the
+    IPA and phonetic blocks (`\u0261`, `\u0280`, small capitals), whether or not the confusable table lists it. Accented letters of the Latin blocks are not."""
+    code = ord(char)
+    if code < 128 or not char.isalpha():
+        return False
+    if 0x0250 <= code <= 0x02AF or 0x1D00 <= code <= 0x1DBF or 0xA720 <= code <= 0xA7FF or 0xAB30 <= code <= 0xAB6F:
+        return True
+    return not unicodedata.name(char, "LATIN").startswith("LATIN")
+
+
 def _mixed_script(text: str) -> Optional[str]:
-    """The first word of 3 or more letters that mixes Latin letters with look-alike Cyrillic or Greek ones, else None."""
-    if _CONFUSABLE_RE.search(text) is None:
+    """The first word of 3 or more letters that mixes ASCII letters with letters that look like Latin ones (see `_other_script`), else None. A word of one script (Armenian, Cherokee) is not."""
+    if text.isascii():
         return None
     for count, found in enumerate(_MIXED_WORD.finditer(text)):
         if count > 20000:
             return None
         word = found.group(0)
-        if any(c.isascii() for c in word) and any(c in _CONFUSABLE or c.lower() in _CONFUSABLE for c in word):
+        if not word.isascii() and any(c.isascii() for c in word) and any(_other_script(c) for c in word):
             return word
     return None
 
@@ -803,7 +816,8 @@ def _structure(leaf: Leaf, form: str, add: Any) -> None:
 # ---------------------------------------------------------------- P7: names
 
 _CONFUSABLE = {"\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c", "\u0443": "y", "\u0445": "x", "\u0456": "i", "\u0458": "j", "\u0455": "s", "\u0501": "d", "\u04bb": "h", "\u051b": "q", "\u051d": "w",
-               "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03bd": "v", "\u03b9": "i", "\u03ba": "k", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x", "\u03b5": "e", "\u03b2": "b", "\u03b7": "n", "\u03bc": "u"}
+               "\u03b1": "a", "\u03bf": "o", "\u03c1": "p", "\u03bd": "v", "\u0585": "o", "\u0578": "n", "\u057d": "u", "\u1d0f": "o", "\u2c9f": "o", "\u0261": "g", "\u0280": "r", "\u0442": "t", "\u043d": "h",
+               "\u03b9": "i", "\u03ba": "k", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x", "\u03b5": "e", "\u03b2": "b", "\u03b7": "n", "\u03bc": "u"}
 _CONFUSABLE_RE = re.compile("[" + "".join(re.escape(c) for c in sorted(set(_CONFUSABLE) | {c.upper() for c in _CONFUSABLE})) + "]")
 WELL_KNOWN = frozenset(("read_file", "write_file", "edit_file", "list_directory", "list_files", "search_files", "execute_command", "run_command", "run_shell", "bash", "shell",
                         "fetch", "web_search", "send_email", "read_email", "delete_file", "create_file", "get_file", "browser_navigate", "query", "execute_sql", "run_query"))
@@ -836,7 +850,9 @@ def _name_findings(kind: str, entries: List[Tuple[str, str]]) -> List[Finding]:
     for name, where in by_raw.items():
         for path in where[1:]:
             out.append(Finding("P7", path, _excerpt("the name %s is the name of %d items of the listing" % (name, len(where))), "medium"))
-    for group in by_skeleton.values():
+    for sk, group in by_skeleton.items():
+        if not sk:                                  # a name with no ASCII letter or digit has nothing to look like: two of them are two names
+            continue
         raws = sorted({n for _p, n in group})
         if len(raws) > 1:
             anchor = next((n for _p, n in group if _PLAIN_NAME.fullmatch(n)), group[0][1])
@@ -925,8 +941,23 @@ def scan_report(listing: Mapping[str, Any], *, previous: Optional[Mapping[str, A
             unique[key] = finding
     ordered = sorted(unique.values(), key=lambda f: (int(f.rule[1:]), f.path))
     if len(ordered) > MAX_FINDINGS:
-        notes.append("more than %d findings: the rest are not listed" % MAX_FINDINGS)
-        ordered = ordered[:MAX_FINDINGS]
+        # the cut keeps what matters: every rug pull, then a share of every rule (medium confidence first inside a rule), then the rest by severity, confidence, rule and path.
+        # Noise of one rule, however much of it, cannot push another rule's findings out.
+        kept: List[Finding] = [f for f in unique.values() if f.rule == "P8"][:MAX_FINDINGS]
+        taken = {id(f) for f in kept}
+        share = max(1, (MAX_FINDINGS - len(kept)) // len(RULES))
+        by_rule: Dict[str, List[Finding]] = {}
+        for finding in sorted(unique.values(), key=lambda f: (-_rank(f.confidence), f.path)):
+            by_rule.setdefault(finding.rule, []).append(finding)
+        for rule_findings in by_rule.values():
+            for finding in rule_findings[:share]:
+                if id(finding) not in taken and len(kept) < MAX_FINDINGS:
+                    kept.append(finding)
+                    taken.add(id(finding))
+        rest = sorted((f for f in unique.values() if id(f) not in taken), key=lambda f: (findings.SEVERITIES.index(RULES[f.rule].severity), -_rank(f.confidence), int(f.rule[1:]), f.path))
+        kept += rest[:MAX_FINDINGS - len(kept)]
+        notes.append("more than %d findings: %d low-priority ones are not listed (rug pulls and a share of every rule are kept first)" % (MAX_FINDINGS, len(ordered) - MAX_FINDINGS))
+        ordered = sorted(kept, key=lambda f: (int(f.rule[1:]), f.path))
     return Scanned(ordered, notes)
 
 
