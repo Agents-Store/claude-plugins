@@ -20,6 +20,8 @@ SECQA = harness.SECQA
 SAMPLES = harness.FIXTURES / "opengrep"
 RULES = sorted((harness.PLUGIN / "skills/security-qa/assets/opengrep").glob("*.json"))
 AST_RULES = harness.PLUGIN / "skills/deep-qa/assets/ast-grep"
+TG_RULES = harness.PLUGIN / "skills/telegram-qa/assets/ast-grep-security"            # plan 5, task 15: the seven Telegram rules (R1 to R7), eight files
+TG_FIXTURES = harness.FIXTURES / "astgrep" / "telegram"
 
 
 class RulesLive(unittest.TestCase):
@@ -73,6 +75,42 @@ class RulesLive(unittest.TestCase):
         routes = sorted((row["metaVariables"]["single"]["METHOD"]["text"], row["metaVariables"]["single"]["PATH"]["text"])
                         for row in found["directus-endpoint"])
         self.assertEqual(routes, [("get", "'/ping'"), ("post", "'/points'")])
+        self.telegram_rules_match(lock, binary, live)
+
+    def telegram_rules_match(self, lock, binary, live):
+        """Plan 5, task 15: every Telegram rule file matches its bad fixtures and not its good ones, in the same hardened container the app model's rules run in. The bad fixture of R7 holds a token-shaped
+        literal: it is written here, into a temporary folder, from fragments, and is never committed."""
+        import tempfile
+        digits, tail = "110201543", ("AAHdqTcvCH1vGWJx", "fSeofSAs0K5PALDsaw")             # the 34-character example of the Bot API documentation, joined at run time
+
+        def scan(rule, folder):
+            argv = provision.docker_argv(
+                "debian-slim", ["scan", "-r", "/rules/%s.yml" % rule, "--json=stream", "/src"], lock=lock,
+                mounts=[Mount(binary, "/tools/ast-grep", "ro"), Mount(TG_RULES, "/rules", "ro"), Mount(folder, "/src", "ro")],
+                entrypoint="/tools/ast-grep", labels={provision.RUN_LABEL: live.run_id})
+            code, out, err = provision.run_command(argv, timeout=300.0)
+            self.assertIn(code, (0, 1), err[-300:])
+            return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+        rules = sorted(p.stem for p in TG_RULES.glob("*.yml"))
+        self.assertEqual(len(rules), 8)
+        for rule in rules:
+            if rule == "token-literal":
+                continue
+            bad = [row["ruleId"] for row in scan(rule, TG_FIXTURES / "bad") if os.path.basename(row["file"]).split("--")[0] == rule]
+            good = [row["ruleId"] for row in scan(rule, TG_FIXTURES / "good") if os.path.basename(row["file"]).split("--")[0] == rule]
+            self.assertTrue(bad, rule)
+            self.assertEqual(good, [], rule)
+        with tempfile.TemporaryDirectory() as folder:
+            os.chmod(folder, 0o755)
+            token = digits + ":" + "".join(tail)
+            for name, text in (("a.py", 'TOKEN = "%s"\n'), ("a.js", "const t = '%s';\n"), ("a.ts", 'export const t: string = "%s";\n'), ("a.json", '{"token": "%s"}\n'), ("a.yaml", 'token: "%s"\n')):
+                with open(os.path.join(folder, name), "w", encoding="utf-8") as handle:
+                    handle.write(text % token)
+                os.chmod(os.path.join(folder, name), 0o644)
+            self.assertEqual(sorted({row["ruleId"] for row in scan("token-literal", folder)}),
+                             ["token-literal-js", "token-literal-json", "token-literal-py", "token-literal-ts", "token-literal-yaml"])
+        self.assertEqual(scan("token-literal", TG_FIXTURES / "good"), [])
 
 
 class ScannersLive(unittest.TestCase):

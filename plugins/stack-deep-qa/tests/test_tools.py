@@ -1750,6 +1750,28 @@ class Plan5Classes(unittest.TestCase):
         self.assertIsNone(required_class(["python3", "cli_cmd.py", "--root", ".", "regress", "--run", "R"]))
         self.assertIsNone(required_class(["python3", "cli_fuzz.py", "--root", ".", "run", "--run", "R", "--lang", "go", "--budget", "60"]))
 
+    def test_the_documented_telegram_http_and_rules_wrapper_lines_are_found_and_read_as_no_class_by_themselves(self):     # plan 5, task 15
+        """The scan above bites on `tg_http.py` and `tg_rules.py`: their documented lines are found, none carries a table name, each reads as no class (the wrapper's own guard command is what carries
+        `active-scan`), and the planted spelling with a table name is found and read as a class."""
+        import re
+        line_re = re.compile(r'^\s*(?:\$ )?python3(?: -B)? "?[^ "]*/(tg_http|tg_rules)\.py"?(.*)$')
+        files = [path for pattern in ("skills/*/SKILL.md", "skills/*/references/**/*.md", "agents/*.md", "README.md") for path in PLUGIN.glob(pattern)]
+        found = {"tg_http": 0, "tg_rules": 0}
+        for path in sorted(set(files)):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                match = line_re.match(line)
+                if not match:
+                    continue
+                found[match.group(1)] += 1
+                words = shlex.split(match.group(2))
+                self.assertFalse({tools._base(w).split("@")[0] for w in words} & {"mcp-proxy", "tui-test", "inspector", "conformance", "tmux", "bats", "nuclei", "ast-grep"}, (str(path), line))
+                self.assertIsNone(required_class(["python3", str(PLUGIN / "skills/telegram-qa/scripts" / (match.group(1) + ".py"))] + words), (str(path), line))
+        self.assertGreaterEqual(found["tg_http"], 5)
+        self.assertGreaterEqual(found["tg_rules"], 2)
+        planted = 'python3 "${CLAUDE_SKILL_DIR}/scripts/tg_http.py" --root . run --run "$RUN" --case initdata-forgery --tool nuclei'
+        self.assertIsNotNone(line_re.match(planted))
+        self.assertEqual(required_class(["python3", "tg_http.py", "--root", ".", "run", "--run", "R", "--case", "initdata-forgery", "--tool", "nuclei"]), "active-scan")
+
     def test_the_importer_names_of_plan_5_are_read_only_scripts_only_at_their_exact_paths(self):    # PF-2: `mcp_baseline.py` and the wrappers are not importers
         for name in ("mobile_results", "mcp_results", "mcp_lint", "cli_results", "tg_results"):
             self.assertIn(name + ".py", tools.READ_ONLY_SCRIPTS)

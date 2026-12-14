@@ -1,0 +1,82 @@
+id: initdata-compare-js
+language: javascript
+severity: hint
+message: "verify: a hash or signature is compared with == or === inside a function that builds the Mini App initData HMAC; use a constant-time compare (crypto.timingSafeEqual)."
+note: "Telegram's own library compares with === too; this is a hardening finding, not an exploit by itself. node_modules is not scanned."
+metadata:
+  rule: R2
+  oracle: tg-rule-initdata
+  confidence: medium
+rule:
+  kind: binary_expression
+  regex: "(===|!==|==|!=)"
+  has:
+    any:
+      - kind: identifier
+      - kind: property_identifier
+    regex: "(?i)hash|signature|digest"
+    stopBy: end
+  inside:
+    any:
+      - kind: function_declaration
+      - kind: function_expression
+      - kind: arrow_function
+      - kind: method_definition
+    stopBy: end
+    has:
+      regex: "WebAppData"
+      stopBy: end
+---
+id: initdata-compare-ts
+language: typescript
+severity: hint
+message: "verify: a hash or signature is compared with == or === inside a function that builds the Mini App initData HMAC; use a constant-time compare (crypto.timingSafeEqual)."
+note: "Telegram's own library compares with === too; this is a hardening finding, not an exploit by itself. node_modules is not scanned."
+metadata:
+  rule: R2
+  oracle: tg-rule-initdata
+  confidence: medium
+rule:
+  kind: binary_expression
+  regex: "(===|!==|==|!=)"
+  has:
+    any:
+      - kind: identifier
+      - kind: property_identifier
+    regex: "(?i)hash|signature|digest"
+    stopBy: end
+  inside:
+    any:
+      - kind: function_declaration
+      - kind: function_expression
+      - kind: arrow_function
+      - kind: method_definition
+    stopBy: end
+    has:
+      regex: "WebAppData"
+      stopBy: end
+---
+id: initdata-compare-py
+language: python
+severity: hint
+message: "verify: a hash or signature is compared with == or != inside a function that builds the Mini App initData HMAC; use hmac.compare_digest."
+note: "A plain compare of an HMAC leaks timing; this is a hardening finding, not an exploit by itself."
+metadata:
+  rule: R2
+  oracle: tg-rule-initdata
+  confidence: medium
+rule:
+  kind: comparison_operator
+  regex: "(==|!=)"
+  has:
+    any:
+      - kind: identifier
+      - kind: attribute
+    regex: "(?i)hash|signature|digest"
+    stopBy: end
+  inside:
+    kind: function_definition
+    stopBy: end
+    has:
+      regex: "WebAppData"
+      stopBy: end
