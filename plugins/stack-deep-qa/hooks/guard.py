@@ -272,7 +272,8 @@ _LAUNCH_SUBCOMMANDS: Dict[str, FrozenSet[str]] = {
 }
 _NPX_VALUE = frozenset(("-p", "--package"))
 _NPX_CALL = _NPX_VALUE | frozenset(("-c", "--call"))
-_ENV_SPLIT = frozenset(("-S", "--split-string"))
+# `env -S` and every abbreviation GNU env accepts of `--split-string` (`--s` is the shortest: no other long option of env starts with an `s`), spaced or with `=`
+_ENV_SPLIT = frozenset(("-S",) + tuple("--split-string"[:n] for n in range(3, len("--split-string") + 1)))
 _COMMAND_VALUE = frozenset(("-c", "--command"))           # `su`, `script` and `flock` run STRING in a shell
 _EXEC_FLAGS = frozenset(("-exec", "-execdir", "-ok", "-okdir"))      # `find` runs the command that follows
 _PIPX_VALUE = frozenset(("--spec", "--python", "--pip-args", "--index-url"))
@@ -1746,23 +1747,34 @@ def _mentions_scan_script(text: str) -> bool:
     return False
 
 
-def _segment_runs_scan_script(words: Sequence[str]) -> bool:
-    """Whether the raw words of a segment start `tg_http.py exec` outside the guard: the script (by basename) or a module named `tg_http` stands somewhere and `exec` after the first such place, unless the
-    guard wraps it (`qa_guard.py ... run ... -- COMMAND`: the place stands after the `--` of a guard run). The peel can lose the words (`uv run -mtg_http exec --run R` reads `exec` as the shell builtin
-    and the program as `--run`'s value), so the segment is read as `tools._tg_http_classes` reads the argv. Linear."""
+def _guard_word(word: str) -> bool:
+    """Whether a word names the guard: the script (`qa_guard.py`, `/g/qa_guard.py`) or a module whose last dotted segment is `qa_guard` (`python3 -m qa_guard`)."""
+    name = _base(word)
+    return name == "qa_guard.py" or name.rsplit(".", 1)[-1].lower() == "qa_guard"
+
+
+def _segment_runs_scan_script(words: Sequence[str], guarded: bool) -> bool:
+    """Whether the raw words of a segment start `tg_http.py exec` outside the guard: the script (by basename) or a module named `tg_http` stands somewhere and `exec` after the first such place. The guard
+    wraps it (and the segment is excused) only when `guarded` (the segment's own program, as the peel reads it, is `qa_guard.py ... run`, as `_guard_run` says) and a `qa_guard.py` word with a `run` and a
+    `--` after it stands before the place. The peel can lose the words (`uv run -mtg_http exec --run R` reads `exec` as the shell builtin and the program as `--run`'s value), so the segment is read as
+    `tools._tg_http_classes` reads the argv. Linear: the first `qa_guard.py` word before the place has the widest window, so it decides, and its window is cut once."""
     places = sorted(set(_module_places(words)).union(at for at, word in enumerate(words) if _base(word) in _SCAN_SCRIPT_NAMES))
     if not places or "exec" not in words[places[0] + 1:]:
         return False
+    if not guarded:
+        return True
     first = places[0]
-    for at in range(first):
-        if _base(words[at]) == "qa_guard.py" and "run" in words[at + 1:first] and "--" in words[at + 1:first]:
+    at = next((k for k in range(first) if _guard_word(words[k])), None)
+    if at is not None:
+        window = words[at + 1:first]
+        if "run" in window and "--" in window:
             return False
     return True
 
 
 def _direct_attack(scan: _Scan) -> Optional[str]:
-    for words in scan.segments:
-        if _segment_runs_scan_script(words):
+    for words, peel in zip(scan.segments, scan.peels):
+        if _segment_runs_scan_script(words, _guard_run(peel)):
             return _SCAN_SCRIPT_MESSAGE
     for peel in scan.peels:
         if _guard_run(peel):

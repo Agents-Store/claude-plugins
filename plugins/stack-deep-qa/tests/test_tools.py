@@ -1764,13 +1764,23 @@ class Plan5Classes(unittest.TestCase):
                      ["python3", "-m", "Scripts.TG_http", "exec"], ["python3", "-mScripts.TG_http", "exec"], ["uv", "run", "-m", "Scripts.TG_http", "exec"], ["uv", "run", "-mtg_http", "exec", "--run", "R"],
                      ["uv", "run", "-qmtg_http", "exec", "--run", "R"], ["env", "-S", "python3 -m tg_http", "exec"], ["env", "-S", "python3 tg_http.py", "exec"], ["env", "-S", "python3 -m Scripts.TG_http", "exec"],
                      ["env", "-Spython3 -m tg_http", "exec"], ["env", "--split-string=python3 -m tg_http", "exec"], ["env", "--split-string", "python3 tg_http.py", "exec"], ["env", "-S", "python3 tg_http.py exec"],
-                     ["env", "-S", "uv run", "-mtg_http", "exec", "--run", "R"], ["bash", "-c", "env -S 'python3 -m tg_http' exec"], ["nohup", "env", "-S", "python3 -m tg_http", "exec"]):
+                     ["env", "-S", "uv run", "-mtg_http", "exec", "--run", "R"], ["bash", "-c", "env -S 'python3 -m tg_http' exec"], ["nohup", "env", "-S", "python3 -m tg_http", "exec"],
+                     # fix round 4: a short-option cluster that holds `S` (GNU env takes the rest of the word or the next word for the string), and every abbreviation of `--split-string` (`--s` is the shortest)
+                     ["env", "-iS", "python3 -m tg_http", "exec"], ["env", "-vS", "python3 -m tg_http", "exec"], ["env", "-ivS", "python3 tg_http.py", "exec", "--run", "R"], ["env", "-i0S", "python3 -m tg_http", "exec"],
+                     ["env", "-iSpython3 -m tg_http", "exec"], ["env", "-vSpython3 tg_http.py", "exec"], ["env", "-iS", "python3 tg_http.py exec"], ["env", "-iS", "uv run", "-mtg_http", "exec"],
+                     ["env", "--s", "python3 -m tg_http", "exec"], ["env", "--sp", "python3 tg_http.py", "exec"], ["env", "--split", "python3 -m tg_http", "exec"], ["env", "--split-str", "python3 tg_http.py", "exec"],
+                     ["env", "--s=python3 -m tg_http", "exec"], ["env", "--spl=python3 tg_http.py", "exec"], ["env", "--split-str=python3 -m tg_http", "exec"], ["env", "--split-strin=python3 tg_http.py", "exec"],
+                     ["env", "--split-string", "python3 -m tg_http", "exec"], ["nohup", "env", "-iS", "python3 -m tg_http", "exec"], ["bash", "-c", "env -iS 'python3 -m tg_http' exec"],
+                     ["bash", "-c", "env --split 'python3 tg_http.py' exec"], ["env", "A=1", "env", "--s", "python3 -m tg_http", "exec"]):
             self.assertEqual(required_class(argv), "active-scan", argv)
         for argv in (["python3", script, "run", "--run", "R"], ["python3", script, "judge", "--run", "R"], ["python3", script, "--help"], ["python3", script],
                      ["bash", "-c", "python3 %s run --run R" % script], ["python3", "-m", "tg_http", "judge"], ["python3", "other.py", "exec"], ["docker", "exec", "web", "ls"],
                      ["python3", "-m", "scripts.tg_http", "run", "--run", "R"], ["python3", "-mtg_http", "judge"], ["python3", "-mtg_http"], ["python3", "-m", "other", "exec"], ["python3", "-m", "scripts.tg_http_extra", "exec"],
                      ["bash", "-c", "python3 -mtg_http run"],
-                     ["env", "-S", "python3 -m tg_http", "run"], ["env", "-S", "python3 tg_http.py", "judge"], ["uv", "run", "-mtg_http", "run", "--run", "R"], ["python3", "-m", "Scripts.TG_http", "run"], ["env", "-S", "python3 -m other", "exec"]):
+                     ["env", "-S", "python3 -m tg_http", "run"], ["env", "-S", "python3 tg_http.py", "judge"], ["uv", "run", "-mtg_http", "run", "--run", "R"], ["python3", "-m", "Scripts.TG_http", "run"], ["env", "-S", "python3 -m other", "exec"],
+                     ["env", "-iS", "python3 -m tg_http", "run"], ["env", "-vS", "python3 tg_http.py", "judge"], ["env", "--s", "python3 -m tg_http", "run"], ["env", "--split", "python3 tg_http.py", "judge"],
+                     ["env", "--split-str=python3 -m tg_http", "run"], ["env", "-iS", "python3 -m other", "exec"], ["env", "--s", "python3 -m other", "exec"], ["env", "--sp=python3 -m other", "exec"],
+                     ["env", "-uS", "python3 -m tg_http", "exec"], ["env", "-iCx", "python3 -m tg_http", "exec"]):                 # `u` and `C` take the rest of the word for themselves: no string here
             self.assertIsNone(required_class(argv), argv)
         self.assertEqual(tools.tg_http_class(["--root", ".", "exec"]), "active-scan")
         self.assertIsNone(tools.tg_http_class(["run", "--run", "R"]))
@@ -1879,7 +1889,8 @@ class SharedReads(unittest.TestCase):
                 "engine word as every option value": ["docker"] + ["-H", "docker"] * (size // 2), "compose file named like the engine": ["docker-compose"] + ["-f", "docker-compose"] * (size // 2),
                 "engine words as option values in a string": ["bash", "-c", "docker" + " -H docker" * (size // 2)],
                 "tg_http script words": ["python3"] + ["tg_http.py", "x"] * (size // 2) + ["exec"], "tg_http script words in a string": ["bash", "-c", "tg_http.py x " * (size // 2) + "exec"],
-                "tg_http module flags": ["python3"] + ["-mfoo.bar"] * size + ["-m", "scripts.tg_http", "exec"], "tg_http env -S strings": ["env"] + ["-S", "python3 -m x"] * (size // 4) + ["-S", "python3 -m tg_http", "exec"], "tg_http module clusters in a string": ["bash", "-c", "python3 " + "-Imx " * (size // 2) + "-Imtg_http exec"]}
+                "tg_http module flags": ["python3"] + ["-mfoo.bar"] * size + ["-m", "scripts.tg_http", "exec"], "tg_http env -S strings": ["env"] + ["-S", "python3 -m x"] * (size // 4) + ["-S", "python3 -m tg_http", "exec"], "tg_http env -iS clusters": ["env"] + ["-iS", "python3 -m x"] * (size // 4) + ["-iS", "python3 -m tg_http", "exec"],
+                "tg_http env --split strings": ["env"] + ["--split", "python3 -m x"] * (size // 4) + ["--split", "python3 -m tg_http", "exec"], "tg_http module clusters in a string": ["bash", "-c", "python3 " + "-Imx " * (size // 2) + "-Imtg_http exec"]}
     ARGV_ONLY = ("one word each", "wrappers", "distinct words", "entrypoint of a container", "spaced entrypoint", "many engine words", "engine words as values", "compose entrypoint", "engine word as every option value", "compose file named like the engine", "tg_http script words", "tg_http module flags")        # no string is cut into pieces: one basename a word, and a small constant
 
     @staticmethod

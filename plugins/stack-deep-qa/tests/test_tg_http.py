@@ -407,7 +407,9 @@ class Guard(Base):
             self.assertIsNone(tools.required_class(plain), name)                                              # without `exec` the same module reads as no class
         del script
         for name, head in {"env -S module": ["env", "-S", "python3 -m tg_http"], "env -S script": ["env", "-S", "python3 tg_http.py"], "env --split-string": ["env", "--split-string=python3 -m Scripts.TG_http"],
-                           "uv run glued": ["uv", "run", "-mtg_http"], "env -S uv": ["env", "-S", "uv run", "-mtg_http"]}.items():
+                           "uv run glued": ["uv", "run", "-mtg_http"], "env -S uv": ["env", "-S", "uv run", "-mtg_http"],
+                           "env -iS": ["env", "-iS", "python3 -m tg_http"], "env -vS": ["env", "-vS", "python3 tg_http.py"], "env -iS glued": ["env", "-iSpython3 -m tg_http"],
+                           "env --split": ["env", "--split", "python3 -m tg_http"], "env --s=": ["env", "--s=python3 tg_http.py"], "env --split-str=": ["env", "--split-str=python3 -m Scripts.TG_http"]}.items():
             command = head + tail
             self.assertEqual(tools.required_class(command), "active-scan", name)
             self.assertEqual(qa_guard._gate(self.judge, command, "bot:@demo_bot", "observe")[0]["reason"], "class-too-low", name)

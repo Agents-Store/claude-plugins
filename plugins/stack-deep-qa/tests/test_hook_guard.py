@@ -3004,14 +3004,35 @@ class TgHttpExec(unittest.TestCase):
             "env -S 'python3 -m tg_http' exec --run R", "env -S 'python3 tg_http.py' exec --run R", "env -S'python3 -m tg_http' exec", "env --split-string='python3 -m tg_http' exec", "env -S 'python3 tg_http.py exec'",
             "python3 -m Scripts.TG_http exec --run R", "uv run -m Scripts.TG_http exec --run R", "uv run -mScripts.TG_http exec --run R",
             # a word that looks like the guard's, outside the guard's own `--`
-            "python3 tg_http.py exec --note qa_guard.py run --", "echo qa_guard.py run -- ; python3 tg_http.py exec"]
+            "python3 tg_http.py exec --note qa_guard.py run --", "echo qa_guard.py run -- ; python3 tg_http.py exec",
+            # fix round 4: a short-option cluster that holds `S` (GNU env takes the rest of the word or the next word as the string) and every abbreviation of `--split-string`
+            "env -iS 'python3 -m tg_http' exec --run R", "env -vS 'python3 -m tg_http' exec", "env -ivS 'python3 tg_http.py' exec", "env -i0S 'python3 -m tg_http' exec", "env -iS'python3 -m tg_http' exec",
+            "env -iS 'python3 tg_http.py exec'", "env -iS 'uv run' -mtg_http exec --run R", "nohup env -iS 'python3 -m tg_http' exec", "bash -c \"env -vS 'python3 tg_http.py' exec\"",
+            "env --s 'python3 -m tg_http' exec", "env --sp 'python3 tg_http.py' exec", "env --split 'python3 -m tg_http' exec --run R", "env --split-str 'python3 tg_http.py' exec",
+            "env --s='python3 -m tg_http' exec", "env --spl='python3 tg_http.py' exec", "env --split-str='python3 -m tg_http' exec", "env --split-strin='python3 tg_http.py' exec",
+            "env --split-string 'python3 -m tg_http' exec", "env A=1 env --split 'python3 -m tg_http' exec", "bash -c \"env --split 'python3 tg_http.py' exec\"",
+            # the excuse of a guarded run is the segment's own program, read as the peel reads it: a word that only says `qa_guard.py run --` is no guard
+            "bash -c 'python3 \"${@:3}\"' qa_guard.py run -- tg_http.py exec", "sh -c 'exec \"$@\"' qa_guard.py run -- python3 tg_http.py exec", "echo qa_guard.py run -- python3 tg_http.py exec",
+            "python3 /g/qa_guard.py status -- python3 tg_http.py exec", "bash -c 'python3 \"${@:3}\"' /g/qa_guard.py run --class active-scan -- python3 -mtg_http exec", "python3 -c 'pass' qa_guard.py run -- python3 tg_http.py exec"]
     QUIET = ["python3 %s run --run R --case initdata-forgery", "python3 %s --root . judge --run R", "python3 %s --help", "python3 %s run --help", "python3 -m tg_http run --run R", "python3 %s", "python3 -m scripts.tg_http run --run R", "python3 -mtg_http judge", "python3 -mtg_http", "python3 -m other exec", "python3 -m scripts.other exec",
              "python3 -m scripts.tg_http_extra exec", "bash -c 'python3 -mtg_http run'",
-             "uv run -mtg_http run --run R", "uv run -qmtg_http judge", "env -S 'python3 -m tg_http' run --run R", "env -S 'python3 tg_http.py' judge", "python3 -m Scripts.TG_http run --run R"]
+             "uv run -mtg_http run --run R", "uv run -qmtg_http judge", "env -S 'python3 -m tg_http' run --run R", "env -S 'python3 tg_http.py' judge", "python3 -m Scripts.TG_http run --run R",
+             "env -iS 'python3 -m tg_http' run --run R", "env -vS 'python3 tg_http.py' judge", "env --s 'python3 -m tg_http' run", "env --split 'python3 tg_http.py' judge", "env --split-str='python3 -m tg_http' run",
+             "env -iS 'python3 -m other' exec", "env --split 'python3 -m other' exec", "env -uS 'python3 -m tg_http' exec"]            # `-uS`: `u` takes the `S` for itself, the next word is the program
     GUARDED_MODULES = ["python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- python3 -mtg_http exec --run R",
                        "python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- python3 -m scripts.tg_http exec --run R",
                        "python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- uv run -mtg_http exec --run R",
                        "python3 /g/qa_guard.py --root . run --target bot:@x --class active-scan --run R --surface telegram -- env -S 'python3 -m tg_http' exec --run R"]
+    # `{G}` is the guard's run (`GUARD`, with the guard's own words after `run`), `{S}` the script
+    GUARD = "run --target bot:@x --class active-scan --run R --surface telegram"
+    GUARDED_WRAPPED = ["python3 -B /g/qa_guard.py {G} -- python3 -B {S} --root . exec --run R", "timeout 900 python3 /g/qa_guard.py {G} -- python3 {S} exec", "nohup python3 /g/qa_guard.py {G} -- python3 {S} exec",
+                       "sudo python3 /g/qa_guard.py {G} -- python3 {S} exec", "sudo -u x python3 /g/qa_guard.py {G} -- python3 {S} exec", "env A=1 python3 /g/qa_guard.py {G} -- python3 {S} exec",
+                       "./qa_guard.py {G} -- python3 {S} exec", "/g/qa_guard.py {G} -- python3 {S} exec", "uv run /g/qa_guard.py {G} -- python3 {S} exec",
+                       "python3 /g/qa_guard.py --root . {G} -- python3 {S} exec", "python3 /g/qa_guard.py --root=. {G} --flow F -- python3 {S} exec --flow F",
+                       "python3 /g/qa_guard.py {G} --flow F -- python3 {S} exec --flow F", "python3 -m qa_guard {G} -- python3 {S} exec",
+                       "python3 -m skills.qa-guard.scripts.qa_guard {G} -- python3 {S} exec", "uv run -m qa_guard {G} -- python3 {S} exec", "pipx run /g/qa_guard.py {G} -- python3 {S} exec",
+                       "cd /p && python3 /g/qa_guard.py {G} -- python3 {S} exec", "bash -c \"python3 /g/qa_guard.py {G} -- python3 {S} exec\"",
+                       "python3 /g/qa_guard.py {G} -- env --split 'python3 -m tg_http' exec", "python3 /g/qa_guard.py {G} -- env -iS 'python3 -m tg_http' exec"]
     GUARDED = ["python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- python3 %s exec --run R",
                "python3 /g/qa_guard.py --root . run --target bot:@x --class active-scan --run R --surface telegram --timeout 60 -- python3 -B %s --root . exec --run R"]
 
@@ -3025,6 +3046,19 @@ class TgHttpExec(unittest.TestCase):
         for form in self.QUIET + self.GUARDED + self.GUARDED_MODULES:
             command = form % self.SCRIPT if "%s" in form else form
             self.assertIsNone(decision(command), command)
+
+    def test_every_guarded_start_the_plugin_documents_stays_silent_whoever_wraps_it(self):                        # fix round 4: the excuse is the segment's own program being the guard's `run`
+        for form in self.GUARDED_WRAPPED:
+            command = form.replace("{G}", self.GUARD).replace("{S}", self.SCRIPT)
+            self.assertIsNone(decision(command), command)
+            self.assertIsNone(guard.direct_attack(command), command)
+            self.assertEqual(tools.required_class(shlex.split(command)), "active-scan", command)                # the gate judges it at the class the guard run carries
+
+    def test_the_excuse_is_the_guard_run_itself_and_not_a_word_that_says_so_before_the_script(self):
+        for command in ("bash -c 'python3 \"${@:3}\"' qa_guard.py run -- tg_http.py exec", "sh -c 'exec \"$@\"' qa_guard.py run -- python3 tg_http.py exec",
+                        "echo qa_guard.py run -- python3 tg_http.py exec", "python3 /g/qa_guard.py status -- python3 tg_http.py exec", "python3 -c 'pass' qa_guard.py run -- python3 tg_http.py exec"):
+            self.assertEqual(guard.direct_attack(command), guard._SCAN_SCRIPT_MESSAGE, command)
+            self.assertEqual(decision(command), "deny", command)
 
     def test_the_hook_and_the_gate_read_the_same_cases_the_same_way(self):                          # the four places: the reader, the hook, the name tables and these cases
         self.assertEqual(guard._SCAN_SCRIPT_NAMES, frozenset(tools.TG_HTTP_NAMES))
@@ -3056,9 +3090,24 @@ class TgHttpExec(unittest.TestCase):
             self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:40])
         assert_linear(self, shapes, run, small=LINEAR_SMALL, bound=4.0, floor=LINEAR_FLOOR)
 
+    GUARD_WORDS = {"many qa_guard.py words then the script": lambda size: "python3 " + "qa_guard.py " * (size // 12) + "tg_http.py exec",
+                   "many qa_guard.py run words then the script": lambda size: "python3 " + "qa_guard.py run " * (size // 16) + "tg_http.py exec",
+                   "many guard runs then the script": lambda size: "python3 qa_guard.py run -- " + "qa_guard.py run -- " * (size // 19) + "python3 tg_http.py exec",
+                   "many qa_guard.py words, a run and a script": lambda size: "python3 " + "qa_guard.py " * (size // 12) + "run -- tg_http.py exec"}
+
+    def test_many_qa_guard_words_before_the_script_stay_linear(self):                              # fix round 4: each `qa_guard.py` word cut its own window of the words, so the cost was quadratic
+        def shapes(size):
+            return {name: build(size) for name, build in self.GUARD_WORDS.items()}
+
+        def run(command):
+            out = decide_bash(command)
+            self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:40])
+        assert_linear(self, shapes, run, small=2 * LINEAR_SMALL, bound=4.0, floor=LINEAR_FLOOR)
+
     @slow_only
     def test_the_two_largest_shapes_stay_inside_the_hook_clock_at_256_kib(self):                    # DEEP_QA_SLOW=1
-        for command in ("python3 tg_http.py exec --run R; " * ((REAL_LIMIT - 4096) // 33), "python3 " + "tg_http.py x " * ((REAL_LIMIT - 4096) // 13) + "exec"):
+        for command in ("python3 tg_http.py exec --run R; " * ((REAL_LIMIT - 4096) // 33), "python3 " + "tg_http.py x " * ((REAL_LIMIT - 4096) // 13) + "exec",
+                        *(build(REAL_LIMIT - 4096) for build in self.GUARD_WORDS.values())):
             started = time.monotonic()
             out = decide_bash(command)
             self.assertLess(time.monotonic() - started, guard.DEADLINE_SECONDS)

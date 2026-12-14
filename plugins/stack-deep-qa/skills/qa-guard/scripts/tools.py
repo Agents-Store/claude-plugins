@@ -192,7 +192,8 @@ _LAUNCH_SUBCOMMANDS: Dict[str, FrozenSet[str]] = {
 # package runners -> options that take a value
 _NPX_VALUE = frozenset(("-p", "--package"))
 _NPX_CALL = _NPX_VALUE | frozenset(("-c", "--call"))      # `-c STRING` runs STRING in a shell
-_ENV_SPLIT = frozenset(("-S", "--split-string"))
+# `env -S` and every abbreviation GNU env accepts of `--split-string` (`--s` is the shortest: no other long option of env starts with an `s`), spaced or with `=`
+_ENV_SPLIT = frozenset(("-S",) + tuple("--split-string"[:n] for n in range(3, len("--split-string") + 1)))
 _COMMAND_VALUE = frozenset(("-c", "--command"))           # `su`, `script` and `flock` run STRING in a shell
 _EXEC_FLAGS = frozenset(("-exec", "-execdir", "-ok", "-okdir"))      # `find` runs the command that follows
 _PIPX_VALUE = frozenset(("--spec", "--python", "--pip-args", "--index-url"))
@@ -1414,9 +1415,11 @@ def _tg_http_modules(items: Sequence[str]) -> List[int]:
 
 
 def _env_split_words(items: Sequence[str], bases: Sequence[str]) -> Optional[List[str]]:
-    """`items` with every `env -S STRING` (`-S STRING`, `-SSTRING`, `--split-string STRING`, `--split-string=STRING`, after an `env` word) replaced by the words of its STRING (`_pieces`), as `env` itself
-    splits it: `env -S 'python3 -m tg_http' exec` is the command `python3 -m tg_http exec`, and the words of the string and the ones after it are one command. None when there is no such option
-    (the common case: nothing is copied). One pass over the words and each string once: linear."""
+    """`items` with every `env -S STRING` (`-S STRING`, `-SSTRING`, a short-option cluster that holds `S` (`-iS STRING`, `-vS STRING`, `-iSSTRING`), `--split-string STRING`, `--split-string=STRING` and every
+    abbreviation of it that env accepts (`--split STRING`, `--s=STRING`), after an `env` word) replaced by the words of its STRING (`_pieces`), as `env` itself splits it: `env -S 'python3 -m tg_http' exec`
+    is the command `python3 -m tg_http exec`, and the words of the string and the ones after it are one command. A cluster is read as the hook's `_scan_options` reads it: left to right, `u` and `C` take
+    the rest of the word (or the next word) for themselves, `S` takes it for the string. None when there is no such option (the common case: nothing is copied). One pass over the words and each string
+    once: linear."""
     out: Optional[List[str]] = None
     seen_env = False
     skip = False
@@ -1430,13 +1433,24 @@ def _env_split_words(items: Sequence[str], bases: Sequence[str]) -> Optional[Lis
                 out.append(word)
             continue
         text: Optional[str] = None
-        if word in ("-S", "--split-string"):
-            if at + 1 < len(items):
-                text, skip = items[at + 1], True
-        elif word.startswith("--split-string="):
-            text = word[len("--split-string="):]
-        elif word.startswith("-S") and len(word) > 2:
-            text = word[2:]
+        if word.startswith("--"):
+            name, eq, value = word.partition("=")
+            if name in _ENV_SPLIT:
+                if eq:
+                    text = value
+                elif at + 1 < len(items):
+                    text, skip = items[at + 1], True
+        elif len(word) > 1 and word[0] == "-":
+            for k in range(1, len(word)):
+                letter = word[k]
+                if letter == "S":
+                    if k + 1 < len(word):
+                        text = word[k + 1:]
+                    elif at + 1 < len(items):
+                        text, skip = items[at + 1], True
+                    break
+                if letter in "uC":
+                    break
         if text is None:
             if out is not None:
                 out.append(word)
