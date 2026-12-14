@@ -649,14 +649,14 @@ class Regress(Base):
         self.assertEqual(self.main("regress", "--run", RUN, "--dir", "tests/bats/deep-qa"), 0, self.err.getvalue())
         self.assertEqual(self.result()["status"], "ok")                                                                       # the real gate let `mutate` through
         inner = self.seam.calls[-1]["inner"]
-        self.assertIn(tools.required_class(inner), (None, "mutate"))
+        self.assertEqual(tools.required_class(inner), "mutate")                                                                 # the real reader reads the bats entrypoint as the table row, `mutate`
         self.assertIsNone(qa_guard._gate(self.seam.judge, inner, "cli:shopctl", "mutate")[0])
         # bats is a `mutate` row: the same argv, said to be observe, is refused for what it is
         plain = ["bats", "--report-formatter", "junit", "--output", "/scratch/out", "/scratch/bats"]
         self.assertEqual(tools.required_class(plain), "mutate")
         self.assertEqual(qa_guard._gate(self.seam.judge, plain, "cli:shopctl", "observe")[0]["reason"], "class-too-low")
         self.assertIsNone(qa_guard._gate(self.seam.judge, plain, "cli:shopctl", "mutate")[0])
-        self.assertEqual(tools.required_class(["docker", "run", "--rm", "--entrypoint=bats", "img", "--report-formatter", "junit", "x"]) in (None, "mutate"), True)
+        self.assertEqual(tools.required_class(["docker", "run", "--rm", "--entrypoint=bats", "img", "--report-formatter", "junit", "x"]), "mutate")
 
     def test_the_subcommand_has_two_spellings_and_the_documented_one_names_no_table_tool(self):
         parser = cli_cmd.build_parser()
