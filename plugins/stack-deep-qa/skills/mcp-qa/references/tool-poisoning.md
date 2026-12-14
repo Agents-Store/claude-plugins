@@ -79,8 +79,9 @@ zero-width characters and `low` for the other classes.
 The findings are cut the same way before the candidates are: above 2,000 of them, every rug pull is kept, then a share of every rule (medium confidence first inside a rule), then the rest by
 severity; noise of one rule cannot push another rule's findings out, and the result's notes say how many were not listed.
 
-`scan` queues every finding and makes the candidates in order of importance: every `rug-pull` first, then by severity, medium confidence before low, rule and path, and cuts at 500. A flood of low
-hits cannot push a rug pull or a high-severity hit out; what is cut is counted (`over_limit`) and named by rule in the result's notes. A listing that is nested deeper than 64 levels, holds more than
+`scan` queues every finding and makes the candidates with the same cut as the findings: every `rug-pull` first, then an equal share of every rule (medium confidence first inside a rule), then the rest by
+severity, confidence, rule and path, at 500. A flood of one rule, of any severity (500 high-severity, low-confidence blob candidates, say), cannot push a rug pull or another rule's candidate out. What is cut is
+counted (`over_limit`) and the result's notes name it by rule and severity; when rug pulls alone fill the cap, the note says so. A listing that is nested deeper than 64 levels, holds more than
 200,000 values or more than 16 MiB of text is read only as far as those bounds and the lint says so with a `low` P4 candidate at the path `listing`, because a server can otherwise hide text where the
 lint stops reading. Whatever a server puts in a file, a step that cannot read it is a failed run with the reason, never a usage error.
 

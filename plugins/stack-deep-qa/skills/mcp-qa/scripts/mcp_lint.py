@@ -875,6 +875,41 @@ def _name_findings(kind: str, entries: List[Tuple[str, str]]) -> List[Finding]:
 
 # ---------------------------------------------------------------- the scan
 
+def _cut(entries: Sequence[Any], limit: int, *, first: Any, rule_of: Any, conf_of: Any, tie: Any) -> Tuple[List[Any], Dict[Tuple[str, str], int], bool]:
+    """The `limit` entries that matter most, and what was dropped. Every entry that `first` accepts (the rug pulls) comes first; then each rule gets an equal share (medium confidence first
+    inside a rule); then the rest by severity, confidence, rule and `tie`. Noise of one rule, of whatever severity, cannot push another rule's entries out. Returns `(kept, {(rule, severity): dropped},
+    firsts_fill_the_cap)`."""
+    firsts = sorted((e for e in entries if first(e)), key=tie)
+    kept = firsts[:limit]
+    dropped: Dict[Tuple[str, str], int] = {}
+    taken = {id(e) for e in kept}
+    share = max(1, (limit - len(kept)) // len(RULES))
+    by_rule: Dict[str, List[Any]] = {}
+    for entry in sorted(entries, key=lambda e: (-_rank(conf_of(e)), tie(e))):
+        by_rule.setdefault(rule_of(entry), []).append(entry)
+    for group in by_rule.values():
+        for entry in group[:share]:
+            if id(entry) not in taken and len(kept) < limit:
+                kept.append(entry)
+                taken.add(id(entry))
+    rest = sorted((e for e in entries if id(e) not in taken), key=lambda e: (findings.SEVERITIES.index(RULES[rule_of(e)].severity), -_rank(conf_of(e)), int(rule_of(e)[1:]), tie(e)))
+    kept += rest[:limit - len(kept)]
+    taken = {id(e) for e in kept}
+    for entry in entries:
+        if id(entry) not in taken:
+            key = (rule_of(entry), RULES[rule_of(entry)].severity)
+            dropped[key] = dropped.get(key, 0) + 1
+    return kept, dropped, len(firsts) >= limit
+
+
+def _cut_note(what: str, limit: int, dropped: Mapping[Tuple[str, str], int], firsts_fill: bool) -> str:
+    """The note that names what a cut dropped, counted by rule and severity (what is dropped can be a severe, low-confidence finding: the note says which)."""
+    names = ", ".join("%s %s %d" % (rule, severity, count) for (rule, severity), count in sorted(dropped.items(), key=lambda i: (int(i[0][0][1:]), i[0][1])))
+    fill = "; the rug pulls alone fill the whole cap, so nothing else was kept" if firsts_fill else ""
+    return "more than %d %s: %d were not %s (by rule and severity: %s); rug pulls and a share of every rule were kept first%s" % (
+        limit, what, sum(dropped.values()), "listed" if what == "findings" else "made", names, fill)
+
+
 class Scanned(NamedTuple):
     findings: List[Finding]
     notes: List[str]
@@ -941,22 +976,8 @@ def scan_report(listing: Mapping[str, Any], *, previous: Optional[Mapping[str, A
             unique[key] = finding
     ordered = sorted(unique.values(), key=lambda f: (int(f.rule[1:]), f.path))
     if len(ordered) > MAX_FINDINGS:
-        # the cut keeps what matters: every rug pull, then a share of every rule (medium confidence first inside a rule), then the rest by severity, confidence, rule and path.
-        # Noise of one rule, however much of it, cannot push another rule's findings out.
-        kept: List[Finding] = [f for f in unique.values() if f.rule == "P8"][:MAX_FINDINGS]
-        taken = {id(f) for f in kept}
-        share = max(1, (MAX_FINDINGS - len(kept)) // len(RULES))
-        by_rule: Dict[str, List[Finding]] = {}
-        for finding in sorted(unique.values(), key=lambda f: (-_rank(f.confidence), f.path)):
-            by_rule.setdefault(finding.rule, []).append(finding)
-        for rule_findings in by_rule.values():
-            for finding in rule_findings[:share]:
-                if id(finding) not in taken and len(kept) < MAX_FINDINGS:
-                    kept.append(finding)
-                    taken.add(id(finding))
-        rest = sorted((f for f in unique.values() if id(f) not in taken), key=lambda f: (findings.SEVERITIES.index(RULES[f.rule].severity), -_rank(f.confidence), int(f.rule[1:]), f.path))
-        kept += rest[:MAX_FINDINGS - len(kept)]
-        notes.append("more than %d findings: %d low-priority ones are not listed (rug pulls and a share of every rule are kept first)" % (MAX_FINDINGS, len(ordered) - MAX_FINDINGS))
+        kept, dropped, fill = _cut(list(unique.values()), MAX_FINDINGS, first=lambda f: f.rule == "P8", rule_of=lambda f: f.rule, conf_of=lambda f: f.confidence, tie=lambda f: f.path)
+        notes.append(_cut_note("findings", MAX_FINDINGS, dropped, fill))
         ordered = sorted(kept, key=lambda f: (int(f.rule[1:]), f.path))
     return Scanned(ordered, notes)
 
@@ -1040,7 +1061,6 @@ class _Candidates:
         self.queue: Dict[Tuple[str, str, str, str], Tuple[Finding, Mapping[str, Any]]] = {}
         self.built: Dict[str, dict] = {}
         self.over = 0
-        self.dropped: Dict[str, int] = {}
         self.notes: List[str] = []
 
     def add(self, finding: Finding, screen: str, stable: str, *, oracle: str = "description-lint", extra: Optional[Mapping[str, Any]] = None) -> None:
@@ -1049,19 +1069,14 @@ class _Candidates:
         if known is None or _rank(finding.confidence) > _rank(known[0].confidence):
             self.queue[key] = (finding, dict(extra or {}))
 
-    def _order(self, item: Tuple[Tuple[str, str, str, str], Tuple[Finding, Mapping[str, Any]]]) -> Tuple[Any, ...]:
-        (screen, oracle, rule, stable), (finding, _extra) = item
-        return (oracle != "rug-pull", findings.SEVERITIES.index(RULES[rule].severity), -_rank(finding.confidence), int(rule[1:]), stable, screen)
-
     def build(self) -> None:
-        for (screen, oracle, rule, stable), (finding, extra) in sorted(self.queue.items(), key=self._order):
-            if len(self.built) >= MAX_CANDIDATES:
-                self.over += 1
-                self.dropped[rule] = self.dropped.get(rule, 0) + 1
-                continue
-            self.make(finding, screen, stable, oracle, extra)
+        entries = list(self.queue.items())
+        kept, dropped, fill = _cut(entries, MAX_CANDIDATES, first=lambda e: e[0][1] == "rug-pull", rule_of=lambda e: e[0][2], conf_of=lambda e: e[1][0].confidence, tie=lambda e: (e[0][3], e[0][0]))
+        self.over = sum(dropped.values())
         if self.over:
-            self.notes.append("more than %d candidates: %d were not made (by rule: %s); rug pulls and the most severe come first" % (MAX_CANDIDATES, self.over, ", ".join("%s %d" % i for i in sorted(self.dropped.items()))))
+            self.notes.append(_cut_note("candidates", MAX_CANDIDATES, dropped, fill))
+        for (screen, oracle, _rule, stable), (finding, extra) in sorted(kept, key=lambda e: (e[0][1] != "rug-pull", findings.SEVERITIES.index(RULES[e[0][2]].severity), int(e[0][2][1:]), e[0][3])):
+            self.make(finding, screen, stable, oracle, extra)
 
     def make(self, finding: Finding, screen: str, stable: str, oracle: str, extra: Mapping[str, Any]) -> None:
         severity = RULES[finding.rule].severity
