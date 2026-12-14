@@ -83,6 +83,67 @@ class DefaultSize(unittest.TestCase):
         self.run_reader(2.0, floor=0.5)
 
 
+class Blips(unittest.TestCase):
+    """S5c: a short timing is the best of three, so a scheduling blip of milliseconds on one repetition cannot turn a ratio of 2.0 into 2.7."""
+
+    def run_with(self, costs_small, costs_large, floor=0.005, small=1 << 13):
+        clock = FakeClock()
+        calls = {small: list(costs_small), 2 * small: list(costs_large)}
+
+        def run(size):
+            queue = calls[size]
+            clock.now += queue.pop(0) if len(queue) > 1 else queue[0]            # the scripted timings first, then the last one for ever
+
+        with mock.patch.object(helpers, "SLOW", False):
+            assert_linear(self, lambda size: {"case": size}, run, small, 1.0, floor=floor, clock=clock)
+
+    def test_one_inflated_timing_of_three_does_not_fail_a_linear_reader(self):            # the gate's numbers: 0.011 s at 8 KiB, 0.029 s once at 16 KiB, 0.022 s otherwise
+        self.run_with([0.011], [0.029, 0.022])
+
+    def test_a_lucky_low_timing_of_the_smaller_size_is_corrected_by_the_retry(self):
+        self.run_with([0.004, 0.011], [0.022])
+
+    def test_a_reader_that_is_slow_on_every_repetition_still_fails(self):                 # the best of three of a quadratic reader is still four times the smaller one
+        with self.assertRaises(AssertionError):
+            self.run_with([0.011], [0.044, 0.046, 0.045], floor=0.005)
+
+    def test_a_long_timing_is_taken_once(self):
+        taken = []
+        clock = FakeClock()
+
+        def run():
+            taken.append(1)
+            clock.now += 0.5
+
+        self.assertEqual(helpers.best_quick_time(run, clock), 0.5)
+        self.assertEqual(len(taken), 1)
+        run_short = lambda: setattr(clock, "now", clock.now + 0.01)                    # noqa: E731
+        taken.clear()
+        self.assertAlmostEqual(helpers.best_quick_time(lambda: (taken.append(1), run_short())[1], clock), 0.01)
+        self.assertEqual(len(taken), 3)
+
+
+    def test_the_sizes_are_timed_alternately_with_the_collector_off(self):                # S5c: both sizes see the same weather, and a collection cannot land on the larger one by chance
+        import gc
+        order, states = [], []
+        clock = FakeClock()
+
+        def at(name):
+            def run():
+                order.append(name)
+                states.append(gc.isenabled())
+                clock.now += 0.01
+            return run
+
+        helpers.best_paired_times(at("small"), at("large"), clock, 3, quick=1.0)
+        self.assertEqual(order, ["small", "large"] * 3)
+        self.assertEqual(states, [False] * 6)
+        self.assertTrue(gc.isenabled())
+        order.clear()
+        helpers.best_paired_times(at("small"), at("large"), clock, 3, quick=0.001)         # a first timing of a long case is not repeated
+        self.assertEqual(order, ["small", "large"])
+
+
 class RunMain(unittest.TestCase):
     """S5: `run_main` is the script's own `main` with the streams, the exit code, the working directory and the environment of the real script."""
 

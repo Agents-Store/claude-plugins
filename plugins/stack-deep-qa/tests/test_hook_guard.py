@@ -2113,11 +2113,11 @@ class MobileTools(unittest.TestCase):                                           
         self.assertIn(permission(decide_bash("nsc ssh %shost 'nuclei -u http://x.example.test'" % pairs, cwd=root)), ("ask", "deny"))
         self.assertIsNone(decide_bash("nsc ssh %shost 'echo hi'" % pairs))                          # outside a project, a command that names nothing is not asked about
 
-    def test_nsc_ssh_decides_in_linear_time_and_in_bounded_memory_at_small_sizes(self):              # S5, the default run: the ratio at 32 and 64 KiB, the decision at both, and the memory of 6,000 pairs; the size limit is below
+    def test_nsc_ssh_decides_in_linear_time_and_in_bounded_memory_at_small_sizes(self):              # S5, the default run: the ratio at 64 and 128 KiB, the decision at both, and the memory of 6,000 pairs; the size limit is below
         def decide(command):
             self.assertEqual(permission(decide_bash(command)), "deny")
         assert_linear(self, lambda size: {"nsc ssh pairs": "nsc ssh " + "--zz v " * (size // 7) + "abc123def456 nuclei -u http://x.example.test"}, decide,
-                      small=1 << 15, bound=2.5, floor=0.05)                                  # one shape, the heaviest reader of the file: 32 KiB against 64 KiB, so that a quadratic of 5 s at 256 KiB still fails (S5 mutation proof)
+                      small=1 << 16, bound=2.5, floor=0.05)                                  # one shape whose own linear cost is 0.2 s per 32 KiB: 64 KiB against 128 KiB, so that a quadratic of 5 s at 256 KiB (0.31 s and 1.25 s) still fails with margin (S5c mutation proof)
         import tracemalloc
         small = "nsc ssh " + "--zz v " * 6000 + "abc123def456 nuclei -u http://x.example.test"
         tracemalloc.start()

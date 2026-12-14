@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import os
 import subprocess
@@ -161,6 +162,10 @@ SLOW = os.environ.get("DEEP_QA_SLOW") == "1"
 slow_only = unittest.skipUnless(SLOW, "the full-size timing proof runs only with DEEP_QA_SLOW=1 (run it before a release)")
 
 
+QUICK_S = 0.03                  # a timing under this is short enough for a scheduling blip of 10 ms to move the ratio by the 30% that separates 2.0 from 2.6: it is repeated (S5c)
+REPEATS = 3
+
+
 def best_time(run, clock=time.process_time, tries: int = 1) -> float:
     """The least of `tries` timings of `run()`."""
     best = None
@@ -170,6 +175,35 @@ def best_time(run, clock=time.process_time, tries: int = 1) -> float:
         took = clock() - start
         best = took if best is None else min(best, took)
     return best
+
+
+def best_quick_time(run, clock=time.process_time, tries: int = REPEATS, quick: float = QUICK_S) -> float:
+    """The least of up to `tries` timings of `run()`, where a first timing of `quick` seconds or more is taken as it is (a blip of milliseconds cannot move a long one; repeating it would
+    only cost time). A short timing is the one a preemption or a cache miss of a few milliseconds turns into a ratio of 2.7 where it is 2.0 (S5c: 0.011 s at 8 KiB against 0.029 s at
+    16 KiB failed a gate at load); its least of three is the reader's own time. A quadratic reader's least grows as fast as any of its timings, so it still fails."""
+    best = best_time(run, clock, 1)
+    if best >= quick:
+        return best
+    return min(best, best_time(run, clock, max(tries - 1, 1)))
+
+
+def best_paired_times(run_small, run_large, clock=time.process_time, tries: int = REPEATS, quick: float = QUICK_S):
+    """`(least of the small timings, least of the large timings)`, taken alternately: small, large, small, large. At a load that changes from one second to the next (S5c: ratios of 2.7 to 4.6
+    for a linear reader with five repetitions each, taken one size after the other) the two sizes must see the same weather, and the least of each over the same stretch of time does.
+    The collector is off while they run: when it collects is chance, and the larger input is the one it hits. A first small timing of `quick` seconds or more is not repeated."""
+    reenable = gc.isenabled()
+    gc.disable()
+    try:
+        small, large = [], []
+        for turn in range(tries):
+            small.append(best_time(run_small, clock, 1))
+            large.append(best_time(run_large, clock, 1))
+            if turn == 0 and small[0] >= quick:
+                break
+        return min(small), min(large)
+    finally:
+        if reenable:
+            gc.enable()
 
 
 def numbered(items) -> dict:
@@ -204,10 +238,9 @@ def assert_linear(test: unittest.TestCase, cases, run, small: int, bound: float,
     test.assertEqual(list(first), list(second))
     bound = bound if SLOW else max(bound * ABSOLUTE_SLACK, ABSOLUTE_CAP_S)           # the default run proves the shape (the ratio) and keeps only a generous cap: an absolute bound flakes on a loaded machine (final fix wave B7)
     for name in first:
-        for tries in (1, 3):                                                   # one timing first; a case that looks slow is timed again, best of three
-            one = best_time(lambda: run(first[name]), clock, tries)
-            two = best_time(lambda: run(second[name]), clock, tries)
-            if two <= ratio * max(one, floor) or tries == 3:
+        for tries in (REPEATS, 5):                                             # a short case is the best of three, alternating the sizes (S5c); a case that still looks slow is timed again, best of five, a long one too
+            one, two = best_paired_times(lambda: run(first[name]), lambda: run(second[name]), clock, tries, QUICK_S if tries == REPEATS else float("inf"))
+            if two <= ratio * max(one, floor) or tries == 5:
                 break
         test.assertLess(one, bound, (name, small))
         test.assertLess(two, bound, (name, 2 * small))
