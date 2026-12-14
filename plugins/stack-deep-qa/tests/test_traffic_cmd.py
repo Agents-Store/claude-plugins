@@ -1621,6 +1621,9 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
     # (script, the line of the walker as written, white space folded) -> (how many times, where it starts). Never the run folder, `mobile/` or `mobile/traffic/`.
     WALKERS = {
         ('api-qa/scripts/api_results.py', 'with os.scandir(str(folder)) as entries:'): (1, 'one tool folder `api/<tool>/<n>`'),
+        ('cli-qa/scripts/cli_discover.py', 'entries = sorted(os.scandir(folder), key=lambda e: e.name)'): (1, "the project's source tree (the completion scripts, man pages and docs it ships), never a run folder: `.deep-qa` is skipped"),
+        ('cli-qa/scripts/cli_discover.py', 'entries = list(os.scandir(folder))'): (1, "the scratch folder of the CLI surface, `<run>/cli/scratch`, the one folder a probe may write"),
+        ('cli-qa/scripts/cli_discover.py', 'for inner in os.scandir(entry.path):'): (1, "a folder a probe left inside `<run>/cli/scratch`"),
         ('deep-qa/scripts/app_model.py', 'for folder, dirs, files in os.walk(str(base), followlinks=False):'): (1, "a source tree to import / the plugin's own rule folder"),
         ('deep-qa/scripts/app_model.py', 'for rule in sorted(RULES_DIR.glob("*.yml")):'): (1, "a source tree to import / the plugin's own rule folder"),
         ('mcp-qa/scripts/mcp_cmd.py', 'taken = [int(p.stem) for p in folder.iterdir() if re.fullmatch(r"\\d{1,9}\\.json", p.name)]'): (1, 'the call files `<run>/mcp/calls`'),
