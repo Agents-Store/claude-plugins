@@ -880,13 +880,15 @@ def flag_drift(code_flags: Iterable[str], help_flags: Iterable[str]) -> Drift:
 # ---------------------------------------------------------------- the runner
 
 def bounded_runner(argv: Sequence[str], *, env: Optional[Mapping[str, str]] = None, cwd: Optional[str] = None, timeout: float = 60.0,
-                   limit: int = CALL_BYTES) -> Tuple[int, str, str]:
+                   limit: int = CALL_BYTES, stdin: Optional[bytes] = None, binary: bool = False) -> Tuple[int, Any, Any]:
     """`(code, stdout, stderr)` of `argv` with each stream read up to `limit` + 1 bytes and the whole run bounded by `timeout`: a process that talks more than that, or for longer, is stopped
     (TERM to its process group, a grace, KILL: a `docker run` forwards the first to its container) and its output is what was read. A run that timed out is code 124; one that wrote more than `limit`
-    bytes is cut at `limit` + 1, and `call` reads that as `too_large`. The default runner of this module: a hostile program cannot make the tool read without end."""
+    bytes is cut at `limit` + 1, and `call` reads that as `too_large`. The default runner of this module: a hostile program cannot make the tool read without end.
+    `stdin` (bytes) is written to the process and closed (a process that does not read it is not waited for); without it the process reads end of file. `binary` returns the two streams as the
+    bytes that were read (`cli_cmd.py` hands them to `termtext`, which reads a raw 0x9B as the control it is), not as text decoded with replacement."""
     try:
-        proc = subprocess.Popen(list(argv), env=None if env is None else dict(env), cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                start_new_session=os.name == "posix")
+        proc = subprocess.Popen(list(argv), env=None if env is None else dict(env), cwd=cwd, stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=os.name == "posix")
     except FileNotFoundError:
         return 127, "", "%s: command not found" % argv[0]
     except OSError as exc:
@@ -909,6 +911,20 @@ def bounded_runner(argv: Sequence[str], *, env: Optional[Mapping[str, str]] = No
             return
 
     readers = [threading.Thread(target=drain, args=(proc.stdout, "out"), daemon=True), threading.Thread(target=drain, args=(proc.stderr, "err"), daemon=True)]
+    if stdin is not None:
+        def feed() -> None:
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(stdin)
+            except (OSError, ValueError):                                                  # the program did not read it, or has gone: not an error of ours
+                pass
+            finally:
+                try:
+                    assert proc.stdin is not None
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+        readers.append(threading.Thread(target=feed, daemon=True))
     for reader in readers:
         reader.start()
     deadline = time.monotonic() + timeout
@@ -934,9 +950,10 @@ def bounded_runner(argv: Sequence[str], *, env: Optional[Mapping[str, str]] = No
             pipe.close()
         except OSError:
             pass
-    out = bytes(chunks["out"]).decode("utf-8", "replace")
-    err = bytes(chunks["err"]).decode("utf-8", "replace")
-    return (124 if timed_out else (code if code is not None and code >= 0 else 128 - (code or 0))), out, err
+    final = 124 if timed_out else (code if code is not None and code >= 0 else 128 - (code or 0))
+    if binary:
+        return final, bytes(chunks["out"]), bytes(chunks["err"])
+    return final, bytes(chunks["out"]).decode("utf-8", "replace"), bytes(chunks["err"]).decode("utf-8", "replace")
 
 
 RUNNER: Any = bounded_runner                   # patchable seam, as in the other wrappers: runner(argv, *, env, cwd, timeout) -> (code, out, err)
@@ -961,6 +978,8 @@ class Ctx:
     container_unconfirmed: bool = False       # the last `docker rm -f` failed: the container may still run, so nothing is cleared or started until it is removed
     refusals: List[str] = field(default_factory=list)      # why a command was not built (the runner refused it): on a dry run these are printed and the exit is not 0
     stats: Dict[str, int] = field(default_factory=dict)
+    runner: Any = None                                      # the seam of the caller that shares this context (`cli_cmd.py`, `tui_cmd.py`); None: this module's `RUNNER`
+    role: str = ROLE                                        # the container's role: `cli` for a call, `tui` for a terminal session (`target_run.name`)
 
     @property
     def target(self) -> str:
@@ -1095,7 +1114,7 @@ def _stop_container(ctx: Ctx) -> Optional[str]:
     is gone. The scratch folder is not touched until this says None: a container that still runs could write to it while the host empties it."""
     ctx.container_unconfirmed = True
     try:
-        code, _out, err = RUNNER(["docker", "rm", "-f", target_run.name(ctx.run_id, ROLE)], env=None, cwd=str(ctx.root), timeout=60.0)
+        code, _out, err = (ctx.runner or RUNNER)(["docker", "rm", "-f", target_run.name(ctx.run_id, ctx.role)], env=None, cwd=str(ctx.root), timeout=60.0)
     except Exception as exc:                                                              # a seam that raises, no docker: the container is not known to be gone
         return "the container could not be removed (%s)" % type(exc).__name__
     if code == 0 or "no such container" in (err or "").lower():

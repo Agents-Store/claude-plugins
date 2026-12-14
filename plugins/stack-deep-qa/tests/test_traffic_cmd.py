@@ -1621,6 +1621,10 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
     # (script, the line of the walker as written, white space folded) -> (how many times, where it starts). Never the run folder, `mobile/` or `mobile/traffic/`.
     WALKERS = {
         ('api-qa/scripts/api_results.py', 'with os.scandir(str(folder)) as entries:'): (1, 'one tool folder `api/<tool>/<n>`'),
+        ('cli-qa/scripts/cli_cmd.py', 'taken = [int(p.stem) for p in folder.iterdir() if re.fullmatch(r"\\d{1,9}\\.json", p.name)]'): (1, 'the run files `<run>/cli/runs`'),
+        ('cli-qa/scripts/cli_results.py', 'return sorted(folder.iterdir())[:LIMITS["runs"] + 1]'): (1, 'a folder of the cli surface (`runs`, `tui/snapshots`), never the run'),
+        ('cli-qa/scripts/cli_results.py', 'for other in sorted((run_dir / "candidates").glob("cli-*.json")):'): (1, "the run's own `candidates/` folder"),
+        ('cli-qa/scripts/tui_cmd.py', 'taken = [int(p.stem) for p in folder.iterdir() if re.fullmatch(pattern, p.name)]'): (1, 'the step files `<run>/cli/tui/steps`'),
         ('cli-qa/scripts/cli_discover.py', 'entries = sorted(os.scandir(folder), key=lambda e: e.name)'): (1, "the project's source tree (the completion scripts, man pages and docs it ships), never a run folder: `.deep-qa` is skipped"),
         ('cli-qa/scripts/cli_discover.py', 'names = os.listdir(fd)'): (1, "the scratch folder of the CLI surface, `<run>/cli/scratch`, and the folders below it, by descriptor (`_empty_dir`): the one folder a probe may write"),
         ('cli-qa/scripts/cli_discover.py', 'return None if not os.listdir(fd) else "the scratch folder is not empty"'): (1, "the scratch folder of the CLI surface, `<run>/cli/scratch`, by descriptor"),

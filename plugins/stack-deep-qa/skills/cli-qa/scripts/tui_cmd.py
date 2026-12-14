@@ -1,0 +1,748 @@
+"""The terminal driver of the CLI surface: start a full-screen program in a terminal that the runner owns, type into it, read its screen, take snapshots, stop it.
+
+`up --run R --target cli:NAME [--driver tui-test|tmux|auto] [-- ARGV...]`, `step --run R ACTION [VALUE]`, `snapshot --run R --name N`, `down --run R`. State is `runs/<run>/cli/tui/`:
+`session.json` (`deep-qa/tui-session@1`), `steps/<n>.json` and `snapshots/<name>.json` (`deep-qa/tui-snapshot@1`); `cli_results.py` reads them (`tui-crash`, `tui-snapshot-diff`, `hostile-output`).
+
+**One container per session**, `qa-<run>-tui`, started by `target_run.argv` (read-only root, no capability, `--network none`, a non-root user, a PTY, the scratch folder `runs/<run>/cli/tui-scratch` as the
+only writable mount) inside `qa_guard.py run --target cli:NAME --surface cli --class mutate`. `down` removes it by name and by label (`target_run.cleanup`); a session that is killed halfway
+(`cmdkit.unwind_on_signals`) removes its container in the `finally` of `up`. Every later action is `docker exec` of one command of the driver, through the guard at the class the real reader gives
+(`tools.tui_test_class`, `tools.tmux_class`): `get ...` and `capture-pane` read `observe`, typing and keys `mutate`. **The `tape` command of tui-test is never built**: a tape runs shell commands that are not sandboxed.
+
+**Driver `tui-test`** (Microsoft's, release archive pinned in the lock, mounted read-only into the container): the container's main process is `tui-test --session <run> run <program>`; the screen is read with
+`get viewport --json`, and the interpreted state of the terminal is the evidence for the hostile-output oracle: `get clipboard` holds what an OSC 52 write set, `get title` the window title. The exact
+words of every command are in ONE table, `TUI_COMMANDS`; `type`, `press` and `get title` are UNVERIFIED (Task 19 reads them from `tui-test agent-context`) and `up` says which driver it used.
+**Driver `tmux`** (the fallback, only when `tmux -V` in the image says 3.1 or later, else `unsupported: no tmux >= 3.1 in the image`): a private socket (`-L`), `-f /dev/null`, `set-clipboard off`,
+`allow-passthrough off`, `remain-on-exit on`, and `pipe-pane` writing the program's raw bytes to the scratch folder from its first output; tmux interprets what the program prints, so the raw capture is the only
+way to see that an OSC 52 was sent. `--driver auto` (default) takes tui-test when it is installed and its container stays up, else tmux, else says why neither works.
+
+Everything the driver prints is the program's: cleaned by `termtext`, masked on the parsed form, never stored raw (the raw capture goes to `quarantine/`, mode 0600). A driver answer that cannot be read is an
+incomplete snapshot or step (`complete: false` in the session), never an empty screen. Typed text is data for the program and goes through the guard like any word (a URL typed into a step is judged against the scope).
+Exit codes: 0 ok, 2 usage, 3 / 4 / 124 / 125 the guard did not run it (4 also: nothing can drive this image, a tool that is not installed, a driver answer that cannot be read), 5 bad state.
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import json
+import os
+import re
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_HERE = Path(__file__).resolve().parent
+for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
+    if str(_folder) not in sys.path:
+        sys.path.insert(0, str(_folder))
+
+from common import GUARD_CODES, GUARD_SLACK, guarded, loads_bounded, write_json_atomic  # noqa: E402
+import cli_discover  # noqa: E402
+import cli_results  # noqa: E402
+import cmdkit  # noqa: E402
+from cmdkit import Stop, warn  # noqa: E402
+import importkit  # noqa: E402
+from masking import plain_text  # noqa: E402
+import provision  # noqa: E402
+from provision import Mount  # noqa: E402
+import scanrun  # noqa: E402
+import target_run  # noqa: E402
+import termtext  # noqa: E402
+import tools  # noqa: E402
+
+RUNNER: Any = None                    # patchable: runner(argv, *, env, cwd, timeout, ...) -> (code, out, err); None is `cli_discover.RUNNER`
+SLEEP = time.sleep                    # patchable: the wait for the container to come up
+
+SURFACE = "cli"
+SCANNER = "tui-test"
+ROLE = "tui"
+TUI_DIR = "tui"
+SCRATCH_NAME = "tui-scratch"
+SESSION_SCHEMA = cli_results.SESSION_SCHEMA
+SNAPSHOT_SCHEMA = cli_results.SNAPSHOT_SCHEMA
+STEP_SCHEMA = "deep-qa/tui-step@1"
+DRIVERS = ("tui-test", "tmux", "auto")
+TUI_TOOL = "tui-test"
+TUI_MOUNT = provision.OPT_DIR + "/" + TUI_TOOL           # the pinned release folder, read-only
+TUI_BIN = TUI_MOUNT + "/" + TUI_TOOL
+SIZE = (120, 40)                                          # columns, rows
+TERM = "xterm-256color"
+START_TIMEOUT = target_run.START_TIMEOUT
+UP_POLLS = 3
+STEP_TIMEOUT = 30.0
+EXEC_LIMIT = 256 * 1024
+RAW_FILE = "raw.bin"
+RAW_LIMIT = 1024 * 1024                                   # the first megabyte of the raw capture is counted; more is said (`raw_truncated`)
+MAX_TEXT = 256
+MAX_LINES = 200
+MAX_LINE = 400
+MAX_STEPS = 500
+MAX_NODES = 20000
+
+# The words of every tui-test command, in ONE place. VERIFIED from the README and `references/cli.md` (TOOLS5 8.2, 8.4): `run`, `expect text`, `get viewport`, `get clipboard`, `wait exit`,
+# `expect exit-code`, `close` and the global `--json`. UNVERIFIED (Task 19 reads them from `tui-test agent-context` and records the answer in references/tui.md): `type`, `press` and `get title`.
+# There is no `tape`: a tape runs shell commands that are not sandboxed, and nothing here builds one.
+TUI_COMMANDS: Dict[str, Tuple[str, ...]] = {
+    "run": ("run",),
+    "type": ("type",),
+    "press": ("press",),
+    "expect_text": ("expect", "text"),
+    "viewport": ("get", "viewport"),
+    "clipboard": ("get", "clipboard"),
+    "title": ("get", "title"),
+    "wait_exit": ("wait", "exit"),
+    "expect_exit": ("expect", "exit-code"),
+    "close": ("close",),
+}
+TUI_JSON = "--json"
+TUI_SESSION = "--session"
+TUI_TIMEOUT = "--timeout"
+
+# The words of every tmux command, in ONE place, after the program and the private socket.
+TMUX_SOCKET = "deepqa"
+TMUX_SESSION = "qa"
+TMUX_MIN = (3, 1)
+TMUX_COMMANDS: Dict[str, Tuple[str, ...]] = {
+    "capture": ("capture-pane", "-p", "-J", "-t", TMUX_SESSION),
+    "literal": ("send-keys", "-t", TMUX_SESSION, "-l", "--"),
+    "key": ("send-keys", "-t", TMUX_SESSION),
+    "status": ("display-message", "-p", "-t", TMUX_SESSION, "#{pane_dead} #{pane_dead_status} #{pane_dead_signal}"),
+    "title": ("display-message", "-p", "-t", TMUX_SESSION, "#{pane_title}"),
+}
+STEPS = ("type", "press", "expect-text", "wait-exit", "expect-exit")
+_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9+_-]{0,23}", re.ASCII)
+_VERSION_RE = re.compile(r"tmux (?:next-)?(\d+)\.(\d+)")
+_TARGET_RE = re.compile(r"cli:[A-Za-z0-9][A-Za-z0-9._-]{0,99}", re.ASCII)
+_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)
+
+
+# ---------------------------------------------------------------- the pure builders
+
+def tui_words(action: str, *values: str, session: str, timeout_ms: Optional[int] = None) -> List[str]:
+    """The words after the `tui-test` program for `action` of `TUI_COMMANDS`: `--session S [--timeout MS] <command words> <values> [--json]`. `run` is the container's main process and carries
+    no `--json`. ValueError for an action the table does not hold (there is no `tape`) and for a value that is not a plain word list."""
+    if action not in TUI_COMMANDS:
+        raise ValueError("%s is not a tui-test command of this driver" % plain_text(str(action), 40))
+    if any(not isinstance(v, str) or "\x00" in v for v in values):
+        raise ValueError("a driver value is text")
+    words = [TUI_SESSION, session]
+    if timeout_ms is not None:
+        words += [TUI_TIMEOUT, str(int(timeout_ms))]
+    words += list(TUI_COMMANDS[action]) + list(values)
+    if action != "run":
+        words.append(TUI_JSON)
+    return words
+
+
+def tmux_words(action: str, *values: str) -> List[str]:
+    """The words after the `tmux` program for `action` of `TMUX_COMMANDS`, on the private socket. ValueError for an action the table does not hold."""
+    if action not in TMUX_COMMANDS:
+        raise ValueError("%s is not a tmux command of this driver" % plain_text(str(action), 40))
+    return ["-L", TMUX_SOCKET] + list(TMUX_COMMANDS[action]) + list(values)
+
+
+def tmux_start_words(program: Sequence[str]) -> List[str]:
+    """The container's main process for the tmux driver: ONE tmux invocation whose commands are joined with `;` as separate words: the options are set before the program exists
+    (`set-clipboard off`, `allow-passthrough off`, `remain-on-exit on`), the session is made detached with the program as separate words (never a command string for a shell), `pipe-pane` takes the
+    program's raw bytes from its first output (the commands run in one queue, before tmux reads the pane), and `wait-for` keeps the client, and so the container, up until `down`."""
+    cols, rows = SIZE
+    return (["tmux", "-L", TMUX_SOCKET, "-f", "/dev/null", "start-server", ";", "set", "-g", "set-clipboard", "off", ";", "set", "-gq", "allow-passthrough", "off", ";",
+             "set", "-g", "remain-on-exit", "on", ";", "new-session", "-d", "-s", TMUX_SESSION, "-x", str(cols), "-y", str(rows), "--", *program, ";",
+             "pipe-pane", "-o", "-t", TMUX_SESSION, "cat >> %s/%s" % (target_run.SCRATCH_DIR, RAW_FILE), ";", "wait-for", "qa-session-ends"])
+
+
+def tui_start_words(session: str, program: Sequence[str]) -> List[str]:
+    return [TUI_BIN] + tui_words("run", *program, session=session)
+
+
+def parse_tmux_version(text: str) -> Optional[Tuple[int, int]]:
+    """`(3, 2)` for `tmux 3.2a`, `(3, 4)` for `tmux next-3.4`; None for anything else (`tmux master`, no answer)."""
+    found = _VERSION_RE.search(text or "")
+    return (int(found.group(1)), int(found.group(2))) if found else None
+
+
+def tmux_supported(text: str) -> Tuple[bool, str]:
+    """`(True, version)` when `tmux -V` says 3.1 or later, else `(False, reason)` with the reason a `unsupported:` message carries."""
+    version = parse_tmux_version(text)
+    if version is None:
+        return False, "no tmux >= 3.1 in the image (tmux -V gave no version)"
+    if version < TMUX_MIN:
+        return False, "no tmux >= 3.1 in the image (it has %d.%d)" % version
+    return True, "%d.%d" % version
+
+
+def check_text(value: str) -> str:
+    """Text to type: 1 to 256 characters, none of them a control character (a key such as Enter is a `press`)."""
+    if not isinstance(value, str) or not 1 <= len(value) <= MAX_TEXT or any(ord(c) < 32 or 127 <= ord(c) < 160 for c in value):
+        raise ValueError("text to type is 1 to %d characters with no control character (use `press` for Enter and the like)" % MAX_TEXT)
+    return value
+
+
+def check_key(value: str) -> str:
+    if not isinstance(value, str) or _KEY_RE.fullmatch(value) is None:
+        raise ValueError("a key is a name such as Enter, Up, C-c or Ctrl+C: letters, digits, `+`, `_` and `-`, at most 24 characters")
+    return value
+
+
+def lines_of(data: Any) -> Optional[List[str]]:
+    """The text lines of a driver answer (`data` of tui-test's `{"ok": true, "data": ...}`): a text, a list of lines or of `{text}` objects, or an object holding one of them under `lines`, `text`,
+    `viewport`, `screen` or `content`. None when the answer holds none of these: that is an answer that was not understood, never an empty screen. UNVERIFIED shape (Task 19 records the real one)."""
+    if isinstance(data, str):
+        return data.split("\n")
+    if isinstance(data, list):
+        found = []
+        for item in data:
+            if isinstance(item, str):
+                found.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                found.append(item["text"])
+            else:
+                return None
+        return found
+    if isinstance(data, dict):
+        for key in ("lines", "text", "viewport", "screen", "content"):
+            if key in data:
+                return lines_of(data[key])
+    return None
+
+
+def text_of(data: Any) -> Optional[str]:
+    """One text of a state answer (`get clipboard`, `get title`): a text, or an object holding it under `text`, `value`, `content`, `clipboard` or `title`; an empty or `null` state is the empty text."""
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    if isinstance(data, dict):
+        for key in ("text", "value", "content", "clipboard", "title"):
+            if key in data:
+                return text_of(data[key])
+    lines = lines_of(data) if isinstance(data, list) else None
+    return "\n".join(lines) if lines is not None else None
+
+
+def exit_of(data: Any) -> Optional[int]:
+    """The exit code a driver answer carries (`exit_code`, `exitCode`, `exit-code` or `code`), if it carries one."""
+    if isinstance(data, dict):
+        for key in ("exit_code", "exitCode", "exit-code", "code", "status"):
+            value = data.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+        for value in data.values():
+            if isinstance(value, dict):
+                found = exit_of(value)
+                if found is not None:
+                    return found
+    return None
+
+
+def _strings(value: Any) -> List[str]:
+    found: List[str] = []
+    stack = [value]
+    budget = MAX_NODES
+    while stack and budget > 0:
+        budget -= 1
+        item = stack.pop()
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            stack.extend(item.values())
+    return found
+
+
+def counts_in(value: Any) -> Dict[str, int]:
+    """What `termtext` finds in the strings of a parsed driver answer (escape sequences, hidden characters, controls): non-zero counts, added together. The characters themselves are never stored."""
+    total: Dict[str, int] = {}
+    for text in _strings(value):
+        for key, count in termtext.clean(text).counts.items():
+            if count:
+                total[key] = total.get(key, 0) + count
+    return total
+
+
+def parse_answer(raw: Any) -> Tuple[Any, bool, str]:
+    """`(data, ok, why)` of the JSON a tui-test command prints (`{"ok": true, "data": ...}`): `ok` is False for output that is not that, with the reason; `data` is the parsed `data`, unmasked
+    (the caller counts and masks it)."""
+    blob = bytes(raw) if isinstance(raw, (bytes, bytearray)) else str(raw or "").encode("utf-8", "replace")
+    if not blob.strip():
+        return None, False, "the driver printed nothing"
+    if len(blob) > EXEC_LIMIT:
+        return None, False, "the driver printed more than %d bytes" % EXEC_LIMIT
+    try:
+        document = loads_bounded(blob.decode("utf-8", "replace"), 16)
+    except (ValueError, RecursionError):
+        return None, False, "the driver's answer is not JSON"
+    if not isinstance(document, dict) or document.get("ok") is not True:
+        why = termtext.visible(str(document.get("error"))[:120]) if isinstance(document, dict) and document.get("error") else "the driver said it failed"
+        return None, False, "the driver answered not ok (%s)" % plain_text(why, 120)
+    return document.get("data"), True, ""
+
+
+# ---------------------------------------------------------------- the session file
+
+def tui_dir(run_dir: Path) -> Path:
+    return Path(run_dir) / SURFACE / TUI_DIR
+
+
+def session_path(run_dir: Path) -> Path:
+    return tui_dir(run_dir) / "session.json"
+
+
+def read_session(run_dir: Path) -> Optional[Dict[str, Any]]:
+    """The run's `session.json`; None when there is none; Stop 5 for a damaged one."""
+    path = session_path(run_dir)
+    if not os.path.lexists(str(path)):
+        return None
+    try:
+        document = importkit.read_json(path, base=Path(run_dir))
+    except importkit.Skip as exc:
+        raise Stop(5, "session.json cannot be read: %s" % plain_text(str(exc), 80))
+    if not isinstance(document, dict) or document.get("schema") != SESSION_SCHEMA or _TARGET_RE.fullmatch(str(document.get("target"))) is None:
+        raise Stop(5, "session.json is not a %s document" % SESSION_SCHEMA)
+    return document
+
+
+def write_session(ctx: "cli_discover.Ctx", session: Dict[str, Any]) -> None:
+    folder = tui_dir(ctx.run_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(session_path(ctx.run_dir), importkit.mask_parsed(session, ctx.root))
+
+
+def _add(into: Dict[str, int], more: Mapping[str, int], *, peak: bool = False) -> None:
+    for key, count in more.items():
+        if count:
+            into[key] = max(into.get(key, 0), count) if peak else into.get(key, 0) + count
+
+
+# ---------------------------------------------------------------- the context and one command in the container
+
+def _runner() -> Any:
+    return RUNNER if RUNNER is not None else cli_discover.RUNNER
+
+
+def _scratch(ctx: "cli_discover.Ctx") -> Path:
+    return ctx.cli_dir / SCRATCH_NAME
+
+
+def container(ctx: "cli_discover.Ctx") -> str:
+    return target_run.name(ctx.run_id, ROLE)
+
+
+def _light(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> Tuple["cli_discover.Ctx", Dict[str, Any]]:
+    """The context of a later command: the run, the lock and the seam, and the session it works on (Stop 4 when there is none)."""
+    run_dir = cmdkit.need_run(root, args.run)
+    session = read_session(run_dir)
+    if session is None or session.get("state") != "up":
+        raise Stop(4, "no terminal session is up for this run: tui_cmd.py up first")
+    wanted = getattr(args, "target", None)
+    if wanted is not None and wanted != session["target"]:
+        raise Stop(2, "--target is %s, the target of the session" % plain_text(str(session["target"]), 80))
+    driver = getattr(args, "driver", None)
+    if driver not in (None, "auto") and driver != session.get("driver"):
+        raise Stop(2, "--driver is %s: the session runs on %s" % (plain_text(str(driver), 20), plain_text(str(session.get("driver")), 20)))
+    ctx = cli_discover.Ctx(root, args.run, run_dir, None, cmdkit.lock_or_stop(), environ, None, None, cmdkit.flow_arg(getattr(args, "flow", None)), False)
+    ctx.runner = _runner()
+    ctx.role = ROLE
+    return ctx, session
+
+
+def exec_command(ctx: "cli_discover.Ctx", program: str, words: Sequence[str]) -> List[str]:
+    return ["docker", "exec", container(ctx), program, *words]
+
+
+def run_in_container(ctx: "cli_discover.Ctx", target: str, program: str, words: Sequence[str], timeout: float) -> Tuple[int, bytes, bytes]:
+    """`docker exec` of one driver command, through the guard at the class the real reader gives it. Stop for a refusal of the guard (the step is not made)."""
+    command = exec_command(ctx, program, words)
+    cls = tools.required_class(command) or "observe"
+    guard = guarded(ctx.root, target, cls, ctx.run_id, SURFACE, timeout + GUARD_SLACK, command, ctx.flow)
+    code, out, err = _runner()(guard, env=scanrun.guard_env(ctx.environ), cwd=str(ctx.root), timeout=timeout + GUARD_SLACK, limit=EXEC_LIMIT, binary=True)
+    raw_out = out if isinstance(out, (bytes, bytearray)) else str(out or "").encode("utf-8", "replace")
+    raw_err = err if isinstance(err, (bytes, bytearray)) else str(err or "").encode("utf-8", "replace")
+    if code in GUARD_CODES and code != 124:
+        reason = cli_discover._reason(termtext.clean(raw_err, limit=4096).text, code)[0]
+        raise Stop(code if code in (125,) else 4, "the guard did not run the command (%s)" % reason)
+    return code, bytes(raw_out), bytes(raw_err)
+
+
+# ---------------------------------------------------------------- up
+
+def _mounts(ctx: "cli_discover.Ctx") -> List[Mount]:
+    try:
+        provision.release_path(TUI_TOOL, ctx.lock, ctx.environ)
+    except provision.NotInstalled as exc:
+        raise Stop(4, "%s (run provision.py install --tool %s; the human must agree)" % (plain_text(str(exc), 200), TUI_TOOL))
+    return [Mount(Path(os.path.realpath(provision.install_dir(TUI_TOOL, ctx.lock, ctx.environ))), TUI_MOUNT, "ro")]
+
+
+def start_command(ctx: "cli_discover.Ctx", driver: str, program: Sequence[str]) -> List[str]:
+    """The runner's `docker run -d -t` of the session container: `--network none`, the scratch folder, a PTY, the driver's own main process. ValueError or `target_run.Refused` for anything the runner refuses."""
+    scratch = _scratch(ctx)
+    if not ctx.dry:
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+    cols, rows = SIZE
+    mounts = _mounts(ctx) if driver == "tui-test" else []
+    words = tui_start_words(ctx.run_id, program) if driver == "tui-test" else tmux_start_words(program)
+    return target_run.argv(ctx.launch, [], root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=container(ctx), network="none", pty=True, detach=True, command=words, tool_mounts=mounts,
+                           scratch=scratch, env={"TERM": TERM, "COLUMNS": str(cols), "LINES": str(rows)}, image=ctx.image, environ=ctx.environ, dry_run=ctx.dry)
+
+
+def probe_tmux(ctx: "cli_discover.Ctx") -> Tuple[bool, str]:
+    """`tmux -V` in the image of the target (observe): `(True, version)` or `(False, reason)`. An image with no tmux, or a start that failed, is unsupported with that reason."""
+    try:
+        command = target_run.argv(ctx.launch, [], root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=container(ctx), network="none", command=["tmux", "-V"], image=ctx.image,
+                                  environ=ctx.environ, dry_run=ctx.dry)
+    except (ValueError, target_run.Refused) as exc:
+        return False, "the runner refused the probe: %s" % plain_text(str(exc), 120)
+    guard = guarded(ctx.root, ctx.target, "observe", ctx.run_id, SURFACE, 60.0 + GUARD_SLACK, command, ctx.flow)
+    if ctx.dry:
+        sys.stdout.write(json.dumps(guard) + "\n")
+        return True, "dry run"
+    code, out, err = _runner()(guard, env=scanrun.guard_env(ctx.environ), cwd=str(ctx.root), timeout=60.0 + GUARD_SLACK, limit=4096, binary=True)
+    if code != 0:
+        return False, "no tmux >= 3.1 in the image (tmux -V exited %s)" % code
+    return tmux_supported(termtext.clean(out or b"", limit=4096).text)
+
+
+def _running(ctx: "cli_discover.Ctx") -> bool:
+    code, out, _err = _runner()(["docker", "inspect", "-f", "{{.State.Running}}", container(ctx)], env=None, cwd=str(ctx.root), timeout=60.0)
+    return code == 0 and _text(out).strip() == "true"
+
+
+def _text(value: Any) -> str:
+    return value.decode("utf-8", "replace") if isinstance(value, (bytes, bytearray)) else str(value or "")
+
+
+def _start(ctx: "cli_discover.Ctx", driver: str, program: Sequence[str]) -> Optional[str]:
+    """Start the session container for `driver`; None when it stands, else why not (and nothing is left behind)."""
+    if driver == "tmux":
+        ok, detail = probe_tmux(ctx)
+        if not ok:
+            return "unsupported: %s" % detail
+    try:
+        command = start_command(ctx, driver, program)
+    except Stop as exc:                                                                    # a driver that is not installed: the next one may be
+        return exc.message
+    except (ValueError, target_run.Refused) as exc:
+        return "the runner refused the command: %s" % plain_text(str(exc), 160)
+    guard = guarded(ctx.root, ctx.target, "mutate", ctx.run_id, SURFACE, START_TIMEOUT + GUARD_SLACK, command, ctx.flow)
+    if ctx.dry:
+        sys.stdout.write(json.dumps(guard) + "\n")
+        return None
+    left = cli_discover._stop_container(ctx) or cli_discover._clear_scratch(_scratch(ctx))
+    if left is not None:
+        return "an earlier session is not cleaned up: %s" % left
+    try:
+        code, _out, err = _runner()(guard, env=scanrun.guard_env(ctx.environ), cwd=str(ctx.root), timeout=START_TIMEOUT + GUARD_SLACK)
+        if code != 0:
+            return "the container did not start (exit %s: %s)" % (code, cli_discover._reason(termtext.clean(_text(err), limit=4096).text, code)[0])
+        for _poll in range(UP_POLLS):
+            SLEEP(1.0)
+            if not _running(ctx):
+                return "the container stopped right after it started (the driver's main process returned)"
+        return None
+    except BaseException:
+        cli_discover._stop_container(ctx)
+        raise
+
+
+def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    if args.driver not in DRIVERS:
+        raise Stop(2, "--driver is one of %s" % ", ".join(DRIVERS))
+    ctx = cli_discover._prepare(args, root, environ)
+    ctx.runner = _runner()
+    ctx.role = ROLE
+    extra = list(args.argv)
+    if extra[:1] == ["--"]:
+        extra = extra[1:]
+    program = list(getattr(ctx.launch, "run")) + extra
+    if not ctx.dry:
+        existing = read_session(ctx.run_dir)
+        if existing is not None and existing.get("state") == "up":
+            raise Stop(4, "a terminal session is already up for this run: tui_cmd.py down first")
+        tui_dir(ctx.run_dir).mkdir(parents=True, exist_ok=True)
+    order = ["tui-test", "tmux"] if args.driver == "auto" else [args.driver]
+    reasons: List[str] = []
+    used: Optional[str] = None
+    for driver in order:
+        why = _start(ctx, driver, program)
+        if why is None:
+            used = driver
+            break
+        reasons.append("%s: %s" % (driver, why))
+    if ctx.dry:
+        for text in ctx.refusals + reasons:
+            warn(text)
+        return 4 if reasons else 0
+    if used is None:
+        left = cli_discover.settle(ctx)
+        raise Stop(4, "no driver can drive this image: %s%s" % ("; ".join(reasons), "" if left is None else " (%s)" % left))
+    session = {"schema": SESSION_SCHEMA, "target": ctx.target, "driver": used, "state": "up", "container": container(ctx), "program": list(program), "size": list(SIZE),
+               "started": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "steps": 0, "counts": {}, "input_counts": {}, "exit": None, "complete": True, "notes": reasons}
+    write_session(ctx, session)
+    cmdkit.ledger_note(root, ctx.run_id, {"scanner": SCANNER, "status": "ran", "exit": 0, "results": 0, "seconds": 0}, surface=SURFACE)
+    sys.stdout.write(json.dumps({"tool": SCANNER, "driver": used, "container": container(ctx), "out": str(session_path(ctx.run_dir)), "fell_back_from": reasons}) + "\n")
+    return 0
+
+
+# ---------------------------------------------------------------- step and snapshot
+
+def _next(folder: Path, pattern: str) -> int:
+    folder.mkdir(parents=True, exist_ok=True)
+    taken = [int(p.stem) for p in folder.iterdir() if re.fullmatch(pattern, p.name)]
+    return max(taken, default=0) + 1
+
+
+def _driver_call(ctx: "cli_discover.Ctx", session: Mapping[str, Any], action: str, *values: str, timeout: float) -> Tuple[int, Any, bool, str, Dict[str, int]]:
+    """One command of the session's driver: `(exit, data, ok, why, counts)`; `counts` is what the sanitizer finds in the answer. A tui-test answer is JSON (`parse_answer`); a tmux answer is text."""
+    target = str(session["target"])
+    if session["driver"] == "tui-test":
+        kind = {"expect-text": "expect_text", "wait-exit": "wait_exit", "expect-exit": "expect_exit"}.get(action, action)
+        words = tui_words(kind, *values, session=ctx.run_id, timeout_ms=int(timeout * 1000) if kind in ("expect_text", "wait_exit", "expect_exit") else None)
+        code, out, err = run_in_container(ctx, target, TUI_BIN, words, timeout)
+        if code == 124:
+            return code, None, False, "no answer within %d seconds" % timeout, {}
+        data, ok, why = parse_answer(out)
+        if not ok and code != 0 and not out.strip():
+            why = "the driver exited %d: %s" % (code, plain_text(termtext.visible(_text(err))[:120], 120))
+        return code, data, ok and code == 0, why, counts_in(data)
+    kind = {"type": "literal", "press": "key"}.get(action, action)
+    words = tmux_words(kind, *values)
+    code, out, err = run_in_container(ctx, target, "tmux", words, timeout)
+    if code == 124:
+        return code, None, False, "no answer within %d seconds" % timeout, {}
+    cleaned = termtext.clean(out, limit=EXEC_LIMIT)
+    counts = {k: v for k, v in cleaned.counts.items() if v}
+    return code, cleaned.text, code == 0, "" if code == 0 else "tmux exited %d: %s" % (code, plain_text(termtext.visible(_text(err))[:120], 120)), counts
+
+
+def cmd_step(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    action = args.action
+    value = args.value
+    try:
+        if action == "type":
+            value = check_text(value or "")
+        elif action == "press":
+            value = check_key(value or "")
+        elif action == "expect-text":
+            value = check_text(value or "")
+        elif action == "expect-exit":
+            if value is None or not value.isdigit() or int(value) > 255:
+                raise ValueError("expect-exit takes an exit code of 0 to 255")
+        elif value is not None:
+            raise ValueError("%s takes no value" % action)
+    except ValueError as exc:
+        raise Stop(2, str(exc))
+    timeout = args.timeout if args.timeout is not None else STEP_TIMEOUT
+    if not 1 <= timeout <= 300:
+        raise Stop(2, "--timeout is 1 to 300 seconds")
+    ctx, session = _light(args, root, environ)
+    if session["steps"] >= MAX_STEPS:
+        raise Stop(4, "the session holds %d steps: down it and start another" % MAX_STEPS)
+    values = [] if value is None else [value]
+    code, data, ok, why, counts = _driver_call(ctx, session, action, *values, timeout=float(timeout))
+    n = _next(tui_dir(ctx.run_dir) / "steps", r"\d{1,9}\.json")
+    record = {"schema": STEP_SCHEMA, "n": n, "action": action, "value": value, "status": "ok" if ok else "failed", "why": why, "exit": code, "counts": counts}
+    if action == "type":
+        _add(session["input_counts"], counts_in(value))
+    if action in ("wait-exit", "expect-exit"):
+        found = exit_of(data) if session["driver"] == "tui-test" else None
+        if ok or found is not None:
+            session["exit"] = {"code": found if found is not None else (int(value) if action == "expect-exit" else None), "signal": None, "expected": True, "tail": ""}
+    if not ok:
+        session["complete"] = False
+        session["why"] = plain_text(why, 160)
+    session["steps"] = n
+    _add(session["counts"], counts, peak=True)
+    write_json_atomic(tui_dir(ctx.run_dir) / "steps" / ("%d.json" % n), importkit.mask_parsed(record, ctx.root))
+    write_session(ctx, session)
+    cmdkit.ledger_note(root, ctx.run_id, {"scanner": SCANNER, "status": "ran" if ok else "failed", "exit": 0 if ok else 4, "results": 1, "seconds": 0}, surface=SURFACE)
+    sys.stdout.write(json.dumps({"tool": SCANNER, "step": n, "action": action, "status": record["status"], "why": why}) + "\n")
+    return 0 if ok else 4
+
+
+def read_raw(ctx: "cli_discover.Ctx") -> Tuple[Optional[bytes], bool]:
+    """`(bytes, truncated)` of the tmux raw capture in the scratch folder (`pipe-pane`): a plain regular file, no link on the way (`importkit.read_plain`), the first megabyte. None when there is none."""
+    path = _scratch(ctx) / RAW_FILE
+    if not os.path.lexists(str(path)):
+        return None, False
+    try:
+        data = importkit.read_plain(path, RAW_LIMIT, base=ctx.cli_dir, truncate=True)
+    except importkit.Skip:
+        return None, False
+    return data, os.path.getsize(str(path)) > RAW_LIMIT if os.path.isfile(str(path)) else False
+
+
+def _clip_lines(lines: Sequence[str]) -> List[str]:
+    return [termtext.clean(line, limit=MAX_LINE * 4, tokens=True).text[:MAX_LINE] for line in lines[:MAX_LINES]]
+
+
+def cmd_snapshot(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    if _NAME_RE.fullmatch(args.name or "") is None:
+        raise Stop(2, "--name is a plain word: letters, digits, `.`, `_` and `-`, at most 64 characters")
+    ctx, session = _light(args, root, environ)
+    timeout = STEP_TIMEOUT
+    counts: Dict[str, int] = {}
+    problems: List[str] = []
+    clipboard: Optional[Dict[str, Any]] = None
+    title = ""
+    if session["driver"] == "tui-test":
+        _code, data, ok, why, c = _driver_call(ctx, session, "viewport", timeout=timeout)
+        lines = lines_of(data) if ok else None
+        if lines is None:
+            problems.append(why or "the viewport answer holds no lines")
+        _add(counts, c)
+        _code, data, ok, why, c = _driver_call(ctx, session, "clipboard", timeout=timeout)
+        shown = text_of(data) if ok else None
+        if shown is None:
+            problems.append(why or "the clipboard answer was not understood")
+        else:
+            clipboard = {"present": bool(shown), "chars": len(shown), "sha16": importkit.sha16(shown) if shown else None, "text": termtext.clean(shown, limit=1024).text[:200]}
+            if shown:
+                _add(counts, {"osc52_write": 1})              # the emulator took an OSC 52 write: the clipboard holds what the program set
+        _add(counts, c)
+        _code, data, ok, why, c = _driver_call(ctx, session, "title", timeout=timeout)
+        shown_title = text_of(data) if ok else None
+        if shown_title is None:
+            problems.append(why or "the title answer was not understood")
+        else:
+            title = termtext.clean(shown_title, limit=1024).text[:200]
+        _add(counts, c)
+        screen = lines
+    else:
+        _code, data, ok, why, c = _driver_call(ctx, session, "capture", timeout=timeout)
+        screen = data.split("\n") if ok and isinstance(data, str) else None
+        if screen is None:
+            problems.append(why or "the capture holds no screen")
+        _code, status, ok2, why2, _c2 = _driver_call(ctx, session, "status", timeout=timeout)
+        if ok2 and isinstance(status, str):
+            parts = status.strip().split(" ")
+            if parts and parts[0] == "1":
+                number = int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else None
+                sig = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else None
+                session["exit"] = {"code": 128 + sig if sig else number, "signal": sig, "expected": bool((session.get("exit") or {}).get("expected")),
+                                   "tail": "\n".join(_clip_lines(screen or [])[-20:])}
+        elif not ok2:
+            problems.append(why2)
+        _code, shown_title, ok3, why3, _c3 = _driver_call(ctx, session, "title", timeout=timeout)
+        title = termtext.clean(shown_title, limit=1024).text[:200] if ok3 and isinstance(shown_title, str) else ""
+        raw, truncated = read_raw(ctx)
+        if raw is None:
+            problems.append("the raw capture (pipe-pane) is missing: OSC 52 and title queries cannot be counted")
+        else:
+            try:
+                termtext.quarantine(ctx.cli_dir / "quarantine", "tui-raw.bin", raw)
+            except (OSError, ValueError):
+                pass
+            raw_counts = {k: v for k, v in termtext.clean(raw, limit=RAW_LIMIT).counts.items() if v}
+            _add(counts, raw_counts)
+            if truncated:
+                problems.append("the raw capture is longer than %d bytes: its first part was counted" % RAW_LIMIT)
+    complete = not problems and screen is not None
+    n = session["steps"]
+    document = {"schema": SNAPSHOT_SCHEMA, "name": args.name, "n": n, "driver": session["driver"], "target": session["target"], "size": list(SIZE), "viewport": _clip_lines(screen or []),
+                "clipboard": clipboard, "title": title, "counts": counts, "complete": complete, "problems": [plain_text(p, 160) for p in problems]}
+    _add(session["counts"], counts, peak=True)
+    if not complete:
+        session["complete"] = False
+        session["why"] = plain_text("; ".join(problems), 200)
+    if screen is not None:
+        (tui_dir(ctx.run_dir) / "snapshots").mkdir(parents=True, exist_ok=True)
+        write_json_atomic(tui_dir(ctx.run_dir) / "snapshots" / ("%s.json" % args.name), importkit.mask_parsed(document, ctx.root))
+    write_session(ctx, session)
+    cmdkit.ledger_note(root, ctx.run_id, {"scanner": SCANNER, "status": "ran" if complete else "failed", "exit": 0 if complete else 4, "results": 1, "seconds": 0}, surface=SURFACE)
+    sys.stdout.write(json.dumps({"tool": SCANNER, "snapshot": args.name, "complete": complete, "counts": counts, "problems": document["problems"]}) + "\n")
+    if not complete:
+        warn("the snapshot is incomplete: %s" % plain_text("; ".join(problems), 200))
+        return 4
+    return 0
+
+
+# ---------------------------------------------------------------- down
+
+def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    run_dir = cmdkit.need_run(root, args.run)
+    session = read_session(run_dir)
+    ctx = cli_discover.Ctx(root, args.run, run_dir, None, cmdkit.lock_or_stop(), environ, None, None, None, False)
+    ctx.runner = _runner()
+    ctx.role = ROLE
+    if session is not None and session.get("state") == "up" and session.get("driver") == "tmux":       # the raw capture is read before the folder is emptied
+        raw, _truncated = read_raw(ctx)
+        if raw is not None:
+            try:
+                termtext.quarantine(ctx.cli_dir / "quarantine", "tui-raw.bin", raw)
+            except (OSError, ValueError):
+                pass
+            counts = {k: v for k, v in termtext.clean(raw, limit=RAW_LIMIT).counts.items() if v}
+            _add(session["counts"], counts, peak=True)
+    removed = target_run.cleanup(root, args.run, _runner())
+    problem = cli_discover._stop_container(ctx)
+    left = problem or cli_discover._clear_scratch(_scratch(ctx))
+    if session is not None:
+        session["state"] = "down"
+        write_session(ctx, session)
+    sys.stdout.write(json.dumps({"tool": SCANNER, "removed": removed, "clean": left is None}) + "\n")
+    if left is not None:
+        warn("the session container or its scratch folder may be left behind: %s" % left)
+        return 4
+    return 0
+
+
+# ---------------------------------------------------------------- the command line
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="tui_cmd.py", allow_abbrev=False, description="Drive a full-screen program of the CLI under test in a terminal that the runner owns.")
+    parser.add_argument("--root", help="project under test (default: the current directory)")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def common(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--run", required=True)
+        p.add_argument("--target", metavar="cli:NAME", help="the cli target of the confirmed scope (default: the only one; later commands: the session's)")
+        p.add_argument("--driver", choices=DRIVERS, default=None, help="tui-test, tmux (needs tmux 3.1 or later in the image) or auto (default)")
+        p.add_argument("--flow", help="the flow whose approval a production action needs")
+
+    p = sub.add_parser("up", help="start the session container and the program", allow_abbrev=False)
+    common(p)
+    p.add_argument("--dry-run", action="store_true", help="print the guard commands (one JSON list per line) and start nothing")
+    p.add_argument("argv", nargs=argparse.REMAINDER, help="-- ARGV...: words after the program of the target")
+    p.set_defaults(func=cmd_up, driver_default="auto")
+    p = sub.add_parser("step", help="type, press a key, wait for text or for the exit", allow_abbrev=False)
+    common(p)
+    p.add_argument("action", choices=STEPS)
+    p.add_argument("value", nargs="?", help="the text, the key, the text to wait for or the exit code")
+    p.add_argument("--timeout", type=float, metavar="S", help="seconds a step may take (default %d, at most 300)" % STEP_TIMEOUT)
+    p.set_defaults(func=cmd_step)
+    p = sub.add_parser("snapshot", help="read the screen (and the clipboard and title state) into snapshots/<name>.json", allow_abbrev=False)
+    common(p)
+    p.add_argument("--name", required=True, help="a plain word naming the screen; a baseline of the same name in .deep-qa/snapshots/<target>/ is what it is compared with")
+    p.set_defaults(func=cmd_snapshot)
+    p = sub.add_parser("down", help="remove the session container and empty its scratch folder", allow_abbrev=False)
+    common(p)
+    p.set_defaults(func=cmd_down)
+    return parser
+
+
+def _default_driver(args: argparse.Namespace) -> None:
+    if getattr(args, "driver", None) is None and getattr(args, "func", None) is cmd_up:
+        args.driver = "auto"
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    def build() -> argparse.ArgumentParser:
+        parser = build_parser()
+        original = parser.parse_args
+
+        def parse(arguments: Any = None, namespace: Any = None) -> argparse.Namespace:
+            parsed = original(arguments, namespace)
+            _default_driver(parsed)
+            return parsed
+        parser.parse_args = parse                                              # type: ignore[method-assign]
+        return parser
+    return cmdkit.run_main(build, argv, {target_run.Refused: 4, target_run.StartFailed: 4})
+
+
+if __name__ == "__main__":
+    sys.exit(main())
