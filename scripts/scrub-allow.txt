@@ -83,3 +83,9 @@ plugins/n8n-dev/skills/n8n-self-hosting/assets/.env.queue.example:secret-kv#sha2
 plugins/n8n-dev/skills/n8n-self-hosting/assets/.env.queue.example:secret-kv#sha256-8f101fca97b40aad:upstream n8n-skills env template, POSTGRES_PASSWORD carries the literal placeholder REPLACE_WITH_openssl_rand_base64_24, not a password; vendored verbatim and re-synced weekly
 plugins/n8n-dev/skills/n8n-self-hosting/assets/.env.queue.example:secret-kv#sha256-725ce7b1645aa6e7:upstream n8n-skills env template, POSTGRES_NON_ROOT_PASSWORD carries the literal placeholder REPLACE_WITH_openssl_rand_base64_24, not a password; vendored verbatim and re-synced weekly
 plugins/n8n-dev/skills/n8n-self-hosting/assets/.env.single.example:secret-kv#sha256-50965e05bebf64fc:upstream n8n-skills env template, N8N_ENCRYPTION_KEY carries the literal placeholder REPLACE_WITH_openssl_rand_base64_32, not a key; vendored verbatim and re-synced weekly
+
+# --- stack-deep-qa: Telegram's published test-server (test DC) addresses ---
+# The plugin's Telegram relay may open TCP only to these three addresses, so each line is pinned to one value.
+plugins/stack-deep-qa/skills/telegram-qa/assets/telegram/test-dcs.json:public-ip#sha256-2e1817d326ef2ea1:Telegram's published test DC 1 address (Telegram test servers, also listed by Kurigram and mtcute), the relay's only allowed destination for DC 1
+plugins/stack-deep-qa/skills/telegram-qa/assets/telegram/test-dcs.json:public-ip#sha256-8bf79c2be1e5409d:Telegram's published test DC 2 address, the relay's only allowed destination for DC 2
+plugins/stack-deep-qa/skills/telegram-qa/assets/telegram/test-dcs.json:public-ip#sha256-dddecc1adc60bedf:Telegram's published test DC 3 address, the relay's only allowed destination for DC 3
