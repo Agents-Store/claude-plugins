@@ -160,6 +160,7 @@ const BUY_TEXT: string = {{BUY_TEXT}};
 const PAYLOAD: string | null = {{PAYLOAD}};
 const AMOUNT: number | null = {{AMOUNT}};
 const DELIVERY_MARKER: string | null = {{DELIVERY_MARKER}};
+const HEURISTIC = DELIVERY_MARKER === null ? " (no delivery_marker: any send counts as a delivery)" : "";
 const REFUND_TEXT: string | null = {{REFUND_TEXT}};
 const CHARGE_ID: string = {{CHARGE_ID}};
 const ANSWER_DEADLINE_SECONDS = 10;
@@ -227,10 +228,10 @@ test("stars-delivers-only-on-payment", async () => {
   const invoice = await invoiceOf(bot);
   calls.length = 0;
   await bot.handleUpdate(preCheckoutUpdate(invoice.payload, invoice.amount));
-  assert.equal(calls.filter(isDelivery).length, 0, "the bot delivered before successful_payment arrived");
+  assert.equal(calls.filter(isDelivery).length, 0, "the bot delivered before successful_payment arrived" + HEURISTIC);
   calls.length = 0;
   await bot.handleUpdate(paymentUpdate(invoice.payload, invoice.amount, uniqueCharge("deliver")));
-  assert.ok(calls.filter(isDelivery).length > 0, "the bot did not deliver after successful_payment");
+  assert.ok(calls.filter(isDelivery).length > 0, "the bot did not deliver after successful_payment" + HEURISTIC);
 });
 
 test("stars-idempotent-charge", async () => {
@@ -239,12 +240,14 @@ test("stars-idempotent-charge", async () => {
   const charge = uniqueCharge("repeat");
   calls.length = 0;
   await bot.handleUpdate(paymentUpdate(invoice.payload, invoice.amount, charge));
-  const first = calls.filter(isDelivery).map((call) => JSON.stringify([call.method, call.payload]));
+  const first = calls.filter(isDelivery);
   calls.length = 0;
   await bot.handleUpdate(paymentUpdate(invoice.payload, invoice.amount, charge));
-  const second = calls.filter(isDelivery).map((call) => JSON.stringify([call.method, call.payload]));
-  assert.ok(first.length > 0, "the first payment was not delivered");
-  assert.notDeepEqual(second, first, "a repeated telegram_payment_charge_id was delivered again");
+  const second = calls.filter(isDelivery);
+  assert.ok(first.length > 0, "the first payment was not delivered" + HEURISTIC);
+  // with a marker any second delivery is a repeat; without one a second call to the same chat with the same method is (a fresh key or number in the text would hide a repeat from a text comparison)
+  const again = DELIVERY_MARKER !== null ? second : second.filter((call) => first.some((was) => was.method === call.method && was.payload?.chat_id === call.payload?.chat_id));
+  assert.equal(again.length, 0, "a repeated telegram_payment_charge_id was delivered again" + HEURISTIC);
 });
 
 test("stars-refund-pair", async (t) => {
@@ -269,7 +272,7 @@ test("stars-foreign-payer", async () => {
   calls.length = 0;
   await bot.handleUpdate(paymentUpdate(invoice.payload, invoice.amount, uniqueCharge("foreign"), OTHER_USER_ID));
   const given = calls.filter((call) => isDelivery(call) && call.payload?.chat_id === OTHER_USER_ID);
-  assert.equal(given.length, 0, "the bot delivered to a user who was not invoiced");
+  assert.equal(given.length, 0, "the bot delivered to a user who was not invoiced" + HEURISTIC);
 });
 
 test("stars-paysupport", async () => {

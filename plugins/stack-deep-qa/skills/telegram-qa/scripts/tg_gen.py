@@ -102,6 +102,7 @@ _OPENING_RE = re.compile(r"\{\{")
 _BEGIN_RE = re.compile(r"^(?://|#)@@ begin (.+)$")
 _END_RE = re.compile(r"^(?://|#)@@ end (.+)$")
 _PRODUCTION_HOST = "api.telegram.org"
+_IPV4_RE = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.])")
 # the only two spellings of the real host a generated file may carry: the test-environment forms of python-telegram-bot (`references/frameworks.md`)
 _TEST_ENV_FORMS = ("https://api.telegram.org/bot{token}/test", "https://api.telegram.org/file/bot{token}/test")
 # a generated seam test opens no connection of its own: these are what would
@@ -188,9 +189,14 @@ def check_values(values: Optional[Mapping[str, Any]]) -> Tuple[Dict[str, Any], L
             continue
         if kind == "env":
             try:
-                out[key] = tg_relay.check_env_name(value)
+                found = tg_relay.check_env_name(value)
             except ValueError:
                 problems.append(((key,), "%s is not a plain environment variable name" % key))
+                continue
+            if found == RUN_ENV_MODULE:
+                problems.append(((key,), "%s cannot be %s: that variable names the bot module" % (key, RUN_ENV_MODULE)))
+            else:
+                out[key] = found
             continue
         if kind in ("int", "optint"):
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
@@ -298,10 +304,12 @@ def check_no_production_root(text: str) -> None:
     """ValueError when `text` names the real Bot API host anywhere except the two test-environment spellings (`_TEST_ENV_FORMS`) or sets a production environment option. A generated file is for the test
     environment only."""
     rest = text
-    for form in _TEST_ENV_FORMS:
-        rest = rest.replace(form, "")
+    for form in _TEST_ENV_FORMS:                                     # a form counts only when its string ends right after it: `.../testx` and `.../test/../x` are other URLs
+        rest = re.sub(re.escape(form) + r"(?=[\"'])", "", rest)
     if _PRODUCTION_HOST in rest.lower() or re.search(r"environment\s*:\s*[\"']prod[\"']|testEnv\s*:\s*false", rest):
         raise ValueError("a generated test names the production Bot API: only the test environment is allowed")
+    if _IPV4_RE.search(text):
+        raise ValueError("a generated test holds an IPv4 address: it reaches nothing by address")
 
 
 def build(framework: str, case: str, values: Optional[Mapping[str, Any]] = None) -> Generated:
@@ -363,9 +371,10 @@ def _read_values(root: Path, value: Optional[str]) -> Optional[Dict[str, Any]]:
 
 def write_files(out: Path, files: Mapping[str, str]) -> None:
     """The files into `out` (made 0700 if it is not there), each new, never over a file or through a link."""
-    out.mkdir(parents=True, exist_ok=True)
+    out.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder = os.open(str(out), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
+        os.fchmod(folder, 0o700)                                     # a folder that was there with a wider mode is narrowed, as `mkdir` alone would not
         for name, text in files.items():
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=folder)
             try:

@@ -197,6 +197,7 @@ BUY_TEXT = {{BUY_TEXT}}
 PAYLOAD = {{PAYLOAD}}
 AMOUNT = {{AMOUNT}}
 DELIVERY_MARKER = {{DELIVERY_MARKER}}
+HEURISTIC = " (no delivery_marker: any send counts as a delivery)" if DELIVERY_MARKER is None else ""
 REFUND_TEXT = {{REFUND_TEXT}}
 CHARGE_ID = {{CHARGE_ID}}
 ANSWER_DEADLINE_SECONDS = 10
@@ -265,10 +266,10 @@ def test_stars_delivers_only_on_payment():
     payload, amount = invoice_of()
     CALLS.clear()
     feed(pre_checkout_update(payload, amount))
-    assert [call for call in CALLS if is_delivery(call)] == [], "the bot delivered before successful_payment arrived"
+    assert [call for call in CALLS if is_delivery(call)] == [], "the bot delivered before successful_payment arrived" + HEURISTIC
     CALLS.clear()
     feed(payment_update(payload, amount, unique_charge("deliver")))
-    assert [call for call in CALLS if is_delivery(call)], "the bot did not deliver after successful_payment"
+    assert [call for call in CALLS if is_delivery(call)], "the bot did not deliver after successful_payment" + HEURISTIC
 
 
 def test_stars_idempotent_charge():
@@ -276,12 +277,14 @@ def test_stars_idempotent_charge():
     charge = unique_charge("repeat")
     CALLS.clear()
     feed(payment_update(payload, amount, charge))
-    first = [json.dumps([call["method"], call["payload"]]) for call in CALLS if is_delivery(call)]
+    first = [call for call in CALLS if is_delivery(call)]
     CALLS.clear()
     feed(payment_update(payload, amount, charge))
-    second = [json.dumps([call["method"], call["payload"]]) for call in CALLS if is_delivery(call)]
-    assert first, "the first payment was not delivered"
-    assert second != first, "a repeated telegram_payment_charge_id was delivered again"
+    second = [call for call in CALLS if is_delivery(call)]
+    assert first, "the first payment was not delivered" + HEURISTIC
+    # with a marker any second delivery is a repeat; without one a second call to the same chat with the same method is (a fresh key or number in the text would hide a repeat from a text comparison)
+    again = second if DELIVERY_MARKER is not None else [call for call in second if any(was["method"] == call["method"] and was["payload"].get("chat_id") == call["payload"].get("chat_id") for was in first)]
+    assert again == [], "a repeated telegram_payment_charge_id was delivered again" + HEURISTIC
 
 
 def test_stars_refund_pair():
@@ -302,7 +305,7 @@ def test_stars_foreign_payer():
     CALLS.clear()
     feed(payment_update(payload, amount, unique_charge("foreign"), OTHER_USER_ID))
     given = [call for call in CALLS if is_delivery(call) and call["payload"].get("chat_id") == OTHER_USER_ID]
-    assert given == [], "the bot delivered to a user who was not invoiced"
+    assert given == [], "the bot delivered to a user who was not invoiced" + HEURISTIC
 
 
 def test_stars_paysupport():

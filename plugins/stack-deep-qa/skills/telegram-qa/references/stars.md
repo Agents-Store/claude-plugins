@@ -18,7 +18,7 @@ Stars flow against a production bot from the public core.
 | 1 | `stars-answers-in-time` | `stars-precheckout` | feeds a `pre_checkout_query` that matches the bot's own invoice: exactly one `answerPreCheckoutQuery`, for that query id, `ok: true`, inside 10 seconds |
 | 2 | `stars-rejects-mismatch` | `stars-precheckout` | one query with another `invoice_payload`, one with another `total_amount`: each answered `ok: false` |
 | 3 | `stars-delivers-only-on-payment` | `stars-successful-payment` | the pre-checkout query alone delivers nothing, the `successful_payment` does |
-| 4 | `stars-idempotent-charge` | `stars-successful-payment` | the same `telegram_payment_charge_id` twice: the second delivery is not a repeat of the first |
+| 4 | `stars-idempotent-charge` | `stars-successful-payment` | the same `telegram_payment_charge_id` twice: with a `delivery_marker` the second feed must hold no delivery; without one it must hold no call with the method and `chat_id` of a delivery of the first (a fresh key or order number in the text cannot hide a repeat) |
 | 5 | `stars-refund-pair` | `stars-successful-payment` | after a payment, the refund text (`refund_text`, default `/refund`; null skips the test) makes the bot call `refundStarPayment` with the paying user and the stored charge id |
 | 6 | `stars-foreign-payer` | `stars-successful-payment` | a `successful_payment` from another user is not delivered to that user |
 | 7 | `stars-paysupport` | `stars-successful-payment` | `/paysupport` is answered |
@@ -26,8 +26,8 @@ Stars flow against a production bot from the public core.
 **Where the invoice comes from.** The tests send `buy_text` (default `/buy`) and read the `sendInvoice` call the bot makes: its `payload` and the sum of its `prices`. A bot with a fixed product gives
 `payload` and `amount` in the values file instead. A bot that sends no invoice, or one that is not in `XTR`, is a contract problem (`QA-CONTRACT:`), never a finding.
 
-**Delivery.** With no `delivery_marker`, any `send*` call except `sendChatAction` counts as a delivery: a bot that answers a refused payment politely then fails behaviour 6. The result is a heuristic
-and `values.delivery_marker: null` in the result says so. Give `delivery_marker` (text that only the delivery message holds) for an exact result.
+**Delivery.** With no `delivery_marker`, any `send*` call except `sendChatAction` counts as a delivery: a bot that answers a refused payment politely then fails behaviour 6. The result is a heuristic:
+the failure text of the three delivery checks (behaviours 3, 4 and 6) ends with "(no delivery_marker: any send counts as a delivery)", and `values.delivery_marker: null` in the result says so too. Give `delivery_marker` (text that only the delivery message holds) for an exact result.
 
 **The synthetic updates** are fixed shapes in the templates; the user, chat, payload, amount and charge id are literals of the values file, and every charge id of a test is the `charge_id` plus a counter, so
 two tests never share one.

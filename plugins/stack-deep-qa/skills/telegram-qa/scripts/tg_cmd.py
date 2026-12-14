@@ -73,6 +73,8 @@ MAX_TIMEOUT = 1800.0
 MAX_MESSAGE = 300
 MAX_TESTS = 200
 CONTRACT_PREFIX = "QA-CONTRACT:"      # what a generated test starts the message of a contract problem with (the module could not be loaded or has no seam)
+# pytest puts the exception class in front of the message (`test_x.ContractError: QA-CONTRACT: ...`); node:test does not
+_CONTRACT_RE = re.compile(r"(?:[A-Za-z_][\w.]*: )?" + re.escape(CONTRACT_PREFIX))
 TS_FRAMEWORKS = tuple(f for f in tg_gen.FRAMEWORKS if tg_gen.LANGUAGE[f] == "ts")
 _MODULE_FILE_PART_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", re.ASCII)
 _DOTTED_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}(\.[A-Za-z_][A-Za-z0-9_]{0,63}){0,7}", re.ASCII)
@@ -140,11 +142,23 @@ def _clip(text: object) -> str:
     return termtext.clean(first, limit=MAX_MESSAGE * 4).text[:MAX_MESSAGE]
 
 
+def _bound(attrib: Mapping[str, str], stem: str) -> bool:
+    """Whether a test case belongs to the generated file whose name starts with `stem`: when the report says which file it came from (`file`, or a `classname` other than the constant `test` that node:test writes),
+    that must hold the stem. node:test names no file in the version this plugin was written against, so there the name is all there is (named in `references/frameworks.md`)."""
+    where = attrib.get("file")
+    if where is None:
+        where = attrib.get("classname")
+        if where is None or where == "test":
+            return True
+    return stem in str(where)
+
+
 def parse_junit(text: str, framework: str) -> Dict[str, Dict[str, Any]]:
     """`{test id: {outcome, message}}` of the tests of the plugin's own set that a JUnit report names (any other name is not ours and is left out). A test case is `pass` with no child, `fail` for a `failure` or
     an `error` (`error` when its message starts with `CONTRACT_PREFIX`), `skip` for `skipped`; the worst of a name seen twice counts. `xmlsafe` reads the XML (no `<!DOCTYPE`, bounded depth and elements; ValueError
     for a document it refuses), and the messages are cleaned by `termtext.clean` only after parsing: the cleaned form holds tokens that are no XML."""
     ours = {tg_gen.test_name(framework, test_id): test_id for ids in tg_gen.TEST_IDS.values() for test_id in ids}
+    stems = {test_id: tg_gen.file_name(framework, case).split(".", 1)[0] for case, ids in tg_gen.TEST_IDS.items() for test_id in ids}
     rank = {"pass": 0, "skip": 1, "fail": 2, "error": 3}
     found: Dict[str, Dict[str, Any]] = {}
     stack: List[Dict[str, Any]] = []
@@ -162,13 +176,15 @@ def parse_junit(text: str, framework: str) -> Dict[str, Dict[str, Any]]:
                     holder["problem"] = (tag, message)
             elif tag == "testcase":
                 test_id = ours.get(str(node["attrib"].get("name", "")))
+                if test_id is not None and not _bound(node["attrib"], stems[test_id]):
+                    test_id = None                                               # a test of the project's own with the same name, run by a custom runner, is not ours
                 if test_id is not None:
                     outcome, message = "pass", ""
                     if node["problem"] is not None:
                         kind, raw = node["problem"]
                         outcome = "skip" if kind == "skipped" else "fail"
                         message = _clip(raw)
-                        if outcome == "fail" and message.startswith(CONTRACT_PREFIX):
+                        if outcome == "fail" and _CONTRACT_RE.match(message):
                             outcome = "error"
                     old = found.get(test_id)
                     if old is None or rank[outcome] > rank[old["outcome"]]:

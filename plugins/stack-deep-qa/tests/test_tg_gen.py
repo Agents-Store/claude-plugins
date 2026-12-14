@@ -296,7 +296,12 @@ class Seams(unittest.TestCase):
                      "base_url('https://api.telegram.org/bot{token}')", "https://api.telegram.org/file/bot{token}/getFile", "API.TELEGRAM.ORG"):
             with self.assertRaises(ValueError, msg=text):
                 tg_gen.check_no_production_root(text)
-        for ok in ("https://api.telegram.org/bot{token}/test", "https://api.telegram.org/file/bot{token}/test", 'environment: "test"', "testEnv: true", "http://api.example.test"):
+        address = ".".join(("149", "154", "167", "220"))                                                              # joined here: the scrub refuses a routable address in a committed file
+        for text in ('"https://api.telegram.org/bot{token}/testx"', '"https://api.telegram.org/bot{token}/test/../x"', '"https://api.telegram.org/file/bot{token}/test?x=1"', "https://api.telegram.org/bot{token}/test/",
+                     '"http://%s/bot{token}/test"' % address, "const root = '%s';" % address, "x = %s" % address, "a(%s:443)" % address):
+            with self.assertRaises(ValueError, msg=text):                                                              # an allowed form counts only when its string ends right after it; no address by number
+                tg_gen.check_no_production_root(text)
+        for ok in ('"https://api.telegram.org/bot{token}/test"', "'https://api.telegram.org/file/bot{token}/test'", 'environment: "test"', "testEnv: true", "http://api.example.test", "Bot API 10.5, grammY 1.48.0, 22.18.0"):
             tg_gen.check_no_production_root(ok)
         for framework, case, text in every_file():                                                                    # what the plugin generates passes its own check
             tg_gen.check_no_production_root(text)
@@ -326,7 +331,7 @@ class Hostile(unittest.TestCase):
     def uses(self, framework, case, key):
         return "{{%s}}" % key.upper() in tg_gen.structure(framework, case)
 
-    QUICK = ('"', "`${7*7}", "*/", '"""', "{{USER_ID}}")
+    QUICK = ('"', "`${7*7}", "*/", '"""', "'''", "\\", "{{USER_ID}}")
 
     def test_the_distinctive_hostile_fragments_stand_in_a_file_only_as_one_json_literal_at_its_value_position(self):
         self.assertGreater(self.matrix(self.QUICK), 300)
@@ -871,6 +876,289 @@ class Run(Base):
         self.assertEqual(self.result(2)["n"], 2)
         self.assertEqual(sorted(before), ["tg-grammy-handler-smoke.test.ts"])
         self.assertEqual(self.main("down", "--run", RUN), 0)
+
+
+# ---------------------------------------------------------------- fix round 1
+
+HEURISTIC = "(no delivery_marker: any send counts as a delivery)"
+FAKE_JS = """
+const mode = process.env.QA_FAKE_MODE;                      // "bad": the three misbehaviours, "good": none
+const seen = new Set();
+let counter = 0;
+let transmit = null;
+async function behave(update) {
+  const send = (method, payload) => transmit(method, payload);
+  if (update.pre_checkout_query) {
+    await send("answerPreCheckoutQuery", { pre_checkout_query_id: update.pre_checkout_query.id, ok: true });
+    if (mode === "bad") await send("sendMessage", { chat_id: update.pre_checkout_query.from.id, text: "processing" });
+    return;
+  }
+  const message = update.message;
+  const payment = message && message.successful_payment;
+  if (!payment) {
+    if (message && message.text === "/paysupport") await send("sendMessage", { chat_id: message["from"]["id"], text: "support" });
+    return;
+  }
+  const user = message["from"]["id"];
+  if (user !== 424242) {
+    if (mode === "bad") await send("sendMessage", { chat_id: user, text: "this order is not yours" });
+    return;
+  }
+  if (seen.has(payment.telegram_payment_charge_id)) {
+    if (mode === "bad") await send("sendMessage", { chat_id: user, text: "delivered again key-" + (++counter) });
+    return;
+  }
+  seen.add(payment.telegram_payment_charge_id);
+  await send("sendMessage", { chat_id: user, text: "delivered key-0" });
+}
+"""
+FAKE_GRAMMY = FAKE_JS + """
+let transformer = null;
+transmit = (method, payload) => transformer(null, method, payload);
+export const bot = { api: { config: { use(t) { transformer = t; } } }, set botInfo(value) {}, async handleUpdate(update) { await behave(update); } };
+"""
+FAKE_TELEGRAF = FAKE_JS + """
+class Telegram { async callApi() { return true; } }
+const telegram = new Telegram();
+transmit = (method, payload) => Telegram.prototype.callApi.call(telegram, method, payload);
+export const bot = { telegram, set botInfo(value) {}, async handleUpdate(update) { await behave(update); } };
+"""
+
+
+def fake_python(framework):
+    """Stand-in modules for the framework the generated Python file imports, so its test functions can be called against a fake bot with no framework installed."""
+    import types
+
+    def module(name, **attributes):
+        found = types.ModuleType(name)
+        found.__dict__.update(attributes)
+        return found
+
+    class Skipped(Exception):
+        pass
+
+    def skip(reason):
+        raise Skipped(reason)
+
+    base = type("Base", (), {"__init__": lambda self, *a, **k: None})
+    stubs = {"pytest": module("pytest", skip=skip)}
+    if framework == "aiogram":
+        stubs.update({"aiogram": module("aiogram", Bot=base, Dispatcher=base), "aiogram.client": module("aiogram.client"), "aiogram.client.session": module("aiogram.client.session"),
+                      "aiogram.client.session.base": module("aiogram.client.session.base", BaseSession=base), "aiogram.client.telegram": module("aiogram.client.telegram", TelegramAPIServer=base),
+                      "aiogram.types": module("aiogram.types", Update=base)})
+    else:
+        stubs.update({"telegram": module("telegram", Update=base), "telegram.ext": module("telegram.ext", ApplicationBuilder=base), "telegram.request": module("telegram.request", BaseRequest=base)})
+    return stubs
+
+
+def fake_bot_feed(namespace, bad):
+    """The `feed` a fake bot gives a generated Python file: the same behaviour as the JavaScript fake (a repeat that is delivered again with a fresh key, a polite refusal to a foreign payer, a
+    "processing" message before the payment)."""
+    state = {"seen": set(), "n": 0}
+
+    def send(method, **payload):
+        namespace["CALLS"].append({"method": method, "payload": payload})
+
+    def feed(update):
+        if "pre_checkout_query" in update:
+            query = update["pre_checkout_query"]
+            send("answerPreCheckoutQuery", pre_checkout_query_id=query["id"], ok=True)
+            if bad:
+                send("sendMessage", chat_id=query["from"]["id"], text="processing")
+            return
+        message = update["message"]
+        payment = message.get("successful_payment")
+        if payment is None:
+            if message.get("text") == "/paysupport":
+                send("sendMessage", chat_id=message["from"]["id"], text="support")
+            return
+        user = message["from"]["id"]
+        if user != namespace["USER_ID"]:
+            if bad:
+                send("sendMessage", chat_id=user, text="this order is not yours")
+            return
+        if payment["telegram_payment_charge_id"] in state["seen"]:
+            if bad:
+                state["n"] += 1
+                send("sendMessage", chat_id=user, text="delivered again key-%d" % state["n"])
+            return
+        state["seen"].add(payment["telegram_payment_charge_id"])
+        send("sendMessage", chat_id=user, text="delivered key-0")
+    return feed
+
+
+class DeliveryChecks(unittest.TestCase):
+    """The three delivery checks (behaviours 3, 4 and 6) against a fake bot: the repeat that comes back with a fresh key is caught, and a failure without a marker says the heuristic is in force."""
+
+    TESTS = ("stars-delivers-only-on-payment", "stars-idempotent-charge", "stars-foreign-payer")
+    VALUES = {"payload": "order:1", "amount": 50}
+
+    def run_python(self, framework, bad, marker):
+        values = dict(self.VALUES, delivery_marker=marker)
+        text = next(iter(tg_gen.generate(framework, "stars-successful-payment", values).values()))
+        namespace = {"__name__": "generated"}
+        import asyncio
+        with mock.patch.dict("sys.modules", fake_python(framework)):
+            exec(compile(text, "generated", "exec"), namespace)
+        namespace["LOOP"].close()
+        asyncio.set_event_loop(None)
+        namespace["feed"] = fake_bot_feed(namespace, bad)
+        found = {}
+        for test_id in self.TESTS:
+            try:
+                namespace[tg_gen.test_name(framework, test_id)]()
+                found[test_id] = None
+            except AssertionError as exc:
+                found[test_id] = str(exc)
+        return found
+
+    def run_node(self, framework, bad, marker):
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("no node")
+        values = dict(self.VALUES, delivery_marker=marker)
+        (name, text), = tg_gen.generate(framework, "stars-successful-payment", values).items()
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / name).write_text(text, encoding="utf-8")
+            (folder / "fake.mjs").write_text(FAKE_GRAMMY if framework == "grammy" else FAKE_TELEGRAF, encoding="utf-8")
+            done = subprocess.run([node, "--test", "--test-reporter=junit", "--test-reporter-destination=report.xml", name], cwd=folder, timeout=120, capture_output=True, text=True,
+                                  env={"PATH": os.environ.get("PATH", ""), "QA_BOT_MODULE": str(folder / "fake.mjs"), "QA_FAKE_MODE": "bad" if bad else "good"})
+            if not (folder / "report.xml").exists() or "ERR_UNKNOWN_FILE_EXTENSION" in done.stderr:
+                self.skipTest("this node does not run TypeScript")
+            xml = (folder / "report.xml").read_text(encoding="utf-8")
+        found = {}
+        for test_id in self.TESTS:
+            row = tg_cmd.parse_junit(xml, framework).get(test_id)
+            self.assertIsNotNone(row, (framework, test_id))
+            found[test_id] = None if row["outcome"] == "pass" else row["message"]
+        return found
+
+    def runs(self):
+        for framework in PYTHON:
+            yield framework, lambda bad, marker, framework=framework: self.run_python(framework, bad, marker)
+        for framework in TYPESCRIPT:
+            yield framework, lambda bad, marker, framework=framework: self.run_node(framework, bad, marker)
+
+    def test_a_repeat_with_a_fresh_key_is_a_double_delivery_with_a_marker_and_without_one(self):
+        for framework, run in self.runs():
+            for marker in ("delivered", None):
+                found = run(True, marker)
+                self.assertIsNotNone(found["stars-idempotent-charge"], (framework, marker))                          # the old check compared the texts, which differ by the key, and passed
+                self.assertIn("delivered again", found["stars-idempotent-charge"])
+                self.assertIsNone(run(False, marker)["stars-idempotent-charge"], (framework, marker))                 # an honest bot is never failed by it
+
+    def test_without_a_marker_a_polite_refusal_or_a_processing_message_fails_and_the_failure_text_says_why(self):
+        for framework, run in self.runs():
+            found = run(True, None)
+            for test_id in ("stars-delivers-only-on-payment", "stars-foreign-payer", "stars-idempotent-charge"):
+                self.assertIsNotNone(found[test_id], (framework, test_id))
+                self.assertIn(HEURISTIC, found[test_id], (framework, test_id))
+            self.assertEqual(run(False, None), dict.fromkeys(self.TESTS))                                                # a bot that stays silent passes all three
+
+    def test_with_a_marker_the_same_messages_are_no_delivery_and_a_failure_does_not_claim_the_heuristic(self):
+        for framework, run in self.runs():
+            found = run(True, "delivered")
+            self.assertIsNone(found["stars-delivers-only-on-payment"], framework)
+            self.assertIsNone(found["stars-foreign-payer"], framework)
+            self.assertNotIn(HEURISTIC, found["stars-idempotent-charge"])                                                # the marker is in force: the check is exact
+            self.assertEqual(run(False, "delivered"), dict.fromkeys(self.TESTS))
+
+    def test_every_framework_names_the_heuristic_in_each_of_the_three_checks(self):
+        for framework in FRAMEWORKS:
+            text = next(iter(tg_gen.generate(framework, "stars-successful-payment").values()))
+            self.assertIn(HEURISTIC, text)
+            self.assertEqual(text.count("HEURISTIC"), 1 + 5, framework)                                                      # defined once, appended to the five messages of the three checks
+
+
+class MaskerAndContract(Base):
+    def test_no_generated_file_is_changed_by_the_secret_masker(self):                                                  # codify refuses a file the masker would change
+        import masking
+        count = 0
+        for framework, case, text in every_file():
+            self.assertEqual(masking.mask_text_keep_refs(text), text, (framework, case))
+            count += 1
+        self.assertEqual(count, len(FRAMEWORKS) * len(tg_gen.CASES))
+        self.assertNotEqual(masking.mask_text_keep_refs('FAKE_TOKEN = "%s"' % tg_gen.FAKE_TOKEN), 'FAKE_TOKEN = "%s"' % tg_gen.FAKE_TOKEN)       # the check can fail: the name the masker dislikes is changed
+
+    def test_a_contract_error_of_a_pytest_framework_is_an_error_and_makes_the_run_incomplete_never_a_failure(self):
+        for framework, name in (("aiogram", "junit-pytest-contract-aiogram.xml"), ("python-telegram-bot", "junit-pytest-contract-ptb.xml")):
+            report = tg_cmd.parse_junit(junit(name).decode(), framework)
+            self.assertEqual({t: r["outcome"] for t, r in report.items()}, {"stars-answers-in-time": "error", "stars-rejects-mismatch": "error"}, framework)
+            self.assertRegex(report["stars-answers-in-time"]["message"], r"^test_tg_\w+\.ContractError: QA-CONTRACT:")             # the class name stands in front, as pytest writes it
+        # a whole run: every test is in the report, one of them a contract error, and the run is incomplete for that alone
+        ok = junit("junit-pytest-ok.xml").decode()
+        error = re.search(r'<failure message="[^"]*">', junit("junit-pytest-contract-aiogram.xml").decode()).group(0)
+        done = re.sub(r'(<testcase classname="test_tg_aiogram_stars_precheckout" name="test_stars_answers_in_time" time="[^"]*") />', lambda m: m.group(1) + ">" + error + "</failure></testcase>", ok)
+        self.assertNotEqual(done, ok)
+        self.seam.report = done.encode()
+        self.assertEqual(self.seams(framework="aiogram"), 0, self.err.getvalue())
+        result = self.result()
+        self.assertEqual(result["summary"], {"pass": 10, "fail": 0, "skip": 0, "error": 1, "missing": 0})
+        self.assertFalse(result["complete"])
+        row = result["files"]["test_tg_aiogram_stars_precheckout.py"]
+        self.assertEqual((row["tests"]["stars-answers-in-time"]["outcome"], row["tests"]["stars-answers-in-time"]["contract"], row["passed"]), ("error", True, False))
+        self.assertTrue(result["files"]["test_tg_aiogram_handler_smoke.py"]["passed"])
+        # a message that only mentions the prefix, or a genuine assertion, stays a failure of the bot
+        for message in ("AssertionError: the bot said QA-CONTRACT: x", "test_x.ContractError something QA-CONTRACT: x", "QA-CONTRACT x", "a b: QA-CONTRACT: x"):
+            xml = '<testsuites><testcase name="test_handler_answers"><failure message="%s"/></testcase></testsuites>' % message
+            self.assertEqual(tg_cmd.parse_junit(xml, "aiogram")["handler-answers"]["outcome"], "fail", message)
+        for message in ("QA-CONTRACT: x", "ContractError: QA-CONTRACT: x", "mod_1.sub.ContractError: QA-CONTRACT: x"):
+            xml = '<testsuites><testcase name="test_handler_answers"><failure message="%s"/></testcase></testsuites>' % message
+            self.assertEqual(tg_cmd.parse_junit(xml, "aiogram")["handler-answers"]["outcome"], "error", message)
+
+    def test_a_test_of_the_projects_own_with_the_same_name_cannot_fill_a_missing_test_of_ours(self):
+        ours = '<testcase classname="test_tg_aiogram_handler_smoke" name="test_handler_answers"/>'
+        theirs = '<testcase classname="tests.test_orders" name="test_handler_answers"/>'
+        self.assertEqual(tg_cmd.parse_junit("<testsuites>%s</testsuites>" % theirs, "aiogram"), {})                      # its report names its module: it is not ours
+        self.assertEqual(tg_cmd.parse_junit("<testsuites>%s</testsuites>" % ours, "aiogram")["handler-answers"]["outcome"], "pass")
+        failing = '<testcase classname="tests.test_orders" name="test_handler_answers"><failure message="x"/></testcase>'
+        self.assertEqual(tg_cmd.parse_junit("<testsuites>%s%s</testsuites>" % (ours, failing), "aiogram")["handler-answers"]["outcome"], "pass")      # nor can it fail ours
+        for attribute in ('file="/qa/tests/tg-grammy-handler-smoke.test.ts"', 'file="tg-grammy-handler-smoke.test.ts"'):
+            self.assertEqual(tg_cmd.parse_junit('<testsuites><testcase name="handler-answers" classname="test" %s/></testsuites>' % attribute, "grammy")["handler-answers"]["outcome"], "pass")
+        self.assertEqual(tg_cmd.parse_junit('<testsuites><testcase name="handler-answers" classname="test" file="/project/tests/orders.test.ts"/></testsuites>', "grammy"), {})
+        self.assertEqual(tg_cmd.parse_junit('<testsuites><testcase name="handler-answers" classname="test"/></testsuites>', "grammy")["handler-answers"]["outcome"], "pass")        # node:test names no file here
+        # through a whole run: the project's test of the same name leaves ours missing, and the run is incomplete
+        report = ('<testsuites>%s</testsuites>' % theirs).encode()
+        self.seam.report = report
+        self.assertEqual(self.seams(framework="aiogram"), 4)
+        result = self.result()
+        self.assertEqual(result["files"]["test_tg_aiogram_handler_smoke.py"]["tests"]["handler-answers"]["outcome"], "missing")
+        self.assertFalse(any(row["passed"] for row in result["files"].values()))
+
+
+class SmallFixes(unittest.TestCase):
+    def test_the_variable_that_names_the_bot_module_cannot_be_the_variable_the_test_writes_its_token_to(self):
+        for name in ("QA_BOT_MODULE", "qa_bot_module"):
+            built = tg_gen.build("grammy", "handler-smoke", {"bot_env": name})
+            self.assertEqual(built.files == {}, name == "QA_BOT_MODULE", name)
+        built = tg_gen.build("grammy", "handler-smoke", {"bot_env": "QA_BOT_MODULE"})
+        self.assertIn("bot_env", built.notes[0])
+        self.assertIn("bot module", built.notes[0])
+        self.assertEqual(len(tg_gen.generate("aiogram", "handler-smoke", {"bot_env": "QA_BOT_MODULES"})), 1)
+
+    def test_the_output_folder_is_made_0700_whatever_the_umask_and_a_wider_folder_is_narrowed(self):
+        with tempfile.TemporaryDirectory() as base:
+            old = os.umask(0)
+            try:
+                fresh = Path(base) / "a" / "b"
+                tg_gen.write_files(fresh, {"x.txt": "1"})
+                self.assertEqual(stat.S_IMODE(fresh.stat().st_mode), 0o700)
+                wide = Path(base) / "wide"
+                wide.mkdir(mode=0o777)
+                os.chmod(wide, 0o777)
+                tg_gen.write_files(wide, {"y.txt": "2"})
+                self.assertEqual(stat.S_IMODE(wide.stat().st_mode), 0o700)
+                self.assertEqual(stat.S_IMODE((wide / "y.txt").stat().st_mode), 0o600)
+            finally:
+                os.umask(old)
+
+    def test_the_reference_states_the_three_limits_of_a_result_and_the_public_webhook_path(self):
+        text = " ".join(reference("frameworks.md").split())
+        for needle in ("`Updater.start_webhook(secret_token=...)`", "private `_validate_post`", "A bot that prints `QA-CONTRACT:` itself can only make its own run incomplete, never a pass",
+                       "can write `/scratch/out/junit.xml` itself", "so its own report is not trusted beyond the oracles", "node:test names none"):
+            self.assertIn(needle, text)
+        self.assertIn("(no delivery_marker: any send counts as a delivery)", reference("stars.md"))
 
 
 class Registration(unittest.TestCase):

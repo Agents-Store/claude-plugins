@@ -49,8 +49,12 @@ The aiogram sdist has a `MockedSession` in `tests/mocked_bot.py` and the wheel d
 The test sets the project's own token variable (`bot_env`, default `BOT_TOKEN`) to the fake token **before** it imports the module, so a bot that reads its token at import works. The fake token is
 `111111:fake-test-token`: visibly fake, not token-shaped, low entropy. A generated test never reads a token from the environment. The one variable it reads is `QA_BOT_MODULE`.
 
-A module that cannot be imported, or that exports none of the above, is a **contract problem**: the test fails with a message that starts with `QA-CONTRACT:`, the result keeps it as `error`, and the run is
-incomplete. It is never reported as a defect of the bot.
+A module that cannot be imported, or that exports none of the above, is a **contract problem**: the test fails with a message that starts with `QA-CONTRACT:` (pytest puts the exception class in front of it, and the
+parser accepts that), the result keeps it as `error`, and the run is incomplete. It is never reported as a defect of the bot. A bot that prints `QA-CONTRACT:` itself can only make its own run incomplete, never a pass.
+
+**The bot is the code under test, so its own report is not trusted beyond the oracles.** It runs in the same process as the test and can write `/scratch/out/junit.xml` itself (the scratch folder is its writable mount).
+What comes back is read with `xmlsafe`, bound to the plugin's own test names (and, when the report names a file or a module, to the generated file's name: node:test names none, so there the name is all there is),
+cleaned and masked, and a pass is only "no check found a problem". A project test of the same name run by a custom `RUNNER` cannot fill a missing test of ours when the report names its module.
 
 ## The cases
 
@@ -100,6 +104,8 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/tg_cmd.py" --root . down --run "$RUN"
 
 ## UNVERIFIED, for the live check (Task 20)
 
+- python-telegram-bot's public `Updater.start_webhook(secret_token=...)` and `Application.run_webhook(secret_token=...)` are what a project calls; the `webhook-secret-enforced` case sets the attribute of the tornado handler
+  and calls its private `_validate_post` (22.8), so a rename in a later version makes it a contract error, not a finding. The public path is not exercised.
 - Which variable the project's own aiogram fixture reads for its API root (PF-16); the live check settles it on that fixture.
 - The `_request` swap of python-telegram-bot beyond 22.8, and `initialize()` with a bot whose `getMe` the recorder answers.
 - Whether the `webhook-secret-enforced` check through grammY's `std/http` adapter, Telegraf's callback with a stand-in request and python-telegram-bot's tornado handler still hold on the next minor versions.
