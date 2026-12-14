@@ -92,8 +92,8 @@ def spawn(argv, *, cwd, env, timeout):
 
 
 def node_probe():
-    """`(path, version, reason)` of the `node` first on PATH, probed once per PATH and process: `reason` is None when it runs a one-line TypeScript file and a `node:test` file written in TypeScript (node 22.18
-    or later; 22.6 to 22.17 need a flag these tests do not pass), else why not, naming the version. `path` is None when there is no node."""
+    """`(path, version, reason)` of the `node` first on PATH, probed once per PATH and process: `reason` is None when `node probe.ts` runs a one-line TypeScript file and prints its value (node 22.18
+    or later; 22.6 to 22.17 need a flag these tests do not pass), else why not, naming the version. It does not run a `node:test` file: the tests that do assert that the report exists. `path` is None when there is no node."""
     key = os.environ.get("PATH", "")
     if key in _NODE_PROBES:
         return _NODE_PROBES[key]
@@ -1058,22 +1058,29 @@ class DeliveryChecks(unittest.TestCase):
         text = next(iter(tg_gen.generate(framework, "stars-successful-payment", values).values()))
         result = {}
 
+        failed = []
+
         def work():
-            namespace = {"__name__": "generated"}
-            with mock.patch.dict("sys.modules", fake_python(framework)):
-                exec(compile(text, "generated", "exec"), namespace)
-            namespace["LOOP"].close()
-            namespace["feed"] = fake_bot_feed(namespace, bad)
-            for test_id in self.TESTS:
-                try:
-                    namespace[tg_gen.test_name(framework, test_id)]()
-                    result[test_id] = None
-                except AssertionError as exc:
-                    result[test_id] = str(exc)
-        thread = threading.Thread(target=work)
+            try:
+                namespace = {"__name__": "generated"}
+                with mock.patch.dict("sys.modules", fake_python(framework)):
+                    exec(compile(text, "generated", "exec"), namespace)
+                namespace["LOOP"].close()
+                namespace["feed"] = fake_bot_feed(namespace, bad)
+                for test_id in self.TESTS:
+                    try:
+                        namespace[tg_gen.test_name(framework, test_id)]()
+                        result[test_id] = None
+                    except AssertionError as exc:
+                        result[test_id] = str(exc)
+            except BaseException as exc:                                    # the cause is shown by the test, not an empty result
+                failed.append(exc)
+        thread = threading.Thread(target=work, daemon=True)
         thread.start()
         thread.join(60)
         self.assertFalse(thread.is_alive())
+        if failed:
+            raise failed[0]
         self.assertEqual(sorted(result), sorted(self.TESTS))
         return result
 
@@ -1285,32 +1292,42 @@ esac
                 _NODE_PROBES.clear()
 
     def test_a_timeout_kills_the_whole_process_group_and_leaves_no_child(self):
+        """The grandchild holds no pipe and outlives the shell that started it, so nothing but the group kill can end it: with the kill removed this test fails (after the shell's own 3 seconds)."""
         with tempfile.TemporaryDirectory() as folder:
             pidfile = Path(folder) / "child.pid"
-            with self.assertRaises(subprocess.TimeoutExpired):
-                spawn(["/bin/sh", "-c", "/bin/sleep 60 & echo $! > child.pid; wait"], cwd=folder, env={"PATH": "/usr/bin:/bin"}, timeout=1)
-            pid = int(pidfile.read_text())
-            for _ in range(50):                                                                                      # the kill is delivered at once; give the kernel a moment to reap
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    break
-                time.sleep(0.1)
-            else:
-                os.kill(pid, 9)                                                                                      # our own child, by pid, so the test never leaves it behind
-                self.fail("the child of the timed-out process survived")
-            code, out, _err = spawn(["/bin/sh", "-c", "echo done"], cwd=folder, env={"PATH": "/usr/bin:/bin"}, timeout=10)
+            pid = None
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    spawn(["/bin/sh", "-c", "/bin/sleep 60 >/dev/null 2>&1 </dev/null & echo $! > child.pid; /bin/sleep 3"], cwd=folder, env={"PATH": "/usr/bin:/bin"}, timeout=1)
+                pid = int(pidfile.read_text())
+                gone = False
+                for _ in range(30):                                                                                  # up to 3 seconds for the kernel to reap it
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        gone = True
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(gone, "the grandchild of the timed-out process survived")
+            finally:
+                if pid is not None:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, 9)                                                                              # our own child, by pid: a failing run leaves nothing behind
+            code, out, _err = spawn(["/bin/sh", "-c", "echo done"], cwd=tempfile.gettempdir(), env={"PATH": "/usr/bin:/bin"}, timeout=10)
             self.assertEqual((code, out.strip()), (0, "done"))
 
     def test_the_event_loop_state_of_the_process_is_the_same_after_the_fake_bot_runs(self):
+        """The generated file makes an event loop and sets it. Run in the main thread that leaves the policy with a loop set (or, once closed and unset, with `_set_called` true so that `get_event_loop()` raises):
+        both are compared, so the old form of `run_python` fails here."""
         import asyncio
         import warnings
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", DeprecationWarning)
-            policy = asyncio.get_event_loop_policy()
-            before = getattr(policy._local, "_loop", None)
+            policy = asyncio.get_event_loop_policy()                                                                 # the private reads stay inside this filter
+            before = (getattr(policy._local, "_loop", None), getattr(policy._local, "_set_called", None))
             DeliveryChecks("test_a_repeat_with_a_fresh_key_is_a_double_delivery_with_a_marker_and_without_one").run_python("aiogram", True, None)
-            self.assertIs(getattr(policy._local, "_loop", None), before)
+            after = (getattr(policy._local, "_loop", None), getattr(policy._local, "_set_called", None))
+            self.assertEqual(after, before)
 
 
 class Registration(unittest.TestCase):
