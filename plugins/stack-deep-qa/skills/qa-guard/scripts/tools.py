@@ -913,8 +913,7 @@ def _string_classes(word: str, remote: bool = False, context: Optional[MitmConte
     found.update(_tool_classes(pieces, "mcp-inspector", inspector_class, index=index))             # the distinctive names count anywhere, like `adb`
     found.update(_tool_classes(pieces, "tui-test", tui_test_class, index=index))
     found.update(_entrypoint_classes(pieces, index))                                                 # the same, inside a string argument
-    for script_name in TG_HTTP_NAMES:                                                                # `bash -c "python3 tg_http.py exec ..."`
-        found.update(cls for cls in _tool_classes(pieces, script_name, tg_http_class, index=index) if cls is not None)
+    found.update(_tg_http_classes(pieces, index))                                                    # `bash -c "python3 tg_http.py exec ..."`, `bash -c "python3 -mtg_http exec"`
     reads = _command_reads(pieces, index)
     found.update(_plan5_command_classes(pieces, index, reads))
     found.update(_mitm_string_classes(word, remote, context))
@@ -1380,6 +1379,46 @@ def _script_tool(words: Sequence[str], bases: Optional[Sequence[str]] = None, re
 # `exec` is what the guard starts, and it sends active traffic, so a hand start of it, as a program, as `bash -c "..."` or as `python -m tg_http`, reads `active-scan`: the real gate then refuses it at a lower
 # class, and the hook (`hooks/guard.py`, `_scan_script_exec`) denies it as it denies a scanner. The word `exec` anywhere after the script counts (a project path named `exec` raises the class, never lowers it).
 TG_HTTP_NAMES: Tuple[str, ...] = ("tg_http.py", "tg_http")        # the script, and the module of `python -m tg_http`
+
+
+def _tg_http_modules(items: Sequence[str]) -> List[int]:
+    """The indexes of the words that stand where `tg_http.py` stands when it is run as a module, as the hook reads `python -m` (`_python` of `hooks/guard.py`): the module of `-m MODULE`, of a glued
+    `-mMODULE`, of a short-flag cluster (`-Im MODULE`, `-uBmMODULE`: the letters are read left to right, `m` takes the rest of the word or the next word, `c`, `W` and `X` end the reading) and of
+    `--module MODULE` or `--module=MODULE` (`uv run`), whose LAST dotted segment is `tg_http` (`python3 -m scripts.tg_http`, `-m skills.telegram-qa.scripts.tg_http`). The index is the word that holds the
+    module: the word itself when it is glued, the next word otherwise. Any program is read this way: a word that is not a Python flag only raises a class when it ends in `tg_http`. Linear."""
+    found: List[int] = []
+    for at, word in enumerate(items):
+        if len(word) < 2 or word[0] != "-":
+            continue
+        module: Optional[str] = None
+        where = at
+        if word.startswith("--"):
+            if word == "--module" and at + 1 < len(items):
+                module, where = items[at + 1], at + 1
+            elif word.startswith("--module="):
+                module = word[len("--module="):]
+        else:
+            for k in range(1, len(word)):
+                letter = word[k]
+                if letter == "m":
+                    if k + 1 < len(word):
+                        module = word[k + 1:]
+                    elif at + 1 < len(items):
+                        module, where = items[at + 1], at + 1
+                    break
+                if letter in "cWX":
+                    break
+        if module is not None and module.rsplit(".", 1)[-1] in TG_HTTP_NAMES:
+            found.append(where)
+    return found
+
+
+def _tg_http_classes(items: Sequence[str], index: _Index, skip: FrozenSet[int] = frozenset()) -> List[str]:
+    """The classes `tg_http_class` gives for every place `tg_http.py` stands among `items`: the script by its basename, the module by `_tg_http_modules`. The first place reads to the end, each later one up
+    to the next place (as `_tool_classes` reads), so the words are read twice at most. Linear."""
+    table = index.by_base()
+    at = sorted(set(i for name in TG_HTTP_NAMES for i in table.get(name, ())).union(_tg_http_modules(items)) - skip)
+    return [cls for cls in (tg_http_class(items[i + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, i in enumerate(at)) if cls is not None]
 
 
 def tg_http_class(words: Sequence[str]) -> Optional[str]:
@@ -1938,8 +1977,7 @@ def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -
         extra = frozenset((script[1],)) if script is not None and script[0] == name else frozenset()      # plan 5: the Inspector, tmux and tui-test are read by their words
         found.update(_tool_classes(words, name, reader, data, extra, table))
     found.update(_entrypoint_classes(words, table))                            # `docker run --entrypoint=tmux IMAGE run-shell ...`: the words after the image are the program's arguments
-    for script_name in TG_HTTP_NAMES:                                          # the plugin's own `tg_http.py exec`: active traffic, whoever started it
-        found.update(cls for cls in _tool_classes(words, script_name, tg_http_class, data, index=table) if cls is not None)
+    found.update(_tg_http_classes(words, table, data))                          # the plugin's own `tg_http.py exec` (or `-m tg_http`, `-m scripts.tg_http`): active traffic, whoever started it
     for program in PAID_CLIS:                                                  # only `lease.py` rents a machine: `nsc create`, `nsc run`, `scw ... server create` are `mutate` at least
         found.update(cls for cls in _tool_classes(words, program, paid_cli_class, data, index=table) if cls is not None)
     ssh = "ssh" in names                                                        # the capture on a host is one `ssh` command: only there are the host's paths (`$HOME/...`) read

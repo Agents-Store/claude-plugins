@@ -390,6 +390,22 @@ class Guard(Base):
             self.assertEqual(qa_guard._gate(self.judge, inner, "bot:@demo_bot", lower)[0]["reason"], "class-too-low", lower)
         self.assertIn(self.url, inner)                                                           # the URL is a word of the command: the gate judges it as a target of its own
 
+    def test_the_gate_reads_every_module_form_of_exec_as_active_scan_and_refuses_it_at_observe(self):          # `-mtg_http` and `-m scripts.tg_http` read as no class: observe allowed them
+        self.assertEqual(self.run_case("initdata-forgery"), 0)
+        inner = self.seam.calls[-1]["inner"]
+        tail = inner[inner.index("exec"):]                                                                    # exec --run R ... --url URL --spec FILE
+        script = inner.index("-B") + 2
+        forms = {"glued": ["-mtg_http"], "cluster": ["-Imtg_http"], "spaced": ["-m", "tg_http"], "dotted": ["-m", "scripts.tg_http"], "glued dotted": ["-mskills.telegram-qa.scripts.tg_http"]}
+        for name, module in forms.items():
+            command = [inner[0], "-B"] + module + tail
+            self.assertEqual(tools.required_class(command), "active-scan", name)
+            self.assertEqual(qa_guard._gate(self.judge, command, "bot:@demo_bot", "observe")[0]["reason"], "class-too-low", name)
+            self.assertEqual(qa_guard._gate(self.judge, command, "bot:@demo_bot", "mutate")[0]["reason"], "class-too-low", name)
+            self.assertIsNone(qa_guard._gate(self.judge, command, "bot:@demo_bot", "active-scan")[0], name)
+            plain = [inner[0], "-B"] + module + [w for w in tail if w != "exec"]
+            self.assertIsNone(tools.required_class(plain), name)                                              # without `exec` the same module reads as no class
+        del script
+
     def test_the_gate_refuses_a_target_that_is_not_the_bot_or_the_url_of_the_scope(self):
         self.assertEqual(self.run_case("initdata-forgery"), 0)
         inner = self.seam.calls[-1]["inner"]
@@ -506,41 +522,65 @@ class Guard(Base):
         confirm_scope(self.root, RUN)
         self.judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), RUN, None)
 
-    def test_a_slow_scope_is_never_sped_up_and_the_guards_timeout_is_sized_from_it(self):
+    def guard_timeout(self):
+        argv = self.seam.calls[-1]["argv"]
+        return int(argv[argv.index("--timeout") + 1])
+
+    def test_a_slow_scope_is_never_sped_up_and_the_guards_timeout_covers_every_request_at_its_deadline(self):
         self.slow_scope({"rps": 0.1, "burst": 1})                                                                 # one request every 10 seconds: the old cap of 5 made it 0.2 per second
         self.assertEqual(self.run_case("initdata-forgery"), 0, self.err.getvalue())
         count = len(self.server.requests)
         self.assertEqual(self.sleeps, [10.0] * (count - 1))
-        argv = self.seam.calls[-1]["argv"]
-        guard_timeout = int(argv[argv.index("--timeout") + 1])
-        self.assertGreaterEqual(guard_timeout, (count - 1) * 10)                                                  # the guard waits for the whole case: it does not kill it mid-way
-        self.assertGreaterEqual(guard_timeout + 30, tg_http.planned_seconds("initdata-forgery", 10.0))
+        # a valid run whose every answer takes the whole 20 second deadline still ends before the guard stops it, and the guard's slack is not the only room left
+        worst = (count - 1) * 10 + count * tg_http.REQUEST_DEADLINE
+        self.assertGreaterEqual(self.guard_timeout(), worst + tg_http.GUARD_HEADROOM)
         self.assertEqual(self.result()["status"], "clean")
-        self.slow_scope({"rps": 0.01, "burst": 1})                                                                # the floor of a minute a request: more than the 180 seconds of the default
+        self.slow_scope({"rps": 0.01, "burst": 1})                                                                # the floor of a minute a request
         self.sleeps.clear()
         self.assertEqual(self.run_case("initdata-forgery"), 0, self.err.getvalue())
-        argv = self.seam.calls[-1]["argv"]
         self.assertEqual(set(self.sleeps), {60.0})
-        self.assertGreaterEqual(int(argv[argv.index("--timeout") + 1]) + 30, 8 * 60)                              # the guard's timeout covers the eight waits, so it does not kill the case at 180 seconds
+        self.assertGreaterEqual(self.guard_timeout(), 8 * 60 + 9 * tg_http.REQUEST_DEADLINE + tg_http.GUARD_HEADROOM)     # 660 s: the eight waits and nine slow answers
+        self.assertLessEqual(self.guard_timeout() + 30, tg_http.MAX_TIMEOUT)
+
+    def test_the_default_timeout_is_the_worst_case_up_to_the_limit_and_never_a_refusal_by_itself(self):
+        self.slow_scope({"rps": 0.01, "burst": 1})
+        with mock.patch.object(tg_http, "MAX_TIMEOUT", 600.0):                                                    # the worst case (about 700 s) is over the limit, the least (about 550 s) is not
+            self.assertEqual(self.run_case("initdata-forgery"), 0, self.err.getvalue())
+            self.assertEqual(self.guard_timeout(), 600 - 30)
+        least, worst = tg_http.timeout_bounds("initdata-forgery", 60.0)
+        self.assertGreater(worst, 600)
+        self.assertLess(least, 600)
 
     def test_a_case_that_cannot_finish_at_the_scopes_pace_inside_the_limit_is_refused_before_anything_is_sent(self):
         self.slow_scope({"rps": 0.1, "burst": 1})
-        self.assertEqual(self.run_case("initdata-forgery", "--timeout", "60"), 4)                                 # asked for less than it needs
+        self.assertEqual(self.run_case("initdata-forgery", "--timeout", "100"), 4)                                # the eight 10-second waits, nine answers and the guard's slack need more
         self.assertIn("raise --timeout", self.err.getvalue())
-        self.slow_scope({"rps": 0.01, "burst": 1})                                                                # the scope's floor, one request a minute: the case needs about 555 seconds
+        self.slow_scope({"rps": 0.01, "burst": 1})                                                                # the scope's floor, one request a minute: at least about 550 seconds
         self.assertEqual(self.run_case("initdata-forgery", "--timeout", "300"), 4)
-        with mock.patch.object(tg_http, "MAX_TIMEOUT", 400.0):                                                    # and where the limit is lower than that, even the default is refused
+        with mock.patch.object(tg_http, "MAX_TIMEOUT", 400.0):                                                    # where the limit is lower than even the least, the default is refused too
             self.assertEqual(self.run_case("initdata-forgery"), 4)
         self.assertEqual(self.server.requests, [])
         self.assertEqual(self.seam.calls, [])
-        self.slow_scope({"rps": 1, "burst": 1})
-        self.assertEqual(self.run_case("initdata-forgery", "--timeout", "120"), 0)                                # a fast scope fits in two minutes
-        self.assertEqual(self.run_case("webhook-secret", "--timeout", "60"), 0)
 
-    def test_the_planned_time_counts_every_request_of_a_case_and_the_webhook_settle(self):
+    def test_a_short_explicit_timeout_is_accepted_at_a_fast_scope_and_refused_below_the_least(self):               # 83 seconds were needed before: 5 seconds a request and a margin equal to the guard's slack
+        self.slow_scope({"rps": 1, "burst": 1})
+        least, _worst = tg_http.timeout_bounds("initdata-forgery", 1.0)
+        self.assertLessEqual(least, 60)
+        self.assertEqual(self.run_case("initdata-forgery", "--timeout", "60"), 0, self.err.getvalue())
+        self.assertEqual(self.guard_timeout(), 30)                                                                # 60 given, 30 of them the guard's slack: the case has 30 seconds, 8 of them waits
+        self.assertEqual(self.run_case("webhook-secret", "--timeout", "60"), 0)
+        self.server.requests.clear()
+        self.seam.calls.clear()
+        self.assertEqual(self.run_case("initdata-forgery", "--timeout", "40"), 4)                                 # below the least: the waits, one second a request, the slack and the headroom
+        self.assertEqual((self.server.requests, self.seam.calls), ([], []))
+        self.assertEqual(self.run_case("initdata-forgery", "--timeout", "20"), 2)                                 # and below the guard's own minimum it is a usage error
+
+    def test_the_bounds_count_every_request_of_a_case_and_the_webhook_settle(self):
         self.assertEqual(tg_http.PLANNED_REQUESTS, {"initdata-forgery": 9, "initdata-replay": 5, "user-substitution": 3, "webhook-secret": 4})
-        self.assertEqual(tg_http.planned_seconds("user-substitution", 10.0), 2 * 10.0 + 3 * tg_http.REQUEST_ALLOWANCE + tg_http.GUARD_MARGIN)
-        self.assertEqual(tg_http.planned_seconds("webhook-secret", 1.0, 2.0), 3 * 1.0 + 4 * tg_http.REQUEST_ALLOWANCE + 4 * 2.0 + tg_http.GUARD_MARGIN)
+        extra = 30 + tg_http.GUARD_HEADROOM
+        self.assertEqual(tg_http.timeout_bounds("user-substitution", 10.0), (2 * 10.0 + 3 * tg_http.MIN_REQUEST_SECONDS + extra, 2 * 10.0 + 3 * tg_http.REQUEST_DEADLINE + extra))
+        self.assertEqual(tg_http.timeout_bounds("webhook-secret", 1.0, 2.0)[1], 3 * 1.0 + 4 * tg_http.REQUEST_DEADLINE + 4 * 2.0 + extra)
+        self.assertGreater(tg_http.GUARD_HEADROOM, 0)
         for case in tg_http.CASES:                                                                                # the plan is never smaller than what a case really sends
             self.server.requests.clear()
             self.write_spec(spec_doc())
@@ -559,6 +599,104 @@ class Guard(Base):
             self.assertEqual(tools.required_class(["python3", script, *words]), "active-scan", words)
         # the planted spelling with a table name is read as a class: the wrapper-documentation scan bites on it
         self.assertEqual(tools.required_class(["python3", script, "run", "--run", "R", "--case", "initdata-forgery", "--tool", "nuclei"]), "active-scan")
+
+
+class ExecChecksConfirmationAndApproval(Base):
+    """`exec` is started by the guard, but a hand start asks the guard's own judge (`qa_guard.Judge`, read-only) the same question first: the run's scope confirmation, and for a production target the approval of
+    the flow. A refusal is exit 4 with no request sent."""
+
+    PROD = "https://shop.example.test/"
+    OWNER_TOKEN = "deep-qa-example-token"
+
+    def exec_args(self, url=None, *extra):
+        return ["--root", str(self.root), "exec", "--run", RUN, "--case", "initdata-forgery", "--target", "bot:@demo_bot", "--url", url or self.url,
+                "--spec", ".deep-qa/runs/%s/telegram/%s" % (RUN, tg_http.SPEC_NAME), *extra]
+
+    def exec_main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            return tg_http.main(list(args)), err.getvalue()
+
+    def production(self):
+        import approvals
+        import ownership
+        import paths
+        targets = [{"id": "bot-0", "kind": "bot", "match": "@demo_bot", "env": "local", "classes": CLASSES},
+                   {"id": "prod", "kind": "url", "match": self.PROD, "env": "production", "classes": CLASSES, "ownership": {"method": "well-known", "token": self.OWNER_TOKEN}}]
+        (self.root / ".deep-qa/scope.yml").write_text(_DRAFT_HEADER + "\n" + scope_yaml.dumps({"version": 1, "project": "acme-shop", "capability_level": "L2", "lease_budget_eur": 0, "third_party": [],
+                                                                                             "roles": [], "targets": targets}))
+        confirm_scope(self.root, RUN)
+        proof = ownership.Proof(target_id="prod", method="well-known", ok=True, checked_at=time.time(), match=self.PROD, token_sha256=ownership._sha256(self.OWNER_TOKEN), detail="test")
+        ownership.save_proof(paths.cache_dir(self.root) / "ownership.json", proof)
+        self.sha = qa_guard.need_scope(self.root).sha256
+        self.approvals, self.paths = approvals, paths
+        self.sent = []
+
+        def fake(method, url, headers, body, **kw):
+            self.sent.append(url)
+            return tg_http.Response(200, {}, b'{"ok": true}' if len(self.sent) == 1 else b'{"ok": false}', False)
+        mock.patch.object(tg_http, "HTTP", fake).start()
+
+    def grant(self, **given):
+        values = dict(run_id=RUN, target_id="prod", action_class="active-scan", flow="checkout", answer="yes, this one flow on production", scope_sha256=self.sha)
+        values.update(given)
+        return self.approvals.grant(self.paths.approvals_dir(self.root), **values)
+
+    def test_a_hand_started_exec_with_the_confirmation_deleted_sends_nothing(self):
+        import paths
+        self.assertEqual(self.exec_main(*self.exec_args())[0], 0)                                                  # confirmed: it runs
+        self.assertGreater(len(self.server.requests), 5)
+        self.server.requests.clear()
+        shutil.rmtree(str(paths.approvals_dir(self.root)))                                                         # the human's confirmation is gone
+        code, err = self.exec_main(*self.exec_args())
+        self.assertEqual(code, 4, err)
+        self.assertIn("scope-unconfirmed", err)
+        self.assertEqual(self.server.requests, [])
+        confirm_scope(self.root, "20261214-130001-abcd")                                                           # a confirmation for another run is not this run's
+        self.assertEqual(self.exec_main(*self.exec_args())[0], 4)
+        self.assertEqual(self.server.requests, [])
+
+    def test_a_scope_changed_after_it_was_confirmed_is_not_confirmed(self):
+        (self.root / ".deep-qa/scope.yml").write_text(self.scope_text() + "# a line the human has not seen\n")
+        self.assertEqual(self.exec_main(*self.exec_args())[0], 4)
+        self.assertEqual(self.server.requests, [])
+
+    def test_a_production_target_needs_the_approval_of_the_flow_and_nothing_else_stands_in_for_it(self):
+        self.production()
+        code, err = self.exec_main(*self.exec_args(self.PROD))
+        self.assertEqual(code, 4, err)
+        self.assertEqual(self.sent, [])                                                                            # no approval at all
+        self.grant()
+        self.assertEqual(self.exec_main(*self.exec_args(self.PROD))[0], 4)                                         # a granted flow, but exec was not told which
+        self.assertEqual(self.exec_main(*self.exec_args(self.PROD, "--flow", "other"))[0], 4)                      # another flow
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.exec_main(*self.exec_args(self.PROD, "--flow", "checkout"))[0], 0)                   # the granted one
+        self.assertGreater(len(self.sent), 5)
+        self.assertTrue(all(url.startswith("https://shop.example.test") for url in self.sent))
+
+    def test_an_approval_for_another_class_run_target_or_scope_does_not_count(self):
+        self.production()
+        for given in ({"action_class": "mutate"}, {"run_id": "20261214-130002-abcd"}, {"target_id": "bot-0"}, {"scope_sha256": "0" * 64}):
+            try:
+                self.grant(**given)
+            except ValueError:
+                continue                                                                                           # the store refused it already
+            self.assertEqual(self.exec_main(*self.exec_args(self.PROD, "--flow", "checkout"))[0], 4, given)
+        self.assertEqual(self.sent, [])
+
+    def test_run_hands_the_flow_to_the_child_and_to_the_guard(self):
+        self.production()
+        self.grant()
+        (self.run_dir / "telegram" / tg_http.SPEC_NAME).write_text(json.dumps(spec_doc()))
+        self.judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), RUN, "checkout")                   # the real guard builds its judge with the flow it is given
+        code = self.main("run", "--run", RUN, "--target", "bot:@demo_bot", "--url", self.PROD, "--case", "initdata-forgery", "--flow", "checkout")
+        self.assertEqual(code, 0, self.err.getvalue())
+        call = self.seam.calls[-1]
+        self.assertEqual(call["argv"][call["argv"].index("--flow") + 1], "checkout")                               # the guard looks for the approval
+        self.assertEqual(call["inner"][call["inner"].index("--flow") + 1], "checkout")                             # and so does the child
+        self.assertNotIn("refusal", call)
+        self.judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), RUN, None)
+        self.assertEqual(self.main("run", "--run", RUN, "--target", "bot:@demo_bot", "--url", self.PROD, "--case", "initdata-forgery"), 125)   # without the flow the real gate refuses it
 
 
 # ---------------------------------------------------------------- initData forgery

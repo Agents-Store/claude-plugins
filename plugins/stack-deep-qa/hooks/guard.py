@@ -1685,11 +1685,45 @@ _SCAN_SCRIPT_NAMES: FrozenSet[str] = frozenset(("tg_http.py", "tg_http"))
 _SCAN_SCRIPT_MESSAGE = "tg_http.py exec"
 
 
+def _module_places(words: Sequence[str]) -> List[int]:
+    """The indexes of the words that hold a module named `tg_http` (its last dotted segment): `-m MODULE`, `-mMODULE`, a cluster (`-Imtg_http`, `-uBm tg_http`: letters read left to right, `m` takes the rest of
+    the word or the next word, `c`, `W` and `X` end the reading), `--module MODULE` and `--module=MODULE`. The mirror of `tools._tg_http_modules`, read over the words of any segment: a form the peel did not
+    take for a Python module (`uv run --module=scripts.tg_http exec`) is still found. Linear."""
+    found: List[int] = []
+    for at, word in enumerate(words):
+        if len(word) < 2 or word[0] != "-":
+            continue
+        module: Optional[str] = None
+        where = at
+        if word.startswith("--"):
+            if word == "--module" and at + 1 < len(words):
+                module, where = words[at + 1], at + 1
+            elif word.startswith("--module="):
+                module = word[len("--module="):]
+        else:
+            for k in range(1, len(word)):
+                letter = word[k]
+                if letter == "m":
+                    if k + 1 < len(word):
+                        module = word[k + 1:]
+                    elif at + 1 < len(words):
+                        module, where = words[at + 1], at + 1
+                    break
+                if letter in "cWX":
+                    break
+        if module is not None and module.rsplit(".", 1)[-1] in _SCAN_SCRIPT_NAMES:
+            found.append(where)
+    return found
+
+
 def _scan_script_exec(p: _Peel) -> bool:
     """Whether a segment starts `tg_http.py exec` outside the guard: `python SCRIPT ... exec`, `python -m tg_http ... exec`, `uv run`, `./tg_http.py exec` (the program itself). The word `exec` anywhere after
     the script counts, as `tools.tg_http_class` reads it."""
     if p.name in _SCAN_SCRIPT_NAMES:
         return "exec" in p.words[1:]
+    places = _module_places(p.words)
+    if places and "exec" in p.words[places[0] + 1:]:               # the module forms of any program, as the gate's reader finds them (the first place reads to the end: the rest are inside it)
+        return True
     if p.script_args is not None:
         if p.module is not None:
             named = p.module.rsplit(".", 1)[-1].lower() in _SCAN_SCRIPT_NAMES
@@ -1705,6 +1739,9 @@ def _mentions_scan_script(text: str) -> bool:
     for variant in _text_variants(text):
         words = [word for word in _NAMES_SPLIT_RE.split(variant) if word]
         if "exec" in words and any(_base(word) in _SCAN_SCRIPT_NAMES for word in words):
+            return True
+        places = _module_places(words)
+        if places and "exec" in words[places[0] + 1:]:
             return True
     return False
 

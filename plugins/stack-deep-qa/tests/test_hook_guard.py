@@ -2993,8 +2993,14 @@ class TgHttpExec(unittest.TestCase):
 
     SCRIPT = "/p/skills/telegram-qa/scripts/tg_http.py"
     EXEC = ["python3 %s exec --run R", "python3 -B %s --root . exec --run R", "python3 %s --root exec exec", "env A=1 python3 %s exec", "nohup python3 %s exec", "bash -c 'python3 %s exec --run R'",
-            "sh -c \"python3 %s exec\"", "uv run %s exec --run R", "python3 -m tg_http exec --run R", "%s exec --run R", "cd /p && python3 %s exec", "timeout 5 python3 %s exec"]
-    QUIET = ["python3 %s run --run R --case initdata-forgery", "python3 %s --root . judge --run R", "python3 %s --help", "python3 %s run --help", "python3 -m tg_http run --run R", "python3 %s"]
+            "sh -c \"python3 %s exec\"", "uv run %s exec --run R", "python3 -m tg_http exec --run R", "%s exec --run R", "cd /p && python3 %s exec", "timeout 5 python3 %s exec",
+            "python3 -mtg_http exec --run R", "python3 -Imtg_http exec", "python3 -uBmtg_http exec", "python3 -I -m tg_http exec", "env A=1 python3 -mtg_http exec", "nohup python3 -Imtg_http exec",
+            "python3 -m scripts.tg_http exec --run R", "python3 -m skills.telegram-qa.scripts.tg_http exec", "python3 -mscripts.tg_http exec", "uv run --module scripts.tg_http exec",
+            "uv run --module=scripts.tg_http exec", "python3 -Wignore -mtg_http exec", "bash -c 'python3 -mtg_http exec'", "bash -c 'python3 -m scripts.tg_http exec --run R'"]
+    QUIET = ["python3 %s run --run R --case initdata-forgery", "python3 %s --root . judge --run R", "python3 %s --help", "python3 %s run --help", "python3 -m tg_http run --run R", "python3 %s", "python3 -m scripts.tg_http run --run R", "python3 -mtg_http judge", "python3 -mtg_http", "python3 -m other exec", "python3 -m scripts.other exec",
+             "python3 -m scripts.tg_http_extra exec", "bash -c 'python3 -mtg_http run'"]
+    GUARDED_MODULES = ["python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- python3 -mtg_http exec --run R",
+                       "python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- python3 -m scripts.tg_http exec --run R"]
     GUARDED = ["python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- python3 %s exec --run R",
                "python3 /g/qa_guard.py --root . run --target bot:@x --class active-scan --run R --surface telegram --timeout 60 -- python3 -B %s --root . exec --run R"]
 
@@ -3005,7 +3011,7 @@ class TgHttpExec(unittest.TestCase):
             self.assertEqual(guard.direct_attack(command), guard._SCAN_SCRIPT_MESSAGE, command)
 
     def test_run_judge_and_help_are_silent_and_a_guarded_run_is_the_guards_own_business(self):
-        for form in self.QUIET + self.GUARDED:
+        for form in self.QUIET + self.GUARDED + self.GUARDED_MODULES:
             command = form % self.SCRIPT if "%s" in form else form
             self.assertIsNone(decision(command), command)
 
@@ -3019,7 +3025,8 @@ class TgHttpExec(unittest.TestCase):
             self.assertIsNone(tools.required_class(shlex.split(command)), command)
 
     def test_a_text_that_names_the_script_and_exec_asks_and_a_text_that_names_only_one_does_not(self):
-        for command in ("echo 'python3 tg_http.py exec' | sh", "printf 'python3 tg_http.py exec --run R\\n' | bash", "cat <<EOF | sh\npython3 tg_http.py exec --run R\nEOF"):
+        for command in ("echo 'python3 tg_http.py exec' | sh", "printf 'python3 tg_http.py exec --run R\\n' | bash", "cat <<EOF | sh\npython3 tg_http.py exec --run R\nEOF",
+                        "echo 'python3 -mtg_http exec' | sh", "echo 'uv run --module=scripts.tg_http exec' | sh", "cat <<EOF | sh\npython3 -Imtg_http exec --run R\nEOF", "printf 'python3 -m scripts.tg_http exec\\n' | bash"):
             self.assertIn(decision(command), ("ask", "deny"), command)
         for command in ("echo tg_http.py", "echo exec", "docker exec web ls", "python3 other.py exec", "echo see tg_http.py run and judge"):
             self.assertIsNone(decision(command), command)
@@ -3027,6 +3034,8 @@ class TgHttpExec(unittest.TestCase):
     def test_the_scan_is_one_pass_over_a_command_of_the_size_the_hook_reads(self):
         def shapes(size):
             return {"many exec commands": "python3 tg_http.py exec --run R; " * (size // 33), "many script words then exec": "python3 " + "tg_http.py x " * (size // 13) + "exec",
+                    "many module flags then the module": "python3 " + "-mfoo.bar " * (size // 10) + "-m scripts.tg_http exec", "many clusters": "python3 " + "-Imx " * (size // 5) + "-Imtg_http exec",
+                    "many glued exec commands": "python3 -mtg_http exec; " * (size // 24),
                     "many mentions in a string": "bash -c '" + "tg_http.py exec; " * (size // 17) + "'", "many mentions and no exec": "python3 " + "tg_http.py run " * (size // 15),
                     "an unreadable body": "cat <<EOF | sh\n" + "tg_http.py exec\n" * (size // 16) + "EOF"}
 

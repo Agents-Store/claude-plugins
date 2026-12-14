@@ -52,7 +52,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import GUARD_CODES, guarded, loads_bounded, pace_for, write_json_atomic  # noqa: E402
+from common import GUARD_CODES, GUARD_SLACK, guarded, loads_bounded, pace_for, write_json_atomic  # noqa: E402
 import cmdkit  # noqa: E402
 from cmdkit import Stop, warn  # noqa: E402
 import importkit  # noqa: E402
@@ -88,8 +88,8 @@ REQUEST_DEADLINE = 20.0               # seconds for one whole request and answer
 MAX_REQUESTS = 30
 DEFAULT_TIMEOUT = 180.0
 MAX_TIMEOUT = 900.0
-REQUEST_ALLOWANCE = 5.0               # seconds a request and its answer are expected to take, in the time a case needs
-GUARD_MARGIN = 30.0
+MIN_REQUEST_SECONDS = 1.0             # the least a request may be planned at: the floor of the time a case needs (a local answer takes milliseconds)
+GUARD_HEADROOM = 10.0                 # above the guard's own slack (`common.GUARD_SLACK`, taken off the timeout it is given)
 PLANNED_REQUESTS = {"initdata-forgery": 9, "initdata-replay": 5, "user-substitution": 3, "webhook-secret": 4}      # what a case sends at most, the controls included
 EXCERPT = 200
 MAX_LOG_RECORDS = 20000
@@ -818,19 +818,30 @@ def _load(args: argparse.Namespace, root: Path) -> Tuple[Path, Dict[str, Any]]:
     return path, spec
 
 
-def planned_seconds(case: str, delay: float, settle: float = 0.0) -> float:
-    """How long a case takes at the scope's pace: the waits between its requests, an allowance for each answer, the webhook's settle time after each probe and a margin."""
+def case_seconds(case: str, delay: float, settle: float, per_request: float) -> float:
+    """What a case takes at the scope's pace when each request takes `per_request` seconds: the waits between its requests, the requests, and the webhook's settle time after each probe."""
     n = PLANNED_REQUESTS[case]
-    return (n - 1) * delay + n * REQUEST_ALLOWANCE + (n * settle if case == "webhook-secret" else 0.0) + GUARD_MARGIN
+    return (n - 1) * delay + n * per_request + (n * settle if case == "webhook-secret" else 0.0)
 
 
-def _need_active_scan(scope: Any, bot: str, url: str) -> None:
-    """Stop 4 unless the confirmed scope lets the bot target AND the URL target take `active-scan`: the child sends active traffic and is no guard command by itself."""
-    bots = [t for t in getattr(scope, "targets", ()) if t.kind == "bot" and t.match.lower() == bot.lower()]
-    urls = [t for t in match_targets(scope, url) if t.kind == "url"]
-    for found, what in ((bots, "the bot target"), (urls, "the URL target")):
-        if not found or not all(CLASS in t.classes for t in found):
-            raise Stop(4, "%s does not allow `%s` in the confirmed scope: `exec` sends active traffic and refuses to run without it" % (what, CLASS))
+def timeout_bounds(case: str, delay: float, settle: float = 0.0) -> Tuple[float, float]:
+    """`(least, worst)` timeout for `run`, the guard's own slack and a headroom above it included. `least` plans every request at `MIN_REQUEST_SECONDS`: an explicit `--timeout` below it cannot finish
+    the case even when every answer is instant, and is refused. `worst` plans every request at its whole `REQUEST_DEADLINE`: the default timeout is that (up to `MAX_TIMEOUT`), so a slow but valid run
+    is never cut by the guard."""
+    extra = float(GUARD_SLACK) + GUARD_HEADROOM
+    return case_seconds(case, delay, settle, MIN_REQUEST_SECONDS) + extra, case_seconds(case, delay, settle, REQUEST_DEADLINE) + extra
+
+
+def _judge_targets(root: Path, run_id: str, flow: Optional[str], bot: str, url: str) -> None:
+    """Stop 4 unless the guard's own judge (`qa_guard.Judge`, read-only: the scope file, the run's scope confirmation, the ownership proofs and the approvals folder) allows `active-scan` on the bot target
+    AND on the URL: `exec` sends active traffic and is no guard command by itself, so it asks the same question the guard asks before it starts it. A scope that lacks the class, one the human has not confirmed for
+    this run, a production target with no granted approval for the flow and a target whose ownership is not proved are all refusals, with nothing sent."""
+    import qa_guard
+    judge = qa_guard.Judge(root, qa_guard.load_state(root), run_id, flow)
+    for target, what in (("bot:" + bot, "the bot target"), (url, "the URL target")):
+        verdict = judge.decide(target, CLASS)
+        if verdict.verdict != "allow":
+            raise Stop(4, "the guard's judge does not allow `%s` on %s (%s): `exec` sends active traffic and refuses to run without that" % (CLASS, what, plain_text(verdict.reason, 60)))
 
 
 def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -839,7 +850,7 @@ def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     bot = tg_cmd.pick_bot(scope, args.target)
     base = _base_url(args.url)
     _scope_url(scope, base)
-    _need_active_scan(scope, bot, base)
+    _judge_targets(root, args.run, cmdkit.flow_arg(args.flow), bot, base)
     _path_, spec = _load(args, root)
     token = environ.get(spec["token_env"]) or None
     secret = environ.get(spec["webhook"]["secret_env"]) if spec["webhook"] and spec["webhook"]["secret_env"] else None
@@ -866,7 +877,7 @@ def child_command(root: Path, args: argparse.Namespace, url: str, bot: str, spec
         spec_arg = os.path.relpath(spec_path, root)
     except ValueError:
         spec_arg = str(spec_path)
-    return [sys.executable, "-B", str(Path(__file__).resolve()), "--root", str(root), "exec", "--run", args.run, "--case", args.case, "--target", "bot:" + bot, "--url", url, "--spec", spec_arg]
+    return [sys.executable, "-B", str(Path(__file__).resolve()), "--root", str(root), "exec", "--run", args.run, "--case", args.case, "--target", "bot:" + bot, "--url", url, "--spec", spec_arg] + (["--flow", args.flow] if getattr(args, "flow", None) else [])
 
 
 def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
@@ -879,11 +890,11 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     _scope_url(scope, base)
     spec_path, spec = _load(args, root)
     delay = pace_for(scope, base).delay_ms / 1000.0
-    needed = planned_seconds(args.case, delay, spec["webhook"]["settle"] if spec["webhook"] else 0.0)
-    timeout = args.timeout if args.timeout is not None else max(DEFAULT_TIMEOUT, needed)
-    if needed > timeout or timeout > MAX_TIMEOUT:                  # the scope's pace is kept whole: a case that cannot finish at it inside the limit is refused, never sped up
-        raise Stop(4, "at the scope's pace (one request every %.1f seconds) this case needs about %d seconds, and the limit is %d: raise --timeout (at most %d) or the rate of the URL target in the scope"
-                   % (delay, needed, timeout if args.timeout is not None else MAX_TIMEOUT, MAX_TIMEOUT))
+    least, worst = timeout_bounds(args.case, delay, spec["webhook"]["settle"] if spec["webhook"] else 0.0)
+    timeout = args.timeout if args.timeout is not None else min(MAX_TIMEOUT, max(DEFAULT_TIMEOUT, worst))
+    if least > timeout or least > MAX_TIMEOUT:                     # the scope's pace is kept whole: a case that cannot finish at it inside the limit is refused, never sped up
+        raise Stop(4, "at the scope's pace (one request every %.1f seconds) this case needs at least %d seconds (the guard's own slack included), and the limit is %d: raise --timeout (at most %d) "
+                   "or the rate of the URL target in the scope" % (delay, least, timeout, MAX_TIMEOUT))
     if args.case != "webhook-secret" and not environ.get(spec["token_env"]):
         raise Stop(4, "%s is not set: the bot token that signs initData is read from the environment, by that name" % spec["token_env"])
     flow = cmdkit.flow_arg(args.flow)
@@ -956,7 +967,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--url", required=True, metavar="URL", help="the app's base URL: a `url` target of the confirmed scope")
     p.add_argument("--case", required=True, choices=CASES)
     p.add_argument("--spec", metavar="FILE", help="the cases file, a file of runs/<run>/telegram/ (default %s)" % SPEC_NAME)
-    p.add_argument("--timeout", type=float, metavar="S", help="seconds the whole case may take (default: what the scope's pace needs, at least %d; 30 to %d)" % (DEFAULT_TIMEOUT, MAX_TIMEOUT))
+    p.add_argument("--timeout", type=float, metavar="S", help="seconds the whole case may take (default: what the scope's pace needs at the worst, at least %d; 30 to %d)" % (DEFAULT_TIMEOUT, MAX_TIMEOUT))
     p.add_argument("--flow", help="the flow whose approval a production action needs")
     p.add_argument("--dry-run", action="store_true", help="print the guard command (one JSON list) and send nothing")
     p.set_defaults(func=cmd_run)
@@ -970,6 +981,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--url", required=True)
     p.add_argument("--case", required=True, choices=CASES)
     p.add_argument("--spec", metavar="FILE")
+    p.add_argument("--flow", help="the flow whose approval a production target needs")
     p.set_defaults(func=cmd_exec)
     return parser
 

@@ -4,9 +4,14 @@ Four cases need no Telegram at all: the plugin signs a Mini App `initData` strin
 `Update` objects to the webhook route. `scripts/tg_http.py run` is class `active-scan` and goes through the guard like every other action on a target: the bot must be a `bot` target and the URL a `url`
 target of the confirmed scope, and both need `active-scan` in their `classes`. Nothing here talks to `api.telegram.org`.
 
-`run` builds the guard command and the guard starts `tg_http.py exec`, the process that sends. `exec` reads as `active-scan` to the guard's reader and the hook (a hand start is denied, and the gate refuses it at a lower
-class), and it refuses a bot or URL target whose `classes` lack `active-scan`. The case keeps the scope's pace whole (one request every `1 / rps` seconds, and never slower than one a minute: the scope's own floor): `run` works out how long that takes and sizes the guard's `--timeout` from it, and refuses (exit 4, nothing sent) when the case cannot finish at that pace inside `--timeout` or the 900-second limit.
-Raise the rate of the URL target in the scope, or `--timeout`.
+`run` builds the guard command and the guard starts `tg_http.py exec`, the process that sends. `exec` reads as `active-scan` to the guard's reader and the hook in every form (`python3 tg_http.py exec`, `-m tg_http`,
+`-mtg_http`, `-Im tg_http`, `-m scripts.tg_http`, `uv run --module scripts.tg_http`, inside `bash -c` and over `ssh`): a hand start is denied, and the gate refuses it at a lower class. A hand start also asks the
+guard's own judge (`qa_guard.Judge`, read-only) before it sends anything: the bot and the URL target must allow `active-scan`, the human must have confirmed this scope for this run, and a production target needs
+the approval of the flow (`--flow`, which `run` hands to both the guard and the child). A refusal is exit 4 with nothing sent.
+
+The case keeps the scope's pace whole (one request every `1 / rps` seconds, and never slower than one a minute: the scope's own floor). `run` sizes the guard's `--timeout` from it: the default is the worst case
+(the waits, every request at its 20-second deadline, the webhook's settle time, the guard's own 30 seconds of slack and a 10-second headroom), up to 900 seconds. It refuses (exit 4, nothing sent) only when the
+LEAST the case needs (every answer instant) does not fit `--timeout` or the 900-second limit, so a short `--timeout` is fine at a fast scope. Raise the rate of the URL target in the scope, or `--timeout`.
 
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/tg_http.py" --root . run --run "$RUN" --target bot:@demo_bot --url https://shop.example.test/ --case initdata-forgery

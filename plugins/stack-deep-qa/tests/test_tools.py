@@ -1754,10 +1754,17 @@ class Plan5Classes(unittest.TestCase):
         script = "/p/skills/telegram-qa/scripts/tg_http.py"
         for argv in (["python3", script, "exec", "--run", "R"], ["python3", "-B", script, "--root", ".", "exec"], ["env", "A=1", "./tg_http.py", "exec"], ["python3", "-m", "tg_http", "exec"],
                      ["bash", "-c", "python3 %s exec --run R" % script], ["ssh", "h", "python3 tg_http.py --root . exec"], ["uv", "run", script, "exec"],
-                     ["docker", "run", "--rm", "img", "python3", "tg_http.py", "exec"], ["xargs", "python3", script, "exec"]):
+                     ["docker", "run", "--rm", "img", "python3", "tg_http.py", "exec"], ["xargs", "python3", script, "exec"],
+                     # the module forms: glued, in a cluster, dotted, `uv run --module`, and in a string
+                     ["python3", "-mtg_http", "exec"], ["python3", "-Imtg_http", "exec"], ["python3", "-uBmtg_http", "exec"], ["python3", "-I", "-m", "tg_http", "exec"], ["env", "A=1", "python3", "-mtg_http", "exec"],
+                     ["python3", "-m", "scripts.tg_http", "exec"], ["python3", "-m", "skills.telegram-qa.scripts.tg_http", "exec"], ["python3", "-mscripts.tg_http", "exec"],
+                     ["uv", "run", "--module", "scripts.tg_http", "exec"], ["uv", "run", "--module=scripts.tg_http", "exec"], ["python3", "-Wignore", "-mtg_http", "exec"],
+                     ["bash", "-c", "python3 -mtg_http exec --run R"], ["bash", "-c", "python3 -m scripts.tg_http exec"], ["ssh", "h", "python3 -Imtg_http exec"]):
             self.assertEqual(required_class(argv), "active-scan", argv)
         for argv in (["python3", script, "run", "--run", "R"], ["python3", script, "judge", "--run", "R"], ["python3", script, "--help"], ["python3", script],
-                     ["bash", "-c", "python3 %s run --run R" % script], ["python3", "-m", "tg_http", "judge"], ["python3", "other.py", "exec"], ["docker", "exec", "web", "ls"]):
+                     ["bash", "-c", "python3 %s run --run R" % script], ["python3", "-m", "tg_http", "judge"], ["python3", "other.py", "exec"], ["docker", "exec", "web", "ls"],
+                     ["python3", "-m", "scripts.tg_http", "run", "--run", "R"], ["python3", "-mtg_http", "judge"], ["python3", "-mtg_http"], ["python3", "-m", "other", "exec"], ["python3", "-m", "scripts.tg_http_extra", "exec"],
+                     ["bash", "-c", "python3 -mtg_http run"]):
             self.assertIsNone(required_class(argv), argv)
         self.assertEqual(tools.tg_http_class(["--root", ".", "exec"]), "active-scan")
         self.assertIsNone(tools.tg_http_class(["run", "--run", "R"]))
@@ -1865,8 +1872,9 @@ class SharedReads(unittest.TestCase):
                 "engine words as values": ["docker", "-H", "docker"] * (size // 3), "compose entrypoint": ["docker", "compose", "run", "--entrypoint=tmux", "svc"] + ["-p"] * size,
                 "engine word as every option value": ["docker"] + ["-H", "docker"] * (size // 2), "compose file named like the engine": ["docker-compose"] + ["-f", "docker-compose"] * (size // 2),
                 "engine words as option values in a string": ["bash", "-c", "docker" + " -H docker" * (size // 2)],
-                "tg_http script words": ["python3"] + ["tg_http.py", "x"] * (size // 2) + ["exec"], "tg_http script words in a string": ["bash", "-c", "tg_http.py x " * (size // 2) + "exec"]}
-    ARGV_ONLY = ("one word each", "wrappers", "distinct words", "entrypoint of a container", "spaced entrypoint", "many engine words", "engine words as values", "compose entrypoint", "engine word as every option value", "compose file named like the engine", "tg_http script words")        # no string is cut into pieces: one basename a word, and a small constant
+                "tg_http script words": ["python3"] + ["tg_http.py", "x"] * (size // 2) + ["exec"], "tg_http script words in a string": ["bash", "-c", "tg_http.py x " * (size // 2) + "exec"],
+                "tg_http module flags": ["python3"] + ["-mfoo.bar"] * size + ["-m", "scripts.tg_http", "exec"], "tg_http module clusters in a string": ["bash", "-c", "python3 " + "-Imx " * (size // 2) + "-Imtg_http exec"]}
+    ARGV_ONLY = ("one word each", "wrappers", "distinct words", "entrypoint of a container", "spaced entrypoint", "many engine words", "engine words as values", "compose entrypoint", "engine word as every option value", "compose file named like the engine", "tg_http script words", "tg_http module flags")        # no string is cut into pieces: one basename a word, and a small constant
 
     @staticmethod
     def tokens(argv):
