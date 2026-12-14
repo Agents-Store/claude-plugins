@@ -13,6 +13,7 @@ from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
 import confirmations
 import ledger
 import paths
+import mcp_cmd
 import qa_guard
 from test_scope import SCOPE
 
@@ -1440,8 +1441,12 @@ class Plan5Gate(unittest.TestCase):                                             
         return qa_guard._gate(judge, cmd, target, cls)[0]
 
     def inspector(self, method, **kw):
-        from test_tools import inspector_words, INSPECTOR_PACKAGE
-        return ["npx", "--yes", INSPECTOR_PACKAGE] + inspector_words(method=method, **kw)
+        from test_tools import DEMO_MCP_URL, INSPECTOR_PACKAGE, method_of
+        if method in mcp_cmd.INSPECTOR_METHODS:
+            words = mcp_cmd.inspector_argv(kw.pop("url", DEMO_MCP_URL), method, era="auto", **kw)
+        else:                                                                         # a method the builder refuses: the reader must still judge it
+            words = method_of(mcp_cmd.inspector_argv(kw.pop("url", DEMO_MCP_URL), "tools/list", era="auto", **kw), method)
+        return ["npx", "--yes", INSPECTOR_PACKAGE] + words
 
     def test_real_gate_judges_an_inspector_command_against_an_mcp_target(self):          # no fake judge
         judge = self.judge()
@@ -1480,13 +1485,13 @@ class Plan5Gate(unittest.TestCase):                                             
 
     def test_real_gate_judges_a_node_tool_behind_a_container_image(self):                # fix round 1
         judge = self.judge()
-        from test_tools import inspector_words
+        from test_tools import DEMO_MCP_URL
         base = ["docker", "run", "--rm", "--read-only", "--network", "none", "debian-slim", "node", "tools/node_modules/.bin/inspector"]
-        call = inspector_words(method="tools/call", tool="echo")
+        call = mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/call", era="auto", tool="echo")
         refusal = self.gate(judge, base + call, "observe")
         self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"))
         self.assertIsNone(self.gate(judge, base + call, "mutate"))
-        self.assertIsNone(self.gate(judge, base + inspector_words(method="tools/list"), "observe"))
+        self.assertIsNone(self.gate(judge, base + mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto"), "observe"))
         self.assertEqual(self.gate(judge, base + ["--method", "tools/list"], "observe")["required_class"], "mutate")             # no `--cli` first: the web interface
         scan = self.gate(judge, ["docker", "run", "--rm", "debian-slim", "node", "tools/node_modules/.bin/conformance", "server", "--url", "http://demo.example.test/mcp"], "mutate")
         self.assertEqual((scan["reason"], scan["required_class"]), ("class-too-low", "active-scan"))

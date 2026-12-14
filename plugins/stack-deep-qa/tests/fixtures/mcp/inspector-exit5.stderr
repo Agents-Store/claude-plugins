@@ -1,0 +1,2 @@
+connecting to the server at the bridge
+{"error":"tool_error","exit":5,"message":"tool echo failed: Traceback (most recent call last):\n  File \"server.py\", line 41, in echo\nKeyError: 'text'"}

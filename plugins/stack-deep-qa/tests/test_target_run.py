@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import *  # noqa: F401,F403
+import mcp_cmd
 import paths
 import provision
 import qa_guard
@@ -28,6 +29,7 @@ import tools
 from provision import Mount
 
 RUN = "20261204-101500-abcd"
+DEMO_MCP_URL = "http://demo.example.test/mcp"
 RUN2 = "20261204-101501-beef"
 IMAGE_ID = "sha256:" + "ab" * 32
 NODE_BIN = "/" "opt/node/bin/node"
@@ -573,11 +575,10 @@ class Bridge(Fixtures):
             provision.docker_argv("zap", ["x"], lock=self.lock, network="none", name=node_name)
 
     def test_the_real_node_argv_is_read_by_the_guard_as_the_tool(self):                  # decision 1: tools laid out as /opt/<tool>/node_modules/...
-        import test_tools
         judge = self.judge()
-        call = provision.node_argv("inspector", test_tools.inspector_words(method="tools/call", tool="echo", args_json='{"k":"v"}'), lock=self.lock,
+        call = provision.node_argv("inspector", mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/call", era="auto", tool="echo", args_json='{"k":"v"}'), lock=self.lock,
                                    environ=self.tools_env, network="container:qa-%s-mcp" % RUN, name=provision.node_name(RUN, "inspector"))
-        listing = provision.node_argv("inspector", test_tools.inspector_words(method="tools/list"), lock=self.lock, environ=self.tools_env,
+        listing = provision.node_argv("inspector", mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto"), lock=self.lock, environ=self.tools_env,
                                       network="container:qa-%s-mcp" % RUN, name=provision.node_name(RUN, "inspector"))
         no_cli = provision.node_argv("inspector", ["--method", "tools/list", "--transport", "http", "--server-url", "http://demo.example.test/mcp"],
                                      lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, "inspector"))
@@ -637,14 +638,13 @@ class RealLock(Fixtures):
             self.assertEqual(tools.required_class(argv), {"inspector": "mutate", "conformance": "active-scan", "mcp-proxy": "mutate"}[tool], tool)     # `--help` after the script: the guard reads the tool from the path
 
     def test_the_guard_judges_the_real_lock_commands_by_the_tool_and_the_method(self):
-        import test_tools
         judge = self.judge()
         net = "container:qa-%s-mcp" % RUN
 
         def run(tool, args, network=net):
             return provision.node_argv(tool, args, lock=self.lock, environ=self.tools_env, network=network, name=provision.node_name(RUN, tool))
         for method, wanted in (("tools/list", "observe"), ("resources/list", "observe"), ("tools/call", "mutate")):
-            words = test_tools.inspector_words(method=method, **({"tool": "echo", "args_json": '{"k":"v"}'} if method == "tools/call" else {}))
+            words = mcp_cmd.inspector_argv(DEMO_MCP_URL, method, era="auto", **({"tool": "echo", "args_json": '{"k":"v"}'} if method == "tools/call" else {}))
             argv = run("inspector", words)
             self.assertEqual(tools.required_class(argv), wanted, method)
             refusal = qa_guard._gate(judge, argv, "mcp:demo-server", "observe")[0]

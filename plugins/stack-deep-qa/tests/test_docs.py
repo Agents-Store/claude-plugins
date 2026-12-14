@@ -27,6 +27,8 @@ import heal_check
 import lease
 import maestro_cmd
 import mobile_results
+import mcp_cmd
+import mcp_results
 import mobsec_cmd
 import monkey_cmd
 import origins
@@ -85,6 +87,8 @@ PARSERS = {
     "mobsec_cmd.py": mobsec_cmd.build_parser,
     "monkey_cmd.py": monkey_cmd.build_parser,
     "traffic_cmd.py": traffic_cmd.build_parser,
+    "mcp_cmd.py": mcp_cmd.build_parser,
+    "mcp_results.py": mcp_results.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
@@ -120,7 +124,7 @@ class Frontmatter(unittest.TestCase):
         self.assertEqual(len(self.FILES), 7)
         self.assertEqual({p.parent.name for p in self.FILES}, {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa", "security-qa", "mobile-qa"})
         self.assertEqual({p.name for p in PLUGIN.glob("skills/*") if p.is_dir()},
-                         {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa", "security-qa", "mobile-qa"})
+                         {"deep-qa", "qa-guard", "examples", "web-qa", "api-qa", "security-qa", "mobile-qa", "mcp-qa"})        # mcp-qa has scripts and references: its SKILL.md is Task 21's
 
     def test_plain_values_carry_nothing_a_strict_yaml_parser_trips_over(self):
         self.assertEqual(len(self.FILES), 7)

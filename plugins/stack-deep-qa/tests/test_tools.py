@@ -6,6 +6,7 @@ import tempfile
 import time
 
 from helpers import *  # noqa: F401,F403  (puts the guard scripts on sys.path)
+import mcp_cmd
 import tools
 from tools import CLASS_RANK, SHELLS, TOOL_MIN_CLASS, class_covers, required_class, tool_of
 
@@ -358,7 +359,7 @@ class Names(unittest.TestCase):                                                 
         self.assertEqual(required_class(["python3", "/tmp/dast_import.py", real, "--tool", "nuclei"]), "active-scan")
 
     # the importers of plan 5 whose script a later task writes (ruling PF-2: every importer is listed at once, and a listed path with no file is inert)
-    PENDING_IMPORTERS = frozenset(("skills/mcp-qa/scripts/mcp_results.py", "skills/mcp-qa/scripts/mcp_lint.py", "skills/cli-qa/scripts/cli_results.py",
+    PENDING_IMPORTERS = frozenset(("skills/mcp-qa/scripts/mcp_lint.py", "skills/cli-qa/scripts/cli_results.py",
                                    "skills/telegram-qa/scripts/tg_results.py"))
 
     def test_only_the_importers_at_their_exact_paths_are_trusted(self):             # fix round 4, Important 3b; plan 5 (PF-2): ten paths
@@ -1376,21 +1377,14 @@ class AdbClasses(unittest.TestCase):                                            
 
 
 # --- plan 5, task 6: the Inspector, conformance, mcp-proxy, tui-test, tmux and bats -------------------------------------------------------------------------
-def inspector_words(url="http://demo.example.test/mcp", method="initialize", *, era="auto", tool=None, args_json=None, strict=False, uri=None, prompt=None):
-    """The words after the program of the plugin's Inspector command, in the shape plan 5 task 7's builder `mcp_cmd.inspector_argv` writes (the plan: `--cli --transport http --server-url URL
-    --method M --protocol-era E --format json --connect-timeout 15000`, then the method's own flags). Task 7 replaces this stand-in by the real builder in its own test (PF-23)."""
-    words = ["--cli", "--transport", "http", "--server-url", url, "--method", method, "--protocol-era", era, "--format", "json", "--connect-timeout", "15000"]
-    if tool is not None:
-        words += ["--tool-name", tool]
-    if args_json is not None:
-        words += ["--tool-args-json", args_json]
-    if uri is not None:
-        words += ["--uri", uri]
-    if prompt is not None:
-        words += ["--prompt-name", prompt, "--prompt-args", "k=v"]
-    if strict:
-        words.append("--strict")
-    return words
+DEMO_MCP_URL = "http://demo.example.test/mcp"
+
+
+def method_of(words, method):
+    """The real builder's words with the `--method` value replaced: a method the builder refuses (the reader must still say `mutate` for it)."""
+    changed = list(words)
+    changed[changed.index("--method") + 1] = method
+    return changed
 
 
 INSPECTOR_PACKAGE = "@modelcontextprotocol/inspector@2.19.0"
@@ -1432,22 +1426,22 @@ class Plan5Classes(unittest.TestCase):
 
     def test_inspector_class_table(self):
         for method in self.OBSERVE_METHODS:
-            self.assertEqual(tools.inspector_class(inspector_words(method=method)), "observe", method)
-        self.assertEqual(tools.inspector_class(inspector_words(method="resources/read", uri="demo://a")), "observe")
-        self.assertEqual(tools.inspector_class(inspector_words(method="prompts/get", prompt="p")), "observe")
-        self.assertEqual(tools.inspector_class(inspector_words(method="tools/list", strict=True)), "observe")
+            self.assertEqual(tools.inspector_class(mcp_cmd.inspector_argv(DEMO_MCP_URL, method, era="auto")), "observe", method)
+        self.assertEqual(tools.inspector_class(mcp_cmd.inspector_argv(DEMO_MCP_URL, "resources/read", era="auto", uri="demo://a")), "observe")
+        self.assertEqual(tools.inspector_class(mcp_cmd.inspector_argv(DEMO_MCP_URL, "prompts/get", era="auto", prompt="p")), "observe")
+        self.assertEqual(tools.inspector_class(mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto", strict=True)), "observe")
         self.assertEqual(tools.inspector_class(["--cli", "--list-stored-auth"]), "observe")
         for words in (["--cli", "--help"], ["--cli", "-h"], ["--cli", "--version"], ["--cli", "-V"]):
             self.assertEqual(tools.inspector_class(words), "observe", words)               # `-V` reads as `--version`
-        self.assertEqual(tools.inspector_class(inspector_words(method="tools/call", tool="echo", args_json='{"k":"v"}')), "mutate")
+        self.assertEqual(tools.inspector_class(mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/call", era="auto", tool="echo", args_json='{"k":"v"}')), "mutate")
         self.assertEqual(tools.inspector_class(["--cli", "node", "build/index.js", "--method", "tools/call", "--tool-name", "x", "--tool-arg", "k=v"]), "mutate")
         for flag in ("--load", "--load-requests", "--load-concurrency=4", "--load-duration", "--loadtest"):
-            self.assertEqual(tools.inspector_class(inspector_words(method="tools/call", tool="echo") + [flag, "3"]), "active-scan", flag)
-            self.assertEqual(tools.inspector_class(inspector_words(method="tools/list") + [flag]), "active-scan", flag)
+            self.assertEqual(tools.inspector_class(mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/call", era="auto", tool="echo") + [flag, "3"]), "active-scan", flag)
+            self.assertEqual(tools.inspector_class(mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto") + [flag]), "active-scan", flag)
         for value_flag in ("--uri", "--prompt-name", "--tool-name", "--tool-args-json", "--connect-timeout", "--cursor", "--event-name", "--log-level", "--protocol-era", "--format"):
             self.assertEqual(tools.inspector_class(["--cli", "--method", "tools/list", value_flag, "x"]), "observe", value_flag)      # a known value flag is not an unknown flag (PF-23)
             self.assertEqual(tools.inspector_class(["--cli", "--method", "tools/list", value_flag]), "mutate", value_flag)            # a value flag with no value reads nothing
-        self.assertEqual(tools.inspector_class(inspector_words(method="tools/list") + ["--cursor", "eyJwYWdlIjoyfQ=="]), "observe")   # a paginated tools/list stays `observe`
+        self.assertEqual(tools.inspector_class(mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto") + ["--cursor", "eyJwYWdlIjoyfQ=="]), "observe")   # a paginated tools/list stays `observe`
         self.assertEqual(tools.inspector_class(["--cli", "--method=tools/list"]), "observe")
         self.assertEqual(tools.inspector_class(["--cli", "--method=tools/call"]), "mutate")
         self.assertEqual(tools.inspector_class(["--cli", "--header", "Authorization: Bearer abc", "--method", "tools/list", "--server-url", "http://demo.example.test/mcp"]), "observe")
@@ -1483,10 +1477,10 @@ class Plan5Classes(unittest.TestCase):
             self.assertEqual(tools.inspector_class(["--cli", "--method", "tools/list"] + flag), "mutate", flag)
 
     def test_unknown_inspector_method_and_flag_are_mutate(self):                # Review Focus: a misspelt flag is forwarded to the server and still exits 0
-        for words in (inspector_words(method="tools/delete"), inspector_words(method="sampling/createMessage"), inspector_words(method="logging/setLevel"), inspector_words(method=""),
-                      inspector_words(method="TOOLS/LIST"), inspector_words(method="tools/list") + ["--tool-agr", "x"], inspector_words(method="tools/list") + ["--web"],
-                      inspector_words(method="tools/list") + ["--tui"], inspector_words(method="tools/list") + ["--relogin"], inspector_words(method="tools/list") + ["-x"],
-                      inspector_words(method="tools/list") + ["--dpop"], inspector_words(method="tools/list") + ["--use-stored-auth"],
+        for words in (method_of(mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto"), "tools/delete"), method_of(mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto"), "sampling/createMessage"), method_of(mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto"), "logging/setLevel"), method_of(mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto"), ""),
+                      method_of(mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto"), "TOOLS/LIST"), mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto") + ["--tool-agr", "x"], mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto") + ["--web"],
+                      mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto") + ["--tui"], mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto") + ["--relogin"], mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto") + ["-x"],
+                      mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto") + ["--dpop"], mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto") + ["--use-stored-auth"],
                       ["--cli", "--method", "tools/list", "--method", "tools/call"], ["--cli", "--method", "tools/call", "--method", "tools/list"],
                       ["--cli", "--method", "initialize", "--wait-for-auth", "900"], ["--cli", "--client-secret", "x", "--method", "initialize"]):
             self.assertEqual(tools.inspector_class(words), "mutate", words)
@@ -1496,15 +1490,15 @@ class Plan5Classes(unittest.TestCase):
             self.assertEqual(tools.inspector_class(["--cli", "--method", text]), "mutate", text)
             self.assertEqual(tools.inspector_class(["--cli", "--method", "tools/list", "--header", text]), "mutate", text)
             self.assertEqual(tools.inspector_class(["--cli", "--server-url", text, "--method", "tools/list"]), "mutate", text)
-        words = ["npx", INSPECTOR_PACKAGE] + inspector_words(method="tools/list")
+        words = ["npx", INSPECTOR_PACKAGE] + mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto")
         self.assertEqual(required_class(words), "observe")
-        self.assertEqual(required_class(["bash", "-c", " ".join(words) + "; " + " ".join(["npx", INSPECTOR_PACKAGE] + inspector_words(method="tools/call", tool="x"))]), "mutate")
-        self.assertEqual(required_class(["ssh", "host", " ".join(words) + " ; " + " ".join(["npx", INSPECTOR_PACKAGE] + inspector_words(method="tools/call", tool="x"))]), "mutate")
-        self.assertEqual(required_class(["ssh", "host", " ".join(["npx", INSPECTOR_PACKAGE] + inspector_words(method="tools/list")) + " && id"]), "mutate")
+        self.assertEqual(required_class(["bash", "-c", " ".join(words) + "; " + " ".join(["npx", INSPECTOR_PACKAGE] + mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/call", era="auto", tool="x"))]), "mutate")
+        self.assertEqual(required_class(["ssh", "host", " ".join(words) + " ; " + " ".join(["npx", INSPECTOR_PACKAGE] + mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/call", era="auto", tool="x"))]), "mutate")
+        self.assertEqual(required_class(["ssh", "host", " ".join(["npx", INSPECTOR_PACKAGE] + mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto")) + " && id"]), "mutate")
 
     def test_node_running_an_inspector_script_is_read_at_command_position(self):    # node tools/node_modules/.bin/inspector --cli ... tools/call
-        call = inspector_words(method="tools/call", tool="echo")
-        lst = inspector_words(method="tools/list")
+        call = mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/call", era="auto", tool="echo")
+        lst = mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto")
         launcher = "tools/node_modules/@modelcontextprotocol/inspector/clients/launcher/build/index.js"
         for script in ("tools/node_modules/.bin/inspector", "tools/node_modules/.bin/mcp-inspector", launcher, "./node_modules/.bin/inspector", "inspector.js", "tools/inspector.mjs"):
             self.assertEqual(required_class(["node", script] + call), "mutate", script)
@@ -1523,9 +1517,9 @@ class Plan5Classes(unittest.TestCase):
 
     def test_npx_inspector_and_npx_conformance_are_read(self):
         for runner in (["npx"], ["npx", "--yes"], ["npx", "-y"], ["bunx"], ["pnpm", "dlx"], ["env", "CI=1", "npx", "--yes"]):
-            self.assertEqual(required_class(runner + [INSPECTOR_PACKAGE] + inspector_words(method="tools/list")), "observe", runner)
-            self.assertEqual(required_class(runner + [INSPECTOR_PACKAGE] + inspector_words(method="tools/call", tool="x")), "mutate", runner)
-            self.assertEqual(required_class(runner + [INSPECTOR_PACKAGE] + inspector_words(method="tools/list") + ["--load-requests", "5"]), "active-scan", runner)
+            self.assertEqual(required_class(runner + [INSPECTOR_PACKAGE] + mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto")), "observe", runner)
+            self.assertEqual(required_class(runner + [INSPECTOR_PACKAGE] + mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/call", era="auto", tool="x")), "mutate", runner)
+            self.assertEqual(required_class(runner + [INSPECTOR_PACKAGE] + mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto") + ["--load-requests", "5"]), "active-scan", runner)
             self.assertEqual(required_class(runner + [CONFORMANCE_PACKAGE, "server", "--url", "http://demo.example.test/mcp", "--requirements", "2026-07-28"]), "active-scan", runner)
             self.assertEqual(required_class(runner + ["mcp-proxy@6.11.8", "--host", "127.0.0.1", "--port", "7000", "--", "node", "server.js"]), "mutate", runner)
             self.assertEqual(required_class(runner + ["@modelcontextprotocol/inspector", "--cli", "--method", "initialize", "x"]), "observe", runner)
@@ -1575,8 +1569,8 @@ class Plan5Classes(unittest.TestCase):
     def test_a_scanner_behind_docker_run_with_the_node_mounts_is_still_read(self):    # docker run ... debian-slim node-root/bin/node tool-root/.bin/inspector
         base = ["docker", "run", "--rm", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--network", "none", "-v", "node-root:node-root:ro",
                 "-v", "tool-root:tool-root:ro", "debian-slim"]
-        self.assertEqual(required_class(base + ["node-root/bin/node", "tool-root/node_modules/.bin/inspector"] + inspector_words(method="tools/call", tool="x")), "mutate")
-        self.assertEqual(required_class(base + ["node-root/bin/node", "tool-root/node_modules/.bin/inspector"] + inspector_words(method="tools/list")), "observe")
+        self.assertEqual(required_class(base + ["node-root/bin/node", "tool-root/node_modules/.bin/inspector"] + mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/call", era="auto", tool="x")), "mutate")
+        self.assertEqual(required_class(base + ["node-root/bin/node", "tool-root/node_modules/.bin/inspector"] + mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto")), "observe")
         self.assertEqual(required_class(base + ["node-root/bin/node", "tool-root/node_modules/.bin/conformance", "server", "--url", "http://demo.example.test/mcp"]), "active-scan")
         self.assertEqual(required_class(base + ["node-root/bin/node", "tool-root/node_modules/mcp-proxy/dist/bin/mcp-proxy.mjs", "--port", "1"]), "mutate")
         self.assertEqual(required_class(base + ["tmux", "send-keys", "x"]), "mutate")
@@ -1586,8 +1580,8 @@ class Plan5Classes(unittest.TestCase):
         self.assertIsNone(required_class(["docker", "run", "--rm", "-v", "tools/inspector:tools/inspector:ro", "debian-slim", "ls", "tools/inspector/"]))
 
     def test_node_tool_scripts_after_a_container_image_are_read_like_the_host_forms(self):    # fix round 1: the container branch of `_script_tool` is real
-        call = inspector_words(method="tools/call", tool="echo")
-        lst = inspector_words(method="tools/list")
+        call = mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/call", era="auto", tool="echo")
+        lst = mcp_cmd.inspector_argv(DEMO_MCP_URL, "tools/list", era="auto")
         pkg = "tools/node_modules/@modelcontextprotocol/inspector/clients/launcher/build/index.js"
         for engine in (["docker", "run", "--rm"], ["podman", "run", "--rm", "--network", "none"], ["docker", "exec"], ["podman", "exec", "-i"], ["nerdctl", "run", "--rm"],
                        ["docker", "container", "run", "--rm"], ["docker", "compose", "run", "--rm"], ["docker", "run", "--rm", "-v", "tools:tools:ro", "-w", "tools"]):
@@ -1641,7 +1635,7 @@ class Plan5Classes(unittest.TestCase):
         self.assertIsNotNone(line_re.match(planted))
         self.assertEqual(required_class(["python3", "mcp_cmd.py", "up", "--tool", "mcp-proxy"]), "mutate")
         self.assertIn("mcp-proxy", {tools._base(w) for w in shlex.split(line_re.match(planted).group(1))} & distinctive)
-        self.assertGreaterEqual(found, 0)
+        self.assertGreaterEqual(found, 4)                                                       # the scan bites: the documented wrapper lines of the plugin are found
 
     def test_the_importer_names_of_plan_5_are_read_only_scripts_only_at_their_exact_paths(self):    # PF-2: `mcp_baseline.py` and the wrappers are not importers
         for name in ("mobile_results", "mcp_results", "mcp_lint", "cli_results", "tg_results"):

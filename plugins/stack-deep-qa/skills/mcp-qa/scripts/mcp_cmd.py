@@ -1,0 +1,949 @@
+"""The command layer of the mcp-qa surface: the bridge to the server under test, the Inspector inventory, a single call, the conformance suite and the teardown.
+
+`up --run R --target mcp:NAME` brings the target of the confirmed scope up:
+
+- a `stdio` server is started in its own container (`qa-<run>-mcp`, the image of its Compose service or the project's binary, `--network none`, the runner of `target_run`) with the
+  pinned Node and `mcp-proxy` mounted read-only. `mcp-proxy --host <loopback> --port <BRIDGE_PORT> --server stream --upstreamProtocol <auto|legacy|modern> -- <the target's own run>`
+  serves it as Streamable HTTP on the loopback of THAT container's own network namespace, so the bridge is reachable from nowhere else. The Node tools (the Inspector, the
+  conformance suite) run in their own containers that share that namespace (`--network container:qa-<run>-mcp`; `provision.node_argv`). An image with no glibc loader (musl, Alpine)
+  cannot run the pinned Node: `up` says so and exits 4 (`unsupported`); the server is then reached through a transport `http` target, never by spawning it from the Inspector.
+- an `http` server (a Compose service of the run's sandbox) is reached at the published loopback port of `env.json`, through the run's forwarder; nothing is started.
+
+`runs/<run>/mcp/endpoint.json` is `{url, transport, container}`: the URL the tools are given and the container whose namespace they join.
+
+`inventory` asks the Inspector `initialize` once with `--protocol-era auto`, reads the protocol version that came back (`era_of`), and pins that era for every call after it, never `auto`
+again (on a stdio server `auto` spawns the target a second time): `tools/list`, `resources/list`, `resources/templates/list` and `prompts/list`, each with `--format json`, following
+`nextCursor`. `call` is one Inspector call (`tools/call` is `mutate`, a list or read method `observe`: the class is read from the real guard reader, `tools.inspector_class`). Every call
+writes `runs/<run>/mcp/calls/<n>.json` (argv without values, exit, the sanitized result and counts); the raw bytes go only to `runs/<run>/mcp/quarantine/` (mode 0600). The inventory is
+`runs/<run>/mcp/inventory/{initialize,tools,resources,prompts}.json`. `conformance --requirements 2026-07-28|2025-11-25 [--scenario S]` runs the official suite against the endpoint
+(active-scan; one requirement set per run, the wire is chosen by it) and leaves `checks.json` files under `runs/<run>/mcp/conformance/<n>/`. `down` removes the run's target and Node
+tool containers by label. `mcp_results.py` turns all of it into `MCP-` candidates.
+
+Every action is `qa_guard.py run --target mcp:NAME --surface mcp --class <class>`: ownership, approvals and the scope's classes are the guard's decision. Classes: the start of the
+target and the bridge `mutate`, the glibc probe and Inspector `initialize` and list calls `observe`, `tools/call` `mutate`, conformance `active-scan`. `--dry-run` prints the guard command
+(one JSON list per line) and starts nothing; it creates the empty folders the mounts need (and, for a `binary` target, the run's copy of the file).
+
+Exit codes: 0 ok, 2 usage, 3 / 4 / 124 / 125 / 126 / 127 the guard did not run the tool (4 also: a tool or image that is not installed, a target with no route, an unsupported image, a
+server that cannot be reached or an era that does not fit it), 5 bad state.
+"""
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import json
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+_HERE = Path(__file__).resolve().parent
+for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
+    if str(_folder) not in sys.path:
+        sys.path.insert(0, str(_folder))
+
+from common import GUARD_CODES, guarded, image_present, loads_bounded, paths, write_json_atomic  # noqa: E402
+import cmdkit  # noqa: E402
+from cmdkit import Stop, warn  # noqa: E402
+import importkit  # noqa: E402
+from masking import mask_text, plain_text  # noqa: E402
+import provision  # noqa: E402
+from provision import Mount  # noqa: E402
+import sandbox  # noqa: E402
+import scanrun  # noqa: E402
+import secrets_scrub  # noqa: E402
+import target_run  # noqa: E402
+import targets  # noqa: E402
+import termtext  # noqa: E402
+import tools  # noqa: E402
+
+RUNNER = provision.RUNNER            # patchable, as in the other wrappers: runner(argv, *, env, cwd, timeout) -> (code, out, err)
+SLEEP = time.sleep                   # patchable: the waits of the bridge's start and of the first call
+
+SURFACE = "mcp"
+BRIDGE_PORT = 6280                   # the port `mcp-proxy` listens on, on the loopback of the target's own network namespace
+BRIDGE_PATH = "/mcp"
+TARGET_ROLE = "mcp"                  # the target's container is `qa-<run>-mcp` (`target_run.name`)
+FORWARDER_ROLE = "fwd"
+INSPECTOR, CONFORMANCE, PROXY = "inspector", "conformance", "mcp-proxy"
+CONNECT_TIMEOUT_MS = 15000
+INSPECTOR_TIMEOUT = 240.0
+PROBE_TIMEOUT = 180.0
+CONFORMANCE_TIMEOUT = 1800.0
+START_TIMEOUT = target_run.START_TIMEOUT
+CONNECT_RETRIES = 3                  # the first call of an inventory is repeated this many times while the bridge is not yet listening
+BRIDGE_POLLS = 3
+MAX_PAGES = 50
+MAX_STDOUT_BYTES = importkit.JSON_BYTES
+MAX_LOG_BYTES = 262144
+MAX_ARGS_JSON = 65536
+EXCERPT_CHARS = 2000
+INVENTORY_SCHEMA = "deep-qa/mcp-inventory@1"
+CALL_SCHEMA = "deep-qa/mcp-call@1"
+ENDPOINT_SCHEMA = "deep-qa/mcp-endpoint@1"
+INVOCATION_SCHEMA = "deep-qa/mcp-invocation@1"
+MODERN_REVISION = "2026-07-28"
+REQUIREMENTS = (MODERN_REVISION, "2025-11-25")
+ERA_CHOICES = ("auto", "legacy", "modern")
+UPSTREAM_CHOICES = ("auto", "legacy", "modern")
+LIST_METHODS = ("tools/list", "resources/list", "resources/templates/list", "prompts/list")
+INSPECTOR_METHODS = ("initialize",) + LIST_METHODS + ("tools/call", "resources/read", "prompts/get")
+INVENTORY_FILES = {"initialize": "initialize.json", "tools": "tools.json", "resources": "resources.json", "prompts": "prompts.json"}
+CAPABILITY_OF = {"tools/list": "tools", "resources/list": "resources", "resources/templates/list": "resources", "prompts/list": "prompts"}
+ITEMS_OF = {"tools/list": ("tools", "tools"), "resources/list": ("resources", "resources"), "resources/templates/list": ("resources", "resourceTemplates"),
+            "prompts/list": ("prompts", "prompts")}       # method -> (inventory file, the key of the items in the Inspector's result and in the file)
+# The value flags of the Inspector whose value is data of the call, never recorded in a call file.
+VALUE_FLAGS = frozenset(("--server-url", "--tool-args-json", "--tool-arg", "--prompt-args", "--uri", "--cursor", "--header", "--metadata", "--tool-metadata"))
+
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}", re.ASCII)
+_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:/@-]{0,127}", re.ASCII)
+_SCENARIO_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,99}", re.ASCII)
+_CURSOR_RE = re.compile(r"[A-Za-z0-9_=.:+/-]{1,512}", re.ASCII)
+_PROMPT_ARG_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}=[^\s;|&<>$`()]{0,512}")
+_URI_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]{0,30}:[^\s;|&<>$`()\"'\\]{0,1000}")
+_CONTAINER_RE = re.compile(r"qa-(%s)-(mcp|fwd)" % paths.RUN_ID_RE.pattern.strip("^$"), re.ASCII)
+_BRIEF_RE = re.compile(r"\s+")
+_MISSPELLED = "was passed to the server; did you mean"
+
+
+# ---------------------------------------------------------------- the pure builders
+
+def era_of(protocol_version: str) -> str:
+    """`modern` for the revision `2026-07-28` (no `initialize` handshake, per-request `_meta`), `legacy` for every other dated revision. ValueError for anything that is not a date."""
+    if not isinstance(protocol_version, str) or _DATE_RE.fullmatch(protocol_version) is None:
+        raise ValueError("a protocol version is a date such as 2025-11-25")
+    return "modern" if protocol_version == MODERN_REVISION else "legacy"
+
+
+def _check_text(value: object, pattern: "re.Pattern[str]", what: str) -> str:
+    if not isinstance(value, str) or pattern.fullmatch(value) is None:
+        raise ValueError("%s has characters the Inspector command line cannot carry" % what)
+    return value
+
+
+def inspector_argv(url: str, method: str, *, era: str, tool: Optional[str] = None, args_json: Optional[str] = None, strict: bool = False,
+                   cursor: Optional[str] = None, uri: Optional[str] = None, prompt: Optional[str] = None, prompt_args: Sequence[str] = ()) -> List[str]:
+    """The words after the Inspector's program: `--cli --transport http --server-url URL --method M --protocol-era E --format json --connect-timeout 15000`, then the method's own flags
+    (`--tool-name`, `--tool-args-json`, `--uri`, `--prompt-name` and `--prompt-args`, `--cursor`, `--strict`). `--cli` is first: the launcher's default is the web interface, and the guard
+    reads the command as the CLI only then. ValueError for a method the plugin does not drive, an era that is not `auto`, `legacy` or `modern`, a URL that is not a plain http(s) URL and
+    a value the command line cannot carry (the guard reads `; | & < > $` and a few more as a second command)."""
+    if method not in INSPECTOR_METHODS:
+        raise ValueError("the Inspector method is one of %s" % ", ".join(INSPECTOR_METHODS))
+    if era not in ERA_CHOICES:
+        raise ValueError("the era is one of %s" % ", ".join(ERA_CHOICES))
+    cmdkit.split_url(url, "the server URL")
+    words = ["--cli", "--transport", "http", "--server-url", url, "--method", method, "--protocol-era", era, "--format", "json", "--connect-timeout", str(CONNECT_TIMEOUT_MS)]
+    if tool is not None:
+        words += ["--tool-name", _check_text(tool, _TOOL_NAME_RE, "the tool name")]
+    if args_json is not None:
+        if not isinstance(args_json, str) or len(args_json) > MAX_ARGS_JSON or re.search(r"[;|&<>$`()\n\r]", args_json):
+            raise ValueError("the tool arguments are a JSON text of at most %d characters without `; | & < > $ ( )` or a backtick or a line break" % MAX_ARGS_JSON)
+        try:
+            if not isinstance(json.loads(args_json), dict):
+                raise ValueError
+        except ValueError:
+            raise ValueError("the tool arguments are a JSON object") from None
+        words += ["--tool-args-json", args_json]
+    if uri is not None:
+        words += ["--uri", _check_text(uri, _URI_RE, "the resource URI")]
+    if prompt is not None:
+        words += ["--prompt-name", _check_text(prompt, _TOOL_NAME_RE, "the prompt name")]
+    if prompt_args:
+        words += ["--prompt-args"] + [_check_text(item, _PROMPT_ARG_RE, "a prompt argument") for item in prompt_args]
+    if cursor is not None:
+        words += ["--cursor", _check_text(cursor, _CURSOR_RE, "the cursor")]
+    if strict:
+        words.append("--strict")
+    return words
+
+
+def inspector_env(scratch: str) -> Dict[str, str]:
+    """The Inspector's environment, all inside `scratch` (the container's memory folder): the secret store is `memory` (without it a host with no keychain keeps a plaintext
+    `secrets.json`), the storage folder and the OAuth state file are set (an inherited `MCP_INSPECTOR_OAUTH_STATE_PATH` is read first and would defeat the storage folder), tokens are
+    never persisted, no browser is ever opened, `HOME` is the scratch folder and telemetry switches that exist are off. Seven names."""
+    folder = cmdkit.container_path(scratch, "the Inspector's scratch folder")
+    return {"MCP_INSPECTOR_SECRET_STORE": "memory", "MCP_STORAGE_DIR": folder + "/storage", "MCP_INSPECTOR_OAUTH_STATE_PATH": folder + "/oauth-state.json",
+            "MCP_INSPECTOR_PERSIST_TOKENS": "none", "MCP_AUTO_OPEN_ENABLED": "false", "HOME": folder, "DO_NOT_TRACK": "1"}
+
+
+def split_env(env: Mapping[str, str]) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """`(fixed, by_name)` for `provision.node_argv`: `HOME` and `DO_NOT_TRACK` are set by the runner and dropped; a name with a secret-like part (`MCP_INSPECTOR_SECRET_STORE` holds `SECRET`) cannot
+    be a fixed value of the runner, so it goes by NAME and its value reaches the container through the environment of the guard child; every other name is a fixed `-e NAME=VALUE`."""
+    fixed: Dict[str, str] = {}
+    named: Dict[str, str] = {}
+    for key, value in env.items():
+        if key in provision._PROTECTED_ENV:
+            continue
+        (named if provision._SECRET_NAME_PARTS & set(key.split("_")) else fixed)[key] = value
+    return fixed, named
+
+
+_ENVELOPE_ERA = re.compile(r"-32022|unsupported[ _-]?protocol[ _-]?version|server/discover", re.I)
+
+
+def envelope(stderr: str) -> Optional[Dict[str, Any]]:
+    """The one-line `ErrorEnvelope` JSON of the Inspector's stderr: its LAST non-empty line, or None when that line is not a JSON object."""
+    lines = [line for line in (stderr or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        found = loads_bounded(lines[-1].strip(), 8)
+    except ValueError:
+        return None
+    return found if isinstance(found, dict) else None
+
+
+_EXIT_NAMES = {0: "ok", 1: "error", 2: "no_app", 3: "auth", 4: "unreachable", 5: "tool_error", 6: "strict", 7: "verdict", 8: "verdict", 9: "verdict", 10: "verdict",
+               11: "rate_limited", 12: "guard_refused", 13: "nothing_to_verify", 14: "stdio_down"}
+
+
+def classify_exit(code: int, stderr: str) -> str:
+    """What an Inspector exit code means (TOOLS5 3.2): 0 `ok`, 1 `error` (usage or unexpected), 2 `no_app`, 3 `auth`, 4 `unreachable`, 5 `tool_error` (`isError` or a JSON-RPC error), 6 `strict`,
+    7 to 10 `verdict`, 11 `rate_limited`, 12 `guard_refused` (the Inspector's OAuth destination guard), 13 `nothing_to_verify`, 14 `stdio_down`; anything else `unknown`. Two things read the stderr
+    first: a misspelled Inspector flag is forwarded to the server, the Inspector warns and exits 0 (`misspelled_flag`, a failure of the step), and an error envelope that says the
+    protocol version is not supported (`-32022`, a failed `server/discover`) on a non-zero exit is `era_mismatch`: the wrong era was asked for (the hint is `--era`)."""
+    text = stderr or ""
+    if _MISSPELLED in text:
+        return "misspelled_flag"
+    if code != 0:
+        found = envelope(text)
+        shown = json.dumps(found) if found is not None else ""
+        if found is not None and (_ENVELOPE_ERA.search(shown) and code in (1, 4, 5)):
+            return "era_mismatch"
+    return _EXIT_NAMES.get(code, "unknown") if isinstance(code, int) else "unknown"
+
+
+def conformance_argv(url: str, requirements: str, scenario: Optional[str] = None) -> List[str]:
+    """The words after the conformance program: `server --url URL --requirements REV [--scenario S]`. The wire follows the requirement set (a dated revision up to 2025-11-25 is the
+    stateful lifecycle, 2026-07-28 the stateless one), so one run says nothing about the other. ValueError for a revision that is not one of `REQUIREMENTS`."""
+    if requirements not in REQUIREMENTS:
+        raise ValueError("--requirements is one of %s" % ", ".join(REQUIREMENTS))
+    cmdkit.split_url(url, "the server URL")
+    words = ["server", "--url", url, "--requirements", requirements]
+    if scenario is not None:
+        words += ["--scenario", _check_text(scenario, _SCENARIO_RE, "the scenario")]
+    return words
+
+
+def bridge_command(launch: "target_run.Launch", lock: dict, *, upstream: str = "auto") -> List[str]:
+    """The command the bridge container runs: the pinned node, `mcp-proxy` bound to the loopback of its own namespace on `BRIDGE_PORT` as Streamable HTTP, speaking `upstream` to the target
+    (`auto` probes `server/discover` first), then `--` and the target's own `run` words."""
+    if upstream not in UPSTREAM_CHOICES:
+        raise ValueError("--upstream is one of %s" % ", ".join(UPSTREAM_CHOICES))
+    if not launch.run:
+        raise ValueError("a stdio server has a run")
+    node = "%s/%s/bin/%s" % (provision.OPT_DIR, provision.NODE_RUNTIME, provision.NODE_RUNTIME)
+    script = "%s/%s/%s" % (provision.OPT_DIR, PROXY, provision.node_script(PROXY, lock))
+    return [node, script, "--host", sandbox.LOOPBACK, "--port", str(BRIDGE_PORT), "--server", "stream", "--upstreamProtocol", upstream, "--", *launch.run]
+
+
+def bridge_url() -> str:
+    return "http://%s:%d%s" % (sandbox.LOOPBACK, BRIDGE_PORT, BRIDGE_PATH)
+
+
+def redact_argv(words: Sequence[str]) -> List[str]:
+    """The Inspector's words without the values of data flags (`VALUE_FLAGS`): the call file records which flags a call used, never their values."""
+    shown: List[str] = []
+    hide = False
+    for word in words:
+        word = str(word)
+        if word.startswith("--"):
+            name, equals, _value = word.partition("=")
+            hide = name in VALUE_FLAGS and not equals
+            shown.append(name + "=<value>" if name in VALUE_FLAGS and equals else name)
+        elif hide:
+            shown.append("<value>")
+        else:
+            shown.append(word)
+    return [plain_text(w, 200) for w in shown]
+
+
+# ---------------------------------------------------------------- the endpoint of a run
+
+@dataclass(frozen=True)
+class Endpoint:
+    url: str
+    transport: str
+    container: str
+    target: Optional[str] = None          # `mcp:NAME`, the scope target `up` was started for: the later commands default to it
+
+    @property
+    def netns(self) -> str:
+        return "container:" + self.container
+
+
+def endpoint_path(run_dir: Path) -> Path:
+    return Path(run_dir) / SURFACE / "endpoint.json"
+
+
+def read_endpoint(run_dir: Path, run_id: str) -> Endpoint:
+    """The endpoint `up` wrote; Stop 4 when there is none (the server is not up), Stop 5 when the file is not what `up` writes."""
+    path = endpoint_path(run_dir)
+    try:
+        document = importkit.read_json(path, base=Path(run_dir))
+    except importkit.Skip:
+        if not path.exists():
+            raise Stop(4, "the server is not up: run mcp_cmd.py up first")
+        raise Stop(5, "endpoint.json is not readable")
+    if not isinstance(document, dict) or document.get("transport") not in ("stdio", "http") or not isinstance(document.get("url"), str):
+        raise Stop(5, "endpoint.json is damaged: run mcp_cmd.py down and up again")
+    found = _CONTAINER_RE.fullmatch(document.get("container") if isinstance(document.get("container"), str) else "")
+    if found is None or found.group(1) != run_id:
+        raise Stop(5, "endpoint.json names a container that is not this run's: run mcp_cmd.py down and up again")
+    try:
+        cmdkit.split_url(document["url"], "the endpoint")
+    except ValueError:
+        raise Stop(5, "endpoint.json holds a URL the tools cannot be given")
+    target = document.get("target")
+    return Endpoint(document["url"], document["transport"], document["container"], target if isinstance(target, str) and target.startswith("mcp:") else None)
+
+
+def write_endpoint(run_dir: Path, endpoint: Endpoint) -> None:
+    folder = Path(run_dir) / SURFACE
+    folder.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(endpoint_path(run_dir), {"schema": ENDPOINT_SCHEMA, "url": endpoint.url, "transport": endpoint.transport, "container": endpoint.container,
+                                                   "target": endpoint.target})
+
+
+# ---------------------------------------------------------------- one prepared run
+
+@dataclass
+class Ctx:
+    """What every command of one run shares: the paths, the scope's launch spec, the lock, and where the Node tools go."""
+    root: Path
+    run_id: str
+    run_dir: Path
+    launch: "target_run.Launch"
+    lock: dict
+    environ: Mapping[str, str]
+    flow: Optional[str] = None
+    dry: bool = False
+    endpoint: Optional[Endpoint] = None
+
+    @property
+    def target(self) -> str:
+        return "mcp:%s" % self.launch.name
+
+    @property
+    def surface_dir(self) -> Path:
+        return self.run_dir / SURFACE
+
+
+def _prepare(args: argparse.Namespace, root: Path, environ: Mapping[str, str], *, need_endpoint: bool = True) -> Ctx:
+    run_dir = cmdkit.need_run(root, args.run)
+    lock = cmdkit.lock_or_stop()
+    scope = cmdkit.need_scope(root)
+    value = getattr(args, "target", None)
+    if value is not None and not (isinstance(value, str) and value.startswith("mcp:")):
+        raise Stop(2, "--target is mcp:NAME, the name of an mcp target of the confirmed scope")
+    endpoint = read_endpoint(run_dir, args.run) if need_endpoint else None
+    ctx = Ctx(root, args.run, run_dir, _launch(scope, value or (endpoint.target if endpoint else None), root), lock, environ, cmdkit.flow_arg(getattr(args, "flow", None)),
+              bool(getattr(args, "dry_run", False)))
+    ctx.endpoint = endpoint
+    return ctx
+
+
+def _launch(scope: Any, target: Optional[str], root: Path) -> "target_run.Launch":
+    """The launch spec of the `mcp` target: the one `--target` names; without `--target` (the later commands) the only `mcp` target of the confirmed scope."""
+    if target is None:
+        names = sorted({t.match for t in getattr(scope, "targets", ()) if t.kind == "mcp"})
+        if len(names) != 1:
+            raise Stop(2, "name the target with --target mcp:NAME (the confirmed scope has %d mcp targets)" % len(names))
+        target = "mcp:" + names[0]
+    try:
+        launch = target_run.launch_of(scope, target, root=root)
+    except target_run.Refused as exc:
+        raise Stop(4, plain_text(str(exc), 300))
+    if launch.transport is None:
+        raise Stop(2, "%s is not an mcp target" % plain_text(target, 80))
+    return launch
+
+
+def _image_missing(ctx: Ctx, tool: str) -> None:
+    if not image_present(ctx.root, tool, ctx.lock, ctx.environ, RUNNER):
+        raise Stop(4, "the %s image is missing: run provision.py install --tool %s (the human must agree)" % (tool, tool))
+
+
+def _mounts_for(ctx: Ctx, wanted: Sequence[str]) -> List[Mount]:
+    try:
+        return provision.node_mounts(ctx.lock, ctx.environ, list(wanted))
+    except provision.NotInstalled as exc:
+        raise Stop(4, "%s (run provision.py install --tool NAME for the pinned node and %s; the human must agree)" % (plain_text(str(exc), 200), ", ".join(wanted)))
+    except (provision.IntegrityError, ValueError) as exc:
+        raise Stop(5, "the pinned tools are not usable: %s" % plain_text(str(exc), 200))
+
+
+def _guard_env(ctx: Ctx, extra: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    env = scanrun.guard_env(ctx.environ)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _show(argv: Sequence[str]) -> None:
+    sys.stdout.write(json.dumps(list(argv)) + "\n")
+
+
+def _run_guarded(ctx: Ctx, cls: str, command: Sequence[str], timeout: float, env: Mapping[str, str]) -> Tuple[int, str, str, float]:
+    """The guard command for `command` at class `cls` on the `mcp` surface, run through the patchable runner: `(exit, stdout, stderr, seconds)`."""
+    guard = guarded(ctx.root, ctx.target, cls, ctx.run_id, SURFACE, timeout, command, ctx.flow)
+    began = time.monotonic()
+    code, out, err = RUNNER(guard, env=dict(env), cwd=str(ctx.root), timeout=timeout)
+    return code, out or "", err or "", round(time.monotonic() - began, 3)
+
+
+def _guard_stop(code: int, err: str, what: str) -> Stop:
+    """The Stop for a guard answer (124 to 127 are the guard's own)."""
+    tail = mask_text(_BRIEF_RE.sub(" ", termtext.visible(err)).strip()[-300:])
+    if code == 125:
+        return Stop(125, "%s did not run (exit 125): the guard refused it: %s" % (what, tail))
+    if code == 124:
+        return Stop(124, "%s timed out" % what)
+    return Stop(code, "the guard did not run %s (exit %d): %s" % (what, code, tail))
+
+
+# ---------------------------------------------------------------- the Inspector
+
+@dataclass
+class Call:
+    """One Inspector call as its call file keeps it."""
+    n: int
+    method: str
+    era: str
+    cls: str
+    exit: int
+    status: str
+    result: Any
+    stderr: str
+    counts: Dict[str, int]
+    hidden: Dict[str, int]
+    seconds: float
+    argv: List[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "ok"
+
+    def payload(self) -> Any:
+        """The `result` of the Inspector's envelope (`{"result": ...}`), or the whole output when it has none."""
+        if isinstance(self.result, dict) and "result" in self.result:
+            return self.result["result"]
+        return self.result
+
+
+def calls_dir(run_dir: Path) -> Path:
+    return Path(run_dir) / SURFACE / "calls"
+
+
+def _next_call_file(folder: Path) -> Tuple[int, Path]:
+    """The next free `calls/<n>.json`, reserved with O_EXCL (so two writers never share a number)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    taken = [int(p.stem) for p in folder.iterdir() if re.fullmatch(r"\d{1,9}\.json", p.name)]
+    n = max(taken, default=0) + 1
+    while True:
+        path = folder / ("%d.json" % n)
+        try:
+            os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644))
+            return n, path
+        except FileExistsError:
+            n += 1
+
+
+def _walk_strings(value: Any, budget: List[int]) -> List[str]:
+    found: List[str] = []
+    stack = [value]
+    while stack and budget[0] > 0:
+        item = stack.pop()
+        budget[0] -= 1
+        if isinstance(item, str):
+            found.append(item)
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                if isinstance(key, str):
+                    found.append(key)
+                stack.append(child)
+    return found
+
+
+def hidden_counts(parsed: Any, *extra: str) -> Dict[str, int]:
+    """What the sanitizer found in the strings of a parsed result (and in `extra` texts): the non-zero counts of `termtext.COUNT_KEYS`. They are evidence that a server sends terminal-active
+    or hidden characters; the characters themselves are never stored."""
+    total: Dict[str, int] = {}
+    for text in _walk_strings(parsed, [importkit.MAX_TREE_NODES]) + list(extra):
+        for key, count in termtext.clean(text).counts.items():
+            if count:
+                total[key] = total.get(key, 0) + count
+    return total
+
+
+def _counts_of(method: str, payload: Any) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    if isinstance(payload, dict):
+        for key in ("tools", "resources", "resourceTemplates", "prompts", "content", "messages"):
+            if isinstance(payload.get(key), list):
+                counts[key] = len(payload[key])
+        if "isError" in payload:
+            counts["isError"] = 1 if payload["isError"] is True else 0
+    return counts
+
+
+def _stderr_text(err: str) -> str:
+    shown = termtext.clean(err[-8192:], tokens=True).text
+    return secrets_scrub.scrub(shown)[-EXCERPT_CHARS:]
+
+
+def run_inspector(ctx: Ctx, words: Sequence[str], *, era: str, method: str) -> Call:
+    """One guarded Inspector call: the command is `provision.node_argv` of the pinned Inspector in the endpoint's network namespace, judged by the real reader (`tools.inspector_class`), run
+    through `qa_guard.py run`, its raw bytes put in quarantine, its output parsed and sanitized on the PARSED form, and a call file written. Stop for a guard refusal and for a tool
+    that is not installed; everything else is in the returned `Call` (its `status` is `classify_exit`)."""
+    assert ctx.endpoint is not None
+    fixed, named = split_env(inspector_env(provision.NODE_HOME))
+    cls = tools.inspector_class(words)
+    try:
+        command = provision.node_argv(INSPECTOR, list(words), lock=ctx.lock, environ=ctx.environ, network=ctx.endpoint.netns,
+                                      name=provision.node_name(ctx.run_id, INSPECTOR), env=fixed, env_names=sorted(named))
+    except provision.NotInstalled as exc:
+        raise Stop(4, "%s (run provision.py install --tool %s; the human must agree)" % (plain_text(str(exc), 200), INSPECTOR))
+    code, out, err, seconds = _run_guarded(ctx, cls, command, INSPECTOR_TIMEOUT, _guard_env(ctx, named))
+    if code in GUARD_CODES:
+        if code == 124:                                      # timed out: the Inspector's container may still stand
+            sandbox.remove_tool_containers(ctx.root, ctx.run_id, RUNNER, tool="node-" + INSPECTOR)
+        raise _guard_stop(code, err, "the Inspector")
+    n, path = _next_call_file(calls_dir(ctx.run_dir))
+    quarantine = ctx.surface_dir / "quarantine"
+    termtext.quarantine(quarantine, "call-%d.stdout" % n, out.encode("utf-8", "surrogatepass"))
+    termtext.quarantine(quarantine, "call-%d.stderr" % n, err.encode("utf-8", "surrogatepass"))
+    status = classify_exit(code, err)
+    parsed: Any = None
+    if out.strip() and len(out) <= MAX_STDOUT_BYTES:
+        try:
+            parsed = loads_bounded(out, importkit.JSON_DEPTH)
+        except ValueError:
+            parsed = None
+    hidden = hidden_counts(parsed, err) if parsed is not None else hidden_counts(None, out, err)
+    if parsed is not None:
+        result: Any = importkit.mask_parsed(parsed, ctx.root)
+    elif out.strip():
+        result = {"unparsed": importkit.clip(out, EXCERPT_CHARS)}                  # not JSON: a short cleaned and masked excerpt, never the bytes
+    else:
+        result = None
+    call = Call(n, method, era, cls, code, status, result, _stderr_text(err), {}, hidden, seconds, redact_argv(words))
+    call.counts = _counts_of(method, call.payload())
+    write_json_atomic(path, {"schema": CALL_SCHEMA, "n": n, "method": method, "era": era, "class": cls, "target": ctx.target, "transport": ctx.endpoint.transport,
+                             "argv": call.argv, "exit": code, "status": status, "result": result, "stderr": call.stderr, "counts": call.counts, "hidden": hidden,
+                             "seconds": seconds})
+    return call
+
+
+def _initialize(ctx: Ctx, era: str, retries: int) -> Call:
+    """`initialize` with `era` (`auto` by default); a server that is not answering yet (the bridge starts listening a moment after its container does) is asked again."""
+    assert ctx.endpoint is not None
+    call = run_inspector(ctx, inspector_argv(ctx.endpoint.url, "initialize", era=era), era=era, method="initialize")
+    attempt = 1
+    while call.status in ("unreachable", "stdio_down") and attempt < retries:
+        SLEEP(1.0)
+        call = run_inspector(ctx, inspector_argv(ctx.endpoint.url, "initialize", era=era), era=era, method="initialize")
+        attempt += 1
+    return call
+
+
+def inventory_dir(run_dir: Path) -> Path:
+    return Path(run_dir) / SURFACE / "inventory"
+
+
+def read_found_era(run_dir: Path) -> Optional[Dict[str, str]]:
+    """`{era, protocol_version}` of `inventory/initialize.json` when an inventory ran; None otherwise (or when the file is not readable)."""
+    try:
+        document = importkit.read_json(inventory_dir(run_dir) / INVENTORY_FILES["initialize"], base=Path(run_dir))
+    except importkit.Skip:
+        return None
+    if isinstance(document, dict) and document.get("era") in ("legacy", "modern") and isinstance(document.get("protocol_version"), str):
+        return {"era": document["era"], "protocol_version": document["protocol_version"]}
+    return None
+
+
+def _write_inventory(ctx: Ctx, kind: str, document: Mapping[str, Any]) -> None:
+    folder = inventory_dir(ctx.run_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(folder / INVENTORY_FILES[kind], {"schema": INVENTORY_SCHEMA, "kind": kind, **document})
+
+
+def _list_all(ctx: Ctx, method: str, era: str) -> Tuple[Dict[str, List[Any]], int, Optional[Call], bool]:
+    """Every page of one list method: `({key: items}, pages, the failing call or None, complete)`; `nextCursor` is followed up to `MAX_PAGES`."""
+    assert ctx.endpoint is not None
+    _file, key = ITEMS_OF[method]
+    items: List[Any] = []
+    cursor: Optional[str] = None
+    seen: set = set()
+    pages = 0
+    while pages < MAX_PAGES:
+        call = run_inspector(ctx, inspector_argv(ctx.endpoint.url, method, era=era, cursor=cursor), era=era, method=method)
+        if not call.ok:
+            return {key: items}, pages, call, False
+        pages += 1
+        payload = call.payload()
+        if isinstance(payload, dict) and isinstance(payload.get(key), list):
+            items += payload[key]
+        cursor = payload.get("nextCursor") if isinstance(payload, dict) else None
+        if not isinstance(cursor, str) or not cursor or cursor in seen or _CURSOR_RE.fullmatch(cursor) is None:
+            return {key: items}, pages, None, True
+        seen.add(cursor)
+    return {key: items}, pages, None, False
+
+
+FATAL = ("unreachable", "stdio_down", "auth", "rate_limited", "misspelled_flag", "era_mismatch", "error", "unknown", "guard_refused")
+
+
+def _hint(status: str, era: str) -> str:
+    return {"era_mismatch": "the server does not speak the era asked for (%s): run the inventory with --era auto, or --era %s" % (era, "legacy" if era == "modern" else "modern"),
+            "unreachable": "the server is not answering on the bridge: check `up`, and mcp_cmd.py down then up again",
+            "stdio_down": "the stdio server never came up or exited early: read the container's log",
+            "auth": "the server wants authentication, which the plugin does not pass yet",
+            "rate_limited": "the server answered 429: wait, then run again",
+            "misspelled_flag": "the Inspector was given a flag it does not know (the command is wrong, not the server)"}.get(status, "see the call file")
+
+
+def cmd_inventory(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    ctx = _prepare(args, root, environ)
+    assert ctx.endpoint is not None
+    era = args.era
+    if ctx.dry:
+        listed = era if era != "auto" else "legacy"
+        for method in ("initialize",) + LIST_METHODS:
+            words = inspector_argv(ctx.endpoint.url, method, era=era if method == "initialize" else listed)
+            _show(guarded(root, ctx.target, "observe", ctx.run_id, SURFACE, INSPECTOR_TIMEOUT, _node_command(ctx, words), ctx.flow))
+        warn("a dry run shows the list calls with the era %s; the real run pins the era `initialize` finds" % listed)
+        return 0
+    started = time.monotonic()
+    first = _initialize(ctx, era, CONNECT_RETRIES)
+    summary: Dict[str, Any] = {"tool": INSPECTOR, "calls": 1, "failed": []}
+    if not first.ok:
+        return _inventory_failed(ctx, first, era, started, summary)
+    payload = first.payload() if isinstance(first.payload(), dict) else {}
+    version = payload.get("protocolVersion")
+    try:
+        found = era_of(version)  # type: ignore[arg-type]
+    except ValueError:
+        first.status = "error"
+        return _inventory_failed(ctx, first, era, started, {**summary, "reason": "the server answered no protocolVersion"})
+    initialize = {"era": found, "asked_era": era, "protocol_version": version, "spec_revision": version, "server_info": payload.get("serverInfo"),
+                  "capabilities": payload.get("capabilities"), "instructions": payload.get("instructions"), "call": first.n}
+    _write_inventory(ctx, "initialize", initialize)
+    capabilities = payload.get("capabilities")
+    results: Dict[str, Dict[str, Any]] = {kind: {} for kind in ("tools", "resources", "prompts")}
+    pages: Dict[str, Dict[str, int]] = {kind: {} for kind in results}
+    skipped: Dict[str, str] = {}
+    failures: List[Dict[str, Any]] = []
+    for method in LIST_METHODS:
+        kind, key = ITEMS_OF[method]
+        if isinstance(capabilities, dict) and CAPABILITY_OF[method] not in capabilities:
+            skipped[method] = "the server does not declare the %s capability" % CAPABILITY_OF[method]
+            results[kind].setdefault(key, [])
+            continue
+        listed, count, bad, complete = _list_all(ctx, method, found)
+        summary["calls"] += count + (1 if bad is not None else 0)
+        results[kind].update(listed)
+        pages[kind][key] = count
+        if bad is not None:
+            failures.append({"method": method, "status": bad.status, "exit": bad.exit, "call": bad.n})
+            if bad.status in FATAL:
+                break
+        elif not complete:
+            failures.append({"method": method, "status": "incomplete", "exit": 0, "call": None})
+    for kind in ("tools", "resources", "prompts"):
+        _write_inventory(ctx, kind, {"era": found, "protocol_version": version, **results[kind], "pages": pages[kind],
+                                     "skipped": {m: why for m, why in skipped.items() if ITEMS_OF[m][0] == kind}, "failures": [f for f in failures if ITEMS_OF[f["method"]][0] == kind]})
+    fatal = [f for f in failures if f["status"] in FATAL]
+    seconds = round(time.monotonic() - started, 3)
+    note = {"scanner": INSPECTOR, "status": "failed" if fatal else "ran", "exit": fatal[0]["exit"] if fatal else 0, "results": summary["calls"], "seconds": seconds}
+    if fatal:
+        note["error"] = "%s on %s: %s" % (fatal[0]["status"], fatal[0]["method"], _hint(fatal[0]["status"], found))
+    cmdkit.ledger_note(root, ctx.run_id, note, surface=SURFACE)
+    counts = {kind: sum(len(v) for v in results[kind].values() if isinstance(v, list)) for kind in results}
+    sys.stdout.write(json.dumps({"tool": INSPECTOR, "out": str(inventory_dir(ctx.run_dir)), "era": found, "protocol_version": version, "calls": summary["calls"], "counts": counts,
+                                 "skipped": skipped, "failures": failures, "status": note["status"]}) + "\n")
+    return 4 if fatal else 0
+
+
+def _node_command(ctx: Ctx, words: Sequence[str]) -> List[str]:
+    assert ctx.endpoint is not None
+    fixed, named = split_env(inspector_env(provision.NODE_HOME))
+    return provision.node_argv(INSPECTOR, list(words), lock=ctx.lock, environ=ctx.environ, network=ctx.endpoint.netns, name=provision.node_name(ctx.run_id, INSPECTOR),
+                               env=fixed, env_names=sorted(named))
+
+
+def _inventory_failed(ctx: Ctx, call: Call, era: str, started: float, summary: Mapping[str, Any]) -> int:
+    """The inventory could not start: a failed run with a hint, no candidate (a first call that cannot be answered is not a defect of the server)."""
+    hint = _hint(call.status, era)
+    note = {"scanner": INSPECTOR, "status": "failed", "exit": call.exit, "results": 0, "seconds": round(time.monotonic() - started, 3),
+            "error": "%s: %s" % (call.status, hint)}
+    cmdkit.ledger_note(ctx.root, ctx.run_id, note, surface=SURFACE)
+    sys.stdout.write(json.dumps({"tool": INSPECTOR, "status": "failed", "result": call.status, "exit": call.exit, "hint": hint, "call": call.n,
+                                 **{k: v for k, v in summary.items() if k == "reason"}}) + "\n")
+    warn("%s: %s" % (call.status, hint))
+    return 4
+
+
+def cmd_call(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    ctx = _prepare(args, root, environ)
+    assert ctx.endpoint is not None
+    era = args.era
+    if era is None:
+        known = read_found_era(ctx.run_dir)
+        era = known["era"] if known else "auto"
+    prompt_args = args.prompt_arg or ()
+    words = inspector_argv(ctx.endpoint.url, args.method, era=era, tool=args.tool_name, args_json=args.args_json, cursor=args.cursor, uri=args.uri, prompt=args.prompt_name,
+                           prompt_args=prompt_args)
+    if ctx.dry:
+        _show(guarded(root, ctx.target, tools.inspector_class(words), ctx.run_id, SURFACE, INSPECTOR_TIMEOUT, _node_command(ctx, words), ctx.flow))
+        return 0
+    call = run_inspector(ctx, words, era=era, method=args.method)
+    sys.stdout.write(json.dumps({"tool": INSPECTOR, "call": call.n, "file": str(calls_dir(ctx.run_dir) / ("%d.json" % call.n)), "method": args.method, "class": call.cls,
+                                 "exit": call.exit, "status": call.status, "counts": call.counts, "hidden": call.hidden}) + "\n")
+    return 0
+
+
+# ---------------------------------------------------------------- the bridge
+
+UNSUPPORTED = ("the image of %s cannot run the pinned Node, so it cannot be bridged: it has no glibc loader (a musl image such as Alpine is unsupported). Serve the server over HTTP "
+               "from a Compose service of the sandbox and name it in the scope with `transport: http`")
+
+
+def _http_url(ctx: Ctx, scope: Any) -> Tuple[str, "scanrun.Route"]:
+    """The URL of an `http` MCP server of the run's sandbox and the route to it (`scanrun.choose_route`): the loopback port `env.json` publishes for the service, through the forwarder."""
+    launch = ctx.launch
+    try:
+        env = sandbox.load_env(ctx.root, ctx.run_id)
+    except sandbox.SandboxError as exc:
+        raise Stop(5 if exc.code == 5 else 4, "the run has no usable sandbox for %s: %s" % (plain_text(launch.name, 64), plain_text(str(exc), 160)))
+    services = env.get("services")
+    host_port = services.get(launch.service, {}).get(str(launch.port)) if isinstance(services, dict) and isinstance(services.get(launch.service), dict) else None
+    if env.get("stopped_at") or isinstance(host_port, bool) or not isinstance(host_port, int):
+        raise Stop(4, "the run's sandbox publishes no port %s of the service %s (sandbox.py up, then sandbox.py ports)" % (launch.port, plain_text(str(launch.service), 64)))
+    base = "http://%s:%d" % (sandbox.LOOPBACK, host_port)
+    judge = scanrun.judge_for(ctx.root, ctx.run_id, ctx.flow)
+    return base + (launch.path or BRIDGE_PATH), scanrun.choose_route(ctx.root, ctx.run_id, scope, [base + "/"], "observe", judge)
+
+
+def _target_scratch(ctx: Ctx) -> Path:
+    """`runs/<run>/mcp/target/`: the one place the target may write (read-write at /scratch). Never `runs/<run>/mcp` itself, and nothing of the plugin's own lives in it."""
+    folder = ctx.surface_dir / "target"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _bridge_argv(ctx: Ctx, command: Sequence[str], image: Optional[str], detach: bool, mounts: Sequence[Mount]) -> List[str]:
+    try:
+        return target_run.argv(ctx.launch, [], root=ctx.root, run_id=ctx.run_id, lock=ctx.lock, name=target_run.name(ctx.run_id, TARGET_ROLE), network="none", tool_mounts=mounts,
+                               command=list(command), scratch=_target_scratch(ctx), image=image, detach=detach, environ=ctx.environ)
+    except ValueError as exc:
+        raise Stop(4, "the target cannot be started: %s" % plain_text(str(exc), 300))
+
+
+def _brief(text: str) -> str:
+    return mask_text(_BRIEF_RE.sub(" ", termtext.visible(text)).strip()[:300])
+
+
+def cmd_up(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    ctx = _prepare(args, root, environ, need_endpoint=False)
+    launch = ctx.launch
+    if launch.http:
+        url, route = _http_url(ctx, cmdkit.need_scope(root))
+        container = route.network.split(":", 1)[1]
+        if not ctx.dry:
+            write_endpoint(ctx.run_dir, Endpoint(url, "http", container, ctx.target))
+        sys.stdout.write(json.dumps({"tool": "bridge", "url": url, "transport": "http", "container": container, "started": False}) + "\n")
+        return 0
+    mounts = _mounts_for(ctx, [PROXY])
+    known = read_found_era(ctx.run_dir)
+    upstream = args.upstream or (known["era"] if known else "auto")
+    image: Optional[str] = None
+    if launch.binary is None:
+        image = "sha256:" + "0" * 64 if ctx.dry else _service_image(ctx)
+    node = "%s/%s/bin/%s" % (provision.OPT_DIR, provision.NODE_RUNTIME, provision.NODE_RUNTIME)
+    probe = _bridge_argv(ctx, [node, "--version"], image, False, mounts)
+    bridge = _bridge_argv(ctx, bridge_command(launch, ctx.lock, upstream=upstream), image, True, mounts)
+    env = _guard_env(ctx)
+    probe_guard = guarded(root, ctx.target, "observe", ctx.run_id, SURFACE, PROBE_TIMEOUT, probe, ctx.flow)
+    start_guard = guarded(root, ctx.target, "mutate", ctx.run_id, SURFACE, START_TIMEOUT, bridge, ctx.flow)
+    if ctx.dry:
+        _show(probe_guard)
+        _show(start_guard)
+        return 0
+    _image_missing(ctx, provision.NODE_IMAGE)
+    code, _out, err = RUNNER(probe_guard, env=env, cwd=str(root), timeout=PROBE_TIMEOUT)
+    if code in (124, 125, 126, 127):                      # the guard's own answers; docker's own 125 to 127 arrive as 123
+        raise _guard_stop(code, err, "the bridge's glibc check")
+    if code != 0:
+        raise Stop(4, "%s (docker said: %s)" % (UNSUPPORTED % plain_text(launch.name, 64), _brief(err)))
+    code, out, err = RUNNER(start_guard, env=env, cwd=str(root), timeout=START_TIMEOUT)
+    if code in GUARD_CODES:
+        raise _guard_stop(code, err, "the bridge")
+    if code != 0:
+        reason = _brief(err)
+        if "already in use" in err:
+            reason = "a container of this name stands: run mcp_cmd.py down first"
+        raise Stop(4, "the bridge could not start: %s" % reason)
+    container = target_run.name(ctx.run_id, TARGET_ROLE)
+    _await_bridge(ctx, container)
+    write_endpoint(ctx.run_dir, Endpoint(bridge_url(), "stdio", container, ctx.target))
+    sys.stdout.write(json.dumps({"tool": "bridge", "url": bridge_url(), "transport": "stdio", "container": container, "started": True, "upstream": upstream}) + "\n")
+    return 0
+
+
+def _service_image(ctx: Ctx) -> str:
+    try:
+        return target_run.service_image(ctx.root, ctx.run_id, ctx.launch.service or "", runner=RUNNER)
+    except target_run.Refused as exc:
+        raise Stop(4, plain_text(str(exc), 300))
+
+
+def _await_bridge(ctx: Ctx, container: str) -> None:
+    """The container must still stand a moment after its start: a server that exits at once (a bad command, a missing file) is `unsupported` or failed, with its last log lines."""
+    for _ in range(BRIDGE_POLLS):
+        SLEEP(1.0)
+        code, out, _err = RUNNER(["docker", "inspect", "--format", "{{.State.Running}} {{.State.ExitCode}}", container], env=None, cwd=str(ctx.root), timeout=60.0)
+        state = (out or "").split()
+        if code != 0 or state[:1] != ["true"]:
+            _lcode, logs, lerr = RUNNER(["docker", "logs", "--tail", "20", container], env=None, cwd=str(ctx.root), timeout=60.0)
+            tail = _brief((logs or "") + "\n" + (lerr or ""))
+            raise Stop(4, "the bridge's container exited at once (%s): %s" % (state[1] if len(state) > 1 else "no state", tail or "no log"))
+
+
+def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    run_dir = cmdkit.need_run(root, args.run)
+    removed = target_run.cleanup(root, args.run, RUNNER)
+    try:
+        endpoint_path(run_dir).unlink()
+    except FileNotFoundError:
+        pass
+    sys.stdout.write(json.dumps({"tool": "bridge", "removed": removed}) + "\n")
+    return 0
+
+
+# ---------------------------------------------------------------- conformance
+
+def _checks_files(folder: Path) -> List[Path]:
+    found: List[Path] = []
+    results = folder / "results"
+    if not results.is_dir() or results.is_symlink():
+        return found
+    for entry in sorted(results.iterdir())[:2000]:
+        path = entry / "checks.json"
+        if entry.is_dir() and not entry.is_symlink() and path.is_file() and not path.is_symlink():
+            found.append(path)
+    return found
+
+
+def _count_checks(folder: Path) -> int:
+    total = 0
+    for path in _checks_files(folder):
+        document = importkit.read_json(path, base=folder)
+        if not isinstance(document, list):
+            raise ValueError("checks.json is not a list")
+        total += len(document)
+    return total
+
+
+def cmd_conformance(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
+    ctx = _prepare(args, root, environ)
+    assert ctx.endpoint is not None
+    run_dir = ctx.run_dir
+    requirements = args.requirements
+    words = conformance_argv(ctx.endpoint.url, requirements, args.scenario)
+    base = ctx.surface_dir / "conformance"
+    base.mkdir(parents=True, exist_ok=True)
+    number, folder = cmdkit.out_dir(base, create=not ctx.dry)
+    mount_source = base if ctx.dry else folder             # a dry run has no numbered folder: the mount is shown with its parent
+    mounts = [Mount(mount_source, "/out", "rw")]
+    try:
+        command = provision.node_argv(CONFORMANCE, words, lock=ctx.lock, environ=ctx.environ, network=ctx.endpoint.netns, name=provision.node_name(ctx.run_id, CONFORMANCE),
+                                      mounts=mounts, workdir="/out", root=root)
+    except provision.NotInstalled as exc:
+        raise Stop(4, "%s (run provision.py install --tool %s; the human must agree)" % (plain_text(str(exc), 200), CONFORMANCE))
+    except ValueError as exc:
+        raise Stop(2, plain_text(str(exc), 300))
+    guard = guarded(root, ctx.target, "active-scan", ctx.run_id, SURFACE, CONFORMANCE_TIMEOUT, command, ctx.flow)
+    if ctx.dry:
+        _show(guard)
+        return 0
+    known = read_found_era(run_dir)
+    if known is not None and era_of(requirements) != known["era"]:
+        warn("the inventory found the %s era (%s); a run under %s can only be scored if the server speaks both" % (known["era"], known["protocol_version"], requirements))
+    document = {"schema": INVOCATION_SCHEMA, "tool": CONFORMANCE, "requirements": requirements, "scenario": args.scenario, "era": era_of(requirements),
+                "transport": ctx.endpoint.transport, "bridged": ctx.endpoint.transport == "stdio"}
+    write_json_atomic(folder / "invocation.json", document)
+    _image_missing(ctx, provision.NODE_IMAGE)
+    tool_label = "node-" + CONFORMANCE
+    code: Optional[int] = None
+    try:
+        code, out, err, seconds = _run_guarded(ctx, "active-scan", command, CONFORMANCE_TIMEOUT, _guard_env(ctx))
+    finally:
+        if code is None or code == 124:                      # the runner raised, or the guard timed out: the suite's container may still stand
+            sandbox.remove_tool_containers(root, ctx.run_id, RUNNER, tool=tool_label)
+    write_json_atomic(folder / "invocation.json", document)
+    return scanrun.finish(root, ctx.run_id, tool=CONFORMANCE, label="the conformance suite", surface=SURFACE, folder=folder, code=code, out=out, err=err, seconds=seconds,
+                          ok_codes=(0, 1), count=lambda: _count_checks(folder), reported=lambda _folder, _log: bool(_checks_files(folder)),
+                          missing_text="the suite left no checks.json", timeout_note="the conformance suite timed out",
+                          summary_extra={"requirements": requirements, "run": number})
+
+
+# ---------------------------------------------------------------- the command line
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="mcp_cmd.py", allow_abbrev=False, description="The MCP server under test: bridge, inventory, calls and conformance, all through the guard.")
+    parser.add_argument("--root", help="project under test (default: the current directory)")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
+
+    def common_args(p: argparse.ArgumentParser, target: bool = False) -> None:
+        p.add_argument("--run", required=True)
+        if target:
+            p.add_argument("--target", required=True, metavar="mcp:NAME", help="the mcp target of the confirmed scope")
+        p.add_argument("--flow", help="the flow whose approval a production action needs")
+        p.add_argument("--dry-run", action="store_true", help="print the guard command (one JSON list per line) and start nothing")
+
+    p = sub.add_parser("up", help="start the target behind the bridge (stdio) or find its published URL (http)", allow_abbrev=False)
+    common_args(p, target=True)
+    p.add_argument("--upstream", choices=UPSTREAM_CHOICES, help="the era the bridge speaks to the server (default: the era an inventory found, else auto)")
+    p.set_defaults(func=cmd_up)
+    p = sub.add_parser("inventory", help="initialize, then list the tools, resources, templates and prompts", allow_abbrev=False)
+    common_args(p)
+    p.add_argument("--target", metavar="mcp:NAME", help="the mcp target (default: the only one of the scope)")
+    p.add_argument("--era", choices=ERA_CHOICES, default="auto", help="the era `initialize` asks for (default auto; the era it finds is pinned for the lists)")
+    p.set_defaults(func=cmd_inventory)
+    p = sub.add_parser("call", help="one Inspector call, recorded as runs/<run>/mcp/calls/<n>.json", allow_abbrev=False)
+    common_args(p)
+    p.add_argument("--target", metavar="mcp:NAME", help="the mcp target (default: the only one of the scope)")
+    p.add_argument("--method", required=True, choices=INSPECTOR_METHODS)
+    p.add_argument("--era", choices=ERA_CHOICES, help="default: the era the inventory found, else auto")
+    p.add_argument("--tool-name")
+    p.add_argument("--args-json", help="the arguments of tools/call, a JSON object")
+    p.add_argument("--uri", help="the resource of resources/read")
+    p.add_argument("--prompt-name")
+    p.add_argument("--prompt-arg", action="append", metavar="K=V")
+    p.add_argument("--cursor")
+    p.set_defaults(func=cmd_call)
+    p = sub.add_parser("conformance", help="run the official suite against the endpoint (active-scan)", allow_abbrev=False)
+    common_args(p)
+    p.add_argument("--target", metavar="mcp:NAME", help="the mcp target (default: the only one of the scope)")
+    p.add_argument("--requirements", required=True, choices=REQUIREMENTS, help="the requirement set, which also fixes the wire")
+    p.add_argument("--scenario", help="one scenario")
+    p.set_defaults(func=cmd_conformance)
+    p = sub.add_parser("down", help="remove the run's target and Node tool containers", allow_abbrev=False)
+    p.add_argument("--run", required=True)
+    p.set_defaults(func=cmd_down)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    return cmdkit.run_main(build_parser, argv, {target_run.Refused: 4, target_run.StartFailed: 4})
+
+
+if __name__ == "__main__":
+    sys.exit(main())

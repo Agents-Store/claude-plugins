@@ -1,0 +1,72 @@
+# The bridge, the inventory and the call files
+
+`mcp_cmd.py` (`scripts/mcp_cmd.py`) puts the MCP server of the confirmed scope behind one HTTP endpoint, asks it what it offers and records every call. `mcp_results.py`
+turns what it left behind into `MCP-` finding candidates. Both are described in `SKILL.md` terms elsewhere; this page is the contract of the files and the container layout.
+
+```bash
+RUN=<run id>
+python3 skills/mcp-qa/scripts/mcp_cmd.py up --run "$RUN" --target mcp:shop-server
+python3 skills/mcp-qa/scripts/mcp_cmd.py inventory --run "$RUN"
+python3 skills/mcp-qa/scripts/mcp_cmd.py call --run "$RUN" --method tools/call --tool-name echo --args-json '{"text":"hello"}'
+python3 skills/mcp-qa/scripts/mcp_cmd.py down --run "$RUN"
+python3 skills/mcp-qa/scripts/mcp_results.py candidates --run "$RUN" --dir ".deep-qa/runs/$RUN/mcp"
+```
+
+Every command that touches the server goes through `qa_guard.py run --target mcp:<name> --surface mcp --class <class>`. `--dry-run` (on `up`, `inventory`, `call` and the
+conformance run) prints the guard command, one JSON list per line, and starts nothing; every one of those commands passes the real gate of the guard. A dry run creates the
+empty folders its mounts need, and for a `binary` target the run's own copy of the file.
+
+## Which server, which container
+
+| Transport in the scope | What `up` does | Where the Node tools run |
+|---|---|---|
+| `stdio` | starts `qa-<run>-mcp` from the image of the target's Compose service (or the project's binary in the plain Debian image), `--network none`, read-only root, no capability, the project read-only at `/project` and its own empty folder `runs/<run>/mcp/target/` at `/scratch`; runs the pinned Node with `mcp-proxy` mounted read-only: `--host <loopback> --port <BRIDGE_PORT> --server stream --upstreamProtocol <era> -- <the target's run>` | `--network container:qa-<run>-mcp`: the bridge listens on the loopback of that container's own network namespace, so nothing else can reach it |
+| `http` | starts nothing: the URL is the loopback port `env.json` publishes for the target's service, judged as a URL target (`scanrun.choose_route`) | `--network container:qa-<run>-fwd`, the run's forwarder |
+
+`BRIDGE_PORT` is a named constant of `mcp_cmd.py` (the default `mcp-proxy` bind is every interface, so `--host` is always passed). The container names are
+`qa-<run>-mcp` (the target), `qa-<run>-node-inspector` and `qa-<run>-node-conformance` (the Node tools): the runner lets a container join `container:qa-<run>-mcp` only under
+a `node-<tool>` name, never by image. `down` removes the run's target and Node tool containers by label and never prunes.
+
+A glibc loader is needed: the pinned Node is a glibc build. `up` first runs the pinned Node's version in the target's image; if that fails (a musl image such as Alpine) it
+stops with exit 4 and says so. The way out is `transport: http` from a Compose service, not spawning the server from the Inspector.
+
+`up` asks `mcp-proxy` to speak `auto` to a stdio server the first time (it probes `server/discover` before it falls back). Once an inventory has found the era, the next
+`up` passes that era explicitly (`--upstream legacy|modern` forces one): `auto` can spawn a stdio target twice, and a server with side effects at start is not asked to do
+that again. Whether `auto` spawns it twice is UNVERIFIED (the live task, Task 19, records it).
+
+## Files
+
+`runs/<run>/mcp/` holds:
+
+- `endpoint.json`: `{schema, url, transport, container, target}`. The Node tools join `container:<container>`; later commands default `--target` to `target`.
+- `inventory/{initialize,tools,resources,prompts}.json`: the server's own answers, sanitized. `initialize.json` has `era`, `protocol_version` (also `spec_revision`), `asked_era`,
+  `server_info`, `capabilities` and the number of the call that made it. A list file has the merged items of every page (`tools`; `resources` and `resourceTemplates`;
+  `prompts`), `pages`, `skipped` (a method the server does not declare a capability for is not asked) and `failures`.
+- `calls/<n>.json`: one file per Inspector call, from `inventory`, `call` and the probes: `{schema, n, method, era, class, target, transport, argv, exit, status, result,
+  stderr, counts, hidden, seconds}`. `argv` has the flags and no values of data flags (`--server-url`, `--tool-args-json`, `--uri`, `--cursor`, ...); `status` is
+  `classify_exit` of the exit code; `counts` are the sizes of the lists and of `content`; `hidden` are the counts the sanitizer found in the server's text (C1 controls,
+  OSC 52, hidden format characters): evidence that a server sends terminal-active text, never the characters. The call files are the verifier's evidence.
+- `quarantine/call-<n>.stdout` and `.stderr`: the raw bytes of the Inspector, mode 0600 in a folder of mode 0700. Never printed, never read by an importer.
+- `conformance/<n>/`: see [conformance.md](conformance.md).
+
+Everything in `inventory/` and `calls/` is sanitized on the PARSED form: the output is parsed first, then every string goes through `termtext` (escape sequences, C1 controls
+and hidden format characters become visible tokens such as `<C1 9B>`) and through the value and shape masks. A server that returns `\u009b31m` in a tool description
+leaves `<C1 9B>31m` in the file.
+
+## Exit codes of the Inspector, as `status` of a call
+
+`0 ok`, `1 error`, `2 no_app`, `3 auth`, `4 unreachable`, `5 tool_error` (`isError` or a JSON-RPC error), `6 strict`, `7` to `10 verdict`, `11 rate_limited`, `12 guard_refused`
+(the Inspector's own OAuth destination guard, not ours), `13 nothing_to_verify`, `14 stdio_down`. Two readings come before the exit code: a misspelled Inspector flag is forwarded
+to the server and exits 0 with a warning on stderr (`misspelled_flag`, a failed step), and an error envelope that names `-32022` or a failed `server/discover` is `era_mismatch`.
+
+`inventory` stops with a failed run (exit 4, a ledger note `failed`, a hint) for `unreachable`, `stdio_down`, `auth`, `rate_limited`, `era_mismatch` and `misspelled_flag` on the
+first call. A first call that cannot be answered is never a finding. A server that answered once and then did not is `server-down`.
+
+## What the importer makes of the calls
+
+| Oracle | When | Level | Severity |
+|---|---|---|---|
+| `server-down` | an exit 4 or 14 after an earlier call of the run was answered | 1 | high |
+| `tool-error-trace` | a `tools/call` that failed with exit 5 whose text holds a stack trace or an absolute path of the server's own machine | 1 | medium |
+
+Every candidate carries `env.spec_revision` and `env.protocol_era` and an evidence file `evidence/mcp/<sig16>.json` with `protocolEra`.
