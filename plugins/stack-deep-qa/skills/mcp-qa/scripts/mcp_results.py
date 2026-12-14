@@ -153,16 +153,8 @@ def list_problems(kind: str, listed: Mapping[str, Any]) -> List[str]:
     return problems
 
 
-ENVELOPE_KEYS = frozenset(("result", "jsonrpc", "id", "appInfo", "schemaFindings"))      # what the Inspector's own envelope may carry next to `result` (TOOLS5 3.2: `{result, appInfo?, schemaFindings?}`)
-
-
-def unwrap(value: Any) -> Any:
-    """The `result` of the Inspector's envelope, when `result` stands alone with the keys of that envelope (`jsonrpc`, `id`, `appInfo`, `schemaFindings`); every other value as it is. An object
-    that holds `result` next to any other key is not that envelope: `{"result": {"tools": []}, "nextCursor": "x"}` is a reply that is not what was asked for, and reading its inner list as the whole
-    answer would call a half-read server empty. Kept whole, it has no list key, so a list method reports it as an incomplete failure."""
-    if isinstance(value, dict) and "result" in value and set(value) <= ENVELOPE_KEYS:
-        return value["result"]
-    return value
+ENVELOPE_KEYS = importkit.ENVELOPE_KEYS          # defined in the core (`importkit`): the importers of every surface and the app model share one definition
+unwrap = importkit.unwrap
 
 
 def era_mismatch(failing: Sequence[Mapping[str, Any]]) -> bool:

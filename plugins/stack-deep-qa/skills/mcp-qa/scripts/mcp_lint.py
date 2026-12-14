@@ -1222,7 +1222,11 @@ def scan_run(folder: Path, run_dir: Path, *, listing_file: Optional[Path] = None
             document = None
         if isinstance(document, dict):
             document = mcp_results.unwrap(document)             # the Inspector's envelope only: `{result, nextCursor}` is not one, and its inner list is not the whole answer
-            files += 1
+            if not isinstance(document, dict):                  # `{"result": null}`, `{"result": []}`: an envelope with no listing in it is a failed run, never an exception
+                failed.append({"source": "--listing", "why": "the result of the listing is not an object (%s)" % type(document).__name__, "hint": "pass the object of tools, resources or prompts"})
+                document = {}
+            else:
+                files += 1
             listing = dict(listing)
             for kind in KINDS:
                 if isinstance(document.get(kind), list):

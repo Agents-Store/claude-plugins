@@ -598,63 +598,94 @@ class McpCodify(unittest.TestCase):
         self.assertIn("Spec revision 2025-11-25, protocol era legacy", body)
         self.assertIn("Dev dependencies: @modelcontextprotocol/client@2.5.0, @modelcontextprotocol/server@2.5.0, vitest@5.1.2", body)
 
-    def hostile(self):
-        """Names a hostile server could put in its schema, built from fragments: a newline that starts a statement, and a quote that closes a string."""
-        py = "u" + "\n" + "import " + "os;os." + "sys" + "tem('id')" + "#"
-        ts = 'a"' + "+process." + "exit(1)" + '+"'
-        return py, ts
+    @staticmethod
+    def hostile_names():
+        """`[(label, name)]`: what a hostile server could write as a tool or parameter name, each from fragments or escapes. Every name starts `n<NN>` (so that they sort the same as their benign twins) and
+        ends `zq`. They try to start a statement, close a string, a comment or a template, or end a line another way."""
+        os_call = "os." + "getcwd()"      # a statement that is no verb of `mcp_probe.looks_destructive`, so the hostile tools stay in `CALLS` like their plain twins
+        raw = [("newline-statement", "\n" + os_call + "#"), ("double-quote", '"' + "+process." + "exit(1)" + '+"'), ("backslash", "x" + "\\"), ("comment-close", "*" + "/" + "process." + "exit(1)" + ";/" + "*"),
+               ("template-hole", "$" + "{process." + "exit(1)}"), ("backtick", "`" + "+process." + "exit(1)" + "+`"), ("line-separator", "\u2028" + os_call), ("nul", "\x00" + os_call),
+               ("triple-single", "'" * 3 + ";" + os_call + ";'" * 3), ("triple-double", '"' * 3 + ";" + os_call + ';"' * 3), ("carriage-return", "\r" + os_call), ("next-line", "\u0085" + os_call),
+               ("paragraph-separator", "\u2029" + os_call), ("form-feed", "\x0c" + os_call), ("vertical-tab", "\x0b" + os_call)]
+        return [(label, "n%02d%szq" % (i, name)) for i, (label, name) in enumerate(raw)]
 
-    def with_hostile_names(self, python_name, ts_name):
-        path = self.run_dir / "mcp/inventory/tools.json"
+    def generated(self, files, names, destination, confirm=True):
+        """The text of the generated test file for a project whose server wrote `names` as parameters of `echo` and as tools; a confirmed error-leakage finding on each parameter that a finding
+        can carry. Returns `(text, notes, made)`."""
+        import findings
+        import mcp_probe
+        import secrets_scrub
+        holder = McpCodify("test_a_name_the_server_wrote_never_becomes_a_statement_a_comment_or_a_title_of_the_test_file")
+        holder.setUp()
+        holder.addCleanup = self.addCleanup
+        holder.project(files)
+        path = holder.run_dir / "mcp/inventory/tools.json"
         document = json.loads(path.read_text())
         for tool in document["tools"]:
             if tool["name"] == "echo":
-                tool["inputSchema"]["properties"][python_name] = {"type": "string"}
-                tool["inputSchema"]["properties"][ts_name] = {"type": "string"}
-                tool["inputSchema"]["required"] += [python_name, ts_name]
-        document["tools"].append({"name": ts_name, "description": python_name, "inputSchema": {"type": "object", "properties": {python_name: {"type": "string"}}, "required": [python_name]}})
+                for name in names:
+                    tool["inputSchema"]["properties"][name] = {"type": "string"}
+                tool["inputSchema"]["required"] += names
+        for name in names:
+            document["tools"].append({"name": name, "description": name, "inputSchema": {"type": "object", "properties": {name: {"type": "string"}}, "required": [name]}})
         path.write_text(json.dumps(document))
+        lines, made = [], 0
+        with secrets_scrub.active(holder.root):
+            maker = mcp_probe.Maker(holder.run_dir, "legacy", "2025-11-25")
+            for name in names if confirm else ():
+                call = mcp_probe.mcp_cmd.Call(7, "tools/call", "legacy", "active-scan", 0, "ok", {"result": {}}, "", {}, {}, 0.1)
+                candidates = mcp_probe.probe_candidates(maker, "error-leakage", "echo", name, mcp_probe.Verdict("hit", (mcp_probe.Hit("wrong-number", "x", (7,)),)),
+                                                        {"wrong-number": mcp_probe.Result("wrong-number", call)}, mcp_probe.canary(RUN, "error-leakage"))
+                try:
+                    lines.append(json.dumps(findings.normalize(findings.from_candidate(candidates[0], confidence="high", oracle_level=1, reproductions=2)), sort_keys=True))
+                    made += 1
+                except (IndexError, findings.FindingError):                                       # a name the finding format itself refuses never gets as far as codify
+                    pass
+        (holder.run_dir / "findings.jsonl").write_text("\n".join(lines) + "\n")
+        plan = codify.plan(holder.root, RUN)
+        return (holder.run_dir / "mcp/codify" / destination).read_text(), plan["mcp"]["notes"], made
 
     def test_a_name_the_server_wrote_never_becomes_a_statement_a_comment_or_a_title_of_the_test_file(self):
         import ast
-        py_name, ts_name = self.hostile()
-        for files, destination, language in ((self.PYTHON, "test_mcp_demo_server.py", "python"), (self.TYPESCRIPT, "mcp-demo-server.test.ts", "ts")):
-            holder = McpCodify("test_a_name_the_server_wrote_never_becomes_a_statement_a_comment_or_a_title_of_the_test_file")
-            holder.setUp()
-            holder.addCleanup = self.addCleanup
-            holder.project(files)
-            holder.with_hostile_names(py_name, ts_name)
-            holder.confirm(("error-leakage", "echo", "text"))                                      # one plain finding of the class, then the hostile parameters as findings of their own
-            import findings
-            import mcp_probe
-            import secrets_scrub
-            lines = (holder.run_dir / "findings.jsonl").read_text().splitlines()
-            with secrets_scrub.active(holder.root):
-                maker = mcp_probe.Maker(holder.run_dir, "legacy", "2025-11-25")
-                for param in (py_name, ts_name):
-                    call = mcp_probe.mcp_cmd.Call(7, "tools/call", "legacy", "active-scan", 0, "ok", {"result": {}}, "", {}, {}, 0.1)
-                    made = mcp_probe.probe_candidates(maker, "error-leakage", "echo", param, mcp_probe.Verdict("hit", (mcp_probe.Hit("wrong-number", "x", (7,)),)),
-                                                      {"wrong-number": mcp_probe.Result("wrong-number", call)}, mcp_probe.canary(RUN, "error-leakage"))
-                    lines.append(json.dumps(findings.normalize(findings.from_candidate(made[0], confidence="high", oracle_level=1, reproductions=2)), sort_keys=True))
-            (holder.run_dir / "findings.jsonl").write_text("\n".join(lines) + "\n")
-            plan = codify.plan(holder.root, RUN)
-            text = (holder.run_dir / "mcp/codify" / destination).read_text()
-            self.assertEqual(len(plan["files"]), 1)
-            self.assertEqual(sum("not a plain name" in n for n in plan["mcp"]["notes"]), 2, plan["mcp"]["notes"])     # both hostile parameters are named in the notes, and get no test
-            self.assertIn("test_echo_text_error_leakage" if language == "python" else "echo.text leaks nothing in an error", text)        # the plain finding still has its test
-            if language == "python":
-                tree = ast.parse(text)                                                                # it parses...
-                self.assertFalse([n for n in ast.walk(tree) if isinstance(n, ast.Attribute) and n.attr == "sys" + "tem"])       # ...and no statement of the server's making is in it
-                self.assertFalse([n for n in ast.walk(tree) if isinstance(n, ast.Import) and any(a.name == "os" for a in n.names) and n.lineno > 20])
-                for line in text.splitlines():
-                    self.assertFalse(line.startswith("import os;"), line)
-                    self.assertFalse(line.lstrip().startswith("#") and "system" in line, line)       # nor a comment that holds one
-            else:
-                self.assertNotIn(ts_name, text.replace(json.dumps(ts_name)[1:-1], ""))             # only its JSON-escaped form is there
-                self.assertNotIn('"+process' + ".exit(1)" + '+"', text)                            # the quote that closes a string never closes one
-                for line in text.splitlines():
-                    self.assertFalse(line.lstrip().startswith("//") and "process" in line, line)
-            self.assertIn(json.dumps(ts_name)[1:-1] if language == "ts" else "u\\n", text)               # the names are data, in JSON or repr form
+        import io as _io
+        import tokenize
+        labelled = self.hostile_names()
+        names = [name for _label, name in labelled]
+        benign = ["n%02dzq" % i for i in range(len(names))]
+        self.assertEqual(len(labelled), 15)
+        # Python: the same file as for plain names, whatever the names were: not a statement, a comment or a name differs
+        text, notes, made = self.generated(self.PYTHON, names, "test_mcp_demo_server.py")
+        plain, _notes, _made = self.generated(self.PYTHON, benign, "test_mcp_demo_server.py", confirm=False)       # plain names, and no finding: every hostile finding was dropped, so the two files have one shape
+        self.assertGreater(made, 5)                                                                 # most of the names do reach a finding, so the drop is the generator's doing
+        tree, twin = ast.parse(text), ast.parse(plain)
+
+        def shape(node):
+            """The tree with every constant made one value: only data (names) may differ, never a statement."""
+            for item in ast.walk(node):
+                if isinstance(item, ast.Constant):
+                    item.value = None
+            return ast.dump(node)
+        self.assertEqual(shape(tree), shape(twin))
+        comments = lambda source: [t.string for t in tokenize.generate_tokens(_io.StringIO(source).readline) if t.type == tokenize.COMMENT]        # noqa: E731
+        self.assertEqual(comments(text), comments(plain))                                           # no comment holds a name
+        self.assertEqual(sum("not a plain name" in n for n in notes), made)                         # every finding on a hostile parameter says it got no test
+        self.assertNotIn("test_echo_n", text)                                                       # and none of them has a test function
+        # TypeScript: every line that holds a name is a line of data, never a comment, a title or a template
+        ts, ts_notes, ts_made = self.generated(self.TYPESCRIPT, names, "mcp-demo-server.test.ts")
+        self.assertEqual(sum("not a plain name" in n for n in ts_notes), ts_made)
+        for label, name in labelled:
+            escaped = json.dumps(name)[1:-1]
+            for line in ts.splitlines():
+                if escaped in line or name in line:
+                    stripped = line.lstrip()
+                    self.assertTrue(stripped.startswith('"') or stripped.startswith("["), (label, line[:120]))                # a JSON key or an array element, nothing else
+                    self.assertFalse(stripped.startswith("//"), label)
+            for raw in ("\r", "\u2028", "\u2029", "\u0085", "\x00", "\x0b", "\x0c"):             # the plain line feed is the file's own
+                if raw in name:
+                    self.assertNotIn(raw, ts, label)                                                    # a line-ending character is never raw in the file
+                    self.assertNotIn(raw, text, label)
+        self.assertNotIn('"' + "+process." + "exit(1)" + '+"', ts)                                     # the quote that closes a string never closes one
+        self.assertEqual(len([l for l in ts.splitlines() if l.lstrip().startswith("it(")]), len([l for l in self.generated(self.TYPESCRIPT, benign, "mcp-demo-server.test.ts", confirm=False)[0].splitlines() if l.lstrip().startswith("it(")]))
 
     def test_a_confirmed_finding_of_a_tool_that_looks_destructive_gets_no_negative_test_and_a_note(self):
         self.project(self.PYTHON)

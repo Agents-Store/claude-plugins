@@ -563,15 +563,65 @@ class NoFalsePass(ProbeBase):
 
     def test_a_difference_from_a_control_that_never_answered_is_no_hit(self):
         leak = "Trace" + "back (most recent call last):\n  File \"" + "/" + "app/x.py\", line 1, in f"
-        said = {"argument-injection": "Usage: tool [options]", "error-leakage": leak, "path-traversal": ""}
+        said = {"argument-injection": "Usage: tool [options]", "error-leakage": leak}
         for kind, text in said.items():
             results = self.results(kind, "timeout", "ok")
             label = [k for k in results if k != "control"][0]
-            results[label] = mcp_probe.Result(label, mcp_cmd.Call(9, "tools/call", "legacy", "active-scan", 0, "ok", {"result": {"content": [{"type": "text", "text": text + mcp_probe.content_of(self.canary(kind))}]}}, "", {}, {}, 0.1))
+            results[label] = mcp_probe.Result(label, mcp_cmd.Call(9, "tools/call", "legacy", "active-scan", 0, "ok", {"result": {"content": [{"type": "text", "text": text}]}}, "", {}, {}, 0.1))
             verdict = self.verdict(kind, results)
             self.assertEqual((verdict.status, verdict.hits), ("not_run", ()), kind)              # the same answer next to an answered control is a hit
             results["control"] = mcp_probe.Result("control", answered_call("ok", 2))
             self.assertEqual(self.verdict(kind, results).status, "hit", kind)
+
+    def test_planted_content_is_a_hit_without_a_control_and_a_difference_between_two_errors_needs_one(self):         # fix round 2: "evidence whatever else happened"
+        kind = "path-traversal"
+        c = self.canary(kind)
+
+        def text_call(n, text, status="ok"):
+            return mcp_cmd.Call(n, "tools/call", "legacy", "active-scan", 0 if status == "ok" else 5, status, {"result": {"content": [{"type": "text", "text": text}]}}, "", {}, {}, 0.1)
+        for control in ("timeout", "refused", "stdio_down", "auth"):
+            results = self.results(kind, control, "refused")
+            results["abs-existing"] = mcp_probe.Result("abs-existing", text_call(5, "read: " + mcp_probe.content_of(c)))
+            verdict = self.verdict(kind, results)
+            self.assertEqual((verdict.status, [h.family for h in verdict.hits]), ("hit", ["abs-existing"]), control)
+        # two errors worded differently: a leak only next to a control that answered
+        for control, expected in (("timeout", "not_run"), ("ok", "hit")):
+            results = self.results(kind, control, "refused")
+            results["abs-existing"] = mcp_probe.Result("abs-existing", text_call(5, "denied", "tool_error"))
+            results["abs-missing"] = mcp_probe.Result("abs-missing", text_call(6, "no such file", "tool_error"))
+            self.assertEqual(self.verdict(kind, results).status, expected, control)
+
+    def test_the_auth_boundary_needs_both_calls_answered_before_it_says_anything(self):
+        def verdict(plain, bad):
+            def one(label, how, n):
+                return mcp_probe.Result(label, None if how is None else mcp_cmd.Call(n, "tools/list", "legacy", "active-scan", 0 if how == "ok" else 3, how, {"result": {}}, "", {}, {}, 0.1))
+            return mcp_probe.evaluate("auth-boundary", self.canary("auth-boundary"), {"control": one("control", plain, 1), "malformed-token": one("malformed-token", bad, 2)})
+        for plain in ("ok", "auth"):
+            for bad in ("unreachable", "stdio_down", "rate_limited", "era_mismatch", "unknown", None):
+                self.assertEqual(verdict(plain, bad).status, "not_run", (plain, bad))              # the malformed-token call never answered
+        for plain in ("unreachable", "stdio_down", "rate_limited", None):
+            for bad in ("ok", "auth"):
+                self.assertEqual(verdict(plain, bad).status, "not_run", (plain, bad))
+        self.assertEqual(verdict("auth", "ok").status, "hit")                                      # refused without a token, answered with a malformed one
+        self.assertEqual(verdict("auth", "auth").status, "pass")
+        self.assertEqual(verdict("ok", "ok").status, "pass")                                       # asks for no credential: said so, no finding
+        self.assertEqual(verdict("ok", "auth").status, "pass")
+
+    def test_resource_limits_with_no_answered_probe_is_not_run_and_a_server_that_stopped_is_still_a_hit(self):
+        c = self.canary("resource-limits")
+        ok = answered_call("ok", 1)
+
+        def run(*probes):
+            results = {"control": mcp_probe.Result("control", ok)}
+            for number, (label, how) in enumerate(zip(("long-string", "deep-nesting", "long-array"), probes), 2):
+                results[label] = (mcp_probe.Result(label, None, False, "refused") if how == "refused" else mcp_probe.Result(label, None, True) if how == "timeout"
+                                  else mcp_probe.Result(label, answered_call(how, number)))
+            return mcp_probe.evaluate("resource-limits", c, results, alive=True)
+        for probes in (("auth", "refused", "refused"), ("refused", "refused", "refused"), ("auth", "auth", "auth"), ("rate_limited", "refused", "auth"), ("era_mismatch",)):
+            self.assertEqual(run(*probes).status, "not_run", probes)
+        self.assertEqual(run("tool_error", "refused", "auth").status, "pass")                      # one answered probe is enough for a pass
+        self.assertEqual(run("auth", "timeout").status, "hit")                                     # a call that timed out is a finding whatever else happened
+        self.assertEqual(run("unreachable").status, "hit")
 
     def test_a_probe_run_in_which_no_call_is_answered_exits_4_with_no_candidate(self):
         c = self.canary("ssrf")
@@ -656,6 +706,15 @@ class Http(ProbeBase):
         self.fake.list_handler = lambda headers: inspector_reply(TOOLS_FIXTURE)
         self.assertEqual(self.probe("run", "--run", RUN, "--class", "auth-boundary"), 0)
         self.assertEqual(self.candidates(), [])
+
+    def test_an_auth_boundary_run_whose_malformed_token_call_did_not_answer_exits_4(self):          # fix round 2
+        for plain in ((3, "", '{"error":"auth_required","exit":3}'), inspector_reply(TOOLS_FIXTURE)):
+            for bad in ((4, "", '{"error":"unreachable","exit":4}'), (14, "", '{"error":"stdio_down","exit":14}')):
+                self.fake.replies["tools/list"] = [plain]
+                self.fake.list_handler = lambda headers, bad=bad: bad
+                self.assertEqual(self.probe("run", "--run", RUN, "--class", "auth-boundary"), 4, (plain[0], bad[0]))
+                self.assertEqual(json.loads(self.out.getvalue().splitlines()[-1])["status"], "not_run")
+                self.assertEqual(self.candidates(), [])
 
     def test_dns_rebinding_needs_a_working_control_and_a_foreign_host_that_is_answered(self):
         self.fake.list_handler = lambda headers: inspector_reply(TOOLS_FIXTURE)

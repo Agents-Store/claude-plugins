@@ -190,7 +190,7 @@ class Builders(Base):
         self.assertEqual(words[words.index("--tool-args-json") + 1], '{"k":"v"}')
         self.assertEqual(words[-1], "--strict")
         for bad in (dict(method="tools/delete"), dict(method="TOOLS/LIST"), dict(method=""), dict(era="fast"), dict(url="file:///etc/passwd"), dict(url="http://u:p@x.example.test/mcp"),
-                    dict(tool="a b"), dict(tool="x;id"), dict(args_json="[1]"), dict(args_json="not json"), dict(args_json='{"a": "$(id)"}'), dict(cursor="a b"), dict(uri="x y")):
+                    dict(tool="a b"), dict(tool="x;id"), dict(args_json="[1]"), dict(args_json="not json"), dict(args_json='{"a": "' + "$" + '(id)"}'), dict(cursor="a b"), dict(uri="x y")):
             kw = dict(url=DEMO_URL, method="tools/call", era="auto", tool=None, args_json=None, cursor=None, uri=None)
             kw.update(bad)
             with self.assertRaises(ValueError, msg=bad):

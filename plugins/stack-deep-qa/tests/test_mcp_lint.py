@@ -786,6 +786,18 @@ class Scan(RunBase):
             self.assertEqual(self.lint("--listing", str(path)), 0, self.err)
         self.assertTrue(self.candidates()["candidates"])                                                # what the Inspector adds itself is part of the envelope
 
+    def test_a_listing_file_whose_result_is_not_an_object_is_a_failed_run_never_an_exception(self):     # Task 9 fix round 2
+        self.inventory(clean_listing()["tools"])
+        for body in ({"result": []}, {"result": None}, {"result": "x"}, {"result": 5}, {"result": True}, {"result": [{"name": "t"}], "id": 1, "jsonrpc": "2.0"}):
+            with tempfile_file(json.dumps(body)) as path:
+                self.assertEqual(self.lint("--listing", str(path)), 0, (body, self.err))
+            failed = [f for f in self.candidates()["failed_runs"] if f["source"] == "--listing"]
+            self.assertEqual(len(failed), 1, body)
+            self.assertIn("not an object", failed[0]["why"])
+        with tempfile_file(json.dumps({"result": {"tools": self.poisoned_tools()}})) as path:             # an object is still read
+            self.assertEqual(self.lint("--listing", str(path)), 0, self.err)
+        self.assertEqual([f for f in self.candidates()["failed_runs"] if f["source"] == "--listing"], [])
+
     def test_hidden_characters_in_a_listing_file_are_p10_on_the_raw_form(self):
         self.inventory()
         poisoned = clean_listing()["tools"] + [tool("hid", "plain " + BIDI + " text " + tags("AB"))]

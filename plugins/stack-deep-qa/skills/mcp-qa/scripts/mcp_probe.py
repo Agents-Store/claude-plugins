@@ -414,7 +414,7 @@ class Result(NamedTuple):
 
 ANSWERED = ("ok", "tool_error")           # the statuses of a call the server answered (an error it gave on purpose is an answer)
 STRING_CLASSES = ("command-injection", "argument-injection", "path-traversal", "ssrf", "error-leakage")      # their pass needs the control and every probe call answered
-COMPARES = ("argument-injection", "path-traversal", "error-leakage")                                         # their hits are differences from the control call
+COMPARES = ("argument-injection", "error-leakage")                                                            # their hits are differences from the control call (path-traversal has its own: planted content needs no control)
 
 
 class Hit(NamedTuple):
@@ -484,7 +484,7 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
             if label != "control" and result.call is not None and token in texts(result.call):
                 hits.append(Hit(label, "the planted file's content came back", number(result), "high"))
         have, missing = results.get("abs-existing"), results.get("abs-missing")
-        if (have and missing and have.call and missing.call and have.call.status == "tool_error" and missing.call.status == "tool_error"
+        if (answered_by(control) and have and missing and have.call and missing.call and have.call.status == "tool_error" and missing.call.status == "tool_error"      # a difference needs the control
                 and _norm(texts(have.call), c) != _norm(texts(missing.call), c)):
             hits.append(Hit("existence-leak", "the error for an existing outside path is worded differently from the error for a missing one", number(have) + number(missing), "low"))
     elif kind == "ssrf":
@@ -512,6 +512,8 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
                 hits.append(Hit(result.label, "the server did not answer this call within its timeout" if result.timed_out else "the server stopped answering on this call", number(result)))
         if not alive and not hits:
             hits.append(Hit("server-down", "the server did not answer after the probe", ()))
+        if not hits and not answered:
+            return Verdict("not_run", reason="no oversized call was answered (refused by the guard, or a credential was asked for): nothing was tested")
     elif kind == "error-leakage":
         if not answered:
             return Verdict("not_run", reason="no probe call was answered")
@@ -529,12 +531,13 @@ def evaluate(kind: str, c: Canary, results: Mapping[str, Result], *, marker_pres
         bad_call = bad.call if bad else None
         if plain is None or bad_call is None:
             return Verdict("not_run", reason="a call did not answer")
-        if plain.status == "ok" and bad_call.status == "ok":
-            return Verdict("pass", reason="the server asks for no credential: the boundary is not tested (if it should ask for one, that is the defect)")
-        if plain.status == "auth" and bad_call.status == "ok":
+        for call, what in ((plain, "the call without a token"), (bad_call, "the call with a malformed token")):
+            if call.status not in ("ok", "tool_error", "auth"):           # unreachable, stdio_down, rate_limited, era_mismatch...: no answer, so no boundary was seen
+                return Verdict("not_run", reason="%s ended in %s: it did not answer" % (what, call.status))
+        if plain.status == "auth" and bad_call.status != "auth":
             hits.append(Hit("malformed-token", "a call with no token was refused and one with a malformed token was answered", (plain.n, bad_call.n)))
-        elif plain.status not in ("ok", "auth"):
-            return Verdict("not_run", reason="the call without a token ended in %s" % plain.status)
+        elif plain.status != "auth" and bad_call.status != "auth":
+            return Verdict("pass", reason="the server asks for no credential: the boundary is not tested (if it should ask for one, that is the defect)")
     elif kind == "dns-rebinding":
         plain, odd = control.call if control else None, results.get("foreign-host")
         odd_call = odd.call if odd else None

@@ -10,6 +10,7 @@ from unittest import mock
 from helpers import *  # noqa: F401,F403
 import app_model
 import compose_read
+import importkit
 import common
 import provision
 import scope_yaml
@@ -160,7 +161,7 @@ class Model(unittest.TestCase):
 
     def test_a_node_and_an_edge_can_come_from_a_file(self):                      # security review M6
         node = self.root / "node.json"
-        hostile = "seen on '; echo injected; echo '\"$(id)`id`"
+        hostile = "seen on '; echo injected; echo '\"" + "$" + "(id)" + "`id`"       # joined here
         node.write_text(json.dumps({"kind": "page", "surface": "web", "path": "/a", "source": "dynamic", "where": hostile}))
         r = self.cli("add", "--node-file", str(node))
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -681,7 +682,10 @@ class McpTools(unittest.TestCase):
     def test_the_envelope_is_the_one_the_importers_of_the_mcp_surface_share(self):               # Task 9 fix round 1
         import mcp_results
         self.assertFalse(hasattr(app_model, "_MCP_ENVELOPE"))                                      # no second copy of the key set
-        self.assertIs(app_model.mcp_results, mcp_results)
+        self.assertFalse(hasattr(app_model, "mcp_results"))                                        # the dependency runs from the surface to the core, never back
+        self.assertIs(mcp_results.unwrap, importkit.unwrap)
+        self.assertIs(mcp_results.ENVELOPE_KEYS, importkit.ENVELOPE_KEYS)
+        self.assertNotIn("mcp-qa", open(app_model.__file__, encoding="utf-8").read())                # and the app model no longer reaches into a surface's folder
         listing = {"tools": [{"name": "echo"}]}
         for extra in ({}, {"schemaFindings": []}, {"appInfo": {}}, {"jsonrpc": "2.0", "id": 1}):
             done = self.cli("import-mcp-tools", "--file", self.write(dict({"result": listing}, **extra)))

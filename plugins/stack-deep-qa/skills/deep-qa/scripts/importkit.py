@@ -106,6 +106,21 @@ def read_json(path: Path, *, base: Optional[Path] = None) -> object:
         raise Skip("not JSON within the limits") from None
 
 
+# ---------------------------------------------------------------- the Inspector's envelope
+
+ENVELOPE_KEYS = frozenset(("result", "jsonrpc", "id", "appInfo", "schemaFindings"))      # what the Inspector's own envelope may carry next to `result` (TOOLS5 3.2: `{result, appInfo?, schemaFindings?}`)
+
+
+def unwrap(value: Any) -> Any:
+    """The `result` of the Inspector's envelope, when `result` stands alone with the keys of that envelope (`jsonrpc`, `id`, `appInfo`, `schemaFindings`); every other value as it is. An object
+    that holds `result` next to any other key is not that envelope: `{"result": {"tools": []}, "nextCursor": "x"}` is a reply that is not what was asked for, and reading its inner list as the whole
+    answer would call a half-read server empty. Kept whole, it has no list key, so a list method reports it as an incomplete failure. The `result` itself may be anything (`null`, a list, a
+    text): the caller checks that what it got is the object it needs. The one definition, kept here in the core so that the importers of every surface and the app model share it."""
+    if isinstance(value, dict) and "result" in value and set(value) <= ENVELOPE_KEYS:
+        return value["result"]
+    return value
+
+
 # ---------------------------------------------------------------- text, signatures and ids
 
 def clip(text: object, limit: int = TEXT_CHARS, *, values: bool = True) -> str:

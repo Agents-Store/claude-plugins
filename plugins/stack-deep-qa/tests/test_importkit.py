@@ -207,6 +207,16 @@ class Masking(Base):
                 self.assertIn("***", shown["k"], (hidden, text))
                 self.assertFalse([c for c in shown["k"] if termtext.is_hidden(c) or ord(c) < 32 and c not in "\n\r\t" or 0x7f <= ord(c) <= 0x9f], (hidden, text))      # nothing that a terminal acts on
 
+    def test_unwrap_opens_the_inspectors_envelope_and_nothing_else(self):                                # Task 9 fix round 2: the one definition lives in the core
+        self.assertEqual(importkit.ENVELOPE_KEYS, frozenset(("result", "jsonrpc", "id", "appInfo", "schemaFindings")))
+        inner = {"tools": [{"name": "a"}]}
+        for body in ({"result": inner}, {"result": inner, "jsonrpc": "2.0", "id": 3}, {"result": inner, "appInfo": {}}, {"result": inner, "schemaFindings": []}):
+            self.assertEqual(importkit.unwrap(body), inner, body)
+        for body in ({"result": inner, "nextCursor": "x"}, {"result": inner, "tools": []}, {"tools": []}, [1], "x", None, 5, {}):
+            self.assertIs(importkit.unwrap(body), body)
+        for result in (None, [], "x", 5, False):                                                       # what is inside is not judged here: the caller checks it is an object
+            self.assertIs(importkit.unwrap({"result": result}), result)
+
     def test_mask_string_masks_a_loose_string_like_a_leaf_of_a_parsed_tree(self):                       # stderr and the excerpt of output that did not parse
         for text in (SECRET, "P&amp;ss&quot;w-demo-7&lt;x&gt;", "P&ss\"w\u200b-demo-7<x>", "a " + SECRET + " b P&amp;ss&quot;w-demo-7&lt;x&gt;", "P&ss\"w\x1b[0m-demo-7<x>"):
             shown = importkit.mask_string(text)
