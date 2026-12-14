@@ -112,6 +112,7 @@ _add(("callback-length-js", "callback-length-ts", "callback-length-py"), "R6", "
 _add(("token-literal-py", "token-literal-js", "token-literal-ts", "token-literal-json", "token-literal-yaml"), "R7", "token-literal", "tg-rule-token", "medium",
      VERIFY + "a string literal has the shape of a Telegram bot token; if it is real, rotate it with BotFather")
 RULE_FILES: Tuple[str, ...] = tuple(dict.fromkeys(r.file for r in RULES.values()))
+TOKEN_RUN_RE = re.compile(r"[0-9]{6,12}:[A-Za-z0-9_-]{34,}")      # a token-shaped run anywhere in a line (no boundary: a token that the line is cut inside must still go)
 TOKEN_RE = re.compile(r"(^|[^0-9])[0-9]{6,12}:[A-Za-z0-9_-]{34,}")          # digits, a colon, 34 or more characters: the tail of the documentation's own examples is 34, not the 35 some registries ask for
 
 
@@ -182,6 +183,25 @@ def callback_formula(match_text: str, data_text: Optional[str] = None) -> Option
 
 # ---------------------------------------------------------------- reading ast-grep's output
 
+def mask_tokens(text: str) -> str:
+    """`text` as a reader sees it (`termtext.visible`: a hidden character that splits a token is removed first) with every token-shaped run replaced by `***`. A hard-coded bot token on the line of a match of ANY
+    rule (R1 to R6: `Application.builder().token("...").build().run_webhook(...)`) must not be copied into a finding or a quarantine file: the masker of `importkit` hides a value after a key, never a bare token."""
+    return TOKEN_RUN_RE.sub("***", termtext.visible(text))
+
+
+def quarantine_text(raw: str) -> Optional[str]:
+    """The raw output of a rule as the quarantine file may keep it: every token-shaped run replaced by `***`; None (no raw copy at all) when a run is still there once each line is read as the JSON it is
+    (a `\\u200b` escape is a character there) and hidden characters are cut: the case of a token that zero-width characters split. The text is otherwise kept as it came."""
+    masked = TOKEN_RUN_RE.sub("***", raw)
+    views = [masked]
+    for line in masked.splitlines():
+        try:
+            views.append(json.dumps(loads_bounded(line, 32), ensure_ascii=False))
+        except (ValueError, RecursionError):
+            continue
+    return None if any(TOKEN_RUN_RE.search(termtext.visible(view)) for view in views) else masked
+
+
 def _line_of(item: Mapping[str, Any]) -> Optional[int]:
     rng = item.get("range") if isinstance(item.get("range"), dict) else {}
     start = rng.get("start") if isinstance(rng.get("start"), dict) else {}
@@ -194,7 +214,7 @@ def _file_of(item: Mapping[str, Any]) -> str:
     if not isinstance(name, str):
         return ""
     name = name[len(SRC_MOUNT) + 1:] if name.startswith(SRC_MOUNT + "/") else name.lstrip("/")
-    return importkit.clip(name, 200, values=False)
+    return importkit.clip(mask_tokens(name), 200, values=False)
 
 
 def read_hits(stream: str, file_rule: str, limit: int = MAX_FINDINGS + 1) -> Tuple[List[Dict[str, Any]], List[str]]:
@@ -234,7 +254,7 @@ def read_hits(stream: str, file_rule: str, limit: int = MAX_FINDINGS + 1) -> Tup
         found: Dict[str, Any] = {"rule": rule.rule, "rule_id": rule_id, "oracle": rule.oracle, "confidence": rule.confidence, "file": _file_of(item), "line": line, "message": rule.title}
         if rule.rule != "R7":
             source = item.get("lines") if isinstance(item.get("lines"), str) else ""
-            found["excerpt"] = importkit.clip(source, EXCERPT)
+            found["excerpt"] = importkit.clip(mask_tokens(source), EXCERPT)           # masked BEFORE it is cut: a cut inside a token would leave a part of it
         if rule.rule == "R6":
             text = item.get("text") if isinstance(item.get("text"), str) else ""
             formula = callback_formula(text, data.get("text") if isinstance(data.get("text"), str) else None)
@@ -346,7 +366,9 @@ def cmd_scan(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
             rules.append(row)
             continue
         if rule_file != "token-literal":                # the raw output of R7 holds the literal itself: it is kept nowhere
-            raw_parts.append(out)
+            kept = quarantine_text(out)
+            if kept is not None:
+                raw_parts.append(kept)
         cleaned = termtext.clean(out, limit=MAX_AST_BYTES)
         hits, trouble = read_hits(cleaned.text, rule_file)
         if trouble:

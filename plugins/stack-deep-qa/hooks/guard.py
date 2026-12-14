@@ -1226,7 +1226,7 @@ def _mentions_dev_tool(text: str) -> bool:
 def _mentions_scanner(text: str) -> bool:
     """Whether a scanner name (an ambiguous one too) stands anywhere in `text`; a typed escape of a line break or a semicolon (`\\n`,
     `\\x0a`, `\\012`, `\\u000a`, `\\073`) counts as one."""
-    return any(_scanner_word(word) for variant in _text_variants(text) for word in _NAMES_SPLIT_RE.split(variant) if word)
+    return any(_scanner_word(word) for variant in _text_variants(text) for word in _NAMES_SPLIT_RE.split(variant) if word) or _mentions_scan_script(text)
 
 
 def _guarded_command(p: _Peel) -> Optional[List[str]]:
@@ -1680,10 +1680,41 @@ def _guard_run(peel: _Peel) -> bool:
     return sub is not None and sub[:1] == ["run"]
 
 
+# The plugin's own script whose `exec` sends active traffic (`tools.tg_http_class`, the same names and the same word): a hand start is denied as a scanner is. Its `run` and `judge` are not.
+_SCAN_SCRIPT_NAMES: FrozenSet[str] = frozenset(("tg_http.py", "tg_http"))
+_SCAN_SCRIPT_MESSAGE = "tg_http.py exec"
+
+
+def _scan_script_exec(p: _Peel) -> bool:
+    """Whether a segment starts `tg_http.py exec` outside the guard: `python SCRIPT ... exec`, `python -m tg_http ... exec`, `uv run`, `./tg_http.py exec` (the program itself). The word `exec` anywhere after
+    the script counts, as `tools.tg_http_class` reads it."""
+    if p.name in _SCAN_SCRIPT_NAMES:
+        return "exec" in p.words[1:]
+    if p.script_args is not None:
+        if p.module is not None:
+            named = p.module.rsplit(".", 1)[-1].lower() in _SCAN_SCRIPT_NAMES
+        else:
+            at = len(p.words) - len(p.script_args) - 1
+            named = at >= 0 and _base(p.words[at]) in _SCAN_SCRIPT_NAMES
+        return named and "exec" in p.script_args
+    return False
+
+
+def _mentions_scan_script(text: str) -> bool:
+    """Whether `text` (a string or a body the hook could not read as commands) names `tg_http.py` and the word `exec`: read as `_mentions_scanner` reads a scanner."""
+    for variant in _text_variants(text):
+        words = [word for word in _NAMES_SPLIT_RE.split(variant) if word]
+        if "exec" in words and any(_base(word) in _SCAN_SCRIPT_NAMES for word in words):
+            return True
+    return False
+
+
 def _direct_attack(scan: _Scan) -> Optional[str]:
     for peel in scan.peels:
         if _guard_run(peel):
             continue
+        if _scan_script_exec(peel):
+            return _SCAN_SCRIPT_MESSAGE
         if peel.name in ATTACK_TOOLS:
             return peel.name
         if peel.image is not None and (peel.image in ATTACK_TOOLS or peel.image in ZAP_IMAGES):
@@ -2155,7 +2186,7 @@ def touches_guarded_state(command: str) -> bool:
 
 def _names_a_scanner(text: str) -> bool:
     return any(name in ATTACK_TOOLS and name not in AMBIGUOUS_NAMES
-               for variant in _text_variants(text) for name in (_base(word) for word in _NAMES_SPLIT_RE.split(variant) if word))
+               for variant in _text_variants(text) for name in (_base(word) for word in _NAMES_SPLIT_RE.split(variant) if word)) or _mentions_scan_script(text)
 
 
 def _runs_driver(p: _Peel) -> bool:

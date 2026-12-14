@@ -913,6 +913,8 @@ def _string_classes(word: str, remote: bool = False, context: Optional[MitmConte
     found.update(_tool_classes(pieces, "mcp-inspector", inspector_class, index=index))             # the distinctive names count anywhere, like `adb`
     found.update(_tool_classes(pieces, "tui-test", tui_test_class, index=index))
     found.update(_entrypoint_classes(pieces, index))                                                 # the same, inside a string argument
+    for script_name in TG_HTTP_NAMES:                                                                # `bash -c "python3 tg_http.py exec ..."`
+        found.update(cls for cls in _tool_classes(pieces, script_name, tg_http_class, index=index) if cls is not None)
     reads = _command_reads(pieces, index)
     found.update(_plan5_command_classes(pieces, index, reads))
     found.update(_mitm_string_classes(word, remote, context))
@@ -1372,6 +1374,17 @@ def _script_tool(words: Sequence[str], bases: Optional[Sequence[str]] = None, re
             if name is not None:
                 return name, index
     return None
+
+
+# `tg_http.py` (plan 5, task 15): the plugin's own script that sends initData and webhook probes. Its `run` and `judge` start the guard themselves (`run`) or read files (`judge`) and read as no class; its
+# `exec` is what the guard starts, and it sends active traffic, so a hand start of it, as a program, as `bash -c "..."` or as `python -m tg_http`, reads `active-scan`: the real gate then refuses it at a lower
+# class, and the hook (`hooks/guard.py`, `_scan_script_exec`) denies it as it denies a scanner. The word `exec` anywhere after the script counts (a project path named `exec` raises the class, never lowers it).
+TG_HTTP_NAMES: Tuple[str, ...] = ("tg_http.py", "tg_http")        # the script, and the module of `python -m tg_http`
+
+
+def tg_http_class(words: Sequence[str]) -> Optional[str]:
+    """`active-scan` when the word `exec` stands among the words after `tg_http.py`; None for `run`, `judge`, `--help` and no word at all. Linear."""
+    return "active-scan" if any(word == "exec" for word in words) else None
 
 
 def _plan5_word(word: str, base: Optional[str] = None) -> Optional[str]:
@@ -1925,6 +1938,8 @@ def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -
         extra = frozenset((script[1],)) if script is not None and script[0] == name else frozenset()      # plan 5: the Inspector, tmux and tui-test are read by their words
         found.update(_tool_classes(words, name, reader, data, extra, table))
     found.update(_entrypoint_classes(words, table))                            # `docker run --entrypoint=tmux IMAGE run-shell ...`: the words after the image are the program's arguments
+    for script_name in TG_HTTP_NAMES:                                          # the plugin's own `tg_http.py exec`: active traffic, whoever started it
+        found.update(cls for cls in _tool_classes(words, script_name, tg_http_class, data, index=table) if cls is not None)
     for program in PAID_CLIS:                                                  # only `lease.py` rents a machine: `nsc create`, `nsc run`, `scw ... server create` are `mutate` at least
         found.update(cls for cls in _tool_classes(words, program, paid_cli_class, data, index=table) if cls is not None)
     ssh = "ssh" in names                                                        # the capture on a host is one `ssh` command: only there are the host's paths (`$HOME/...`) read

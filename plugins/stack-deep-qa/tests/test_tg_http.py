@@ -200,9 +200,9 @@ class Base(unittest.TestCase):
     def url(self):
         return "http://%s:%d/" % (LOOPBACK, self.port)
 
-    def scope_text(self, bot_classes=CLASSES, url_classes=CLASSES, bots=("@demo_bot",)):
+    def scope_text(self, bot_classes=CLASSES, url_classes=CLASSES, bots=("@demo_bot",), rate=None):
         targets = [{"id": "bot-%d" % i, "kind": "bot", "match": b, "env": "local", "classes": bot_classes} for i, b in enumerate(bots)]
-        targets.append({"id": "app", "kind": "url", "match": self.url, "env": "local", "classes": url_classes})
+        targets.append({"id": "app", "kind": "url", "match": self.url, "env": "local", "classes": url_classes, **({"rate": rate} if rate else {})})
         return _DRAFT_HEADER + "\n" + scope_yaml.dumps({"version": 1, "project": "acme-shop", "capability_level": "L0", "lease_budget_eur": 0, "third_party": [], "roles": [], "targets": targets})
 
     def setUp(self):
@@ -343,9 +343,24 @@ class Spec(Base):
         path.write_text("[" * 100)
         with self.assertRaises(tg_http.SpecError):
             tg_http.read_spec(path, self.run_dir)
-        path.write_text(json.dumps(spec_doc()) + " " * (tg_http.MAX_SPEC_BYTES + 10) if False else "{" + '"schema": "' + "x" * (importkit.JSON_BYTES + 5) + '"}')
+        path.write_text("{" + '"schema": "' + "x" * (importkit.JSON_BYTES + 5) + '"}')
         with self.assertRaises(tg_http.SpecError):
             tg_http.read_spec(path, self.run_dir)
+
+    def test_a_spec_over_its_own_limit_is_refused_and_one_at_the_limit_is_read(self):                       # MAX_SPEC_BYTES was a constant nobody passed on: a 70 KB spec was read
+        path = self.run_dir / "telegram" / tg_http.SPEC_NAME
+        body = json.dumps(spec_doc())
+        path.write_text(body + " " * (tg_http.MAX_SPEC_BYTES - len(body)))                                  # exactly the limit: valid JSON, read
+        self.assertEqual(path.stat().st_size, tg_http.MAX_SPEC_BYTES)
+        self.assertEqual(tg_http.read_spec(path, self.run_dir)["request"]["path"], "/api/me")
+        path.write_text(body + " " * (tg_http.MAX_SPEC_BYTES - len(body) + 1))                              # one byte over: refused, not cut
+        self.assertEqual(path.stat().st_size, tg_http.MAX_SPEC_BYTES + 1)
+        with self.assertRaises(tg_http.SpecError) as caught:
+            tg_http.read_spec(path, self.run_dir)
+        self.assertIn("cannot be read", str(caught.exception))
+        path.write_text(json.dumps(spec_doc(request=dict(spec_doc()["request"], headers={"X-Pad": "a" * 400}))) + " " * 70000)
+        self.assertEqual(self.run_case("initdata-forgery"), 2)                                              # the command refuses it too, before anything is sent
+        self.assertEqual(self.server.requests, [])
 
     def test_a_spec_that_is_a_link_or_outside_the_telegram_folder_is_not_read(self):
         outside = self.root / "elsewhere.json"
@@ -368,9 +383,11 @@ class Guard(Base):
         self.assertEqual((call["target"], call["class"], argv[argv.index("--surface") + 1], argv[argv.index("--run") + 1]), ("bot:@demo_bot", "active-scan", "telegram", RUN))
         self.assertNotIn("refusal", call)                                                         # the real gate let it through
         self.assertEqual(self.result()["status"], "clean")
-        # the real reader reads the child as no scanner of its own: the class is the guard command's
-        self.assertIsNone(tools.required_class(inner))
+        # the real reader reads the child as the active traffic it is: the guard command's class must cover it
+        self.assertEqual(tools.required_class(inner), "active-scan")
         self.assertIsNone(qa_guard._gate(self.judge, inner, "bot:@demo_bot", "active-scan")[0])
+        for lower in ("observe", "mutate"):
+            self.assertEqual(qa_guard._gate(self.judge, inner, "bot:@demo_bot", lower)[0]["reason"], "class-too-low", lower)
         self.assertIn(self.url, inner)                                                           # the URL is a word of the command: the gate judges it as a target of its own
 
     def test_the_gate_refuses_a_target_that_is_not_the_bot_or_the_url_of_the_scope(self):
@@ -441,6 +458,19 @@ class Guard(Base):
             self.assertEqual(self.server.requests, [])
             self.assertEqual(self.run_case("webhook-secret"), 0)
 
+    def test_exec_started_by_hand_on_a_scope_without_active_scan_sends_nothing(self):                    # it sent nine forged strings on an observe-only scope and exited 0
+        for bot_classes, url_classes in ((["observe", "mutate"], CLASSES), (CLASSES, ["observe", "mutate"]), (["observe"], ["observe"])):
+            (self.root / ".deep-qa/scope.yml").write_text(self.scope_text(bot_classes, url_classes))
+            confirm_scope(self.root, RUN)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = tg_http.main(["--root", str(self.root), "exec", "--run", RUN, "--case", "initdata-forgery", "--target", "bot:@demo_bot", "--url", self.url,
+                                     "--spec", ".deep-qa/runs/%s/telegram/%s" % (RUN, tg_http.SPEC_NAME)])
+            self.assertEqual(code, 4, (bot_classes, url_classes))
+            self.assertIn("active-scan", err.getvalue())
+            self.assertEqual(self.server.requests, [])
+        self.assertFalse((self.run_dir / "telegram/http").exists())                                         # and no result was made
+
     def test_the_child_checks_the_scope_again_when_it_is_started_by_hand(self):
         base = ["--root", str(self.root), "exec", "--run", RUN, "--case", "initdata-forgery", "--spec", ".deep-qa/runs/%s/telegram/%s" % (RUN, tg_http.SPEC_NAME)]
         other = "http://%s:%d/" % (LOOPBACK, self.port + 1)
@@ -464,18 +494,69 @@ class Guard(Base):
         self.assertEqual(self.server.requests, [])
 
     def test_the_requests_follow_the_scopes_pace_one_at_a_time(self):
+        from common import pace_for
         self.assertEqual(self.run_case("initdata-forgery"), 0)
         count = len(self.server.requests)
         self.assertGreater(count, 8)
         self.assertEqual(len(self.sleeps), count - 1)
-        self.assertTrue(all(0 <= s <= tg_http.MAX_PACE_SLEEP for s in self.sleeps))
+        self.assertEqual(set(self.sleeps), {pace_for(self.judge.state.scope, self.url).delay_ms / 1000.0})          # every wait is the scope's own, whole
+
+    def slow_scope(self, rate):
+        (self.root / ".deep-qa/scope.yml").write_text(self.scope_text(rate=rate))
+        confirm_scope(self.root, RUN)
+        self.judge = qa_guard.Judge(self.root, qa_guard.load_state(self.root), RUN, None)
+
+    def test_a_slow_scope_is_never_sped_up_and_the_guards_timeout_is_sized_from_it(self):
+        self.slow_scope({"rps": 0.1, "burst": 1})                                                                 # one request every 10 seconds: the old cap of 5 made it 0.2 per second
+        self.assertEqual(self.run_case("initdata-forgery"), 0, self.err.getvalue())
+        count = len(self.server.requests)
+        self.assertEqual(self.sleeps, [10.0] * (count - 1))
+        argv = self.seam.calls[-1]["argv"]
+        guard_timeout = int(argv[argv.index("--timeout") + 1])
+        self.assertGreaterEqual(guard_timeout, (count - 1) * 10)                                                  # the guard waits for the whole case: it does not kill it mid-way
+        self.assertGreaterEqual(guard_timeout + 30, tg_http.planned_seconds("initdata-forgery", 10.0))
+        self.assertEqual(self.result()["status"], "clean")
+        self.slow_scope({"rps": 0.01, "burst": 1})                                                                # the floor of a minute a request: more than the 180 seconds of the default
+        self.sleeps.clear()
+        self.assertEqual(self.run_case("initdata-forgery"), 0, self.err.getvalue())
+        argv = self.seam.calls[-1]["argv"]
+        self.assertEqual(set(self.sleeps), {60.0})
+        self.assertGreaterEqual(int(argv[argv.index("--timeout") + 1]) + 30, 8 * 60)                              # the guard's timeout covers the eight waits, so it does not kill the case at 180 seconds
+
+    def test_a_case_that_cannot_finish_at_the_scopes_pace_inside_the_limit_is_refused_before_anything_is_sent(self):
+        self.slow_scope({"rps": 0.1, "burst": 1})
+        self.assertEqual(self.run_case("initdata-forgery", "--timeout", "60"), 4)                                 # asked for less than it needs
+        self.assertIn("raise --timeout", self.err.getvalue())
+        self.slow_scope({"rps": 0.01, "burst": 1})                                                                # the scope's floor, one request a minute: the case needs about 555 seconds
+        self.assertEqual(self.run_case("initdata-forgery", "--timeout", "300"), 4)
+        with mock.patch.object(tg_http, "MAX_TIMEOUT", 400.0):                                                    # and where the limit is lower than that, even the default is refused
+            self.assertEqual(self.run_case("initdata-forgery"), 4)
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(self.seam.calls, [])
+        self.slow_scope({"rps": 1, "burst": 1})
+        self.assertEqual(self.run_case("initdata-forgery", "--timeout", "120"), 0)                                # a fast scope fits in two minutes
+        self.assertEqual(self.run_case("webhook-secret", "--timeout", "60"), 0)
+
+    def test_the_planned_time_counts_every_request_of_a_case_and_the_webhook_settle(self):
+        self.assertEqual(tg_http.PLANNED_REQUESTS, {"initdata-forgery": 9, "initdata-replay": 5, "user-substitution": 3, "webhook-secret": 4})
+        self.assertEqual(tg_http.planned_seconds("user-substitution", 10.0), 2 * 10.0 + 3 * tg_http.REQUEST_ALLOWANCE + tg_http.GUARD_MARGIN)
+        self.assertEqual(tg_http.planned_seconds("webhook-secret", 1.0, 2.0), 3 * 1.0 + 4 * tg_http.REQUEST_ALLOWANCE + 4 * 2.0 + tg_http.GUARD_MARGIN)
+        for case in tg_http.CASES:                                                                                # the plan is never smaller than what a case really sends
+            self.server.requests.clear()
+            self.write_spec(spec_doc())
+            self.run_case(case)
+            if case == "user-substitution":
+                continue
+            self.assertLessEqual(len(self.server.requests), tg_http.PLANNED_REQUESTS[case], case)
 
     def test_the_wrapper_is_no_importer_and_its_documented_lines_read_as_no_class(self):
         self.assertFalse(any(path.endswith("/tg_http.py") for path in tools.IMPORTER_PATHS))
         self.assertNotIn("tg_http.py", tools.READ_ONLY_SCRIPTS)
         script = str(tg_http.Path(tg_http.__file__).resolve())
-        for words in (["run", "--run", "R", "--target", "bot:@demo_bot", "--url", self.url, "--case", "initdata-forgery"], ["judge", "--run", "R"]):
-            self.assertIsNone(tools.required_class(["python3", script, *words]), words)
+        for words in (["run", "--run", "R", "--target", "bot:@demo_bot", "--url", self.url, "--case", "initdata-forgery"], ["judge", "--run", "R"], ["--help"], ["run", "--help"]):
+            self.assertIsNone(tools.required_class(["python3", script, *words]), words)          # `run` starts the guard itself, `judge` reads files: neither is traffic
+        for words in (["exec", "--run", "R"], ["--root", ".", "exec", "--run", "R"]):
+            self.assertEqual(tools.required_class(["python3", script, *words]), "active-scan", words)
         # the planted spelling with a table name is read as a class: the wrapper-documentation scan bites on it
         self.assertEqual(tools.required_class(["python3", script, "run", "--run", "R", "--case", "initdata-forgery", "--tool", "nuclei"]), "active-scan")
 

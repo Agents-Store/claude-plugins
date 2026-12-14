@@ -88,7 +88,9 @@ REQUEST_DEADLINE = 20.0               # seconds for one whole request and answer
 MAX_REQUESTS = 30
 DEFAULT_TIMEOUT = 180.0
 MAX_TIMEOUT = 900.0
-MAX_PACE_SLEEP = 5.0
+REQUEST_ALLOWANCE = 5.0               # seconds a request and its answer are expected to take, in the time a case needs
+GUARD_MARGIN = 30.0
+PLANNED_REQUESTS = {"initdata-forgery": 9, "initdata-replay": 5, "user-substitution": 3, "webhook-secret": 4}      # what a case sends at most, the controls included
 EXCERPT = 200
 MAX_LOG_RECORDS = 20000
 MAX_LOG_LINE = 100000
@@ -202,11 +204,11 @@ def _path(value: Any, where: str) -> str:
 
 def read_spec(path: Path, base: Path) -> Dict[str, Any]:
     """The spec, validated: `{token_env, user, other_user, request, substitution, webhook}` (`request` and `webhook` may be None). SpecError for a file that is not one of the schema: unknown keys, wrong types,
-    a header that would break the framing, a path with `..`, initData placed in a URL. The file is read as a plain file below `base` (no link), at most `MAX_SPEC_BYTES`, JSON nested at most 32 deep."""
+    a header that would break the framing, a path with `..`, initData placed in a URL. The file is read as a plain file below `base` (no link), at most `MAX_SPEC_BYTES` (a larger file is refused, not cut), JSON nested at most 32 deep."""
     try:
-        raw = importkit.read_json(path, base=base)
-    except importkit.Skip as exc:
-        raise SpecError("the spec cannot be read: %s" % exc) from None
+        raw = loads_bounded(importkit.read_plain(path, MAX_SPEC_BYTES, base=base).decode("utf-8", "replace"), importkit.JSON_DEPTH)
+    except (importkit.Skip, ValueError, RecursionError) as exc:
+        raise SpecError("the spec cannot be read%s" % (": " + str(exc) if isinstance(exc, importkit.Skip) else " (not JSON within the limits)")) from None
     top = _object(raw, "the spec", ("schema", "token_env", "user", "other_user", "request", "substitution", "webhook"), ("schema",))
     if top["schema"] != SPEC_SCHEMA:
         raise SpecError("the spec is not a %s document" % SPEC_SCHEMA)
@@ -389,7 +391,7 @@ class Ctx:
     # --- time and rate
     def pace(self) -> None:
         if self.sent:
-            SLEEP(min(self.delay, MAX_PACE_SLEEP))
+            SLEEP(self.delay)                      # the scope's own pace, whole: `run` sizes the guard's timeout from it, so a slow scope is never sped up
         if self.sent >= MAX_REQUESTS:
             raise Stop(4, "the case would send more than %d requests" % MAX_REQUESTS)
         self.sent += 1
@@ -816,12 +818,28 @@ def _load(args: argparse.Namespace, root: Path) -> Tuple[Path, Dict[str, Any]]:
     return path, spec
 
 
+def planned_seconds(case: str, delay: float, settle: float = 0.0) -> float:
+    """How long a case takes at the scope's pace: the waits between its requests, an allowance for each answer, the webhook's settle time after each probe and a margin."""
+    n = PLANNED_REQUESTS[case]
+    return (n - 1) * delay + n * REQUEST_ALLOWANCE + (n * settle if case == "webhook-secret" else 0.0) + GUARD_MARGIN
+
+
+def _need_active_scan(scope: Any, bot: str, url: str) -> None:
+    """Stop 4 unless the confirmed scope lets the bot target AND the URL target take `active-scan`: the child sends active traffic and is no guard command by itself."""
+    bots = [t for t in getattr(scope, "targets", ()) if t.kind == "bot" and t.match.lower() == bot.lower()]
+    urls = [t for t in match_targets(scope, url) if t.kind == "url"]
+    for found, what in ((bots, "the bot target"), (urls, "the URL target")):
+        if not found or not all(CLASS in t.classes for t in found):
+            raise Stop(4, "%s does not allow `%s` in the confirmed scope: `exec` sends active traffic and refuses to run without it" % (what, CLASS))
+
+
 def cmd_exec(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
     run_dir = cmdkit.need_run(root, args.run)
     scope = cmdkit.need_scope(root)
     bot = tg_cmd.pick_bot(scope, args.target)
     base = _base_url(args.url)
     _scope_url(scope, base)
+    _need_active_scan(scope, bot, base)
     _path_, spec = _load(args, root)
     token = environ.get(spec["token_env"]) or None
     secret = environ.get(spec["webhook"]["secret_env"]) if spec["webhook"] and spec["webhook"]["secret_env"] else None
@@ -852,8 +870,7 @@ def child_command(root: Path, args: argparse.Namespace, url: str, bot: str, spec
 
 
 def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -> int:
-    timeout = args.timeout if args.timeout is not None else DEFAULT_TIMEOUT
-    if not 30 <= timeout <= MAX_TIMEOUT:
+    if args.timeout is not None and not 30 <= args.timeout <= MAX_TIMEOUT:
         raise Stop(2, "--timeout is 30 to %d seconds" % MAX_TIMEOUT)
     run_dir = cmdkit.need_run(root, args.run)
     scope = cmdkit.need_scope(root)
@@ -861,6 +878,12 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     base = _base_url(args.url)
     _scope_url(scope, base)
     spec_path, spec = _load(args, root)
+    delay = pace_for(scope, base).delay_ms / 1000.0
+    needed = planned_seconds(args.case, delay, spec["webhook"]["settle"] if spec["webhook"] else 0.0)
+    timeout = args.timeout if args.timeout is not None else max(DEFAULT_TIMEOUT, needed)
+    if needed > timeout or timeout > MAX_TIMEOUT:                  # the scope's pace is kept whole: a case that cannot finish at it inside the limit is refused, never sped up
+        raise Stop(4, "at the scope's pace (one request every %.1f seconds) this case needs about %d seconds, and the limit is %d: raise --timeout (at most %d) or the rate of the URL target in the scope"
+                   % (delay, needed, timeout if args.timeout is not None else MAX_TIMEOUT, MAX_TIMEOUT))
     if args.case != "webhook-secret" and not environ.get(spec["token_env"]):
         raise Stop(4, "%s is not set: the bot token that signs initData is read from the environment, by that name" % spec["token_env"])
     flow = cmdkit.flow_arg(args.flow)
@@ -933,7 +956,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--url", required=True, metavar="URL", help="the app's base URL: a `url` target of the confirmed scope")
     p.add_argument("--case", required=True, choices=CASES)
     p.add_argument("--spec", metavar="FILE", help="the cases file, a file of runs/<run>/telegram/ (default %s)" % SPEC_NAME)
-    p.add_argument("--timeout", type=float, metavar="S", help="seconds the whole case may take (default %d, 30 to %d)" % (DEFAULT_TIMEOUT, MAX_TIMEOUT))
+    p.add_argument("--timeout", type=float, metavar="S", help="seconds the whole case may take (default: what the scope's pace needs, at least %d; 30 to %d)" % (DEFAULT_TIMEOUT, MAX_TIMEOUT))
     p.add_argument("--flow", help="the flow whose approval a production action needs")
     p.add_argument("--dry-run", action="store_true", help="print the guard command (one JSON list) and send nothing")
     p.set_defaults(func=cmd_run)

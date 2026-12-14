@@ -2986,5 +2986,63 @@ class SnapshotBaselinesAreGuardedState(unittest.TestCase):
             self.assertIsNone(decision(command), command)
 
 
+class TgHttpExec(unittest.TestCase):
+    """Plan 5, task 15 fix round 1: `tg_http.py exec` sends active traffic, and nothing but the guard may start it. The hook reads it as it reads a scanner (a hand start is denied, the text-level mentions ask),
+    `run`, `judge` and `--help` stay silent, and a guarded run (`qa_guard.py run ... -- python3 tg_http.py exec`) is the guard's own business. `tools.tg_http_class` is the reader of the gate; the cases below
+    are read by both and must agree."""
+
+    SCRIPT = "/p/skills/telegram-qa/scripts/tg_http.py"
+    EXEC = ["python3 %s exec --run R", "python3 -B %s --root . exec --run R", "python3 %s --root exec exec", "env A=1 python3 %s exec", "nohup python3 %s exec", "bash -c 'python3 %s exec --run R'",
+            "sh -c \"python3 %s exec\"", "uv run %s exec --run R", "python3 -m tg_http exec --run R", "%s exec --run R", "cd /p && python3 %s exec", "timeout 5 python3 %s exec"]
+    QUIET = ["python3 %s run --run R --case initdata-forgery", "python3 %s --root . judge --run R", "python3 %s --help", "python3 %s run --help", "python3 -m tg_http run --run R", "python3 %s"]
+    GUARDED = ["python3 /g/qa_guard.py run --target bot:@x --class active-scan --run R --surface telegram -- python3 %s exec --run R",
+               "python3 /g/qa_guard.py --root . run --target bot:@x --class active-scan --run R --surface telegram --timeout 60 -- python3 -B %s --root . exec --run R"]
+
+    def test_a_hand_start_of_exec_is_denied_like_a_scanner_in_every_form(self):
+        for form in self.EXEC:
+            command = form % self.SCRIPT if "%s" in form else form
+            self.assertEqual(decision(command), "deny", command)
+            self.assertEqual(guard.direct_attack(command), guard._SCAN_SCRIPT_MESSAGE, command)
+
+    def test_run_judge_and_help_are_silent_and_a_guarded_run_is_the_guards_own_business(self):
+        for form in self.QUIET + self.GUARDED:
+            command = form % self.SCRIPT if "%s" in form else form
+            self.assertIsNone(decision(command), command)
+
+    def test_the_hook_and_the_gate_read_the_same_cases_the_same_way(self):                          # the four places: the reader, the hook, the name tables and these cases
+        self.assertEqual(guard._SCAN_SCRIPT_NAMES, frozenset(tools.TG_HTTP_NAMES))
+        for form in self.EXEC:
+            command = form % self.SCRIPT if "%s" in form else form
+            self.assertEqual(tools.required_class(shlex.split(command)), "active-scan", command)
+        for form in self.QUIET:
+            command = form % self.SCRIPT if "%s" in form else form
+            self.assertIsNone(tools.required_class(shlex.split(command)), command)
+
+    def test_a_text_that_names_the_script_and_exec_asks_and_a_text_that_names_only_one_does_not(self):
+        for command in ("echo 'python3 tg_http.py exec' | sh", "printf 'python3 tg_http.py exec --run R\\n' | bash", "cat <<EOF | sh\npython3 tg_http.py exec --run R\nEOF"):
+            self.assertIn(decision(command), ("ask", "deny"), command)
+        for command in ("echo tg_http.py", "echo exec", "docker exec web ls", "python3 other.py exec", "echo see tg_http.py run and judge"):
+            self.assertIsNone(decision(command), command)
+
+    def test_the_scan_is_one_pass_over_a_command_of_the_size_the_hook_reads(self):
+        def shapes(size):
+            return {"many exec commands": "python3 tg_http.py exec --run R; " * (size // 33), "many script words then exec": "python3 " + "tg_http.py x " * (size // 13) + "exec",
+                    "many mentions in a string": "bash -c '" + "tg_http.py exec; " * (size // 17) + "'", "many mentions and no exec": "python3 " + "tg_http.py run " * (size // 15),
+                    "an unreadable body": "cat <<EOF | sh\n" + "tg_http.py exec\n" * (size // 16) + "EOF"}
+
+        def run(command):
+            out = decide_bash(command)
+            self.assertTrue(out is None or permission(out) in ("ask", "deny"), command[:40])
+        assert_linear(self, shapes, run, small=LINEAR_SMALL, bound=4.0, floor=LINEAR_FLOOR)
+
+    @slow_only
+    def test_the_two_largest_shapes_stay_inside_the_hook_clock_at_256_kib(self):                    # DEEP_QA_SLOW=1
+        for command in ("python3 tg_http.py exec --run R; " * ((REAL_LIMIT - 4096) // 33), "python3 " + "tg_http.py x " * ((REAL_LIMIT - 4096) // 13) + "exec"):
+            started = time.monotonic()
+            out = decide_bash(command)
+            self.assertLess(time.monotonic() - started, guard.DEADLINE_SECONDS)
+            self.assertIn(permission(out), ("ask", "deny"))
+
+
 if __name__ == "__main__":
     unittest.main()

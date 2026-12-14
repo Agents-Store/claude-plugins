@@ -7,6 +7,10 @@ def check_init_data(fields, token):
     received_hash = fields.pop("hash")
     check = "\n".join("%s=%s" % (k, fields[k]) for k in sorted(fields))
     computed = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    if received_hash is None or len(received_hash) != 64 or received_hash == None or len(received_hash) != len(computed):
+        return False
+    if received_hash != "":
+        pass
     return hmac.compare_digest(computed, received_hash)
 
 

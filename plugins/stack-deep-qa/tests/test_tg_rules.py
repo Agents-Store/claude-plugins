@@ -204,6 +204,23 @@ class RealBinary(unittest.TestCase):
             files = [json.loads(line)["file"] for line in kept.stdout.splitlines()]
             self.assertEqual([Path(f).relative_to(folder).as_posix() for f in files], ["src/a.js"])
 
+    def test_a_hard_coded_token_on_a_matched_line_is_masked_in_the_excerpt_read_from_the_real_output(self):
+        tail = "".join(DOC_EXAMPLE_TAIL)
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "bot.py").write_text("from telegram.ext import Application\napplication = Application.builder().token(\"%s\").build().run_webhook(listen=\"0.0.0.0\")\n" % doc_example())
+            (folder / "bot.js").write_text("const bot = new Telegraf(\"%s\"); bot.launch({ webhook: { domain: \"hooks.example.test\" } });\n" % doc_example())
+            for rule_file, name in (("webhook-secret-py", "bot.py"), ("webhook-secret-js", "bot.js")):
+                done = subprocess.run([str(binary()), "scan", "-r", str(RULES / (rule_file + ".yml")), "--json=stream", str(folder)], capture_output=True, text=True, timeout=60)
+                self.assertIn(doc_example(), done.stdout, rule_file)                                              # the real output does hold the token whole: the masking is the wrapper's
+                hits, problems = tg_rules.read_hits(done.stdout.replace(str(folder), "/src"), rule_file)
+                self.assertEqual((problems, [h["file"] for h in hits]), ([], [name]), rule_file)
+                self.assertIn("***", hits[0]["excerpt"])
+                self.assertNotIn(tail[:12], hits[0]["excerpt"])
+                self.assertNotIn(DOC_EXAMPLE_DIGITS, hits[0]["excerpt"])
+                kept = tg_rules.quarantine_text(done.stdout)
+                self.assertNotIn(tail[:12], kept)
+
     def test_the_length_formula_of_each_bad_callback_fixture_is_read_from_the_real_output(self):
         done = subprocess.run([str(binary()), "scan", "-r", str(RULES / "callback-length.yml"), "--json=stream", str(FIX / "bad")], capture_output=True, text=True, timeout=60)
         hits, problems = tg_rules.read_hits(done.stdout, "callback-length")
@@ -344,6 +361,48 @@ class Scan(unittest.TestCase):
         everything = "\n".join([self.out.getvalue(), self.err.getvalue(), json.dumps(self.notes)] + [p.read_text(errors="replace") for p in self.run_dir.rglob("*") if p.is_file()])
         self.assertNotIn(doc_example(), everything)
         self.assertNotIn("".join(DOC_EXAMPLE_TAIL), everything)
+
+    def hit_with_token(self, rule_id, file, line_text, line=5):
+        return json.dumps({"text": line_text, "range": {"start": {"line": line - 1, "column": 0}}, "file": "/src/" + file, "lines": line_text, "ruleId": rule_id, "severity": "hint", "message": "x"}) + "\n"
+
+    def test_a_hard_coded_token_on_the_matched_line_of_any_rule_is_masked_in_the_finding_and_in_the_raw_copy(self):     # R1 to R6 copied it whole
+        tail = "".join(DOC_EXAMPLE_TAIL)
+        py = 'application = Application.builder().token("%s").build().run_webhook(listen="0.0.0.0")' % doc_example()
+        js = 'new Telegraf("%s").launch({ webhook: { domain: "hooks.example.test" } });' % doc_example("x")
+        split = 'bot = Application.builder().token("%s\u200b%s").build().run_webhook()' % (DOC_EXAMPLE_DIGITS + ":" + tail[:10], tail[10:])        # a zero-width character inside the token
+        self.fake.by_rule["webhook-secret-py"] = self.hit_with_token("webhook-secret-py", "a.py", py) + self.hit_with_token("webhook-secret-py", "c.py", split, 7)
+        self.fake.by_rule["webhook-secret-js"] = self.hit_with_token("webhook-secret-js", "b.js", js)
+        self.assertEqual(self.scan(), 0, self.err.getvalue())
+        doc = self.result()
+        rows = {f["file"]: f for f in doc["findings"] if f["rule"] == "R1"}
+        self.assertEqual(sorted(rows), ["a.py", "b.js", "c.py"])
+        for row in rows.values():
+            self.assertIn("***", row["excerpt"])
+            self.assertNotIn(DOC_EXAMPLE_DIGITS, row["excerpt"])
+            self.assertNotIn(tail[:12], row["excerpt"])
+        self.assertTrue(rows["a.py"]["excerpt"].startswith("application = Application.builder().token("))        # the rest of the line is kept: the finding still says where
+        everything = "\n".join([self.out.getvalue(), self.err.getvalue(), json.dumps(self.notes)] + [p.read_text(errors="replace") for p in self.run_dir.rglob("*") if p.is_file()])
+        for piece in (doc_example(), tail, tail[:12], tail[10:]):
+            self.assertNotIn(piece, everything)
+        raw = [p for p in (self.run_dir / "telegram/quarantine").iterdir()]
+        self.assertTrue(raw)                                                                                      # a raw copy was kept for the output that held no split token ...
+        self.assertTrue(all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in raw))
+
+    def test_a_token_cut_by_the_excerpt_limit_leaves_no_part_of_it(self):
+        tail = "".join(DOC_EXAMPLE_TAIL)
+        for pad in (EXCERPT_PADS := (100, 140, 150, 155, 159)):                                                   # the 160 character cut falls inside the token
+            line = "x" * pad + 'token("%s")' % doc_example()
+            hits, _ = tg_rules.read_hits(self.hit_with_token("webhook-secret-py", "a.py", line), "webhook-secret-py")
+            self.assertNotIn(tail[:8], hits[0]["excerpt"], pad)
+            self.assertNotIn(DOC_EXAMPLE_DIGITS, hits[0]["excerpt"], pad)
+
+    def test_the_raw_copy_is_not_kept_at_all_when_a_hidden_character_splits_the_token(self):
+        tail = "".join(DOC_EXAMPLE_TAIL)
+        raw = self.hit_with_token("webhook-secret-py", "a.py", 'token("%s\u200b%s")' % (DOC_EXAMPLE_DIGITS + ":" + tail[:10], tail[10:]))
+        raw_json = raw.replace("\\u200b", "\u200b")
+        self.assertIsNone(tg_rules.quarantine_text(raw_json.replace("\\u200b", chr(0x200b))))
+        self.assertEqual(tg_rules.quarantine_text('{"x": "no token"}\n'), '{"x": "no token"}\n')
+        self.assertNotIn(tail, tg_rules.quarantine_text('{"x": "%s"}' % doc_example()))
 
     def test_the_output_of_the_tool_is_hostile_and_its_own_words_are_not_believed(self):
         esc = chr(27)

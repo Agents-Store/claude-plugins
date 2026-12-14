@@ -4,6 +4,10 @@ Four cases need no Telegram at all: the plugin signs a Mini App `initData` strin
 `Update` objects to the webhook route. `scripts/tg_http.py run` is class `active-scan` and goes through the guard like every other action on a target: the bot must be a `bot` target and the URL a `url`
 target of the confirmed scope, and both need `active-scan` in their `classes`. Nothing here talks to `api.telegram.org`.
 
+`run` builds the guard command and the guard starts `tg_http.py exec`, the process that sends. `exec` reads as `active-scan` to the guard's reader and the hook (a hand start is denied, and the gate refuses it at a lower
+class), and it refuses a bot or URL target whose `classes` lack `active-scan`. The case keeps the scope's pace whole (one request every `1 / rps` seconds, and never slower than one a minute: the scope's own floor): `run` works out how long that takes and sizes the guard's `--timeout` from it, and refuses (exit 4, nothing sent) when the case cannot finish at that pace inside `--timeout` or the 900-second limit.
+Raise the rate of the URL target in the scope, or `--timeout`.
+
 ```bash
 python3 "${CLAUDE_SKILL_DIR}/scripts/tg_http.py" --root . run --run "$RUN" --target bot:@demo_bot --url https://shop.example.test/ --case initdata-forgery
 python3 "${CLAUDE_SKILL_DIR}/scripts/tg_http.py" --root . run --run "$RUN" --target bot:@demo_bot --url https://shop.example.test/ --case initdata-replay

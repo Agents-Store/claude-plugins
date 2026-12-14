@@ -1750,6 +1750,20 @@ class Plan5Classes(unittest.TestCase):
         self.assertIsNone(required_class(["python3", "cli_cmd.py", "--root", ".", "regress", "--run", "R"]))
         self.assertIsNone(required_class(["python3", "cli_fuzz.py", "--root", ".", "run", "--run", "R", "--lang", "go", "--budget", "60"]))
 
+    def test_tg_http_exec_reads_active_scan_and_run_judge_and_help_read_nothing(self):         # plan 5, task 15 fix round 1
+        script = "/p/skills/telegram-qa/scripts/tg_http.py"
+        for argv in (["python3", script, "exec", "--run", "R"], ["python3", "-B", script, "--root", ".", "exec"], ["env", "A=1", "./tg_http.py", "exec"], ["python3", "-m", "tg_http", "exec"],
+                     ["bash", "-c", "python3 %s exec --run R" % script], ["ssh", "h", "python3 tg_http.py --root . exec"], ["uv", "run", script, "exec"],
+                     ["docker", "run", "--rm", "img", "python3", "tg_http.py", "exec"], ["xargs", "python3", script, "exec"]):
+            self.assertEqual(required_class(argv), "active-scan", argv)
+        for argv in (["python3", script, "run", "--run", "R"], ["python3", script, "judge", "--run", "R"], ["python3", script, "--help"], ["python3", script],
+                     ["bash", "-c", "python3 %s run --run R" % script], ["python3", "-m", "tg_http", "judge"], ["python3", "other.py", "exec"], ["docker", "exec", "web", "ls"]):
+            self.assertIsNone(required_class(argv), argv)
+        self.assertEqual(tools.tg_http_class(["--root", ".", "exec"]), "active-scan")
+        self.assertIsNone(tools.tg_http_class(["run", "--run", "R"]))
+        self.assertEqual(required_class(["python3", script, "exec", ";", "nmap", "x"]), "active-scan")        # the strictest class of the command still wins
+        self.assertEqual(required_class(["python3", script, "run", ";", "sqlmap", "x"]), "exploit")
+
     def test_the_documented_telegram_http_and_rules_wrapper_lines_are_found_and_read_as_no_class_by_themselves(self):     # plan 5, task 15
         """The scan above bites on `tg_http.py` and `tg_rules.py`: their documented lines are found, none carries a table name, each reads as no class (the wrapper's own guard command is what carries
         `active-scan`), and the planted spelling with a table name is found and read as a class."""
@@ -1850,8 +1864,9 @@ class SharedReads(unittest.TestCase):
                 "engines, each with an entrypoint": ["docker", "run", "--entrypoint=tmux", "img", ";"] * (size // 5), "many engine words": ["docker", "ps"] * (size // 2) + ["docker", "run", "--entrypoint=tmux", "img"],
                 "engine words as values": ["docker", "-H", "docker"] * (size // 3), "compose entrypoint": ["docker", "compose", "run", "--entrypoint=tmux", "svc"] + ["-p"] * size,
                 "engine word as every option value": ["docker"] + ["-H", "docker"] * (size // 2), "compose file named like the engine": ["docker-compose"] + ["-f", "docker-compose"] * (size // 2),
-                "engine words as option values in a string": ["bash", "-c", "docker" + " -H docker" * (size // 2)]}
-    ARGV_ONLY = ("one word each", "wrappers", "distinct words", "entrypoint of a container", "spaced entrypoint", "many engine words", "engine words as values", "compose entrypoint", "engine word as every option value", "compose file named like the engine")        # no string is cut into pieces: one basename a word, and a small constant
+                "engine words as option values in a string": ["bash", "-c", "docker" + " -H docker" * (size // 2)],
+                "tg_http script words": ["python3"] + ["tg_http.py", "x"] * (size // 2) + ["exec"], "tg_http script words in a string": ["bash", "-c", "tg_http.py x " * (size // 2) + "exec"]}
+    ARGV_ONLY = ("one word each", "wrappers", "distinct words", "entrypoint of a container", "spaced entrypoint", "many engine words", "engine words as values", "compose entrypoint", "engine word as every option value", "compose file named like the engine", "tg_http script words")        # no string is cut into pieces: one basename a word, and a small constant
 
     @staticmethod
     def tokens(argv):
