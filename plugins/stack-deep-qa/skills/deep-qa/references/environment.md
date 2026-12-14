@@ -288,10 +288,12 @@ read-write folder, `env` holds non-secret fixed values and `env_names` the names
 command string handed to a shell or an interpreter.
 
 `start` runs a target detached as `qa-<run>-mcp` (`name(run, role)` builds such names). It is the bridge: `node` and `mcp-proxy` mounted
-read-only (`provision.node_mounts`; a tool mount is accepted only when it is an install of the provisioner at the pin, marker included) wrap a stdio server, and the Node tools of `provision.node_argv` (Inspector, conformance, `mcp-proxy`; a
+read-only (`provision.node_mounts`; a tool mount is accepted only when its source, written as its real path, is exactly the provisioner's `<tools folder>/<name>/<pinned version>` of the tools folder the environment names, every part opened with `O_NOFOLLOW`, and its install marker, also read with `O_NOFOLLOW`, names that tool and version) wrap a stdio server, and the Node tools of `provision.node_argv` (Inspector, conformance, `mcp-proxy`; a
 `debian-slim` container named `qa-<run>-node-<tool>`, with the pinned node and `/opt/<tool>/node_modules/...` mounted read-only; extra mounts are folders inside `runs/<run>/<surface>/`) join its namespace by name. No
 other container may: the check keys on the name, because the CATS scanner runs in the same image. `down` removes target and Node tool containers
 with the other tool containers, by label, one id at a time; `target_run.cleanup` does the same for those two kinds alone.
+
+Two windows are closed and one is not. When the caller is root, a read-write `scratch` folder (and a writable extra mount of a Node tool) is handed to the container user with `fchown` on a descriptor opened part by part with `O_NOFOLLOW`, after its `st_dev` and `st_ino` are compared with the pair recorded when the folder was checked, so a child that the target swapped for a link or another folder while the command was being built is refused and nothing it points to is changed. A `binary` target is mounted from its run-owned copy, not from the project. **Not closed:** Docker mounts a checked tool folder by its path, so a swap between the check and `docker run` is not prevented by the check; the tools folder is the provisioner's own, under the user's cache, and writable only by that user.
 
 ## Credentials for a tool
 

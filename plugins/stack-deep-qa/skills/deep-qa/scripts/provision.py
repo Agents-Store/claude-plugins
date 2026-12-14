@@ -1109,44 +1109,99 @@ def node_mounts(lock: dict, environ: Mapping[str, str], tools: Sequence[str]) ->
     key = platform_key()
     if not key.startswith("linux-"):
         raise NotInstalled("a Node tool runs in a Linux container, and the pinned Node of this machine is for %s" % key)
-    found = [Mount(release_path(NODE_RUNTIME, lock, environ), OPT_DIR + "/" + NODE_RUNTIME, "ro")]
+    found = [Mount(Path(os.path.realpath(release_path(NODE_RUNTIME, lock, environ))), OPT_DIR + "/" + NODE_RUNTIME, "ro")]
     for tool in wanted:
         bin_path(tool, tool, lock, environ)           # installed at the pin, and the script is there
-        found.append(Mount(install_dir(tool, lock, environ), OPT_DIR + "/" + tool, "ro"))
+        found.append(Mount(Path(os.path.realpath(install_dir(tool, lock, environ))), OPT_DIR + "/" + tool, "ro"))    # the real path: `check_tool_mount` compares it exactly
     return found
 
 
-def check_tool_mount(mount: Mount, lock: dict) -> None:
-    """ValueError unless `mount` is what `node_mounts` produces for the pinned `node` or a Node tool: read-only at `/opt/<name>`, its source a real path (no
-    link on the way) laid out as the provisioner lays it out, `<tools>/<name>/<pinned version>` for an npm folder or its unpacked folder `<asset path>` for Node,
-    with the install marker (`.installed.json`: this name, this version) beside it. `/etc`, a home folder, a socket, a folder of another tool and a copy
-    of a tool made elsewhere are all refused: only what the provisioner installed at the pin is mounted into a target's container."""
+def _open_dir_nofollow(path: str) -> int:
+    """A descriptor of the folder `path` (absolute), opened from `/` one part at a time with O_NOFOLLOW and O_DIRECTORY through `dir_fd`: a link in any part, a part
+    that is not a folder and a part that is gone are ValueError. What it returns is the folder itself, whatever is swapped in its place afterwards."""
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise ValueError("an absolute folder path is needed")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open("/", flags)
+    try:
+        for part in (p for p in path.split("/") if p):
+            try:
+                nxt = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                raise ValueError("a link on the way, or a part that is not a folder or is gone (%s)" % exc.strerror) from None
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_marker_at(folder_fd: int) -> Optional[dict]:
+    """The install marker of the folder behind `folder_fd`, opened with O_NOFOLLOW (a marker that is a link is no marker); None when it is missing, not a regular
+    small file or not a JSON object."""
+    try:
+        fd = os.open(MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=folder_fd)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+            return None
+        data = json.loads(os.read(fd, 65537).decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    return data if isinstance(data, dict) else None
+
+
+def check_tool_mount(mount: Mount, lock: dict, environ: Mapping[str, str]) -> None:
+    """ValueError unless `mount` is exactly what `node_mounts` produces for the pinned `node` or a Node tool: read-only at `/opt/<name>`, and its source, written
+    as it is, the real path `<real tools folder>/<name>/<pinned version>` of the provisioner's own install (for Node its asset folder inside that), where the tools
+    folder is the one `environ` names (`tools_dir`). Every part of that path is opened with O_NOFOLLOW (a link anywhere is refused), and the install marker
+    (`.installed.json`, for Node in the install folder above) is read with O_NOFOLLOW and must name this tool and this version. A folder that merely looks like an install, a copy of one
+    made elsewhere, a trailing `/.`, a link in a parent folder and a marker that is a link are refused; `/etc`, a home folder and a socket are too.
+    Not closed: Docker mounts the path, so a swap between this check and `docker run` is the provisioner's folder under the user's own cache, no more."""
     name = mount.dst.rsplit("/", 1)[-1] if isinstance(mount.dst, str) else ""
     if not isinstance(mount, Mount) or mount.mode != "ro" or mount.dst != OPT_DIR + "/" + name or (name != NODE_RUNTIME and name not in NODE_TOOLS):
         raise ValueError("a tool mount is a read-only mount of the pinned node or of a Node tool at /opt/<name>")
     entry = _entry(name, lock)
-    source = os.path.abspath(os.fspath(mount.src))
-    if os.path.realpath(source) != source:
-        raise ValueError("a tool mount's source is a real path: no link on the way")
-    here = Path(source)
-    candidates = [here]
+    install = os.path.join(os.path.realpath(os.fspath(tools_dir(environ))), name, entry["version"])
+    expected = install
     if name == NODE_RUNTIME:
-        candidates = [here.parent]
         try:
-            if here.name != _safe_relative(_asset(name, entry)["path"]):
-                raise ValueError("the pinned node's folder is %s" % _asset(name, entry)["path"])
+            expected = os.path.join(install, _safe_relative(_asset(name, entry)["path"]))
         except (NotInstalled, IntegrityError, KeyError):
             raise ValueError("no pinned node for this machine") from None
-    for folder in candidates:
-        marker = _read_marker(folder)
-        if (marker is not None and marker.get("name") == name and marker.get("version") == entry["version"]
-                and folder.name == entry["version"] and folder.parent.name == name and folder.is_dir()):
-            return
-    raise ValueError("a tool mount's source is not an install of the pinned %s (no install marker at its place)" % name)
+    if not isinstance(mount.src, (str, os.PathLike)) or os.fspath(mount.src) != expected:
+        raise ValueError("a tool mount's source is the provisioner's own install folder of the pinned %s, written as its real path" % name)
+    folder = _open_dir_nofollow(expected)
+    try:
+        marker_dir = _open_dir_nofollow(install) if expected != install else None
+        try:
+            marker = _read_marker_at(marker_dir if marker_dir is not None else folder)
+        finally:
+            if marker_dir is not None:
+                os.close(marker_dir)
+    finally:
+        os.close(folder)
+    if marker is None or marker.get("name") != name or marker.get("version") != entry["version"]:
+        raise ValueError("a tool mount's source is not an install of the pinned %s (no install marker at its place)" % name)
 
 
-def run_folder(root: Path, run_id: str, folder: Path, *, allow_surface: bool) -> str:
-    """The absolute path of `folder` when it is a real folder (no `..` and no link on the way) that exists below `runs/<run>/<surface>/` of this project:
+class CheckedFolder(str):
+    """The path of a folder that `run_folder` checked, with the `(st_dev, st_ino)` it had then: `hand_over` changes the owner of that folder and no other."""
+    identity: Tuple[int, int]
+
+    def __new__(cls, path: str, identity: Tuple[int, int]) -> "CheckedFolder":
+        found = super().__new__(cls, path)
+        found.identity = identity
+        return found
+
+
+def run_folder(root: Path, run_id: str, folder: Path, *, allow_surface: bool) -> "CheckedFolder":
+    """The absolute path of `folder` (a `CheckedFolder`: it remembers which folder it was) when it is a real folder (no `..` and no link on the way) that exists below `runs/<run>/<surface>/` of this project:
     the surface folder itself too with `allow_surface`, else only a folder inside it. ValueError otherwise: a target sees nothing else of the run."""
     base = os.path.abspath(str(paths.run_dir(root, run_id)))
     raw = os.fspath(folder)
@@ -1161,15 +1216,35 @@ def run_folder(root: Path, run_id: str, folder: Path, *, allow_surface: bool) ->
                                                                               ", ".join(paths.SURFACES)))
     if not os.path.isdir(given):
         raise ValueError("the folder does not exist: make it first")
-    return given
+    fd = _open_dir_nofollow(given)
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    return CheckedFolder(given, (info.st_dev, info.st_ino))
 
 
-def hand_over(folder: str, user: str) -> None:
+def hand_over(folder: Any, user: str) -> None:
     """Make `folder` (one folder, not its content) belong to the container user `uid:gid` when the caller is root: a container that never runs as root
-    could not write a folder that root made. A caller that is not root made the folder and is the default user already; nothing is changed then."""
-    if os.geteuid() == 0:
-        uid, gid = (int(part) for part in user.split(":"))
-        os.chown(folder, uid, gid)
+    could not write a folder that root made. A caller that is not root made the folder and is the default user already; nothing is changed then.
+
+    `folder` is a `CheckedFolder` from `run_folder`. It is opened again from `/` part by part with O_NOFOLLOW, its `fstat` must show the `(st_dev, st_ino)` it had
+    when it was checked, and the owner is set with `fchown` on that descriptor: a child that the target swapped for a link, or for another folder, while the command
+    was built is ValueError, and nothing it points to is touched. ValueError too for a path that was never checked."""
+    if os.geteuid() != 0:
+        return
+    identity = getattr(folder, "identity", None)
+    if identity is None:
+        raise ValueError("only a folder that run_folder checked is handed over")
+    uid, gid = (int(part) for part in user.split(":"))
+    fd = _open_dir_nofollow(str(folder))
+    try:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) != tuple(identity):
+            raise ValueError("the folder is not the one that was checked: it was replaced")
+        os.fchown(fd, uid, gid)
+    finally:
+        os.close(fd)
 
 
 def node_argv(tool: str, args: Sequence[str], *, lock: dict, environ: Mapping[str, str], network: str, name: str,
@@ -1190,6 +1265,7 @@ def node_argv(tool: str, args: Sequence[str], *, lock: dict, environ: Mapping[st
     run_mounts = node_mounts(lock, environ, [tool])
     user_text = unprivileged_user(user)
     extra: List[Mount] = []
+    checked: Dict[str, CheckedFolder] = {}
     for mount in mounts:
         dst = mount.dst if isinstance(mount, Mount) else ""
         if dst == "/" or any(dst == base or dst.startswith(base + "/") for base in (OPT_DIR, "/tmp", NODE_HOME)) or any(dst == m.dst for m in run_mounts + extra):
@@ -1198,6 +1274,7 @@ def node_argv(tool: str, args: Sequence[str], *, lock: dict, environ: Mapping[st
             raise ValueError("an extra mount needs the project root and a mode of ro or rw")
         folder = run_folder(Path(root), named.group(1), mount.src, allow_surface=False)
         extra.append(Mount(Path(folder), dst, mount.mode))
+        checked[dst] = folder
     fixed = dict(env or {})
     for key in NODE_TELEMETRY_OFF:
         if key in fixed:
@@ -1209,7 +1286,7 @@ def node_argv(tool: str, args: Sequence[str], *, lock: dict, environ: Mapping[st
                        name=name, memory=NODE_MEMORY, cpus=NODE_CPUS, home=NODE_HOME)
     for mount in extra:             # only once the whole command is accepted
         if mount.mode == "rw":
-            hand_over(str(mount.src), user_text)
+            hand_over(checked[mount.dst], user_text)
     return command
 
 

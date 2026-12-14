@@ -21,7 +21,7 @@ import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Mapping, Optional, Sequence
+from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -257,19 +257,21 @@ def _check_entrypoint(value: object) -> str:
     return value
 
 
-def _scratch_mount(root: Path, run_id: str, scratch: Path) -> Mount:
+def _scratch_mount(root: Path, run_id: str, scratch: Path) -> Tuple[Mount, "provision.CheckedFolder"]:
     """`runs/<run>/<surface>[/...]` of this project, read-write at `/scratch`: a real folder (no `..`, no link on the way) that exists, below the run's folder
-    and one of its surfaces (`provision.run_folder`), so the target never sees the run's other files (`env.json`, the reports, the ledger)."""
-    return Mount(Path(provision.run_folder(root, run_id, scratch, allow_surface=True)), SCRATCH_DIR, "rw")
+    and one of its surfaces (`provision.run_folder`), so the target never sees the run's other files (`env.json`, the reports, the ledger). The folder comes back
+    with the identity it had when it was checked, for `provision.hand_over`."""
+    folder = provision.run_folder(root, run_id, scratch, allow_surface=True)
+    return Mount(Path(folder), SCRATCH_DIR, "rw"), folder
 
 
-def _tool_mounts(mounts: Sequence[Mount], lock: dict) -> List[Mount]:
+def _tool_mounts(mounts: Sequence[Mount], lock: dict, environ: Mapping[str, str]) -> List[Mount]:
     """Read-only `/opt/<name>` mounts of what the provisioner installed at the pin and nothing else (`provision.check_tool_mount`)."""
     found: List[Mount] = []
     for mount in mounts:
         if not isinstance(mount, Mount) or mount.mode != "ro" or _TOOL_MOUNT_RE.fullmatch(mount.dst) is None:
             raise ValueError("a tool mount is a read-only Mount at /opt/<name>")
-        provision.check_tool_mount(mount, lock)
+        provision.check_tool_mount(mount, lock, environ)
         if any(mount.dst == other.dst for other in found):
             raise ValueError("two tool mounts at %s" % mount.dst)
         found.append(mount)
@@ -365,7 +367,7 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
          interactive: bool = False, pty: bool = False, tool_mounts: Sequence[Mount] = (), env_names: Sequence[str] = (),
          workdir: Optional[str] = None, env: Optional[Mapping[str, str]] = None, command: Optional[Sequence[str]] = None,
          entrypoint: Optional[str] = None, scratch: Optional[Path] = None, image: Optional[str] = None, memory: Optional[str] = None,
-         cpus: Optional[str] = None, user: Optional[str] = None, detach: bool = False) -> List[str]:
+         cpus: Optional[str] = None, user: Optional[str] = None, detach: bool = False, environ: Optional[Mapping[str, str]] = None) -> List[str]:
     """The hardened `docker run` command of a target; ValueError for anything the runner does not allow. Nothing is run.
 
     - the container: `--rm --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 512`, `--cpus` (default 2, at most 4) and `--memory`
@@ -379,7 +381,7 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
       the first word of the command, so an image's own ENTRYPOINT never wraps it, and with an explicit one every word of the command is an argument.
       Every command is held to the rule of `run`: no command string handed to a shell or an interpreter. The words pass through unchanged, empty ones too.
     - `scratch` is a folder under `runs/<run>/<surface>/`, read-write at `/scratch`; `tool_mounts` are read-only `/opt/<name>` folders (`provision.node_mounts`:
-      the pinned node and an npm folder, which may execute); `env` is a mapping of non-secret fixed values and `env_names` the names of secrets, passed by name only."""
+      the pinned node and an npm folder, which may execute; each is checked against the tools folder `environ` names, default `os.environ`); `env` is a mapping of non-secret fixed values and `env_names` the names of secrets, passed by name only."""
     if not isinstance(launch, Launch):
         raise ValueError("launch is a target_run.Launch")
     if isinstance(args, (str, bytes)):
@@ -433,10 +435,10 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
         if not isinstance(image, str) or _IMAGE_ID_RE.fullmatch(image) is None:
             raise ValueError("a service target needs the image id that service_image read (sha256:<64 hex>)")
         ref = image
-    scratch_mount = _scratch_mount(root, run_id, Path(scratch)) if scratch is not None else None
+    scratch_mount, scratch_checked = _scratch_mount(root, run_id, Path(scratch)) if scratch is not None else (None, None)
     if scratch_mount is not None:
         mounts.append(scratch_mount)
-    mounts += _tool_mounts(tool_mounts, lock)
+    mounts += _tool_mounts(tool_mounts, lock, environ if environ is not None else os.environ)
     if len({m.dst for m in mounts}) != len(mounts):
         raise ValueError("two mounts at one path")
     mount_args: List[str] = []
@@ -474,7 +476,7 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
     if copying:
         copy_binary(root, run_id, launch)
     if scratch_mount is not None:
-        provision.hand_over(str(scratch_mount.src), user_text)
+        provision.hand_over(scratch_checked, user_text)
     return command_line
 
 
@@ -483,7 +485,8 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
 def start(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, lock: dict, runner: Any = None, role: str = "mcp",
           network: str = "none", interactive: bool = False, tool_mounts: Sequence[Mount] = (), env_names: Sequence[str] = (),
           env: Optional[Mapping[str, str]] = None, command: Optional[Sequence[str]] = None, entrypoint: Optional[str] = None,
-          scratch: Optional[Path] = None, workdir: Optional[str] = None, memory: Optional[str] = None, cpus: Optional[str] = None) -> str:
+          scratch: Optional[Path] = None, workdir: Optional[str] = None, memory: Optional[str] = None, cpus: Optional[str] = None,
+          environ: Optional[Mapping[str, str]] = None) -> str:
     """Start the target detached as `qa-<run>-<role>` (default `qa-<run>-mcp`) and return that name: the container a bridge runs in, whose namespace the
     Node tools join. `command` and `tool_mounts` carry the bridge (`node` and `mcp-proxy` mounted read-only, `mcp-proxy ... -- <run>`). The image of a
     `service` target is read first (`service_image`). StartFailed when Docker refuses; Refused when the service has no container."""
@@ -492,7 +495,7 @@ def start(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, 
     container = name(run_id, role)
     command_line = argv(launch, args, root=root, run_id=run_id, lock=lock, name=container, network=network, interactive=interactive, tool_mounts=tool_mounts,
                         env_names=env_names, env=env, command=command, entrypoint=entrypoint, scratch=scratch, workdir=workdir, image=image,
-                        memory=memory, cpus=cpus, detach=True)
+                        memory=memory, cpus=cpus, detach=True, environ=environ)
     code, _out, err = ask(command_line, cwd=str(root), timeout=START_TIMEOUT)
     if code != 0:
         raise StartFailed("cannot start %s: %s" % (container, sandbox._brief(err or "")))

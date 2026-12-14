@@ -87,17 +87,21 @@ class Fixtures(unittest.TestCase):
         self.lock = fixture_lock()
         self.binary = target_run.Launch(name="shopctl", run=("shopctl", "--json", ""), binary="dist/shopctl")
         self.service = target_run.Launch(name="shop-mcp", run=("node", "server.js"), transport="stdio", service="shop")
-        self.chowned = []                                                                 # the seam: no test changes the owner of a real folder
-        patch = mock.patch.object(provision.os, "chown", lambda path, uid, gid: self.chowned.append((str(path), uid, gid)))
+        self.chowned = []                                                                 # the seam: no test changes the owner of a real folder; `(inode, uid, gid)` per `fchown`
+        patch = mock.patch.object(provision.os, "fchown", lambda fd, uid, gid: self.chowned.append((os.fstat(fd).st_ino, uid, gid)))
         patch.start()
         self.addCleanup(patch.stop)
 
     def bin_argv(self, **kw):
         kw.setdefault("name", target_run.name(RUN, "cli"))
+        if hasattr(self, "tools_env"):
+            kw.setdefault("environ", self.tools_env)
         return target_run.argv(self.binary, kw.pop("args", ()), root=self.root, run_id=RUN, lock=self.lock, **kw)
 
     def svc_argv(self, **kw):
         kw.setdefault("name", target_run.name(RUN, "mcp"))
+        if hasattr(self, "tools_env"):
+            kw.setdefault("environ", self.tools_env)
         kw.setdefault("image", IMAGE_ID)
         return target_run.argv(self.service, kw.pop("args", ()), root=self.root, run_id=RUN, lock=self.lock, **kw)
 
@@ -664,9 +668,7 @@ class LaunchOf(Fixtures):
         self.assertEqual(argv[image_index(argv):][1:], ["", "--x"])
 
 
-class FixRound1(Fixtures):
-    """Review of task 4: never uid 0, tool mounts only from the provisioner, and a run-owned copy of a binary target."""
-
+class ToolsFixtures(Fixtures):
     def setUp(self):
         super().setUp()
         self.tools_env = install_fake_tools(self, self.lock)
@@ -678,6 +680,10 @@ class FixRound1(Fixtures):
         stack.enter_context(mock.patch.object(os, "getgid", return_value=gid))
         stack.enter_context(mock.patch.object(os, "geteuid", return_value=uid if euid is None else euid))
         return stack
+
+
+class FixRound1(ToolsFixtures):
+    """Review of task 4: never uid 0, tool mounts only from the provisioner, and a run-owned copy of a binary target."""
 
     # -- 1. never uid 0 --------------------------------------------------------------------------------------------------------------------
     def test_an_explicit_root_user_is_refused_in_every_form(self):
@@ -721,11 +727,11 @@ class FixRound1(Fixtures):
         mine = self.root / ".deep-qa/runs" / RUN / "mcp"
         with self.faked(0, 0):
             argv = self.svc_argv(scratch=mine)
-            self.assertEqual(self.chowned, [(str(mine), 65534, 65534)])                  # that one folder, to the fixed id
+            self.assertEqual(self.chowned, [(mine.stat().st_ino, 65534, 65534)])                  # that one folder, to the fixed id
             self.assertEqual(flag(argv, "--user"), "65534:65534")
             self.chowned.clear()
             self.svc_argv(scratch=mine, user="1000:2000")
-            self.assertEqual(self.chowned, [(str(mine), 1000, 2000)])
+            self.assertEqual(self.chowned, [(mine.stat().st_ino, 1000, 2000)])
             self.chowned.clear()
             with self.assertRaises(ValueError):                                          # nothing is changed when the command is refused
                 self.svc_argv(scratch=mine, env={"X": "a b"})
@@ -819,7 +825,7 @@ class FixRound1(Fixtures):
         with self.faked(0, 0):
             provision.node_argv("conformance", [], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, "conformance"),
                                 root=self.root, mounts=[Mount(surface / "out", "/results", "rw")])
-            self.assertEqual(self.chowned, [(str(surface / "out"), 65534, 65534)])
+            self.assertEqual(self.chowned, [((surface / "out").stat().st_ino, 65534, 65534)])
             self.chowned.clear()
             provision.node_argv("conformance", [], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, "conformance"),
                                 root=self.root, mounts=[Mount(surface / "out", "/results", "ro")])
@@ -934,6 +940,187 @@ class FixRound1(Fixtures):
         with self.assertRaises(ValueError):
             self.bin_argv()
         self.assertEqual(list(outside.iterdir()), [])
+
+
+class FixRound2(ToolsFixtures):
+    """Second review of task 4: a tool mount is anchored to the tools folder, and the root chown cannot follow a link swapped in after the check."""
+
+    def planted_copy(self, good):
+        elsewhere = make_project(self, {})
+        shutil.copytree(str(good[1].src), str(elsewhere / "fake" / "inspector" / "1.0.0"))        # a layout and a marker copied from the real install
+        return elsewhere / "fake" / "inspector" / "1.0.0"
+
+    def test_a_tool_mount_outside_the_tools_folder_is_refused_whatever_it_looks_like(self):
+        good = provision.node_mounts(self.lock, self.tools_env, ["inspector"])
+        mounted = self.svc_argv(tool_mounts=good, command=["/" "opt/node/bin/node", "x.js"])
+        self.assertTrue([a for a in mounted if a.endswith(":/" "opt/inspector:ro")])         # the real install is accepted
+        planted = self.planted_copy(good)
+        self.assertTrue((planted / provision.MARKER).is_file())
+        with self.assertRaises(ValueError):
+            self.svc_argv(tool_mounts=[good[0], Mount(planted, "/" "opt/inspector", "ro")], command=["x"])
+        with self.assertRaises(ValueError):                                              # not the tools folder named by `environ` either
+            provision.check_tool_mount(good[1], self.lock, {"DEEP_QA_TOOLS_DIR": str(planted.parents[2])})
+        with self.assertRaises(ValueError):                                              # nor the user's default folder when none is named
+            provision.check_tool_mount(good[1], self.lock, {"HOME": str(make_project(self, {}))})
+
+    def test_the_source_is_compared_as_written_a_trailing_dot_or_slash_is_refused(self):
+        good = provision.node_mounts(self.lock, self.tools_env, ["inspector"])
+        src = str(good[1].src)
+        provision.check_tool_mount(good[1], self.lock, self.tools_env)
+        for written in (src + "/.", src + "/", src + "//", src + "/../1.0.0", src.replace("/inspector/", "/inspector/./"), src.replace("/inspector/", "//inspector/"),
+                        os.path.dirname(src) + "/../inspector/1.0.0", ""):
+            with self.assertRaises(ValueError, msg=written):
+                provision.check_tool_mount(Mount(written, "/" "opt/inspector", "ro"), self.lock, self.tools_env)       # type: ignore[arg-type]
+        node = good[0]
+        for written in (str(node.src) + "/.", str(node.src) + "/"):
+            with self.assertRaises(ValueError, msg=written):
+                provision.check_tool_mount(Mount(written, "/" "opt/node", "ro"), self.lock, self.tools_env)       # type: ignore[arg-type]
+
+    def test_a_marker_of_another_name_or_version_is_refused(self):
+        good = provision.node_mounts(self.lock, self.tools_env, ["inspector"])
+        marker = Path(good[1].src) / provision.MARKER
+        saved = marker.read_text()
+        for content in ({"name": "inspector", "version": "0.0.1"}, {"name": "conformance", "version": "1.0.0"}, {"version": "1.0.0"}, {"name": "inspector"}, {}):
+            marker.write_text(json.dumps(content))
+            with self.assertRaises(ValueError, msg=content):
+                provision.check_tool_mount(good[1], self.lock, self.tools_env)
+        marker.write_text(saved)
+        provision.check_tool_mount(good[1], self.lock, self.tools_env)
+
+    def test_a_marker_that_is_a_link_is_no_marker(self):
+        good = provision.node_mounts(self.lock, self.tools_env, ["inspector"])
+        marker = Path(good[1].src) / provision.MARKER
+        planted = make_project(self, {})
+        shutil.copy(str(marker), str(planted / "marker.json"))                            # the very content of the real marker
+        marker.unlink()
+        os.symlink(str(planted / "marker.json"), str(marker))
+        with self.assertRaises(ValueError):
+            provision.check_tool_mount(good[1], self.lock, self.tools_env)
+        marker.unlink()
+        shutil.copy(str(planted / "marker.json"), str(marker))
+        provision.check_tool_mount(good[1], self.lock, self.tools_env)                   # the same content as a regular file is accepted
+        node_marker = Path(good[0].src).parent / provision.MARKER                         # Node's marker sits in the install folder above its asset folder
+        saved = node_marker.read_bytes()
+        node_marker.unlink()
+        os.symlink(str(planted / "marker.json"), str(node_marker))
+        with self.assertRaises(ValueError):
+            provision.check_tool_mount(good[0], self.lock, self.tools_env)
+        node_marker.unlink()
+        node_marker.write_bytes(saved)
+        provision.check_tool_mount(good[0], self.lock, self.tools_env)
+        node_marker.write_text("[1]")                                                     # not an object
+        with self.assertRaises(ValueError):
+            provision.check_tool_mount(good[0], self.lock, self.tools_env)
+
+    def test_a_link_in_any_parent_folder_is_refused(self):
+        good = provision.node_mounts(self.lock, self.tools_env, ["inspector"])
+        tools_folder = Path(self.tools_env["DEEP_QA_TOOLS_DIR"])
+        # the tools folder reached through a link: the mount must carry the real path, which `node_mounts` writes
+        via = make_project(self, {}) / "via"
+        os.symlink(str(tools_folder), str(via))
+        linked = {"DEEP_QA_TOOLS_DIR": str(via)}
+        again = provision.node_mounts(self.lock, linked, ["inspector"])
+        self.assertEqual([m.src for m in again], [m.src for m in good])
+        provision.check_tool_mount(again[1], self.lock, linked)
+        written = Mount(via / "inspector" / "1.0.0", "/" "opt/inspector", "ro")
+        with self.assertRaises(ValueError):
+            provision.check_tool_mount(written, self.lock, linked)
+        # a folder of the install swapped for a link after the path was built: the string is the expected one, the walk refuses
+        decoy = make_project(self, {})
+        shutil.copytree(str(Path(good[1].src).parent), str(decoy / "inspector"))
+        real = tools_folder / "inspector"
+        moved = tools_folder / "inspector.real"
+        real.rename(moved)
+        os.symlink(str(decoy / "inspector"), str(real))
+        with self.assertRaises(ValueError):
+            provision.check_tool_mount(good[1], self.lock, self.tools_env)
+        real.unlink()
+        moved.rename(real)
+        provision.check_tool_mount(good[1], self.lock, self.tools_env)
+        version = Path(good[1].src)
+        version.rename(version.with_name("1.0.0.real"))
+        os.symlink(str(decoy / "inspector" / "1.0.0"), str(version))                     # the last part is a link
+        with self.assertRaises(ValueError):
+            provision.check_tool_mount(good[1], self.lock, self.tools_env)
+
+    # -- hand-over --------------------------------------------------------------------------------------------------------------------
+    def swapping(self, folder, how):
+        """A `copy_binary` that, while the command is being built, swaps `folder` as the target container could (it has /scratch read-write)."""
+        real = target_run.copy_binary
+
+        def swap(*args, **kw):
+            result = real(*args, **kw)
+            how(folder)
+            return result
+        return swap
+
+    def test_a_scratch_folder_swapped_for_a_link_after_the_check_is_not_chowned_through(self):
+        victim = make_project(self, {"keep": "x"})
+        before = os.stat(str(victim))
+        surface = self.root / ".deep-qa/runs" / RUN / "mcp"
+        scratch = surface / "out"
+        scratch.mkdir()
+
+        def to_link(folder):
+            folder.rename(folder.with_name("out.gone"))
+            os.symlink(str(victim), str(folder))
+        with self.faked(0, 0):
+            with mock.patch.object(target_run, "copy_binary", self.swapping(scratch, to_link)):
+                with self.assertRaises(ValueError) as caught:
+                    self.bin_argv(scratch=scratch)
+        self.assertIn("link", str(caught.exception))
+        self.assertEqual(self.chowned, [])                                               # nothing was chowned, through the link or otherwise
+        after = os.stat(str(victim))
+        self.assertEqual((after.st_uid, after.st_gid, after.st_ino), (before.st_uid, before.st_gid, before.st_ino))
+
+    def test_a_scratch_folder_swapped_for_another_folder_is_refused(self):
+        surface = self.root / ".deep-qa/runs" / RUN / "mcp"
+        scratch = surface / "out"
+        scratch.mkdir()
+
+        def to_other_folder(folder):
+            folder.rename(folder.with_name("out.gone"))
+            folder.mkdir()
+        with self.faked(0, 0):
+            with mock.patch.object(target_run, "copy_binary", self.swapping(scratch, to_other_folder)):
+                with self.assertRaises(ValueError) as caught:
+                    self.bin_argv(scratch=scratch)
+        self.assertIn("replaced", str(caught.exception))
+        self.assertEqual(self.chowned, [])
+
+    def test_a_writable_extra_mount_swapped_after_the_check_is_not_chowned_through(self):
+        victim = make_project(self, {})
+        surface = self.root / ".deep-qa/runs" / RUN / "mcp"
+        (surface / "out").mkdir()
+        real = provision.docker_argv
+
+        def swap_then_build(*args, **kw):
+            built = real(*args, **kw)
+            (surface / "out").rename(surface / "out.gone")
+            os.symlink(str(victim), str(surface / "out"))
+            return built
+        with self.faked(0, 0), mock.patch.object(provision, "docker_argv", swap_then_build):
+            with self.assertRaises(ValueError):
+                provision.node_argv("conformance", [], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, "conformance"),
+                                    root=self.root, mounts=[Mount(surface / "out", "/results", "rw")])
+        self.assertEqual(self.chowned, [])
+
+    def test_the_normal_hand_over_still_works_through_the_descriptor(self):
+        surface = self.root / ".deep-qa/runs" / RUN / "mcp"
+        scratch = surface / "out"
+        scratch.mkdir()
+        with self.faked(0, 0):
+            self.bin_argv(scratch=scratch)
+        self.assertEqual(self.chowned, [(scratch.stat().st_ino, 65534, 65534)])
+        checked = provision.run_folder(self.root, RUN, scratch, allow_surface=True)
+        self.assertEqual(checked.identity, (scratch.stat().st_dev, scratch.stat().st_ino))
+        with self.faked(0, 0):
+            with self.assertRaises(ValueError) as caught:                                # a plain string was never checked
+                provision.hand_over(str(scratch), "1:1")
+            self.assertIn("checked", str(caught.exception))
+        with self.faked(1234, 5678):
+            provision.hand_over(str(scratch), "1:1")                                     # not root: nothing to do, nothing asked
+        self.assertEqual(len(self.chowned), 1)
 
 
 class Cleanup(Fixtures):
