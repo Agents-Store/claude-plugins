@@ -43,6 +43,7 @@ TARGET_TOOL = "target"                # the value of `deep-qa.tool` on a target 
 TARGET_LABEL = "deep-qa" + ".target"  # the target's name from the scope (joined here for the same reason as the others)
 PROJECT_DIR = "/project"              # the project, read-only
 SCRATCH_DIR = "/scratch"              # a run's own folder for one surface, read-write
+TESTS_DIR = "/qa/tests"               # generated tests the plugin staged for the run, read-only, beside the project (the Telegram seam runs)
 BIN_DIR = "/qa/bin"                   # where a `binary` target is mounted; first on PATH
 HOME_DIR = "/qa/home"
 STATE_COVER = "ro,noexec,nosuid,size=1m"
@@ -298,6 +299,25 @@ def _scratch_mount(root: Path, run_id: str, scratch: Path, dry_run: bool = False
     return Mount(Path(folder), SCRATCH_DIR, "rw"), folder
 
 
+def _tests_mount(root: Path, run_id: str, tests: Path, scratch: Optional[Path], dry_run: bool = False) -> Mount:
+    """`runs/<run>/<surface>/<folder>` of this project, read-only at `TESTS_DIR`: the folder of generated test files that the plugin staged for the run. A real folder (no `..`, no link on the way) that exists
+    inside a surface folder of this run (never the surface folder itself, which holds the state), and not the scratch folder, nothing inside it and nothing that holds it: the program under test can read the
+    files and never change them. With `dry_run` a folder that does not exist yet is accepted by its path."""
+    try:
+        folder: Path = Path(provision.run_folder(root, run_id, tests, allow_surface=False))
+    except ValueError:
+        if not dry_run or os.path.isdir(os.fspath(tests)):
+            raise
+        folder = _planned_folder(root, run_id, Path(tests))
+        if len(folder.relative_to(os.path.abspath(str(paths.run_dir(root, run_id)))).parts) < 2:
+            raise ValueError("a tests folder is inside a surface folder of the run, never the surface folder itself")
+    if scratch is not None:
+        mine, theirs = os.path.abspath(os.fspath(folder)), os.path.abspath(os.fspath(scratch))
+        if mine == theirs or mine.startswith(theirs + os.sep) or theirs.startswith(mine + os.sep):
+            raise ValueError("the tests folder and the scratch folder are two folders that hold neither the other")
+    return Mount(folder, TESTS_DIR, "ro")
+
+
 def _tool_mounts(mounts: Sequence[Mount], lock: dict, environ: Mapping[str, str]) -> List[Mount]:
     """Read-only `/opt/<name>` mounts of what the provisioner installed at the pin and nothing else (`provision.check_tool_mount`)."""
     found: List[Mount] = []
@@ -472,7 +492,7 @@ def copy_binary(root: Path, run_id: str, launch: "Launch") -> Path:
 def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, lock: dict, name: str, network: str = "none",
          interactive: bool = False, pty: bool = False, tool_mounts: Sequence[Mount] = (), env_names: Sequence[str] = (),
          workdir: Optional[str] = None, env: Optional[Mapping[str, str]] = None, command: Optional[Sequence[str]] = None,
-         entrypoint: Optional[str] = None, scratch: Optional[Path] = None, image: Optional[str] = None, memory: Optional[str] = None,
+         entrypoint: Optional[str] = None, scratch: Optional[Path] = None, tests: Optional[Path] = None, image: Optional[str] = None, memory: Optional[str] = None,
          cpus: Optional[str] = None, user: Optional[str] = None, detach: bool = False, environ: Optional[Mapping[str, str]] = None,
          dry_run: bool = False) -> List[str]:
     """The hardened `docker run` command of a target; ValueError for anything the runner does not allow. Nothing is run.
@@ -488,7 +508,8 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
       the first word of the command, so an image's own ENTRYPOINT never wraps it, and with an explicit one every word of the command is an argument.
       Every command is held to the rule of `run`: no command string handed to a shell or an interpreter. The words pass through unchanged, empty ones too.
     - `dry_run` builds the same command and changes nothing on disk: no copy of a binary, no hand-over of the scratch folder, and a scratch folder that does not exist yet is accepted when its parent passes the check.
-    - `scratch` is a folder under `runs/<run>/<surface>/`, read-write at `/scratch`; `tool_mounts` are read-only `/opt/<name>` folders (`provision.node_mounts`:
+    - `scratch` is a folder under `runs/<run>/<surface>/`, read-write at `/scratch`; `tests` is a folder inside a surface folder of the run, read-only at `/qa/tests` (generated test files staged by the
+      caller: the program can read them, never change them); `tool_mounts` are read-only `/opt/<name>` folders (`provision.node_mounts`:
       the pinned node and an npm folder, which may execute; each is checked against the tools folder `environ` names, default `os.environ`); `env` is a mapping of non-secret fixed values and `env_names` the names of secrets, passed by name only."""
     if not isinstance(launch, Launch):
         raise ValueError("launch is a target_run.Launch")
@@ -546,6 +567,8 @@ def argv(launch: Launch, args: Sequence[str] = (), *, root: Path, run_id: str, l
     scratch_mount, scratch_checked = _scratch_mount(root, run_id, Path(scratch), dry_run) if scratch is not None else (None, None)
     if scratch_mount is not None:
         mounts.append(scratch_mount)
+    if tests is not None:
+        mounts.append(_tests_mount(root, run_id, Path(tests), scratch, dry_run))
     mounts += _tool_mounts(tool_mounts, lock, environ if environ is not None else os.environ)
     if len({m.dst for m in mounts}) != len(mounts):
         raise ValueError("two mounts at one path")

@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testcase name="callback-data-bytes" time="0.037097" classname="test" failure="callback_data outside 1-64 bytes+ actual - expected+ [+   'sendMessage: 66 bytes'+ ]- []">
+		<failure type="testCodeFailure" message="callback_data outside 1-64 bytes+ actual - expected+ [+   'sendMessage: 66 bytes'+ ]- []">
+[Error [ERR_TEST_FAILURE]: callback_data outside 1-64 bytes
++ actual - expected
+
++ [
++   'sendMessage: 66 bytes'
++ ]
+- []
+] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: callback_data outside 1-64 bytes
+  + actual - expected
+  
+  + [
+  +   'sendMessage: 66 bytes'
+  + ]
+  - []
+  
+      at TestContext.&lt;anonymous> (file:///qa/tests/tg-grammy-callback-data-length.test.ts:137:10)
+      at async Test.run (node:internal/test_runner/test:1054:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:296:3) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: [ 'sendMessage: 66 bytes' ],
+    expected: [],
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+}
+		</failure>
+	</testcase>
+	<testcase name="handler-answers" time="0.034085" classname="test"/>
+	<testcase name="stars-answers-in-time" time="0.035288" classname="test"/>
+	<testcase name="stars-rejects-mismatch" time="0.000762" classname="test" failure="the bot accepted another invoice payloadtrue !== false">
+		<failure type="testCodeFailure" message="the bot accepted another invoice payloadtrue !== false">
+[Error [ERR_TEST_FAILURE]: the bot accepted another invoice payload
+
+true !== false
+] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: the bot accepted another invoice payload
+  
+  true !== false
+  
+      at TestContext.&lt;anonymous> (file:///qa/tests/tg-grammy-stars-precheckout.test.ts:156:10)
+      at async Test.run (node:internal/test_runner/test:1054:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:744:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+}
+		</failure>
+	</testcase>
+	<testcase name="stars-delivers-only-on-payment" time="0.030304" classname="test"/>
+	<testcase name="stars-idempotent-charge" time="0.001133" classname="test" failure="a repeated telegram_payment_charge_id was delivered again">
+		<failure type="testCodeFailure" message="a repeated telegram_payment_charge_id was delivered again">
+[Error [ERR_TEST_FAILURE]: a repeated telegram_payment_charge_id was delivered again] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: a repeated telegram_payment_charge_id was delivered again
+      at TestContext.&lt;anonymous> (file:///qa/tests/tg-grammy-stars-successful-payment.test.ts:155:10)
+      at async Test.run (node:internal/test_runner/test:1054:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:744:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: [ '["sendMessage",{"chat_id":424242,"text":"Thank you, delivered"}]' ],
+    expected: [ '["sendMessage",{"chat_id":424242,"text":"Thank you, delivered"}]' ],
+    operator: 'notDeepStrictEqual',
+    diff: 'simple'
+  }
+}
+		</failure>
+	</testcase>
+	<testcase name="stars-refund-pair" time="0.000616" classname="test"/>
+	<testcase name="stars-foreign-payer" time="0.000516" classname="test" failure="the bot delivered to a user who was not invoiced1 !== 0">
+		<failure type="testCodeFailure" message="the bot delivered to a user who was not invoiced1 !== 0">
+[Error [ERR_TEST_FAILURE]: the bot delivered to a user who was not invoiced
+
+1 !== 0
+] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: the bot delivered to a user who was not invoiced
+  
+  1 !== 0
+  
+      at TestContext.&lt;anonymous> (file:///qa/tests/tg-grammy-stars-successful-payment.test.ts:180:10)
+      at async Test.run (node:internal/test_runner/test:1054:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:744:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 1,
+    expected: 0,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+}
+		</failure>
+	</testcase>
+	<testcase name="stars-paysupport" time="0.000209" classname="test"/>
+	<testcase name="webhook-unset-default" time="0.047385" classname="test"/>
+	<testcase name="webhook-secret-enforced" time="0.001725" classname="test"/>
+	<!-- tests 11 -->
+	<!-- suites 0 -->
+	<!-- pass 7 -->
+	<!-- fail 4 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 0 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 122.274764 -->
+</testsuites>

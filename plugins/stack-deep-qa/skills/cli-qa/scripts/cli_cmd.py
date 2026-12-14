@@ -218,11 +218,11 @@ class StageError(Exception):
 
 
 def call_built(ctx: "cli_discover.Ctx", command: Sequence[str], *, cls: str, timeout: float, stdin: Optional[bytes] = None, stage: Any = None, harvest: Any = None,
-               limit: int = OUT_LIMIT) -> Outcome:
+               limit: int = OUT_LIMIT, surface: str = SURFACE, runner: Any = None) -> Outcome:
     """One call of an already built runner command: the guard command at class `cls`, the container removed (and confirmed) before the host touches the scratch folder, the folder emptied before and after.
     `stage(ctx)` (optional) puts files into the emptied scratch folder before the container starts (a StageError is a `failed` call that started nothing); `harvest(ctx)` (optional) reads what the container left, and
     runs only when the container is CONFIRMED gone and before the folder is emptied: its answer is `Outcome.harvested`. Never raises for what the program does."""
-    guard = guarded(ctx.root, ctx.target, cls, ctx.run_id, SURFACE, timeout + GUARD_SLACK, command, ctx.flow)
+    guard = guarded(ctx.root, ctx.target, cls, ctx.run_id, surface, timeout + GUARD_SLACK, command, ctx.flow)
     if ctx.dry:
         sys.stdout.write(json.dumps(guard) + "\n")
         return Outcome("not_run", why="dry run")
@@ -244,7 +244,7 @@ def call_built(ctx: "cli_discover.Ctx", command: Sequence[str], *, cls: str, tim
     ctx.calls += 1
     began = time.monotonic()
     try:
-        code, out, err = _runner()(guard, env=scanrun.guard_env(ctx.environ), cwd=str(ctx.root), timeout=timeout + GUARD_SLACK, stdin=stdin, limit=limit, binary=True)
+        code, out, err = (runner if runner is not None else _runner())(guard, env=scanrun.guard_env(ctx.environ), cwd=str(ctx.root), timeout=timeout + GUARD_SLACK, stdin=stdin, limit=limit, binary=True)
     except BaseException:
         cli_discover.settle(ctx)
         raise

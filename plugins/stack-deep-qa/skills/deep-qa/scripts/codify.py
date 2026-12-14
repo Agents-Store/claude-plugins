@@ -19,7 +19,10 @@ exit, benign input, the same exit in every record of the command) and for a term
 `run`s the argv and asserts the exit and the output, or the tui-test commands of the session) into `runs/<run>/cli/bats/candidates/`; **every value is written as one single-quoted shell word or the case is dropped with a note**
 (`shell_word`: no NUL, newline, other control, format or line-separator character), names are letters, digits and `._-`. A file goes into `files` only after `cli_cmd.py regress` ran it in the runner and the newest
 result that names it says it passed, with the SHA-256 that was generated (`_passed_bats`, as `_passed_hurl` does for Hurl); `plan["bats"]` lists what is staged, passed, not passed and dropped. The files print the pinned
-bats trio (nothing is vendored into the project); `BATS_LIB_PATH` names where the libraries are. Exit codes: 0 ok, 1 git or the ledger failed after the checks (branch and worktree stay),
+bats trio (nothing is vendored into the project); `BATS_LIB_PATH` names where the libraries are. Telegram: for a bot whose framework seam tests `tg_cmd.py seams` ran (`runs/<run>/telegram/seams/<n>/result.json`), `plan`
+regenerates each file from its fixed template and the values that run kept (`tg_gen.build`: every value a JSON literal, no free text) and copies it into the project's own test folder (`tests/deep_qa/test_tg_<framework>_<case>.py`
+or `tests/deep-qa/tg-<framework>-<case>.test.ts`) **only when the newest result that names it says it passed and the SHA-256 it ran is the one regenerated now**; the dev dependency (pytest, or Node 22.18 or later) is
+printed in `dev_dependencies` and nothing is vendored. A file that did not pass, a template that changed since the run and a result that cannot be read are listed in `plan["telegram"]`. Exit codes: 0 ok, 1 git or the ledger failed after the checks (branch and worktree stay),
 2 usage, 3 needs `--yes`, 4 refused or nothing to codify, 5 unreadable state.
 """
 from __future__ import annotations
@@ -45,7 +48,8 @@ _WEBQA = str(Path(__file__).resolve().parents[2] / "web-qa" / "scripts")
 _MOBQA = str(Path(__file__).resolve().parents[2] / "mobile-qa" / "scripts")
 _MCPQA = str(Path(__file__).resolve().parents[2] / "mcp-qa" / "scripts")
 _CLIQA = str(Path(__file__).resolve().parents[2] / "cli-qa" / "scripts")
-for _folder in (_HERE, _WEBQA, _MOBQA, _MCPQA, _CLIQA):
+_TGQA = str(Path(__file__).resolve().parents[2] / "telegram-qa" / "scripts")
+for _folder in (_HERE, _WEBQA, _MOBQA, _MCPQA, _CLIQA, _TGQA):
     if _folder not in sys.path:
         sys.path.insert(0, _folder)
 
@@ -66,6 +70,7 @@ from common import guard_argv, paths, read_bounded_json  # noqa: E402
 from masking import mask_text, mask_text_keep_refs, plain_text  # noqa: E402
 import secret_file  # noqa: E402
 import secrets_scrub  # noqa: E402
+import tg_gen  # noqa: E402
 
 BRANCH_PREFIX = "deep-qa/"
 HURL_DIR = "tests/hurl/deep-qa"
@@ -724,8 +729,109 @@ def _bats_files(root: Path, run_dir: Path, run_id: str, add) -> Tuple[Dict[str, 
     return section, pins
 
 
+# ---------------------------------------------------------------- Telegram framework seam tests
+
+TG_SCHEMA = "deep-qa/tg-seams@1"
+TG_RESULTS = "telegram/seams"            # `tg_cmd.py seams` writes telegram/seams/<n>/result.json
+TG_STAGED = "telegram/codify"            # what `plan` regenerates, written into the run folder so that `write` reads and checks it like any other source
+TG_DESTINATIONS = (tg_gen.PY_DIR + "/", tg_gen.TS_DIR + "/")
+TG_DEV_DEPENDENCIES = {"py": {"pytest": "any release (the generated file is plain pytest functions)"},
+                       "ts": {"node": "22.18 or later (runs the generated TypeScript file with node:test; no package is added)"}}
+_TG_NAMES = {tg_gen.file_name(_f, _c): (_f, _c) for _f in tg_gen.FRAMEWORKS for _c in tg_gen.CASES}
+
+
+def is_tg_file(dst: str) -> bool:
+    """True for the destination of a generated Telegram test: a file of the fixed set of `tg_gen.destination`, in the two folders the MCP tests also use."""
+    return dst.startswith(TG_DESTINATIONS) and posixpath.basename(dst) in _TG_NAMES and dst == tg_gen.destination(*_TG_NAMES[posixpath.basename(dst)])
+
+
+def _stage_tg(run_dir: Path, texts: Sequence[Tuple[str, str]]) -> None:
+    """Write the regenerated files to `runs/<run>/telegram/codify/` and remove the generated files of an earlier plan that this one did not make. Never through a link."""
+    folder = run_dir / TG_STAGED
+    for part in ("telegram", TG_STAGED):
+        here = run_dir / part
+        if os.path.islink(str(here)) or (os.path.lexists(str(here)) and not os.path.isdir(str(here))):
+            raise Exit(4, "%s is a link or not a folder" % part)
+    folder.mkdir(parents=True, exist_ok=True)
+    keep = {name for name, _text in texts}
+    for name in _listing(folder) or []:
+        if name in _TG_NAMES and name not in keep and _regular(run_dir, "%s/%s" % (TG_STAGED, name)) is not None:
+            os.unlink(str(folder / name))
+    for name, text in texts:
+        target = folder / name
+        if target.is_symlink():
+            raise Exit(4, "%s/%s is a link" % (TG_STAGED, name))
+        target.write_bytes(text.encode("utf-8"))
+
+
+def _tg_decided(run_dir: Path) -> Tuple[Dict[str, Tuple[Optional[str], Optional[str]]], int]:
+    """`({file name: (why not, the regenerated text)}, unusable)`. The newest result (the highest `telegram/seams/<n>/result.json`) that names a file decides for it. A file passes only when that run finished
+    (`status: ok`), the file's own `passed` is true, its name and framework belong to the fixed set, and the text `tg_gen.build` regenerates now from the values that run kept hashes to the SHA-256 it ran
+    (a template that changed, or a value that was edited or masked, is not the file that passed). A newest result that cannot be read stops the search: an older pass must not decide for a file it might have named."""
+    skipped = 0
+    folders = _listing(run_dir / TG_RESULTS) or []
+    numbered = sorted((n for n in folders if re.fullmatch(r"[0-9]{1,9}", n)), key=int, reverse=True)
+    decided: Dict[str, Tuple[Optional[str], Optional[str]]] = {}
+    for count, number in enumerate(numbered):
+        document = _read_run_json(run_dir, "%s/%s/result.json" % (TG_RESULTS, number)) if count < MAX_REPORTS else None
+        if not isinstance(document, dict) or document.get("schema") != TG_SCHEMA or not isinstance(document.get("files"), dict):
+            skipped += 1
+            break
+        for name, row in document["files"].items():
+            if name in decided or not isinstance(name, str) or name not in _TG_NAMES or not isinstance(row, dict):
+                continue
+            framework, case = _TG_NAMES[name]
+            if document.get("status") != "ok":
+                decided[name] = ("the run did not finish (%s)" % plain_text(str(document.get("status")), 20), None)
+            elif document.get("framework") != framework or row.get("case") != case:
+                decided[name] = ("the result names another framework or case than the file does", None)
+            elif row.get("passed") is not True:
+                decided[name] = ("it did not pass (see its tests in telegram/seams/%s/result.json)" % number, None)
+            else:
+                values = document.get("values")
+                try:
+                    built = tg_gen.build(framework, case, values if isinstance(values, dict) else None)
+                except (ValueError, tg_gen.TemplateError):
+                    built = None
+                text = built.files.get(name) if built is not None else None
+                if text is None:
+                    decided[name] = ("it cannot be regenerated from the values of its run", None)
+                elif hashlib.sha256(text.encode("utf-8")).hexdigest() != row.get("sha256"):
+                    decided[name] = ("edited since its run: the file regenerated now is not the file that ran", None)
+                else:
+                    decided[name] = (None, text)
+    return decided, skipped
+
+
+def _tg_files(run_dir: Path, add) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """`(the plan's `telegram` section, dev dependencies)`: the generated seam tests that a `tg_cmd.py seams` run passed, staged in the run folder and added to the files `write` copies. Nothing here starts a process."""
+    section: Dict[str, Any] = {"passed": [], "not_passed": [], "notes": [], "staged": TG_STAGED}
+    if _listing(run_dir / TG_RESULTS) is None:
+        return section, {}
+    decided, skipped = _tg_decided(run_dir)
+    if skipped:
+        section["notes"].append("the newest seam result could not be read: no older result decides for a file")
+    texts: List[Tuple[str, str]] = []
+    deps: Dict[str, str] = {}
+    for name in sorted(decided):
+        reason, text = decided[name]
+        if reason is not None or text is None:
+            section["not_passed"].append({"name": name, "reason": reason or "no text"})
+            continue
+        framework, case = _TG_NAMES[name]
+        texts.append((name, text))
+        section["passed"].append(name)
+        deps.update(TG_DEV_DEPENDENCIES[tg_gen.LANGUAGE[framework]])
+    if texts or os.path.lexists(str(run_dir / TG_STAGED)):
+        _stage_tg(run_dir, texts)
+    for name, text in texts:
+        framework, case = _TG_NAMES[name]
+        add("%s/%s" % (TG_STAGED, name), tg_gen.destination(framework, case), sha256=hashlib.sha256(text.encode("utf-8")).hexdigest())
+    return section, deps
+
+
 def plan(root: Path, run_id: str) -> dict:
-    """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped, refused, mcp: {unsupported, notes}, bats: {candidates, passed, not_passed, dropped, notes}}`. `src` is
+    """What `write` would do: `{branch, worktree, files: [{src, dst}], dev_dependencies, skipped, refused, mcp: {unsupported, notes}, bats: {candidates, passed, not_passed, dropped, notes}, telegram: {passed, not_passed, notes}}`. `src` is
     relative to the run folder, `dst` to the project root; a Maestro file's entry also holds the `sha256` of the bytes that were checked, a flow's its `surface`. `refused` lists the Maestro flows that passed
     and were not copied, each `{flow, reason}`. Raises Exit(2) for a run that does not exist."""
     root = Path(root)
@@ -779,6 +885,7 @@ def plan(root: Path, run_id: str) -> dict:
     skipped += unreadable
     unsupported, mcp_notes, mcp_pins = _mcp_files(root, run_dir, run_id, add)
     bats, bats_pins_found = _bats_files(root, run_dir, run_id, add)
+    telegram, telegram_deps = _tg_files(run_dir, add)
 
     pins: Dict[str, str] = {}
     if specs:
@@ -789,9 +896,10 @@ def plan(root: Path, run_id: str) -> dict:
             raise Exit(5, "tools.lock.json has no pins for %s (%s)" % (", ".join(PINNED), type(exc).__name__))
     pins.update(mcp_pins)
     pins.update(bats_pins_found)
+    pins.update(telegram_deps)
     branch = BRANCH_PREFIX + run_id
     return {"branch": branch, "worktree": str(root / STATE_FOLDER / run_id), "files": files,
-            "dev_dependencies": pins, "skipped": skipped, "refused": refused, "mcp": {"unsupported": unsupported, "notes": mcp_notes}, "bats": bats}
+            "dev_dependencies": pins, "skipped": skipped, "refused": refused, "mcp": {"unsupported": unsupported, "notes": mcp_notes}, "bats": bats, "telegram": telegram}
 
 
 # ---------------------------------------------------------------- the checks of `write`
@@ -883,6 +991,8 @@ def _log_generated(root: Path, run_id: str, branch: str, files: Sequence[Dict[st
             surface = "web"
         elif item["dst"].startswith(HURL_DIR + "/"):
             surface = "api"
+        elif is_tg_file(item["dst"]):
+            surface = "telegram"
         elif item["dst"].startswith(MCP_DESTINATIONS):
             surface = "mcp"
         elif item["dst"].startswith(BATS_DIR + "/"):
@@ -910,7 +1020,7 @@ def cmd_write(args: argparse.Namespace) -> int:
     if not files:
         reasons = "; ".join("%s: %s" % (u["target"], u["reason"]) for u in result["mcp"]["unsupported"])
         waiting = [c["name"] for c in result["bats"]["candidates"]]
-        raise Exit(4, "no passed web flow with a spec, no passed Hurl flow, no passed Maestro flow, no MCP test and no passed bats file: nothing to codify"
+        raise Exit(4, "no passed web flow with a spec, no passed Hurl flow, no passed Maestro flow, no MCP test, no passed bats file and no passed Telegram seam test: nothing to codify"
                    + (" (%s)" % reasons if reasons else "")
                    + (" (%d bats file(s) are staged and wait for `cli_cmd.py regress`: only a file that passed counts)" % len(waiting) if waiting else ""))
     if len(files) > MAX_FILES:

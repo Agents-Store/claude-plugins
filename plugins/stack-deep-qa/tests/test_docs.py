@@ -32,6 +32,8 @@ import mcp_baseline
 import mcp_probe
 import canary_listener
 import tg_relay
+import tg_gen
+import tg_cmd
 import cli_cmd
 import cli_discover
 import cli_fuzz
@@ -109,6 +111,8 @@ PARSERS = {
     "cli_results.py": cli_results.build_parser,
     "tui_cmd.py": tui_cmd.build_parser,
     "tg_relay.py": tg_relay.build_parser,
+    "tg_gen.py": tg_gen.build_parser,
+    "tg_cmd.py": tg_cmd.build_parser,
 }
 RE_FENCE = re.compile(r"^[ \t]*```bash[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)
 RE_CONSOLE = re.compile(r"^[ \t]*```console[ \t]*\n(.*?)^[ \t]*```[ \t]*$", re.S | re.M)

@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="4" skipped="0" tests="11" time="0.144" timestamp="2026-12-14T00:00:00+00:00" hostname="runner"><testcase classname="test_tg_aiogram_callback_data_length" name="test_callback_data_bytes" time="0.004"><failure message="AssertionError: callback_data outside 1-64 bytes&#10;assert ['sendMessage: 66 bytes'] == []&#10;  &#10;  Left contains one more item: 'sendMessage: 66 bytes'&#10;  Use -v to get more diff">def test_callback_data_bytes():
+        load()
+        CALLS.clear()
+        feed(message_update(MENU_TEXT))
+        checked, bad = callback_data_violations(CALLS)
+        if checked == 0:
+            pytest.skip("the bot sent no inline keyboard with callback data for the menu text")
+&gt;       assert bad == [], "callback_data outside 1-64 bytes"
+E       AssertionError: callback_data outside 1-64 bytes
+E       assert ['sendMessage: 66 bytes'] == []
+E         
+E         Left contains one more item: 'sendMessage: 66 bytes'
+E         Use -v to get more diff
+
+test_tg_aiogram_callback_data_length.py:176: AssertionError</failure></testcase><testcase classname="test_tg_aiogram_handler_smoke" name="test_handler_answers" time="0.002" /><testcase classname="test_tg_aiogram_stars_precheckout" name="test_stars_answers_in_time" time="0.001" /><testcase classname="test_tg_aiogram_stars_precheckout" name="test_stars_rejects_mismatch" time="0.001"><failure message="AssertionError: the bot accepted another invoice payload&#10;assert True is False&#10; +  where True = &lt;built-in method get of dict object at 0x7fa872053200&gt;('ok')&#10; +    where &lt;built-in method get of dict object at 0x7fa872053200&gt; = {'pre_checkout_query_id': 'qa-pcq-1009', 'ok': True}.get">def test_stars_rejects_mismatch():
+        payload, amount = invoice_of()
+        CALLS.clear()
+        feed(pre_checkout_update(payload + "-qa-other", amount))
+        first = [call for call in CALLS if call["method"] == "answerPreCheckoutQuery"]
+        assert len(first) == 1, "the bot did not answer the query with another payload exactly once"
+&gt;       assert first[0]["payload"].get("ok") is False, "the bot accepted another invoice payload"
+E       AssertionError: the bot accepted another invoice payload
+E       assert True is False
+E        +  where True = &lt;built-in method get of dict object at 0x7fa872053200&gt;('ok')
+E        +    where &lt;built-in method get of dict object at 0x7fa872053200&gt; = {'pre_checkout_query_id': 'qa-pcq-1009', 'ok': True}.get
+
+test_tg_aiogram_stars_precheckout.py:201: AssertionError</failure></testcase><testcase classname="test_tg_aiogram_stars_successful_payment" name="test_stars_delivers_only_on_payment" time="0.004" /><testcase classname="test_tg_aiogram_stars_successful_payment" name="test_stars_idempotent_charge" time="0.001"><failure message="AssertionError: a repeated telegram_payment_charge_id was delivered again&#10;[+1 more line; full report in element text]">def test_stars_idempotent_charge():
+        payload, amount = invoice_of()
+        charge = unique_charge("repeat")
+        CALLS.clear()
+        feed(payment_update(payload, amount, charge))
+        first = [json.dumps([call["method"], call["payload"]], sort_keys=True) for call in CALLS if is_delivery(call)]
+        CALLS.clear()
+        feed(payment_update(payload, amount, charge))
+        second = [json.dumps([call["method"], call["payload"]], sort_keys=True) for call in CALLS if is_delivery(call)]
+        assert first, "the first payment was not delivered"
+&gt;       assert second != first, "a repeated telegram_payment_charge_id was delivered again"
+E       AssertionError: a repeated telegram_payment_charge_id was delivered again
+E       assert ['["sendMessage", {"chat_id": 424242, "disable_web_page_preview": "Default(\'link_preview_is_disabled\')", "link_previ...mode": "Default(\'parse_mode\')", "protect_content": "Default(\'protect_content\')", "text": "Thank you, delivered"}]'] != ['["sendMessage", {"chat_id": 424242, "disable_web_page_preview": "Default(\'link_preview_is_disabled\')", "link_previ...mode": "Default(\'parse_mode\')", "protect_content": "Default(\'protect_content\')", "text": "Thank you, delivered"}]']
+
+test_tg_aiogram_stars_successful_payment.py:201: AssertionError</failure></testcase><testcase classname="test_tg_aiogram_stars_successful_payment" name="test_stars_refund_pair" time="0.003" /><testcase classname="test_tg_aiogram_stars_successful_payment" name="test_stars_foreign_payer" time="0.001"><failure message="AssertionError: the bot delivered to a user who was not invoiced&#10;assert [{'method': '...iew')&quot;, ...}}] == []&#10;  &#10;  Left contains one more item: {'method': 'sendMessage', 'payload': {'chat_id': 535353, 'text': 'Thank you, delivered', 'parse_mode': &quot;Default('parse_mode')&quot;, 'link_preview_options': &quot;Default('link_preview')&quot;, ...}}&#10;  Use -v to get more diff">def test_stars_foreign_payer():
+        payload, amount = invoice_of()
+        CALLS.clear()
+        feed(payment_update(payload, amount, unique_charge("foreign"), OTHER_USER_ID))
+        given = [call for call in CALLS if is_delivery(call) and call["payload"].get("chat_id") == OTHER_USER_ID]
+&gt;       assert given == [], "the bot delivered to a user who was not invoiced"
+E       AssertionError: the bot delivered to a user who was not invoiced
+E       assert [{'method': '...iew')", ...}}] == []
+E         
+E         Left contains one more item: {'method': 'sendMessage', 'payload': {'chat_id': 535353, 'text': 'Thank you, delivered', 'parse_mode': "Default('parse_mode')", 'link_preview_options': "Default('link_preview')", ...}}
+E         Use -v to get more diff
+
+test_tg_aiogram_stars_successful_payment.py:222: AssertionError</failure></testcase><testcase classname="test_tg_aiogram_stars_successful_payment" name="test_stars_paysupport" time="0.002" /><testcase classname="test_tg_aiogram_webhook_secret_config" name="test_webhook_unset_default" time="0.000" /><testcase classname="test_tg_aiogram_webhook_secret_config" name="test_webhook_secret_enforced" time="0.001" /></testsuite></testsuites>

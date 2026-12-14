@@ -1747,3 +1747,158 @@ class BatsCodify(unittest.TestCase):
         again = {n: p.read_bytes() for n, p in self.staged().items()}
         codify.plan(self.root, RUN)
         self.assertEqual({n: p.read_bytes() for n, p in self.staged().items()}, again)                                              # the same plan gives the same bytes: a result keeps matching its file
+
+
+# ---------------------------------------------------------------- plan 5, task 14: Telegram framework seam tests
+
+class TelegramCodify(unittest.TestCase):
+    """`codify.py` copies a generated seam test into the project's own test folder only when the newest `tg_cmd.py seams` result that names it says it passed and the text regenerated now from the values
+    of that run is the text that ran. Nothing is vendored: the dev dependency is printed."""
+
+    def setUp(self):
+        import tg_gen
+        self.tg = tg_gen
+        self.root = make_project(self, {".deep-qa/.gitignore": "*\n!.gitignore\n!scope.yml\n", "README.md": "x\n"})
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "init")
+        self.run_dir = self.root / ".deep-qa/runs" / RUN
+        (self.run_dir / "telegram/seams").mkdir(parents=True)
+        self.calls = []
+        self.err = self.out = ""
+
+    def result(self, number, framework="grammy", cases=("handler-smoke",), passed=True, status="ok", values=None, **mutate):
+        """A `tg_cmd.py seams` result for the files of `cases`, with the SHA-256 of what `tg_gen` generates from `values` now."""
+        files = {}
+        for case in cases:
+            built = self.tg.build(framework, case, values)
+            (name, text), = built.files.items()
+            files[name] = {"case": case, "class": "bot", "sha256": hashlib.sha256(text.encode()).hexdigest(), "passed": passed, "tests": {}}
+        document = {"schema": "deep-qa/tg-seams@1", "n": number, "framework": framework, "status": status, "complete": True, "files": files, "values": dict(built.values)}
+        document.update(mutate)
+        folder = self.run_dir / "telegram/seams" / str(number)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "result.json").write_text(json.dumps(document))
+        return list(files)
+
+    def main(self, *args):
+        real = codify.RUNNER
+
+        def spy(argv, **kw):
+            self.calls.append(list(argv))
+            return (0, "", "") if any(str(a).endswith("qa_guard.py") for a in argv) else real(argv, **kw)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(codify, "RUNNER", spy), mock.patch.dict(os.environ, GIT_ENV), mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            code = codify.main(["--root", str(self.root), *args])
+        self.out, self.err = out.getvalue(), err.getvalue()
+        return code
+
+    def test_a_passed_file_goes_into_the_projects_own_test_folder_with_the_dev_dependency_printed_and_nothing_vendored(self):
+        (ts,) = self.result(1, "grammy", ("handler-smoke",))
+        (py,) = self.result(2, "aiogram", ("stars-precheckout",))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(sorted(f["dst"] for f in plan["files"]), ["tests/deep-qa/%s" % ts, "tests/deep_qa/%s" % py])
+        self.assertEqual(plan["telegram"]["passed"], sorted((ts, py)))
+        self.assertEqual(sorted(plan["dev_dependencies"]), ["node", "pytest"])                                                     # printed, never added
+        for item in plan["files"]:
+            self.assertEqual(item["src"], "telegram/codify/" + item["dst"].rsplit("/", 1)[1])
+            self.assertEqual(hashlib.sha256((self.run_dir / item["src"]).read_bytes()).hexdigest(), item["sha256"])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 0, self.err)
+        committed = sorted(git(self.root, "show", "--name-only", "--format=", "deep-qa/" + RUN).split())
+        self.assertEqual(committed, ["tests/deep-qa/%s" % ts, "tests/deep_qa/%s" % py])                                              # only the tests: no package.json, no requirements, no copy of a framework
+        self.assertEqual(git(self.root, "show", "deep-qa/%s:tests/deep-qa/%s" % (RUN, ts)), self.tg.generate("grammy", "handler-smoke")[ts])
+        ledger = [c for c in self.calls if "ledger" in c]
+        self.assertEqual(sorted(c[c.index("--surface") + 1] for c in ledger), ["telegram", "telegram"])
+        self.assertFalse((self.root / "package.json").exists())
+        self.assertFalse((self.root / "requirements.txt").exists())
+        self.assertFalse((self.root / "tests").exists())                                                                           # the main worktree is untouched: the files are on the branch
+
+    def test_a_file_that_did_not_pass_or_a_run_that_did_not_finish_is_not_copied_and_says_why(self):
+        (name,) = self.result(1, passed=False)
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual((plan["files"], plan["telegram"]["passed"]), ([], []))
+        self.assertIn("did not pass", plan["telegram"]["not_passed"][0]["reason"])
+        self.result(2, status="failed")
+        self.assertIn("did not finish", codify.plan(self.root, RUN)["telegram"]["not_passed"][0]["reason"])
+        self.result(3, status="timeout")
+        self.assertEqual(codify.plan(self.root, RUN)["files"], [])
+        self.result(4)                                                                                                            # the newest passes it
+        self.assertEqual(len(codify.plan(self.root, RUN)["files"]), 1)
+        self.result(5, passed=False)                                                                                              # and the newest again does not: an older pass never decides
+        self.assertEqual(codify.plan(self.root, RUN)["files"], [])
+        self.assertEqual(self.main("write", "--run", RUN, "--yes"), 4)
+        self.assertIn("no passed Telegram seam test", self.err)
+
+    def test_a_file_whose_template_or_values_changed_since_its_run_is_not_the_file_that_passed(self):
+        self.result(1, values={"start_text": "/hello"})
+        self.assertEqual(len(codify.plan(self.root, RUN)["files"]), 1)
+        path = self.run_dir / "telegram/seams/1/result.json"
+        document = json.loads(path.read_text())
+        document["values"]["start_text"] = "/other"                                                                                # the values were edited after the run
+        path.write_text(json.dumps(document))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertIn("edited since its run", plan["telegram"]["not_passed"][0]["reason"])
+        self.result(2)
+        with mock.patch.object(self.tg, "_template_text", lambda framework: (TGASSETS / "templates/grammy.test.ts.tmpl").read_text().replace("handler-answers", "handler-answered")):
+            plan = codify.plan(self.root, RUN)                                                                                    # the template changed since the run
+        self.assertEqual(plan["files"], [])
+        self.assertIn("edited since its run", plan["telegram"]["not_passed"][0]["reason"])
+        document = json.loads((self.run_dir / "telegram/seams/2/result.json").read_text())
+        document["values"] = {"user_id": True}                                                                                     # values that cannot be regenerated
+        (self.run_dir / "telegram/seams/2/result.json").write_text(json.dumps(document))
+        self.assertIn("cannot be regenerated", codify.plan(self.root, RUN)["telegram"]["not_passed"][0]["reason"])
+
+    def test_a_result_that_cannot_be_read_stops_the_search_and_a_name_or_framework_outside_the_fixed_set_is_never_copied(self):
+        (name,) = self.result(1)
+        self.assertEqual(len(codify.plan(self.root, RUN)["files"]), 1)
+        (self.run_dir / "telegram/seams/2").mkdir()
+        (self.run_dir / "telegram/seams/2/result.json").write_text("{broken")
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertTrue(any("could not be read" in n for n in plan["telegram"]["notes"]))
+        (self.run_dir / "telegram/seams/2/result.json").unlink()
+        (self.run_dir / "telegram/seams/2/result.json").symlink_to(self.root / "README.md")                                       # a linked result is not read
+        self.assertEqual(codify.plan(self.root, RUN)["files"], [])
+        (self.run_dir / "telegram/seams/2/result.json").unlink()
+        (self.run_dir / "telegram/seams/2").rmdir()
+        document = json.loads((self.run_dir / "telegram/seams/1/result.json").read_text())
+        for hostile in ("../../x.test.ts", "tg-grammy-handler-smoke.test.ts/../x", "x.py", name + "\n", "tests/deep-qa/" + name):
+            document["files"][hostile] = dict(document["files"][name])
+        (self.run_dir / "telegram/seams/1/result.json").write_text(json.dumps(document))
+        self.assertEqual([f["dst"] for f in codify.plan(self.root, RUN)["files"]], ["tests/deep-qa/" + name])                      # a name that is not in the fixed set is never matched
+        document["framework"] = "aiogram"                                                                                          # the result names another framework than the file
+        (self.run_dir / "telegram/seams/1/result.json").write_text(json.dumps(document))
+        plan = codify.plan(self.root, RUN)
+        self.assertEqual(plan["files"], [])
+        self.assertIn("another framework", plan["telegram"]["not_passed"][0]["reason"])
+        for destination in ("tests/deep-qa/%s" % name, "tests/deep_qa/test_tg_aiogram_handler_smoke.py"):
+            self.assertTrue(codify.is_tg_file(destination))
+        for destination in ("tests/deep-qa/mcp-x.test.ts", "tests/deep_qa/test_tg_aiogram_handler_smoke.py.bak", "tests/deep-qa/tg-grammy-handler-smoke.test.ts/x", "e2e/deep-qa/%s" % name, "tests/deep_qa/%s" % name, "../tests/deep-qa/%s" % name):
+            self.assertFalse(codify.is_tg_file(destination), destination)
+
+    def test_a_staged_folder_that_is_a_link_or_a_file_edited_after_the_plan_is_refused_and_a_secret_in_a_value_stops_the_write(self):
+        (name,) = self.result(1)
+        codify.plan(self.root, RUN)
+        staged = self.run_dir / "telegram/codify" / name
+        planned = codify.plan(self.root, RUN)["files"]
+        staged.write_text(staged.read_text() + "\n// edited\n")
+        with self.assertRaises(codify.Exit) as raised:
+            codify._read_sources(self.run_dir, planned)                                                                            # the SHA-256 of the plan is checked again when the bytes are read
+        self.assertIn("changed after it was checked", raised.exception.message)
+        self.assertEqual(codify.plan(self.root, RUN)["files"], planned)                                                             # and a new plan stages it again from the template: the bytes are the ones that ran
+        self.assertEqual(staged.read_text(), self.tg.generate("grammy", "handler-smoke")[name])
+        elsewhere = make_project(self, {})
+        shutil.rmtree(str(self.run_dir / "telegram/codify"))
+        (self.run_dir / "telegram/codify").symlink_to(elsewhere)
+        with self.assertRaises(Exception):
+            codify.plan(self.root, RUN)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        (self.run_dir / "telegram/codify").unlink()
+        secret = "ab12cd34" + "ef56gh78ij90kl"
+        self.result(2, values={"start_text": "token=" + secret})                                                                    # a value after a secret-sounding name
+        code = self.main("write", "--run", RUN, "--yes")
+        self.assertEqual(code, 4)
+        self.assertIn("looks like a secret", self.err)
+        self.assertNotIn(secret, self.err + self.out)
+        self.assertFalse(git(self.root, "branch", "--list", "deep-qa/" + RUN).strip())

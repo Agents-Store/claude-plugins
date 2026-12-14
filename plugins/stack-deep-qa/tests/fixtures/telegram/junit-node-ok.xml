@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+	<testcase name="callback-data-bytes" time="0.029143" classname="test"/>
+	<testcase name="handler-answers" time="0.032342" classname="test"/>
+	<testcase name="stars-answers-in-time" time="0.041871" classname="test"/>
+	<testcase name="stars-rejects-mismatch" time="0.000692" classname="test"/>
+	<testcase name="stars-delivers-only-on-payment" time="0.031272" classname="test"/>
+	<testcase name="stars-idempotent-charge" time="0.000692" classname="test"/>
+	<testcase name="stars-refund-pair" time="0.000516" classname="test"/>
+	<testcase name="stars-foreign-payer" time="0.000283" classname="test"/>
+	<testcase name="stars-paysupport" time="0.000229" classname="test"/>
+	<testcase name="webhook-unset-default" time="0.055886" classname="test"/>
+	<testcase name="webhook-secret-enforced" time="0.001692" classname="test"/>
+	<!-- tests 11 -->
+	<!-- suites 0 -->
+	<!-- pass 11 -->
+	<!-- fail 0 -->
+	<!-- cancelled 0 -->
+	<!-- skipped 0 -->
+	<!-- todo 0 -->
+	<!-- duration_ms 140.081064 -->
+</testsuites>

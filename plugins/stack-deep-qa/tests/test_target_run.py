@@ -340,6 +340,42 @@ class Command(Fixtures):
             with self.assertRaises(ValueError, msg=str(bad)):
                 self.svc_argv(scratch=bad)
 
+    def test_generated_tests_are_one_folder_inside_a_surface_folder_mounted_read_only_beside_the_project(self):      # plan 5, task 14
+        run = self.root / ".deep-qa/runs" / RUN
+        surface, tests = run / "mcp", run / "mcp" / "tests"
+        tests.mkdir()
+        (surface / "scratch").mkdir()
+        argv = self.svc_argv(scratch=surface / "scratch", tests=tests)
+        self.assertIn("%s:/qa/tests:ro" % tests, argv)                                                   # read-only, at the one fixed path
+        self.assertIn("%s:/project:ro" % self.root.resolve(), argv)                                      # beside the project, never over it
+        self.assertEqual(len([a for a in argv if a.endswith(":/qa/tests:ro")]), 1)
+        self.assertNotIn("%s:/qa/tests:rw" % tests, argv)
+        self.assertEqual(argv.count("-v"), 3)                                                            # the project, the scratch folder and the tests: nothing else is mounted
+        other = self.root / ".deep-qa/runs" / RUN2 / "mcp" / "tests"
+        other.mkdir(parents=True)
+        os.symlink(str(tests), str(surface / "alias"))
+        (surface / "scratch" / "inner").mkdir()
+        for bad in (surface, run, self.root, other, self.root / ".deep-qa/runs" / RUN / "mcp" / "missing", surface / "alias", Path("/tmp"), Path("relative"), tests / ".." / ".." / "cli",
+                    surface / "scratch", surface / "scratch" / "inner", surface / "t:x"):                 # the surface itself, the scratch folder and anything inside it: no
+            with self.assertRaises(ValueError, msg=str(bad)):
+                self.svc_argv(scratch=surface / "scratch", tests=bad)
+        with self.assertRaises(ValueError):
+            self.svc_argv(scratch=surface / "scratch" / "inner", tests=surface / "scratch")              # nothing that holds the scratch folder either
+        self.assertEqual(self.svc_argv(tests=None), self.svc_argv())                                      # without the option the command is the old one
+
+    def test_a_dry_run_accepts_a_tests_folder_that_does_not_exist_yet_and_still_refuses_the_surface_folder(self):
+        run = self.root / ".deep-qa/runs" / RUN
+        planned = run / "telegram" / "tests"
+        argv = self.svc_argv(scratch=run / "telegram" / "scratch", tests=planned, dry_run=True)
+        self.assertIn("%s:/qa/tests:ro" % planned, argv)
+        self.assertFalse(planned.exists())
+        with self.assertRaises(ValueError):
+            self.svc_argv(tests=planned)                                                                  # a real call needs the folder
+        with self.assertRaises(ValueError):
+            self.svc_argv(tests=run / "telegram", dry_run=True)
+        with self.assertRaises(ValueError):
+            self.svc_argv(scratch=run / "telegram" / "x", tests=run / "telegram" / "x" / "tests", dry_run=True)
+
     def test_a_plain_space_is_a_fixed_value_and_any_other_white_space_is_not(self):
         pairs = lambda argv: [argv[i + 1] for i, a in enumerate(argv) if a == "-e"]
         for value in ("app config ", "app ", " a", "a b c", " "):
