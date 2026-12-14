@@ -14,7 +14,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/cli_results.py" --root . candidates --run "
 ```
 
 `--input` says what the words are: `benign` (a valid use), `malformed` (a bad argument on purpose) or `unknown` (the default; a `--help` and an `--expect-exit` example are benign). `--stdin FILE` hands a
-file of the project to the program (at most 1 MiB). `--timeout S` is 1 to 120 seconds (default 20). `--dry-run` prints the guard command and changes nothing on disk. The class is `observe` for
+file of the project to the program (at most 1 MiB; opened once without following a link; never a file under `.deep-qa/`). `--timeout S` is 1 to 120 seconds (default 20). `--dry-run` prints the guard command and changes nothing on disk. The class is `observe` for
 `<command words> --help` and `--version`, `mutate` for every other run (`-h` is never a help request: it is `--host` in many CLIs).
 
 `batch --plan FILE` runs `<command> --help` for every command of `runs/<run>/cli/tree.json` (expecting exit 0) and then the examples of the plan, a `deep-qa/cli-plan@1` file:
@@ -26,7 +26,7 @@ file of the project to the program (at most 1 MiB). `--timeout S` is 1 to 120 se
 ## What a run keeps
 
 `argv`, `exit`, `signal`, `timed_out`, `stdout` and `stderr` (each read up to 64 KiB and cleaned by `termtext.clean`), `counts` (what the sanitizer removed: OSC 52, OSC 8 links, title and terminal
-queries, C1 controls, ...), `input_counts` (the same for the arguments and the standard input), `raw_sha256`, `expect`, `input`, `status`. The raw bytes go only to `runs/<run>/cli/quarantine/` (mode 0600).
+queries, C1 controls, ...), `input_counts` (the same for the arguments and the standard input), `raw_sha256`, `expect`, `input`, `status`. The raw bytes go only to `runs/<run>/cli/quarantine/run-<n>.raw` (mode 0600), named by the number of the record: a later invocation never writes over an earlier file.
 
 The guard reports the target's own exit codes 124 to 127 as 123, and its own 124 to 127 for a timeout, a refusal and a command it could not run. So `--expect-exit` takes 0 to 122, and `123` is never read as
 the program's answer: that run is `failed`, an incomplete result.
@@ -58,5 +58,5 @@ something it cannot take: it is no oracle unless the input is known to be benign
 `hostile-output` with `echo: true`: when the arguments or the standard input carried the same kind of sequence, the output only repeats them. It is listed in `other` as informational and is never a
 candidate. The candidate and its evidence carry the count; the bytes stay in quarantine and are never printed.
 
-Each candidate is `CLI-` and 8 hex digits of `sha16(cli|route|oracle|signature)`; `route` is the longest command of the tree that the argv starts with (`/config/get`; `/` without a tree), so the finding lands on
+Each candidate is `CLI-` and 8 hex digits of `sha16(cli|route|oracle|signature)`; `route` is the longest command of the tree that the argv starts with (`/config/get`; `/` without a tree, and then the first three words of the argv are added to the signature, so two commands the tree does not know keep their own candidates; an id that two findings share is said in `other`), so the finding lands on
 the node `cli:ANY:/config/get` of `app_model.py import-cli-tree`. Evidence is `evidence/cli/<sig16>.json`; `reproductions` is `{passed, attempts}` of the group.

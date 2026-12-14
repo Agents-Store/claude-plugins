@@ -912,6 +912,7 @@ def _string_classes(word: str, remote: bool = False, context: Optional[MitmConte
     found.update(_tool_classes(pieces, "xcrun", xcrun_class, index=index))
     found.update(_tool_classes(pieces, "mcp-inspector", inspector_class, index=index))             # the distinctive names count anywhere, like `adb`
     found.update(_tool_classes(pieces, "tui-test", tui_test_class, index=index))
+    found.update(_entrypoint_classes(pieces, index))                                                 # the same, inside a string argument
     reads = _command_reads(pieces, index)
     found.update(_plan5_command_classes(pieces, index, reads))
     found.update(_mitm_string_classes(word, remote, context))
@@ -1795,6 +1796,36 @@ def _tool_classes(items: Sequence[str], name: str, read, skip: FrozenSet[int] = 
     return [read(items[i + 1:(len(items) if n == 0 or n + 1 >= len(at) else at[n + 1])]) for n, i in enumerate(at)]
 
 
+_ENTRYPOINT_READERS = {"inspector": inspector_class, "mcp-inspector": inspector_class, "tmux": tmux_class, "tui-test": tui_test_class}
+
+
+def _entrypoint_classes(words: Sequence[str], index: _Index) -> List[str]:
+    """The classes of the plan 5 programs that a container is started with as its entrypoint: `docker|podman|nerdctl [container] run|create ... --entrypoint=PROGRAM IMAGE ARGS` and the spaced
+    `--entrypoint PROGRAM IMAGE ARGS`. The words after the image are the program's arguments, so they are read with the program's own reader (`tmux_class`, `tui_test_class`, `inspector_class`):
+    a bare `;`, `run-shell`, `send-keys` or `new-session` behind `--entrypoint=tmux` is `mutate`, and `tape` behind `--entrypoint=.../tui-test` is `exploit`. The spaced form is also read as an
+    occurrence of the program by `_tool_classes` (its words after it, the image included), so this reading never makes it weaker. A few engine words at most are read, each once. Linear."""
+    found: List[str] = []
+    table = index.by_base()
+    engines = [at for name in ("docker", "podman", "nerdctl") for at in table.get(name, ())[:4]]
+    for at in engines:
+        j = _skip_options(words, at + 1, _DOCKER_GLOBAL_VALUE)                           # type: ignore[arg-type]
+        if j < len(words) and words[j] == "container":
+            j += 1
+        if j >= len(words) or words[j] not in ("run", "create"):
+            continue
+        after, options = _scan_options(words, j + 1, _DOCKER_VALUE)                      # type: ignore[arg-type]
+        program = None
+        for option, value, _first, _stop in options:
+            if option == "--entrypoint" and value:
+                program = value                                                         # the last one wins, as the engine takes it
+        if program is None or after >= len(words):
+            continue
+        reader = _ENTRYPOINT_READERS.get(_plan5_word(program) or "")
+        if reader is not None:
+            found.append(reader(words[after + 1:]))
+    return found
+
+
 def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -> Optional[str]:
     """The least action class that `argv` needs, or None when no known scanner is named on it.
 
@@ -1818,6 +1849,7 @@ def required_class(argv: Sequence[str], context: Optional[MitmContext] = None) -
     for name, reader in (("inspector", inspector_class), ("mcp-inspector", inspector_class), ("tmux", tmux_class), ("tui-test", tui_test_class)):
         extra = frozenset((script[1],)) if script is not None and script[0] == name else frozenset()      # plan 5: the Inspector, tmux and tui-test are read by their words
         found.update(_tool_classes(words, name, reader, data, extra, table))
+    found.update(_entrypoint_classes(words, table))                            # `docker run --entrypoint=tmux IMAGE run-shell ...`: the words after the image are the program's arguments
     for program in PAID_CLIS:                                                  # only `lease.py` rents a machine: `nsc create`, `nsc run`, `scw ... server create` are `mutate` at least
         found.update(cls for cls in _tool_classes(words, program, paid_cli_class, data, index=table) if cls is not None)
     ssh = "ssh" in names                                                        # the capture on a host is one `ssh` command: only there are the host's paths (`$HOME/...`) read

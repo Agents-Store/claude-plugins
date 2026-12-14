@@ -121,6 +121,17 @@ class Streams(Base):
         self.assertIn(raw, raw_file.read_bytes())
         self.assertNotIn(raw_file.name, self.out.getvalue())
 
+    def test_two_invocations_keep_two_quarantine_files_named_by_the_record_number(self):        # fix round 1: `ctx.calls` restarts at 1 in every process and the second run overwrote the first
+        for word in ("first", "second", "third"):
+            self.seam.answer = lambda words, n, word=word: (0, ("output of the %s run\n" % word).encode(), b"")
+            self.assertEqual(self.main("run", "--run", RUN, "--repeat", "1", "--", word), 0, self.err.getvalue())
+        folder = self.run_dir / "cli/quarantine"
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ["run-1.raw", "run-2.raw", "run-3.raw"])
+        for number, word in ((1, "first"), (2, "second"), (3, "third")):
+            self.assertIn(("output of the %s run" % word).encode(), (folder / ("run-%d.raw" % number)).read_bytes())
+            self.assertEqual(self.records()[number - 1]["n"], number)
+            self.assertEqual(stat.S_IMODE((folder / ("run-%d.raw" % number)).stat().st_mode), 0o600)
+
     def test_a_stream_longer_than_64_kib_is_cut_and_the_run_is_incomplete_not_clean(self):
         big = b"x" * (cli_cmd.OUT_LIMIT + 1)                                                                                 # the runner reads limit + 1 bytes and stops there
         self.seam.answer = lambda words, n: (143, big, b"")
@@ -266,6 +277,33 @@ class Stdin(Base):
         (self.root / "big.txt").write_bytes(b"x" * (cli_cmd.MAX_STDIN + 1))
         self.assertEqual(self.main("run", "--run", RUN, "--stdin", "big.txt", "--", "x"), 2)
         self.assertEqual(self.main("run", "--run", RUN, "--stdin", "../outside", "--", "x"), 2)
+
+    def test_stdin_is_opened_once_without_following_a_link_and_never_comes_from_the_state_folder(self):                 # fix round 1
+        (self.root / "ok.txt").write_bytes(b"x" * cli_cmd.MAX_STDIN)
+        self.assertEqual(len(cli_cmd.read_stdin(self.root, "ok.txt")), cli_cmd.MAX_STDIN)                                   # exactly the limit is allowed
+        self.assertEqual(cli_cmd.read_stdin(self.root, "./sub/../in.txt"), b"line one\n")
+        (self.root / "outside").write_text("host")
+        (self.root / "sub").mkdir()
+        os.symlink(self.root / "in.txt", self.root / "sub/link.txt")                                                         # a link to a file of the project: still a link
+        os.symlink("/", self.root / "sub/rootlink")
+        os.mkfifo(self.root / "pipe")
+        (self.root / "dir").mkdir()
+        for value in ("sub/link.txt", "sub/rootlink/" + "et" + "c/hostname", "pipe", "dir", ".deep-qa/scope.yml", "sub/../.deep-qa/scope.yml", ".deep-qa/runs/%s/ledger.jsonl" % RUN, "./.deep-qa/x",
+                      "../outside-of-the-project", os.sep + "et" + "c/hostname", "missing.txt", ".deep-qa"):
+            with self.assertRaises(cmdkit.Stop, msg=value) as raised:
+                cli_cmd.read_stdin(self.root, value)
+            self.assertEqual(raised.exception.code, 2, value)
+        self.assertEqual(self.main("run", "--run", RUN, "--stdin", ".deep-qa/scope.yml", "--", "x"), 2)
+        self.assertEqual(self.seam.runs, [])
+        # a file that is longer than it was when it was looked at is read for one byte over the limit and no more
+        (self.root / "grown.txt").write_bytes(b"y" * (3 * cli_cmd.MAX_STDIN))
+        asked = []
+        real = os.read
+        with mock.patch.object(os, "read", lambda fd, n: (asked.append(n), real(fd, n))[1]):
+            with self.assertRaises(cmdkit.Stop):
+                cli_cmd.read_stdin(self.root, "grown.txt")
+        self.assertLessEqual(max(asked), cli_cmd.MAX_STDIN + 1)
+        self.assertLessEqual(sum(asked), cli_cmd.MAX_STDIN + 1)
 
 
 class Incomplete(Base):

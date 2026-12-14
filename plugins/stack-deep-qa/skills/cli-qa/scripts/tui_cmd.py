@@ -16,7 +16,7 @@ words of every command are in ONE table, `TUI_COMMANDS`; `type`, `press` and `ge
 way to see that an OSC 52 was sent. `--driver auto` (default) takes tui-test when it is installed and its container stays up, else tmux, else says why neither works.
 
 Everything the driver prints is the program's: cleaned by `termtext`, masked on the parsed form, never stored raw (the raw capture goes to `quarantine/`, mode 0600). A driver answer that cannot be read is an
-incomplete snapshot or step (`complete: false` in the session), never an empty screen. Typed text is data for the program and goes through the guard like any word (a URL typed into a step is judged against the scope).
+incomplete snapshot or step (`complete: false` in the session), never an empty screen. Typed text is data for the program and goes through the guard like any word (tmux gets it as hex bytes, `send-keys -H`, so no character of it is tmux syntax; a program word that is or ends with `;` is refused for tmux: it is tmux's command separator) (a URL typed into a step is judged against the scope).
 Exit codes: 0 ok, 2 usage, 3 / 4 / 124 / 125 the guard did not run it (4 also: nothing can drive this image, a tool that is not installed, a driver answer that cannot be read), 5 bad state.
 """
 from __future__ import annotations
@@ -107,7 +107,7 @@ TMUX_SESSION = "qa"
 TMUX_MIN = (3, 1)
 TMUX_COMMANDS: Dict[str, Tuple[str, ...]] = {
     "capture": ("capture-pane", "-p", "-J", "-t", TMUX_SESSION),
-    "literal": ("send-keys", "-t", TMUX_SESSION, "-l", "--"),
+    "literal": ("send-keys", "-t", TMUX_SESSION, "-H"),            # typed text goes as hex bytes: no character of it is read by tmux as syntax (a trailing `;`, a backslash, a leading `-`)
     "key": ("send-keys", "-t", TMUX_SESSION),
     "status": ("display-message", "-p", "-t", TMUX_SESSION, "#{pane_dead} #{pane_dead_status} #{pane_dead_signal}"),
     "title": ("display-message", "-p", "-t", TMUX_SESSION, "#{pane_title}"),
@@ -144,11 +144,28 @@ def tmux_words(action: str, *values: str) -> List[str]:
     return ["-L", TMUX_SOCKET] + list(TMUX_COMMANDS[action]) + list(values)
 
 
+def tmux_hex(text: str) -> List[str]:
+    """The bytes of `text` (UTF-8) as the two-digit hex words of `send-keys -H` (tmux 3.0 or later): the way text is typed, so that tmux never reads a character of it as syntax. `;` as a bare word, or at
+    the end of a word, is a command separator for tmux even after `--`, and `send-keys -l -- 'abc;'` sent `abc`."""
+    return ["%02x" % b for b in text.encode("utf-8")]
+
+
+def check_program(program: Sequence[str]) -> List[str]:
+    """The words of the program for the tmux driver: ValueError for a word that is `;` or ends with `;` (tmux reads it as the separator of two commands, so a word such as `;` followed by
+    `run-shell` would run a command of tmux's own in the session; an escaped `\\;` loses its backslash). Refused, not escaped: the tui-test driver carries such a word."""
+    words = list(program)
+    bad = [w for w in words if w.endswith(";")]
+    if bad:
+        raise ValueError("the tmux driver cannot carry a program word that is or ends with `;` (tmux reads it as a command separator): %s" % plain_text(bad[0], 40))
+    return words
+
+
 def tmux_start_words(program: Sequence[str]) -> List[str]:
     """The container's main process for the tmux driver: ONE tmux invocation whose commands are joined with `;` as separate words: the options are set before the program exists
     (`set-clipboard off`, `allow-passthrough off`, `remain-on-exit on`), the session is made detached with the program as separate words (never a command string for a shell), `pipe-pane` takes the
     program's raw bytes from its first output (the commands run in one queue, before tmux reads the pane), and `wait-for` keeps the client, and so the container, up until `down`."""
     cols, rows = SIZE
+    program = check_program(program)
     return (["tmux", "-L", TMUX_SOCKET, "-f", "/dev/null", "start-server", ";", "set", "-g", "set-clipboard", "off", ";", "set", "-gq", "allow-passthrough", "off", ";",
              "set", "-g", "remain-on-exit", "on", ";", "new-session", "-d", "-s", TMUX_SESSION, "-x", str(cols), "-y", str(rows), "--", *program, ";",
              "pipe-pane", "-o", "-t", TMUX_SESSION, "cat >> %s/%s" % (target_run.SCRATCH_DIR, RAW_FILE), ";", "wait-for", "qa-session-ends"])
@@ -419,6 +436,10 @@ def _text(value: Any) -> str:
 def _start(ctx: "cli_discover.Ctx", driver: str, program: Sequence[str]) -> Optional[str]:
     """Start the session container for `driver`; None when it stands, else why not (and nothing is left behind)."""
     if driver == "tmux":
+        try:
+            check_program(program)                                                         # before anything runs: such a word is refused, never escaped
+        except ValueError as exc:
+            return "unsupported: %s" % plain_text(str(exc), 200)
         ok, detail = probe_tmux(ctx)
         if not ok:
             return "unsupported: %s" % detail
@@ -510,7 +531,7 @@ def _driver_call(ctx: "cli_discover.Ctx", session: Mapping[str, Any], action: st
             why = "the driver exited %d: %s" % (code, plain_text(termtext.visible(_text(err))[:120], 120))
         return code, data, ok and code == 0, why, counts_in(data)
     kind = {"type": "literal", "press": "key"}.get(action, action)
-    words = tmux_words(kind, *values)
+    words = tmux_words(kind, *(tmux_hex(values[0]) if action == "type" else values))
     code, out, err = run_in_container(ctx, target, "tmux", words, timeout)
     if code == 124:
         return code, None, False, "no answer within %d seconds" % timeout, {}
@@ -550,8 +571,10 @@ def cmd_step(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
         _add(session["input_counts"], counts_in(value))
     if action in ("wait-exit", "expect-exit"):
         found = exit_of(data) if session["driver"] == "tui-test" else None
-        if ok or found is not None:
-            session["exit"] = {"code": found if found is not None else (int(value) if action == "expect-exit" else None), "signal": None, "expected": True, "tail": ""}
+        asked = int(value) if action == "expect-exit" else None
+        seen = found if found is not None else (asked if ok else None)
+        if seen is not None:                                   # `expected` is only "the code a step asked for": a crash signal in it is a `tui-crash` all the same (`cli_results.py`)
+            session["exit"] = {"code": seen, "signal": cli_results.signal_of(seen), "expected": asked is not None and seen == asked, "tail": ""}
     if not ok:
         session["complete"] = False
         session["why"] = plain_text(why, 160)
@@ -669,7 +692,9 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
     ctx = cli_discover.Ctx(root, args.run, run_dir, None, cmdkit.lock_or_stop(), environ, None, None, None, False)
     ctx.runner = _runner()
     ctx.role = ROLE
-    if session is not None and session.get("state") == "up" and session.get("driver") == "tmux":       # the raw capture is read before the folder is emptied
+    removed = target_run.cleanup(root, args.run, _runner())
+    problem = cli_discover._stop_container(ctx)                                                        # the container is confirmed gone first: only then is its folder read and emptied
+    if problem is None and session is not None and session.get("state") == "up" and session.get("driver") == "tmux":
         raw, _truncated = read_raw(ctx)
         if raw is not None:
             try:
@@ -678,8 +703,6 @@ def cmd_down(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) -
                 pass
             counts = {k: v for k, v in termtext.clean(raw, limit=RAW_LIMIT).counts.items() if v}
             _add(session["counts"], counts, peak=True)
-    removed = target_run.cleanup(root, args.run, _runner())
-    problem = cli_discover._stop_container(ctx)
     left = problem or cli_discover._clear_scratch(_scratch(ctx))
     if session is not None:
         session["state"] = "down"

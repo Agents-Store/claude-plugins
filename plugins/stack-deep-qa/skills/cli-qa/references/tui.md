@@ -15,7 +15,7 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/tui_cmd.py" --root . down --run "$RUN"
 
 State is `runs/<run>/cli/tui/`: `session.json` (`deep-qa/tui-session@1`), `steps/<n>.json` and `snapshots/<name>.json` (`deep-qa/tui-snapshot@1`). Steps are `type TEXT` (1 to 256 characters, no control
 character), `press KEY` (`Enter`, `Up`, `C-c`, `Ctrl+C`), `expect-text TEXT`, `wait-exit` and `expect-exit N`. Typed text is data for the program and goes through the guard like any word: a URL in it is
-judged against the scope. **The `tape` command of tui-test is never built** (a tape runs shell commands that are not sandboxed).
+judged against the scope. With tmux it is sent as hex bytes (`send-keys -H`), so no character of it is tmux syntax (a trailing `;` is a command separator for tmux, and `send-keys -l` lost it). For the same reason the tmux driver refuses a program word that is or ends with `;`; the tui-test driver carries such a word as an ordinary argument. **The `tape` command of tui-test is never built** (a tape runs shell commands that are not sandboxed).
 
 ## Drivers
 
@@ -34,9 +34,9 @@ judged against the scope. **The `tape` command of tui-test is never built** (a t
 - `hostile-output`: with tui-test, a clipboard that holds something after the run is an OSC 52 write the emulator took (`get clipboard`), and the title is read with the same sanitizer; with tmux, the raw
   capture is counted by `termtext` (the first megabyte). The counts are kept in `session.json`, the bytes in `quarantine/tui-raw.bin` (mode 0600). Text typed by a step that carried the same kind of
   sequence makes the output an echo (informational, no candidate).
-- `tui-crash` (1, high): the program ended in a crash signal, or ended with a panic or an uncaught trace on its last screen, when no step (`wait-exit`, `expect-exit`) asked for the exit. One session carries one
+- `tui-crash` (1, high): the program ended in a crash signal, or ended with a panic or an uncaught trace on its last screen, whether or not a step (`wait-exit`, `expect-exit`) asked for the exit (`expected` in `session.json` only says the code is the one `expect-exit` asked for). One session carries one
   reproduction: the verifier replays `steps/`.
 - `tui-snapshot-diff` (2, low): a snapshot differs from the baseline a human accepted. The baseline is the file `.deep-qa/snapshots/<target>/<name>.json` (the same schema as a snapshot, trailing blanks
-  ignored); the plugin never writes there, a human copies the snapshot they accept. A snapshot with no baseline is not compared, and the result says so.
+  ignored); the plugin never writes there, and the hook asks before any hand-made change to that folder (like `.deep-qa/mcp-baseline/`): a human copies the snapshot they accept. A snapshot with no baseline is not compared, and the result says so.
 
 A driver answer that cannot be read is an incomplete snapshot or step (`complete: false` in the session, exit 4), never an empty screen.

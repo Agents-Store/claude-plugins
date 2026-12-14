@@ -2950,5 +2950,41 @@ class McpBaselineIsGuardedState(unittest.TestCase):
         self.assertEqual(decision("python3 mcp_baseline.py accept --run 20261204-101500-abcd --yes"), "ask")         # the human's own command keeps asking
 
 
+class SnapshotBaselinesAreGuardedState(unittest.TestCase):
+    """Plan 5, task 11, fix round 1: `.deep-qa/snapshots/` holds the terminal screens a human accepted as the baseline of `tui-snapshot-diff`. One written by hand would make a broken screen the
+    expected one, so a hand-made change asks like `mcp-baseline` (the whole subtree); reading it, and the importer that reads it, stay silent."""
+    FOLDER = ".deep-qa/snapshots"
+
+    def test_the_guarded_names_and_the_path_reader_know_the_folder(self):
+        self.assertIn("snapshots", guard._GUARDED_NAMES)
+        for path in (".deep-qa/snapshots", ".deep-qa/snapshots/", ".deep-qa/snapshots/shopctl/home.json", "/tmp/p/.deep-qa/snapshots/shopctl/home.json", ".deep-qa/Snapshots/Shopctl/Home.json",
+                     ".deep-qa/./snapshots/x.json", "a/../.deep-qa/snapshots/x.json"):
+            self.assertTrue(guard.path_is_guarded(path), path)
+        for path in (".deep-qa/snapshots-old/x.json", ".deep-qa/snapshot/x.json", "src/snapshots/x.json", "tests/__snapshots__/x.snap", ".deep-qa/runs/R/cli/tui/snapshots/home.json"):
+            self.assertFalse(guard.path_is_guarded(path), path)
+        self.assertIn("snapshots", (HOOKS / "guard.py").read_text(encoding="utf-8").split("def _rest_is_guarded")[1].split("def path_is_guarded")[0])
+
+    def test_the_file_tools_ask_for_a_write_into_the_folder(self):
+        for tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+            for path in (self.FOLDER + "/shopctl/home.json", "/tmp/p/" + self.FOLDER + "/shopctl/home.json", self.FOLDER + "/../snapshots/home.json"):
+                self.assertEqual(write_decision(tool_name, file_path=path, content="{}", old_string="a", new_string="b", notebook_path=path), "ask", (tool_name, path))
+        self.assertIsNone(write_decision("Write", file_path="tests/__snapshots__/home.snap", content="x"))
+        self.assertIsNone(write_decision("Write", file_path=".deep-qa/runs/R/cli/tui/snapshots/home.json", content="x"))        # the run's own snapshots are the plugin's output, not a baseline
+        self.assertIsNone(write_decision("Read", file_path=self.FOLDER + "/shopctl/home.json"))
+
+    def test_a_shell_write_into_the_folder_asks(self):
+        for command in ("echo '{}' > " + self.FOLDER + "/shopctl/home.json", "echo '{}' >> " + self.FOLDER + "/shopctl/home.json", "cp x.json " + self.FOLDER + "/shopctl/home.json",
+                        "mv x.json " + self.FOLDER + "/shopctl/home.json", "tee " + self.FOLDER + "/shopctl/home.json < x.json", "rm " + self.FOLDER + "/shopctl/home.json", "rm -r " + self.FOLDER,
+                        "touch " + self.FOLDER + "/shopctl/home.json", "sed -i s/a/b/ " + self.FOLDER + "/shopctl/home.json", "install -m 644 x.json " + self.FOLDER + "/shopctl/home.json",
+                        "python3 -c \"open('" + self.FOLDER + "/shopctl/home.json', 'w').write('{}')\"", "echo x > .deep-qa/snap*/shopctl/home.json", "echo x > /tmp/p/" + self.FOLDER + "/x.json",
+                        "bash -c 'echo {} > " + self.FOLDER + "/x.json'", "cp .deep-qa/runs/R/cli/tui/snapshots/home.json " + self.FOLDER + "/shopctl/home.json"):
+            self.assertEqual(decision(command), "ask", command)
+
+    def test_reading_the_folder_and_the_importer_that_reads_it_stay_silent(self):
+        for command in ("cat " + self.FOLDER + "/shopctl/home.json", "ls " + self.FOLDER, "grep Orders " + self.FOLDER + "/shopctl/home.json", "git diff -- " + self.FOLDER,
+                        "python3 cli_results.py candidates --run 20261204-101500-abcd --dir .deep-qa/runs/20261204-101500-abcd/cli", "echo x > tests/__snapshots__/home.snap"):
+            self.assertIsNone(decision(command), command)
+
+
 if __name__ == "__main__":
     unittest.main()

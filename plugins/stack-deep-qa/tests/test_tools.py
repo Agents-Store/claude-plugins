@@ -1541,6 +1541,31 @@ class Plan5Classes(unittest.TestCase):
         self.assertEqual(required_class(["echo", "inspector"]), "mutate")
         self.assertEqual(required_class(["printf", "%s", "tmux ls"]), "observe")              # a string that starts a command with the name is read by its words
 
+    def test_tmux_and_tui_test_behind_a_container_entrypoint_are_read_by_their_words(self):         # task 11 fix round 1: `--entrypoint=tmux IMG run-shell ...` read `observe`
+        image = "img@sha256:" + "a" * 64
+        base = ["docker", "run", "--rm", "--network", "none"]
+
+        def glued(*rest, program="tmux"):
+            return base + ["--entrypoint=" + program, image, *rest]
+        for rest, wanted in ((["-V"], "observe"), (["-L", "deepqa", "capture-pane", "-p", "-t", "qa"], "observe"), (["-L", "deepqa", "list-sessions"], "observe"),
+                             (["-L", "deepqa", "run-shell", "id"], "mutate"), (["-L", "deepqa", "send-keys", "-t", "qa", "x"], "mutate"),
+                             (["-L", "deepqa", "new-session", "-d", "--", "sh", "-c", "id"], "mutate"), (["-L", "deepqa", "start-server", ";", "run-shell", "id"], "mutate"),
+                             (["-L", "deepqa", "capture-pane", "-p", ";"], "mutate"), (["-L", "deepqa", "capture-pane", ";", "list-sessions"], "mutate"), ([], "mutate")):
+            self.assertEqual(required_class(glued(*rest)), wanted, rest)
+            self.assertEqual(required_class(["bash", "-c", " ".join(["docker", "run", "--entrypoint=tmux", "img"] + [w if w != ";" else "';'" for w in rest])]),
+                             wanted if ";" not in rest else "mutate", rest)                                                                   # the same inside a string argument
+        self.assertEqual(required_class(["docker", "run", "-v", "/:/host", "--entrypoint=tmux", "debian", "run-shell", "id"]), "mutate")        # a path option's value is data; the words after the image are not
+        self.assertEqual(required_class(["docker", "run", "--entrypoint", "tmux", "debian", "run-shell", "id"]), "mutate")                      # the spaced form: the image is read as the command, which is stricter than the exact reading
+        self.assertEqual(required_class(["docker", "run", "--entrypoint", "tmux", "debian", "capture-pane", "-p"]), "mutate")                   # and never weaker than before
+        self.assertEqual(required_class(["podman", "container", "run", "--entrypoint=tmux", image, "run-shell", "id"]), "mutate")
+        tui = "/" "opt/tui-test/tui-test"
+        self.assertEqual(required_class(glued("--session", "R", "tape", "run", "x", program=tui)), "exploit")
+        self.assertEqual(required_class(glued("tape", "x", program="tui-test")), "exploit")
+        self.assertEqual(required_class(glued("--session", "R", "press", "Enter", program=tui)), "mutate")
+        self.assertEqual(required_class(["bash", "-c", "docker run --entrypoint=%s img tape x" % tui]), "exploit")
+        self.assertEqual(required_class(glued("--cli", "--method", "tools/list", "--transport", "http", "--server-url", "http://h.example.test/m", program="inspector")), "observe")
+        self.assertEqual(required_class(glued("--method", "tools/list", program="inspector")), "mutate")                                        # the launcher's default is the web interface
+
     def test_tmux_class_table_and_tui_test_tape_is_exploit(self):
         for words in (["capture-pane", "-p", "-t", "qa"], ["list-sessions"], ["ls"] if False else ["list-windows", "-t", "qa"], ["list-panes", "-a"], ["display-message", "-p", "#{pane_pid}"],
                       ["has-session", "-t", "qa"], ["show-options", "-g"], ["-V"], ["-L", "qa-sock", "capture-pane", "-p"], ["-S", "run/tmux.sock", "list-sessions"], ["-u", "-2", "has-session", "-t", "q"]):
@@ -1672,7 +1697,9 @@ class Plan5Classes(unittest.TestCase):
                 lambda: required_class(["docker", "run", "--rm", "img", "node", "tools/node_modules/.bin/inspector"] + words), lambda: required_class(["docker", "exec", "c", "node", "inspector.js"] + words),
                 lambda: required_class(["docker", "run", "--entrypoint", "node", "img", "inspector.js"] + words), lambda: tools.command_names(["docker", "run", "img", "node", "inspector.js"] + words),
                 lambda: required_class(["tmux"] + words), lambda: required_class(["tui-test"] + words), lambda: required_class(["node", "x/node_modules/.bin/inspector"] + words),
-                lambda: required_class(["bash", "-c", "inspector " + " ".join(words)]))
+                lambda: required_class(["bash", "-c", "inspector " + " ".join(words)]),
+                lambda: required_class(["docker", "run", "--rm", "--entrypoint=tmux", "img"] + words), lambda: required_class(["docker", "run", "--entrypoint", "tui-test", "img"] + words),
+                lambda: required_class(["docker", "run", "--entrypoint=tmux", "img", ";"] * 64 + words))
 
     def read_plan5(self, words):
         return tuple(read() for read in self.readers(words))
@@ -1702,7 +1729,10 @@ class SharedReads(unittest.TestCase):
     def shapes(size):
         return {"one word each": ["adb"] + ["-p"] * size, "wrappers": ["nohup"] * size + ["nuclei"], "distinct words": ["x%d" % n for n in range(size)],
                 "commands of a string": ["adb", "shell", "id;" * size], "pieces of a string": ["env", "-S", "a " * size], "backslashes": ["env", "-S", '"' + "\\" * size],
-                "distinct pieces": ["bash", "-c", ";".join("x%d y%d" % (n, n) for n in range(size // 2))]}
+                "distinct pieces": ["bash", "-c", ";".join("x%d y%d" % (n, n) for n in range(size // 2))],
+                "entrypoint of a container": ["docker", "run", "--entrypoint=tmux", "img"] + ["-p"] * size, "spaced entrypoint": ["docker", "run", "--entrypoint", "tui-test", "img"] + ["x"] * size,
+                "engines, each with an entrypoint": ["docker", "run", "--entrypoint=tmux", "img", ";"] * (size // 5)}
+    ARGV_ONLY = ("one word each", "wrappers", "distinct words", "entrypoint of a container", "spaced entrypoint")        # no string is cut into pieces: one basename a word, and a small constant
 
     @staticmethod
     def tokens(argv):
@@ -1722,7 +1752,9 @@ class SharedReads(unittest.TestCase):
                 required_class(argv)
             finally:
                 tools._base = real
-            self.assertLessEqual(calls[0], 6 * self.tokens(argv), name)
+            self.assertLessEqual(calls[0], 3 * self.tokens(argv), name)                                                   # was 6: every shape is at 2 or below since the readers share one index
+            if name in self.ARGV_ONLY:
+                self.assertLessEqual(calls[0], 1.05 * len(argv) + 16, name)                                                        # and an argv of plain words costs one per word
 
     def test_the_shared_reads_are_the_plain_reads(self):
         words = ["env", "A=1", "node", "tools/node_modules/.bin/inspector", "--cli", "--method", "tools/list", ";", "adb", "-s", "x", "shell", "pm", "clear", "x", "emulator-headless", "-avd", "x",

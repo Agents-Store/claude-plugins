@@ -56,13 +56,14 @@ class Seam:
         self.version = "tmux 3.2a\n"
         self.exec = lambda words: (0, b"", b"")
         self.events = []
+        self.rm_code = 0
 
     def __call__(self, argv, **kw):
         argv = [str(a) for a in argv]
         if argv[:3] == ["docker", "rm", "-f"]:
             self.rm.append(argv[3])
             self.events.append("rm")
-            return 0, "", ""
+            return self.rm_code, "", "" if self.rm_code == 0 else "error"
         if argv[:2] == ["docker", "ps"]:
             return 0, "", ""
         if argv[:2] == ["docker", "inspect"]:
@@ -360,7 +361,7 @@ class Evidence(Base):
         self.assertEqual(self.session()["counts"]["osc52_write"], 1)
         found = self.candidates()["candidates"]
         self.assertEqual([(c["oracle"], c["severity"]) for c in found], [("hostile-output", "medium")])
-        self.assertEqual(found[0]["signature"], "osc52_write in the terminal session output")
+        self.assertEqual(found[0]["signature"], "osc52_write in the terminal session output [shopctl ui]")
 
     def test_an_empty_clipboard_is_no_evidence(self):
         self.assertEqual(self.snapshot_with(answer(None)), 0, self.err.getvalue())
@@ -396,12 +397,51 @@ class Evidence(Base):
         (folder / "orders.json").write_text(json.dumps({"schema": "deep-qa/tui-snapshot@1", "name": "orders", "viewport": ["Shop  Orders  Settings", "> other order"]}))
         self.assertEqual([c["oracle"] for c in self.candidates()["candidates"]], ["tui-snapshot-diff"])
 
-    def test_the_session_exit_a_step_asked_for_is_expected_and_a_crash_signal_the_driver_reports_is_not(self):
+    def test_a_crash_signal_the_driver_reports_at_a_wait_for_the_exit_is_a_tui_crash_and_expected_only_means_the_code_matches(self):
         self.seam.exec = lambda words: answer({"exit_code": 139})
         self.up()
         self.assertEqual(self.main("step", "--run", RUN, "wait-exit"), 0)
-        self.assertEqual(self.session()["exit"], {"code": 139, "signal": None, "expected": True, "tail": ""})
-        self.assertEqual(self.candidates()["candidates"], [])                                                               # a step asked it to end: the exit is data, not a crash
+        self.assertEqual(self.session()["exit"], {"code": 139, "signal": 11, "expected": False, "tail": ""})                # nothing asked for a code
+        self.assertEqual([(c["oracle"], c["severity"]) for c in self.candidates()["candidates"]], [("tui-crash", "high")])
+        self.assertEqual(self.main("step", "--run", RUN, "expect-exit", "139"), 0)
+        self.assertEqual(self.session()["exit"]["expected"], True)                                                          # the code the step asked for: still a crash
+        self.assertEqual([c["oracle"] for c in self.candidates()["candidates"]], ["tui-crash"])
+        self.seam.exec = lambda words: answer({"exit_code": 0})
+        self.assertEqual(self.main("step", "--run", RUN, "wait-exit"), 0)
+        self.assertEqual(self.candidates()["candidates"], [])                                                               # a clean exit is not
+
+
+class Entrypoint(Base):
+    """Fix round 1: the words after the image of a container whose entrypoint is tmux or tui-test are read by the program's own reader, through the real gate."""
+
+    IMAGE = "img@sha256:" + "a" * 64
+
+    def inner(self, program, *rest, volume=()):
+        return ["docker", "run", "--rm", "--network", "none", *volume, "--entrypoint=" + program, self.IMAGE, *rest]
+
+    def test_the_real_gate_refuses_tmux_that_runs_a_command_or_types_when_the_class_is_observe(self):
+        judge = self.judge()
+        for rest, wanted in ((["-V"], "observe"), (["-L", "deepqa", "capture-pane", "-p", "-t", "qa"], "observe"), (["-L", "deepqa", "run-shell", "id"], "mutate"),
+                             (["-L", "deepqa", "send-keys", "-t", "qa", "x"], "mutate"), (["-L", "deepqa", "new-session", "-d", "--", "sh", "-c", "id"], "mutate"),
+                             (["-L", "deepqa", "start-server", ";", "run-shell", "id"], "mutate"), (["-L", "deepqa", "capture-pane", ";", "run-shell", "id"], "mutate")):
+            argv = self.inner("tmux", *rest)
+            self.assertEqual(tools.required_class(argv), wanted, rest)
+            refusal = qa_guard._gate(judge, argv, "cli:shopctl", "observe")[0]
+            if wanted == "observe":
+                self.assertIsNone(refusal, rest)
+            else:
+                self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", wanted), rest)
+                self.assertIsNone(qa_guard._gate(judge, argv, "cli:shopctl", "mutate")[0], rest)
+        mounted = self.inner("tmux", "-L", "deepqa", "run-shell", "id", volume=("-v", "/:/host"))
+        self.assertEqual(tools.required_class(mounted), "mutate")
+        self.assertEqual(qa_guard._gate(judge, mounted, "cli:shopctl", "observe")[0]["required_class"], "mutate")
+
+    def test_tape_behind_an_entrypoint_is_exploit_and_no_declared_class_of_the_plan_covers_it(self):
+        judge = self.judge()
+        argv = self.inner(TUI, "--session", RUN, "tape", "run", "x.tape")
+        self.assertEqual(tools.required_class(argv), "exploit")
+        for cls in ("observe", "mutate", "active-scan"):
+            self.assertEqual(qa_guard._gate(judge, argv, "cli:shopctl", cls)[0]["required_class"], "exploit", cls)
 
 
 class Tmux(Base):
@@ -426,10 +466,48 @@ class Tmux(Base):
         self.assertLess(words.index("set-clipboard"), words.index("new-session"))                                           # the options are set before the program exists
         self.assertLess(words.index("new-session"), words.index("pipe-pane"))
         self.assertEqual(inner[inner.index("--network") + 1], "none")
-        self.assertIn(tools.required_class(inner), ("observe", "mutate"))                                                    # the reader reads no further than the table's floor after `--entrypoint=tmux`: the declared class is the wrapper's
+        self.assertEqual(tools.required_class(inner), "mutate")                                                              # the real reader reads the words after the image: the start is `mutate`, exactly
         self.assertIsNone(qa_guard._gate(self.judge(), inner, "cli:shopctl", "mutate")[0])
+        refusal = qa_guard._gate(self.judge(), inner, "cli:shopctl", "observe")[0]
+        self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", "mutate"))
         probe = next(c for c in self.seam.calls if c["inner"][-1:] == ["-V"])
         self.assertEqual((probe["cls"], tools.required_class(probe["inner"])), ("observe", "observe"))
+
+    def test_a_program_word_that_is_or_ends_with_a_semicolon_is_refused_for_tmux_never_run_as_a_tmux_command(self):       # fix round 1: `ui ';' run-shell 'touch X'` ran run-shell in the session
+        for program in (["ui", ";", "run-shell", "touch X"], ["ui", "x;"], ["ui", "x\\;"], [";"]):
+            with self.assertRaises(ValueError):
+                tui_cmd.tmux_start_words(program)
+        for program in (["ui", "a;b"], ["ui", ";x"], ["ui", "--flag=a;b"]):                                                  # a semicolon inside a word is not the separator
+            words = tui_cmd.tmux_start_words(program)
+            self.assertEqual(words[words.index("--") + 1:words.index("pipe-pane") - 1], program)
+        self.seam.judge = self.judge()
+        self.assertEqual(self.main("up", "--run", RUN, "--driver", "tmux", "--", "ui", ";", "run-shell", "touch X"), 4)
+        self.assertIn("unsupported", self.err.getvalue())
+        self.assertIn("`;`", self.err.getvalue())
+        self.assertEqual([e for e in self.seam.events if e != "rm"], [])                                                    # not even the tmux -V probe ran (a container removal by name is the cleanup)
+        self.assertEqual(self.main("up", "--run", RUN, "--driver", "tmux", "--", "ui", "x;"), 4)
+        self.assertEqual([e for e in self.seam.events if e != "rm"], [])
+        self.assertFalse((self.run_dir / "cli/tui/session.json").exists())
+        # tui-test carries the same words as plain arguments of its own `run`: `auto` does not need tmux for them
+        self.assertEqual(self.main("up", "--run", RUN, "--driver", "auto", "--", "ui", ";", "run-shell", "touch X"), 0, self.err.getvalue())
+        start = next(c["inner"] for c in self.seam.calls if "-d" in c["inner"])
+        self.assertEqual(start[start.index("--entrypoint=" + TUI) + 2:], ["--session", RUN, "run", "shopctl", "ui", ";", "run-shell", "touch X"])
+        self.assertEqual(self.session()["driver"], "tui-test")
+
+    def test_typed_text_reaches_tmux_as_hex_bytes_so_a_trailing_semicolon_a_backslash_and_a_dash_survive(self):
+        self.seam.judge = self.judge()
+        self.seam.exec = lambda words: (0, b"", b"")
+        self.up("tmux")
+        for text in ("abc;", "x\\;", ";", "-n", "caf\u00e9 ;;", "a;b"):
+            self.seam.calls.clear()
+            self.assertEqual(self.main("step", "--run", RUN, "type", "--", text), 0, (text, self.err.getvalue()))
+            call = self.seam.calls[-1]
+            words = call["inner"][3:]
+            self.assertEqual(words[:7], ["tmux", "-L", "deepqa", "send-keys", "-t", "qa", "-H"])
+            self.assertTrue(all(len(w) == 2 and all(c in "0123456789abcdef" for c in w) for w in words[7:]), words)
+            self.assertEqual(bytes(int(w, 16) for w in words[7:]).decode("utf-8"), text)                                    # every byte, the trailing `;` too
+            self.assertFalse(any(w.endswith(";") for w in words[3:]))                                                      # no word tmux could read as a separator
+            self.assertEqual((call["cls"], tools.required_class(call["inner"])), ("mutate", "mutate"))
 
     def test_tmux_steps_and_snapshot_commands_pass_the_real_reader_and_gate(self):
         self.seam.judge = self.judge()
@@ -438,7 +516,7 @@ class Tmux(Base):
         self.assertEqual(self.main("step", "--run", RUN, "type", "hello"), 0, self.err.getvalue())
         self.assertEqual(self.main("step", "--run", RUN, "press", "Enter"), 0, self.err.getvalue())
         sent = [c for c in self.seam.calls if c["inner"][:2] == ["docker", "exec"]]
-        self.assertEqual(sent[0]["inner"][3:], ["tmux", "-L", "deepqa", "send-keys", "-t", "qa", "-l", "--", "hello"])
+        self.assertEqual(sent[0]["inner"][3:], ["tmux", "-L", "deepqa", "send-keys", "-t", "qa", "-H", "68", "65", "6c", "6c", "6f"])
         self.assertEqual(sent[1]["inner"][3:], ["tmux", "-L", "deepqa", "send-keys", "-t", "qa", "Enter"])
         self.assertEqual([(c["cls"], tools.required_class(c["inner"])) for c in sent], [("mutate", "mutate")] * 2)
         (self.run_dir / "cli/tui-scratch/raw.bin").write_bytes(b"menu\n")
@@ -486,6 +564,38 @@ class Tmux(Base):
         self.assertEqual(self.main("snapshot", "--run", RUN, "--name", "end"), 0, self.err.getvalue())
         self.assertEqual((self.session()["exit"]["code"], self.session()["exit"]["signal"], self.session()["exit"]["expected"]), (139, 11, False))
         self.assertEqual([c["oracle"] for c in self.candidates()["candidates"]], ["tui-crash"])
+
+
+class Down(Base):
+    def test_down_reads_the_raw_capture_only_after_the_container_is_confirmed_gone_and_before_the_folder_is_emptied(self):     # fix round 1
+        self.seam.exec = lambda words: (0, b"x\n", b"")
+        self.up("tmux")
+        raw = (CLI_FIX / "run-osc52.bin").read_bytes()
+        (self.run_dir / "cli/tui-scratch/raw.bin").write_bytes(raw)
+        real = tui_cmd.read_raw
+        seen = []
+
+        def spy(ctx):
+            seen.append((list(self.seam.events), (self.run_dir / "cli/tui-scratch/raw.bin").exists()))
+            return real(ctx)
+        with mock.patch.object(tui_cmd, "read_raw", spy):
+            self.assertEqual(self.main("down", "--run", RUN), 0, self.err.getvalue())
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0][0][-1], "rm")                                                                              # the last thing that happened before the read was a confirmed removal
+        self.assertTrue(seen[0][1])                                                                                         # and the folder was not yet emptied
+        self.assertEqual(self.session()["counts"], {"osc52_write": 1})
+        self.assertEqual((self.run_dir / "cli/quarantine/tui-raw.bin").read_bytes(), raw)
+        self.assertEqual(list((self.run_dir / "cli/tui-scratch").iterdir()), [])
+
+    def test_a_container_that_cannot_be_removed_is_not_read_and_its_folder_is_not_touched(self):
+        self.seam.exec = lambda words: (0, b"x\n", b"")
+        self.up("tmux")
+        (self.run_dir / "cli/tui-scratch/raw.bin").write_bytes((CLI_FIX / "run-osc52.bin").read_bytes())
+        self.seam.rm_code = 1
+        self.assertEqual(self.main("down", "--run", RUN), 4)
+        self.assertTrue((self.run_dir / "cli/tui-scratch/raw.bin").exists())
+        self.assertFalse((self.run_dir / "cli/quarantine/tui-raw.bin").exists())
+        self.assertEqual(self.session()["counts"], {})
 
 
 class Registration(unittest.TestCase):

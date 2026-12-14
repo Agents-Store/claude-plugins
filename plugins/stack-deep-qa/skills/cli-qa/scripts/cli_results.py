@@ -12,7 +12,7 @@
 - A candidate needs **the same signature in two clean-state runs** of the same command (`cli_cmd.py` repeats a run that looks suspicious in a fresh container, `--repeat`, default 2): a signature seen once
   is listed in `other` as `seen_once`, and a signature that the repeat did not show is `not_reproduced`. Neither is a candidate. `reproductions` is `{passed, attempts}` of the group.
 - `flags.json` (`cli_discover.py flags`): `flag-drift` (a flag declared in code and absent from the help, or shown by the help and not declared in code; static, 2, low).
-- `tui/session.json` and `tui/snapshots/*.json` (`tui_cmd.py`): `tui-crash` (the program under the terminal driver ended by a crash signal, or ended unexpectedly with a panic or a trace on its last
+- `tui/session.json` and `tui/snapshots/*.json` (`tui_cmd.py`): `tui-crash` (the program under the terminal driver ended by a crash signal, or ended with a panic or a trace on its last
   screen; 1, high), `hostile-output` from the session's counts (the raw bytes of a tmux capture, or the clipboard and title state of tui-test) and `tui-snapshot-diff` (a snapshot that differs from
   the baseline a human accepted in `.deep-qa/snapshots/<target>/<name>.json`; 2, low). A snapshot with no accepted baseline is not compared, and says so in `other`.
 
@@ -226,6 +226,15 @@ def _words(argv: Sequence[Any]) -> List[str]:
     return [_clip(w, 120) for w in argv if isinstance(w, str)][:64]
 
 
+def _tagged(sig: str, route: str, argv: Sequence[Any]) -> str:
+    """The signature of a candidate whose route is the root: the first words of the argv are added to it. A crash by a signal, a hostile output and a trace carry no command of their own, so two commands
+    that the tree does not know would have the same `CLI-` id and the second would be dropped; their words keep them apart."""
+    if route != "/":
+        return sig
+    words = " ".join(_words(argv)[:3])
+    return "%s [%s]" % (sig, words) if words else sig
+
+
 def _route(argv: Sequence[Any], tree: Set[Tuple[str, ...]]) -> str:
     """`/<command path>` of the run: the longest run of plain leading words that is a command of the tree (`cli_discover.py tree`), else `/`. The node of `app_model.py import-cli-tree`
     is `cli:ANY:` + this route, so a candidate lands on the command it is about."""
@@ -292,6 +301,8 @@ class _Collector:
         made = importkit.candidate(SURFACE, PREFIX, route, oracle, sig)
         cid = made["id"]
         if cid in self.built:
+            if self.built[cid].get("signature") != sig or self.built[cid].get("oracle") != oracle:
+                self.note("two findings have the same id %s (route %s, oracle %s): the second was not listed" % (cid, route, oracle))
             return
         if len(self.built) >= MAX_CANDIDATES:
             self.over += 1
@@ -366,6 +377,7 @@ class _Collector:
         first_number, first = members[0]
         argv = _list(first.get("argv"))
         route = _route(argv, self.tree)
+        seen = {(oracle, _tagged(sig, route, argv)): hits for (oracle, sig), hits in seen.items()}
         if any(suspect.get("echo") for _n, run in members for suspect in suspects(run)):
             echoes = sorted({s["key"] for _n, run in members for s in suspects(run) if s.get("echo")})
             self.scored["echo"] += len(echoes)
@@ -438,17 +450,17 @@ class _Collector:
                 self.scored["echo"] += 1
                 self.note("the terminal output repeats a sequence that the keys typed carried (%s): an echo of the input, informational" % key, oracle="hostile-output", echo=True, informational=True)
                 continue
-            self.add("hostile-output", "/", "%s in the terminal session output" % key, title="the terminal output carries %s" % HOSTILE_WORDS[key],
+            self.add("hostile-output", "/", _tagged("%s in the terminal session output" % key, "/", _list(document.get("program"))), title="the terminal output carries %s" % HOSTILE_WORDS[key],
                      expected="the output of a program is text: no sequence that a terminal acts on", actual="%d x %s seen by the %s driver" % (number, key, _clip(driver, 20)), steps=steps,
                      source={"driver": _clip(driver, 20), "counts": counts, "target": _clip(target, 60)}, excerpt="%s: %d" % (key, number), passed=1, attempts=1)
         ended = _dict(document.get("exit"))
         code = _int(ended.get("code"))
-        if ended and ended.get("expected") is not True and code is not None:
+        if ended and code is not None:                          # `expected` only says that the code is the one a step asked for: a crash signal, a panic or an uncaught trace is a crash whatever was asked
             tail = _str(ended.get("tail"))
             named = crash_signal(code)
             line = None if named else (panic_line(tail) if code != 0 else None) or (trace_line(tail) if code != 0 else None)
             if named is not None or line is not None:
-                sig = "killed by %s" % named if named else importkit.signature(line or "")
+                sig = _tagged("killed by %s" % named if named else importkit.signature(line or ""), "/", _list(document.get("program")))
                 self.add("tui-crash", "/", sig, title="the terminal program %s" % ("is killed by %s" % named if named else "ends with a panic or an uncaught exception"),
                          expected="the program stays up until a step ends it", actual="exit status %d%s" % (code, ": %s" % line if line else ""), steps=steps,
                          source={"driver": _clip(driver, 20), "exit": code, "signal": _int(ended.get("signal"))}, excerpt=line or tail, passed=1, attempts=1)

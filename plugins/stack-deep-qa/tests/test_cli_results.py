@@ -82,7 +82,7 @@ class Crash(Base):
                 self.twice(exit=code)
                 found = self.result()["candidates"]
                 self.assertEqual([c["oracle"] for c in found], ["crash"], code)
-                self.assertEqual((found[0]["severity"], found[0]["oracle_level"], found[0]["signature"]), ("high", 1, "killed by %s" % wanted))
+                self.assertEqual((found[0]["severity"], found[0]["oracle_level"], found[0]["signature"]), ("high", 1, "killed by %s [serve]" % wanted))
         self.setUp()
         self.twice(exit=1)
         self.twice(exit=2, stderr="error: unknown flag")
@@ -154,7 +154,7 @@ class Happy(Base):
     def test_a_documented_example_that_exits_nonzero_is_a_happy_path_failure(self):
         self.twice(argv=["config", "get", "name"], kind="example", expect=0, exit=2, stderr="error: no such key")
         found = self.result()["candidates"]
-        self.assertEqual([(c["oracle"], c["severity"], c["oracle_level"], c["signature"]) for c in found], [("happy-path-nonzero", "medium", 1, "exit 2 instead of 0")])
+        self.assertEqual([(c["oracle"], c["severity"], c["oracle_level"], c["signature"]) for c in found], [("happy-path-nonzero", "medium", 1, "exit 2 instead of 0 [config get name]")])
         self.setUp()
         self.twice(argv=["config", "get", "name"], kind="example", expect=0, exit=0)                                                 # it did what the example says
         self.twice(argv=["--help"], kind="help", expect=0, exit=1, group="g2")                                                       # a --help is an example too
@@ -290,8 +290,31 @@ class Masking(Base):
         self.twice(exit=139)
         item = self.result()["candidates"][0]
         self.assertRegex(item["id"], r"CLI-[0-9a-f]{8}")
-        self.assertEqual(item["id"], importkit.candidate("cli", "CLI-", "/", "crash", "killed by SIGSEGV")["id"])
+        self.assertEqual(item["id"], importkit.candidate("cli", "CLI-", "/", "crash", "killed by SIGSEGV [serve]")["id"])
         self.assertEqual(findings.normalize(dict((k, v) for k, v in item.items() if k not in ("id",)))["surface"], "cli")
+
+    def test_commands_the_tree_does_not_know_keep_their_own_candidates_and_a_dropped_id_is_said(self):       # fix round 1: a signal crash carries no command, so two of them at `/` had one id
+        self.twice(argv=["serve"], exit=139, group="g1")
+        self.twice(argv=["import", "data.csv"], exit=139, group="g2")
+        self.twice(argv=["serve"], counts={"osc52_write": 1}, group="g3")
+        self.twice(argv=["import"], counts={"osc52_write": 1}, group="g4")
+        found = self.result()["candidates"]
+        self.assertEqual(sorted((c["oracle"], c["signature"]) for c in found), [
+            ("crash", "killed by SIGSEGV [import data.csv]"), ("crash", "killed by SIGSEGV [serve]"),
+            ("hostile-output", "osc52_write in the output [import]"), ("hostile-output", "osc52_write in the output [serve]")])
+        self.assertEqual(len({c["id"] for c in found}), 4)
+        self.setUp()                                                                                                                # a tree that knows the command puts it in the route instead
+        self.put("tree.json", {"schema": "deep-qa/cli-tree@1", "complete": True, "nodes": [{"path": []}, {"path": ["serve"]}, {"path": ["import"]}]})
+        self.twice(argv=["serve"], exit=139, group="g1")
+        self.twice(argv=["import"], exit=139, group="g2")
+        self.assertEqual(sorted((c["route"], c["signature"]) for c in self.result()["candidates"]), [("/import", "killed by SIGSEGV"), ("/serve", "killed by SIGSEGV")])
+        self.setUp()                                                                                                                # the same id for two different findings is never dropped silently
+        collector = cli_results._Collector(self.run_dir, self.cli)
+        with mock.patch.object(importkit, "candidate", lambda *a, **k: {"id": "CLI-00000000"}):
+            for sig in ("one", "two"):
+                collector.add("crash", "/", sig, title="t", expected="e", actual="a", steps=["s"], source={}, excerpt="x", passed=2, attempts=2)
+        self.assertEqual(len(collector.built), 1)
+        self.assertTrue(any("same id" in o["message"] for o in collector.other), collector.other)
 
     def test_a_route_is_the_longest_command_of_the_tree_the_argv_starts_with(self):
         self.put("tree.json", {"schema": "deep-qa/cli-tree@1", "complete": True, "nodes": [{"path": []}, {"path": ["config"]}, {"path": ["config", "get"]}]})
@@ -341,15 +364,28 @@ class Terminal(Base):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / (name + ".json")).write_text(json.dumps({"schema": "deep-qa/tui-snapshot@1", "name": name, "viewport": lines}))
 
-    def test_a_crash_signal_or_a_panic_when_nothing_asked_for_the_exit_is_a_tui_crash(self):
+    def test_a_crash_signal_or_a_panic_is_a_tui_crash_whether_or_not_a_step_asked_for_the_exit(self):
         self.session(exit={"code": 139, "signal": 11, "expected": False, "tail": ""})
         self.assertEqual([(c["oracle"], c["severity"]) for c in self.result()["candidates"]], [("tui-crash", "high")])
         self.setUp()
         self.session(exit={"code": 2, "signal": None, "expected": False, "tail": "panic: runtime error: nil map\n\ngoroutine 1 [running]:"})
         self.assertEqual(self.oracles(), ["tui-crash"])
         self.setUp()
-        self.session(exit={"code": 139, "signal": 11, "expected": True, "tail": ""})                                                  # a step asked it to end
+        self.session(exit={"code": 139, "signal": 11, "expected": True, "tail": ""})                                                  # `expected` only says the code is the one a step asked for: a crash is a crash
+        self.assertEqual([c["oracle"] for c in self.result()["candidates"]], ["tui-crash"])
+        self.setUp()
+        self.session(exit={"code": 2, "signal": None, "expected": True, "tail": "panic: nil map\n\ngoroutine 1 [running]:"})
+        self.assertEqual(self.oracles(), ["tui-crash"])
+        self.setUp()
+        self.session(exit={"code": 0, "signal": None, "expected": True, "tail": ""})                                                  # an exit that a step asked for, with nothing wrong
         self.assertEqual(self.result()["candidates"], [])
+        self.setUp()
+        self.session(exit={"code": 2, "signal": None, "expected": True, "tail": "usage: shopctl ui"})
+        self.assertEqual(self.result()["candidates"], [])
+        self.setUp()
+        for code in (143, 137, 130):                                                                                                # a stop is no crash, asked for or not
+            self.session(exit={"code": code, "signal": code - 128, "expected": False, "tail": ""})
+            self.assertEqual(self.result()["candidates"], [], code)
         self.setUp()
         self.session(exit={"code": 1, "signal": None, "expected": False, "tail": "usage: shopctl ui"})                               # it ended with an error of its own words
         self.assertEqual(self.result()["candidates"], [])

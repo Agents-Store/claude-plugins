@@ -30,6 +30,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,7 +41,7 @@ for _folder in (_HERE, _HERE.parents[1] / "deep-qa" / "scripts"):
     if str(_folder) not in sys.path:
         sys.path.insert(0, str(_folder))
 
-from common import GUARD_CODES, GUARD_SLACK, guarded, loads_bounded, write_json_atomic  # noqa: E402
+from common import GUARD_CODES, GUARD_SLACK, guarded, loads_bounded, paths, write_json_atomic  # noqa: E402
 import cli_discover  # noqa: E402
 import cli_results  # noqa: E402
 import cmdkit  # noqa: E402
@@ -98,6 +99,41 @@ def run_class(words: Sequence[str]) -> str:
     return "observe" if is_help(words) else "mutate"
 
 
+def read_stdin(root: Path, value: str) -> bytes:
+    """The bytes of the project file `value` that is handed to the program as its standard input: at most `MAX_STDIN`. Stop 2 for a path that is outside the project (links in the folders on the way
+    are followed, and the folder they lead to must be inside), is under the state folder `.deep-qa/` (the ledger, the scope and the approvals are no input of a program under test), is a link
+    itself, is not a regular file or is longer than the limit. The file is opened once with `O_NOFOLLOW` and `O_NONBLOCK` and read for at most one byte over the limit: what is checked is
+    what is read, and a file that grows after it was opened is cut, never read whole."""
+    base = os.path.realpath(os.fspath(root))
+    candidate = os.path.normpath(os.path.join(base, value))
+    folder, name = os.path.split(candidate)
+    real = os.path.realpath(folder)
+    inside = real == base or real.startswith(base + os.sep)
+    parts = os.path.relpath(real, base).split(os.sep) if inside else []
+    if not name or not inside:
+        raise Stop(2, "--stdin is outside the project: %s (keep the file inside the project folder; a link that leads out does not count)" % plain_text(value, 80))
+    if (parts[:1] == [paths.STATE_DIR]) or (parts == ["."] and name == paths.STATE_DIR):
+        raise Stop(2, "--stdin is under %s/, the state of the QA run: %s" % (paths.STATE_DIR, plain_text(value, 80)))
+    try:
+        fd = os.open(os.path.join(real, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        raise Stop(2, "--stdin is not a plain file of the project (a missing file and a link are both refused): %s" % plain_text(value, 80))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise Stop(2, "--stdin is not a regular file: %s" % plain_text(value, 80))
+        data = os.read(fd, MAX_STDIN + 1)
+        while len(data) <= MAX_STDIN:                         # a regular file is read whole by one call; this only keeps the bound if the kernel returns less
+            more = os.read(fd, MAX_STDIN + 1 - len(data))
+            if not more:
+                break
+            data += more
+    finally:
+        os.close(fd)
+    if len(data) > MAX_STDIN:
+        raise Stop(2, "--stdin is larger than %d bytes" % MAX_STDIN)
+    return data
+
+
 def counts_of(*texts: Any) -> Dict[str, int]:
     """The non-zero counts `termtext` finds in the texts (bytes or text), added together: what the arguments and the standard input carried."""
     total: Dict[str, int] = {}
@@ -130,6 +166,7 @@ class Outcome:
     reason: str = ""
     seconds: float = 0.0
     over: Dict[str, bool] = field(default_factory=lambda: {"stdout": False, "stderr": False})
+    raw: bytes = b""                      # the bytes as the runner returned them (at most one byte over the limit), for the quarantine file of the record's number
 
 
 def _bytes(value: Any) -> bytes:
@@ -183,8 +220,7 @@ def execute(ctx: "cli_discover.Ctx", words: Sequence[str], *, cls: str, timeout:
     seconds = round(time.monotonic() - began, 3)
     raw_out, raw_err = _bytes(out), _bytes(err)
     over = {"stdout": len(raw_out) > OUT_LIMIT, "stderr": len(raw_err) > OUT_LIMIT}
-    outcome = Outcome("ok", code, raw_out[:OUT_LIMIT], raw_err[:OUT_LIMIT], seconds=seconds, over=over)
-    quarantine(ctx, raw_out, raw_err)
+    outcome = Outcome("ok", code, raw_out[:OUT_LIMIT], raw_err[:OUT_LIMIT], seconds=seconds, over=over, raw=b"--- stdout\n" + raw_out + b"\n--- stderr\n" + raw_err + b"\n")
     if problem is not None:
         outcome.status, outcome.why = "not_cleaned", problem
     elif code == 124:
@@ -199,10 +235,11 @@ def execute(ctx: "cli_discover.Ctx", words: Sequence[str], *, cls: str, timeout:
     return outcome
 
 
-def quarantine(ctx: "cli_discover.Ctx", out: bytes, err: bytes) -> None:
-    """The raw bytes of a run, the only place they are kept: `runs/<run>/cli/quarantine/run-<n>.raw`, mode 0600, never printed."""
+def quarantine(ctx: "cli_discover.Ctx", n: int, raw: bytes) -> None:
+    """The raw bytes of run number `n`, the only place they are kept: `runs/<run>/cli/quarantine/run-<n>.raw`, mode 0600, never printed. `n` is the number of the record
+    (`store` reserves it with O_EXCL, so two invocations never share one): a file of an earlier invocation is never written over."""
     try:
-        termtext.quarantine(ctx.cli_dir / "quarantine", "run-%d.raw" % ctx.calls, b"--- stdout\n" + out + b"\n--- stderr\n" + err + b"\n")
+        termtext.quarantine(ctx.cli_dir / "quarantine", "run-%d.raw" % n, raw)
     except (OSError, ValueError):
         pass
 
@@ -272,7 +309,10 @@ def run_once(ctx: "cli_discover.Ctx", words: Sequence[str], *, kind: str, input_
         if outcome.status == "not_run":
             return result
         record = make_record(ctx, words, outcome, cls=cls, kind=kind, input_class=input_class, expect=expect, timeout=timeout, stdin=stdin, group=group, attempt=attempt)
-        result.numbers.append(store(ctx, record))
+        number = store(ctx, record)
+        if outcome.raw:
+            quarantine(ctx, number, outcome.raw)
+        result.numbers.append(number)
         result.records.append(record)
         if outcome.status not in cli_results.FINISHED or attempt >= repeat or not any(not s.get("echo") for s in cli_results.suspects(record)):
             return result
@@ -326,7 +366,7 @@ def cmd_run(args: argparse.Namespace, root: Path, environ: Mapping[str, str]) ->
     input_class = args.input or ("benign" if args.expect_exit is not None or is_help(words) else "unknown")
     if args.expect_exit is not None and input_class == "malformed":
         raise Stop(2, "--expect-exit documents a valid use of the program: it cannot go with --input malformed")
-    stdin = cmdkit.file_arg(root, args.stdin, "--stdin", MAX_STDIN).read_bytes() if args.stdin else None
+    stdin = read_stdin(root, args.stdin) if args.stdin else None
     ctx = _context(args, root, environ)
     began = time.monotonic()
     kind = "help" if is_help(words) else ("example" if args.expect_exit is not None else "run")
