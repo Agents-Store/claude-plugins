@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import io
 import json
 import os
 import re
@@ -44,17 +45,18 @@ def image_index(argv):
 
 
 def fixture_lock():
-    """The real lock plus the three Node tools as Task 5 will pin them (npm folders whose `bins` name `node_modules/.bin/<bin>`)."""
-    lock = copy.deepcopy(provision.load_lock())
-    for tool in sorted(provision.NODE_TOOLS):
-        lock["tools"][tool] = {"version": "1.0.0", "source": "npm", "license": "MIT", "surfaces": ["mcp"], "class": None, "prerelease": False,
-                               "upstream": None, "lockfile": "assets/npm/" + tool, "npm_scripts": False, "packages": {tool: "1.0.0"},
-                               "bins": {tool: "node_modules/.bin/" + tool}}
-    return lock
+    """The real lock, as it is: the three Node tools are pinned by Task 5 with their real `bin` maps (`bins` name `node_modules/.bin/<bin>`)."""
+    return copy.deepcopy(provision.load_lock())
+
+
+def pinned(tool):
+    """The version the real lock pins for `tool`."""
+    return provision.load_lock()["tools"][tool]["version"]
 
 
 def install_fake_tools(test, lock, tools_dir=None):
-    """Lay out the pinned node and the three npm folders under a temporary tools folder with the markers an install writes."""
+    """Lay out the pinned node and install the three Node tools through `provision.install` with a runner that does what `npm ci` does for the real `bin` maps:
+    the markers, the file modes and the paths are the ones a real install makes."""
     folder = Path(tools_dir) if tools_dir else make_project(test, {})
     env = {"DEEP_QA_TOOLS_DIR": str(folder)}
     entry = lock["tools"]["node"]
@@ -62,11 +64,15 @@ def install_fake_tools(test, lock, tools_dir=None):
     base = provision.install_dir("node", lock, env)
     (base / asset["path"] / "bin").mkdir(parents=True)
     provision._write_marker(base, "node", entry, sha256=asset["sha256"])
+
+    def npm_ci(argv, *, env=None, cwd=None, timeout=600.0):
+        assert argv[:2] == ["npm", "ci"] and "--ignore-scripts" in argv, argv
+        fake_npm_ci(cwd, lock["tools"][Path(cwd).parent.name])
+        return 0, "", ""
     for tool in sorted(provision.NODE_TOOLS):
-        base = provision.install_dir(tool, lock, env)
-        (base / "node_modules/.bin").mkdir(parents=True)
-        (base / "node_modules/.bin" / tool).write_text("#!/usr/bin/env node\n")
-        provision._write_marker(base, tool, lock["tools"][tool])
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = provision.install(tool, lock, env, npm_ci, True)
+        assert code == 0, tool
     return env
 
 
@@ -603,6 +609,76 @@ class Bridge(Fixtures):
         return qa_guard.Judge(root, qa_guard.load_state(root), None, None)
 
 
+class RealLock(Fixtures):
+    """Task 5: the real lock (no stand-in entries) installed through `provision.install`, read by `node_mounts`, `node_argv`, the mount check and the guard."""
+
+    judge = Bridge.judge
+
+    def setUp(self):
+        super().setUp()
+        self.tools_env = install_fake_tools(self, self.lock)
+
+    def test_each_node_tool_of_the_real_lock_is_laid_out_the_way_node_argv_reads_it(self):
+        for tool in sorted(provision.NODE_TOOLS):
+            entry = self.lock["tools"][tool]
+            self.assertEqual(entry["source"], "npm")
+            mounts = provision.node_mounts(self.lock, self.tools_env, [tool])
+            self.assertEqual([(m.dst, m.mode) for m in mounts], [("/" "opt/node", "ro"), ("/" "opt/" + tool, "ro")])
+            for mount in mounts:
+                provision.check_tool_mount(mount, self.lock, self.tools_env)                       # the marker of a fresh install is accepted, with no link on the way
+            script = provision.node_script(tool, self.lock)
+            self.assertEqual(script, "node_modules/.bin/" + tool)
+            installed = Path(mounts[1].src) / script
+            self.assertTrue(installed.is_symlink() and installed.exists(), tool)                  # npm makes the bin a relative link, and it stays inside the mounted folder
+            self.assertTrue(os.path.realpath(str(installed)).startswith(os.path.realpath(str(mounts[1].src)) + os.sep), tool)
+            argv = provision.node_argv(tool, ["--help"], lock=self.lock, environ=self.tools_env, network="none", name=provision.node_name(RUN, tool))
+            self.assertEqual(argv[image_index(argv):][1:3], [NODE_BIN, "/" "opt/%s/%s" % (tool, script)])
+            self.assertEqual(argv[image_index(argv):][3:], ["--help"])
+            self.assertNotEqual(tools.required_class(argv), "observe" if tool != "inspector" else "", tool)    # the guard reads the tool from the path: none of the three runs at the floor but the Inspector's listing
+
+    def test_the_guard_judges_the_real_lock_commands_by_the_tool_and_the_method(self):
+        import test_tools
+        judge = self.judge()
+        net = "container:qa-%s-mcp" % RUN
+
+        def run(tool, args, network=net):
+            return provision.node_argv(tool, args, lock=self.lock, environ=self.tools_env, network=network, name=provision.node_name(RUN, tool))
+        for method, wanted in (("tools/list", "observe"), ("resources/list", "observe"), ("tools/call", "mutate")):
+            words = test_tools.inspector_words(method=method, **({"tool": "echo", "args_json": '{"k":"v"}'} if method == "tools/call" else {}))
+            argv = run("inspector", words)
+            self.assertEqual(tools.required_class(argv), wanted, method)
+            refusal = qa_guard._gate(judge, argv, "mcp:demo-server", "observe")[0]
+            if wanted == "observe":
+                self.assertIsNone(refusal, method)
+            else:
+                self.assertEqual((refusal["reason"], refusal["required_class"]), ("class-too-low", wanted), method)
+                self.assertIsNone(qa_guard._gate(judge, argv, "mcp:demo-server", wanted)[0], method)
+        scan = run("conformance", ["server", "--url", "http://demo.example.test/mcp"], "none")
+        bridge = run("mcp-proxy", ["--host", "127.0.0.1", "--port", "7000", "--", "node", "s.js"], "none")
+        self.assertEqual((tools.required_class(scan), tools.required_class(bridge)), ("active-scan", "mutate"))
+        self.assertEqual(qa_guard._gate(judge, scan, "mcp:demo-server", "mutate")[0]["required_class"], "active-scan")
+        self.assertIsNone(qa_guard._gate(judge, scan, "mcp:demo-server", "active-scan")[0])
+        self.assertEqual(qa_guard._gate(judge, bridge, "mcp:demo-server", "observe")[0]["required_class"], "mutate")
+
+    def test_the_real_install_is_readable_by_the_non_root_container_user_under_any_umask(self):
+        held = os.umask(0o077)
+        try:
+            env = install_fake_tools(self, self.lock)
+        finally:
+            os.umask(held)
+        for tool in sorted(provision.NODE_TOOLS):
+            for current, folders, files in os.walk(str(provision.install_dir(tool, self.lock, env))):
+                for name in [""] + folders + files:
+                    path = os.path.join(current, name) if name else current
+                    if os.path.islink(path):
+                        continue
+                    mode = stat.S_IMODE(os.lstat(path).st_mode)
+                    self.assertEqual(mode & (0o005 if os.path.isdir(path) else 0o004), 0o005 if os.path.isdir(path) else 0o004, path)
+        mounts = provision.node_mounts(self.lock, env, ["inspector"])
+        for mount in mounts:
+            provision.check_tool_mount(mount, self.lock, env)
+
+
 class LaunchOf(Fixtures):
     def scope_with(self, *entries):
         return scope_mod.Scope(version=1, project="acme-shop", capability_level="L0", lease_budget_eur=0.0, targets=tuple(entries), third_party=(), roles=(),
@@ -772,9 +848,9 @@ class FixRound1(ToolsFixtures):
                 self.svc_argv(tool_mounts=[Mount(good[1].src, dst, "ro")], command=command)
         shaped = make_project(self, {})
         (shaped / "inspector").mkdir()
-        os.symlink(str(good[1].src), str(shaped / "inspector" / "1.0.0"))                # laid out like an install, but a link to one
+        os.symlink(str(good[1].src), str(shaped / "inspector" / pinned("inspector")))                # laid out like an install, but a link to one
         with self.assertRaises(ValueError):
-            self.svc_argv(tool_mounts=[Mount(shaped / "inspector" / "1.0.0", "/" "opt/inspector", "ro")], command=command)
+            self.svc_argv(tool_mounts=[Mount(shaped / "inspector" / pinned("inspector"), "/" "opt/inspector", "ro")], command=command)
         wrong_parent = make_project(self, {})
         shutil.copytree(str(good[1].src), str(wrong_parent / "elsewhere" / "1.0.0"))     # a real copy, marker and version folder included, under another name
         with self.assertRaises(ValueError):
@@ -967,8 +1043,8 @@ class FixRound2(ToolsFixtures):
         good = provision.node_mounts(self.lock, self.tools_env, ["inspector"])
         src = str(good[1].src)
         provision.check_tool_mount(good[1], self.lock, self.tools_env)
-        for written in (src + "/.", src + "/", src + "//", src + "/../1.0.0", src.replace("/inspector/", "/inspector/./"), src.replace("/inspector/", "//inspector/"),
-                        os.path.dirname(src) + "/../inspector/1.0.0", ""):
+        for written in (src + "/.", src + "/", src + "//", src + "/../" + pinned("inspector"), src.replace("/inspector/", "/inspector/./"), src.replace("/inspector/", "//inspector/"),
+                        os.path.dirname(src) + "/../inspector/" + pinned("inspector"), ""):
             with self.assertRaises(ValueError, msg=written):
                 provision.check_tool_mount(Mount(written, "/" "opt/inspector", "ro"), self.lock, self.tools_env)       # type: ignore[arg-type]
         node = good[0]
@@ -1022,7 +1098,7 @@ class FixRound2(ToolsFixtures):
         again = provision.node_mounts(self.lock, linked, ["inspector"])
         self.assertEqual([m.src for m in again], [m.src for m in good])
         provision.check_tool_mount(again[1], self.lock, linked)
-        written = Mount(via / "inspector" / "1.0.0", "/" "opt/inspector", "ro")
+        written = Mount(via / "inspector" / pinned("inspector"), "/" "opt/inspector", "ro")
         with self.assertRaises(ValueError):
             provision.check_tool_mount(written, self.lock, linked)
         # a folder of the install swapped for a link after the path was built: the string is the expected one, the walk refuses
@@ -1038,8 +1114,8 @@ class FixRound2(ToolsFixtures):
         moved.rename(real)
         provision.check_tool_mount(good[1], self.lock, self.tools_env)
         version = Path(good[1].src)
-        version.rename(version.with_name("1.0.0.real"))
-        os.symlink(str(decoy / "inspector" / "1.0.0"), str(version))                     # the last part is a link
+        version.rename(version.with_name(pinned("inspector") + ".real"))
+        os.symlink(str(decoy / "inspector" / pinned("inspector")), str(version))                     # the last part is a link
         with self.assertRaises(ValueError):
             provision.check_tool_mount(good[1], self.lock, self.tools_env)
 

@@ -403,3 +403,47 @@ class PlanFourRelease(unittest.TestCase):                                       
                 self.assertIn(needle, text, needle)
             self.assertIn("MCP servers, CLIs and Telegram bots wait for plan 5", text)
             self.assertNotIn("any application: web, Android, iOS, APIs, MCP servers", text)                    # the old list named what did not exist yet
+
+
+class PlanFiveRelease(unittest.TestCase):                                       # Task 5 of plan 5 (the README rows are checked here only: PF-33)
+    NEW = ("inspector", "conformance", "mcp-proxy", "tma-node", "tui-test", "bats", "bats-support", "bats-assert", "telethon", "hypothesis")
+
+    def checklist(self):
+        return LEARNINGS.split("manual checklist (tools the refresh does not watch)")[1].split("\n## ")[0]
+
+    def test_every_new_pin_has_a_readme_row_and_an_upstream_source_or_a_checklist_line(self):
+        lock = provision.load_lock()["tools"]
+        for name in self.NEW:
+            entry = lock[name]
+            self.assertRegex(README, r"(?m)^\|\s*`%s`[^|]*\|[^|]*\|\s*%s\s*\|" % (re.escape(name), re.escape(entry["license"])), name)           # the row names the tool, then the licence column
+            if entry["upstream"] is None:
+                self.assertIn("`%s`" % name, self.checklist(), name)
+            else:
+                up = entry["upstream"]
+                block = '[[upstream.source]]\nkind = "%s"\nid = "%s"\npinned = "%s"' % (up["kind"], up["id"], up["pinned"])
+                self.assertIn(block, TOML, name)
+        for package, version in lock["tma-node"]["packages"].items():                  # each npm package of a multi-package entry is its own source
+            self.assertIn('[[upstream.source]]\nkind = "npm"\nid = "%s"\npinned = "%s"' % (package, version), TOML, package)
+
+    def test_the_manual_checklist_names_the_four_traps_of_the_new_pins(self):
+        text = " ".join(self.checklist().split())
+        for needle in ("the Inspector's npm `latest` tag is v2 today and `v1-latest` is the old line", "the conformance suite is an alpha line", "0.2.0-alpha.12",
+                       "tui-test", "Telethon", "archived on GitHub and developed on Codeberg", "peeled commit"):
+            self.assertIn(needle, text, needle)
+
+    def test_the_provisioning_reference_names_the_new_kinds_and_every_new_tool(self):
+        provisioning = " ".join((PLUGIN / "skills/deep-qa/references/provisioning.md").read_text(encoding="utf-8").split())
+        for name in self.NEW:
+            self.assertIn("| `%s` |" % name, provisioning, name)
+        for needle in ("Git (`\"source\": \"git\"`", "`core.symlinks=false`", "Python site (`\"layout\": \"site\"`", "--require-hashes", "`unpack`", "`pyaes` has no wheel", "`o+rx`",
+                       "`.installed.json`", "never pin an npm `latest` tag", "**peeled** commit"):
+            self.assertIn(needle, provisioning, needle)
+
+    def test_learnings_carry_the_task_5_entry_with_its_decisions(self):
+        entry = " ".join(LEARNINGS.split("## 2026-12-14 — plan 5 task 5")[1].split("\n## ")[0].split())
+        for needle in ("`tui-test` is `observe`, not the brief's `mutate`", "`pyaes` 1.6.1 has no wheel on PyPI", "`provision.open_up`", "plan5-artefacts.json", "PF-21", "PF-22", "PF-23", "PF-33", "PF-34", "PF-4"):
+            self.assertIn(needle, entry, needle)
+
+    def test_the_licences_that_need_a_sentence_have_one(self):
+        self.assertRegex(README, r"(?m)^\|\s*`hypothesis`.*MPL-2\.0.*runs only in a container")
+        self.assertRegex(README, r"(?m)^\|\s*`bats`.*one pinned git commit")

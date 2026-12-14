@@ -318,3 +318,32 @@ def module_scrub_scope():
 import state as _state  # noqa: E402
 
 _state.subprocess = LedgerAppendInProcess()
+
+
+def plan5_artefacts() -> dict:
+    """What was downloaded and hashed for the plan 5 pins (`tests/fixtures/pins/plan5-artefacts.json`): the values come from the downloaded bytes, not from the lock."""
+    import json
+    return json.loads((FIXTURES / "pins/plan5-artefacts.json").read_text(encoding="utf-8"))
+
+
+def fake_npm_ci(cwd, entry: dict) -> None:
+    """What `npm ci` leaves in `cwd` for a lock entry with the real `bin` maps of the downloaded packages: `node_modules/<package>/package.json` at the pinned
+    version, the file each bin names, and `node_modules/.bin/<bin>` as the relative link npm makes. Only the packages the artefact record knows get bins."""
+    import json
+    recorded = {}
+    for tool in plan5_artefacts()["npm"].values():
+        recorded.update(tool["top"])
+    modules = Path(cwd) / "node_modules"
+    (modules / ".bin").mkdir(parents=True, exist_ok=True)
+    for package, version in entry["packages"].items():
+        folder = modules / package
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "package.json").write_text(json.dumps({"name": package, "version": version}))
+        for bin_name, target in (recorded.get(package, {}).get("bin") or {}).items():
+            file = folder / target
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text("#!/usr/bin/env node\n")
+            os.chmod(str(file), 0o755)
+            link = modules / ".bin" / bin_name
+            if not link.is_symlink():
+                os.symlink(os.path.relpath(str(file), str(modules / ".bin")), str(link))

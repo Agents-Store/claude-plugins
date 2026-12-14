@@ -2,8 +2,8 @@
 
 Versions come only from the lock file. Nothing is downloaded or installed without `--yes`: `install` alone lists
 the sources it would fetch and exits 3. npm tools install from a committed lockfile (`npm ci`, no install
-scripts unless the entry says so), Python tools from a hash-pinned requirements file, images by index digest,
-release binaries by sha256. A download whose checksum differs is deleted with its folder. Installs live under
+scripts unless the entry says so), Python tools from a hash-pinned requirements file (a virtual environment, or a `site` folder of wheels for a
+container's Python), images by index digest, release binaries by sha256, `git` tools by one commit (nothing of the tree runs). A download whose checksum differs is deleted with its folder. Installs live under
 `DEEP_QA_TOOLS_DIR` (default `$XDG_CACHE_HOME/deep-qa/tools`, else `~/.cache/deep-qa/tools`) as
 `<tools dir>/<name>/<version>`, never in the plugin or the project. `docker_argv` builds the hardened command
 line every containerised tool runs with. Exit codes: 0 ok, 2 usage, 3 needs `--yes`, 4 unavailable or not
@@ -94,12 +94,18 @@ EXEC_TMPFS_OPTIONS = "rw,exec,nosuid,size=512m"       # only for a folder the ca
 # https://docs.docker.com/engine/network/port-publishing/#gateway-modes
 GATEWAY_ISOLATION = {"com.docker.network.bridge.gateway_mode_ipv4": "isolated",
                      "com.docker.network.bridge.gateway_mode_ipv6": "isolated"}
-SOURCES = ("npm", "playwright-browser", "pypi", "docker", "release", "android-sdk")
+SOURCES = ("npm", "playwright-browser", "pypi", "docker", "release", "android-sdk", "git")
 REQUIRED_KEYS = ("version", "source", "license", "surfaces", "class", "prerelease", "upstream")
 PLATFORM_KEYS = ("linux-x86_64", "linux-aarch64", "darwin-arm64")
 REQUIRED_PLATFORMS = PLATFORM_KEYS[:2]          # every release entry has these; `darwin-arm64` is optional, and only for an entry that serves `ios`
 ANDROID_PLATFORM = "linux-x86_64"               # the SDK pieces are pinned for the leased Linux machine and this server alone
 ARCHIVE_KINDS = ("tar.gz", "zip")
+SITE_DIR = "site"                               # a pypi entry with `layout: "site"`: the wheels are unpacked here, and a container mounts it read-only and puts it on PYTHONPATH
+SITE_PLATFORMS = {"linux-x86_64": "x86_64", "linux-aarch64": "aarch64"}     # a site is for the container's Linux, whatever this host is
+SITE_TAGS = ("manylinux2014_%s", "manylinux_2_28_%s")
+LICENCE_FOLDER = "_licences"                    # inside a site: the licence text of a pure-Python sdist that is unpacked (`unpack`), which a wheel would have carried
+OPEN_SOURCES = ("npm", "pypi", "git", "release")  # the installs whose files a container may read (not an image, a browser or the Android SDK)
+GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1"}
 DEFAULT_EXEC_DIRS = ("bin",)                    # where a zip member keeps the exec bit its archive gives it
 TELEMETRY_OFF = {                               # Global Constraints of plan 4: every switch a mobile tool has
     "DO_NOT_TRACK": "1",
@@ -215,7 +221,74 @@ def load_lock(path: Path = LOCK_PATH) -> dict:
             _check_release_entry(name, entry)
         elif entry["source"] == "android-sdk":
             _check_android_entry(name, entry, lock)
+        elif entry["source"] == "git":
+            _check_git_entry(name, entry)
+        elif entry["source"] == "pypi" and "layout" in entry:
+            _check_site_entry(name, entry)
     return lock
+
+
+_GIT_REPO_RE = re.compile(r"https://[a-z0-9][a-z0-9.-]{0,100}/[A-Za-z0-9._-]{1,100}(/[A-Za-z0-9._-]{1,100}){0,3}", re.ASCII)
+_PY_PACKAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}", re.ASCII)
+_PY_MODULE_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,80}", re.ASCII)
+_PY_VERSION_RE = re.compile(r"3\.[0-9]{1,2}", re.ASCII)
+_PY_INDEX_URL_RE = re.compile(r"https://pypi\.org/packages/source/[a-z0-9]/[A-Za-z0-9._-]{1,80}/[A-Za-z0-9._-]{1,100}", re.ASCII)      # PyPI's own stable address of a source archive (it redirects, over https, to the file host)
+
+
+def _check_git_entry(name: str, entry: dict) -> None:
+    """A `git` entry: an https repository, the 40 hexadecimal characters of one commit (never a tag or branch: they move), an optional folder of the
+    tree that holds what the tool uses, and optional `bins` (relative to that folder)."""
+    repo = entry.get("repo")
+    if not isinstance(repo, str) or _GIT_REPO_RE.fullmatch(repo) is None or ".." in repo.split("/"):
+        raise IntegrityError("tools.lock.json: %s: repo is an https address" % name)
+    if not isinstance(entry.get("commit"), str) or _SHA1_RE.fullmatch(entry["commit"]) is None:
+        raise IntegrityError("tools.lock.json: %s: commit is 40 hexadecimal characters" % name)
+    if "subdir" in entry:
+        try:
+            _safe_relative(entry["subdir"])
+        except IntegrityError:
+            raise IntegrityError("tools.lock.json: %s: subdir is a folder of the repository" % name) from None
+    bins = entry.get("bins", {})
+    if not isinstance(bins, dict) or not all(isinstance(k, str) and _NAME_RE.fullmatch(k) for k in bins):
+        raise IntegrityError("tools.lock.json: %s: bins names the executables" % name)
+    for relative in bins.values():
+        try:
+            _safe_relative(relative)
+        except IntegrityError:
+            raise IntegrityError("tools.lock.json: %s: a bin is a path inside the install" % name) from None
+
+
+def _check_site_entry(name: str, entry: dict) -> None:
+    """A pypi entry with `layout: "site"`: wheels unpacked into one folder for a container's own Python (`python` is that interpreter's major.minor), from a
+    hash-locked requirements file. `unpack` (optional) names the pure-Python packages that PyPI publishes as a source archive only: the archive is
+    verified by its sha256 and its package folder is copied, never built (no `setup.py` runs)."""
+    if entry["layout"] != "site":
+        raise IntegrityError("tools.lock.json: %s: layout is \"site\" or absent" % name)
+    if not isinstance(entry.get("package"), str) or _PY_PACKAGE_RE.fullmatch(entry["package"]) is None:
+        raise IntegrityError("tools.lock.json: %s: package is the PyPI name" % name)
+    if not isinstance(entry.get("python"), str) or _PY_VERSION_RE.fullmatch(entry["python"]) is None:
+        raise IntegrityError("tools.lock.json: %s: python is the container's major.minor" % name)
+    try:
+        _safe_relative(entry.get("requirements"))
+    except IntegrityError:
+        raise IntegrityError("tools.lock.json: %s: requirements is a file of the plugin" % name) from None
+    if "module" in entry and (not isinstance(entry["module"], str) or _PY_MODULE_RE.fullmatch(entry["module"]) is None):
+        raise IntegrityError("tools.lock.json: %s: module is the importable name" % name)
+    unpack = entry.get("unpack", {})
+    if not isinstance(unpack, dict):
+        raise IntegrityError("tools.lock.json: %s: unpack names pure-Python source archives" % name)
+    for module, spec in unpack.items():
+        if not isinstance(module, str) or _PY_MODULE_RE.fullmatch(module) is None or not isinstance(spec, dict):
+            raise IntegrityError("tools.lock.json: %s: unpack %r is not a module name with a spec" % (name, module))
+        if (not isinstance(spec.get("version"), str) or _VERSION_RE.fullmatch(spec["version"]) is None
+                or not isinstance(spec.get("url"), str) or _PY_INDEX_URL_RE.fullmatch(spec["url"]) is None
+                or not _SHA256_RE.fullmatch(str(spec.get("sha256")))):
+            raise IntegrityError("tools.lock.json: %s: unpack %s needs a version, a pypi.org source url and a sha256" % (name, module))
+        for key in ("root", "licence"):
+            try:
+                _safe_relative(spec.get(key))
+            except IntegrityError:
+                raise IntegrityError("tools.lock.json: %s: unpack %s: %s is a path inside the archive" % (name, module, key)) from None
 
 
 def _check_caps(name: str, entry: dict) -> None:
@@ -484,6 +557,46 @@ def _source_revision(directory: Path) -> Optional[str]:
     return None
 
 
+def site_dir(name: str, lock: dict, environ: Mapping[str, str]) -> Path:
+    """The folder of a pypi entry with `layout: "site"` that holds its packages (what a container mounts read-only and puts on PYTHONPATH), installed or not."""
+    entry = _entry(name, lock)
+    if entry["source"] != "pypi" or entry.get("layout") != "site":
+        raise ValueError("%s is not a site install" % name)
+    return install_dir(name, lock, environ) / SITE_DIR
+
+
+def git_root(name: str, lock: dict, environ: Mapping[str, str]) -> Path:
+    """The folder of a `git` entry that holds what the tool uses (its `subdir`, else the whole tree), installed or not."""
+    entry = _entry(name, lock)
+    if entry["source"] != "git":
+        raise ValueError("%s is not a git install" % name)
+    base = install_dir(name, lock, environ)
+    return base / _safe_relative(entry["subdir"]) if "subdir" in entry else base
+
+
+def _site_state(name: str, entry: dict, directory: Path, marker: dict) -> Tuple[bool, str]:
+    """A site install is there when the marker names the requirements it was made from, the package folder of the entry is in the site and the
+    `<package>-<version>.dist-info` of the wheel is too."""
+    site = directory / SITE_DIR
+    try:
+        wanted = _sha256_file(SKILL_DIR / _safe_relative(entry["requirements"]))
+    except OSError:
+        wanted = None
+    if marker.get("requirements_sha256") != wanted:
+        return False, "installed from another requirements file than the pin"
+    if not (site / _module(entry)).is_dir() or not (site / _dist_info(entry)).is_dir():
+        return False, "files missing"
+    return True, "installed"
+
+
+def _module(entry: dict) -> str:
+    return entry.get("module", re.sub(r"[-.]+", "_", entry["package"]).lower())
+
+
+def _dist_info(entry: dict) -> str:
+    return "%s-%s.dist-info" % (re.sub(r"[-_.]+", "_", entry["package"]).lower(), entry["version"])
+
+
 def android_root(name: str, lock: dict, environ: Mapping[str, str]) -> Path:
     """The SDK folder an `android-sdk` entry fills: its own install folder, or the one of the entry its `into` names."""
     entry = _entry(name, lock)
@@ -520,7 +633,14 @@ def _file_state(name: str, entry: dict, lock: dict, environ: Mapping[str, str]) 
             if not (directory / "node_modules").is_dir():
                 return False, "files missing"
         elif source == "pypi":
+            if entry.get("layout") == "site":
+                return _site_state(name, entry, directory, marker)
             if not (directory / ".venv").is_dir():
+                return False, "files missing"
+        elif source == "git":
+            if marker.get("commit") != entry["commit"]:
+                return False, "installed commit differs from the pin"
+            if not git_root(name, lock, environ).is_dir():
                 return False, "files missing"
         elif source == "playwright-browser":
             if not directory.is_dir() or not any(directory.glob("chromium*")):
@@ -628,7 +748,7 @@ def bin_path(name: str, bin_name: str, lock: dict, environ: Mapping[str, str]) -
     """The installed executable `bin_name` of an npm, Python or release (folder) tool; NotInstalled when it is not there."""
     entry = _entry(name, lock)
     bins = entry.get("bins")
-    if entry["source"] not in ("npm", "pypi", "release") or not isinstance(bins, dict) or bin_name not in bins:
+    if entry["source"] not in ("npm", "pypi", "release", "git") or not isinstance(bins, dict) or bin_name not in bins:
         raise ValueError("%s has no executable %r" % (name, bin_name))
     relative = bins[bin_name]
     if isinstance(relative, dict):
@@ -638,7 +758,7 @@ def bin_path(name: str, bin_name: str, lock: dict, environ: Mapping[str, str]) -
     ok, detail = _file_state(name, entry, lock, environ)
     if not ok:
         raise NotInstalled("%s: %s" % (name, detail))
-    base = release_target(name, lock, environ) if entry["source"] == "release" else install_dir(name, lock, environ)
+    base = {"release": release_target, "git": git_root}.get(entry["source"], install_dir)(name, lock, environ)
     path = base / _safe_relative(relative)
     if not path.is_file():
         raise NotInstalled("%s: %s is missing" % (name, bin_name))
@@ -1624,8 +1744,13 @@ def _plan(name: str, entry: dict, packages: Optional[Sequence[str]] = None) -> s
     if source == "npm":
         return "npm ci from the committed lockfile %s/package-lock.json (registry packages: %s)" % (
             entry["lockfile"], ", ".join("%s@%s" % kv for kv in entry["packages"].items()))
+    if source == "pypi" and entry.get("layout") == "site":
+        extra = "; unpack (never build) the source archive of %s, checked by sha256" % ", ".join(entry["unpack"]) if entry.get("unpack") else ""
+        return "pip install --target (wheels only, --require-hashes, for the container's Python %s) from %s (PyPI)%s" % (entry["python"], entry["requirements"], extra)
     if source == "pypi":
         return "uv venv + uv pip install --require-hashes from %s (PyPI)" % entry["requirements"]
+    if source == "git":
+        return "git fetch --depth 1 %s at commit %s (no script runs)" % (entry["repo"], entry["commit"])
     if source == "playwright-browser":
         return "playwright install %s (browser download by the pinned Playwright, needs %s)" % (
             entry["browser"], entry["requires"])
@@ -1753,6 +1878,8 @@ def _venv_steps(name: str, entry: dict, environ: Mapping[str, str], venv: Path, 
 
 
 def _install_pypi(name: str, entry: dict, lock: dict, environ: Mapping[str, str], runner: Runner) -> int:
+    if entry.get("layout") == "site":
+        return _install_site(name, entry, lock, environ, runner)
     directory = install_dir(name, lock, environ)
     venv = directory / ".venv"
     requirements = SKILL_DIR / _safe_relative(entry["requirements"])
@@ -1775,6 +1902,194 @@ def _install_pypi(name: str, entry: dict, lock: dict, environ: Mapping[str, str]
         raise IntegrityError("%s resolved to %s, pinned %s" % (entry["package"], out.strip()[:40], entry["version"]))
     _write_marker(directory, name, entry, requirements_sha256=_sha256_file(requirements))
     return 0
+
+
+MAX_SDIST_BYTES = 16 * 1024 ** 2         # a pure-Python source archive that `unpack` copies (pyaes is 28 KB)
+MAX_SDIST_MEMBERS = 500
+
+
+_REQUIREMENT_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9][A-Za-z0-9._+-]*)")
+_REQUIREMENT_HASH_RE = re.compile(r"--hash=sha256:[0-9a-f]{64}", re.ASCII)
+
+
+def read_requirements(path: Path) -> Dict[str, Tuple[str, List[str]]]:
+    """The requirements of a hash-locked file as `{name: (version, [sha256, ...])}`; IntegrityError for anything but `name==version` followed by one or more
+    `--hash=sha256:<64 hex>` (continuation lines allowed, whole-line comments allowed): no range, no marker, no address, no editable, no other option, no
+    requirement without a hash. pip's `--require-hashes` refuses most of these too; the provisioner reads them first so that the refusal names the line."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise IntegrityError("the requirements file %s cannot be read" % Path(path).name) from None
+    found: Dict[str, Tuple[str, List[str]]] = {}
+    for logical in text.replace("\\\n", " ").split("\n"):
+        line = logical.strip()
+        if not line or line.startswith("#"):
+            continue
+        words = line.split()
+        named = _REQUIREMENT_RE.fullmatch(words[0])
+        hashes = words[1:]
+        if named is None or not hashes or not all(_REQUIREMENT_HASH_RE.fullmatch(w) for w in hashes):
+            raise IntegrityError("%s: a requirement is `name==version` followed by --hash=sha256 values only: %r" % (Path(path).name, words[0][:60]))
+        key = re.sub(r"[-_.]+", "-", named.group(1)).lower()
+        if key in found:
+            raise IntegrityError("%s: %s is listed twice" % (Path(path).name, named.group(1)))
+        found[key] = (named.group(2), [w[len("--hash=sha256:"):] for w in hashes])
+    if not found:
+        raise IntegrityError("%s holds no requirement" % Path(path).name)
+    return found
+
+
+def _site_argv(entry: dict, site: Path, requirements: Path) -> List[str]:
+    """`pip install --target` for a container's Python, not this machine's: wheels only (`--only-binary :all:`: no `setup.py` of a download ever runs), every
+    wheel's sha256 in the requirements file (`--require-hashes`), no dependency resolution (`--no-deps`: the file lists them all), no configuration of the
+    user (`--isolated`), no bytecode (the container's interpreter writes its own). The platform tags are the Linux of the container, so a Mac or another
+    Python here installs the same files."""
+    arch = SITE_PLATFORMS.get(platform_key())
+    if arch is None:
+        raise NotInstalled("a site is installed for a Linux container, and this machine is %s" % platform_key())
+    abi = "cp" + entry["python"].replace(".", "")
+    argv = [sys.executable, "-I", "-m", "pip", "install", "--isolated", "--target", str(site), "--require-hashes", "--no-deps", "--only-binary", ":all:",
+            "--disable-pip-version-check", "--no-input", "--no-compile", "--python-version", entry["python"], "--implementation", "cp",
+            "--abi", abi, "--abi", "abi3", "--abi", "none"]
+    for tag in SITE_TAGS:
+        argv += ["--platform", tag % arch]
+    return argv + ["-r", str(requirements)]
+
+
+def _unpack_sdists(entry: dict, site: Path, work: Path) -> Dict[str, str]:
+    """Each `unpack` archive of the entry, a pure-Python package that PyPI publishes as a source archive only: downloaded over https (PyPI redirects its source address to the file host, https only), checked against its
+    sha256 and extracted by `safe_extract`. Only the `.py` files of the package folder and the licence text are copied into the site: nothing is built,
+    nothing is run, and a file of another kind in the package folder is refused. Returns the sha256 of each archive."""
+    found: Dict[str, str] = {}
+    for module, spec in entry.get("unpack", {}).items():
+        archive = work / ("%s.tar.gz" % module)
+        try:
+            DOWNLOAD(spec["url"], archive, MAX_SDIST_BYTES)
+        except IntegrityError:
+            raise
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            raise NotInstalled("download of %s failed: %s" % (module, type(exc).__name__)) from None
+        digest = _sha256_file(archive)
+        if digest != spec["sha256"]:
+            raise IntegrityError("%s: checksum %s does not match the pin" % (module, digest))
+        stage = work / (module + "-src")
+        safe_extract(archive.read_bytes(), stage, MAX_SDIST_MEMBERS, MAX_SDIST_BYTES)
+        source = stage / _safe_relative(spec["root"]) / module
+        if not source.is_dir():
+            raise IntegrityError("%s: the package folder is not in the archive" % module)
+        for current, folders, files in os.walk(str(source)):
+            relative = Path(current).relative_to(source)
+            folders[:] = [f for f in folders if f != "__pycache__"]
+            (site / module / relative).mkdir(parents=True, exist_ok=True)
+            for filename in files:
+                if not filename.endswith(".py"):
+                    raise IntegrityError("%s holds %s, which is not Python source" % (module, filename[:40]))
+                shutil.copyfile(os.path.join(current, filename), str(site / module / relative / filename))
+        if not (site / module / "__init__.py").is_file():
+            raise IntegrityError("%s: no __init__.py in the unpacked package" % module)
+        licence = stage / _safe_relative(spec["root"]) / _safe_relative(spec["licence"])
+        if not licence.is_file():
+            raise IntegrityError("%s: the licence text %s is not in the archive" % (module, spec["licence"]))
+        (site / LICENCE_FOLDER).mkdir(exist_ok=True)
+        shutil.copyfile(str(licence), str(site / LICENCE_FOLDER / ("%s-%s" % (module, licence.name))))
+        found[module] = digest
+    return found
+
+
+def _install_site(name: str, entry: dict, lock: dict, environ: Mapping[str, str], runner: Runner) -> int:
+    directory = install_dir(name, lock, environ)
+    site = directory / SITE_DIR
+    requirements = SKILL_DIR / _safe_relative(entry["requirements"])
+    wanted = read_requirements(requirements).get(re.sub(r"[-_.]+", "-", entry["package"]).lower())
+    if wanted is None or wanted[0] != entry["version"]:
+        raise IntegrityError("%s: the requirements file does not pin %s %s" % (name, entry["package"], entry["version"]))
+    argv = _site_argv(entry, site, requirements)
+    env = _install_env(environ)
+    shutil.rmtree(str(directory), ignore_errors=True)                  # a stale or half install is replaced, never merged into
+    directory.mkdir(parents=True, exist_ok=True)
+    code, _out, _err = runner([sys.executable, "-I", "-m", "pip", "--version"], env=env, timeout=60.0)
+    if code != 0:
+        _warn("%s: this Python (%s) has no pip: install pip for it (python3-pip) or run provision.py with a Python that has it" % (name, running_python()))
+        _discard(directory)
+        return 4
+    site.mkdir()
+    code, _out, err = runner(argv, env=env, cwd=str(directory), timeout=1800.0)
+    if code != 0:
+        _warn("pip install failed: %s" % err.strip()[-300:])
+        _discard(directory)
+        return 4
+    work = directory / ".download"
+    try:
+        work.mkdir()
+        unpacked = _unpack_sdists(entry, site, work)
+    except BaseException:
+        _discard(directory)
+        raise
+    shutil.rmtree(str(work), ignore_errors=True)
+    shutil.rmtree(str(site / "bin"), ignore_errors=True)            # pip writes console scripts with this machine's interpreter in them; nothing runs them
+    if not (site / _dist_info(entry)).is_dir() or not (site / _module(entry)).is_dir():
+        _discard(directory)
+        raise IntegrityError("%s resolved to something other than %s %s" % (entry["package"], entry["package"], entry["version"]))
+    _write_marker(directory, name, entry, requirements_sha256=_sha256_file(requirements), **{"unpacked_" + k: v for k, v in unpacked.items()})
+    return 0
+
+
+def _install_git(name: str, entry: dict, lock: dict, environ: Mapping[str, str], runner: Runner) -> int:
+    """`git init` and `git fetch --depth 1 <repo> <commit>` of the one pinned commit, then a check that `rev-parse HEAD` is that commit. No hook (an empty
+    template and an empty hooks path), no link (`core.symlinks=false` writes a link as a small file), no submodule, no tag, no configuration of the user,
+    no prompt, https only, objects checked (`transfer.fsckObjects`). Nothing of the tree runs. The `.git` folder is removed afterwards, so the install is
+    plain files; the commit is in the marker."""
+    directory = install_dir(name, lock, environ)
+    shutil.rmtree(str(directory), ignore_errors=True)                  # a stale or half install is replaced, never merged into
+    directory.mkdir(parents=True, exist_ok=True)
+    env = _install_env(environ, **GIT_ENV)
+    base = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.symlinks=false", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
+            "-c", "protocol.https.allow=always", "-c", "transfer.fsckObjects=true", "-c", "advice.detachedHead=false"]
+    where = ["-C", str(directory)]
+    steps = [("init", base + ["init", "-q", "--template=", str(directory)]),
+             ("fetch", base + where + ["fetch", "-q", "--depth", "1", "--no-tags", "--no-recurse-submodules", entry["repo"], entry["commit"]]),
+             ("checkout", base + where + ["checkout", "-q", "--detach", "FETCH_HEAD"])]
+    for label, argv in steps:
+        code, _out, err = runner(argv, env=env, cwd=str(directory), timeout=900.0)
+        if code != 0:
+            _warn("git %s failed: %s" % (label, err.strip()[-300:]))
+            _discard(directory)
+            return 4
+    code, out, _err = runner(base + where + ["rev-parse", "HEAD"], env=env, cwd=str(directory), timeout=60.0)
+    if code != 0 or out.strip() != entry["commit"]:
+        _discard(directory)
+        raise IntegrityError("%s resolved to %s, pinned %s" % (name, out.strip()[:40], entry["commit"]))
+    shutil.rmtree(str(directory / ".git"), ignore_errors=True)
+    for current, folders, files in os.walk(str(directory)):
+        if any(os.path.islink(os.path.join(current, entry_name)) for entry_name in folders + files):
+            _discard(directory)
+            raise IntegrityError("%s: the tree holds a link" % name)
+    if not git_root(name, lock, environ).is_dir():
+        _discard(directory)
+        raise IntegrityError("%s: the folder %s is not in the repository" % (name, entry.get("subdir", "")))
+    _write_marker(directory, name, entry, commit=entry["commit"], repo=entry["repo"])
+    return 0
+
+
+def open_up(directory: Path) -> None:
+    """Make an install readable by the container user that is not its owner: every folder `o+rx` (the install folder itself is what a container mounts), every file
+    `o+r` and `o+x` when its owner can execute it. Links are left alone (a mode change would follow them). An install made under a strict umask would
+    otherwise be a folder that a container running as `FALLBACK_USER` cannot read. OSError when a mode cannot be changed."""
+    def widen(path: str, extra: int, exec_bit: bool = False) -> None:
+        mode = stat.S_IMODE(os.lstat(path).st_mode)
+        wanted = mode | extra | (0o001 if exec_bit and mode & 0o100 else 0)
+        if wanted != mode:
+            os.chmod(path, wanted)
+    widen(str(directory), 0o505)
+    for current, folders, files in os.walk(str(directory), followlinks=False):
+        for entry_name in folders:
+            path = os.path.join(current, entry_name)
+            if not os.path.islink(path):
+                widen(path, 0o505)
+        for entry_name in files:
+            path = os.path.join(current, entry_name)
+            if not os.path.islink(path):
+                widen(path, 0o004, exec_bit=True)
 
 
 def _entry_caps(entry: dict) -> Tuple[int, int]:
@@ -2048,6 +2363,8 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
             code = _install_browser(name, entry, lock, environ, runner)
         elif source == "pypi":
             code = _install_pypi(name, entry, lock, environ, runner)
+        elif source == "git":
+            code = _install_git(name, entry, lock, environ, runner)
         elif source == "android-sdk":
             code = _install_android_sdk(name, entry, lock, environ, packages)
         else:
@@ -2059,6 +2376,13 @@ def install(name: str, lock: dict, environ: Mapping[str, str], runner: Runner, y
     except IntegrityError as exc:
         _warn("integrity: %s" % exc)
         return 5
+    if code == 0 and source in OPEN_SOURCES:
+        try:
+            open_up(install_dir(name, lock, environ))
+        except OSError as exc:
+            _warn("%s: the install could not be made readable for a container user (%s)" % (name, exc.strerror))
+            _discard(install_dir(name, lock, environ))
+            return 4
     if code == 0:
         _say("installed %s %s" % (name, entry["version"]))
     return code
@@ -2116,6 +2440,16 @@ def _cmd_which(args: argparse.Namespace, lock: dict, environ: Mapping[str, str])
                 raise NotInstalled("%s: %s" % (args.tool, detail))
             _say(str(android_root(args.tool, lock, environ)))
         elif entry["source"] == "playwright-browser":
+            ok, detail = _file_state(args.tool, entry, lock, environ)
+            if not ok:
+                raise NotInstalled("%s: %s" % (args.tool, detail))
+            _say(str(install_dir(args.tool, lock, environ)))
+        elif (entry["source"] == "git" or entry.get("layout") == "site") and not args.bin:
+            ok, detail = _file_state(args.tool, entry, lock, environ)
+            if not ok:
+                raise NotInstalled("%s: %s" % (args.tool, detail))
+            _say(str(git_root(args.tool, lock, environ) if entry["source"] == "git" else site_dir(args.tool, lock, environ)))
+        elif entry["source"] == "npm" and "bins" in entry and not entry["bins"] and not args.bin:         # a package of libraries (tma-node) has no executable: its folder is the answer
             ok, detail = _file_state(args.tool, entry, lock, environ)
             if not ok:
                 raise NotInstalled("%s: %s" % (args.tool, detail))

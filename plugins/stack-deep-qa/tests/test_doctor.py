@@ -26,6 +26,9 @@ def make_which(present=ALL_TOOLS):
 
 LOCK = provision.load_lock()
 MOBILE_TOOLS = ("android-sdk", "android-image-34", "maestro", "temurin-jdk")
+PLAN5_PINS = ("inspector", "conformance", "mcp-proxy", "tui-test", "bats", "bats-support", "bats-assert", "telethon", "hypothesis", "tma-node", "node", "debian-slim", "python-slim")
+PLAN5_ROW_IDS = ("inspector", "conformance", "mcp_proxy", "tui_test", "bats", "telethon", "hypothesis", "tma_node")
+TG_NAMES = ("TG_TEST_API_ID", "TG_TEST_API_HASH", "TG_TEST_BOT_TOKEN")
 ALL_IMAGES = tuple(provision.image_ref(name, LOCK) for name, entry in LOCK["tools"].items() if entry["source"] == "docker")
 FIREFOX = (0, "Mozilla Firefox 128.5.0esr\n")
 
@@ -95,10 +98,11 @@ class Base(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         real_status = provision.status
+        self.plan5_installed = PLAN5_PINS                                         # a test about a missing plan 5 pin names the ones that are installed
 
         def with_mobile_tools(lock, environ, runner, *args, **kwargs):          # the pinned SDK, Maestro and JDK count as installed: the backends are about the rest
             rows = real_status(lock, environ, runner, *args, **kwargs)
-            return [{**row, "installed": True} if row["name"] in MOBILE_TOOLS else row for row in rows]
+            return [{**row, "installed": True} if row["name"] in MOBILE_TOOLS or row["name"] in self.plan5_installed else row for row in rows]
         patcher = mock.patch.object(provision, "status", with_mobile_tools)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -1010,13 +1014,123 @@ class Capabilities(Base):
     def test_cli_security_telegram(self):
         caps = self.caps(True, True)
         self.assertEqual((caps["cli"]["status"], caps["security-static"]["status"], caps["telegram"]["status"]), ("ok", "ok", "limited"))
-        self.assertIn("plan 5", caps["telegram"]["reason"])
+        self.assertEqual(caps["telegram"]["reason"], "offline layers; the test-DC layer needs TG_TEST_API_ID and TG_TEST_API_HASH")        # PF-4: the plan 5 sentence is gone
+        self.assertNotIn("plan 5", " ".join(c["reason"] for c in caps.values()))
         self.assertEqual((caps["cli"]["reason"], caps["security-static"]["reason"]), ("docker available", "docker available"))
         self.assertNotIn("security", caps)                                            # split into the two below
         caps = self.caps(False, False)
         self.assertEqual((caps["cli"]["status"], caps["security-static"]["status"], caps["telegram"]["status"]),
                          ("limited", "unavailable", "unavailable"))
         self.assertIn("no Docker", caps["cli"]["reason"])
+
+    def test_capabilities_for_mcp_cli_and_telegram(self):
+        ready = self.caps(True, True)
+        self.assertEqual((ready["mcp"]["status"], ready["cli"]["status"]), ("ok", "ok"))
+        self.assertEqual(ready["mcp"]["reason"], "docker and the pinned Inspector are ready")
+        # without docker: lint and probes only (and the cli surface is limited as before)
+        no_docker = self.run_doctor(which=make_which(tuple(t for t in ALL_TOOLS if t != "docker")))["capabilities"]
+        self.assertEqual(no_docker["mcp"]["status"], "limited")
+        self.assertIn("lint and probes only", no_docker["mcp"]["reason"])
+        self.assertEqual((no_docker["cli"]["status"], no_docker["cli"]["reason"]), ("limited", "no Docker"))
+        # docker but no pinned Inspector: limited, and the reason says what to install
+        self.plan5_installed = tuple(n for n in PLAN5_PINS if n != "inspector")
+        missing = self.caps(True, True)["mcp"]
+        self.assertEqual(missing["status"], "limited")
+        self.assertIn("inspector 2.19.0", missing["reason"])
+        self.assertIn("provision.py install --tool NAME", missing["reason"])
+        self.plan5_installed = tuple(n for n in PLAN5_PINS if n != "node")                  # the Inspector runs under the pinned Node: without it the row is not ok either
+        self.assertEqual(self.caps(True, True)["mcp"]["status"], "limited")
+        self.plan5_installed = PLAN5_PINS
+        # no node and no python: nothing to lint with
+        self.assertEqual(self.caps(False, False)["mcp"]["status"], "unavailable")
+        # telegram: offline layers without the credentials, ok with both and the pinned Telethon, limited when one piece is missing
+        offline = self.caps(True, True)["telegram"]
+        self.assertEqual((offline["status"], offline["reason"]), ("limited", "offline layers; the test-DC layer needs TG_TEST_API_ID and TG_TEST_API_HASH"))
+        for env in ({"TG_TEST_API_ID": "1"}, {"TG_TEST_API_HASH": "x"}, {"TG_TEST_BOT_TOKEN": "t"}):
+            self.assertEqual(self.caps(True, True, env)["telegram"]["reason"], offline["reason"], env)
+        both = {"TG_TEST_API_ID": "12345", "TG_TEST_API_HASH": "demo-hash-value"}
+        self.assertEqual(self.caps(True, True, both)["telegram"]["status"], "ok")
+        self.assertEqual(self.caps(True, True, {"TG_TEST_API_ID": " ", "TG_TEST_API_HASH": "x"})["telegram"]["status"], "limited")          # blank is unset
+        self.plan5_installed = tuple(n for n in PLAN5_PINS if n != "telethon")
+        no_telethon = self.caps(True, True, both)["telegram"]
+        self.assertEqual(no_telethon["status"], "limited")
+        self.assertIn("telethon 1.46.0", no_telethon["reason"])
+        self.plan5_installed = PLAN5_PINS
+        no_docker_tg = self.run_doctor(both, which=make_which(tuple(t for t in ALL_TOOLS if t != "docker")))["capabilities"]["telegram"]
+        self.assertEqual(no_docker_tg["status"], "limited")
+        self.assertIn("docker", no_docker_tg["reason"])
+        gone = self.caps(False, False, both)["telegram"]
+        self.assertEqual(gone["status"], "unavailable")
+        for caps in (offline, no_telethon, no_docker_tg, gone, ready["mcp"], no_docker["mcp"]):
+            self.assertNotIn("plan 5", caps["reason"])
+
+    def test_every_plan_5_row_reads_its_pins_from_the_lock(self):
+        checks = self.run_doctor()["checks"]
+        for row in PLAN5_ROW_IDS:
+            self.assertEqual(checks[row]["status"], "ok", row)
+        self.assertIn("pinned inspector 2.19.0 installed", checks["inspector"]["detail"])
+        self.assertIn("pinned tui-test 0.1.1 installed", checks["tui_test"]["detail"])
+        for row, gone, hint in (("inspector", "inspector", "inspector"), ("inspector", "node", "node"), ("conformance", "debian-slim", "debian-slim"), ("mcp_proxy", "mcp-proxy", "mcp-proxy"),
+                                ("tui_test", "tui-test", "tui-test"), ("bats", "bats-assert", "bats-assert"), ("telethon", "python-slim", "python-slim"),
+                                ("hypothesis", "hypothesis", "hypothesis"), ("tma_node", "tma-node", "tma-node")):
+            self.plan5_installed = tuple(n for n in PLAN5_PINS if n != gone)
+            check = self.run_doctor()["checks"][row]
+            self.assertEqual(check["status"], "missing", (row, gone))
+            self.assertRegex(check["detail"], r"not installed: .*(?<![\w-])%s [0-9a-z.-]+" % hint, (row, gone))
+            self.assertIn("provision.py install --tool NAME", check["detail"])
+            others = [r for r in PLAN5_ROW_IDS if r != row and gone not in doctor.PLAN5_ROWS[r]]
+            for other in others:
+                self.assertEqual(self.run_doctor()["checks"][other]["status"], "ok", (gone, other))                  # a row is missing only for a pin it uses
+        self.plan5_installed = ()
+        self.assertEqual({self.run_doctor()["checks"][r]["status"] for r in PLAN5_ROW_IDS}, {"missing"})
+        with mock.patch.object(doctor, "_load_lock", lambda: None):
+            self.assertEqual({self.run_doctor()["checks"][r]["status"] for r in PLAN5_ROW_IDS}, {"warn"})
+
+    def test_doctor_names_credentials_by_name_and_never_prints_a_value(self):
+        secret = {"TG_TEST_API_ID": "918273645", "TG_TEST_API_HASH": "d3m0-hash-0123456789abcdef", "TG_TEST_BOT_TOKEN": "111111:fake-demo-token-value"}
+        for given, status in (({}, "missing"), ({"TG_TEST_API_ID": secret["TG_TEST_API_ID"]}, "warn"), (secret, "ok")):
+            result = self.run_doctor(given)
+            check = result["checks"]["telegram_creds"]
+            self.assertEqual(check["status"], status, given)
+            for name in TG_NAMES:
+                self.assertIn("%s %s" % (name, "set" if name in given else "unset"), check["detail"])
+            everything = json.dumps(result) + render_text(result)
+            for value in secret.values():
+                self.assertNotIn(value, everything, given)                                                    # the report, as JSON and as text
+        blank = self.run_doctor({name: "  " for name in TG_NAMES})["checks"]["telegram_creds"]
+        self.assertEqual(blank["status"], "missing")
+        self.assertEqual(doctor.TELEGRAM_CREDENTIALS, TG_NAMES)
+
+    def test_tools_row_filters_the_new_entries_by_surface(self):
+        new = ("inspector", "conformance", "mcp-proxy", "tui-test", "bats", "bats-support", "bats-assert", "telethon", "hypothesis", "tma-node")
+        rows = [{"name": name, "installed": False} for name in LOCK["tools"]]                # every pin missing: what is counted is what the project needs
+        env = {"DEEP_QA_TOOLS_DIR": "/x"}
+
+        def detail(surfaces):
+            return doctor._tools_check(env, rows, LOCK, surfaces)["detail"]
+
+        def counted(surfaces):
+            return len([n for n, e in LOCK["tools"].items() if (set(surfaces) | {"security"}) & set(e["surfaces"])])
+        web = detail({"web"})
+        self.assertIn("%d of %d provisioned tools for web not installed" % (counted({"web"}), counted({"web"})), web)
+        for name in new:
+            self.assertNotRegex(web, r"(?<![\w-])%s(?![\w-])" % name, name)                       # a web-only project does not see them as missing
+        self.assertIn("not needed here", web)
+        for surface, mine in (("mcp", ("inspector", "conformance", "mcp-proxy")), ("cli", ("tui-test", "bats", "bats-support", "bats-assert", "hypothesis")), ("telegram", ("telethon", "tma-node"))):
+            self.assertEqual(sorted(n for n in new if surface in LOCK["tools"][n]["surfaces"]), sorted(mine), surface)
+            text = detail({surface})
+            self.assertIn("%d of %d provisioned tools for %s" % (counted({surface}), counted({surface}), surface), text)
+        self.assertLess(counted({"web"}), counted({"web", "mcp", "cli", "telegram"}))
+        # with only the new tools missing, each shows up for its own surface and for no other
+        only_new = [{"name": n, "installed": n not in new} for n in LOCK["tools"]]
+        for surface, mine in (("web", ()), ("mcp", ("inspector", "conformance", "mcp-proxy")), ("telegram", ("telethon", "tma-node")), ("cli", ("tui-test", "bats", "hypothesis"))):
+            text = doctor._tools_check(env, only_new, LOCK, {surface})["detail"]
+            for name in mine:
+                self.assertRegex(text, r"(?<![\w-])%s(?![\w-])" % name, (surface, name))
+            for name in set(new) - set(mine) - {"bats-support", "bats-assert"}:
+                self.assertNotRegex(text, r"(?<![\w-])%s(?![\w-])" % name, (surface, name))
+            if not mine:
+                self.assertTrue(text.startswith("all "), text)                                    # nothing of the web project is missing
 
     def dynamic_caps(self, images=ALL_IMAGES, templates=True, **kw):
         with mock.patch.object(provision, "_file_state", lambda *a, **k: (templates, "installed" if templates else "not installed")):

@@ -127,6 +127,52 @@ pinned = "v4.7.1"
 kind = "pypi"
 id = "mitmproxy"
 pinned = "12.3.1"
+# Plan 5 (MCP, CLI, TUI, Telegram). One source per pin of skills/deep-qa/tools.lock.json, each npm package of tma-node its own. Telethon's GitHub repository is archived (development is
+# on Codeberg): PyPI is what the refresh watches, and LEARNINGS.md, manual checklist, says what else to read.
+[[upstream.source]]
+kind = "npm"
+id = "@modelcontextprotocol/inspector"
+pinned = "2.19.0"
+[[upstream.source]]
+kind = "npm"
+id = "@modelcontextprotocol/conformance"
+pinned = "0.2.0-alpha.12"
+[[upstream.source]]
+kind = "npm"
+id = "mcp-proxy"
+pinned = "6.11.8"
+[[upstream.source]]
+kind = "npm"
+id = "@tma.js/sdk"
+pinned = "3.3.0"
+[[upstream.source]]
+kind = "npm"
+id = "@tma.js/init-data-node"
+pinned = "2.0.8"
+[[upstream.source]]
+kind = "github-release"
+id = "microsoft/tui-test"
+pinned = "0.1.1"
+[[upstream.source]]
+kind = "github-tag"
+id = "bats-core/bats-core"
+pinned = "v1.14.0"
+[[upstream.source]]
+kind = "github-tag"
+id = "bats-core/bats-support"
+pinned = "v0.3.0"
+[[upstream.source]]
+kind = "github-tag"
+id = "bats-core/bats-assert"
+pinned = "v2.2.4"
+[[upstream.source]]
+kind = "pypi"
+id = "telethon"
+pinned = "1.46.0"
+[[upstream.source]]
+kind = "pypi"
+id = "hypothesis"
+pinned = "6.173.2"
 # Formats the skeleton writes and the hook contract it relies on.
 [[upstream.source]]
 kind = "docs"

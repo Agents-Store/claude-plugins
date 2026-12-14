@@ -119,6 +119,16 @@ Every external engine is listed once in `skills/deep-qa/tools.lock.json`; a vers
 | `mobsfscan` | 1.2.0 | LGPL-3.0 | mobile source scan; runs from a hash-pinned virtual environment |
 | `mobsf` | 4.7.1 | GPL-3.0 | mobile static analysis of an APK or IPA; runs only as the pinned container, offline |
 | `mitmproxy` | 12.3.1 | MIT | captures an app's traffic for the API model (guard class `observe`) |
+| `inspector` | 2.19.0 | Apache-2.0, MIT | the MCP Inspector's command-line mode (`--cli`): `initialize`, list and call methods against a server; runs in a container under the pinned Node (guard class `observe` for the list methods, `mutate` for a call) |
+| `conformance` | 0.2.0-alpha.12 | Apache-2.0, MIT | the MCP conformance suite, an alpha line: it sends active test traffic (guard class `active-scan`); runs in a container under the pinned Node |
+| `mcp-proxy` | 6.11.8 | MIT | bridges a stdio MCP server to HTTP on the loopback address, for the Inspector and the suite (guard class `mutate`); runs in a container under the pinned Node |
+| `tui-test` | 0.1.1 | MIT | drives a terminal program in a pseudo-terminal and reads the screen, the clipboard and the title (guard class `observe`; the plugin never runs a tape); the static musl release build |
+| `bats` | 1.14.0 | MIT | the Bash test runner for the CLI regression tests the plugin writes (guard class `mutate`); one pinned git commit, never committed here |
+| `bats-support` | 0.3.0 | 0BSD | the helper library that `bats-assert` loads; one pinned git commit |
+| `bats-assert` | 2.2.4 | CC0-1.0 | the assertion library of the generated bats tests; one pinned git commit |
+| `telethon` | 1.46.0 | MIT | the MTProto user-account client of the Telegram test layer, with `rsa`, `pyasn1`, `python-socks` and `pyaes`; unpacked into a folder that a container mounts read-only |
+| `hypothesis` | 6.173.2 | MPL-2.0 | property-based argument generation for the CLI fuzz layer; runs only in a container, from a read-only folder, and nothing of it is copied into the plugin or your project |
+| `tma-node` (`@tma.js/sdk`, `@tma.js/init-data-node`) | 3.3.0, 2.0.8 | MIT | `mockTelegramEnv` and initData signing for the Mini App layer; no bin, loaded by a script under the pinned Node |
 
 Nothing of these tools is committed to the plugin; the plugin holds lockfiles, requirements files and the lock. TruffleHog (AGPL-3.0), Opengrep (LGPL-2.1) and Squid (GPL-2.0-or-later) run only as separate downloaded processes or images (Squid as an image only), are never linked or imported, and none of their code is copied. Trivy is held at 0.69.3 on purpose: the March 2026 supply-chain advisory (GHSA-69fq-xp46-6x23) names 0.69.4 to 0.69.6 as compromised, 0.69.3 is the last clean release, and it is pinned by digest. No newer Trivy may be written into the lock without checking the advisory again, and the nightly refresh does not watch it.
 
@@ -232,6 +242,7 @@ None are required. Set them in the environment the agent runs in, next to the pr
 | `NSC_TOKEN_FILE` | optional: a readable token file for `nsc`, the Namespace CLI that `lease.py` runs for a Namespace Mac; without it `nsc`'s own login is used. The plugin passes the path only and never reads or prints the token |
 | `DEEP_QA_SSH_KEY` | the private key whose `.pub` is registered in the Scaleway project; `lease.py` finds the project's key by its public half and uses the private key for every ssh to a rented machine; the doctor reports it as set or unset |
 | `DEEP_QA_TOOLS_DIR` | where `provision.py` installs the pinned tools (default `$XDG_CACHE_HOME/deep-qa/tools`, else `~/.cache/deep-qa/tools`) |
+| `TG_TEST_API_ID`, `TG_TEST_API_HASH`, `TG_TEST_BOT_TOKEN` | your own Telegram test-environment credentials (an application id and hash of yours, and the token of a bot made on the test environment); they reach a container by name only, never on a command line. The doctor reports each as set or unset and never prints a value; the test-DC layer of the Telegram surface needs the first two, the offline layers need none |
 | `DOCKER_HOST` | a remote Docker engine; the doctor runs `docker version`, which contacts that engine, and the sandbox refuses a non-local engine until plan 6 |
 | `SCW_ACCESS_KEY`, `SCW_SECRET_KEY` | a separate Scaleway project, used only for rented machines (`lease.py`); the doctor checks that both are set |
 | `SCW_DEFAULT_PROJECT_ID` | the same project's id; `lease.py` and the doctor's `leases_remote` row read it, and with the secret key set the doctor lists this plugin's machines at Scaleway on every run (read only) |

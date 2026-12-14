@@ -55,6 +55,16 @@ python3 "${CLAUDE_SKILL_DIR}/scripts/provision.py" which --tool web-node --bin p
 | `mobsfscan` | uv or venv, hashed requirements | 1.2.0 on Python 3.12 | LGPL-3.0 | mobile source scan (runs Semgrep, which must be first on `PATH`) |
 | `mobsf` | image digest | 4.7.1 | GPL-3.0 | mobile static analysis, offline; 6 GB and 2 CPUs |
 | `mitmproxy` | uv or venv, hashed requirements | 12.3.1 on Python 3.12 | MIT | capturing an app's traffic, class `observe` |
+| `inspector` | npm lockfile, `--ignore-scripts` | 2.19.0 (never the `latest` tag) | Apache-2.0, MIT | the MCP Inspector in `--cli` mode; runs in `debian-slim` under the pinned `node`; class `observe` for the list methods, `mutate` for a call |
+| `conformance` | npm lockfile, `--ignore-scripts` | 0.2.0-alpha.12 (an alpha; the `latest` tag is an older line) | Apache-2.0, MIT | the MCP conformance suite, class `active-scan`; same container as the Inspector |
+| `mcp-proxy` | npm lockfile, `--ignore-scripts` | 6.11.8 | MIT | the stdio-to-HTTP bridge on the loopback address, class `mutate` |
+| `tma-node` | npm lockfile, `--ignore-scripts` | `@tma.js/sdk` 3.3.0, `@tma.js/init-data-node` 2.0.8 | MIT | `mockTelegramEnv` and initData signing for the Mini App layer; libraries with no bin |
+| `tui-test` | release archive, sha256 | 0.1.1 (the static musl build; one executable named `tui-test`) | MIT | a terminal program in a pseudo-terminal: screen, clipboard and title; class `observe`, never a tape |
+| `bats` | git, one commit | v1.14.0 at `eb7f42f8d608ac693d7a4b67474f6714ea68cfc5` | MIT | the Bash test runner for the CLI regression tests; class `mutate` |
+| `bats-support` | git, one commit | v0.3.0 at `24a72e14349690bcbf7c151b9d2d1cdd32d36eb1` | 0BSD | the helper library of `bats-assert` |
+| `bats-assert` | git, one commit | v2.2.4 at `f1e9280eaae8f86cbe278a687e6ba755bc802c1a` | CC0-1.0 | the assertions of the generated bats tests |
+| `telethon` | pip `--target`, hashed wheels, plus one unpacked source archive | 1.46.0 for the container's Python 3.12 | MIT | the MTProto user-account client of the Telegram test layer; a folder a container mounts read-only |
+| `hypothesis` | pip `--target`, hashed wheels | 6.173.2 for the container's Python 3.12 | MPL-2.0 | property-based argument generation for the CLI fuzz layer; only in a container |
 
 AGPL, GPL and LGPL tools (TruffleHog, Opengrep and Squid) run only as downloaded processes or images; Squid only as an image. Nothing of theirs is
 committed to the plugin, and the committed asset folders hold lockfiles and requirements files only. MobSF (GPL-3.0) is
@@ -76,6 +86,18 @@ an image only; mobsfscan (LGPL-3.0) is a hash-pinned package of a virtual enviro
   sets of the mobile tools come from `uv pip compile --python-version 3.12 --generate-hashes --universal --no-header`; on 2026-12-11
   all three sets (`mobsfscan`, `mitmproxy`, `mitmproxy2swagger`) installed with exactly these flags with uv, and the two mobile sets with pip too, into a scratch
   environment on Linux x86_64, so every pinned package has a wheel there.
+- Git (`"source": "git"`; `bats`, `bats-support`, `bats-assert`): `git init --template=` into the install folder, `git fetch --depth 1 <repo> <commit>` of the 40-hex
+  commit the entry names (a tag or a branch moves; the lock refuses anything but a commit), `git checkout --detach FETCH_HEAD`, then `git rev-parse HEAD` must equal the commit (exit 5 and the folder removed
+  otherwise). No script of the repository runs: the commands are git's own, with an empty hooks path and template, `core.symlinks=false` (a link in the tree is written as a small file; a tree that still holds a link
+  is refused), `protocol.allow=never` with only `https` allowed, `transfer.fsckObjects`, no tags and no submodules, and an environment without the user's git configuration, credentials or prompts. The `.git` folder is
+  removed afterwards, so the install is plain files and the commit is in the marker. An optional `subdir` names the folder of the repository that `bins` and the mount use.
+- Python site (`"layout": "site"`; `telethon`, `hypothesis`): wheels unpacked for the **container's** Python, not this machine's: `python -I -m pip install --isolated --target <install>/site --require-hashes --no-deps
+  --only-binary :all: --no-compile --python-version 3.12 --implementation cp --abi cp312 --abi abi3 --abi none --platform manylinux2014_<arch> --platform manylinux_2_28_<arch> -r <requirements>`, where `<arch>` is
+  `x86_64` or `aarch64` (a Mac installs the same files; a container is Linux). The provisioner reads the requirements file first and refuses (exit 5) anything but `name==version` followed by `--hash=sha256:` values: no range,
+  no marker, no address, no option, no requirement without a hash. The site is mounted read-only and used with `PYTHONPATH`. The console scripts pip writes (they name this machine's interpreter) are removed. Hypothesis has
+  compiled wheels only, so the hash list holds the cp312 and the cp311 abi3 wheel of each architecture. `unpack` names a pure-Python package that PyPI publishes as a source archive only (Telethon imports `pyaes`
+  unconditionally and `pyaes` has no wheel): the archive is downloaded over https from PyPI's own source address (`pypi.org/packages/source/...`, which redirects to the file host), its sha256 is compared with the pin, and only the `.py` files of its package folder and its licence text are copied; a file of any
+  other kind refuses the install, and nothing is built or run (`setup.py` is never read).
 - Image: `docker pull <image>@<index digest>`, then `docker image inspect` must list that digest in `RepoDigests`
   (exit 5 otherwise). `docker run` always uses `--pull never`, so a missing image fails instead of fetching.
 - Release binary: HTTPS only, at most 300 MiB (an entry may raise `max_download_bytes` to 2 GiB and `max_extract_bytes`
@@ -106,6 +128,10 @@ an image only; mobsfscan (LGPL-3.0) is a hash-pinned package of a virtual enviro
   `MAESTRO_CLI_NO_ANALYTICS`, even `0` or `false`, so only `1` is ever written. The user's
   own `ANDROID_HOME` and `JAVA_HOME` pass the install allow-list but `mobile_env` ignores them; `provision.user_toolchain` returns them
   for `build_app` on a `local` target alone, and the doctor row `mobile_toolchain` warns that their versions are not pinned.
+
+Every install of the kinds above that a container may read (npm, Python, git and release; not an image, a browser or the Android SDK) ends with a mode pass: each folder under the install folder, the install folder itself
+included, is made `o+rx`, each file `o+r` (and `o+x` when its owner can execute it), so that a container running as the fixed non-root user (65534) when the caller is root can read what it mounts, whatever the caller's umask. Each such
+install writes `.installed.json` (name, version and the pin's own proof) in the install folder, which `check_tool_mount` reads with `O_NOFOLLOW` before a Node tool is mounted.
 
 ## How a container runs
 
@@ -211,7 +237,11 @@ Gradle; it is not built.
 2. For an image: `docker buildx imagetools inspect <image>:<tag>`; copy the index digest. Never `pull` to find it.
 3. For a release binary: download it once into an empty folder, hash it, compare with the digest GitHub shows.
 4. For npm: change the exact version in the asset `package.json` and run
-   `npm install --package-lock-only --save-exact --ignore-scripts` there; commit both files, no `node_modules`.
+   `npm install --package-lock-only --save-exact --ignore-scripts` there; commit both files, no `node_modules`. Read the
+   package's `bin` map from the downloaded tarball (the lock's `bins` carry the real names) and never pin an npm `latest` tag (the Inspector's is v2 and its `v1-latest` is the old line; the conformance suite's is an older line).
 5. For Python: edit the pin in a scratch `requirements.in` and run
-   `uv pip compile --python-version 3.12 --generate-hashes --universal --no-header`; commit the output.
-6. Edit `tools.lock.json`, and the table above; run the plugin tests. Never add a Trivy version the advisory names.
+   `uv pip compile --python-version 3.12 --generate-hashes --universal --no-header`; commit the output. A `site` entry is not a virtual environment: list the
+   wheels PyPI serves for the container's Python and both Linux architectures (download each, hash the bytes, read its `Requires-Dist`), check that every dependency is in the file (or in `unpack`),
+   and test the install into a scratch folder with the command above.
+6. For a git pin: `git ls-remote <repo> refs/tags/<tag> 'refs/tags/<tag>^{}'` and copy the **peeled** commit (the second line of an annotated tag), never the tag object.
+7. Edit `tools.lock.json`, and the table above; run the plugin tests. Never add a Trivy version the advisory names.

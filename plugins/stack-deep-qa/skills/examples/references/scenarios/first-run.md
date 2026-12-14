@@ -102,6 +102,15 @@ Checks
   nuclei            missing  docker not found
   dalfox            missing  docker not found
   egress            missing  docker not found
+  inspector         missing  not installed: inspector 2.19.0, node 24.24.0, debian-slim trixie-slim (provision.py install --tool NAME for each; the human agrees)
+  conformance       missing  not installed: conformance 0.2.0-alpha.12, node 24.24.0, debian-slim trixie-slim (provision.py install --tool NAME for each; the human agrees)
+  mcp_proxy         missing  not installed: mcp-proxy 6.11.8, node 24.24.0, debian-slim trixie-slim (provision.py install --tool NAME for each; the human agrees)
+  tui_test          missing  not installed: tui-test 0.1.1 (provision.py install --tool NAME for each; the human agrees)
+  bats              missing  not installed: bats 1.14.0, bats-support 0.3.0, bats-assert 2.2.4, debian-slim trixie-slim (provision.py install --tool NAME for each; the human agrees)
+  telethon          missing  not installed: telethon 1.46.0, python-slim 3.12-slim (provision.py install --tool NAME for each; the human agrees)
+  hypothesis        missing  not installed: hypothesis 6.173.2, python-slim 3.12-slim (provision.py install --tool NAME for each; the human agrees)
+  tma_node          missing  not installed: tma-node 3.3.0, node 24.24.0, debian-slim trixie-slim (provision.py install --tool NAME for each; the human agrees)
+  telegram_creds    missing  TG_TEST_API_ID unset, TG_TEST_API_HASH unset, TG_TEST_BOT_TOKEN unset
   kvm               missing  KVM not present
   disk              ok       245 GB free
   memory            ok       24.1 GB available
@@ -118,9 +127,9 @@ Capabilities
   android          unavailable  [-] no emulator backend: local needs KVM, Java 17+; or set DEEP_QA_KVM_SSH or the Scaleway keys (skill installed)
   ios              limited      [static] iOS: static analysis only (skill installed)
   api              unavailable  [-] docker: an engine is needed, Schemathesis, CATS and Hurl run in containers (skill installed)
-  mcp              ok           [-] node: node 24 (skill not installed)
+  mcp              limited      [-] docker: lint and probes only (the Inspector, conformance and the bridge run in containers) (skill not installed)
   cli              limited      [-] no Docker (skill not installed)
-  telegram         limited      [-] offline level only until plan 5 (skill not installed)
+  telegram         limited      [-] offline layers; the test-DC layer needs TG_TEST_API_ID and TG_TEST_API_HASH (skill not installed)
   security-static  unavailable  [-] docker: engine needed for the scanners (skill installed)
   security-dynamic unavailable  [-] docker: an engine is needed, every dynamic scanner runs in a container (skill installed)
 ```

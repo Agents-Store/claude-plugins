@@ -50,7 +50,9 @@
       "license": "MIT",
       "surfaces": [
         "web",
-        "api"
+        "api",
+        "cli",
+        "telegram"
       ],
       "class": null,
       "prerelease": false,
@@ -276,7 +278,10 @@
       "license": "PSF-2.0",
       "surfaces": [
         "web",
-        "api"
+        "api",
+        "mcp",
+        "cli",
+        "telegram"
       ],
       "class": null,
       "prerelease": false,
@@ -292,7 +297,10 @@
       "surfaces": [
         "web",
         "api",
-        "security"
+        "security",
+        "mcp",
+        "cli",
+        "telegram"
       ],
       "class": null,
       "prerelease": false,
@@ -707,7 +715,10 @@
       "license": "MIT",
       "surfaces": [
         "android",
-        "ios"
+        "ios",
+        "mcp",
+        "cli",
+        "telegram"
       ],
       "class": null,
       "prerelease": false,
@@ -915,6 +926,241 @@
         "mitmproxy": ".venv/bin/mitmproxy"
       },
       "note": "Python 3.12 or newer is required by the package; mitmproxy2swagger keeps its own environment."
+    },
+    "inspector": {
+      "version": "2.19.0",
+      "source": "npm",
+      "license": "Apache-2.0, MIT",
+      "surfaces": [
+        "mcp"
+      ],
+      "class": "observe",
+      "prerelease": false,
+      "upstream": {
+        "kind": "npm",
+        "id": "@modelcontextprotocol/inspector",
+        "pinned": "2.19.0"
+      },
+      "lockfile": "assets/npm/inspector",
+      "npm_scripts": false,
+      "packages": {
+        "@modelcontextprotocol/inspector": "2.19.0"
+      },
+      "bins": {
+        "inspector": "node_modules/.bin/inspector",
+        "mcp-inspector": "node_modules/.bin/mcp-inspector",
+        "mcpdo": "node_modules/.bin/mcpdo"
+      },
+      "note": "The MCP Inspector v2 (the `latest` tag is v2 today, `v1-latest` is the old line: never install by tag). The bins are the package's own `bin` map; the plugin uses `inspector --cli` only, and `mcpdo` is a daemon it never starts. It runs under the pinned node in a debian-slim container. Installed with --ignore-scripts: the package's postinstall (`scripts/install-clients.mjs`, read from the tarball) installs the dependencies of each client folder of a source checkout and does nothing when the package sits under node_modules."
+    },
+    "conformance": {
+      "version": "0.2.0-alpha.12",
+      "source": "npm",
+      "license": "Apache-2.0, MIT",
+      "surfaces": [
+        "mcp"
+      ],
+      "class": "active-scan",
+      "prerelease": true,
+      "upstream": {
+        "kind": "npm",
+        "id": "@modelcontextprotocol/conformance",
+        "pinned": "0.2.0-alpha.12"
+      },
+      "lockfile": "assets/npm/conformance",
+      "npm_scripts": false,
+      "packages": {
+        "@modelcontextprotocol/conformance": "0.2.0-alpha.12"
+      },
+      "bins": {
+        "conformance": "node_modules/.bin/conformance"
+      },
+      "note": "The MCP conformance suite, an alpha line (the `latest` tag is 0.1.16, which lacks the 2026-07-28 scenarios: never install by tag). It sends active test traffic to the server, so its class is active-scan. Runs under the pinned node in a debian-slim container."
+    },
+    "mcp-proxy": {
+      "version": "6.11.8",
+      "source": "npm",
+      "license": "MIT",
+      "surfaces": [
+        "mcp"
+      ],
+      "class": "mutate",
+      "prerelease": false,
+      "upstream": {
+        "kind": "npm",
+        "id": "mcp-proxy",
+        "pinned": "6.11.8"
+      },
+      "lockfile": "assets/npm/mcp-proxy",
+      "npm_scripts": false,
+      "packages": {
+        "mcp-proxy": "6.11.8"
+      },
+      "bins": {
+        "mcp-proxy": "node_modules/.bin/mcp-proxy"
+      },
+      "note": "The stdio-to-HTTP bridge of a server that speaks stdio only; it is started with --host on the loopback address and a free port, only inside the run's own network. Runs under the pinned node in a debian-slim container."
+    },
+    "tma-node": {
+      "version": "3.3.0",
+      "source": "npm",
+      "license": "MIT",
+      "surfaces": [
+        "telegram"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "npm",
+        "id": "@tma.js/sdk",
+        "pinned": "3.3.0"
+      },
+      "lockfile": "assets/npm/tma-node",
+      "npm_scripts": false,
+      "packages": {
+        "@tma.js/sdk": "3.3.0",
+        "@tma.js/init-data-node": "2.0.8"
+      },
+      "bins": {},
+      "note": "Libraries, not tools: `mockTelegramEnv` (from @tma.js/bridge, a dependency of @tma.js/sdk) for a Mini App test and `sign` and `isValid` of @tma.js/init-data-node for initData with a fake bot token. Neither package has a bin. They are required by the Playwright script of the Mini App layer under the pinned node."
+    },
+    "tui-test": {
+      "version": "0.1.1",
+      "source": "release",
+      "license": "MIT",
+      "surfaces": [
+        "cli"
+      ],
+      "class": "observe",
+      "prerelease": true,
+      "upstream": {
+        "kind": "github-release",
+        "id": "microsoft/tui-test",
+        "pinned": "0.1.1"
+      },
+      "assets": {
+        "linux-x86_64": {
+          "url": "https://github.com/microsoft/tui-test/releases/download/0.1.1/tui-test-x86_64-unknown-linux-musl.tar.gz",
+          "sha256": "7bc4b706abac448b0f7043c93ed66e39c40444da395564d80ac7c0462d377795",
+          "sha256_source": "recorded",
+          "archive": "tar.gz",
+          "path": "tui-test"
+        },
+        "linux-aarch64": {
+          "url": "https://github.com/microsoft/tui-test/releases/download/0.1.1/tui-test-aarch64-unknown-linux-musl.tar.gz",
+          "sha256": "f041c826ebf23762613fec969611eb071f7b96bbe65bb2e2404d74445eae9bee",
+          "sha256_source": "recorded",
+          "archive": "tar.gz",
+          "path": "tui-test"
+        }
+      },
+      "note": "The Rust rewrite of Microsoft's terminal test tool (the old Node and node-pty package is gone). The static musl build runs in a minimal container; the archive is one executable named tui-test at its root (read from the downloaded archives, never run). The plugin uses the CLI with --json and never a tape (a tape runs shell commands). The guard reads its subcommands; the floor is observe. No documented telemetry switch: it runs with --network none."
+    },
+    "bats": {
+      "version": "1.14.0",
+      "source": "git",
+      "license": "MIT",
+      "surfaces": [
+        "cli"
+      ],
+      "class": "mutate",
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-tag",
+        "id": "bats-core/bats-core",
+        "pinned": "v1.14.0"
+      },
+      "repo": "https://github.com/bats-core/bats-core",
+      "commit": "eb7f42f8d608ac693d7a4b67474f6714ea68cfc5",
+      "bins": {
+        "bats": "bin/bats"
+      },
+      "note": "Bash Automated Testing System. Fetched as the one pinned commit of the tag (git init and git fetch --depth 1; no script runs, no link is written) and run by bash inside a container; the plugin writes the .bats files at run time and ships none."
+    },
+    "bats-support": {
+      "version": "0.3.0",
+      "source": "git",
+      "license": "0BSD",
+      "surfaces": [
+        "cli"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-tag",
+        "id": "bats-core/bats-support",
+        "pinned": "v0.3.0"
+      },
+      "repo": "https://github.com/bats-core/bats-support",
+      "commit": "24a72e14349690bcbf7c151b9d2d1cdd32d36eb1",
+      "note": "The helper library that bats-assert loads (`load` of its load.bash). Fetched as the one pinned commit of the tag; it is never run alone."
+    },
+    "bats-assert": {
+      "version": "2.2.4",
+      "source": "git",
+      "license": "CC0-1.0",
+      "surfaces": [
+        "cli"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "github-tag",
+        "id": "bats-core/bats-assert",
+        "pinned": "v2.2.4"
+      },
+      "repo": "https://github.com/bats-core/bats-assert",
+      "commit": "f1e9280eaae8f86cbe278a687e6ba755bc802c1a",
+      "note": "The assertion library of the bats tests the plugin writes (assert_success, assert_output). Fetched as the one pinned commit of the tag."
+    },
+    "telethon": {
+      "version": "1.46.0",
+      "source": "pypi",
+      "license": "MIT",
+      "surfaces": [
+        "telegram"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "pypi",
+        "id": "telethon",
+        "pinned": "1.46.0"
+      },
+      "package": "telethon",
+      "python": "3.12",
+      "layout": "site",
+      "requirements": "assets/pypi/telethon.txt",
+      "unpack": {
+        "pyaes": {
+          "version": "1.6.1",
+          "url": "https://pypi.org/packages/source/p/pyaes/pyaes-1.6.1.tar.gz",
+          "sha256": "02c1b1405c38d3c370b085fb952dd8bea3fadcee6411ad99f312cc129c536d8f",
+          "root": "pyaes-1.6.1",
+          "licence": "LICENSE.txt"
+        }
+      },
+      "note": "The MTProto user-account client of the Telegram test layer. Unpacked into a site folder that the python-slim container mounts read-only and puts on PYTHONPATH (no virtual environment). Its requirements are telethon, rsa, pyasn1 and python-socks (the SOCKS library it imports, read from the sdist; PySocks is its unpinned fallback). pyaes, which it imports unconditionally, is published as a source archive only: it is pinned by sha256 and copied, never built. Upstream: the GitHub repository is archived and development moved to Codeberg; PyPI is what the refresh watches."
+    },
+    "hypothesis": {
+      "version": "6.173.2",
+      "source": "pypi",
+      "license": "MPL-2.0",
+      "surfaces": [
+        "cli"
+      ],
+      "class": null,
+      "prerelease": false,
+      "upstream": {
+        "kind": "pypi",
+        "id": "hypothesis",
+        "pinned": "6.173.2"
+      },
+      "package": "hypothesis",
+      "python": "3.12",
+      "layout": "site",
+      "requirements": "assets/pypi/hypothesis.txt",
+      "note": "Property-based argv generation of the CLI fuzz layer. MPL-2.0: it runs only inside a container from a site folder mounted read-only, and nothing of it is copied into the plugin or the project. Its compiled wheels (Linux x86_64 and aarch64, no pure-Python wheel exists) are hash-locked with sortedcontainers."
     }
   }
 }

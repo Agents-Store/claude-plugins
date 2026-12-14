@@ -1165,7 +1165,8 @@ class LockEntries(unittest.TestCase):
 
     def test_the_mobile_tools_serve_only_the_mobile_surfaces_and_ios_gets_darwin_builds(self):
         for name in MOBILE_TOOLS:
-            self.assertTrue(set(LOCK["tools"][name]["surfaces"]) <= {"android", "ios"}, name)
+            allowed = {"android", "ios"} | ({"mcp", "cli", "telegram"} if name == "node" else set())          # plan 5: the pinned Node runs the Node tools of the MCP and Telegram surfaces
+            self.assertTrue(set(LOCK["tools"][name]["surfaces"]) <= allowed, name)
         for name, entry in LOCK["tools"].items():
             if entry["source"] == "release":
                 self.assertEqual("darwin-arm64" in entry["assets"], "ios" in entry["surfaces"] and name != "nuclei-templates" and "ios" in entry["surfaces"], name)
@@ -2116,3 +2117,631 @@ class PypiVenvFallback(unittest.TestCase):
             self.assertIn(needle, err)
         self.assertEqual(calls, [[str(self.tools_dir / "uv"), "--version"]])                       # nothing was installed
         self.assertEqual([p for p in (self.tools_dir / "mitmproxy").rglob("*")], [])
+
+
+# ---------------------------------------------------------------- plan 5, task 5: the pins of the MCP, TUI, bats and Telegram tools, the git and site kinds
+
+PLAN5_NPM = ("inspector", "conformance", "mcp-proxy", "tma-node")
+PLAN5_GIT = ("bats", "bats-support", "bats-assert")
+PLAN5_SITE = ("telethon", "hypothesis")
+PLAN5_TOOLS = PLAN5_NPM + PLAN5_GIT + PLAN5_SITE + ("tui-test",)
+PLAN5_CLASSES = {"inspector": "observe", "conformance": "active-scan", "mcp-proxy": "mutate", "tui-test": "observe", "bats": "mutate"}      # the table Task 6 wrote (PF-22)
+ARTEFACTS = plan5_artefacts()
+
+
+def norm(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def marker_at_real_path(name, lock, environ):
+    """The marker the way `check_tool_mount` reads it: the install folder opened part by part with O_NOFOLLOW from the real tools folder, the marker with O_NOFOLLOW."""
+    install = os.path.join(os.path.realpath(str(provision.tools_dir(environ))), name, lock["tools"][name]["version"])
+    fd = provision._open_dir_nofollow(install)
+    try:
+        return provision._read_marker_at(fd)
+    finally:
+        os.close(fd)
+
+
+def modes_are_open(test, root):
+    """Every folder under `root` (and `root`) is o+rx, every file is o+r, and a file the owner can run can be run by others: what a container user that is not the owner needs."""
+    for current, folders, files in os.walk(str(root)):
+        for name in [""] + folders + files:
+            path = os.path.join(current, name) if name else current
+            if os.path.islink(path):
+                continue
+            mode = stat.S_IMODE(os.lstat(path).st_mode)
+            if os.path.isdir(path):
+                test.assertEqual(mode & 0o005, 0o005, path)
+            else:
+                test.assertEqual(mode & 0o004, 0o004, path)
+                if mode & 0o100:
+                    test.assertEqual(mode & 0o001, 0o001, path)
+
+
+class Plan5Pins(unittest.TestCase):
+    """Each pin against what was downloaded for it (`tests/fixtures/pins/plan5-artefacts.json`: sha512 of every npm tarball, sha256 of every wheel and archive, the
+    `bin` maps inside the tarballs, the peeled commit of each tag). The lock and the lockfiles are the subject; the record is the independent answer."""
+
+    def lockfile(self, tool):
+        return json.loads((provision.ASSETS / "npm" / tool / "package-lock.json").read_text())
+
+    def test_every_new_entry_is_in_the_lock_and_names_what_it_installs(self):
+        for name in PLAN5_TOOLS:
+            self.assertIn(name, LOCK["tools"], name)
+        self.assertEqual([LOCK["tools"][n]["source"] for n in PLAN5_TOOLS],
+                         ["npm"] * 4 + ["git"] * 3 + ["pypi"] * 2 + ["release"])
+        self.assertEqual({n: LOCK["tools"][n]["version"] for n in PLAN5_TOOLS},
+                         {"inspector": "2.19.0", "conformance": "0.2.0-alpha.12", "mcp-proxy": "6.11.8", "tma-node": "3.3.0", "bats": "1.14.0", "bats-support": "0.3.0",
+                          "bats-assert": "2.2.4", "telethon": "1.46.0", "hypothesis": "6.173.2", "tui-test": "0.1.1"})
+        self.assertEqual(LOCK["tools"]["tma-node"]["packages"], {"@tma.js/sdk": "3.3.0", "@tma.js/init-data-node": "2.0.8"})
+        self.assertEqual((LOCK["tools"]["conformance"]["prerelease"], LOCK["tools"]["tui-test"]["prerelease"], LOCK["tools"]["inspector"]["prerelease"]), (True, True, False))
+
+    def test_each_npm_lockfile_is_the_downloaded_tarballs(self):
+        import hashlib
+        for tool in PLAN5_NPM:
+            recorded = ARTEFACTS["npm"][tool]
+            packages = {k: v for k, v in self.lockfile(tool)["packages"].items() if k}
+            lines = sorted("%s %s %s" % (k, v["version"], v["integrity"]) for k, v in packages.items())
+            self.assertEqual(len(packages), recorded["packages"], tool)
+            self.assertEqual(hashlib.sha256("\n".join(lines).encode()).hexdigest(), recorded["digest"], tool)       # one changed character in one integrity fails this
+            for package, version in LOCK["tools"][tool]["packages"].items():
+                top = recorded["top"][package]
+                self.assertEqual((version, packages["node_modules/" + package]["version"]), (top["version"], top["version"]), (tool, package))
+                self.assertEqual(packages["node_modules/" + package]["integrity"], top["integrity"], (tool, package))
+            self.assertEqual(set(LOCK["tools"][tool]["packages"]), set(recorded["top"]), tool)
+
+    def test_every_lockfile_entry_comes_from_the_registry_with_a_sha512_and_nothing_else(self):
+        for tool in PLAN5_NPM:
+            document = self.lockfile(tool)
+            self.assertEqual(document["lockfileVersion"], 3, tool)
+            for key, value in document["packages"].items():
+                if not key:
+                    continue
+                self.assertTrue(value["resolved"].startswith("https://registry.npmjs.org/"), (tool, key))
+                self.assertRegex(value["integrity"], r"^sha512-[A-Za-z0-9+/]{86}==$", (tool, key))
+                self.assertNotIn("link", value, (tool, key))
+            manifest = json.loads((provision.ASSETS / "npm" / tool / "package.json").read_text())
+            for package, version in manifest["dependencies"].items():
+                self.assertRegex(version, r"^\d+\.\d+\.\d+(-[a-z0-9.]+)?$", (tool, package))              # an exact version, no range, no tag
+                self.assertEqual(LOCK["tools"][tool]["packages"][package], version)
+
+    def test_the_bins_are_the_real_bin_maps_of_the_pinned_packages(self):
+        for tool in PLAN5_NPM:
+            real = {}
+            for package in LOCK["tools"][tool]["packages"]:
+                real.update(ARTEFACTS["npm"][tool]["top"][package]["bin"])
+            self.assertEqual(LOCK["tools"][tool]["bins"], {name: "node_modules/.bin/" + name for name in real}, tool)
+        self.assertEqual(sorted(LOCK["tools"]["inspector"]["bins"]), ["inspector", "mcp-inspector", "mcpdo"])
+        self.assertEqual(LOCK["tools"]["tma-node"]["bins"], {})                                              # libraries: no bin
+        for tool in provision.NODE_TOOLS:                                                                  # what `node_argv` and the guard read
+            self.assertEqual(provision.node_script(tool, LOCK), "node_modules/.bin/" + tool)
+            self.assertIn(tool, tools.TOOL_MIN_CLASS)
+        for tool in PLAN5_NPM:                                                                             # the guard names are the bin names
+            for bin_name in LOCK["tools"][tool]["bins"]:
+                self.assertIn(bin_name, tools.TOOL_MIN_CLASS, bin_name)
+
+    def test_npm_scripts_stay_off_and_the_one_install_script_is_named_in_the_lock(self):
+        for tool in PLAN5_NPM:
+            self.assertIs(LOCK["tools"][tool]["npm_scripts"], False, tool)
+        scripts = {tool: top["install_scripts"] for tool, record in ARTEFACTS["npm"].items() for top in record["top"].values() if top["install_scripts"]}
+        self.assertEqual(scripts, {"inspector": {"postinstall": "node scripts/install-clients.mjs"}})
+        self.assertIn("scripts/install-clients.mjs", LOCK["tools"]["inspector"]["note"])
+
+    def test_the_wheels_equal_the_downloaded_files_and_the_requirement_sets_are_closed(self):
+        for tool in PLAN5_SITE:
+            entry = LOCK["tools"][tool]
+            wanted = provision.read_requirements(provision.ASSETS / entry["requirements"][len("assets/"):])
+            recorded = ARTEFACTS["wheels"][tool]
+            self.assertEqual(set(wanted), {norm(spec.split("==")[0]) for spec in recorded}, tool)
+            for spec, record in recorded.items():
+                name, version = spec.split("==")
+                self.assertEqual(wanted[norm(name)][0], version, spec)
+                self.assertEqual(sorted(wanted[norm(name)][1]), sorted(record["wheels"].values()), spec)     # every hash is a downloaded wheel and no downloaded wheel is missing
+                for dependency in record["requires"]:
+                    self.assertTrue(norm(dependency) in wanted or dependency in entry.get("unpack", {}), (spec, dependency))     # nothing is imported that is not pinned
+            self.assertEqual(wanted[norm(entry["package"])][0], entry["version"], tool)
+        self.assertEqual(sorted(LOCK["tools"]["telethon"]["unpack"]), ["pyaes"])
+        spec = LOCK["tools"]["telethon"]["unpack"]["pyaes"]
+        self.assertEqual((spec["version"], spec["sha256"]), ("1.6.1", ARTEFACTS["wheels"]["sdist"]["pyaes==1.6.1"]))
+
+    def test_telethons_socks_library_is_the_one_the_sdist_imports_and_pysocks_is_not_pinned(self):
+        names = set(provision.read_requirements(provision.ASSETS / "pypi/telethon.txt"))
+        self.assertEqual(names, {"telethon", "rsa", "pyasn1", "python-socks"})                              # `import python_socks` in telethon/network/connection/connection.py
+        self.assertNotIn("pysocks", names)
+
+    def test_the_tui_test_archives_are_the_downloaded_ones(self):
+        entry = LOCK["tools"]["tui-test"]
+        for key, record in ARTEFACTS["release"]["tui-test"].items():
+            asset = entry["assets"][key]
+            self.assertEqual(asset["sha256"], record["sha256"], key)
+            self.assertEqual((asset["archive"], asset["path"], record["members"]), ("tar.gz", "tui-test", ["tui-test"]), key)
+            self.assertIn("-unknown-linux-musl.tar.gz", asset["url"], key)                                   # the static build runs in a minimal container
+            self.assertTrue(asset["url"].startswith("https://github.com/microsoft/tui-test/releases/download/0.1.1/"), key)
+        self.assertEqual(sorted(entry["assets"]), ["linux-aarch64", "linux-x86_64"])
+        self.assertNotIn("bins", entry)                                                                      # a single executable: `release_path` is the binary, as for cats and opengrep
+
+    def test_the_git_pins_are_the_peeled_commits_of_their_tags(self):
+        for name, record in ARTEFACTS["git"].items():
+            entry = LOCK["tools"][name]
+            self.assertEqual((entry["repo"], entry["commit"]), (record["repo"], record["commit"]), name)
+            self.assertEqual(entry["upstream"]["pinned"], record["tag"], name)
+            self.assertEqual(entry["version"], record["tag"].lstrip("v"), name)
+            self.assertRegex(entry["commit"], r"^[0-9a-f]{40}$")
+        self.assertEqual(LOCK["tools"]["bats"]["bins"], {"bats": "bin/bats"})
+        self.assertEqual({n: LOCK["tools"][n]["license"] for n in PLAN5_GIT}, {"bats": "MIT", "bats-support": "0BSD", "bats-assert": "CC0-1.0"})
+
+    def test_every_new_entry_class_equals_the_guard_table(self):
+        for name, wanted in PLAN5_CLASSES.items():
+            self.assertEqual(tools.TOOL_MIN_CLASS[name], wanted, name)                                      # the table as Task 6 left it (PF-22)
+            self.assertEqual(LOCK["tools"][name]["class"], wanted, name)
+        for name in set(PLAN5_TOOLS) - set(PLAN5_CLASSES):
+            self.assertNotIn(name, tools.TOOL_MIN_CLASS, name)
+            self.assertIsNone(LOCK["tools"][name]["class"], name)
+        for name, wrong in (("tui-test", "mutate"), ("inspector", "mutate"), ("conformance", "observe"), ("mcp-proxy", "observe"), ("bats", "observe")):
+            bad = copy.deepcopy(LOCK)
+            bad["tools"][name]["class"] = wrong
+            path = make_project(self, {"lock.json": json.dumps(bad)}) / "lock.json"
+            with self.assertRaises(provision.IntegrityError, msg=name):
+                provision.load_lock(path)
+
+    def test_the_surfaces_of_the_new_entries_and_of_the_runtimes_they_use(self):
+        self.assertEqual({n: LOCK["tools"][n]["surfaces"] for n in PLAN5_TOOLS},
+                         {"inspector": ["mcp"], "conformance": ["mcp"], "mcp-proxy": ["mcp"], "tma-node": ["telegram"], "tui-test": ["cli"], "bats": ["cli"], "bats-support": ["cli"],
+                          "bats-assert": ["cli"], "telethon": ["telegram"], "hypothesis": ["cli"]})
+        for runtime in ("node", "debian-slim", "python-slim"):
+            self.assertTrue({"mcp", "cli", "telegram"} <= set(LOCK["tools"][runtime]["surfaces"]), runtime)
+        self.assertTrue({"web", "api", "cli", "telegram"} <= set(LOCK["tools"]["ast-grep"]["surfaces"]))     # PF-34
+
+    def test_licences_are_copyleft_safe_and_hypothesis_runs_only_in_a_container(self):
+        self.assertEqual(LOCK["tools"]["hypothesis"]["license"], "MPL-2.0")
+        self.assertEqual(LOCK["tools"]["hypothesis"]["layout"], "site")                                       # a folder mounted read-only in a container, never copied into the project
+        for name in PLAN5_TOOLS:
+            self.assertFalse(any(word in LOCK["tools"][name]["license"] for word in provision.COPYLEFT), name)
+
+
+class GitKind(unittest.TestCase):
+    def setUp(self):
+        self.tools_dir = make_project(self, {})
+        self.env = {"DEEP_QA_TOOLS_DIR": str(self.tools_dir)}
+        self.entry = LOCK["tools"]["bats"]
+        self.calls = []
+        for stream in ("stdout", "stderr"):
+            patcher = mock.patch("sys." + stream, io.StringIO())
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def git_runner(self, head=None, fail=None, link=False, mode=0o600):
+        """A runner that behaves like the four git commands: `init` makes the folder with a `.git`, `checkout` writes the tree of the commit."""
+        def runner(argv, *, env=None, cwd=None, timeout=600.0):
+            self.calls.append((list(argv), dict(env or {}), cwd))
+            verb = next(w for w in argv[1:] if w in ("init", "fetch", "checkout", "rev-parse"))
+            if verb == fail:
+                return 128, "", "fatal: could not read from remote"
+            root = Path(cwd)
+            if verb == "init":
+                (root / ".git").mkdir(parents=True, exist_ok=True)
+            elif verb == "checkout":
+                (root / "bin").mkdir()
+                (root / "bin/bats").write_text("#!/usr/bin/env bash\n")
+                (root / "libexec").mkdir()
+                (root / "libexec/run").write_text("x")
+                for path in (root / "bin/bats", root / "libexec/run"):
+                    os.chmod(str(path), mode | (0o100 if path.name == "bats" else 0))
+                os.chmod(str(root / "bin"), mode | 0o100)
+                os.chmod(str(root / "libexec"), mode | 0o100)
+                if link:
+                    os.symlink("/etc", str(root / "outside"))
+            elif verb == "rev-parse":
+                return 0, (head or self.entry["commit"]) + "\n", ""
+            return 0, "", ""
+        return runner
+
+    def install(self, runner, environ=None):
+        with mock.patch.object(provision, "RUNNER", runner):
+            return provision.main(["install", "--tool", "bats", "--yes"], environ=environ or self.env)
+
+    def test_a_git_install_checks_the_commit_and_runs_no_script(self):
+        caller = dict(self.env, GITHUB_TOKEN="ghp_fake-demo-value", HOME="/nonexistent-home")
+        self.assertEqual(self.install(self.git_runner(), caller), 0)
+        verbs = [next(w for w in argv[1:] if w in ("init", "fetch", "checkout", "rev-parse")) for argv, _e, _c in self.calls]
+        self.assertEqual(verbs, ["init", "fetch", "checkout", "rev-parse"])
+        for argv, env, cwd in self.calls:
+            self.assertEqual(argv[0], "git")                                                                # no shell, no make, no install.sh: every command is git itself
+            self.assertEqual(argv[argv.index("-c") + 1], "core.hooksPath=" + os.devnull)
+            for setting in ("core.symlinks=false", "protocol.allow=never", "protocol.https.allow=always", "transfer.fsckObjects=true", "core.fsmonitor=false"):
+                self.assertIn(setting, argv)
+            self.assertEqual((env["GIT_TERMINAL_PROMPT"], env["GIT_CONFIG_NOSYSTEM"], env["GIT_CONFIG_GLOBAL"]), ("0", "1", os.devnull))
+            self.assertNotIn("GITHUB_TOKEN", env)                                                           # no credential reaches an installer
+            self.assertEqual(env["DO_NOT_TRACK"], "1")
+        init, fetch, checkout, rev = (c[0] for c in self.calls)
+        self.assertIn("--template=", init)
+        self.assertEqual(fetch[fetch.index("fetch"):], ["fetch", "-q", "--depth", "1", "--no-tags", "--no-recurse-submodules", self.entry["repo"], self.entry["commit"]])
+        self.assertEqual(checkout[checkout.index("checkout"):], ["checkout", "-q", "--detach", "FETCH_HEAD"])
+        install = provision.install_dir("bats", LOCK, self.env)
+        self.assertFalse((install / ".git").exists())                                                       # plain files: no hook, no config of the repository
+        marker = json.loads((install / ".installed.json").read_text())
+        self.assertEqual((marker["name"], marker["version"], marker["commit"]), ("bats", "1.14.0", self.entry["commit"]))
+        rows = {r["name"]: r for r in provision.status(LOCK, self.env, lambda argv, **kw: (1, "", ""))}
+        self.assertTrue(rows["bats"]["installed"])
+        self.assertEqual(provision.bin_path("bats", "bats", LOCK, self.env), install / "bin/bats")
+
+    def test_the_commit_the_tree_resolves_to_must_be_the_pinned_one(self):
+        other = "0" * 40
+        self.assertEqual(self.install(self.git_runner(head=other)), 5)
+        self.assertIn("resolved to", sys.stderr.getvalue())
+        self.assertFalse(provision.install_dir("bats", LOCK, self.env).exists())                            # nothing of a wrong tree stays
+        self.assertEqual(self.install(self.git_runner(head=self.entry["commit"][:39] + "0")), 5)
+
+    def test_a_failed_fetch_is_exit_4_and_leaves_nothing(self):
+        self.assertEqual(self.install(self.git_runner(fail="fetch")), 4)
+        self.assertEqual([p for p in self.tools_dir.rglob("*") if p.name != "bats"], [])
+
+    def test_a_tree_that_holds_a_link_is_refused(self):
+        self.assertEqual(self.install(self.git_runner(link=True)), 5)
+        self.assertIn("link", sys.stderr.getvalue())
+        self.assertFalse(provision.install_dir("bats", LOCK, self.env).exists())
+
+    def test_a_git_commit_must_be_forty_hex_characters(self):
+        for commit in ("v1.14.0", self.entry["commit"][:39], self.entry["commit"] + "0", self.entry["commit"].upper(), "", None, 5, self.entry["commit"][:39] + " ",
+                       "main", "HEAD", self.entry["commit"][:39] + "g"):
+            bad = copy.deepcopy(LOCK)
+            bad["tools"]["bats"]["commit"] = commit
+            path = make_project(self, {"lock.json": json.dumps(bad)}) / "lock.json"
+            with self.assertRaises(provision.IntegrityError, msg=repr(commit)):
+                provision.load_lock(path)
+        for patch in ({"repo": "http://github.com/bats-core/bats-core"}, {"repo": "git@github.com:bats-core/bats-core"}, {"repo": "https://user:pw@github.com/bats-core/bats-core"},
+                      {"repo": "https://github.com/../bats-core"}, {"repo": "--upload-pack=x"}, {"repo": "https://github.com/a b/c"}, {"subdir": "../x"}, {"subdir": "/etc"},
+                      {"bins": {"bats": "../bin/bats"}}, {"bins": {"Bats": "bin/bats"}}, {"bins": []}):
+            bad = copy.deepcopy(LOCK)
+            bad["tools"]["bats"].update(patch)
+            path = make_project(self, {"lock.json": json.dumps(bad)}) / "lock.json"
+            with self.assertRaises(provision.IntegrityError, msg=repr(patch)):
+                provision.load_lock(path)
+        good = copy.deepcopy(LOCK)
+        good["tools"]["bats"]["subdir"] = "libexec"
+        path = make_project(self, {"lock.json": json.dumps(good)}) / "lock.json"
+        self.assertEqual(provision.load_lock(path)["tools"]["bats"]["subdir"], "libexec")
+
+    def test_a_subdir_is_where_the_tool_is_found_and_must_exist(self):
+        lock = copy.deepcopy(LOCK)
+        lock["tools"]["bats"]["subdir"] = "libexec"
+        lock["tools"]["bats"]["bins"] = {"run": "run"}
+        with mock.patch.object(provision, "RUNNER", self.git_runner()):
+            self.assertEqual(provision.install("bats", lock, self.env, provision.RUNNER, True), 0)
+        self.assertEqual(provision.bin_path("bats", "run", lock, self.env), provision.install_dir("bats", lock, self.env) / "libexec/run")
+        self.assertEqual(provision.git_root("bats", lock, self.env), provision.install_dir("bats", lock, self.env) / "libexec")
+        missing = copy.deepcopy(lock)
+        missing["tools"]["bats"]["subdir"] = "nowhere"
+        with mock.patch.object(provision, "RUNNER", self.git_runner()):
+            self.assertEqual(provision.install("bats", missing, make_env(self), provision.RUNNER, True), 5)
+
+    def test_a_git_install_without_yes_fetches_nothing_and_names_the_commit(self):
+        self.assertEqual(provision.main(["install", "--tool", "bats"], environ=self.env), 3)
+        self.assertEqual(self.calls, [])
+        self.assertIn(self.entry["commit"], sys.stdout.getvalue())
+        self.assertIn("no script runs", sys.stdout.getvalue())
+
+    def test_the_install_is_readable_by_a_user_who_is_not_the_owner(self):
+        held = os.umask(0o077)
+        try:
+            self.assertEqual(self.install(self.git_runner(mode=0o600)), 0)
+        finally:
+            os.umask(held)
+        modes_are_open(self, provision.install_dir("bats", LOCK, self.env))
+        self.assertEqual(stat.S_IMODE(os.stat(str(provision.install_dir("bats", LOCK, self.env) / "bin/bats")).st_mode) & 0o005, 0o005)
+
+    def test_the_marker_is_what_check_tool_mount_reads(self):
+        self.assertEqual(self.install(self.git_runner()), 0)
+        marker = marker_at_real_path("bats", LOCK, self.env)
+        self.assertEqual((marker["name"], marker["version"]), ("bats", self.entry["version"]))
+
+
+def make_env(test):
+    return {"DEEP_QA_TOOLS_DIR": str(make_project(test, {}))}
+
+
+def tar_gz(files, links=()):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as archive:
+        for name, content in files.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(content)
+            info.mode = 0o644
+            archive.addfile(info, io.BytesIO(content))
+        for name, target in links:
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            archive.addfile(info)
+    return buf.getvalue()
+
+
+class SiteLayout(unittest.TestCase):
+    def setUp(self):
+        self.tools_dir = make_project(self, {})
+        self.env = {"DEEP_QA_TOOLS_DIR": str(self.tools_dir)}
+        self.calls = []
+        for stream in ("stdout", "stderr"):
+            patcher = mock.patch("sys." + stream, io.StringIO())
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.pyaes = tar_gz({"pyaes-1.6.1/pyaes/__init__.py": b"VERSION = 1\n", "pyaes-1.6.1/pyaes/aes.py": b"x = 1\n", "pyaes-1.6.1/LICENSE.txt": b"MIT demo licence\n",
+                             "pyaes-1.6.1/setup.py": b"raise SystemExit('this must never run')\n", "pyaes-1.6.1/tests/test-aes.py": b"y = 1\n"})
+        self.lock = copy.deepcopy(LOCK)
+        self.lock["tools"]["telethon"]["unpack"]["pyaes"]["sha256"] = hashlib.sha256(self.pyaes).hexdigest()
+        self.downloaded = []
+
+    def download(self, data=None):
+        def fake(url, dest, limit):
+            self.downloaded.append((url, limit))
+            Path(dest).write_bytes(self.pyaes if data is None else data)
+        return fake
+
+    def pip_runner(self, tool="telethon", with_dist_info=True, mode=0o600, pip=0, **_):
+        entry = LOCK["tools"][tool]
+
+        def runner(argv, *, env=None, cwd=None, timeout=600.0):
+            self.calls.append((list(argv), dict(env or {}), cwd))
+            if argv[1:] == ["-I", "-m", "pip", "--version"]:
+                return pip, "pip 25.3\n", "" if pip == 0 else "No module named pip"
+            target = Path(argv[argv.index("--target") + 1])
+            module = target / provision._module(entry)
+            module.mkdir(parents=True)
+            (module / "__init__.py").write_text("")
+            (target / "bin").mkdir()
+            (target / "bin" / ("script-" + tool)).write_text("#!/host/python\n")
+            if with_dist_info:
+                (target / provision._dist_info(entry)).mkdir()
+                (target / provision._dist_info(entry) / "METADATA").write_text("Name: x\n")
+            for path in [module / "__init__.py", target / provision._dist_info(entry) / "METADATA" if with_dist_info else module / "__init__.py"]:
+                os.chmod(str(path), mode)
+            return 0, "", ""
+        return runner
+
+    def install(self, tool="telethon", runner=None, download=None, environ=None):
+        with mock.patch.object(provision, "RUNNER", runner or self.pip_runner(tool)), mock.patch.object(provision, "DOWNLOAD", download or self.download()), \
+                mock.patch.object(provision, "platform_key", lambda: "linux-x86_64"):
+            return provision.install(tool, self.lock, environ or self.env, provision.RUNNER, True)
+
+    def test_a_site_install_is_wheels_only_and_hash_locked(self):
+        self.assertEqual(self.install(), 0)
+        pip = next(c for c in self.calls if "--target" in c[0])[0]
+        self.assertEqual(pip[:5], [sys.executable, "-I", "-m", "pip", "install"])
+        self.assertEqual(pip[pip.index("--only-binary") + 1], ":all:")                                       # no source build, so no `setup.py` runs
+        for flag in ("--require-hashes", "--no-deps", "--isolated", "--no-compile", "--no-input"):
+            self.assertIn(flag, pip)
+        for banned in ("--no-binary", "--no-build-isolation", "--index-url", "--extra-index-url", "-e", "--find-links", "--pre", "--break-system-packages"):
+            self.assertNotIn(banned, pip)
+        site = provision.install_dir("telethon", self.lock, self.env) / "site"
+        self.assertEqual(pip[pip.index("--target") + 1], str(site))
+        self.assertEqual(pip[-2:], ["-r", str(provision.ASSETS / "pypi/telethon.txt")])
+        self.assertEqual(pip[pip.index("--python-version") + 1], "3.12")                                     # the container's Python, not this machine's
+        self.assertEqual([pip[i + 1] for i, a in enumerate(pip) if a == "--platform"], ["manylinux2014_x86_64", "manylinux_2_28_x86_64"])
+        self.assertEqual([pip[i + 1] for i, a in enumerate(pip) if a == "--abi"], ["cp312", "abi3", "none"])
+
+    def test_the_requirement_files_are_pinned_and_every_requirement_has_a_hash(self):
+        for tool in PLAN5_SITE:
+            text = (provision.ASSETS / ("pypi/%s.txt" % tool)).read_text()
+            parsed = provision.read_requirements(provision.ASSETS / ("pypi/%s.txt" % tool))
+            for name, (version, hashes) in parsed.items():
+                self.assertTrue(hashes, name)
+                self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", h) for h in hashes), name)
+            self.assertNotRegex(text, r"(?m)^(?!#)\s*(-e|--index|--extra|--find|--no-binary|git\+|https?:)")
+        for bad in ("a==1\n", "a>=1 --hash=sha256:" + "0" * 64, "a==1 --hash=md5:" + "0" * 32, "a==1 --hash=sha256:" + "0" * 63, "git+https://x/y --hash=sha256:" + "0" * 64,
+                    "a==1 --hash=sha256:" + "0" * 64 + " --no-binary", "a==1; python_version<'3.9' --hash=sha256:" + "0" * 64, "-e .\n", "a==1 --hash=sha256:" + "0" * 64 + "\na==2 --hash=sha256:" + "1" * 64, "# only a comment\n", ""):
+            path = make_project(self, {"r.txt": bad}) / "r.txt"
+            with self.assertRaises(provision.IntegrityError, msg=bad):
+                provision.read_requirements(path)
+
+    def test_a_requirements_file_without_a_hash_or_for_another_version_is_refused_before_pip_runs(self):
+        for text in ("telethon==1.46.0\n", "telethon==1.45.0 --hash=sha256:" + "0" * 64 + "\n", "rsa==4.9.1 --hash=sha256:" + "0" * 64 + "\n"):
+            root = make_project(self, {"assets/pypi/telethon.txt": text})
+            with mock.patch.object(provision, "SKILL_DIR", root):
+                self.assertEqual(self.install(), 5, text)
+            self.assertEqual([c for c in self.calls if "--target" in c[0]], [])
+        self.assertFalse(provision.install_dir("telethon", self.lock, self.env).exists())
+
+    def test_the_wheels_are_unpacked_the_sdist_is_copied_never_built_and_the_marker_is_written(self):
+        self.assertEqual(self.install(), 0)
+        install = provision.install_dir("telethon", self.lock, self.env)
+        site = install / "site"
+        self.assertTrue((site / "telethon/__init__.py").is_file())
+        self.assertEqual(sorted(p.name for p in (site / "pyaes").rglob("*") if p.is_file()), ["__init__.py", "aes.py"])    # the package folder only: no setup.py, no tests
+        self.assertEqual((site / "_licences/pyaes-LICENSE.txt").read_text(), "MIT demo licence\n")
+        self.assertFalse((site / "bin").exists())                                                           # pip's console scripts name this machine's interpreter
+        self.assertEqual(self.downloaded[0][0], LOCK["tools"]["telethon"]["unpack"]["pyaes"]["url"])
+        self.assertTrue(self.downloaded[0][0].startswith("https://pypi.org/packages/source/p/pyaes/"))
+        self.assertFalse((install / ".download").exists())
+        marker = json.loads((install / ".installed.json").read_text())
+        self.assertEqual((marker["name"], marker["version"]), ("telethon", "1.46.0"))
+        self.assertEqual(marker["requirements_sha256"], provision._sha256_file(provision.ASSETS / "pypi/telethon.txt"))
+        self.assertEqual(marker["unpacked_pyaes"], self.lock["tools"]["telethon"]["unpack"]["pyaes"]["sha256"])
+        self.assertEqual(marker_at_real_path("telethon", self.lock, self.env)["name"], "telethon")           # the marker the mount check reads
+        rows = {r["name"]: r for r in provision.status(self.lock, self.env, lambda argv, **kw: (1, "", ""))}
+        self.assertTrue(rows["telethon"]["installed"])
+        self.assertEqual(provision.site_dir("telethon", self.lock, self.env), site)
+
+    def test_the_sdist_must_match_its_sha256_and_hold_only_python_source(self):
+        self.assertEqual(self.install(download=self.download(b"not the pinned archive")), 5)
+        self.assertIn("does not match the pin", sys.stderr.getvalue())
+        self.assertFalse(provision.install_dir("telethon", self.lock, self.env).exists())
+        for files, links in (({"pyaes-1.6.1/pyaes/__init__.py": b"", "pyaes-1.6.1/pyaes/evil.so": b"x", "pyaes-1.6.1/LICENSE.txt": b"l"}, ()),
+                             ({"pyaes-1.6.1/pyaes/__init__.py": b"", "pyaes-1.6.1/pyaes/x.pth": b"import os", "pyaes-1.6.1/LICENSE.txt": b"l"}, ()),
+                             ({"pyaes-1.6.1/pyaes/__init__.py": b"", "pyaes-1.6.1/LICENSE.txt": b"l"}, [("pyaes-1.6.1/pyaes/link.py", "/etc/passwd")]),
+                             ({"pyaes-1.6.1/pyaes/aes.py": b"", "pyaes-1.6.1/LICENSE.txt": b"l"}, ()),
+                             ({"pyaes-1.6.1/pyaes/__init__.py": b""}, ()),
+                             ({"other/pyaes/__init__.py": b"", "other/LICENSE.txt": b"l"}, ())):
+            data = tar_gz(files, links)
+            self.lock["tools"]["telethon"]["unpack"]["pyaes"]["sha256"] = hashlib.sha256(data).hexdigest()
+            self.assertEqual(self.install(download=self.download(data)), 5, sorted(files))
+            self.assertFalse(provision.install_dir("telethon", self.lock, self.env).exists(), sorted(files))
+
+    def test_an_install_whose_wheel_is_not_the_pinned_version_is_refused(self):
+        self.assertEqual(self.install(runner=self.pip_runner(with_dist_info=False)), 5)
+        self.assertIn("resolved to", sys.stderr.getvalue())
+        self.assertFalse(provision.install_dir("telethon", self.lock, self.env).exists())
+
+    def test_no_pip_or_a_failed_pip_is_exit_4_and_leaves_nothing(self):
+        self.assertEqual(self.install(runner=self.pip_runner(pip=1)), 4)
+        self.assertIn("no pip", sys.stderr.getvalue())
+
+        def failing(argv, *, env=None, cwd=None, timeout=600.0):
+            return (0, "pip 25\n", "") if "--version" in argv else (1, "", "ERROR: THESE PACKAGES DO NOT MATCH THE HASHES")
+        self.assertEqual(self.install(runner=failing), 4)
+        self.assertIn("DO NOT MATCH THE HASHES", sys.stderr.getvalue())
+        self.assertFalse(provision.install_dir("telethon", self.lock, self.env).exists())
+
+    def test_the_tags_follow_the_containers_linux_not_this_machine(self):
+        for key, arch in (("linux-x86_64", "x86_64"), ("linux-aarch64", "aarch64")):
+            self.calls.clear()
+            with mock.patch.object(provision, "RUNNER", self.pip_runner("hypothesis")), mock.patch.object(provision, "DOWNLOAD", self.download()), \
+                    mock.patch.object(provision, "platform_key", lambda key=key: key):
+                self.assertEqual(provision.install("hypothesis", self.lock, make_env(self), provision.RUNNER, True), 0)
+            pip = next(c for c in self.calls if "--target" in c[0])[0]
+            self.assertEqual([pip[i + 1] for i, a in enumerate(pip) if a == "--platform"], ["manylinux2014_" + arch, "manylinux_2_28_" + arch], key)
+        with mock.patch.object(provision, "RUNNER", self.pip_runner("hypothesis")), mock.patch.object(provision, "platform_key", lambda: "darwin-arm64"):
+            self.calls.clear()
+            self.assertEqual(provision.install("hypothesis", self.lock, make_env(self), provision.RUNNER, True), 4)
+            self.assertEqual(self.calls, [])
+
+    def test_hypothesis_installs_the_same_way_with_no_unpack(self):
+        self.assertEqual(self.install("hypothesis"), 0)
+        self.assertEqual(self.downloaded, [])
+        self.assertTrue((provision.install_dir("hypothesis", self.lock, self.env) / "site/hypothesis").is_dir())
+
+    def test_the_plan_names_the_unpack_and_the_site_without_installing(self):
+        self.assertEqual(provision.main(["install", "--tool", "telethon"], environ=self.env), 3)
+        out = sys.stdout.getvalue()
+        for needle in ("wheels only", "--require-hashes", "pyaes", "never build", "3.12"):
+            self.assertIn(needle, out)
+        self.assertEqual(self.calls, [])
+
+    def test_the_site_is_readable_by_a_user_who_is_not_the_owner(self):
+        held = os.umask(0o077)
+        try:
+            self.assertEqual(self.install(runner=self.pip_runner(mode=0o600)), 0)
+        finally:
+            os.umask(held)
+        modes_are_open(self, provision.install_dir("telethon", self.lock, self.env))
+
+    def test_which_prints_the_site_folder_of_a_site_install(self):
+        self.assertEqual(self.install(), 0)
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch.object(provision, "load_lock", lambda: self.lock):
+            self.assertEqual(provision.main(["which", "--tool", "telethon"], environ=self.env), 0)
+        self.assertEqual(out.getvalue().strip(), str(provision.site_dir("telethon", self.lock, self.env)))
+
+    def test_a_changed_requirements_file_makes_the_install_stale(self):
+        self.assertEqual(self.install(), 0)
+        root = make_project(self, {"assets/pypi/telethon.txt": (provision.ASSETS / "pypi/telethon.txt").read_text() + "# changed\n"})
+        with mock.patch.object(provision, "SKILL_DIR", root):
+            ok, detail = provision._file_state("telethon", self.lock["tools"]["telethon"], self.lock, self.env)
+        self.assertEqual((ok, detail), (False, "installed from another requirements file than the pin"))
+
+    def test_site_entries_are_validated(self):
+        for patch in ({"layout": "venv"}, {"python": "3"}, {"python": "3.12; x"}, {"requirements": "/" "etc/x"}, {"requirements": "../x"}, {"package": "a b"}, {"module": "a-b"},
+                      {"unpack": []}, {"unpack": {"pyaes": {}}}, {"unpack": {"x y": {}}}):
+            bad = copy.deepcopy(LOCK)
+            bad["tools"]["telethon"].update(patch)
+            path = make_project(self, {"lock.json": json.dumps(bad)}) / "lock.json"
+            with self.assertRaises(provision.IntegrityError, msg=repr(patch)):
+                provision.load_lock(path)
+        for key, value in (("url", "https://example.test/pyaes-1.6.1.tar.gz"), ("url", "http://pypi.org/packages/source/p/pyaes/pyaes-1.6.1.tar.gz"), ("url", "https://pypi.org/simple/pyaes/"),
+                           ("sha256", "abc"), ("root", "../x"), ("licence", "/etc/passwd"), ("version", "")):
+            bad = copy.deepcopy(LOCK)
+            bad["tools"]["telethon"]["unpack"]["pyaes"][key] = value
+            path = make_project(self, {"lock.json": json.dumps(bad)}) / "lock.json"
+            with self.assertRaises(provision.IntegrityError, msg=key):
+                provision.load_lock(path)
+
+
+class NpmInstallsOfPlan5(unittest.TestCase):
+    def setUp(self):
+        self.tools_dir = make_project(self, {})
+        self.env = {"DEEP_QA_TOOLS_DIR": str(self.tools_dir)}
+        for stream in ("stdout", "stderr"):
+            patcher = mock.patch("sys." + stream, io.StringIO())
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def runner(self, calls, mode=None):
+        def run(argv, *, env=None, cwd=None, timeout=600.0):
+            calls.append((list(argv), dict(env or {}), cwd))
+            fake_npm_ci(cwd, LOCK["tools"][Path(cwd).parent.name])
+            if mode is not None:
+                for current, folders, files in os.walk(cwd):
+                    for name in files:
+                        if not os.path.islink(os.path.join(current, name)):
+                            os.chmod(os.path.join(current, name), mode)
+            return 0, "", ""
+        return run
+
+    def test_npm_installs_keep_ignore_scripts_unless_the_entry_says_otherwise(self):             # E1
+        for tool in PLAN5_NPM:
+            calls = []
+            self.assertEqual(provision.install(tool, LOCK, self.env, self.runner(calls), True), 0, tool)
+            argv, env, cwd = calls[0]
+            self.assertEqual(argv[:2], ["npm", "ci"], tool)
+            self.assertIn("--ignore-scripts", argv, tool)
+            self.assertEqual(Path(cwd), provision.install_dir(tool, LOCK, self.env))
+            self.assertEqual(env["DO_NOT_TRACK"], "1")
+            self.assertEqual((Path(cwd) / "package-lock.json").read_bytes(), (provision.ASSETS / "npm" / tool / "package-lock.json").read_bytes())     # the committed lockfile, not a computed one
+        loud = copy.deepcopy(LOCK)
+        loud["tools"]["mcp-proxy"]["npm_scripts"] = True
+        calls = []
+        self.assertEqual(provision.install("mcp-proxy", loud, make_env(self), self.runner(calls), True), 0)
+        self.assertNotIn("--ignore-scripts", calls[0][0])
+
+    def test_which_names_the_folder_of_a_package_with_no_bin_and_a_bin_of_one_that_has_several(self):
+        for tool in ("tma-node", "inspector"):
+            self.assertEqual(provision.install(tool, LOCK, self.env, self.runner([]), True), 0, tool)
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            self.assertEqual(provision.main(["which", "--tool", "tma-node"], environ=self.env), 0)
+            self.assertEqual(provision.main(["which", "--tool", "inspector", "--bin", "mcp-inspector"], environ=self.env), 0)
+        self.assertEqual(out.getvalue().split("\n")[:2], [str(provision.install_dir("tma-node", LOCK, self.env)),
+                                                          str(provision.install_dir("inspector", LOCK, self.env) / "node_modules/.bin/mcp-inspector")])
+        self.assertEqual(provision.main(["which", "--tool", "inspector"], environ=self.env), 2)             # three bins: name one
+
+    def test_a_fresh_npm_install_has_the_marker_and_every_bin_of_the_real_map(self):
+        for tool in PLAN5_NPM:
+            calls = []
+            self.assertEqual(provision.install(tool, LOCK, self.env, self.runner(calls), True), 0, tool)
+            marker = marker_at_real_path(tool, LOCK, self.env)
+            self.assertEqual((marker["name"], marker["version"]), (tool, LOCK["tools"][tool]["version"]))
+            for bin_name in LOCK["tools"][tool]["bins"]:
+                self.assertTrue(provision.bin_path(tool, bin_name, LOCK, self.env).is_file(), (tool, bin_name))
+
+    def test_the_install_is_readable_by_a_user_who_is_not_the_owner(self):
+        held = os.umask(0o077)
+        try:
+            calls = []
+            self.assertEqual(provision.install("inspector", LOCK, self.env, self.runner(calls, mode=0o600), True), 0)
+        finally:
+            os.umask(held)
+        modes_are_open(self, provision.install_dir("inspector", LOCK, self.env))
+        script = provision.install_dir("inspector", LOCK, self.env) / "node_modules/@modelcontextprotocol/inspector/clients/launcher/build/index.js"
+        self.assertEqual(stat.S_IMODE(os.stat(str(script)).st_mode) & 0o005, 0o004)           # readable; not executable, because its owner could not run it either
+
+    def test_a_release_install_is_readable_too(self):
+        data = tar_gz({"tui-test": b"\x7fELF"})
+        lock = copy.deepcopy(LOCK)
+        lock["tools"]["tui-test"]["assets"]["linux-x86_64"]["sha256"] = hashlib.sha256(data).hexdigest()
+
+        def fake_download(url, dest, limit):
+            Path(dest).write_bytes(data)
+        held = os.umask(0o077)
+        try:
+            with mock.patch.object(provision, "DOWNLOAD", fake_download), mock.patch.object(provision, "platform_key", lambda: "linux-x86_64"):
+                self.assertEqual(provision.install("tui-test", lock, self.env, provision.RUNNER, True), 0)
+        finally:
+            os.umask(held)
+        install = provision.install_dir("tui-test", lock, self.env)
+        modes_are_open(self, install)
+        self.assertEqual(stat.S_IMODE(os.stat(str(install / "tui-test")).st_mode) & 0o005, 0o005)
+        self.assertEqual(marker_at_real_path("tui-test", lock, self.env)["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(provision.release_path("tui-test", lock, self.env), install / "tui-test")
+
+
+

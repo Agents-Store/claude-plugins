@@ -59,10 +59,18 @@ SKILL_OF = {"web": "web-qa", "android": "mobile-qa", "ios": "mobile-qa", "api": 
             "cli": "cli-qa", "telegram": "telegram-qa", "security-static": "security-qa", "security-dynamic": "security-qa"}
 MAX_MISSING_TOOLS = 10
 CHECK_IDS = ("python", "tools_python", "node", "java", "docker", "compose", "uv", "tools", "gateway_isolation", "zap", "nuclei",
-             "dalfox", "egress", "mobile_toolchain", "adb", "android_sdk", "android_build", "aapt2", "maestro", "kvm", "disk", "memory", "mac_ssh", "mac_ios", "namespace", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
+             "dalfox", "egress", "inspector", "conformance", "mcp_proxy", "tui_test", "bats", "telethon", "hypothesis", "tma_node", "telegram_creds", "mobile_toolchain", "adb", "android_sdk", "android_build", "aapt2", "maestro", "kvm", "disk", "memory", "mac_ssh", "mac_ios", "namespace", "kvm_ssh", "kvm_adb", "scaleway", "lease_ssh_key", "git", "state", "guard", "leases",
              "leases_remote", "scrub")
 # the rows of the dynamic scanners and the pinned tools of the lock each needs (the images are listed once, see `run_checks`)
 DYNAMIC_TOOLS = {"zap": ("zap",), "nuclei": ("nuclei", "nuclei-templates"), "dalfox": ("dalfox",), "egress": (provision.EGRESS_TOOL,)}
+# the rows of the plan 5 tools: each names the pinned tools of the lock it needs to run, its own and what it runs under (`node` and the debian-slim image for
+# a Node tool, the python-slim image for a Python one); the doctor reads the lock's status rows and installs nothing
+PLAN5_ROWS = {"inspector": ("inspector", "node", "debian-slim"), "conformance": ("conformance", "node", "debian-slim"), "mcp_proxy": ("mcp-proxy", "node", "debian-slim"),
+              "tui_test": ("tui-test",), "bats": ("bats", "bats-support", "bats-assert", "debian-slim"), "telethon": ("telethon", "python-slim"),
+              "hypothesis": ("hypothesis", "python-slim"), "tma_node": ("tma-node", "node", "debian-slim")}
+TELEGRAM_CREDENTIALS = ("TG_TEST_API_ID", "TG_TEST_API_HASH", "TG_TEST_BOT_TOKEN")      # the three names the Telegram test layer reads; only whether each is set is ever reported
+TELEGRAM_OFFLINE = "offline layers; the test-DC layer needs TG_TEST_API_ID and TG_TEST_API_HASH"
+MCP_LINT_ONLY = "docker: lint and probes only (the Inspector, conformance and the bridge run in containers)"
 MAC_IOS_COMMAND = "/bin/sh -c 'xcrun simctl list devices available -j'"       # one `/bin/sh -c` with a single quoted string: the login shell of a Mac is zsh, which does not split an unquoted variable
 IOS_RUNTIME_PREFIX = "com.apple.CoreSimulator.SimRuntime.iOS-"
 KVM_CODE, EMULATOR_CODE = 11, 12                         # the exit codes of the host check below, as `kvm.py` (mobile-qa) uses them
@@ -554,6 +562,29 @@ def _dynamic_check(name: str, lock: Optional[dict], rows: Optional[List[dict]], 
     return _check("ok", detail)
 
 
+def _plan5_check(name: str, lock: Optional[dict], rows: Optional[List[dict]]) -> Check:
+    """The row of one plan 5 tool: ok when every pin it needs is installed, else `missing` with the `provision.py install` line of each that is not (the human agrees
+    to the download; the doctor never installs)."""
+    if lock is None or rows is None:
+        return _check("warn", "the tools lock could not be read")
+    needs = PLAN5_ROWS[name]
+    lacking = _not_installed(rows, *needs)
+    if lacking:
+        named = ["%s %s" % (tool, lock["tools"][tool]["version"]) if tool in lock["tools"] else "%s (not in the lock)" % tool for tool in lacking]
+        return _check("missing", "not installed: %s (provision.py install --tool NAME for each; the human agrees)" % ", ".join(named))
+    return _check("ok", "pinned %s %s installed%s" % (needs[0], lock["tools"][needs[0]]["version"], " (with %s)" % ", ".join(needs[1:]) if len(needs) > 1 else ""))
+
+
+def _telegram_creds_check(environ: Mapping[str, str]) -> Check:
+    """Whether each credential of the Telegram test layer is set, by name only: a value never reaches the report. Nothing set is `missing`, some set is `warn`."""
+    state = ["%s %s" % (name, "set" if _value(environ, name) else "unset") for name in TELEGRAM_CREDENTIALS]
+    detail = ", ".join(state)
+    present = sum(1 for name in TELEGRAM_CREDENTIALS if _value(environ, name))
+    if present == len(TELEGRAM_CREDENTIALS):
+        return _check("ok", detail)
+    return _check("missing" if present == 0 else "warn", detail)
+
+
 def _kvm_check(host: Host) -> Check:
     if host.system != "Linux" or host.kvm == "n/a":
         return _check("n/a", "KVM is Linux only")
@@ -830,6 +861,8 @@ def run_checks(root: Path, environ: Mapping[str, str], *, which: Callable[[str],
         "tools": _tools_check(environ, rows, lock, surfaces if surfaces is not None else _project_surfaces(root)),
         "gateway_isolation": _gateway_check(which, runner, environ),
         **{name: _dynamic_check(name, lock, rows, answered, which, runner) for name in DYNAMIC_TOOLS},
+        **{name: _plan5_check(name, lock, rows) for name in PLAN5_ROWS},
+        "telegram_creds": _telegram_creds_check(environ),
         "mobile_toolchain": _mobile_toolchain_check(environ),
         "adb": _adb_check(rows, lock, which, runner, environ),
         "android_sdk": _android_sdk_check(rows),
@@ -923,6 +956,34 @@ def _api(checks: dict) -> dict:
     return cap
 
 
+def _mcp(checks: dict, docker_ok: bool) -> dict:
+    """Lint and the probe scripts need Python or Node on this machine; the Inspector, the conformance suite and the stdio bridge run in containers, so with
+    Docker and the pinned Inspector the surface is `ok`, with Docker alone it is `limited` until the Inspector is installed, and without Docker `limited`
+    to lint and probes."""
+    cap = _best_of(checks, ["node", "tools_python"])
+    if cap["status"] != "ok":
+        return cap
+    if not docker_ok:
+        return _cap("limited", MCP_LINT_ONLY)
+    if checks["inspector"]["status"] != "ok":
+        return _cap("limited", "inspector: %s" % checks["inspector"]["detail"])
+    return _cap("ok", "docker and the pinned Inspector are ready")
+
+
+def _telegram(checks: dict, environ: Mapping[str, str], docker_ok: bool) -> dict:
+    """The offline layers (seams, static rules, the Mini App against a local fake) need python3 3.11+; the layer against Telegram's test data centre needs the
+    operator's own `TG_TEST_API_ID` and `TG_TEST_API_HASH` (names only, here and in every report), Docker and the pinned Telethon."""
+    if checks["tools_python"]["status"] != "ok":
+        return _cap("unavailable", "tools_python: python3 3.11+ needed")
+    if not (_value(environ, "TG_TEST_API_ID") and _value(environ, "TG_TEST_API_HASH")):
+        return _cap("limited", TELEGRAM_OFFLINE)
+    if not docker_ok:
+        return _cap("limited", "docker: the test-DC layer runs Telethon in a container; the offline layers still run")
+    if checks["telethon"]["status"] != "ok":
+        return _cap("limited", "telethon: %s" % checks["telethon"]["detail"])
+    return _cap("ok", "TG_TEST_API_ID and TG_TEST_API_HASH are set and the pinned Telethon is installed")
+
+
 def _security_dynamic(checks: dict) -> dict:
     """Scanning a running target needs an engine, the isolated scanner network, and the pinned images. Without the engine or the
     network nothing runs; missing images can be installed (the human agrees), so that is `limited`, with the tools named."""
@@ -956,11 +1017,10 @@ def capabilities(checks: dict, environ: Mapping[str, str], skills_dir: Path) -> 
         "android": _android(checks, configured),
         "ios": _ios(configured, checks["namespace"]["status"] == "ok" and checks["namespace"]["detail"].startswith(NAMESPACE_READY)),
         "api": _api(checks),
-        "mcp": _best_of(checks, ["node", "tools_python"]),
+        "mcp": _mcp(checks, docker_ok),
         "cli": _cap("ok", "docker available") if docker_ok
         else _cap("limited", "no Docker"),
-        "telegram": _cap("limited", "offline level only until plan 5") if checks["tools_python"]["status"] == "ok"
-        else _cap("unavailable", "tools_python: python3 3.11+ needed"),
+        "telegram": _telegram(checks, environ, docker_ok),
         "security-static": _cap("ok", "docker available") if docker_ok
         else _cap("unavailable", "docker: engine needed for the scanners"),
         "security-dynamic": _security_dynamic(checks),
