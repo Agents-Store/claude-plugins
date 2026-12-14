@@ -2701,6 +2701,14 @@ class SiteLayout(unittest.TestCase):
         self.assertEqual(self.install(), 5)
         self.assertTrue((elsewhere / "1.46.0" / "precious").is_file())
 
+    def test_a_plain_stale_site_install_is_wiped_and_replaced(self):
+        stale = provision.install_dir("telethon", self.lock, self.env)
+        (stale / "site/old").mkdir(parents=True)
+        (stale / "site/old/file").write_text("stale")                                              # no marker: not an install, but a half one
+        self.assertEqual(self.install(), 0)
+        self.assertFalse((stale / "site/old").exists())
+        self.assertTrue((stale / "site/telethon/__init__.py").is_file())
+
     def test_a_changed_requirements_file_makes_the_install_stale(self):
         self.assertEqual(self.install(), 0)
         root = make_project(self, {"assets/pypi/telethon.txt": (provision.ASSETS / "pypi/telethon.txt").read_text() + "# changed\n"})
@@ -2723,6 +2731,147 @@ class SiteLayout(unittest.TestCase):
             path = make_project(self, {"lock.json": json.dumps(bad)}) / "lock.json"
             with self.assertRaises(provision.IntegrityError, msg=key):
                 provision.load_lock(path)
+
+
+def tree_of(root):
+    """Every path under `root` with the content of each file: what a refused install must leave exactly as it was."""
+    return {str(p.relative_to(root)): (p.read_text() if p.is_file() and not p.is_symlink() else "") for p in sorted(Path(root).rglob("*"))}
+
+
+class RemovalNeverFollowsALink(unittest.TestCase):
+    """Fix round 2: every installer refuses a link at `<name>` or `<version>` before it writes, every removal goes through descriptors, and an error of the removal is exit 4."""
+
+    def setUp(self):
+        self.tools_dir = make_project(self, {})
+        self.env = {"DEEP_QA_TOOLS_DIR": str(self.tools_dir)}
+        self.elsewhere = make_project(self, {})
+        for stream in ("stdout", "stderr"):
+            patcher = mock.patch("sys." + stream, io.StringIO())
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def target(self, version):
+        """A folder that a link will point to, holding `<version>/precious`."""
+        (self.elsewhere / version).mkdir(exist_ok=True)
+        (self.elsewhere / version / "precious").write_text("do not touch")
+        return tree_of(self.elsewhere)
+
+    def failing_npm(self, calls):
+        def run(argv, *, env=None, cwd=None, timeout=600.0):
+            calls.append(list(argv))
+            return 1, "", "npm ERR! network"
+        return run
+
+    def failing_download(self, url, dest, limit):
+        raise OSError("network down")
+
+    def test_a_link_at_the_name_or_the_version_makes_every_kind_of_install_refuse_before_it_writes(self):
+        cases = []
+        for tool, kind in (("inspector", "npm"), ("node", "release"), ("playwright-chromium", "browser"), ("android-sdk", "android"), ("mitmproxy", "venv"), ("hurl", "docker")):
+            cases.append((tool, kind))
+        for tool, kind in cases:
+            for where in ("name", "version"):
+                version = LOCK["tools"][tool]["version"]
+                tools = make_project(self, {})
+                env = {"DEEP_QA_TOOLS_DIR": str(tools)}
+                before = self.target(version)
+                if where == "name":
+                    os.symlink(str(self.elsewhere), str(tools / tool))
+                else:
+                    (tools / tool).mkdir()
+                    os.symlink(str(self.elsewhere / version), str(tools / tool / version))
+                calls = []
+                patches = [mock.patch.object(provision, "DOWNLOAD", self.failing_download), mock.patch.object(provision, "platform_key", lambda: "linux-x86_64")]
+                if kind == "browser":
+                    patches.append(mock.patch.object(provision, "bin_path", lambda *a, **k: Path("/" "opt/x/playwright")))
+                if kind == "docker":
+                    patches.append(mock.patch.object(provision, "_docker_state", lambda *a, **k: (True, "present")))
+                with contextlib.ExitStack() as stack:
+                    for patch in patches:
+                        stack.enter_context(patch)
+                    code = provision.install(tool, LOCK, env, (lambda *a, **k: (0, "", "")) if kind == "docker" else self.failing_npm(calls), True)      # a pull that worked: only its marker is at stake
+                self.assertEqual(code, 5, (tool, where))
+                self.assertEqual(tree_of(self.elsewhere), before, (tool, where))                   # nothing was created, written or removed through the link
+                self.assertEqual([c for c in calls if c[0] in ("npm",) or "playwright" in c[0] or "venv" in c], [], (tool, where))
+                self.assertIn("link or not a folder", sys.stderr.getvalue(), (tool, where))
+
+    def test_a_failing_install_removes_only_what_it_made_and_a_plain_failure_prunes_the_empty_name(self):
+        calls = []
+        self.assertEqual(provision.install("inspector", LOCK, self.env, self.failing_npm(calls), True), 4)
+        self.assertEqual(calls[0][:2], ["npm", "ci"])
+        self.assertEqual(list(self.tools_dir.iterdir()), [])                                       # `<name>/<version>` and the empty `<name>` are gone
+        with mock.patch.object(provision, "DOWNLOAD", self.failing_download), mock.patch.object(provision, "platform_key", lambda: "linux-x86_64"):
+            self.assertEqual(provision.install("node", LOCK, self.env, self.failing_npm([]), True), 4)
+        self.assertEqual(list(self.tools_dir.iterdir()), [])
+
+    def test_a_link_swapped_in_at_the_name_between_the_check_and_the_removal_is_not_followed(self):
+        version = LOCK["tools"]["inspector"]["version"]
+        before = self.target(version)
+
+        def swap(stage):
+            if stage == "opened":                                                              # the folder above the last part is open; a link takes its place by name
+                (self.tools_dir / "inspector").rename(self.tools_dir / "inspector.moved")
+                os.symlink(str(self.elsewhere), str(self.tools_dir / "inspector"))
+        with mock.patch.object(provision, "_REMOVE_HOOK", swap):
+            self.assertEqual(provision.install("inspector", LOCK, self.env, self.failing_npm([]), True), 4)
+        self.assertEqual(tree_of(self.elsewhere), before)
+        self.assertFalse((self.tools_dir / "inspector.moved" / version).exists())                   # the real folder, held by its descriptor, was the one removed
+
+    def test_a_link_swapped_in_at_the_version_after_it_was_checked_is_refused_not_followed(self):
+        version = LOCK["tools"]["inspector"]["version"]
+        before = self.target(version)
+
+        def swap(stage):
+            if stage == "checked":
+                shutil.rmtree(str(self.tools_dir / "inspector" / version))
+                os.symlink(str(self.elsewhere / version), str(self.tools_dir / "inspector" / version))
+        with mock.patch.object(provision, "_REMOVE_HOOK", swap):
+            self.assertEqual(provision.install("inspector", LOCK, self.env, self.failing_npm([]), True), 4)
+        self.assertEqual(tree_of(self.elsewhere), before)
+        self.assertIn("could not remove", sys.stderr.getvalue())
+
+    def test_an_error_of_the_removal_is_exit_4_with_the_folder_named_and_no_traceback(self):
+        for tool in ("inspector",):
+            err = io.StringIO()
+            with mock.patch("sys.stderr", err), mock.patch.object(provision.shutil, "rmtree", side_effect=PermissionError(13, "Permission denied")):
+                code = provision.install(tool, LOCK, self.env, self.failing_npm([]), True)        # `npm ci` fails, the discard cannot remove
+            self.assertEqual(code, 4)
+            text = err.getvalue()
+            self.assertIn("could not remove", text)
+            self.assertIn(str(self.tools_dir.resolve() / tool / LOCK["tools"][tool]["version"]), text)
+            self.assertIn("Permission denied", text)
+            self.assertNotIn("Traceback", text)
+        stale = provision.install_dir("bats", LOCK, self.env)                                       # the wipe of a reinstall
+        stale.mkdir(parents=True)
+        err = io.StringIO()
+        with mock.patch("sys.stderr", err), mock.patch.object(provision.shutil, "rmtree", side_effect=PermissionError(13, "Permission denied")):
+            self.assertEqual(provision.install("bats", LOCK, self.env, lambda *a, **k: (0, "", ""), True), 4)
+        self.assertIn("could not remove", err.getvalue())
+
+    def test_a_python_without_dir_fd_in_rmtree_removes_through_descriptors_too(self):
+        stale = provision.install_dir("bats", LOCK, self.env)
+        (stale / "deep/er").mkdir(parents=True)
+        (stale / "deep/er/file").write_text("x")
+        os.symlink(str(self.elsewhere), str(stale / "deep/link"))
+        (self.elsewhere / "keep").write_text("kept")
+        with mock.patch.object(provision.shutil, "rmtree", side_effect=TypeError("no dir_fd")):
+            provision._wipe("bats", LOCK["tools"]["bats"]["version"], self.env)
+        self.assertFalse(stale.exists())
+        self.assertEqual((self.elsewhere / "keep").read_text(), "kept")                             # the link inside was removed, not followed
+
+    def test_an_android_cleanup_unlinks_a_link_it_finds_and_never_follows_it(self):
+        root = make_project(self, {})
+        os.symlink(str(self.elsewhere), str(root / "platforms"))
+        (self.elsewhere / "android-35").mkdir()
+        (self.elsewhere / "android-35" / "keep").write_text("kept")
+        with self.assertRaises(provision.IntegrityError):                                         # a link in the middle of the SDK path
+            provision._remove_below(root, ["platforms", "android-35"], link_ok=True)
+        self.assertEqual((self.elsewhere / "android-35" / "keep").read_text(), "kept")
+        os.unlink(str(root / "platforms"))
+        os.symlink(str(self.elsewhere / "android-35"), str(root / "platforms"))
+        provision._remove_below(root, ["platforms"], link_ok=True)                                 # the last part is a link: it alone goes
+        self.assertFalse((root / "platforms").exists() or (root / "platforms").is_symlink())
+        self.assertEqual((self.elsewhere / "android-35" / "keep").read_text(), "kept")
 
 
 class NpmInstallsOfPlan5(unittest.TestCase):

@@ -133,6 +133,8 @@ Every install of the kinds above that a container may read (npm, Python, git and
 included, is made `o+rx`, each file `o+r` (and `o+x` when its owner can execute it), so that a container running as the fixed non-root user (65534) when the caller is root can read what it mounts, whatever the caller's umask. Each such
 install writes `.installed.json` (name, version and the pin's own proof) in the install folder, which `check_tool_mount` reads with `O_NOFOLLOW` before a Node tool is mounted.
 
+Every installer first calls `_claim`: it makes the tools folder and `<name>` when they are missing, then requires `<name>` (opened with `O_NOFOLLOW`) and `<version>` to be real folders; a link at either is exit 5 before anything is created or written. Every removal of an install folder (a failed install, the wipe of a reinstall, the Android package cleanup) goes through `_remove_below`: the tools folder at its real path, each part opened from the descriptor above with `O_NOFOLLOW`, `shutil.rmtree(<version>, dir_fd=...)` at the end, so a link in the path is refused (exit 5) and a link swapped in during the removal is never followed. An error of the removal is exit 4 naming the folder.
+
 ## How a container runs
 
 `docker_argv` is the one place that builds a `docker run` command: `--rm --pull never`, a network from the short

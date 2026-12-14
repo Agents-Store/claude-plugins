@@ -1637,6 +1637,7 @@ class SessionFolderIsNeverWalked(unittest.TestCase):
         ('deep-qa/scripts/provision.py', 'if not directory.is_dir() or not any(directory.glob("chromium*")):'): (1, 'the browser install folder / its own staging folder'),
         ('deep-qa/scripts/provision.py', 'if not any(directory.glob("%s*" % entry["browser"])):'): (1, 'the browser install folder / its own staging folder'),
         ('deep-qa/scripts/provision.py', 'children = list(stage.iterdir())'): (1, 'the browser install folder / its own staging folder'),
+        ('deep-qa/scripts/provision.py', 'for found in list(os.scandir(fd)):'): (1, "the install folder being removed, held by its descriptor (`_rmtree_at`, for a Python whose rmtree has no dir_fd)"),
         ('deep-qa/scripts/provision.py', 'for current, folders, files in os.walk(str(source)):'): (1, "the package folder of a pure-Python source archive that the installer unpacked into its own `.download` staging folder"),
         ('deep-qa/scripts/provision.py', 'for current, folders, files in os.walk(str(directory)):'): (1, "the install folder of one git tool, which the installer made itself (the link check)"),
         ('deep-qa/scripts/provision.py', 'for current, folders, files in os.walk(str(directory), followlinks=False):'): (1, "the install folder of one tool, which the installer made itself (the mode pass)"),

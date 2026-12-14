@@ -16,6 +16,7 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import errno
 import hashlib
 import io
 import json
@@ -1716,32 +1717,126 @@ def _warn(message: str) -> None:
     sys.stderr.write("provision: %s\n" % mask_text(message)[:500])
 
 
-def _discard(directory: Path) -> None:
-    shutil.rmtree(directory, ignore_errors=True)
+_REMOVE_HOOK: Optional[Callable[[str], None]] = None      # a test seam: called with "opened" (the folders above the last part are open) and "checked" (the last part was found to be a folder)
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _rmtree_at(name: str, dir_fd: int) -> None:
+    """`shutil.rmtree(name, dir_fd=dir_fd)` for a Python whose `shutil` has no `dir_fd` (before 3.11): descriptor-relative, never through a link."""
+    if not stat.S_ISDIR(os.lstat(name, dir_fd=dir_fd).st_mode):
+        raise OSError(errno.ENOTDIR, "not a folder")
+    fd = os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
     try:
-        directory.parent.rmdir()
-    except OSError:
-        pass
+        for found in list(os.scandir(fd)):
+            if found.is_dir(follow_symlinks=False):
+                _rmtree_at(found.name, fd)
+            else:
+                os.unlink(found.name, dir_fd=fd)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=dir_fd)
+
+
+def _remove_below(base: object, parts: Sequence[str], *, link_ok: bool = False, prune: bool = False) -> None:
+    """Remove `base/parts[0]/.../parts[-1]` without following a link anywhere: `base` is taken at its real path (a linked cache folder stays legal) and opened part by
+    part with O_NOFOLLOW, each folder of `parts[:-1]` is opened with O_NOFOLLOW from the descriptor of the one above, the last part is looked at with `lstat` from the last
+    descriptor and a folder is removed with `shutil.rmtree(last, dir_fd=...)`, which refuses a link at the top. A link in `parts[:-1]`, or a last part that is a link or is not a
+    folder, is IntegrityError (exit 5) with nothing removed; with `link_ok` a last part that is a link or a file is unlinked itself (never what a link points to). A missing path is
+    nothing to remove. `prune` also removes `parts[-2]` when that left it empty. An OSError during the removal is NotInstalled (exit 4) naming the folder. Every descriptor is closed."""
+    shown = os.path.join(os.path.realpath(os.fspath(base)), *parts)
+    top = os.path.realpath(os.fspath(base))
+    if not os.path.isdir(top):
+        return
+    fds: List[int] = []
+    try:
+        try:
+            fds.append(_open_dir_nofollow(top))
+            for index, part in enumerate(parts[:-1]):
+                try:
+                    fds.append(os.open(part, _DIR_FLAGS, dir_fd=fds[-1]))
+                except FileNotFoundError:
+                    return
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise IntegrityError("%s is a link or not a folder: it is not removed (the install folder is a real folder at <tools>/<name>/<version>)"
+                                             % os.path.join(top, *parts[:index + 1])) from None
+                    raise
+            if _REMOVE_HOOK is not None:
+                _REMOVE_HOOK("opened")
+            last = parts[-1]
+            try:
+                info = os.lstat(last, dir_fd=fds[-1])
+            except FileNotFoundError:
+                return
+            if not stat.S_ISDIR(info.st_mode):
+                if link_ok:
+                    os.unlink(last, dir_fd=fds[-1])
+                    return
+                raise IntegrityError("%s is a link or not a folder: it is not removed (the install folder is a real folder at <tools>/<name>/<version>)" % shown)
+            if _REMOVE_HOOK is not None:
+                _REMOVE_HOOK("checked")
+            try:
+                shutil.rmtree(last, dir_fd=fds[-1])
+            except TypeError:
+                _rmtree_at(last, fds[-1])
+            if prune and len(parts) >= 2:
+                try:
+                    os.rmdir(parts[-2], dir_fd=fds[-2])
+                except OSError:
+                    pass
+        except ValueError as exc:
+            raise NotInstalled("could not remove %s: %s" % (shown, exc)) from None
+    except OSError as exc:
+        raise NotInstalled("could not remove %s: %s" % (shown, exc.strerror or type(exc).__name__)) from None
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
+def _discard(directory: Path) -> None:
+    """Remove one failed or half install, `<tools>/<name>/<version>`, and `<name>` when that leaves it empty, through descriptors (`_remove_below`): a link at `<name>` or
+    `<version>` is IntegrityError and what it points to stays; an OSError is NotInstalled."""
+    _remove_below(directory.parent.parent, [directory.parent.name, directory.name], prune=True)
 
 
 def _wipe(name: str, version: str, environ: Mapping[str, str]) -> None:
-    """Remove a stale or half install, `<tools folder>/<name>/<version>`, so that a reinstall is never merged into it. The tools folder is taken at its real path (a
-    linked cache folder stays legal); below it `<name>` and `<name>/<version>` are examined with `lstat` and either one that is a link, or exists and is not a folder, is
-    IntegrityError (exit 5) with nothing removed: `rmtree` would otherwise follow a link in the middle of the path and delete what it points to. A missing path is
-    nothing to wipe."""
-    parts = [name, version]
+    """Remove a stale or half install, `<tools folder>/<name>/<version>`, so that a reinstall is never merged into it (`_remove_below`, which never follows a link)."""
     if not (isinstance(name, str) and _NAME_RE.fullmatch(name) and isinstance(version, str) and _VERSION_RE.fullmatch(version)):
         raise IntegrityError("a bad install name or version")
-    current = os.path.realpath(os.fspath(tools_dir(environ)))
-    for part in parts:
-        current = os.path.join(current, part)
+    _remove_below(tools_dir(environ), [name, version])
+
+
+def _claim(directory: Path) -> None:
+    """Before an installer writes anything under `<tools>/<name>/<version>` (`directory`): make the tools folder and `<name>` when they are missing, then require `<name>` to be a
+    real folder (opened with O_NOFOLLOW) and `<version>`, made when missing, to be one too. A link at either is IntegrityError (exit 5): nothing is created or written through it."""
+    version, name, tools = directory.name, directory.parent.name, directory.parent.parent
+    if not (_NAME_RE.fullmatch(name) and _VERSION_RE.fullmatch(version)):
+        raise IntegrityError("a bad install name or version")
+    top = os.path.realpath(os.fspath(tools))
+    os.makedirs(top, exist_ok=True)
+    root = _open_dir_nofollow(top)
+    try:
         try:
-            info = os.lstat(current)
-        except FileNotFoundError:
-            return
-        if not stat.S_ISDIR(info.st_mode):
-            raise IntegrityError("%s is a link or not a folder: it is not removed (the install folder is a real folder at <tools>/<name>/<version>)" % current)
-    shutil.rmtree(current)
+            os.mkdir(name, dir_fd=root)
+        except FileExistsError:
+            pass
+        try:
+            name_fd = os.open(name, _DIR_FLAGS, dir_fd=root)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise IntegrityError("%s is a link or not a folder: nothing is installed through it" % os.path.join(top, name)) from None
+            raise
+        try:
+            try:
+                os.mkdir(version, dir_fd=name_fd)
+            except FileExistsError:
+                pass
+            if not stat.S_ISDIR(os.lstat(version, dir_fd=name_fd).st_mode):
+                raise IntegrityError("%s is a link or not a folder: nothing is installed through it" % os.path.join(top, name, version))
+        finally:
+            os.close(name_fd)
+    finally:
+        os.close(root)
 
 
 def _sha256_file(path: Path) -> str:
@@ -1805,7 +1900,7 @@ def _install_docker(name: str, entry: dict, lock: dict, environ: Mapping[str, st
         _warn("%s: after the pull, %s" % (name, detail))
         return 5
     directory = install_dir(name, lock, environ)
-    directory.mkdir(parents=True, exist_ok=True)
+    _claim(directory)
     _write_marker(directory, name, entry, digest=entry["digest"])
     return 0
 
@@ -1813,7 +1908,7 @@ def _install_docker(name: str, entry: dict, lock: dict, environ: Mapping[str, st
 def _install_npm(name: str, entry: dict, lock: dict, environ: Mapping[str, str], runner: Runner) -> int:
     source = SKILL_DIR / _safe_relative(entry["lockfile"])
     directory = install_dir(name, lock, environ)
-    directory.mkdir(parents=True, exist_ok=True)
+    _claim(directory)
     for filename in ("package.json", "package-lock.json"):
         shutil.copyfile(source / filename, directory / filename)
     argv = ["npm", "ci", "--no-audit", "--no-fund"] + ([] if entry.get("npm_scripts") else ["--ignore-scripts"])
@@ -1845,7 +1940,7 @@ def _install_browser(name: str, entry: dict, lock: dict, environ: Mapping[str, s
         _warn("%s needs %s: run provision.py install --tool %s --yes first" % (name, required, required))
         return 4
     directory = install_dir(name, lock, environ)
-    directory.mkdir(parents=True, exist_ok=True)
+    _claim(directory)
     code, _out, err = runner([str(binary), "install", entry["browser"]],
                              env=_install_env(environ, PLAYWRIGHT_BROWSERS_PATH=str(directory)), timeout=1800.0)
     if code != 0:
@@ -1912,7 +2007,7 @@ def _install_pypi(name: str, entry: dict, lock: dict, environ: Mapping[str, str]
     steps = _venv_steps(name, entry, environ, venv, requirements, runner, env)
     if steps is None:
         return 4
-    directory.mkdir(parents=True, exist_ok=True)
+    _claim(directory)
     for argv in steps:
         code, _out, err = runner(argv, env=env, cwd=str(directory), timeout=1800.0)
         if code != 0:
@@ -2035,7 +2130,7 @@ def _install_site(name: str, entry: dict, lock: dict, environ: Mapping[str, str]
         _warn("%s: this Python (%s) has no pip: install pip for it (python3-pip) or run provision.py with a Python that has it" % (name, running_python()))
         return 4
     _wipe(name, entry["version"], environ)
-    directory.mkdir(parents=True, exist_ok=True)
+    _claim(directory)
     site.mkdir()
     code, _out, err = runner(argv, env=env, cwd=str(directory), timeout=1800.0)
     if code != 0:
@@ -2065,7 +2160,7 @@ def _install_git(name: str, entry: dict, lock: dict, environ: Mapping[str, str],
     plain files; the commit is in the marker."""
     directory = install_dir(name, lock, environ)
     _wipe(name, entry["version"], environ)
-    directory.mkdir(parents=True, exist_ok=True)
+    _claim(directory)
     env = _install_env(environ, **GIT_ENV)
     base = ["git", "-c", "core.hooksPath=" + os.devnull, "-c", "core.symlinks=false", "-c", "core.fsmonitor=false", "-c", "protocol.allow=never",
             "-c", "protocol.https.allow=always", "-c", "transfer.fsckObjects=true", "-c", "advice.detachedHead=false"]
@@ -2124,7 +2219,7 @@ def _install_release(name: str, entry: dict, lock: dict, environ: Mapping[str, s
     asset = _asset(name, entry)
     relative = _safe_relative(asset["path"])
     directory = install_dir(name, lock, environ)
-    directory.mkdir(parents=True, exist_ok=True)
+    _claim(directory)
     temp = directory / ".download"
     max_download, max_extract = _entry_caps(entry)
     try:
@@ -2277,8 +2372,8 @@ def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[st
             raise NotInstalled("%s needs %s: run provision.py install --tool %s --yes first (%s)" % (name, parent, parent, detail))
     root = android_root(name, lock, environ)
     directory = install_dir(name, lock, environ)
-    directory.mkdir(parents=True, exist_ok=True)
-    root.mkdir(parents=True, exist_ok=True)
+    _claim(directory)
+    _claim(root)
     work = root / (".download-%s" % name)
     work.mkdir(parents=True, exist_ok=True)
     max_download, max_extract = _entry_caps(entry)
@@ -2309,7 +2404,7 @@ def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[st
                 raise IntegrityError("%s: Pkg.Revision is %s, pinned %s" % (package, str(revision)[:20], spec["revision"]))
             final = root.joinpath(*spec["path"].split(";"))
             if final.exists() or final.is_symlink():
-                shutil.rmtree(final) if final.is_dir() and not final.is_symlink() else final.unlink()
+                _remove_below(root, final.relative_to(root).parts, link_ok=True)          # a link is unlinked itself, never followed
             final.parent.mkdir(parents=True, exist_ok=True)
             os.replace(str(top), str(final))
             placed.append(final)
@@ -2321,7 +2416,7 @@ def _install_android_sdk(name: str, entry: dict, lock: dict, environ: Mapping[st
     except BaseException:
         _cleanup_android(directory, work, placed, root)
         raise
-    shutil.rmtree(work, ignore_errors=True)
+    _remove_below(root, [work.name], link_ok=True)
     return 0
 
 
@@ -2338,9 +2433,9 @@ def _remove_empty_upwards(path: Path, stop: Path) -> None:
 def _cleanup_android(directory: Path, work: Path, placed: Sequence[Path], root: Path) -> None:
     """Undo one failed run: the working folder and the package folders this run put in place, then the folders that are left
     empty. The SDK folder may hold other entries' packages (the fallback image) and an earlier install: nothing else is removed."""
-    shutil.rmtree(work, ignore_errors=True)
+    _remove_below(root, [work.name], link_ok=True)
     for folder in placed:
-        shutil.rmtree(folder, ignore_errors=True)
+        _remove_below(root, folder.relative_to(root).parts, link_ok=True)
         _remove_empty_upwards(folder.parent, root)
     for leftover in (root, directory):
         try:
